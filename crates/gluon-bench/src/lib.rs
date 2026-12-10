@@ -13,6 +13,10 @@
 //! - [`histogram`]: the HDR-style latency histogram.
 //! - [`process`]: peak RSS, macOS physical footprint and CPU time.
 //! - [`record`]: the JSON-line record of one run and the human table.
+//! - [`threaded`]: N readers and M writers over one `Db`, and reader
+//!   scaling efficiency.
+//! - [`profile`]: top frames by self time and lock waits from a profile
+//!   in folded-stack form (`scripts/profile`).
 
 // Red-commit stubs: used by the implementation (process metrics, records).
 use libc as _;
@@ -21,8 +25,10 @@ use serde_json as _;
 pub mod counting_fs;
 pub mod histogram;
 pub mod process;
+pub mod profile;
 pub mod record;
 pub mod runner;
+pub mod threaded;
 pub mod workload;
 
 pub use counting_fs::{CountingFs, IoCounts};
