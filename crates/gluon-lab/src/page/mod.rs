@@ -20,10 +20,13 @@
 
 mod builder;
 mod fence;
+mod file;
+mod layout;
 mod lookup;
 
 pub use builder::PageBuilder;
-pub use fence::FenceIndex;
+pub use fence::{FenceIndex, Separators};
+pub use file::FilePages;
 pub use gluon_simd::{Kernels, SimdLevel};
 pub use gluon_storage::key::{Kind, Seq};
 pub use lookup::PageSet;
@@ -40,6 +43,10 @@ pub const MAX_ENTRIES: usize = 256;
 /// Longest key, in bytes (design 03 §1.3, binding).
 pub const MAX_KEY_LEN: usize = 1024;
 
+/// Longest inline value, in bytes (design 03 §1.3). Longer values would be
+/// overflow values, which the spike does not build.
+pub const MAX_VALUE_LEN: usize = 2048;
+
 /// One 4 KiB page, aligned like a frame.
 #[derive(Clone)]
 #[repr(C, align(4096))]
@@ -48,9 +55,26 @@ pub struct Page {
 }
 
 impl Page {
+    /// An all-zero page (a frame to read into).
+    pub fn zeroed() -> Page {
+        Page {
+            bytes: [0; PAGE_SIZE],
+        }
+    }
+
+    /// An all-zero page on the heap.
+    pub fn boxed() -> Box<Page> {
+        Box::new(Page::zeroed())
+    }
+
     /// The page's bytes, exactly as they would be written to a file.
     pub fn bytes(&self) -> &[u8; PAGE_SIZE] {
         &self.bytes
+    }
+
+    /// The page's bytes, to read a page into.
+    pub fn bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
+        &mut self.bytes
     }
 }
 
