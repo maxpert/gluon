@@ -11,6 +11,8 @@ description = "Performance spikes (the design notes). Correct, not durable; may 
 gluon-bench = { path = "../gluon-bench" }
 gluon-simd = { path = "../gluon-simd" }
 gluon-storage = { path = "../gluon-storage" }
+# Page checksums (design 03 §1.2): XXH3-64 with SEED_FILE.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [lints]
 workspace = true

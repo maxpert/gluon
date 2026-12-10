@@ -15,6 +15,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 pub mod scalar;
+pub mod sort;
 
 // Vector backends load persisted little-endian lanes directly, so they are
 // built only for little-endian targets. Big-endian hosts use scalar.
