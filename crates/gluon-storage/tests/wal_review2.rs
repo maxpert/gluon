@@ -197,6 +197,58 @@ fn failed_sync_then_reopen_then_seal_then_power_loss() {
     }
 }
 
+/// Review round 3, M1: the tail's pages that a failed sync lost are evicted
+/// between `recover` and `seal_recovered`, so the seal re-reads a shorter
+/// tail than recovery returned. `SimFs` has no eviction; a power-loss image
+/// of the same state stands in for the evicted view (the lost pages read as
+/// zeros there).
+///
+/// The seal must not seal a tail that ends anywhere but where `recover`
+/// said: if it did, the successor's `prev_end` (recovery's end) would point
+/// past the sealed tail, and the next recovery would be `Corruption` with
+/// the records the first recovery returned gone. So it fails, writes
+/// nothing, and a fresh recovery of the evicted view seals cleanly.
+#[test]
+fn seal_after_eviction_never_breaks_the_chain() {
+    for via_image in [false, true] {
+        for seed in 0..64u64 {
+            let ctx = format!("via image {via_image}, seed {seed}");
+            let (fs, r1) = failed_sync_then_reopen(via_image, seed);
+            let (tn, tend) = r1.tail.unwrap();
+            let evicted = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+            let before = evicted.list(&wal_dir()).unwrap();
+            match seal_recovered(&dynfs(&evicted), store(), (tn, tend)) {
+                Err(_) => {}
+                Ok(end) => {
+                    // Whatever the seal did, the engine now builds on
+                    // recovery's end. Nothing recovery returned may be lost.
+                    let mut w2 = WalWriter::create(&dynfs(&evicted), store(), 2, tn, tend, 3)
+                        .unwrap_or_else(|e| panic!("{ctx}: create: {e}"));
+                    w2.append(3, &bulky(3, 50)).unwrap();
+                    w2.sync().unwrap();
+                    let r2 = recover(&dynfs(&evicted), store(), 1).unwrap_or_else(|e| {
+                        panic!("{ctx}: sealed to {end}, recovery said {tend}: {e}")
+                    });
+                    assert_eq!(seqs(&r2.records), vec![1, 2, 3], "{ctx}");
+                    continue;
+                }
+            }
+            // The failed seal changed nothing, and reopening seals cleanly.
+            assert_eq!(evicted.list(&wal_dir()).unwrap(), before, "{ctx}");
+            let r = recover_ok(&evicted, &ctx);
+            assert_eq!(seqs(&r.records), vec![1], "{ctx}: seq 2 was never durable");
+            let (n, end) = r.tail.unwrap();
+            assert_eq!(
+                seal_recovered(&dynfs(&evicted), store(), (n, end)).unwrap(),
+                end,
+                "{ctx}"
+            );
+            let again = evicted.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+            assert_eq!(recover_ok(&again, &ctx).records, r.records, "{ctx}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A power cut at every operation of `seal_recovered`.
 // ---------------------------------------------------------------------------

@@ -710,6 +710,33 @@ fn seal_path(dir: &Path, n: u64) -> PathBuf {
     wal_dir(dir).join(format!("{n:016x}.seal"))
 }
 
+/// The tail [`seal_recovered`] seals: a segment number, and where [`recover`]
+/// said its records end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealTarget {
+    /// The tail segment.
+    pub number: u64,
+    /// The end [`recover`] reported for it, if the caller kept it.
+    pub end: Option<u64>,
+}
+
+/// `(number, end)`, as in [`Recovered::tail`].
+impl From<(u64, u64)> for SealTarget {
+    fn from((number, end): (u64, u64)) -> Self {
+        SealTarget {
+            number,
+            end: Some(end),
+        }
+    }
+}
+
+/// A bare segment number: the seal finds the end itself.
+impl From<u64> for SealTarget {
+    fn from(number: u64) -> Self {
+        SealTarget { number, end: None }
+    }
+}
+
 /// Makes the recovered tail segment `tail` durable, as [`recover`] read it.
 /// Call it after `recover` and before creating the segment whose `prev` is
 /// `tail`.
@@ -730,7 +757,8 @@ fn seal_path(dir: &Path, n: u64) -> PathBuf {
 /// A crash before step 4 leaves either file in place; nothing has been built
 /// on the tail yet, so recovering it again is safe. The cost is one rewrite
 /// of one segment per open.
-pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: u64) -> Result<()> {
+pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>) -> Result<u64> {
+    let SealTarget { number: tail, .. } = tail.into();
     let log = segment_path(dir, tail);
     let bytes = fs.read_all(&log)?;
     let header = decode_header(&bytes, tail)
@@ -749,5 +777,5 @@ pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: u64) -> Result<()> {
     drop(file);
     fs.rename(&seal, &log)?;
     fs.sync_dir(&wal_dir(dir))?;
-    Ok(())
+    Ok(end as u64)
 }
