@@ -31,7 +31,11 @@ pub const MUTEX_WAIT: &[&str] = &[
     "Mutex::lock_contended",
 ];
 
-/// Substrings that mark a frame as a rwlock wait.
+/// Substrings that mark a frame as a rwlock wait. On macOS, Rust's
+/// `std::sync::RwLock` is a queue lock whose waiters park on a dispatch
+/// semaphore, and the profile shows no `RwLock` frame (the slow path is
+/// inlined), only `_dispatch_semaphore_wait_slow`. The bench binary parks
+/// threads nowhere else, so that frame is counted as a rwlock wait.
 pub const RWLOCK_WAIT: &[&str] = &[
     "pthread_rwlock_rdlock",
     "pthread_rwlock_wrlock",
@@ -39,6 +43,7 @@ pub const RWLOCK_WAIT: &[&str] = &[
     "psynch_rw_wrlock",
     "RwLock::read_contended",
     "RwLock::write_contended",
+    "_dispatch_semaphore_wait",
 ];
 
 use std::collections::BTreeMap;

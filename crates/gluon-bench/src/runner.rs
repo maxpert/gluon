@@ -12,6 +12,10 @@
 //! - [`RunReport::reads_per_query`] is `io.read_ops / (reads + scans)`, and
 //!   `0.0` when the run issued no read or scan.
 //! - The first engine error ends the run with that error.
+//! - Decision (the spec left it open): [`RunReport::elapsed_ns`] is the sum
+//!   of the ops' own durations, so it excludes the time the op iterator
+//!   takes to generate the next op. `cpu_ns` is process CPU and does
+//!   include the generator.
 
 use std::time::Instant;
 
@@ -50,7 +54,7 @@ pub struct RunReport {
     pub reads_per_query: f64,
     /// Per-op latency percentiles.
     pub latency: LatencySummary,
-    /// Wall time of the run.
+    /// Time the ops took: the sum of their durations.
     pub elapsed_ns: u64,
     /// Process CPU time (user plus system) spent during the run.
     pub cpu_ns: u64,
@@ -130,14 +134,18 @@ pub fn run(db: &Db, ops: impl IntoIterator<Item = Op>, io: &CountingFs) -> Resul
     let mut hist = LatencyHistogram::new();
     let io_before = io.counts();
     let cpu_before = process::cpu_time_ns();
-    let start = Instant::now();
+    let mut elapsed_ns = 0u64;
     for op in ops {
+        // The op generator runs lazily between the clock reads, so its
+        // cost is in `cpu_ns` but not in the latencies or `elapsed_ns`.
         let t = Instant::now();
         exec_op(db, &op, &mut counts)?;
-        hist.record(t.elapsed().as_nanos() as u64);
+        let ns = t.elapsed().as_nanos() as u64;
+        hist.record(ns);
+        elapsed_ns = elapsed_ns.saturating_add(ns);
     }
     // At least 1 ns, so a throughput is always defined.
-    let elapsed_ns = (start.elapsed().as_nanos() as u64).max(1);
+    let elapsed_ns = elapsed_ns.max(1);
     let cpu_ns = process::cpu_time_ns().saturating_sub(cpu_before);
     let io = io_delta(io.counts(), io_before);
     Ok(RunReport {
