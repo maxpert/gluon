@@ -83,6 +83,10 @@ pub struct Options {
     pub level_multiplier: u64,
     /// Whether [`Db::put`] and [`Db::delete`] sync the WAL.
     pub sync_writes: bool,
+    /// Largest encoded batch body ([`WriteBatch::encoded_len`]) a write
+    /// accepts; a larger batch is `InvalidArgument`. At most `u32::MAX`,
+    /// the WAL's record body limit.
+    pub max_batch_bytes: usize,
 }
 
 impl Default for Options {
@@ -96,6 +100,7 @@ impl Default for Options {
             level_base_bytes: 256 << 20,
             level_multiplier: 10,
             sync_writes: false,
+            max_batch_bytes: 256 << 20,
         }
     }
 }
@@ -118,6 +123,9 @@ impl Options {
     /// - `block_bytes` at most the table builder's limit (1 GiB);
     /// - `memtable_bytes` and `table_bytes` at most 1 GiB (see
     ///   [`MAX_MEMTABLE_BYTES`]);
+    /// - `max_batch_bytes` at most `u32::MAX`: the WAL frames a record body
+    ///   with a `u32` length (`wal.rs`, `check_record`), so a larger batch
+    ///   would fail its WAL append and poison;
     /// - `l0_compaction_trigger`, `level_base_bytes` and `level_multiplier`
     ///   at least 1: with 0, every level's target is 0 (or L0 always
     ///   triggers), and every compaction call pushes all data to the
@@ -146,6 +154,13 @@ impl Options {
             return bad(format!(
                 "table_bytes {} above {MAX_TABLE_BYTES}",
                 self.table_bytes
+            ));
+        }
+        if u64::try_from(self.max_batch_bytes).map_or(true, |b| b > u64::from(u32::MAX)) {
+            return bad(format!(
+                "max_batch_bytes {} above {}",
+                self.max_batch_bytes,
+                u32::MAX
             ));
         }
         if self.l0_compaction_trigger == 0 {
@@ -702,9 +717,17 @@ impl Db {
     /// Commits `batch` atomically and returns the seq of its last op. `Ok`
     /// means durable iff `sync`.
     ///
-    /// An empty batch, a key or value over its limit, or a seq above
-    /// `MAX_SEQ` is `InvalidArgument` and changes nothing.
+    /// An empty batch, a batch over `Options::max_batch_bytes`, a key or
+    /// value over its limit, or a seq above `MAX_SEQ` is `InvalidArgument`
+    /// and changes nothing.
     pub fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
+        if batch.encoded_len() > self.opts.max_batch_bytes {
+            return Err(Error::InvalidArgument(format!(
+                "batch of {} bytes above max_batch_bytes {}",
+                batch.encoded_len(),
+                self.opts.max_batch_bytes
+            )));
+        }
         batch.validate()?;
         if batch.is_empty() {
             return Err(Error::InvalidArgument("empty write batch".into()));
@@ -1213,6 +1236,7 @@ mod tests {
             level_base_bytes: 1 << 20,
             level_multiplier: 4,
             sync_writes: false,
+            ..Options::default()
         }
     }
 
