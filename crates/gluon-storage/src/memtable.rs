@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::ops::Bound;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::key::{Kind, Seq, cmp_internal};
 
@@ -31,7 +31,7 @@ const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + 16
 /// An in-memory sorted buffer of entries. `Send + Sync`: one writer inserts
 /// while readers on other threads call `get` and `iter`.
 #[derive(Debug)]
-pub(crate) struct Memtable {
+pub struct Memtable {
     inner: RwLock<Inner>,
 }
 
@@ -46,10 +46,31 @@ struct Inner {
 
 /// Owned map key: a user key and the version's sequence number, ordered by
 /// [`cmp_internal`].
+///
+/// Slice F1 seam: `Ord` is user key ascending, then seq descending, and is
+/// the comparator the skiplist seeks with (`tests/memtable_cmp.rs`).
 #[derive(Debug)]
-struct InternalKey {
+pub struct InternalKey {
     key: Box<[u8]>,
     seq: Seq,
+}
+
+impl InternalKey {
+    /// An internal key owning a copy of `key`.
+    pub fn new(key: &[u8], seq: Seq) -> Self {
+        let _ = (key, seq);
+        todo!("slice F1: InternalKey::new")
+    }
+
+    /// The user key.
+    pub fn user_key(&self) -> &[u8] {
+        &self.key
+    }
+
+    /// The version's sequence number.
+    pub fn seq(&self) -> Seq {
+        self.seq
+    }
 }
 
 /// Map value. Tombstones store an empty value.
@@ -136,6 +157,12 @@ impl Ord for InternalKey {
 impl<'a> Borrow<dyn LookupKey + 'a> for InternalKey {
     fn borrow(&self) -> &(dyn LookupKey + 'a) {
         self
+    }
+}
+
+impl Default for Memtable {
+    fn default() -> Self {
+        Memtable::new()
     }
 }
 
@@ -246,9 +273,36 @@ impl Memtable {
     }
 }
 
+impl Memtable {
+    /// Slice F1 seam: an iterator over `(key, seq, kind, value)` in internal
+    /// order, from the first entry whose user key is `>= start`, streaming
+    /// forward without copying the map. It holds its own `Arc` of the
+    /// memtable. Entries inserted after it was created may or may not
+    /// appear; callers filter by seq.
+    pub fn range(self: &Arc<Self>, start: &[u8]) -> MemRange {
+        let _ = start;
+        todo!("slice F1: Memtable::range")
+    }
+}
+
+/// Iterator returned by [`Memtable::range`].
+#[derive(Debug)]
+pub struct MemRange {
+    mem: Arc<Memtable>,
+}
+
+impl Iterator for MemRange {
+    type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let _ = &self.mem;
+        todo!("slice F1: MemRange::next")
+    }
+}
+
 /// Owned iterator returned by [`Memtable::iter`].
 #[derive(Debug)]
-pub(crate) struct MemIter {
+pub struct MemIter {
     items: std::vec::IntoIter<(Vec<u8>, Seq, Kind, Vec<u8>)>,
 }
 
