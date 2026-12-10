@@ -37,11 +37,15 @@ use crossbeam_skiplist::map::Entry as MapEntry;
 use crate::key::{Kind, Seq};
 
 /// Estimated bookkeeping bytes per entry on top of its key and value bytes:
-/// the map's key and value structs, the skiplist node's reference count and
-/// tower (8 bytes, plus 8 per level at 2 levels on average), and 16 for
-/// allocator slack on the node and the two boxed slices. An estimate only;
-/// it is used to decide when to flush, never persisted.
-const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + 24 + 16;
+/// the map's key and value structs plus 16 for node overhead. An estimate
+/// only; it is used to decide when to flush, never persisted.
+///
+/// Unchanged from the `BTreeMap` memtable so that flushes happen at the
+/// same sizes. A skiplist node really costs a reference count (8 bytes)
+/// and a tower (8 per level, 2 levels on average) plus allocator slack;
+/// charging that accurately belongs to the memory-budget work (out of scope
+/// for slice F1).
+const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + 16;
 
 /// Largest number of entries one refill of an iterator's buffer reads.
 pub(crate) const REFILL: usize = 64;
@@ -511,6 +515,42 @@ mod ruling_tests {
         let m = Memtable::new();
         m.insert(b"k", 1, Kind::Value, b"a");
         m.insert(b"k", 1, Kind::Value, b"b");
+    }
+
+    /// Ruling 3 across refills: `iter()` streams through a bounded buffer,
+    /// and inserts made between refills (before, inside and after the
+    /// cursor) never appear, because it filters by the `max_seq` captured
+    /// at the call.
+    #[test]
+    fn iter_ignores_inserts_made_between_refills() {
+        use super::REFILL;
+        let m = Memtable::new();
+        let n = 5 * REFILL as u64;
+        let key = |i: u64| format!("k{i:06}").into_bytes();
+        for i in 0..n {
+            m.insert(&key(2 * i), i + 1, Kind::Value, &i.to_le_bytes());
+        }
+        let mut it = m.iter();
+        let mut got = Vec::new();
+        let mut seq = n;
+        for step in 0..n {
+            got.extend(it.next());
+            // Odd keys interleave with the even ones; also a newer version
+            // of an even key and a key past the end.
+            for k in [
+                key(2 * step + 1),
+                key(2 * (n - 1 - step)),
+                key(4 * n + step),
+            ] {
+                seq += 1;
+                m.insert(&k, seq, Kind::Value, b"late");
+            }
+        }
+        got.extend(it);
+        let want: Vec<_> = (0..n)
+            .map(|i| (key(2 * i), i + 1, Kind::Value, i.to_le_bytes().to_vec()))
+            .collect();
+        assert_eq!(got, want);
     }
 
     /// Review finding 1: every entry costs at least one byte, so a flood of
