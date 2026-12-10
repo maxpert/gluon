@@ -293,4 +293,46 @@ mod ruling_tests {
         m.insert(b"k", 1, Kind::Value, b"a");
         m.insert(b"k", 1, Kind::Value, b"b");
     }
+
+    /// Review finding 1: every entry costs at least one byte, so a flood of
+    /// empty-key, empty-value entries still grows the estimate and triggers
+    /// a flush.
+    #[test]
+    fn empty_entries_still_count_toward_approximate_bytes() {
+        const N: u64 = 1000;
+        let m = Memtable::new();
+        for seq in 1..=N {
+            m.insert(b"", seq, Kind::Value, b"");
+        }
+        assert!(
+            m.approximate_bytes() >= N as usize,
+            "approximate_bytes {} below {N} empty entries",
+            m.approximate_bytes()
+        );
+    }
+
+    /// Review finding 2: a panic while the write lock is held (the
+    /// duplicate-insert `debug_assert`) poisons the lock; the memtable
+    /// recovers the guard, keeps the original entry and accepts new inserts.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn duplicate_insert_panic_leaves_memtable_usable() {
+        let m = Memtable::new();
+        m.insert(b"k", 1, Kind::Value, b"a");
+
+        let joined =
+            std::thread::scope(|s| s.spawn(|| m.insert(b"k", 1, Kind::Value, b"b")).join());
+        assert!(joined.is_err(), "duplicate insert should have panicked");
+        assert!(m.inner.is_poisoned(), "the panic should poison the lock");
+
+        assert_eq!(m.get(b"k", MAX_SEQ), Some((1, Kind::Value, b"a".to_vec())));
+        let all: Vec<_> = m.iter().collect();
+        assert_eq!(all, vec![(b"k".to_vec(), 1, Kind::Value, b"a".to_vec())]);
+        assert_eq!(m.max_seq(), 1);
+
+        m.insert(b"k", 2, Kind::Value, b"c");
+        assert_eq!(m.get(b"k", MAX_SEQ), Some((2, Kind::Value, b"c".to_vec())));
+        assert_eq!(m.get(b"k", 1), Some((1, Kind::Value, b"a".to_vec())));
+        assert_eq!(m.max_seq(), 2);
+    }
 }
