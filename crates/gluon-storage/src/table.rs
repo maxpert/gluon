@@ -46,7 +46,7 @@ const BLOCK_FILTER: u8 = 3;
 
 /// Largest `block_bytes` a builder accepts. Keeps every block (target plus
 /// one oversized entry) well inside the `u32` offsets of `GB1`.
-const MAX_BLOCK_BYTES: usize = 1 << 30;
+pub(crate) const MAX_BLOCK_BYTES: usize = 1 << 30;
 
 /// Path of table `number` in `dir`: `{number:016x}.gtb`.
 pub fn table_path(dir: &Path, number: u64) -> PathBuf {

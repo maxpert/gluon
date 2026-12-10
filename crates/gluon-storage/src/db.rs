@@ -100,17 +100,62 @@ impl Default for Options {
     }
 }
 
+/// Largest `memtable_bytes`. A flush writes the whole memtable as one
+/// table, whose index and filter blocks are framed with `u32` lengths
+/// (`table.rs`); a 1 GiB target keeps a table far from that 4 GiB limit,
+/// leaving room for the one batch a memtable may grow past its target.
+pub(crate) const MAX_MEMTABLE_BYTES: usize = 1 << 30;
+
+/// Largest `table_bytes`, for the same reason: a compaction output grows
+/// past its target by at most one user key's versions.
+pub(crate) const MAX_TABLE_BYTES: u64 = 1 << 30;
+
 impl Options {
+    /// Checks every option against the limits of the code it reaches, so a
+    /// bad option is `InvalidArgument` here and never an error on the
+    /// write, flush or compaction path, which would poison the store.
+    ///
+    /// - `block_bytes` at most the table builder's limit (1 GiB);
+    /// - `memtable_bytes` and `table_bytes` at most 1 GiB (see
+    ///   [`MAX_MEMTABLE_BYTES`]);
+    /// - `l0_compaction_trigger`, `level_base_bytes` and `level_multiplier`
+    ///   at least 1: with 0, every level's target is 0 (or L0 always
+    ///   triggers), and every compaction call pushes all data to the
+    ///   deepest level.
+    ///
+    /// `wal_segment_bytes` has no limit: the WAL rolls before a write once
+    /// the segment is at least that long, so any value works (0 rolls
+    /// before every write). The size comparisons and the level targets
+    /// saturate, so no value overflows.
     fn check(&self) -> Result<()> {
-        if self.l0_compaction_trigger == 0 {
-            return Err(Error::InvalidArgument(
-                "l0_compaction_trigger must be at least 1".into(),
+        let bad = |m: String| Err(Error::InvalidArgument(m));
+        if self.block_bytes > table::MAX_BLOCK_BYTES {
+            return bad(format!(
+                "block_bytes {} above {}",
+                self.block_bytes,
+                table::MAX_BLOCK_BYTES
             ));
         }
-        if self.level_multiplier == 0 {
-            return Err(Error::InvalidArgument(
-                "level_multiplier must be at least 1".into(),
+        if self.memtable_bytes > MAX_MEMTABLE_BYTES {
+            return bad(format!(
+                "memtable_bytes {} above {MAX_MEMTABLE_BYTES}",
+                self.memtable_bytes
             ));
+        }
+        if self.table_bytes > MAX_TABLE_BYTES {
+            return bad(format!(
+                "table_bytes {} above {MAX_TABLE_BYTES}",
+                self.table_bytes
+            ));
+        }
+        if self.l0_compaction_trigger == 0 {
+            return bad("l0_compaction_trigger must be at least 1".into());
+        }
+        if self.level_base_bytes == 0 {
+            return bad("level_base_bytes must be at least 1".into());
+        }
+        if self.level_multiplier == 0 {
+            return bad("level_multiplier must be at least 1".into());
         }
         Ok(())
     }
