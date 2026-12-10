@@ -157,3 +157,10 @@ fn cli_load_run_report_end_to_end() {
     assert_ne!(bad.status.code(), Some(101));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fold_drops_the_paced_writers_sleep() {
+    let text = "Call graph:\n    10 Thread_1\n    + 10 work  (in x) + 1  [0x1]\n    +   6 nanosleep  (in libsystem_c.dylib) + 1  [0x2]\n    +     6 __semwait_signal  (in libsystem_kernel.dylib) + 8  [0x3]\n    +   4 pread  (in libsystem_kernel.dylib) + 8  [0x4]\n";
+    let folded = fold_sample_output(text).expect("fold");
+    assert_eq!(folded, "Thread;work;pread 4\n");
+}

@@ -202,6 +202,11 @@ pub fn lock_wait(text: &str, sample_interval_ns: u64, ops: u64) -> Result<LockWa
 // ---------------------------------------------------------------------------
 // Conversion from macOS `sample`
 
+/// Frames of a thread that is idle by design, not working or waiting for a
+/// lock: the driver parked in `pthread_join`, and the paced writer's
+/// `nanosleep` while it is ahead of the readers.
+const IDLE_FRAMES: &[&str] = &["_pthread_join", "nanosleep"];
+
 /// A readable name for a Rust v0-mangled symbol (`_R...`): its path
 /// identifiers joined by `::`. Not a full demangler (no generics, no
 /// types); anything else is returned unchanged.
@@ -286,7 +291,9 @@ pub fn fold_sample_output(text: &str) -> Result<String, String> {
         // The driver thread parked in `pthread_join` waiting for the worker
         // threads is idle, not work; dropping it keeps it from topping every
         // profile.
-        let idle = node.name == "_pthread_join" || stack.iter().any(|n| n.name == "_pthread_join");
+        let idle = IDLE_FRAMES
+            .iter()
+            .any(|f| node.name == *f || stack.iter().any(|n| n.name == *f));
         if own > 0 && !idle {
             let mut path: Vec<&str> = stack.iter().map(|n| n.name.as_str()).collect();
             path.push(&node.name);
