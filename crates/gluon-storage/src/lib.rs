@@ -13,7 +13,8 @@ mod filter;
 pub mod fs;
 pub mod key;
 mod table;
-mod wal;
+#[doc(hidden)]
+pub mod wal;
 
 pub use batch::WriteBatch;
 pub use error::{Error, Result};

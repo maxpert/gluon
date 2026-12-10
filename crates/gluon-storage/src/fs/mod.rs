@@ -22,7 +22,7 @@ use std::sync::Arc;
 mod sim;
 mod std_fs;
 
-pub use sim::{SimFs, SimRng};
+pub use sim::{CrashKind, SimFs, SimRng};
 pub use std_fs::StdFs;
 
 /// A file being written sequentially.
