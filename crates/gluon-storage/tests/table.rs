@@ -2062,37 +2062,13 @@ fn expect_err_no_panic(bytes: &[u8], entries: &[Entry], ctx: &str) {
 fn c6_every_flipped_byte_is_an_error() {
     let entries = small_table_entries();
     let (_sim, fs) = new_fs();
-    let (path, _) = write_table(&fs, 5, opts(600), &entries);
-    let good = fs.read_all(&path).unwrap();
-    let parsed = parse_table_file(&good, 5);
-    assert!(parsed.data_blocks.len() >= 3, "want several data blocks");
-    // The undamaged file reads cleanly.
-    read_everything(&fs, &path, 5, &entries).unwrap();
-    for pos in 0..good.len() {
-        for mask in [0x01u8, 0xFF] {
-            let mut b = good.clone();
-            b[pos] ^= mask;
-            expect_err_no_panic(
-                &b,
-                &entries,
-                &format!("byte {pos:#x} of {} ^ {mask:#04x}", good.len()),
-            );
-        }
-    }
-}
-
-/// Added by the implementer: the same flip loop as
-/// `c6_every_flipped_byte_is_an_error`, at a block target that gives this
-/// input three data blocks under the cut rule (600 bytes gives two: 16
-/// entries in 581 bytes, then one).
-#[test]
-fn c6_every_flipped_byte_is_an_error_three_blocks() {
-    let entries = small_table_entries();
-    let (_sim, fs) = new_fs();
+    // 400-byte target: three data blocks (9 + 4 + 4 entries) under the cut
+    // rule. The red test used 600, which gives two (maintainer fix).
     let (path, _) = write_table(&fs, 5, opts(400), &entries);
     let good = fs.read_all(&path).unwrap();
     let parsed = parse_table_file(&good, 5);
     assert_eq!(parsed.data_blocks.len(), 3, "want three data blocks");
+    // The undamaged file reads cleanly.
     read_everything(&fs, &path, 5, &entries).unwrap();
     for pos in 0..good.len() {
         for mask in [0x01u8, 0xFF] {
