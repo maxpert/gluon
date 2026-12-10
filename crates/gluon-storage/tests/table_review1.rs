@@ -778,3 +778,83 @@ fn version_runs_at_group_edges() {
         }
     }
 }
+
+// ───────────────────── review round 2 ─────────────────────
+
+/// `get` on a forged block must be `Err(Corruption)` on every kernel level.
+fn assert_block_get_corrupt(b: &[u8], key: &[u8], snapshot: Seq, ctx: &str) {
+    for k in kernels() {
+        let got = BlockReader::parse_with_kernels(b, k).and_then(|r| r.get(key, snapshot));
+        assert!(
+            matches!(got, Err(Error::Corruption(_))),
+            "{ctx} [{}]: get = {got:?}",
+            k.level()
+        );
+    }
+}
+
+/// Finding 1, case 1: `k@9`, `k@5` with `SAME_KEY` cleared on entry 1 and
+/// `UNIQUE_KEYS` set, so the flags agree with the bits. `get(k, 6)` must not
+/// be a miss: the next entry carries the same key.
+#[test]
+fn r2_unique_keys_on_repeated_keys_without_same_key_bit() {
+    let es = vec![val(b"k", 9, b"new"), val(b"k", 5, b"old")];
+    let forge = |p: &mut [u8]| {
+        p[KINDS + 1] &= !0x80;
+        p[2] |= 0x01;
+    };
+    let mut b = build_block(&es);
+    forge(&mut b);
+    assert!(BlockReader::parse(&b).is_ok(), "flags agree with the bits");
+    assert_block_get_corrupt(&b, b"k", 6, "UNIQUE_KEYS, SAME_KEY cleared");
+    hostile_block(
+        &es,
+        "UNIQUE_KEYS with a repeated key, SAME_KEY cleared",
+        forge,
+    );
+}
+
+/// Finding 1, case 2: `a@9`, `a@5`, `a@3`, `b@1` with `SAME_KEY` cleared on
+/// entry 2. `get(a, 4)` must not stop at entry 2 and report a miss.
+#[test]
+fn r2_same_key_bit_missing_ends_run_early() {
+    let es = vec![
+        val(b"a", 9, b"a9"),
+        val(b"a", 5, b"a5"),
+        val(b"a", 3, b"a3"),
+        val(b"b", 1, b"b1"),
+    ];
+    let forge = |p: &mut [u8]| p[KINDS + 2] &= !0x80;
+    let mut b = build_block(&es);
+    forge(&mut b);
+    assert!(BlockReader::parse(&b).is_ok(), "UNIQUE_KEYS stays clear");
+    assert_block_get_corrupt(&b, b"a", 4, "SAME_KEY missing on entry 2");
+    hostile_block(&es, "SAME_KEY missing on a repeated key", forge);
+}
+
+/// Finding 2: `SAME_KEY` on entry 0, in a block that really repeats a key
+/// elsewhere, so `UNIQUE_KEYS` is clear and only the entry-0 rule applies.
+#[test]
+fn r2_same_key_on_entry_0_with_unique_keys_clear() {
+    let es = vec![val(b"a", 9, b"1"), val(b"b", 5, b"2"), val(b"b", 3, b"3")];
+    let mut b = build_block(&es);
+    assert_eq!(b[2] & 0x01, 0, "UNIQUE_KEYS clear");
+    assert_eq!(b[KINDS] & 0x80, 0);
+    b[KINDS] |= 0x80;
+    assert!(BlockReader::parse(&b).is_err(), "parse must reject");
+}
+
+/// Finding 2: an unused kinds lane must be 0 (maintainer decision 1).
+#[test]
+fn r2_unused_kinds_lane_rejected() {
+    let es = vec![val(b"a", 10, b"1"), val(b"b", 5, b"2")];
+    let good = build_block(&es);
+    assert!(BlockReader::parse(&good).is_ok());
+    for lane in [2usize, 5, 15] {
+        for v in [0x01u8, 0x80] {
+            let mut b = good.clone();
+            b[KINDS + lane] = v;
+            assert!(BlockReader::parse(&b).is_err(), "lane {lane} = {v:#04x}");
+        }
+    }
+}
