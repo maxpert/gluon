@@ -52,13 +52,15 @@
 //!     the end of the file (`P + 32 + len >= EOF`), and recovery keeps the
 //!     records before it; otherwise `Corruption`.
 //!   - (b) `hcheck` does not verify at P (or the frame is cut short): every
-//!     offset after P is scanned for a frame that verifies with the nonce,
-//!     has an index above the expected one, fits the file and has a valid
-//!     `pcheck`. One is `Corruption` (damage before acknowledged records);
-//!     none means P is the torn tail. See [`valid_record_after`].
-//! - Accepted limitation: damage that destroys the final record's frame reads
-//!   as a torn tail; that record cannot be told apart from an unacknowledged
-//!   append.
+//!     offset after P is scanned for a frame that verifies with the nonce
+//!     and has an index above the expected one (ruling 12: its payload is
+//!     not checked). One is `Corruption` (damage before an acknowledged
+//!     record); none means P is the torn tail. See [`later_frame_after`].
+//! - Accepted limitation (ruling 11): damage that leaves no authentic record
+//!   after the first damaged one (a zeroed tail, destroyed frames of the
+//!   last records, a cut at a record boundary) reads as a torn tail, and the
+//!   edits it destroyed are lost silently. Detection is guaranteed only when
+//!   an authentic frame survives after the damage.
 //! - The snapshot record must be intact: a manifest with no valid record is
 //!   `Corruption` (`create` never installs one).
 //! - Replay starts from `VersionState::default()`; each edit is validated
@@ -730,8 +732,8 @@ fn read_record(b: &[u8], pos: usize, index: u64, nonce: u64) -> Result<Rec<'_>> 
     let at = |what: &str| Error::corruption(format!("manifest record {index} at {pos}: {what}"));
     if pos + FRAME > b.len() || !authentic(b, pos, nonce) {
         // Rule (b): the frame is not authentic.
-        if valid_record_after(b, pos, index, nonce) {
-            return Err(at("damaged, and a later record is intact"));
+        if later_frame_after(b, pos, index, nonce) {
+            return Err(at("damaged, and a later record's frame is intact"));
         }
         return Ok(Rec::Torn);
     }
@@ -761,21 +763,20 @@ fn read_record(b: &[u8], pos: usize, index: u64, nonce: u64) -> Result<Rec<'_>> 
     }
 }
 
-/// Rule (b) of decision 7: whether, at some byte offset after `pos`, there
-/// is a record that verifies with `nonce` (`hcheck`), has an index above
-/// `index`, fits in `b`, and has a valid `pcheck`.
+/// Rule (b) of decision 7, as simplified by ruling 12: whether, at some
+/// byte offset after `pos`, there is a frame that verifies with `nonce`
+/// (`hcheck`) and has an index above `index`. Its payload is not looked at:
+/// the writer syncs record k before it writes record k + 1, so an authentic
+/// later frame proves the record at `pos` was acknowledged, even if that
+/// later record is itself a torn append. A frame with an index at most
+/// `index` does not count.
 ///
-/// Linear: each offset costs one 16-byte hash, and only frames that verify
-/// with the nonce (which user keys cannot forge) cost a payload hash.
-fn valid_record_after(b: &[u8], pos: usize, index: u64, nonce: u64) -> bool {
+/// Strictly linear: each offset costs one 16-byte hash and nothing else.
+fn later_frame_after(b: &[u8], pos: usize, index: u64, nonce: u64) -> bool {
     let Some(last) = b.len().checked_sub(FRAME) else {
         return false;
     };
-    (pos + 1..=last).any(|q| {
-        authentic(b, q, nonce)
-            && get_u64(b, q + FRAME_INDEX) > index
-            && declared_end(b, q).is_some_and(|end| payload_verifies(b, q, end))
-    })
+    (pos + 1..=last).any(|q| authentic(b, q, nonce) && get_u64(b, q + FRAME_INDEX) > index)
 }
 
 /// Reads `CURRENT` and the manifest it names, and replays every edit.
