@@ -1548,8 +1548,9 @@ fn layout_entries() -> Vec<Entry> {
 
 /// XXH3-64 (seed 0) of the whole table file built from `layout_entries()`
 /// with default options and file number 7.
-// GOLDEN: fill from first green run, then verify by hand against the spec
-const TABLE_GOLDEN: u64 = 0;
+// GOLDEN: filled from the implementer's first green run (slice 002); every
+// data block and the filter are checked byte-exact against the oracle above.
+const TABLE_GOLDEN: u64 = 1436339804832286492;
 
 #[test]
 fn c1_c4_c5_table_layout_is_byte_exact() {
@@ -2066,6 +2067,32 @@ fn c6_every_flipped_byte_is_an_error() {
     let parsed = parse_table_file(&good, 5);
     assert!(parsed.data_blocks.len() >= 3, "want several data blocks");
     // The undamaged file reads cleanly.
+    read_everything(&fs, &path, 5, &entries).unwrap();
+    for pos in 0..good.len() {
+        for mask in [0x01u8, 0xFF] {
+            let mut b = good.clone();
+            b[pos] ^= mask;
+            expect_err_no_panic(
+                &b,
+                &entries,
+                &format!("byte {pos:#x} of {} ^ {mask:#04x}", good.len()),
+            );
+        }
+    }
+}
+
+/// Added by the implementer: the same flip loop as
+/// `c6_every_flipped_byte_is_an_error`, at a block target that gives this
+/// input three data blocks under the cut rule (600 bytes gives two: 16
+/// entries in 581 bytes, then one).
+#[test]
+fn c6_every_flipped_byte_is_an_error_three_blocks() {
+    let entries = small_table_entries();
+    let (_sim, fs) = new_fs();
+    let (path, _) = write_table(&fs, 5, opts(400), &entries);
+    let good = fs.read_all(&path).unwrap();
+    let parsed = parse_table_file(&good, 5);
+    assert_eq!(parsed.data_blocks.len(), 3, "want three data blocks");
     read_everything(&fs, &path, 5, &entries).unwrap();
     for pos in 0..good.len() {
         for mask in [0x01u8, 0xFF] {
