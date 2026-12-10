@@ -18,6 +18,10 @@
 //! - `new-simd-scalar`: `SealSort::Simd(Scalar)`: the same prefix sort with
 //!   the scalar kernels.
 //! - `new-fullsort`: `SealSort::Scalar`, a comparison sort on full keys.
+//! - `*-onefile` variants of the three: a flush writes all its frozen runs
+//!   into one file (`flush_many`: pages back to back plus a run directory),
+//!   with one file sync and one `sync_dir`, as M0 writes one table per
+//!   flush. Without the suffix, each run gets its own file and sync.
 //! - `m0`: M0 `Db` on `StdFs`, with its WAL omitted: WAL segments are
 //!   null files (appends counted, nothing written) and WAL-directory syncs
 //!   do nothing. M0 still encodes each WAL record (header, XXH3 checksum,
@@ -52,7 +56,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gluon_bench::{CountingFs, LatencyHistogram, process};
-use gluon_lab::ingest::{ActiveBuffer, Ingest, IngestError, SealSort, flush, radix_sort_u64};
+use gluon_lab::ingest::{
+    ActiveBuffer, Ingest, IngestError, SealSort, flush, flush_many, radix_sort_u64,
+};
 use gluon_simd::SimdLevel;
 use gluon_storage::fs::{Fs, ReadableFile, StdFs, WritableFile};
 use gluon_storage::{Db, Options, WriteBatch};
@@ -375,15 +381,21 @@ impl Stats {
 
 #[derive(Debug, Clone, Copy)]
 enum System {
-    New(SealSort),
-    M0 { wal: bool },
+    /// The sort, and whether a flush writes all its runs into one file.
+    New(SealSort, bool),
+    M0 {
+        wal: bool,
+    },
 }
 
 fn system(name: &str) -> Result<System, String> {
     Ok(match name {
-        "new-simd" => System::New(SealSort::Simd(SimdLevel::detect())),
-        "new-simd-scalar" => System::New(SealSort::Simd(SimdLevel::Scalar)),
-        "new-fullsort" => System::New(SealSort::Scalar),
+        "new-simd" => System::New(SealSort::Simd(SimdLevel::detect()), false),
+        "new-simd-scalar" => System::New(SealSort::Simd(SimdLevel::Scalar), false),
+        "new-fullsort" => System::New(SealSort::Scalar, false),
+        "new-simd-onefile" => System::New(SealSort::Simd(SimdLevel::detect()), true),
+        "new-simd-scalar-onefile" => System::New(SealSort::Simd(SimdLevel::Scalar), true),
+        "new-fullsort-onefile" => System::New(SealSort::Scalar, true),
         "m0" => System::M0 { wal: false },
         "m0-wal" => System::M0 { wal: true },
         _ => return Err(format!("unknown system {name:?}")),
@@ -423,7 +435,7 @@ fn one(args: &[String]) -> Result<(), String> {
     let cpu0 = process::cpu_time_ns();
     let t0 = Instant::now();
     let st = match sys {
-        System::New(sort) => run_new(&spec, sort),
+        System::New(sort, onefile) => run_new(&spec, sort, onefile),
         System::M0 { wal } => run_m0(&spec, wal),
     }
     .map_err(|e| format!("{sys_name}: {e}"))?;
@@ -470,7 +482,7 @@ fn one(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_new(spec: &RunSpec, sort: SealSort) -> Result<Stats, String> {
+fn run_new(spec: &RunSpec, sort: SealSort, onefile: bool) -> Result<Stats, String> {
     let fs = CountingFs::new(Arc::new(StdFs));
     fs.create_dir_all(&spec.dir).map_err(|e| e.to_string())?;
     let mut gen_ = Gen::new(spec.workload, spec.ops, 1);
@@ -489,13 +501,22 @@ fn run_new(spec: &RunSpec, sort: SealSort) -> Result<Stats, String> {
         }
         let runs = ing.take_frozen();
         let mut files = 0;
+        let flush_no = st.flushes;
         st.flush_timed(&fs, || {
-            for run in &runs {
-                let p = spec.dir.join(format!("{:016x}.run", run.object_id()));
-                if let Err(e) = flush(run, &fs, &p) {
+            if onefile {
+                let p = spec.dir.join(format!("{flush_no:016x}.runs"));
+                if let Err(e) = flush_many(&runs, &fs, &p) {
                     err.get_or_insert(format!("flush {}: {e}", p.display()));
                 }
                 files += 1;
+            } else {
+                for run in &runs {
+                    let p = spec.dir.join(format!("{:016x}.run", run.object_id()));
+                    if let Err(e) = flush(run, &fs, &p) {
+                        err.get_or_insert(format!("flush {}: {e}", p.display()));
+                    }
+                    files += 1;
+                }
             }
             drop(runs);
         });

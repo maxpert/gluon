@@ -53,6 +53,38 @@ impl FrozenRun {
         }
     }
 
+    /// A run from pages read back from a file: `bytes` must be whole
+    /// pages of object `object_id`, numbered from 0, each passing
+    /// `page::validate`. Corrupt bytes are an error, never a panic.
+    pub(super) fn from_pages(object_id: u64, bytes: Vec<u8>) -> Result<FrozenRun, String> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(PAGE_SIZE) {
+            return Err(format!(
+                "run {object_id}: {} bytes is not whole pages",
+                bytes.len()
+            ));
+        }
+        let pages = bytes.len() / PAGE_SIZE;
+        let mut fence_keys = Vec::new();
+        let mut fence_ends = Vec::with_capacity(pages);
+        let mut entries = 0;
+        for (i, p) in bytes.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            let page_no = u32::try_from(i).map_err(|_| "too many pages".to_string())?;
+            let last = page::validate(p, object_id, page_no)
+                .map_err(|e| format!("run {object_id} page {i}: {e}"))?;
+            entries += PageView::new(p).len();
+            fence_keys.extend_from_slice(&last);
+            fence_ends.push(fence_keys.len() as u32);
+        }
+        Ok(FrozenRun {
+            object_id,
+            bytes,
+            pages,
+            entries,
+            fence_keys,
+            fence_ends,
+        })
+    }
+
     /// The object id given at seal; every page's trailer carries it.
     pub fn object_id(&self) -> u64 {
         self.object_id

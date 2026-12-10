@@ -401,3 +401,87 @@ impl<'a> PageView<'a> {
         &self.p[vh + start..vh + end]
     }
 }
+
+// ---------------------------------------------------------------------------
+// Validation of pages read back from a file.
+
+/// Checks that `p` is a data page of object `object_id` at `page_no`, with
+/// a valid checksum and every field [`PageView`] reads in bounds and
+/// consistent, so that reading it cannot panic. Returns the page's last
+/// key. Any failure is a description, never a panic.
+pub(super) fn validate(p: &[u8], object_id: u64, page_no: u32) -> Result<Vec<u8>, String> {
+    if p.len() != PAGE_SIZE {
+        return Err(format!("page of {} bytes", p.len()));
+    }
+    let le64 = |at: usize| {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&p[at..at + 8]);
+        u64::from_le_bytes(a)
+    };
+    let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&p[..0xFF8], object_seed(object_id));
+    if le64(0xFF8) != sum {
+        return Err("checksum mismatch".into());
+    }
+    if le64(0xFE8) != object_id
+        || u32::from_le_bytes([p[0xFF0], p[0xFF1], p[0xFF2], p[0xFF3]]) != page_no
+        || p[0xFF4] != PAGE_TYPE_DATA
+        || p[0xFF5] != 0
+        || get16(p, 0xFF6) != 0
+    {
+        return Err("trailer names another page".into());
+    }
+    if p[0x00] != 0x02 || p[0x01] != 0 || p[0x09] != 0 {
+        return Err("not a GB2 data page".into());
+    }
+    let n = get16(p, 0x04);
+    if !(1..=MAX_ENTRIES).contains(&n) {
+        return Err(format!("n = {n}"));
+    }
+    let seq_w = usize::from(p[0x08]);
+    if ![0, 1, 2, 4, 8].contains(&seq_w) {
+        return Err(format!("seq_w = {seq_w}"));
+    }
+    let (cp, kheap_len, vheap_len) = (get16(p, 0x06), get16(p, 0x10), get16(p, 0x14));
+    let lay = Layout::new(n, seq_w, kheap_len, vheap_len);
+    let got = [
+        get16(p, 0x0A),
+        get16(p, 0x0C),
+        get16(p, 0x0E),
+        get16(p, 0x12),
+    ];
+    if got != [lay.seq_off, lay.vend_off, lay.kheap_off, lay.vheap_off] || lay.end > PAYLOAD_END {
+        return Err("section offsets do not match the counts".into());
+    }
+    if cp > kheap_len {
+        return Err("cp_len past the key heap".into());
+    }
+    let (seq_base, seq_max) = (le64(0x18), le64(0x20));
+    if seq_base > seq_max || seq_width(seq_max - seq_base) != seq_w {
+        return Err("seq range and width disagree".into());
+    }
+    let (mut kprev, mut vprev) = (cp, 0);
+    for i in 0..n {
+        if seq_w > 0 {
+            let o = lay.seq_off + seq_w * i;
+            let mut d = [0u8; 8];
+            d[..seq_w].copy_from_slice(&p[o..o + seq_w]);
+            if u64::from_le_bytes(d) > seq_max - seq_base {
+                return Err(format!("entry {i}: seq delta past seq_max"));
+            }
+        }
+        let g = GROUPS_START + GROUP_BYTES * (i / 16);
+        let kend = get16(p, g + 0x50 + 2 * (i % 16));
+        let vend = get16(p, lay.vend_off + 2 * i);
+        if kend < kprev || kend > kheap_len || vend < vprev || vend > vheap_len {
+            return Err(format!("entry {i}: key or value end out of order"));
+        }
+        if p[g + 0x70 + i % 16] & 0x07 > 1 {
+            return Err(format!("entry {i}: kind code"));
+        }
+        (kprev, vprev) = (kend, vend);
+    }
+    if kprev != kheap_len || vprev != vheap_len {
+        return Err("heaps not fully used".into());
+    }
+    Ok(PageView::new(p).key(n - 1))
+}

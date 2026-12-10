@@ -33,7 +33,7 @@ use gluon_simd::SimdLevel;
 use gluon_storage::key::Kind;
 
 pub use buffer::ActiveBuffer;
-pub use flush::flush;
+pub use flush::{flush, flush_many, read_runs};
 pub use run::{FrozenRun, RunEntry, RunIter};
 
 /// Bytes in a page (design 03 §1.1).
