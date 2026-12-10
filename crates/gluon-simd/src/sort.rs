@@ -54,9 +54,9 @@ pub fn sort_u64(level: SimdLevel, v: &mut [u64], scratch: &mut Vec<u64>) -> Resu
             // SAFETY: `level` is available (checked above), so the CPU has
             // NEON, the only requirement of these `#[target_feature]` fns.
             |buf| unsafe { neon::sort_blocks(buf) },
-            // SAFETY: as above. (`sort_with` passes runs whose lengths are
-            // non-zero multiples of 16, which `merge` asserts.)
-            |a, b, out| unsafe { neon::merge(a, b, out) },
+            // SAFETY: as above. (`sort_with` passes buffers and widths that
+            // are multiples of 16, which `merge_pass` asserts.)
+            |src, dst, width| unsafe { neon::merge_pass(src, dst, width) },
         ),
         _ => scalar::sort_u64(v, scratch),
     }
@@ -66,13 +66,13 @@ pub fn sort_u64(level: SimdLevel, v: &mut [u64], scratch: &mut Vec<u64>) -> Resu
 /// The driver shared by every level: pad, sort blocks of 16, merge.
 ///
 /// `blocks` sorts each 16-value chunk of a buffer whose length is a
-/// multiple of 16. `merge` merges two sorted runs, each a non-zero multiple
-/// of 16 long, into `out` (exactly their total length).
+/// multiple of 16. `pass(src, dst, width)` merges each pair of adjacent
+/// sorted runs of `width` values of `src` into `dst` (see [`pairs`]).
 fn sort_with(
     v: &mut [u64],
     scratch: &mut Vec<u64>,
     blocks: impl Fn(&mut [u64]),
-    merge: impl Fn(&[u64], &[u64], &mut [u64]),
+    pass: impl Fn(&[u64], &mut [u64], usize),
 ) {
     let n = v.len();
     if n <= 1 {
@@ -89,17 +89,7 @@ fn sort_with(
     blocks(src);
     let mut width = BLOCK;
     while width < padded {
-        let mut start = 0;
-        while start < padded {
-            let mid = (start + width).min(padded);
-            let end = (start + 2 * width).min(padded);
-            if mid == end {
-                dst[start..end].copy_from_slice(&src[start..end]);
-            } else {
-                merge(&src[start..mid], &src[mid..end], &mut dst[start..end]);
-            }
-            start = end;
-        }
+        pass(src, dst, width);
         std::mem::swap(&mut src, &mut dst);
         width *= 2;
     }
@@ -108,6 +98,30 @@ fn sort_with(
 
 /// Values per network block.
 const BLOCK: usize = 16;
+
+/// One merge pass, a pair at a time: for each pair of adjacent runs of
+/// `width` values of `src` (the last run may be shorter, and a lone last
+/// run is copied), `merge(a, b, out)` with `out` the same range of `dst`.
+/// Run lengths are multiples of 16 when `src.len()` and `width` are.
+fn pairs(
+    src: &[u64],
+    dst: &mut [u64],
+    width: usize,
+    mut merge: impl FnMut(&[u64], &[u64], &mut [u64]),
+) {
+    let n = src.len();
+    let mut start = 0;
+    while start < n {
+        let mid = (start + width).min(n);
+        let end = (start + 2 * width).min(n);
+        if mid == end {
+            dst[start..end].copy_from_slice(&src[start..end]);
+        } else {
+            merge(&src[start..mid], &src[mid..end], &mut dst[start..end]);
+        }
+        start = end;
+    }
+}
 
 /// The optimal 8-input sorting network: 19 comparators, depth 6 (Knuth,
 /// TAOCP vol. 3, §5.3.4).
@@ -148,7 +162,7 @@ pub mod scalar {
                     sort16(b);
                 }
             },
-            merge,
+            |src, dst, width| super::pairs(src, dst, width, merge),
         );
     }
 
@@ -340,50 +354,142 @@ mod neon {
         }
     }
 
+    /// One 4 + 4 bitonic merge in progress: two sorted inputs, the output,
+    /// and the carried upper half.
+    struct Stream<'a> {
+        a: &'a [[u64; 4]],
+        b: &'a [[u64; 4]],
+        out: &'a mut [[u64; 4]],
+        ia: usize,
+        ib: usize,
+        o: usize,
+        c0: uint64x2_t,
+        c1: uint64x2_t,
+    }
+
+    impl<'a> Stream<'a> {
+        /// Merges the first group of each input and carries the upper half.
+        ///
+        /// # Panics
+        ///
+        /// Unless `a.len()` and `b.len()` are non-zero multiples of 4 and
+        /// `out.len() == a.len() + b.len()`.
+        #[target_feature(enable = "neon")]
+        fn new(a: &'a [u64], b: &'a [u64], out: &'a mut [u64]) -> Stream<'a> {
+            assert!(
+                a.len().is_multiple_of(4)
+                    && b.len().is_multiple_of(4)
+                    && !a.is_empty()
+                    && !b.is_empty()
+                    && out.len() == a.len() + b.len(),
+                "neon merge: lengths {} + {} -> {}",
+                a.len(),
+                b.len(),
+                out.len()
+            );
+            let (a, _) = a.as_chunks::<4>();
+            let (b, _) = b.as_chunks::<4>();
+            let (out, _) = out.as_chunks_mut::<4>();
+            let (x0, x1) = load4(&a[0]);
+            let (y0, y1) = load4(&b[0]);
+            let [l0, l1, c0, c1] = merge4(x0, x1, y0, y1);
+            store4(&mut out[0], l0, l1);
+            Stream {
+                a,
+                b,
+                out,
+                ia: 1,
+                ib: 1,
+                o: 1,
+                c0,
+                c1,
+            }
+        }
+
+        /// Calls of [`Stream::step`] left before [`Stream::finish`].
+        fn steps(&self) -> usize {
+            self.out.len() - 1 - self.o
+        }
+
+        /// Merges the next group from whichever input has the smaller
+        /// head into the carry, and stores the lower half.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn step(&mut self) {
+            let take_a = self.ib == self.b.len()
+                || (self.ia < self.a.len() && self.a[self.ia][0] <= self.b[self.ib][0]);
+            let (y0, y1) = if take_a {
+                self.ia += 1;
+                load4(&self.a[self.ia - 1])
+            } else {
+                self.ib += 1;
+                load4(&self.b[self.ib - 1])
+            };
+            let [l0, l1, h0, h1] = merge4(self.c0, self.c1, y0, y1);
+            store4(&mut self.out[self.o], l0, l1);
+            self.o += 1;
+            (self.c0, self.c1) = (h0, h1);
+        }
+
+        /// Stores the carry as the last group.
+        #[target_feature(enable = "neon")]
+        fn finish(self) {
+            let last = self.out.len() - 1;
+            store4(&mut self.out[last], self.c0, self.c1);
+        }
+    }
+
     /// Merges sorted `a` and `b` into `out`.
     ///
     /// # Panics
     ///
-    /// Unless `a.len()` and `b.len()` are non-zero multiples of 4 and
-    /// `out.len() == a.len() + b.len()`.
+    /// As [`Stream::new`].
     #[target_feature(enable = "neon")]
     pub(super) fn merge(a: &[u64], b: &[u64], out: &mut [u64]) {
-        assert!(
-            a.len().is_multiple_of(4)
-                && b.len().is_multiple_of(4)
-                && !a.is_empty()
-                && !b.is_empty()
-                && out.len() == a.len() + b.len(),
-            "neon merge: lengths {} + {} -> {}",
-            a.len(),
-            b.len(),
-            out.len()
-        );
-        let (ca, _) = a.as_chunks::<4>();
-        let (cb, _) = b.as_chunks::<4>();
-        let (co, _) = out.as_chunks_mut::<4>();
-        // Merge the first group of each input; carry the upper half.
-        let (x0, x1) = load4(&ca[0]);
-        let (y0, y1) = load4(&cb[0]);
-        let [l0, l1, mut c0, mut c1] = merge4(x0, x1, y0, y1);
-        store4(&mut co[0], l0, l1);
-        let (mut ia, mut ib) = (1, 1);
-        // Then the next group from whichever input has the smaller head.
-        let last = co.len() - 1;
-        for slot in &mut co[1..last] {
-            let take_a = ib == cb.len() || (ia < ca.len() && ca[ia][0] <= cb[ib][0]);
-            let (y0, y1) = if take_a {
-                ia += 1;
-                load4(&ca[ia - 1])
-            } else {
-                ib += 1;
-                load4(&cb[ib - 1])
-            };
-            let [l0, l1, h0, h1] = merge4(c0, c1, y0, y1);
-            store4(slot, l0, l1);
-            (c0, c1) = (h0, h1);
+        let mut s = Stream::new(a, b, out);
+        for _ in 0..s.steps() {
+            s.step();
         }
-        store4(&mut co[last], c0, c1);
+        s.finish();
+    }
+
+    /// One merge pass (see `super::pairs`), running two merges in lockstep:
+    /// each merge is a serial chain through its carry, and two independent
+    /// chains let the core overlap them.
+    ///
+    /// # Panics
+    ///
+    /// Unless `src.len() == dst.len()` and both it and `width` are
+    /// multiples of 16.
+    #[target_feature(enable = "neon")]
+    pub(super) fn merge_pass(src: &[u64], dst: &mut [u64], width: usize) {
+        let n = src.len();
+        assert!(
+            n == dst.len() && n.is_multiple_of(16) && width.is_multiple_of(16) && width > 0,
+            "neon merge_pass: {n} -> {}, width {width}",
+            dst.len()
+        );
+        let span = 2 * width;
+        let mut start = 0;
+        // Two full pairs at a time.
+        while start + 2 * span <= n {
+            let (s1, s2) = src[start..start + 2 * span].split_at(span);
+            let (d1, d2) = dst[start..start + 2 * span].split_at_mut(span);
+            let (a1, b1) = s1.split_at(width);
+            let (a2, b2) = s2.split_at(width);
+            let mut m1 = Stream::new(a1, b1, d1);
+            let mut m2 = Stream::new(a2, b2, d2);
+            for _ in 0..m1.steps() {
+                m1.step();
+                m2.step();
+            }
+            m1.finish();
+            m2.finish();
+            start += 2 * span;
+        }
+        super::pairs(&src[start..], &mut dst[start..], width, |a, b, out| {
+            merge(a, b, out)
+        });
     }
 
     #[cfg(test)]
