@@ -7,6 +7,10 @@
 //!   the store, reads still see every acknowledged write, and a power loss
 //!   after it loses none. [`FaultFs`] fails exactly one chosen operation on
 //!   a matching path; every other operation goes through to `SimFs`.
+//!   Review round 2 adds cases that fail a later call of the same kind (the
+//!   second `sync_dir` of `wal/` in a flush, of the store directory in a
+//!   compaction) and checks, from the operations seen before the fault,
+//!   that it fired at the intended step.
 //! - L2: while a flush has sealed the memtable but not installed its table
 //!   (here: forever, because the table `create` failed), `get`,
 //!   `multi_get`, `scan` and `scan_at` read the sealed memtable.
@@ -188,12 +192,17 @@ enum Op {
 struct Rule {
     op: Op,
     matches: fn(&Path) -> bool,
+    /// Matching operations to let through before failing one.
+    skip: usize,
     fired: Option<PathBuf>,
+    /// Every operation [`FaultFs`] can fail, since arming and before the
+    /// fault.
+    before: Vec<(Op, PathBuf)>,
 }
 
-/// `SimFs` with one armed failure: the first operation the rule matches
-/// returns an I/O error and does nothing; every other operation, before or
-/// after it, goes through.
+/// `SimFs` with one armed failure: the `skip + 1`-th operation the rule
+/// matches returns an I/O error and does nothing; every other operation,
+/// before or after it, goes through.
 #[derive(Debug, Clone)]
 struct FaultFs {
     inner: SimFs,
@@ -208,12 +217,20 @@ impl FaultFs {
         }
     }
 
-    fn arm(&self, op: Op, matches: fn(&Path) -> bool) {
+    fn arm(&self, op: Op, matches: fn(&Path) -> bool, skip: usize) {
         *self.rule.lock().unwrap_or_else(PoisonError::into_inner) = Some(Rule {
             op,
             matches,
+            skip,
             fired: None,
+            before: Vec::new(),
         });
+    }
+
+    /// The operations seen after arming and before the fault.
+    fn before_fault(&self) -> Vec<(Op, PathBuf)> {
+        let rule = self.rule.lock().unwrap_or_else(PoisonError::into_inner);
+        rule.as_ref().map(|r| r.before.clone()).unwrap_or_default()
     }
 
     /// The path the armed failure hit, if it has.
@@ -224,17 +241,25 @@ impl FaultFs {
 
     fn hit(&self, op: Op, path: &Path) -> io::Result<()> {
         let mut rule = self.rule.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(r) = rule.as_mut()
-            && r.fired.is_none()
-            && r.op == op
-            && (r.matches)(path)
-        {
+        let Some(r) = rule.as_mut() else {
+            return Ok(());
+        };
+        if r.fired.is_some() {
+            return Ok(());
+        }
+        if r.op == op && (r.matches)(path) {
+            if r.skip > 0 {
+                r.skip -= 1;
+                r.before.push((op, path.to_path_buf()));
+                return Ok(());
+            }
             r.fired = Some(path.to_path_buf());
             return Err(io::Error::other(format!(
                 "injected {op:?} failure on {}",
                 path.display()
             )));
         }
+        r.before.push((op, path.to_path_buf()));
         Ok(())
     }
 }
@@ -430,14 +455,38 @@ struct Case {
     step: Step,
     op: Op,
     matches: fn(&Path) -> bool,
+    /// Matching operations to let through first.
+    skip: usize,
+    /// An operation that must come before the fault, and one that must not:
+    /// together they pin the fault to one step of the protocol.
+    after: Pin,
+    not_after: Pin,
 }
 
+/// An operation kind on a matching path.
+type Pin = Option<(Op, fn(&Path) -> bool)>;
+
+/// Fails the first matching operation.
 const fn case(name: &'static str, step: Step, op: Op, matches: fn(&Path) -> bool) -> Case {
     Case {
         name,
         step,
         op,
         matches,
+        skip: 0,
+        after: None,
+        not_after: None,
+    }
+}
+
+/// A case pinned to one step: fails the `skip + 1`-th matching operation,
+/// and checks what came before it.
+const fn case_at(c: Case, skip: usize, after: Pin, not_after: Pin) -> Case {
+    Case {
+        skip,
+        after,
+        not_after,
+        ..c
     }
 }
 
@@ -477,11 +526,17 @@ const CASES: &[Case] = &[
         Op::Create,
         is_log,
     ),
-    case(
-        "flush: WAL directory sync",
-        Step::Flush,
-        Op::SyncDir,
-        is_wal_dir,
+    // The rollover's `sync_dir(wal)`, after the new segment's create.
+    case_at(
+        case(
+            "flush: WAL directory sync",
+            Step::Flush,
+            Op::SyncDir,
+            is_wal_dir,
+        ),
+        0,
+        Some((Op::Create, is_log)),
+        Some((Op::Remove, is_log)),
     ),
     case("flush: WAL segment delete", Step::Flush, Op::Remove, is_log),
     case(
@@ -491,17 +546,78 @@ const CASES: &[Case] = &[
         is_table,
     ),
     case("compaction: output sync", Step::Compact, Op::Sync, is_table),
-    case(
-        "compaction: directory sync",
-        Step::Compact,
-        Op::SyncDir,
-        is_store_dir,
+    // The outputs' `sync_dir`, before any input is deleted.
+    case_at(
+        case(
+            "compaction: directory sync",
+            Step::Compact,
+            Op::SyncDir,
+            is_store_dir,
+        ),
+        0,
+        Some((Op::Sync, is_table)),
+        Some((Op::Remove, is_table)),
     ),
     case(
         "compaction: manifest append",
         Step::Compact,
         Op::Append,
         is_manifest,
+    ),
+    // Review round 2.
+    // Flush step 5: the second `sync_dir(wal)`, after the old segments are
+    // deleted.
+    case_at(
+        case(
+            "flush: WAL directory sync after the segment deletes",
+            Step::Flush,
+            Op::SyncDir,
+            is_wal_dir,
+        ),
+        1,
+        Some((Op::Remove, is_log)),
+        None,
+    ),
+    // The compaction's last `sync_dir`, after the inputs are deleted.
+    case_at(
+        case(
+            "compaction: directory sync after the input deletes",
+            Step::Compact,
+            Op::SyncDir,
+            is_store_dir,
+        ),
+        1,
+        Some((Op::Remove, is_table)),
+        None,
+    ),
+    case_at(
+        case("flush: manifest sync", Step::Flush, Op::Sync, is_manifest),
+        0,
+        Some((Op::Append, is_manifest)),
+        None,
+    ),
+    case_at(
+        case(
+            "compaction: manifest sync",
+            Step::Compact,
+            Op::Sync,
+            is_manifest,
+        ),
+        0,
+        Some((Op::Append, is_manifest)),
+        None,
+    ),
+    // The rollover syncs the old segment before it creates the new one.
+    case_at(
+        case(
+            "flush: old WAL segment sync in the rollover",
+            Step::Flush,
+            Op::Sync,
+            is_log,
+        ),
+        0,
+        None,
+        Some((Op::Create, is_log)),
     ),
 ];
 
@@ -516,13 +632,30 @@ fn run_case(c: &Case, seed: u64) {
     let mut model = Model::new();
     populate(&db, &mut model);
 
-    ffs.arm(c.op, c.matches);
+    let wal_before = sim.list(&Path::new(DIR).join("wal")).unwrap();
+    ffs.arm(c.op, c.matches, c.skip);
     let r = match c.step {
         Step::Flush => db.flush(),
         Step::Compact => db.compact(),
     };
     let hit = ffs.fired();
     assert!(hit.is_some(), "{ctx}: the armed failure never fired");
+    let before = ffs.before_fault();
+    let seen = |(op, m): (Op, fn(&Path) -> bool)| before.iter().any(|(o, p)| *o == op && m(p));
+    if let Some(a) = c.after {
+        assert!(seen(a), "{ctx}: fired before any {:?}: {before:?}", a.0);
+    }
+    if let Some(n) = c.not_after {
+        assert!(!seen(n), "{ctx}: fired after a {:?}: {before:?}", n.0);
+    }
+    if c.op == Op::Sync && hit.as_deref().is_some_and(is_log) {
+        // The segment synced is one that existed before the flush.
+        let name = hit.as_ref().and_then(|p| p.file_name()).unwrap();
+        assert!(
+            wal_before.iter().any(|n| name == n.as_str()),
+            "{ctx}: synced {hit:?}, not an old segment ({wal_before:?})"
+        );
+    }
     assert!(
         r.is_err(),
         "{ctx}: {:?} on {hit:?} failed, but the step returned Ok",
@@ -622,7 +755,7 @@ fn l2_reads_see_the_sealed_memtable_after_its_flush_fails() {
     del(&db, &mut model, &key(21));
     del(&db, &mut model, &key(31));
 
-    ffs.arm(Op::Create, is_table);
+    ffs.arm(Op::Create, is_table, 0);
     let r = db.flush();
     assert!(
         ffs.fired().is_some(),
