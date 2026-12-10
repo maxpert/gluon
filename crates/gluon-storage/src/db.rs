@@ -84,8 +84,9 @@ pub struct Options {
     /// Whether [`Db::put`] and [`Db::delete`] sync the WAL.
     pub sync_writes: bool,
     /// Largest encoded batch body ([`WriteBatch::encoded_len`]) a write
-    /// accepts; a larger batch is `InvalidArgument`. At most `u32::MAX`,
-    /// the WAL's record body limit.
+    /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB, which
+    /// is also the default: one batch must not push a flushed table's index
+    /// block past its `u32` length.
     pub max_batch_bytes: usize,
 }
 
@@ -100,7 +101,7 @@ impl Default for Options {
             level_base_bytes: 256 << 20,
             level_multiplier: 10,
             sync_writes: false,
-            max_batch_bytes: 256 << 20,
+            max_batch_bytes: MAX_BATCH_BYTES,
         }
     }
 }
@@ -115,6 +116,44 @@ pub(crate) const MAX_MEMTABLE_BYTES: usize = 1 << 30;
 /// past its target by at most one user key's versions.
 pub(crate) const MAX_TABLE_BYTES: u64 = 1 << 30;
 
+/// Largest `max_batch_bytes`, and its default: 256 MiB.
+///
+/// The WAL alone would allow `u32::MAX`, but a batch also ends up in a
+/// flushed table, whose index block has a `u32` length. Every block of a
+/// table gets one index entry: `varint(key_len) ‖ key ‖ seq u64 ‖ offset
+/// u64 ‖ len u32`, i.e. `key_len + 21` bytes (`+ 23` for the longest
+/// keys). With `block_bytes = 0` every entry is its own block, so the
+/// index grows by that much per entry. The bound on one flush's index:
+///
+/// - **The memtable before the last batch.** A write flushes first when
+///   the memtable's `approximate_bytes` reaches `memtable_bytes`, so
+///   before the last batch it is below `memtable_bytes` ≤ 1 GiB. That
+///   estimate charges every entry its key, its value and the memtable's
+///   `ENTRY_OVERHEAD` (at least 44 bytes on any target: two boxed slices,
+///   a seq, a kind and 16), which is more than an index entry's 23 bytes
+///   of overhead. So this part of the index is below 1 GiB.
+/// - **The last batch.** It is not checked against `memtable_bytes`, so
+///   its index share is bounded by its own encoding. The smallest op is a
+///   delete of the empty key, 3 bytes (`op ‖ keyspace ‖ key_len`), whose
+///   index entry is 21 bytes: at most [`INDEX_BYTES_PER_BATCH_BYTE`] (7)
+///   index bytes per batch byte. A longer key adds the same bytes to both
+///   sides, which lowers the ratio.
+///
+/// So one flush's index is below 1 GiB + 7 × 256 MiB = 2.75 GiB, under
+/// the 4 GiB a `u32` length allows (asserted at compile time below).
+/// `tests::index_bytes_per_batch_byte_is_at_most_the_claimed_factor`
+/// measures the ratio, so a format change that breaks it fails.
+pub(crate) const MAX_BATCH_BYTES: usize = 256 << 20;
+
+/// Index bytes one batch byte can produce in a flushed table, at most. See
+/// [`MAX_BATCH_BYTES`].
+pub(crate) const INDEX_BYTES_PER_BATCH_BYTE: u64 = 7;
+
+const _: () = assert!(
+    MAX_MEMTABLE_BYTES as u64 + INDEX_BYTES_PER_BATCH_BYTE * MAX_BATCH_BYTES as u64
+        <= u32::MAX as u64
+);
+
 impl Options {
     /// Checks every option against the limits of the code it reaches, so a
     /// bad option is `InvalidArgument` here and never an error on the
@@ -123,9 +162,9 @@ impl Options {
     /// - `block_bytes` at most the table builder's limit (1 GiB);
     /// - `memtable_bytes` and `table_bytes` at most 1 GiB (see
     ///   [`MAX_MEMTABLE_BYTES`]);
-    /// - `max_batch_bytes` at most `u32::MAX`: the WAL frames a record body
-    ///   with a `u32` length (`wal.rs`, `check_record`), so a larger batch
-    ///   would fail its WAL append and poison;
+    /// - `max_batch_bytes` at most 256 MiB, so that one batch can neither
+    ///   fail its WAL append (`u32` body length) nor push a flushed table's
+    ///   index block past its `u32` length (see [`MAX_BATCH_BYTES`]);
     /// - `l0_compaction_trigger`, `level_base_bytes` and `level_multiplier`
     ///   at least 1: with 0, every level's target is 0 (or L0 always
     ///   triggers), and every compaction call pushes all data to the
@@ -156,11 +195,10 @@ impl Options {
                 self.table_bytes
             ));
         }
-        if u64::try_from(self.max_batch_bytes).map_or(true, |b| b > u64::from(u32::MAX)) {
+        if self.max_batch_bytes > MAX_BATCH_BYTES {
             return bad(format!(
-                "max_batch_bytes {} above {}",
-                self.max_batch_bytes,
-                u32::MAX
+                "max_batch_bytes {} above {MAX_BATCH_BYTES}",
+                self.max_batch_bytes
             ));
         }
         if self.l0_compaction_trigger == 0 {
@@ -1377,6 +1415,85 @@ mod tests {
             let r = open(&fs, opts);
             assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
         }
+    }
+
+    /// The payload length of table `number`'s index block, from its footer
+    /// (`table.rs`: `index_len` at 0x28 of the last 64 bytes).
+    fn index_len(fs: &SimFs, number: u64) -> u64 {
+        let bytes = fs.read_all(&table_path(Path::new(DIR), number)).unwrap();
+        let footer = &bytes[bytes.len() - 64..];
+        u64::from_le_bytes(footer[0x28..0x30].try_into().unwrap())
+    }
+
+    /// The bound `MAX_BATCH_BYTES` relies on, measured: with
+    /// `block_bytes = 0` (one entry per block, the most index per entry),
+    /// one batch flushed alone gives at most `INDEX_BYTES_PER_BATCH_BYTE`
+    /// index bytes per encoded batch byte, and no more index bytes than
+    /// the memtable's `approximate_bytes`. The empty-key delete shape is
+    /// the worst case and above 6×, so the claimed factor is tight.
+    #[test]
+    fn index_bytes_per_batch_byte_is_at_most_the_claimed_factor() {
+        type Shape = (&'static str, fn(&mut WriteBatch, usize));
+        let shapes: [Shape; 7] = [
+            ("delete of the empty key", |b, _| {
+                b.delete(b"");
+            }),
+            ("put of the empty key and value", |b, _| {
+                b.put(b"", b"");
+            }),
+            ("delete of distinct 1-byte keys", |b, i| {
+                b.delete(&[i as u8]);
+            }),
+            ("delete of 127-byte keys", |b, i| {
+                b.delete(&[i as u8; 127]);
+            }),
+            ("delete of 128-byte keys", |b, i| {
+                b.delete(&[i as u8; 128]);
+            }),
+            ("put of 16 KiB keys", |b, i| {
+                b.put(&vec![i as u8; 16 << 10], b"");
+            }),
+            ("put of 1-byte keys and values", |b, i| {
+                b.put(&[i as u8], &[0]);
+            }),
+        ];
+        let mut worst = 0f64;
+        for (name, add) in shapes {
+            let fs = SimFs::new();
+            let opts = Options {
+                memtable_bytes: 1 << 30,
+                block_bytes: 0,
+                ..small()
+            };
+            let db = open(&fs, opts).unwrap();
+            let mut batch = WriteBatch::new();
+            for i in 0..200 {
+                add(&mut batch, i);
+            }
+            db.write(&batch, false).unwrap();
+            let mem_bytes = db.pin().0.mem.approximate_bytes() as u64;
+            db.flush().unwrap();
+            let sv = db.pin().0;
+            assert_eq!(sv.version.levels[0].len(), 1, "{name}");
+            let t = &sv.version.levels[0][0];
+            assert_eq!(t.meta.entries, 200, "{name}");
+            let index = index_len(&fs, t.meta.number);
+            let batch_bytes = batch.encoded_len() as u64;
+            assert!(
+                index <= INDEX_BYTES_PER_BATCH_BYTE * batch_bytes,
+                "{name}: index {index} B for a {batch_bytes} B batch, above \
+                 {INDEX_BYTES_PER_BATCH_BYTE}x"
+            );
+            assert!(
+                index <= mem_bytes,
+                "{name}: index {index} B above the memtable's estimate {mem_bytes} B"
+            );
+            worst = worst.max(index as f64 / batch_bytes as f64);
+        }
+        assert!(
+            worst > 6.0,
+            "worst measured ratio {worst}: the factor is loose"
+        );
     }
 
     /// The entries of every table, in order, as (key, seq, kind).
