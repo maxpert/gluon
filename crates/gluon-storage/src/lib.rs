@@ -17,7 +17,8 @@ mod iter;
 pub mod key;
 #[doc(hidden)]
 pub mod manifest;
-mod memtable;
+#[doc(hidden)]
+pub mod memtable;
 mod table;
 #[doc(hidden)]
 pub mod wal;
