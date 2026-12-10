@@ -1,0 +1,81 @@
+//! Process metrics: peak resident set, macOS physical footprint, CPU time.
+//!
+//! These are the only `unsafe` blocks of the crate: `getrusage` and
+//! `proc_pid_rusage` have no safe wrapper in `std`, and the slice asks for
+//! exactly those calls. Each block is a plain FFI call that fills a struct
+//! we own.
+
+use std::mem::MaybeUninit;
+
+fn rusage_self() -> Option<libc::rusage> {
+    let mut ru = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `ru` is a valid, writable `rusage`; `getrusage` fills it
+    // completely when it returns 0, and we read it only then.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) };
+    if rc == 0 {
+        // SAFETY: initialised by the successful call (and zeroed before).
+        Some(unsafe { ru.assume_init() })
+    } else {
+        None
+    }
+}
+
+/// Peak resident set size of this process in bytes (`getrusage`
+/// `ru_maxrss`, normalised to bytes on every platform).
+pub fn peak_rss_bytes() -> u64 {
+    let Some(ru) = rusage_self() else { return 0 };
+    let raw = u64::try_from(ru.ru_maxrss).unwrap_or(0);
+    // macOS reports bytes; Linux and the BSDs report KiB.
+    if cfg!(target_os = "macos") {
+        raw
+    } else {
+        raw.saturating_mul(1024)
+    }
+}
+
+/// The lifetime peak physical footprint in bytes from `proc_pid_rusage`
+/// (`ri_lifetime_max_phys_footprint`, or `ri_phys_footprint` where that is
+/// all there is) on macOS; `None` where unavailable.
+#[cfg(target_os = "macos")]
+pub fn peak_phys_footprint_bytes() -> Option<u64> {
+    /// `RUSAGE_INFO_V4`, the first flavour with the lifetime maximum.
+    const RUSAGE_INFO_V4: libc::c_int = 4;
+    let mut info = MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: the buffer is a writable `rusage_info_v4`, which is what
+    // flavour 4 fills; the cast only changes the pointer's type to the
+    // declared `rusage_info_t *`.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            std::process::id() as libc::c_int,
+            RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: initialised by the successful call (and zeroed before).
+    let info = unsafe { info.assume_init() };
+    let peak = info
+        .ri_lifetime_max_phys_footprint
+        .max(info.ri_phys_footprint);
+    Some(peak)
+}
+
+/// The lifetime peak physical footprint; only macOS has one.
+#[cfg(not(target_os = "macos"))]
+pub fn peak_phys_footprint_bytes() -> Option<u64> {
+    None
+}
+
+/// User plus system CPU time of this process so far, in nanoseconds.
+pub fn cpu_time_ns() -> u64 {
+    let Some(ru) = rusage_self() else { return 0 };
+    let tv = |t: libc::timeval| {
+        u64::try_from(t.tv_sec)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::try_from(t.tv_usec).unwrap_or(0).saturating_mul(1000))
+    };
+    tv(ru.ru_utime).saturating_add(tv(ru.ru_stime))
+}

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# CPU profile of one benchmark workload (slice 007).
+#
+#   scripts/profile <workload> [gluon-bench run options]
+#   e.g. scripts/profile ycsb-c --dir /Volumes/gluon-ram/db --ops 5000000 --readers 4
+#
+# Runs `gluon-bench run <workload> ...` under a sampling profiler, converts
+# the profile to folded stacks, and prints the top 5 frames by self time and
+# the lock-wait time per op (through `gluon-bench profile-report`).
+#
+# Tools, in order of preference:
+#   macOS  samply (if installed: also records a profile for `samply load`),
+#          then /usr/bin/sample, which is what produces the folded stacks;
+#   Linux  perf, with inferno-collapse-perf or stackcollapse-perf.pl to fold.
+# A missing tool is reported; nothing is installed.
+#
+# Environment:
+#   GLUON_BENCH          the gluon-bench binary (default target/release/gluon-bench)
+#   PROFILE_OUT          output directory (default the design notes<workload>-<time>)
+#   PROFILE_INTERVAL_MS  sampling interval of `sample` in ms (default 1)
+#   PROFILE_MAX_SECONDS  longest `sample` capture (default 300)
+#   PROFILE_HZ           perf sampling frequency (default 999)
+#
+# Output files: run.jsonl (the run's JSON lines), sample.txt or perf.script
+# (raw), folded.txt (folded stacks), top.txt (the printed report), and
+# flame.svg when inferno-flamegraph or flamegraph.pl is installed. `--out`
+# is set by this script; do not pass it.
+#
+# Caveat: the profiler attaches a moment after the process starts, and the
+# process opens the store and builds its op lists before the timed section,
+# so "per op" divides all samples by the run's ops.
+set -eu
+
+die() { echo "profile: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+[ $# -ge 1 ] || die "usage: scripts/profile <workload> [gluon-bench run options]"
+workload="$1"; shift
+for a in "$@"; do
+  [ "$a" = "--out" ] && die "--out is set by this script"
+done
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+BENCH="${GLUON_BENCH:-$root/target/release/gluon-bench}"
+[ -x "$BENCH" ] || die "$BENCH not found; build it: scripts/heavy cargo build --release -p gluon-bench"
+
+stamp=$(date +%Y%m%d-%H%M%S)
+OUT="${PROFILE_OUT:-$root/the design notes$workload-$stamp}"
+mkdir -p "$OUT"
+interval_ms="${PROFILE_INTERVAL_MS:-1}"
+max_s="${PROFILE_MAX_SECONDS:-300}"
+hz="${PROFILE_HZ:-999}"
+interval_ns=$(( interval_ms * 1000000 ))
+
+run_cmd=("$BENCH" run "$workload" "$@" --out "$OUT/run.jsonl")
+os=$(uname -s)
+
+if [ "$os" = "Darwin" ]; then
+  if have samply; then
+    echo "profile: samply found; recording $OUT/samply.json.gz (view with: samply load)" >&2
+    samply record --save-only -o "$OUT/samply.json.gz" -- "${run_cmd[@]}" >/dev/null 2>"$OUT/samply.log" \
+      || echo "profile: samply failed, see $OUT/samply.log" >&2
+    rm -f "$OUT/run.jsonl"
+    echo "profile: samply output is not folded stacks; using /usr/bin/sample for the numbers" >&2
+  fi
+  [ -x /usr/bin/sample ] || die "neither samply nor /usr/bin/sample is available; install samply (cargo install samply) to profile"
+  "${run_cmd[@]}" >"$OUT/run.txt" 2>&1 &
+  pid=$!
+  /usr/bin/sample "$pid" "$max_s" "$interval_ms" -file "$OUT/sample.txt" >/dev/null 2>&1 || true
+  wait "$pid" || die "the benchmark failed; see $OUT/run.txt"
+  [ -s "$OUT/sample.txt" ] || die "sample captured nothing (the run ended before it attached?)"
+  "$BENCH" profile-fold "$OUT/sample.txt" > "$OUT/folded.txt"
+else
+  have perf || die "perf is not installed; install linux-tools (perf) to profile"
+  perf record -F "$hz" -g -o "$OUT/perf.data" -- "${run_cmd[@]}" >"$OUT/run.txt" 2>&1 \
+    || die "perf record failed; see $OUT/run.txt"
+  perf script -i "$OUT/perf.data" > "$OUT/perf.script"
+  if have inferno-collapse-perf; then
+    inferno-collapse-perf < "$OUT/perf.script" > "$OUT/folded.txt"
+  elif have stackcollapse-perf.pl; then
+    stackcollapse-perf.pl < "$OUT/perf.script" > "$OUT/folded.txt"
+  else
+    die "no folder for perf output: install inferno (inferno-collapse-perf) or FlameGraph (stackcollapse-perf.pl); raw output is in $OUT/perf.script"
+  fi
+  interval_ns=$(( 1000000000 / hz ))
+fi
+
+# Ops of the run: the "ops" field of the first JSON line.
+ops=$(grep -o '"ops":[0-9]*' "$OUT/run.jsonl" | head -1 | cut -d: -f2)
+[ -n "$ops" ] || die "no run record in $OUT/run.jsonl"
+
+if have inferno-flamegraph; then
+  inferno-flamegraph < "$OUT/folded.txt" > "$OUT/flame.svg"
+elif have flamegraph.pl; then
+  flamegraph.pl < "$OUT/folded.txt" > "$OUT/flame.svg"
+else
+  echo "profile: no flame graph tool (inferno-flamegraph or flamegraph.pl); folded stacks are in $OUT/folded.txt" >&2
+fi
+
+echo "profile: $workload, $ops ops, output in $OUT" >&2
+"$BENCH" profile-report "$OUT/folded.txt" --ops "$ops" --interval-ns "$interval_ns" --top 5 | tee "$OUT/top.txt"
