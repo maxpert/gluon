@@ -9,7 +9,9 @@
 //!
 //! M0 rules settled by the maintainer (slice 002, "maintainer decisions"):
 //! - unused `kinds` lanes are byte 0;
-//! - the block ends at the end of its value heap (no trailing padding);
+//! - the builder ends a block at the end of its value heap (no trailing
+//!   padding); the reader also accepts zero bytes after the value heap
+//!   (guardrail G2, traversal design §13.1), and nothing else;
 //! - `cp_len` is the common prefix of the first and last key, capped at 65,535;
 //! - `SAME_KEY` is block-local: entry 0 always has it clear.
 //!
@@ -500,7 +502,8 @@ impl BlockLayout {
     /// Constant-time checks: layout and kind bytes, flags, reserved fields,
     /// `1 <= n <= 256`, `seq_w` canonical for the seq range, `WIDE` exactly
     /// when a heap exceeds 65,535 bytes, and every section offset equal to
-    /// the one canonical layout, ending exactly at `data.len()`.
+    /// the one canonical layout, ending at or before `data.len()` with only
+    /// zero bytes after the value heap (G2). Then the O(n) kinds check.
     pub(crate) fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < GROUPS_OFF {
             return Err(corrupt("shorter than header and hints"));
@@ -994,6 +997,12 @@ impl<'a> BlockReader<'a> {
             if self.layout.seq_max <= snapshot || self.seq(first)? <= snapshot {
                 return Ok(Some(first));
             }
+            // A miss is the only answer a forged flag can make wrong, so
+            // check it here (review round 2): the next entry must not
+            // carry the same key.
+            if first + 1 < self.layout.n && self.key_equals(first + 1, nd)? {
+                return Err(corrupt("UNIQUE_KEYS set on a repeated key"));
+            }
             return Ok(None);
         }
         let mut i = first;
@@ -1002,7 +1011,15 @@ impl<'a> BlockReader<'a> {
                 return Ok(Some(i));
             }
             i += 1;
-            if i >= self.layout.n || self.kind_byte(i) & SAME_KEY == 0 {
+            if i >= self.layout.n {
+                return Ok(None);
+            }
+            if self.kind_byte(i) & SAME_KEY == 0 {
+                // The run ended; on this miss path, confirm that the next
+                // entry really is a different key (review round 2).
+                if self.key_equals(i, nd)? {
+                    return Err(corrupt("SAME_KEY missing on a repeated key"));
+                }
                 return Ok(None);
             }
             // The SAME_KEY bit is cross-checked on the path that uses it
