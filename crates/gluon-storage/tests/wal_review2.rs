@@ -13,11 +13,12 @@
 //! `GLUON_CRASH_SEED=n` replays one seed.
 
 use std::env;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
+use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::key::Seq;
 use gluon_storage::wal::{Recovered, WalWriter, recover, seal_recovered, segment_path};
 
@@ -309,6 +310,97 @@ fn power_cut_at_every_op_of_seal() {
 // Seeded crash cycles with injected sync failures.
 // ---------------------------------------------------------------------------
 
+/// Which file sync, counted from when it is set, fails next: `Some(0)` is the
+/// next one. Shared by every [`FailNth`] of a run.
+type SyncPlan = Arc<Mutex<Option<u64>>>;
+
+/// A `SimFs` whose files fail the sync that `plan` picks, through
+/// `SimFs::set_fail_syncs`, so the failure has the model's EIO semantics
+/// (decision 13c). Every other sync goes through unchanged.
+#[derive(Debug, Clone)]
+struct FailNth {
+    inner: SimFs,
+    plan: SyncPlan,
+}
+
+fn fail_nth(fs: &SimFs, plan: &SyncPlan) -> Arc<dyn Fs> {
+    Arc::new(FailNth {
+        inner: fs.clone(),
+        plan: Arc::clone(plan),
+    })
+}
+
+#[derive(Debug)]
+struct FailNthFile {
+    inner: Box<dyn WritableFile>,
+    fs: FailNth,
+}
+
+impl WritableFile for FailNthFile {
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        self.inner.append(data)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        let fail = {
+            let mut plan = self.fs.plan.lock().unwrap();
+            match *plan {
+                Some(0) => {
+                    *plan = None;
+                    true
+                }
+                Some(n) => {
+                    *plan = Some(n - 1);
+                    false
+                }
+                None => false,
+            }
+        };
+        if !fail {
+            return self.inner.sync();
+        }
+        self.fs.inner.set_fail_syncs(true);
+        let r = self.inner.sync();
+        self.fs.inner.set_fail_syncs(false);
+        r
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+impl Fs for FailNth {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        Ok(Box::new(FailNthFile {
+            inner: self.inner.create(path)?,
+            fs: self.clone(),
+        }))
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        self.inner.open(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_file(path)
+    }
+}
+
 /// What one life of the log attempted and what it was told is durable.
 #[derive(Default)]
 struct Life {
@@ -345,10 +437,12 @@ fn check_prefix(ctx: &str, got: &[Rec], durable: &[Rec], life: &Life) {
 }
 
 /// Random appends, syncs and rollovers; some syncs and rollovers fail with an
-/// injected I/O error, which poisons the writer and ends the life.
+/// injected I/O error, which poisons the writer and ends the life. `w`
+/// writes through a [`FailNth`] over `fs` that follows `plan`.
 fn drive(
     w: &mut WalWriter,
     fs: &SimFs,
+    plan: &SyncPlan,
     rng: &mut SimRng,
     counter: &mut u64,
     mut seq: Seq,
@@ -385,11 +479,23 @@ fn drive(
                 return;
             }
             _ => {
-                fs.set_fail_syncs(true);
+                // Review round 3, L1: the failure lands inside rollover's
+                // `create`, in the new segment's header sync (rollover's
+                // second sync; its first syncs the current segment).
                 *counter += 1;
+                *plan.lock().unwrap() = Some(1);
                 let r = w.rollover(*counter, seq);
-                fs.set_fail_syncs(false);
+                let unspent = plan.lock().unwrap().take();
+                if fs.is_powered_off() {
+                    return; // a scheduled power cut came first
+                }
                 assert!(r.is_err(), "an injected rollover failure was not reported");
+                assert_eq!(unspent, None, "the injected failure missed the header sync");
+                assert!(
+                    fs.exists(&segment_path(store(), *counter)),
+                    "the header sync failed, but segment {} does not exist",
+                    *counter
+                );
                 return;
             }
         }
@@ -404,7 +510,8 @@ fn drive(
 fn eio_cycles(seed: u64, cycles: usize) {
     let mut rng = SimRng::new(seed);
     let mut fs = new_fs();
-    let mut first = Some(WalWriter::create(&dynfs(&fs), store(), 1, 0, 0, 1).unwrap());
+    let plan = SyncPlan::default();
+    let mut first = Some(WalWriter::create(&fail_nth(&fs, &plan), store(), 1, 0, 0, 1).unwrap());
     let mut counter = 1;
     let mut next_seq: Seq = 1;
     let mut durable: Vec<Rec> = Vec::new();
@@ -421,7 +528,14 @@ fn eio_cycles(seed: u64, cycles: usize) {
                 counter += 1;
                 let fail = rng.chance(1, 8);
                 fs.set_fail_syncs(fail);
-                let w = WalWriter::create(&dynfs(&fs), store(), counter, prev, prev_end, next_seq);
+                let w = WalWriter::create(
+                    &fail_nth(&fs, &plan),
+                    store(),
+                    counter,
+                    prev,
+                    prev_end,
+                    next_seq,
+                );
                 fs.set_fail_syncs(false);
                 assert!(
                     !(fail && w.is_ok()),
@@ -431,7 +545,15 @@ fn eio_cycles(seed: u64, cycles: usize) {
             }
         };
         if let Some(mut w) = writer {
-            drive(&mut w, &fs, &mut rng, &mut counter, next_seq, &mut life);
+            drive(
+                &mut w,
+                &fs,
+                &plan,
+                &mut rng,
+                &mut counter,
+                next_seq,
+                &mut life,
+            );
         }
         fs.cut_power_after(u64::MAX); // cancel a cut that did not happen
 
