@@ -563,3 +563,97 @@ fn l1_one_failure_on_flush_or_compaction_poisons_and_loses_nothing() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// L2
+
+/// The pairs of `model` with `start <= key < end`, at most `limit`.
+fn range(model: &Model, start: &[u8], end: Option<&[u8]>, limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    model
+        .iter()
+        .filter(|(k, _)| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
+        .take(limit)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// L2: a flush seals the memtable and then fails to create its table, so
+/// the sealed memtable stays in the read view and holds the only copy of
+/// its writes in memory. Every read sees it: `get`, `multi_get`, `scan`
+/// (bounded and not), and `get_at` and `scan_at` at a snapshot taken
+/// before its last writes. Its tombstones hide values in an older table.
+#[test]
+fn l2_reads_see_the_sealed_memtable_after_its_flush_fails() {
+    let sim = SimFs::new();
+    let ffs = FaultFs::new(sim.clone());
+    let opts = Options {
+        sync_writes: false,
+        ..fault_opts()
+    };
+    let db = open_on(Arc::new(ffs.clone()), opts).unwrap();
+    let mut model = Model::new();
+
+    // In a table.
+    for i in 0..30 {
+        put(&db, &mut model, &key(i), format!("t{i}").as_bytes());
+    }
+    db.flush().unwrap();
+    // In the memtable that will be sealed: overwrites and deletes of the
+    // table's keys, and new keys.
+    for i in 10..40 {
+        put(&db, &mut model, &key(i), format!("m{i}").as_bytes());
+    }
+    del(&db, &mut model, &key(3));
+    del(&db, &mut model, &key(15));
+    let snap = db.snapshot();
+    let at_snap = model.clone();
+    for i in 20..45 {
+        put(&db, &mut model, &key(i), format!("n{i}").as_bytes());
+    }
+    del(&db, &mut model, &key(12));
+    del(&db, &mut model, &key(21));
+    del(&db, &mut model, &key(31));
+
+    ffs.arm(Op::Create, is_table);
+    let r = db.flush();
+    assert!(
+        ffs.fired().is_some(),
+        "the table create was never attempted"
+    );
+    assert!(
+        r.is_err(),
+        "flush returned Ok though its table create failed"
+    );
+    assert!(matches!(db.put(b"after", b"1"), Err(Error::Poisoned)));
+
+    check_reads(&db, &model, "sealed memtable");
+    for (start, end, limit) in [
+        (&b"k010"[..], Some(&b"k035"[..]), 7),
+        (b"k000", Some(b"k020"), usize::MAX),
+        (b"k025", None, usize::MAX),
+        (b"k033", None, 3),
+    ] {
+        assert_eq!(
+            db.scan(start, end, limit).unwrap(),
+            range(&model, start, end, limit),
+            "scan {:?}..{:?} limit {limit}",
+            String::from_utf8_lossy(start),
+            end.map(String::from_utf8_lossy)
+        );
+        assert_eq!(
+            db.scan_at(&snap, start, end, limit).unwrap(),
+            range(&at_snap, start, end, limit),
+            "scan_at {:?}..{:?} limit {limit}",
+            String::from_utf8_lossy(start),
+            end.map(String::from_utf8_lossy)
+        );
+    }
+    for k in universe() {
+        assert_eq!(
+            db.get_at(&snap, &k).unwrap(),
+            at_snap.get(&k).cloned(),
+            "get_at {}",
+            String::from_utf8_lossy(&k)
+        );
+    }
+}
