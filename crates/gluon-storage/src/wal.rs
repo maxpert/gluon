@@ -39,7 +39,8 @@
 //!   into a fresh file rather than syncing it: after a process crash the
 //!   page cache may hold bytes recovery read that are not on disk, and after
 //!   a failed sync those bytes stay readable while no later sync persists
-//!   them.
+//!   them. It is given the end recovery reported and fails, writing nothing,
+//!   if the tail no longer reads to that end.
 //!
 //! # Recovery
 //!
@@ -712,6 +713,12 @@ fn seal_path(dir: &Path, n: u64) -> PathBuf {
 
 /// The tail [`seal_recovered`] seals: a segment number, and where [`recover`]
 /// said its records end.
+///
+/// The engine passes [`Recovered::tail`] as it is, `(number, end)`, so that
+/// the seal can refuse a tail that no longer reads as recovery read it
+/// (decision 16). A bare number is accepted for callers that use the end the
+/// seal returns instead of recovery's; such a caller must check that the two
+/// agree before building on either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealTarget {
     /// The tail segment.
@@ -730,16 +737,17 @@ impl From<(u64, u64)> for SealTarget {
     }
 }
 
-/// A bare segment number: the seal finds the end itself.
+/// A bare segment number: the seal finds the end itself and returns it.
 impl From<u64> for SealTarget {
     fn from(number: u64) -> Self {
         SealTarget { number, end: None }
     }
 }
 
-/// Makes the recovered tail segment `tail` durable, as [`recover`] read it.
-/// Call it after `recover` and before creating the segment whose `prev` is
-/// `tail`.
+/// Makes the recovered tail segment durable, exactly as [`recover`] read it,
+/// and returns where its records end (the successor's `prev_end`). Call it
+/// after `recover`, with [`Recovered::tail`], and before creating the
+/// segment whose `prev` is the tail.
 ///
 /// Syncing the tail is not enough. After a process crash the page cache may
 /// hold bytes of the tail that recovery read but that are not on disk, and
@@ -754,11 +762,21 @@ impl From<u64> for SealTarget {
 /// 3. rename it over `wal/{n:016x}.log`;
 /// 4. sync `wal/`.
 ///
+/// The seal re-reads the tail, and those pages may no longer be the ones
+/// recovery read: pages a failed sync lost can be evicted in between, and
+/// then read back shorter. If the end the seal finds differs from the end
+/// recovery reported, it fails before writing anything (decision 16). The
+/// engine must not go on: it has replayed records that are not durable.
+/// Reopening recovers what is durable and seals that.
+///
 /// A crash before step 4 leaves either file in place; nothing has been built
 /// on the tail yet, so recovering it again is safe. The cost is one rewrite
 /// of one segment per open.
 pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>) -> Result<u64> {
-    let SealTarget { number: tail, .. } = tail.into();
+    let SealTarget {
+        number: tail,
+        end: expected,
+    } = tail.into();
     let log = segment_path(dir, tail);
     let bytes = fs.read_all(&log)?;
     let header = decode_header(&bytes, tail)
@@ -766,6 +784,17 @@ pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>)
     // Where recovery stops in a tail depends on its bytes alone.
     let seg = Segment { header, bytes };
     let end = read_records(&seg, seg.bytes.len(), |_, _| {}).at;
+    // A segment's bytes at an offset are written once, so a tail that still
+    // reads as a valid chain of records to the same end holds the same
+    // records recovery returned.
+    if let Some(expected) = expected
+        && expected != end as u64
+    {
+        return Err(Error::Io(std::io::Error::other(format!(
+            "WAL tail segment {tail}: recovery read records up to offset {expected}, but \
+             they now end at {end}; what recovery read was not durable, so reopen the store"
+        ))));
+    }
 
     let seal = seal_path(dir, tail);
     if fs.exists(&seal) {

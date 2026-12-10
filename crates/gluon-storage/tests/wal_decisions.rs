@@ -901,7 +901,7 @@ fn process_crash_then_power_loss() {
             let r1 = ok(recover(&dynfs(&fs), store(), 1), &ctx);
             assert_eq!(seqs(&r1), vec![1, 2], "{ctx}: the page cache is readable");
             let (tn, tend) = r1.tail.unwrap();
-            seal_recovered(&dynfs(&fs), store(), tn).unwrap();
+            seal_recovered(&dynfs(&fs), store(), (tn, tend)).unwrap();
             let mut w2 = create(&fs, 2, tn, tend, 3);
             w2.append(3, &bulky(3, 50)).unwrap();
             w2.sync().unwrap(); // seq 3 acknowledged
@@ -933,7 +933,7 @@ fn process_crash_inside_create_then_power_loss() {
 
             let r1 = ok(recover(&dynfs(&fs), store(), 1), &ctx);
             assert_eq!(r1.tail, Some((2, HDR)), "{ctx}");
-            seal_recovered(&dynfs(&fs), store(), 2).unwrap();
+            seal_recovered(&dynfs(&fs), store(), (2, HDR)).unwrap();
             let mut w3 = create(&fs, 3, 2, HDR, 1);
             w3.append(1, &bulky(9, 10)).unwrap();
             w3.sync().unwrap(); // seq 1 acknowledged
@@ -980,16 +980,45 @@ fn without_the_seal_a_power_loss_breaks_the_chain() {
 fn seal_recovered_errors() {
     let fs = new_fs();
     drop(create(&fs, 1, 0, 0, 1));
-    seal_recovered(&dynfs(&fs), store(), 1).unwrap();
+    seal_recovered(&dynfs(&fs), store(), (1, HDR)).unwrap();
     assert!(
-        seal_recovered(&dynfs(&fs), store(), 2).is_err(),
+        seal_recovered(&dynfs(&fs), store(), (2, HDR)).is_err(),
         "missing tail"
     );
     fs.set_fail_syncs(true);
     assert!(
-        seal_recovered(&dynfs(&fs), store(), 1).is_err(),
+        seal_recovered(&dynfs(&fs), store(), (1, HDR)).is_err(),
         "failed sync"
     );
+}
+
+/// Decision 16: the seal refuses any end but the one the tail reads to,
+/// writes nothing when it does, and returns the end it sealed.
+#[test]
+fn seal_refuses_an_end_recovery_did_not_report() {
+    let a = vec![rec(1, 1), rec(2, 3), rec(5, 1)];
+    let s1 = segment(&hdr(1, 0, 0, 1), &a);
+    let len = s1.len() as u64;
+    let fs = build(&[(1, s1.clone())]);
+    let names = fs.list(&wal_dir()).unwrap();
+    let mut wrong = vec![0, 1, HDR - 1, len - 1, len + 1, u64::MAX];
+    wrong.push(HDR);
+    wrong.extend(&ends(&a)[..a.len() - 1]);
+    for end in wrong {
+        assert!(
+            seal_recovered(&dynfs(&fs), store(), (1, end)).is_err(),
+            "end {end} of {len}"
+        );
+        assert_eq!(
+            fs.list(&wal_dir()).unwrap(),
+            names,
+            "end {end}: wrote a file"
+        );
+        assert_eq!(fs.read_all(&segment_path(store(), 1)).unwrap(), s1);
+    }
+    assert_eq!(seal_recovered(&dynfs(&fs), store(), (1, len)).unwrap(), len);
+    assert_eq!(seal_recovered(&dynfs(&fs), store(), 1).unwrap(), len);
+    assert_eq!(fs.read_all(&segment_path(store(), 1)).unwrap(), s1);
 }
 
 // ---------------------------------------------------------------------------

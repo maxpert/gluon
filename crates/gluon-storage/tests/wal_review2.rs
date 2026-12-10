@@ -164,7 +164,7 @@ fn failed_sync_then_reopen_then_power_loss() {
             let ctx = format!("via image {via_image}, seed {seed}");
             let (fs, r1) = failed_sync_then_reopen(via_image, seed);
             let (tn, tend) = r1.tail.unwrap();
-            seal_recovered(&dynfs(&fs), store(), tn).unwrap();
+            seal_recovered(&dynfs(&fs), store(), (tn, tend)).unwrap();
             let mut w2 = WalWriter::create(&dynfs(&fs), store(), 2, tn, tend, 3).unwrap();
             w2.append(3, &bulky(3, 50)).unwrap();
             w2.sync().unwrap(); // seq 3 acknowledged
@@ -185,7 +185,7 @@ fn failed_sync_then_reopen_then_seal_then_power_loss() {
         for seed in 0..64u64 {
             let ctx = format!("via image {via_image}, seed {seed}");
             let (fs, r1) = failed_sync_then_reopen(via_image, seed);
-            seal_recovered(&dynfs(&fs), store(), 1).unwrap();
+            seal_recovered(&dynfs(&fs), store(), r1.tail.unwrap()).unwrap();
             let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
             let r2 = recover_ok(&img, &ctx);
             assert_eq!(r2.records, r1.records, "{ctx}");
@@ -266,7 +266,7 @@ fn power_cut_at_every_op_of_seal() {
         for k in 0..64u64 {
             let (fs, r1) = failed_sync_then_reopen(via_image, k);
             fs.cut_power_after(k);
-            let sealed = seal_recovered(&dynfs(&fs), store(), 1).is_ok();
+            let sealed = seal_recovered(&dynfs(&fs), store(), r1.tail.unwrap()).is_ok();
             let mut rng = SimRng::new(0x5EA1 ^ k);
             for i in 0..24 {
                 let ctx = format!("via image {via_image}, cut after {k} ops, image {i}");
@@ -289,7 +289,7 @@ fn power_cut_at_every_op_of_seal() {
                 }
                 if i == 1 && !sealed {
                     // Reopen the cut image and seal again.
-                    seal_recovered(&dynfs(&img), store(), 1)
+                    seal_recovered(&dynfs(&img), store(), r.tail.unwrap())
                         .unwrap_or_else(|e| panic!("{ctx}: second seal: {e}"));
                     let again = img.crash(CrashKind::PowerLoss, &mut rng);
                     let r3 = recover_ok(&again, &ctx);
@@ -448,8 +448,8 @@ fn eio_cycles(seed: u64, cycles: usize) {
         let ctx = format!("cycle {cycle} ({how})");
         let r = recover_ok(&img, &ctx);
         check_prefix(&ctx, &r.records, &durable, &life);
-        let (tn, _) = r.tail.unwrap_or_else(|| panic!("{ctx}: no tail"));
-        seal_recovered(&dynfs(&img), store(), tn).unwrap_or_else(|e| panic!("{ctx}: seal: {e}"));
+        let t = r.tail.unwrap_or_else(|| panic!("{ctx}: no tail"));
+        seal_recovered(&dynfs(&img), store(), t).unwrap_or_else(|e| panic!("{ctx}: seal: {e}"));
         durable = r.records;
         tail = r.tail;
         next_seq = r.max_seq + 1;
@@ -466,7 +466,7 @@ fn eio_cycles(seed: u64, cycles: usize) {
                 seqs(&durable),
                 tail
             );
-            seal_recovered(&dynfs(&img2), store(), tn).unwrap();
+            seal_recovered(&dynfs(&img2), store(), r2.tail.unwrap()).unwrap();
             img2
         } else {
             img
