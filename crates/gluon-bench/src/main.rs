@@ -1,0 +1,564 @@
+//! `gluon-bench`: `load`, `run <workload>` and `report` (slice 007).
+//!
+//! Also `profile-fold` and `profile-report`, which `scripts/profile` calls
+//! to turn a `sample` capture into folded stacks and into the top frames
+//! and lock-wait time per op.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gluon_bench::counting_fs::CountingFs;
+use gluon_bench::histogram::LatencySummary;
+use gluon_bench::process;
+use gluon_bench::profile::{fold_sample_output, lock_wait, top_self_frames};
+use gluon_bench::record::{RunRecord, format_table};
+use gluon_bench::runner::{OpCounts, RunReport, run};
+use gluon_bench::threaded::{
+    ThreadedReport, Threads, format_scaling, run_threaded, scaling_rows, split_ops,
+};
+use gluon_bench::workload::{Distribution, LoadOrder, Workload, WorkloadSpec, generate, load_ops};
+use gluon_storage::fs::StdFs;
+use gluon_storage::{Db, Options};
+use serde::{Deserialize, Serialize};
+
+const USAGE: &str = "\
+gluon-bench: benchmark harness for the Gluon M0 engine (buffered I/O)
+
+USAGE:
+  gluon-bench load --dir DIR [options]            bulk fill, then flush
+  gluon-bench run <workload> --dir DIR [options]  run a workload on a loaded DIR
+  gluon-bench report [FILE...]                    tables from JSON-line output (stdin if no FILE)
+  gluon-bench profile-fold SAMPLE_FILE            macOS `sample` output -> folded stacks (stdout)
+  gluon-bench profile-report FOLDED --ops N [--interval-ns I] [--top 5]
+
+WORKLOADS: ycsb-a ycsb-b ycsb-c ycsb-d ycsb-e ycsb-f fillrandom readrandom readmissing scanall
+
+DATASET (load and run; run defaults to what load recorded in DIR/bench-meta.json):
+  --keys N (1000000)  --key-size B (16)  --value-size B (100)  --seed S (1)
+LOAD:
+  --order sequential|random (sequential)
+RUN:
+  --ops N (1000000)  --dist uniform|zipf (zipf)  --theta T (0.99)  --scan-len N (100)
+  --readers N --writers M   threaded run; reads on N threads, writes on M threads.
+                            Writes the workload itself brings are dropped when M is 0.
+                            A read-only workload with M > 0 gets fillrandom as its writes.
+  --write-ops N             keep only the first N of those writes (default: all)
+ENGINE (sizes take K/M/G suffixes):
+  --memtable-bytes --wal-segment-bytes --block-bytes --table-bytes
+  --l0-trigger --level-base-bytes --level-multiplier --sync-writes
+OUTPUT:
+  --out FILE   append JSON lines to FILE instead of printing them
+";
+
+type Failure = String;
+
+/// Parsed `--flag value` pairs and positional arguments.
+struct Args {
+    flags: HashMap<String, String>,
+    positional: Vec<String>,
+}
+
+const BOOL_FLAGS: &[&str] = &["sync-writes"];
+
+impl Args {
+    fn parse(args: &[String]) -> Result<Args, Failure> {
+        let mut flags = HashMap::new();
+        let mut positional = Vec::new();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if let Some(name) = a.strip_prefix("--") {
+                let value = if BOOL_FLAGS.contains(&name) {
+                    "true".to_string()
+                } else {
+                    it.next()
+                        .ok_or_else(|| format!("--{name} needs a value"))?
+                        .clone()
+                };
+                flags.insert(name.to_string(), value);
+            } else {
+                positional.push(a.clone());
+            }
+        }
+        Ok(Args { flags, positional })
+    }
+
+    fn take(&mut self, name: &str) -> Option<String> {
+        self.flags.remove(name)
+    }
+
+    fn num(&mut self, name: &str) -> Result<Option<u64>, Failure> {
+        self.take(name)
+            .map(|v| parse_size(&v).map_err(|e| format!("--{name}: {e}")))
+            .transpose()
+    }
+
+    fn float(&mut self, name: &str) -> Result<Option<f64>, Failure> {
+        self.take(name)
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| format!("--{name}: not a number: {v}"))
+            })
+            .transpose()
+    }
+
+    fn finish(self) -> Result<(), Failure> {
+        match self.flags.keys().min() {
+            Some(k) => Err(format!("unknown option --{k}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `1000`, `64K`, `64M`, `4G` (powers of 1024).
+fn parse_size(s: &str) -> Result<u64, String> {
+    let (digits, mult) = match s.chars().last() {
+        Some('K' | 'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
+        Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| format!("not a size: {s}"))
+}
+
+fn to_usize(v: u64, what: &str) -> Result<usize, Failure> {
+    usize::try_from(v).map_err(|_| format!("{what} is too large"))
+}
+
+// ---------------------------------------------------------------------------
+// Dataset metadata
+
+/// What `load` recorded, so `run` uses the same key space.
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    key_count: u64,
+    key_size: u64,
+    value_size: u64,
+    seed: u64,
+}
+
+fn meta_path(dir: &Path) -> PathBuf {
+    dir.join("bench-meta.json")
+}
+
+fn read_meta(dir: &Path) -> Option<Meta> {
+    serde_json::from_slice(&fs::read(meta_path(dir)).ok()?).ok()
+}
+
+fn engine_options(a: &mut Args) -> Result<Options, Failure> {
+    let mut o = Options::default();
+    if let Some(v) = a.num("memtable-bytes")? {
+        o.memtable_bytes = to_usize(v, "--memtable-bytes")?;
+    }
+    if let Some(v) = a.num("wal-segment-bytes")? {
+        o.wal_segment_bytes = v;
+    }
+    if let Some(v) = a.num("block-bytes")? {
+        o.block_bytes = to_usize(v, "--block-bytes")?;
+    }
+    if let Some(v) = a.num("table-bytes")? {
+        o.table_bytes = v;
+    }
+    if let Some(v) = a.num("l0-trigger")? {
+        o.l0_compaction_trigger = to_usize(v, "--l0-trigger")?;
+    }
+    if let Some(v) = a.num("level-base-bytes")? {
+        o.level_base_bytes = v;
+    }
+    if let Some(v) = a.num("level-multiplier")? {
+        o.level_multiplier = v;
+    }
+    o.sync_writes = a.take("sync-writes").is_some();
+    Ok(o)
+}
+
+fn open_db(dir: &Path, opts: Options) -> Result<(Db, CountingFs), Failure> {
+    let io = CountingFs::new(Arc::new(StdFs));
+    let db = Db::open(Arc::new(io.clone()), &dir.join("db"), opts)
+        .map_err(|e| format!("open {}: {e}", dir.display()))?;
+    Ok((db, io))
+}
+
+// ---------------------------------------------------------------------------
+// Output
+
+struct Out {
+    file: Option<fs::File>,
+}
+
+impl Out {
+    fn new(path: Option<String>) -> Result<Out, Failure> {
+        let file = path
+            .map(|p| {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                    .map_err(|e| format!("--out {p}: {e}"))
+            })
+            .transpose()?;
+        Ok(Out { file })
+    }
+
+    fn json(&mut self, line: &str) -> Result<(), Failure> {
+        match &mut self.file {
+            Some(f) => writeln!(f, "{line}").map_err(|e| format!("--out: {e}")),
+            None => {
+                println!("{line}");
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScalingLine {
+    kind: String,
+    workload: String,
+    readers: u64,
+    writers: u64,
+    read_ops_per_sec: f64,
+    write_ops_per_sec: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+fn dataset(a: &mut Args, meta: Option<&Meta>) -> Result<WorkloadSpec, Failure> {
+    let key_count = a
+        .num("keys")?
+        .or(meta.map(|m| m.key_count))
+        .unwrap_or(1_000_000);
+    let key_size = a
+        .num("key-size")?
+        .or(meta.map(|m| m.key_size))
+        .unwrap_or(16);
+    let value_size = a
+        .num("value-size")?
+        .or(meta.map(|m| m.value_size))
+        .unwrap_or(100);
+    let seed = a.num("seed")?.or(meta.map(|m| m.seed)).unwrap_or(1);
+    Ok(WorkloadSpec {
+        key_count,
+        key_size: to_usize(key_size, "--key-size")?,
+        value_size: to_usize(value_size, "--value-size")?,
+        op_count: 0,
+        distribution: Distribution::Uniform,
+        scan_len: 100,
+        seed,
+    })
+}
+
+fn require_dir(a: &mut Args) -> Result<PathBuf, Failure> {
+    a.take("dir")
+        .map(PathBuf::from)
+        .ok_or_else(|| "--dir is required".to_string())
+}
+
+fn cmd_load(mut a: Args) -> Result<(), Failure> {
+    let dir = require_dir(&mut a)?;
+    let spec = dataset(&mut a, None)?;
+    let order = match a.take("order").as_deref() {
+        None | Some("sequential") => LoadOrder::Sequential,
+        Some("random") => LoadOrder::Random,
+        Some(o) => return Err(format!("--order: unknown order {o:?}")),
+    };
+    let opts = engine_options(&mut a)?;
+    let mut out = Out::new(a.take("out"))?;
+    a.finish()?;
+
+    if dir.join("db").exists() {
+        return Err(format!(
+            "{}/db exists; load needs a fresh directory",
+            dir.display()
+        ));
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let (db, io) = open_db(&dir, opts)?;
+    let spec = WorkloadSpec {
+        op_count: spec.key_count,
+        ..spec
+    };
+    let mut report = run(&db, load_ops(&spec, order), &io).map_err(|e| format!("load: {e}"))?;
+    // The flush that makes the load durable in tables is part of the load.
+    let (t, cpu, io0) = (Instant::now(), process::cpu_time_ns(), io.counts());
+    db.flush().map_err(|e| format!("flush: {e}"))?;
+    report.elapsed_ns += t.elapsed().as_nanos() as u64;
+    report.cpu_ns += process::cpu_time_ns().saturating_sub(cpu);
+    let io1 = io.counts();
+    report.io.read_ops += io1.read_ops - io0.read_ops;
+    report.io.read_bytes += io1.read_bytes - io0.read_bytes;
+    report.io.write_ops += io1.write_ops - io0.write_ops;
+    report.io.write_bytes += io1.write_bytes - io0.write_bytes;
+    report.io.syncs += io1.syncs - io0.syncs;
+    report.io.dir_syncs += io1.dir_syncs - io0.dir_syncs;
+
+    let meta = Meta {
+        key_count: spec.key_count,
+        key_size: spec.key_size as u64,
+        value_size: spec.value_size as u64,
+        seed: spec.seed,
+    };
+    fs::write(
+        meta_path(&dir),
+        serde_json::to_vec(&meta).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write meta: {e}"))?;
+
+    let mut rec = RunRecord::new(Workload::FillRandom, &spec, &report);
+    rec.workload = match order {
+        LoadOrder::Sequential => "load-sequential",
+        LoadOrder::Random => "load-random",
+    }
+    .to_string();
+    rec.dir = dir.display().to_string();
+    out.json(&rec.to_json_line())?;
+    print!("{}", format_table(&[rec]));
+    Ok(())
+}
+
+fn cmd_run(mut a: Args) -> Result<(), Failure> {
+    let workload: Workload = a
+        .positional
+        .first()
+        .ok_or("run needs a workload")?
+        .parse()?;
+    let dir = require_dir(&mut a)?;
+    let meta = read_meta(&dir);
+    let mut spec = dataset(&mut a, meta.as_ref())?;
+    spec.op_count = a.num("ops")?.unwrap_or(1_000_000);
+    spec.scan_len = to_usize(a.num("scan-len")?.unwrap_or(100), "--scan-len")?;
+    let theta = a.float("theta")?.unwrap_or(0.99);
+    spec.distribution = match a.take("dist").as_deref() {
+        None | Some("zipf") => Distribution::Zipf { theta },
+        Some("uniform") => Distribution::Uniform,
+        Some(d) => return Err(format!("--dist: unknown distribution {d:?}")),
+    };
+    let write_ops = a.num("write-ops")?;
+    let readers = a.num("readers")?;
+    let writers = a.num("writers")?;
+    let opts = engine_options(&mut a)?;
+    let mut out = Out::new(a.take("out"))?;
+    a.finish()?;
+
+    let (db, io) = open_db(&dir, opts)?;
+    let dir_str = dir.display().to_string();
+
+    if readers.is_none() && writers.is_none() {
+        let report = run(&db, generate(workload, &spec), &io).map_err(|e| format!("run: {e}"))?;
+        let mut rec = RunRecord::new(workload, &spec, &report);
+        rec.dir = dir_str;
+        out.json(&rec.to_json_line())?;
+        print!("{}", format_table(&[rec]));
+        return Ok(());
+    }
+
+    let threads = Threads {
+        readers: to_usize(readers.unwrap_or(1), "--readers")?,
+        writers: to_usize(writers.unwrap_or(0), "--writers")?,
+    };
+    let (reads, mut writes) = split_ops(generate(workload, &spec));
+    if threads.writers == 0 {
+        writes.clear();
+    } else if writes.is_empty() {
+        writes = generate(Workload::FillRandom, &spec).collect();
+    }
+    if let Some(n) = write_ops {
+        writes.truncate(to_usize(n, "--write-ops")?);
+    }
+    let cpu0 = process::cpu_time_ns();
+    let r = run_threaded(&db, reads, writes, threads, &io).map_err(|e| format!("run: {e}"))?;
+    let cpu_ns = process::cpu_time_ns().saturating_sub(cpu0);
+
+    let rec = threaded_record(workload, &spec, &r, cpu_ns, dir_str);
+    out.json(&rec.to_json_line())?;
+    let line = ScalingLine {
+        kind: "scaling".to_string(),
+        workload: workload.to_string(),
+        readers: r.readers as u64,
+        writers: r.writers as u64,
+        read_ops_per_sec: r.read_ops_per_sec,
+        write_ops_per_sec: r.write_ops_per_sec,
+    };
+    out.json(&serde_json::to_string(&line).map_err(|e| e.to_string())?)?;
+    print!("{}", format_table(&[rec]));
+    Ok(())
+}
+
+/// The threaded run as one record: all ops, the readers' latencies, and
+/// `threads` = readers + writers. `ops_per_sec` counts reads and writes.
+fn threaded_record(
+    workload: Workload,
+    spec: &WorkloadSpec,
+    r: &ThreadedReport,
+    cpu_ns: u64,
+    dir: String,
+) -> RunRecord {
+    let (rc, wc) = (&r.read_counts, &r.write_counts);
+    let counts = OpCounts {
+        ops: rc.ops + wc.ops,
+        reads: rc.reads + wc.reads,
+        read_hits: rc.read_hits + wc.read_hits,
+        writes: rc.writes + wc.writes,
+        scans: rc.scans + wc.scans,
+        scanned_entries: rc.scanned_entries + wc.scanned_entries,
+    };
+    let queries = counts.reads + counts.scans;
+    let report = RunReport {
+        counts,
+        io: r.io,
+        reads_per_query: if queries == 0 {
+            0.0
+        } else {
+            r.io.read_ops as f64 / queries as f64
+        },
+        latency: r.read_latency,
+        elapsed_ns: r.elapsed_ns,
+        cpu_ns,
+    };
+    let mut rec = RunRecord::new(workload, spec, &report);
+    rec.threads = (r.readers + r.writers) as u64;
+    rec.dir = dir;
+    rec
+}
+
+fn cmd_report(a: Args) -> Result<(), Failure> {
+    let mut text = String::new();
+    if a.positional.is_empty() {
+        io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("stdin: {e}"))?;
+    }
+    for f in &a.positional {
+        text.push_str(&fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?);
+        text.push('\n');
+    }
+    a.finish()?;
+    let mut records = Vec::new();
+    let mut scaling: Vec<ScalingLine> = Vec::new();
+    for (n, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        if let Ok(r) = RunRecord::from_json_line(line) {
+            records.push(r);
+        } else if let Ok(s) = serde_json::from_str::<ScalingLine>(line) {
+            scaling.push(s);
+        } else {
+            return Err(format!("line {}: not a gluon-bench record", n + 1));
+        }
+    }
+    print!("{}", format_table(&records));
+    let mut workloads: Vec<&str> = Vec::new();
+    for s in &scaling {
+        if !workloads.contains(&s.workload.as_str()) {
+            workloads.push(&s.workload);
+        }
+    }
+    for w in workloads {
+        let reports: Vec<ThreadedReport> = scaling
+            .iter()
+            .filter(|s| s.workload == w)
+            .map(|s| ThreadedReport {
+                readers: s.readers as usize,
+                writers: s.writers as usize,
+                reader_ops: Vec::new(),
+                writer_ops: Vec::new(),
+                read_counts: OpCounts::default(),
+                write_counts: OpCounts::default(),
+                io: Default::default(),
+                elapsed_ns: 1,
+                read_ops_per_sec: s.read_ops_per_sec,
+                write_ops_per_sec: s.write_ops_per_sec,
+                read_latency: LatencySummary::default(),
+            })
+            .collect();
+        println!("\nreader scaling: {w}");
+        print!("{}", format_scaling(&scaling_rows(&reports)));
+    }
+    Ok(())
+}
+
+fn cmd_profile_fold(a: Args) -> Result<(), Failure> {
+    let file = a.positional.first().ok_or("profile-fold needs a file")?;
+    let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    print!("{}", fold_sample_output(&text)?);
+    Ok(())
+}
+
+fn cmd_profile_report(mut a: Args) -> Result<(), Failure> {
+    let file = a
+        .positional
+        .first()
+        .ok_or("profile-report needs a folded-stacks file")?
+        .clone();
+    let ops = a.num("ops")?.ok_or("--ops is required")?;
+    let interval_ns = a.num("interval-ns")?.unwrap_or(1_000_000);
+    let top = to_usize(a.num("top")?.unwrap_or(5), "--top")?;
+    a.finish()?;
+    let text = fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+    let frames = top_self_frames(&text, top)?;
+    let lw = lock_wait(&text, interval_ns, ops)?;
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "top {top} frames by self time ({} samples):",
+        lw.total_samples
+    );
+    for f in &frames {
+        let _ = writeln!(
+            s,
+            "  {:>6.2}%  {:>8}  {}",
+            f.self_fraction * 100.0,
+            f.self_samples,
+            f.frame
+        );
+    }
+    let _ = writeln!(
+        s,
+        "lock wait per op ({ops} ops, {interval_ns} ns per sample): mutex {:.1} ns ({} samples), rwlock {:.1} ns ({} samples)",
+        lw.mutex_ns_per_op, lw.mutex_samples, lw.rwlock_ns_per_op, lw.rwlock_samples
+    );
+    print!("{s}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let result = (|| -> Result<(), Failure> {
+        let Some(cmd) = argv.first() else {
+            print!("{USAGE}");
+            return Err("no command".to_string());
+        };
+        if matches!(cmd.as_str(), "--help" | "-h" | "help") {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        let args = Args::parse(&argv[1..])?;
+        match cmd.as_str() {
+            "load" => cmd_load(args),
+            "run" => cmd_run(args),
+            "report" => cmd_report(args),
+            "profile-fold" => cmd_profile_fold(args),
+            "profile-report" => cmd_profile_report(args),
+            other => Err(format!("unknown command {other:?}; see --help")),
+        }
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("gluon-bench: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
