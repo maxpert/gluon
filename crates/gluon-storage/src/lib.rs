@@ -8,6 +8,7 @@
 pub mod batch;
 mod block;
 mod coding;
+pub mod db;
 pub mod error;
 mod filter;
 pub mod fs;
@@ -18,6 +19,7 @@ mod table;
 pub mod wal;
 
 pub use batch::WriteBatch;
+pub use db::{Db, Options, Snapshot};
 pub use error::{Error, Result};
 #[doc(hidden)]
 pub use table::testing;
