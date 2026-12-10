@@ -26,35 +26,40 @@
 //! durable in setup, and an unacknowledged state stays a candidate until a
 //! later operation is acknowledged.
 //!
-//! Interpretations of P4 these tests rely on (listed in the slice report for
-//! the maintainer to confirm or overrule):
-//! - Edit record: `u32 len` is the payload length. The checksum is
-//!   `XXH3-64(len as 4 LE bytes ‖ type byte ‖ payload, seed = previous
-//!   checksum)`; the 3 zero bytes are not hashed.
+//! Interpretations of P4 these tests rely on (confirmed by the maintainer
+//! as decisions 1 and 3, and moved to frame v1 by decision 7 of review
+//! round 1):
+//! - Header: `flags` = 0; bytes 0x18..0x20 hold the `u64` LE nonce, which
+//!   comes from `Fs::nonce`; bytes 0x20..0x38 are zero; the header checksum
+//!   covers the nonce.
+//! - Edit record (frame v1, 32 bytes, then the payload): `u32 len` (payload
+//!   bytes), `u8 type = 1`, 3 zero bytes, `u64 index` (the record's ordinal
+//!   in the file; the snapshot is 0), `u64 hcheck = XXH3-64(frame[0x00..0x10],
+//!   seed = nonce)`, `u64 pcheck = XXH3-64(payload, seed = hcheck)`.
 //! - Edit payload: a sequence of `u8 tag` + fields until the payload ends (no
 //!   count). Every number is `u64` LE, `level` is `u8`, and `smallest` and
 //!   `largest` are a canonical LEB128 length followed by the bytes. Tags
 //!   appear in the order the `VersionEdit` builder methods were called.
-//! - Header: `flags` = 0; bytes 0x18..0x38 are zero.
 //! - `CURRENT` is `MANIFEST-{n:016x}\n{h:016x}\n`, where `h` is
 //!   `XXH3-64(b"MANIFEST-{n:016x}\n", SEED_FILE)` in lowercase hex.
 //! - `ManifestWriter::create` performs the whole install: on `Ok`, the new
 //!   manifest is durable and `CURRENT` names it. `append` returns after the
 //!   edit is synced.
-//! - The snapshot record(s) at the start of a new manifest may be encoded in
-//!   any tag order and split over any number of records; only their effect
-//!   is checked.
+//! - A new manifest holds exactly one snapshot record in the pinned tag
+//!   order (decision 3); `writer_golden_bytes` checks the whole file through
+//!   a wrapper `Fs` that fixes the nonce.
 //! - Replaying edits starts from `VersionState::default()`. `RemoveTable`
 //!   removes `number` from `level`; a level is compared as a set of tables.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gluon_storage::Error;
-use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
+use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::key::{MAX_KEY_LEN, MAX_SEQ, Seq};
 use gluon_storage::manifest::{
     ManifestWriter, TableMeta, VersionEdit, VersionState, manifest_path, recover,
@@ -63,8 +68,11 @@ use gluon_storage::manifest::{
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 /// Manifest header length.
 const HDR: usize = 64;
-/// Edit record frame: `u32 len, u8 type, 3 zero bytes, u64 checksum`.
-const FRAME: usize = 16;
+/// Edit record frame v1: `u32 len, u8 type, 3 zero bytes, u64 index,
+/// u64 hcheck, u64 pcheck`.
+const FRAME: usize = 32;
+/// The nonce of hand-built manifests (any value is valid).
+const NONCE: u64 = 0x4e4f_4e43_452d_3031;
 /// `PowerLoss` images per cut index in the exhaustive tests.
 const IMAGES: u64 = 8;
 /// Masks XORed into a byte by the flip tests.
@@ -76,14 +84,6 @@ const MASKS: [u8; 4] = [0x01, 0x10, 0x80, 0xFF];
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
-}
-
-fn xxh3_parts(parts: &[&[u8]], seed: u64) -> u64 {
-    let mut h = xxhash_rust::xxh3::Xxh3::with_seed(seed);
-    for p in parts {
-        h.update(p);
-    }
-    h.digest()
 }
 
 fn put_u64(out: &mut Vec<u8>, v: u64) {
@@ -182,36 +182,43 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
 }
 
 /// A header with arbitrary fields and a correct checksum.
-fn header_raw(magic: &[u8; 8], version: u32, flags: u32, number: u64) -> Vec<u8> {
+fn header_raw(magic: &[u8; 8], version: u32, flags: u32, number: u64, nonce: u64) -> Vec<u8> {
     let mut h = magic.to_vec();
     h.extend_from_slice(&version.to_le_bytes());
     h.extend_from_slice(&flags.to_le_bytes());
     put_u64(&mut h, number);
+    put_u64(&mut h, nonce);
     h.resize(0x38, 0);
     let ck = xxh3(&h, SEED_FILE);
     put_u64(&mut h, ck);
     h
 }
 
-fn header_bytes(number: u64) -> Vec<u8> {
-    header_raw(b"GLUONMAN", 1, 0, number)
+fn header_bytes(number: u64, nonce: u64) -> Vec<u8> {
+    header_raw(b"GLUONMAN", 1, 0, number, nonce)
 }
 
-/// An edit record of type `rtype` chained from `prev`; returns it and its
-/// checksum.
-fn record_raw(rtype: u8, payload: &[u8], prev: u64) -> (Vec<u8>, u64) {
-    let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
-    let ck = xxh3_parts(&[&len, &[rtype], payload], prev);
-    let mut r = len.to_vec();
-    r.push(rtype);
-    r.extend_from_slice(&[0, 0, 0]);
-    put_u64(&mut r, ck);
+/// The 16 hashed frame bytes: `len, type, 3 zero bytes, index`.
+fn frame_head(rtype: u8, index: u64, len: usize) -> Vec<u8> {
+    let mut f = u32::try_from(len).unwrap().to_le_bytes().to_vec();
+    f.push(rtype);
+    f.extend_from_slice(&[0, 0, 0]);
+    put_u64(&mut f, index);
+    f
+}
+
+/// Edit record `index` of type `rtype` in a manifest with `nonce`.
+fn record_raw(rtype: u8, index: u64, payload: &[u8], nonce: u64) -> Vec<u8> {
+    let mut r = frame_head(rtype, index, payload.len());
+    let hcheck = xxh3(&r, nonce);
+    put_u64(&mut r, hcheck);
+    put_u64(&mut r, xxh3(payload, hcheck));
     r.extend_from_slice(payload);
-    (r, ck)
+    r
 }
 
-fn record(payload: &[u8], prev: u64) -> (Vec<u8>, u64) {
-    record_raw(1, payload, prev)
+fn record(index: u64, payload: &[u8], nonce: u64) -> Vec<u8> {
+    record_raw(1, index, payload, nonce)
 }
 
 /// A manifest file and where each record sits in it.
@@ -221,30 +228,34 @@ struct Built {
     recs: Vec<(usize, usize)>,
 }
 
-/// Header `number`, then one record per `(type, payload)`.
+/// Header `number` with nonce [`NONCE`], then one record per `(type,
+/// payload)`.
 fn manifest_raw(number: u64, payloads: &[(u8, Vec<u8>)]) -> Built {
-    manifest_with_header(header_bytes(number), payloads)
+    manifest_with_header(header_bytes(number, NONCE), payloads)
 }
 
-/// `header`, then one record per `(type, payload)`, chained from the
-/// checksum stored in `header`.
+/// `header`, then one record per `(type, payload)`, indexed from 0 and
+/// hashed with the nonce stored in `header`.
 fn manifest_with_header(header: Vec<u8>, payloads: &[(u8, Vec<u8>)]) -> Built {
     let mut bytes = header;
-    let mut prev = get_u64(&bytes, 0x38);
+    let nonce = get_u64(&bytes, 0x18);
     let mut recs = Vec::new();
-    for (rtype, p) in payloads {
-        let (r, ck) = record_raw(*rtype, p, prev);
+    for (i, (rtype, p)) in payloads.iter().enumerate() {
+        let r = record_raw(*rtype, i as u64, p, nonce);
         let start = bytes.len();
         bytes.extend_from_slice(&r);
         recs.push((start, bytes.len()));
-        prev = ck;
     }
     Built { bytes, recs }
 }
 
 fn manifest_bytes(number: u64, edits: &[Vec<Tag>]) -> Built {
+    manifest_bytes_with_nonce(number, NONCE, edits)
+}
+
+fn manifest_bytes_with_nonce(number: u64, nonce: u64, edits: &[Vec<Tag>]) -> Built {
     let payloads: Vec<(u8, Vec<u8>)> = edits.iter().map(|e| (1, payload(e))).collect();
-    manifest_raw(number, &payloads)
+    manifest_with_header(header_bytes(number, nonce), &payloads)
 }
 
 fn current_bytes(number: u64) -> Vec<u8> {
@@ -348,23 +359,27 @@ fn decode_payload(p: &[u8], ctx: &str) -> Vec<Tag> {
 struct Parsed {
     start: usize,
     end: usize,
-    checksum: u64,
+    index: u64,
     payload: Vec<u8>,
     tags: Vec<Tag>,
 }
 
+/// The number and nonce of a header.
+fn header_ids(b: &[u8]) -> (u64, u64) {
+    (get_u64(b, 0x10), get_u64(b, 0x18))
+}
+
 /// Strictly parses a whole manifest: the header must be byte-exact for its
-/// number, every record must be valid, and the file must end on a record
-/// boundary.
+/// number and nonce, every record must be valid with indexes 0, 1, 2, ...,
+/// and the file must end on a record boundary.
 fn parse_manifest(b: &[u8], ctx: &str) -> (u64, Vec<Parsed>) {
     assert!(b.len() >= HDR, "{ctx}: manifest shorter than its header");
-    let number = get_u64(b, 0x10);
+    let (number, nonce) = header_ids(b);
     assert_eq!(
         &b[..HDR],
-        &header_bytes(number)[..],
+        &header_bytes(number, nonce)[..],
         "{ctx}: header is not byte-exact"
     );
-    let mut prev = get_u64(b, 0x38);
     let mut pos = HDR;
     let mut out = Vec::new();
     while pos < b.len() {
@@ -376,23 +391,29 @@ fn parse_manifest(b: &[u8], ctx: &str) -> (u64, Vec<Parsed>) {
             &[0, 0, 0],
             "{ctx}: zero bytes at {pos}"
         );
-        let ck = get_u64(b, pos + 8);
+        let index = get_u64(b, pos + 8);
+        assert_eq!(index, out.len() as u64, "{ctx}: index of record at {pos}");
+        let hcheck = get_u64(b, pos + 0x10);
+        assert_eq!(
+            hcheck,
+            xxh3(&b[pos..pos + 0x10], nonce),
+            "{ctx}: hcheck of record at {pos}"
+        );
         let end = pos + FRAME + len;
         assert!(end <= b.len(), "{ctx}: record at {pos} runs past the end");
         let p = &b[pos + FRAME..end];
         assert_eq!(
-            ck,
-            xxh3_parts(&[&b[pos..pos + 4], &[1], p], prev),
-            "{ctx}: checksum of record at {pos}"
+            get_u64(b, pos + 0x18),
+            xxh3(p, hcheck),
+            "{ctx}: pcheck of record at {pos}"
         );
         out.push(Parsed {
             start: pos,
             end,
-            checksum: ck,
+            index,
             payload: p.to_vec(),
             tags: decode_payload(p, ctx),
         });
-        prev = ck;
         pos = end;
     }
     (number, out)
@@ -915,6 +936,9 @@ fn rand_edit(rng: &mut SimRng, cur: &Model, counter: &mut u64) -> Vec<Tag> {
 // ---------------------------------------------------------------------------
 
 const GOLDEN_NUMBER: u64 = 0x1f;
+/// The nonce of the golden manifest; `writer_golden_bytes` hands it to the
+/// writer through [`FixedNonceFs`].
+const GOLDEN_NONCE: u64 = 0x0123_4567_89ab_cdef;
 
 fn golden_snapshot() -> Model {
     Model::default().applied(&[
@@ -952,18 +976,23 @@ fn golden_final() -> Model {
     m
 }
 
-/// Fingerprints (XXH3-64, seed 0) of the spec encoding of the fixed data.
-const GOLDEN_HEADER_XXH3: u64 = 0x9170_1f09_3f81_4eb2;
+/// Fingerprints (XXH3-64, seed 0) of the spec encoding of the fixed data,
+/// with nonce [`GOLDEN_NONCE`] (frame v1, decision 7).
+const GOLDEN_HEADER_XXH3: u64 = 0xfbb6_4f40_4016_0f14;
 const GOLDEN_CURRENT_XXH3: u64 = 0x6b5e_07e7_3886_9f21;
 const GOLDEN_PAYLOADS_XXH3: u64 = 0x57ae_506a_06db_398d;
-const GOLDEN_FILE_XXH3: u64 = 0xabe5_acf8_1143_7c65;
+const GOLDEN_FILE_XXH3: u64 = 0xf07f_4283_7d41_2705;
 
-/// The golden manifest as the spec encoder writes it: one snapshot edit,
-/// then the golden edits.
+/// The golden manifest as the spec encoder writes it: one snapshot edit in
+/// the pinned tag order (decision 3), then the golden edits.
 fn golden_manifest() -> Built {
+    golden_manifest_with_nonce(GOLDEN_NONCE)
+}
+
+fn golden_manifest_with_nonce(nonce: u64) -> Built {
     let mut edits = vec![golden_snapshot().snapshot_tags()];
     edits.extend(golden_edits());
-    manifest_bytes(GOLDEN_NUMBER, &edits)
+    manifest_bytes_with_nonce(GOLDEN_NUMBER, nonce, &edits)
 }
 
 /// A hand-built manifest for the damage tests: a snapshot and four edits of
@@ -1014,12 +1043,13 @@ fn manifest_path_is_manifest_dash_16_lower_hex() {
 /// it. Passes before the implementation exists.
 #[test]
 fn spec_encoder_golden() {
-    let h = header_bytes(GOLDEN_NUMBER);
+    let h = header_bytes(GOLDEN_NUMBER, GOLDEN_NONCE);
     assert_eq!(h.len(), HDR);
     assert_eq!(&h[..8], b"GLUONMAN");
     assert_eq!(&h[8..16], &[1, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(get_u64(&h, 0x10), GOLDEN_NUMBER);
-    assert!(h[0x18..0x38].iter().all(|&b| b == 0));
+    assert_eq!(&h[0x18..0x20], &GOLDEN_NONCE.to_le_bytes());
+    assert!(h[0x20..0x38].iter().all(|&b| b == 0));
     assert_eq!(get_u64(&h, 0x38), xxh3(&h[..0x38], SEED_FILE));
 
     let c = current_bytes(GOLDEN_NUMBER);
@@ -1042,11 +1072,19 @@ fn spec_encoder_golden() {
     .concat();
     assert_eq!(p, want);
 
-    let (r, ck) = record(b"xyz", 77);
-    assert_eq!(&r[..8], &[3, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(ck, xxh3(&[3, 0, 0, 0, 1, b'x', b'y', b'z'], 77));
-    assert_eq!(get_u64(&r, 8), ck);
-    assert_eq!(&r[16..], b"xyz");
+    let r = record(0x0102, b"xyz", 77);
+    assert_eq!(r.len(), FRAME + 3);
+    let head = [3, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0];
+    assert_eq!(&r[..16], &head);
+    let hcheck = xxh3(&head, 77);
+    assert_eq!(get_u64(&r, 0x10), hcheck);
+    assert_eq!(get_u64(&r, 0x18), xxh3(b"xyz", hcheck));
+    assert_eq!(&r[32..], b"xyz");
+    // The golden file's records are indexed from 0 (the snapshot).
+    let g = golden_manifest();
+    for (i, &(start, _)) in g.recs.iter().enumerate() {
+        assert_eq!(get_u64(&g.bytes, start + 8), i as u64);
+    }
 
     let payloads: Vec<u8> = golden_edits().iter().flat_map(|e| payload(e)).collect();
     let fingerprints = [
@@ -1067,14 +1105,66 @@ fn spec_encoder_golden() {
     );
 }
 
-#[test]
-fn writer_golden_bytes() {
-    let fs = new_fs();
-    let mut w = create(&fs, GOLDEN_NUMBER, &golden_snapshot());
+/// An `Fs` that delegates to a `SimFs` but returns a fixed nonce, so the
+/// writer's bytes can be pinned.
+#[derive(Debug)]
+struct FixedNonceFs {
+    inner: SimFs,
+    nonce: u64,
+}
+
+impl Fs for FixedNonceFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        self.inner.create(path)
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        self.inner.open(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.nonce
+    }
+}
+
+/// Writes the golden manifest through `fs`: the golden snapshot, then the
+/// golden edits.
+fn write_golden(fs: &Arc<dyn Fs>) {
+    let mut w = ManifestWriter::create(fs, dir(), GOLDEN_NUMBER, &golden_snapshot().state())
+        .unwrap_or_else(|e| panic!("create golden manifest: {e}"));
     assert_eq!(w.number(), GOLDEN_NUMBER);
     for e in golden_edits() {
         append(&mut w, &e);
     }
+}
+
+/// The writer's bytes with the nonce fixed through `Fs::nonce`: byte-exact
+/// against the spec encoder, and pinned by fingerprint.
+#[test]
+fn writer_golden_bytes() {
+    let fs = new_fs();
+    write_golden(
+        &(Arc::new(FixedNonceFs {
+            inner: fs.clone(),
+            nonce: GOLDEN_NONCE,
+        }) as Arc<dyn Fs>),
+    );
 
     let cur = fs.read_all(&current_path()).unwrap();
     assert_eq!(cur, current_bytes(GOLDEN_NUMBER), "CURRENT bytes");
@@ -1086,8 +1176,13 @@ fn writer_golden_bytes() {
 
     let file = fs.read_all(&spec_manifest_path(GOLDEN_NUMBER)).unwrap();
     assert_eq!(
+        header_ids(&file),
+        (GOLDEN_NUMBER, GOLDEN_NONCE),
+        "header number and nonce (the nonce must come from Fs::nonce)"
+    );
+    assert_eq!(
         &file[..HDR],
-        &header_bytes(GOLDEN_NUMBER)[..],
+        &header_bytes(GOLDEN_NUMBER, GOLDEN_NONCE)[..],
         "header bytes"
     );
     assert_eq!(xxh3(&file[..HDR], 0), GOLDEN_HEADER_XXH3);
@@ -1095,28 +1190,64 @@ fn writer_golden_bytes() {
     let (number, recs) = parse_manifest(&file, "writer output");
     assert_eq!(number, GOLDEN_NUMBER);
     let edits = golden_edits();
-    assert!(
-        recs.len() > edits.len(),
-        "expected snapshot record(s) and {} edits, found {} records",
-        edits.len(),
-        recs.len()
+    assert_eq!(
+        recs.len(),
+        1 + edits.len(),
+        "expected one snapshot record and {} edits",
+        edits.len()
     );
-    let split = recs.len() - edits.len();
     let mut snap = Model::default();
-    for r in &recs[..split] {
-        snap.apply(&r.tags);
-    }
-    assert_eq!(snap, golden_snapshot(), "snapshot records");
+    snap.apply(&recs[0].tags);
+    assert_eq!(snap, golden_snapshot(), "snapshot record");
+    assert_eq!(
+        recs[0].tags,
+        golden_snapshot().snapshot_tags(),
+        "snapshot tag order"
+    );
 
-    let mut prev = recs[split - 1].checksum;
     let mut payloads = Vec::new();
-    for (r, e) in recs[split..].iter().zip(&edits) {
-        let (want, ck) = record(&payload(e), prev);
+    for (r, e) in recs[1..].iter().zip(&edits) {
+        let want = record(r.index, &payload(e), GOLDEN_NONCE);
         assert_eq!(&file[r.start..r.end], &want[..], "edit {e:?}");
         payloads.extend_from_slice(&r.payload);
-        prev = ck;
     }
     assert_eq!(xxh3(&payloads, 0), GOLDEN_PAYLOADS_XXH3);
+
+    assert!(
+        file == golden_manifest().bytes,
+        "writer output differs from the spec encoding of the golden data"
+    );
+    assert_eq!(xxh3(&file, 0), GOLDEN_FILE_XXH3, "writer file fingerprint");
+    check_state(
+        &recover_ok(&fs, "writer golden"),
+        &golden_final(),
+        "writer golden",
+    );
+}
+
+/// Under a plain `SimFs` the nonce comes from its deterministic sequence:
+/// the writer's bytes are the spec encoding under the nonce in the header,
+/// and identical on two fresh file systems.
+#[test]
+fn writer_bytes_under_simfs_nonce_are_deterministic() {
+    let run = || {
+        let fs = new_fs();
+        write_golden(&dynfs(&fs));
+        fs.read_all(&spec_manifest_path(GOLDEN_NUMBER)).unwrap()
+    };
+    let a = run();
+    let (number, nonce) = header_ids(&a);
+    assert_eq!(number, GOLDEN_NUMBER);
+    assert!(
+        a == golden_manifest_with_nonce(nonce).bytes,
+        "writer output differs from the spec encoding under its own nonce {nonce:#018x}"
+    );
+    let b = run();
+    assert!(
+        a == b,
+        "two fresh SimFs runs wrote different manifests (nonces {nonce:#018x} and {:#018x})",
+        header_ids(&b).1
+    );
 }
 
 #[test]
@@ -1292,8 +1423,8 @@ fn random_edits_match_model() {
     });
 }
 
-/// Reader differential: random manifests from the spec encoder recover to
-/// the model.
+/// Reader differential: random manifests from the spec encoder, with random
+/// nonces, recover to the model.
 #[test]
 fn reader_matches_model_on_spec_built_manifests() {
     for_each_seed("reader_matches_model_on_spec_built_manifests", |seed| {
@@ -1308,7 +1439,9 @@ fn reader_matches_model_on_spec_built_manifests() {
             edits.push(e);
         }
         let number = alloc(&mut counter);
-        let m = manifest_bytes(number, &edits);
+        // Any nonce is valid, including 0 and u64::MAX.
+        let nonce = rand_u64(&mut rng);
+        let m = manifest_bytes_with_nonce(number, nonce, &edits);
         let fs = build_store(number, &m.bytes);
         check_state(&recover_ok(&fs, "spec-built"), &model, "spec-built");
     });
@@ -1743,13 +1876,13 @@ fn header_with_valid_checksum_but_bad_fields_is_corruption() {
         (1, payload(&[LogNumber(10)])),
     ];
     let cases: [(&str, Vec<u8>); 3] = [
-        ("magic", header_raw(b"GLUONMAX", 1, 0, 9)),
-        ("version 0", header_raw(b"GLUONMAN", 0, 0, 9)),
-        ("version 2", header_raw(b"GLUONMAN", 2, 0, 9)),
+        ("magic", header_raw(b"GLUONMAX", 1, 0, 9, NONCE)),
+        ("version 0", header_raw(b"GLUONMAN", 0, 0, 9, NONCE)),
+        ("version 2", header_raw(b"GLUONMAN", 2, 0, 9, NONCE)),
     ];
     for (what, h) in cases {
-        // Records chained from this header's own checksum, so only the
-        // header field is wrong.
+        // Records hashed with this header's own nonce, so only the header
+        // field is wrong.
         let m = manifest_with_header(h.clone(), &payloads);
         expect_corruption_untouched(&build_store(9, &m.bytes), &format!("header {what}"));
         expect_corruption_untouched(&build_store(9, &h), &format!("header-only {what}"));
