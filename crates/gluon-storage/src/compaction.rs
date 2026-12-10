@@ -1,0 +1,253 @@
+//! Leveled compaction (slice 005, m0-plan §P5): what to compact, and the
+//! merge that writes the outputs.
+//!
+//! This module picks inputs and writes output tables; it touches no
+//! manifest and deletes nothing. The engine (`db.rs`) commits the result:
+//! it syncs the directory, appends one manifest edit that adds the outputs
+//! and removes the inputs, installs the new version, and only then deletes
+//! the inputs.
+//!
+//! # Picking
+//!
+//! - L0 → L1 when L0 holds `l0_compaction_trigger` tables (or on
+//!   `Db::compact` whenever L0 is non-empty). Every L0 table is an input:
+//!   L0 tables overlap, and an older one left behind could hold a version
+//!   that a newer one being pushed down shadows.
+//! - Ln → Ln+1 (n ≥ 1) when level n's bytes exceed
+//!   `level_base_bytes × level_multiplier^(n-1)`. One table of level n is
+//!   picked round-robin by key (a per-level pointer), plus every table of
+//!   level n+1 that overlaps the inputs' key range.
+//! - The deepest level, [`MAX_LEVELS`]` - 1`, is never compacted further.
+//!
+//! # Dropping
+//!
+//! The merge sees each user key's versions newest first. With `oldest` the
+//! oldest seq any reader can still read at (the oldest live snapshot, or
+//! the last seq if there is none):
+//! - every version above `oldest` is kept;
+//! - of the versions at or below `oldest`, the newest is kept and the rest
+//!   are shadowed for every reader, so they are dropped;
+//! - that newest one is dropped too if it is a tombstone and no level below
+//!   the output holds data (`bottom`): nothing older remains for it to hide.
+//!
+//! # Outputs
+//!
+//! An output is cut once its estimated size reaches `table_bytes`, and only
+//! between two user keys, so one key's versions never span two outputs of a
+//! level (E-B4). Outputs of one compaction are therefore sorted and
+//! non-overlapping.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::db::{TableHandle, Version, alloc_number};
+use crate::error::Result;
+use crate::fs::Fs;
+use crate::iter::{MergingIter, Source};
+use crate::key::{Kind, Seq};
+use crate::table::{TableBuilder, TableMeta, TableOptions, table_path};
+
+/// Levels L0 to L(MAX_LEVELS - 1). Level numbers are a `u8` in the
+/// manifest; this bound also guarantees that triggered compaction ends
+/// whatever the level sizes are.
+pub(crate) const MAX_LEVELS: usize = 32;
+
+/// Per-entry bytes added to key and value lengths when estimating an
+/// output's size: the seq, the block's per-entry columns and index share.
+const ENTRY_OVERHEAD: u64 = 16;
+
+/// The inputs of one compaction: tables of `level` and of `level + 1`.
+#[derive(Debug, Clone)]
+pub(crate) struct Pick {
+    /// The level the upper inputs come from; outputs go to `level + 1`.
+    pub level: usize,
+    /// Inputs from `level`, newest first for L0.
+    pub upper: Vec<Arc<TableHandle>>,
+    /// Inputs from `level + 1` that overlap the upper inputs, sorted.
+    pub lower: Vec<Arc<TableHandle>>,
+}
+
+impl Pick {
+    /// The output level.
+    pub(crate) fn output_level(&self) -> usize {
+        self.level + 1
+    }
+}
+
+/// Bytes level `level` (≥ 1) may hold before it is compacted:
+/// `base × multiplier^(level - 1)`, saturating.
+pub(crate) fn level_target(base: u64, multiplier: u64, level: usize) -> u64 {
+    let mut t = base;
+    for _ in 1..level {
+        t = t.saturating_mul(multiplier);
+    }
+    t
+}
+
+/// Total file bytes of a level.
+pub(crate) fn level_bytes(tables: &[Arc<TableHandle>]) -> u64 {
+    tables
+        .iter()
+        .fold(0u64, |acc, t| acc.saturating_add(t.meta.size))
+}
+
+/// Tables of `level` (sorted, non-overlapping) whose key range intersects
+/// `[smallest, largest]`.
+fn overlapping(
+    level: &[Arc<TableHandle>],
+    smallest: &[u8],
+    largest: &[u8],
+) -> Vec<Arc<TableHandle>> {
+    level
+        .iter()
+        .filter(|t| t.meta.largest.as_slice() >= smallest && t.meta.smallest.as_slice() <= largest)
+        .cloned()
+        .collect()
+}
+
+/// The key range covered by `tables`, which must not be empty.
+fn key_range(tables: &[Arc<TableHandle>]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let smallest = tables.iter().map(|t| &t.meta.smallest).min()?;
+    let largest = tables.iter().map(|t| &t.meta.largest).max()?;
+    Some((smallest.clone(), largest.clone()))
+}
+
+/// Every L0 table, and the L1 tables they overlap; `None` if L0 is empty.
+pub(crate) fn pick_l0(v: &Version) -> Option<Pick> {
+    let upper = v.levels.first()?.clone();
+    let (lo, hi) = key_range(&upper)?;
+    let lower = v
+        .levels
+        .get(1)
+        .map(|l| overlapping(l, &lo, &hi))
+        .unwrap_or_default();
+    Some(Pick {
+        level: 0,
+        upper,
+        lower,
+    })
+}
+
+/// The compaction a trigger asks for, if any: L0 by count first, then the
+/// shallowest level over its target size. `pointers[n]` is the largest key
+/// of the last table compacted out of level n; the next pick at that level
+/// is the first table after it, wrapping around.
+pub(crate) fn pick_triggered(
+    v: &Version,
+    l0_trigger: usize,
+    base: u64,
+    multiplier: u64,
+    pointers: &[Vec<u8>],
+) -> Option<Pick> {
+    if v.levels.first().is_some_and(|l0| l0.len() >= l0_trigger) {
+        return pick_l0(v);
+    }
+    for level in 1..v.levels.len().min(MAX_LEVELS - 1) {
+        let tables = &v.levels[level];
+        if tables.is_empty() || level_bytes(tables) <= level_target(base, multiplier, level) {
+            continue;
+        }
+        let i = match pointers.get(level) {
+            Some(p) => tables
+                .iter()
+                .position(|t| t.meta.smallest.as_slice() > p.as_slice())
+                .unwrap_or(0),
+            None => 0,
+        };
+        let upper = vec![Arc::clone(&tables[i])];
+        let lower = v
+            .levels
+            .get(level + 1)
+            .map(|l| overlapping(l, &tables[i].meta.smallest, &tables[i].meta.largest))
+            .unwrap_or_default();
+        return Some(Pick {
+            level,
+            upper,
+            lower,
+        });
+    }
+    None
+}
+
+/// What a compaction's merge needs besides its inputs.
+#[derive(Debug)]
+pub(crate) struct Job<'a> {
+    pub fs: &'a Arc<dyn Fs>,
+    pub dir: &'a Path,
+    pub table_opts: TableOptions,
+    /// Cut outputs once they reach about this many bytes.
+    pub table_bytes: u64,
+    /// The oldest seq a reader can read at.
+    pub oldest: Seq,
+    /// No level below the output holds data, so tombstones at or below
+    /// `oldest` hide nothing and are dropped.
+    pub bottom: bool,
+}
+
+/// Merges the inputs of `pick` and writes the outputs, each synced (the
+/// directory is not). Output numbers come from `next_file`. Returns the
+/// outputs' metadata in key order; empty if every entry was dropped.
+///
+/// On `Err` some outputs may exist on disk; no manifest references them,
+/// so the next open deletes them.
+pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &mut u64) -> Result<Vec<TableMeta>> {
+    let mut sources: Vec<Source> = pick
+        .upper
+        .iter()
+        .map(|t| Source::Table(t.table.iter()))
+        .collect();
+    if !pick.lower.is_empty() {
+        sources.push(Source::level(pick.lower.clone()));
+    }
+    let mut it = MergingIter::new(sources, None)?;
+
+    let mut outputs = Vec::new();
+    // The output being written and its estimated size.
+    let mut out: Option<(TableBuilder, u64)> = None;
+    let mut cur_key: Option<Vec<u8>> = None;
+    // Whether the current key's newest version at or below `oldest` has
+    // been seen.
+    let mut seen_old = false;
+    while let Some(e) = it.next()? {
+        if cur_key.as_deref() != Some(e.key.as_slice()) {
+            // A user-key boundary: the only place an output may be cut.
+            if out
+                .as_ref()
+                .is_some_and(|(_, size)| *size >= job.table_bytes)
+                && let Some((b, _)) = out.take()
+            {
+                outputs.push(b.finish()?);
+            }
+            cur_key = Some(e.key.clone());
+            seen_old = false;
+        }
+        let keep = if e.seq > job.oldest {
+            true
+        } else if !seen_old {
+            seen_old = true;
+            !(e.kind == Kind::Tombstone && job.bottom)
+        } else {
+            false
+        };
+        if !keep {
+            continue;
+        }
+        let (b, size) = match out.as_mut() {
+            Some(o) => o,
+            None => {
+                let n = alloc_number(next_file)?;
+                let b = TableBuilder::new(job.fs, &table_path(job.dir, n), n, job.table_opts)?;
+                out.insert((b, 0))
+            }
+        };
+        b.add(&e.key, e.seq, e.kind, &e.value)?;
+        *size = size
+            .saturating_add(e.key.len() as u64)
+            .saturating_add(e.value.len() as u64)
+            .saturating_add(ENTRY_OVERHEAD);
+    }
+    if let Some((b, _)) = out {
+        outputs.push(b.finish()?);
+    }
+    Ok(outputs)
+}

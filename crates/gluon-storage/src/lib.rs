@@ -8,10 +8,12 @@
 pub mod batch;
 mod block;
 mod coding;
+mod compaction;
 pub mod db;
 pub mod error;
 mod filter;
 pub mod fs;
+mod iter;
 pub mod key;
 #[doc(hidden)]
 pub mod manifest;

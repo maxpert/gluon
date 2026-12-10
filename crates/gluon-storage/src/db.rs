@@ -1,16 +1,68 @@
 //! The engine: open, write, read, flush and compact one store
 //! (`the design notes` §P5, slice 005).
 //!
-//! RED STUB: the public surface only, written with slice 005's tests. Every
-//! body is `todo!()`; the implementer replaces this file.
+//! # Store layout
+//!
+//! ```text
+//! <dir>/CURRENT             names the manifest (manifest.rs)
+//! <dir>/MANIFEST-{n:016x}   the manifest (manifest.rs)
+//! <dir>/{n:016x}.gtb        tables (table.rs)
+//! <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
+//! ```
+//!
+//! Every number comes from one `next_file` counter.
+//!
+//! # Concurrency
+//!
+//! Writes, flushes and compactions run inline under one writer mutex, so
+//! seqs are assigned and published in order. Readers never take it: they
+//! pin the current [`SuperVersion`] (memtable, sealed memtables, version)
+//! and the visible seq together, under a short lock, and read through the
+//! pinned `Arc`s. A table a compaction removed stays readable through its
+//! handle until the last reader drops it.
+//!
+//! # Durability orderings
+//!
+//! - Write: the WAL append, and its sync if asked, come before the memtable
+//!   insert and the publish. A failed append or sync poisons the store and
+//!   the write is never published.
+//! - Flush: roll the WAL to segment R (syncing the old one), seal the
+//!   memtable, build and sync the table, sync the directory, append and sync
+//!   the manifest edit, and only then delete the WAL segments below R.
+//! - Compaction: outputs synced, directory synced, one manifest edit that
+//!   adds the outputs and removes the inputs synced, and only then the
+//!   inputs deleted.
+//! - Open: see [`Db::open`].
+//!
+//! Any I/O error on the write, flush or compaction path poisons the store:
+//! every later write, flush, compaction or `sync_wal` returns
+//! [`Error::Poisoned`]. Reads keep working.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::batch::WriteBatch;
-use crate::error::Result;
+use crate::batch::{BatchIter, BatchOp, WriteBatch};
+use crate::compaction::{self, Job, MAX_LEVELS, Pick};
+use crate::error::{Error, Result};
 use crate::fs::Fs;
-use crate::key::Seq;
+use crate::iter::{self, Source};
+use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
+use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
+use crate::memtable::Memtable;
+use crate::table::{self, BlockHandle, Table, TableBuilder, TableOptions, table_path};
+use crate::wal::{self, WalWriter};
+
+const CURRENT: &str = "CURRENT";
+const CURRENT_TMP: &str = "CURRENT.tmp";
+const WAL_DIR: &str = "wal";
+
+/// Bound on the compactions one call runs back to back. Triggered
+/// compaction ends on its own (levels are bounded and each step moves data
+/// down); this only guards against a hang if that reasoning were wrong.
+const MAX_COMPACTIONS_PER_CALL: usize = 1024;
 
 /// Engine options (m0-plan §P5).
 #[derive(Debug, Clone)]
@@ -33,94 +85,1065 @@ pub struct Options {
     pub sync_writes: bool,
 }
 
-/// An open store. `Send + Sync`.
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            memtable_bytes: 64 << 20,
+            wal_segment_bytes: 64 << 20,
+            block_bytes: 4096,
+            table_bytes: 64 << 20,
+            l0_compaction_trigger: 4,
+            level_base_bytes: 256 << 20,
+            level_multiplier: 10,
+            sync_writes: false,
+        }
+    }
+}
+
+impl Options {
+    fn check(&self) -> Result<()> {
+        if self.l0_compaction_trigger == 0 {
+            return Err(Error::InvalidArgument(
+                "l0_compaction_trigger must be at least 1".into(),
+            ));
+        }
+        if self.level_multiplier == 0 {
+            return Err(Error::InvalidArgument(
+                "level_multiplier must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Versions
+
+/// An open table and what the manifest records about it.
 #[derive(Debug)]
-pub struct Db {
-    _todo: (),
+pub(crate) struct TableHandle {
+    pub meta: TableMeta,
+    pub table: Arc<Table>,
+}
+
+/// The tables of the store, per level: L0 newest first, L1+ sorted by key
+/// and non-overlapping.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Version {
+    pub levels: Vec<Vec<Arc<TableHandle>>>,
+}
+
+impl Version {
+    /// The manifest's view of this version, for a snapshot record.
+    fn metas(&self) -> Vec<Vec<TableMeta>> {
+        self.levels
+            .iter()
+            .map(|l| l.iter().map(|t| t.meta.clone()).collect())
+            .collect()
+    }
+
+    /// Whether no level below `level` holds a table.
+    fn is_bottom(&self, level: usize) -> bool {
+        self.levels.iter().skip(level + 1).all(Vec::is_empty)
+    }
+}
+
+/// What a read pins: the memtable, the sealed memtables (newest first) and
+/// the version.
+#[derive(Debug)]
+pub(crate) struct SuperVersion {
+    mem: Arc<Memtable>,
+    imms: Vec<Arc<Memtable>>,
+    version: Arc<Version>,
+}
+
+/// The current super version and the visible seq, read together.
+#[derive(Debug)]
+struct Current {
+    sv: Arc<SuperVersion>,
+    visible: Seq,
+}
+
+/// Live snapshots: seq → count.
+#[derive(Debug, Default)]
+struct Snapshots {
+    live: Mutex<BTreeMap<Seq, usize>>,
+}
+
+impl Snapshots {
+    fn add(&self, seq: Seq) {
+        *lock(&self.live).entry(seq).or_insert(0) += 1;
+    }
+
+    fn release(&self, seq: Seq) {
+        let mut live = lock(&self.live);
+        if let Some(n) = live.get_mut(&seq) {
+            *n -= 1;
+            if *n == 0 {
+                live.remove(&seq);
+            }
+        }
+    }
+
+    fn oldest(&self) -> Option<Seq> {
+        lock(&self.live).keys().next().copied()
+    }
 }
 
 /// A consistent read view: every write published before it, none after.
-#[derive(Debug)]
+/// Versions it can see are kept by compaction until it is dropped.
 pub struct Snapshot {
-    _todo: (),
+    seq: Seq,
+    list: Arc<Snapshots>,
+}
+
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snapshot").field("seq", &self.seq).finish()
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        self.list.release(self.seq);
+    }
+}
+
+/// State only the writer touches, under the writer mutex.
+#[derive(Debug)]
+struct Writer {
+    wal: WalWriter,
+    manifest: ManifestWriter,
+    next_file: u64,
+    /// The last seq assigned (and published).
+    last_seq: Seq,
+    /// Live WAL segments, ascending: the recovered chain, then every
+    /// segment this session created.
+    wal_segments: Vec<u64>,
+    /// Per level, the largest key of the last table compacted out of it.
+    compact_pointers: Vec<Vec<u8>>,
+    poisoned: bool,
+}
+
+impl Writer {
+    fn check(&self) -> Result<()> {
+        if self.poisoned {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Poisons the store on any error. Callers check their arguments
+    /// before the first fallible step, so an error here comes from I/O or
+    /// from state that may now be half changed (a rolled WAL, a sealed
+    /// memtable), and nothing may build on it.
+    fn guard<T>(&mut self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.poisoned = true;
+        }
+        r
+    }
+}
+
+/// Takes the next number from the store's file-number counter.
+pub(crate) fn alloc_number(next_file: &mut u64) -> Result<u64> {
+    let n = *next_file;
+    *next_file = n
+        .checked_add(1)
+        .ok_or_else(|| Error::corruption("file number counter overflow"))?;
+    Ok(n)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An open store. `Send + Sync`.
+pub struct Db {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    opts: Options,
+    table_opts: TableOptions,
+    writer: Mutex<Writer>,
+    current: Mutex<Current>,
+    snapshots: Arc<Snapshots>,
+}
+
+impl fmt::Debug for Db {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Db")
+            .field("dir", &self.dir)
+            .field("opts", &self.opts)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File names
+
+/// Exactly 16 lowercase hex digits.
+fn parse_hex16(s: &str) -> Option<u64> {
+    if s.len() != 16 || !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
+}
+
+fn parse_suffixed(name: &str, suffix: &str) -> Option<u64> {
+    parse_hex16(name.strip_suffix(suffix)?)
+}
+
+fn parse_table_name(name: &str) -> Option<u64> {
+    parse_suffixed(name, ".gtb")
+}
+
+fn parse_manifest_name(name: &str) -> Option<u64> {
+    parse_hex16(name.strip_prefix("MANIFEST-")?)
+}
+
+fn parse_log_name(name: &str) -> Option<u64> {
+    parse_suffixed(name, ".log")
+}
+
+fn parse_seal_name(name: &str) -> Option<u64> {
+    parse_suffixed(name, ".seal")
+}
+
+/// The number in any store file name (`*.gtb`, `MANIFEST-*` in the store
+/// directory; `*.log`, `*.seal` in `wal/`).
+fn top_number(name: &str) -> Option<u64> {
+    parse_table_name(name).or_else(|| parse_manifest_name(name))
+}
+
+fn wal_number(name: &str) -> Option<u64> {
+    parse_log_name(name).or_else(|| parse_seal_name(name))
+}
+
+/// The directory holding `dir`'s entry.
+fn parent_dir(dir: &Path) -> PathBuf {
+    match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => dir.to_path_buf(),
+    }
+}
+
+/// A file the version references that cannot be opened is corruption; any
+/// other failure is passed on.
+fn missing_is_corruption(e: Error, what: &Path) -> Error {
+    match e {
+        Error::Io(io) if io.kind() == io::ErrorKind::NotFound => {
+            Error::corruption(format!("missing {}", what.display()))
+        }
+        e => e,
+    }
+}
+
+/// The manifest's record of a table the builder just finished.
+fn manifest_meta(m: table::TableMeta) -> TableMeta {
+    TableMeta {
+        number: m.number,
+        size: m.size,
+        smallest: m.smallest,
+        largest: m.largest,
+        min_seq: m.min_seq,
+        max_seq: m.max_seq,
+        entries: m.entries,
+    }
+}
+
+/// Checks the shape of a recovered version: key ranges are ordered within
+/// each table, and L1+ tables are sorted and do not overlap.
+fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
+    for (l, tables) in levels.iter().enumerate() {
+        for t in tables {
+            if t.smallest > t.largest {
+                return Err(Error::corruption(format!(
+                    "table {} at L{l}: smallest key above largest",
+                    t.number
+                )));
+            }
+        }
+        if l == 0 {
+            continue;
+        }
+        for w in tables.windows(2) {
+            if w[0].largest >= w[1].smallest {
+                return Err(Error::corruption(format!(
+                    "tables {} and {} overlap at L{l}",
+                    w[0].number, w[1].number
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Db {
     /// Opens (or creates) the store in `dir`.
-    pub fn open(_fs: Arc<dyn Fs>, _dir: &Path, _opts: Options) -> Result<Db> {
-        todo!("slice 005: Db::open")
+    ///
+    /// 1. Creates `dir` and `dir/wal`, and syncs `dir`'s parent, `dir` and
+    ///    `dir/wal`.
+    /// 2. Recovers the manifest. With no `CURRENT`, a directory holding a
+    ///    table is `Corruption` (nothing is deleted); otherwise the store is
+    ///    new: the leftovers of a first open that never completed
+    ///    (`MANIFEST-*`, `CURRENT.tmp`, `wal/*.log`, `wal/*.seal`) are
+    ///    deleted and the directories synced.
+    /// 3. Opens every table of the version, verifying its footer.
+    /// 4. Recovers the WAL from the manifest's `log_number` and replays it
+    ///    into a new memtable at the records' seqs.
+    /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.
+    /// 6. Seals the WAL tail as recovery read it.
+    /// 7. Creates WAL segment N continuing the tail.
+    /// 8. Installs manifest M with a snapshot of the version, the recovered
+    ///    `log_number` and `next_file` above every number in use or present.
+    /// 9. Deletes unreferenced tables, WAL segments off the chain, stray
+    ///    seals, old manifests and `CURRENT.tmp`, then syncs the
+    ///    directories.
+    ///
+    /// Any failure before step 9 deletes nothing of the old store.
+    pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
+        opts.check()?;
+        let dir = dir.to_path_buf();
+        let wal_dir = dir.join(WAL_DIR);
+
+        // 1. The directories, durably (slice 001 decision 13b).
+        fs.create_dir_all(&dir)?;
+        fs.create_dir_all(&wal_dir)?;
+        fs.sync_dir(&parent_dir(&dir))?;
+        fs.sync_dir(&dir)?;
+        fs.sync_dir(&wal_dir)?;
+
+        let top = fs.list(&dir)?;
+        let wal_names = fs.list(&wal_dir)?;
+        // The largest number of any store file present.
+        let present_max = top
+            .iter()
+            .filter_map(|n| top_number(n))
+            .chain(wal_names.iter().filter_map(|n| wal_number(n)))
+            .max();
+
+        // 2. The manifest, or a new store (reading 7).
+        let state = if top.iter().any(|n| n == CURRENT) {
+            manifest::recover(&fs, &dir)?
+        } else {
+            if let Some(t) = top.iter().find(|n| parse_table_name(n).is_some()) {
+                return Err(Error::corruption(format!(
+                    "{}: no CURRENT, but table {t} exists",
+                    dir.display()
+                )));
+            }
+            // A first open that never completed acknowledged nothing.
+            let mut removed_top = false;
+            for name in &top {
+                if parse_manifest_name(name).is_some() || name == CURRENT_TMP {
+                    fs.remove(&dir.join(name))?;
+                    removed_top = true;
+                }
+            }
+            let mut removed_wal = false;
+            for name in &wal_names {
+                if wal_number(name).is_some() {
+                    fs.remove(&wal_dir.join(name))?;
+                    removed_wal = true;
+                }
+            }
+            if removed_top {
+                fs.sync_dir(&dir)?;
+            }
+            if removed_wal {
+                fs.sync_dir(&wal_dir)?;
+            }
+            VersionState::default()
+        };
+        check_version(&state.levels)?;
+
+        // 3. Every table of the version.
+        let mut version = Version::default();
+        for (l, metas) in state.levels.iter().enumerate() {
+            if l >= MAX_LEVELS && !metas.is_empty() {
+                return Err(Error::corruption(format!(
+                    "table at L{l}, below the deepest level L{}",
+                    MAX_LEVELS - 1
+                )));
+            }
+            let mut level = Vec::with_capacity(metas.len());
+            for m in metas {
+                let path = table_path(&dir, m.number);
+                let table = Table::open(&fs, &path, m.number)
+                    .map_err(|e| missing_is_corruption(e, &path))?;
+                level.push(Arc::new(TableHandle {
+                    meta: m.clone(),
+                    table,
+                }));
+            }
+            version.levels.push(level);
+        }
+
+        // 4. The WAL from the floor, replayed.
+        let floor = state.log_number;
+        let rec = wal::recover(&fs, &dir, floor)?;
+        if rec.tail.is_none() && floor > 0 {
+            return Err(Error::corruption(format!(
+                "WAL floor segment {floor} is missing"
+            )));
+        }
+        let mem = Memtable::new();
+        for (seq, body) in &rec.records {
+            for (i, op) in BatchIter::new(body)?.enumerate() {
+                let op = op?;
+                mem.insert(op.key, seq + i as u64, op.kind, op.value);
+            }
+        }
+
+        // 5. The seq counter. A WAL tail continues from the manifest's
+        //    last_seq at least (a flush records LastSeq(s) only after the
+        //    segment starting at s + 1 exists), so the new segment below
+        //    can continue it.
+        if rec.tail.is_some() && rec.max_seq < state.last_seq {
+            return Err(Error::corruption(format!(
+                "WAL ends at seq {}, below the manifest's last seq {}",
+                rec.max_seq, state.last_seq
+            )));
+        }
+        let last_seq = state.last_seq.max(rec.max_seq);
+        if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
+            return Err(Error::corruption(format!(
+                "table {} holds seq {}, above the last seq {last_seq}",
+                t.number, t.max_seq
+            )));
+        }
+
+        // next_file: above every number recorded, referenced or present
+        // (slice 004 ruling on decision 5).
+        let referenced = state
+            .levels
+            .iter()
+            .flatten()
+            .map(|t| t.number)
+            .chain(rec.chain.iter().copied())
+            .chain(rec.garbage.iter().copied())
+            .chain(present_max)
+            .max();
+        let mut next_file = state.next_file.max(1);
+        if let Some(n) = referenced {
+            let above = n
+                .checked_add(1)
+                .ok_or_else(|| Error::corruption("file number counter overflow"))?;
+            next_file = next_file.max(above);
+        }
+
+        // 6. Seal the tail exactly as recovery read it (decision 16).
+        let (prev, prev_end) = match rec.tail {
+            Some(tail) => (tail.0, wal::seal_recovered(&fs, &dir, tail)?),
+            None => (0, 0),
+        };
+
+        // 7. A new segment continuing the tail.
+        let n = alloc_number(&mut next_file)?;
+        let wal = WalWriter::create(&fs, &dir, n, prev, prev_end, last_seq + 1)?;
+
+        // 8. A new manifest. The replayed data is still only in the WAL, so
+        //    log_number stays the recovered floor.
+        let m = alloc_number(&mut next_file)?;
+        let snapshot = VersionState {
+            levels: version.metas(),
+            log_number: floor,
+            next_file,
+            last_seq,
+        };
+        let manifest = ManifestWriter::create(&fs, &dir, m, &snapshot)?;
+
+        // 9. Garbage, now that the new manifest is installed.
+        let mut wal_segments = rec.chain.clone();
+        wal_segments.push(n);
+        let live_tables: Vec<u64> = version
+            .levels
+            .iter()
+            .flatten()
+            .map(|t| t.meta.number)
+            .collect();
+        let mut removed_top = false;
+        for name in fs.list(&dir)? {
+            let dead = if let Some(t) = parse_table_name(&name) {
+                t < next_file && !live_tables.contains(&t)
+            } else if let Some(x) = parse_manifest_name(&name) {
+                x != m
+            } else {
+                name == CURRENT_TMP
+            };
+            if dead {
+                fs.remove(&dir.join(&name))?;
+                removed_top = true;
+            }
+        }
+        let mut removed_wal = false;
+        for name in fs.list(&wal_dir)? {
+            let dead = if let Some(s) = parse_log_name(&name) {
+                s < next_file && !wal_segments.contains(&s)
+            } else {
+                parse_seal_name(&name).is_some()
+            };
+            if dead {
+                fs.remove(&wal_dir.join(&name))?;
+                removed_wal = true;
+            }
+        }
+        if removed_top {
+            fs.sync_dir(&dir)?;
+        }
+        if removed_wal {
+            fs.sync_dir(&wal_dir)?;
+        }
+
+        let table_opts = TableOptions {
+            block_bytes: opts.block_bytes,
+            ..TableOptions::default()
+        };
+        let sv = SuperVersion {
+            mem: Arc::new(mem),
+            imms: Vec::new(),
+            version: Arc::new(version),
+        };
+        Ok(Db {
+            fs,
+            dir,
+            opts,
+            table_opts,
+            writer: Mutex::new(Writer {
+                wal,
+                manifest,
+                next_file,
+                last_seq,
+                wal_segments,
+                compact_pointers: Vec::new(),
+                poisoned: false,
+            }),
+            current: Mutex::new(Current {
+                sv: Arc::new(sv),
+                visible: last_seq,
+            }),
+            snapshots: Arc::new(Snapshots::default()),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Writes
+
+    /// The writer state. A panic while it was held may have left it half
+    /// updated, so the store is poisoned then.
+    fn writer(&self) -> MutexGuard<'_, Writer> {
+        self.writer.lock().unwrap_or_else(|e| {
+            let mut w = e.into_inner();
+            w.poisoned = true;
+            w
+        })
+    }
+
+    /// The current super version and visible seq, pinned together.
+    fn pin(&self) -> (Arc<SuperVersion>, Seq) {
+        let cur = lock(&self.current);
+        (Arc::clone(&cur.sv), cur.visible)
+    }
+
+    /// Replaces the current super version. Writer mutex held.
+    fn install(&self, f: impl FnOnce(&SuperVersion) -> SuperVersion) {
+        let mut cur = lock(&self.current);
+        let next = f(&cur.sv);
+        cur.sv = Arc::new(next);
     }
 
     /// Commits `batch` atomically and returns the seq of its last op. `Ok`
     /// means durable iff `sync`.
-    pub fn write(&self, _batch: &WriteBatch, _sync: bool) -> Result<Seq> {
-        todo!("slice 005: Db::write")
+    ///
+    /// An empty batch, a key or value over its limit, or a seq above
+    /// `MAX_SEQ` is `InvalidArgument` and changes nothing.
+    pub fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
+        batch.validate()?;
+        if batch.is_empty() {
+            return Err(Error::InvalidArgument("empty write batch".into()));
+        }
+        let ops: Vec<BatchOp<'_>> = BatchIter::new(batch.body())?.collect::<Result<_>>()?;
+
+        let mut w = self.writer();
+        w.check()?;
+        let first = w.last_seq + 1;
+        let last = first
+            .checked_add(u64::from(batch.len()) - 1)
+            .filter(|&l| l <= MAX_SEQ)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "a batch of {} ops at seq {first} would pass MAX_SEQ",
+                    batch.len()
+                ))
+            })?;
+
+        // Make room first: a full memtable is flushed before the write, so
+        // a failed flush leaves the write unapplied.
+        if self.pin().0.mem.approximate_bytes() >= self.opts.memtable_bytes {
+            self.flush_locked(&mut w)?;
+            self.compact_triggered(&mut w)?;
+        }
+        if w.wal.len() >= self.opts.wal_segment_bytes {
+            let r = alloc_number(&mut w.next_file);
+            let r = w.guard(r)?;
+            let rolled = w.wal.rollover(r, first);
+            w.guard(rolled)?;
+            w.wal_segments.push(r);
+        }
+        let appended = w.wal.append(first, batch.body());
+        w.guard(appended)?;
+        if sync {
+            let synced = w.wal.sync();
+            w.guard(synced)?;
+        }
+
+        let mem = Arc::clone(&self.pin().0.mem);
+        for (i, op) in ops.iter().enumerate() {
+            mem.insert(op.key, first + i as u64, op.kind, op.value);
+        }
+        w.last_seq = last;
+        lock(&self.current).visible = last;
+        Ok(last)
     }
 
     /// Sets `key` to `value`, syncing iff `Options::sync_writes`.
-    pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<Seq> {
-        todo!("slice 005: Db::put")
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<Seq> {
+        let mut b = WriteBatch::new();
+        b.put(key, value);
+        self.write(&b, self.opts.sync_writes)
     }
 
     /// Deletes `key`, syncing iff `Options::sync_writes`.
-    pub fn delete(&self, _key: &[u8]) -> Result<Seq> {
-        todo!("slice 005: Db::delete")
+    pub fn delete(&self, key: &[u8]) -> Result<Seq> {
+        let mut b = WriteBatch::new();
+        b.delete(key);
+        self.write(&b, self.opts.sync_writes)
     }
 
+    /// Makes every write so far durable.
+    pub fn sync_wal(&self) -> Result<()> {
+        let mut w = self.writer();
+        w.check()?;
+        let r = w.wal.sync();
+        w.guard(r)
+    }
+
+    // -----------------------------------------------------------------------
+    // Flush
+
+    /// Flushes the memtable to an L0 table, then runs the compactions the
+    /// triggers ask for. On `Ok` every write so far is durable.
+    pub fn flush(&self) -> Result<()> {
+        let mut w = self.writer();
+        w.check()?;
+        self.flush_locked(&mut w)?;
+        self.compact_triggered(&mut w)
+    }
+
+    /// The flush protocol. Writer mutex held. Does nothing if the memtable
+    /// is empty: every write is then in a synced table already.
+    fn flush_locked(&self, w: &mut Writer) -> Result<()> {
+        let sv = self.pin().0;
+        if sv.mem.is_empty() {
+            return Ok(());
+        }
+        // 1. Roll the WAL to R; this syncs the old segment.
+        let r = alloc_number(&mut w.next_file);
+        let r = w.guard(r)?;
+        let first = w.last_seq + 1;
+        let rolled = w.wal.rollover(r, first);
+        w.guard(rolled)?;
+        w.wal_segments.push(r);
+
+        // 2. Seal the memtable; reads see it until the edit is installed.
+        let imm = Arc::clone(&sv.mem);
+        self.install(|cur| SuperVersion {
+            mem: Arc::new(Memtable::new()),
+            imms: std::iter::once(Arc::clone(&imm))
+                .chain(cur.imms.iter().cloned())
+                .collect(),
+            version: Arc::clone(&cur.version),
+        });
+
+        // 3. The table, synced, and its directory entry synced.
+        let built = self.build_l0(w, &imm);
+        let handle = w.guard(built)?;
+
+        // 4. The manifest edit, synced.
+        let mut edit = VersionEdit::new();
+        edit.add_table(0, handle.meta.clone())
+            .log_number(r)
+            .last_seq(w.last_seq)
+            .next_file(w.next_file);
+        let appended = w.manifest.append(&edit);
+        w.guard(appended)?;
+        self.install(|cur| {
+            let mut version = (*cur.version).clone();
+            if version.levels.is_empty() {
+                version.levels.push(Vec::new());
+            }
+            version.levels[0].insert(0, Arc::clone(&handle));
+            SuperVersion {
+                mem: Arc::clone(&cur.mem),
+                imms: cur
+                    .imms
+                    .iter()
+                    .filter(|m| !Arc::ptr_eq(m, &imm))
+                    .cloned()
+                    .collect(),
+                version: Arc::new(version),
+            }
+        });
+
+        // 5. The WAL segments below R are no longer needed.
+        let old: Vec<u64> = w.wal_segments.iter().copied().filter(|&s| s < r).collect();
+        if !old.is_empty() {
+            let wal_dir = self.dir.join(WAL_DIR);
+            for s in &old {
+                let removed = self.fs.remove(&wal::segment_path(&self.dir, *s));
+                w.guard(removed.map_err(Error::from))?;
+            }
+            w.wal_segments.retain(|&s| s >= r);
+            let synced = self.fs.sync_dir(&wal_dir);
+            w.guard(synced.map_err(Error::from))?;
+        }
+        Ok(())
+    }
+
+    /// Writes `imm` as a new table, syncs it and the directory, and opens
+    /// it.
+    fn build_l0(&self, w: &mut Writer, imm: &Memtable) -> Result<Arc<TableHandle>> {
+        let n = alloc_number(&mut w.next_file)?;
+        let path = table_path(&self.dir, n);
+        let mut b = TableBuilder::new(&self.fs, &path, n, self.table_opts)?;
+        for (key, seq, kind, value) in imm.iter() {
+            b.add(&key, seq, kind, &value)?;
+        }
+        let meta = manifest_meta(b.finish()?);
+        self.fs.sync_dir(&self.dir)?;
+        let table = Table::open(&self.fs, &path, n)?;
+        Ok(Arc::new(TableHandle { meta, table }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Compaction
+
+    /// Runs compaction now: L0 into L1 if L0 holds a table, then whatever
+    /// the triggers ask for.
+    pub fn compact(&self) -> Result<()> {
+        let mut w = self.writer();
+        w.check()?;
+        let version = Arc::clone(&self.pin().0.version);
+        if let Some(pick) = compaction::pick_l0(&version) {
+            self.compact_once(&mut w, &pick)?;
+        }
+        self.compact_triggered(&mut w)
+    }
+
+    /// Runs the compactions the triggers ask for, until none does.
+    fn compact_triggered(&self, w: &mut Writer) -> Result<()> {
+        for _ in 0..MAX_COMPACTIONS_PER_CALL {
+            let version = Arc::clone(&self.pin().0.version);
+            let Some(pick) = compaction::pick_triggered(
+                &version,
+                self.opts.l0_compaction_trigger,
+                self.opts.level_base_bytes,
+                self.opts.level_multiplier,
+                &w.compact_pointers,
+            ) else {
+                return Ok(());
+            };
+            self.compact_once(w, &pick)?;
+        }
+        Ok(())
+    }
+
+    /// One compaction: merge, commit with one synced edit, install, and
+    /// then delete the inputs. Writer mutex held.
+    fn compact_once(&self, w: &mut Writer, pick: &Pick) -> Result<()> {
+        let r = self.compact_commit(w, pick);
+        w.guard(r)
+    }
+
+    fn compact_commit(&self, w: &mut Writer, pick: &Pick) -> Result<()> {
+        let out_level = pick.output_level();
+        let out_level_u8 = u8::try_from(out_level)
+            .ok()
+            .filter(|&l| usize::from(l) < MAX_LEVELS)
+            .ok_or_else(|| Error::corruption(format!("compaction into L{out_level}")))?;
+        let level_u8 = out_level_u8 - 1;
+        let version = Arc::clone(&self.pin().0.version);
+        // The writer mutex is held, so no write publishes meanwhile: a
+        // snapshot taken now gets `last_seq`, which is at least `oldest`.
+        let oldest = self
+            .snapshots
+            .oldest()
+            .map_or(w.last_seq, |s| s.min(w.last_seq));
+        let job = Job {
+            fs: &self.fs,
+            dir: &self.dir,
+            table_opts: self.table_opts,
+            table_bytes: self.opts.table_bytes,
+            oldest,
+            bottom: version.is_bottom(out_level),
+        };
+
+        // Outputs synced, then their directory entries.
+        let outputs = compaction::run(&job, pick, &mut w.next_file)?;
+        if !outputs.is_empty() {
+            self.fs.sync_dir(&self.dir)?;
+        }
+        let mut handles = Vec::with_capacity(outputs.len());
+        for m in outputs {
+            let path = table_path(&self.dir, m.number);
+            let table = Table::open(&self.fs, &path, m.number)?;
+            handles.push(Arc::new(TableHandle {
+                meta: manifest_meta(m),
+                table,
+            }));
+        }
+
+        // One edit removes the inputs and adds the outputs.
+        let mut edit = VersionEdit::new();
+        for t in &pick.upper {
+            edit.remove_table(level_u8, t.meta.number);
+        }
+        for t in &pick.lower {
+            edit.remove_table(out_level_u8, t.meta.number);
+        }
+        for h in &handles {
+            edit.add_table(out_level_u8, h.meta.clone());
+        }
+        edit.next_file(w.next_file);
+        w.manifest.append(&edit)?;
+
+        let gone: Vec<u64> = pick
+            .upper
+            .iter()
+            .chain(&pick.lower)
+            .map(|t| t.meta.number)
+            .collect();
+        self.install(|cur| {
+            let mut version = (*cur.version).clone();
+            while version.levels.len() <= out_level {
+                version.levels.push(Vec::new());
+            }
+            for l in [pick.level, out_level] {
+                version.levels[l].retain(|t| !gone.contains(&t.meta.number));
+            }
+            let lower = &mut version.levels[out_level];
+            lower.extend(handles.iter().cloned());
+            lower.sort_by(|a, b| a.meta.smallest.cmp(&b.meta.smallest));
+            while version.levels.last().is_some_and(Vec::is_empty) {
+                version.levels.pop();
+            }
+            SuperVersion {
+                mem: Arc::clone(&cur.mem),
+                imms: cur.imms.clone(),
+                version: Arc::new(version),
+            }
+        });
+        if pick.level > 0
+            && let Some(t) = pick.upper.last()
+        {
+            if w.compact_pointers.len() <= pick.level {
+                w.compact_pointers.resize(pick.level + 1, Vec::new());
+            }
+            w.compact_pointers[pick.level] = t.meta.largest.clone();
+        }
+
+        // Only now, with the edit durable, the inputs go. Readers pinning
+        // the old version keep them open.
+        for n in &gone {
+            self.fs.remove(&table_path(&self.dir, *n))?;
+        }
+        self.fs.sync_dir(&self.dir)?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Reads
+
     /// The newest visible value of `key`.
-    pub fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>> {
-        todo!("slice 005: Db::get")
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let (sv, seq) = self.pin();
+        Ok(lookup(&sv, seq, &[key])?.pop().flatten())
     }
 
     /// [`Db::get`] for every key, as one batch.
-    pub fn multi_get(&self, _keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
-        todo!("slice 005: Db::multi_get")
+    pub fn multi_get(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+        let (sv, seq) = self.pin();
+        lookup(&sv, seq, keys)
     }
 
     /// A snapshot at the current visible seq.
     pub fn snapshot(&self) -> Snapshot {
-        todo!("slice 005: Db::snapshot")
+        let cur = lock(&self.current);
+        let seq = cur.visible;
+        self.snapshots.add(seq);
+        drop(cur);
+        Snapshot {
+            seq,
+            list: Arc::clone(&self.snapshots),
+        }
     }
 
     /// [`Db::get`] at `snap`.
-    pub fn get_at(&self, _snap: &Snapshot, _key: &[u8]) -> Result<Option<Vec<u8>>> {
-        todo!("slice 005: Db::get_at")
+    pub fn get_at(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let sv = self.pin().0;
+        Ok(lookup(&sv, snap.seq, &[key])?.pop().flatten())
     }
 
     /// Live pairs with `start <= key < end` (no upper bound if `end` is
-    /// `None`), in key order, at most `limit` of them.
+    /// `None`), in key order, at most `limit` of them. `start >= end` gives
+    /// none.
     pub fn scan(
         &self,
-        _start: &[u8],
-        _end: Option<&[u8]>,
-        _limit: usize,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        todo!("slice 005: Db::scan")
+        let (sv, seq) = self.pin();
+        iter::scan(sources(&sv), seq, start, end, limit)
     }
 
     /// [`Db::scan`] at `snap`.
     pub fn scan_at(
         &self,
-        _snap: &Snapshot,
-        _start: &[u8],
-        _end: Option<&[u8]>,
-        _limit: usize,
+        snap: &Snapshot,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        todo!("slice 005: Db::scan_at")
+        let sv = self.pin().0;
+        iter::scan(sources(&sv), snap.seq, start, end, limit)
+    }
+}
+
+/// Every source of `sv`, newest first: the memtable, the sealed memtables,
+/// each L0 table, then one source per deeper level.
+fn sources(sv: &SuperVersion) -> Vec<Source> {
+    let mut out: Vec<Source> = std::iter::once(&sv.mem)
+        .chain(&sv.imms)
+        .map(|m| Source::mem(m.iter()))
+        .collect();
+    let mut levels = sv.version.levels.iter();
+    if let Some(l0) = levels.next() {
+        out.extend(l0.iter().map(|t| Source::Table(t.table.iter())));
+    }
+    out.extend(
+        levels
+            .filter(|l| !l.is_empty())
+            .map(|l| Source::level(l.clone())),
+    );
+    out
+}
+
+/// Point lookups of `keys` at `snapshot`, as one batch: every key is hashed
+/// first, then the sources are resolved newest first, each for the keys
+/// still unresolved. A tombstone resolves its key to `None`.
+fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+    let mut resolved = vec![false; keys.len()];
+    let mut pending: Vec<usize> = (0..keys.len()).collect();
+
+    for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
+        if pending.is_empty() {
+            return Ok(out);
+        }
+        pending.retain(|&i| match mem.get(keys[i], snapshot) {
+            Some((_, kind, value)) => {
+                if kind == Kind::Value {
+                    out[i] = Some(value);
+                }
+                false
+            }
+            None => true,
+        });
     }
 
-    /// Flushes the memtable to an L0 table.
-    pub fn flush(&self) -> Result<()> {
-        todo!("slice 005: Db::flush")
+    let mut levels = sv.version.levels.iter();
+    if let Some(l0) = levels.next() {
+        for t in l0 {
+            if pending.is_empty() {
+                return Ok(out);
+            }
+            let cand: Vec<usize> = pending
+                .iter()
+                .copied()
+                .filter(|&i| in_range(t, keys[i]))
+                .collect();
+            probe_table(t, keys, &hashes, &cand, snapshot, &mut out, &mut resolved)?;
+            pending.retain(|&i| !resolved[i]);
+        }
     }
+    for level in levels {
+        if pending.is_empty() {
+            break;
+        }
+        // Fence search over table bounds: each key's only candidate table.
+        let mut by_table: Vec<(usize, usize)> = pending
+            .iter()
+            .filter_map(|&i| {
+                let ti = level.partition_point(|t| t.meta.largest.as_slice() < keys[i]);
+                level
+                    .get(ti)
+                    .filter(|t| t.meta.smallest.as_slice() <= keys[i])
+                    .map(|_| (ti, i))
+            })
+            .collect();
+        by_table.sort_unstable();
+        for group in by_table.chunk_by(|a, b| a.0 == b.0) {
+            let cand: Vec<usize> = group.iter().map(|&(_, i)| i).collect();
+            let t = &level[group[0].0];
+            probe_table(t, keys, &hashes, &cand, snapshot, &mut out, &mut resolved)?;
+        }
+        pending.retain(|&i| !resolved[i]);
+    }
+    Ok(out)
+}
 
-    /// Runs compaction now.
-    pub fn compact(&self) -> Result<()> {
-        todo!("slice 005: Db::compact")
-    }
+fn in_range(t: &TableHandle, key: &[u8]) -> bool {
+    t.meta.smallest.as_slice() <= key && key <= t.meta.largest.as_slice()
+}
 
-    /// Makes every write so far durable.
-    pub fn sync_wal(&self) -> Result<()> {
-        todo!("slice 005: Db::sync_wal")
+/// Looks up the keys `cand` (indexes into `keys`) in one table, in the
+/// three steps of guardrail G3: probe the filter with each key's hash and
+/// resolve the key to a block handle (no I/O); read each block once; search
+/// it for every key that resolved to it. A key found (a value or a
+/// tombstone) is marked in `resolved`, and its value written to `out`.
+fn probe_table(
+    t: &TableHandle,
+    keys: &[&[u8]],
+    hashes: &[u64],
+    cand: &[usize],
+    snapshot: Seq,
+    out: &mut [Option<Vec<u8>>],
+    resolved: &mut [bool],
+) -> Result<()> {
+    let table = &t.table;
+    let mut probes: Vec<(BlockHandle, usize)> = cand
+        .iter()
+        .copied()
+        .filter(|&i| table.may_contain(hashes[i]))
+        .filter_map(|i| table.resolve_get(keys[i], snapshot).map(|h| (h, i)))
+        .collect();
+    probes.sort_by_key(|&(h, i)| (h.index, i));
+    for group in probes.chunk_by(|a, b| a.0.index == b.0.index) {
+        let block = table.read_block(group[0].0)?;
+        for &(_, i) in group {
+            if let Some((_, kind, value)) =
+                table.search_block(&block, keys[i], hashes[i], snapshot)?
+            {
+                if kind == Kind::Value {
+                    out[i] = Some(value);
+                }
+                resolved[i] = true;
+            }
+        }
     }
+    Ok(())
 }
