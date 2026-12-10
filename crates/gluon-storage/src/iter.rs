@@ -14,20 +14,19 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::iter::Peekable;
 use std::sync::Arc;
 
 use crate::block::Entry;
 use crate::db::TableHandle;
 use crate::error::Result;
 use crate::key::{Kind, Seq, cmp_internal};
-use crate::memtable::MemIter;
+use crate::memtable::{MemRange, Memtable};
 use crate::table::TableIter;
 
 /// One run of entries in internal order.
 pub(crate) enum Source {
-    /// A memtable's entries, copied when the source was built.
-    Mem(Peekable<MemIter>),
+    /// A memtable, streamed from its range iterator.
+    Mem(MemSource),
     /// One table.
     Table(TableIter),
     /// A level of non-overlapping tables sorted by key, read one at a time.
@@ -45,9 +44,14 @@ impl fmt::Debug for Source {
 }
 
 impl Source {
-    /// A memtable source.
-    pub(crate) fn mem(it: MemIter) -> Source {
-        Source::Mem(it.peekable())
+    /// A memtable source, positioned at the memtable's first entry. It
+    /// reads nothing until the first `next`, so a seek right after costs
+    /// only the seek.
+    pub(crate) fn mem(mem: &Arc<Memtable>) -> Source {
+        Source::Mem(MemSource {
+            it: mem.range(b""),
+            mem: Arc::clone(mem),
+        })
     }
 
     /// A source over one level of non-overlapping tables sorted by key.
@@ -63,8 +67,10 @@ impl Source {
     /// user key is `>= key`.
     fn seek(&mut self, key: &[u8]) -> Result<()> {
         match self {
-            Source::Mem(it) => {
-                while it.next_if(|e| e.0.as_slice() < key).is_some() {}
+            Source::Mem(m) => {
+                // A fresh range iterator seeks in the skiplist; nothing
+                // before `key` is read or copied.
+                m.it = m.mem.range(key);
                 Ok(())
             }
             Source::Table(t) => t.seek(key),
@@ -74,7 +80,7 @@ impl Source {
 
     fn next(&mut self) -> Result<Option<Entry>> {
         match self {
-            Source::Mem(it) => Ok(it.next().map(|(key, seq, kind, value)| Entry {
+            Source::Mem(m) => Ok(m.it.next().map(|(key, seq, kind, value)| Entry {
                 key,
                 seq,
                 kind,
@@ -84,6 +90,13 @@ impl Source {
             Source::Level(l) => l.next(),
         }
     }
+}
+
+/// A memtable source: the memtable, to seek in, and the range iterator
+/// being read.
+pub(crate) struct MemSource {
+    mem: Arc<Memtable>,
+    it: MemRange,
 }
 
 /// The tables of one level (L1+), sorted and non-overlapping, opened one

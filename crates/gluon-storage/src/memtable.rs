@@ -5,50 +5,105 @@
 //! sequence number and see the newest version at or below it. Tombstones are
 //! entries like any other; the memtable does not hide them.
 //!
-//! M0 (`the design notes` §P2): a `BTreeMap` behind an `RwLock`, with
-//! a byte-size estimate. The design's B+tree with SIMD heads (§6.6) comes
-//! later and replaces the internals; the public surface stays as it is.
+//! Slice F1: a concurrent skiplist ([`crossbeam_skiplist::SkipMap`]) keyed by
+//! [`InternalKey`], as in LevelDB, RocksDB and Pebble. One writer inserts
+//! (the engine's writer mutex serialises writers); readers seek and walk
+//! without locks. Entries are never modified or removed after insert.
 //!
-//! Lookups do not allocate: the map is keyed by [`InternalKey`], which
-//! borrows as `dyn LookupKey`, so `get` probes the map with a stack-held
-//! `(key, snapshot)` pair and a single range query.
+//! - **Comparator.** [`InternalKey`]'s `Ord` is the hot operation of every
+//!   seek. It finds the first differing byte with the SIMD `mismatch`
+//!   kernel, then decides by one byte compare, or by length and then seq
+//!   (descending) when one key is a prefix of the other.
+//! - **Lookups do not allocate.** The map key borrows as `dyn LookupKey`,
+//!   so `get` and the iterators seek with a stack-held `(key, seq)` probe.
+//! - **Iterators stream.** [`Memtable::range`] and [`Memtable::iter`] hold
+//!   an `Arc` of the map and refill a small bounded buffer (at most
+//!   [`REFILL`] entries) by seeking strictly past the last entry they read.
+//!   A step is amortised O(1); nothing copies the map.
+//! - **Accounting.** `approximate_bytes` and `max_seq` are atomics.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::fmt;
 use std::mem::size_of;
 use std::ops::Bound;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
-use crate::key::{Kind, Seq, cmp_internal};
+use crossbeam_skiplist::SkipMap;
+use crossbeam_skiplist::map::Entry as MapEntry;
+
+use crate::key::{Kind, Seq};
 
 /// Estimated bookkeeping bytes per entry on top of its key and value bytes:
-/// the map's key and value structs plus a share of B-tree node overhead
-/// (edges, lengths, slack in partly full nodes). An estimate only; it is
-/// used to decide when to flush, never persisted.
-const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + 16;
+/// the map's key and value structs, the skiplist node's reference count and
+/// tower (8 bytes, plus 8 per level at 2 levels on average), and 16 for
+/// allocator slack on the node and the two boxed slices. An estimate only;
+/// it is used to decide when to flush, never persisted.
+const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + 24 + 16;
+
+/// Largest number of entries one refill of an iterator's buffer reads.
+pub(crate) const REFILL: usize = 64;
+
+/// Entries the first refill reads. Short scans (YCSB E's are 1..=100 keys)
+/// often stop within it, so it is smaller than [`REFILL`] to waste fewer
+/// copies; later refills read [`REFILL`].
+const FIRST_REFILL: usize = 32;
+
+type Map = SkipMap<InternalKey, Entry>;
+
+/// One item of [`MemRange`] and [`MemIter`]: `(key, seq, kind, value)`.
+type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
 
 /// An in-memory sorted buffer of entries. `Send + Sync`: one writer inserts
-/// while readers on other threads call `get` and `iter`.
-#[derive(Debug)]
+/// while readers on other threads call `get`, `iter` and `range`.
 pub struct Memtable {
-    inner: RwLock<Inner>,
+    /// Shared with every open iterator, which keeps it alive.
+    map: Arc<Map>,
+    /// Sum of key, value and [`ENTRY_OVERHEAD`] bytes over every insert.
+    bytes: AtomicUsize,
+    /// Largest seq inserted; 0 (reserved, never a write's seq) when empty.
+    /// Stored (release) after the entry is in the map, so a reader that
+    /// loads it (acquire) finds every entry up to it in the map.
+    max_seq: AtomicU64,
 }
 
-#[derive(Debug, Default)]
-struct Inner {
-    map: BTreeMap<InternalKey, Entry>,
-    /// Sum of key, value and [`ENTRY_OVERHEAD`] bytes over every insert.
-    bytes: usize,
-    /// Largest seq inserted; 0 (reserved, never a write's seq) when empty.
-    max_seq: Seq,
+impl fmt::Debug for Memtable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Memtable")
+            .field("entries", &self.map.len())
+            .field("bytes", &self.approximate_bytes())
+            .field("max_seq", &self.max_seq())
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys and the comparator
+// ---------------------------------------------------------------------------
+
+/// Internal-key order, SIMD first: user key ascending by unsigned bytes (a
+/// proper prefix first), then seq descending.
+///
+/// The SIMD `mismatch` kernel finds the first differing byte; that byte
+/// decides. When the shorter key is a prefix of the other, the length
+/// decides, then the seq. The kernel table is resolved once per process
+/// (`gluon_simd::kernels` caches it); each call costs one predictable
+/// indirect call into the kernel.
+#[inline]
+pub(crate) fn cmp_internal_simd(a: &[u8], aseq: Seq, b: &[u8], bseq: Seq) -> Ordering {
+    let i = gluon_simd::kernels().mismatch(a, b);
+    // `get` keeps a wrong kernel result from panicking; the kernel's
+    // differential tests are what keep it correct.
+    match (a.get(i), b.get(i)) {
+        (Some(x), Some(y)) => x.cmp(y),
+        _ => a.len().cmp(&b.len()).then_with(|| bseq.cmp(&aseq)),
+    }
 }
 
 /// Owned map key: a user key and the version's sequence number, ordered by
-/// [`cmp_internal`].
-///
-/// Slice F1 seam: `Ord` is user key ascending, then seq descending, and is
-/// the comparator the skiplist seeks with (`tests/memtable_cmp.rs`).
+/// [`cmp_internal_simd`] (user key ascending, then seq descending).
 #[derive(Debug)]
 pub struct InternalKey {
     key: Box<[u8]>,
@@ -58,8 +113,10 @@ pub struct InternalKey {
 impl InternalKey {
     /// An internal key owning a copy of `key`.
     pub fn new(key: &[u8], seq: Seq) -> Self {
-        let _ = (key, seq);
-        todo!("slice F1: InternalKey::new")
+        InternalKey {
+            key: key.into(),
+            seq,
+        }
     }
 
     /// The user key.
@@ -81,34 +138,29 @@ struct Entry {
 }
 
 /// A `(user key, seq)` pair in internal order, owned or borrowed. The map's
-/// key type borrows as `dyn LookupKey`, which lets `get` range-query with a
+/// key type borrows as `dyn LookupKey`, which lets reads seek with a
 /// [`Probe`] that borrows the caller's key instead of copying it.
 trait LookupKey {
-    fn user_key(&self) -> &[u8];
-    fn seq(&self) -> Seq;
+    fn parts(&self) -> (&[u8], Seq);
 }
 
-/// Borrowed lookup key for range queries.
+/// Borrowed lookup key for seeks.
 struct Probe<'k> {
     key: &'k [u8],
     seq: Seq,
 }
 
 impl LookupKey for InternalKey {
-    fn user_key(&self) -> &[u8] {
-        &self.key
-    }
-    fn seq(&self) -> Seq {
-        self.seq
+    #[inline]
+    fn parts(&self) -> (&[u8], Seq) {
+        (&self.key, self.seq)
     }
 }
 
 impl LookupKey for Probe<'_> {
-    fn user_key(&self) -> &[u8] {
-        self.key
-    }
-    fn seq(&self) -> Seq {
-        self.seq
+    #[inline]
+    fn parts(&self) -> (&[u8], Seq) {
+        (self.key, self.seq)
     }
 }
 
@@ -127,13 +179,16 @@ impl PartialOrd for dyn LookupKey + '_ {
 }
 
 impl Ord for dyn LookupKey + '_ {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp_internal(self.user_key(), self.seq(), other.user_key(), other.seq())
+        let (a, aseq) = self.parts();
+        let (b, bseq) = other.parts();
+        cmp_internal_simd(a, aseq, b, bseq)
     }
 }
 
 // `InternalKey`'s own order must agree with its borrowed form's (the
-// `Borrow` contract); both are `cmp_internal`.
+// `Borrow` contract); both are `cmp_internal_simd`.
 impl PartialEq for InternalKey {
     fn eq(&self, other: &Self) -> bool {
         self.seq == other.seq && self.key == other.key
@@ -149,8 +204,9 @@ impl PartialOrd for InternalKey {
 }
 
 impl Ord for InternalKey {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp_internal(&self.key, self.seq, &other.key, other.seq)
+        cmp_internal_simd(&self.key, self.seq, &other.key, other.seq)
     }
 }
 
@@ -159,6 +215,10 @@ impl<'a> Borrow<dyn LookupKey + 'a> for InternalKey {
         self
     }
 }
+
+// ---------------------------------------------------------------------------
+// Memtable
+// ---------------------------------------------------------------------------
 
 impl Default for Memtable {
     fn default() -> Self {
@@ -170,55 +230,56 @@ impl Memtable {
     /// An empty memtable.
     pub fn new() -> Self {
         Memtable {
-            inner: RwLock::new(Inner::default()),
+            map: Arc::new(SkipMap::new()),
+            bytes: AtomicUsize::new(0),
+            max_seq: AtomicU64::new(0),
         }
-    }
-
-    // Lock poisoning: `insert` checks everything before it mutates, and
-    // `BTreeMap::insert` leaves the map consistent, so a panic while a lock
-    // is held cannot leave `Inner` half-updated. Recover the guard rather
-    // than cascade the panic into every reader.
-    fn read(&self) -> RwLockReadGuard<'_, Inner> {
-        self.inner.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn write(&self) -> RwLockWriteGuard<'_, Inner> {
-        self.inner.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Adds one version of `key`. Tombstones carry an empty `value`; a
     /// tombstone's `value` argument is ignored and stored empty.
     ///
     /// Inserting the same `(key, seq)` twice is a caller bug (seqs are
-    /// unique per write); debug builds assert against it.
+    /// unique per write); debug builds assert against it before touching
+    /// the map, so the memtable stays usable after that panic.
+    ///
+    /// One writer at a time: the engine's writer mutex serialises callers.
+    /// Concurrent readers see the entry once this returns.
     pub fn insert(&self, key: &[u8], seq: Seq, kind: Kind, value: &[u8]) {
         let value: &[u8] = match kind {
             Kind::Value => value,
             Kind::Tombstone => &[],
         };
-        // Copy outside the lock so the writer holds it only for the tree
-        // update.
-        let ikey = InternalKey {
-            key: key.into(),
-            seq,
-        };
-        let entry = Entry {
-            kind,
-            value: value.into(),
-        };
+        let ikey = InternalKey::new(key, seq);
+        debug_assert!(
+            !self.map.contains_key(&ikey),
+            "memtable: duplicate insert of (key, seq {seq})"
+        );
         let added = key
             .len()
             .saturating_add(value.len())
             .saturating_add(ENTRY_OVERHEAD);
-
-        let mut inner = self.write();
-        debug_assert!(
-            !inner.map.contains_key(&ikey),
-            "memtable: duplicate insert of (key, seq {seq})"
+        self.map.insert(
+            ikey,
+            Entry {
+                kind,
+                value: value.into(),
+            },
         );
-        inner.map.insert(ikey, entry);
-        inner.bytes = inner.bytes.saturating_add(added);
-        inner.max_seq = inner.max_seq.max(seq);
+        // Saturating add. A CAS loop rather than `fetch_add` so the count
+        // never wraps; with one writer the first attempt succeeds.
+        let mut cur = self.bytes.load(AtomicOrdering::Relaxed);
+        while let Err(now) = self.bytes.compare_exchange_weak(
+            cur,
+            cur.saturating_add(added),
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            cur = now;
+        }
+        // After the map insert, so that `max_seq` never names an entry a
+        // reader cannot find yet (`iter` relies on this).
+        self.max_seq.fetch_max(seq, AtomicOrdering::Release);
     }
 
     /// The newest version of `key` whose seq is `<= snapshot`, as
@@ -226,14 +287,11 @@ impl Memtable {
     pub fn get(&self, key: &[u8], snapshot: Seq) -> Option<(Seq, Kind, Vec<u8>)> {
         let probe = Probe { key, seq: snapshot };
         let probe: &dyn LookupKey = &probe;
-        let inner = self.read();
         // In internal order, the first entry at or after `(key, snapshot)`
         // is either the newest version of `key` with seq <= snapshot, or an
         // entry of a larger key (no such version exists).
-        let (ikey, entry) = inner
-            .map
-            .range::<dyn LookupKey, _>((Bound::Included(probe), Bound::Unbounded))
-            .next()?;
+        let e = self.map.lower_bound(Bound::Included(probe))?;
+        let (ikey, entry) = (e.key(), e.value());
         if *ikey.key != *key {
             return None;
         }
@@ -244,77 +302,184 @@ impl Memtable {
     /// Estimated memory use in bytes; at least the total key and value bytes
     /// inserted, and never decreasing.
     pub fn approximate_bytes(&self) -> usize {
-        self.read().bytes
+        self.bytes.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether nothing has been inserted.
     pub fn is_empty(&self) -> bool {
-        self.read().map.is_empty()
+        self.map.is_empty()
     }
 
     /// The largest seq inserted, or 0 when empty.
     pub fn max_seq(&self) -> Seq {
-        self.read().max_seq
+        self.max_seq.load(AtomicOrdering::Acquire)
     }
 
-    /// An owned snapshot iterator over `(key, seq, kind, value)` in internal
-    /// order. It copies every entry present when called, under one read
-    /// lock, so it is consistent and later inserts do not appear in it.
+    /// A point-in-time iterator over `(key, seq, kind, value)` in internal
+    /// order: exactly the entries present when it was called.
+    ///
+    /// It does not copy the map. It captures [`Memtable::max_seq`] now and
+    /// streams the entries with `seq <=` that value. Writers are serialised
+    /// and assign increasing seqs, so those are exactly the entries present
+    /// at the call, and later inserts never appear. It holds its own `Arc`
+    /// of the map, so it may outlive the memtable. Flush reads through it.
     pub fn iter(&self) -> MemIter {
-        let inner = self.read();
-        let items: Vec<_> = inner
-            .map
-            .iter()
-            .map(|(k, e)| (k.key.to_vec(), k.seq, e.kind, e.value.to_vec()))
-            .collect();
-        MemIter {
-            items: items.into_iter(),
-        }
+        let max_seq = self.max_seq();
+        MemIter(Cursor::new(Arc::clone(&self.map), b"", max_seq))
     }
 }
 
 impl Memtable {
-    /// Slice F1 seam: an iterator over `(key, seq, kind, value)` in internal
-    /// order, from the first entry whose user key is `>= start`, streaming
-    /// forward without copying the map. It holds its own `Arc` of the
-    /// memtable. Entries inserted after it was created may or may not
-    /// appear; callers filter by seq.
+    /// An iterator over `(key, seq, kind, value)` in internal order, from
+    /// the first entry whose user key is `>= start`, streaming forward
+    /// without copying the map. It holds its own `Arc` of the map, so it
+    /// keeps the entries alive after the caller's `Arc` is dropped.
+    ///
+    /// Every version is yielded, tombstones included; visibility is the
+    /// caller's seq filter. Entries inserted after it was created may or
+    /// may not appear, and output stays in strictly increasing internal
+    /// order either way.
     pub fn range(self: &Arc<Self>, start: &[u8]) -> MemRange {
-        let _ = start;
-        todo!("slice F1: Memtable::range")
+        MemRange(Cursor::new(Arc::clone(&self.map), start, Seq::MAX))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iterators
+// ---------------------------------------------------------------------------
+
+/// The shared iterator: a position in the map and a bounded buffer of
+/// entries copied out of it.
+///
+/// `SkipMap`'s own iterators borrow the map, and an iterator that owns its
+/// `Arc` cannot also hold a borrow of it without `unsafe`. So the cursor
+/// re-seeks: each refill finds the first entry past its position (one
+/// O(log n) seek), copies up to [`REFILL`] entries into the buffer by
+/// walking level 0, and moves its position to the last entry read.
+struct Cursor {
+    map: Arc<Map>,
+    /// Entries read, not yet yielded.
+    buf: VecDeque<Item>,
+    /// Position: the user key of the last entry read, or the start key
+    /// before the first refill.
+    key: Vec<u8>,
+    /// `None` before the first refill: the next refill starts at the first
+    /// entry whose user key is `>= key`. `Some(seq)` after: it starts
+    /// strictly after `(key, seq)`.
+    after: Option<Seq>,
+    /// Entries with a larger seq are skipped; `Seq::MAX` skips none.
+    max_seq: Seq,
+    /// Entries the next refill reads at most.
+    refill: usize,
+    /// A refill reached the end of the map.
+    done: bool,
+}
+
+impl fmt::Debug for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cursor")
+            .field("buffered", &self.buf.len())
+            .field("key_len", &self.key.len())
+            .field("after", &self.after)
+            .field("max_seq", &self.max_seq)
+            .field("done", &self.done)
+            .finish()
+    }
+}
+
+impl Cursor {
+    /// A cursor at `start`. Reads nothing until the first `next`.
+    fn new(map: Arc<Map>, start: &[u8], max_seq: Seq) -> Self {
+        Cursor {
+            map,
+            buf: VecDeque::new(),
+            key: start.to_vec(),
+            after: None,
+            max_seq,
+            refill: FIRST_REFILL,
+            done: false,
+        }
+    }
+
+    fn next(&mut self) -> Option<Item> {
+        loop {
+            if let Some(e) = self.buf.pop_front() {
+                return Some(e);
+            }
+            if self.done {
+                return None;
+            }
+            self.fill();
+        }
+    }
+
+    /// Reads up to `self.refill` entries past the position into the buffer
+    /// (skipping those above `max_seq`) and moves the position to the last
+    /// one read; sets `done` if the map ended first.
+    fn fill(&mut self) {
+        let limit = self.refill;
+        self.refill = REFILL;
+        if self.buf.capacity() < limit {
+            self.buf.reserve(limit);
+        }
+        // Seq::MAX sorts before every version of `key`, so `Included` takes
+        // them all, including one at `MAX_SEQ`.
+        let probe = Probe {
+            key: &self.key,
+            seq: self.after.unwrap_or(Seq::MAX),
+        };
+        let probe: &dyn LookupKey = &probe;
+        let lo = match self.after {
+            None => Bound::Included(probe),
+            Some(_) => Bound::Excluded(probe),
+        };
+        let mut read = 0;
+        let mut last: Option<MapEntry<'_, InternalKey, Entry>> = None;
+        for e in self.map.range::<dyn LookupKey, _>((lo, Bound::Unbounded)) {
+            let (k, v) = (e.key(), e.value());
+            if k.seq <= self.max_seq {
+                self.buf
+                    .push_back((k.key.to_vec(), k.seq, v.kind, v.value.to_vec()));
+            }
+            read += 1;
+            if read == limit {
+                last = Some(e);
+                break;
+            }
+        }
+        match last {
+            Some(e) => {
+                let k = e.key();
+                self.key.clear();
+                self.key.extend_from_slice(&k.key);
+                self.after = Some(k.seq);
+            }
+            None => self.done = true,
+        }
     }
 }
 
 /// Iterator returned by [`Memtable::range`].
 #[derive(Debug)]
-pub struct MemRange {
-    mem: Arc<Memtable>,
-}
+pub struct MemRange(Cursor);
 
 impl Iterator for MemRange {
     type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let _ = &self.mem;
-        todo!("slice F1: MemRange::next")
+        self.0.next()
     }
 }
 
-/// Owned iterator returned by [`Memtable::iter`].
+/// Iterator returned by [`Memtable::iter`].
 #[derive(Debug)]
-pub struct MemIter {
-    items: std::vec::IntoIter<(Vec<u8>, Seq, Kind, Vec<u8>)>,
-}
+pub struct MemIter(Cursor);
 
 impl Iterator for MemIter {
     type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.items.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.items.size_hint()
+        self.0.next()
     }
 }
 
@@ -377,7 +542,6 @@ mod ruling_tests {
         let joined =
             std::thread::scope(|s| s.spawn(|| m.insert(b"k", 1, Kind::Value, b"b")).join());
         assert!(joined.is_err(), "duplicate insert should have panicked");
-        assert!(m.inner.is_poisoned(), "the panic should poison the lock");
 
         assert_eq!(m.get(b"k", MAX_SEQ), Some((1, Kind::Value, b"a".to_vec())));
         let all: Vec<_> = m.iter().collect();
