@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "SIMD-first storage engine for the Gluon key-value store"
 
 [dependencies]
+arc-swap = "1"
 crossbeam-skiplist = "0.1"
 gluon-simd = { path = "../gluon-simd" }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

@@ -21,7 +21,8 @@ use gluon_bench::profile::{fold_sample_output, lock_wait, top_self_frames};
 use gluon_bench::record::{RunRecord, format_table};
 use gluon_bench::runner::{OpCounts, RunReport, run_engine};
 use gluon_bench::threaded::{
-    ThreadedReport, Threads, format_scaling, run_threaded_engine, scaling_rows, split_ops,
+    Span, ThreadedReport, Threads, format_scaling, run_threaded_engine_detailed, scaling_rows,
+    split_ops, writer_stream,
 };
 use gluon_bench::workload::{Distribution, LoadOrder, Workload, WorkloadSpec, generate, load_ops};
 use gluon_storage::fs::StdFs;
@@ -48,8 +49,10 @@ RUN:
   --ops N (1000000)  --dist uniform|zipf (zipf)  --theta T (0.99)  --scan-len N (100)
   --readers N --writers M   threaded run; reads on N threads, writes on M threads.
                             Writes the workload itself brings are dropped when M is 0.
-                            A read-only workload with M > 0 gets fillrandom as its writes.
-  --write-ops N             keep only the first N of those writes (default: all)
+                            A read-only workload with M > 0 gets fillrandom (its own seed) as its writes.
+                            The writers are paced against the readers' progress.
+  --write-ops N             writes for the writers of a read-only workload (default: 5% of --ops);
+                            also cuts a workload's own writes to the first N
 ENGINE (sizes take K/M/G suffixes):
   --memtable-bytes --wal-segment-bytes --block-bytes --table-bytes
   --l0-trigger --level-base-bytes --level-multiplier --sync-writes
@@ -310,14 +313,58 @@ impl Out {
     }
 }
 
+/// The line after every record: what [`RunRecord`] has no field for (and
+/// the frozen tests do not let it grow). One per run.
 #[derive(Serialize, Deserialize)]
-struct ScalingLine {
+struct MetaLine {
     kind: String,
     workload: String,
+    /// `wall`: every ops/s in this file is ops over wall time.
+    timing: String,
+    /// A `--readers`/`--writers` run (otherwise `readers` is 1, `writers` 0).
+    threaded: bool,
     readers: u64,
     writers: u64,
     read_ops_per_sec: f64,
     write_ops_per_sec: f64,
+    /// 1, 5 and 15 minute load averages when the run ended.
+    loadavg: Option<[f64; 3]>,
+    /// Read ops inside `get` and `scan` over queries (the record's
+    /// `reads_per_query` is the same number).
+    query_reads_per_query: f64,
+    query_read_ops: u64,
+    /// Flush and compaction read ops of the run's puts.
+    background_read_ops: u64,
+    /// Share of the readers' window the writers were active in.
+    writer_coverage: Option<f64>,
+    reader_span_ns: Option<[u64; 2]>,
+    writer_span_ns: Option<[u64; 2]>,
+}
+
+impl MetaLine {
+    fn new(workload: Workload, threaded: bool) -> MetaLine {
+        MetaLine {
+            kind: "meta".to_string(),
+            workload: workload.to_string(),
+            timing: "wall".to_string(),
+            threaded,
+            readers: 1,
+            writers: 0,
+            read_ops_per_sec: 0.0,
+            write_ops_per_sec: 0.0,
+            loadavg: process::load_average(),
+            query_reads_per_query: 0.0,
+            query_read_ops: 0,
+            background_read_ops: 0,
+            writer_coverage: None,
+            reader_span_ns: None,
+            writer_span_ns: None,
+        }
+    }
+
+    fn json(&self) -> Result<String, Failure> {
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +379,10 @@ fn dataset(a: &mut Args, meta: Option<&Meta>) -> Result<WorkloadSpec, Failure> {
         .num("key-size")?
         .or(meta.map(|m| m.key_size))
         .unwrap_or(16);
+    if key_size < 8 {
+        // Keys are an 8-byte index; a shorter key wraps and repeats.
+        return Err(format!("--key-size must be at least 8, got {key_size}"));
+    }
     let value_size = a
         .num("value-size")?
         .or(meta.map(|m| m.value_size))
@@ -415,7 +466,13 @@ fn cmd_load(mut a: Args) -> Result<(), Failure> {
     }
     .to_string();
     rec.dir = dir.display().to_string();
+    rec.reads_per_query = report.query_reads_per_query();
     out.json(&rec.to_json_line())?;
+    let mut meta = MetaLine::new(Workload::FillRandom, false);
+    meta.workload = rec.workload.clone();
+    meta.write_ops_per_sec = rec.ops_per_sec;
+    meta.background_read_ops = report.background_read_ops();
+    out.json(&meta.json()?)?;
     print!("{}", format_table(&[rec]));
     Ok(())
 }
@@ -455,7 +512,16 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         let mut rec = RunRecord::new(workload, &spec, &report);
         rec.engine.clone_from(&store.name);
         rec.dir = dir_str;
+        // Queries only: flush and compaction reads are in `read_ops` but
+        // not here (they are in the meta line).
+        rec.reads_per_query = report.query_reads_per_query();
         out.json(&rec.to_json_line())?;
+        let mut meta = MetaLine::new(workload, false);
+        meta.read_ops_per_sec = rec.ops_per_sec;
+        meta.query_reads_per_query = report.query_reads_per_query();
+        meta.query_read_ops = report.query_read_ops;
+        meta.background_read_ops = report.background_read_ops();
+        out.json(&meta.json()?)?;
         print!("{}", format_table(&[rec]));
         return Ok(());
     }
@@ -468,27 +534,48 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     if threads.writers == 0 {
         writes.clear();
     } else if writes.is_empty() {
-        writes = generate(Workload::FillRandom, &spec).collect();
+        // A read-only workload gets a writer with its own seed, and by
+        // default 5% as many writes as there are ops (the YCSB B/E ratio).
+        let n = write_ops.unwrap_or(spec.op_count / 20);
+        writes = writer_stream(&spec, n);
     }
     if let Some(n) = write_ops {
         writes.truncate(to_usize(n, "--write-ops")?);
     }
     let cpu0 = process::cpu_time_ns();
-    let r = run_threaded_engine(db, reads, writes, threads, io).map_err(|e| format!("run: {e}"))?;
+    let (r, detail) = run_threaded_engine_detailed(db, reads, writes, threads, io)
+        .map_err(|e| format!("run: {e}"))?;
     let cpu_ns = process::cpu_time_ns().saturating_sub(cpu0);
 
     let mut rec = threaded_record(workload, &spec, &r, cpu_ns, dir_str);
     rec.engine.clone_from(&store.name);
-    out.json(&rec.to_json_line())?;
-    let line = ScalingLine {
-        kind: "scaling".to_string(),
-        workload: workload.to_string(),
-        readers: r.readers as u64,
-        writers: r.writers as u64,
-        read_ops_per_sec: r.read_ops_per_sec,
-        write_ops_per_sec: r.write_ops_per_sec,
+    let queries = r.read_counts.reads + r.read_counts.scans + r.write_counts.reads;
+    let qrpq = if queries == 0 {
+        0.0
+    } else {
+        detail.query_read_ops as f64 / queries as f64
     };
-    out.json(&serde_json::to_string(&line).map_err(|e| e.to_string())?)?;
+    rec.reads_per_query = qrpq;
+    out.json(&rec.to_json_line())?;
+    let mut meta = MetaLine::new(workload, true);
+    meta.readers = r.readers as u64;
+    meta.writers = r.writers as u64;
+    meta.read_ops_per_sec = r.read_ops_per_sec;
+    meta.write_ops_per_sec = r.write_ops_per_sec;
+    meta.query_reads_per_query = qrpq;
+    meta.query_read_ops = detail.query_read_ops;
+    meta.background_read_ops = r.io.read_ops.saturating_sub(detail.query_read_ops);
+    meta.writer_coverage = detail.writer_coverage();
+    let span = |s: &[Span]| {
+        let live: Vec<_> = s.iter().filter(|s| s.end_ns > s.start_ns).collect();
+        Some([
+            live.iter().map(|s| s.start_ns).min()?,
+            live.iter().map(|s| s.end_ns).max()?,
+        ])
+    };
+    meta.reader_span_ns = span(&detail.reader_spans);
+    meta.writer_span_ns = span(&detail.writer_spans);
+    out.json(&meta.json()?)?;
     print!("{}", format_table(&[rec]));
     Ok(())
 }
@@ -520,6 +607,8 @@ fn threaded_record(
         } else {
             r.io.read_ops as f64 / queries as f64
         },
+        query_read_ops: 0,
+        query_read_bytes: 0,
         latency: r.read_latency,
         elapsed_ns: r.elapsed_ns,
         cpu_ns,
@@ -543,7 +632,7 @@ fn cmd_report(a: Args) -> Result<(), Failure> {
     }
     a.finish()?;
     let mut records = Vec::new();
-    let mut scaling: Vec<ScalingLine> = Vec::new();
+    let mut scaling: Vec<MetaLine> = Vec::new();
     for (n, line) in text
         .lines()
         .enumerate()
@@ -551,8 +640,10 @@ fn cmd_report(a: Args) -> Result<(), Failure> {
     {
         if let Ok(r) = RunRecord::from_json_line(line) {
             records.push(r);
-        } else if let Ok(s) = serde_json::from_str::<ScalingLine>(line) {
-            scaling.push(s);
+        } else if let Ok(s) = serde_json::from_str::<MetaLine>(line) {
+            if s.threaded {
+                scaling.push(s);
+            }
         } else {
             return Err(format!("line {}: not a gluon-bench record", n + 1));
         }

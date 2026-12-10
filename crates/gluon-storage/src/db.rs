@@ -1133,7 +1133,7 @@ impl Db {
 fn sources(sv: &SuperVersion) -> Vec<Source> {
     let mut out: Vec<Source> = std::iter::once(&sv.mem)
         .chain(&sv.imms)
-        .map(|m| Source::mem(m.iter()))
+        .map(Source::mem)
         .collect();
     let mut levels = sv.version.levels.iter();
     if let Some(l0) = levels.next() {

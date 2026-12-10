@@ -8,6 +8,7 @@ publish = false
 description = "Performance spikes (the design notes). Correct, not durable; may be thrown away."
 
 [dependencies]
+gluon-bench = { path = "../gluon-bench" }
 gluon-simd = { path = "../gluon-simd" }
 gluon-storage = { path = "../gluon-storage" }
 

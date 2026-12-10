@@ -12,10 +12,12 @@
 //! - [`RunReport::reads_per_query`] is `io.read_ops / (reads + scans)`, and
 //!   `0.0` when the run issued no read or scan.
 //! - The first engine error ends the run with that error.
-//! - Decision (the spec left it open): [`RunReport::elapsed_ns`] is the sum
-//!   of the ops' own durations, so it excludes the time the op iterator
-//!   takes to generate the next op. `cpu_ns` is process CPU and does
-//!   include the generator.
+//! - Decision (the spec left it open; review 1, M2): [`RunReport::elapsed_ns`]
+//!   is wall time everywhere, here and in [`crate::threaded`]. A lazy op
+//!   stream is pulled 256 ops at a time outside the clock and each chunk is
+//!   executed inside it, so the generator's time is out of `elapsed_ns` (as
+//!   it is in a threaded run, whose ops exist before the start). `cpu_ns`
+//!   is process CPU and does include the generator.
 
 use std::time::Instant;
 
@@ -51,26 +53,75 @@ pub struct RunReport {
     pub counts: OpCounts,
     /// I/O during the run.
     pub io: IoCounts,
-    /// `io.read_ops / (counts.reads + counts.scans)`; 0 with no query.
+    /// `io.read_ops / (counts.reads + counts.scans)`; 0 with no query. This
+    /// counts every read of the run, flush and compaction reads included;
+    /// see [`RunReport::query_reads_per_query`] for the queries alone.
     pub reads_per_query: f64,
+    /// Read ops done inside `get` and `scan` calls (the thread's change in
+    /// [`crate::counting_fs::thread_read_counts`] across each).
+    pub query_read_ops: u64,
+    /// Bytes of those reads.
+    pub query_read_bytes: u64,
     /// Per-op latency percentiles.
     pub latency: LatencySummary,
-    /// Time the ops took: the sum of their durations.
+    /// Wall time spent executing the ops (generation excluded).
     pub elapsed_ns: u64,
     /// Process CPU time (user plus system) spent during the run.
     pub cpu_ns: u64,
+}
+
+impl RunReport {
+    /// Read ops that were not inside a query: flush and compaction reads of
+    /// the run's puts.
+    pub fn background_read_ops(&self) -> u64 {
+        self.io.read_ops.saturating_sub(self.query_read_ops)
+    }
+
+    /// `query_read_ops / (reads + scans)`; 0 with no query.
+    pub fn query_reads_per_query(&self) -> f64 {
+        let q = self.counts.reads + self.counts.scans;
+        if q == 0 {
+            0.0
+        } else {
+            self.query_read_ops as f64 / q as f64
+        }
+    }
+}
+
+/// Reads done inside queries, summed over a run.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct QueryReads {
+    pub ops: u64,
+    pub bytes: u64,
+}
+
+impl QueryReads {
+    /// Runs `f` and adds the reads this thread did meanwhile.
+    fn around<E: Engine + ?Sized, T>(&mut self, e: &E, f: impl FnOnce() -> T) -> T {
+        let (o0, b0) = e.thread_reads();
+        let out = f();
+        let (o1, b1) = e.thread_reads();
+        self.ops += o1 - o0;
+        self.bytes += b1 - b0;
+        out
+    }
 }
 
 /// Pairs per page of a full scan.
 const SCAN_PAGE: usize = 4096;
 
 /// Executes one op and tallies what the store returned.
-pub(crate) fn exec_op<E: Engine + ?Sized>(db: &E, op: &Op, c: &mut OpCounts) -> Result<()> {
+pub(crate) fn exec_op<E: Engine + ?Sized>(
+    db: &E,
+    op: &Op,
+    c: &mut OpCounts,
+    q: &mut QueryReads,
+) -> Result<()> {
     c.ops += 1;
     match op {
         Op::Read { key } => {
             c.reads += 1;
-            c.read_hits += u64::from(db.get(key)?.is_some());
+            c.read_hits += u64::from(q.around(db, || db.get(key))?.is_some());
         }
         Op::Insert { key, value } | Op::Update { key, value } => {
             c.writes += 1;
@@ -78,13 +129,13 @@ pub(crate) fn exec_op<E: Engine + ?Sized>(db: &E, op: &Op, c: &mut OpCounts) -> 
         }
         Op::ReadModifyWrite { key, value } => {
             c.reads += 1;
-            c.read_hits += u64::from(db.get(key)?.is_some());
+            c.read_hits += u64::from(q.around(db, || db.get(key))?.is_some());
             c.writes += 1;
             db.write_batch(&[(key.as_slice(), value.as_slice())])?;
         }
         Op::Scan { start, limit } => {
             c.scans += 1;
-            c.scanned_entries += db.scan(start, *limit)?.len() as u64;
+            c.scanned_entries += q.around(db, || db.scan(start, *limit))?.len() as u64;
         }
         Op::ScanAll => {
             c.scans += 1;
@@ -92,7 +143,7 @@ pub(crate) fn exec_op<E: Engine + ?Sized>(db: &E, op: &Op, c: &mut OpCounts) -> 
             // key of the one before (that key followed by a zero byte).
             let mut start: Vec<u8> = Vec::new();
             loop {
-                let page = db.scan(&start, SCAN_PAGE)?;
+                let page = q.around(db, || db.scan(&start, SCAN_PAGE))?;
                 c.scanned_entries += page.len() as u64;
                 match page.last() {
                     Some((last, _)) if page.len() == SCAN_PAGE => {
@@ -128,6 +179,9 @@ pub(crate) fn io_delta(after: IoCounts, before: IoCounts) -> IoCounts {
     }
 }
 
+/// Ops pulled from the iterator, then timed, at a time.
+const CHUNK: usize = 256;
+
 /// Executes `ops` against `db`, measuring I/O through `io`, which must be
 /// (a clone of) a [`CountingFs`] on the path between `db` and the storage.
 pub fn run(db: &Db, ops: impl IntoIterator<Item = Op>, io: &CountingFs) -> Result<RunReport> {
@@ -141,18 +195,28 @@ pub fn run_engine<E: Engine + ?Sized, P: IoProbe + ?Sized>(
     io: &P,
 ) -> Result<RunReport> {
     let mut counts = OpCounts::default();
+    let mut q = QueryReads::default();
     let mut hist = LatencyHistogram::new();
     let io_before = io.counts();
     let cpu_before = process::cpu_time_ns();
     let mut elapsed_ns = 0u64;
-    for op in ops {
-        // The op generator runs lazily between the clock reads, so its
-        // cost is in `cpu_ns` but not in the latencies or `elapsed_ns`.
+    let mut ops = ops.into_iter();
+    let mut chunk: Vec<Op> = Vec::with_capacity(CHUNK);
+    loop {
+        // Generate outside the clock, execute inside it: wall time of the
+        // execution, one clock pair per chunk.
+        chunk.clear();
+        chunk.extend(ops.by_ref().take(CHUNK));
+        if chunk.is_empty() {
+            break;
+        }
         let t = Instant::now();
-        exec_op(db, &op, &mut counts)?;
-        let ns = t.elapsed().as_nanos() as u64;
-        hist.record(ns);
-        elapsed_ns = elapsed_ns.saturating_add(ns);
+        for op in &chunk {
+            let t_op = Instant::now();
+            exec_op(db, op, &mut counts, &mut q)?;
+            hist.record(t_op.elapsed().as_nanos() as u64);
+        }
+        elapsed_ns = elapsed_ns.saturating_add(t.elapsed().as_nanos() as u64);
     }
     // At least 1 ns, so a throughput is always defined.
     let elapsed_ns = elapsed_ns.max(1);
@@ -162,6 +226,8 @@ pub fn run_engine<E: Engine + ?Sized, P: IoProbe + ?Sized>(
         counts,
         io,
         reads_per_query: reads_per_query(&io, &counts),
+        query_read_ops: q.ops,
+        query_read_bytes: q.bytes,
         latency: hist.summary(),
         elapsed_ns,
         cpu_ns,

@@ -26,6 +26,7 @@ use std::thread;
 use std::time::Duration;
 
 use gluon_storage::{Error, Result};
+use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
 use rocksdb::statistics::{StatsLevel, Ticker};
 use rocksdb::{
     BlockBasedOptions, Cache, DB, DBCompressionType, DataBlockIndexType, Direction, IteratorMode,
@@ -232,6 +233,28 @@ impl Engine for RocksEngine {
         }
         Ok(out)
     }
+
+    fn thread_reads(&self) -> (u64, u64) {
+        perf_reads()
+    }
+}
+
+thread_local! {
+    /// This thread's view of RocksDB's thread-local perf context. Created
+    /// (and counting turned on) the first time the thread asks.
+    static PERF: PerfContext = {
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        PerfContext::default()
+    };
+}
+
+fn perf_reads() -> (u64, u64) {
+    PERF.with(|p| {
+        (
+            p.metric(PerfMetric::BlockReadCount),
+            p.metric(PerfMetric::BlockReadByte),
+        )
+    })
 }
 
 impl IoProbe for RocksEngine {

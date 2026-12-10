@@ -30,6 +30,14 @@ pub trait Engine: Send + Sync {
 
     /// Up to `limit` live pairs with key `>= start`, in key order.
     fn scan(&self, start: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+
+    /// Cumulative `(read ops, read bytes)` the calling thread has done
+    /// inside this engine's calls, so the runner can tell the reads a query
+    /// made from those of flushes and compactions. M0 reads the
+    /// `CountingFs` thread tally; RocksDB reads its per-thread `PerfContext`
+    /// (`block_read_count` and `block_read_byte`). Both count reads that
+    /// reach the file system, whether or not the OS page cache serves them.
+    fn thread_reads(&self) -> (u64, u64);
 }
 
 /// A source of cumulative I/O counters. A run's I/O is the difference
@@ -70,5 +78,9 @@ impl Engine for Db {
 
     fn scan(&self, start: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         Db::scan(self, start, None, limit)
+    }
+
+    fn thread_reads(&self) -> (u64, u64) {
+        crate::counting_fs::thread_read_counts()
     }
 }
