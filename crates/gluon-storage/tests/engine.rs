@@ -55,6 +55,7 @@ fn small() -> Options {
         level_base_bytes: 8192,
         level_multiplier: 4,
         sync_writes: false,
+        ..Options::default()
     }
 }
 
@@ -69,6 +70,7 @@ fn roomy() -> Options {
         level_base_bytes: 64 << 20,
         level_multiplier: 10,
         sync_writes: false,
+        ..Options::default()
     }
 }
 

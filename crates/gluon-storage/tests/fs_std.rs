@@ -46,6 +46,7 @@ fn opts() -> Options {
         level_base_bytes: 2 << 20,
         level_multiplier: 4,
         sync_writes: false,
+        ..Options::default()
     }
 }
 

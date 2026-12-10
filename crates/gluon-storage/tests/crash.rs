@@ -239,6 +239,7 @@ fn options(seed: u64) -> Options {
         level_base_bytes: 4096 + r.below(8192),
         level_multiplier: 2 + r.below(3),
         sync_writes: r.chance(1, 2),
+        ..Options::default()
     }
 }
 
@@ -1180,6 +1181,7 @@ fn roomy(sync_writes: bool) -> Options {
         level_base_bytes: 64 << 20,
         level_multiplier: 10,
         sync_writes,
+        ..Options::default()
     }
 }
 
