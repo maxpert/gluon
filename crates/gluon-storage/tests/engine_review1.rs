@@ -10,6 +10,9 @@
 //! - L2: while a flush has sealed the memtable but not installed its table
 //!   (here: forever, because the table `create` failed), `get`,
 //!   `multi_get`, `scan` and `scan_at` read the sealed memtable.
+//! - maintainer ruling on round 1: `Options::max_batch_bytes` bounds a
+//!   batch's encoded body. A larger batch is `InvalidArgument` and does not
+//!   poison; the option itself is capped at `u32::MAX`, the WAL's limit.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -17,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
-use gluon_storage::{Db, Error, Options};
+use gluon_storage::{Db, Error, Options, WriteBatch};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -33,6 +36,7 @@ fn small() -> Options {
         level_base_bytes: 8192,
         level_multiplier: 4,
         sync_writes: false,
+        ..Options::default()
     }
 }
 
@@ -140,6 +144,7 @@ fn m1_options_at_their_limits_flush_and_compact() {
         level_base_bytes: 1,
         level_multiplier: 1,
         sync_writes: true,
+        max_batch_bytes: u32::MAX as usize,
     };
     let fs = SimFs::new();
     let db = open_on(Arc::new(fs.clone()), opts.clone()).unwrap();
@@ -344,6 +349,7 @@ fn fault_opts() -> Options {
         level_base_bytes: 1 << 30,
         level_multiplier: 10,
         sync_writes: true,
+        ..Options::default()
     }
 }
 
@@ -656,4 +662,95 @@ fn l2_reads_see_the_sealed_memtable_after_its_flush_fails() {
             String::from_utf8_lossy(&k)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// max_batch_bytes (maintainer ruling on round 1)
+
+/// A batch whose encoded body is over `max_batch_bytes` is
+/// `InvalidArgument`, sync or not, changes nothing and does not poison: the
+/// next small write succeeds. A batch exactly at the limit is accepted.
+#[test]
+fn batch_over_max_batch_bytes_is_invalid_and_does_not_poison() {
+    let fs = SimFs::new();
+    let opts = Options {
+        max_batch_bytes: 1024,
+        ..small()
+    };
+    let db = open_on(Arc::new(fs.clone()), opts.clone()).unwrap();
+    let mut big = WriteBatch::new();
+    big.put(b"big", &[7u8; 2048]);
+    assert!(big.encoded_len() > 1024);
+    for sync in [false, true] {
+        let r = db.write(&big, sync);
+        assert!(
+            matches!(r, Err(Error::InvalidArgument(_))),
+            "sync {sync}: {r:?}"
+        );
+    }
+    assert_eq!(db.get(b"big").unwrap(), None);
+
+    // Not poisoned: small writes, a sync write, a flush and sync_wal work.
+    let mut small_batch = WriteBatch::new();
+    small_batch.put(b"k", b"v");
+    assert_eq!(db.write(&small_batch, true).unwrap(), 1);
+    assert_eq!(db.put(b"m", b"w").unwrap(), 2);
+    db.sync_wal().unwrap();
+    db.flush().unwrap();
+
+    // Exactly at the limit is accepted.
+    let mut n = 1024;
+    let at = loop {
+        let mut b = WriteBatch::new();
+        b.put(b"edge", &vec![1u8; n]);
+        if b.encoded_len() <= 1024 {
+            break b;
+        }
+        n -= 1;
+    };
+    assert_eq!(
+        at.encoded_len(),
+        1024,
+        "no value size gives a 1024-byte body"
+    );
+    db.write(&at, true).unwrap();
+
+    drop(db);
+    let db = open_on(Arc::new(fs), opts).unwrap();
+    assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+    assert_eq!(db.get(b"m").unwrap(), Some(b"w".to_vec()));
+    assert_eq!(db.get(b"edge").unwrap(), Some(vec![1u8; n]));
+    assert_eq!(db.get(b"big").unwrap(), None);
+}
+
+/// `max_batch_bytes` above `u32::MAX` (the WAL's record body limit) is
+/// rejected at open; `u32::MAX` itself is accepted.
+#[test]
+fn max_batch_bytes_above_the_wal_limit_is_rejected_at_open() {
+    let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) else {
+        return; // a 32-bit usize cannot exceed the cap
+    };
+    let fs = SimFs::new();
+    let r = open_on(
+        Arc::new(fs.clone()),
+        Options {
+            max_batch_bytes: over,
+            ..small()
+        },
+    );
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
+    assert!(
+        !fs.exists(Path::new(DIR)),
+        "a rejected open created the store"
+    );
+
+    let db = open_on(
+        Arc::new(fs),
+        Options {
+            max_batch_bytes: u32::MAX as usize,
+            ..small()
+        },
+    )
+    .unwrap();
+    db.put(b"k", b"v").unwrap();
 }
