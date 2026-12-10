@@ -163,6 +163,20 @@ impl ActiveBuffer {
         FrozenRun::build(object_id, order.len(), |i| self.record(order[i] as usize))
     }
 
+    /// The record order a seal with `sort` uses, without building pages.
+    /// For the P2 benchmark's breakdown of seal time.
+    #[doc(hidden)]
+    pub fn sort_order(&self, sort: SealSort) -> Vec<u32> {
+        seal_order(self, sort)
+    }
+
+    /// The packed prefix column the prefix sorts sort, in arrival order.
+    /// For the P2 benchmark's column-sort comparison.
+    #[doc(hidden)]
+    pub fn prefix_column(&self) -> Vec<u64> {
+        super::sort::prefix_column(self, &self.offsets()).0
+    }
+
     // -----------------------------------------------------------------------
     // Crate-internal
 

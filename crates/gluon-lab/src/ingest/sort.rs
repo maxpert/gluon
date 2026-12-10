@@ -57,18 +57,15 @@ fn index_bits(n: usize) -> u32 {
     64 - ((n.max(2) - 1) as u64).leading_zeros()
 }
 
-fn prefix_order(buf: &ActiveBuffer, offs: &[u32], sorter: Sorter, fallback: bool) -> Vec<u32> {
+/// Step 1: the packed prefix column of the records at `offs` (arrival
+/// order), and the mask of its index bits.
+pub(super) fn prefix_column(buf: &ActiveBuffer, offs: &[u32]) -> (Vec<u64>, u64) {
     let n = offs.len();
-    if n <= 1 {
-        return offs.to_vec();
-    }
     let cp = buf.common_prefix();
     let b = index_bits(n);
     let mask = (1u64 << b) - 1;
-    let top = n as u64 - 1;
-
-    // 1. The column.
-    let mut col: Vec<u64> = offs
+    let top = (n as u64).saturating_sub(1);
+    let col = offs
         .iter()
         .enumerate()
         .map(|(i, &off)| {
@@ -79,6 +76,17 @@ fn prefix_order(buf: &ActiveBuffer, offs: &[u32], sorter: Sorter, fallback: bool
             (u64::from_be_bytes(p) & !mask) | (top - i as u64)
         })
         .collect();
+    (col, mask)
+}
+
+fn prefix_order(buf: &ActiveBuffer, offs: &[u32], sorter: Sorter, fallback: bool) -> Vec<u32> {
+    let n = offs.len();
+    if n <= 1 {
+        return offs.to_vec();
+    }
+    // 1. The column.
+    let (mut col, mask) = prefix_column(buf, offs);
+    let top = n as u64 - 1;
 
     // 2. The sort.
     match sorter {

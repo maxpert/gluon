@@ -29,7 +29,7 @@ fn key(shape: u8, s: &mut u64) -> Vec<u8> {
         )
         .into_bytes(),
         _ => {
-            let len = if splitmix(s) % 4 == 0 {
+            let len = if splitmix(s).is_multiple_of(4) {
                 MAX_KEY_LEN - (splitmix(s) % 24) as usize
             } else {
                 (splitmix(s) % 13) as usize
@@ -49,7 +49,7 @@ fn comparator_sorts_build_identical_runs() {
             let mut buf = ActiveBuffer::with_capacity(4 << 20);
             for seq in 1..=n {
                 let k = key(shape, &mut s);
-                if splitmix(&mut s) % 5 == 0 {
+                if splitmix(&mut s).is_multiple_of(5) {
                     buf.delete(seq, &k).unwrap();
                 } else {
                     buf.put(seq, &k, &seq.to_le_bytes()).unwrap();
