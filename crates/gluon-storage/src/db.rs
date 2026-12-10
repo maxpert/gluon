@@ -1147,3 +1147,242 @@ fn probe_table(
     }
     Ok(())
 }
+
+/// Implementer tests for choices the slice left open (see the slice
+/// report); the protocols themselves are covered by `tests/engine.rs` and
+/// `tests/crash.rs`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::SimFs;
+
+    const DIR: &str = "/db";
+
+    fn small() -> Options {
+        Options {
+            memtable_bytes: 2048,
+            wal_segment_bytes: 4096,
+            block_bytes: 256,
+            table_bytes: 2048,
+            l0_compaction_trigger: 8,
+            level_base_bytes: 1 << 20,
+            level_multiplier: 4,
+            sync_writes: false,
+        }
+    }
+
+    fn open(fs: &SimFs, opts: Options) -> Result<Db> {
+        Db::open(Arc::new(fs.clone()), Path::new(DIR), opts)
+    }
+
+    fn put_file(fs: &SimFs, p: &Path, bytes: &[u8]) {
+        let mut f = fs.create(p).unwrap();
+        f.append(bytes).unwrap();
+        f.sync().unwrap();
+        fs.sync_dir(p.parent().unwrap()).unwrap();
+    }
+
+    fn names(fs: &SimFs, d: &Path) -> Vec<String> {
+        fs.list(d).unwrap()
+    }
+
+    /// Open step 9 and the amendment: stray seals, an unreferenced table,
+    /// `CURRENT.tmp` and old manifests are deleted, and every number the
+    /// open allocates is above every file that was present (`next_file`).
+    #[test]
+    fn open_deletes_strays_and_allocates_above_present_files() {
+        let fs = SimFs::new();
+        let db = open(&fs, small()).unwrap();
+        db.put(b"k", b"v").unwrap();
+        db.flush().unwrap();
+        db.put(b"m", b"w").unwrap();
+        db.sync_wal().unwrap();
+        drop(db);
+        let dir = Path::new(DIR);
+        put_file(&fs, &dir.join("wal").join(format!("{:016x}.seal", 3)), b"x");
+        put_file(&fs, &table_path(dir, 0x100), b"not a table");
+        put_file(&fs, &dir.join(CURRENT_TMP), b"junk");
+        put_file(&fs, &dir.join("unrelated"), b"left alone");
+
+        let db = open(&fs, small()).unwrap();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(db.get(b"m").unwrap(), Some(b"w".to_vec()));
+        let top = names(&fs, dir);
+        assert!(!top.iter().any(|n| n == CURRENT_TMP), "{top:?}");
+        assert!(!top.contains(&format!("{:016x}.gtb", 0x100)), "{top:?}");
+        assert!(top.iter().any(|n| n == "unrelated"), "{top:?}");
+        let manifests: Vec<u64> = top.iter().filter_map(|n| parse_manifest_name(n)).collect();
+        assert_eq!(manifests.len(), 1, "{top:?}");
+        assert!(
+            manifests[0] > 0x100,
+            "manifest {:x} reuses a number",
+            manifests[0]
+        );
+        let wal = names(&fs, &dir.join(WAL_DIR));
+        assert!(wal.iter().all(|n| n.ends_with(".log")), "{wal:?}");
+        let newest = wal.iter().filter_map(|n| parse_log_name(n)).max().unwrap();
+        assert!(newest > 0x100, "segment {newest:x} reuses a number");
+    }
+
+    /// A manifest whose WAL floor segment is gone cannot be recovered: the
+    /// writes after the last flush are lost. Open fails and deletes
+    /// nothing.
+    #[test]
+    fn missing_wal_floor_segment_is_corruption() {
+        let fs = SimFs::new();
+        let db = open(&fs, small()).unwrap();
+        db.put(b"k", b"v").unwrap();
+        db.flush().unwrap();
+        drop(db);
+        let wal_dir = Path::new(DIR).join(WAL_DIR);
+        for n in names(&fs, &wal_dir) {
+            fs.remove(&wal_dir.join(n)).unwrap();
+        }
+        fs.sync_dir(&wal_dir).unwrap();
+        let before = names(&fs, Path::new(DIR));
+        let r = open(&fs, small());
+        assert!(matches!(r, Err(Error::Corruption(_))), "{:?}", r.err());
+        assert_eq!(names(&fs, Path::new(DIR)), before);
+    }
+
+    /// Seq bounds (amendment): a write whose last op would pass `MAX_SEQ`
+    /// is `InvalidArgument` and does not poison; one that ends exactly at
+    /// `MAX_SEQ` is accepted.
+    #[test]
+    fn writes_past_max_seq_are_invalid_and_do_not_poison() {
+        let fs = SimFs::new();
+        let dir = Path::new(DIR);
+        fs.create_dir_all(&dir.join(WAL_DIR)).unwrap();
+        let state = VersionState {
+            levels: Vec::new(),
+            log_number: 0,
+            next_file: 2,
+            last_seq: MAX_SEQ - 2,
+        };
+        drop(
+            ManifestWriter::create(&(Arc::new(fs.clone()) as Arc<dyn Fs>), dir, 1, &state).unwrap(),
+        );
+
+        let db = open(&fs, small()).unwrap();
+        let mut three = WriteBatch::new();
+        three.put(b"a", b"1").put(b"b", b"2").put(b"c", b"3");
+        let r = db.write(&three, true);
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+        let mut two = WriteBatch::new();
+        two.put(b"a", b"1").put(b"b", b"2");
+        assert_eq!(db.write(&two, true).unwrap(), MAX_SEQ);
+        let r = db.put(b"c", b"3");
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+        db.flush().unwrap();
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+        drop(db);
+        let db = open(&fs, small()).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert!(matches!(db.put(b"c", b"3"), Err(Error::InvalidArgument(_))));
+    }
+
+    /// An empty batch is `InvalidArgument` and does not poison.
+    #[test]
+    fn empty_batch_is_invalid_argument() {
+        let fs = SimFs::new();
+        let db = open(&fs, small()).unwrap();
+        let r = db.write(&WriteBatch::new(), true);
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+        assert_eq!(db.put(b"k", b"v").unwrap(), 1);
+    }
+
+    /// Options that would make triggered compaction loop are rejected.
+    #[test]
+    fn degenerate_options_are_invalid_arguments() {
+        let fs = SimFs::new();
+        for opts in [
+            Options {
+                l0_compaction_trigger: 0,
+                ..small()
+            },
+            Options {
+                level_multiplier: 0,
+                ..small()
+            },
+        ] {
+            let r = open(&fs, opts);
+            assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
+        }
+    }
+
+    /// The entries of every table, in order, as (key, seq, kind).
+    fn entries(db: &Db) -> Vec<Vec<(Vec<u8>, Seq, Kind)>> {
+        let sv = db.pin().0;
+        sv.version
+            .levels
+            .iter()
+            .flatten()
+            .map(|t| {
+                let mut it = t.table.iter();
+                let mut out = Vec::new();
+                while let Some(e) = it.next().unwrap() {
+                    out.push((e.key, e.seq, e.kind));
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// The drop rules do drop: with no snapshot, compaction into the bottom
+    /// level keeps one version per key and no tombstone; with a snapshot,
+    /// the version it sees survives, and so does a tombstone over it.
+    #[test]
+    fn compaction_drops_shadowed_versions_and_bottom_tombstones() {
+        let fs = SimFs::new();
+        let db = open(&fs, small()).unwrap();
+        db.put(b"a", b"1").unwrap(); // 1
+        db.put(b"a", b"2").unwrap(); // 2
+        db.put(b"b", b"1").unwrap(); // 3
+        db.flush().unwrap();
+        db.delete(b"b").unwrap(); // 4
+        db.put(b"c", b"1").unwrap(); // 5
+        db.flush().unwrap();
+        db.compact().unwrap();
+        let all: Vec<_> = entries(&db).concat();
+        assert_eq!(
+            all,
+            vec![
+                (b"a".to_vec(), 2, Kind::Value),
+                (b"c".to_vec(), 5, Kind::Value)
+            ]
+        );
+
+        let snap = db.snapshot(); // sees a@2, c@5
+        db.put(b"a", b"3").unwrap(); // 6
+        db.delete(b"c").unwrap(); // 7
+        db.flush().unwrap();
+        db.compact().unwrap();
+        let all: Vec<_> = entries(&db).concat();
+        assert_eq!(
+            all,
+            vec![
+                (b"a".to_vec(), 6, Kind::Value),
+                (b"a".to_vec(), 2, Kind::Value),
+                (b"c".to_vec(), 7, Kind::Tombstone),
+                (b"c".to_vec(), 5, Kind::Value),
+            ]
+        );
+        assert_eq!(db.get_at(&snap, b"c").unwrap(), Some(b"1".to_vec()));
+        drop(snap);
+        db.compact().unwrap(); // L0 is empty: nothing is due, nothing changes
+        // L0 spans the L1 table's keys, so the L1 table is an input.
+        db.put(b"\x00", b"1").unwrap(); // 8
+        db.put(b"z", b"1").unwrap(); // 9
+        db.flush().unwrap();
+        db.compact().unwrap();
+        let all: Vec<_> = entries(&db).concat();
+        assert_eq!(
+            all,
+            vec![
+                (b"\x00".to_vec(), 8, Kind::Value),
+                (b"a".to_vec(), 6, Kind::Value),
+                (b"z".to_vec(), 9, Kind::Value)
+            ]
+        );
+    }
+}
