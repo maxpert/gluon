@@ -1,0 +1,53 @@
+//! Errors returned by the storage engine.
+
+use std::fmt;
+use std::io;
+
+/// Result type used throughout the engine.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// An engine error.
+#[derive(Debug)]
+pub enum Error {
+    /// An operating-system or simulated I/O error.
+    Io(io::Error),
+    /// Persisted bytes failed a checksum or a structural check.
+    Corruption(String),
+    /// A caller passed an invalid argument (key too long, bad option, ...).
+    InvalidArgument(String),
+    /// An earlier write or sync failed, so the engine can no longer promise
+    /// durability. Every later write returns this until the store is reopened.
+    Poisoned,
+}
+
+impl Error {
+    pub(crate) fn corruption(msg: impl Into<String>) -> Error {
+        Error::Corruption(msg.into())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Corruption(m) => write!(f, "corruption: {m}"),
+            Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+            Error::Poisoned => write!(f, "store poisoned by an earlier write failure; reopen it"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error {
+        Error::Io(e)
+    }
+}

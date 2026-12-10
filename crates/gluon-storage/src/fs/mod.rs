@@ -1,0 +1,82 @@
+//! File-system abstraction.
+//!
+//! The engine touches storage only through [`Fs`]. Two implementations exist:
+//!
+//! - [`StdFs`]: real files. Point it at a RAM disk (`tmpfs`, a macOS RAM
+//!   volume) to measure the CPU pipeline without device latency, or at an SSD
+//!   to measure the whole system.
+//! - [`SimFs`]: an in-memory file system that models what survives a power
+//!   loss: unsynced writes may be lost, torn at sector granularity, or
+//!   persisted out of order, and directory entries are durable only after the
+//!   directory is synced. The crash harness uses it.
+//!
+//! The interface is synchronous and positional. An asynchronous,
+//! completion-based interface for `io_uring` comes later and sits beside this
+//! one; it does not change what is persisted.
+
+use std::fmt::Debug;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+mod sim;
+mod std_fs;
+
+pub use sim::{SimFs, SimRng};
+pub use std_fs::StdFs;
+
+/// A file being written sequentially.
+pub trait WritableFile: Send + Debug {
+    /// Appends `data`. Not durable until [`WritableFile::sync`] returns.
+    fn append(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Makes every appended byte durable (`fdatasync`, or `F_FULLFSYNC` on macOS).
+    fn sync(&mut self) -> io::Result<()>;
+    /// Bytes appended so far.
+    fn len(&self) -> u64;
+    /// Whether nothing has been appended.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A file opened for positional reads. Shared between readers.
+pub trait ReadableFile: Send + Sync + Debug {
+    /// Fills `buf` from `offset`; a short file is an `UnexpectedEof` error.
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// File length in bytes.
+    fn len(&self) -> u64;
+    /// Whether the file is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The file-system operations the engine needs.
+pub trait Fs: Send + Sync + Debug {
+    /// Creates a directory and its parents.
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+    /// Creates a new file for appending. Fails if the file exists: the engine
+    /// never reuses a file name.
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>>;
+    /// Opens an existing file for reading.
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>>;
+    /// Atomically replaces `to` with `from`. Durable after `sync_dir`.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Removes a file. Durable after `sync_dir`.
+    fn remove(&self, path: &Path) -> io::Result<()>;
+    /// Names of the entries in a directory, sorted.
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>>;
+    /// Makes the directory's entries (creates, renames, removes) durable.
+    fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    /// Whether a path exists.
+    fn exists(&self, path: &Path) -> bool;
+
+    /// Reads a whole file.
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let f = self.open(path)?;
+        let len = usize::try_from(f.len()).map_err(io::Error::other)?;
+        let mut buf = vec![0u8; len];
+        f.read_exact_at(0, &mut buf)?;
+        Ok(buf)
+    }
+}

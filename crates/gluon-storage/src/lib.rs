@@ -1,14 +1,19 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Gluon storage engine: a SIMD-first LSM key-value store.
+//!
+//! M0 work in progress; see `the design notes`.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// Modules land package by package; some items have no caller yet.
+#![allow(dead_code)]
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod batch;
+mod block;
+mod coding;
+pub mod error;
+mod filter;
+pub mod fs;
+pub mod key;
+mod table;
+mod wal;
+
+pub use batch::WriteBatch;
+pub use error::{Error, Result};
