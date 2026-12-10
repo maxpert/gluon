@@ -8,11 +8,12 @@
 //! header or record can carry fields a correct writer never produces (non-zero
 //! flags, a wrong number, a broken seq) under a valid checksum and link.
 
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gluon_storage::Error;
-use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
+use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::key::{MAX_KEY_LEN, MAX_SEQ, MAX_VALUE_LEN, Seq};
 use gluon_storage::wal::{Recovered, WalWriter, recover, seal_recovered, segment_path};
 
@@ -803,6 +804,84 @@ fn chain_must_reach_the_floor_exactly() {
     assert!(r.garbage.is_empty());
 }
 
+/// A `SimFs` that fails every `open` after the first `left`: recovery that
+/// keeps reading ends in an I/O error instead of running forever.
+#[derive(Debug)]
+struct OpenBudget {
+    inner: SimFs,
+    left: Mutex<u64>,
+}
+
+impl Fs for OpenBudget {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        self.inner.create(path)
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        let mut left = self.left.lock().unwrap();
+        if *left == 0 {
+            return Err(io::Error::other(
+                "open budget spent: recovery read a file twice",
+            ));
+        }
+        *left -= 1;
+        self.inner.open(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_file(path)
+    }
+}
+
+/// Recovers `segs`, allowing one `open` per file: recovery reads each
+/// segment at most once.
+fn recover_once_each(segs: &[(u64, Vec<u8>)], floor: u64) -> gluon_storage::Result<Recovered> {
+    let fs: Arc<dyn Fs> = Arc::new(OpenBudget {
+        inner: build(segs),
+        left: Mutex::new(segs.len() as u64),
+    });
+    recover(&fs, store(), floor)
+}
+
+/// Review round 3: a `prev` that does not go down is `Corruption`, found in
+/// bounded time. Without the `prev >= number` check the walk would follow
+/// the loop forever; here it reads a segment twice and fails with an I/O
+/// error instead, so the test fails rather than hangs.
+#[test]
+fn a_prev_loop_is_corruption_in_bounded_time() {
+    let loop5 = segment(&hdr(5, 5, HDR, 2), &[]);
+    expect_corruption(recover_once_each(&[(5, loop5)], 1), "prev points at itself");
+    let up5 = segment(&hdr(5, 6, HDR, 2), &[]);
+    let down6 = segment(&hdr(6, 5, HDR, 2), &[]);
+    expect_corruption(
+        recover_once_each(&[(5, up5), (6, down6)], 1),
+        "5 and 6 point at each other",
+    );
+    // Control: a valid chain reads each segment once.
+    let a = vec![rec(1, 1)];
+    let r = ok(
+        recover_once_each(&two_segments(&a, &[rec(2, 1)]), 1),
+        "control",
+    );
+    assert_eq!(seqs(&r), vec![1, 2]);
+}
+
 /// Decision 11: with floor > 0, an invalid header on the floor segment is
 /// corruption even when no newer segment is valid.
 #[test]
@@ -864,6 +943,28 @@ fn prev_end_must_be_a_record_boundary() {
             None => expect_corruption(recover_segs(&segs, 1), &ctx),
         }
     }
+}
+
+/// Review round 3, L3: the lower bound of decision 5 on its own. A
+/// successor with a valid header, `prev != 0` and `prev_end` inside the
+/// predecessor's header, whose `first_seq` is the one an empty predecessor
+/// would continue at, so that no other check stops it. Without the bound,
+/// recovery would skip the predecessor's records and return `Ok`.
+#[test]
+fn prev_end_inside_the_header_is_corruption() {
+    let a = vec![rec(1, 1), rec(2, 3)];
+    let s1 = segment(&hdr(1, 0, 0, 1), &a);
+    for prev_end in 0..HDR {
+        let s2 = segment(&hdr(2, 1, prev_end, 1), &[rec(1, 1)]);
+        let segs = vec![(1, s1.clone()), (2, s2)];
+        expect_corruption(recover_segs(&segs, 1), &format!("prev_end {prev_end}"));
+    }
+    // The same successor at prev_end = HDR is a valid chain over an empty
+    // segment 1 (control: the header and seq are right).
+    let s1_empty = segment(&hdr(1, 0, 0, 1), &[]);
+    let s2 = segment(&hdr(2, 1, HDR, 1), &[rec(1, 1)]);
+    let r = ok(recover_segs(&[(1, s1_empty), (2, s2)], 1), "control");
+    assert_eq!(seqs(&r), vec![1]);
 }
 
 // ---------------------------------------------------------------------------
