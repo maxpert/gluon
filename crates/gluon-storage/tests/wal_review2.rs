@@ -180,6 +180,11 @@ fn failed_sync_then_reopen_then_power_loss() {
 
 /// The same, with the power lost right after `seal_recovered` returns:
 /// what it sealed is durable by then, with nothing else to sync it.
+///
+/// Review round 3, L2: this is the test for the seal's final `sync_dir`
+/// (step 4 of decision 14). The test above cannot see it, because the next
+/// `create` syncs `wal/` anyway. Without step 4 the rename is lost under
+/// some power loss here, and recovery returns the old tail without seq 2.
 #[test]
 fn failed_sync_then_reopen_then_seal_then_power_loss() {
     for via_image in [false, true] {
