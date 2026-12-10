@@ -1,0 +1,15 @@
+[package]
+name = "gluon-lab"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Performance spikes (the design notes). Correct, not durable; may be thrown away."
+
+[dependencies]
+gluon-simd = { path = "../gluon-simd" }
+gluon-storage = { path = "../gluon-storage" }
+
+[lints]
+workspace = true
