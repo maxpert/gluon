@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 
 use gluon_simd::Kernels;
-use gluon_storage::key::{HEAD_PAD, Kind, MAX_SEQ, Seq, head, key_hash};
+use gluon_storage::key::{HEAD_PAD, Kind, MAX_SEQ, Seq, key_hash};
 use gluon_storage::{Error, Result};
 
 use super::{MAX_ENTRIES, MAX_KEY_LEN, PAGE_SIZE, PAYLOAD_END};
@@ -132,6 +132,21 @@ fn line16(b: &[u8; PAGE_SIZE], at: usize) -> &[u8; 16] {
         .split_first_chunk::<16>()
         .expect("callers pass at + 16 <= PAGE_SIZE");
     line
+}
+
+/// The order-preserving head of `rest` (D01 §6.1), exactly as
+/// `gluon_storage::key::head` computes it, without the variable-length
+/// copy (which compiles to a `memmove` call on the lookup path).
+#[inline(always)]
+pub(crate) fn head(rest: &[u8]) -> i32 {
+    let v = match rest.first_chunk::<4>() {
+        Some(c) => u32::from_be_bytes(*c),
+        None => rest
+            .iter()
+            .enumerate()
+            .fold(0u32, |v, (i, &b)| v | u32::from(b) << (24 - 8 * i)),
+    };
+    (v ^ 0x8000_0000) as i32
 }
 
 /// `Less`/`Equal`/`Greater` of `a` against `b`, bytewise, via `mismatch`.
@@ -335,9 +350,14 @@ impl<'a> PageView<'a> {
             return Ok(self.seq_base);
         }
         let at = self.seq_off + i * w;
-        let mut d = [0u8; 8];
-        d[..w].copy_from_slice(&self.b[at..at + w]);
-        let delta = u64::from_le_bytes(d);
+        let b = self.b;
+        // Fixed-size reads per width, so no variable-length copy.
+        let delta = match w {
+            1 => u64::from(b[at]),
+            2 => u64::from(le16(b, at)),
+            4 => u64::from(u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])),
+            _ => le64(b, at),
+        };
         if delta > self.seq_max - self.seq_base {
             return Err(corrupt("seq delta above seq_max"));
         }
@@ -613,4 +633,23 @@ pub(crate) fn verify_trailer(b: &[u8; PAGE_SIZE], page_no: u32) -> Result<()> {
 /// XXH3-64 over bytes `0x000..0xFF8` (spike seed: see [`verify_trailer`]).
 pub(crate) fn page_checksum(b: &[u8; PAGE_SIZE]) -> u64 {
     key_hash(&b[..T_CHECKSUM])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn head_matches_storage_head() {
+        let mut keys: Vec<Vec<u8>> = vec![vec![]];
+        for len in 1..=6usize {
+            for fill in [0x00u8, 0x01, 0x7F, 0x80, 0xFE, 0xFF] {
+                let mut k: Vec<u8> = (0..len as u8).map(|i| fill.wrapping_add(i)).collect();
+                keys.push(k.clone());
+                k.reverse();
+                keys.push(k);
+            }
+        }
+        for k in keys {
+            assert_eq!(super::head(&k), gluon_storage::key::head(&k), "{k:02x?}");
+        }
+    }
 }

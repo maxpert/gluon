@@ -25,10 +25,10 @@
 use std::cmp::Ordering;
 
 use gluon_simd::Kernels;
-use gluon_storage::key::{HEAD_PAD, head};
+use gluon_storage::key::HEAD_PAD;
 
 use super::Page;
-use super::layout::{FLAG_CONT_PREV, PageView, cmp_bytes};
+use super::layout::{FLAG_CONT_PREV, PageView, cmp_bytes, head};
 
 /// One node: 16 little-endian `i32` heads, one cache line.
 #[derive(Debug, Clone, Copy)]

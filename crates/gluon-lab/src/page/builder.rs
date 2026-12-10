@@ -1,13 +1,13 @@
 //! Page builder: sorted entries into `GB2` data pages (design 03 §1.3).
 
 use gluon_simd::Kernels;
-use gluon_storage::key::{MAX_SEQ, head, key_hash, tag};
+use gluon_storage::key::{MAX_SEQ, key_hash, tag};
 use gluon_storage::{Error, Result};
 
 use super::layout::{
     FLAG_ALL_PLAIN, FLAG_CONT_NEXT, FLAG_CONT_PREV, FLAG_HAS_TOMBSTONE, FLAG_UNIQUE_KEYS, G_KEND,
     G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, HEAD_PAD_BYTES, HINTS_OFF, KIND_DATA, LAYOUT_GB2,
-    PAGE_TYPE_DATA, SAME_KEY, T_CHECKSUM, T_PAGE_NO, T_PAGE_TYPE, offsets, page_checksum,
+    PAGE_TYPE_DATA, SAME_KEY, T_CHECKSUM, T_PAGE_NO, T_PAGE_TYPE, head, offsets, page_checksum,
     seq_width,
 };
 use super::{
