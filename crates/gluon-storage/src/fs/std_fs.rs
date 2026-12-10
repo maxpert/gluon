@@ -113,4 +113,10 @@ impl Fs for StdFs {
     fn exists(&self, path: &Path) -> bool {
         path.exists()
     }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        // fsync through a read-only descriptor flushes the file's dirty pages
+        // whoever wrote them (POSIX; Linux and Apple platforms honour it).
+        File::open(path)?.sync_data()
+    }
 }

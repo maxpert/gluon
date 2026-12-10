@@ -7,12 +7,22 @@
 //!   lost, or is torn: a random subset of its 512-byte sectors persists. A
 //!   later append can survive while an earlier one is lost; the gap reads as
 //!   zeros. Synced bytes always survive.
-//! - **Directory entries.** Creates, renames and removes are pending until
-//!   their directory is synced. At a power loss each directory keeps a random
-//!   prefix of its pending operations (a metadata journal commits in order).
-//!   A file whose entry is not durable is gone, even if its data was synced.
+//! - **Failed sync.** A `sync` that fails marks the file's pending appends as
+//!   lost, as Linux does after `EIO`: they stay readable until a crash, a
+//!   later successful sync does not make them durable, and a power-loss
+//!   image has zeros there.
+//! - **Directory entries.** Creates, renames, removes and new directories
+//!   ([`Fs::create_dir_all`]) are pending until their parent directory is
+//!   synced. At a power loss each directory keeps a random prefix of its
+//!   pending operations (a metadata journal commits in order). A file whose
+//!   entry is not durable is gone, even if its data was synced, and so is
+//!   everything under a directory whose entry is not durable. A root
+//!   directory is always durable.
 //! - **Process crash** ([`CrashKind::Process`]) loses nothing that reached the
-//!   file system: every append and directory operation survives.
+//!   file system, and makes nothing durable either: the image sees every
+//!   append and directory operation, and whatever was pending stays pending
+//!   (the kernel's page cache is still dirty), so a later power loss of the
+//!   image can still drop it.
 //!
 //! A power cut can be scheduled after a number of mutating operations
 //! ([`SimFs::cut_power_after`]); from then on every operation fails, as if the
@@ -64,12 +74,29 @@ pub enum CrashKind {
     PowerLoss,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Node {
     data: Vec<u8>,
     durable_len: usize,
     /// Unsynced appends: (offset, len).
     pending: Vec<(u64, u64)>,
+    /// Appends a failed sync dropped: (offset, len). Zeros after a power loss.
+    lost: Vec<(u64, u64)>,
+}
+
+impl Node {
+    /// A sync of this file: makes its pending appends durable, or on failure
+    /// marks them lost.
+    fn sync(&mut self, fail: bool) -> io::Result<()> {
+        if fail {
+            let pending = std::mem::take(&mut self.pending);
+            self.lost.extend(pending);
+            return Err(io::Error::other("simulated sync failure"));
+        }
+        self.durable_len = self.data.len();
+        self.pending.clear();
+        Ok(())
+    }
 }
 
 type NodeRef = Arc<Mutex<Node>>;
@@ -79,6 +106,7 @@ enum DirOp {
     Create(PathBuf, NodeRef),
     Rename(PathBuf, PathBuf),
     Remove(PathBuf),
+    Mkdir(PathBuf),
 }
 
 #[derive(Debug)]
@@ -86,6 +114,7 @@ struct State {
     names: BTreeMap<PathBuf, NodeRef>,
     durable_names: BTreeMap<PathBuf, NodeRef>,
     dirs: BTreeSet<PathBuf>,
+    durable_dirs: BTreeSet<PathBuf>,
     dir_log: BTreeMap<PathBuf, Vec<DirOp>>,
     ops_left: Option<u64>,
     powered_off: bool,
@@ -125,6 +154,7 @@ impl SimFs {
                 names: BTreeMap::new(),
                 durable_names: BTreeMap::new(),
                 dirs: BTreeSet::new(),
+                durable_dirs: BTreeSet::new(),
                 dir_log: BTreeMap::new(),
                 ops_left: None,
                 powered_off: false,
@@ -167,49 +197,12 @@ impl SimFs {
     pub fn crash(&self, kind: CrashKind, rng: &mut SimRng) -> SimFs {
         let mut st = lock(&self.state);
         st.powered_off = true;
-
-        let mut names = st.durable_names.clone();
-        for ops in st.dir_log.values() {
-            let keep = match kind {
-                CrashKind::Process => ops.len(),
-                CrashKind::PowerLoss => rng.below(ops.len() as u64 + 1) as usize,
-            };
-            for op in &ops[..keep] {
-                apply_dir_op(&mut names, op);
-            }
-        }
-
-        let mut images: BTreeMap<*const Mutex<Node>, NodeRef> = BTreeMap::new();
-        let mut new_names = BTreeMap::new();
-        for (path, node) in names {
-            let key = Arc::as_ptr(&node);
-            let image = images
-                .entry(key)
-                .or_insert_with(|| {
-                    let n = lock(&node);
-                    let data = crash_image(&n, kind, rng);
-                    let durable_len = data.len();
-                    Arc::new(Mutex::new(Node {
-                        data,
-                        durable_len,
-                        pending: Vec::new(),
-                    }))
-                })
-                .clone();
-            new_names.insert(path, image);
-        }
-
+        let image = match kind {
+            CrashKind::Process => process_image(&st),
+            CrashKind::PowerLoss => power_loss_image(&st, rng),
+        };
         SimFs {
-            state: Arc::new(Mutex::new(State {
-                durable_names: new_names.clone(),
-                names: new_names,
-                dirs: st.dirs.clone(),
-                dir_log: BTreeMap::new(),
-                ops_left: None,
-                powered_off: false,
-                fail_syncs: false,
-                mutating_ops: 0,
-            })),
+            state: Arc::new(Mutex::new(image)),
         }
     }
 
@@ -242,7 +235,7 @@ impl SimFs {
     }
 }
 
-fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, op: &DirOp) {
+fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<PathBuf>, op: &DirOp) {
     match op {
         DirOp::Create(p, n) => {
             names.insert(p.clone(), n.clone());
@@ -255,13 +248,127 @@ fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, op: &DirOp) {
         DirOp::Remove(p) => {
             names.remove(p);
         }
+        DirOp::Mkdir(p) => {
+            dirs.insert(p.clone());
+        }
     }
 }
 
-fn crash_image(n: &Node, kind: CrashKind, rng: &mut SimRng) -> Vec<u8> {
-    if kind == CrashKind::Process {
-        return n.data.clone();
+/// Whether `p` has no parent directory to hold its entry (a root).
+fn is_root(p: &Path) -> bool {
+    p.parent().is_none_or(|q| q.as_os_str().is_empty())
+}
+
+/// A fresh, powered state.
+fn image_state(
+    names: BTreeMap<PathBuf, NodeRef>,
+    durable_names: BTreeMap<PathBuf, NodeRef>,
+    dirs: BTreeSet<PathBuf>,
+    durable_dirs: BTreeSet<PathBuf>,
+    dir_log: BTreeMap<PathBuf, Vec<DirOp>>,
+) -> State {
+    State {
+        names,
+        durable_names,
+        dirs,
+        durable_dirs,
+        dir_log,
+        ops_left: None,
+        powered_off: false,
+        fail_syncs: false,
+        mutating_ops: 0,
     }
+}
+
+/// After a process crash: everything stays visible, and everything pending
+/// (appends, lost ranges, directory operations) stays pending. Nodes are
+/// copied so that the image is independent of the crashed file system.
+fn process_image(st: &State) -> State {
+    let mut copies: BTreeMap<*const Mutex<Node>, NodeRef> = BTreeMap::new();
+    let mut copy = |n: &NodeRef| -> NodeRef {
+        copies
+            .entry(Arc::as_ptr(n))
+            .or_insert_with(|| Arc::new(Mutex::new(lock(n).clone())))
+            .clone()
+    };
+    let mut map_names = |m: &BTreeMap<PathBuf, NodeRef>| -> BTreeMap<PathBuf, NodeRef> {
+        m.iter().map(|(p, n)| (p.clone(), copy(n))).collect()
+    };
+    let names = map_names(&st.names);
+    let durable_names = map_names(&st.durable_names);
+    let dir_log = st
+        .dir_log
+        .iter()
+        .map(|(d, ops)| {
+            let ops = ops
+                .iter()
+                .map(|op| match op {
+                    DirOp::Create(p, n) => DirOp::Create(p.clone(), copy(n)),
+                    DirOp::Rename(a, b) => DirOp::Rename(a.clone(), b.clone()),
+                    DirOp::Remove(p) => DirOp::Remove(p.clone()),
+                    DirOp::Mkdir(p) => DirOp::Mkdir(p.clone()),
+                })
+                .collect();
+            (d.clone(), ops)
+        })
+        .collect();
+    image_state(
+        names,
+        durable_names,
+        st.dirs.clone(),
+        st.durable_dirs.clone(),
+        dir_log,
+    )
+}
+
+/// After a power loss: durable state, plus a random prefix of each
+/// directory's pending operations, plus a random fate for each pending append.
+fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
+    let mut names = st.durable_names.clone();
+    let mut dirs = st.durable_dirs.clone();
+    for ops in st.dir_log.values() {
+        let keep = rng.below(ops.len() as u64 + 1) as usize;
+        for op in &ops[..keep] {
+            apply_dir_op(&mut names, &mut dirs, op);
+        }
+    }
+    // A directory whose own entry did not survive takes its content with it.
+    // Parents sort before their children, so one pass suffices.
+    let mut kept_dirs = BTreeSet::new();
+    for d in dirs {
+        if is_root(&d) || d.parent().is_some_and(|p| kept_dirs.contains(p)) {
+            kept_dirs.insert(d);
+        }
+    }
+    names.retain(|p, _| p.parent().is_some_and(|d| kept_dirs.contains(d)));
+
+    let mut images: BTreeMap<*const Mutex<Node>, NodeRef> = BTreeMap::new();
+    let mut new_names = BTreeMap::new();
+    for (path, node) in names {
+        let image = images
+            .entry(Arc::as_ptr(&node))
+            .or_insert_with(|| {
+                let data = power_loss_data(&lock(&node), rng);
+                let durable_len = data.len();
+                Arc::new(Mutex::new(Node {
+                    data,
+                    durable_len,
+                    ..Node::default()
+                }))
+            })
+            .clone();
+        new_names.insert(path, image);
+    }
+    image_state(
+        new_names.clone(),
+        new_names,
+        kept_dirs.clone(),
+        kept_dirs,
+        BTreeMap::new(),
+    )
+}
+
+fn power_loss_data(n: &Node, rng: &mut SimRng) -> Vec<u8> {
     let mut out = n.data[..n.durable_len].to_vec();
     for &(off, len) in &n.pending {
         match rng.below(3) {
@@ -280,6 +387,12 @@ fn crash_image(n: &Node, kind: CrashKind, rng: &mut SimRng) -> Vec<u8> {
                 }
             }
         }
+    }
+    // What a failed sync dropped never reaches the disk.
+    for &(off, len) in &n.lost {
+        let lo = (off as usize).min(out.len());
+        let hi = ((off + len) as usize).min(out.len());
+        out[lo..hi].fill(0);
     }
     out
 }
@@ -314,13 +427,7 @@ impl WritableFile for SimWritable {
     fn sync(&mut self) -> io::Result<()> {
         let mut st = lock(&self.fs.state);
         SimFs::tick(&mut st)?;
-        if st.fail_syncs {
-            return Err(io::Error::other("simulated sync failure"));
-        }
-        let mut n = lock(&self.node);
-        n.durable_len = n.data.len();
-        n.pending.clear();
-        Ok(())
+        lock(&self.node).sync(st.fail_syncs)
     }
 
     fn len(&self) -> u64 {
@@ -362,13 +469,25 @@ impl Fs for SimFs {
         if st.powered_off {
             return Err(power_lost());
         }
-        // Directories are modelled as always durable; the engine creates them
-        // once, before any file inside them.
+        // Not counted as a mutating operation: the engine creates its
+        // directories once, before the work a power cut is aimed at. Each new
+        // directory is a pending entry in its parent; a root is durable.
+        let mut missing = Vec::new();
         let mut p = path.to_path_buf();
         loop {
-            st.dirs.insert(p.clone());
+            if !st.dirs.contains(&p) {
+                missing.push(p.clone());
+            }
             if !p.pop() || p.as_os_str().is_empty() {
                 break;
+            }
+        }
+        for d in missing.into_iter().rev() {
+            st.dirs.insert(d.clone());
+            if is_root(&d) {
+                st.durable_dirs.insert(d);
+            } else {
+                SimFs::log_dir_op(&mut st, parent(&d), DirOp::Mkdir(d));
             }
         }
         Ok(())
@@ -462,8 +581,13 @@ impl Fs for SimFs {
         let mut st = lock(&self.state);
         SimFs::tick(&mut st)?;
         if let Some(ops) = st.dir_log.remove(dir) {
+            let State {
+                durable_names,
+                durable_dirs,
+                ..
+            } = &mut *st;
             for op in &ops {
-                apply_dir_op(&mut st.durable_names, op);
+                apply_dir_op(durable_names, durable_dirs, op);
             }
         }
         Ok(())
@@ -472,6 +596,13 @@ impl Fs for SimFs {
     fn exists(&self, path: &Path) -> bool {
         let st = lock(&self.state);
         st.names.contains_key(path) || st.dirs.contains(path)
+    }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        let mut st = lock(&self.state);
+        SimFs::tick(&mut st)?;
+        let node = st.names.get(path).cloned().ok_or_else(|| not_found(path))?;
+        lock(&node).sync(st.fail_syncs)
     }
 }
 
@@ -500,6 +631,7 @@ mod tests {
 
         let fs = SimFs::new();
         fs.create_dir_all(d).unwrap();
+        fs.sync_dir(Path::new("/")).unwrap(); // 13b: `/db` itself
         let mut f = fs.create(&d.join("a")).unwrap();
         f.append(b"hello").unwrap();
         f.sync().unwrap();
@@ -511,6 +643,191 @@ mod tests {
             assert!(data.starts_with(b"hello"));
             assert!(data.len() <= 11);
         }
+    }
+
+    /// Images of `n` power losses of `fs`.
+    fn power_losses(fs: &SimFs, n: usize, seed: u64) -> Vec<SimFs> {
+        let mut rng = SimRng::new(seed);
+        (0..n)
+            .map(|_| fs.crash(CrashKind::PowerLoss, &mut rng))
+            .collect()
+    }
+
+    /// A file system with `/db` durable (root synced).
+    fn durable_db() -> SimFs {
+        let fs = SimFs::new();
+        fs.create_dir_all(Path::new("/db")).unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        fs
+    }
+
+    /// 13a: a process crash keeps unsynced appends and directory operations
+    /// readable but still pending, so a later power loss can drop them.
+    #[test]
+    fn process_crash_keeps_unsynced_state_pending() {
+        let fs = durable_db();
+        let q = Path::new("/db/y");
+        let mut g = fs.create(q).unwrap();
+        g.append(b"synced").unwrap();
+        g.sync().unwrap();
+        fs.sync_dir(Path::new("/db")).unwrap();
+        g.append(b" and not").unwrap();
+        let p = Path::new("/db/x");
+        let mut f = fs.create(p).unwrap();
+        f.append(&[7u8; 4096]).unwrap(); // data and entry never synced
+
+        let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
+        assert_eq!(img.read_all(p).unwrap(), vec![7u8; 4096]);
+        assert_eq!(img.read_all(q).unwrap(), b"synced and not");
+
+        let (mut entry_lost, mut data_lost, mut tail_lost) = (false, false, false);
+        for img2 in power_losses(&img, 64, 2) {
+            match img2.read_all(p) {
+                Err(_) => entry_lost = true,
+                Ok(b) => data_lost |= b != vec![7u8; 4096],
+            }
+            let y = img2.read_all(q).unwrap();
+            assert!(y.starts_with(b"synced"));
+            tail_lost |= y.len() < 14;
+        }
+        assert!(
+            entry_lost,
+            "an unsynced entry survived every later power loss"
+        );
+        assert!(data_lost, "unsynced data survived every later power loss");
+        assert!(
+            tail_lost,
+            "an unsynced append survived every later power loss"
+        );
+
+        // A second process crash carries the pending state on again.
+        let img3 = img.crash(CrashKind::Process, &mut SimRng::new(3));
+        assert!(
+            power_losses(&img3, 64, 4)
+                .iter()
+                .any(|i| i.read_all(p).map(|b| b.len()).unwrap_or(0) != 4096)
+        );
+    }
+
+    /// 13a: syncing after a process crash makes the carried state durable.
+    #[test]
+    fn sync_after_a_process_crash_makes_it_durable() {
+        let fs = durable_db();
+        let p = Path::new("/db/x");
+        let mut f = fs.create(p).unwrap();
+        f.append(&[7u8; 4096]).unwrap();
+        let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
+        img.sync_file(p).unwrap();
+        img.sync_dir(Path::new("/db")).unwrap();
+        for i in power_losses(&img, 32, 5) {
+            assert_eq!(i.read_all(p).unwrap(), vec![7u8; 4096]);
+        }
+    }
+
+    /// 13b: a new directory is durable only after its parent is synced.
+    #[test]
+    fn create_dir_all_is_pending_until_the_parent_is_synced() {
+        let p = Path::new("/a/b/f");
+        let setup = |sync_parents: bool| {
+            let fs = SimFs::new();
+            fs.create_dir_all(Path::new("/a/b")).unwrap();
+            let mut f = fs.create(p).unwrap();
+            f.append(b"data").unwrap();
+            f.sync().unwrap();
+            fs.sync_dir(Path::new("/a/b")).unwrap();
+            if sync_parents {
+                fs.sync_dir(Path::new("/")).unwrap();
+                fs.sync_dir(Path::new("/a")).unwrap();
+            }
+            fs
+        };
+        let imgs = power_losses(&setup(false), 64, 6);
+        assert!(
+            imgs.iter()
+                .any(|i| !i.exists(p) && !i.exists(Path::new("/a"))),
+            "an unsynced directory survived every power loss"
+        );
+        for i in &imgs {
+            // A directory without its parent is gone, and so is its content.
+            assert!(i.exists(Path::new("/a")) || !i.exists(Path::new("/a/b")));
+            assert!(i.exists(Path::new("/a/b")) || !i.exists(p));
+            if i.exists(Path::new("/a/b")) {
+                assert_eq!(i.read_all(p).unwrap(), b"data");
+                assert_eq!(i.list(Path::new("/a/b")).unwrap(), vec!["f".to_owned()]);
+            } else {
+                assert!(i.list(Path::new("/a/b")).is_err());
+            }
+        }
+
+        for i in power_losses(&setup(true), 32, 7) {
+            assert_eq!(i.read_all(p).unwrap(), b"data");
+        }
+    }
+
+    /// 13c: a failed sync loses that file's pending appends for good: a later
+    /// successful sync does not make them durable, and an image has zeros.
+    #[test]
+    fn failed_sync_loses_pending_appends() {
+        let fs = durable_db();
+        let p = Path::new("/db/x");
+        let mut f = fs.create(p).unwrap();
+        fs.sync_dir(Path::new("/db")).unwrap();
+        f.append(b"hello").unwrap();
+        f.sync().unwrap();
+        f.append(b" world").unwrap();
+        fs.set_fail_syncs(true);
+        assert!(f.sync().is_err());
+        fs.set_fail_syncs(false);
+        f.append(b"!").unwrap();
+        f.sync().unwrap();
+        // Still readable until the crash.
+        assert_eq!(fs.read_all(p).unwrap(), b"hello world!");
+        for i in power_losses(&fs, 32, 8) {
+            assert_eq!(i.read_all(p).unwrap(), b"hello\0\0\0\0\0\0!");
+        }
+        // A process crash keeps them readable; a later power loss drops them.
+        let img = fs.crash(CrashKind::Process, &mut SimRng::new(9));
+        for i in power_losses(&img, 8, 10) {
+            assert_eq!(i.read_all(p).unwrap(), b"hello\0\0\0\0\0\0!");
+        }
+    }
+
+    /// 13c: the same through `sync_file`.
+    #[test]
+    fn failed_sync_file_loses_pending_appends() {
+        let fs = durable_db();
+        let p = Path::new("/db/x");
+        let mut f = fs.create(p).unwrap();
+        fs.sync_dir(Path::new("/db")).unwrap();
+        f.append(b"abc").unwrap();
+        fs.set_fail_syncs(true);
+        assert!(fs.sync_file(p).is_err());
+        fs.set_fail_syncs(false);
+        fs.sync_file(p).unwrap();
+        for i in power_losses(&fs, 16, 11) {
+            assert_eq!(i.read_all(p).unwrap(), b"\0\0\0");
+        }
+    }
+
+    /// 13d: `sync_file` makes a file's appends durable, by path.
+    #[test]
+    fn sync_file_by_path() {
+        let fs = durable_db();
+        let p = Path::new("/db/x");
+        let mut f = fs.create(p).unwrap();
+        fs.sync_dir(Path::new("/db")).unwrap();
+        f.append(&[3u8; 3000]).unwrap();
+        drop(f);
+        fs.sync_file(p).unwrap();
+        assert_eq!(
+            fs.sync_file(Path::new("/db/none")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        for i in power_losses(&fs, 32, 12) {
+            assert_eq!(i.read_all(p).unwrap(), vec![3u8; 3000]);
+        }
+        // `crash` left `fs` powered off.
+        assert!(fs.sync_file(p).is_err());
     }
 
     #[test]
