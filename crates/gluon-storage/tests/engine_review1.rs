@@ -895,3 +895,57 @@ fn max_batch_bytes_above_256_mib_is_rejected_at_open() {
     .unwrap();
     db.put(b"k", b"v").unwrap();
 }
+
+/// Review round 2, item 3: the batch-size check runs before the writer
+/// lock and before the make-room flush. With the memtable already at
+/// `memtable_bytes`, an oversized batch is `InvalidArgument` and touches
+/// nothing: no table, no WAL segment, no file-system operation at all; the
+/// store is not poisoned. The next small write then does flush, which
+/// shows the memtable was indeed full.
+#[test]
+fn oversized_batch_is_rejected_before_the_make_room_flush() {
+    let fs = SimFs::new();
+    let opts = Options {
+        memtable_bytes: 512,
+        wal_segment_bytes: 1 << 20,
+        l0_compaction_trigger: 64,
+        max_batch_bytes: 1024,
+        ..small()
+    };
+    let db = open_on(Arc::new(fs.clone()), opts).unwrap();
+    db.put(b"full", &[1u8; 900]).unwrap();
+
+    let wal_dir = Path::new(DIR).join("wal");
+    let top = fs.list(Path::new(DIR)).unwrap();
+    let wal = fs.list(&wal_dir).unwrap();
+    let ops = fs.mutating_ops();
+    assert!(!top.iter().any(|n| n.ends_with(".gtb")), "{top:?}");
+
+    let mut big = WriteBatch::new();
+    big.put(b"big", &[2u8; 2048]);
+    for sync in [false, true] {
+        let r = db.write(&big, sync);
+        assert!(
+            matches!(r, Err(Error::InvalidArgument(_))),
+            "sync {sync}: {r:?}"
+        );
+    }
+    assert_eq!(fs.list(Path::new(DIR)).unwrap(), top, "a table was written");
+    assert_eq!(fs.list(&wal_dir).unwrap(), wal, "the WAL rolled");
+    assert_eq!(
+        fs.mutating_ops(),
+        ops,
+        "the rejected write touched the disk"
+    );
+    assert_eq!(db.get(b"big").unwrap(), None);
+
+    // Not poisoned, and the memtable was full: this write flushes first.
+    db.put(b"k", b"v").unwrap();
+    let after = fs.list(Path::new(DIR)).unwrap();
+    assert!(
+        after.iter().any(|n| n.ends_with(".gtb")),
+        "the memtable was not full: {after:?}"
+    );
+    assert_eq!(db.get(b"full").unwrap(), Some(vec![1u8; 900]));
+    assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+}
