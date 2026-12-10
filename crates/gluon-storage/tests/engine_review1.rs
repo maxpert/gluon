@@ -3,12 +3,23 @@
 //! - M1: every option is checked against every downstream limit at open,
 //!   so a bad option is `InvalidArgument` from `Db::open` and never a
 //!   poisoned store at the first flush.
+//! - L1: one I/O failure anywhere on the flush or compaction path poisons
+//!   the store, reads still see every acknowledged write, and a power loss
+//!   after it loses none. [`FaultFs`] fails exactly one chosen operation on
+//!   a matching path; every other operation goes through to `SimFs`.
+//! - L2: while a flush has sealed the memtable but not installed its table
+//!   (here: forever, because the table `create` failed), `get`,
+//!   `multi_get`, `scan` and `scan_at` read the sealed memtable.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use gluon_storage::fs::{Fs, SimFs};
+use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::{Db, Error, Options};
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 const DIR: &str = "/db";
 
@@ -149,4 +160,406 @@ fn m1_options_at_their_limits_flush_and_compact() {
     assert_eq!(db.get(b"k049").unwrap(), Some(49u32.to_le_bytes().to_vec()));
     assert_eq!(db.get(b"k100").unwrap(), Some(b"x".to_vec()));
     assert_eq!(db.scan(b"", None, usize::MAX).unwrap().len(), 50);
+}
+
+// ---------------------------------------------------------------------------
+// A file system that fails one chosen operation
+
+/// The operations [`FaultFs`] can fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Create,
+    Append,
+    Sync,
+    SyncDir,
+    Rename,
+    Remove,
+}
+
+/// Fail the first `op` on a path `matches` accepts, once.
+#[derive(Debug)]
+struct Rule {
+    op: Op,
+    matches: fn(&Path) -> bool,
+    fired: Option<PathBuf>,
+}
+
+/// `SimFs` with one armed failure: the first operation the rule matches
+/// returns an I/O error and does nothing; every other operation, before or
+/// after it, goes through.
+#[derive(Debug, Clone)]
+struct FaultFs {
+    inner: SimFs,
+    rule: Arc<Mutex<Option<Rule>>>,
+}
+
+impl FaultFs {
+    fn new(inner: SimFs) -> Self {
+        FaultFs {
+            inner,
+            rule: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn arm(&self, op: Op, matches: fn(&Path) -> bool) {
+        *self.rule.lock().unwrap_or_else(PoisonError::into_inner) = Some(Rule {
+            op,
+            matches,
+            fired: None,
+        });
+    }
+
+    /// The path the armed failure hit, if it has.
+    fn fired(&self) -> Option<PathBuf> {
+        let rule = self.rule.lock().unwrap_or_else(PoisonError::into_inner);
+        rule.as_ref().and_then(|r| r.fired.clone())
+    }
+
+    fn hit(&self, op: Op, path: &Path) -> io::Result<()> {
+        let mut rule = self.rule.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(r) = rule.as_mut()
+            && r.fired.is_none()
+            && r.op == op
+            && (r.matches)(path)
+        {
+            r.fired = Some(path.to_path_buf());
+            return Err(io::Error::other(format!(
+                "injected {op:?} failure on {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct FaultFile {
+    inner: Box<dyn WritableFile>,
+    path: PathBuf,
+    fs: FaultFs,
+}
+
+impl WritableFile for FaultFile {
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        self.fs.hit(Op::Append, &self.path)?;
+        self.inner.append(data)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.fs.hit(Op::Sync, &self.path)?;
+        self.inner.sync()
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+impl Fs for FaultFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        self.hit(Op::Create, path)?;
+        Ok(Box::new(FaultFile {
+            inner: self.inner.create(path)?,
+            path: path.to_path_buf(),
+            fs: self.clone(),
+        }))
+    }
+
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        self.inner.open(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.hit(Op::Rename, to)?;
+        self.inner.rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.hit(Op::Remove, path)?;
+        self.inner.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.hit(Op::SyncDir, dir)?;
+        self.inner.sync_dir(dir)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.hit(Op::Sync, path)?;
+        self.inner.sync_file(path)
+    }
+
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
+}
+
+fn is_table(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "gtb")
+}
+
+fn is_log(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "log")
+}
+
+fn is_manifest(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("MANIFEST-"))
+}
+
+fn is_store_dir(p: &Path) -> bool {
+    p == Path::new(DIR)
+}
+
+fn is_wal_dir(p: &Path) -> bool {
+    p == Path::new(DIR).join("wal")
+}
+
+// ---------------------------------------------------------------------------
+// L1
+
+/// Nothing flushes or compacts on its own; small blocks and tables, so
+/// tables have several blocks and compaction several outputs. Every write
+/// syncs, so every acknowledged write must survive a power loss.
+fn fault_opts() -> Options {
+    Options {
+        memtable_bytes: 1 << 20,
+        wal_segment_bytes: 1 << 20,
+        block_bytes: 128,
+        table_bytes: 512,
+        l0_compaction_trigger: 64,
+        level_base_bytes: 1 << 30,
+        level_multiplier: 10,
+        sync_writes: true,
+    }
+}
+
+fn key(i: u32) -> Vec<u8> {
+    format!("k{i:03}").into_bytes()
+}
+
+/// Every key the tests write, and two they never do.
+fn universe() -> Vec<Vec<u8>> {
+    let mut u: Vec<Vec<u8>> = (0..80).map(key).collect();
+    u.push(b"after".to_vec());
+    u.push(b"absent".to_vec());
+    u.push(b"zzz".to_vec());
+    u
+}
+
+fn put(db: &Db, model: &mut Model, k: &[u8], v: &[u8]) {
+    db.put(k, v)
+        .unwrap_or_else(|e| panic!("put {}: {e}", String::from_utf8_lossy(k)));
+    model.insert(k.to_vec(), v.to_vec());
+}
+
+fn del(db: &Db, model: &mut Model, k: &[u8]) {
+    db.delete(k)
+        .unwrap_or_else(|e| panic!("delete {}: {e}", String::from_utf8_lossy(k)));
+    model.remove(k);
+}
+
+/// Two L0 tables that overlap (overwrites and deletes across them), and
+/// writes in the memtable on top.
+fn populate(db: &Db, model: &mut Model) {
+    for i in 0..40 {
+        put(db, model, &key(i), format!("a{i}").as_bytes());
+    }
+    db.flush().unwrap();
+    for i in 20..60 {
+        put(db, model, &key(i), format!("b{i}").as_bytes());
+    }
+    del(db, model, &key(5));
+    del(db, model, &key(25));
+    db.flush().unwrap();
+    for i in 50..80 {
+        put(db, model, &key(i), format!("c{i}").as_bytes());
+    }
+    del(db, model, &key(30));
+    del(db, model, &key(51));
+}
+
+/// `get`, `multi_get` and a full `scan` all agree with `model`.
+fn check_reads(db: &Db, model: &Model, ctx: &str) {
+    let u = universe();
+    for k in &u {
+        assert_eq!(
+            db.get(k).unwrap(),
+            model.get(k).cloned(),
+            "{ctx}: get {}",
+            String::from_utf8_lossy(k)
+        );
+    }
+    let keys: Vec<&[u8]> = u.iter().map(Vec::as_slice).collect();
+    let want: Vec<Option<Vec<u8>>> = u.iter().map(|k| model.get(k).cloned()).collect();
+    assert_eq!(db.multi_get(&keys).unwrap(), want, "{ctx}: multi_get");
+    let all: Vec<(Vec<u8>, Vec<u8>)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(db.scan(b"", None, usize::MAX).unwrap(), all, "{ctx}: scan");
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Flush,
+    Compact,
+}
+
+#[derive(Debug)]
+struct Case {
+    name: &'static str,
+    step: Step,
+    op: Op,
+    matches: fn(&Path) -> bool,
+}
+
+const fn case(name: &'static str, step: Step, op: Op, matches: fn(&Path) -> bool) -> Case {
+    Case {
+        name,
+        step,
+        op,
+        matches,
+    }
+}
+
+const CASES: &[Case] = &[
+    // The seven the review asks for.
+    case("flush: table create", Step::Flush, Op::Create, is_table),
+    case("flush: table append", Step::Flush, Op::Append, is_table),
+    case("flush: table sync", Step::Flush, Op::Sync, is_table),
+    case(
+        "flush: directory sync",
+        Step::Flush,
+        Op::SyncDir,
+        is_store_dir,
+    ),
+    case(
+        "flush: manifest append",
+        Step::Flush,
+        Op::Append,
+        is_manifest,
+    ),
+    case(
+        "compaction: output create",
+        Step::Compact,
+        Op::Create,
+        is_table,
+    ),
+    case(
+        "compaction: input delete",
+        Step::Compact,
+        Op::Remove,
+        is_table,
+    ),
+    // The other steps of the same two protocols.
+    case(
+        "flush: WAL rollover create",
+        Step::Flush,
+        Op::Create,
+        is_log,
+    ),
+    case(
+        "flush: WAL directory sync",
+        Step::Flush,
+        Op::SyncDir,
+        is_wal_dir,
+    ),
+    case("flush: WAL segment delete", Step::Flush, Op::Remove, is_log),
+    case(
+        "compaction: output append",
+        Step::Compact,
+        Op::Append,
+        is_table,
+    ),
+    case("compaction: output sync", Step::Compact, Op::Sync, is_table),
+    case(
+        "compaction: directory sync",
+        Step::Compact,
+        Op::SyncDir,
+        is_store_dir,
+    ),
+    case(
+        "compaction: manifest append",
+        Step::Compact,
+        Op::Append,
+        is_manifest,
+    ),
+];
+
+/// Power-loss images per case.
+const CRASH_SEEDS: u64 = 4;
+
+fn run_case(c: &Case, seed: u64) {
+    let ctx = format!("{} (seed {seed})", c.name);
+    let sim = SimFs::new();
+    let ffs = FaultFs::new(sim.clone());
+    let db = open_on(Arc::new(ffs.clone()), fault_opts()).unwrap();
+    let mut model = Model::new();
+    populate(&db, &mut model);
+
+    ffs.arm(c.op, c.matches);
+    let r = match c.step {
+        Step::Flush => db.flush(),
+        Step::Compact => db.compact(),
+    };
+    let hit = ffs.fired();
+    assert!(hit.is_some(), "{ctx}: the armed failure never fired");
+    assert!(
+        r.is_err(),
+        "{ctx}: {:?} on {hit:?} failed, but the step returned Ok",
+        c.op
+    );
+
+    // What a caller might do next. Anything acknowledged joins the model:
+    // if the store were not poisoned, these would succeed, and a flush
+    // could then drop the only copy of a memtable stuck in `imms`.
+    let put_after = db.put(b"after", b"1");
+    if put_after.is_ok() {
+        model.insert(b"after".to_vec(), b"1".to_vec());
+    }
+    let flush_after = db.flush();
+    let compact_after = db.compact();
+
+    check_reads(&db, &model, &format!("{ctx}, before the crash"));
+
+    let image = sim.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+    drop(db);
+    let db = open_on(Arc::new(image), fault_opts())
+        .unwrap_or_else(|e| panic!("{ctx}: reopen after power loss: {e}"));
+    // Every write was a sync write, and none that failed was applied.
+    check_reads(&db, &model, &format!("{ctx}, after power loss and reopen"));
+
+    for (what, r) in [
+        ("put", put_after.map(|_| ())),
+        ("flush", flush_after),
+        ("compact", compact_after),
+    ] {
+        assert!(
+            matches!(r, Err(Error::Poisoned)),
+            "{ctx}: {what} after the failure: {r:?}, want Poisoned"
+        );
+    }
+}
+
+/// L1: each single failure on the flush or compaction path poisons the
+/// store; reads still see every acknowledged write; after a power loss
+/// and reopen every acknowledged (sync) write is there.
+#[test]
+fn l1_one_failure_on_flush_or_compaction_poisons_and_loses_nothing() {
+    for c in CASES {
+        for seed in 0..CRASH_SEEDS {
+            run_case(c, seed);
+        }
+    }
 }
