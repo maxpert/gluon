@@ -12,6 +12,7 @@ pub mod error;
 mod filter;
 pub mod fs;
 pub mod key;
+mod memtable;
 mod table;
 mod wal;
 
