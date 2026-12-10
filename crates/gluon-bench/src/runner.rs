@@ -23,7 +23,8 @@ use std::time::Instant;
 
 use gluon_storage::{Db, Result};
 
-use crate::counting_fs::{CountingFs, IoCounts, thread_read_counts};
+use crate::counting_fs::{CountingFs, IoCounts};
+use crate::engine::{Engine, IoProbe};
 use crate::histogram::{LatencyHistogram, LatencySummary};
 use crate::process;
 use crate::workload::Op;
@@ -96,10 +97,10 @@ pub(crate) struct QueryReads {
 
 impl QueryReads {
     /// Runs `f` and adds the reads this thread did meanwhile.
-    fn around<T>(&mut self, f: impl FnOnce() -> T) -> T {
-        let (o0, b0) = thread_read_counts();
+    fn around<E: Engine + ?Sized, T>(&mut self, e: &E, f: impl FnOnce() -> T) -> T {
+        let (o0, b0) = e.thread_reads();
         let out = f();
-        let (o1, b1) = thread_read_counts();
+        let (o1, b1) = e.thread_reads();
         self.ops += o1 - o0;
         self.bytes += b1 - b0;
         out
@@ -110,26 +111,31 @@ impl QueryReads {
 const SCAN_PAGE: usize = 4096;
 
 /// Executes one op and tallies what the store returned.
-pub(crate) fn exec_op(db: &Db, op: &Op, c: &mut OpCounts, q: &mut QueryReads) -> Result<()> {
+pub(crate) fn exec_op<E: Engine + ?Sized>(
+    db: &E,
+    op: &Op,
+    c: &mut OpCounts,
+    q: &mut QueryReads,
+) -> Result<()> {
     c.ops += 1;
     match op {
         Op::Read { key } => {
             c.reads += 1;
-            c.read_hits += u64::from(q.around(|| db.get(key))?.is_some());
+            c.read_hits += u64::from(q.around(db, || db.get(key))?.is_some());
         }
         Op::Insert { key, value } | Op::Update { key, value } => {
             c.writes += 1;
-            db.put(key, value)?;
+            db.write_batch(&[(key.as_slice(), value.as_slice())])?;
         }
         Op::ReadModifyWrite { key, value } => {
             c.reads += 1;
-            c.read_hits += u64::from(q.around(|| db.get(key))?.is_some());
+            c.read_hits += u64::from(q.around(db, || db.get(key))?.is_some());
             c.writes += 1;
-            db.put(key, value)?;
+            db.write_batch(&[(key.as_slice(), value.as_slice())])?;
         }
         Op::Scan { start, limit } => {
             c.scans += 1;
-            c.scanned_entries += q.around(|| db.scan(start, None, *limit))?.len() as u64;
+            c.scanned_entries += q.around(db, || db.scan(start, *limit))?.len() as u64;
         }
         Op::ScanAll => {
             c.scans += 1;
@@ -137,7 +143,7 @@ pub(crate) fn exec_op(db: &Db, op: &Op, c: &mut OpCounts, q: &mut QueryReads) ->
             // key of the one before (that key followed by a zero byte).
             let mut start: Vec<u8> = Vec::new();
             loop {
-                let page = q.around(|| db.scan(&start, None, SCAN_PAGE))?;
+                let page = q.around(db, || db.scan(&start, SCAN_PAGE))?;
                 c.scanned_entries += page.len() as u64;
                 match page.last() {
                     Some((last, _)) if page.len() == SCAN_PAGE => {
@@ -179,6 +185,15 @@ const CHUNK: usize = 256;
 /// Executes `ops` against `db`, measuring I/O through `io`, which must be
 /// (a clone of) a [`CountingFs`] on the path between `db` and the storage.
 pub fn run(db: &Db, ops: impl IntoIterator<Item = Op>, io: &CountingFs) -> Result<RunReport> {
+    run_engine(db, ops, io)
+}
+
+/// Executes `ops` against any [`Engine`], measuring I/O through `io`.
+pub fn run_engine<E: Engine + ?Sized, P: IoProbe + ?Sized>(
+    db: &E,
+    ops: impl IntoIterator<Item = Op>,
+    io: &P,
+) -> Result<RunReport> {
     let mut counts = OpCounts::default();
     let mut q = QueryReads::default();
     let mut hist = LatencyHistogram::new();

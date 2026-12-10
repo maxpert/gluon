@@ -23,16 +23,20 @@ use libc as _;
 use serde_json as _;
 
 pub mod counting_fs;
+pub mod engine;
 pub mod histogram;
 pub mod process;
 pub mod profile;
 pub mod record;
+#[cfg(feature = "rocksdb")]
+pub mod rocksdb_engine;
 pub mod runner;
 pub mod threaded;
 pub mod workload;
 
 pub use counting_fs::{CountingFs, IoCounts};
+pub use engine::{Engine, IoProbe};
 pub use histogram::{LatencyHistogram, LatencySummary};
 pub use record::{RunRecord, format_table};
-pub use runner::{OpCounts, RunReport, run};
+pub use runner::{OpCounts, RunReport, run, run_engine};
 pub use workload::{Distribution, LoadOrder, Op, OpStream, Workload, WorkloadSpec};

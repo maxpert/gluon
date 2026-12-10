@@ -14,14 +14,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gluon_bench::counting_fs::CountingFs;
+use gluon_bench::engine::{Engine, IoProbe};
 use gluon_bench::histogram::LatencySummary;
 use gluon_bench::process;
 use gluon_bench::profile::{fold_sample_output, lock_wait, top_self_frames};
 use gluon_bench::record::{RunRecord, format_table};
-use gluon_bench::runner::{OpCounts, RunReport, run};
+use gluon_bench::runner::{OpCounts, RunReport, run_engine};
 use gluon_bench::threaded::{
-    Span, ThreadedReport, Threads, format_scaling, run_threaded_detailed, scaling_rows, split_ops,
-    writer_stream,
+    Span, ThreadedReport, Threads, format_scaling, run_threaded_engine_detailed, scaling_rows,
+    split_ops, writer_stream,
 };
 use gluon_bench::workload::{Distribution, LoadOrder, Workload, WorkloadSpec, generate, load_ops};
 use gluon_storage::fs::StdFs;
@@ -55,6 +56,10 @@ RUN:
 ENGINE (sizes take K/M/G suffixes):
   --memtable-bytes --wal-segment-bytes --block-bytes --table-bytes
   --l0-trigger --level-base-bytes --level-multiplier --sync-writes
+ENGINE SELECTION:
+  --engine gluon|rocksdb    (gluon) rocksdb needs a build with --features rocksdb
+  --block-cache SIZE        (8M) RocksDB block cache; 512M holds the whole dataset
+  --rocks-jobs N            RocksDB background jobs (default: half the cores)
 OUTPUT:
   --out FILE   append JSON lines to FILE instead of printing them
 ";
@@ -184,11 +189,96 @@ fn engine_options(a: &mut Args) -> Result<Options, Failure> {
     Ok(o)
 }
 
-fn open_db(dir: &Path, opts: Options) -> Result<(Db, CountingFs), Failure> {
+/// The store a command runs against: an engine, where its I/O counts come
+/// from, and how to make a load durable.
+struct Store {
+    engine: Arc<dyn Engine>,
+    probe: Arc<dyn IoProbe>,
+    /// The record's `engine` field.
+    name: String,
+    /// Flush to tables, and for RocksDB wait for compactions to settle.
+    flush: Box<dyn Fn() -> Result<(), Failure>>,
+}
+
+/// Which engine, and its own options.
+struct EngineSel {
+    rocksdb: bool,
+    block_cache: u64,
+    rocks_jobs: Option<u64>,
+}
+
+fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
+    let rocksdb = match a.take("engine").as_deref() {
+        None | Some("gluon") => false,
+        Some("rocksdb") => true,
+        Some(e) => return Err(format!("--engine: unknown engine {e:?}")),
+    };
+    Ok(EngineSel {
+        rocksdb,
+        block_cache: a.num("block-cache")?.unwrap_or(8 << 20),
+        rocks_jobs: a.num("rocks-jobs")?,
+    })
+}
+
+fn open_store(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failure> {
+    if sel.rocksdb {
+        return open_rocks(dir, opts, sel);
+    }
     let io = CountingFs::new(Arc::new(StdFs));
-    let db = Db::open(Arc::new(io.clone()), &dir.join("db"), opts)
-        .map_err(|e| format!("open {}: {e}", dir.display()))?;
-    Ok((db, io))
+    let db = Arc::new(
+        Db::open(Arc::new(io.clone()), &dir.join("db"), opts)
+            .map_err(|e| format!("open {}: {e}", dir.display()))?,
+    );
+    let flusher = Arc::clone(&db);
+    Ok(Store {
+        engine: db,
+        probe: Arc::new(io),
+        name: "gluon-m0".to_string(),
+        flush: Box::new(move || flusher.flush().map_err(|e| format!("flush: {e}"))),
+    })
+}
+
+#[cfg(feature = "rocksdb")]
+fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failure> {
+    use gluon_bench::rocksdb_engine::{RocksConfig, RocksEngine};
+    let cfg = RocksConfig {
+        block_cache_bytes: to_usize(sel.block_cache, "--block-cache")?,
+        write_buffer_bytes: opts.memtable_bytes,
+        max_background_jobs: sel
+            .rocks_jobs
+            .map(|j| i32::try_from(j).map_err(|_| "--rocks-jobs is too large".to_string()))
+            .transpose()?,
+        sync_writes: opts.sync_writes,
+    };
+    let e = Arc::new(
+        RocksEngine::open(&dir.join("db"), &cfg)
+            .map_err(|e| format!("open {}: {e}", dir.display()))?,
+    );
+    // Compactions of an earlier load must be done before anything is
+    // measured.
+    e.flush_and_settle().map_err(|e| format!("settle: {e}"))?;
+    let flusher = Arc::clone(&e);
+    Ok(Store {
+        engine: Arc::clone(&e) as Arc<dyn Engine>,
+        probe: e,
+        name: format!("rocksdb-{}m-cache", sel.block_cache >> 20),
+        flush: Box::new(move || {
+            let t = Instant::now();
+            flusher
+                .flush_and_settle()
+                .map_err(|e| format!("settle: {e}"))?;
+            eprintln!("rocksdb settled in {:.1} s", t.elapsed().as_secs_f64());
+            Ok(())
+        }),
+    })
+}
+
+#[cfg(not(feature = "rocksdb"))]
+fn open_rocks(_: &Path, _: Options, sel: &EngineSel) -> Result<Store, Failure> {
+    Err(format!(
+        "--engine rocksdb needs a build with --features rocksdb (block cache {}, jobs {:?})",
+        sel.block_cache, sel.rocks_jobs
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +414,7 @@ fn cmd_load(mut a: Args) -> Result<(), Failure> {
         Some(o) => return Err(format!("--order: unknown order {o:?}")),
     };
     let opts = engine_options(&mut a)?;
+    let sel = engine_sel(&mut a)?;
     let mut out = Out::new(a.take("out"))?;
     a.finish()?;
 
@@ -334,15 +425,17 @@ fn cmd_load(mut a: Args) -> Result<(), Failure> {
         ));
     }
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let (db, io) = open_db(&dir, opts)?;
+    let store = open_store(&dir, opts, &sel)?;
+    let (db, io) = (&*store.engine, &*store.probe);
     let spec = WorkloadSpec {
         op_count: spec.key_count,
         ..spec
     };
-    let mut report = run(&db, load_ops(&spec, order), &io).map_err(|e| format!("load: {e}"))?;
+    let mut report =
+        run_engine(db, load_ops(&spec, order), io).map_err(|e| format!("load: {e}"))?;
     // The flush that makes the load durable in tables is part of the load.
     let (t, cpu, io0) = (Instant::now(), process::cpu_time_ns(), io.counts());
-    db.flush().map_err(|e| format!("flush: {e}"))?;
+    (store.flush)()?;
     report.elapsed_ns += t.elapsed().as_nanos() as u64;
     report.cpu_ns += process::cpu_time_ns().saturating_sub(cpu);
     let io1 = io.counts();
@@ -366,6 +459,7 @@ fn cmd_load(mut a: Args) -> Result<(), Failure> {
     .map_err(|e| format!("write meta: {e}"))?;
 
     let mut rec = RunRecord::new(Workload::FillRandom, &spec, &report);
+    rec.engine.clone_from(&store.name);
     rec.workload = match order {
         LoadOrder::Sequential => "load-sequential",
         LoadOrder::Random => "load-random",
@@ -404,15 +498,19 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     let readers = a.num("readers")?;
     let writers = a.num("writers")?;
     let opts = engine_options(&mut a)?;
+    let sel = engine_sel(&mut a)?;
     let mut out = Out::new(a.take("out"))?;
     a.finish()?;
 
-    let (db, io) = open_db(&dir, opts)?;
+    let store = open_store(&dir, opts, &sel)?;
+    let (db, io) = (&*store.engine, &*store.probe);
     let dir_str = dir.display().to_string();
 
     if readers.is_none() && writers.is_none() {
-        let report = run(&db, generate(workload, &spec), &io).map_err(|e| format!("run: {e}"))?;
+        let report =
+            run_engine(db, generate(workload, &spec), io).map_err(|e| format!("run: {e}"))?;
         let mut rec = RunRecord::new(workload, &spec, &report);
+        rec.engine.clone_from(&store.name);
         rec.dir = dir_str;
         // Queries only: flush and compaction reads are in `read_ops` but
         // not here (they are in the meta line).
@@ -445,11 +543,12 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         writes.truncate(to_usize(n, "--write-ops")?);
     }
     let cpu0 = process::cpu_time_ns();
-    let (r, detail) =
-        run_threaded_detailed(&db, reads, writes, threads, &io).map_err(|e| format!("run: {e}"))?;
+    let (r, detail) = run_threaded_engine_detailed(db, reads, writes, threads, io)
+        .map_err(|e| format!("run: {e}"))?;
     let cpu_ns = process::cpu_time_ns().saturating_sub(cpu0);
 
     let mut rec = threaded_record(workload, &spec, &r, cpu_ns, dir_str);
+    rec.engine.clone_from(&store.name);
     let queries = r.read_counts.reads + r.read_counts.scans + r.write_counts.reads;
     let qrpq = if queries == 0 {
         0.0

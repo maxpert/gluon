@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use gluon_storage::{Db, Error, Result};
 
 use crate::counting_fs::{CountingFs, IoCounts};
+use crate::engine::{Engine, IoProbe};
 use crate::histogram::{LatencyHistogram, LatencySummary};
 use crate::runner::{OpCounts, QueryReads, exec_op, io_delta};
 use crate::workload::{Op, Workload, WorkloadSpec, generate};
@@ -225,8 +226,8 @@ fn ns_since(start: Instant, t: Instant) -> u64 {
     t.saturating_duration_since(start).as_nanos() as u64
 }
 
-fn work<'a>(
-    db: &Db,
+fn work<'a, E: Engine + ?Sized>(
+    db: &E,
     ops: impl ExactSizeIterator<Item = &'a Op>,
     start: Instant,
     role: Role<'_>,
@@ -313,6 +314,17 @@ pub fn run_threaded(
     run_threaded_detailed(db, reads, writes, threads, io).map(|(r, _)| r)
 }
 
+/// [`run_threaded`] over any [`Engine`], with I/O from any [`IoProbe`].
+pub fn run_threaded_engine<E: Engine + ?Sized, P: IoProbe + ?Sized>(
+    db: &E,
+    reads: Vec<Op>,
+    writes: Vec<Op>,
+    threads: Threads,
+    io: &P,
+) -> Result<ThreadedReport> {
+    run_threaded_engine_detailed(db, reads, writes, threads, io).map(|(r, _)| r)
+}
+
 /// [`run_threaded`], plus each thread's active span and the query reads.
 pub fn run_threaded_detailed(
     db: &Db,
@@ -320,6 +332,17 @@ pub fn run_threaded_detailed(
     writes: Vec<Op>,
     threads: Threads,
     io: &CountingFs,
+) -> Result<(ThreadedReport, ThreadedDetail)> {
+    run_threaded_engine_detailed(db, reads, writes, threads, io)
+}
+
+/// [`run_threaded_detailed`] over any [`Engine`] and [`IoProbe`].
+pub fn run_threaded_engine_detailed<E: Engine + ?Sized, P: IoProbe + ?Sized>(
+    db: &E,
+    reads: Vec<Op>,
+    writes: Vec<Op>,
+    threads: Threads,
+    io: &P,
 ) -> Result<(ThreadedReport, ThreadedDetail)> {
     if let Some(op) = reads.iter().find(|op| !is_read(op)) {
         return Err(Error::InvalidArgument(format!(
