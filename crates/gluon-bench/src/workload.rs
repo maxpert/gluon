@@ -359,20 +359,28 @@ impl Zipf {
 #[derive(Debug, Clone)]
 enum Chooser {
     Uniform,
-    /// Zipf ranks, scrambled over the key space by a hash so the hot keys
-    /// are spread out (YCSB's ScrambledZipfian).
+    /// Zipf ranks over a fixed item space, scrambled over it by a hash so
+    /// the hot keys are spread out (YCSB's ScrambledZipfian). The item
+    /// space is fixed so the hot set does not move as inserts grow the
+    /// live key count `n`: a draw at or above `n` is redrawn.
     Zipf(Zipf),
 }
 
+/// Added to the rank before hashing, so that rank 0 is not always key 0.
+const SCRAMBLE_SALT: u64 = 0xA076_1D64_78BD_642F;
+/// Redraws before falling back to a modulo, bounding the loop.
+const MAX_REDRAWS: u32 = 64;
+
 impl Chooser {
-    fn new(d: Distribution, n: u64) -> Chooser {
+    /// `space` is the item space: at least every `n` later passed to `pick`.
+    fn new(d: Distribution, space: u64) -> Chooser {
         match d {
             Distribution::Uniform => Chooser::Uniform,
-            Distribution::Zipf { theta } => Chooser::Zipf(Zipf::new(n, theta)),
+            Distribution::Zipf { theta } => Chooser::Zipf(Zipf::new(space, theta)),
         }
     }
 
-    /// An index in `0..n`; `n` may only grow between calls.
+    /// An index in `0..n`.
     fn pick(&mut self, rng: &mut Rng, n: u64) -> u64 {
         if n == 0 {
             return 0;
@@ -380,8 +388,14 @@ impl Chooser {
         match self {
             Chooser::Uniform => rng.below(n),
             Chooser::Zipf(z) => {
-                z.grow_to(n);
-                mix(z.rank(rng)) % n
+                let space = z.n.max(n);
+                for _ in 0..MAX_REDRAWS {
+                    let i = mix(z.rank(rng).wrapping_add(SCRAMBLE_SALT)) % space;
+                    if i < n {
+                        return i;
+                    }
+                }
+                mix(z.rank(rng).wrapping_add(SCRAMBLE_SALT)) % n
             }
         }
     }
@@ -427,7 +441,7 @@ pub fn generate(workload: Workload, spec: &WorkloadSpec) -> OpStream {
         workload,
         spec: spec.clone(),
         rng: Rng::new(spec.seed),
-        chooser: Chooser::new(spec.distribution, spec.key_count),
+        chooser: Chooser::new(spec.distribution, item_space(workload, spec)),
         latest: Zipf::new(
             spec.key_count,
             match spec.distribution {
@@ -441,6 +455,18 @@ pub fn generate(workload: Workload, spec: &WorkloadSpec) -> OpStream {
     OpStream {
         inner: Box::new(gen_),
     }
+}
+
+/// The item space of the key chooser: the loaded keys, plus for YCSB E the
+/// inserts expected (5% of the ops, with a margin of several standard
+/// deviations), as YCSB's ScrambledZipfian sizes its space.
+fn item_space(workload: Workload, spec: &WorkloadSpec) -> u64 {
+    if workload != Workload::YcsbE {
+        return spec.key_count;
+    }
+    let mean = spec.op_count as f64 * 0.05;
+    let margin = 6.0 * mean.sqrt() + 16.0;
+    spec.key_count.saturating_add((mean + margin).ceil() as u64)
 }
 
 struct RunGen {

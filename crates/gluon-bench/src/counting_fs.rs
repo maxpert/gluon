@@ -16,12 +16,28 @@
 //!   nothing.
 //! - Clones share one set of counters.
 
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gluon_storage::fs::{Fs, ReadableFile, WritableFile};
+
+thread_local! {
+    /// Read ops and bytes done by this thread through any [`CountingFs`].
+    static THREAD_READS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Read ops and read bytes this thread has done through any [`CountingFs`].
+///
+/// The engine reads synchronously on the calling thread, so the change
+/// across one `get` or `scan` is exactly what that query read, and a flush
+/// or compaction that runs inline in a `put` shows only on the writer's
+/// thread (review 1, M1). Diff two calls; the absolute value means nothing.
+pub fn thread_read_counts() -> (u64, u64) {
+    THREAD_READS.with(Cell::get)
+}
 
 /// A snapshot of a [`CountingFs`]'s counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,6 +130,10 @@ struct CountingReader {
 impl ReadableFile for CountingReader {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.inner.read_exact_at(offset, buf)?;
+        THREAD_READS.with(|c| {
+            let (o, b) = c.get();
+            c.set((o + 1, b + buf.len() as u64));
+        });
         self.counters.read_ops.fetch_add(1, Ordering::Relaxed);
         self.counters
             .read_bytes

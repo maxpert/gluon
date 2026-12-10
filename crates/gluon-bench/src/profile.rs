@@ -31,11 +31,7 @@ pub const MUTEX_WAIT: &[&str] = &[
     "Mutex::lock_contended",
 ];
 
-/// Substrings that mark a frame as a rwlock wait. On macOS, Rust's
-/// `std::sync::RwLock` is a queue lock whose waiters park on a dispatch
-/// semaphore, and the profile shows no `RwLock` frame (the slow path is
-/// inlined), only `_dispatch_semaphore_wait_slow`. The bench binary parks
-/// threads nowhere else, so that frame is counted as a rwlock wait.
+/// Substrings that mark a frame as a rwlock wait.
 pub const RWLOCK_WAIT: &[&str] = &[
     "pthread_rwlock_rdlock",
     "pthread_rwlock_wrlock",
@@ -43,8 +39,18 @@ pub const RWLOCK_WAIT: &[&str] = &[
     "psynch_rw_wrlock",
     "RwLock::read_contended",
     "RwLock::write_contended",
-    "_dispatch_semaphore_wait",
 ];
+
+/// A frame that is a wait on a dispatch semaphore, which is how a thread
+/// parks on macOS. It is a rwlock wait only under [`RWLOCK_CONTEXT`]; any
+/// other park (a channel, `thread::scope`, a background thread's idle wait)
+/// is not a lock wait (review 1, M6).
+pub const SEMAPHORE_WAIT: &[&str] = &["_dispatch_semaphore_wait"];
+
+/// Frames that, anywhere above a [`SEMAPHORE_WAIT`] frame, make it a rwlock
+/// wait: Rust's `RwLock` itself, or the engine's memtable, the one user of
+/// an `RwLock` in M0, whose slow path is inlined into its own frames.
+pub const RWLOCK_CONTEXT: &[&str] = &["RwLock", "rwlock::queue", "memtable::Memtable"];
 
 use std::collections::BTreeMap;
 
@@ -146,10 +152,17 @@ enum Wait {
 }
 
 fn classify(stack: &FoldedStack) -> Option<Wait> {
-    stack.frames.iter().rev().find_map(|f| {
+    let frames = &stack.frames;
+    (0..frames.len()).rev().find_map(|i| {
+        let f = &frames[i];
         if MUTEX_WAIT.iter().any(|m| f.contains(m)) {
             Some(Wait::Mutex)
-        } else if RWLOCK_WAIT.iter().any(|m| f.contains(m)) {
+        } else if RWLOCK_WAIT.iter().any(|m| f.contains(m))
+            || (SEMAPHORE_WAIT.iter().any(|m| f.contains(m))
+                && frames[..i]
+                    .iter()
+                    .any(|a| RWLOCK_CONTEXT.iter().any(|c| a.contains(c))))
+        {
             Some(Wait::RwLock)
         } else {
             None
@@ -188,6 +201,11 @@ pub fn lock_wait(text: &str, sample_interval_ns: u64, ops: u64) -> Result<LockWa
 
 // ---------------------------------------------------------------------------
 // Conversion from macOS `sample`
+
+/// Frames of a thread that is idle by design, not working or waiting for a
+/// lock: the driver parked in `pthread_join`, and the paced writer's
+/// `nanosleep` while it is ahead of the readers.
+const IDLE_FRAMES: &[&str] = &["_pthread_join", "nanosleep"];
 
 /// A readable name for a Rust v0-mangled symbol (`_R...`): its path
 /// identifiers joined by `::`. Not a full demangler (no generics, no
@@ -273,7 +291,9 @@ pub fn fold_sample_output(text: &str) -> Result<String, String> {
         // The driver thread parked in `pthread_join` waiting for the worker
         // threads is idle, not work; dropping it keeps it from topping every
         // profile.
-        let idle = node.name == "_pthread_join" || stack.iter().any(|n| n.name == "_pthread_join");
+        let idle = IDLE_FRAMES
+            .iter()
+            .any(|f| node.name == *f || stack.iter().any(|n| n.name == *f));
         if own > 0 && !idle {
             let mut path: Vec<&str> = stack.iter().map(|n| n.name.as_str()).collect();
             path.push(&node.name);
