@@ -17,3 +17,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [lints]
 workspace = true
+
+[features]
+# The RocksDB reference engine (slice 008). Off by default: building
+# librocksdb-sys takes minutes.
+rocksdb = []
