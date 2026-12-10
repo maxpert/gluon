@@ -70,6 +70,10 @@ pub trait Fs: Send + Sync + Debug {
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
     /// Whether a path exists.
     fn exists(&self, path: &Path) -> bool;
+    /// Makes every byte written to the file at `path` durable, whoever wrote
+    /// it: after a process crash, the page cache may hold bytes that a reader
+    /// sees but that are not yet on stable media.
+    fn sync_file(&self, path: &Path) -> io::Result<()>;
 
     /// Reads a whole file.
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
