@@ -12,7 +12,9 @@
 //!   `multi_get`, `scan` and `scan_at` read the sealed memtable.
 //! - maintainer ruling on round 1: `Options::max_batch_bytes` bounds a
 //!   batch's encoded body. A larger batch is `InvalidArgument` and does not
-//!   poison; the option itself is capped at `u32::MAX`, the WAL's limit.
+//!   poison. Review round 2: the option itself is capped at 256 MiB, so
+//!   one batch cannot push a flushed table's index block past its `u32`
+//!   length (see `MAX_BATCH_BYTES` in `db.rs`).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -144,7 +146,7 @@ fn m1_options_at_their_limits_flush_and_compact() {
         level_base_bytes: 1,
         level_multiplier: 1,
         sync_writes: true,
-        max_batch_bytes: u32::MAX as usize,
+        max_batch_bytes: 256 << 20,
     };
     let fs = SimFs::new();
     let db = open_on(Arc::new(fs.clone()), opts.clone()).unwrap();
@@ -723,31 +725,37 @@ fn batch_over_max_batch_bytes_is_invalid_and_does_not_poison() {
     assert_eq!(db.get(b"big").unwrap(), None);
 }
 
-/// `max_batch_bytes` above `u32::MAX` (the WAL's record body limit) is
-/// rejected at open; `u32::MAX` itself is accepted.
+/// Review round 2: `max_batch_bytes` is capped at 256 MiB (not the WAL's
+/// `u32::MAX`), so one batch's index entries cannot push a flushed table's
+/// index block past 4 GiB. 256 MiB + 1 and `u32::MAX` are rejected at
+/// open, creating nothing; 256 MiB is accepted.
 #[test]
-fn max_batch_bytes_above_the_wal_limit_is_rejected_at_open() {
-    let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) else {
-        return; // a 32-bit usize cannot exceed the cap
-    };
-    let fs = SimFs::new();
-    let r = open_on(
-        Arc::new(fs.clone()),
-        Options {
-            max_batch_bytes: over,
-            ..small()
-        },
-    );
-    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
-    assert!(
-        !fs.exists(Path::new(DIR)),
-        "a rejected open created the store"
-    );
+fn max_batch_bytes_above_256_mib_is_rejected_at_open() {
+    for over in [(256 << 20) + 1, u32::MAX as usize] {
+        let fs = SimFs::new();
+        let r = open_on(
+            Arc::new(fs.clone()),
+            Options {
+                max_batch_bytes: over,
+                ..small()
+            },
+        );
+        assert!(
+            matches!(r, Err(Error::InvalidArgument(_))),
+            "max_batch_bytes {over}: {:?}",
+            r.err()
+        );
+        assert!(
+            !fs.exists(Path::new(DIR)),
+            "max_batch_bytes {over}: a rejected open created the store"
+        );
+    }
 
+    let fs = SimFs::new();
     let db = open_on(
         Arc::new(fs),
         Options {
-            max_batch_bytes: u32::MAX as usize,
+            max_batch_bytes: 256 << 20,
             ..small()
         },
     )
