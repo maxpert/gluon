@@ -19,6 +19,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gluon_storage::fs::{Fs, ReadableFile, WritableFile};
 
@@ -39,51 +40,132 @@ pub struct IoCounts {
     pub dir_syncs: u64,
 }
 
+#[derive(Debug, Default)]
+struct Counters {
+    read_ops: AtomicU64,
+    read_bytes: AtomicU64,
+    write_ops: AtomicU64,
+    write_bytes: AtomicU64,
+    syncs: AtomicU64,
+    dir_syncs: AtomicU64,
+}
+
 /// Counts read and write ops and bytes of every file opened through it.
 #[derive(Debug, Clone)]
 pub struct CountingFs {
     inner: Arc<dyn Fs>,
+    counters: Arc<Counters>,
 }
 
 impl CountingFs {
     /// Wraps `inner`, with every counter at zero.
     pub fn new(inner: Arc<dyn Fs>) -> Self {
-        CountingFs { inner }
+        CountingFs {
+            inner,
+            counters: Arc::new(Counters::default()),
+        }
     }
 
     /// The counters now.
     pub fn counts(&self) -> IoCounts {
-        todo!("slice 007: counting Fs")
+        let c = &self.counters;
+        IoCounts {
+            read_ops: c.read_ops.load(Ordering::Relaxed),
+            read_bytes: c.read_bytes.load(Ordering::Relaxed),
+            write_ops: c.write_ops.load(Ordering::Relaxed),
+            write_bytes: c.write_bytes.load(Ordering::Relaxed),
+            syncs: c.syncs.load(Ordering::Relaxed),
+            dir_syncs: c.dir_syncs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CountingWriter {
+    inner: Box<dyn WritableFile>,
+    counters: Arc<Counters>,
+}
+
+impl WritableFile for CountingWriter {
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        self.inner.append(data)?;
+        self.counters.write_ops.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .write_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()?;
+        self.counters.syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+#[derive(Debug)]
+struct CountingReader {
+    inner: Arc<dyn ReadableFile>,
+    counters: Arc<Counters>,
+}
+
+impl ReadableFile for CountingReader {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact_at(offset, buf)?;
+        self.counters.read_ops.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .read_bytes
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
     }
 }
 
 impl Fs for CountingFs {
-    fn create_dir_all(&self, _path: &Path) -> io::Result<()> {
-        todo!("slice 007: counting Fs")
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
     }
-    fn create(&self, _path: &Path) -> io::Result<Box<dyn WritableFile>> {
-        todo!("slice 007: counting Fs")
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        Ok(Box::new(CountingWriter {
+            inner: self.inner.create(path)?,
+            counters: Arc::clone(&self.counters),
+        }))
     }
-    fn open(&self, _path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
-        todo!("slice 007: counting Fs")
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        Ok(Arc::new(CountingReader {
+            inner: self.inner.open(path)?,
+            counters: Arc::clone(&self.counters),
+        }))
     }
-    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
-        todo!("slice 007: counting Fs")
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
     }
-    fn remove(&self, _path: &Path) -> io::Result<()> {
-        todo!("slice 007: counting Fs")
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
     }
-    fn list(&self, _dir: &Path) -> io::Result<Vec<String>> {
-        todo!("slice 007: counting Fs")
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
     }
-    fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
-        todo!("slice 007: counting Fs")
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)?;
+        self.counters.dir_syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
-    fn exists(&self, _path: &Path) -> bool {
-        todo!("slice 007: counting Fs")
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_file(path)?;
+        self.counters.syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
     fn nonce(&self) -> u64 {
-        let _ = &self.inner;
-        todo!("slice 007: counting Fs")
+        self.inner.nonce()
     }
+    // `read_all` is the trait's default: `open`, then one `read_exact_at`
+    // of the file's length, so it counts as one read op.
 }

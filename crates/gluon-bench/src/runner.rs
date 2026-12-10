@@ -13,10 +13,13 @@
 //!   `0.0` when the run issued no read or scan.
 //! - The first engine error ends the run with that error.
 
+use std::time::Instant;
+
 use gluon_storage::{Db, Result};
 
 use crate::counting_fs::{CountingFs, IoCounts};
-use crate::histogram::LatencySummary;
+use crate::histogram::{LatencyHistogram, LatencySummary};
+use crate::process;
 use crate::workload::Op;
 
 /// What the ops of a run did, as the store reported it.
@@ -53,8 +56,96 @@ pub struct RunReport {
     pub cpu_ns: u64,
 }
 
+/// Pairs per page of a full scan.
+const SCAN_PAGE: usize = 4096;
+
+/// Executes one op and tallies what the store returned.
+pub(crate) fn exec_op(db: &Db, op: &Op, c: &mut OpCounts) -> Result<()> {
+    c.ops += 1;
+    match op {
+        Op::Read { key } => {
+            c.reads += 1;
+            c.read_hits += u64::from(db.get(key)?.is_some());
+        }
+        Op::Insert { key, value } | Op::Update { key, value } => {
+            c.writes += 1;
+            db.put(key, value)?;
+        }
+        Op::ReadModifyWrite { key, value } => {
+            c.reads += 1;
+            c.read_hits += u64::from(db.get(key)?.is_some());
+            c.writes += 1;
+            db.put(key, value)?;
+        }
+        Op::Scan { start, limit } => {
+            c.scans += 1;
+            c.scanned_entries += db.scan(start, None, *limit)?.len() as u64;
+        }
+        Op::ScanAll => {
+            c.scans += 1;
+            // Page through the store: each page starts just after the last
+            // key of the one before (that key followed by a zero byte).
+            let mut start: Vec<u8> = Vec::new();
+            loop {
+                let page = db.scan(&start, None, SCAN_PAGE)?;
+                c.scanned_entries += page.len() as u64;
+                match page.last() {
+                    Some((last, _)) if page.len() == SCAN_PAGE => {
+                        start.clear();
+                        start.extend_from_slice(last);
+                        start.push(0);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reads_per_query(io: &IoCounts, counts: &OpCounts) -> f64 {
+    let queries = counts.reads + counts.scans;
+    if queries == 0 {
+        0.0
+    } else {
+        io.read_ops as f64 / queries as f64
+    }
+}
+
+pub(crate) fn io_delta(after: IoCounts, before: IoCounts) -> IoCounts {
+    IoCounts {
+        read_ops: after.read_ops - before.read_ops,
+        read_bytes: after.read_bytes - before.read_bytes,
+        write_ops: after.write_ops - before.write_ops,
+        write_bytes: after.write_bytes - before.write_bytes,
+        syncs: after.syncs - before.syncs,
+        dir_syncs: after.dir_syncs - before.dir_syncs,
+    }
+}
+
 /// Executes `ops` against `db`, measuring I/O through `io`, which must be
 /// (a clone of) a [`CountingFs`] on the path between `db` and the storage.
-pub fn run(_db: &Db, _ops: impl IntoIterator<Item = Op>, _io: &CountingFs) -> Result<RunReport> {
-    todo!("slice 007: runner")
+pub fn run(db: &Db, ops: impl IntoIterator<Item = Op>, io: &CountingFs) -> Result<RunReport> {
+    let mut counts = OpCounts::default();
+    let mut hist = LatencyHistogram::new();
+    let io_before = io.counts();
+    let cpu_before = process::cpu_time_ns();
+    let start = Instant::now();
+    for op in ops {
+        let t = Instant::now();
+        exec_op(db, &op, &mut counts)?;
+        hist.record(t.elapsed().as_nanos() as u64);
+    }
+    // At least 1 ns, so a throughput is always defined.
+    let elapsed_ns = (start.elapsed().as_nanos() as u64).max(1);
+    let cpu_ns = process::cpu_time_ns().saturating_sub(cpu_before);
+    let io = io_delta(io.counts(), io_before);
+    Ok(RunReport {
+        counts,
+        io,
+        reads_per_query: reads_per_query(&io, &counts),
+        latency: hist.summary(),
+        elapsed_ns,
+        cpu_ns,
+    })
 }

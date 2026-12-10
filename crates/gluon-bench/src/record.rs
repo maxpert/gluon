@@ -13,10 +13,13 @@
 //!
 //! Every field, floats included, parses back to the identical value.
 
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 
+use crate::process;
 use crate::runner::RunReport;
-use crate::workload::{Workload, WorkloadSpec};
+use crate::workload::{Distribution, Workload, WorkloadSpec};
 
 /// One run, as written to the JSON-lines output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,22 +82,118 @@ impl RunRecord {
     /// The record of `report`, a run of `workload` under `spec`: engine
     /// `gluon-m0`, io mode `buffered`, one thread, an empty `dir`, and the
     /// process metrics sampled now.
-    pub fn new(_workload: Workload, _spec: &WorkloadSpec, _report: &RunReport) -> RunRecord {
-        todo!("slice 007: record")
+    pub fn new(workload: Workload, spec: &WorkloadSpec, report: &RunReport) -> RunRecord {
+        let (distribution, zipf_theta) = match spec.distribution {
+            Distribution::Uniform => ("uniform", None),
+            Distribution::Zipf { theta } => ("zipf", Some(theta)),
+        };
+        let ops = report.counts.ops;
+        RunRecord {
+            engine: "gluon-m0".to_string(),
+            io_mode: "buffered".to_string(),
+            workload: workload.to_string(),
+            seed: spec.seed,
+            key_count: spec.key_count,
+            key_size: spec.key_size as u64,
+            value_size: spec.value_size as u64,
+            op_count: spec.op_count,
+            distribution: distribution.to_string(),
+            zipf_theta,
+            threads: 1,
+            dir: String::new(),
+            ops,
+            elapsed_ns: report.elapsed_ns,
+            ops_per_sec: if report.elapsed_ns == 0 {
+                0.0
+            } else {
+                ops as f64 * 1e9 / report.elapsed_ns as f64
+            },
+            p50_ns: report.latency.p50_ns,
+            p99_ns: report.latency.p99_ns,
+            p999_ns: report.latency.p999_ns,
+            read_ops: report.io.read_ops,
+            read_bytes: report.io.read_bytes,
+            write_ops: report.io.write_ops,
+            write_bytes: report.io.write_bytes,
+            reads_per_query: report.reads_per_query,
+            peak_rss_bytes: process::peak_rss_bytes(),
+            peak_phys_footprint_bytes: process::peak_phys_footprint_bytes(),
+            cpu_ns_per_op: if ops == 0 {
+                0.0
+            } else {
+                report.cpu_ns as f64 / ops as f64
+            },
+        }
     }
 
     /// One JSON line, without a trailing newline.
     pub fn to_json_line(&self) -> String {
-        todo!("slice 007: record")
+        // serde_json escapes control characters, so the line has no raw
+        // newline. A struct of plain fields cannot fail to serialise, but a
+        // non-finite float would; JSON has no such number, so write null
+        // fields as 0 rather than panic.
+        let mut clean = self.clone();
+        for f in [
+            &mut clean.ops_per_sec,
+            &mut clean.reads_per_query,
+            &mut clean.cpu_ns_per_op,
+        ] {
+            if !f.is_finite() {
+                *f = 0.0;
+            }
+        }
+        if clean.zipf_theta.is_some_and(|t| !t.is_finite()) {
+            clean.zipf_theta = None;
+        }
+        serde_json::to_string(&clean).unwrap_or_default()
     }
 
     /// Parses a line [`RunRecord::to_json_line`] wrote.
-    pub fn from_json_line(_line: &str) -> Result<RunRecord, String> {
-        todo!("slice 007: record")
+    pub fn from_json_line(line: &str) -> Result<RunRecord, String> {
+        serde_json::from_str(line).map_err(|e| e.to_string())
     }
 }
 
 /// A human-readable table: a header, then a row per record.
-pub fn format_table(_records: &[RunRecord]) -> String {
-    todo!("slice 007: table")
+pub fn format_table(records: &[RunRecord]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<15} {:>4} {:>12} {:>9} {:>9} {:>10} {:>9} {:>9} {:>11} {:>11} {:>8} {:>9} {:>9}",
+        "workload",
+        "thr",
+        "ops/s",
+        "p50_us",
+        "p99_us",
+        "p99.9_us",
+        "rd_ops",
+        "wr_ops",
+        "read_MiB",
+        "write_MiB",
+        "rd/query",
+        "cpu_ns/op",
+        "rss_MiB"
+    );
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let us = |ns: u64| ns as f64 / 1000.0;
+    for r in records {
+        let _ = writeln!(
+            out,
+            "{:<15} {:>4} {:>12.0} {:>9.1} {:>9.1} {:>10.1} {:>9} {:>9} {:>11.1} {:>11.1} {:>8.2} {:>9.0} {:>9.0}",
+            r.workload,
+            r.threads,
+            r.ops_per_sec,
+            us(r.p50_ns),
+            us(r.p99_ns),
+            us(r.p999_ns),
+            r.read_ops,
+            r.write_ops,
+            mib(r.read_bytes),
+            mib(r.write_bytes),
+            r.reads_per_query,
+            r.cpu_ns_per_op,
+            mib(r.peak_rss_bytes),
+        );
+    }
+    out
 }
