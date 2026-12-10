@@ -14,8 +14,12 @@ pub mod fs;
 pub mod key;
 #[doc(hidden)]
 pub mod manifest;
+mod memtable;
 mod table;
-mod wal;
+#[doc(hidden)]
+pub mod wal;
 
 pub use batch::WriteBatch;
 pub use error::{Error, Result};
+#[doc(hidden)]
+pub use table::testing;

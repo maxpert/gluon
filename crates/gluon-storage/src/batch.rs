@@ -91,23 +91,34 @@ impl WriteBatch {
 
     /// Checks limits before the batch is committed.
     pub(crate) fn validate(&self) -> Result<()> {
-        for op in BatchIter::new(&self.body)? {
-            let op = op?;
-            if op.key.len() > MAX_KEY_LEN {
-                return Err(Error::InvalidArgument(format!(
-                    "key of {} bytes exceeds {MAX_KEY_LEN}",
-                    op.key.len()
-                )));
-            }
-            if op.value.len() > MAX_VALUE_LEN {
-                return Err(Error::InvalidArgument(format!(
-                    "value of {} bytes exceeds {MAX_VALUE_LEN}",
-                    op.value.len()
-                )));
-            }
-        }
-        Ok(())
+        validate_body(&self.body).map(|_| ())
     }
+}
+
+/// Checks an encoded batch body: an op count, then exactly that many
+/// well-formed ops within the key and value limits, and nothing after them.
+/// Returns the op count (which may be 0).
+///
+/// Limits are `InvalidArgument`; malformed bytes are `Corruption`. The WAL
+/// treats either as a bad record.
+pub(crate) fn validate_body(body: &[u8]) -> Result<u32> {
+    let count = BatchIter::count(body)?;
+    for op in BatchIter::new(body)? {
+        let op = op?;
+        if op.key.len() > MAX_KEY_LEN {
+            return Err(Error::InvalidArgument(format!(
+                "key of {} bytes exceeds {MAX_KEY_LEN}",
+                op.key.len()
+            )));
+        }
+        if op.value.len() > MAX_VALUE_LEN {
+            return Err(Error::InvalidArgument(format!(
+                "value of {} bytes exceeds {MAX_VALUE_LEN}",
+                op.value.len()
+            )));
+        }
+    }
+    Ok(count)
 }
 
 /// One decoded operation.
@@ -123,13 +134,19 @@ pub(crate) struct BatchOp<'a> {
 pub(crate) struct BatchIter<'a> {
     r: Reader<'a>,
     left: u32,
+    /// Set after the last op, or after the first error: nothing more to yield.
+    done: bool,
 }
 
 impl<'a> BatchIter<'a> {
     pub fn new(body: &'a [u8]) -> Result<Self> {
         let mut r = Reader::new(body);
         let left = r.u32()?;
-        Ok(BatchIter { r, left })
+        Ok(BatchIter {
+            r,
+            left,
+            done: false,
+        })
     }
 
     /// Operation count from the header.
@@ -161,21 +178,20 @@ impl<'a> Iterator for BatchIter<'a> {
     type Item = Result<BatchOp<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.left == 0 {
-            if !self.r.is_empty() {
-                self.left = u32::MAX; // report once, then stop
-                return Some(Err(Error::corruption("trailing bytes in batch")));
-            }
+        if self.done {
             return None;
         }
-        if self.left == u32::MAX {
+        if self.left == 0 {
+            self.done = true;
+            if !self.r.is_empty() {
+                return Some(Err(Error::corruption("trailing bytes in batch")));
+            }
             return None;
         }
         self.left -= 1;
         let r = self.next_op();
         if r.is_err() {
-            self.left = 0;
-            self.r = Reader::new(&[]);
+            self.done = true;
         }
         Some(r)
     }
@@ -200,5 +216,77 @@ mod tests {
         );
         assert_eq!((ops[1].kind, ops[1].key), (Kind::Tombstone, &b"k2"[..]));
         assert_eq!(BatchIter::count(b.body()).unwrap(), 3);
+    }
+
+    /// Review round 1, decision 8: a count of `u32::MAX` is a count, not the
+    /// iterator's "done" state, so a body that claims it and has no ops is an
+    /// error rather than an empty batch.
+    #[test]
+    fn count_u32_max_is_not_a_sentinel() {
+        let body = u32::MAX.to_le_bytes();
+        let first = BatchIter::new(&body).unwrap().next();
+        assert!(matches!(first, Some(Err(_))), "got {first:?}");
+        assert!(validate_body(&body).is_err());
+
+        let mut body = u32::MAX.to_le_bytes().to_vec();
+        body.extend_from_slice(&[OP_DELETE, 0, 1, b'k']);
+        let ops: Vec<_> = BatchIter::new(&body).unwrap().collect();
+        assert_eq!(ops.len(), 2, "one op, then the error for the second");
+        assert!(ops[0].is_ok() && ops[1].is_err());
+        assert!(validate_body(&body).is_err());
+    }
+
+    /// The iterator stops after reporting trailing bytes once.
+    #[test]
+    fn trailing_bytes_are_reported_once() {
+        let mut b = WriteBatch::new();
+        b.delete(b"k");
+        let mut body = b.body().to_vec();
+        body.push(0);
+        let ops: Vec<_> = BatchIter::new(&body).unwrap().collect();
+        assert_eq!(ops.len(), 2);
+        assert!(ops[0].is_ok() && ops[1].is_err());
+    }
+
+    /// `validate_body`: exactly `count` well-formed ops within the limits,
+    /// nothing after them.
+    #[test]
+    fn validate_body_checks_structure_and_limits() {
+        let mut b = WriteBatch::new();
+        b.put(b"k", b"v").delete(b"");
+        assert_eq!(validate_body(b.body()).unwrap(), 2);
+        assert_eq!(validate_body(&0u32.to_le_bytes()).unwrap(), 0);
+
+        let bad = |body: Vec<u8>, what: &str| {
+            assert!(validate_body(&body).is_err(), "{what}");
+        };
+        bad(Vec::new(), "no count");
+        bad(vec![1, 0, 0], "short count");
+        let mut more = b.body().to_vec();
+        more[0] = 3;
+        bad(more, "count above the ops");
+        let mut fewer = b.body().to_vec();
+        fewer[0] = 1;
+        bad(fewer, "count below the ops (trailing bytes)");
+        let mut trailing = b.body().to_vec();
+        trailing.push(0);
+        bad(trailing, "trailing byte");
+        bad(vec![1, 0, 0, 0, OP_DELETE, 1, 0], "keyspace 1");
+        bad(vec![1, 0, 0, 0, 9, 0, 0], "unknown op");
+        bad(
+            vec![1, 0, 0, 0, OP_DELETE, 0, 0x80, 0x00],
+            "non-canonical varint",
+        );
+        bad(
+            vec![1, 0, 0, 0, OP_PUT, 0, 1, 5, b'k', 1],
+            "value cut short",
+        );
+
+        let mut big_key = WriteBatch::new();
+        big_key.delete(&vec![0; MAX_KEY_LEN + 1]);
+        bad(big_key.body().to_vec(), "key over the limit");
+        let mut max_key = WriteBatch::new();
+        max_key.delete(&vec![0; MAX_KEY_LEN]);
+        assert_eq!(validate_body(max_key.body()).unwrap(), 1);
     }
 }
