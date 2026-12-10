@@ -31,7 +31,7 @@ use std::sync::Arc;
 use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::Seq;
-use gluon_storage::wal::{Recovered, WalWriter, recover, segment_path};
+use gluon_storage::wal::{Recovered, WalWriter, recover, seal_recovered, segment_path};
 
 /// A record as the WAL sees it: the seq of op 0 and the batch body.
 type Rec = (Seq, Vec<u8>);
@@ -268,6 +268,11 @@ fn wal_dir() -> PathBuf {
 fn new_fs() -> SimFs {
     let fs = SimFs::new();
     fs.create_dir_all(&wal_dir()).unwrap();
+    // The store and `wal/` directories are durable, as the engine makes them.
+    let mut d = wal_dir();
+    while d.pop() {
+        fs.sync_dir(&d).unwrap();
+    }
     fs
 }
 
@@ -564,6 +569,9 @@ fn crash_cycles(seed: u64, cycles: usize, kind_of: impl Fn(&mut SimRng) -> Crash
         let r = recover_ok(&img, 1, &ctx);
         check_prefix(&ctx, &r.records, &durable, &life);
         let (tn, _) = r.tail.unwrap_or_else(|| panic!("{ctx}: no tail"));
+        // Decision 12: the engine seals the recovered tail before anything
+        // depends on it.
+        seal_recovered(&dynfs(&img), store(), tn).unwrap_or_else(|e| panic!("{ctx}: seal: {e}"));
         assert!(
             r.chain.contains(&tn),
             "{ctx}: tail {tn} not in chain {:?}",
