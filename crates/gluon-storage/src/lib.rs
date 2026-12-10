@@ -12,6 +12,8 @@ pub mod error;
 mod filter;
 pub mod fs;
 pub mod key;
+#[doc(hidden)]
+pub mod manifest;
 mod memtable;
 mod table;
 #[doc(hidden)]

@@ -1,10 +1,13 @@
 //! [`Fs`] over the operating system's files.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
+use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Fs, ReadableFile, WritableFile};
 
@@ -118,5 +121,13 @@ impl Fs for StdFs {
         // fsync through a read-only descriptor flushes the file's dirty pages
         // whoever wrote them (POSIX; Linux and Apple platforms honour it).
         File::open(path)?.sync_data()
+    }
+
+    fn nonce(&self) -> u64 {
+        // `RandomState` keys are seeded from the OS once per thread and
+        // stepped for each new instance; the process-wide counter makes two
+        // draws differ even if two instances ever shared keys.
+        static DRAWS: AtomicU64 = AtomicU64::new(0);
+        RandomState::new().hash_one(DRAWS.fetch_add(1, Ordering::Relaxed))
     }
 }
