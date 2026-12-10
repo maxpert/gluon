@@ -35,6 +35,7 @@ use std::time::Instant;
 use gluon_storage::{Db, Error, Result};
 
 use crate::counting_fs::{CountingFs, IoCounts};
+use crate::engine::{Engine, IoProbe};
 use crate::histogram::{LatencyHistogram, LatencySummary};
 use crate::runner::{OpCounts, exec_op, io_delta};
 use crate::workload::Op;
@@ -127,7 +128,11 @@ struct Done {
     ended: Instant,
 }
 
-fn work<'a>(db: &Db, ops: impl Iterator<Item = &'a Op>, timed: bool) -> Result<Done> {
+fn work<'a, E: Engine + ?Sized>(
+    db: &E,
+    ops: impl Iterator<Item = &'a Op>,
+    timed: bool,
+) -> Result<Done> {
     let mut counts = OpCounts::default();
     let mut hist = LatencyHistogram::new();
     for op in ops {
@@ -168,6 +173,17 @@ pub fn run_threaded(
     writes: Vec<Op>,
     threads: Threads,
     io: &CountingFs,
+) -> Result<ThreadedReport> {
+    run_threaded_engine(db, reads, writes, threads, io)
+}
+
+/// [`run_threaded`] over any [`Engine`], with I/O from any [`IoProbe`].
+pub fn run_threaded_engine<E: Engine + ?Sized, P: IoProbe + ?Sized>(
+    db: &E,
+    reads: Vec<Op>,
+    writes: Vec<Op>,
+    threads: Threads,
+    io: &P,
 ) -> Result<ThreadedReport> {
     if let Some(op) = reads.iter().find(|op| !is_read(op)) {
         return Err(Error::InvalidArgument(format!(

@@ -235,8 +235,8 @@ fn engine_trait_get_write_scan_by_hand() {
     assert_eq!(
         e.scan(b"b", 10).expect("scan"),
         vec![
-            (b"b".as_slice(), b"22".as_slice()),
-            (b"c".as_slice(), b"3".as_slice())
+            (b"b".to_vec(), b"22".to_vec()),
+            (b"c".to_vec(), b"3".to_vec())
         ]
     );
     assert_eq!(e.scan(b"a", 1).expect("scan").len(), 1);
@@ -287,7 +287,11 @@ fn run_case(
         apply(&mut model, op, &mut OpCounts::default());
     }
     let state = dump(&e, ctx);
-    assert_eq!(state, pairs(&model), "{ctx}: final state differs from model");
+    assert_eq!(
+        state,
+        pairs(&model),
+        "{ctx}: final state differs from model"
+    );
     state
 }
 
