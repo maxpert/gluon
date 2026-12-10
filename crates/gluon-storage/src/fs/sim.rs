@@ -120,6 +120,8 @@ struct State {
     powered_off: bool,
     fail_syncs: bool,
     mutating_ops: u64,
+    /// Nonces drawn so far ([`Fs::nonce`]); a crash image starts again at 0.
+    nonces: u64,
 }
 
 /// In-memory [`Fs`] with crash simulation. Cloning shares the same state.
@@ -160,6 +162,7 @@ impl SimFs {
                 powered_off: false,
                 fail_syncs: false,
                 mutating_ops: 0,
+                nonces: 0,
             })),
         }
     }
@@ -277,6 +280,7 @@ fn image_state(
         powered_off: false,
         fail_syncs: false,
         mutating_ops: 0,
+        nonces: 0,
     }
 }
 
@@ -603,6 +607,17 @@ impl Fs for SimFs {
         SimFs::tick(&mut st)?;
         let node = st.names.get(path).cloned().ok_or_else(|| not_found(path))?;
         lock(&node).sync(st.fail_syncs)
+    }
+
+    /// `SimRng::new(i).next_u64()` for the `i`-th draw on this file system
+    /// (shared by its clones, not carried over by [`SimFs::crash`]). It is
+    /// neither a mutating operation nor a draw from any caller's `SimRng`,
+    /// so it changes no crash image.
+    fn nonce(&self) -> u64 {
+        let mut st = lock(&self.state);
+        let i = st.nonces;
+        st.nonces += 1;
+        SimRng::new(i).next_u64()
     }
 }
 

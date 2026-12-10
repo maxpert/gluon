@@ -847,6 +847,9 @@ impl Fs for OpenBudget {
     fn sync_file(&self, path: &Path) -> io::Result<()> {
         self.inner.sync_file(path)
     }
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
 }
 
 /// Recovers `segs`, allowing one `open` per file: recovery reads each

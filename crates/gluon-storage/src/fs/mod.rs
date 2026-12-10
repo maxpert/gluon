@@ -73,7 +73,22 @@ pub trait Fs: Send + Sync + Debug {
     /// Makes every byte written to the file at `path` durable, whoever wrote
     /// it: after a process crash, the page cache may hold bytes that a reader
     /// sees but that are not yet on stable media.
-    fn sync_file(&self, path: &Path) -> io::Result<()>;
+    ///
+    /// The default fails with [`io::ErrorKind::Unsupported`], so an `Fs` that
+    /// does not implement it fails closed (the caller poisons) instead of
+    /// silently skipping the sync. [`StdFs`] and [`SimFs`] implement it.
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("sync_file is not implemented: {}", path.display()),
+        ))
+    }
+    /// A fresh 64-bit value that binds a new file's records to that file
+    /// (the manifest's header nonce). It need not be secret, only
+    /// unpredictable to whoever chooses the bytes written into the file:
+    /// [`StdFs`] draws it from OS-seeded randomness, and [`SimFs`] derives it
+    /// deterministically from a per-instance counter, so crash seeds replay.
+    fn nonce(&self) -> u64;
 
     /// Reads a whole file.
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
