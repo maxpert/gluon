@@ -16,6 +16,8 @@
 //!   under another nonce, maintainer readings 1 and 3 (an authentic but
 //!   wrong frame; the `SimFs` nonce counter), and the fail-closed default of
 //!   `Fs::sync_file`.
+//! - Review round 2 (rulings 12 and 13): writer and replay agree across
+//!   separate appends, and the simplified, strictly linear rule (b).
 //!
 //! The file-format helpers below are written from P4 and frame v1 (review
 //! round 1, decision 7), independent of `manifest.rs`.
@@ -23,7 +25,10 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
@@ -1110,5 +1115,189 @@ fn simfs_nonce_counter_is_shared_by_clones_and_reset_by_crash() {
     for kind in [CrashKind::Process, CrashKind::PowerLoss] {
         let img = fs.crash(kind, &mut SimRng::new(1));
         assert_eq!(img.nonce(), fresh[0], "{kind:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review round 2: rulings 12 and 13.
+// ---------------------------------------------------------------------------
+
+/// Ruling 13: the writer tracks removals across appends exactly as replay
+/// does. Removing a table twice in separate appends is `InvalidArgument`
+/// (replay would reject the second), and removing then re-adding it is
+/// accepted and replays.
+#[test]
+fn writer_and_replay_agree_across_separate_appends() {
+    let fs = new_fs();
+    let snap = VersionState {
+        levels: vec![
+            vec![meta(5, b"apple", b"pear")],
+            vec![meta(6, b"", &[0xFF; 8])],
+        ],
+        log_number: 3,
+        next_file: 0x20,
+        last_seq: 100,
+    };
+    let mut w = ManifestWriter::create(&dynfs(&fs), dir(), 9, &snap).unwrap();
+    let file = path(&manifest_name(9));
+    w.append(&edit_of(&[Remove(0, 5)])).unwrap();
+    let len = fs.read_all(&file).unwrap().len();
+    match w.append(&edit_of(&[Remove(0, 5)])) {
+        Err(Error::InvalidArgument(_)) => {}
+        r => panic!("second RemoveTable of table 5: expected InvalidArgument, got {r:?}"),
+    }
+    assert_eq!(fs.read_all(&file).unwrap().len(), len, "bytes written");
+    let v = recover_fs(&fs).unwrap_or_else(|e| panic!("after remove: {e}"));
+    assert_eq!(summary(&v), (vec![(1, 6)], 3, 0x20, 100));
+
+    w.append(&edit_of(&[Add(1, meta(5, b"apple", b"pear"))]))
+        .unwrap_or_else(|e| panic!("re-adding a removed table: {e}"));
+    w.append(&edit_of(&[Remove(1, 5)]))
+        .unwrap_or_else(|e| panic!("removing the re-added table: {e}"));
+    w.append(&edit_of(&[Add(2, meta(5, b"apple", b"pear"))]))
+        .unwrap_or_else(|e| panic!("re-adding it again: {e}"));
+    let v = recover_fs(&fs).unwrap_or_else(|e| panic!("replay: {e}"));
+    assert_eq!(summary(&v), (vec![(1, 6), (2, 5)], 3, 0x20, 100));
+}
+
+/// Snapshot, then `LogNumber` 4, 5 and 6 (records 0 to 3).
+fn small_fixture() -> (Vec<u8>, Vec<usize>) {
+    manifest(
+        9,
+        &[
+            base_snapshot(),
+            vec![LogNumber(4)],
+            vec![LogNumber(5)],
+            vec![LogNumber(6)],
+        ],
+    )
+}
+
+/// Ruling 12: after a damaged frame at P, an authentic frame with an index
+/// above the expected one proves P was acknowledged, so it is `Corruption`
+/// whether or not that frame's payload is intact or fits the file (media
+/// damage to P together with a torn append of the next record).
+#[test]
+fn authentic_later_frame_with_bad_payload_is_corruption() {
+    let (m, starts) = small_fixture();
+    let mut damaged = m.clone();
+    damaged[starts[2]..starts[2] + FRAME].fill(0);
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut b = damaged.clone();
+    let last = b.len() - 1;
+    b[last] ^= 0x01;
+    cases.push(("bad pcheck", b));
+    let mut b = damaged.clone();
+    b.pop();
+    cases.push(("declared length past EOF", b));
+    let mut b = damaged.clone();
+    b.truncate(starts[3] + FRAME);
+    cases.push(("frame only", b));
+    let mut b = damaged.clone();
+    b.truncate(starts[3] + FRAME);
+    b[starts[3]..starts[3] + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let h = xxh3(&b[starts[3]..starts[3] + 16], NONCE);
+    b[starts[3] + 16..starts[3] + 24].copy_from_slice(&h.to_le_bytes());
+    cases.push(("authentic frame declaring u32::MAX bytes", b));
+    for (what, b) in cases {
+        expect_corruption_untouched(&build_store(9, &b), what);
+    }
+    // Control: the damaged frame with nothing after it is a torn tail.
+    damaged.truncate(starts[3]);
+    let v = recover_fs(&build_store(9, &damaged)).unwrap();
+    assert_eq!(v.log_number, 4);
+}
+
+/// Ruling 12: an authentic frame after P whose index is at most the
+/// expected one does not count; P is a torn tail.
+#[test]
+fn authentic_later_frame_with_index_not_above_expected_is_a_torn_tail() {
+    let (m, starts) = small_fixture();
+    let rec = |i: usize| m[starts[i]..starts.get(i + 1).copied().unwrap_or(m.len())].to_vec();
+    let mut damaged = m[..starts[3]].to_vec();
+    damaged[starts[2]..starts[2] + FRAME].fill(0);
+    let index2 = record_raw(1, [0; 3], 2, &payload(&[LogNumber(5)]), NONCE);
+    for (what, tail) in [
+        ("a copy of record 0", rec(0)),
+        ("a copy of record 1", rec(1)),
+        ("a valid record with the expected index 2", index2.clone()),
+        ("records 0, 1 and 2", [rec(0), rec(1), index2].concat()),
+    ] {
+        let mut b = damaged.clone();
+        b.extend_from_slice(&tail);
+        let v = recover_fs(&build_store(9, &b)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(v.log_number, 4, "{what}");
+    }
+}
+
+fn time_bound() -> Duration {
+    if cfg!(debug_assertions) {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+/// Runs `f` on a helper thread, failing as soon as `limit` passes.
+fn within<T: Send + 'static>(
+    what: &str,
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> (T, Duration) {
+    let (tx, rx) = mpsc::channel();
+    let start = Instant::now();
+    thread::spawn(move || {
+        let r = f();
+        let _ = tx.send((r, start.elapsed()));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Timeout) => panic!("{what}: did not finish within {limit:?}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what}: panicked"),
+    }
+}
+
+/// The round-2 quadratic case, built by someone who knows the nonce: a
+/// damaged frame at P, then nonce-authentic frames every 32 bytes, each
+/// claiming a payload that runs to EOF, with a wrong `pcheck`. With indexes
+/// above the expected one this is `Corruption` (ruling 12); with indexes at
+/// most the expected one it is a torn tail. Either way, a 4 MiB tail
+/// recovers within 2 s in release.
+#[test]
+fn crafted_authentic_tail_scan_is_linear() {
+    const TAIL: usize = 4 << 20;
+    let (m, starts) = small_fixture();
+    let mut base = m[..starts[3]].to_vec();
+    base[starts[2]..starts[2] + FRAME].fill(0);
+    let eof = base.len() + TAIL;
+    for above in [true, false] {
+        let mut b = base.clone();
+        let mut k = 0u64;
+        while b.len() < eof {
+            let q = b.len();
+            let len = u32::try_from(eof - q - FRAME).unwrap();
+            let index = if above { 3 + k } else { k % 3 };
+            let mut f = len.to_le_bytes().to_vec();
+            f.extend_from_slice(&[1, 0, 0, 0]);
+            f.extend_from_slice(&index.to_le_bytes());
+            let h = xxh3(&f, NONCE);
+            f.extend_from_slice(&h.to_le_bytes());
+            f.extend_from_slice(&(!h).to_le_bytes());
+            b.extend_from_slice(&f);
+            k += 1;
+        }
+        assert_eq!(b.len(), eof);
+        let fs = build_store(9, &b);
+        let ctx = format!("authentic {TAIL}-byte tail, indexes above expected: {above}");
+        let (r, took) = within(&ctx, time_bound(), move || recover_fs(&fs));
+        if above {
+            assert!(
+                matches!(r, Err(Error::Corruption(_))),
+                "{ctx}: expected Corruption, got {r:?} after {took:?}"
+            );
+        } else {
+            let v = r.unwrap_or_else(|e| panic!("{ctx}: {e} after {took:?}"));
+            assert_eq!(v.log_number, 4, "{ctx}");
+        }
     }
 }
