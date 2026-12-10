@@ -57,10 +57,6 @@
 //!   published); in the harness, where the failing sync may be a flush's,
 //!   either the state before or after the failed write is accepted.
 
-// Dropping a `Db` or a `Snapshot` closes or releases it; the red stub's
-// types have no drop glue yet, which this lint would flag.
-#![allow(clippy::drop_non_drop)]
-
 use std::collections::BTreeMap;
 use std::env;
 use std::ops::Bound;
