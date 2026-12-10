@@ -315,6 +315,30 @@ struct Handle {
     len: u32,
 }
 
+/// Where a data block lives (guardrail G2: blocks are found only through
+/// index handles, never by adding up block lengths). `index` is the block's
+/// position in the table's index, so a scan can ask for the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockHandle {
+    pub index: usize,
+    pub offset: u64,
+    /// Payload length; the 16-byte trailer follows.
+    pub len: u32,
+}
+
+/// A data block read by handle: verified against its trailer and parsed.
+#[derive(Debug)]
+pub(crate) struct DataBlock {
+    buf: Vec<u8>,
+    layout: BlockLayout,
+}
+
+impl DataBlock {
+    pub(crate) fn reader(&self, kernels: &'static Kernels) -> BlockReader<'_> {
+        BlockReader::from_layout(&self.buf, self.layout, kernels)
+    }
+}
+
 /// An open, verified table.
 ///
 /// `open` verifies the footer (checksum, version, file number), the filter
@@ -416,9 +440,44 @@ impl Table {
         &self.index_keys[h.key_start..h.key_end]
     }
 
-    /// Reads, verifies and parses data block `i` into `buf`.
-    fn load_block(&self, i: usize, buf: &mut Vec<u8>) -> Result<BlockLayout> {
-        let h = self.index[i];
+    // Guardrail G3: a point lookup is three separable steps, so a batch
+    // pipeline can run each step across many keys.
+    //   1. resolve a key to a block handle: in-memory index, no I/O;
+    //   2. read a block by handle;
+    //   3. search the block.
+    // `get_hashed` composes them; the key hash is passed in.
+
+    /// Handle of data block `i`, if the table has one.
+    pub(crate) fn block_handle(&self, i: usize) -> Option<BlockHandle> {
+        self.index.get(i).map(|h| BlockHandle {
+            index: i,
+            offset: h.offset,
+            len: h.len,
+        })
+    }
+
+    /// Step 1 for a point lookup. The index holds each block's last internal
+    /// key, so the first block whose last `(key, seq)` is at or above
+    /// `(key, snapshot)` in internal order is the only block that can hold
+    /// the newest visible version, even when the key's versions span blocks
+    /// (E-B4): every earlier block ends below it, and that block's last
+    /// entry is at or above it. No I/O.
+    pub(crate) fn resolve_get(&self, key: &[u8], snapshot: Seq) -> Option<BlockHandle> {
+        let i = self.index.partition_point(|h| {
+            cmp_internal(self.handle_key(h), h.seq, key, snapshot) == Ordering::Less
+        });
+        self.block_handle(i)
+    }
+
+    /// Step 1 for a seek: the block holding the first entry whose user key
+    /// is `>= key`. Every earlier block ends below `key`. No I/O.
+    pub(crate) fn resolve_seek(&self, key: &[u8]) -> Option<BlockHandle> {
+        let i = self.index.partition_point(|h| self.handle_key(h) < key);
+        self.block_handle(i)
+    }
+
+    /// Step 2, into a caller's buffer (reused across blocks by iterators).
+    pub(crate) fn read_block_into(&self, h: BlockHandle, buf: &mut Vec<u8>) -> Result<BlockLayout> {
         buf.clear();
         buf.resize(h.len as usize + TRAILER_LEN, 0);
         self.file.read_exact_at(h.offset, buf)?;
@@ -427,14 +486,26 @@ impl Table {
         BlockLayout::parse(buf)
     }
 
-    /// The newest version of `key` with `seq <= snapshot`.
-    ///
-    /// Probes the filter first. The index holds each block's last internal
-    /// key, so the first block whose last `(key, seq)` is at or above
-    /// `(key, snapshot)` in internal order is the only block that can hold
-    /// the answer, even when the key's versions span blocks (E-B4): every
-    /// earlier block ends below it, and that block's last entry is at or
-    /// above it. One block is read.
+    /// Step 2: reads, verifies and parses the data block at `h`.
+    pub(crate) fn read_block(&self, h: BlockHandle) -> Result<DataBlock> {
+        let mut buf = Vec::new();
+        let layout = self.read_block_into(h, &mut buf)?;
+        Ok(DataBlock { buf, layout })
+    }
+
+    /// Step 3: the newest version of `key` in `block` with `seq <= snapshot`.
+    pub(crate) fn search_block(
+        &self,
+        block: &DataBlock,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+    ) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
+        block.reader(self.kernels).get_hashed(key, hash, snapshot)
+    }
+
+    /// The newest version of `key` with `seq <= snapshot`. Probes the filter,
+    /// then reads at most one block (see [`Table::resolve_get`]).
     pub fn get(&self, key: &[u8], snapshot: Seq) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
         self.get_hashed(key, key_hash(key), snapshot)
     }
@@ -449,15 +520,11 @@ impl Table {
         if !self.may_contain(hash) {
             return Ok(None);
         }
-        let i = self.index.partition_point(|h| {
-            cmp_internal(self.handle_key(h), h.seq, key, snapshot) == Ordering::Less
-        });
-        if i == self.index.len() {
+        let Some(h) = self.resolve_get(key, snapshot) else {
             return Ok(None);
-        }
-        let mut buf = Vec::new();
-        let layout = self.load_block(i, &mut buf)?;
-        BlockReader::from_layout(&buf, layout, self.kernels).get_hashed(key, hash, snapshot)
+        };
+        let block = self.read_block(h)?;
+        self.search_block(&block, key, hash, snapshot)
     }
 
     /// Filter probe for a `key_hash`.
@@ -544,17 +611,17 @@ impl TableIter {
     /// user key is `>= key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
         let t = Arc::clone(&self.table);
-        // Every block before `i` ends below `key`; block `i` ends at or
-        // above it, so the lower bound is inside block `i`.
-        let i = t.index.partition_point(|h| t.handle_key(h) < key);
         self.layout = None;
         self.pos = 0;
-        self.next_block = i;
-        if i < t.index.len() {
-            let layout = t.load_block(i, &mut self.buf)?;
-            self.pos = BlockReader::from_layout(&self.buf, layout, t.kernels).seek(key)?;
-            self.layout = Some(layout);
-            self.next_block = i + 1;
+        match t.resolve_seek(key) {
+            None => self.next_block = t.index.len(),
+            Some(h) => {
+                self.next_block = h.index;
+                let layout = t.read_block_into(h, &mut self.buf)?;
+                self.pos = BlockReader::from_layout(&self.buf, layout, t.kernels).seek(key)?;
+                self.layout = Some(layout);
+                self.next_block = h.index + 1;
+            }
         }
         Ok(())
     }
@@ -572,10 +639,10 @@ impl TableIter {
                 }
                 self.layout = None;
             }
-            if self.next_block >= self.table.index.len() {
+            let Some(h) = self.table.block_handle(self.next_block) else {
                 return Ok(None);
-            }
-            let layout = self.table.load_block(self.next_block, &mut self.buf)?;
+            };
+            let layout = self.table.read_block_into(h, &mut self.buf)?;
             self.layout = Some(layout);
             self.pos = 0;
             self.next_block += 1;
@@ -623,6 +690,63 @@ mod tests {
 
         let b = TableBuilder::new(&fs, Path::new("db/2.gtb"), 2, TableOptions::default()).unwrap();
         assert!(matches!(b.finish(), Err(Error::InvalidArgument(_))));
+    }
+
+    /// Guardrail G3: resolve (no I/O), read by handle, search, composed by
+    /// `get`. With the power cut after open, resolving still works and only
+    /// the read fails.
+    #[test]
+    fn g3_get_is_resolve_read_search() {
+        let sim = SimFs::new();
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        fs.create_dir_all(Path::new("db")).unwrap();
+        let path = Path::new("db/9.gtb");
+        let o = TableOptions {
+            block_bytes: 300,
+            ..TableOptions::default()
+        };
+        let mut b = TableBuilder::new(&fs, path, 9, o).unwrap();
+        let mut entries = Vec::new();
+        for k in 0..40u32 {
+            let key = format!("key{k:03}").into_bytes();
+            for s in (1..=3u64).rev() {
+                let seq = u64::from(k) * 4 + s;
+                b.add(&key, seq, Kind::Value, &seq.to_le_bytes()).unwrap();
+                entries.push((key.clone(), seq));
+            }
+        }
+        b.finish().unwrap();
+        let t = Table::open(&fs, path, 9).unwrap();
+        assert!(t.index.len() > 3);
+
+        for (key, seq) in &entries {
+            let hash = key_hash(key);
+            for snap in [*seq, MAX_SEQ, 0] {
+                let want = t.get(key, snap).unwrap();
+                let got = match t.resolve_get(key, snap) {
+                    None => None,
+                    Some(h) => {
+                        let block = t.read_block(h).unwrap();
+                        t.search_block(&block, key, hash, snap).unwrap()
+                    }
+                };
+                assert_eq!(got, want);
+            }
+        }
+
+        let handles: Vec<BlockHandle> = entries
+            .iter()
+            .filter_map(|(k, s)| t.resolve_get(k, *s))
+            .collect();
+        sim.cut_power();
+        for (k, s) in &entries {
+            assert!(t.resolve_get(k, *s).is_some(), "resolve does no I/O");
+            assert!(t.resolve_seek(k).is_some());
+        }
+        assert!(
+            t.read_block(handles[0]).is_err(),
+            "the read is the only I/O"
+        );
     }
 
     #[test]

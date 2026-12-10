@@ -551,11 +551,18 @@ impl BlockLayout {
             vend_off,
             kheap_off,
             vheap_off,
-            total: data.len() as u64,
+            total: want.total,
         };
-        if got != want {
+        if got != want || want.total > data.len() as u64 {
             return Err(corrupt("section offsets or length do not match the layout"));
         }
+        // Guardrail G2 (traversal design §13.1): bytes after the value heap
+        // are allowed, so page-exact blocks need only a builder change, but
+        // they must be zero.
+        if data[want.total as usize..].iter().any(|&b| b != 0) {
+            return Err(corrupt("non-zero bytes after the value heap"));
+        }
+        Self::check_kinds(data, n, wide, flags)?;
         // Every value below is at most `data.len()`, so it fits in usize.
         Ok(BlockLayout {
             n,
@@ -573,6 +580,46 @@ impl BlockLayout {
             seq_base,
             seq_max,
         })
+    }
+
+    /// O(n) over the kinds column (review item 13). Every kinds byte is
+    /// well formed, entry 0 has no `SAME_KEY`, unused lanes are 0, and the
+    /// flags the reader relies on are exact: `UNIQUE_KEYS` iff no `SAME_KEY`
+    /// bit, `ALL_PLAIN` iff every entry is a Value with 4 valid head bytes.
+    fn check_kinds(data: &[u8], n: usize, wide: bool, flags: u16) -> Result<()> {
+        let (mut any_same, mut all_plain) = (false, true);
+        let g = n.div_ceil(16);
+        for grp in 0..g {
+            let at = GROUPS_OFF + grp * group_size(wide) + kinds_at(wide);
+            for (lane, &kb) in data[at..at + 16].iter().enumerate() {
+                let i = 16 * grp + lane;
+                if i >= n {
+                    if kb != 0 {
+                        return Err(corrupt("unused kinds lane not zero"));
+                    }
+                    continue;
+                }
+                let kind = kb & 0x07;
+                let pad = (kb >> 3) & 0x07;
+                if kb & KINDS_RESERVED != 0 || Kind::from_u8(kind).is_none() || pad > 4 {
+                    return Err(corrupt("bad kinds byte"));
+                }
+                if kb & SAME_KEY != 0 {
+                    if i == 0 {
+                        return Err(corrupt("SAME_KEY on entry 0"));
+                    }
+                    any_same = true;
+                }
+                all_plain &= kind == Kind::Value as u8 && pad == 0;
+            }
+        }
+        if (flags & FLAG_UNIQUE_KEYS != 0) == any_same {
+            return Err(corrupt("UNIQUE_KEYS flag does not match SAME_KEY bits"));
+        }
+        if (flags & FLAG_ALL_PLAIN != 0) != all_plain {
+            return Err(corrupt("ALL_PLAIN flag does not match the entries"));
+        }
+        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -825,6 +872,25 @@ impl<'a> BlockReader<'a> {
         Ok(cmp_bytes(self.kernels, self.suffix(i)?, nd.suffix))
     }
 
+    /// Stored head of entry `i`, as the `i32` lane value.
+    fn head_of(&self, i: usize) -> Result<i32> {
+        let s = self.heads(i / 16)?;
+        let lane = 4 * (i % 16);
+        Ok(i32::from_le_bytes([
+            s[lane],
+            s[lane + 1],
+            s[lane + 2],
+            s[lane + 3],
+        ]))
+    }
+
+    /// Whether entry `i`'s user key equals the needle: head, valid-byte
+    /// count and suffix. The head is compared too, so the answer does not
+    /// rest on rank counts over a group that might not be sorted.
+    fn key_equals(&self, i: usize, nd: &Needle<'_>) -> Result<bool> {
+        Ok(self.head_of(i)? == nd.head && self.cmp_tied(i, nd)? == Ordering::Equal)
+    }
+
     /// First group whose hint is `>= head`, or `None` past the last group.
     fn first_group(&self, h: i32) -> Result<Option<usize>> {
         let (lt, _) = self.kernels.rank16_i32(self.hints()?, h);
@@ -877,10 +943,7 @@ impl<'a> BlockReader<'a> {
     /// Index of the first entry whose user key equals `key`, if any. Tags
     /// filter the tie run before any key byte is read; the run is followed
     /// into later groups while it fills a group to its end (E-M1).
-    fn find_key(&self, key: &[u8], hash: u64) -> Result<Option<usize>> {
-        let Ok(nd) = self.needle(key) else {
-            return Ok(None);
-        };
+    fn find_key(&self, nd: &Needle<'_>, hash: u64) -> Result<Option<usize>> {
         let Some(mut grp) = self.first_group(nd.head)? else {
             return Ok(None);
         };
@@ -896,7 +959,7 @@ impl<'a> BlockReader<'a> {
                     & lane_mask(start - base, end - base);
                 while m != 0 {
                     let i = base + m.trailing_zeros() as usize;
-                    if self.cmp_tied(i, &nd)? == Ordering::Equal {
+                    if self.key_equals(i, nd)? {
                         return Ok(Some(i));
                     }
                     m &= m - 1;
@@ -918,7 +981,11 @@ impl<'a> BlockReader<'a> {
         hash: u64,
         snapshot: Seq,
     ) -> Result<Option<usize>> {
-        let Some(first) = self.find_key(key, hash)? else {
+        let Ok(nd) = self.needle(key) else {
+            return Ok(None);
+        };
+        let nd = &nd;
+        let Some(first) = self.find_key(nd, hash)? else {
             return Ok(None);
         };
         if self.layout.flags & FLAG_UNIQUE_KEYS != 0 {
@@ -937,6 +1004,11 @@ impl<'a> BlockReader<'a> {
             i += 1;
             if i >= self.layout.n || self.kind_byte(i) & SAME_KEY == 0 {
                 return Ok(None);
+            }
+            // The SAME_KEY bit is cross-checked on the path that uses it
+            // (review item 13): a walked entry must carry the same key.
+            if !self.key_equals(i, nd)? {
+                return Err(corrupt("SAME_KEY set on a different key"));
             }
         }
     }

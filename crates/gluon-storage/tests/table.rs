@@ -883,13 +883,19 @@ fn random_key(rng: &mut SimRng, shape: u64) -> Vec<u8> {
             k
         }
         // Many equal heads ("tie!") with sentinels that keep cp_len at 0.
+        // The 8-symbol alphabet gives 585 distinct "tie!" keys, so a block
+        // of 256 distinct keys can always be drawn (review item 15).
         2 => match rng.below(16) {
             0 => vec![rng.below(3) as u8],
             1 => vec![0xFF; 1 + rng.below(6) as usize],
             _ => {
                 let mut k = b"tie!".to_vec();
                 let len = rng.below(4) as usize;
-                k.extend(random_bytes(rng, &[0x00, 0x30, 0x31, 0xFF], len));
+                k.extend(random_bytes(
+                    rng,
+                    &[0x00, 0x01, 0x30, 0x31, 0x7F, 0x80, 0xFE, 0xFF],
+                    len,
+                ));
                 k
             }
         },
