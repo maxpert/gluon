@@ -12,9 +12,13 @@
 //!   recording `Fs` (the `sync_dir` before the `CURRENT` rename included).
 //! - Implementer decisions: torn-tail classification and the snapshot
 //!   record being mandatory.
+//! - Review round 1 (frame v1, decision 7): the boundary of rule (a), records
+//!   under another nonce, maintainer readings 1 and 3 (an authentic but
+//!   wrong frame; the `SimFs` nonce counter), and the fail-closed default of
+//!   `Fs::sync_file`.
 //!
-//! The file-format helpers below are written from P4, independent of
-//! `manifest.rs`.
+//! The file-format helpers below are written from P4 and frame v1 (review
+//! round 1, decision 7), independent of `manifest.rs`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -28,7 +32,11 @@ use gluon_storage::manifest::{ManifestWriter, TableMeta, VersionEdit, VersionSta
 
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 const HDR: usize = 64;
-const FRAME: usize = 16;
+/// Frame v1: `u32 len, u8 type, 3 zero bytes, u64 index, u64 hcheck,
+/// u64 pcheck`.
+const FRAME: usize = 32;
+/// The nonce of hand-built manifests.
+const NONCE: u64 = 0x6465_6369_7369_6f6e;
 
 // ---------------------------------------------------------------------------
 // Spec encoder (P4).
@@ -36,14 +44,6 @@ const FRAME: usize = 16;
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
-}
-
-fn xxh3_parts(parts: &[&[u8]], seed: u64) -> u64 {
-    let mut h = xxhash_rust::xxh3::Xxh3::with_seed(seed);
-    for p in parts {
-        h.update(p);
-    }
-    h.digest()
 }
 
 fn put_u64(out: &mut Vec<u8>, v: u64) {
@@ -132,46 +132,52 @@ fn header_from(body: [u8; 0x38]) -> Vec<u8> {
     h
 }
 
-fn header_body(number: u64) -> [u8; 0x38] {
+fn header_body(number: u64, nonce: u64) -> [u8; 0x38] {
     let mut b = [0u8; 0x38];
     b[..8].copy_from_slice(b"GLUONMAN");
     b[8..12].copy_from_slice(&1u32.to_le_bytes());
     b[0x10..0x18].copy_from_slice(&number.to_le_bytes());
+    b[0x18..0x20].copy_from_slice(&nonce.to_le_bytes());
     b
 }
 
 fn header_bytes(number: u64) -> Vec<u8> {
-    header_from(header_body(number))
+    header_from(header_body(number, NONCE))
 }
 
-fn record_raw(rtype: u8, zeros: [u8; 3], payload: &[u8], prev: u64) -> (Vec<u8>, u64) {
-    let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
-    let ck = xxh3_parts(&[&len, &[rtype], payload], prev);
-    let mut r = len.to_vec();
+/// A frame-v1 record with arbitrary type, reserved bytes and index; its
+/// `hcheck` and `pcheck` are correct for `nonce`.
+fn record_raw(rtype: u8, zeros: [u8; 3], index: u64, payload: &[u8], nonce: u64) -> Vec<u8> {
+    let mut r = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
     r.push(rtype);
     r.extend_from_slice(&zeros);
-    put_u64(&mut r, ck);
+    put_u64(&mut r, index);
+    let hcheck = xxh3(&r, nonce);
+    put_u64(&mut r, hcheck);
+    put_u64(&mut r, xxh3(payload, hcheck));
     r.extend_from_slice(payload);
-    (r, ck)
+    r
 }
 
-/// `header` then one type-1 record per edit; returns the bytes and the start
-/// of each record.
+/// `header` then one type-1 record per edit, indexed from 0 and hashed with
+/// the header's nonce; returns the bytes and the start of each record.
 fn manifest_with_header(header: Vec<u8>, edits: &[Vec<Tag>]) -> (Vec<u8>, Vec<usize>) {
+    let nonce = get_u64(&header, 0x18);
     let mut bytes = header;
-    let mut prev = get_u64(&bytes, 0x38);
     let mut starts = Vec::new();
-    for e in edits {
-        let (r, ck) = record_raw(1, [0; 3], &payload(e), prev);
+    for (i, e) in edits.iter().enumerate() {
         starts.push(bytes.len());
-        bytes.extend_from_slice(&r);
-        prev = ck;
+        bytes.extend_from_slice(&record_raw(1, [0; 3], i as u64, &payload(e), nonce));
     }
     (bytes, starts)
 }
 
+fn manifest_nonce(number: u64, nonce: u64, edits: &[Vec<Tag>]) -> (Vec<u8>, Vec<usize>) {
+    manifest_with_header(header_from(header_body(number, nonce)), edits)
+}
+
 fn manifest(number: u64, edits: &[Vec<Tag>]) -> (Vec<u8>, Vec<usize>) {
-    manifest_with_header(header_bytes(number), edits)
+    manifest_nonce(number, NONCE, edits)
 }
 
 fn current_bytes(number: u64) -> Vec<u8> {
@@ -300,18 +306,19 @@ fn base_snapshot() -> Vec<Tag> {
 #[test]
 fn header_nonzero_flags_is_corruption() {
     for flags in [1u32, 0x8000_0000, u32::MAX] {
-        let mut body = header_body(9);
+        let mut body = header_body(9, NONCE);
         body[12..16].copy_from_slice(&flags.to_le_bytes());
         let (m, _) = manifest_with_header(header_from(body), &[base_snapshot()]);
         expect_corruption_untouched(&build_store(9, &m), &format!("flags {flags:#x}"));
     }
 }
 
+/// Bytes 0x20..0x38 (after the nonce at 0x18) must be zero.
 #[test]
 fn header_nonzero_reserved_byte_is_corruption() {
-    for at in 0x18..0x38 {
+    for at in 0x20..0x38 {
         for v in [0x01u8, 0x80, 0xFF] {
-            let mut body = header_body(9);
+            let mut body = header_body(9, NONCE);
             body[at] = v;
             let (m, _) = manifest_with_header(header_from(body), &[base_snapshot()]);
             expect_corruption_untouched(
@@ -373,19 +380,41 @@ fn pinned_tags() -> Vec<Tag> {
     ]
 }
 
+/// The nonce `snapshot_encoding_is_pinned` fixes through `Fs::nonce`.
+const PINNED_NONCE: u64 = 0x0011_2233_4455_6677;
+
 /// XXH3-64 (seed 0) of the whole manifest `create` writes for
-/// `unsorted_snapshot` as number 0x31.
-const PINNED_SNAPSHOT_FILE_XXH3: u64 = 0x60e4_df41_eb78_742c;
+/// `unsorted_snapshot` as number 0x31 under `PINNED_NONCE`.
+const PINNED_SNAPSHOT_FILE_XXH3: u64 = 0xba94_f2db_6b07_1430;
 
 #[test]
 fn snapshot_encoding_is_pinned() {
     let fs = new_fs();
-    ManifestWriter::create(&dynfs(&fs), dir(), 0x31, &unsorted_snapshot()).unwrap();
+    let fixed: Arc<dyn Fs> = Arc::new(RecordingFs {
+        inner: fs.clone(),
+        log: Log::default(),
+        nonce: Some(PINNED_NONCE),
+    });
+    ManifestWriter::create(&fixed, dir(), 0x31, &unsorted_snapshot()).unwrap();
     let file = fs.read_all(&path(&manifest_name(0x31))).unwrap();
 
-    // Exactly one record, holding exactly the pinned tags.
-    let (want, _) = manifest(0x31, &[pinned_tags()]);
+    // Exactly one record, holding exactly the pinned tags, under the nonce.
+    assert_eq!(get_u64(&file, 0x18), PINNED_NONCE, "header nonce");
+    let (want, _) = manifest_nonce(0x31, PINNED_NONCE, &[pinned_tags()]);
     assert_eq!(file, want, "snapshot manifest bytes");
+    // The frame, spelled out: index 0, then the two checksums.
+    assert_eq!(
+        &file[HDR + 4..HDR + 16],
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        get_u64(&file, HDR + 16),
+        xxh3(&file[HDR..HDR + 16], PINNED_NONCE)
+    );
+    assert_eq!(
+        get_u64(&file, HDR + 24),
+        xxh3(&file[HDR + FRAME..], get_u64(&file, HDR + 16))
+    );
 
     // The payload, spelled out, so the pin does not rest on the encoder.
     let p = &file[HDR + FRAME..];
@@ -723,10 +752,12 @@ fn name(p: &Path) -> String {
     p.file_name().unwrap().to_str().unwrap().to_owned()
 }
 
+/// Records the mutating operations, and optionally fixes the nonce.
 #[derive(Debug)]
 struct RecordingFs {
     inner: SimFs,
     log: Log,
+    nonce: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -793,6 +824,13 @@ impl Fs for RecordingFs {
     fn exists(&self, path: &Path) -> bool {
         self.inner.exists(path)
     }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.push(format!("sync_file {}", name(path)));
+        self.inner.sync_file(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.nonce.unwrap_or_else(|| self.inner.nonce())
+    }
 }
 
 /// The operations `create` performs, in order.
@@ -801,6 +839,7 @@ fn recorded_install(fs: SimFs, number: u64) -> Vec<String> {
     let rec: Arc<dyn Fs> = Arc::new(RecordingFs {
         inner: fs,
         log: log.clone(),
+        nonce: None,
     });
     ManifestWriter::create(&rec, dir(), number, &unsorted_snapshot()).unwrap();
     log.lock().unwrap().clone()
@@ -843,6 +882,7 @@ fn append_is_one_write_then_one_sync() {
     let rec: Arc<dyn Fs> = Arc::new(RecordingFs {
         inner: new_fs(),
         log: log.clone(),
+        nonce: None,
     });
     let mut w = ManifestWriter::create(&rec, dir(), 0x31, &unsorted_snapshot()).unwrap();
     log.lock().unwrap().clear();
@@ -896,9 +936,9 @@ fn torn_tail_with_zeroed_frame_recovers_the_earlier_edits() {
 }
 
 /// Zeroing a whole record that is not the last (a lost synced sector) is
-/// damage, since valid records follow it: the two after it chain to each
-/// other. (A destroyed record directly before the final one is the
-/// documented blind spot: it reads as a torn tail.)
+/// damage, since valid records follow it: the scan of rule (b) finds a later
+/// record that verifies with the nonce. (Decision 7's accepted limitation is
+/// a destroyed *final* record, which reads as a torn tail.)
 #[test]
 fn zeroed_record_before_the_tail_is_corruption() {
     let (m, starts) = tail_fixture();
@@ -908,27 +948,118 @@ fn zeroed_record_before_the_tail_is_corruption() {
     let mut b = m.clone();
     b[starts[1]..starts[1] + FRAME].fill(0);
     expect_corruption_untouched(&build_store(9, &b), "frame of record 1 zeroed");
+    // The record just before the final one: the final record is found.
+    let mut b = m.clone();
+    b[starts[2]..starts[2] + FRAME].fill(0);
+    expect_corruption_untouched(&build_store(9, &b), "frame of record 2 zeroed");
 }
 
-/// A final record with a valid checksum is never a torn tail: a bad type or
-/// non-zero reserved bytes there is corruption.
+/// A final record whose `hcheck` verifies is never a torn tail when its
+/// frame is wrong (maintainer reading 1 on the round-1 red): a bad type,
+/// non-zero reserved bytes or an unexpected index there is corruption, even
+/// when the payload is cut short.
 #[test]
-fn final_record_with_valid_checksum_but_bad_frame_is_corruption() {
+fn final_record_with_authentic_but_bad_frame_is_corruption() {
     let (base, _) = manifest(9, &[base_snapshot()]);
-    // The snapshot record's checksum, from its frame.
-    let prev = get_u64(&base, HDR + 8);
     let p = payload(&[LogNumber(4)]);
-    for (what, rtype, zeros) in [
-        ("type 2", 2u8, [0u8; 3]),
-        ("type 0", 0, [0; 3]),
-        ("reserved byte 1", 1, [1, 0, 0]),
-        ("reserved byte 3", 1, [0, 0, 0x80]),
+    for (what, rtype, zeros, index) in [
+        ("type 2", 2u8, [0u8; 3], 1u64),
+        ("type 0", 0, [0; 3], 1),
+        ("reserved byte 1", 1, [1, 0, 0], 1),
+        ("reserved byte 3", 1, [0, 0, 0x80], 1),
+        ("index 0 again", 1, [0; 3], 0),
+        ("index 2, skipping 1", 1, [0; 3], 2),
+        ("index u64::MAX", 1, [0; 3], u64::MAX),
     ] {
-        let (r, _) = record_raw(rtype, zeros, &p, prev);
-        let mut b = base.clone();
-        b.extend_from_slice(&r);
-        expect_corruption_untouched(&build_store(9, &b), what);
+        let r = record_raw(rtype, zeros, index, &p, NONCE);
+        for cut in [0, 1] {
+            let mut b = base.clone();
+            b.extend_from_slice(&r[..r.len() - cut]);
+            expect_corruption_untouched(&build_store(9, &b), &format!("{what}, cut {cut}"));
+        }
     }
+    // Control: the right frame recovers, and cut short it is a torn tail.
+    let r = record_raw(1, [0; 3], 1, &p, NONCE);
+    let mut b = base.clone();
+    b.extend_from_slice(&r);
+    assert_eq!(recover_fs(&build_store(9, &b)).unwrap().log_number, 4);
+    b.pop();
+    assert_eq!(recover_fs(&build_store(9, &b)).unwrap().log_number, 3);
+}
+
+/// Rule (a): an authentic frame whose payload ends exactly at EOF but whose
+/// `pcheck` fails is the torn tail (lost sectors inside the payload); one
+/// byte after it makes it corruption.
+#[test]
+fn rule_a_boundary_is_the_end_of_the_file() {
+    let (m, starts) = tail_fixture();
+    let mut b = m.clone();
+    b[starts[3] + FRAME + 600] ^= 1;
+    let v = recover_fs(&build_store(9, &b)).unwrap();
+    assert_eq!(summary(&v), (vec![(0, 5), (1, 6)], 4, 0x20, 200));
+    b.push(0);
+    expect_corruption_untouched(&build_store(9, &b), "one byte after a damaged record");
+}
+
+/// Records hashed with another nonce than the header's are not authentic:
+/// as the tail they read as torn, and in the middle of the file they are
+/// damage before intact records.
+#[test]
+fn records_under_another_nonce_are_not_authentic() {
+    let edits = [base_snapshot(), vec![LogNumber(4)], vec![LogNumber(5)]];
+    let (m, starts) = manifest(9, &edits);
+    let (other, _) = manifest_nonce(9, NONCE ^ 1, &edits);
+    // Final record from the other file: torn tail.
+    let mut b = m[..starts[2]].to_vec();
+    b.extend_from_slice(&other[starts[2]..]);
+    assert_eq!(recover_fs(&build_store(9, &b)).unwrap().log_number, 4);
+    // Record 1 from the other file, record 2 intact: corruption.
+    let mut b = m[..starts[1]].to_vec();
+    b.extend_from_slice(&other[starts[1]..starts[2]]);
+    b.extend_from_slice(&m[starts[2]..]);
+    expect_corruption_untouched(&build_store(9, &b), "record 1 from another nonce");
+}
+
+/// The default `Fs::sync_file` fails closed: an `Fs` that does not implement
+/// it reports `Unsupported` instead of skipping the sync.
+#[test]
+fn default_sync_file_is_unsupported() {
+    #[derive(Debug)]
+    struct Minimal(SimFs);
+    impl Fs for Minimal {
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.0.create_dir_all(path)
+        }
+        fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+            self.0.create(path)
+        }
+        fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+            self.0.open(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.0.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.0.remove(path)
+        }
+        fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.0.list(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.0.sync_dir(dir)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.0.exists(path)
+        }
+        fn nonce(&self) -> u64 {
+            self.0.nonce()
+        }
+    }
+    let fs = Minimal(new_fs());
+    let mut f = fs.create(&path("x")).unwrap();
+    f.append(b"x").unwrap();
+    let e = fs.sync_file(&path("x")).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
 }
 
 /// A manifest without an intact snapshot record is corruption: `create`
@@ -961,4 +1092,23 @@ fn uppercase_current_is_corruption() {
     expect_corruption_untouched(&fs, "uppercase CURRENT");
     // Control.
     recover_fs(&build_store(0xab, &m)).unwrap();
+}
+
+/// The `SimFs` nonce counter (maintainer reading 3 on the round-1 red):
+/// clones share it, and a crash image starts again at 0 rather than carrying
+/// it over.
+#[test]
+fn simfs_nonce_counter_is_shared_by_clones_and_reset_by_crash() {
+    let fresh: Vec<u64> = {
+        let f = SimFs::new();
+        (0..3).map(|_| f.nonce()).collect()
+    };
+    assert_eq!(fresh[0], SimRng::new(0).next_u64());
+    let fs = new_fs();
+    let clone = fs.clone();
+    assert_eq!([fs.nonce(), clone.nonce(), fs.nonce()], fresh[..]);
+    for kind in [CrashKind::Process, CrashKind::PowerLoss] {
+        let img = fs.crash(kind, &mut SimRng::new(1));
+        assert_eq!(img.nonce(), fresh[0], "{kind:?}");
+    }
 }
