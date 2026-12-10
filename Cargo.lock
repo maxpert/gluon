@@ -183,6 +183,7 @@ dependencies = [
  "gluon-bench",
  "gluon-simd",
  "gluon-storage",
+ "xxhash-rust",
 ]
 
 [[package]]

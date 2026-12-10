@@ -22,9 +22,15 @@
 
 mod buffer;
 mod flush;
+mod page;
 mod run;
+mod sort;
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use gluon_simd::SimdLevel;
+use gluon_storage::key::Kind;
 
 pub use buffer::ActiveBuffer;
 pub use flush::flush;
@@ -82,7 +88,18 @@ pub enum SealSort {
     /// misordered run on key shape 3.
     #[doc(hidden)]
     PrefixOnlyCanary(SimdLevel),
+    /// **Benchmark comparator.** The prefix sort with the column sorted by
+    /// `slice::sort_unstable` instead of the `gluon-simd` kernel; the
+    /// full-key fallback is kept, so the run is byte-identical.
+    #[doc(hidden)]
+    PrefixStd,
+    /// **Benchmark comparator.** The prefix sort with the column sorted by
+    /// an LSD radix sort; the full-key fallback is kept.
+    #[doc(hidden)]
+    PrefixRadix,
 }
+
+pub use sort::radix_sort_u64;
 
 /// The ingest path of one store: an active buffer and frozen runs.
 ///
@@ -90,7 +107,12 @@ pub enum SealSort {
 /// object ids 1, 2, 3, ... in seal order.
 #[derive(Debug)]
 pub struct Ingest {
-    _todo: (),
+    active: ActiveBuffer,
+    /// Newest first.
+    frozen: Vec<FrozenRun>,
+    sort: SealSort,
+    next_seq: u64,
+    next_object: u64,
 }
 
 impl Ingest {
@@ -98,66 +120,201 @@ impl Ingest {
     /// bytes, sealed with `sort`. Any capacity of at least 8 KiB accepts
     /// every record within the key and value limits.
     pub fn new(capacity: usize, sort: SealSort) -> Ingest {
-        let _ = (capacity, sort);
-        todo!("P2: Ingest::new")
+        Ingest {
+            active: ActiveBuffer::with_capacity(capacity),
+            frozen: Vec::new(),
+            sort,
+            next_seq: 1,
+            next_object: 1,
+        }
     }
 
     /// Sets `key` to `value` and returns the write's seq. Seals first when
     /// the record does not fit in the active buffer.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<u64, IngestError> {
-        let _ = (key, value);
-        todo!("P2: Ingest::put")
+        self.write(key, Some(value))
     }
 
     /// Deletes `key` and returns the write's seq. Seals first when the
     /// record does not fit in the active buffer.
     pub fn delete(&mut self, key: &[u8]) -> Result<u64, IngestError> {
-        let _ = key;
-        todo!("P2: Ingest::delete")
+        self.write(key, None)
+    }
+
+    fn write(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<u64, IngestError> {
+        let seq = self.next_seq;
+        let apply = |b: &mut ActiveBuffer| match value {
+            Some(v) => b.put(seq, key, v),
+            None => b.delete(seq, key),
+        };
+        match apply(&mut self.active) {
+            Err(IngestError::Full) if !self.active.is_empty() => {
+                self.seal();
+                apply(&mut self.active)?;
+            }
+            r => r?,
+        }
+        self.next_seq += 1;
+        Ok(seq)
     }
 
     /// The newest live value of `key`: the active buffer first, then the
     /// frozen runs newest to oldest. A tombstone ends the search with `None`.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        let _ = key;
-        todo!("P2: Ingest::get")
+        let found = self
+            .active
+            .get(key)
+            .or_else(|| self.frozen.iter().find_map(|r| r.get(key)))?;
+        match found {
+            Lookup::Value(v) => Some(v),
+            Lookup::Deleted => None,
+        }
     }
 
     /// Seals the active buffer into a frozen run, which becomes the newest,
     /// and starts an empty buffer. Returns the new run, or `None` (and
     /// changes nothing) when the active buffer is empty.
     pub fn seal(&mut self) -> Option<&FrozenRun> {
-        todo!("P2: Ingest::seal")
+        if self.active.is_empty() {
+            return None;
+        }
+        let run = self.active.seal(self.next_object, self.sort);
+        self.next_object += 1;
+        self.active.clear();
+        self.frozen.insert(0, run);
+        self.frozen.first()
     }
 
     /// The active buffer.
     pub fn active(&self) -> &ActiveBuffer {
-        todo!("P2: Ingest::active")
+        &self.active
     }
 
     /// The frozen runs, newest first.
     pub fn frozen(&self) -> &[FrozenRun] {
-        todo!("P2: Ingest::frozen")
+        &self.frozen
+    }
+
+    /// Removes every frozen run and returns them oldest first: the order a
+    /// flush writes them in. After this, reads no longer see their entries.
+    ///
+    /// For the P2 benchmark, which flushes runs and then drops them. The
+    /// engine would install each flushed run as a table instead.
+    #[doc(hidden)]
+    pub fn take_frozen(&mut self) -> Vec<FrozenRun> {
+        let mut runs = std::mem::take(&mut self.frozen);
+        runs.reverse();
+        runs
     }
 
     /// Every live `(key, value)` pair over the active buffer and all
     /// frozen runs, in ascending key order; the newest version of each key
     /// wins and tombstones hide the key.
+    ///
+    /// A k-way merge that trusts each source's order: the active buffer
+    /// sorted with this store's [`SealSort`], then every run in page order.
+    /// Not a hot path in P2 (P3 measures scans).
     pub fn iter(&self) -> IngestIter<'_> {
-        todo!("P2: Ingest::iter")
+        let active: Vec<RunEntry> = sort::seal_order(&self.active, self.sort)
+            .into_iter()
+            .map(|off| {
+                let r = self.active.record(off as usize);
+                RunEntry {
+                    key: r.key.to_vec(),
+                    seq: r.seq,
+                    kind: r.kind,
+                    value: r.value.to_vec(),
+                }
+            })
+            .collect();
+        let mut sources: Vec<Box<dyn Iterator<Item = RunEntry> + '_>> = Vec::new();
+        sources.push(Box::new(active.into_iter()));
+        for run in &self.frozen {
+            sources.push(Box::new(run.iter()));
+        }
+        let mut heap = BinaryHeap::new();
+        for (rank, src) in sources.iter_mut().enumerate() {
+            if let Some(e) = src.next() {
+                heap.push(Reverse(Head::new(e, rank)));
+            }
+        }
+        IngestIter {
+            sources,
+            heap,
+            last: None,
+        }
+    }
+}
+
+/// The next entry of one merge source. Orders by key ascending, then
+/// source rank ascending (0 is the active buffer, then runs newest first),
+/// then seq descending.
+#[derive(Debug, PartialEq, Eq)]
+struct Head {
+    key: Vec<u8>,
+    rank: usize,
+    seq_desc: u64,
+    kind: Kind,
+    value: Vec<u8>,
+}
+
+impl Head {
+    fn new(e: RunEntry, rank: usize) -> Head {
+        Head {
+            key: e.key,
+            rank,
+            seq_desc: u64::MAX - e.seq,
+            kind: e.kind,
+            value: e.value,
+        }
+    }
+}
+
+impl PartialOrd for Head {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Head {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.key, self.rank, self.seq_desc).cmp(&(&other.key, other.rank, other.seq_desc))
     }
 }
 
 /// Iterator of [`Ingest::iter`].
-#[derive(Debug)]
 pub struct IngestIter<'a> {
-    _todo: std::marker::PhantomData<&'a Ingest>,
+    sources: Vec<Box<dyn Iterator<Item = RunEntry> + 'a>>,
+    heap: BinaryHeap<Reverse<Head>>,
+    /// The last key decided (emitted or hidden by a tombstone).
+    last: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for IngestIter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IngestIter")
+            .field("sources", &self.sources.len())
+            .field("pending", &self.heap.len())
+            .finish()
+    }
 }
 
 impl Iterator for IngestIter<'_> {
     type Item = (Vec<u8>, Vec<u8>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        todo!("P2: IngestIter::next")
+        while let Some(Reverse(h)) = self.heap.pop() {
+            if let Some(e) = self.sources[h.rank].next() {
+                self.heap.push(Reverse(Head::new(e, h.rank)));
+            }
+            if self.last.as_deref() == Some(&h.key[..]) {
+                continue;
+            }
+            self.last = Some(h.key.clone());
+            if h.kind == Kind::Value {
+                return Some((h.key, h.value));
+            }
+        }
+        None
     }
 }

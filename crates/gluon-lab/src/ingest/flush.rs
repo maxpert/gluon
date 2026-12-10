@@ -13,6 +13,7 @@ use super::FrozenRun;
 ///
 /// Not durable in the engine's sense: the spike does not sync the directory.
 pub fn flush(run: &FrozenRun, fs: &dyn Fs, path: &Path) -> io::Result<()> {
-    let _ = (run, fs, path);
-    todo!("P2: flush")
+    let mut file = fs.create(path)?;
+    file.append(run.bytes())?;
+    file.sync()
 }
