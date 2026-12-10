@@ -1,1 +1,769 @@
-//! Slice in progress; see the design notes.
+//! Table files `{n:016x}.gtb`: m0-plan §P3, background in design §6.7.
+//!
+//! Layout: `[data blocks][filter block][index block][footer 64 B]`, each
+//! block followed by a 16-byte trailer:
+//!
+//! ```text
+//! TRAILER  0x00 u8 block_type (1 data, 2 index, 3 filter)  0x01 u8 codec = 0
+//!          0x02 u16 0  0x04 u32 payload_len
+//!          0x08 u64 XXH3-64(payload ‖ trailer[0..8], SEED_FILE)
+//! INDEX    payload = { varint key_len, key, u64 seq, u64 offset, u32 len }*
+//!          one per data block, in order: the block's last internal key and
+//!          its handle; `len` counts the payload only
+//! FOOTER   0x00 "GLUONTBL"  0x08 u32 version = 1  0x0C u32 flags = 0
+//!          0x10 u64 filter_off  0x18 u64 filter_len  0x20 u64 index_off
+//!          0x28 u64 index_len  0x30 u64 file number
+//!          0x38 u64 XXH3-64(footer[0..0x38], SEED_FILE)
+//! ```
+//!
+//! `filter_len` and `index_len` count the payload only; the trailer follows
+//! at `off + len` (maintainer decision 4). Blocks are contiguous and `open`
+//! checks that they tile the file exactly.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gluon_simd::Kernels;
+
+use crate::block::{
+    BLOCK_MAX_ENTRIES, BlockBuilder, BlockLayout, BlockReader, DEFAULT_BLOCK_BYTES, Entry,
+};
+use crate::coding::{Reader, SEED_FILE, get_u32, get_u64, put_varint, xxh3, xxh3_parts};
+use crate::error::{Error, Result};
+use crate::filter::{DEFAULT_MILLIBITS_PER_KEY, FilterReader, build_filter};
+use crate::fs::{Fs, ReadableFile, WritableFile};
+use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, MAX_VALUE_LEN, Seq, cmp_internal, key_hash};
+
+const MAGIC: &[u8; 8] = b"GLUONTBL";
+const VERSION: u32 = 1;
+const FOOTER_LEN: usize = 64;
+const TRAILER_LEN: usize = 16;
+
+const BLOCK_DATA: u8 = 1;
+const BLOCK_INDEX: u8 = 2;
+const BLOCK_FILTER: u8 = 3;
+
+/// Largest `block_bytes` a builder accepts. Keeps every block (target plus
+/// one oversized entry) well inside the `u32` offsets of `GB1`.
+const MAX_BLOCK_BYTES: usize = 1 << 30;
+
+/// Path of table `number` in `dir`: `{number:016x}.gtb`.
+pub fn table_path(dir: &Path, number: u64) -> PathBuf {
+    dir.join(format!("{number:016x}.gtb"))
+}
+
+/// Builder options that change a table's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableOptions {
+    /// Target data block size in bytes.
+    pub block_bytes: usize,
+    /// Filter density in thousandths of a bit per distinct user key.
+    pub filter_millibits_per_key: u32,
+}
+
+impl Default for TableOptions {
+    fn default() -> Self {
+        TableOptions {
+            block_bytes: DEFAULT_BLOCK_BYTES,
+            filter_millibits_per_key: DEFAULT_MILLIBITS_PER_KEY,
+        }
+    }
+}
+
+/// What the manifest records about a finished table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableMeta {
+    pub number: u64,
+    pub size: u64,
+    pub smallest: Vec<u8>,
+    pub largest: Vec<u8>,
+    pub min_seq: Seq,
+    pub max_seq: Seq,
+    pub entries: u64,
+}
+
+/// The 16-byte trailer for `payload`.
+fn trailer(block_type: u8, payload: &[u8]) -> Result<[u8; TRAILER_LEN]> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| Error::InvalidArgument("table block larger than 4 GiB".into()))?;
+    let mut t = [0u8; TRAILER_LEN];
+    t[0] = block_type;
+    t[4..8].copy_from_slice(&len.to_le_bytes());
+    let sum = xxh3_parts(&[payload, &t[..8]], SEED_FILE);
+    t[8..16].copy_from_slice(&sum.to_le_bytes());
+    Ok(t)
+}
+
+/// Checks the trailer at the end of `framed` (payload then trailer) and
+/// returns the payload length.
+fn check_trailer(framed: &[u8], block_type: u8) -> Result<usize> {
+    let plen = framed
+        .len()
+        .checked_sub(TRAILER_LEN)
+        .ok_or_else(|| Error::corruption("table block shorter than its trailer"))?;
+    let (payload, t) = framed.split_at(plen);
+    if t[0] != block_type || t[1] != 0 || t[2] != 0 || t[3] != 0 {
+        return Err(Error::corruption(format!(
+            "table block trailer: type {} codec {}, expected type {block_type} codec 0",
+            t[0], t[1]
+        )));
+    }
+    if get_u32(t, 4) as usize != plen {
+        return Err(Error::corruption("table block trailer: length mismatch"));
+    }
+    if get_u64(t, 8) != xxh3_parts(&[payload, &t[..8]], SEED_FILE) {
+        return Err(Error::corruption("table block checksum mismatch"));
+    }
+    Ok(plen)
+}
+
+/// Writes one table file from entries added in internal order.
+///
+/// Block cut (maintainer decision 3): an entry joins the current block if
+/// the block is empty, or if the block's exact encoded length with the entry
+/// is at most `block_bytes` and the block holds fewer than 256 entries.
+#[derive(Debug)]
+pub struct TableBuilder {
+    file: Box<dyn WritableFile>,
+    number: u64,
+    opts: TableOptions,
+    block: BlockBuilder,
+    /// Reused encode buffer for data blocks.
+    scratch: Vec<u8>,
+    /// Bytes written so far.
+    offset: u64,
+    /// Index payload, built as blocks are cut.
+    index: Vec<u8>,
+    /// `key_hash` of each distinct user key, for the filter.
+    hashes: Vec<u64>,
+    last_key: Vec<u8>,
+    last_seq: Seq,
+    last_hash: u64,
+    smallest: Vec<u8>,
+    min_seq: Seq,
+    max_seq: Seq,
+    entries: u64,
+    /// A write failed; the file is unusable.
+    failed: bool,
+}
+
+impl TableBuilder {
+    /// Creates the file at `path`.
+    pub fn new(fs: &Arc<dyn Fs>, path: &Path, number: u64, opts: TableOptions) -> Result<Self> {
+        if opts.block_bytes > MAX_BLOCK_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "block_bytes {} above {MAX_BLOCK_BYTES}",
+                opts.block_bytes
+            )));
+        }
+        let file = fs.create(path)?;
+        Ok(TableBuilder {
+            file,
+            number,
+            opts,
+            block: BlockBuilder::new(),
+            scratch: Vec::new(),
+            offset: 0,
+            index: Vec::new(),
+            hashes: Vec::new(),
+            last_key: Vec::new(),
+            last_seq: 0,
+            last_hash: 0,
+            smallest: Vec::new(),
+            min_seq: 0,
+            max_seq: 0,
+            entries: 0,
+            failed: false,
+        })
+    }
+
+    /// Appends an entry. Entries must arrive in internal order.
+    pub fn add(&mut self, key: &[u8], seq: Seq, kind: Kind, value: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(Error::Poisoned);
+        }
+        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN || seq > MAX_SEQ {
+            return Err(Error::InvalidArgument(format!(
+                "table entry out of limits: key {} B, value {} B, seq {seq}",
+                key.len(),
+                value.len()
+            )));
+        }
+        let same = self.entries > 0 && key == self.last_key.as_slice();
+        if self.entries > 0
+            && cmp_internal(&self.last_key, self.last_seq, key, seq) != Ordering::Less
+        {
+            return Err(Error::InvalidArgument(
+                "table entries not in internal order".into(),
+            ));
+        }
+        let hash = if same { self.last_hash } else { key_hash(key) };
+        if !self.block.is_empty()
+            && (self.block.len() >= BLOCK_MAX_ENTRIES
+                || self.block.size_with(key, seq, value.len()) > self.opts.block_bytes)
+        {
+            self.flush_block()?;
+        }
+        self.block.add_hashed(key, hash, seq, kind, value);
+
+        if !same {
+            self.hashes.push(hash);
+            self.last_key.clear();
+            self.last_key.extend_from_slice(key);
+        }
+        if self.entries == 0 {
+            self.smallest = key.to_vec();
+            self.min_seq = seq;
+            self.max_seq = seq;
+        } else {
+            self.min_seq = self.min_seq.min(seq);
+            self.max_seq = self.max_seq.max(seq);
+        }
+        self.last_hash = hash;
+        self.last_seq = seq;
+        self.entries += 1;
+        Ok(())
+    }
+
+    /// Appends `payload` and its trailer; returns the payload's offset.
+    fn write_block(&mut self, block_type: u8, payload: &[u8]) -> Result<u64> {
+        let t = trailer(block_type, payload)?;
+        let r = self
+            .file
+            .append(payload)
+            .and_then(|()| self.file.append(&t));
+        if let Err(e) = r {
+            self.failed = true;
+            return Err(e.into());
+        }
+        let off = self.offset;
+        self.offset += (payload.len() + TRAILER_LEN) as u64;
+        Ok(off)
+    }
+
+    /// Encodes and writes the current data block and indexes it under the
+    /// last entry added.
+    fn flush_block(&mut self) -> Result<()> {
+        let mut payload = std::mem::take(&mut self.scratch);
+        self.block.finish_into(&mut payload);
+        let r = self.write_block(BLOCK_DATA, &payload);
+        let len = payload.len() as u32; // < 4 GiB: `write_block` checked it.
+        self.scratch = payload;
+        let off = r?;
+        put_varint(&mut self.index, self.last_key.len() as u64);
+        self.index.extend_from_slice(&self.last_key);
+        self.index.extend_from_slice(&self.last_seq.to_le_bytes());
+        self.index.extend_from_slice(&off.to_le_bytes());
+        self.index.extend_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+
+    /// Writes the filter, index and footer and syncs the file. Does not sync
+    /// the directory.
+    ///
+    /// A table with no entries is `InvalidArgument` (maintainer decision 5).
+    pub fn finish(mut self) -> Result<TableMeta> {
+        if self.failed {
+            return Err(Error::Poisoned);
+        }
+        if self.entries == 0 {
+            return Err(Error::InvalidArgument("empty table".into()));
+        }
+        self.flush_block()?;
+
+        let filter = build_filter(&self.hashes, self.opts.filter_millibits_per_key);
+        let filter_off = self.write_block(BLOCK_FILTER, &filter)?;
+        let index = std::mem::take(&mut self.index);
+        let index_off = self.write_block(BLOCK_INDEX, &index)?;
+
+        let mut f = [0u8; FOOTER_LEN];
+        f[0x00..0x08].copy_from_slice(MAGIC);
+        f[0x08..0x0C].copy_from_slice(&VERSION.to_le_bytes());
+        f[0x10..0x18].copy_from_slice(&filter_off.to_le_bytes());
+        f[0x18..0x20].copy_from_slice(&(filter.len() as u64).to_le_bytes());
+        f[0x20..0x28].copy_from_slice(&index_off.to_le_bytes());
+        f[0x28..0x30].copy_from_slice(&(index.len() as u64).to_le_bytes());
+        f[0x30..0x38].copy_from_slice(&self.number.to_le_bytes());
+        let sum = xxh3(&f[..0x38], SEED_FILE);
+        f[0x38..0x40].copy_from_slice(&sum.to_le_bytes());
+        if let Err(e) = self.file.append(&f).and_then(|()| self.file.sync()) {
+            self.failed = true;
+            return Err(e.into());
+        }
+        self.offset += FOOTER_LEN as u64;
+
+        Ok(TableMeta {
+            number: self.number,
+            size: self.offset,
+            smallest: std::mem::take(&mut self.smallest),
+            largest: std::mem::take(&mut self.last_key),
+            min_seq: self.min_seq,
+            max_seq: self.max_seq,
+            entries: self.entries,
+        })
+    }
+}
+
+/// One data block's index entry; the key lives in `Table::index_keys`.
+#[derive(Debug, Clone, Copy)]
+struct Handle {
+    key_start: usize,
+    key_end: usize,
+    seq: Seq,
+    offset: u64,
+    len: u32,
+}
+
+/// Where a data block lives (guardrail G2: blocks are found only through
+/// index handles, never by adding up block lengths). `index` is the block's
+/// position in the table's index, so a scan can ask for the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockHandle {
+    pub index: usize,
+    pub offset: u64,
+    /// Payload length; the 16-byte trailer follows.
+    pub len: u32,
+}
+
+/// A data block read by handle: verified against its trailer and parsed.
+#[derive(Debug)]
+pub(crate) struct DataBlock {
+    buf: Vec<u8>,
+    layout: BlockLayout,
+}
+
+impl DataBlock {
+    pub(crate) fn reader(&self, kernels: &'static Kernels) -> BlockReader<'_> {
+        BlockReader::from_layout(&self.buf, self.layout, kernels)
+    }
+}
+
+/// An open, verified table.
+///
+/// `open` verifies the footer (checksum, version, file number), the filter
+/// and index blocks (trailers and structure), and that the data blocks named
+/// by the index tile the file up to the filter. Data blocks are read and
+/// verified when used.
+#[derive(Debug)]
+pub struct Table {
+    file: Arc<dyn ReadableFile>,
+    kernels: &'static Kernels,
+    /// The `GF1` payload; checked by `FilterReader::parse` at open.
+    filter: Vec<u8>,
+    filter_blocks: u32,
+    index: Vec<Handle>,
+    index_keys: Vec<u8>,
+}
+
+/// Reads `len` bytes at `off`.
+fn read_at(file: &dyn ReadableFile, off: u64, len: u64) -> Result<Vec<u8>> {
+    let len = usize::try_from(len).map_err(|_| Error::corruption("table block length overflow"))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(off, &mut buf)?;
+    Ok(buf)
+}
+
+impl Table {
+    /// Opens and verifies the footer, including that it names `number`.
+    pub fn open(fs: &Arc<dyn Fs>, path: &Path, number: u64) -> Result<Arc<Table>> {
+        Self::open_with_kernels(fs, path, number, gluon_simd::kernels())
+    }
+
+    /// As `open`, using `kernels` for every block search. Tests use this to
+    /// force a SIMD level; results must not depend on it.
+    pub fn open_with_kernels(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        number: u64,
+        kernels: &'static Kernels,
+    ) -> Result<Arc<Table>> {
+        let file = fs.open(path)?;
+        let size = file.len();
+        let body = size
+            .checked_sub(FOOTER_LEN as u64)
+            .ok_or_else(|| Error::corruption("table shorter than its footer"))?;
+        let mut f = [0u8; FOOTER_LEN];
+        file.read_exact_at(body, &mut f)?;
+        if &f[0x00..0x08] != MAGIC {
+            return Err(Error::corruption("table footer: bad magic"));
+        }
+        if get_u64(&f, 0x38) != xxh3(&f[..0x38], SEED_FILE) {
+            return Err(Error::corruption("table footer checksum mismatch"));
+        }
+        if get_u32(&f, 0x08) != VERSION || get_u32(&f, 0x0C) != 0 {
+            return Err(Error::corruption("table footer: unknown version or flags"));
+        }
+        let found = get_u64(&f, 0x30);
+        if found != number {
+            return Err(Error::corruption(format!(
+                "table {}: footer names file {found}, expected {number}",
+                path.display()
+            )));
+        }
+        let filter_off = get_u64(&f, 0x10);
+        let filter_len = get_u64(&f, 0x18);
+        let index_off = get_u64(&f, 0x20);
+        let index_len = get_u64(&f, 0x28);
+        let framed_end = |off: u64, len: u64| {
+            off.checked_add(len)
+                .and_then(|e| e.checked_add(TRAILER_LEN as u64))
+        };
+        if framed_end(filter_off, filter_len) != Some(index_off)
+            || framed_end(index_off, index_len) != Some(body)
+        {
+            return Err(Error::corruption(
+                "table footer: filter and index do not tile the file",
+            ));
+        }
+
+        let mut filter = read_at(&*file, filter_off, filter_len + TRAILER_LEN as u64)?;
+        let plen = check_trailer(&filter, BLOCK_FILTER)?;
+        filter.truncate(plen);
+        let filter_blocks = FilterReader::parse(&filter)?.n_blocks();
+
+        let framed = read_at(&*file, index_off, index_len + TRAILER_LEN as u64)?;
+        let plen = check_trailer(&framed, BLOCK_INDEX)?;
+        let (index, index_keys) = parse_index(&framed[..plen], filter_off)?;
+
+        Ok(Arc::new(Table {
+            file,
+            kernels,
+            filter,
+            filter_blocks,
+            index,
+            index_keys,
+        }))
+    }
+
+    fn handle_key(&self, h: &Handle) -> &[u8] {
+        &self.index_keys[h.key_start..h.key_end]
+    }
+
+    // Guardrail G3: a point lookup is three separable steps, so a batch
+    // pipeline can run each step across many keys.
+    //   1. resolve a key to a block handle: in-memory index, no I/O;
+    //   2. read a block by handle;
+    //   3. search the block.
+    // `get_hashed` composes them; the key hash is passed in.
+
+    /// Handle of data block `i`, if the table has one.
+    pub(crate) fn block_handle(&self, i: usize) -> Option<BlockHandle> {
+        self.index.get(i).map(|h| BlockHandle {
+            index: i,
+            offset: h.offset,
+            len: h.len,
+        })
+    }
+
+    /// Step 1 for a point lookup. The index holds each block's last internal
+    /// key, so the first block whose last `(key, seq)` is at or above
+    /// `(key, snapshot)` in internal order is the only block that can hold
+    /// the newest visible version, even when the key's versions span blocks
+    /// (E-B4): every earlier block ends below it, and that block's last
+    /// entry is at or above it. No I/O.
+    pub(crate) fn resolve_get(&self, key: &[u8], snapshot: Seq) -> Option<BlockHandle> {
+        let i = self.index.partition_point(|h| {
+            cmp_internal(self.handle_key(h), h.seq, key, snapshot) == Ordering::Less
+        });
+        self.block_handle(i)
+    }
+
+    /// Step 1 for a seek: the block holding the first entry whose user key
+    /// is `>= key`. Every earlier block ends below `key`. No I/O.
+    pub(crate) fn resolve_seek(&self, key: &[u8]) -> Option<BlockHandle> {
+        let i = self.index.partition_point(|h| self.handle_key(h) < key);
+        self.block_handle(i)
+    }
+
+    /// Step 2, into a caller's buffer (reused across blocks by iterators).
+    pub(crate) fn read_block_into(&self, h: BlockHandle, buf: &mut Vec<u8>) -> Result<BlockLayout> {
+        buf.clear();
+        buf.resize(h.len as usize + TRAILER_LEN, 0);
+        self.file.read_exact_at(h.offset, buf)?;
+        let plen = check_trailer(buf, BLOCK_DATA)?;
+        buf.truncate(plen);
+        BlockLayout::parse(buf)
+    }
+
+    /// Step 2: reads, verifies and parses the data block at `h`.
+    pub(crate) fn read_block(&self, h: BlockHandle) -> Result<DataBlock> {
+        let mut buf = Vec::new();
+        let layout = self.read_block_into(h, &mut buf)?;
+        Ok(DataBlock { buf, layout })
+    }
+
+    /// Step 3: the newest version of `key` in `block` with `seq <= snapshot`.
+    pub(crate) fn search_block(
+        &self,
+        block: &DataBlock,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+    ) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
+        block.reader(self.kernels).get_hashed(key, hash, snapshot)
+    }
+
+    /// The newest version of `key` with `seq <= snapshot`. Probes the filter,
+    /// then reads at most one block (see [`Table::resolve_get`]).
+    pub fn get(&self, key: &[u8], snapshot: Seq) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
+        self.get_hashed(key, key_hash(key), snapshot)
+    }
+
+    /// As [`Table::get`], with the caller's `key_hash(key)`.
+    pub(crate) fn get_hashed(
+        &self,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+    ) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
+        if !self.may_contain(hash) {
+            return Ok(None);
+        }
+        let Some(h) = self.resolve_get(key, snapshot) else {
+            return Ok(None);
+        };
+        let block = self.read_block(h)?;
+        self.search_block(&block, key, hash, snapshot)
+    }
+
+    /// Filter probe for a `key_hash`.
+    pub fn may_contain(&self, hash: u64) -> bool {
+        FilterReader::from_parsed(&self.filter, self.filter_blocks).may_contain(hash)
+    }
+
+    /// An iterator positioned before the first entry.
+    pub fn iter(self: &Arc<Self>) -> TableIter {
+        TableIter {
+            table: Arc::clone(self),
+            next_block: 0,
+            buf: Vec::new(),
+            layout: None,
+            pos: 0,
+        }
+    }
+}
+
+/// Parses and checks the index payload: entries fill it exactly, keys are
+/// strictly increasing in internal order, and the handles tile
+/// `0..data_end` with no gaps.
+fn parse_index(payload: &[u8], data_end: u64) -> Result<(Vec<Handle>, Vec<u8>)> {
+    let mut r = Reader::new(payload);
+    let mut index: Vec<Handle> = Vec::new();
+    let mut keys: Vec<u8> = Vec::new();
+    let mut expect_off = 0u64;
+    while !r.is_empty() {
+        let key = r.bytes()?;
+        let seq = r.u64()?;
+        let offset = r.u64()?;
+        let len = r.u32()?;
+        if key.len() > MAX_KEY_LEN {
+            return Err(Error::corruption("table index: key too long"));
+        }
+        if offset != expect_off {
+            return Err(Error::corruption("table index: data blocks not contiguous"));
+        }
+        expect_off = offset
+            .checked_add(u64::from(len) + TRAILER_LEN as u64)
+            .ok_or_else(|| Error::corruption("table index: offset overflow"))?;
+        if let Some(prev) = index.last() {
+            let pk = &keys[prev.key_start..prev.key_end];
+            if cmp_internal(pk, prev.seq, key, seq) != Ordering::Less {
+                return Err(Error::corruption("table index: keys out of order"));
+            }
+        }
+        let key_start = keys.len();
+        keys.extend_from_slice(key);
+        index.push(Handle {
+            key_start,
+            key_end: keys.len(),
+            seq,
+            offset,
+            len,
+        });
+    }
+    if index.is_empty() {
+        return Err(Error::corruption("table index: no data blocks"));
+    }
+    if expect_off != data_end {
+        return Err(Error::corruption(
+            "table index: data blocks do not end at the filter",
+        ));
+    }
+    Ok((index, keys))
+}
+
+/// Iterates a table's entries in internal order.
+#[derive(Debug)]
+pub struct TableIter {
+    table: Arc<Table>,
+    /// Next block to load when the current one is exhausted.
+    next_block: usize,
+    /// Payload of the current block, reused across blocks.
+    buf: Vec<u8>,
+    layout: Option<BlockLayout>,
+    /// Next entry of the current block.
+    pos: usize,
+}
+
+impl TableIter {
+    /// Positions the iterator so that `next` returns the first entry whose
+    /// user key is `>= key`.
+    pub fn seek(&mut self, key: &[u8]) -> Result<()> {
+        let t = Arc::clone(&self.table);
+        self.layout = None;
+        self.pos = 0;
+        match t.resolve_seek(key) {
+            None => self.next_block = t.index.len(),
+            Some(h) => {
+                self.next_block = h.index;
+                let layout = t.read_block_into(h, &mut self.buf)?;
+                self.pos = BlockReader::from_layout(&self.buf, layout, t.kernels).seek(key)?;
+                self.layout = Some(layout);
+                self.next_block = h.index + 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next entry, or `None` at the end.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Entry>> {
+        loop {
+            if let Some(layout) = self.layout {
+                if self.pos < layout.len() {
+                    let r = BlockReader::from_layout(&self.buf, layout, self.table.kernels);
+                    let e = r.entry(self.pos)?;
+                    self.pos += 1;
+                    return Ok(Some(e));
+                }
+                self.layout = None;
+            }
+            let Some(h) = self.table.block_handle(self.next_block) else {
+                return Ok(None);
+            };
+            let layout = self.table.read_block_into(h, &mut self.buf)?;
+            self.layout = Some(layout);
+            self.pos = 0;
+            self.next_block += 1;
+        }
+    }
+}
+
+/// Re-exports for the integration tests in `tests/table.rs`. Not API.
+#[doc(hidden)]
+pub mod testing {
+    pub use super::{Table, TableBuilder, TableIter, TableMeta, TableOptions, table_path};
+    pub use crate::block::{
+        BLOCK_MAX_ENTRIES, BlockBuilder, BlockReader, DEFAULT_BLOCK_BYTES, Entry,
+    };
+    pub use crate::filter::{
+        DEFAULT_MILLIBITS_PER_KEY, FilterReader, SALT, build_filter, filter_blocks,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::SimFs;
+
+    fn fs() -> Arc<dyn Fs> {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("db")).unwrap();
+        fs
+    }
+
+    #[test]
+    fn builder_rejects_out_of_order_and_empty() {
+        let fs = fs();
+        let mut b =
+            TableBuilder::new(&fs, Path::new("db/1.gtb"), 1, TableOptions::default()).unwrap();
+        b.add(b"b", 5, Kind::Value, b"x").unwrap();
+        for (k, s) in [(&b"a"[..], 9), (b"b", 5), (b"b", 6)] {
+            assert!(matches!(
+                b.add(k, s, Kind::Value, b""),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        b.add(b"b", 4, Kind::Tombstone, b"").unwrap();
+        assert!(b.finish().is_ok());
+
+        let b = TableBuilder::new(&fs, Path::new("db/2.gtb"), 2, TableOptions::default()).unwrap();
+        assert!(matches!(b.finish(), Err(Error::InvalidArgument(_))));
+    }
+
+    /// Guardrail G3: resolve (no I/O), read by handle, search, composed by
+    /// `get`. With the power cut after open, resolving still works and only
+    /// the read fails.
+    #[test]
+    fn g3_get_is_resolve_read_search() {
+        let sim = SimFs::new();
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        fs.create_dir_all(Path::new("db")).unwrap();
+        let path = Path::new("db/9.gtb");
+        let o = TableOptions {
+            block_bytes: 300,
+            ..TableOptions::default()
+        };
+        let mut b = TableBuilder::new(&fs, path, 9, o).unwrap();
+        let mut entries = Vec::new();
+        for k in 0..40u32 {
+            let key = format!("key{k:03}").into_bytes();
+            for s in (1..=3u64).rev() {
+                let seq = u64::from(k) * 4 + s;
+                b.add(&key, seq, Kind::Value, &seq.to_le_bytes()).unwrap();
+                entries.push((key.clone(), seq));
+            }
+        }
+        b.finish().unwrap();
+        let t = Table::open(&fs, path, 9).unwrap();
+        assert!(t.index.len() > 3);
+
+        for (key, seq) in &entries {
+            let hash = key_hash(key);
+            for snap in [*seq, MAX_SEQ, 0] {
+                let want = t.get(key, snap).unwrap();
+                let got = match t.resolve_get(key, snap) {
+                    None => None,
+                    Some(h) => {
+                        let block = t.read_block(h).unwrap();
+                        t.search_block(&block, key, hash, snap).unwrap()
+                    }
+                };
+                assert_eq!(got, want);
+            }
+        }
+
+        let handles: Vec<BlockHandle> = entries
+            .iter()
+            .filter_map(|(k, s)| t.resolve_get(k, *s))
+            .collect();
+        sim.cut_power();
+        for (k, s) in &entries {
+            assert!(t.resolve_get(k, *s).is_some(), "resolve does no I/O");
+            assert!(t.resolve_seek(k).is_some());
+        }
+        assert!(
+            t.read_block(handles[0]).is_err(),
+            "the read is the only I/O"
+        );
+    }
+
+    #[test]
+    fn get_absent_key_inside_the_key_range() {
+        // `b` sorts between the table's keys; whether the filter or the block
+        // rejects it, the answer is None.
+        let fs = fs();
+        let path = Path::new("db/3.gtb");
+        let mut b = TableBuilder::new(&fs, path, 3, TableOptions::default()).unwrap();
+        b.add(b"a", 1, Kind::Value, b"1").unwrap();
+        b.add(b"c", 1, Kind::Value, b"3").unwrap();
+        b.finish().unwrap();
+        let t = Table::open(&fs, path, 3).unwrap();
+        assert_eq!(
+            t.get(b"a", MAX_SEQ).unwrap(),
+            Some((1, Kind::Value, b"1".to_vec()))
+        );
+        assert_eq!(t.get(b"b", MAX_SEQ).unwrap(), None);
+    }
+}

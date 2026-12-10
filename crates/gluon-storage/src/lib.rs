@@ -18,3 +18,5 @@ mod wal;
 
 pub use batch::WriteBatch;
 pub use error::{Error, Result};
+#[doc(hidden)]
+pub use table::testing;
