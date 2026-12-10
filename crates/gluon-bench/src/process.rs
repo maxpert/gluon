@@ -79,3 +79,14 @@ pub fn cpu_time_ns() -> u64 {
     };
     tv(ru.ru_utime).saturating_add(tv(ru.ru_stime))
 }
+
+/// The 1, 5 and 15 minute load averages of the machine (`getloadavg`), or
+/// `None` if the system does not report them. Recorded with each run, so a
+/// busy machine shows in the data (review 1, L5).
+pub fn load_average() -> Option<[f64; 3]> {
+    let mut la = [0f64; 3];
+    // SAFETY: `la` is a writable array of three doubles, which is the most
+    // `getloadavg` writes when asked for three samples.
+    let n = unsafe { libc::getloadavg(la.as_mut_ptr(), 3) };
+    (n == 3).then_some(la)
+}
