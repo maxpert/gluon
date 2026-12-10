@@ -1242,6 +1242,111 @@ fn missing_current_is_corruption_and_deletes_nothing() {
     );
 }
 
+/// Names directly in `dir` (files and subdirectories), or empty if `dir`
+/// does not exist.
+fn names(fs: &SimFs, dir: &Path) -> Vec<String> {
+    fs.list(dir).unwrap_or_default()
+}
+
+/// Reading 7 (maintainer readings in the slice file): a store whose first
+/// open never completed is new. Power is cut at every op index of the first
+/// open of a fresh store, and the image is a power loss, a process crash,
+/// or a process crash then a power loss. Each reopens empty and writable,
+/// and no leftover of the cut open (`MANIFEST-*`, `CURRENT.tmp`, a `wal/`
+/// segment) remains.
+#[test]
+fn cut_first_open_reopens_as_a_new_store() {
+    let dir = Path::new(DIR);
+    let wal = dir.join("wal");
+    // How many fs operations a complete first open takes.
+    let probe = SimFs::new();
+    drop(open(&probe, small()));
+    let ops = probe.mutating_ops();
+    assert!(ops > 0, "a first open writes something");
+
+    let mut images = 0;
+    for n in 0..ops {
+        for (kind, variants) in [
+            ("power loss", 4u64),
+            ("process", 1),
+            ("process then power loss", 4),
+        ] {
+            for v in 0..variants {
+                let ctx = format!("cut after {n} of {ops} ops, {kind} #{v}");
+                let fs = SimFs::new();
+                fs.cut_power_after(n);
+                let r = catch_unwind(AssertUnwindSafe(|| open_with(&fs, small())));
+                assert!(r.is_ok(), "{ctx}: the cut open panicked");
+                drop(r);
+                assert!(fs.is_powered_off(), "{ctx}: the open did not reach the cut");
+                let mut rng = SimRng::new(n * 1000 + v);
+                let img = match kind {
+                    "power loss" => fs.crash(CrashKind::PowerLoss, &mut rng),
+                    "process" => fs.crash(CrashKind::Process, &mut rng),
+                    _ => fs
+                        .crash(CrashKind::Process, &mut rng)
+                        .crash(CrashKind::PowerLoss, &mut rng),
+                };
+                images += 1;
+                let had_current = img.exists(&dir.join("CURRENT"));
+
+                let db = open_with(&img, small())
+                    .unwrap_or_else(|e| panic!("{ctx}: reopen failed: {e}"));
+                check(&db, &Model::new(), &universe(), &format!("{ctx}: empty"));
+
+                // No leftovers: one manifest, no CURRENT.tmp, no seal file,
+                // and for a new store (no CURRENT survived) only the WAL
+                // segment this open created. `Fs::create` refuses an
+                // existing name, so a segment that kept its name was
+                // deleted and created again.
+                let top = names(&img, dir);
+                let manifests = top.iter().filter(|f| f.starts_with("MANIFEST-")).count();
+                assert_eq!(manifests, 1, "{ctx}: manifests after reopen: {top:?}");
+                assert!(
+                    !top.iter().any(|f| f == "CURRENT.tmp"),
+                    "{ctx}: CURRENT.tmp left: {top:?}"
+                );
+                assert!(
+                    top.iter()
+                        .all(|f| f == "CURRENT" || f == "wal" || f.starts_with("MANIFEST-")),
+                    "{ctx}: unexpected files after reopen: {top:?}"
+                );
+                let segs = names(&img, &wal);
+                assert!(
+                    segs.iter().all(|f| f.ends_with(".log")),
+                    "{ctx}: stray files in wal/: {segs:?}"
+                );
+                if !had_current {
+                    assert_eq!(
+                        segs.len(),
+                        1,
+                        "{ctx}: a new store keeps only its own WAL segment: {segs:?}"
+                    );
+                }
+
+                // Writable, and the write is durable.
+                db.put(b"k", b"v")
+                    .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
+                db.sync_wal()
+                    .unwrap_or_else(|e| panic!("{ctx}: sync_wal: {e}"));
+                let img2 = img.crash(CrashKind::PowerLoss, &mut rng);
+                drop(db);
+                let db = open_with(&img2, small())
+                    .unwrap_or_else(|e| panic!("{ctx}: open after a power loss: {e}"));
+                let mut m = Model::new();
+                m.insert(b"k".to_vec(), b"v".to_vec());
+                check(
+                    &db,
+                    &m,
+                    &[],
+                    &format!("{ctx}: synced write after a power loss"),
+                );
+            }
+        }
+    }
+    assert!(images > 0);
+}
+
 /// Open step 3: a table the version references that is missing or fails
 /// its footer check fails the open, and nothing is deleted.
 #[test]

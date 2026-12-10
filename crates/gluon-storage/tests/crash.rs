@@ -50,9 +50,9 @@
 //! Readings of the spec these tests rely on (see the slice report):
 //! - `compact()` runs a compaction now when L0 holds a table, whether or
 //!   not a trigger is reached; otherwise no crash would land in one.
-//! - A crash during the very first open of an empty directory is not
-//!   injected: the spec makes a non-empty directory without `CURRENT`
-//!   `Corruption`, which is what such a crash can leave behind.
+//! - The very first open of a fresh store is cut too (maintainer reading
+//!   7 in the slice file): with no `CURRENT` and no table, the store is new,
+//!   so the reopen must give an empty, writable store.
 //! - A write whose WAL sync fails is not visible to reads (it is never
 //!   published); in the harness, where the failing sync may be a flush's,
 //!   either the state before or after the failed write is accepted.
@@ -286,8 +286,10 @@ struct Counters {
     crash_in_flush: u64,
     /// `compact()` returned `Err` under a power cut.
     crash_in_compact: u64,
-    /// `Db::open` was cut.
+    /// `Db::open` was cut, on a store whose first open had completed.
     crash_in_open: u64,
+    /// The first `Db::open` of a fresh store was cut (reading 7).
+    crash_in_first_open: u64,
     /// Some other call (a read, `sync_wal`) was the first to see the cut.
     crash_in_other: u64,
     /// The cycle ended between ops.
@@ -311,6 +313,7 @@ impl Counters {
         self.crash_in_flush += o.crash_in_flush;
         self.crash_in_compact += o.crash_in_compact;
         self.crash_in_open += o.crash_in_open;
+        self.crash_in_first_open += o.crash_in_first_open;
         self.crash_in_other += o.crash_in_other;
         self.crash_between_ops += o.crash_between_ops;
         self.end_power_loss += o.end_power_loss;
@@ -949,6 +952,60 @@ impl Run {
         self.session_seq = None;
     }
 
+    /// The first open of a fresh store, cut at a random op count and then
+    /// crashed (a power loss, or a process crash and then a power loss),
+    /// possibly more than once. Reading 7: the reopen gives an empty,
+    /// writable store.
+    fn first_open_with_cuts(&mut self) {
+        let mut img = self.fs.clone();
+        let mut cuts = 0;
+        let db = loop {
+            let aimed = cuts == 0 || (cuts < 3 && self.rng.chance(1, 3));
+            if aimed {
+                let n = self.rng.below(16);
+                self.note(format!("first open cut after {n}"));
+                img.cut_power_after(n);
+            }
+            let r = open_on(&img, self.opts());
+            if img.is_powered_off() {
+                drop(r);
+                self.c.crash_in_first_open += 1;
+                let end = if self.rng.chance(1, 2) {
+                    End::PowerLoss
+                } else {
+                    End::ProcessThenPowerLoss
+                };
+                self.note(format!("crash in first open, {end:?}"));
+                img = crash_image(&img, end, &mut self.rng);
+                cuts += 1;
+                continue;
+            }
+            match r {
+                Ok(db) => {
+                    if aimed {
+                        img.cut_power_after(u64::MAX);
+                    }
+                    break db;
+                }
+                Err(e) => panic!(
+                    "{}: open after a cut first open failed (reading 7: the store is new): {e}",
+                    self.ctx()
+                ),
+            }
+        };
+        self.fs = img;
+        self.db = Some(db);
+        let k = self.verify_recovered();
+        assert_eq!(k, 0, "{}: the store must be empty", self.ctx());
+        let w = self.write_op(true);
+        let f = self.step(w);
+        assert!(
+            f == Flow::Go,
+            "{}: a store reopened after a cut first open is not writable",
+            self.ctx()
+        );
+    }
+
     /// The recovered store equals `states[k]` for some `lo <= k <= hi`.
     fn verify_recovered(&self) -> usize {
         let ctx = self.ctx();
@@ -991,10 +1048,13 @@ impl Run {
 
 fn crash_cycles(seed: u64) -> Counters {
     let mut r = Run::new(seed);
-    // The first open of an empty directory is never cut (see the module
-    // docs).
-    let db = open_on(&r.fs, r.opts()).unwrap_or_else(|e| panic!("first open: {e}"));
-    r.db = Some(db);
+    // Most seeds cut the first open of the fresh store (reading 7).
+    if r.rng.chance(3, 4) {
+        r.first_open_with_cuts();
+    } else {
+        let db = open_on(&r.fs, r.opts()).unwrap_or_else(|e| panic!("first open: {e}"));
+        r.db = Some(db);
+    }
     let mut crashes = 0;
     // After a Process crash or a same-boot reopen: end the next cycle with a
     // power loss.
@@ -1082,6 +1142,10 @@ fn crash_cycles_recover_a_valid_prefix() {
         ("crash during a flush", c.crash_in_flush),
         ("crash during a compaction", c.crash_in_compact),
         ("crash during an open", c.crash_in_open),
+        (
+            "crash during the first open of a fresh store",
+            c.crash_in_first_open,
+        ),
         ("crash between ops", c.crash_between_ops),
         ("power loss", c.end_power_loss),
         ("process crash", c.end_process),
