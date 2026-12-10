@@ -1,31 +1,208 @@
 //! Write-ahead log: segmented, checksummed and chained (`the design notes` §P1).
 //!
-//! Slice 001 stub: the interface the tests in `tests/wal_crash.rs` compile
-//! against. Every body is `todo!()` until the implementation lands.
-//!
 //! The items are `pub` (in a `#[doc(hidden)]` module) only so that the
 //! integration tests can reach them; they are not part of the public API.
+//!
+//! # Format
+//!
+//! A segment is the file `wal/{n:016x}.log`: a 64-byte header, then records
+//! back to back with no alignment.
+//!
+//! ```text
+//! SEGMENT HEADER (64 bytes)
+//! 0x00 "GLUONWAL"  0x08 u32 version=1  0x0C u32 flags=0
+//! 0x10 u64 segment number
+//! 0x18 u64 prev segment number (0 = none)
+//! 0x20 u64 prev_end: byte offset where valid records end in the prev segment
+//! 0x28 u64 first_seq expected in this segment
+//! 0x30 u64 reserved 0
+//! 0x38 u64 XXH3-64(bytes 0x00..0x38, SEED_WAL)
+//!
+//! RECORD
+//! 0x00 u32 body_len  0x04 u8 version=1  0x05 u8 kind (1 = batch)  0x06 u16 flags=0
+//! 0x08 u64 seq (seq of op 0)
+//! 0x10 u64 checksum = XXH3-64(bytes 0x00..0x10 ‖ body, SEED_WAL)
+//! 0x18 body (the WriteBatch body)
+//!      u64 link = XXH3-64(checksum bytes, seed = previous link, or the header
+//!                 checksum for the first record)
+//! ```
+//!
+//! # Durability
+//!
+//! - `create` writes and syncs the header, then syncs the directory.
+//! - `rollover` syncs the current segment before creating the next one, and
+//!   records go into the next one only after its `create` has returned.
+//! - `sync` makes every record appended so far durable. Any failed write or
+//!   sync poisons the writer: every later call returns [`Error::Poisoned`].
+//!
+//! # Recovery
+//!
+//! The newest segment (at or above the floor) with a valid header is the
+//! tail. Its `prev` pointers are followed back to the floor; every segment on
+//! that chain must have a valid header and must read cleanly up to its
+//! successor's `prev_end`, which must fall on a record boundary. The tail
+//! reads until its first bad record. Everything else at or above the floor is
+//! garbage. A recovered segment is never appended to: the engine opens a new
+//! segment whose `prev_end` is the recovered end, so bytes past a tear are
+//! never read again.
 
-// Stub only: parameters are unused until the implementation lands.
-#![allow(unused_variables)]
-
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::error::Result;
-use crate::fs::Fs;
-use crate::key::Seq;
+use crate::coding::{
+    SEED_WAL, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, xxh3, xxh3_parts,
+};
+use crate::error::{Error, Result};
+use crate::fs::{Fs, WritableFile};
+use crate::key::{MAX_SEQ, Seq};
+
+/// Directory of the segments, under the store directory.
+const WAL_DIR: &str = "wal";
+const MAGIC: &[u8; 8] = b"GLUONWAL";
+const SEGMENT_VERSION: u32 = 1;
+/// Segment header length; also the offset where an empty segment ends.
+const HEADER_LEN: usize = 64;
+/// Bytes of the header covered by its checksum.
+const HEADER_CHECKED: usize = 0x38;
+/// Record header: `body_len`, version, kind, flags, seq, checksum.
+const RECORD_HEADER_LEN: usize = 24;
+/// Bytes of the record header covered by the record checksum.
+const RECORD_CHECKED: usize = 0x10;
+/// The trailing link.
+const LINK_LEN: usize = 8;
+const RECORD_VERSION: u8 = 1;
+const KIND_BATCH: u8 = 1;
+
+/// The fields of a valid segment header.
+#[derive(Debug, Clone, Copy)]
+struct SegmentHeader {
+    number: u64,
+    prev: u64,
+    prev_end: u64,
+    first_seq: Seq,
+    /// The stored header checksum: the link seed of the first record.
+    checksum: u64,
+}
+
+fn encode_header(number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> (Vec<u8>, u64) {
+    let mut h = Vec::with_capacity(HEADER_LEN);
+    h.extend_from_slice(MAGIC);
+    put_u32(&mut h, SEGMENT_VERSION);
+    put_u32(&mut h, 0); // flags
+    put_u64(&mut h, number);
+    put_u64(&mut h, prev);
+    put_u64(&mut h, prev_end);
+    put_u64(&mut h, first_seq);
+    put_u64(&mut h, 0); // reserved
+    let checksum = xxh3(&h, SEED_WAL);
+    put_u64(&mut h, checksum);
+    debug_assert_eq!(h.len(), HEADER_LEN);
+    (h, checksum)
+}
+
+/// Decodes the header at the start of `seg`, which was read from the file of
+/// segment `number`. `None` if it is short or fails any check: checksum,
+/// magic, version, non-zero flags or reserved, a number other than the file
+/// name's, or the number 0 (which `prev` uses for "none").
+fn decode_header(seg: &[u8], number: u64) -> Option<SegmentHeader> {
+    let h = seg.get(..HEADER_LEN)?;
+    let checksum = get_u64(h, HEADER_CHECKED);
+    if xxh3(&h[..HEADER_CHECKED], SEED_WAL) != checksum
+        || &h[..8] != MAGIC
+        || get_u32(h, 0x08) != SEGMENT_VERSION
+        || get_u32(h, 0x0C) != 0
+        || get_u64(h, 0x30) != 0
+    {
+        return None;
+    }
+    let header = SegmentHeader {
+        number: get_u64(h, 0x10),
+        prev: get_u64(h, 0x18),
+        prev_end: get_u64(h, 0x20),
+        first_seq: get_u64(h, 0x28),
+        checksum,
+    };
+    (header.number == number && number != 0).then_some(header)
+}
+
+/// Path of the `wal/` directory under the store directory `dir`.
+fn wal_dir(dir: &Path) -> PathBuf {
+    dir.join(WAL_DIR)
+}
+
+/// Segment number of a file name of the exact form `{n:016x}.log`.
+fn parse_segment_name(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(".log")?;
+    // `from_str_radix` alone would accept a sign and upper case, which
+    // `segment_path` never writes.
+    if stem.len() != 16 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u64::from_str_radix(stem, 16).ok()
+}
+
+/// Creates segment `number`: file, header, header sync, directory sync.
+/// Returns the file and the header checksum.
+fn create_segment(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    number: u64,
+    prev: u64,
+    prev_end: u64,
+    first_seq: Seq,
+) -> Result<(Box<dyn WritableFile>, u64)> {
+    if number == 0 {
+        return Err(Error::InvalidArgument("WAL segment number 0".into()));
+    }
+    if prev != 0 && (prev >= number || prev_end < HEADER_LEN as u64) {
+        return Err(Error::InvalidArgument(format!(
+            "WAL segment {number}: bad predecessor {prev} ending at {prev_end}"
+        )));
+    }
+    let (header, checksum) = encode_header(number, prev, prev_end, first_seq);
+    let mut file = fs.create(&segment_path(dir, number))?;
+    file.append(&header)?;
+    file.sync()?;
+    fs.sync_dir(&wal_dir(dir))?;
+    Ok((file, checksum))
+}
 
 /// Writes records into one segment at a time.
-#[derive(Debug)]
 pub struct WalWriter {
-    _todo: (),
+    fs: Arc<dyn Fs>,
+    /// The store directory.
+    dir: PathBuf,
+    file: Box<dyn WritableFile>,
+    number: u64,
+    /// Bytes written to the current segment, header included.
+    len: u64,
+    /// Link of the last record written, or the header checksum.
+    link: u64,
+    /// Reused for every record, so that each one is a single `append`.
+    buf: Vec<u8>,
+    poisoned: bool,
+}
+
+impl fmt::Debug for WalWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalWriter")
+            .field("dir", &self.dir)
+            .field("number", &self.number)
+            .field("len", &self.len)
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
+    }
 }
 
 #[allow(clippy::len_without_is_empty)]
 impl WalWriter {
     /// Creates segment `number` in `dir`. Returns after the header is written
     /// and synced and the directory is synced.
+    ///
+    /// `dir` is the store directory; its `wal/` subdirectory must exist. If
+    /// this fails, the file may exist (empty or with a partial header), so
+    /// the caller must not reuse `number`.
     pub fn create(
         fs: &Arc<dyn Fs>,
         dir: &Path,
@@ -34,40 +211,151 @@ impl WalWriter {
         prev_end: u64,
         first_seq: Seq,
     ) -> Result<Self> {
-        todo!("slice 001: WalWriter::create")
+        let (file, checksum) = create_segment(fs, dir, number, prev, prev_end, first_seq)?;
+        Ok(WalWriter {
+            fs: Arc::clone(fs),
+            dir: dir.to_path_buf(),
+            file,
+            number,
+            len: HEADER_LEN as u64,
+            link: checksum,
+            buf: Vec::new(),
+            poisoned: false,
+        })
     }
 
     /// Appends one record. Not durable until [`WalWriter::sync`] returns.
+    ///
+    /// `body` must be a batch body with at least one op, `seq` must not be 0,
+    /// and the last op's seq must not exceed [`MAX_SEQ`]; otherwise this is
+    /// `InvalidArgument` and nothing is written.
     pub fn append(&mut self, seq: Seq, body: &[u8]) -> Result<()> {
-        todo!("slice 001: WalWriter::append")
+        self.check_poisoned()?;
+        let body_len = check_record(seq, body)?;
+
+        let buf = &mut self.buf;
+        buf.clear();
+        buf.reserve(RECORD_HEADER_LEN + body.len() + LINK_LEN);
+        put_u32(buf, body_len);
+        buf.push(RECORD_VERSION);
+        buf.push(KIND_BATCH);
+        put_u16(buf, 0); // flags
+        put_u64(buf, seq);
+        let checksum = record_checksum(&buf[..RECORD_CHECKED], body);
+        put_u64(buf, checksum);
+        buf.extend_from_slice(body);
+        let link = next_link(checksum, self.link);
+        put_u64(buf, link);
+
+        if let Err(e) = self.file.append(buf) {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        self.len += buf.len() as u64;
+        self.link = link;
+        Ok(())
     }
 
     /// Makes every record appended so far durable.
     pub fn sync(&mut self) -> Result<()> {
-        todo!("slice 001: WalWriter::sync")
+        self.check_poisoned()?;
+        self.file.sync().map_err(|e| {
+            self.poisoned = true;
+            e.into()
+        })
     }
 
     /// Rolls over to segment `number`: syncs the current segment, then
     /// creates the next one (as [`WalWriter::create`], with `prev` = the
     /// current number and `prev_end` = the current length) and writes into it
-    /// from then on.
+    /// from then on. On success every record appended before it is durable,
+    /// as after [`WalWriter::sync`].
     ///
-    /// Not in the P1 interface: added so that the rollover order of slice 001
-    /// (criteria 3 and 10) lives in `wal.rs`. Needs maintainer approval.
+    /// `number` must be greater than the current number. A failure poisons
+    /// the writer.
     pub fn rollover(&mut self, number: u64, first_seq: Seq) -> Result<()> {
-        todo!("slice 001: WalWriter::rollover")
+        self.check_poisoned()?;
+        if number <= self.number {
+            return Err(Error::InvalidArgument(format!(
+                "WAL rollover from segment {} to {number}",
+                self.number
+            )));
+        }
+        // Segment N is durable before N+1 exists (P1 rollover rule).
+        if let Err(e) = self.file.sync() {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        match create_segment(
+            &self.fs,
+            &self.dir,
+            number,
+            self.number,
+            self.len,
+            first_seq,
+        ) {
+            Ok((file, checksum)) => {
+                self.file = file;
+                self.number = number;
+                self.len = HEADER_LEN as u64;
+                self.link = checksum;
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(e)
+            }
+        }
     }
 
     /// Number of the segment being written.
     pub fn number(&self) -> u64 {
-        todo!("slice 001: WalWriter::number")
+        self.number
     }
 
     /// Length in bytes of the segment being written, header included: the
     /// byte offset where its records end, i.e. the successor's `prev_end`.
     pub fn len(&self) -> u64 {
-        todo!("slice 001: WalWriter::len")
+        self.len
     }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Checks what `append` is given; returns `body_len`.
+fn check_record(seq: Seq, body: &[u8]) -> Result<u32> {
+    let body_len = u32::try_from(body.len())
+        .map_err(|_| Error::InvalidArgument("WAL record body over 4 GiB".into()))?;
+    let count = match body.get(..4) {
+        Some(c) => get_u32(c, 0),
+        None => return Err(Error::InvalidArgument("WAL body has no op count".into())),
+    };
+    if count == 0 {
+        return Err(Error::InvalidArgument("WAL batch with no ops".into()));
+    }
+    let last = seq.checked_add(u64::from(count) - 1);
+    if seq == 0 || last.is_none_or(|l| l > MAX_SEQ) {
+        return Err(Error::InvalidArgument(format!(
+            "WAL record seq {seq} with {count} ops is out of range"
+        )));
+    }
+    Ok(body_len)
+}
+
+/// The record checksum over its first 16 bytes and its body, which are not
+/// contiguous in the record.
+fn record_checksum(header: &[u8], body: &[u8]) -> u64 {
+    xxh3_parts(&[header, body], SEED_WAL)
+}
+
+fn next_link(checksum: u64, prev_link: u64) -> u64 {
+    xxh3(&checksum.to_le_bytes(), prev_link)
 }
 
 /// What [`recover`] found.
@@ -77,21 +365,241 @@ pub struct Recovered {
     pub records: Vec<(Seq, Vec<u8>)>,
     /// The tail segment and the byte offset where its valid records end.
     pub tail: Option<(u64, u64)>,
-    /// Segment numbers on the chain from the floor to the tail.
+    /// Segment numbers on the chain from the floor to the tail, ascending.
     pub chain: Vec<u64>,
-    /// Segments with an invalid header or off the chain.
+    /// Segments at or above the floor with an invalid header or off the
+    /// chain, ascending.
     pub garbage: Vec<u64>,
-    /// Largest sequence number recovered.
+    /// Largest sequence number recovered: the last op seq of every record,
+    /// and the tail header's `first_seq - 1`; 0 without a tail.
     pub max_seq: Seq,
+}
+
+/// A segment on the chain: its header and its whole file.
+struct Segment {
+    header: SegmentHeader,
+    bytes: Vec<u8>,
+}
+
+/// One valid record, located in its segment.
+struct RecordAt {
+    seq: Seq,
+    /// Seq of its last op.
+    last_seq: Seq,
+    body_start: usize,
+    body_end: usize,
+    /// Offset just past its link.
+    end: usize,
+    link: u64,
+}
+
+/// Parses the record at `at`, which must end within `seg`. `link` is the
+/// previous link. `Err` says why the record is bad.
+fn parse_record(seg: &[u8], at: usize, link: u64) -> std::result::Result<RecordAt, &'static str> {
+    let body_start = at
+        .checked_add(RECORD_HEADER_LEN)
+        .filter(|&e| e <= seg.len())
+        .ok_or("truncated record header")?;
+    let h = &seg[at..body_start];
+    let body_len = get_u32(h, 0) as usize;
+    let body_end = body_start
+        .checked_add(body_len)
+        .ok_or("record length overflow")?;
+    let end = body_end
+        .checked_add(LINK_LEN)
+        .filter(|&e| e <= seg.len())
+        .ok_or("truncated record")?;
+    let checksum = get_u64(h, 0x10);
+    let body = &seg[body_start..body_end];
+    if record_checksum(&h[..RECORD_CHECKED], body) != checksum {
+        return Err("record checksum mismatch");
+    }
+    let next = next_link(checksum, link);
+    if get_u64(seg, body_end) != next {
+        return Err("record link mismatch");
+    }
+    if h[4] != RECORD_VERSION {
+        return Err("unknown record version");
+    }
+    if h[5] != KIND_BATCH {
+        return Err("unknown record kind");
+    }
+    if get_u16(h, 6) != 0 {
+        return Err("non-zero record flags");
+    }
+    let count = match body.get(..4) {
+        Some(c) => get_u32(c, 0),
+        None => return Err("batch body without an op count"),
+    };
+    if count == 0 {
+        return Err("batch with no ops");
+    }
+    let seq = get_u64(h, 0x08);
+    let last_seq = seq
+        .checked_add(u64::from(count) - 1)
+        .ok_or("record seq overflow")?;
+    Ok(RecordAt {
+        seq,
+        last_seq,
+        body_start,
+        body_end,
+        end,
+        link: next,
+    })
+}
+
+/// Reads the records of `seg` up to `limit` into `out`. Returns the offset
+/// where the valid records end, and why reading stopped if that is before
+/// `limit`.
+fn read_records(
+    seg: &Segment,
+    limit: usize,
+    out: &mut Vec<(Seq, Vec<u8>)>,
+    max_seq: &mut Seq,
+) -> (usize, Option<&'static str>) {
+    let bytes = &seg.bytes[..limit];
+    let mut at = HEADER_LEN;
+    let mut link = seg.header.checksum;
+    while at < limit {
+        match parse_record(bytes, at, link) {
+            Ok(r) => {
+                out.push((r.seq, bytes[r.body_start..r.body_end].to_vec()));
+                *max_seq = (*max_seq).max(r.last_seq);
+                link = r.link;
+                at = r.end;
+            }
+            Err(why) => return (at, Some(why)),
+        }
+    }
+    (at, None)
 }
 
 /// Recovers the log in `dir` from segment `floor` (the manifest's
 /// `log_number`) onwards.
+///
+/// `dir` is the store directory. Segments below `floor` are neither read nor
+/// reported. Damage on the chain before the tail is `Error::Corruption`; a
+/// bad record in the tail ends the log there.
 pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
-    todo!("slice 001: recover")
+    let mut numbers: Vec<u64> = fs
+        .list(&wal_dir(dir))?
+        .iter()
+        .filter_map(|name| parse_segment_name(name))
+        .filter(|&n| n >= floor)
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+
+    // The tail: the newest segment with a valid header. Newer ones are garbage.
+    let mut tail = None;
+    for &n in numbers.iter().rev() {
+        let bytes = fs.read_all(&segment_path(dir, n))?;
+        if let Some(header) = decode_header(&bytes, n) {
+            tail = Some(Segment { header, bytes });
+            break;
+        }
+    }
+    let Some(tail) = tail else {
+        return Ok(Recovered {
+            records: Vec::new(),
+            tail: None,
+            chain: Vec::new(),
+            garbage: numbers,
+            max_seq: 0,
+        });
+    };
+    let tail_first_seq = tail.header.first_seq;
+
+    // Follow `prev` back to the floor (or to `prev = 0` when the floor is 0).
+    let mut chain = vec![tail];
+    loop {
+        let cur = &chain[chain.len() - 1].header;
+        if floor > 0 && cur.number == floor {
+            break;
+        }
+        let prev = cur.prev;
+        if prev == 0 {
+            if floor > 0 {
+                return Err(Error::corruption(format!(
+                    "WAL segment {} has no predecessor but the floor is {floor}",
+                    cur.number
+                )));
+            }
+            break;
+        }
+        if prev >= cur.number || prev < floor {
+            return Err(Error::corruption(format!(
+                "WAL segment {} points at segment {prev}, off the chain to floor {floor}",
+                cur.number
+            )));
+        }
+        if numbers.binary_search(&prev).is_err() {
+            return Err(Error::corruption(format!(
+                "WAL segment {prev} is missing from the chain",
+            )));
+        }
+        let bytes = fs.read_all(&segment_path(dir, prev))?;
+        let header = decode_header(&bytes, prev).ok_or_else(|| {
+            Error::corruption(format!("WAL segment {prev} on the chain has a bad header"))
+        })?;
+        chain.push(Segment { header, bytes });
+    }
+    chain.reverse();
+
+    let chain_numbers: Vec<u64> = chain.iter().map(|s| s.header.number).collect();
+    let garbage: Vec<u64> = numbers
+        .iter()
+        .copied()
+        .filter(|n| chain_numbers.binary_search(n).is_err())
+        .collect();
+
+    // Records, oldest first. A segment with a successor reads exactly up to
+    // the successor's `prev_end` and never past it; the tail reads until its
+    // first bad record.
+    let mut records = Vec::new();
+    let mut max_seq = tail_first_seq.saturating_sub(1);
+    let mut tail_end = HEADER_LEN;
+    let mut segments = chain.into_iter().peekable();
+    while let Some(seg) = segments.next() {
+        let number = seg.header.number;
+        match segments.peek() {
+            Some(next) => {
+                let prev_end = next.header.prev_end;
+                let limit = usize::try_from(prev_end)
+                    .ok()
+                    .filter(|&e| e >= HEADER_LEN && e <= seg.bytes.len())
+                    .ok_or_else(|| {
+                        Error::corruption(format!(
+                            "WAL segment {number} is {} bytes but segment {} says it ends at {prev_end}",
+                            seg.bytes.len(),
+                            next.header.number
+                        ))
+                    })?;
+                if let (at, Some(why)) = read_records(&seg, limit, &mut records, &mut max_seq) {
+                    return Err(Error::corruption(format!(
+                        "WAL segment {number}: {why} at offset {at}, before its successor's \
+                         prev_end {prev_end}"
+                    )));
+                }
+            }
+            None => {
+                let len = seg.bytes.len();
+                tail_end = read_records(&seg, len, &mut records, &mut max_seq).0;
+            }
+        }
+    }
+    let tail_number = chain_numbers[chain_numbers.len() - 1];
+
+    Ok(Recovered {
+        records,
+        tail: Some((tail_number, tail_end as u64)),
+        chain: chain_numbers,
+        garbage,
+        max_seq,
+    })
 }
 
-/// Path of segment `n`: `wal/{n:016x}.log`.
+/// Path of segment `n`: `wal/{n:016x}.log` under the store directory `dir`.
 pub fn segment_path(dir: &Path, n: u64) -> PathBuf {
-    todo!("slice 001: segment_path")
+    wal_dir(dir).join(format!("{n:016x}.log"))
 }
