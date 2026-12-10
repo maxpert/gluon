@@ -19,7 +19,9 @@
 //! - `page-simd`, `page-scalar`: the page path (fence search, then in-page
 //!   search) at the detected SIMD level and at scalar. In `mem` mode the
 //!   pages are held in memory (as cached frames: no copy, no re-verify); in
-//!   `file` mode every lookup reads its page through `Fs` and verifies it.
+//!   `file` mode every lookup first probes an in-memory `GF1` filter (M0's
+//!   code, M0's 10 bits per key, probed where `Table::get` probes it), then
+//!   reads its page through `Fs` and verifies it.
 //! - `m0-simd`, `m0-scalar`: M0 `Table::get` (filter, index binary search,
 //!   8 KiB block read and verify, block search) at the same levels. In
 //!   `mem` mode the table is on [`MemFs`], an in-memory `Fs` whose reads do
@@ -738,12 +740,13 @@ fn run(args: &Args) {
     let pages = set.pages().len();
     let fence_bytes = set.fences().index_bytes();
     let sep_bytes = ctx.file_pages.separators().bytes();
+    let page_filter_bytes = ctx.file_pages.filter_bytes();
     let (m0_index, m0_filter) = m0_index_bytes(&ctx.built.m0_fs, &ctx.built.m0_path);
     let facts = format!(
         "{{\"kind\":\"facts\",\"shape\":{},\"keys\":{},\"mode\":\"{mode}\",\"pages\":{pages},\
          \"keys_per_page\":{:.2},\"fence_depth\":{},\"fence_bytes\":{fence_bytes},\
          \"fence_bytes_per_key\":{:.4},\"separator_bytes_per_key\":{:.4},\
-         \"m0_index_bytes_per_key\":{:.4},\"m0_filter_bytes_per_key\":{:.4},\
+         \"page_filter_bytes_per_key\":{:.4},\"m0_index_bytes_per_key\":{:.4},\"m0_filter_bytes_per_key\":{:.4},\
          \"threads\":{threads},\"simd\":\"{}\"}}",
         shape.num(),
         keys.n,
@@ -751,6 +754,7 @@ fn run(args: &Args) {
         set.fences().depth(),
         fence_bytes as f64 / keys.n as f64,
         sep_bytes as f64 / keys.n as f64,
+        page_filter_bytes as f64 / keys.n as f64,
         m0_index as f64 / keys.n as f64,
         m0_filter as f64 / keys.n as f64,
         ctx.simd.level()

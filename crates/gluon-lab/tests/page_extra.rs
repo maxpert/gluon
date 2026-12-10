@@ -4,8 +4,8 @@
 //! - deep fence trees (three and more levels), which the red data sets are
 //!   too small to reach, against a `BTreeMap` model at every SIMD level,
 //!   including key sets built to make heads tie inside fence nodes;
-//! - the file path (`FilePages`, separator ties, page-in verification)
-//!   against the in-memory path;
+//! - the file path (`FilePages`, separator ties, page-in verification),
+//!   with and without its `GF1` filter, against the model;
 //! - hostile page files: a flipped byte, with and without a recomputed
 //!   checksum, is an error or a correct answer, never a panic.
 
@@ -178,25 +178,30 @@ fn file_pages_match_memory_pages() {
     let fs = sim_fs();
     let path = Path::new("d/pages");
     FilePages::write(&fs, path, &set).unwrap();
-    let fp = FilePages::open(&fs, path).unwrap();
-    assert_eq!(fp.len(), set.pages().len());
+    let filtered = FilePages::open(&fs, path).unwrap();
+    let unfiltered = FilePages::open_unfiltered(&fs, path).unwrap();
+    assert!(filtered.filter_bytes() > 0);
+    assert_eq!(unfiltered.filter_bytes(), 0);
     let mut frame = Page::boxed();
-    for k in levels() {
-        for (key, snap) in probes(&m) {
-            assert_eq!(
-                fp.locate(&key, k),
-                set.locate(&key, k),
-                "locate({key:02x?})"
-            );
-            let got = fp
-                .get(&key, snap, k, &mut frame)
-                .unwrap()
-                .map(|f| (f.seq, f.kind, f.value.to_vec()));
-            assert_eq!(
-                got,
-                model_get(&m, &key, snap),
-                "file get({key:02x?}, {snap})"
-            );
+    for (name, fp) in [("filtered", &filtered), ("unfiltered", &unfiltered)] {
+        assert_eq!(fp.len(), set.pages().len());
+        for k in levels() {
+            for (key, snap) in probes(&m) {
+                assert_eq!(
+                    fp.locate(&key, k),
+                    set.locate(&key, k),
+                    "locate({key:02x?})"
+                );
+                let got = fp
+                    .get(&key, snap, k, &mut frame)
+                    .unwrap()
+                    .map(|f| (f.seq, f.kind, f.value.to_vec()));
+                assert_eq!(
+                    got,
+                    model_get(&m, &key, snap),
+                    "{name} file get({key:02x?}, {snap})"
+                );
+            }
         }
     }
 }

@@ -6,12 +6,22 @@
 //! and the O(n) structure rules. The fence index and a copy of each page's
 //! first key (the tie source, standing in for cached index pages) are held
 //! in memory.
+//!
+//! **Filter.** By default the page file gets the same filter M0's table
+//! has: M0's own `GF1` code (`gluon_storage::testing::build_filter` and
+//! `FilterReader`, reused unchanged), over `key_hash` of every distinct user
+//! key, at M0's default 10 bits per key, held in memory, and probed first
+//! in [`FilePages::get`], before the fence search, as `Table::get` probes it
+//! before its index search. M0 builds its filter when it writes the table
+//! and loads it at open; the spike builds it at open from the data pages,
+//! which gives the same bits. [`FilePages::open_unfiltered`] leaves it out.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use gluon_storage::fs::{Fs, ReadableFile};
 use gluon_storage::key::{key_hash, tag};
+use gluon_storage::testing::{DEFAULT_MILLIBITS_PER_KEY, FilterReader, build_filter};
 use gluon_storage::{Error, Result};
 
 use super::fence::Separators;
@@ -26,6 +36,8 @@ pub struct FilePages {
     fences: FenceIndex,
     seps: Separators,
     pages: usize,
+    /// The `GF1` filter (M0's format and code), if built.
+    filter: Option<Vec<u8>>,
 }
 
 /// Pages read per call while opening.
@@ -52,6 +64,21 @@ impl FilePages {
     /// builds the fence index and separator copy from the first keys. The
     /// read also leaves the file in the OS cache.
     pub fn open(fs: &Arc<dyn Fs>, path: &Path) -> Result<FilePages> {
+        Self::open_with(fs, path, Some(DEFAULT_MILLIBITS_PER_KEY))
+    }
+
+    /// As [`FilePages::open`], without a filter: every lookup reads a page.
+    pub fn open_unfiltered(fs: &Arc<dyn Fs>, path: &Path) -> Result<FilePages> {
+        Self::open_with(fs, path, None)
+    }
+
+    /// Opens a page file; with `Some(millibits_per_key)`, also builds the
+    /// `GF1` filter over every distinct user key.
+    pub fn open_with(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        filter_millibits_per_key: Option<u32>,
+    ) -> Result<FilePages> {
         let file = fs.open(path)?;
         let len = file.len();
         if len == 0 || len % PAGE_SIZE as u64 != 0 {
@@ -66,6 +93,8 @@ impl FilePages {
         let mut firsts = Vec::with_capacity(pages);
         let mut cont = Vec::with_capacity(pages);
         let mut buf = vec![0u8; OPEN_CHUNK_PAGES * PAGE_SIZE];
+        let mut hashes = Vec::new();
+        let mut last_key: Option<Vec<u8>> = None;
         let mut p = 0usize;
         while p < pages {
             let k = (pages - p).min(OPEN_CHUNK_PAGES);
@@ -77,6 +106,15 @@ impl FilePages {
                 v.validate()?;
                 firsts.push(v.key(0)?);
                 cont.push(v.flags & FLAG_CONT_PREV != 0);
+                if filter_millibits_per_key.is_some() {
+                    for i in 0..v.n {
+                        let key = v.key(i)?;
+                        if last_key.as_deref() != Some(key.as_slice()) {
+                            hashes.push(key_hash(&key));
+                            last_key = Some(key);
+                        }
+                    }
+                }
             }
             p += k;
         }
@@ -88,6 +126,7 @@ impl FilePages {
             fences: FenceIndex::from_first_keys(&firsts, &cont),
             seps: Separators::from_keys(&firsts),
             pages,
+            filter: filter_millibits_per_key.map(|m| build_filter(&hashes, m)),
         })
     }
 
@@ -106,6 +145,11 @@ impl FilePages {
 
     pub fn separators(&self) -> &Separators {
         &self.seps
+    }
+
+    /// Bytes of the in-memory filter (0 without one).
+    pub fn filter_bytes(&self) -> usize {
+        self.filter.as_ref().map_or(0, Vec::len)
     }
 
     /// The page where a lookup of `key` starts.
@@ -134,7 +178,13 @@ impl FilePages {
         if self.pages == 0 {
             return Ok(None);
         }
-        let t = tag(key_hash(key));
+        let hash = key_hash(key);
+        if let Some(f) = &self.filter
+            && !FilterReader::parse(f)?.may_contain(hash)
+        {
+            return Ok(None);
+        }
+        let t = tag(hash);
         let mut p = self.locate(key, kernels);
         self.read(p, frame)?;
         let mut step = PageView::parse(frame.bytes())?.search(key, t, snapshot, kernels)?;
