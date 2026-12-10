@@ -15,11 +15,15 @@
 //! # Concurrency
 //!
 //! Writes, flushes and compactions run inline under one writer mutex, so
-//! seqs are assigned and published in order. Readers never take it: they
-//! pin the current [`SuperVersion`] (memtable, sealed memtables, version)
-//! and the visible seq together, under a short lock, and read through the
+//! seqs are assigned and published in order. Readers take no lock (fix F2,
+//! `the design notes`): they load the current
+//! [`SuperVersion`] (memtable, sealed memtables, version) from an
+//! [`ArcSwap`], then the visible seq from an atomic, and read through the
 //! pinned `Arc`s. A table a compaction removed stays readable through its
-//! handle until the last reader drops it.
+//! handle until the last reader drops it. Only `snapshot()` and a
+//! snapshot's drop take a lock: the snapshot list's. The ordering
+//! arguments are on `Db::pin`, `Db::install`, `Db::write` and
+//! [`Db::snapshot`].
 //!
 //! # Durability orderings
 //!
@@ -42,7 +46,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use arc_swap::{ArcSwap, Guard};
 
 use crate::batch::{BatchIter, BatchOp, WriteBatch};
 use crate::compaction::{self, Job, MAX_LEVELS, Pick};
@@ -255,13 +262,6 @@ pub(crate) struct SuperVersion {
     version: Arc<Version>,
 }
 
-/// The current super version and the visible seq, read together.
-#[derive(Debug)]
-struct Current {
-    sv: Arc<SuperVersion>,
-    visible: Seq,
-}
-
 /// Live snapshots: seq → count.
 #[derive(Debug, Default)]
 struct Snapshots {
@@ -269,10 +269,6 @@ struct Snapshots {
 }
 
 impl Snapshots {
-    fn add(&self, seq: Seq) {
-        *lock(&self.live).entry(seq).or_insert(0) += 1;
-    }
-
     fn release(&self, seq: Seq) {
         let mut live = lock(&self.live);
         if let Some(n) = live.get_mut(&seq) {
@@ -364,7 +360,13 @@ pub struct Db {
     opts: Options,
     table_opts: TableOptions,
     writer: Mutex<Writer>,
-    current: Mutex<Current>,
+    /// The current super version. Stored only under the writer mutex
+    /// (`Db::install`); loaded by readers with no lock.
+    current: ArcSwap<SuperVersion>,
+    /// The newest seq readers may see. Stored (`Release`) only under the
+    /// writer mutex, after the memtable inserts of every seq up to it;
+    /// loaded with `Acquire`.
+    visible: AtomicU64,
     snapshots: Arc<Snapshots>,
 }
 
@@ -718,10 +720,8 @@ impl Db {
                 compact_pointers: Vec::new(),
                 poisoned: false,
             }),
-            current: Mutex::new(Current {
-                sv: Arc::new(sv),
-                visible: last_seq,
-            }),
+            current: ArcSwap::from_pointee(sv),
+            visible: AtomicU64::new(last_seq),
             snapshots: Arc::new(Snapshots::default()),
         })
     }
@@ -739,17 +739,69 @@ impl Db {
         })
     }
 
-    /// The current super version and visible seq, pinned together.
-    fn pin(&self) -> (Arc<SuperVersion>, Seq) {
-        let cur = lock(&self.current);
-        (Arc::clone(&cur.sv), cur.visible)
+    /// The current super version and the visible seq, for one read. Takes
+    /// no lock. The guard must not outlive the read.
+    ///
+    /// Order: the version first, then the seq (ruling 1; RocksDB's order in
+    /// `GetImpl`). Why a read pinned so is linearizable:
+    ///
+    /// - **It sees every write acknowledged before it began.** Such a write
+    ///   inserted into the memtable of a version that was `store`d before
+    ///   the inserts (`Db::install`), then stored `visible` with `Release`,
+    ///   all before the acknowledgement. The `load` here comes after the
+    ///   acknowledgement, so by coherence it returns that version or a later
+    ///   one; every later one holds the write too, in its memtable, a sealed
+    ///   memtable or a table (each install moves data in one step and never
+    ///   drops it). The `Acquire` load of `visible` comes after too, so it
+    ///   returns that write's seq or a larger one, and synchronises with the
+    ///   `Release` store, so the memtable inserts are visible to the read.
+    /// - **What it sees is a consistent prefix.** If a memtable switch falls
+    ///   between the two loads, the seq may run ahead of the pinned version.
+    ///   The read then sees exactly the pinned version's writes: every write
+    ///   in a later memtable has a larger seq than every write in the pinned
+    ///   ones, so this is the store as of a commit point while the pinned
+    ///   version was current. A write still in flight in the pinned memtable
+    ///   has a seq above `visible` and is filtered out.
+    /// - **Compaction kept what it needs.** A compaction computes
+    ///   `oldest <= last_seq` with `visible == last_seq`, and installs its
+    ///   version after that. The version load acquires that install, so
+    ///   the seq loaded next is at least `last_seq >= oldest`. Compaction
+    ///   keeps, per key, every version above `oldest` and the newest at or
+    ///   below it, so the newest version at or below the read's seq is in
+    ///   the pinned tables, which are immutable.
+    /// - **A reader never goes back.** Its next pin loads a version and a
+    ///   seq no older than these (coherence), and the same argument covers
+    ///   any compaction in between.
+    ///
+    /// The reverse order (seq, then version) is wrong: a compaction between
+    /// the two loads may drop the version visible at that seq, because a
+    /// per-read seq is not registered as a snapshot.
+    ///
+    /// A `Guard` rather than `load_full`: while a per-thread slot is free it
+    /// pins the version without touching the shared reference count, which
+    /// all readers would otherwise contend on. A writer that replaces the
+    /// version meanwhile pays the guard's reference for it and never waits.
+    fn pin(&self) -> (Guard<Arc<SuperVersion>>, Seq) {
+        let sv = self.current.load();
+        (sv, self.visible.load(Ordering::Acquire))
     }
 
-    /// Replaces the current super version. Writer mutex held.
+    /// The current super version, for the writer path. With the writer
+    /// mutex held it is the last one installed.
+    fn current(&self) -> Arc<SuperVersion> {
+        self.current.load_full()
+    }
+
+    /// Replaces the current super version. Writer mutex held: installs and
+    /// writes are serialised, so `f` sees the last version installed and
+    /// nothing else replaces it meanwhile.
+    ///
+    /// The new version is published (`store`, which releases) before this
+    /// returns, so before any write goes into its new memtable (ruling 2):
+    /// a write never lands in a memtable that readers cannot reach.
     fn install(&self, f: impl FnOnce(&SuperVersion) -> SuperVersion) {
-        let mut cur = lock(&self.current);
-        let next = f(&cur.sv);
-        cur.sv = Arc::new(next);
+        let next = f(&self.current());
+        self.current.store(Arc::new(next));
     }
 
     /// Commits `batch` atomically and returns the seq of its last op. `Ok`
@@ -787,7 +839,7 @@ impl Db {
 
         // Make room first: a full memtable is flushed before the write, so
         // a failed flush leaves the write unapplied.
-        if self.pin().0.mem.approximate_bytes() >= self.opts.memtable_bytes {
+        if self.current().mem.approximate_bytes() >= self.opts.memtable_bytes {
             self.flush_locked(&mut w)?;
             self.compact_triggered(&mut w)?;
         }
@@ -805,12 +857,20 @@ impl Db {
             w.guard(synced)?;
         }
 
-        let mem = Arc::clone(&self.pin().0.mem);
+        // Publish (ruling 1, see `Db::pin`): (1) take the memtable from the
+        // current version, which under the writer mutex is the last one
+        // installed, so already reachable by readers; (2) insert; (3) store
+        // `visible` with `Release`, so a reader whose `Acquire` load returns
+        // `last` also sees these inserts. A reader that loads an older
+        // `visible` filters these seqs out, so the batch appears all at
+        // once. Nothing installs a version between (1) and (3): installs
+        // take the writer mutex too.
+        let mem = Arc::clone(&self.current().mem);
         for (i, op) in ops.iter().enumerate() {
             mem.insert(op.key, first + i as u64, op.kind, op.value);
         }
         w.last_seq = last;
-        lock(&self.current).visible = last;
+        self.visible.store(last, Ordering::Release);
         Ok(last)
     }
 
@@ -851,7 +911,7 @@ impl Db {
     /// The flush protocol. Writer mutex held. Does nothing if the memtable
     /// is empty: every write is then in a synced table already.
     fn flush_locked(&self, w: &mut Writer) -> Result<()> {
-        let sv = self.pin().0;
+        let sv = self.current();
         if sv.mem.is_empty() {
             return Ok(());
         }
@@ -941,7 +1001,7 @@ impl Db {
     pub fn compact(&self) -> Result<()> {
         let mut w = self.writer();
         w.check()?;
-        let version = Arc::clone(&self.pin().0.version);
+        let version = Arc::clone(&self.current().version);
         if let Some(pick) = compaction::pick_l0(&version) {
             self.compact_once(&mut w, &pick)?;
         }
@@ -951,7 +1011,7 @@ impl Db {
     /// Runs the compactions the triggers ask for, until none does.
     fn compact_triggered(&self, w: &mut Writer) -> Result<()> {
         for _ in 0..MAX_COMPACTIONS_PER_CALL {
-            let version = Arc::clone(&self.pin().0.version);
+            let version = Arc::clone(&self.current().version);
             let Some(pick) = compaction::pick_triggered(
                 &version,
                 self.opts.l0_compaction_trigger,
@@ -980,9 +1040,12 @@ impl Db {
             .filter(|&l| usize::from(l) < MAX_LEVELS)
             .ok_or_else(|| Error::corruption(format!("compaction into L{out_level}")))?;
         let level_u8 = out_level_u8 - 1;
-        let version = Arc::clone(&self.pin().0.version);
-        // The writer mutex is held, so no write publishes meanwhile: a
-        // snapshot taken now gets `last_seq`, which is at least `oldest`.
+        let version = Arc::clone(&self.current().version);
+        // The writer mutex is held, so no write publishes meanwhile and
+        // `visible == last_seq`. `oldest()` reads the list under its lock; a
+        // snapshot that registers after that reads `visible` under the same
+        // lock, so it gets `last_seq`, which is at least `oldest` (see
+        // `Db::snapshot`).
         let oldest = self
             .snapshots
             .oldest()
@@ -1085,11 +1148,31 @@ impl Db {
     }
 
     /// A snapshot at the current visible seq.
+    //
+    // Reading `visible` and registering the seq happen together under the
+    // snapshot list's lock (ruling 3). That makes them atomic with respect
+    // to a compaction's `oldest()` read, which takes the same lock with the
+    // writer mutex held, so `visible == last_seq` throughout it:
+    //
+    // - If this critical section comes first, the compaction sees the
+    //   snapshot and keeps every version it needs.
+    // - If the compaction's comes first, the lock orders the writer's
+    //   earlier `visible` store before this load, so
+    //   `seq >= last_seq >= oldest`. The compaction keeps, per key, every
+    //   version above `oldest` and the newest at or below it, which covers
+    //   the newest at or below `seq`. Every later compaction sees the
+    //   snapshot.
+    //
+    // Reading `visible` before taking the lock would break this: a
+    // compaction with no snapshot live could run between the read and the
+    // registration and drop a version visible at the stale seq.
     pub fn snapshot(&self) -> Snapshot {
-        let cur = lock(&self.current);
-        let seq = cur.visible;
-        self.snapshots.add(seq);
-        drop(cur);
+        let seq = {
+            let mut live = lock(&self.snapshots.live);
+            let seq = self.visible.load(Ordering::Acquire);
+            *live.entry(seq).or_insert(0) += 1;
+            seq
+        };
         Snapshot {
             seq,
             list: Arc::clone(&self.snapshots),
@@ -1097,6 +1180,13 @@ impl Db {
     }
 
     /// [`Db::get`] at `snap`.
+    //
+    // The version is loaded with no lock (ruling 4). Any version loaded
+    // after the snapshot was taken holds every write `<= snap.seq`, in a
+    // memtable or a table: the `Acquire` load in `snapshot()` synchronised
+    // with the `visible` store, which followed those inserts and the
+    // install of their memtable. Compaction keeps what the registered
+    // snapshot needs (see `Db::snapshot`). The same holds for `scan_at`.
     pub fn get_at(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let sv = self.pin().0;
         Ok(lookup(&sv, snap.seq, &[key])?.pop().flatten())
