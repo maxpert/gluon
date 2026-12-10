@@ -35,8 +35,11 @@
 //! - `sync` makes every record appended so far durable. Any failed write or
 //!   sync poisons the writer: every later call returns [`Error::Poisoned`].
 //! - After recovery, [`seal_recovered`] makes the recovered tail durable
-//!   before the next segment's header names its end. A process crash leaves
-//!   the page cache dirty, so bytes recovery could read may not be on disk.
+//!   before the next segment's header names its end. It rewrites the tail
+//!   into a fresh file rather than syncing it: after a process crash the
+//!   page cache may hold bytes recovery read that are not on disk, and after
+//!   a failed sync those bytes stay readable while no later sync persists
+//!   them.
 //!
 //! # Recovery
 //!
@@ -523,13 +526,9 @@ struct ReadEnd {
     why: Option<&'static str>,
 }
 
-/// Reads the records of `seg` up to `limit` into `out`.
-fn read_records(
-    seg: &Segment,
-    limit: usize,
-    out: &mut Vec<(Seq, Vec<u8>)>,
-    max_seq: &mut Seq,
-) -> ReadEnd {
+/// Reads the records of `seg` up to `limit`, passing each good one's seq of
+/// op 0 and body to `on_record`.
+fn read_records(seg: &Segment, limit: usize, mut on_record: impl FnMut(Seq, &[u8])) -> ReadEnd {
     let bytes = &seg.bytes[..limit];
     let mut at = HEADER_LEN;
     let mut link = seg.header.checksum;
@@ -537,8 +536,7 @@ fn read_records(
     while at < limit {
         match parse_record(bytes, at, link, next_seq) {
             Ok(r) => {
-                out.push((r.seq, bytes[r.body_start..r.body_end].to_vec()));
-                *max_seq = (*max_seq).max(r.last_seq);
+                on_record(r.seq, &bytes[r.body_start..r.body_end]);
                 link = r.link;
                 at = r.end;
                 next_seq = r.last_seq + 1;
@@ -648,8 +646,9 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
     // the successor's `prev_end` and never past it; the tail reads until its
     // first bad record.
     let mut records = Vec::new();
-    let mut max_seq = tail_first_seq.saturating_sub(1);
-    let mut tail_end = HEADER_LEN;
+    // Seqs are continuous along the chain, so the largest one is the one
+    // before where the tail stops (its `first_seq - 1` if it has no record).
+    let mut tail_end = (HEADER_LEN, tail_first_seq);
     let mut segments = chain.into_iter().peekable();
     while let Some(seg) = segments.next() {
         let number = seg.header.number;
@@ -666,7 +665,7 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
                             next.header.number
                         ))
                     })?;
-                let end = read_records(&seg, limit, &mut records, &mut max_seq);
+                let end = read_records(&seg, limit, |seq, body| records.push((seq, body.to_vec())));
                 if let Some(why) = end.why {
                     return Err(Error::corruption(format!(
                         "WAL segment {number}: {why} at offset {}, before its successor's \
@@ -684,7 +683,8 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
             }
             None => {
                 let len = seg.bytes.len();
-                tail_end = read_records(&seg, len, &mut records, &mut max_seq).at;
+                let end = read_records(&seg, len, |seq, body| records.push((seq, body.to_vec())));
+                tail_end = (end.at, end.next_seq);
             }
         }
     }
@@ -692,10 +692,10 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
 
     Ok(Recovered {
         records,
-        tail: Some((tail_number, tail_end as u64)),
+        tail: Some((tail_number, tail_end.0 as u64)),
         chain: chain_numbers,
         garbage,
-        max_seq,
+        max_seq: tail_end.1 - 1,
     })
 }
 
@@ -704,17 +704,50 @@ pub fn segment_path(dir: &Path, n: u64) -> PathBuf {
     wal_dir(dir).join(format!("{n:016x}.log"))
 }
 
-/// Makes the recovered tail segment `tail` durable: syncs its file, then the
-/// `wal/` directory. Call it after [`recover`] and before creating the
-/// segment whose `prev` is `tail`.
+/// Path of the file `seal_recovered` builds for segment `n`:
+/// `wal/{n:016x}.seal`. Recovery ignores it; the engine deletes strays.
+fn seal_path(dir: &Path, n: u64) -> PathBuf {
+    wal_dir(dir).join(format!("{n:016x}.seal"))
+}
+
+/// Makes the recovered tail segment `tail` durable, as [`recover`] read it.
+/// Call it after `recover` and before creating the segment whose `prev` is
+/// `tail`.
 ///
-/// After a process crash the page cache may still hold bytes of the tail
-/// (records, or even its header and directory entry) that recovery read but
-/// that are not on disk. A successor's `prev_end` written past them would
-/// point beyond what a later power loss leaves, and the chain would be
-/// corrupt behind acknowledged records.
+/// Syncing the tail is not enough. After a process crash the page cache may
+/// hold bytes of the tail that recovery read but that are not on disk, and
+/// after a failed sync such bytes stay readable while a later sync returns
+/// `Ok` without persisting them. A successor's `prev_end` past them would
+/// break the chain behind acknowledged records at the next power loss. So
+/// the seal rewrites the tail (decision 14):
+///
+/// 1. copy `[0, end)` of the tail, where `end` is where recovery stops in
+///    it, into a fresh `wal/{n:016x}.seal` (replacing a stray one);
+/// 2. sync that file;
+/// 3. rename it over `wal/{n:016x}.log`;
+/// 4. sync `wal/`.
+///
+/// A crash before step 4 leaves either file in place; nothing has been built
+/// on the tail yet, so recovering it again is safe. The cost is one rewrite
+/// of one segment per open.
 pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: u64) -> Result<()> {
-    fs.sync_file(&segment_path(dir, tail))?;
+    let log = segment_path(dir, tail);
+    let bytes = fs.read_all(&log)?;
+    let header = decode_header(&bytes, tail)
+        .ok_or_else(|| Error::corruption(format!("WAL tail segment {tail} has a bad header")))?;
+    // Where recovery stops in a tail depends on its bytes alone.
+    let seg = Segment { header, bytes };
+    let end = read_records(&seg, seg.bytes.len(), |_, _| {}).at;
+
+    let seal = seal_path(dir, tail);
+    if fs.exists(&seal) {
+        fs.remove(&seal)?;
+    }
+    let mut file = fs.create(&seal)?;
+    file.append(&seg.bytes[..end])?;
+    file.sync()?;
+    drop(file);
+    fs.rename(&seal, &log)?;
     fs.sync_dir(&wal_dir(dir))?;
     Ok(())
 }
