@@ -11,6 +11,14 @@ fn backends() -> Vec<&'static Kernels> {
         .collect()
 }
 
+/// Proptest cases per property: `PROPTEST_CASES` if set (CI lowers it under Miri), else 4096.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096)
+}
+
 /// Encodes 16 heads as the 64 bytes stored on disk (little-endian lanes).
 fn lanes(heads: &[i32; 16]) -> [u8; 64] {
     let mut out = [0u8; 64];
@@ -36,7 +44,7 @@ fn edgy_i32() -> impl Strategy<Value = i32> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4096))]
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     #[test]
     fn rank16_matches_scalar(mut group in prop::array::uniform16(edgy_i32()), needle in edgy_i32(), sorted: bool) {
@@ -83,7 +91,9 @@ proptest! {
 /// Every lane position and every vector-boundary length, exhaustively.
 #[test]
 fn mismatch_every_position_and_length() {
-    for len in 0..=200usize {
+    // Interpreted under Miri this loop is slow; 80 bytes still spans every AVX-512 lane plus a tail.
+    let max_len = if cfg!(miri) { 80 } else { 200 };
+    for len in 0..=max_len {
         let a: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
         for k in backends() {
             assert_eq!(
