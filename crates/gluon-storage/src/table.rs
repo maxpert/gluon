@@ -21,12 +21,13 @@
 //! checks that they tile the file exactly.
 
 use std::cmp::Ordering;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock};
 
 use gluon_simd::Kernels;
-use gluon_sys::AlignedBuf;
+use gluon_sys::SharedBuf;
 
 use crate::block::{
     BLOCK_MAX_ENTRIES, BlockBuilder, BlockLayout, BlockReader, DEFAULT_BLOCK_BYTES, Entry,
@@ -309,13 +310,24 @@ impl TableBuilder {
     }
 }
 
-/// One data block's index entry; the key lives in `Table::index_keys`.
+/// One data block's index key, `(key, seq)`: the block's last internal
+/// key, whose bytes live in `Table::index_keys`. What the fence search
+/// reads.
 #[derive(Debug, Clone, Copy)]
-struct Handle {
+struct IndexKey {
     key_start: usize,
     key_end: usize,
     seq: Seq,
+}
+
+/// One data block's handle: its place in the file. Kept apart from the
+/// index keys (slice 024, requirement 1): a point read searches the keys,
+/// probes the block cache by the block's position, and reads the handle
+/// only on a miss, so a hit touches no handle's cache line.
+#[derive(Debug, Clone, Copy)]
+struct Handle {
     offset: u64,
+    /// Payload length; the 16-byte trailer follows.
     len: u32,
 }
 
@@ -330,78 +342,188 @@ pub(crate) struct BlockHandle {
     pub len: u32,
 }
 
-/// A data block read by handle: verified against its trailer and parsed.
-/// This is what the block cache holds (slice 012), so a hit is searched
-/// with no checksum and no re-parse.
+// ---------------------------------------------------------------------------
+// Prefetch (slice 024, requirement 3)
+
+/// Whether the read path prefetches: read once per process from
+/// `GLUON_PREFETCH`, where `0` turns it off (for A/B runs); on otherwise.
+static PREFETCH: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("GLUON_PREFETCH").map_or(true, |v| v.trim() != "0"));
+
+/// Whether the read path prefetches in this process.
+#[inline]
+pub(crate) fn prefetch_on() -> bool {
+    *PREFETCH
+}
+
+/// The stride of [`prefetch_span`]: the smallest cache line of the targets
+/// Gluon runs on (x86-64). Apple's 128-byte lines take two hints each, the
+/// second one a no-op.
+const LINE: usize = 64;
+
+/// Most bytes of a block's front region a cache hit prefetches: 16 groups
+/// of 128 bytes, what the groups of a full narrow `GB1` block take. A
+/// larger front region (a full block of long keys) leaves its far key heap
+/// to demand loads.
+const FRONT_MAX: usize = 2048;
+
+/// Most bytes of a value a point read prefetches. A longer value is copied
+/// front to back, which the hardware prefetcher follows.
+pub(crate) const VALUE_PREFETCH_BYTES: usize = 512;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Reads of a data block's handle on this thread (`testing`).
+    static HANDLE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Calls to `prefetch_read` by the read path on this thread.
+    static PREFETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Prefetches every line of `data[from..to]` (clamped to `data`), whatever
+/// [`prefetch_on`] says: callers check it first. A hint only; nothing
+/// depends on it.
+#[inline]
+pub(crate) fn prefetch_span(data: &[u8], from: usize, to: usize) {
+    let to = to.min(data.len());
+    if from >= to {
+        return;
+    }
+    let base = data.as_ptr();
+    // From the start of the line holding `from`; a hint for an address
+    // before `data` is harmless (a prefetch never faults or reads).
+    let first = base.wrapping_add(from);
+    let mut p = first.wrapping_sub(first.addr() % LINE);
+    let end = base.wrapping_add(to).addr();
+    while p.addr() < end {
+        gluon_simd::prefetch_read(p);
+        #[cfg(debug_assertions)]
+        PREFETCHES.with(|c| c.set(c.get() + 1));
+        p = p.wrapping_add(LINE);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+
+/// A verified data block as the block cache holds it (slice 024,
+/// requirement 2): one allocation, the block's payload followed by its
+/// reference count ([`SharedBuf`]). Following the cache's handle lands on
+/// the payload's first line, the `GB1` header, and the layout is read back
+/// from it ([`BlockLayout::from_verified`]) instead of being stored beside
+/// it, so nothing else is allocated and nothing else is followed.
 ///
-/// `buf` exposes the payload. Its storage is, as read, the buffer the block
-/// was read into: on an uncached `StdFs`, the aligned buffer of the aligned
-/// read, which is not copied out of on a read that does not fill the cache
-/// (slice 015, requirement 3).
+/// Made only by [`CachedBlock::new`], from a block whose trailer and
+/// layout [`Table::read_block`] checked, and never written after: that is
+/// what lets a hit skip the checks.
 ///
-/// A block entering the cache is right-sized first (slice 021,
-/// [`DataBlock::right_sized`]): if its buffer is larger than the framed
-/// block, the payload is copied once into a buffer of exactly its length
-/// and the read buffer is dropped, so the cache never holds the aligned
-/// range around a block.
+/// - **Exact read** (`SimFs`, the default `read_block`, a cached `StdFs`):
+///   the block was read into a buffer of exactly its framed length. That
+///   buffer is adopted with no copy, and the count takes the place of the
+///   16-byte trailer. The charge is the whole allocation, the framed
+///   length.
+/// - **Oversized read** (an uncached `StdFs`'s aligned range): the payload
+///   is copied once into a fresh allocation of the payload plus the count
+///   (slice 021's copy, now with the count in it), and the read buffer is
+///   dropped. The charge is the payload's length, as slice 021 charges a
+///   copy (`tests/cache_sized_*` pin it); the count and its alignment
+///   padding, 8 to 15 bytes past the payload, are left inside the
+///   allocator slack slice 021 allows a copy.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedBlock(SharedBuf);
+
+impl CachedBlock {
+    /// `buf`, a verified block's payload (its range ends at the payload,
+    /// the trailer cut off), as a cached block, and the bytes to charge
+    /// for it (see the type). On a failed allocation, the block as read
+    /// (`Err(Some)`), or nothing (`Err(None)`) if the buffer was already
+    /// given up.
+    fn new(buf: BlockBuf) -> std::result::Result<(CachedBlock, u64), Option<BlockBuf>> {
+        let plen = buf.len();
+        let framed = plen + TRAILER_LEN;
+        if buf.alloc_len() != framed {
+            // Copied into fresh memory, line-aligned, never zero-filled
+            // first (slice 022).
+            return match SharedBuf::copy_from(&buf, LINE) {
+                Ok(s) => Ok((CachedBlock(s), plen as u64)),
+                Err(_) => Err(Some(buf)),
+            };
+        }
+        // The buffer is exactly the framed block, so the range starts at
+        // its first byte, and the trailer's 16 bytes hold the count.
+        match SharedBuf::adopt(buf.into_inner(), plen) {
+            Ok(s) => Ok((CachedBlock(s), framed as u64)),
+            // Not reached where `malloc` aligns to 8 or more: the count's
+            // place is not aligned. Copy, as for an oversized read.
+            Err(inner) => inner
+                .get(..plen)
+                .and_then(|p| SharedBuf::copy_from(p, LINE).ok())
+                .map(|s| (CachedBlock(s), plen as u64))
+                .ok_or(None),
+        }
+    }
+}
+
+/// The bytes of a [`DataBlock`]: shared with the cache, or as read.
+#[derive(Debug)]
+enum BlockBytes {
+    Cached(CachedBlock),
+    /// The buffer the file read the block into: on an uncached `StdFs`,
+    /// the aligned buffer of the aligned read, which a read that does not
+    /// fill the cache never copies out of (slice 015).
+    Read(BlockBuf),
+}
+
+impl Deref for BlockBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            BlockBytes::Cached(b) => &b.0,
+            BlockBytes::Read(b) => b,
+        }
+    }
+}
+
+/// A data block, verified against its trailer and parsed: its payload and
+/// its checked layout. A miss reads one by handle; a cache hit makes one
+/// from the cached bytes with no checksum and no parse (slice 012).
+///
+/// A block entering the cache becomes a [`CachedBlock`] (slices 021 and
+/// 024): the read buffer itself if it is exactly the framed block, else a
+/// right-sized copy, so the cache never holds the aligned range around a
+/// block.
 #[derive(Debug)]
 pub(crate) struct DataBlock {
-    buf: BlockBuf,
+    bytes: BlockBytes,
     layout: BlockLayout,
 }
 
 impl DataBlock {
     pub(crate) fn reader(&self, kernels: &'static Kernels) -> BlockReader<'_> {
-        BlockReader::from_layout(&self.buf, self.layout, kernels)
+        BlockReader::from_layout(&self.bytes, self.layout, kernels)
     }
 
-    /// The bytes the block cache charges for this block besides
-    /// `cache::ENTRY_OVERHEAD`: the whole buffer that holds it, so the
-    /// charge is the memory held. For a cached block (always right-sized,
-    /// slice 021) that is the framed block, payload plus the 16-byte
-    /// trailer, when it was read into a buffer of exactly that size
-    /// (`SimFs`, the default `read_block`, a cached `StdFs`), and the
-    /// payload alone when it was copied out of a larger buffer (an
-    /// uncached `StdFs`'s aligned read). Cached blocks are always read into
-    /// fresh buffers, never a reused, larger one (review 1, L2).
-    fn cache_len(&self) -> u64 {
-        self.buf.alloc_len() as u64
+    /// The block's payload.
+    #[inline]
+    fn payload(&self) -> &[u8] {
+        &self.bytes
     }
 
-    /// This block in a buffer of its own size, for the cache (slice 021,
-    /// requirement 1). A buffer no larger than the framed block (payload
-    /// plus trailer) is kept as is, with no copy and no allocation
-    /// (requirement 3). A larger one, such as the aligned range of an
-    /// uncached read, has the payload copied once into a fresh buffer of
-    /// exactly the payload's length and is dropped. The verified layout
-    /// carries over: offsets in it are relative to the payload, which the
-    /// copy keeps byte for byte, so the copy is neither re-checksummed nor
-    /// re-parsed (requirement 4).
-    ///
-    /// If the copy's allocation fails the block is returned as read: its
-    /// charge is still the memory it holds.
-    fn right_sized(self) -> DataBlock {
-        let len = self.buf.len();
-        if self.buf.alloc_len() <= len.saturating_add(TRAILER_LEN) {
-            return self;
-        }
-        // Copied into fresh memory, never zero-filled first (slice 022).
-        let Ok(copy) = AlignedBuf::copy_from(&self.buf, 1) else {
-            return self;
-        };
-        match BlockBuf::new(copy, 0, len) {
-            Ok(buf) => DataBlock {
-                buf,
-                layout: self.layout,
-            },
-            // Not reached: `copy` is exactly `len` bytes.
-            Err(_) => self,
-        }
+    /// A cache hit's block: the layout read back from its header.
+    #[inline]
+    fn from_cached(b: CachedBlock) -> Result<DataBlock> {
+        let layout = BlockLayout::from_verified(&b.0)?;
+        Ok(DataBlock {
+            bytes: BlockBytes::Cached(b),
+            layout,
+        })
     }
 }
 
-/// The block cache a `Db` shares between its tables.
-pub(crate) type SharedCache = Arc<BlockCache<DataBlock>>;
+/// The block cache a `Db` shares between its tables: verified data blocks,
+/// each held as one [`CachedBlock`] allocation, keyed by `(table number,
+/// block index)`.
+pub(crate) type SharedCache = Arc<BlockCache<DataBlock, CachedBlock>>;
 
 /// An open, verified table.
 ///
@@ -420,17 +542,27 @@ pub struct Table {
     /// The `GF1` payload; checked by `FilterReader::parse` at open.
     filter: Vec<u8>,
     filter_blocks: u32,
-    index: Vec<Handle>,
+    /// Each data block's last internal key, in order.
+    index: Vec<IndexKey>,
     index_keys: Vec<u8>,
-    /// SIMD fence index over `index` (slice 017): how `resolve_get` and
-    /// `resolve_seek` search it.
+    /// Each data block's handle, in the same order: read only on a cache
+    /// miss (slice 024).
+    handles: Vec<Handle>,
+    /// SIMD fence index over `index` (slice 017): how point reads and
+    /// seeks find a block's position.
     fence: FenceIndex,
+    /// How many bytes from a block's start a cache hit prefetches: the
+    /// largest front region (bytes before the value heap) of the blocks
+    /// this table has cached, capped at [`FRONT_MAX`]. Derived from the
+    /// table's own blocks as they are cached, so it follows the data, not
+    /// the machine (slice 024, requirement 3).
+    front: AtomicU32,
 }
 
 /// The index entries as the fence index reads them.
 #[derive(Debug, Clone, Copy)]
 struct IndexKeys<'a> {
-    index: &'a [Handle],
+    index: &'a [IndexKey],
     keys: &'a [u8],
 }
 
@@ -544,7 +676,7 @@ impl Table {
 
         let framed = read_at(&*file, index_off, index_len + TRAILER_LEN as u64)?;
         let plen = check_trailer(&framed, BLOCK_INDEX)?;
-        let (index, index_keys) = parse_index(&framed[..plen], filter_off)?;
+        let (index, index_keys, handles) = parse_index(&framed[..plen], filter_off)?;
         let fence = FenceIndex::build(&IndexKeys {
             index: &index,
             keys: &index_keys,
@@ -559,47 +691,46 @@ impl Table {
             filter_blocks,
             index,
             index_keys,
+            handles,
             fence,
+            front: AtomicU32::new(0),
         }))
     }
 
-    fn handle_key(&self, h: &Handle) -> &[u8] {
+    fn handle_key(&self, h: &IndexKey) -> &[u8] {
         &self.index_keys[h.key_start..h.key_end]
     }
 
     // Guardrail G3: a point lookup is three separable steps, so a batch
     // pipeline can run each step across many keys.
-    //   1. resolve a key to a block handle: in-memory index, no I/O;
-    //   2. read a block by handle;
+    //   1. resolve a key to a block position: in-memory fence, no I/O;
+    //   2. get the block by position: probe the cache by `(table number,
+    //      position)`, and only on a miss read the handle and the block;
     //   3. search the block.
     // `get_hashed` composes them; the key hash is passed in.
 
-    /// Handle of data block `i`, if the table has one.
+    /// Handle of data block `i`, if the table has one. Counted as a handle
+    /// read in debug builds (`testing::debug_handle_reads`).
     pub(crate) fn block_handle(&self, i: usize) -> Option<BlockHandle> {
-        self.index.get(i).map(|h| BlockHandle {
+        #[cfg(debug_assertions)]
+        HANDLE_READS.with(|c| c.set(c.get() + 1));
+        self.handles.get(i).map(|h| BlockHandle {
             index: i,
             offset: h.offset,
             len: h.len,
         })
     }
 
-    /// Step 1 for a point lookup. The index holds each block's last internal
-    /// key, so the first block whose last `(key, seq)` is at or above
-    /// `(key, snapshot)` in internal order is the only block that can hold
-    /// the newest visible version, even when the key's versions span blocks
-    /// (E-B4): every earlier block ends below it, and that block's last
-    /// entry is at or above it. No I/O.
-    ///
-    /// The search goes through the fence index (slice 017), which equals
-    /// `partition_point` of `cmp_internal(index key, key, snapshot) ==
-    /// Less` over the index.
+    /// Step 1 for a point lookup, as a handle (reads it): the block at
+    /// [`Table::resolve_get_position`]. No I/O.
+    #[cfg(test)]
     pub(crate) fn resolve_get(&self, key: &[u8], snapshot: Seq) -> Option<BlockHandle> {
         self.block_handle(self.resolve_get_position(key, snapshot))
     }
 
-    /// Step 1 for a seek: the block holding the first entry whose user key
-    /// is `>= key`. Every earlier block ends below `key`. No I/O. Through
-    /// the fence index, as `resolve_get`.
+    /// Step 1 for a seek, as a handle (reads it): the block at
+    /// [`Table::resolve_seek_position`]. No I/O.
+    #[cfg(test)]
     pub(crate) fn resolve_seek(&self, key: &[u8]) -> Option<BlockHandle> {
         self.block_handle(self.resolve_seek_position(key))
     }
@@ -613,54 +744,127 @@ impl Table {
         }
     }
 
-    /// Step 2, into `spare` if the file can reuse it (iterators pass the
-    /// last block's buffer). One `ReadableFile::read_block` call: the
-    /// block stays in the buffer the file read it into (slice 015); only
-    /// [`Table::fill`] copies it, when it enters the cache (slice 021).
+    /// Reads the block at `h`, into `spare` if the file can reuse it
+    /// (iterators pass the last block's buffer). One
+    /// `ReadableFile::read_block` call: the block stays in the buffer the
+    /// file read it into (slice 015); only [`Table::fill`] turns it into a
+    /// cached block, when it enters the cache (slices 021 and 024).
     fn read_block_with(&self, h: BlockHandle, spare: Option<BlockBuf>) -> Result<DataBlock> {
         let framed = h.len as usize + TRAILER_LEN;
         let mut buf = self.file.read_block(h.offset, framed, spare)?;
         let plen = check_trailer(&buf, BLOCK_DATA)?;
         buf.truncate(plen);
         let layout = BlockLayout::parse(&buf)?;
-        Ok(DataBlock { buf, layout })
+        Ok(DataBlock {
+            bytes: BlockBytes::Read(buf),
+            layout,
+        })
     }
 
-    /// Step 2: reads, verifies and parses the data block at `h`. Bypasses
-    /// the cache.
+    /// Reads, verifies and parses the data block at `h`. Bypasses the
+    /// cache.
     pub(crate) fn read_block(&self, h: BlockHandle) -> Result<DataBlock> {
         self.read_block_with(h, None)
     }
 
-    /// The cached block at `h`, if the store has a cache and it holds the
-    /// block: no `Fs` call, no checksum, no parse.
-    fn cached(&self, h: BlockHandle) -> Option<Arc<DataBlock>> {
-        self.cache.as_ref()?.get(self.number, h.offset)
+    /// The cached block at position `i`, if the store has a cache and it
+    /// holds the block: no handle read, no `Fs` call, no checksum, no
+    /// parse.
+    #[inline]
+    fn cached_at(&self, i: usize) -> Option<CachedBlock> {
+        self.cache.as_ref()?.get(self.number, i as u64)
     }
 
-    /// Caches `block`, the verified block at `h`, right-sized first
-    /// (slice 021), and returns it as cached: the caller uses the same
-    /// `Arc`, so a fill allocates one `Arc` and, for an oversized read
-    /// buffer, one copy. With no cache it only wraps `block`: nothing is
-    /// copied.
-    fn fill(&self, h: BlockHandle, block: DataBlock) -> Arc<DataBlock> {
+    /// Caches `block`, the verified block at position `i`, and returns it
+    /// as cached: the caller uses the same allocation, so an exact read is
+    /// cached with no copy and no allocation, and an oversized one with one
+    /// copy (see [`CachedBlock`]). With no cache, or if the copy's
+    /// allocation fails, it returns `block` as read.
+    fn fill(&self, i: usize, block: DataBlock) -> Result<DataBlock> {
         let Some(c) = &self.cache else {
-            return Arc::new(block);
+            return Ok(block);
         };
-        let b = Arc::new(block.right_sized());
-        c.insert(self.number, h.offset, Arc::clone(&b), b.cache_len());
-        b
+        let DataBlock { bytes, layout } = block;
+        let buf = match bytes {
+            BlockBytes::Read(buf) => buf,
+            cached @ BlockBytes::Cached(_) => {
+                return Ok(DataBlock {
+                    bytes: cached,
+                    layout,
+                });
+            }
+        };
+        match CachedBlock::new(buf) {
+            Ok((b, charge)) => {
+                self.note_front(layout.front_len());
+                c.insert(self.number, i as u64, b.clone(), charge);
+                Ok(DataBlock {
+                    bytes: BlockBytes::Cached(b),
+                    layout,
+                })
+            }
+            Err(Some(buf)) => Ok(DataBlock {
+                bytes: BlockBytes::Read(buf),
+                layout,
+            }),
+            Err(None) => Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "caching a data block",
+            ))),
+        }
     }
 
-    /// Step 2 through the block cache (slice 012, requirement 4): probe the
-    /// cache; on a miss read and verify the block, and cache it if `fill`.
-    /// A block that fails verification is an error and is not cached.
-    pub(crate) fn block(&self, h: BlockHandle, fill: bool) -> Result<Arc<DataBlock>> {
-        if let Some(b) = self.cached(h) {
-            return Ok(b);
+    /// Raises the front-region hint to `front` (capped), if it is larger.
+    fn note_front(&self, front: usize) {
+        let front = front.min(FRONT_MAX) as u32;
+        if front > self.front.load(AtomicOrdering::Relaxed) {
+            self.front.fetch_max(front, AtomicOrdering::Relaxed);
         }
+    }
+
+    /// A point read's cache hit: prefetches the block's front region (the
+    /// header and hints, the groups the rank reads, their tags, and the
+    /// columns and key heap the compare reads), then reads its layout back
+    /// from the header (slice 024, requirement 3). The first burst is the
+    /// table's front-region hint, all issued at once, so these lines arrive
+    /// in one miss time; a block whose front region is longer than the
+    /// hint gets the rest once its header is read.
+    #[inline]
+    fn hit(&self, b: CachedBlock) -> Result<DataBlock> {
+        let on = prefetch_on();
+        let hinted = (self.front.load(AtomicOrdering::Relaxed) as usize).max(LINE);
+        if on {
+            prefetch_span(&b.0, 0, hinted);
+        }
+        let block = DataBlock::from_cached(b)?;
+        let front = block.layout.front_len().min(FRONT_MAX);
+        if on && front > hinted {
+            prefetch_span(block.payload(), hinted, front);
+        }
+        Ok(block)
+    }
+
+    /// Step 2: the data block at position `i`, through the block cache
+    /// (slices 012 and 024): probe the cache by `(table number, i)`, with
+    /// no handle read; on a miss read the block's handle, then read, verify
+    /// and parse the block, and cache it if `fill`. A block that fails
+    /// verification is an error and is not cached. An `i` at or past
+    /// [`Table::block_count`] is an error that reads and caches nothing.
+    pub(crate) fn block_at(&self, i: usize, fill: bool) -> Result<DataBlock> {
+        if i >= self.handles.len() {
+            return Err(Error::InvalidArgument(format!(
+                "data block {i} of a table of {} blocks",
+                self.handles.len()
+            )));
+        }
+        if let Some(b) = self.cached_at(i) {
+            return self.hit(b);
+        }
+        let Some(h) = self.block_handle(i) else {
+            return Err(Error::InvalidArgument(format!("data block {i}")));
+        };
         let b = self.read_block(h)?;
-        Ok(if fill { self.fill(h, b) } else { Arc::new(b) })
+        if fill { self.fill(i, b) } else { Ok(b) }
     }
 
     /// Step 3: the newest version of `key` in `block` with `seq <= snapshot`.
@@ -675,7 +879,7 @@ impl Table {
     }
 
     /// The newest version of `key` with `seq <= snapshot`. Probes the filter,
-    /// then reads at most one block (see [`Table::resolve_get`]).
+    /// then reads at most one block (see [`Table::resolve_get_position`]).
     pub fn get(&self, key: &[u8], snapshot: Seq) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
         self.get_hashed(key, key_hash(key), snapshot)
     }
@@ -690,11 +894,12 @@ impl Table {
         if !self.may_contain(hash) {
             return Ok(None);
         }
-        let Some(h) = self.resolve_get(key, snapshot) else {
+        let i = self.resolve_get_position(key, snapshot);
+        if i >= self.block_count() {
             return Ok(None);
-        };
+        }
         // A point read fills the cache.
-        let block = self.block(h, true)?;
+        let block = self.block_at(i, true)?;
         self.search_block(&block, key, hash, snapshot)
     }
 
@@ -708,17 +913,25 @@ impl Table {
         self.index.get(i).map(|h| (self.handle_key(h), h.seq))
     }
 
-    /// The position of the block [`Table::resolve_get`] picks for `(key,
-    /// snapshot)`, found through the fence index (slice 017), or
-    /// `block_count()` if none.
+    /// Step 1 for a point lookup: the position of the only block that can
+    /// hold the newest version of `key` visible at `snapshot`, or
+    /// `block_count()` if none. The index holds each block's last internal
+    /// key, so it is the first block whose last `(key, seq)` is at or above
+    /// `(key, snapshot)` in internal order, even when the key's versions
+    /// span blocks (E-B4): every earlier block ends below it, and that
+    /// block's last entry is at or above it. No I/O, and no handle read.
+    ///
+    /// The search goes through the fence index (slice 017), which equals
+    /// `partition_point` of `cmp_internal(index key, key, snapshot) ==
+    /// Less` over the index.
     pub fn resolve_get_position(&self, key: &[u8], snapshot: Seq) -> usize {
         self.fence
             .search_get(&self.index_keys(), key, snapshot, self.kernels)
     }
 
-    /// The position of the block [`Table::resolve_seek`] picks for `key`,
-    /// found through the fence index (slice 017), or `block_count()` if
-    /// none.
+    /// Step 1 for a seek: the position of the block holding the first entry
+    /// whose user key is `>= key`, or `block_count()` if none. Every earlier
+    /// block ends below `key`. No I/O; through the fence index (slice 017).
     pub fn resolve_seek_position(&self, key: &[u8]) -> usize {
         self.fence
             .search_seek(&self.index_keys(), key, self.kernels)
@@ -733,7 +946,8 @@ impl Table {
     /// Bytes of memory the table's in-memory index holds: the handles, the
     /// index keys and the fence index (slice 017, requirement 3).
     pub fn index_memory_bytes(&self) -> usize {
-        size_of::<Handle>() * self.index.capacity()
+        size_of::<IndexKey>() * self.index.capacity()
+            + size_of::<Handle>() * self.handles.capacity()
             + self.index_keys.capacity()
             + self.fence.memory_bytes()
     }
@@ -759,10 +973,11 @@ impl Table {
 /// Parses and checks the index payload: entries fill it exactly, keys are
 /// strictly increasing in internal order, and the handles tile
 /// `0..data_end` with no gaps.
-fn parse_index(payload: &[u8], data_end: u64) -> Result<(Vec<Handle>, Vec<u8>)> {
+fn parse_index(payload: &[u8], data_end: u64) -> Result<(Vec<IndexKey>, Vec<u8>, Vec<Handle>)> {
     let mut r = Reader::new(payload);
-    let mut index: Vec<Handle> = Vec::new();
+    let mut index: Vec<IndexKey> = Vec::new();
     let mut keys: Vec<u8> = Vec::new();
+    let mut handles: Vec<Handle> = Vec::new();
     let mut expect_off = 0u64;
     while !r.is_empty() {
         let key = r.bytes()?;
@@ -786,13 +1001,12 @@ fn parse_index(payload: &[u8], data_end: u64) -> Result<(Vec<Handle>, Vec<u8>)> 
         }
         let key_start = keys.len();
         keys.extend_from_slice(key);
-        index.push(Handle {
+        index.push(IndexKey {
             key_start,
             key_end: keys.len(),
             seq,
-            offset,
-            len,
         });
+        handles.push(Handle { offset, len });
     }
     if index.is_empty() {
         return Err(Error::corruption("table index: no data blocks"));
@@ -802,7 +1016,7 @@ fn parse_index(payload: &[u8], data_end: u64) -> Result<(Vec<Handle>, Vec<u8>)> 
             "table index: data blocks do not end at the filter",
         ));
     }
-    Ok((index, keys))
+    Ok((index, keys, handles))
 }
 
 /// Capacity a [`TableIter`] key buffer starts with (slice 019). A buffer
@@ -817,7 +1031,9 @@ const KEY_BUF_BYTES: usize = 128;
 ///
 /// Each block comes through the block cache: a cached block is used in
 /// place; a missed one is read, verified and, if the iterator fills,
-/// cached (slice 012, requirement 4).
+/// cached (slice 012, requirement 4). The cache is probed by the block's
+/// position, as a point read probes it, so a hit reads no handle (slice
+/// 024).
 ///
 /// It is a lending cursor (slice 019): [`TableIter::advance`] decodes the
 /// next entry's user key into a buffer the iterator owns and reuses, and
@@ -834,7 +1050,7 @@ pub struct TableIter {
     /// Next block to load when the current one is exhausted.
     next_block: usize,
     /// The current block, if one is loaded.
-    cur: Option<Arc<DataBlock>>,
+    cur: Option<DataBlock>,
     /// A buffer to read the next missed block into: the last block's, when
     /// nothing else (no cache) held it.
     spare: Option<BlockBuf>,
@@ -907,17 +1123,21 @@ impl TableIter {
     fn release(&mut self) {
         if let Some(b) = self.cur.take()
             && !self.fills()
-            && let Ok(b) = Arc::try_unwrap(b)
+            && let BlockBytes::Read(buf) = b.bytes
         {
-            self.spare = Some(b.buf);
+            self.spare = Some(buf);
         }
     }
 
-    /// The block at `h`, from the cache or read (and cached if `fill`).
-    fn load(&mut self, h: BlockHandle) -> Result<Arc<DataBlock>> {
-        if let Some(b) = self.table.cached(h) {
-            return Ok(b);
+    /// The block at position `i` (below `block_count()`), from the cache,
+    /// with no handle read, or read (and cached if `fill`).
+    fn load(&mut self, i: usize) -> Result<DataBlock> {
+        if let Some(b) = self.table.cached_at(i) {
+            return DataBlock::from_cached(b);
         }
+        let Some(h) = self.table.block_handle(i) else {
+            return Err(Error::InvalidArgument(format!("data block {i}")));
+        };
         let spare = if self.fills() {
             None
         } else {
@@ -925,7 +1145,7 @@ impl TableIter {
         };
         let t = &self.table;
         let b = t.read_block_with(h, spare)?;
-        Ok(if self.fill { t.fill(h, b) } else { Arc::new(b) })
+        if self.fill { t.fill(i, b) } else { Ok(b) }
     }
 
     /// Positions the iterator so that the next step reaches the first
@@ -934,16 +1154,17 @@ impl TableIter {
         self.release();
         self.pos = 0;
         self.valid = false;
-        match self.table.resolve_seek(key) {
-            None => self.next_block = self.table.index.len(),
-            Some(h) => {
-                self.next_block = h.index;
-                let b = self.load(h)?;
-                self.pos = b.reader(self.table.kernels).seek(key)?;
-                self.cur = Some(b);
-                self.block_no += 1;
-                self.next_block = h.index + 1;
-            }
+        let n = self.table.block_count();
+        let i = self.table.resolve_seek_position(key);
+        if i >= n {
+            self.next_block = n;
+        } else {
+            self.next_block = i;
+            let b = self.load(i)?;
+            self.pos = b.reader(self.table.kernels).seek(key)?;
+            self.cur = Some(b);
+            self.block_no += 1;
+            self.next_block = i + 1;
         }
         Ok(())
     }
@@ -980,10 +1201,10 @@ impl TableIter {
                 }
                 self.release();
             }
-            let Some(h) = self.table.block_handle(self.next_block) else {
+            if self.next_block >= self.table.block_count() {
                 return Ok(false);
-            };
-            let b = self.load(h)?;
+            }
+            let b = self.load(self.next_block)?;
             self.cur = Some(b);
             self.block_no += 1;
             self.pos = 0;
@@ -1041,8 +1262,8 @@ impl TableIter {
             return &[];
         }
         self.cur
-            .as_deref()
-            .and_then(|b| b.buf.get(self.value.clone()))
+            .as_ref()
+            .and_then(|b| b.payload().get(self.value.clone()))
             .unwrap_or_default()
     }
 
@@ -1110,20 +1331,34 @@ pub mod testing {
     /// keyed by `(table number, block index)` and the handle is read only
     /// on a miss.
     pub fn debug_handle_reads() -> Option<u64> {
-        todo!("slice 024: testing::debug_handle_reads")
+        #[cfg(debug_assertions)]
+        {
+            Some(super::HANDLE_READS.with(std::cell::Cell::get))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
     }
 
     /// Calls to `gluon_simd::prefetch_read` the table read path made on the
     /// calling thread so far, in debug builds; `None` in release builds
     /// (slice 024, requirement 3). Always 0 more while prefetch is off.
     pub fn debug_prefetches() -> Option<u64> {
-        todo!("slice 024: testing::debug_prefetches")
+        #[cfg(debug_assertions)]
+        {
+            Some(super::PREFETCHES.with(std::cell::Cell::get))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
     }
 
     /// Whether the read path prefetches in this process: `false` when
     /// `GLUON_PREFETCH=0`, `true` otherwise (slice 024, requirement 3).
     pub fn prefetch_enabled() -> bool {
-        todo!("slice 024: testing::prefetch_enabled")
+        super::prefetch_on()
     }
 
     /// Data block `index` of `table`, through the block lookup path of a
@@ -1133,8 +1368,9 @@ pub mod testing {
     /// block's payload length. An `index` at or past `block_count()` is an
     /// error, never a panic, and reads and caches nothing.
     pub fn block_payload_len(table: &Table, index: usize) -> Result<u64> {
-        let _ = (table, index);
-        todo!("slice 024: testing::block_payload_len")
+        table
+            .block_at(index, true)
+            .map(|b| b.payload().len() as u64)
     }
 }
 

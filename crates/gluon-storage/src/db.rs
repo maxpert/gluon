@@ -107,7 +107,7 @@ use crate::iter::{self, Source};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::Memtable;
-use crate::table::{self, BlockHandle, SharedCache, Table, TableBuilder, TableOptions, table_path};
+use crate::table::{self, SharedCache, Table, TableBuilder, TableOptions, table_path};
 use crate::wal::{self, WalWriter};
 
 const CURRENT: &str = "CURRENT";
@@ -2246,7 +2246,7 @@ fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option
 
     let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
     let mut resolved = vec![false; n];
-    let mut probes: Vec<(BlockHandle, usize)> = Vec::with_capacity(pending.len());
+    let mut probes: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
     let mut by_table: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
     let mut batch = Batch {
         keys,
@@ -2296,37 +2296,41 @@ fn in_range(t: &TableHandle, key: &[u8]) -> bool {
 }
 
 /// The state of one `multi_get` batch that `probe_table` works on: the
-/// keys and their hashes, the results, and the reused `probes` buffer.
+/// keys and their hashes, the results, and the reused `probes` buffer of
+/// `(block position, key)` pairs.
 struct Batch<'a> {
     keys: &'a [&'a [u8]],
     hashes: &'a [u64],
     snapshot: Seq,
     out: &'a mut [Option<Vec<u8>>],
     resolved: &'a mut [bool],
-    probes: &'a mut Vec<(BlockHandle, usize)>,
+    probes: &'a mut Vec<(usize, usize)>,
 }
 
 impl Batch<'_> {
     /// Looks up the keys `cand` (indexes into `keys`) in one table, in the
     /// three steps of guardrail G3: probe the filter with each key's hash
-    /// and resolve the key to a block handle (no I/O); read each block
-    /// once; search it for every key that resolved to it. A key found (a
-    /// value or a tombstone) is marked in `resolved`, and its value written
-    /// to `out`.
+    /// and resolve the key to a block position (no I/O); get each block
+    /// once, by position (the cache is keyed by it, so a hit reads no
+    /// handle; slice 024); search it for every key that resolved to it. A
+    /// key found (a value or a tombstone) is marked in `resolved`, and its
+    /// value written to `out`.
     fn probe_table(&mut self, t: &TableHandle, cand: impl Iterator<Item = usize>) -> Result<()> {
         let table = &t.table;
         let (keys, hashes, snapshot) = (self.keys, self.hashes, self.snapshot);
+        let blocks = table.block_count();
         self.probes.clear();
         self.probes.extend(
             cand.filter(|&i| table.may_contain(hashes[i]))
-                .filter_map(|i| table.resolve_get(keys[i], snapshot).map(|h| (h, i))),
+                .map(|i| (table.resolve_get_position(keys[i], snapshot), i))
+                .filter(|&(b, _)| b < blocks),
         );
-        // Unstable sort: `(index, i)` is unique, and the stable sort would
-        // allocate a merge buffer for more than 20 keys.
-        self.probes.sort_unstable_by_key(|&(h, i)| (h.index, i));
-        for group in self.probes.chunk_by(|a, b| a.0.index == b.0.index) {
+        // Unstable sort: `(position, i)` is unique, and the stable sort
+        // would allocate a merge buffer for more than 20 keys.
+        self.probes.sort_unstable();
+        for group in self.probes.chunk_by(|a, b| a.0 == b.0) {
             // Through the block cache; a point read fills it.
-            let block = table.block(group[0].0, true)?;
+            let block = table.block_at(group[0].0, true)?;
             for &(_, i) in group {
                 if let Some((_, kind, value)) =
                     table.search_block(&block, keys[i], hashes[i], snapshot)?

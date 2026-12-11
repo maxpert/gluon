@@ -481,7 +481,7 @@ impl BlockBuilder {
 /// The parsed, checked header of a block. Plain data, so a caller that owns
 /// the block bytes (a table iterator) can keep it beside them and rebuild a
 /// [`BlockReader`] without parsing again.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockLayout {
     n: usize,
     g: usize,
@@ -628,6 +628,50 @@ impl BlockLayout {
 
     pub(crate) fn len(&self) -> usize {
         self.n
+    }
+
+    /// The layout of `data`, a block that [`BlockLayout::parse`] accepted
+    /// before, read back from the header's fixed offsets with no check
+    /// (slice 024): a cached block keeps only its bytes, and a hit reads
+    /// its layout from the header line it touches first anyway. Gives what
+    /// `parse` gave for the same bytes; a `data` shorter than the header is
+    /// an error, never a panic. Callers must hold bytes that `parse`
+    /// accepted and that have not changed since (`table::CachedBlock`).
+    pub(crate) fn from_verified(data: &[u8]) -> Result<Self> {
+        if data.len() < GROUPS_OFF {
+            return Err(corrupt("shorter than header and hints"));
+        }
+        let flags = get_u16(data, 0x02);
+        let n = usize::from(get_u16(data, 0x04));
+        let layout = BlockLayout {
+            n,
+            g: n.div_ceil(16),
+            cp: usize::from(get_u16(data, 0x06)),
+            flags,
+            wide: flags & FLAG_WIDE != 0,
+            seq_w: usize::from(data[0x08]),
+            seq_off: get_u32(data, 0x0C) as usize,
+            vend_off: get_u32(data, 0x10) as usize,
+            kheap_off: get_u32(data, 0x14) as usize,
+            kheap_len: get_u32(data, 0x18) as usize,
+            vheap_off: get_u32(data, 0x1C) as usize,
+            vheap_len: get_u32(data, 0x20) as usize,
+            seq_base: get_u64(data, 0x28),
+            seq_max: get_u64(data, 0x30),
+        };
+        debug_assert!(
+            Self::parse(data).is_ok_and(|p| p == layout),
+            "from_verified on a block parse does not accept, or reads it differently"
+        );
+        Ok(layout)
+    }
+
+    /// Bytes from the block's start to its value heap: every byte a point
+    /// read touches besides the value (header, hints, groups, seq and
+    /// value-end columns, key heap). What a cache hit prefetches (slice
+    /// 024, requirement 3).
+    pub(crate) fn front_len(&self) -> usize {
+        self.vheap_off
     }
 }
 
@@ -874,6 +918,22 @@ impl<'a> BlockReader<'a> {
         Ok((self.seq(i)?, kind, self.value_range(i)?))
     }
 
+    /// Prefetches the lines of entry `i`'s value (slice 024, requirement
+    /// 3), if prefetch is on; a value range that does not check out is
+    /// skipped here and reported by the read that uses it.
+    #[inline]
+    fn prefetch_value(&self, i: usize) {
+        if !crate::table::prefetch_on() {
+            return;
+        }
+        if let Ok(r) = self.value_range(i) {
+            let end = r
+                .end
+                .min(r.start.saturating_add(crate::table::VALUE_PREFETCH_BYTES));
+            crate::table::prefetch_span(self.data, r.start, end);
+        }
+    }
+
     /// The byte range of entry `i`'s value in `data`, checked as
     /// [`BlockReader::value`] checks it.
     fn value_range(&self, i: usize) -> Result<Range<usize>> {
@@ -1007,6 +1067,9 @@ impl<'a> BlockReader<'a> {
                     & lane_mask(start - base, end - base);
                 while m != 0 {
                     let i = base + m.trailing_zeros() as usize;
+                    // A tag match is very likely the key: start fetching
+                    // its value before the key compare (slice 024).
+                    self.prefetch_value(i);
                     if self.key_equals(i, nd)? {
                         return Ok(Some(i));
                     }
