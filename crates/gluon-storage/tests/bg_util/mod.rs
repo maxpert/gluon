@@ -179,6 +179,9 @@ impl WritableFile for HookWritable {
         )?;
         self.inner.append(data)
     }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
     fn sync(&mut self) -> io::Result<()> {
         call(&self.slot, Ev::Sync(&self.path))?;
         self.inner.sync()
