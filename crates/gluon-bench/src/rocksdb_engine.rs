@@ -424,7 +424,19 @@ impl RocksEngine {
     /// cache). So this polls until a collection is fresh; the report is
     /// taken after the timed region, so the wait is not measured. If no
     /// fresh collection arrives in about 16 s the count is `None`.
+    ///
+    /// With `GLUON_BENCH_ROCKS_FRESH_STATS=0` in the environment the poll is
+    /// skipped: one read of the property, and the count only if that read
+    /// happens to be fresh (usually `None`). That saves up to 16 s per
+    /// report on runs that do not need the count.
     fn fresh_entry_stats(&self) -> (String, Option<u64>) {
+        if std::env::var_os("GLUON_BENCH_ROCKS_FRESH_STATS").is_some_and(|v| v == "0") {
+            let detail = self
+                .property("rocksdb.block-cache-entry-stats")
+                .unwrap_or_default();
+            let n = entry_stats_data_blocks(&detail);
+            return (detail, n);
+        }
         let mut detail = String::new();
         for _ in 0..32 {
             detail = self
