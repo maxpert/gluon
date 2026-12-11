@@ -35,6 +35,20 @@
 //!   writer died with the process: no image has them, and the writer of a
 //!   crashed file system hands nothing over afterwards.
 //!
+//! Known limits of the model (slice 014 review, L2 and L3); both are milder
+//! than Linux, so a test passing here does not cover them:
+//!
+//! - **A process crash mid-`write(2)` is all or nothing.** A `flush` (or the
+//!   hand-over inside a `sync`) is one atomic step, so a process crash never
+//!   leaves part of it in the image. On Linux a process killed during a
+//!   large `write(2)` can leave a short prefix of it in the page cache: a
+//!   torn record that recovery must treat as the end of the log.
+//! - **After a failed sync the bytes stay readable in a `Process` image.**
+//!   The lost writes keep their bytes in `data` until a power loss zeroes
+//!   them. On Linux, after `EIO` the kernel may mark those pages clean and
+//!   evict them, so a reader after a process crash may already see the old
+//!   (or zero) contents instead.
+//!
 //! A power cut can be scheduled after a number of mutating operations
 //! ([`SimFs::cut_power_after`]); from then on every operation fails, as if the
 //! machine stopped mid-call. A cut that falls on a `flush` or `sync` strikes

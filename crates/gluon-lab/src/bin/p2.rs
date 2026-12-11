@@ -272,6 +272,11 @@ impl WritableFile for NullFile {
         self.len += data.len() as u64;
         Ok(())
     }
+    /// A no-op: `append` already reaches this file's "OS" (there is no
+    /// user-space buffer to hand over).
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn sync(&mut self) -> io::Result<()> {
         Ok(())
     }

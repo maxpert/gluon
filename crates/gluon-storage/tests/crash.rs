@@ -1033,6 +1033,15 @@ impl Run {
             .unwrap_or_else(|e| panic!("{ctx}: scan after reopen: {e}"));
         let hi = self.states.len() - 1;
         // Slice 014: after process crashes only, every acknowledged write.
+        // This floor holds under `SimFs`'s model, which is milder than Linux
+        // in two ways (see the `fs::sim` module docs, "Known limits"): a
+        // process crash mid-`write(2)` is all or nothing there, where Linux
+        // can leave a short prefix (only of a write not yet acknowledged,
+        // which recovery reads as a torn tail); and after a failed sync the
+        // bytes it lost stay readable in a Process image, where Linux may
+        // evict them. So on Linux, acknowledged unsynced writes made before
+        // a failed sync may be missing after a later process crash, which
+        // this floor would reject; here they are always kept.
         let lo = match self.process_floor {
             Some(acked) => acked.max(self.lo),
             None => self.lo,

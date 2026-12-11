@@ -48,12 +48,11 @@ pub trait WritableFile: Send + Debug {
     /// A process crash then keeps those bytes; a power loss may still lose
     /// them. With nothing in the process it does nothing.
     ///
-    /// The default does nothing, which is right only for a file whose
-    /// `append` already reaches the OS. A wrapper around another
-    /// `WritableFile` must forward it.
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    /// Required, with no default (slice 014 review, L4), so that a wrapper
+    /// around another `WritableFile` that forgets to forward it fails to
+    /// compile instead of keeping the inner file's bytes in the process. A
+    /// file whose `append` already reaches the OS implements it as a no-op.
+    fn flush(&mut self) -> io::Result<()>;
     /// Hands every appended byte to the OS and makes it durable
     /// (`fdatasync`, or `F_FULLFSYNC` on macOS).
     fn sync(&mut self) -> io::Result<()>;
