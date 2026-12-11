@@ -7,18 +7,18 @@
 //! live snapshot, or `visible`), per user key, newest first:
 //! - every version above `oldest` is kept;
 //! - of the versions at or below `oldest`, the newest is kept (a tombstone
-//!   too) and the rest are dropped;
+//!   too) and the rest are dropped, tombstones among them;
 //! - a flush never drops the newest version at or below `oldest`, even a
 //!   tombstone (compaction's `bottom` drop does not apply to a flush).
 //!
-//! [`expected`] computes the rule over a memtable's versions.
+//! [`expected`] computes the rule over a memtable's versions. Every version
+//! is either required or must be absent.
 //!
-//! **Ambiguity, not settled here.** Requirement 1 says "the rest are
-//! dropped", which includes an older tombstone shadowed by a newer version
-//! at or below `oldest`. Acceptance 2 says "Tombstones are never dropped by
-//! a flush". The tests accept either for a shadowed tombstone: it is in
-//! [`Expected::optional`], which a table may hold or not. Every other
-//! version is either required or must be absent.
+//! **maintainer ruling (slice 022 red tests).** A tombstone shadowed by a
+//! newer version at or below `oldest` is dropped, as compaction drops it.
+//! Acceptance 2's "tombstones are never dropped by a flush" means only the
+//! newest version at or below `oldest`: a flush has no `bottom` exception.
+//! The tests are strict both ways.
 //!
 //! # The model
 //!
@@ -154,9 +154,6 @@ impl History {
 pub struct Expected {
     /// Versions the table must hold.
     pub required: Vec<V>,
-    /// Versions it may hold or not: shadowed tombstones (see the module
-    /// docs).
-    pub optional: Vec<V>,
     /// Versions it must not hold.
     pub dropped: Vec<V>,
 }
@@ -176,9 +173,8 @@ pub fn expected(versions: &[V], oldest: Seq) -> Expected {
         } else if !seen_old {
             seen_old = true;
             e.required.push(v.clone());
-        } else if v.value.is_none() {
-            e.optional.push(v.clone());
         } else {
+            // Shadowed for every reader, a tombstone too (the ruling).
             e.dropped.push(v.clone());
         }
     }
@@ -223,7 +219,7 @@ pub fn table_against_rule(actual: &[V], versions: &[V], oldest: Seq) -> Result<u
                 v.seq,
                 kind_name(v)
             ));
-        } else if !e.required.contains(v) && !e.optional.contains(v) {
+        } else if !e.required.contains(v) {
             problems.push(format!(
                 "holds {}@{} ({}), not a version of this memtable",
                 show(&v.key),
@@ -240,7 +236,7 @@ pub fn table_against_rule(actual: &[V], versions: &[V], oldest: Seq) -> Result<u
          required, {} droppable, table holds {}; {} problems):",
         versions.len(),
         e.required.len(),
-        e.dropped.len() + e.optional.len(),
+        e.dropped.len(),
         actual.len(),
         problems.len()
     );

@@ -616,7 +616,7 @@ fn bounds_against_rule(actual: &[V], versions: &[V], lo: Seq, hi: Seq) -> Result
                 v.seq
             ));
         }
-        if !(loose.required.contains(v) || loose.optional.contains(v)) {
+        if !loose.required.contains(v) {
             return Err(format!(
                 "kept shadowed {}@{}, which a flush with oldest anywhere in {lo}..={hi} drops \
                  ({} versions, table holds {})",

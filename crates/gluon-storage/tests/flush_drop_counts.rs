@@ -10,8 +10,9 @@
 //! `Inline`, `Manual` and `Threads` mode; no compaction triggers (L0's
 //! trigger is far away), so the flushed table stays in L0 to be read.
 //!
-//! The rule's ambiguity on shadowed tombstones is in `flush_drop_util`:
-//! those tests accept either. Everything else is exact.
+//! Tombstones follow the maintainer's ruling (see `flush_drop_util`): a
+//! shadowed tombstone is dropped, the newest version at or below `oldest`
+//! is kept even if it is a tombstone. Every check is exact.
 //!
 //! Acceptance 4 note: under requirement 1 the version that carries a
 //! memtable's `last_seq` is always the newest version of its key, so it is
@@ -336,7 +337,8 @@ fn released_and_current_snapshots_hold_nothing_back() {
 
 /// A flush never drops a tombstone that is a key's newest version at or
 /// below `oldest`, nor one above it; the puts it shadows are dropped. A
-/// shadowed tombstone may go either way (see `flush_drop_util`).
+/// tombstone shadowed by a newer version at or below `oldest` is dropped
+/// (maintainer ruling): a flush has no `bottom` exception, and no other.
 #[test]
 fn tombstones_are_never_dropped_by_a_flush() {
     for mode in MODES {
@@ -370,28 +372,29 @@ fn tombstones_are_never_dropped_by_a_flush() {
                 .filter(|v| v.key == k(name) && v.kind() == kind)
                 .count()
         };
-        for name in [
-            "del-only",
-            "put-put-del",
-            "del-del",
-            "\u{ff}",
-            "put-snap-del",
-            "put-put-snap-del",
+        // Exact per key: (tombstones, values) the table holds.
+        for (name, tombstones, values) in [
+            // The newest version at or below `oldest` is a tombstone: kept.
+            ("del-only", 1, 0),
+            ("put-put-del", 1, 0),
+            ("\u{ff}", 1, 0),
+            // A tombstone above `oldest`, and the snapshot's put below it.
+            ("put-snap-del", 1, 1),
+            ("put-put-snap-del", 1, 1),
+            // Shadowed tombstones are dropped (the ruling): by a put, and
+            // by a newer tombstone.
+            ("del-put", 0, 1),
+            ("del-del", 1, 0),
         ] {
-            assert!(
-                has(name, Kind::Tombstone) >= 1,
-                "{ctx}: the newest tombstone of {name:?} was dropped: {entries:?}"
+            assert_eq!(
+                has(name, Kind::Tombstone),
+                tombstones,
+                "{ctx}: tombstones of {name:?} (the newest at or below oldest is kept, \
+                 a shadowed one is dropped)"
             );
+            assert_eq!(has(name, Kind::Value), values, "{ctx}: values of {name:?}");
         }
-        assert_eq!(has("put-put-del", Kind::Value), 0, "{ctx}: shadowed puts");
-        assert_eq!(has("\u{ff}", Kind::Value), 0, "{ctx}: shadowed put");
-        assert_eq!(has("put-snap-del", Kind::Value), 1, "{ctx}: snapshot's put");
-        assert_eq!(
-            has("put-put-snap-del", Kind::Value),
-            1,
-            "{ctx}: only the snapshot's put of put-put-snap-del"
-        );
-        assert_eq!(has("del-put", Kind::Value), 1, "{ctx}");
+        assert_eq!(entries.len(), 9, "{ctx}: entries");
         let keys: Vec<Vec<u8>> = [
             "del-only",
             "put-put-del",
