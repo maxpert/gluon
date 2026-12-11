@@ -106,6 +106,19 @@ pub(crate) fn cmp_internal_simd(a: &[u8], aseq: Seq, b: &[u8], bseq: Seq) -> Ord
     }
 }
 
+/// The inline prefix of a user key (slice 016, requirement 1): its first 8
+/// bytes read as a big-endian `u64`, zero-padded on the right when the key
+/// is shorter than 8 bytes.
+///
+/// Prefix order never contradicts user-key order: if `key_prefix(a) <
+/// key_prefix(b)` then `a < b`. Equal prefixes decide nothing (`b"ab"` and
+/// `b"ab\0"` share one), so the comparator falls back to the key length or
+/// the full key on a tie.
+pub fn key_prefix(key: &[u8]) -> u64 {
+    let _ = key;
+    todo!("slice 016: key_prefix")
+}
+
 /// Owned map key: a user key and the version's sequence number, ordered by
 /// [`cmp_internal_simd`] (user key ascending, then seq descending).
 #[derive(Debug)]
@@ -131,6 +144,11 @@ impl InternalKey {
     /// The version's sequence number.
     pub fn seq(&self) -> Seq {
         self.seq
+    }
+
+    /// The inline prefix this key carries: [`key_prefix`] of its user key.
+    pub fn prefix(&self) -> u64 {
+        todo!("slice 016: InternalKey::prefix")
     }
 }
 
