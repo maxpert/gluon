@@ -8,8 +8,8 @@
 //!   the table's index. Table open (footer, filter, index) reads are
 //!   aligned too.
 //! - **Requirement 3.** A cache hit issues no OS read. The cache charges a
-//!   block the aligned buffer's size plus `ENTRY_OVERHEAD`, which is the
-//!   recorded read length plus `ENTRY_OVERHEAD`.
+//!   block its right-sized length plus `ENTRY_OVERHEAD` (amended by slice
+//!   021: the cache no longer holds the aligned read buffer).
 //! - **Requirement 5.** Results are those of the naive model (a
 //!   `BTreeMap`).
 //!
@@ -434,11 +434,13 @@ fn db_miss_is_one_aligned_read_hit_is_none_and_charge_is_aligned_size() {
                 "{ctx}: a cache hit issued OS reads: {recs:?}"
             );
         }
-        let one = bl[first].aligned(au).1;
-        assert_eq!(
-            db.cache_usage(),
-            one + ENTRY_OVERHEAD,
-            "{ctx}: one cached block is not charged its aligned buffer ({one} B) plus ENTRY_OVERHEAD"
+        // Slice 021 amended this: the cache holds the block right-sized
+        // (its payload, or the framed block), not the aligned read buffer.
+        let one = bl[first].len;
+        let u = db.cache_usage();
+        assert!(
+            (one + ENTRY_OVERHEAD..=one + TRAILER + ENTRY_OVERHEAD).contains(&u),
+            "{ctx}: one cached block is charged {u}, not its right-sized payload ({one} B, +{TRAILER} B trailer at most) plus ENTRY_OVERHEAD"
         );
 
         // Cold scan: one exact read per block not yet cached, in order.
@@ -452,11 +454,12 @@ fn db_miss_is_one_aligned_read_hit_is_none_and_charge_is_aligned_size() {
             .map(|(_, b)| b.aligned(au))
             .collect();
         assert_eq!(shape(&recs, a, &ctx), want_reads, "{ctx}: cold scan reads");
-        let total: u64 = bl.iter().map(|b| b.aligned(au).1 + ENTRY_OVERHEAD).sum();
-        assert_eq!(
-            db.cache_usage(),
-            total,
-            "{ctx}: usage is not the blocks' aligned sizes plus ENTRY_OVERHEAD each"
+        let total = db.cache_usage();
+        let lo: u64 = bl.iter().map(|b| b.len + ENTRY_OVERHEAD).sum();
+        let hi: u64 = bl.iter().map(|b| b.len + TRAILER + ENTRY_OVERHEAD).sum();
+        assert!(
+            (lo..=hi).contains(&total),
+            "{ctx}: usage {total} is not the blocks' right-sized lengths plus ENTRY_OVERHEAD each ({lo}..={hi})"
         );
 
         // Warm scan and gets: no OS read at all, usage unchanged.

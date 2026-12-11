@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gluon_simd::Kernels;
+use gluon_sys::AlignedBuf;
 
 use crate::block::{
     BLOCK_MAX_ENTRIES, BlockBuilder, BlockLayout, BlockReader, DEFAULT_BLOCK_BYTES, Entry,
@@ -333,9 +334,16 @@ pub(crate) struct BlockHandle {
 /// This is what the block cache holds (slice 012), so a hit is searched
 /// with no checksum and no re-parse.
 ///
-/// `buf` exposes the payload. Its storage is the buffer the block was read
-/// into: on an uncached `StdFs`, the aligned buffer of the aligned read,
-/// which is kept rather than copied out of (slice 015, requirement 3).
+/// `buf` exposes the payload. Its storage is, as read, the buffer the block
+/// was read into: on an uncached `StdFs`, the aligned buffer of the aligned
+/// read, which is not copied out of on a read that does not fill the cache
+/// (slice 015, requirement 3).
+///
+/// A block entering the cache is right-sized first (slice 021,
+/// [`DataBlock::right_sized`]): if its buffer is larger than the framed
+/// block, the payload is copied once into a buffer of exactly its length
+/// and the read buffer is dropped, so the cache never holds the aligned
+/// range around a block.
 #[derive(Debug)]
 pub(crate) struct DataBlock {
     buf: BlockBuf,
@@ -348,14 +356,47 @@ impl DataBlock {
     }
 
     /// The bytes the block cache charges for this block besides
-    /// `cache::ENTRY_OVERHEAD`: the whole buffer the block was read into
-    /// (slice 015). That is the framed block, payload plus the 16-byte
-    /// trailer, on a file system that reads into a buffer of exactly the
-    /// size asked for, and the aligned range `[floor(off, A), ceil(off +
-    /// framed, A))` on an uncached `StdFs`. Cached blocks are always read
-    /// into fresh buffers, never a reused, larger one (review 1, L2).
+    /// `cache::ENTRY_OVERHEAD`: the whole buffer that holds it, so the
+    /// charge is the memory held. For a cached block (always right-sized,
+    /// slice 021) that is the framed block, payload plus the 16-byte
+    /// trailer, when it was read into a buffer of exactly that size
+    /// (`SimFs`, the default `read_block`, a cached `StdFs`), and the
+    /// payload alone when it was copied out of a larger buffer (an
+    /// uncached `StdFs`'s aligned read). Cached blocks are always read into
+    /// fresh buffers, never a reused, larger one (review 1, L2).
     fn cache_len(&self) -> u64 {
         self.buf.alloc_len() as u64
+    }
+
+    /// This block in a buffer of its own size, for the cache (slice 021,
+    /// requirement 1). A buffer no larger than the framed block (payload
+    /// plus trailer) is kept as is, with no copy and no allocation
+    /// (requirement 3). A larger one, such as the aligned range of an
+    /// uncached read, has the payload copied once into a fresh buffer of
+    /// exactly the payload's length and is dropped. The verified layout
+    /// carries over: offsets in it are relative to the payload, which the
+    /// copy keeps byte for byte, so the copy is neither re-checksummed nor
+    /// re-parsed (requirement 4).
+    ///
+    /// If the copy's allocation fails the block is returned as read: its
+    /// charge is still the memory it holds.
+    fn right_sized(self) -> DataBlock {
+        let len = self.buf.len();
+        if self.buf.alloc_len() <= len.saturating_add(TRAILER_LEN) {
+            return self;
+        }
+        let Ok(mut copy) = AlignedBuf::zeroed(len, 1) else {
+            return self;
+        };
+        copy.copy_from_slice(&self.buf);
+        match BlockBuf::new(copy, 0, len) {
+            Ok(buf) => DataBlock {
+                buf,
+                layout: self.layout,
+            },
+            // Not reached: `copy` is exactly `len` bytes.
+            Err(_) => self,
+        }
     }
 }
 
@@ -574,7 +615,8 @@ impl Table {
 
     /// Step 2, into `spare` if the file can reuse it (iterators pass the
     /// last block's buffer). One `ReadableFile::read_block` call: the
-    /// block stays in the buffer the file read it into (slice 015).
+    /// block stays in the buffer the file read it into (slice 015); only
+    /// [`Table::fill`] copies it, when it enters the cache (slice 021).
     fn read_block_with(&self, h: BlockHandle, spare: Option<BlockBuf>) -> Result<DataBlock> {
         let framed = h.len as usize + TRAILER_LEN;
         let mut buf = self.file.read_block(h.offset, framed, spare)?;
@@ -596,11 +638,18 @@ impl Table {
         self.cache.as_ref()?.get(self.number, h.offset)
     }
 
-    /// Caches `block`, the verified block at `h`.
-    fn fill(&self, h: BlockHandle, block: &Arc<DataBlock>) {
-        if let Some(c) = &self.cache {
-            c.insert(self.number, h.offset, Arc::clone(block), block.cache_len());
-        }
+    /// Caches `block`, the verified block at `h`, right-sized first
+    /// (slice 021), and returns it as cached: the caller uses the same
+    /// `Arc`, so a fill allocates one `Arc` and, for an oversized read
+    /// buffer, one copy. With no cache it only wraps `block`: nothing is
+    /// copied.
+    fn fill(&self, h: BlockHandle, block: DataBlock) -> Arc<DataBlock> {
+        let Some(c) = &self.cache else {
+            return Arc::new(block);
+        };
+        let b = Arc::new(block.right_sized());
+        c.insert(self.number, h.offset, Arc::clone(&b), b.cache_len());
+        b
     }
 
     /// Step 2 through the block cache (slice 012, requirement 4): probe the
@@ -610,11 +659,8 @@ impl Table {
         if let Some(b) = self.cached(h) {
             return Ok(b);
         }
-        let b = Arc::new(self.read_block(h)?);
-        if fill {
-            self.fill(h, &b);
-        }
-        Ok(b)
+        let b = self.read_block(h)?;
+        Ok(if fill { self.fill(h, b) } else { Arc::new(b) })
     }
 
     /// Step 3: the newest version of `key` in `block` with `seq <= snapshot`.
@@ -878,11 +924,8 @@ impl TableIter {
             self.spare.take()
         };
         let t = &self.table;
-        let b = Arc::new(t.read_block_with(h, spare)?);
-        if self.fill {
-            t.fill(h, &b);
-        }
-        Ok(b)
+        let b = t.read_block_with(h, spare)?;
+        Ok(if self.fill { t.fill(h, b) } else { Arc::new(b) })
     }
 
     /// Positions the iterator so that the next step reaches the first
@@ -1029,6 +1072,35 @@ pub mod testing {
         DEFAULT_MILLIBITS_PER_KEY, FilterReader, SALT, build_filter, filter_blocks,
     };
     pub use crate::iter::{ScanSource, scan_sources};
+
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::BlockCache;
+    use crate::error::Result;
+    use crate::fs::Fs;
+
+    /// Opens a table with a block cache of its own, of `capacity` bytes
+    /// (slice 021 review): what `Db` does with its shared cache.
+    pub fn open_with_cache(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        number: u64,
+        capacity: u64,
+    ) -> Result<Arc<Table>> {
+        Table::open_cached(fs, path, number, Some(Arc::new(BlockCache::new(capacity))))
+    }
+
+    /// An iterator that probes the table's cache and fills it only if
+    /// `fill`: flush and compaction iterate with `fill = false`.
+    pub fn iter_with(table: &Arc<Table>, fill: bool) -> TableIter {
+        table.iter_with(fill)
+    }
+
+    /// The charge of the table's own cache; 0 without one.
+    pub fn cache_usage(table: &Table) -> u64 {
+        table.cache.as_ref().map_or(0, |c| c.usage())
+    }
 }
 
 #[cfg(test)]

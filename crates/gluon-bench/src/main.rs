@@ -256,6 +256,9 @@ struct Store {
     settings: Vec<(String, String)>,
     /// `uncached` or `buffered`: the record's `io_mode`.
     io_mode: &'static str,
+    /// The I/O alignment detected on the store directory's file system,
+    /// `(offset, memory)`; `None` if detection failed.
+    io_alignment: Option<(u64, u64)>,
     /// `--settle compact` was given.
     settle: bool,
     /// Gluon only: the `Db`, closed by [`Store::close`].
@@ -451,6 +454,15 @@ fn variant_name(sel: &EngineSel) -> String {
     }
 }
 
+/// The I/O alignment `StdFs::io_alignment` detects for the file system of
+/// `dir`, the store's directory: `(offset, memory)`. Gluon's `--uncached`
+/// reads use it; RocksDB's direct I/O sits on the same file system.
+fn detected_alignment(dir: &Path) -> Option<(u64, u64)> {
+    StdFs::io_alignment(dir)
+        .ok()
+        .map(|a| (a.offset as u64, a.memory as u64))
+}
+
 fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, Failure> {
     if sel.rocksdb {
         return open_rocks(dir, opts, sel);
@@ -489,6 +501,7 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         cache: Box::new(move || gluon_cache_report(&reporter, capacity, &db_dir)),
         settings,
         io_mode: if sel.uncached { "uncached" } else { "buffered" },
+        io_alignment: detected_alignment(dir),
         settle: sel.settle,
         gluon_db: Some(handle),
         gluon_opts: Some((
@@ -598,6 +611,7 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
         cache: Box::new(move || reporter.cache_report()),
         settings,
         io_mode: if sel.uncached { "uncached" } else { "buffered" },
+        io_alignment: detected_alignment(dir),
         settle: sel.settle,
         gluon_db: None,
         gluon_opts: None,
@@ -784,6 +798,16 @@ struct MetaLine {
     max_imms: u64,
     #[serde(default)]
     l0_stop_trigger: u64,
+    /// The I/O alignment detected on the store directory's file system
+    /// (`StdFs::io_alignment`, slice 021 review): file offsets and lengths
+    /// of an uncached read are multiples of `io_align_offset`, its buffer
+    /// address of `io_align_memory`. What Gluon's `--uncached` reads use,
+    /// recorded for every run; `None` if detection failed, and on older
+    /// lines.
+    #[serde(default)]
+    io_align_offset: Option<u64>,
+    #[serde(default)]
+    io_align_memory: Option<u64>,
 }
 
 impl MetaLine {
@@ -829,6 +853,8 @@ impl MetaLine {
             gluon_background: String::new(),
             max_imms: 0,
             l0_stop_trigger: 0,
+            io_align_offset: None,
+            io_align_memory: None,
         }
     }
 
@@ -836,6 +862,8 @@ impl MetaLine {
     fn with_store(mut self, store: &Store, opened: &Opened) -> MetaLine {
         self.engine.clone_from(&store.name);
         self.io_mode = store.io_mode.to_string();
+        self.io_align_offset = store.io_alignment.map(|a| a.0);
+        self.io_align_memory = store.io_alignment.map(|a| a.1);
         self.rss_before_open = opened.rss_before;
         self.rss_after_open = opened.rss_after;
         self.open_ns = opened.open_ns;
