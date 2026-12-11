@@ -25,6 +25,11 @@
 //! arguments are on `Db::pin`, `Db::install`, `Db::write` and
 //! [`Db::snapshot`].
 //!
+//! Data blocks are read through one block cache shared by every table
+//! (slice 012, `cache.rs`), which takes per-shard locks only, never a
+//! global one. Point reads and user scans fill it; flush and compaction
+//! only probe it, and a probe allocates nothing under a shard lock.
+//!
 //! # Durability orderings
 //!
 //! - Write: the WAL append, and its sync if asked, come before the memtable
@@ -52,6 +57,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use arc_swap::{ArcSwap, Guard};
 
 use crate::batch::{BatchIter, BatchOp, WriteBatch};
+use crate::cache::BlockCache;
 use crate::compaction::{self, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
 use crate::fs::Fs;
@@ -59,7 +65,7 @@ use crate::iter::{self, Source};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::Memtable;
-use crate::table::{self, BlockHandle, Table, TableBuilder, TableOptions, table_path};
+use crate::table::{self, BlockHandle, SharedCache, Table, TableBuilder, TableOptions, table_path};
 use crate::wal::{self, WalWriter};
 
 const CURRENT: &str = "CURRENT";
@@ -372,6 +378,9 @@ pub struct Db {
     /// loaded with `Acquire`.
     visible: AtomicU64,
     snapshots: Arc<Snapshots>,
+    /// The block cache every table shares (slice 012); `None` when
+    /// `block_cache_bytes` is 0.
+    cache: Option<SharedCache>,
 }
 
 impl fmt::Debug for Db {
@@ -563,7 +572,10 @@ impl Db {
         };
         check_version(&state.levels)?;
 
-        // 3. Every table of the version.
+        // 3. Every table of the version, sharing one block cache. Opening
+        //    reads no data block, so the cache starts empty.
+        let cache: Option<SharedCache> =
+            (opts.block_cache_bytes > 0).then(|| Arc::new(BlockCache::new(opts.block_cache_bytes)));
         let mut version = Version::default();
         for (l, metas) in state.levels.iter().enumerate() {
             if l >= MAX_LEVELS && !metas.is_empty() {
@@ -575,7 +587,7 @@ impl Db {
             let mut level = Vec::with_capacity(metas.len());
             for m in metas {
                 let path = table_path(&dir, m.number);
-                let table = Table::open(&fs, &path, m.number)
+                let table = Table::open_cached(&fs, &path, m.number, cache.clone())
                     .map_err(|e| missing_is_corruption(e, &path))?;
                 level.push(Arc::new(TableHandle {
                     meta: m.clone(),
@@ -727,6 +739,7 @@ impl Db {
             current: ArcSwap::from_pointee(sv),
             visible: AtomicU64::new(last_seq),
             snapshots: Arc::new(Snapshots::default()),
+            cache,
         })
     }
 
@@ -993,7 +1006,7 @@ impl Db {
         }
         let meta = manifest_meta(b.finish()?);
         self.fs.sync_dir(&self.dir)?;
-        let table = Table::open(&self.fs, &path, n)?;
+        let table = Table::open_cached(&self.fs, &path, n, self.cache.clone())?;
         Ok(Arc::new(TableHandle { meta, table }))
     }
 
@@ -1071,7 +1084,7 @@ impl Db {
         let mut handles = Vec::with_capacity(outputs.len());
         for m in outputs {
             let path = table_path(&self.dir, m.number);
-            let table = Table::open(&self.fs, &path, m.number)?;
+            let table = Table::open_cached(&self.fs, &path, m.number, self.cache.clone())?;
             handles.push(Arc::new(TableHandle {
                 meta: manifest_meta(m),
                 table,
@@ -1142,7 +1155,7 @@ impl Db {
     /// The block cache's total charge in bytes (slice 012): what the memory
     /// budget will charge for it. 0 when `block_cache_bytes` is 0.
     pub fn cache_usage(&self) -> u64 {
-        todo!("slice 012: Db::cache_usage")
+        self.cache.as_ref().map_or(0, |c| c.usage())
     }
 
     /// The newest visible value of `key`.
@@ -1236,13 +1249,15 @@ fn sources(sv: &SuperVersion) -> Vec<Source> {
         .map(Source::mem)
         .collect();
     let mut levels = sv.version.levels.iter();
+    // User scans fill the block cache (slice 012 ruling, as RocksDB's
+    // `ReadOptions::fill_cache` defaults to true for iterators).
     if let Some(l0) = levels.next() {
-        out.extend(l0.iter().map(|t| Source::Table(t.table.iter())));
+        out.extend(l0.iter().map(|t| Source::Table(t.table.iter_with(true))));
     }
     out.extend(
         levels
             .filter(|l| !l.is_empty())
-            .map(|l| Source::level(l.clone())),
+            .map(|l| Source::level(l.clone(), true)),
     );
     out
 }
@@ -1339,7 +1354,8 @@ fn probe_table(
         .collect();
     probes.sort_by_key(|&(h, i)| (h.index, i));
     for group in probes.chunk_by(|a, b| a.0.index == b.0.index) {
-        let block = table.read_block(group[0].0)?;
+        // Through the block cache; a point read fills it.
+        let block = table.block(group[0].0, true)?;
         for &(_, i) in group {
             if let Some((_, kind, value)) =
                 table.search_block(&block, keys[i], hashes[i], snapshot)?

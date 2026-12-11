@@ -191,13 +191,17 @@ pub(crate) struct Job<'a> {
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
 pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &mut u64) -> Result<Vec<TableMeta>> {
+    // The inputs probe the block cache but do not fill it (slice 012): a
+    // compaction reads each block once, and its inputs are about to be
+    // deleted. A probe only takes a shard's read lock and allocates
+    // nothing, so the writer never allocates under a cache lock.
     let mut sources: Vec<Source> = pick
         .upper
         .iter()
-        .map(|t| Source::Table(t.table.iter()))
+        .map(|t| Source::Table(t.table.iter_with(false)))
         .collect();
     if !pick.lower.is_empty() {
-        sources.push(Source::level(pick.lower.clone()));
+        sources.push(Source::level(pick.lower.clone(), false));
     }
     let mut it = MergingIter::new(sources, None)?;
 
