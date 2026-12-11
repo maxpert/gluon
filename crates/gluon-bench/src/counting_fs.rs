@@ -6,6 +6,9 @@
 //!   `nonce`; behaviour and bytes are the inner file system's.
 //! - One **read op** per successful `ReadableFile::read_exact_at` call,
 //!   whatever its length (zero included); **read bytes** add `buf.len()`.
+//!   Likewise one read op of `len` bytes per successful
+//!   `ReadableFile::read_block`, which is forwarded as is, so the inner
+//!   file's aligned block buffers reach the engine uncopied (slice 015).
 //!   `Fs::read_all` is one read op of the file's length.
 //! - One **write op** per successful `WritableFile::append` call, whatever
 //!   its length; **write bytes** add `data.len()`.
@@ -22,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gluon_storage::fs::{Fs, ReadableFile, WritableFile};
+use gluon_storage::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
 
 thread_local! {
     /// Read ops and bytes done by this thread through any [`CountingFs`].
@@ -127,18 +130,30 @@ struct CountingReader {
     counters: Arc<Counters>,
 }
 
-impl ReadableFile for CountingReader {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.inner.read_exact_at(offset, buf)?;
+impl CountingReader {
+    /// Counts one successful read of `len` bytes.
+    fn count(&self, len: usize) {
         THREAD_READS.with(|c| {
             let (o, b) = c.get();
-            c.set((o + 1, b + buf.len() as u64));
+            c.set((o + 1, b + len as u64));
         });
         self.counters.read_ops.fetch_add(1, Ordering::Relaxed);
         self.counters
             .read_bytes
-            .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            .fetch_add(len as u64, Ordering::Relaxed);
+    }
+}
+
+impl ReadableFile for CountingReader {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact_at(offset, buf)?;
+        self.count(buf.len());
         Ok(())
+    }
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        let b = self.inner.read_block(offset, len, spare)?;
+        self.count(len);
+        Ok(b)
     }
     fn len(&self) -> u64 {
         self.inner.len()

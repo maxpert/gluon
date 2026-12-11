@@ -33,7 +33,7 @@ use crate::cache::BlockCache;
 use crate::coding::{Reader, SEED_FILE, get_u32, get_u64, put_varint, xxh3, xxh3_parts};
 use crate::error::{Error, Result};
 use crate::filter::{DEFAULT_MILLIBITS_PER_KEY, FilterReader, build_filter};
-use crate::fs::{Fs, ReadableFile, WritableFile};
+use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, MAX_VALUE_LEN, Seq, cmp_internal, key_hash};
 
 const MAGIC: &[u8; 8] = b"GLUONTBL";
@@ -330,9 +330,13 @@ pub(crate) struct BlockHandle {
 /// A data block read by handle: verified against its trailer and parsed.
 /// This is what the block cache holds (slice 012), so a hit is searched
 /// with no checksum and no re-parse.
+///
+/// `buf` exposes the payload. Its storage is the buffer the block was read
+/// into: on an uncached `StdFs`, the aligned buffer of the aligned read,
+/// which is kept rather than copied out of (slice 015, requirement 3).
 #[derive(Debug)]
 pub(crate) struct DataBlock {
-    buf: Vec<u8>,
+    buf: BlockBuf,
     layout: BlockLayout,
 }
 
@@ -342,12 +346,14 @@ impl DataBlock {
     }
 
     /// The bytes the block cache charges for this block besides
-    /// `cache::ENTRY_OVERHEAD`: the framed block, payload plus the 16-byte
-    /// trailer, which is what its buffer was sized to when it was read.
-    /// Not the buffer's capacity, which a reused buffer could inflate
-    /// (review 1, L2); cached blocks are read into fresh buffers anyway.
+    /// `cache::ENTRY_OVERHEAD`: the whole buffer the block was read into
+    /// (slice 015). That is the framed block, payload plus the 16-byte
+    /// trailer, on a file system that reads into a buffer of exactly the
+    /// size asked for, and the aligned range `[floor(off, A), ceil(off +
+    /// framed, A))` on an uncached `StdFs`. Cached blocks are always read
+    /// into fresh buffers, never a reused, larger one (review 1, L2).
     fn cache_len(&self) -> u64 {
-        (self.buf.len() + TRAILER_LEN) as u64
+        self.buf.alloc_len() as u64
     }
 }
 
@@ -518,22 +524,22 @@ impl Table {
         self.block_handle(i)
     }
 
-    /// Step 2, into a caller's buffer (reused across blocks by iterators).
-    pub(crate) fn read_block_into(&self, h: BlockHandle, buf: &mut Vec<u8>) -> Result<BlockLayout> {
-        buf.clear();
-        buf.resize(h.len as usize + TRAILER_LEN, 0);
-        self.file.read_exact_at(h.offset, buf)?;
-        let plen = check_trailer(buf, BLOCK_DATA)?;
+    /// Step 2, into `spare` if the file can reuse it (iterators pass the
+    /// last block's buffer). One `ReadableFile::read_block` call: the
+    /// block stays in the buffer the file read it into (slice 015).
+    fn read_block_with(&self, h: BlockHandle, spare: Option<BlockBuf>) -> Result<DataBlock> {
+        let framed = h.len as usize + TRAILER_LEN;
+        let mut buf = self.file.read_block(h.offset, framed, spare)?;
+        let plen = check_trailer(&buf, BLOCK_DATA)?;
         buf.truncate(plen);
-        BlockLayout::parse(buf)
+        let layout = BlockLayout::parse(&buf)?;
+        Ok(DataBlock { buf, layout })
     }
 
     /// Step 2: reads, verifies and parses the data block at `h`. Bypasses
     /// the cache.
     pub(crate) fn read_block(&self, h: BlockHandle) -> Result<DataBlock> {
-        let mut buf = Vec::new();
-        let layout = self.read_block_into(h, &mut buf)?;
-        Ok(DataBlock { buf, layout })
+        self.read_block_with(h, None)
     }
 
     /// The cached block at `h`, if the store has a cache and it holds the
@@ -617,7 +623,7 @@ impl Table {
             fill,
             next_block: 0,
             cur: None,
-            spare: Vec::new(),
+            spare: None,
             pos: 0,
         }
     }
@@ -689,7 +695,7 @@ pub struct TableIter {
     cur: Option<Arc<DataBlock>>,
     /// A buffer to read the next missed block into: the last block's, when
     /// nothing else (no cache) held it.
-    spare: Vec<u8>,
+    spare: Option<BlockBuf>,
     /// Next entry of the current block.
     pos: usize,
 }
@@ -711,7 +717,7 @@ impl TableIter {
             && !self.fills()
             && let Ok(b) = Arc::try_unwrap(b)
         {
-            self.spare = b.buf;
+            self.spare = Some(b.buf);
         }
     }
 
@@ -720,14 +726,13 @@ impl TableIter {
         if let Some(b) = self.table.cached(h) {
             return Ok(b);
         }
-        let mut buf = if self.fills() {
-            Vec::new()
+        let spare = if self.fills() {
+            None
         } else {
-            std::mem::take(&mut self.spare)
+            self.spare.take()
         };
         let t = &self.table;
-        let layout = t.read_block_into(h, &mut buf)?;
-        let b = Arc::new(DataBlock { buf, layout });
+        let b = Arc::new(t.read_block_with(h, spare)?);
         if self.fill {
             t.fill(h, &b);
         }
