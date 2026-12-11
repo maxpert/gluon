@@ -71,6 +71,9 @@ ENGINE SELECTION:
   --rocks-default-readahead keep RocksDB's default readahead (reference rows only);
                             otherwise max_auto_readahead_size = compaction_readahead_size = 0
   --rocks-jobs N            RocksDB background jobs (default: half the cores)
+  --settle none|compact     (none) compact both engines to a settled shape after the load
+                            flush (load) or before the warm-up (run); the meta line always
+                            records l0_files, l0_entries, files_per_level, entries_per_level
 OUTPUT:
   --out FILE   append JSON lines to FILE instead of printing them
 ";
@@ -214,6 +217,8 @@ struct Store {
     name: String,
     /// Flush to tables, and for RocksDB wait for compactions to settle.
     flush: Box<dyn Fn() -> Result<(), Failure>>,
+    /// The LSM shape now: files and entries per level.
+    shape: Box<dyn Fn() -> Shape>,
     /// The block cache's accounting now.
     cache: Box<dyn Fn() -> CacheReport>,
     /// The settings the engine runs with, as `(name, value)`: for RocksDB,
@@ -221,6 +226,8 @@ struct Store {
     settings: Vec<(String, String)>,
     /// `uncached` or `buffered`: the record's `io_mode`.
     io_mode: &'static str,
+    /// `--settle compact` was given.
+    settle: bool,
 }
 
 /// Which engine, and its own options.
@@ -233,6 +240,8 @@ struct EngineSel {
     rocks_cache: String,
     rocks_default_readahead: bool,
     rocks_jobs: Option<u64>,
+    /// `--settle compact`: compact to a settled shape.
+    settle: bool,
 }
 
 fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
@@ -258,11 +267,61 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         rocks_cache,
         rocks_default_readahead: a.take("rocks-default-readahead").is_some(),
         rocks_jobs: a.num("rocks-jobs")?,
+        settle: match a.take("settle").as_deref() {
+            None | Some("none") => false,
+            Some("compact") => true,
+            Some(v) => return Err(format!("--settle: unknown mode {v:?} (none or compact)")),
+        },
     };
     if !sel.rocksdb && (sel.rocks_default_readahead || sel.rocks_jobs.is_some()) {
         return Err("--rocks-* options need --engine rocksdb".to_string());
     }
     Ok(sel)
+}
+
+/// The LSM shape: tables and entries per level (index = level), as the
+/// engine's current version has them. Trailing empty levels are cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Shape {
+    files: Vec<u64>,
+    entries: Vec<u64>,
+}
+
+impl Shape {
+    fn from_levels(levels: impl IntoIterator<Item = (u64, u64)>) -> Shape {
+        let mut s = Shape::default();
+        for (f, e) in levels {
+            s.files.push(f);
+            s.entries.push(e);
+        }
+        while s.files.len() > 1 && s.files.last() == Some(&0) {
+            s.files.pop();
+            s.entries.pop();
+        }
+        if s.files.is_empty() {
+            s.files.push(0);
+            s.entries.push(0);
+        }
+        s
+    }
+}
+
+/// Gluon's shape, read from the manifest in `db_dir` with
+/// `manifest::recover` (every version change is a synced manifest edit, so
+/// the manifest is the current version). Plain `StdFs`: not counted.
+fn gluon_shape(db_dir: &Path) -> Shape {
+    let fs: Arc<dyn gluon_storage::fs::Fs> = Arc::new(StdFs);
+    match gluon_storage::manifest::recover(&fs, db_dir) {
+        Ok(v) => Shape::from_levels(
+            v.levels
+                .iter()
+                .map(|l| (l.len() as u64, l.iter().map(|t| t.entries).sum())),
+        ),
+        Err(e) => {
+            eprintln!("shape: manifest recover: {e}");
+            Shape::default()
+        }
+    }
 }
 
 /// What opening the store cost.
@@ -351,16 +410,26 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     );
     let flusher = Arc::clone(&db);
     let reporter = Arc::clone(&db);
+    let settle = sel.settle;
+    let shape_dir = db_dir.clone();
     let capacity = opts.block_cache_bytes;
     let settings = gluon_settings(&opts, sel);
     Ok(Store {
         engine: db,
         probe: Arc::new(io),
         name: variant_name(sel),
-        flush: Box::new(move || flusher.flush().map_err(|e| format!("flush: {e}"))),
+        flush: Box::new(move || {
+            flusher.flush().map_err(|e| format!("flush: {e}"))?;
+            if settle {
+                flusher.compact().map_err(|e| format!("compact: {e}"))?;
+            }
+            Ok(())
+        }),
+        shape: Box::new(move || gluon_shape(&shape_dir)),
         cache: Box::new(move || gluon_cache_report(&reporter, capacity, &db_dir)),
         settings,
         io_mode: if sel.uncached { "uncached" } else { "buffered" },
+        settle: sel.settle,
     })
 }
 
@@ -416,6 +485,8 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
     e.flush_and_settle().map_err(|e| format!("settle: {e}"))?;
     let flusher = Arc::clone(&e);
     let reporter = Arc::clone(&e);
+    let shaper = Arc::clone(&e);
+    let settle = sel.settle;
     let mut settings = Vec::new();
     for (section, keys) in ROCKS_SETTINGS {
         for key in *keys {
@@ -440,15 +511,26 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
         name: variant_name(sel),
         flush: Box::new(move || {
             let t = Instant::now();
-            flusher
-                .flush_and_settle()
-                .map_err(|e| format!("settle: {e}"))?;
+            if settle {
+                flusher.compact_and_settle()
+            } else {
+                flusher.flush_and_settle()
+            }
+            .map_err(|e| format!("settle: {e}"))?;
             eprintln!("rocksdb settled in {:.1} s", t.elapsed().as_secs_f64());
             Ok(())
+        }),
+        shape: Box::new(move || match shaper.level_shape() {
+            Ok(l) => Shape::from_levels(l),
+            Err(e) => {
+                eprintln!("shape: {e}");
+                Shape::default()
+            }
         }),
         cache: Box::new(move || reporter.cache_report()),
         settings,
         io_mode: if sel.uncached { "uncached" } else { "buffered" },
+        settle: sel.settle,
     })
 }
 
@@ -609,6 +691,18 @@ struct MetaLine {
     cache_after_warmup: Option<CacheReport>,
     #[serde(default)]
     cache: Option<CacheReport>,
+    /// Whether `--settle compact` ran (`none` or `compact`), and the LSM
+    /// shape when the line was written.
+    #[serde(default)]
+    settle: String,
+    #[serde(default)]
+    l0_files: u64,
+    #[serde(default)]
+    l0_entries: u64,
+    #[serde(default)]
+    files_per_level: Vec<u64>,
+    #[serde(default)]
+    entries_per_level: Vec<u64>,
     /// The engine's settings (RocksDB: read back from its `OPTIONS` file).
     #[serde(default)]
     settings: Vec<(String, String)>,
@@ -648,6 +742,11 @@ impl MetaLine {
             peak_phys_footprint_bytes: None,
             cache_after_warmup: None,
             cache: None,
+            settle: "none".to_string(),
+            l0_files: 0,
+            l0_entries: 0,
+            files_per_level: Vec::new(),
+            entries_per_level: Vec::new(),
             settings: Vec::new(),
         }
     }
@@ -664,6 +763,12 @@ impl MetaLine {
         self.peak_phys_footprint_bytes = process::peak_phys_footprint_bytes();
         self.cache = Some((store.cache)());
         self.settings.clone_from(&store.settings);
+        let shape = (store.shape)();
+        self.l0_files = shape.files.first().copied().unwrap_or(0);
+        self.l0_entries = shape.entries.first().copied().unwrap_or(0);
+        self.files_per_level = shape.files;
+        self.entries_per_level = shape.entries;
+        self.settle = if store.settle { "compact" } else { "none" }.to_string();
         self
     }
 
@@ -816,6 +921,9 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     a.finish()?;
 
     let (store, opened) = open_measured(&dir, opts, &sel)?;
+    if sel.settle {
+        (store.flush)()?;
+    }
     let (db, io) = (&*store.engine, &*store.probe);
     let dir_str = dir.display().to_string();
     let threaded = readers.is_some() || writers.is_some();
