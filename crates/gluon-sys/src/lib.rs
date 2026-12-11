@@ -23,6 +23,11 @@
 //!   copying ([`AlignedBuf::copy_from`]) or by reading into a [`ReadBuf`]
 //!   ([`AlignedBuf::for_read`]), which keeps every byte that was never
 //!   written out of reach of safe code.
+//! - [`SharedBuf`] (slice 024) is immutable bytes shared by a reference
+//!   count kept in the same allocation, after the bytes: what the block
+//!   cache holds for a data block. It can take over an [`AlignedBuf`] with
+//!   room for the count ([`SharedBuf::adopt`]), so a block read into a
+//!   buffer of exactly its framed length is cached with no copy.
 //! - [`pread`] is the positional read the uncached `StdFs` issues for its
 //!   table reads. [`record_preads`] records the calls the current thread
 //!   makes through it (offset, length and buffer address): that is how the
@@ -39,6 +44,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicUsize;
 
 // Other unix targets have no call here yet.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
@@ -657,6 +663,268 @@ impl Drop for ReadBuf {
         // hands the allocation over without running this. Freeing reads no
         // byte, so the uninitialised tail is never observed.
         unsafe { free_aligned(self.ptr, self.len, self.align) }
+    }
+}
+
+/// Alignment of a [`SharedBuf`]'s count.
+const COUNT_ALIGN: usize = std::mem::align_of::<AtomicUsize>();
+/// Size of a [`SharedBuf`]'s count.
+const COUNT_SIZE: usize = std::mem::size_of::<AtomicUsize>();
+
+/// Where a [`SharedBuf`] of `len` bytes keeps its count: `len` rounded up
+/// to the count's alignment. `None` on overflow.
+fn count_offset(len: usize) -> Option<usize> {
+    len.checked_next_multiple_of(COUNT_ALIGN)
+}
+
+/// Immutable bytes shared by a reference count that lives in the same
+/// allocation (slice 024): what the block cache holds for a data block.
+///
+/// The count sits right after the bytes, at the first offset at or past
+/// `len` that is aligned for an `AtomicUsize`, so one allocation holds
+/// both, and no reference to the bytes ever covers the count. Clones share
+/// the allocation, as with `Arc<[u8]>`; the last one dropped frees it. The
+/// bytes never change once made.
+///
+/// Two ways to make one:
+///
+/// - [`SharedBuf::adopt`] takes over an [`AlignedBuf`] that has room for
+///   the count past the bytes it is to expose. A table block read into a
+///   buffer of exactly its framed length has its 16-byte trailer there,
+///   no longer needed once checked, so the read buffer becomes the shared
+///   one with no copy and no allocation.
+/// - [`SharedBuf::copy_from`] copies bytes into a fresh allocation of
+///   `len` rounded up to the count's alignment, plus the count.
+///
+/// The handle is two words: the pointer, the length (a `u32`), and the
+/// two bytes that rebuild the allocation's layout to free it.
+pub struct SharedBuf {
+    /// The allocation's first byte; the bytes start there.
+    ptr: NonNull<u8>,
+    /// The bytes exposed.
+    len: u32,
+    /// The allocation's size minus `len`: at least the count's offset
+    /// past `len` plus its size.
+    tail: u8,
+    /// `log2` of the allocation's alignment.
+    align_log2: u8,
+}
+
+// SAFETY: a `SharedBuf` is an `Arc<[u8]>` in all but layout: the bytes are
+// never written after construction, so shared access from any thread is
+// safe, and the count is only touched atomically, with the
+// `Release`/`Acquire` pair before the free that `Arc` uses.
+unsafe impl Send for SharedBuf {}
+// SAFETY: as above; `&SharedBuf` allows reads of the bytes and atomic
+// operations on the count only.
+unsafe impl Sync for SharedBuf {}
+
+impl std::fmt::Debug for SharedBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedBuf")
+            .field("len", &self.len)
+            .field("alloc_len", &self.alloc_len())
+            .finish()
+    }
+}
+
+impl SharedBuf {
+    /// Takes over `buf`'s allocation and exposes its first `len` bytes,
+    /// with no copy and no allocation. The count goes in the bytes past
+    /// `len`, which must have room for it, aligned: `len` rounded up to the
+    /// count's alignment (8 on 64-bit targets), plus its size, at most
+    /// `buf.len()`. `buf` is handed back unchanged if there is no room,
+    /// its address is not aligned for the count, `len` does not fit a
+    /// `u32`, or `buf.len() - len` exceeds 255.
+    ///
+    /// The bytes past `len` are overwritten by the count and never exposed.
+    pub fn adopt(buf: AlignedBuf, len: usize) -> Result<SharedBuf, AlignedBuf> {
+        let Some(off) = count_offset(len) else {
+            return Err(buf);
+        };
+        let fits = off.checked_add(COUNT_SIZE).is_some_and(|e| e <= buf.len);
+        let aligned = buf.ptr.as_ptr().addr().is_multiple_of(COUNT_ALIGN);
+        let (Ok(len32), Ok(tail)) = (u32::try_from(len), u8::try_from(buf.len - len.min(buf.len)))
+        else {
+            return Err(buf);
+        };
+        if !fits || !aligned {
+            return Err(buf);
+        }
+        // `buf.len >= COUNT_SIZE > 0`, so `buf` owns a live allocation of
+        // `buf.len` bytes at `buf.align`; it moves to the `SharedBuf`, whose
+        // `Drop` frees it with that layout. `ManuallyDrop` keeps
+        // `AlignedBuf`'s `Drop` from freeing it too.
+        let buf = std::mem::ManuallyDrop::new(buf);
+        // SAFETY: `[off, off + COUNT_SIZE)` lies inside the allocation
+        // (`fits`) and is aligned for an `AtomicUsize` (the address and
+        // `off` are both multiples of `COUNT_ALIGN`). No reference covers
+        // it: `buf` was the allocation's only owner and is consumed, and
+        // the bytes the new value exposes end at `len <= off`. A raw write.
+        unsafe {
+            buf.ptr
+                .as_ptr()
+                .add(off)
+                .cast::<AtomicUsize>()
+                .write(AtomicUsize::new(1));
+        }
+        Ok(SharedBuf {
+            ptr: buf.ptr,
+            len: len32,
+            tail,
+            align_log2: buf.align.trailing_zeros() as u8,
+        })
+    }
+
+    /// A copy of `src`, in a fresh allocation at a multiple of `align`
+    /// (raised to the count's alignment) of `src.len()` rounded up to the
+    /// count's alignment plus the count's size. The bytes are copied, never
+    /// zeroed first. Errors as [`AlignedBuf::zeroed`] (`InvalidInput` for
+    /// an `align` that is not a power of two or a size that does not fit),
+    /// and `InvalidInput` for a `src` longer than `u32::MAX` bytes.
+    pub fn copy_from(src: &[u8], align: usize) -> io::Result<SharedBuf> {
+        let len = src.len();
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("shared buffer of {len} B at alignment {align}"),
+            )
+        };
+        if !align.is_power_of_two() {
+            return Err(invalid());
+        }
+        let len32 = u32::try_from(len).map_err(|_| invalid())?;
+        let off = count_offset(len).ok_or_else(invalid)?;
+        let end = off.checked_add(COUNT_SIZE).ok_or_else(invalid)?;
+        // At most `COUNT_ALIGN - 1 + COUNT_SIZE` bytes.
+        let tail = u8::try_from(end - len).map_err(|_| invalid())?;
+        let align = align.max(COUNT_ALIGN);
+        // `end > 0`: a live allocation of `end` bytes at `align`, or an
+        // error.
+        let ptr = alloc_aligned(end, align, Fill::Uninit)?;
+        // SAFETY: `ptr` is a fresh allocation of `end >= len` writable
+        // bytes, which `src` cannot overlap; after the copy, `[0, len)` is
+        // initialised, which `Deref` relies on. `[off, off + COUNT_SIZE)`
+        // lies inside it and is aligned for an `AtomicUsize` (`ptr` is a
+        // multiple of `align >= COUNT_ALIGN`, `off` of `COUNT_ALIGN`); the
+        // count is written through a raw pointer. The bytes between `len`
+        // and `off` stay uninitialised and are never read.
+        unsafe {
+            if len > 0 {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr(), len);
+            }
+            ptr.as_ptr()
+                .add(off)
+                .cast::<AtomicUsize>()
+                .write(AtomicUsize::new(1));
+        }
+        Ok(SharedBuf {
+            ptr,
+            len: len32,
+            tail,
+            align_log2: align.trailing_zeros() as u8,
+        })
+    }
+
+    /// The number of bytes exposed.
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Whether no bytes are exposed.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The size of the whole allocation, the count included: the memory
+    /// every clone of this value shares.
+    pub fn alloc_len(&self) -> usize {
+        self.len as usize + usize::from(self.tail)
+    }
+
+    /// The allocation's alignment.
+    pub fn align(&self) -> usize {
+        1 << self.align_log2
+    }
+
+    /// The address of the first byte.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// How many values share the allocation, for tests. Another thread may
+    /// change it at any time.
+    pub fn ref_count(this: &SharedBuf) -> usize {
+        this.count().load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether `a` and `b` share one allocation.
+    pub fn ptr_eq(a: &SharedBuf, b: &SharedBuf) -> bool {
+        a.ptr == b.ptr
+    }
+
+    fn count(&self) -> &AtomicUsize {
+        // `len` rounded up: at most `alloc_len() - COUNT_SIZE`, as both
+        // constructors checked, so it neither overflows nor leaves the
+        // allocation.
+        let off = (self.len as usize).next_multiple_of(COUNT_ALIGN);
+        // SAFETY: `[off, off + COUNT_SIZE)` lies inside the allocation,
+        // which lives while `self` does, is aligned for an `AtomicUsize`,
+        // and was initialised with one by the constructor. It is only ever
+        // accessed atomically, through references like this one; no `&[u8]`
+        // covers it (`Deref` stops at `len <= off`).
+        unsafe { &*self.ptr.as_ptr().add(off).cast::<AtomicUsize>() }
+    }
+}
+
+impl Clone for SharedBuf {
+    fn clone(&self) -> SharedBuf {
+        // Relaxed, as `Arc::clone`: a new reference is made from an
+        // existing one, which keeps the allocation alive meanwhile.
+        let old = self
+            .count()
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if old > isize::MAX as usize {
+            // As `Arc`: a count this high means leaked clones; wrapping
+            // would free the allocation while it is still in use.
+            std::process::abort();
+        }
+        SharedBuf {
+            ptr: self.ptr,
+            len: self.len,
+            tail: self.tail,
+            align_log2: self.align_log2,
+        }
+    }
+}
+
+impl Drop for SharedBuf {
+    fn drop(&mut self) {
+        use std::sync::atomic::{Ordering, fence};
+        if self.count().fetch_sub(1, Ordering::Release) != 1 {
+            return;
+        }
+        // As `Arc`'s drop: every other clone's use of the bytes happens
+        // before the free.
+        fence(Ordering::Acquire);
+        // SAFETY: this was the last reference, so nothing uses the
+        // allocation any more. `ptr` came from `alloc_aligned(alloc_len(),
+        // align(), _)`, directly (`copy_from`) or through the `AlignedBuf`
+        // that `adopt` took over (whose `len` is `alloc_len()` and whose
+        // `align` is `align()`), and this is its only free.
+        unsafe { free_aligned(self.ptr, self.alloc_len(), self.align()) }
+    }
+}
+
+impl Deref for SharedBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `[0, len)` lies inside the allocation (`len <
+        // alloc_len()`), which lives while `self` does. Every byte of it is
+        // initialised (an `AlignedBuf`'s bytes all are; `copy_from` copied
+        // them) and is never written again: the count lies at or past
+        // `len`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
     }
 }
 

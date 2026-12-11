@@ -227,6 +227,39 @@ impl Kernels {
     }
 }
 
+/// Hints the CPU to bring the cache line holding `ptr` into the L1 data
+/// cache for a read (slice 024): `prfm pldl1keep` on aarch64,
+/// `_mm_prefetch` with `_MM_HINT_T0` on x86-64, nothing elsewhere.
+///
+/// Safe for any pointer value, null, dangling, unaligned or unmapped
+/// included: a prefetch never faults, never reads into Rust-visible state
+/// and never changes memory. It is a hint only; no result may depend on it.
+#[inline(always)]
+pub fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: `prfm` is a hint. The architecture defines it never to
+    // fault, whatever the address (null, unmapped and unaligned included),
+    // and never to write memory or change a register or flag. The `asm!`
+    // block only passes `ptr` in a register; `readonly` and `nostack`
+    // describe it exactly.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `prefetcht0` is a hint. It never faults, whatever the address
+    // (null, unmapped and unaligned included), and never writes memory.
+    // SSE, which `_mm_prefetch` needs, is part of the x86-64 baseline.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(any(miri, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    let _ = ptr;
+}
+
 /// The process-wide kernel table, chosen on first use.
 ///
 /// # Panics
