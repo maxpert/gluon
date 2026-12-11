@@ -495,9 +495,39 @@ impl Fs for StdFs {
     /// deleted. The lock belongs to the open file description, so a second
     /// lock from this process conflicts as one from another process does. A
     /// held lock is an [`io::ErrorKind::WouldBlock`] error. The guard keeps
-    /// the file open; closing it on drop releases the lock, and the OS
-    /// releases it when the process dies.
+    /// the file open; on drop it unlocks the file explicitly (a spawned
+    /// child may still hold a copy of the descriptor, see `StdLock`) and
+    /// closes it, and the OS releases it when the process dies.
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        Ok(Box::new(StdLock::acquire(path)?))
+    }
+}
+
+/// A lock held by [`StdFs::lock`]: the locked file, open. Dropping it
+/// unlocks the file, then closes it.
+///
+/// The explicit unlock matters: the `flock` lock belongs to the open file
+/// description, and closing our descriptor releases it only if it was the
+/// last one. A child process spawned by any thread of this process holds a
+/// copy of every descriptor from `fork`/`clone` until its `exec` closes the
+/// close-on-exec ones (with glibc's `posix_spawn` only the spawning thread
+/// waits for that), so a close alone could leave the store locked after
+/// `Db::close` returned. `flock(LOCK_UN)` releases the lock of the
+/// description whatever other descriptors refer to it.
+#[derive(Debug)]
+struct StdLock {
+    file: File,
+}
+
+impl Drop for StdLock {
+    fn drop(&mut self) {
+        // An error leaves the lock to the close that follows, as before.
+        let _ = self.file.unlock();
+    }
+}
+
+impl StdLock {
+    fn acquire(path: &Path) -> io::Result<StdLock> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -505,7 +535,7 @@ impl Fs for StdFs {
             .truncate(false)
             .open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Box::new(StdLock { _file: file })),
+            Ok(()) => Ok(StdLock { file }),
             Err(TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("{} is locked by another holder", path.display()),
@@ -513,13 +543,6 @@ impl Fs for StdFs {
             Err(TryLockError::Error(e)) => Err(e),
         }
     }
-}
-
-/// A lock held by [`StdFs::lock`]: the locked file, open. Dropping it
-/// closes the file, which releases the lock.
-#[derive(Debug)]
-struct StdLock {
-    _file: File,
 }
 
 impl FileLock for StdLock {}
@@ -580,5 +603,56 @@ impl Fs for UncachedStdFs {
 
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         StdFs.lock(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh directory under the system temp dir, removed on drop.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            let p = std::env::temp_dir().join(format!(
+                "gluon-std-fs-{tag}-{}-{:016x}",
+                std::process::id(),
+                StdFs.nonce()
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Failure 2 of the Linux gate: `flock` locks belong to the open file
+    /// description, and a child process spawned by another thread holds a
+    /// copy of every descriptor from `fork` (or `clone`) until its `exec`
+    /// closes them. Dropping the guard while such a copy exists must still
+    /// release the lock, or `Db::close` returns with the store locked. A
+    /// `try_clone` (`dup`) of the guard's descriptor stands in for the
+    /// child's copy.
+    #[test]
+    fn dropping_the_guard_releases_the_lock_while_a_duplicate_descriptor_is_open() {
+        let d = Scratch::new("lock-dup");
+        let path = d.0.join("LOCK");
+        let held = StdLock::acquire(&path).unwrap();
+        let dup = held.file.try_clone().unwrap();
+        let busy = StdFs.lock(&path).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        let again = StdFs.lock(&path);
+        assert!(
+            again.is_ok(),
+            "lock after the guard dropped, a duplicate still open: {:?}",
+            again.err()
+        );
+        drop(dup);
     }
 }

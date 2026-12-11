@@ -707,7 +707,17 @@ impl Run {
              {log:?}",
             self.ctx()
         );
-        if let Some(removed) = pos(&|(k, p)| *k == "remove" && is_log(p)) {
+        // The flush's own WAL deletions come after its table's creation. In
+        // `Threads`, `flush()` returns before the worker deletes the
+        // previous flush's segments, so the log can start with those
+        // (legal: their edit was synced before that `flush()` returned);
+        // the flush claim keeps them before this flush's table. The hook's
+        // `armed` uses the same boundary. See `tests/flush_wal_tail.rs`.
+        let removed = log[created..]
+            .iter()
+            .position(|(k, p)| *k == "remove" && is_log(p))
+            .map(|i| i + created);
+        if let Some(removed) = removed {
             let edit_synced = log[edit..removed]
                 .iter()
                 .any(|(k, p)| *k == "sync" && is_manifest(p));
