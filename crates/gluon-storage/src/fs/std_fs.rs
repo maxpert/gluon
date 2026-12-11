@@ -11,12 +11,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Fs, ReadableFile, WritableFile};
 
+// RED STUB (slice 012): the uncached mode calls `gluon_sys`.
+use gluon_sys as _;
+
 /// Real files through `std::fs`. Writes are buffered in user space up to
 /// 1 MiB and flushed on [`WritableFile::sync`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdFs;
 
 const WRITE_BUFFER: usize = 1 << 20;
+
+impl StdFs {
+    /// Real files whose table reads and writes bypass the OS page cache
+    /// (slice 012): `F_NOCACHE` on macOS, `O_DIRECT` (or
+    /// `posix_fadvise(DONTNEED)` after each read) on Linux. Every byte read
+    /// or written is the same as through [`StdFs`].
+    ///
+    /// RED STUB (slice 012 red commit).
+    pub fn uncached() -> Arc<dyn Fs> {
+        todo!("slice 012: StdFs::uncached")
+    }
+}
 
 #[derive(Debug)]
 struct StdWritable {

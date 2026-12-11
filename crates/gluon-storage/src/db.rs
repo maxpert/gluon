@@ -95,6 +95,9 @@ pub struct Options {
     /// is also the default: one batch must not push a flushed table's index
     /// block past its `u32` length.
     pub max_batch_bytes: usize,
+    /// Capacity of the block cache shared by every table, in bytes
+    /// (slice 012). Default 8 MiB; 0 disables the cache.
+    pub block_cache_bytes: u64,
 }
 
 impl Default for Options {
@@ -109,6 +112,7 @@ impl Default for Options {
             level_multiplier: 10,
             sync_writes: false,
             max_batch_bytes: MAX_BATCH_BYTES,
+            block_cache_bytes: 8 << 20,
         }
     }
 }
@@ -1134,6 +1138,12 @@ impl Db {
 
     // -----------------------------------------------------------------------
     // Reads
+
+    /// The block cache's total charge in bytes (slice 012): what the memory
+    /// budget will charge for it. 0 when `block_cache_bytes` is 0.
+    pub fn cache_usage(&self) -> u64 {
+        todo!("slice 012: Db::cache_usage")
+    }
 
     /// The newest visible value of `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
