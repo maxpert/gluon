@@ -16,8 +16,11 @@
 
 use std::fmt::Debug;
 use std::io;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
+
+use gluon_sys::AlignedBuf;
 
 mod sim;
 mod std_fs;
@@ -26,12 +29,37 @@ pub use sim::{CrashKind, SimFs, SimRng};
 pub use std_fs::StdFs;
 
 /// A file being written sequentially.
+///
+/// A byte appended to it is in one of three states (slice 014):
+///
+/// 1. **In the process**: [`WritableFile::append`] may keep it in a
+///    user-space buffer. A process crash loses it.
+/// 2. **Handed to the OS**: [`WritableFile::flush`] (or `sync`) has passed
+///    it to the kernel (`write(2)` completed). A process crash keeps it; a
+///    power loss may lose it.
+/// 3. **Durable**: [`WritableFile::sync`] has returned. Both crashes keep it.
+///
+/// Dropping a writer hands what it still holds to the OS, ignoring errors,
+/// as `std::io::BufWriter` does. Nothing may rely on that for durability.
 pub trait WritableFile: Send + Debug {
-    /// Appends `data`. Not durable until [`WritableFile::sync`] returns.
+    /// Appends `data`. The bytes may stay in the process until
+    /// [`WritableFile::flush`] or [`WritableFile::sync`]; they are not
+    /// durable until `sync` returns.
     fn append(&mut self, data: &[u8]) -> io::Result<()>;
-    /// Makes every appended byte durable (`fdatasync`, or `F_FULLFSYNC` on macOS).
+    /// Hands every byte appended so far to the OS, as one OS write of
+    /// whatever is still in the process, and returns once it is handed over.
+    /// A process crash then keeps those bytes; a power loss may still lose
+    /// them. With nothing in the process it does nothing.
+    ///
+    /// Required, with no default (slice 014 review, L4), so that a wrapper
+    /// around another `WritableFile` that forgets to forward it fails to
+    /// compile instead of keeping the inner file's bytes in the process. A
+    /// file whose `append` already reaches the OS implements it as a no-op.
+    fn flush(&mut self) -> io::Result<()>;
+    /// Hands every appended byte to the OS and makes it durable
+    /// (`fdatasync`, or `F_FULLFSYNC` on macOS).
     fn sync(&mut self) -> io::Result<()>;
-    /// Bytes appended so far.
+    /// Bytes appended so far, including any still in the process.
     fn len(&self) -> u64;
     /// Whether nothing has been appended.
     fn is_empty(&self) -> bool {
@@ -39,10 +67,78 @@ pub trait WritableFile: Send + Debug {
     }
 }
 
+/// Bytes read from a file by [`ReadableFile::read_block`]: a range of a
+/// buffer the read owns, which may be larger than the range and aligned
+/// (slice 015). Derefs to the range.
+#[derive(Debug)]
+pub struct BlockBuf {
+    buf: AlignedBuf,
+    start: usize,
+    len: usize,
+}
+
+impl BlockBuf {
+    /// The `len` bytes at `start` of `buf`. A range outside `buf` is an
+    /// `InvalidInput` error.
+    pub fn new(buf: AlignedBuf, start: usize, len: usize) -> io::Result<BlockBuf> {
+        if start.checked_add(len).is_none_or(|e| e > buf.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("range {start}+{len} outside a {} B buffer", buf.len()),
+            ));
+        }
+        Ok(BlockBuf { buf, start, len })
+    }
+
+    /// Shortens the range to its first `len` bytes; a longer `len` does
+    /// nothing.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
+    /// The size of the whole buffer the bytes live in: the memory this
+    /// value holds, which is what the block cache charges for it.
+    pub fn alloc_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The whole buffer, for reuse by a later read.
+    pub fn into_inner(self) -> AlignedBuf {
+        self.buf
+    }
+}
+
+impl Deref for BlockBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // In range: `new` checked it and `truncate` only shrinks it.
+        &self.buf[self.start..self.start + self.len]
+    }
+}
+
 /// A file opened for positional reads. Shared between readers.
 pub trait ReadableFile: Send + Sync + Debug {
     /// Fills `buf` from `offset`; a short file is an `UnexpectedEof` error.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Reads exactly `len` bytes at `offset` (a short file is an
+    /// `UnexpectedEof` error) into a buffer this call owns and returns
+    /// them, possibly as a range of a larger, aligned buffer (slice 015:
+    /// the uncached [`StdFs`] returns the aligned buffer it read into, so
+    /// the block is not copied out of it). `spare` is a buffer from an
+    /// earlier call that the read may reuse.
+    ///
+    /// The default reads with [`ReadableFile::read_exact_at`] into `spare`
+    /// if it is large enough, else into a fresh buffer of exactly `len`
+    /// bytes. A wrapper `ReadableFile` should forward this call, or its
+    /// inner file's aligned reads are copied.
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        let mut buf = match spare.map(BlockBuf::into_inner) {
+            Some(b) if b.len() >= len => b,
+            _ => AlignedBuf::zeroed(len, 1)?,
+        };
+        self.read_exact_at(offset, &mut buf[..len])?;
+        BlockBuf::new(buf, 0, len)
+    }
     /// File length in bytes.
     fn len(&self) -> u64;
     /// Whether the file is empty.

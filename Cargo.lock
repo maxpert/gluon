@@ -295,6 +295,7 @@ name = "gluon-storage"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "crossbeam-epoch",
  "crossbeam-skiplist",
  "gluon-simd",
  "gluon-sys",

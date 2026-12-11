@@ -264,6 +264,28 @@ impl RocksEngine {
         }
     }
 
+    /// Compacts the whole key range to RocksDB's settled shape (the
+    /// `--settle compact` option), then waits until nothing is pending.
+    pub fn compact_and_settle(&self) -> Result<()> {
+        self.flush_and_settle()?;
+        self.db.compact_range(None::<&[u8]>, None::<&[u8]>);
+        self.flush_and_settle()
+    }
+
+    /// `(files, entries)` per level, level 0 first, from the live files.
+    pub fn level_shape(&self) -> Result<Vec<(u64, u64)>> {
+        let mut levels: Vec<(u64, u64)> = Vec::new();
+        for f in self.db.live_files().map_err(err)? {
+            let l = usize::try_from(f.level).unwrap_or(0);
+            if levels.len() <= l {
+                levels.resize(l + 1, (0, 0));
+            }
+            levels[l].0 += 1;
+            levels[l].1 += f.num_entries;
+        }
+        Ok(levels)
+    }
+
     /// RocksDB's own statistics dump, for the baseline write-up.
     pub fn statistics(&self) -> String {
         self.opts.get_statistics().unwrap_or_default()

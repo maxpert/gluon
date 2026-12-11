@@ -2,15 +2,24 @@
 //!
 //! Model, chosen to be at least as harsh as ext4/XFS on Linux and APFS:
 //!
-//! - **File data.** Bytes appended since the file's last `sync` are pending.
-//!   At a power loss each pending append independently survives whole, is
-//!   lost, or is torn: a random subset of its 512-byte sectors persists. A
-//!   later append can survive while an earlier one is lost; the gap reads as
-//!   zeros. Synced bytes always survive.
-//! - **Failed sync.** A `sync` that fails marks the file's pending appends as
-//!   lost, as Linux does after `EIO`: they stay readable until a crash, a
-//!   later successful sync does not make them durable, and a power-loss
-//!   image has zeros there.
+//! - **Three byte states** (slice 014, the [`WritableFile`] contract).
+//!   [`WritableFile::append`] keeps bytes in the writer: they are in the
+//!   process, invisible to readers and absent from every crash image.
+//!   [`WritableFile::flush`] hands them to the OS as one write;
+//!   [`WritableFile::sync`] hands over what is left, then makes the file
+//!   durable. Dropping a writer hands its bytes over (as `flush`, errors
+//!   ignored), as `std::io::BufWriter` does; the engine never relies on it.
+//! - **File data.** Bytes handed to the OS since the file's last `sync` are
+//!   pending. At a power loss each pending write (one `flush`, or the
+//!   hand-over inside a `sync`) independently survives whole, is lost, or is
+//!   torn: a random subset of its 512-byte sectors persists. A later write
+//!   can survive while an earlier one is lost; the gap reads as zeros.
+//!   Synced bytes always survive.
+//! - **Failed sync.** A `sync` that fails still hands its bytes over (the
+//!   `write(2)` succeeded), then marks the file's pending writes as lost, as
+//!   Linux does after `EIO`: they stay readable until a crash, a later
+//!   successful sync does not make them durable, and a power-loss image has
+//!   zeros there.
 //! - **Directory entries.** Creates, renames, removes and new directories
 //!   ([`Fs::create_dir_all`]) are pending until their parent directory is
 //!   synced. At a power loss each directory keeps a random prefix of its
@@ -20,14 +29,32 @@
 //!   directory is always durable.
 //! - **Process crash** ([`CrashKind::Process`]) loses nothing that reached the
 //!   file system, and makes nothing durable either: the image sees every
-//!   append and directory operation, and whatever was pending stays pending
-//!   (the kernel's page cache is still dirty), so a later power loss of the
-//!   image can still drop it.
+//!   write handed to the OS and every directory operation, and whatever was
+//!   pending stays pending (the kernel's page cache is still dirty), so a
+//!   later power loss of the image can still drop it. Bytes still in a
+//!   writer died with the process: no image has them, and the writer of a
+//!   crashed file system hands nothing over afterwards.
+//!
+//! Known limits of the model (slice 014 review, L2 and L3); both are milder
+//! than Linux, so a test passing here does not cover them:
+//!
+//! - **A process crash mid-`write(2)` is all or nothing.** A `flush` (or the
+//!   hand-over inside a `sync`) is one atomic step, so a process crash never
+//!   leaves part of it in the image. On Linux a process killed during a
+//!   large `write(2)` can leave a short prefix of it in the page cache: a
+//!   torn record that recovery must treat as the end of the log.
+//! - **After a failed sync the bytes stay readable in a `Process` image.**
+//!   The lost writes keep their bytes in `data` until a power loss zeroes
+//!   them. On Linux, after `EIO` the kernel may mark those pages clean and
+//!   evict them, so a reader after a process crash may already see the old
+//!   (or zero) contents instead.
 //!
 //! A power cut can be scheduled after a number of mutating operations
 //! ([`SimFs::cut_power_after`]); from then on every operation fails, as if the
-//! machine stopped mid-call. [`SimFs::crash`] then returns the image a reboot
-//! would see, as a new file system.
+//! machine stopped mid-call. A cut that falls on a `flush` or `sync` strikes
+//! after its hand-over: the call fails, and its bytes are an unsynced write.
+//! [`SimFs::crash`] then returns the image a reboot would see, as a new file
+//! system.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -167,9 +194,10 @@ impl SimFs {
         }
     }
 
-    /// Cuts power after `n` more mutating operations (append, sync, create,
-    /// rename, remove, directory sync). The `n + 1`-th fails, and so does
-    /// every operation after it.
+    /// Cuts power after `n` more mutating operations (append, a flush with
+    /// bytes to hand over, sync, create, rename, remove, directory sync). The
+    /// `n + 1`-th fails, and so does every operation after it. A flush or
+    /// sync that the cut fails still hands its bytes to the OS first.
     pub fn cut_power_after(&self, n: u64) {
         lock(&self.state).ops_left = Some(n);
     }
@@ -223,6 +251,22 @@ impl SimFs {
         }
         st.mutating_ops += 1;
         Ok(())
+    }
+
+    /// [`SimFs::tick`] for an operation that hands bytes to the OS (a
+    /// `flush`, or the first half of a `sync`): returns whether the hand-over
+    /// happens, and the operation's result. A cut scheduled on this
+    /// operation strikes after the hand-over; with the power already off,
+    /// nothing is handed over. A failed operation is not counted.
+    fn tick_hand_over(st: &mut State) -> (bool, io::Result<()>) {
+        if st.powered_off {
+            return (false, Err(power_lost()));
+        }
+        if st.ops_left == Some(0) {
+            st.powered_off = true;
+            return (true, Err(power_lost()));
+        }
+        (true, Self::tick(st))
     }
 
     fn check_power(&self) -> io::Result<()> {
@@ -409,33 +453,69 @@ fn write_at(out: &mut Vec<u8>, src: &[u8], lo: u64, hi: u64) {
     out[lo..hi].copy_from_slice(&src[lo..hi]);
 }
 
+/// A writer. `buf` holds the bytes still in the process (state 1 of the
+/// [`WritableFile`] contract); the node holds what was handed to the OS.
 #[derive(Debug)]
 struct SimWritable {
     fs: SimFs,
     node: NodeRef,
+    buf: Vec<u8>,
+}
+
+/// Hands `buf` to the OS as one pending write of `node`. The caller holds
+/// the state lock and has ticked, so that the tick and the hand-over are one
+/// step.
+fn hand_over(node: &NodeRef, buf: &mut Vec<u8>) {
+    if buf.is_empty() {
+        return;
+    }
+    let mut n = lock(node);
+    let off = n.data.len() as u64;
+    n.data.extend_from_slice(buf);
+    n.pending.push((off, buf.len() as u64));
+    buf.clear();
 }
 
 impl WritableFile for SimWritable {
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
         let mut st = lock(&self.fs.state);
         SimFs::tick(&mut st)?;
-        let mut n = lock(&self.node);
-        let off = n.data.len() as u64;
-        n.data.extend_from_slice(data);
-        if !data.is_empty() {
-            n.pending.push((off, data.len() as u64));
-        }
+        self.buf.extend_from_slice(data);
         Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let mut st = lock(&self.fs.state);
+        let (handed, r) = SimFs::tick_hand_over(&mut st);
+        if handed {
+            hand_over(&self.node, &mut self.buf);
+        }
+        r
     }
 
     fn sync(&mut self) -> io::Result<()> {
         let mut st = lock(&self.fs.state);
-        SimFs::tick(&mut st)?;
+        let (handed, r) = SimFs::tick_hand_over(&mut st);
+        if handed {
+            hand_over(&self.node, &mut self.buf);
+        }
+        r?;
         lock(&self.node).sync(st.fail_syncs)
     }
 
     fn len(&self) -> u64 {
-        lock(&self.node).data.len() as u64
+        lock(&self.node).data.len() as u64 + self.buf.len() as u64
+    }
+}
+
+impl Drop for SimWritable {
+    /// Hands what is still in the process to the OS, ignoring errors, as
+    /// `std::io::BufWriter` does. After a crash (power off) it does nothing.
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -519,6 +599,7 @@ impl Fs for SimFs {
         Ok(Box::new(SimWritable {
             fs: self.clone(),
             node,
+            buf: Vec::new(),
         }))
     }
 
@@ -687,9 +768,11 @@ mod tests {
         g.sync().unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         g.append(b" and not").unwrap();
+        g.flush().unwrap(); // slice 014: handed to the OS, not synced
         let p = Path::new("/db/x");
         let mut f = fs.create(p).unwrap();
         f.append(&[7u8; 4096]).unwrap(); // data and entry never synced
+        f.flush().unwrap();
 
         let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
         assert_eq!(img.read_all(p).unwrap(), vec![7u8; 4096]);
@@ -731,6 +814,7 @@ mod tests {
         let p = Path::new("/db/x");
         let mut f = fs.create(p).unwrap();
         f.append(&[7u8; 4096]).unwrap();
+        f.flush().unwrap(); // slice 014: handed to the OS, not synced
         let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
         img.sync_file(p).unwrap();
         img.sync_dir(Path::new("/db")).unwrap();
@@ -815,6 +899,7 @@ mod tests {
         let mut f = fs.create(p).unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         f.append(b"abc").unwrap();
+        f.flush().unwrap(); // slice 014: handed to the OS, not synced
         fs.set_fail_syncs(true);
         assert!(fs.sync_file(p).is_err());
         fs.set_fail_syncs(false);
@@ -832,6 +917,7 @@ mod tests {
         let mut f = fs.create(p).unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         f.append(&[3u8; 3000]).unwrap();
+        f.flush().unwrap(); // slice 014: handed to the OS before the drop
         drop(f);
         fs.sync_file(p).unwrap();
         assert_eq!(
@@ -843,6 +929,24 @@ mod tests {
         }
         // `crash` left `fs` powered off.
         assert!(fs.sync_file(p).is_err());
+    }
+
+    /// Slice 014: a flush with nothing in the process does nothing: it is
+    /// not a mutating operation, and it succeeds even with the power off
+    /// (there is no OS write to fail). A non-empty one fails then.
+    #[test]
+    fn an_empty_flush_does_nothing() {
+        let fs = durable_db();
+        let mut f = fs.create(Path::new("/db/x")).unwrap();
+        f.append(b"abc").unwrap();
+        f.flush().unwrap();
+        let before = fs.mutating_ops();
+        f.flush().unwrap();
+        assert_eq!(fs.mutating_ops(), before);
+        fs.cut_power();
+        f.flush().unwrap();
+        f.append(b"d").unwrap_err();
+        assert_eq!(f.len(), 3);
     }
 
     #[test]

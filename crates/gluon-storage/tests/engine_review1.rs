@@ -284,6 +284,10 @@ impl WritableFile for FaultFile {
         self.inner.append(data)
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+
     fn sync(&mut self) -> io::Result<()> {
         self.fs.hit(Op::Sync, &self.path)?;
         self.inner.sync()

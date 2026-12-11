@@ -786,6 +786,9 @@ impl WritableFile for RecordingFile {
             .push(format!("append {}", self.name));
         self.inner.append(data)
     }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
     fn sync(&mut self) -> io::Result<()> {
         self.log.lock().unwrap().push(format!("sync {}", self.name));
         self.inner.sync()

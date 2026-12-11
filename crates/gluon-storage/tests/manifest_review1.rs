@@ -1184,6 +1184,9 @@ impl WritableFile for FaultyFile {
             }
         }
     }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
     fn sync(&mut self) -> io::Result<()> {
         self.inner.sync()
     }
