@@ -1160,6 +1160,14 @@ impl Db {
         }
     }
 
+    /// The tables the open that returned this `Db` moved to
+    /// `<dir>/lost+found/` (slice 026, DUR-2): their file names
+    /// (`{n:016x}.gtb`), ascending. Empty if it moved none.
+    #[doc(hidden)]
+    pub fn lost_found(&self) -> Vec<String> {
+        todo!("slice 026: Db::lost_found")
+    }
+
     /// The shape of the current version.
     #[doc(hidden)]
     pub fn shape(&self) -> LsmShape {

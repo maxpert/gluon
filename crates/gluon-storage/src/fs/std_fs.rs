@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gluon_sys::{AlignedBuf, Alignment};
 
-use super::{BlockBuf, Fs, ReadableFile, WritableFile};
+use super::{BlockBuf, FileLock, Fs, ReadableFile, WritableFile};
 
 /// Real files through `std::fs`. Appends are buffered in user space up to
 /// 1 MiB; [`WritableFile::flush`] hands the buffer to the kernel in one
@@ -489,6 +489,11 @@ impl Fs for StdFs {
         static DRAWS: AtomicU64 = AtomicU64::new(0);
         RandomState::new().hash_one(DRAWS.fetch_add(1, Ordering::Relaxed))
     }
+
+    /// Slice 026: `File::try_lock` on `path`, created if missing.
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        todo!("slice 026: StdFs::lock {}", path.display())
+    }
 }
 
 /// [`StdFs`] with table files read and written around the OS page cache,
@@ -543,5 +548,9 @@ impl Fs for UncachedStdFs {
 
     fn nonce(&self) -> u64 {
         StdFs.nonce()
+    }
+
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        StdFs.lock(path)
     }
 }

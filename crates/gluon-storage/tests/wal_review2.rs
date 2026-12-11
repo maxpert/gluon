@@ -410,6 +410,9 @@ impl Fs for FailNth {
     fn nonce(&self) -> u64 {
         self.inner.nonce()
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock(path)
+    }
 }
 
 /// What one life of the log attempted and what it was told is durable.

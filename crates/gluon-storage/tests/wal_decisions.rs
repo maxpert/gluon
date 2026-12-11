@@ -850,6 +850,9 @@ impl Fs for OpenBudget {
     fn nonce(&self) -> u64 {
         self.inner.nonce()
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock(path)
+    }
 }
 
 /// Recovers `segs`, allowing one `open` per file: recovery reads each

@@ -61,7 +61,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{Fs, ReadableFile, WritableFile};
+use super::{FileLock, Fs, ReadableFile, WritableFile};
 
 const SECTOR: u64 = 512;
 
@@ -699,6 +699,12 @@ impl Fs for SimFs {
         let i = st.nonces;
         st.nonces += 1;
         SimRng::new(i).next_u64()
+    }
+
+    /// Slice 026: a registry of held paths, shared by clones and emptied by
+    /// [`SimFs::crash`].
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        todo!("slice 026: SimFs::lock {}", path.display())
     }
 }
 
