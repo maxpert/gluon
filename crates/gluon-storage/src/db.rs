@@ -515,6 +515,52 @@ fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cv.wait(g).unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The kind of background step a claim is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepKind {
+    Flush,
+    Compaction,
+}
+
+/// Holds a step's claim (`BgState::flushing` or `compacting`) while the step
+/// runs, on whatever thread (slice 018 review, L1). [`ClaimGuard::release`]
+/// ends it normally. If the step panics instead, the guard's drop releases
+/// the claim, poisons the store and records the panic as its error, and
+/// wakes every waiter: a step that died must not leave `flush`, `compact`,
+/// a stalled writer or a worker waiting forever for its claim. Whatever the
+/// step changed is not trusted after a panic, hence the poison.
+///
+/// The guard lives in `run_flush`/`run_compaction`, outside the step body,
+/// so by the time it drops on unwind every lock the body held (the state
+/// lock included) has been released.
+#[derive(Debug)]
+struct ClaimGuard<'a> {
+    core: &'a Core,
+    kind: StepKind,
+}
+
+impl ClaimGuard<'_> {
+    /// The step returned: release the claim; `failed` poisons.
+    fn release(self, failed: bool) {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.core.finish_step(this.kind, failed, None);
+    }
+}
+
+impl Drop for ClaimGuard<'_> {
+    /// Only reached if the step unwound (`release` skips it).
+    fn drop(&mut self) {
+        let what = match self.kind {
+            StepKind::Flush => "flush",
+            StepKind::Compaction => "compaction",
+        };
+        let e = Error::Io(io::Error::other(format!(
+            "a background {what} step panicked"
+        )));
+        self.core.finish_step(self.kind, true, Some(e));
+    }
+}
+
 /// What the `Db` and its worker threads share.
 struct Core {
     fs: Arc<dyn Fs>,
@@ -1584,10 +1630,15 @@ impl Core {
         Some(job)
     }
 
-    /// Runs a claimed flush, then releases the claim; an error poisons.
+    /// Runs a claimed flush, then releases the claim; an error or a panic
+    /// poisons (see [`ClaimGuard`]).
     fn run_flush(&self, job: Sealed) -> Result<()> {
+        let guard = ClaimGuard {
+            core: self,
+            kind: StepKind::Flush,
+        };
         let r = self.flush_body(&job);
-        self.finish_step(r.is_err(), |st| st.flushing = false);
+        guard.release(r.is_err());
         r
     }
 
@@ -1665,13 +1716,22 @@ impl Core {
         Ok(Arc::new(TableHandle { meta, table }))
     }
 
-    /// Releases a step's claim (`clear`), poisons on failure, and wakes the
-    /// workers and every waiter.
-    fn finish_step(&self, failed: bool, clear: impl FnOnce(&mut BgState)) {
+    /// Releases a step's claim, poisons on failure (keeping `error` for
+    /// [`Db::close`] if it is the first), and wakes the workers and every
+    /// waiter. Never called with the state lock held.
+    fn finish_step(&self, kind: StepKind, failed: bool, error: Option<Error>) {
         let mut st = self.state();
-        clear(&mut st);
+        match kind {
+            StepKind::Flush => st.flushing = false,
+            StepKind::Compaction => st.compacting = false,
+        }
         if failed {
             self.poisoned.store(true, Ordering::Release);
+        }
+        if let Some(e) = error
+            && st.error.is_none()
+        {
+            st.error = Some(e);
         }
         drop(st);
         self.work.notify_all();
@@ -1739,11 +1799,15 @@ impl Core {
         Some(CompactionJob { pick, bottom })
     }
 
-    /// Runs a claimed compaction, then releases the claim; an error
-    /// poisons.
+    /// Runs a claimed compaction, then releases the claim; an error or a
+    /// panic poisons (see [`ClaimGuard`]).
     fn run_compaction(&self, job: CompactionJob) -> Result<()> {
+        let guard = ClaimGuard {
+            core: self,
+            kind: StepKind::Compaction,
+        };
         let r = self.compaction_body(&job);
-        self.finish_step(r.is_err(), |st| st.compacting = false);
+        guard.release(r.is_err());
         r
     }
 
