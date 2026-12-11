@@ -24,7 +24,9 @@ use gluon_bench::threaded::{
     Span, ThreadedReport, Threads, format_scaling, run_threaded_engine_detailed, scaling_rows,
     split_ops, writer_stream,
 };
-use gluon_bench::workload::{Distribution, LoadOrder, Workload, WorkloadSpec, generate, load_ops};
+use gluon_bench::workload::{
+    Distribution, LoadOrder, Op, Workload, WorkloadSpec, generate, load_ops,
+};
 use gluon_storage::fs::StdFs;
 use gluon_storage::{Db, Options};
 use serde::{Deserialize, Serialize};
@@ -58,6 +60,8 @@ ENGINE (sizes take K/M/G suffixes):
   --l0-trigger --level-base-bytes --level-multiplier --sync-writes
   --warmup-pct P (10)       untimed warm-up before the timed pass: P% of --ops, drawn
                             from the same workload with its own seed (0 turns it off)
+  --warmup-scan             warm up with one full user scan of the key space instead
+                            (both engines' user scans fill their block cache)
 ENGINE SELECTION:
   --engine gluon|rocksdb    (gluon) rocksdb needs a build with --features rocksdb
   --block-cache SIZE        (8M) block cache capacity, either engine
@@ -79,7 +83,12 @@ struct Args {
     positional: Vec<String>,
 }
 
-const BOOL_FLAGS: &[&str] = &["sync-writes", "uncached", "rocks-default-readahead"];
+const BOOL_FLAGS: &[&str] = &[
+    "sync-writes",
+    "uncached",
+    "rocks-default-readahead",
+    "warmup-scan",
+];
 
 impl Args {
     fn parse(args: &[String]) -> Result<Args, Failure> {
@@ -530,6 +539,15 @@ struct MetaLine {
     /// Untimed warm-up ops before the timed pass.
     #[serde(default)]
     warmup_ops: u64,
+    /// `ops` (a share of the workload's ops) or `scan` (one full user scan).
+    #[serde(default)]
+    warmup_kind: String,
+    /// Pairs the warm-up scan returned (0 for an `ops` warm-up).
+    #[serde(default)]
+    warmup_scanned_entries: u64,
+    /// Wall time of the warm-up.
+    #[serde(default)]
+    warmup_ns: u64,
     /// Resident set size just before and just after the store opened.
     #[serde(default)]
     rss_before_open: Option<u64>,
@@ -574,6 +592,9 @@ impl MetaLine {
             engine: String::new(),
             io_mode: String::new(),
             warmup_ops: 0,
+            warmup_kind: String::new(),
+            warmup_scanned_entries: 0,
+            warmup_ns: 0,
             rss_before_open: None,
             rss_after_open: None,
             open_ns: 0,
@@ -735,6 +756,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     let write_ops = a.num("write-ops")?;
     let readers = a.num("readers")?;
     let writers = a.num("writers")?;
+    let warmup_scan = a.take("warmup-scan").is_some();
     let warmup_pct = a.num("warmup-pct")?.unwrap_or(DEFAULT_WARMUP_PCT);
     if warmup_pct > 100 {
         return Err(format!(
@@ -751,8 +773,20 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     let dir_str = dir.display().to_string();
     let threaded = readers.is_some() || writers.is_some();
     let warm_writes = !threaded || writers.unwrap_or(0) > 0;
-    let warmup_ops = warmup(db, io, workload, &spec, warmup_pct, warm_writes)?;
+    let t_warm = Instant::now();
+    let (warmup_ops, warmup_scanned) = if warmup_scan {
+        (0, warmup_full_scan(db, io)?)
+    } else {
+        (warmup(db, io, workload, &spec, warmup_pct, warm_writes)?, 0)
+    };
+    let warmup_ns = t_warm.elapsed().as_nanos() as u64;
     let cache_after_warmup = Some((store.cache)());
+    let warm_meta = |m: &mut MetaLine| {
+        m.warmup_ops = warmup_ops;
+        m.warmup_kind = if warmup_scan { "scan" } else { "ops" }.to_string();
+        m.warmup_scanned_entries = warmup_scanned;
+        m.warmup_ns = warmup_ns;
+    };
 
     if !threaded {
         let report =
@@ -766,7 +800,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         rec.reads_per_query = report.query_reads_per_query();
         out.json(&rec.to_json_line())?;
         let mut meta = MetaLine::new(workload, false).with_store(&store, &opened);
-        meta.warmup_ops = warmup_ops;
+        warm_meta(&mut meta);
         meta.cache_after_warmup = cache_after_warmup;
         meta.read_ops_per_sec = rec.ops_per_sec;
         meta.query_reads_per_query = report.query_reads_per_query();
@@ -810,7 +844,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     rec.reads_per_query = qrpq;
     out.json(&rec.to_json_line())?;
     let mut meta = MetaLine::new(workload, true).with_store(&store, &opened);
-    meta.warmup_ops = warmup_ops;
+    warm_meta(&mut meta);
     meta.cache_after_warmup = cache_after_warmup;
     meta.readers = r.readers as u64;
     meta.writers = r.writers as u64;
@@ -841,6 +875,16 @@ const DEFAULT_WARMUP_PCT: u64 = 10;
 /// Added to the spec's seed for the warm-up's ops, so the timed pass does
 /// not replay them ("WARM").
 const WARMUP_SEED_SALT: u64 = 0x5741_524D;
+
+/// The untimed scan warm-up (maintainer ruling for slice 013): one full
+/// user scan of the key space (`ScanAll`, paged by the runner), which fills
+/// each engine's block cache as far as its capacity and policy allow
+/// (Gluon: user scans fill the cache; RocksDB: `fill_cache`, on by
+/// default). Returns the pairs scanned.
+fn warmup_full_scan(db: &dyn Engine, io: &dyn IoProbe) -> Result<u64, Failure> {
+    let report = run_engine(db, [Op::ScanAll], io).map_err(|e| format!("warm-up scan: {e}"))?;
+    Ok(report.counts.scanned_entries)
+}
 
 /// The untimed warm-up: the first `pct`% of `spec.op_count` ops of
 /// `workload` drawn with the seed plus [`WARMUP_SEED_SALT`], on this thread.

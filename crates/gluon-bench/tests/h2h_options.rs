@@ -182,6 +182,55 @@ fn gluon_block_cache_and_uncached_are_applied() {
     assert_eq!(metas[2]["cache"]["shards"], Value::Null);
 }
 
+/// `--warmup-scan` scans every key once before the timed pass, and the
+/// scan fills the cache: with a cache larger than the data, the timed
+/// reads then do no I/O.
+#[test]
+fn warmup_scan_fills_the_cache() {
+    let t = TempDir::new("warmscan");
+    let out = t.0.join("out.jsonl");
+    let o = out.to_str().unwrap();
+    let dir = t.0.join("data");
+    let d = dir.to_str().unwrap();
+    ok(&[&["load", "--dir", d][..], SMALL].concat());
+    for extra in [&["--warmup-scan"][..], &["--warmup-pct", "0"][..]] {
+        ok(&[
+            &[
+                "run",
+                "readrandom",
+                "--dir",
+                d,
+                "--ops",
+                "3000",
+                "--dist",
+                "uniform",
+                "--uncached",
+                "--block-cache",
+                "64M",
+                "--memtable-bytes",
+                "64K",
+                "--out",
+                o,
+            ][..],
+            extra,
+        ]
+        .concat());
+    }
+    let (recs, metas) = lines(&out);
+    let (warm, cold) = (&metas[0], &metas[1]);
+    assert_eq!(warm["warmup_kind"], "scan");
+    assert_eq!(warm["warmup_scanned_entries"], 20_000);
+    assert_eq!(warm["warmup_ops"], 0);
+    assert!(warm["warmup_ns"].as_u64() > Some(0));
+    let filled = warm["cache_after_warmup"]["usage_bytes"].as_u64().unwrap();
+    // 20,000 pairs of 116 bytes: about 2.3 MB of blocks, all cached.
+    assert!(filled > 2_000_000, "the scan cached only {filled} bytes");
+    assert_eq!(recs[0].read_ops, 0, "warm reads did I/O");
+    assert_eq!(cold["warmup_kind"], "ops");
+    assert_eq!(cold["cache_after_warmup"]["usage_bytes"], 0);
+    assert!(recs[1].read_ops > 0);
+}
+
 #[test]
 fn warmup_pct_is_parsed_and_bounded() {
     let t = TempDir::new("warm");
