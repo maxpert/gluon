@@ -5,7 +5,9 @@
 //! manifest and deletes nothing. The engine (`db.rs`) commits the result:
 //! it syncs the directory, appends one manifest edit that adds the outputs
 //! and removes the inputs, installs the new version, and only then deletes
-//! the inputs.
+//! the inputs. Since slice 018 the merge runs under no engine lock, on a
+//! worker thread or the caller's; only the edit and the install take the
+//! state lock.
 //!
 //! # Picking
 //!
@@ -39,8 +41,9 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
-use crate::db::{TableHandle, Version, alloc_number};
+use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::Result;
 use crate::fs::Fs;
 use crate::iter::{MergingIter, Source};
@@ -185,16 +188,17 @@ pub(crate) struct Job<'a> {
 }
 
 /// Merges the inputs of `pick` and writes the outputs, each synced (the
-/// directory is not). Output numbers come from `next_file`. Returns the
+/// directory is not). Output numbers come from the store's shared counter
+/// `next_file`; this runs under no engine lock (slice 018). Returns the
 /// outputs' metadata in key order; empty if every entry was dropped.
 ///
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
-pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &mut u64) -> Result<Vec<TableMeta>> {
+pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Vec<TableMeta>> {
     // The inputs probe the block cache but do not fill it (slice 012): a
     // compaction reads each block once, and its inputs are about to be
     // deleted. A probe only takes a shard's read lock and allocates
-    // nothing, so the writer never allocates under a cache lock.
+    // nothing, so a compaction never allocates under a cache lock.
     let mut sources: Vec<Source> = pick
         .upper
         .iter()
@@ -239,7 +243,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &mut u64) -> Result<Vec
         let (b, size) = match out.as_mut() {
             Some(o) => o,
             None => {
-                let n = alloc_number(next_file)?;
+                let n = alloc_shared(next_file)?;
                 let b = TableBuilder::new(job.fs, &table_path(job.dir, n), n, job.table_opts)?;
                 out.insert((b, 0))
             }

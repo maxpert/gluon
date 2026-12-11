@@ -153,6 +153,11 @@ fn m1_options_at_their_limits_flush_and_compact() {
         max_batch_bytes: 256 << 20,
         // Slice 012 added this field; it has no limit, so the default.
         block_cache_bytes: 8 << 20,
+        // Slice 018 added these: inline keeps this test's pre-018
+        // behaviour, and 1 is the lower limit of both counts.
+        background: gluon_storage::db::Background::Inline,
+        max_imms: 1,
+        l0_stop_trigger: 1,
     };
     let fs = SimFs::new();
     let db = open_on(Arc::new(fs.clone()), opts.clone()).unwrap();
