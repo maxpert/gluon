@@ -27,6 +27,7 @@ use gluon_bench::threaded::{
 use gluon_bench::workload::{
     Distribution, LoadOrder, Op, Workload, WorkloadSpec, generate, load_ops,
 };
+use gluon_storage::db::Background;
 use gluon_storage::fs::StdFs;
 use gluon_storage::{Db, Options};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,9 @@ RUN:
 ENGINE (sizes take K/M/G suffixes):
   --memtable-bytes --wal-segment-bytes --block-bytes --table-bytes
   --l0-trigger --level-base-bytes --level-multiplier --sync-writes
+  --gluon-background inline|threads  (threads) where Gluon flushes and compacts; RocksDB
+                            always uses background threads
+  --max-imms N (2)  --l0-stop-trigger N (12)   Gluon write-stall limits
   --warmup-pct P (10)       untimed warm-up before the timed pass: P% of --ops, drawn
                             from the same workload with its own seed (0 turns it off)
   --warmup-scan             warm up with one full user scan of the key space instead
@@ -181,6 +185,25 @@ fn read_meta(dir: &Path) -> Option<Meta> {
     serde_json::from_slice(&fs::read(meta_path(dir)).ok()?).ok()
 }
 
+/// `--gluon-background`: `threads` (the default, as RocksDB) or `inline`.
+fn parse_background(v: Option<&str>) -> Result<Background, Failure> {
+    match v {
+        None | Some("threads") => Ok(Background::Threads),
+        Some("inline") => Ok(Background::Inline),
+        Some(b) => Err(format!(
+            "--gluon-background: unknown mode {b:?} (inline or threads)"
+        )),
+    }
+}
+
+fn background_name(b: Background) -> &'static str {
+    match b {
+        Background::Inline => "inline",
+        Background::Threads => "threads",
+        Background::Manual => "manual",
+    }
+}
+
 fn engine_options(a: &mut Args) -> Result<Options, Failure> {
     let mut o = Options::default();
     if let Some(v) = a.num("memtable-bytes")? {
@@ -205,6 +228,13 @@ fn engine_options(a: &mut Args) -> Result<Options, Failure> {
         o.level_multiplier = v;
     }
     o.sync_writes = a.take("sync-writes").is_some();
+    o.background = parse_background(a.take("gluon-background").as_deref())?;
+    if let Some(v) = a.num("max-imms")? {
+        o.max_imms = to_usize(v, "--max-imms")?;
+    }
+    if let Some(v) = a.num("l0-stop-trigger")? {
+        o.l0_stop_trigger = to_usize(v, "--l0-stop-trigger")?;
+    }
     Ok(o)
 }
 
@@ -228,6 +258,35 @@ struct Store {
     io_mode: &'static str,
     /// `--settle compact` was given.
     settle: bool,
+    /// Gluon only: the `Db`, closed by [`Store::close`].
+    gluon_db: Option<Arc<Db>>,
+    /// Gluon only: `--gluon-background`, `--max-imms`, `--l0-stop-trigger`.
+    gluon_opts: Option<(String, u64, u64)>,
+}
+
+impl Store {
+    /// Stops the store's background threads and reports a failed step.
+    /// RocksDB closes on drop.
+    fn close(self) -> Result<(), Failure> {
+        let Store {
+            engine,
+            probe,
+            flush,
+            shape,
+            cache,
+            gluon_db,
+            ..
+        } = self;
+        // The closures and the engine handle each hold a clone of the `Db`.
+        drop((engine, probe, flush, shape, cache));
+        match gluon_db {
+            None => Ok(()),
+            Some(db) => match Arc::try_unwrap(db) {
+                Ok(db) => db.close().map_err(|e| format!("close: {e}")),
+                Err(_) => Err("close: the store is still shared".to_string()),
+            },
+        }
+    }
 }
 
 /// Which engine, and its own options.
@@ -410,6 +469,7 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     );
     let flusher = Arc::clone(&db);
     let reporter = Arc::clone(&db);
+    let handle = Arc::clone(&db);
     let settle = sel.settle;
     let shape_dir = db_dir.clone();
     let capacity = opts.block_cache_bytes;
@@ -430,6 +490,12 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         settings,
         io_mode: if sel.uncached { "uncached" } else { "buffered" },
         settle: sel.settle,
+        gluon_db: Some(handle),
+        gluon_opts: Some((
+            background_name(opts.background).to_string(),
+            opts.max_imms as u64,
+            opts.l0_stop_trigger as u64,
+        )),
     })
 }
 
@@ -454,7 +520,9 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
             }
             .to_string(),
         ),
-        ("background_work", "inline in the writer".to_string()),
+        ("background_work", background_name(o.background).to_string()),
+        ("max_imms", o.max_imms.to_string()),
+        ("l0_stop_trigger", o.l0_stop_trigger.to_string()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -531,6 +599,8 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
         settings,
         io_mode: if sel.uncached { "uncached" } else { "buffered" },
         settle: sel.settle,
+        gluon_db: None,
+        gluon_opts: None,
     })
 }
 
@@ -706,6 +776,14 @@ struct MetaLine {
     /// The engine's settings (RocksDB: read back from its `OPTIONS` file).
     #[serde(default)]
     settings: Vec<(String, String)>,
+    /// Gluon's `--gluon-background` (`inline` or `threads`), `--max-imms`
+    /// and `--l0-stop-trigger`; empty and 0 for RocksDB and older lines.
+    #[serde(default)]
+    gluon_background: String,
+    #[serde(default)]
+    max_imms: u64,
+    #[serde(default)]
+    l0_stop_trigger: u64,
 }
 
 impl MetaLine {
@@ -748,6 +826,9 @@ impl MetaLine {
             files_per_level: Vec::new(),
             entries_per_level: Vec::new(),
             settings: Vec::new(),
+            gluon_background: String::new(),
+            max_imms: 0,
+            l0_stop_trigger: 0,
         }
     }
 
@@ -763,6 +844,11 @@ impl MetaLine {
         self.peak_phys_footprint_bytes = process::peak_phys_footprint_bytes();
         self.cache = Some((store.cache)());
         self.settings.clone_from(&store.settings);
+        if let Some((b, m, l)) = &store.gluon_opts {
+            self.gluon_background.clone_from(b);
+            self.max_imms = *m;
+            self.l0_stop_trigger = *l;
+        }
         let shape = (store.shape)();
         self.l0_files = shape.files.first().copied().unwrap_or(0);
         self.l0_entries = shape.entries.first().copied().unwrap_or(0);
@@ -885,7 +971,7 @@ fn cmd_load(mut a: Args) -> Result<(), Failure> {
     meta.background_read_ops = report.background_read_ops();
     out.json(&meta.json()?)?;
     print!("{}", format_table(&[rec]));
-    Ok(())
+    store.close()
 }
 
 fn cmd_run(mut a: Args) -> Result<(), Failure> {
@@ -972,7 +1058,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         meta.background_read_ops = report.background_read_ops();
         out.json(&meta.json()?)?;
         print!("{}", format_table(&[rec]));
-        return Ok(());
+        return store.close();
     }
 
     let threads = Threads {
@@ -1033,7 +1119,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     meta.writer_span_ns = span(&detail.writer_spans);
     out.json(&meta.json()?)?;
     print!("{}", format_table(&[rec]));
-    Ok(())
+    store.close()
 }
 
 /// The warm-up's share of `--ops` by default (slice 013: 10%, the same
