@@ -44,15 +44,16 @@
 //!   builds, compaction merges, table and directory syncs and file
 //!   deletions run outside it.
 //!
-//! **Lock order:** writer mutex, then state lock, then the snapshot list's
-//! lock (a leaf; nothing is taken under it). Background work never takes
-//! the writer mutex. In `Threads` and `Manual` modes no thread holds both
-//! the writer mutex and the state lock across I/O: the writer takes the
-//! state lock only to install the switched memtable or to record a WAL
-//! segment, after the WAL I/O. `Inline` mode is the exception by design:
-//! it runs flushes and compactions on the writer's thread with the writer
-//! mutex held (the pre-018 behaviour), so its manifest edits are written
-//! with both held.
+//! **Lock order:** `Core::manual` (held only by `Db::compact_all`, across
+//! the whole call), then the writer mutex, then the state lock, then the
+//! snapshot list's lock (a leaf; nothing is taken under it). Background
+//! work never takes `Core::manual` or the writer mutex. In `Threads` and
+//! `Manual` modes no thread holds both the writer mutex and the state lock
+//! across I/O: the writer takes the state lock only to install the
+//! switched memtable or to record a WAL segment, after the WAL I/O.
+//! `Inline` mode is the exception by design: it runs flushes and
+//! compactions on the writer's thread with the writer mutex held (the
+//! pre-018 behaviour), so its manifest edits are written with both held.
 //!
 //! **Background modes** ([`Background`]): `Inline` runs every flush and
 //! compaction a write triggers before the write; `Threads` runs them on two
@@ -485,6 +486,11 @@ struct BgState {
     flushing: bool,
     /// A compaction step is running (one at a time).
     compacting: bool,
+    /// While a `Db::compact_all` runs: the level its next step compacts.
+    /// Any other compaction may start only if its output level is at most
+    /// this (`Core::begin_compaction`), so none removes a table from a
+    /// level the call has yet to compact.
+    manual_floor: Option<usize>,
     /// Memtables sealed so far this session.
     sealed: u64,
     /// Sealed memtables whose flush edit is synced and installed.
@@ -514,7 +520,8 @@ enum Want {
     /// (`Db::compact`).
     L0,
     /// Every table of this level and of the next, if this level is
-    /// non-empty (one step of `Db::compact_all`).
+    /// non-empty (one step of `Db::compact_all`, the only caller, so
+    /// `BgState::manual_floor` never declines it).
     Level(usize),
 }
 
@@ -605,6 +612,31 @@ impl Drop for ClaimGuard<'_> {
     }
 }
 
+/// Holds `BgState::manual_floor` set for one `Db::compact_all` call
+/// (`Core::compact_all`, step 0). Dropping it, on return or unwind, clears
+/// the floor and wakes the worker and every waiter (`Db::compact` waits for
+/// it). Never dropped with the state lock held.
+#[derive(Debug)]
+struct ManualFloor<'a> {
+    core: &'a Core,
+}
+
+impl ManualFloor<'_> {
+    /// Sets the floor to L0. `Core::manual` and the writer mutex held.
+    fn set(core: &Core) -> ManualFloor<'_> {
+        core.state().manual_floor = Some(0);
+        ManualFloor { core }
+    }
+}
+
+impl Drop for ManualFloor<'_> {
+    fn drop(&mut self) {
+        self.core.state().manual_floor = None;
+        self.core.work.notify_all();
+        self.core.progress.notify_all();
+    }
+}
+
 /// What the `Db` and its worker threads share.
 struct Core {
     fs: Arc<dyn Fs>,
@@ -612,6 +644,9 @@ struct Core {
     opts: Options,
     table_opts: TableOptions,
     writer: Mutex<Writer>,
+    /// Serialises `Db::compact_all` calls: one at a time owns
+    /// `BgState::manual_floor`. Taken before the writer mutex.
+    manual: Mutex<()>,
     /// The state lock: see [`BgState`] and the module docs.
     state: Mutex<BgState>,
     /// Signals the workers: a memtable was sealed, a flush or compaction
@@ -1170,6 +1205,7 @@ impl Db {
                 last_seq,
                 unsynced: false,
             }),
+            manual: Mutex::new(()),
             state: Mutex::new(BgState {
                 manifest,
                 pending: VecDeque::new(),
@@ -1177,6 +1213,7 @@ impl Db {
                 compact_pointers: Vec::new(),
                 flushing: false,
                 compacting: false,
+                manual_floor: None,
                 sealed: 0,
                 flushed: 0,
                 shutdown: false,
@@ -1322,15 +1359,26 @@ impl Db {
     ///
     /// In `Inline` and `Manual` modes no write runs meanwhile (the writer
     /// mutex is held, as in [`Db::compact`]). In `Threads` mode writes and
-    /// flushes go on, and each step claims the compaction slot, so a
-    /// background compaction may run between two steps but never beside
-    /// one. Two consequences, as in RocksDB:
+    /// flushes go on, and each step claims the compaction slot, so no
+    /// other compaction runs beside a step. Between two steps another
+    /// compaction may start only if it writes no deeper than the level the
+    /// next step compacts: none may take a table from a level the call has
+    /// yet to reach, or that level could be empty when the call gets there,
+    /// its step skipped, and the level below it never rewritten by a full
+    /// merge. So no background compaction starts between the call's
+    /// memtable switch and its first step, and later ones move only data
+    /// flushed after the call started (L0 into L1 once the first step is
+    /// done, and so on). [`Db::compact`] waits for the call to end;
+    /// [`Db::run_background_once`] skips what it holds back; calls to
+    /// `compact_all` run one at a time. The consequences, as in RocksDB:
     ///
     /// - L0 tables flushed after the call started may remain in L0 (or be
-    ///   moved by the first step if they exist when it begins).
-    /// - A background compaction running between two steps may have moved
-    ///   tables already, and writes during the call can push D over its
-    ///   target afterwards, in which case the worker moves tables on.
+    ///   moved by the first step if they exist when it begins), or be moved
+    ///   by background compactions into the levels the steps have passed.
+    /// - Writes during the call can push D over its target afterwards, in
+    ///   which case the worker moves tables on.
+    /// - A writer stalled on L0's stop trigger before the first step waits
+    ///   for that step.
     ///
     /// A failed step poisons the store, as any compaction does.
     pub fn compact_all(&self) -> Result<()> {
@@ -1339,8 +1387,9 @@ impl Db {
 
     /// Runs one pending flush or compaction step on the caller's thread:
     /// the oldest sealed memtable's flush if there is one, else a triggered
-    /// compaction. Returns whether there was one. A failed step poisons the
-    /// store and returns its error; on a poisoned store this is
+    /// compaction. Returns whether there was one; a compaction that a
+    /// running [`Db::compact_all`] holds back counts as none. A failed step
+    /// poisons the store and returns its error; on a poisoned store this is
     /// `Poisoned`. For `Background::Manual`; harmless in the other modes.
     pub fn run_background_once(&self) -> Result<bool> {
         self.core.run_background_once()
@@ -2101,21 +2150,35 @@ impl Core {
 
     /// The full compaction (see [`Db::compact_all`]).
     ///
+    /// 0. Take `Core::manual` (one call at a time), then the writer mutex,
+    ///    then set the floor (`BgState::manual_floor`) to L0: from here no
+    ///    other compaction starts that takes a table from a level the steps
+    ///    have yet to reach. The floor is set only with the writer mutex
+    ///    held: a writer stalled on L0 holds it while it waits for a
+    ///    compaction, and a floor set before would hold that compaction
+    ///    back while this call waits for the writer.
     /// 1. Flush every memtable, as `flush` does, but without running the
     ///    triggered compactions that `flush` runs in `Inline` and `Manual`
     ///    modes: the steps below compact everything anyway, and a no-op
     ///    call must write nothing.
     /// 2. Once no compaction runs, D starts as the deepest non-empty level
     ///    (L1 if only L0 holds tables); none means an empty store: done.
-    /// 3. For L = 0, 1, ..., claim the compaction slot (waiting for a
-    ///    running step), pick every table of L and of L+1 from the version
-    ///    current then, and run it through `compaction_body`: the same
-    ///    durability ordering, `oldest` and `bottom` as every compaction.
-    ///    An empty L is skipped.
+    /// 3. For L = 0, 1, ..., raise the floor to L, claim the compaction
+    ///    slot (waiting for a running step), pick every table of L and of
+    ///    L+1 from the version current then, and run it through
+    ///    `compaction_body`: the same durability ordering, `oldest` and
+    ///    `bottom` as every compaction. An empty L is skipped. With the
+    ///    floor, an L the steps reach is empty only if it was empty when
+    ///    the steps began and so was every level above it: the first
+    ///    non-empty level's step writes its outputs into the next level
+    ///    (never none: `bottom` is false while D lies below), and nothing
+    ///    else removes a table at or below the floor. So the step into D
+    ///    runs, with `bottom`, over every table of D, unless no level above
+    ///    D held a table (the no-op case).
     /// 4. When L reaches D, D is extended by one, and step 3 runs for L = D,
     ///    if D is not the deepest level and either the bytes of D and below
-    ///    exceed `level_target(D)` or a level below D holds a table (a
-    ///    background compaction between two steps moved one there).
+    ///    exceed `level_target(D)` or a level below D holds a table (which
+    ///    the floor rules out while the call runs; kept as a guard).
     ///    Otherwise done.
     ///
     /// D is decided from the merged bytes in step 4, not from the bytes of
@@ -2125,13 +2188,17 @@ impl Core {
     /// choice of the same D would run. A store already in one level within
     /// its target runs no step and writes nothing.
     ///
-    /// Lock order as `flush` and `compact`: the writer mutex (held
-    /// throughout in `Inline` and `Manual` modes, only for the seal in
-    /// `Threads`), then the state lock, never across a merge.
+    /// Lock order: `Core::manual`, then as `flush` and `compact`: the
+    /// writer mutex (held throughout in `Inline` and `Manual` modes, only
+    /// for the seal in `Threads`), then the state lock, never across a
+    /// merge. The floor is cleared on every exit, an unwind included, and
+    /// in `Inline` and `Manual` modes before the writer mutex is released.
     fn compact_all(&self) -> Result<()> {
         let threads = self.opts.background == Background::Threads;
+        let _one = lock(&self.manual);
         let mut w = self.writer();
         self.check()?;
+        let floor = ManualFloor::set(self);
         self.seal(&mut w, threads)?;
         let target = self.state().sealed;
         let _w = if threads {
@@ -2140,12 +2207,19 @@ impl Core {
         } else {
             Some(w)
         };
+        // Declared after `_w`, so dropped (the floor cleared) before it.
+        let _floor = floor;
         self.flush_until(target, !threads)?;
 
         let mut deepest: Option<usize> = None;
         let mut level = 0;
         loop {
             let mut st = self.state();
+            if st.manual_floor != Some(level) {
+                st.manual_floor = Some(level);
+                // The worker may have declined a pick the new floor allows.
+                self.work.notify_all();
+            }
             while st.compacting {
                 self.check()?;
                 st = wait(&self.progress, st);
@@ -2195,12 +2269,17 @@ impl Core {
 
     /// Runs compaction steps on the caller's thread until no trigger fires,
     /// the first one L0 into L1 if `l0_first` and L0 holds a table. Waits
-    /// for a step another thread is running rather than run beside it.
+    /// for a step another thread is running rather than run beside it, and
+    /// for a running `compact_all` to end (`BgState::manual_floor`): its
+    /// floor would decline these picks. Only `Db::compact` in `Threads`
+    /// mode can find one running: every other caller holds the writer
+    /// mutex, which `compact_all` holds while its floor is set in `Inline`
+    /// and `Manual` modes.
     fn compact_sync(&self, l0_first: bool) -> Result<()> {
         let mut st = self.state();
         let mut l0 = l0_first;
         for _ in 0..MAX_COMPACTIONS_PER_CALL {
-            while st.compacting {
+            while st.compacting || st.manual_floor.is_some() {
                 self.check()?;
                 st = wait(&self.progress, st);
             }
@@ -2222,6 +2301,18 @@ impl Core {
 
     /// Claims a compaction, if none is running and one is due (see
     /// [`Want`]). State lock held.
+    ///
+    /// While a `compact_all` runs, a pick other than its own step is
+    /// declined if its output level is deeper than `BgState::manual_floor`,
+    /// the level the call compacts next: its upper inputs would come from
+    /// that level or a deeper one, and could empty a level before the call
+    /// reaches it. The call would then skip that level's step, and the
+    /// level below would not get the full merge (`bottom`, every table)
+    /// the call promises. A pick whose output is at most the floor takes
+    /// its upper inputs from levels the steps have passed, which hold only
+    /// data flushed after the call started, and removes a table of the
+    /// floor's level only to add its outputs there; while the floor is
+    /// above D, `bottom` is false for it, so those outputs are never none.
     fn begin_compaction(&self, st: &mut BgState, want: Want) -> Option<CompactionJob> {
         if st.compacting || self.is_poisoned() {
             return None;
@@ -2238,6 +2329,11 @@ impl Core {
                 &st.compact_pointers,
             ),
         }?;
+        if !matches!(want, Want::Level(_))
+            && st.manual_floor.is_some_and(|f| pick.output_level() > f)
+        {
+            return None;
+        }
         let bottom = version.is_bottom(pick.output_level());
         st.compacting = true;
         Some(CompactionJob { pick, bottom })
