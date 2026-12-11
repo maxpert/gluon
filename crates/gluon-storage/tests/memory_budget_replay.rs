@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use gluon_storage::budget::{MIN_MEMORY_BUDGET, MIN_METADATA_BYTES, background_reserve};
 use gluon_storage::db::Background;
-use gluon_storage::fs::{CrashKind, SimFs, SimRng};
+use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::{Db, Options, WriteBatch};
 
 const DIR: &str = "/db";
@@ -71,13 +71,18 @@ fn key(i: u64) -> Vec<u8> {
 /// of `memtable_bytes`: about 20 MiB of memtables, every write in the log.
 /// Returns the closed store and the model.
 fn session_one() -> (SimFs, Model) {
-    let fs = SimFs::new();
     let o = big();
+    session(o.clone(), 2 * o.memtable_bytes as u64 + (4 << 20), 2)
+}
+
+/// Writes under `o` until `imms` memtables are sealed and `goal` memtable
+/// bytes are live, then closes the store.
+fn session(o: Options, goal: u64, imms: usize) -> (SimFs, Model) {
+    let fs = SimFs::new();
     let db = open(&fs, o.clone()).expect("open session one");
     let mut m = Model::new();
     let mut i = 0u64;
-    let goal = 2 * o.memtable_bytes as u64 + (4 << 20);
-    while db.shape().imms < 2 || db.memory_usage().memtables.live < goal {
+    while db.shape().imms < imms || db.memory_usage().memtables.live < goal {
         let mut b = WriteBatch::new();
         for _ in 0..16 {
             let k = key(i % 150_000);
@@ -94,7 +99,7 @@ fn session_one() -> (SimFs, Model) {
         db.write(&b, false).expect("write");
     }
     db.sync_wal().expect("sync");
-    assert_eq!(db.shape().imms, 2, "fixture: two sealed memtables");
+    assert_eq!(db.shape().imms, imms, "fixture: sealed memtables");
     assert_eq!(
         db.shape().tables.iter().sum::<usize>(),
         0,
@@ -257,4 +262,75 @@ fn a_log_within_the_share_replays_into_one_memtable() {
         db.put(b"first", b"write").unwrap();
         assert_eq!(db.get(b"first").unwrap().as_deref(), Some(&b"write"[..]));
     }
+}
+
+fn wal_segments(fs: &SimFs) -> Vec<String> {
+    let mut v = fs.list(&Path::new(DIR).join("wal")).unwrap();
+    v.retain(|n| n.ends_with(".log"));
+    v.sort();
+    v
+}
+
+/// Review F4: a flushing replay raises the WAL floor. The segments it
+/// flushed are deleted after open's manifest, a second reopen replays only
+/// what is above the floor (it flushes no table again), and L0 holds no
+/// table twice.
+#[test]
+fn a_flushing_replay_raises_the_floor() {
+    let (base, m) = session_one();
+    let fs = copy(&base);
+    let before = wal_segments(&fs);
+    let o = small(Background::Manual);
+    let db = open(&fs, o.clone()).expect("reopen");
+    let l0 = db.shape().tables[0];
+    assert!(l0 > 0, "fixture: the replay flushed");
+    drop(db);
+    let after = wal_segments(&fs);
+    assert!(
+        after.len() < before.len(),
+        "the flushed segments were kept: {} before, {} after",
+        before.len(),
+        after.len()
+    );
+    let db = open(&fs, o).expect("second reopen");
+    assert_eq!(db.shape().tables[0], l0, "the second reopen flushed again");
+    check(&db, &m, "second reopen");
+    let mut numbers: Vec<u64> = Vec::new();
+    for name in fs.list(Path::new(DIR)).unwrap() {
+        if let Some(n) = name.strip_suffix(".gtb") {
+            numbers.push(u64::from_str_radix(n, 16).unwrap());
+        }
+    }
+    assert_eq!(numbers.len(), l0, "tables on disk: {numbers:?}");
+}
+
+/// Review F5: a log whose records all sit in its tail segment (one large
+/// segment, no segment end before the tail's) is checked against the
+/// budget at the tail's end too: the replay flushes, and the memtables and
+/// metadata end within their shares plus the tail's records.
+#[test]
+fn a_replay_checks_the_budget_at_the_tail_end() {
+    let mut o = big();
+    o.memtable_bytes = 32 << 20;
+    o.wal_segment_bytes = 256 << 20;
+    let (base, m) = session(o, 20 << 20, 0);
+    let fs = copy(&base);
+    assert_eq!(wal_segments(&fs).len(), 1, "fixture: one segment");
+    let small = small(Background::Manual);
+    let db = open(&fs, small.clone()).expect("reopen");
+    let u = db.memory_usage();
+    assert!(
+        db.shape().tables.first().copied().unwrap_or(0) > 0,
+        "the replay did not flush at the tail's end: {u:?}"
+    );
+    assert!(
+        u.memtables.live + u.metadata.live <= u.memtables.limit + u.metadata.limit,
+        "{u:?}"
+    );
+    check(&db, &m, "after the replay");
+    drop(db);
+    let db = open(&fs, small).expect("second reopen");
+    check(&db, &m, "second reopen");
+    let db2 = db.shape().tables.first().copied().unwrap_or(0);
+    assert!(db2 > 0);
 }

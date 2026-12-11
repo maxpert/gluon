@@ -232,18 +232,16 @@ fn a_flush_and_a_compaction_of_tiny_entries_fit_their_reserve_terms() {
     db.close().expect("close");
 }
 
-/// The defaults open in every mode, and the reserve is the formula's.
+/// The defaults open in every mode, and the reserve is the sum of the
+/// terms in every mode (review F3: a flush and a compaction can run at
+/// once in every mode).
 #[test]
-fn the_reserve_is_max_or_sum_of_the_terms() {
+fn the_reserve_is_the_sum_of_the_terms() {
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
         let mut o = Options::default();
         o.background = mode;
         let (f, c) = reserve_terms(&o);
-        let want = if mode == Background::Threads {
-            f + c
-        } else {
-            f.max(c)
-        };
+        let want = f + c;
         assert_eq!(gluon_storage::budget::background_reserve(&o), want);
         let fs = gluon_storage::fs::SimFs::new();
         let db = Db::open(Arc::new(fs), Path::new("/db"), o).expect("defaults open");

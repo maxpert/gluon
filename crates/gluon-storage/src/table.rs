@@ -215,6 +215,11 @@ impl TableBuilder {
         self
     }
 
+    /// Distinct user keys added so far.
+    pub(crate) fn keys(&self) -> u64 {
+        self.keys
+    }
+
     /// `add` does not keep filter hashes: the caller hands them to
     /// [`TableBuilder::finish_with_key_hashes`] (slice 028: a flush
     /// re-reads them from its memtable rather than hold 8 bytes a key).

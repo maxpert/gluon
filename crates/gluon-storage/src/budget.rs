@@ -28,7 +28,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use crate::db::{Background, Options};
+use crate::db::Options;
 use crate::error::{Error, Result};
 
 const MIB: u64 = 1 << 20;
@@ -128,19 +128,35 @@ fn flush_reserve(o: &Options) -> u64 {
 /// most the stop trigger's tables plus the sealed memtables flushed while
 /// writes stall; and the level below); and the output's filter hashes,
 /// one per distinct key of an output cut at `table_bytes`, at most
-/// `table_bytes / 48 + 1` keys of the measured worst case. The output's
+/// `output_key_limit` keys (at least one hash chunk). The output's
 /// index and filter are its metadata, as for a flush.
 fn compaction_reserve(o: &Options) -> u64 {
     let block = o.block_bytes as u64;
     let heads = (o.l0_stop() as u64)
         .saturating_add(o.max_imms as u64)
         .saturating_add(1);
-    let keys = (o.table_bytes / TINY_OUTPUT_ENTRY).saturating_add(1);
+    let keys = output_key_limit(o.table_bytes);
     JOB_FIXED
         .saturating_add(WRITE_BUFFER)
         .saturating_add(block_cost(block))
         .saturating_add(heads.saturating_mul(head_cost(block)))
         .saturating_add(keys.saturating_mul(HASH_BYTES))
+}
+
+/// The most distinct keys a compaction output holds (slice 028 review,
+/// F6): `table_bytes / 48 + 1`, what an output cut at `table_bytes` holds
+/// of the measured worst case (16-byte keys and values, 48 bytes an entry
+/// by the cut's estimate), and at least one hash chunk (8192 keys). An
+/// output is cut at this many keys too, so that entries smaller than that
+/// keep the output's filter hashes within the reserve's hash term. The
+/// hashes are allocated a chunk at a time, so a cut below one chunk would
+/// free nothing. For entries of 48 estimated bytes or more the size cut
+/// comes first, and so does it for any output below 8192 keys: the cut
+/// points are unchanged for them.
+pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
+    (table_bytes / TINY_OUTPUT_ENTRY)
+        .saturating_add(1)
+        .max(crate::filter::HASH_CHUNK as u64)
 }
 
 /// The background share: the working buffers of the flush and compaction
@@ -150,34 +166,41 @@ fn compaction_reserve(o: &Options) -> u64 {
 /// flush      = 1.5 MiB + 4 × block_bytes
 /// compaction = 1.5 MiB + 4 × block_bytes
 ///              + (l0 stop + max_imms + 1) × (block_bytes + 8.5 KiB)
-///              + 8 × (table_bytes / 48 + 1)
-/// reserve    = max(flush, compaction)   Inline, Manual: one job at a time
-///            = flush + compaction       Threads: one flush and one compaction
+///              + 8 × max(table_bytes / 48 + 1, 8192)
+/// reserve    = flush + compaction       every mode
 /// ```
+///
+/// One flush and one compaction can run at once in every mode: `Threads`
+/// has a worker for each, and in `Inline` and `Manual` modes two threads
+/// can each run one (`run_background_once`, `flush`, `compact` take no
+/// lock that excludes the other job). A second job of the same kind waits.
 ///
 /// 1.5 MiB is the job's file write buffer (1 MiB) and its fixed buffers
 /// (512 KiB); `4 × block_bytes` its block builder and encode buffer;
 /// each merge head holds a block; a compaction output keeps an 8-byte
-/// filter hash per distinct key, and at most `table_bytes / 48 + 1` keys
-/// of the measured worst case (16-byte key and value) fit an output.
-/// Defaults: 12.4 MiB inline and manual, 13.9 MiB with threads.
+/// filter hash per distinct key, and an output is cut at
+/// `max(table_bytes / 48 + 1, 8192)` keys: what fits it of the measured
+/// worst case (16-byte key and value), and at least one hash chunk.
+/// Defaults: 13.9 MiB (14,555,312 B).
 ///
 /// What a job builds that outlives it, the new table's index and filter,
 /// is charged to the metadata share as it is built. The formula depends
 /// on the options only, never on the budget, and not on `memtable_bytes`
 /// (a flush keeps no per-key buffer).
 ///
-/// Not covered: entries smaller than 16 + 16 bytes (an output of them
-/// holds more keys than the formula's), and an entry larger than a block
-/// (a block holds at least one entry, so a large value costs a job about
-/// three times its size). `tests/memory_budget_reserve.rs` measures a
-/// flush and a compaction of tiny entries at the defaults against it.
+/// Entries smaller than 16 + 16 bytes are covered by the key cut
+/// ([`output_key_limit`]). `tests/memory_budget_reserve.rs` measures a
+/// flush and a compaction of tiny entries at the defaults against the
+/// terms, and `tests/memory_budget_review.rs` a compaction of 3-byte keys.
+///
+/// Accepted limit: an entry larger than a block. A block holds at least
+/// one entry, so a large value costs a job about three times its size
+/// (the merge head's block, the block builder, the encode buffer), beyond
+/// the reserve. This stays until the format track's large-value extents
+/// stream such values instead of buffering them in blocks.
 pub fn background_reserve(o: &Options) -> u64 {
     let (flush, compaction) = reserve_terms(o);
-    match o.background {
-        Background::Threads => flush.saturating_add(compaction),
-        Background::Inline | Background::Manual => flush.max(compaction),
-    }
+    flush.saturating_add(compaction)
 }
 
 /// The two terms of [`background_reserve`]: one flush's reserve and one

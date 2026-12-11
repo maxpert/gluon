@@ -42,7 +42,11 @@
 //!
 //! # Outputs
 //!
-//! An output is cut once its estimated size reaches `table_bytes`, and only
+//! An output is cut once its estimated size reaches `table_bytes`, or once
+//! it holds `budget::output_key_limit(table_bytes)` distinct keys (slice 028
+//! review, F6: tiny entries would otherwise pass the background reserve's
+//! filter hash term; entries of 48 estimated bytes or more reach the size
+//! first), and only
 //! between two user keys, so one key's versions never span two outputs of a
 //! level (E-B4). Outputs of one compaction are therefore sorted and
 //! non-overlapping.
@@ -51,7 +55,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use crate::budget::Ledger;
+use crate::budget::{self, Ledger};
 use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::Result;
 use crate::fs::Fs;
@@ -298,12 +302,13 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     let mut out: Option<(TableBuilder, u64)> = None;
     let mut cur_key: Option<Vec<u8>> = None;
     let mut rule = DropRule::new(job.oldest, job.bottom);
+    let key_limit = budget::output_key_limit(job.table_bytes);
     while let Some(e) = it.next()? {
         if cur_key.as_deref() != Some(e.key.as_slice()) {
             // A user-key boundary: the only place an output may be cut.
             if out
                 .as_ref()
-                .is_some_and(|(_, size)| *size >= job.table_bytes)
+                .is_some_and(|(b, size)| *size >= job.table_bytes || b.keys() >= key_limit)
                 && let Some((b, _)) = out.take()
             {
                 outputs.push(b.finish()?);

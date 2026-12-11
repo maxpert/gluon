@@ -95,7 +95,7 @@ const RECORD_VERSION: u8 = 1;
 const KIND_BATCH: u8 = 1;
 
 /// The fields of a valid segment header.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SegmentHeader {
     number: u64,
     prev: u64,
@@ -571,21 +571,27 @@ fn read_records(
     })
 }
 
-/// Opens segment `n` and reads its header: `None` if the file is shorter
-/// than a header or the header is invalid. The file stays open for
-/// [`Chain::replay`], so recovery opens each segment once.
+/// Reads segment `n`'s header: `None` if the file is shorter than a
+/// header or the header is invalid. With `whole`, reads the whole file
+/// and returns its bytes too. The file is closed on return: recovery
+/// holds no file open per segment (slice 028 review, F1).
 fn read_header(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     n: u64,
-) -> Result<(Arc<dyn ReadableFile>, Option<SegmentHeader>)> {
+    whole: bool,
+) -> Result<(Option<SegmentHeader>, Option<Vec<u8>>)> {
     let f = fs.open(&segment_path(dir, n))?;
+    if whole {
+        let bytes = read_whole(&*f)?;
+        return Ok((decode_header(&bytes, n), Some(bytes)));
+    }
     if f.len() < HEADER_LEN as u64 {
-        return Ok((f, None));
+        return Ok((None, None));
     }
     let mut h = [0u8; HEADER_LEN];
     f.read_exact_at(0, &mut h)?;
-    Ok((f, decode_header(&h, n)))
+    Ok((decode_header(&h, n), None))
 }
 
 /// The whole of an open segment file.
@@ -607,6 +613,10 @@ pub enum ReplayEvent<'a> {
     /// the last op before it (the successor's `first_seq - 1`). Every
     /// record in a segment below `next` has a seq at or below `last_seq`.
     SegmentEnd { next: u64, last_seq: Seq },
+    /// The replay now holds a segment's raw bytes, this many (0: none),
+    /// for its caller to charge to a memory budget. Sent after a segment
+    /// is read, before its records, and with 0 once it is let go.
+    Held(u64),
 }
 
 /// The WAL chain recovery found, before any record is read (slice 028):
@@ -614,8 +624,12 @@ pub enum ReplayEvent<'a> {
 /// then reads one segment at a time, so recovery holds one segment's bytes
 /// rather than the whole log (DUR-7).
 pub struct Chain {
-    /// The chain's headers and open files, from the floor to the tail.
-    headers: Vec<(SegmentHeader, Arc<dyn ReadableFile>)>,
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    /// The chain's headers from the floor to the tail, each with the
+    /// segment's bytes if [`recover`] read them whole already; otherwise
+    /// [`Chain::replay`] reopens the segment.
+    headers: Vec<(SegmentHeader, Option<Vec<u8>>)>,
     /// Segment numbers on the chain from the floor to the tail, ascending.
     pub chain: Vec<u64>,
     /// Segments at or above the floor with an invalid header or off the
@@ -637,6 +651,12 @@ pub struct ChainEnd {
 /// manifest's `log_number`) onwards, reading headers only. See
 /// [`recover`].
 pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
+    find_chain_inner(fs, dir, floor, false)
+}
+
+/// [`find_chain`]; with `whole`, each segment read is read whole and its
+/// bytes kept, so that [`recover`] opens each file once.
+fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Result<Chain> {
     let mut numbers: Vec<u64> = fs
         .list(&wal_dir(dir))?
         .iter()
@@ -650,8 +670,8 @@ pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
     // garbage, but the floor segment itself must be valid (decision 11).
     let mut tail = None;
     for &n in numbers.iter().rev() {
-        if let (file, Some(header)) = read_header(fs, dir, n)? {
-            tail = Some((header, file));
+        if let (Some(header), bytes) = read_header(fs, dir, n, whole)? {
+            tail = Some((header, bytes));
             break;
         }
         if floor > 0 && n == floor {
@@ -662,6 +682,8 @@ pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
     }
     let Some(tail) = tail else {
         return Ok(Chain {
+            fs: Arc::clone(fs),
+            dir: dir.to_path_buf(),
             headers: Vec::new(),
             chain: Vec::new(),
             garbage: numbers,
@@ -696,11 +718,11 @@ pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
                 "WAL segment {prev} is missing from the chain",
             )));
         }
-        let (file, header) = read_header(fs, dir, prev)?;
+        let (header, bytes) = read_header(fs, dir, prev, whole)?;
         let header = header.ok_or_else(|| {
             Error::corruption(format!("WAL segment {prev} on the chain has a bad header"))
         })?;
-        headers.push((header, file));
+        headers.push((header, bytes));
     }
     headers.reverse();
 
@@ -711,6 +733,8 @@ pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
         .filter(|n| chain.binary_search(n).is_err())
         .collect();
     Ok(Chain {
+        fs: Arc::clone(fs),
+        dir: dir.to_path_buf(),
         headers,
         chain,
         garbage,
@@ -738,7 +762,16 @@ impl Chain {
     /// exactly up to the successor's `prev_end` and never past it; damage
     /// before that is `Corruption`. The tail reads until its first bad
     /// record. An error from `on` ends the replay and is returned.
-    pub fn replay(&self, mut on: impl FnMut(ReplayEvent<'_>) -> Result<()>) -> Result<ChainEnd> {
+    ///
+    /// Each segment is opened again, read whole, and closed before the
+    /// next (slice 028 review, F1): its header must equal the one
+    /// [`find_chain`] read, or the segment changed during recovery
+    /// (`Corruption`). The replay holds one segment's bytes at a time and
+    /// reports them with [`ReplayEvent::Held`].
+    pub fn replay(
+        &mut self,
+        mut on: impl FnMut(ReplayEvent<'_>) -> Result<()>,
+    ) -> Result<ChainEnd> {
         let Some((tail, _)) = self.headers.last() else {
             return Ok(ChainEnd {
                 tail: None,
@@ -748,20 +781,24 @@ impl Chain {
         // Seqs are continuous along the chain, so the largest one is the
         // one before where the tail stops (its `first_seq - 1` if it has
         // no record).
+        let tail = *tail;
         let mut tail_end = (HEADER_LEN, tail.first_seq);
-        for (i, (header, file)) in self.headers.iter().enumerate() {
+        for i in 0..self.headers.len() {
+            let header = self.headers[i].0;
             let number = header.number;
-            let seg = Segment {
-                header: *header,
-                bytes: read_whole(&**file)?,
+            let bytes = match self.headers[i].1.take() {
+                Some(bytes) => bytes,
+                None => read_whole(&*self.fs.open(&segment_path(&self.dir, number))?)?,
             };
-            if decode_header(&seg.bytes, number).is_none() {
+            if decode_header(&bytes, number) != Some(header) {
                 return Err(Error::corruption(format!(
                     "WAL segment {number}: its header changed during recovery"
                 )));
             }
+            let seg = Segment { header, bytes };
+            on(ReplayEvent::Held(seg.bytes.len() as u64))?;
             let mut record = |seq, body: &[u8]| on(ReplayEvent::Record(seq, body));
-            match self.headers.get(i + 1).map(|h| &h.0) {
+            match self.headers.get(i + 1).map(|h| h.0) {
                 Some(next) => {
                     let prev_end = next.prev_end;
                     let limit = usize::try_from(prev_end)
@@ -800,6 +837,8 @@ impl Chain {
                     tail_end = (end.at, end.next_seq);
                 }
             }
+            drop(seg);
+            on(ReplayEvent::Held(0))?;
         }
         Ok(ChainEnd {
             tail: Some((tail.number, tail_end.0 as u64)),
@@ -816,7 +855,7 @@ impl Chain {
 /// bad record in the tail ends the log there. The engine streams instead
 /// ([`find_chain`], [`Chain::replay`]); this is their composition.
 pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
-    let chain = find_chain(fs, dir, floor)?;
+    let mut chain = find_chain_inner(fs, dir, floor, true)?;
     let mut records = Vec::new();
     let end = chain.replay(|ev| {
         if let ReplayEvent::Record(seq, body) = ev {

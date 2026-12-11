@@ -109,7 +109,7 @@ use std::thread::{self, JoinHandle};
 
 use arc_swap::{ArcSwap, Guard};
 
-use crate::batch::{BatchIter, BatchOp, WriteBatch};
+use crate::batch::{BatchIter, WriteBatch};
 use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::BlockCache;
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
@@ -169,9 +169,12 @@ pub struct Options {
     /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB: one
     /// batch must not push a flushed table's index block past its `u32`
     /// length. Default 192 MiB, the default memtables share (slice 028).
-    /// A batch whose memtable charge (its keys, values and 80 bytes a
-    /// version) is larger than the memtables share waits until every
-    /// memtable is flushed and goes in alone.
+    ///
+    /// Slice 028: a batch is also refused (`InvalidArgument`) by its memtable
+    /// charge, not only by its encoded size: one whose charge (its keys,
+    /// values and 80 bytes a version) is above the memtables share plus the
+    /// metadata share. A batch whose charge is above the memtables share
+    /// alone waits until every memtable is flushed and goes in alone.
     pub max_batch_bytes: usize,
     /// Capacity of the block cache shared by every table, in bytes
     /// (slice 012). Default 8 MiB; 0 disables the cache.
@@ -928,31 +931,58 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
 /// WAL replay at open (slice 028, DUR-7): the records stream in one
 /// segment at a time into one memtable, as before slice 028.
 ///
-/// At the end of each segment, if the memtable would put the ledger past
-/// the budget (`Ledger::replay_over`: the memtables share plus the
-/// metadata share's unused bytes), the whole memtable is written as an L0
-/// table at once, keeping the newest version of each key (no reader exists
-/// yet), and the floor moves to the successor segment. A log written under
-/// the same options never gets there; a log written with larger
-/// memtables, or read from a floor a damaged manifest put back, may. The
-/// table is synced with its directory entry; the manifest snapshot open
-/// writes next references it with the new floor, and only then are the
-/// segments below the floor deleted. A crash before the snapshot leaves an
-/// unreferenced table, which the next open moves to `lost/` (slice 026).
+/// At the end of each segment, and of the tail (review F5), if the
+/// memtable puts the ledger past the budget (`Ledger::replay_over`: the
+/// memtables share plus the metadata share's unused bytes), the whole
+/// memtable is written as an L0 table at once, keeping the newest version
+/// of each key (no reader exists yet), and the floor moves to the
+/// successor segment (for the tail: the new segment open creates). A log
+/// written under the same options never gets there; a log written with
+/// larger memtables, or read from a floor a damaged manifest put back,
+/// may. The table is synced with its directory entry; the manifest
+/// snapshot open writes next references it with the new floor, and only
+/// then are the segments below the floor deleted. A crash before the
+/// snapshot leaves an unreferenced table, which the next open moves to
+/// `lost/` (slice 026).
 ///
-/// Recovery holds one memtable (within the budget) and one segment's
-/// bytes, never the whole log. It seals no memtable, so the first write
-/// after open never waits for a flush queue slot; a memtable above
-/// `memtable_bytes` or above the share is sealed by that write.
+/// The bound is per segment: between two checks the replay holds the
+/// memtable plus one segment's records, and the segment's raw bytes while
+/// it reads them ([`Held`], charged to the memtables share). After open
+/// the memtables may stay over their share, within the budget, until the
+/// first flush: the first write seals the replayed memtable (an accepted
+/// limit of acceptance 2). The replay seals no memtable, so that write
+/// never waits for a flush queue slot.
 struct Replay<'a> {
     out: TableOut<'a>,
     cur: Memtable,
+    held: Held,
     /// Tables the replay flushed, oldest first.
     flushed: Vec<Arc<TableHandle>>,
     /// The WAL floor: the manifest's, or the successor of the last segment
     /// flushed.
     floor: u64,
     next_file: &'a mut u64,
+}
+
+/// The raw bytes of the segment the replay is reading, charged to the
+/// memtables share while it holds them (review F5); released on drop.
+struct Held {
+    ledger: Arc<Ledger>,
+    bytes: u64,
+}
+
+impl Held {
+    fn set(&mut self, bytes: u64) {
+        self.ledger.charge_memtable(bytes);
+        self.ledger.release_memtable(self.bytes);
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.ledger.release_memtable(self.bytes);
+    }
 }
 
 impl Replay<'_> {
@@ -965,17 +995,28 @@ impl Replay<'_> {
                 }
             }
             wal::ReplayEvent::SegmentEnd { next, last_seq } => {
-                if !self.cur.is_empty() && self.out.ledger.replay_over() {
-                    let n = alloc_number(self.next_file)?;
-                    self.flushed
-                        .push(write_l0(&self.out, &self.cur, n, last_seq)?);
-                    // Drops the flushed memtable, releasing its charge.
-                    self.cur = Memtable::charged(Arc::clone(self.out.ledger));
+                if self.flush_if_over(last_seq)? {
                     self.floor = next;
                 }
             }
+            wal::ReplayEvent::Held(bytes) => self.held.set(bytes),
         }
         Ok(())
+    }
+
+    /// Flushes the memtable, whose records all have seqs up to `last_seq`,
+    /// if it puts the ledger past the budget. Returns whether it did; the
+    /// caller moves the floor.
+    fn flush_if_over(&mut self, last_seq: Seq) -> Result<bool> {
+        if self.cur.is_empty() || !self.out.ledger.replay_over() {
+            return Ok(false);
+        }
+        let n = alloc_number(self.next_file)?;
+        self.flushed
+            .push(write_l0(&self.out, &self.cur, n, last_seq)?);
+        // Drops the flushed memtable, releasing its charge.
+        self.cur = Memtable::charged(Arc::clone(self.out.ledger));
+        Ok(true)
     }
 }
 
@@ -1135,7 +1176,7 @@ impl Db {
         //    above every number recorded, referenced or present (slice 004
         //    ruling on decision 5), before the replay, which may flush.
         let floor = state.log_number;
-        let chain = wal::find_chain(&fs, &dir, floor)?;
+        let mut chain = wal::find_chain(&fs, &dir, floor)?;
         if chain.tail().is_none() && floor > 0 {
             return Err(Error::corruption(format!(
                 "WAL floor segment {floor} is missing"
@@ -1172,25 +1213,15 @@ impl Db {
                 ledger: &ledger,
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
+            held: Held {
+                ledger: Arc::clone(&ledger),
+                bytes: 0,
+            },
             flushed: Vec::new(),
             floor,
             next_file: &mut next_file,
         };
         let end = chain.replay(|ev| replay.event(ev))?;
-        let Replay {
-            cur: mem,
-            flushed,
-            floor,
-            ..
-        } = replay;
-        if !flushed.is_empty() {
-            if version.levels.is_empty() {
-                version.levels.push(Vec::new());
-            }
-            for h in flushed {
-                version.levels[0].insert(0, h);
-            }
-        }
 
         // 5. The seq counter. A WAL tail continues from the manifest's
         //    last_seq at least (a flush records LastSeq(s) only after the
@@ -1210,6 +1241,27 @@ impl Db {
             )));
         }
 
+        //    The budget at the tail's end too (review F5): a tail flushed
+        //    here moves the floor to segment N of step 7, so that the
+        //    snapshot of step 8 drops the whole old log.
+        let tail_flushed = replay.flush_if_over(last_seq)?;
+        let Replay {
+            cur: mem,
+            held,
+            flushed,
+            mut floor,
+            ..
+        } = replay;
+        drop(held);
+        if !flushed.is_empty() {
+            if version.levels.is_empty() {
+                version.levels.push(Vec::new());
+            }
+            for h in flushed {
+                version.levels[0].insert(0, h);
+            }
+        }
+
         // 6. Seal the tail exactly as recovery read it (decision 16).
         let (prev, prev_end) = match end.tail {
             Some(tail) => (tail.0, wal::seal_recovered(&fs, &dir, tail)?),
@@ -1219,6 +1271,9 @@ impl Db {
         // 7. A new segment continuing the tail.
         let n = alloc_number(&mut next_file)?;
         let wal = WalWriter::create(&fs, &dir, n, prev, prev_end, last_seq + 1)?;
+        if tail_flushed {
+            floor = n;
+        }
 
         // Provably dead tables (slice 026 rule (a)): a RemoveTable edit of the
         // recovered manifest names them. Deleted, and the directory synced,
@@ -1406,9 +1461,10 @@ impl Db {
     /// Commits `batch` atomically and returns the seq of its last op. `Ok`
     /// means durable iff `sync`.
     ///
-    /// An empty batch, a batch over `Options::max_batch_bytes`, a key or
-    /// value over its limit, or a seq above `MAX_SEQ` is `InvalidArgument`
-    /// and changes nothing.
+    /// An empty batch, a batch over `Options::max_batch_bytes`, a batch
+    /// whose memtable charge is above the memtables and metadata shares
+    /// together, a key or value over its limit, or a seq above `MAX_SEQ` is
+    /// `InvalidArgument` and changes nothing.
     ///
     /// In `Threads` and `Manual` modes the write first waits while L0 holds
     /// the effective `l0_stop_trigger` tables, and, if it must seal the
@@ -1929,16 +1985,32 @@ impl Core {
         if batch.is_empty() {
             return Err(Error::InvalidArgument("empty write batch".into()));
         }
-        let ops: Vec<BatchOp<'_>> = BatchIter::new(batch.body())?.collect::<Result<_>>()?;
-        // What the memtable will charge the batch (slice 028).
-        let charge = ops.iter().fold(0u64, |acc, op| {
+        // What the memtable will charge the batch (slice 028), decoded in a
+        // pass that holds nothing: the ops are decoded again to insert.
+        let mut charge = 0u64;
+        for op in BatchIter::new(batch.body())? {
+            let op = op?;
             let value = if op.kind == Kind::Value {
                 op.value.len()
             } else {
                 0
             };
-            acc.saturating_add(memtable::entry_charge(op.key.len(), value) as u64)
-        });
+            charge = charge.saturating_add(memtable::entry_charge(op.key.len(), value) as u64);
+        }
+        // A batch may borrow the metadata share's room, as a replay does,
+        // but no more: the memtables alone would then pass the budget.
+        let most = self
+            .ledger
+            .limits
+            .memtables
+            .saturating_add(self.ledger.limits.metadata);
+        if charge > most {
+            return Err(Error::InvalidArgument(format!(
+                "a batch whose memtable charge is {charge} B, above the memtables share \
+                 {} B plus the metadata share {} B",
+                self.ledger.limits.memtables, self.ledger.limits.metadata
+            )));
+        }
 
         let mut w = self.writer();
         self.check()?;
@@ -2014,7 +2086,12 @@ impl Core {
         // that loads an older `visible` filters these seqs out, so the batch
         // appears all at once.
         let mem = Arc::clone(&self.current().mem);
-        for (i, op) in ops.iter().enumerate() {
+        // The same bytes decoded without error above; a failure here would
+        // leave the WAL ahead of the memtable, so it poisons the store.
+        let decoded = BatchIter::new(batch.body());
+        let decoded = self.guard(decoded)?;
+        for (i, op) in decoded.enumerate() {
+            let op = self.guard(op)?;
             mem.insert(op.key, first + i as u64, op.kind, op.value);
         }
         w.last_seq = last;
