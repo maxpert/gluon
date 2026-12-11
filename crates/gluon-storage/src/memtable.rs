@@ -34,7 +34,6 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::fmt;
 use std::mem::size_of;
 use std::ops::Bound;
@@ -71,10 +70,13 @@ const AVG_TOWER_POINTERS: usize = 2;
 /// Largest number of entries one refill of an iterator's buffer reads.
 pub(crate) const REFILL: usize = 64;
 
-/// Entries the first refill reads. Short scans (YCSB E's are 1..=100 keys)
-/// often stop within it, so it is smaller than [`REFILL`] to waste fewer
-/// copies; later refills read [`REFILL`].
-const FIRST_REFILL: usize = 32;
+/// Entries the first refill reads; each later refill reads twice as many
+/// as the one before, up to [`REFILL`]. A scan over several sources often
+/// takes only a few entries from the memtable (slice 019 profile: YCSB E
+/// over 3-5 sources spent about a third of its time walking and copying a
+/// 32-entry first refill it mostly did not use), so the first is small;
+/// one that reads on pays about one extra seek per doubling.
+const FIRST_REFILL: usize = 8;
 
 type Map = SkipList<InternalKey, Entry>;
 
@@ -476,13 +478,30 @@ impl Memtable {
 /// iterator that owns its `Arc` cannot also hold a borrow of it without
 /// `unsafe`; holding a guard across calls would also stall reclamation and
 /// tie the iterator to its thread. So the cursor re-seeks under a fresh
-/// guard on each refill, and drops the guard before returning: each refill finds the first entry past its position (one
-/// O(log n) seek), copies up to [`REFILL`] entries into the buffer by
-/// walking level 0, and moves its position to the last entry read.
+/// guard on each refill, and drops the guard before returning: each refill
+/// finds the first entry past its position (one O(log n) seek), copies up
+/// to [`REFILL`] entries into the buffer by walking level 0, and moves its
+/// position to the last entry read.
+///
+/// The buffer is flat (slice 019): the keys and values of a refill are
+/// copied end to end into two byte vectors, with one [`Slot`] per entry.
+/// All three are cleared, not freed, on each refill, so once they have
+/// grown to a refill's size, refilling allocates nothing. The current
+/// entry is lent out of them ([`MemRange::key`] and the like) until the
+/// next step.
 struct Cursor {
     map: Arc<Map>,
-    /// Entries read, not yet yielded.
-    buf: VecDeque<Item>,
+    /// Key bytes of the buffered entries, end to end.
+    keys: Vec<u8>,
+    /// Value bytes of the buffered entries, end to end.
+    vals: Vec<u8>,
+    /// The buffered entries, in order.
+    slots: Vec<Slot>,
+    /// The next slot to step to; the current entry is slot `pos - 1` when
+    /// `valid`.
+    pos: usize,
+    /// Whether slot `pos - 1` is the current entry.
+    valid: bool,
     /// Position: the user key of the last entry read, or the start key
     /// before the first refill.
     key: Vec<u8>,
@@ -498,10 +517,25 @@ struct Cursor {
     done: bool,
 }
 
+/// One buffered entry: where its key and value lie in the cursor's flat
+/// buffers, its seq and kind, and its key's inline prefix, copied from the
+/// map key.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    prefix: u64,
+    key_start: usize,
+    key_end: usize,
+    val_start: usize,
+    val_end: usize,
+    seq: Seq,
+    kind: Kind,
+}
+
 impl fmt::Debug for Cursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cursor")
-            .field("buffered", &self.buf.len())
+            .field("buffered", &self.slots.len())
+            .field("pos", &self.pos)
             .field("key_len", &self.key.len())
             .field("after", &self.after)
             .field("max_seq", &self.max_seq)
@@ -511,11 +545,15 @@ impl fmt::Debug for Cursor {
 }
 
 impl Cursor {
-    /// A cursor at `start`. Reads nothing until the first `next`.
+    /// A cursor at `start`. Reads nothing until the first step.
     fn new(map: Arc<Map>, start: &[u8], max_seq: Seq) -> Self {
         Cursor {
             map,
-            buf: VecDeque::new(),
+            keys: Vec::new(),
+            vals: Vec::new(),
+            slots: Vec::new(),
+            pos: 0,
+            valid: false,
             key: start.to_vec(),
             after: None,
             max_seq,
@@ -524,26 +562,132 @@ impl Cursor {
         }
     }
 
-    fn next(&mut self) -> Option<Item> {
+    /// Moves back to `start`, as [`Cursor::new`] would, keeping the
+    /// buffers' capacity.
+    fn seek(&mut self, start: &[u8]) {
+        self.clear();
+        self.key.clear();
+        self.key.extend_from_slice(start);
+        self.after = None;
+        self.refill = FIRST_REFILL;
+        self.done = false;
+    }
+
+    /// Empties the buffer; no entry is current.
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.vals.clear();
+        self.slots.clear();
+        self.pos = 0;
+        self.valid = false;
+    }
+
+    /// The current slot, if any.
+    #[inline]
+    fn slot(&self) -> Option<&Slot> {
+        if !self.valid {
+            return None;
+        }
+        self.slots.get(self.pos.wrapping_sub(1))
+    }
+
+    /// Steps to the next entry; false at the end.
+    fn advance(&mut self) -> bool {
         loop {
-            if let Some(e) = self.buf.pop_front() {
-                return Some(e);
+            if self.pos < self.slots.len() {
+                self.pos += 1;
+                self.valid = true;
+                return true;
             }
             if self.done {
-                return None;
+                self.valid = false;
+                return false;
             }
             self.fill();
         }
     }
 
+    /// Steps past every remaining version of the current entry's user key
+    /// to the first entry with a larger one; false at the end. From no
+    /// current entry it is a plain step.
+    fn skip_user_key(&mut self) -> bool {
+        let Some(&cur) = self.slot() else {
+            return self.advance();
+        };
+        while self.pos < self.slots.len() {
+            let s = self.slots[self.pos];
+            self.pos += 1;
+            if s.prefix != cur.prefix
+                || self.keys.get(s.key_start..s.key_end)
+                    != self.keys.get(cur.key_start..cur.key_end)
+            {
+                return true;
+            }
+        }
+        if self.done {
+            self.valid = false;
+            return false;
+        }
+        // Every buffered entry from the current one on has its user key.
+        // Refill from strictly after `(key, 0)`: past every version of
+        // `key`, whatever its seq, without reading them. The position is
+        // normally that key already (the last entry read); it differs only
+        // when the last entries read were above `max_seq`.
+        if self.keys.get(cur.key_start..cur.key_end) != Some(self.key.as_slice()) {
+            let k = self
+                .keys
+                .get(cur.key_start..cur.key_end)
+                .unwrap_or_default();
+            self.key.clear();
+            self.key.extend_from_slice(k);
+        }
+        self.after = Some(0);
+        self.clear();
+        self.advance()
+    }
+
+    /// The current entry's user key (empty if there is none).
+    #[inline]
+    fn cur_key(&self) -> &[u8] {
+        self.slot()
+            .and_then(|s| self.keys.get(s.key_start..s.key_end))
+            .unwrap_or_default()
+    }
+
+    /// The current entry's value (empty if there is none).
+    #[inline]
+    fn cur_value(&self) -> &[u8] {
+        self.slot()
+            .and_then(|s| self.vals.get(s.val_start..s.val_end))
+            .unwrap_or_default()
+    }
+
+    /// Steps and copies the entry out, for the owning iterators.
+    fn next(&mut self) -> Option<Item> {
+        if !self.advance() {
+            return None;
+        }
+        let s = *self.slot()?;
+        Some((
+            self.cur_key().to_vec(),
+            s.seq,
+            s.kind,
+            self.cur_value().to_vec(),
+        ))
+    }
+
     /// Reads up to `self.refill` entries past the position into the buffer
-    /// (skipping those above `max_seq`) and moves the position to the last
-    /// one read; sets `done` if the map ended first.
+    /// (skipping those above `max_seq`), replacing what it held, and moves
+    /// the position to the last one read; sets `done` if the map ended
+    /// first.
     fn fill(&mut self) {
         let limit = self.refill;
-        self.refill = REFILL;
-        if self.buf.capacity() < limit {
-            self.buf.reserve(limit);
+        self.refill = (limit * 2).min(REFILL);
+        self.clear();
+        // Room for a full refill from the start, so the buffers do not
+        // grow again as the refills double.
+        if self.slots.capacity() < REFILL {
+            self.slots.reserve(REFILL);
         }
         // Seq::MAX sorts before every version of `key`, so `Included` takes
         // them all, including one at `MAX_SEQ`.
@@ -562,8 +706,25 @@ impl Cursor {
         {
             let (k, v) = (e.key(), e.value());
             if k.seq <= self.max_seq {
-                self.buf
-                    .push_back((k.key.to_vec(), k.seq, v.kind, v.value.to_vec()));
+                // Grow for the rest of a full refill at this entry's sizes,
+                // not byte by byte: a buffer grows about once per refill
+                // size, and not at all once it holds a full refill.
+                let left = REFILL.saturating_sub(read);
+                reserve_for(&mut self.keys, k.key.len(), left);
+                reserve_for(&mut self.vals, v.value.len(), left);
+                let key_start = self.keys.len();
+                self.keys.extend_from_slice(&k.key);
+                let val_start = self.vals.len();
+                self.vals.extend_from_slice(&v.value);
+                self.slots.push(Slot {
+                    prefix: k.prefix,
+                    key_start,
+                    key_end: self.keys.len(),
+                    val_start,
+                    val_end: self.vals.len(),
+                    seq: k.seq,
+                    kind: v.kind,
+                });
             }
             read += 1;
             if read == limit {
@@ -583,9 +744,78 @@ impl Cursor {
     }
 }
 
+/// Makes room in `buf` for `len` more bytes; if it must grow, for `len`
+/// bytes for each of `entries` entries, up to [`RESERVE_AHEAD`] bytes (so
+/// one large value does not reserve a refill's worth of large values).
+#[inline]
+fn reserve_for(buf: &mut Vec<u8>, len: usize, entries: usize) {
+    if buf.capacity() - buf.len() < len {
+        buf.reserve(len.saturating_mul(entries).min(RESERVE_AHEAD).max(len));
+    }
+}
+
+/// Most bytes a cursor buffer reserves ahead of need: see [`reserve_for`].
+const RESERVE_AHEAD: usize = 256 << 10;
+
 /// Iterator returned by [`Memtable::range`].
+///
+/// Besides `Iterator`, which copies each entry out, it is a lending cursor
+/// for the scan merge (slice 019): [`MemRange::advance`] steps, and the
+/// accessors borrow the current entry from the cursor's buffer until the
+/// next step.
 #[derive(Debug)]
 pub struct MemRange(Cursor);
+
+impl MemRange {
+    /// Moves to the first entry whose user key is `>= start`, as a new
+    /// `range(start)` would, keeping the buffer. No entry is current until
+    /// the next step.
+    pub(crate) fn seek(&mut self, start: &[u8]) {
+        self.0.seek(start);
+    }
+
+    /// Steps to the next entry; false at the end.
+    #[inline]
+    pub(crate) fn advance(&mut self) -> bool {
+        self.0.advance()
+    }
+
+    /// Steps to the first entry whose user key is above the current one's;
+    /// false at the end.
+    pub(crate) fn skip_user_key(&mut self) -> bool {
+        self.0.skip_user_key()
+    }
+
+    /// The current entry's user key.
+    #[inline]
+    pub(crate) fn key(&self) -> &[u8] {
+        self.0.cur_key()
+    }
+
+    /// [`key_prefix`] of the current entry's user key, kept from the map.
+    #[inline]
+    pub(crate) fn prefix(&self) -> u64 {
+        self.0.slot().map_or(0, |s| s.prefix)
+    }
+
+    /// The current entry's seq.
+    #[inline]
+    pub(crate) fn seq(&self) -> Seq {
+        self.0.slot().map_or(0, |s| s.seq)
+    }
+
+    /// The current entry's kind.
+    #[inline]
+    pub(crate) fn kind(&self) -> Kind {
+        self.0.slot().map_or(Kind::Value, |s| s.kind)
+    }
+
+    /// The current entry's value (empty for a tombstone).
+    #[inline]
+    pub(crate) fn value(&self) -> &[u8] {
+        self.0.cur_value()
+    }
+}
 
 impl Iterator for MemRange {
     type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
@@ -671,6 +901,101 @@ mod ruling_tests {
             .map(|i| (key(2 * i), i + 1, Kind::Value, i.to_le_bytes().to_vec()))
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// Slice 019: the lending range cursor skips every version of a key,
+    /// across refills (more versions than a refill holds), lends the same
+    /// entries as the owning iterator, and reuses its buffers on `seek`.
+    #[test]
+    fn range_cursor_skips_versions_across_refills() {
+        use super::REFILL;
+        use std::sync::Arc;
+        let m = Arc::new(Memtable::new());
+        let mut seq = 0;
+        for (k, versions) in [(&b"a"[..], 3), (b"b", 3 * REFILL + 5), (b"c", 1), (b"d", 2)] {
+            for _ in 0..versions {
+                seq += 1;
+                m.insert(k, seq, Kind::Value, &seq.to_le_bytes());
+            }
+        }
+        let mut r = m.range(b"");
+        let mut firsts = Vec::new();
+        let mut more = r.advance();
+        while more {
+            firsts.push((r.key().to_vec(), r.seq(), r.value().to_vec()));
+            more = r.skip_user_key();
+        }
+        let newest = |k: &[u8]| {
+            let (_, s, _, v) = m.range(k).next().unwrap();
+            (k.to_vec(), s, v)
+        };
+        assert_eq!(
+            firsts,
+            vec![newest(b"a"), newest(b"b"), newest(b"c"), newest(b"d")]
+        );
+        // From the middle of a long run: the next key, wherever the refill
+        // boundary falls.
+        for skip in [0, 1, REFILL - 1, REFILL, 2 * REFILL + 3] {
+            r.seek(b"b");
+            assert!(r.advance());
+            for _ in 0..skip {
+                assert!(r.advance());
+            }
+            assert_eq!(r.key(), b"b");
+            assert!(r.skip_user_key());
+            assert_eq!(r.key(), b"c", "after {skip} steps");
+        }
+        // Lending and owning agree entry for entry.
+        r.seek(b"");
+        let owned: Vec<_> = m.range(b"").collect();
+        for e in &owned {
+            assert!(r.advance());
+            assert_eq!(
+                (r.key(), r.seq(), r.kind(), r.value()),
+                (&e.0[..], e.1, e.2, &e.3[..])
+            );
+        }
+        assert!(!r.advance());
+        assert!(!r.skip_user_key());
+    }
+
+    /// Slice 019, review 1 (L3): `skip_user_key` on a cursor with a
+    /// `max_seq` (as `iter()` makes), where the last entry a refill reads
+    /// is above `max_seq`, so its position is a different key from the
+    /// current one. The skip must restart after the current key, not after
+    /// the position, or it would also skip the position key's visible
+    /// versions.
+    #[test]
+    fn skip_user_key_with_max_seq_restarts_after_the_current_key() {
+        use super::{Cursor, FIRST_REFILL};
+        use std::sync::Arc;
+        let m = Memtable::new();
+        // FIRST_REFILL - 1 versions of `a`, then `b`'s hidden version, so
+        // the first refill ends on `b@1000`, which it does not buffer.
+        let hidden = 1000;
+        let a_versions = FIRST_REFILL as u64 - 1;
+        for seq in 1..=a_versions {
+            m.insert(b"a", seq, Kind::Value, b"a");
+        }
+        m.insert(b"b", hidden, Kind::Value, b"hidden");
+        m.insert(b"b", 50, Kind::Value, b"b");
+        m.insert(b"c", 60, Kind::Value, b"c");
+        let mut c = Cursor::new(Arc::clone(&m.map), b"", 100);
+        assert!(c.advance());
+        assert_eq!(
+            (c.cur_key(), c.slot().unwrap().seq),
+            (&b"a"[..], a_versions)
+        );
+        // The refill's position is past the current key.
+        assert_eq!(c.key, b"b");
+        assert!(c.skip_user_key());
+        assert_eq!(
+            (c.cur_key(), c.slot().unwrap().seq, c.cur_value()),
+            (&b"b"[..], 50, &b"b"[..])
+        );
+        assert!(c.skip_user_key());
+        assert_eq!(c.cur_key(), b"c");
+        assert!(!c.skip_user_key());
     }
 
     /// maintainer ruling (slice 016): the charge is derived from the

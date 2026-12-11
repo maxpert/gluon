@@ -22,6 +22,7 @@
 //! only), and compare key remainders with `mismatch`.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use gluon_simd::Kernels;
 
@@ -810,6 +811,35 @@ impl<'a> BlockReader<'a> {
 
     /// Entry `i`, for `i < len()`.
     pub fn entry(&self, i: usize) -> Result<Entry> {
+        let mut key = Vec::new();
+        let (seq, kind, value) = self.entry_into(i, &mut key, false)?;
+        let value = self
+            .data
+            .get(value)
+            .ok_or_else(|| corrupt("value past the block"))?;
+        Ok(Entry {
+            key,
+            seq,
+            kind,
+            value: value.to_vec(),
+        })
+    }
+
+    /// Entry `i`, for `i < len()`, without allocating (slice 019): its user
+    /// key is assembled into `key` (its capacity is reused), and its value
+    /// is returned as a byte range of the block's data, which is checked to
+    /// lie in the value heap.
+    ///
+    /// `has_prefix` says that `key` holds a key this call decoded from
+    /// this same block, so it already starts with the block's common
+    /// prefix, which is then kept rather than copied again. (A false claim
+    /// gives a wrong key, never a panic.)
+    pub(crate) fn entry_into(
+        &self,
+        i: usize,
+        key: &mut Vec<u8>,
+        has_prefix: bool,
+    ) -> Result<(Seq, Kind, Range<usize>)> {
         if i >= self.layout.n {
             return Err(Error::InvalidArgument(format!(
                 "entry {i} of a {}-entry block",
@@ -829,17 +859,32 @@ impl<'a> BlockReader<'a> {
         if valid < 4 && (!suffix.is_empty() || hb[valid..].iter().any(|&x| x != 0)) {
             return Err(corrupt("short key with stray head or suffix bytes"));
         }
-        let prefix = self.prefix();
-        let mut key = Vec::with_capacity(prefix.len() + valid + suffix.len());
-        key.extend_from_slice(prefix);
-        key.extend_from_slice(&hb[..valid]);
+        let cp = self.layout.cp;
+        if has_prefix && key.len() >= cp {
+            key.truncate(cp);
+        } else {
+            key.clear();
+            key.extend_from_slice(self.prefix());
+        }
+        key.reserve(4 + suffix.len());
+        // All four head bytes (a fixed-size copy), then cut to the valid ones.
+        key.extend_from_slice(&hb);
+        key.truncate(cp + valid);
         key.extend_from_slice(suffix);
-        Ok(Entry {
-            key,
-            seq: self.seq(i)?,
-            kind,
-            value: self.value(i)?.to_vec(),
-        })
+        Ok((self.seq(i)?, kind, self.value_range(i)?))
+    }
+
+    /// The byte range of entry `i`'s value in `data`, checked as
+    /// [`BlockReader::value`] checks it.
+    fn value_range(&self, i: usize) -> Result<Range<usize>> {
+        let start = if i == 0 { 0 } else { self.vend(i - 1) };
+        let end = self.vend(i);
+        if start > end || end > self.layout.vheap_len {
+            return Err(corrupt(
+                "value end offsets out of order or past the value heap",
+            ));
+        }
+        Ok(self.layout.vheap_off + start..self.layout.vheap_off + end)
     }
 
     /// Splits `key` against the block prefix. `Err(ord)` when `key` does not

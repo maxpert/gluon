@@ -1970,11 +1970,15 @@ impl Core {
 /// Every source of `sv`, newest first: the memtable, the sealed memtables,
 /// each L0 table, then one source per deeper level.
 fn sources(sv: &SuperVersion) -> Vec<Source> {
-    let mut out: Vec<Source> = std::iter::once(&sv.mem)
-        .chain(&sv.imms)
-        .map(Source::mem)
-        .collect();
-    let mut levels = sv.version.levels.iter();
+    let levels = &sv.version.levels;
+    let n = 1
+        + sv.imms.len()
+        + levels.first().map_or(0, Vec::len)
+        + levels.iter().skip(1).filter(|l| !l.is_empty()).count();
+    // One allocation for the list, however many sources (slice 019).
+    let mut out: Vec<Source> = Vec::with_capacity(n);
+    out.extend(std::iter::once(&sv.mem).chain(&sv.imms).map(Source::mem));
+    let mut levels = levels.iter();
     // User scans fill the block cache (slice 012 ruling, as RocksDB's
     // `ReadOptions::fill_cache` defaults to true for iterators).
     if let Some(l0) = levels.next() {
