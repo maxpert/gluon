@@ -310,27 +310,128 @@ fn a_flushing_replay_raises_the_floor() {
 /// metadata end within their shares plus the tail's records.
 #[test]
 fn a_replay_checks_the_budget_at_the_tail_end() {
-    let mut o = big();
-    o.memtable_bytes = 32 << 20;
-    o.wal_segment_bytes = 256 << 20;
-    let (base, m) = session(o, 20 << 20, 0);
+    let (base, m) = tail_only();
     let fs = copy(&base);
-    assert_eq!(wal_segments(&fs).len(), 1, "fixture: one segment");
     let small = small(Background::Manual);
     let db = open(&fs, small.clone()).expect("reopen");
     let u = db.memory_usage();
-    assert!(
-        db.shape().tables.first().copied().unwrap_or(0) > 0,
-        "the replay did not flush at the tail's end: {u:?}"
-    );
+    let l0 = l0_of(&db);
+    assert!(l0 > 0, "the replay did not flush at the tail's end: {u:?}");
     assert!(
         u.memtables.live + u.metadata.live <= u.memtables.limit + u.metadata.limit,
         "{u:?}"
     );
     check(&db, &m, "after the replay");
     drop(db);
+    // Review round 2, M1: the tail's flush moved the floor to the segment
+    // the open created, so a second open replays nothing again.
+    let segs = wal_segments(&fs);
+    let newest = segs.iter().map(|n| segment_number(n)).max().unwrap();
+    assert_eq!(
+        log_number(&fs),
+        newest,
+        "the floor is the new segment; {segs:?}"
+    );
     let db = open(&fs, small).expect("second reopen");
     check(&db, &m, "second reopen");
-    let db2 = db.shape().tables.first().copied().unwrap_or(0);
-    assert!(db2 > 0);
+    assert_eq!(l0_of(&db), l0, "the second reopen flushed again");
+    assert_eq!(tables_on_disk(&fs), l0);
+}
+
+/// Review round 2, M1: a power loss or process crash at every step of the
+/// open that flushes a log's only segment (its tail) at the tail's end,
+/// then a clean reopen: the data is the model's, L0 holds what a clean
+/// open's does and every table on disk is in it, the floor is at least
+/// the clean open's, and a second reopen flushes nothing.
+///
+/// The open takes a few thousand steps (the table's appends); the test
+/// cuts at the first and last ones and at points spread through the
+/// table's appends, each with both kinds of crash. `GLUON_028_ALL_CUTS=1`
+/// cuts at every step.
+#[test]
+fn a_crash_anywhere_in_a_tail_flushing_open_loses_nothing() {
+    let (base, m) = tail_only();
+    let small = small(Background::Manual);
+    let fs = copy(&base);
+    let before = fs.mutating_ops();
+    let db = open(&fs, small.clone()).expect("clean reopen");
+    let steps = fs.mutating_ops() - before;
+    let clean_l0 = l0_of(&db);
+    assert!(clean_l0 > 0, "fixture: the clean open flushed the tail");
+    drop(db);
+    let clean_floor = log_number(&fs);
+
+    let all = std::env::var("GLUON_028_ALL_CUTS").is_ok_and(|v| v == "1");
+    let (head, tail, spread) = if all {
+        (steps, 0, 0)
+    } else if cfg!(debug_assertions) {
+        (4, 16, 4)
+    } else {
+        (12, 40, 16)
+    };
+    let mut cuts: Vec<u64> = (0..head.min(steps))
+        .chain(steps.saturating_sub(tail)..steps)
+        .chain((1..=spread).map(|i| i * steps / (spread + 1)))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut rng = SimRng::new(0x0280_2E92);
+    for k in cuts {
+        for kind in [CrashKind::PowerLoss, CrashKind::Process] {
+            let fs = copy(&base);
+            fs.cut_power_after(k);
+            let r = open(&fs, small.clone());
+            assert!(r.is_err(), "step {k}: the open survived its power cut");
+            drop(r);
+            let fs = fs.crash(kind, &mut rng);
+            let ctx = format!("cut after step {k} of {steps}, {kind:?}");
+            let db = open(&fs, small.clone()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+            check(&db, &m, &ctx);
+            let l0 = l0_of(&db);
+            assert_eq!(l0, clean_l0, "{ctx}: L0");
+            drop(db);
+            assert_eq!(tables_on_disk(&fs), l0, "{ctx}: tables on disk");
+            assert!(log_number(&fs) >= clean_floor, "{ctx}: floor");
+            let db =
+                open(&fs, small.clone()).unwrap_or_else(|e| panic!("{ctx}: second reopen: {e}"));
+            assert_eq!(l0_of(&db), l0, "{ctx}: the second reopen flushed");
+            check(&db, &m, &format!("{ctx}, second reopen"));
+        }
+    }
+}
+
+/// A log whose only segment, its tail, holds about 20 MiB of memtable
+/// charge: past the small options' share plus the metadata slack.
+fn tail_only() -> (SimFs, Model) {
+    let mut o = big();
+    o.memtable_bytes = 32 << 20;
+    o.wal_segment_bytes = 256 << 20;
+    let (base, m) = session(o, 20 << 20, 0);
+    assert_eq!(wal_segments(&base).len(), 1, "fixture: one segment");
+    (base, m)
+}
+
+fn l0_of(db: &Db) -> usize {
+    db.shape().tables.first().copied().unwrap_or(0)
+}
+
+fn segment_number(name: &str) -> u64 {
+    u64::from_str_radix(name.strip_suffix(".log").unwrap(), 16).unwrap()
+}
+
+/// The manifest's WAL floor.
+fn log_number(fs: &SimFs) -> u64 {
+    let fs: Arc<dyn Fs> = Arc::new(fs.clone());
+    gluon_storage::manifest::recover(&fs, Path::new(DIR))
+        .expect("manifest")
+        .log_number
+}
+
+/// Tables in the store directory (not `lost/`).
+fn tables_on_disk(fs: &SimFs) -> usize {
+    fs.list(Path::new(DIR))
+        .unwrap()
+        .iter()
+        .filter(|n| n.ends_with(".gtb"))
+        .count()
 }

@@ -67,17 +67,19 @@ fn position_from(
 fn threads_wal_deletion_after_flush_returns_is_ordered_and_outside_the_next_window() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        background: Background::Threads,
-        memtable_bytes: 8 << 20,
+    let opts = {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = Options::default();
+        o.background = Background::Threads;
+        o.memtable_bytes = 8 << 20;
         // Only seals create WAL segments.
-        wal_segment_bytes: 64 << 20,
-        l0_compaction_trigger: 10_000,
-        l0_stop_trigger: 10_000,
-        level_base_bytes: 1 << 40,
-        sync_writes: false,
-        block_cache_bytes: 0,
-        ..Options::default()
+        o.wal_segment_bytes = 64 << 20;
+        o.l0_compaction_trigger = 10_000;
+        o.l0_stop_trigger = 10_000;
+        o.level_base_bytes = 1 << 40;
+        o.sync_writes = false;
+        o.block_cache_bytes = 0;
+        o
     };
     let db = Db::open(fs.clone(), Path::new("/db"), opts).unwrap();
 

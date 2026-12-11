@@ -980,3 +980,132 @@ pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>)
     fs.sync_dir(&wal_dir(dir))?;
     Ok(end as u64)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::batch::WriteBatch;
+    use crate::fs::{FileLock, SimFs};
+
+    /// A file served from memory.
+    #[derive(Debug)]
+    struct Mem(Vec<u8>);
+
+    impl ReadableFile for Mem {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let at = usize::try_from(offset).map_err(io::Error::other)?;
+            let src = self
+                .0
+                .get(at..at + buf.len())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+    }
+
+    /// Serves `path` as it is on its first open, and as `later` after.
+    #[derive(Debug)]
+    struct SwapFs {
+        inner: SimFs,
+        path: PathBuf,
+        later: Vec<u8>,
+        opens: Mutex<u32>,
+    }
+
+    impl Fs for SwapFs {
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.inner.create_dir_all(path)
+        }
+        fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+            self.inner.create(path)
+        }
+        fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+            if path == self.path {
+                let mut n = self.opens.lock().unwrap();
+                *n += 1;
+                if *n > 1 {
+                    return Ok(Arc::new(Mem(self.later.clone())));
+                }
+            }
+            self.inner.open(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+        fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn nonce(&self) -> u64 {
+            self.inner.nonce()
+        }
+        fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+            self.inner.lock(path)
+        }
+    }
+
+    /// Review round 2, L1: a segment whose header, when replay reopens it,
+    /// is valid but not the one `find_chain` read (here: another
+    /// `first_seq`) is `Corruption`. A check of validity alone would read
+    /// the tail with the wrong link seed, stop at its first record, and
+    /// silently drop the segment's records.
+    #[test]
+    fn a_segment_whose_header_changes_before_replay_is_corruption() {
+        let sim = SimFs::new();
+        let dir = Path::new("/db");
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        fs.create_dir_all(&wal_dir(dir)).unwrap();
+        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+        let mut b = WriteBatch::new();
+        b.put(b"k", b"v");
+        w.append(1, b.body()).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let path = segment_path(dir, 1);
+        let bytes = sim.read_all(&path).unwrap();
+        let (header, _) = encode_header(1, 0, 0, 7);
+        let mut later = header;
+        later.extend_from_slice(&bytes[HEADER_LEN..]);
+        assert!(
+            decode_header(&later, 1).is_some(),
+            "fixture: a valid header"
+        );
+
+        // Unchanged, the segment replays its record.
+        let mut chain = find_chain(&fs, dir, 0).unwrap();
+        let mut n = 0;
+        chain
+            .replay(|ev| {
+                n += usize::from(matches!(ev, ReplayEvent::Record(..)));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+
+        let swap: Arc<dyn Fs> = Arc::new(SwapFs {
+            inner: sim,
+            path,
+            later,
+            opens: Mutex::new(0),
+        });
+        let mut chain = find_chain(&swap, dir, 0).unwrap();
+        match chain.replay(|_| Ok(())) {
+            Err(Error::Corruption(msg)) => assert!(msg.contains("header changed"), "{msg}"),
+            other => panic!("a changed header was not corruption: {other:?}"),
+        }
+    }
+}

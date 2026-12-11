@@ -173,8 +173,9 @@ pub struct Options {
     /// Slice 028: a batch is also refused (`InvalidArgument`) by its memtable
     /// charge, not only by its encoded size: one whose charge (its keys,
     /// values and 80 bytes a version) is above the memtables share plus the
-    /// metadata share. A batch whose charge is above the memtables share
-    /// alone waits until every memtable is flushed and goes in alone.
+    /// metadata share's unused bytes at the time of the write. A batch
+    /// whose charge is above the memtables share alone waits until every
+    /// memtable is flushed and goes in alone.
     pub max_batch_bytes: usize,
     /// Capacity of the block cache shared by every table, in bytes
     /// (slice 012). Default 8 MiB; 0 disables the cache.
@@ -936,10 +937,12 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
 /// memtables share plus the metadata share's unused bytes), the whole
 /// memtable is written as an L0 table at once, keeping the newest version
 /// of each key (no reader exists yet), and the floor moves to the
-/// successor segment (for the tail: the new segment open creates). A log
-/// written under the same options never gets there; a log written with
-/// larger memtables, or read from a floor a damaged manifest put back,
-/// may. The table is synced with its directory entry; the manifest
+/// successor segment (for the tail: the new segment open creates). The
+/// check counts the segment being read too (up to `wal_segment_bytes` of
+/// raw bytes), so even a log written under the same options can get there
+/// at its last segment ends: open then writes at most one extra L0 table,
+/// and nothing is lost. Beyond that, a log written with larger memtables,
+/// or read from a floor a damaged manifest put back, may. The table is synced with its directory entry; the manifest
 /// snapshot open writes next references it with the new floor, and only
 /// then are the segments below the floor deleted. A crash before the
 /// snapshot leaves an unreferenced table, which the next open moves to
@@ -1462,9 +1465,9 @@ impl Db {
     /// means durable iff `sync`.
     ///
     /// An empty batch, a batch over `Options::max_batch_bytes`, a batch
-    /// whose memtable charge is above the memtables and metadata shares
-    /// together, a key or value over its limit, or a seq above `MAX_SEQ` is
-    /// `InvalidArgument` and changes nothing.
+    /// whose memtable charge is above the memtables share plus the metadata
+    /// share's unused bytes, a key or value over its limit, or a seq above
+    /// `MAX_SEQ` is `InvalidArgument` and changes nothing.
     ///
     /// In `Threads` and `Manual` modes the write first waits while L0 holds
     /// the effective `l0_stop_trigger` tables, and, if it must seal the
@@ -1997,18 +2000,15 @@ impl Core {
             };
             charge = charge.saturating_add(memtable::entry_charge(op.key.len(), value) as u64);
         }
-        // A batch may borrow the metadata share's room, as a replay does,
-        // but no more: the memtables alone would then pass the budget.
-        let most = self
-            .ledger
-            .limits
-            .memtables
-            .saturating_add(self.ledger.limits.metadata);
+        // A batch may borrow the metadata share's unused bytes, as a
+        // replay does, but no more (review round 2, L3): the memtables
+        // alone would then pass the budget.
+        let most = self.ledger.memtables_headroom();
         if charge > most {
             return Err(Error::InvalidArgument(format!(
-                "a batch whose memtable charge is {charge} B, above the memtables share \
-                 {} B plus the metadata share {} B",
-                self.ledger.limits.memtables, self.ledger.limits.metadata
+                "a batch whose memtable charge is {charge} B, above {most} B: the memtables \
+                 share {} B plus the metadata share's unused bytes",
+                self.ledger.limits.memtables
             )));
         }
 
@@ -3436,5 +3436,122 @@ mod tests {
         // With no memtable bytes live, even a write over the whole share
         // goes in (alone).
         assert!(!ledger.memtables_over(share * 2));
+    }
+
+    /// Review round 2, L2: while the replay holds a segment's raw bytes,
+    /// they count in the memtables share (`Held`), so that the segment-end
+    /// check sees them; they are released once the segment is let go, and
+    /// whatever is held is released if the replay is dropped.
+    #[test]
+    fn replay_charges_the_segment_it_holds_to_the_memtables() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = Path::new("/db");
+        let o = Options {
+            wal_segment_bytes: 4 << 10,
+            background: Background::Manual,
+            ..Options::default()
+        };
+        {
+            let db = Db::open(Arc::clone(&fs), dir, o.clone()).unwrap();
+            for i in 0..400u32 {
+                db.put(format!("key{i:05}").as_bytes(), &[1u8; 40]).unwrap();
+            }
+            db.close().unwrap();
+        }
+        let ledger = Arc::new(Ledger::new(Limits::of(&o).unwrap()));
+        let floor = manifest::recover(&fs, dir).unwrap().log_number;
+        let mut chain = wal::find_chain(&fs, dir, floor).unwrap();
+        assert!(chain.chain.len() >= 3, "fixture: {:?}", chain.chain);
+        let mut next_file = 1 << 20;
+        let cache = None;
+        let mut replay = Replay {
+            out: TableOut {
+                fs: &fs,
+                dir,
+                table_opts: TableOptions::default(),
+                cache: &cache,
+                ledger: &ledger,
+            },
+            cur: Memtable::charged(Arc::clone(&ledger)),
+            held: Held {
+                ledger: Arc::clone(&ledger),
+                bytes: 0,
+            },
+            flushed: Vec::new(),
+            floor,
+            next_file: &mut next_file,
+        };
+        let mut held = 0u64;
+        let mut while_held = 0;
+        chain
+            .replay(|ev| {
+                if let wal::ReplayEvent::Held(b) = &ev {
+                    held = *b;
+                }
+                replay.event(ev)?;
+                let want = replay.cur.approximate_bytes() as u64 + held;
+                assert_eq!(ledger.memtables(), want, "held {held} B");
+                if held > 0 {
+                    while_held += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            while_held > 400,
+            "fixture: {while_held} events with a segment held"
+        );
+        assert_eq!(held, 0);
+        assert_eq!(ledger.memtables(), replay.cur.approximate_bytes() as u64);
+        // A replay dropped while it holds a segment releases it too.
+        replay.event(wal::ReplayEvent::Held(4096)).unwrap();
+        drop(replay);
+        assert_eq!(ledger.memtables(), 0);
+    }
+
+    /// Review round 2, L3: a write borrows only the metadata share's
+    /// unused bytes. With metadata 1 MiB short of its share, a batch whose
+    /// charge is above the memtables share plus that 1 MiB (but well below
+    /// the share plus the whole metadata share) is refused before the WAL;
+    /// a small batch still goes in.
+    #[test]
+    fn a_batch_borrows_only_the_unused_metadata_share() {
+        let sim = SimFs::new();
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        let dir = Path::new("/db");
+        let db = Db::open(Arc::clone(&fs), dir, Options::default()).unwrap();
+        let ledger = Arc::clone(&db.core.ledger);
+        let (memtables, metadata) = (ledger.limits.memtables, ledger.limits.metadata);
+        let live = ledger.live().2;
+        let fill =
+            budget::Charge::new(&ledger, budget::Kind::Metadata, metadata - live - (1 << 20));
+        let per = memtable::entry_charge(0, 0) as u64;
+        let n = (memtables + (2 << 20)) / per;
+        assert!(
+            n * per < memtables + metadata / 2,
+            "fixture: within the old limit"
+        );
+        let mut b = WriteBatch::new();
+        for _ in 0..n {
+            b.delete(b"");
+        }
+        let wal_bytes = || -> u64 {
+            let wal = dir.join(WAL_DIR);
+            fs.list(&wal)
+                .unwrap()
+                .iter()
+                .map(|f| fs.read_all(&wal.join(f)).unwrap().len() as u64)
+                .sum()
+        };
+        let before = wal_bytes();
+        match db.write(&b, false) {
+            Err(Error::InvalidArgument(msg)) => assert!(msg.contains("unused"), "{msg}"),
+            other => panic!("a batch past the unused metadata was not refused: {other:?}"),
+        }
+        assert_eq!(wal_bytes(), before);
+        drop(b);
+        db.put(b"k", b"v").unwrap();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        drop(fill);
     }
 }

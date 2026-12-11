@@ -339,22 +339,36 @@ impl Ledger {
         live > 0 && live.saturating_add(bytes) > self.limits.memtables
     }
 
-    /// Whether a WAL replay must flush (slice 028, DUR-7): the memtables
-    /// are over their share plus what the metadata share leaves unused.
+    /// The most the memtables may hold when they borrow (slice 028): their
+    /// share plus the metadata share's unused bytes, `memtables + (metadata
+    /// limit - metadata live)`. Never the block cache's or the background
+    /// reserve's, so every live byte stays within the budget. A replay
+    /// ([`Ledger::replay_over`]) and a single batch (refused at write time
+    /// above this, review round 2, L3) borrow it.
+    pub(crate) fn memtables_headroom(&self) -> u64 {
+        let unused = self
+            .limits
+            .metadata
+            .saturating_sub(self.metadata.load(Ordering::Relaxed));
+        self.limits.memtables.saturating_add(unused)
+    }
+
+    /// Whether a WAL replay must flush (slice 028, DUR-7): the memtables,
+    /// with the raw segment the replay holds, are over
+    /// [`Ledger::memtables_headroom`].
     ///
-    /// A replay may borrow the metadata share's slack (the store has only
-    /// opened its tables, whose metadata is charged already) but never the
-    /// block cache's or the background reserve's, so every live byte
-    /// stays within the budget. A log written under the same options never
-    /// holds more than the memtables share, so this flushes only when the
-    /// memtables shrank or a damaged manifest put the floor back; the
-    /// excess is then flushed by the write path (Inline), the workers
-    /// (Threads) or `run_background_once` (Manual) after open.
+    /// A replay may borrow the metadata share's slack: the store has only
+    /// opened its tables, whose metadata is charged already. The memtables
+    /// share bounds the memtables a log was written with, but this check
+    /// also counts the segment being read (up to `wal_segment_bytes` of raw
+    /// bytes), so even a log written under the same options can pass it at
+    /// its last segment ends: then open writes one extra L0 table, and
+    /// nothing is lost. Beyond that it flushes only when the memtables
+    /// shrank or a damaged manifest put the floor back. An excess left
+    /// after open is flushed by the write path (Inline), the workers
+    /// (Threads) or `run_background_once` (Manual).
     pub(crate) fn replay_over(&self) -> bool {
-        let used = self
-            .memtables()
-            .saturating_add(self.metadata.load(Ordering::Relaxed));
-        used > self.limits.memtables.saturating_add(self.limits.metadata)
+        self.memtables() > self.memtables_headroom()
     }
 
     /// A memtable insert.
