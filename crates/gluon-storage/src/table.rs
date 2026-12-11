@@ -1072,6 +1072,35 @@ pub mod testing {
         DEFAULT_MILLIBITS_PER_KEY, FilterReader, SALT, build_filter, filter_blocks,
     };
     pub use crate::iter::{ScanSource, scan_sources};
+
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::BlockCache;
+    use crate::error::Result;
+    use crate::fs::Fs;
+
+    /// Opens a table with a block cache of its own, of `capacity` bytes
+    /// (slice 021 review): what `Db` does with its shared cache.
+    pub fn open_with_cache(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        number: u64,
+        capacity: u64,
+    ) -> Result<Arc<Table>> {
+        Table::open_cached(fs, path, number, Some(Arc::new(BlockCache::new(capacity))))
+    }
+
+    /// An iterator that probes the table's cache and fills it only if
+    /// `fill`: flush and compaction iterate with `fill = false`.
+    pub fn iter_with(table: &Arc<Table>, fill: bool) -> TableIter {
+        table.iter_with(fill)
+    }
+
+    /// The charge of the table's own cache; 0 without one.
+    pub fn cache_usage(table: &Table) -> u64 {
+        table.cache.as_ref().map_or(0, |c| c.usage())
+    }
 }
 
 #[cfg(test)]

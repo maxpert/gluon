@@ -58,7 +58,7 @@ pub struct CacheReport {
 /// Gluon's cache accounting for a store in `db_dir` opened with a cache of
 /// `capacity` bytes. The shard count is `cache::shard_count` of the
 /// detected cores and the capacity, as `BlockCache::new` computes it; the
-/// entry count is not exposed by `Db`, so it is `None`.
+/// entry count is `Db::cache_entries` (slice 021 review).
 pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     CacheReport {
@@ -67,9 +67,11 @@ pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport 
         usage_bytes: db.cache_usage(),
         pinned_usage_bytes: None,
         shards: (capacity > 0).then(|| gluon_storage::cache::shard_count(cores, capacity) as u64),
-        data_block_entries: None,
+        data_block_entries: Some(db.cache_entries()),
         charge_policy: format!(
-            "framed block length + {} B per entry; an evicted entry a reader still holds is no longer charged",
+            "the bytes the cached block holds (its payload, copied out of an aligned uncached read, \
+             or its framed block as read) + {} B per entry; an evicted entry a reader still holds \
+             is no longer charged",
             gluon_storage::cache::ENTRY_OVERHEAD
         ),
         index_filter_bytes: gluon_index_filter_bytes(db_dir).ok(),

@@ -1136,6 +1136,13 @@ impl Db {
         self.core.cache.as_ref().map_or(0, |c| c.usage())
     }
 
+    /// The number of blocks the block cache holds (slice 021 review): with
+    /// `cache_usage`, what an entry costs. 0 when `block_cache_bytes` is 0.
+    /// Read-only; takes each cache shard's read lock in turn.
+    pub fn cache_entries(&self) -> u64 {
+        self.core.cache.as_ref().map_or(0, |c| c.entries())
+    }
+
     /// The newest visible value of `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (sv, seq) = self.pin();

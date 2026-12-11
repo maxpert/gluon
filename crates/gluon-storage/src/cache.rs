@@ -83,9 +83,11 @@ use crate::table::DataBlock;
 /// types; a unit test pins the 64-bit figure so a change is noticed.
 ///
 /// The block's buffer itself is the `len` the engine passes: the whole
-/// buffer the block was read into (it is always a fresh one). That is the
-/// framed block, payload plus the 16-byte trailer, or on an uncached
-/// `StdFs` the aligned range around it (slice 015).
+/// buffer the cached block holds (it is always a fresh one). Blocks are
+/// right-sized before they are cached (slice 021), so that is the framed
+/// block, payload plus the 16-byte trailer, when it was read into a buffer
+/// of exactly that size, and the payload alone when it was copied out of a
+/// larger one (the aligned range of an uncached `StdFs` read).
 pub const ENTRY_OVERHEAD: u64 = {
     let slot = 2 * size_of::<Slot<DataBlock>>();
     let bucket = ((size_of::<((u64, u64), usize)>() + 1) * 16).div_ceil(7);
@@ -388,6 +390,22 @@ impl<V: Send + Sync> BlockCache<V> {
             shard.usage.store(g.usage, Ordering::Relaxed);
         }
         drop(old);
+    }
+
+    /// The number of entries held. Takes each shard's read lock in turn,
+    /// so it is a diagnostic (for a benchmark's report), not for a hot
+    /// path; under concurrent inserts it is a sum of per-shard snapshots.
+    pub fn entries(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| {
+                if s.capacity == 0 {
+                    0
+                } else {
+                    s.read().map.len() as u64
+                }
+            })
+            .sum()
     }
 
     /// The total charge of the entries held, in bytes. Takes no lock.
