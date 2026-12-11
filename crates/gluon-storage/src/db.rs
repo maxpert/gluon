@@ -478,6 +478,19 @@ struct CompactionJob {
     bottom: bool,
 }
 
+/// Which compaction `Core::begin_compaction` claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// What the triggers ask for, if anything.
+    Triggered,
+    /// Every L0 table and the L1 tables they overlap, if L0 is non-empty
+    /// (`Db::compact`).
+    L0,
+    /// Every table of this level and of the next, if this level is
+    /// non-empty (one step of `Db::compact_all`).
+    Level(usize),
+}
+
 /// Takes the next number from a file-number counter held by one thread.
 pub(crate) fn alloc_number(next_file: &mut u64) -> Result<u64> {
     let n = *next_file;
@@ -1088,11 +1101,33 @@ impl Db {
         self.core.compact()
     }
 
-    /// Full manual compaction (slice 023): flushes every memtable, then
-    /// moves every table into the deepest non-empty level. Synchronous in
-    /// every mode.
+    /// Full manual compaction (slice 023; RocksDB's
+    /// `CompactRange(nullptr, nullptr)`): flushes every memtable, then moves
+    /// every table into the deepest non-empty level D (L1 if only L0 holds
+    /// tables). Synchronous in every mode.
+    ///
+    /// For each level L from 0 to D − 1 it runs one ordinary compaction of
+    /// every table of L and every table of L+1 into L+1, skipping an empty
+    /// L. Tombstones are dropped only by the last step that has nothing
+    /// below its output, and versions a live snapshot can read are kept.
+    /// On a store already in one level with an empty memtable it writes
+    /// nothing.
+    ///
+    /// In `Inline` and `Manual` modes no write runs meanwhile (the writer
+    /// mutex is held, as in [`Db::compact`]). In `Threads` mode writes and
+    /// flushes go on, and each step claims the compaction slot, so a
+    /// background compaction may run between two steps but never beside
+    /// one. Two consequences, as in RocksDB:
+    ///
+    /// - L0 tables flushed after the call started may remain in L0 (or be
+    ///   moved by the first step if they exist when it begins).
+    /// - Once the call returns, the compaction worker may move tables of D
+    ///   further down if D is over its target size, and one running between
+    ///   steps may have done so already.
+    ///
+    /// A failed step poisons the store, as any compaction does.
     pub fn compact_all(&self) -> Result<()> {
-        todo!("slice 023: Db::compact_all")
+        self.core.compact_all()
     }
 
     /// Runs one pending flush or compaction step on the caller's thread:
@@ -1285,7 +1320,7 @@ fn compaction_worker(core: &Core) {
         if st.shutdown || core.is_poisoned() {
             return;
         }
-        match core.begin_compaction(&mut st, false) {
+        match core.begin_compaction(&mut st, Want::Triggered) {
             Some(job) => {
                 drop(st);
                 if let Err(e) = core.run_compaction(job) {
@@ -1823,6 +1858,67 @@ impl Core {
         self.compact_sync(true)
     }
 
+    /// The full compaction (see [`Db::compact_all`]).
+    ///
+    /// 1. Flush every memtable, as `flush` does, but without running the
+    ///    triggered compactions that `flush` runs in `Inline` and `Manual`
+    ///    modes: the steps below compact everything anyway, and a no-op
+    ///    call must write nothing.
+    /// 2. Once no compaction runs, D is the deepest non-empty level (L1 if
+    ///    only L0 holds tables); none means an empty store: done.
+    /// 3. For L in 0..D, claim the compaction slot (waiting for a running
+    ///    step), pick every table of L and of L+1 from the version current
+    ///    then, and run it through `compaction_body`: the same durability
+    ///    ordering, `oldest` and `bottom` as every compaction. An empty L is
+    ///    skipped.
+    ///
+    /// Lock order as `flush` and `compact`: the writer mutex (held
+    /// throughout in `Inline` and `Manual` modes, only for the seal in
+    /// `Threads`), then the state lock, never across a merge.
+    fn compact_all(&self) -> Result<()> {
+        let threads = self.opts.background == Background::Threads;
+        let mut w = self.writer();
+        self.check()?;
+        self.seal(&mut w, threads)?;
+        let target = self.state().sealed;
+        let _w = if threads {
+            drop(w);
+            None
+        } else {
+            Some(w)
+        };
+        self.flush_until(target, !threads)?;
+
+        let mut deepest: Option<usize> = None;
+        let mut level = 0;
+        loop {
+            let mut st = self.state();
+            while st.compacting {
+                self.check()?;
+                st = wait(&self.progress, st);
+            }
+            self.check()?;
+            let d = match deepest {
+                Some(d) => d,
+                None => {
+                    let version = Arc::clone(&self.current().version);
+                    let Some(last) = version.levels.iter().rposition(|l| !l.is_empty()) else {
+                        return Ok(());
+                    };
+                    *deepest.insert(last.max(1))
+                }
+            };
+            if level >= d {
+                return Ok(());
+            }
+            if let Some(job) = self.begin_compaction(&mut st, Want::Level(level)) {
+                drop(st);
+                self.run_compaction(job)?;
+            }
+            level += 1;
+        }
+    }
+
     /// Runs compaction steps on the caller's thread until no trigger fires,
     /// the first one L0 into L1 if `l0_first` and L0 holds a table. Waits
     /// for a step another thread is running rather than run beside it.
@@ -1836,7 +1932,8 @@ impl Core {
             }
             self.check()?;
             let manual = std::mem::take(&mut l0);
-            match self.begin_compaction(&mut st, manual) {
+            let want = if manual { Want::L0 } else { Want::Triggered };
+            match self.begin_compaction(&mut st, want) {
                 Some(job) => {
                     drop(st);
                     self.run_compaction(job)?;
@@ -1849,24 +1946,23 @@ impl Core {
         Ok(())
     }
 
-    /// Claims a compaction, if none is running and one is due: with
-    /// `l0`, every L0 table (if any); otherwise what the triggers ask for.
-    /// State lock held.
-    fn begin_compaction(&self, st: &mut BgState, l0: bool) -> Option<CompactionJob> {
+    /// Claims a compaction, if none is running and one is due (see
+    /// [`Want`]). State lock held.
+    fn begin_compaction(&self, st: &mut BgState, want: Want) -> Option<CompactionJob> {
         if st.compacting || self.is_poisoned() {
             return None;
         }
         let version = Arc::clone(&self.current().version);
-        let pick = if l0 {
-            compaction::pick_l0(&version)
-        } else {
-            compaction::pick_triggered(
+        let pick = match want {
+            Want::L0 => compaction::pick_l0(&version),
+            Want::Level(level) => compaction::pick_level(&version, level),
+            Want::Triggered => compaction::pick_triggered(
                 &version,
                 self.opts.l0_compaction_trigger,
                 self.opts.level_base_bytes,
                 self.opts.level_multiplier,
                 &st.compact_pointers,
-            )
+            ),
         }?;
         let bottom = version.is_bottom(pick.output_level());
         st.compacting = true;
@@ -2033,7 +2129,7 @@ impl Core {
             self.run_flush(job)?;
             return Ok(true);
         }
-        let job = self.begin_compaction(&mut self.state(), false);
+        let job = self.begin_compaction(&mut self.state(), Want::Triggered);
         if let Some(job) = job {
             self.run_compaction(job)?;
             return Ok(true);

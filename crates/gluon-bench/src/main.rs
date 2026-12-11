@@ -75,9 +75,17 @@ ENGINE SELECTION:
   --rocks-default-readahead keep RocksDB's default readahead (reference rows only);
                             otherwise max_auto_readahead_size = compaction_readahead_size = 0
   --rocks-jobs N            RocksDB background jobs (default: half the cores)
-  --settle none|compact     (none) compact both engines to a settled shape after the load
-                            flush (load) or before the warm-up (run); the meta line always
-                            records l0_files, l0_entries, files_per_level, entries_per_level
+  --settle none|levels|compact  (none) how to settle the store after the load flush (load)
+                            or before the warm-up (run); the meta line records which ran,
+                            and always l0_files, l0_entries, files_per_level, entries_per_level
+                              none     no extra step. Gluon: the load's flush only. RocksDB:
+                                       flush, then wait until no flush or compaction is pending
+                              levels   Gluon: flush, then compact(): L0 into L1, then the
+                                       triggers until no level is over its target.
+                                       RocksDB: as none (the wait lets its triggers finish)
+                              compact  Gluon: flush, then compact_all(): every table into the
+                                       deepest level. RocksDB: flush, compact_range over all
+                                       keys, then wait as none
 OUTPUT:
   --out FILE   append JSON lines to FILE instead of printing them
 ";
@@ -259,8 +267,8 @@ struct Store {
     /// The I/O alignment detected on the store directory's file system,
     /// `(offset, memory)`; `None` if detection failed.
     io_alignment: Option<(u64, u64)>,
-    /// `--settle compact` was given.
-    settle: bool,
+    /// `--settle`.
+    settle: Settle,
     /// Gluon only: the `Db`, closed by [`Store::close`].
     gluon_db: Option<Arc<Db>>,
     /// Gluon only: `--gluon-background`, `--max-imms`, `--l0-stop-trigger`.
@@ -302,8 +310,32 @@ struct EngineSel {
     rocks_cache: String,
     rocks_default_readahead: bool,
     rocks_jobs: Option<u64>,
-    /// `--settle compact`: compact to a settled shape.
-    settle: bool,
+    /// `--settle`: what to do after the load flush or before the warm-up.
+    settle: Settle,
+}
+
+/// `--settle`: how a store is settled before it is measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// Gluon: flush. RocksDB: flush, then wait until nothing is pending.
+    None,
+    /// Gluon: flush, then `compact` (the triggers only). RocksDB: as
+    /// `None`, its triggers having run by then.
+    Levels,
+    /// Gluon: flush, then `compact_all` (one level). RocksDB: flush,
+    /// `compact_range` over every key, then wait.
+    Compact,
+}
+
+impl Settle {
+    /// The meta line's `settle` field.
+    fn name(self) -> &'static str {
+        match self {
+            Settle::None => "none",
+            Settle::Levels => "levels",
+            Settle::Compact => "compact",
+        }
+    }
 }
 
 fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
@@ -330,10 +362,14 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         rocks_default_readahead: a.take("rocks-default-readahead").is_some(),
         rocks_jobs: a.num("rocks-jobs")?,
         settle: match a.take("settle").as_deref() {
-            None | Some("none") => false,
-            Some("compact") => true,
-            Some("levels") => todo!("slice 023: --settle levels"),
-            Some(v) => return Err(format!("--settle: unknown mode {v:?} (none or compact)")),
+            None | Some("none") => Settle::None,
+            Some("levels") => Settle::Levels,
+            Some("compact") => Settle::Compact,
+            Some(v) => {
+                return Err(format!(
+                    "--settle: unknown mode {v:?} (none, levels or compact)"
+                ));
+            }
         },
     };
     if !sel.rocksdb && (sel.rocks_default_readahead || sel.rocks_jobs.is_some()) {
@@ -493,8 +529,12 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         name: variant_name(sel),
         flush: Box::new(move || {
             flusher.flush().map_err(|e| format!("flush: {e}"))?;
-            if settle {
-                flusher.compact().map_err(|e| format!("compact: {e}"))?;
+            match settle {
+                Settle::None => {}
+                Settle::Levels => flusher.compact().map_err(|e| format!("compact: {e}"))?,
+                Settle::Compact => flusher
+                    .compact_all()
+                    .map_err(|e| format!("compact_all: {e}"))?,
             }
             Ok(())
         }),
@@ -593,10 +633,11 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
         name: variant_name(sel),
         flush: Box::new(move || {
             let t = Instant::now();
-            if settle {
-                flusher.compact_and_settle()
-            } else {
-                flusher.flush_and_settle()
+            // `levels` is `none`'s wait: RocksDB's triggers run in the
+            // background, and the wait lets them finish.
+            match settle {
+                Settle::Compact => flusher.compact_and_settle(),
+                Settle::None | Settle::Levels => flusher.flush_and_settle(),
             }
             .map_err(|e| format!("settle: {e}"))?;
             eprintln!("rocksdb settled in {:.1} s", t.elapsed().as_secs_f64());
@@ -776,7 +817,7 @@ struct MetaLine {
     cache_after_warmup: Option<CacheReport>,
     #[serde(default)]
     cache: Option<CacheReport>,
-    /// Whether `--settle compact` ran (`none` or `compact`), and the LSM
+    /// Which `--settle` ran (`none`, `levels` or `compact`), and the LSM
     /// shape when the line was written.
     #[serde(default)]
     settle: String,
@@ -883,7 +924,7 @@ impl MetaLine {
         self.l0_entries = shape.entries.first().copied().unwrap_or(0);
         self.files_per_level = shape.files;
         self.entries_per_level = shape.entries;
-        self.settle = if store.settle { "compact" } else { "none" }.to_string();
+        self.settle = store.settle.name().to_string();
         self
     }
 
@@ -1036,7 +1077,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     a.finish()?;
 
     let (store, opened) = open_measured(&dir, opts, &sel)?;
-    if sel.settle {
+    if sel.settle != Settle::None {
         (store.flush)()?;
     }
     let (db, io) = (&*store.engine, &*store.probe);

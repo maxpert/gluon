@@ -20,6 +20,10 @@
 //!   picked round-robin by key (a per-level pointer), plus every table of
 //!   level n+1 that overlaps the inputs' key range.
 //! - The deepest level, [`MAX_LEVELS`]` - 1`, is never compacted further.
+//! - A whole level (slice 023, `Db::compact_all`): every table of level n
+//!   and every table of level n+1, overlapping or not, into n+1. A full
+//!   compaction runs one such pick per level, from L0 down to the deepest
+//!   non-empty level.
 //!
 //! # Dropping
 //!
@@ -129,6 +133,26 @@ pub(crate) fn pick_l0(v: &Version) -> Option<Pick> {
         .unwrap_or_default();
     Some(Pick {
         level: 0,
+        upper,
+        lower,
+    })
+}
+
+/// Every table of `level` and every table of `level + 1` (slice 023, one
+/// step of `Db::compact_all`); `None` if `level` is empty, or is the
+/// deepest level and so has nowhere to go.
+///
+/// Every table of `level + 1` is an input, not only those the upper
+/// inputs overlap (slice 023 ruling 3), so the step rewrites the whole
+/// output level at once.
+pub(crate) fn pick_level(v: &Version, level: usize) -> Option<Pick> {
+    if level + 1 >= MAX_LEVELS {
+        return None;
+    }
+    let upper = v.levels.get(level).filter(|l| !l.is_empty())?.clone();
+    let lower = v.levels.get(level + 1).cloned().unwrap_or_default();
+    Some(Pick {
+        level,
         upper,
         lower,
     })
@@ -245,11 +269,20 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     // compaction reads each block once, and its inputs are about to be
     // deleted. A probe only takes a shard's read lock and allocates
     // nothing, so a compaction never allocates under a cache lock.
-    let mut sources: Vec<Source> = pick
-        .upper
-        .iter()
-        .map(|t| Source::Table(t.table.iter_with(false)))
-        .collect();
+    //
+    // L0's upper inputs overlap, so each is its own source. A deeper
+    // level's are sorted and disjoint, so they share one level source,
+    // which opens one table at a time: a whole-level pick (slice 023) then
+    // holds one table iterator per level, as a triggered pick does, not
+    // one per input table.
+    let mut sources: Vec<Source> = if pick.level == 0 {
+        pick.upper
+            .iter()
+            .map(|t| Source::Table(t.table.iter_with(false)))
+            .collect()
+    } else {
+        vec![Source::level(pick.upper.clone(), false)]
+    };
     if !pick.lower.is_empty() {
         sources.push(Source::level(pick.lower.clone(), false));
     }
