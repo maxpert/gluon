@@ -1,27 +1,36 @@
 //! The RocksDB reference engine (slice 008, design 03 section 12), behind
 //! the cargo feature `rocksdb`.
 //!
-//! The option set follows RocksDB's "Setup Options and Basic Tuning" wiki,
-//! with the choices the comparison with M0 needs. Every option is listed in
-//! `the design notes`; the code here is the
-//! source of truth for the values.
+//! Slice 013 set the options to the parity table of
+//! `the design notes`; every option is listed in
+//! `the design notes`. The code here is the source
+//! of truth for the values.
 //!
-//! Decisions (the task left them open):
+//! Decisions (the slices left them open):
 //!
-//! - The block cache is a `HyperClockCache` (the wiki's current advice)
-//!   with an automatic entry charge. Index and filter blocks live in it.
+//! - The block cache is `LRUCache` or `HyperClockCache` (with an automatic
+//!   entry charge), chosen by [`RocksConfig::cache_kind`]; both with
+//!   RocksDB's default shard bits and metadata charge policy
+//!   (`kFullChargeCacheMetadata`). Index and filter blocks live outside it
+//!   (`cache_index_and_filter_blocks = false`), as Gluon's do.
+//! - Levels are static (`level_compaction_dynamic_level_bytes = false`), so
+//!   L1 is 256 MiB and each level 10x the one above, as in Gluon. RocksDB's
+//!   default (dynamic) would put the data in the last level instead.
+//! - `max_auto_readahead_size` has no setter in the `rocksdb` crate; it is
+//!   set through RocksDB's own option string parser
+//!   (`block_based_table_factory={max_auto_readahead_size=0}`), which
+//!   clones the table factory built above and changes that one field.
 //! - I/O counts come from RocksDB statistics: read ops and bytes are the
 //!   SST file reads (`last.level.read.*` plus `non.last.level.read.*`),
-//!   write bytes are WAL, flush and compaction output bytes. This is the
-//!   same notion as `CountingFs` (reads that reach the file system, served
-//!   from the OS page cache or not), but it includes the reads that
-//!   compactions do. Statistics are on, at `ExceptDetailedTimers`.
+//!   write bytes are WAL, flush and compaction output bytes. Statistics
+//!   are on, at `ExceptDetailedTimers`.
 //! - `flush_and_settle` flushes the memtable, then waits for flushes and
 //!   compactions to finish (`wait_for_compact` with `flush`), then polls
 //!   until no compaction is pending or running.
 
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -34,29 +43,75 @@ use rocksdb::{
 };
 
 use crate::counting_fs::IoCounts;
-use crate::engine::{Engine, IoProbe};
+use crate::engine::{CacheReport, Engine, IoProbe};
 
-/// The knobs that vary between runs. `Default` is the tuned reference.
+/// Which RocksDB block cache implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RocksCacheKind {
+    /// `LRUCache`: sharded LRU under a per-shard mutex, RocksDB's default.
+    Lru,
+    /// `HyperClockCache` with an automatic entry charge
+    /// (`AutoHyperClockCache`): CLOCK without a lock on the hit path.
+    HyperClock,
+}
+
+impl RocksCacheKind {
+    /// `lru` or `hyperclock`, as `--rocks-cache` spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            RocksCacheKind::Lru => "lru",
+            RocksCacheKind::HyperClock => "hyperclock",
+        }
+    }
+}
+
+impl std::str::FromStr for RocksCacheKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "lru" => Ok(RocksCacheKind::Lru),
+            "hyperclock" => Ok(RocksCacheKind::HyperClock),
+            _ => Err(format!("unknown RocksDB cache {s:?} (lru or hyperclock)")),
+        }
+    }
+}
+
+/// The knobs that vary between runs. `Default` is the slice 013 parity
+/// configuration: direct I/O on, readahead off, a HyperClock cache.
 #[derive(Debug, Clone)]
 pub struct RocksConfig {
-    /// Block cache capacity. 8 MiB leans on the OS page cache, as M0 does;
-    /// 512 MiB holds the whole dataset.
+    /// Block cache capacity.
     pub block_cache_bytes: usize,
-    /// Memtable size: 64 MiB, as M0.
+    /// Block cache implementation.
+    pub cache_kind: RocksCacheKind,
+    /// Memtable size: 64 MiB, as Gluon.
     pub write_buffer_bytes: usize,
     /// Background jobs; `None` is half the detected cores.
     pub max_background_jobs: Option<i32>,
-    /// Sync the WAL on every write. Off, as M0.
+    /// Sync the WAL on every write. Off, as Gluon by default.
     pub sync_writes: bool,
+    /// `use_direct_reads` and `use_direct_io_for_flush_and_compaction`:
+    /// table reads, flush and compaction bypass the OS file cache (on macOS
+    /// RocksDB does this with `F_NOCACHE`). The WAL stays buffered.
+    pub direct_io: bool,
+    /// Keep RocksDB's default readahead (`max_auto_readahead_size` 256 KiB,
+    /// `compaction_readahead_size` 2 MiB). When false both are 0, as Gluon
+    /// has no readahead. Only the reference rows of YCSB E and the load
+    /// turn it on.
+    pub default_readahead: bool,
 }
 
 impl Default for RocksConfig {
     fn default() -> Self {
         RocksConfig {
             block_cache_bytes: 8 << 20,
+            cache_kind: RocksCacheKind::HyperClock,
             write_buffer_bytes: 64 << 20,
             max_background_jobs: None,
             sync_writes: false,
+            direct_io: true,
+            default_readahead: false,
         }
     }
 }
@@ -73,33 +128,43 @@ fn err(e: rocksdb::Error) -> Error {
 
 /// RocksDB behind [`Engine`] and [`IoProbe`].
 pub struct RocksEngine {
-    // Declared before `opts` so the DB drops first.
+    // Declared before the options so the DB drops first.
     db: DB,
     opts: Options,
+    _base_opts: Options,
     write_opts: WriteOptions,
-    _cache: Cache,
+    cache: Cache,
+    cfg: RocksConfig,
+    dir: PathBuf,
 }
 
 impl std::fmt::Debug for RocksEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RocksEngine").finish_non_exhaustive()
+        f.debug_struct("RocksEngine")
+            .field("cfg", &self.cfg)
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
     }
 }
 
-/// The options of `cfg`, and the cache they share.
-fn build_options(cfg: &RocksConfig) -> (Options, Cache) {
+/// The options of `cfg`, the options they were derived from (kept alive
+/// with them), and the cache they share.
+fn build_options(cfg: &RocksConfig) -> Result<(Options, Options, Cache)> {
     let mut o = Options::default();
     o.create_if_missing(true);
     // No compression at any level: Gluon has none.
     o.set_compression_type(DBCompressionType::None);
     o.set_bottommost_compression_type(DBCompressionType::None);
 
-    // Memtables and levels.
+    // Memtables: one active plus at most one sealed, as Gluon.
     o.set_write_buffer_size(cfg.write_buffer_bytes);
-    o.set_max_write_buffer_number(4);
-    o.set_level_compaction_dynamic_level_bytes(true);
-    o.set_target_file_size_base(64 << 20);
+    o.set_max_write_buffer_number(2);
+    // Levels, as Gluon: L0 trigger 4, base 256 MiB, x10, 64 MiB files.
+    o.set_level_zero_file_num_compaction_trigger(4);
+    o.set_level_compaction_dynamic_level_bytes(false);
     o.set_max_bytes_for_level_base(256 << 20);
+    o.set_max_bytes_for_level_multiplier(10.0);
+    o.set_target_file_size_base(64 << 20);
 
     // Background work and writes.
     o.set_max_background_jobs(
@@ -108,16 +173,23 @@ fn build_options(cfg: &RocksConfig) -> (Options, Cache) {
     );
     o.set_bytes_per_sync(1 << 20);
     o.set_enable_pipelined_write(true);
-    // Buffered I/O, as M0 (these are the defaults; stated so a change of
-    // default cannot move the baseline).
-    o.set_use_direct_reads(false);
-    o.set_use_direct_io_for_flush_and_compaction(false);
+    // The OS file cache: bypassed for table reads, flush and compaction
+    // when `direct_io`, else buffered. Stated either way, so a change of
+    // default cannot move the baseline.
+    o.set_use_direct_reads(cfg.direct_io);
+    o.set_use_direct_io_for_flush_and_compaction(cfg.direct_io);
+    if !cfg.default_readahead {
+        o.set_compaction_readahead_size(0);
+    }
 
     o.enable_statistics();
     o.set_statistics_level(StatsLevel::ExceptDetailedTimers);
 
     // Table format.
-    let cache = Cache::new_hyper_clock_cache(cfg.block_cache_bytes, 0);
+    let cache = match cfg.cache_kind {
+        RocksCacheKind::Lru => Cache::new_lru_cache(cfg.block_cache_bytes),
+        RocksCacheKind::HyperClock => Cache::new_hyper_clock_cache(cfg.block_cache_bytes, 0),
+    };
     let mut t = BlockBasedOptions::default();
     t.set_block_cache(&cache);
     t.set_block_size(4096);
@@ -125,16 +197,24 @@ fn build_options(cfg: &RocksConfig) -> (Options, Cache) {
     t.set_bloom_filter(10.0, false);
     t.set_whole_key_filtering(true);
     t.set_data_block_index_type(DataBlockIndexType::BinaryAndHash);
-    t.set_cache_index_and_filter_blocks(true);
-    t.set_pin_l0_filter_and_index_blocks_in_cache(true);
+    // Index and filter blocks are held per table, outside the cache.
+    t.set_cache_index_and_filter_blocks(false);
+    t.set_pin_l0_filter_and_index_blocks_in_cache(false);
     o.set_block_based_table_factory(&t);
-    (o, cache)
+
+    let derived = if cfg.default_readahead {
+        o.get_options_from_string("")
+    } else {
+        o.get_options_from_string("block_based_table_factory={max_auto_readahead_size=0}")
+    }
+    .map_err(err)?;
+    Ok((derived, o, cache))
 }
 
 impl RocksEngine {
     /// Opens (creating it if need be) the store in `dir`.
     pub fn open(dir: &Path, cfg: &RocksConfig) -> Result<RocksEngine> {
-        let (opts, cache) = build_options(cfg);
+        let (opts, base, cache) = build_options(cfg)?;
         let db = DB::open(&opts, dir).map_err(err)?;
         let mut write_opts = WriteOptions::default();
         write_opts.set_sync(cfg.sync_writes);
@@ -142,14 +222,17 @@ impl RocksEngine {
         Ok(RocksEngine {
             db,
             opts,
+            _base_opts: base,
             write_opts,
-            _cache: cache,
+            cache,
+            cfg: cfg.clone(),
+            dir: dir.to_path_buf(),
         })
     }
 
     fn read_opts() -> ReadOptions {
         let mut r = ReadOptions::default();
-        // M0 verifies every block it reads.
+        // Gluon verifies every block it reads.
         r.set_verify_checksums(true);
         r
     }
@@ -188,12 +271,126 @@ impl RocksEngine {
 
     /// Total size of the SST files, in bytes.
     pub fn live_sst_bytes(&self) -> u64 {
-        self.db
-            .property_int_value("rocksdb.total-sst-files-size")
-            .ok()
-            .flatten()
+        self.int_property("rocksdb.total-sst-files-size")
             .unwrap_or(0)
     }
+
+    /// An integer DB property, `None` if RocksDB has none by that name.
+    pub fn int_property(&self, name: &str) -> Option<u64> {
+        self.db.property_int_value(name).ok().flatten()
+    }
+
+    /// A string DB property, `None` if RocksDB has none by that name.
+    pub fn property(&self, name: &str) -> Option<String> {
+        self.db.property_value(name).ok().flatten()
+    }
+
+    /// The configuration the store was opened with.
+    pub fn config(&self) -> &RocksConfig {
+        &self.cfg
+    }
+
+    /// The options RocksDB applied, as it persisted them: the newest
+    /// `OPTIONS-*` file of the store (RocksDB writes one on every open).
+    /// `key=value` lines, with `[section]` headers.
+    pub fn applied_options(&self) -> io::Result<String> {
+        let newest = fs::read_dir(&self.dir)?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let n: u64 = name.strip_prefix("OPTIONS-")?.parse().ok()?;
+                Some((n, e.path()))
+            })
+            .max_by_key(|(n, _)| *n)
+            .ok_or_else(|| io::Error::other("no OPTIONS file"))?;
+        fs::read_to_string(newest.1)
+    }
+
+    /// The value of `key` in `section` of [`applied_options`]
+    /// (`DBOptions`, `CFOptions "default"`, `TableOptions/BlockBasedTable
+    /// "default"`).
+    ///
+    /// [`applied_options`]: RocksEngine::applied_options
+    pub fn applied_option(&self, section: &str, key: &str) -> Option<String> {
+        option_in(&self.applied_options().ok()?, section, key)
+    }
+
+    /// The block cache's shard count as RocksDB built it: the
+    /// `num_shard_bits` its `LOG` prints for the table factory's
+    /// `block_cache_options` on open.
+    pub fn cache_shard_bits(&self) -> Option<u32> {
+        let log = fs::read_to_string(self.dir.join("LOG")).ok()?;
+        log_shard_bits(&log)
+    }
+
+    /// The block cache's name in RocksDB's `LOG` (`LRUCache`,
+    /// `HyperClockCache`, ...).
+    pub fn cache_name(&self) -> Option<String> {
+        let log = fs::read_to_string(self.dir.join("LOG")).ok()?;
+        log.lines().find_map(|l| {
+            let v = l.trim().strip_prefix("block_cache_name:")?;
+            Some(v.trim().to_string())
+        })
+    }
+}
+
+/// `key` in `section` of an `OPTIONS` file.
+pub fn option_in(text: &str, section: &str, key: &str) -> Option<String> {
+    let header = format!("[{section}]");
+    let mut inside = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            inside = t == header;
+            continue;
+        }
+        if inside
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim() == key
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+/// `num_shard_bits` of the first `block_cache_options` block of a `LOG`.
+pub fn log_shard_bits(log: &str) -> Option<u32> {
+    let mut seen = false;
+    for line in log.lines() {
+        let t = line.trim();
+        if t.starts_with("block_cache_options:") {
+            seen = true;
+        } else if seen && let Some(v) = t.strip_prefix("num_shard_bits :") {
+            return v.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// The `DataBlock(count,...)` count of a `rocksdb.block-cache-entry-stats`
+/// string, if the string was collected by this call.
+///
+/// RocksDB re-collects the stats at most every 10 s on a foreground call
+/// and otherwise returns the last collection, with `last_copies` counting
+/// the reuses; a reused collection describes an earlier cache, so it gives
+/// `None`. A fresh collection with no data block gives `Some(0)`.
+pub fn entry_stats_data_blocks(stats: &str) -> Option<u64> {
+    let copies: u64 = stats
+        .split("last_copies:")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    if copies != 0 {
+        return None;
+    }
+    let Some(at) = stats.find("DataBlock(") else {
+        return Some(0);
+    };
+    let rest = &stats[at + "DataBlock(".len()..];
+    rest.split(',').next()?.trim().parse().ok()
 }
 
 impl Engine for RocksEngine {
@@ -236,6 +433,31 @@ impl Engine for RocksEngine {
 
     fn thread_reads(&self) -> (u64, u64) {
         perf_reads()
+    }
+
+    fn cache_report(&self) -> CacheReport {
+        let detail = self
+            .property("rocksdb.block-cache-entry-stats")
+            .unwrap_or_default();
+        CacheReport {
+            kind: format!("rocksdb-{}", self.cfg.cache_kind.name()),
+            capacity_bytes: self.cfg.block_cache_bytes as u64,
+            usage_bytes: self.cache.get_usage() as u64,
+            pinned_usage_bytes: Some(self.cache.get_pinned_usage() as u64),
+            shards: self.cache_shard_bits().map(|b| 1u64 << b),
+            data_block_entries: entry_stats_data_blocks(&detail),
+            charge_policy: match self.cfg.cache_kind {
+                RocksCacheKind::Lru => {
+                    "kFullChargeCacheMetadata: block charge + LRUHandle (sizeof - 1 + 16 B key)"
+                }
+                RocksCacheKind::HyperClock => {
+                    "kFullChargeCacheMetadata: block charge + 64 B per table slot"
+                }
+            }
+            .to_string(),
+            index_filter_bytes: self.int_property("rocksdb.estimate-table-readers-mem"),
+            detail,
+        }
     }
 }
 
