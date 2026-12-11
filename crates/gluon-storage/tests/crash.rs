@@ -20,6 +20,10 @@
 //! - A successful open makes what it recovered durable (it seals the WAL
 //!   tail and installs a manifest), so the next cycle starts with `lo = 0`
 //!   at the recovered state.
+//! - Slice 014: when the only crashes since the cycle began are `Process`
+//!   crashes (the cycle's end, and any crash during the reopen), every
+//!   acknowledged write survives, synced or not: then `k >= acked`, the
+//!   last write that returned `Ok`.
 //!
 //! # Faults
 //!
@@ -302,6 +306,9 @@ struct Counters {
     same_boot_then_power_loss: u64,
     /// A cycle with no ops after a reopen, ended by a power loss.
     reopen_then_power_loss: u64,
+    /// Slice 014: a recovery after process crashes only, with acknowledged
+    /// unsynced writes (`acked > lo`) that therefore had to survive.
+    process_crash_unsynced_acks: u64,
 }
 
 impl Counters {
@@ -320,6 +327,7 @@ impl Counters {
         self.sync_failure_same_boot += o.sync_failure_same_boot;
         self.same_boot_then_power_loss += o.same_boot_then_power_loss;
         self.reopen_then_power_loss += o.reopen_then_power_loss;
+        self.process_crash_unsynced_acks += o.process_crash_unsynced_acks;
     }
 }
 
@@ -392,6 +400,11 @@ struct Run {
     /// `seqs[i]`: the largest seq returned by a write up to `states[i]`.
     seqs: Vec<Seq>,
     lo: usize,
+    /// Slice 014: the last state an acknowledged write produced.
+    acked: usize,
+    /// Slice 014: `Some(acked)` while every crash since the cycle began was
+    /// a `Process` crash, so every acknowledged write must be recovered.
+    process_floor: Option<usize>,
     /// The last seq returned in this `Db` session.
     session_seq: Option<Seq>,
     /// Seqs after a reopen must be above this.
@@ -417,6 +430,8 @@ impl Run {
             states: vec![Model::new()],
             seqs: vec![0],
             lo: 0,
+            acked: 0,
+            process_floor: None,
             session_seq: None,
             floor: 0,
             snaps: Vec::new(),
@@ -650,6 +665,7 @@ impl Run {
                 self.states.push(after);
                 let top = *self.seqs.last().unwrap();
                 self.seqs.push(top.max(seq));
+                self.acked = self.states.len() - 1;
                 if sync {
                     self.lo = self.states.len() - 1;
                 }
@@ -922,6 +938,9 @@ impl Run {
                 self.c.crash_in_open += 1;
                 let end = random_end(&mut self.rng);
                 self.note(format!("crash in open, {end:?}"));
+                if end != End::Process {
+                    self.process_floor = None;
+                }
                 img = crash_image(&img, end, &mut self.rng);
                 tries += 1;
                 continue;
@@ -946,6 +965,8 @@ impl Run {
         self.states = vec![base];
         self.seqs = vec![self.floor];
         self.lo = 0;
+        self.acked = 0;
+        self.process_floor = None;
         self.session_seq = None;
     }
 
@@ -1004,23 +1025,44 @@ impl Run {
     }
 
     /// The recovered store equals `states[k]` for some `lo <= k <= hi`.
-    fn verify_recovered(&self) -> usize {
+    fn verify_recovered(&mut self) -> usize {
         let ctx = self.ctx();
         let db = self.db();
         let got = db
             .scan(b"", None, usize::MAX)
             .unwrap_or_else(|e| panic!("{ctx}: scan after reopen: {e}"));
         let hi = self.states.len() - 1;
-        let Some(k) = (self.lo..=hi).find(|&k| pairs(&self.states[k]) == got) else {
+        // Slice 014: after process crashes only, every acknowledged write.
+        // This floor holds under `SimFs`'s model, which is milder than Linux
+        // in two ways (see the `fs::sim` module docs, "Known limits"): a
+        // process crash mid-`write(2)` is all or nothing there, where Linux
+        // can leave a short prefix (only of a write not yet acknowledged,
+        // which recovery reads as a torn tail); and after a failed sync the
+        // bytes it lost stay readable in a Process image, where Linux may
+        // evict them. So on Linux, acknowledged unsynced writes made before
+        // a failed sync may be missing after a later process crash, which
+        // this floor would reject; here they are always kept.
+        let lo = match self.process_floor {
+            Some(acked) => acked.max(self.lo),
+            None => self.lo,
+        };
+        let why = if self.process_floor.is_some() {
+            "process crashes only, so every acknowledged write must survive"
+        } else {
+            "a power loss may drop unsynced writes"
+        };
+        let Some(k) = (lo..=hi).find(|&k| pairs(&self.states[k]) == got) else {
             panic!(
-                "{ctx}: recovered state is not the model after any prefix k in [{}, {hi}]; \
-                 against k = {}: {}; against k = {hi}: {}",
-                self.lo,
-                self.lo,
-                diff(&got, &pairs(&self.states[self.lo])),
+                "{ctx}: recovered state is not the model after any prefix k in [{lo}, {hi}] \
+                 ({why}); against k = {lo}: {}; against k = {hi}: {}",
+                diff(&got, &pairs(&self.states[lo])),
                 diff(&got, &pairs(&self.states[hi]))
             );
         };
+        if self.process_floor.is_some_and(|a| a > self.lo) {
+            self.c.process_crash_unsynced_acks += 1;
+        }
+        let db = self.db();
         let m = &self.states[k];
         for key in &self.u {
             let g = db
@@ -1108,6 +1150,9 @@ fn crash_cycles(seed: u64) -> Counters {
         let img = crash_image(&r.fs, end, &mut r.rng);
         r.drop_db();
         crashes += 1;
+        if end == End::Process {
+            r.process_floor = Some(r.acked);
+        }
         r.reopen(img, true);
         force_power_loss = end == End::Process && r.rng.chance(1, 2);
         same_boot = false;
@@ -1157,6 +1202,10 @@ fn crash_cycles_recover_a_valid_prefix() {
             c.same_boot_then_power_loss,
         ),
         ("reopen, no ops, power loss", c.reopen_then_power_loss),
+        (
+            "process crash after unsynced acknowledged writes (slice 014)",
+            c.process_crash_unsynced_acks,
+        ),
     ];
     for (name, n) in classes {
         assert!(

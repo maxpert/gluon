@@ -32,8 +32,12 @@
 //! - `create` writes and syncs the header, then syncs the directory.
 //! - `rollover` syncs the current segment before creating the next one, and
 //!   records go into the next one only after its `create` has returned.
-//! - `sync` makes every record appended so far durable. Any failed write or
-//!   sync poisons the writer: every later call returns [`Error::Poisoned`].
+//! - `append` hands each record to the OS (one append, one flush: one
+//!   `write(2)`) before it returns, so a process crash keeps every appended
+//!   record; a power loss may still lose unsynced ones (slice 014).
+//! - `sync` makes every record appended so far durable. Any failed write,
+//!   flush or sync poisons the writer: every later call returns
+//!   [`Error::Poisoned`].
 //! - After recovery, [`seal_recovered`] makes the recovered tail durable
 //!   before the next segment's header names its end. It rewrites the tail
 //!   into a fresh file rather than syncing it: after a process crash the
@@ -265,7 +269,9 @@ impl WalWriter {
         })
     }
 
-    /// Appends one record. Not durable until [`WalWriter::sync`] returns.
+    /// Appends one record and hands it to the OS in one write before
+    /// returning, so a process crash keeps it (slice 014). Not durable until
+    /// [`WalWriter::sync`] returns: a power loss may still lose it.
     ///
     /// `body` must be a well-formed batch body with at least one op within
     /// the key and value limits, `seq` must be the seq after the previous
@@ -290,7 +296,9 @@ impl WalWriter {
         let link = next_link(checksum, self.link);
         put_u64(buf, link);
 
-        if let Err(e) = self.file.append(buf) {
+        // One append and one flush: the record reaches the OS in one write
+        // before this returns, so a process crash keeps it (slice 014).
+        if let Err(e) = self.file.append(buf).and_then(|()| self.file.flush()) {
             self.poisoned = true;
             return Err(e.into());
         }

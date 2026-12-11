@@ -151,6 +151,9 @@ impl WritableFile for MarkedW {
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
         in_fs(|| self.0.as_mut().unwrap().append(data))
     }
+    fn flush(&mut self) -> io::Result<()> {
+        in_fs(|| self.0.as_mut().unwrap().flush())
+    }
     fn sync(&mut self) -> io::Result<()> {
         in_fs(|| self.0.as_mut().unwrap().sync())
     }

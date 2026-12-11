@@ -345,6 +345,9 @@ impl WritableFile for FailNthFile {
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
         self.inner.append(data)
     }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
     fn sync(&mut self) -> io::Result<()> {
         let fail = {
             let mut plan = self.fs.plan.lock().unwrap();

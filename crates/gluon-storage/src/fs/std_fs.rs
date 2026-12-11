@@ -53,8 +53,12 @@ use gluon_sys::{AlignedBuf, Alignment};
 
 use super::{BlockBuf, Fs, ReadableFile, WritableFile};
 
-/// Real files through `std::fs`. Writes are buffered in user space up to
-/// 1 MiB and flushed on [`WritableFile::sync`].
+/// Real files through `std::fs`. Appends are buffered in user space up to
+/// 1 MiB; [`WritableFile::flush`] hands the buffer to the kernel in one
+/// `write(2)`, [`WritableFile::sync`] does the same and then syncs, and
+/// dropping a writer flushes it (errors ignored). An append that fills the
+/// buffer writes it out first, and one of 1 MiB or more goes straight to
+/// the kernel.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdFs;
 
@@ -219,11 +223,26 @@ struct StdWritable {
     uncached: bool,
 }
 
+impl StdWritable {
+    /// Writes the buffer out. The buffer is emptied even if the write
+    /// fails: its bytes may then be partly in the file, and writing them
+    /// again (a retry, or the drop) would put a second copy after them. A
+    /// failed write leaves the file in an unknown state, so the caller
+    /// abandons it (the engine poisons the store).
+    fn write_buf(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let r = self.file.write_all(&self.buf);
+        self.buf.clear();
+        r
+    }
+}
+
 impl WritableFile for StdWritable {
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
-        if self.buf.len() + data.len() > WRITE_BUFFER && !self.buf.is_empty() {
-            self.file.write_all(&self.buf)?;
-            self.buf.clear();
+        if self.buf.len() + data.len() > WRITE_BUFFER {
+            self.write_buf()?;
         }
         if data.len() >= WRITE_BUFFER {
             self.file.write_all(data)?;
@@ -234,11 +253,12 @@ impl WritableFile for StdWritable {
         Ok(())
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        self.write_buf()
+    }
+
     fn sync(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            self.file.write_all(&self.buf)?;
-            self.buf.clear();
-        }
+        self.write_buf()?;
         // On Apple platforms std issues F_FULLFSYNC here, which is what
         // reaches stable media; plain fsync does not.
         self.file.sync_data()?;
@@ -250,6 +270,14 @@ impl WritableFile for StdWritable {
 
     fn len(&self) -> u64 {
         self.len
+    }
+}
+
+impl Drop for StdWritable {
+    /// Hands what is still buffered to the kernel, ignoring errors, as
+    /// `std::io::BufWriter` does. Nothing relies on it for durability.
+    fn drop(&mut self) {
+        let _ = self.write_buf();
     }
 }
 

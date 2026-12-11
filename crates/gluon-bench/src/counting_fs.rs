@@ -114,6 +114,9 @@ impl WritableFile for CountingWriter {
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
     fn sync(&mut self) -> io::Result<()> {
         self.inner.sync()?;
         self.counters.syncs.fetch_add(1, Ordering::Relaxed);
