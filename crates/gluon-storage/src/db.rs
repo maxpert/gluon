@@ -8,6 +8,9 @@
 //! <dir>/MANIFEST-{n:016x}   the manifest (manifest.rs)
 //! <dir>/{n:016x}.gtb        tables (table.rs)
 //! <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
+//! <dir>/LOCK                the store lock (slice 026); empty, never deleted
+//! <dir>/lost+found/         unreferenced tables open could not prove dead
+//!                           (slice 026); never deleted or opened by the engine
 //! ```
 //!
 //! Every number comes from one `next_file` counter.
@@ -79,7 +82,11 @@
 //! - Compaction: outputs synced, directory synced, one manifest edit that
 //!   adds the outputs and removes the inputs synced, and only then the
 //!   inputs deleted.
-//! - Open: see [`Db::open`].
+//! - Open: see [`Db::open`]. The store lock is held from before open reads
+//!   anything until the `Db` and its workers are gone.
+//! - Close: the workers are joined, then the WAL is synced if it holds
+//!   unsynced records, so `close` returning `Ok` means every acknowledged
+//!   write is durable. `Drop` does not sync.
 //!
 //! Any I/O error on the write, flush or compaction path, in the foreground
 //! or on a worker thread, poisons the store: every later write, flush,
@@ -87,7 +94,7 @@
 //! writers stalled on background work wake with it, and [`Db::close`]
 //! returns it. Reads keep working.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -102,7 +109,7 @@ use crate::batch::{BatchIter, BatchOp, WriteBatch};
 use crate::cache::BlockCache;
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
-use crate::fs::Fs;
+use crate::fs::{FileLock, Fs};
 use crate::iter::{self, Source};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
@@ -113,6 +120,10 @@ use crate::wal::{self, WalWriter};
 const CURRENT: &str = "CURRENT";
 const CURRENT_TMP: &str = "CURRENT.tmp";
 const WAL_DIR: &str = "wal";
+/// The lock file, under the store directory (slice 026).
+const LOCK_FILE: &str = "LOCK";
+/// Where open moves unreferenced tables it cannot prove dead (slice 026).
+const LOST_FOUND: &str = "lost+found";
 
 /// Bound on the compactions one call runs back to back. Triggered
 /// compaction ends on its own (levels are bounded and each step moves data
@@ -425,6 +436,10 @@ struct Writer {
     wal: WalWriter,
     /// The last seq assigned (and published).
     last_seq: Seq,
+    /// The WAL may hold records that are not yet synced: set before every
+    /// append, cleared by a successful sync or rollover (which syncs the
+    /// segment it leaves). `close` syncs only when it is set.
+    unsynced: bool,
 }
 
 /// A sealed memtable waiting for its flush.
@@ -610,6 +625,11 @@ struct Core {
     /// The block cache every table shares (slice 012); `None` when
     /// `block_cache_bytes` is 0.
     cache: Option<SharedCache>,
+    /// The store lock (slice 026), held until the last owner of the core
+    /// (the `Db` or a worker thread) is gone. The last field, so that it is
+    /// dropped after the WAL and manifest writers, whose drop may still
+    /// hand bytes to the OS.
+    _lock: Box<dyn FileLock>,
 }
 
 impl fmt::Debug for Core {
@@ -627,6 +647,8 @@ pub struct Db {
     /// The worker threads (`Background::Threads`), joined by `close` or
     /// `Drop`.
     workers: Vec<JoinHandle<()>>,
+    /// The tables the open moved to `lost+found`, by their name there.
+    lost_found: Vec<String>,
 }
 
 impl fmt::Debug for Db {
@@ -677,6 +699,75 @@ fn top_number(name: &str) -> Option<u64> {
 
 fn wal_number(name: &str) -> Option<u64> {
     parse_log_name(name).or_else(|| parse_seal_name(name))
+}
+
+/// The table number of a name in `lost+found`: `{n:016x}.gtb`, or that with
+/// a `.{k}` suffix (decimal digits) that a move added to avoid an existing
+/// name.
+fn lost_table_number(name: &str) -> Option<u64> {
+    if let Some(n) = parse_table_name(name) {
+        return Some(n);
+    }
+    let (stem, k) = name.rsplit_once('.')?;
+    if k.is_empty() || !k.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    parse_table_name(stem)
+}
+
+/// `name` if `taken` does not hold it, else `name.{k}` for the smallest
+/// `k >= 1` it does not hold.
+fn free_name(taken: &BTreeSet<String>, name: &str) -> String {
+    if !taken.contains(name) {
+        return name.to_owned();
+    }
+    // `taken` is finite, so at most `taken.len()` suffixes are tried.
+    let mut k = 0u64;
+    loop {
+        k = k.saturating_add(1);
+        let cand = format!("{name}.{k}");
+        if !taken.contains(&cand) {
+            return cand;
+        }
+    }
+}
+
+/// Moves the table files `names` of `dir` to `dir/lost+found/` (slice 026)
+/// and returns their names there, ascending. `present` lists what
+/// `lost+found` held (read under the store lock); no file there is
+/// overwritten ([`free_name`]).
+///
+/// Order: create `lost+found` and sync `dir`, so its entry is durable
+/// before anything is renamed into it; for each table, sync its data
+/// ([`Fs::sync_file`]: a crashed process may have left bytes of it only in
+/// the page cache, and what open saw is what is kept), then rename it;
+/// sync `lost+found`. The caller then syncs `dir`, the source, so that a
+/// power loss never drops a moved table from both directories.
+fn move_to_lost_found(
+    fs: &dyn Fs,
+    dir: &Path,
+    names: &[String],
+    present: &[String],
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lost_dir = dir.join(LOST_FOUND);
+    fs.create_dir_all(&lost_dir)?;
+    fs.sync_dir(dir)?;
+    let mut taken: BTreeSet<String> = present.iter().cloned().collect();
+    let mut moved = Vec::with_capacity(names.len());
+    for name in names {
+        let to = free_name(&taken, name);
+        let from = dir.join(name);
+        fs.sync_file(&from)?;
+        fs.rename(&from, &lost_dir.join(&to))?;
+        taken.insert(to.clone());
+        moved.push(to);
+    }
+    fs.sync_dir(&lost_dir)?;
+    moved.sort();
+    Ok(moved)
 }
 
 /// The directory holding `dir`'s entry.
@@ -744,6 +835,12 @@ impl Db {
     ///
     /// 1. Creates `dir` and `dir/wal`, and syncs `dir`'s parent, `dir` and
     ///    `dir/wal`.
+    ///
+    ///    Then takes the store lock, an exclusive [`Fs::lock`] on
+    ///    `<dir>/LOCK` (slice 026, DUR-1), before anything else is read or
+    ///    written. A lock another `Db` holds (in this process or another)
+    ///    is [`Error::Busy`], and the open has changed nothing. The lock is
+    ///    held until the `Db` and its worker threads are gone.
     /// 2. Recovers the manifest. With no `CURRENT`, a directory holding a
     ///    table is `Corruption` (nothing is deleted); otherwise the store is
     ///    new: the leftovers of a first open that never completed
@@ -756,12 +853,19 @@ impl Db {
     /// 6. Seals the WAL tail as recovery read it.
     /// 7. Creates WAL segment N continuing the tail.
     /// 8. Installs manifest M with a snapshot of the version, the recovered
-    ///    `log_number` and `next_file` above every number in use or present.
-    /// 9. Deletes unreferenced tables, WAL segments off the chain, stray
-    ///    seals, old manifests and `CURRENT.tmp`, then syncs the
-    ///    directories.
+    ///    `log_number` and `next_file` above every number in use or present,
+    ///    tables in `lost+found` included (suffixed names too), so a table
+    ///    restored from there later never collides with a newer one.
+    /// 9. Garbage (slice 026, DUR-2). An unreferenced table is deleted only
+    ///    when a `RemoveTable` edit of the recovered manifest (the one
+    ///    `CURRENT` named, up to its torn tail) names it; every other one is
+    ///    moved to `<dir>/lost+found/` (see [`Db::lost_found`]), never
+    ///    overwriting a file there. WAL segments off the chain, stray seals,
+    ///    old manifests and `CURRENT.tmp` are deleted. Then the directories
+    ///    are synced: `lost+found` before the store directory.
     ///
-    /// Any failure before step 9 deletes nothing of the old store.
+    /// Any failure before step 9 deletes and moves nothing of the old store.
+    /// Nothing in `lost+found` is ever deleted, changed or opened.
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
         opts.check()?;
         let dir = dir.to_path_buf();
@@ -774,18 +878,36 @@ impl Db {
         fs.sync_dir(&dir)?;
         fs.sync_dir(&wal_dir)?;
 
+        // The store lock, before anything is read (slice 026). Step 1 only
+        // creates directories that already exist in an open store, and the
+        // lock file lives in `dir`.
+        let store_lock = fs.lock(&dir.join(LOCK_FILE)).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => {
+                Error::Busy(format!("{}: the store is open: {e}", dir.display()))
+            }
+            _ => Error::Io(e),
+        })?;
+
         let top = fs.list(&dir)?;
         let wal_names = fs.list(&wal_dir)?;
-        // The largest number of any store file present.
+        let lost_dir = dir.join(LOST_FOUND);
+        let lost_names = match fs.list(&lost_dir) {
+            Ok(names) => names,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        // The largest number of any store file present, tables in
+        // lost+found included (ruling on reading 9 (ii)).
         let present_max = top
             .iter()
             .filter_map(|n| top_number(n))
             .chain(wal_names.iter().filter_map(|n| wal_number(n)))
+            .chain(lost_names.iter().filter_map(|n| lost_table_number(n)))
             .max();
 
         // 2. The manifest, or a new store (reading 7).
-        let state = if top.iter().any(|n| n == CURRENT) {
-            manifest::recover(&fs, &dir)?
+        let (state, removed) = if top.iter().any(|n| n == CURRENT) {
+            manifest::recover_with_removed(&fs, &dir)?
         } else {
             if let Some(t) = top.iter().find(|n| parse_table_name(n).is_some()) {
                 return Err(Error::corruption(format!(
@@ -814,7 +936,7 @@ impl Db {
             if removed_wal {
                 fs.sync_dir(&wal_dir)?;
             }
-            VersionState::default()
+            (VersionState::default(), BTreeSet::new())
         };
         check_version(&state.levels)?;
 
@@ -917,19 +1039,32 @@ impl Db {
         };
         let manifest = ManifestWriter::create(&fs, &dir, m, &snapshot)?;
 
-        // 9. Garbage, now that the new manifest is installed.
+        // 9. Garbage, now that the new manifest is installed. An
+        //    unreferenced table is provably dead only if (a) a RemoveTable
+        //    edit of the recovered manifest names it, or (b) this open
+        //    rebuilt it; (b) never applies, as open builds no table. Every
+        //    other unreferenced table, below next_file or not, is kept in
+        //    lost+found (decision Q5).
         let mut wal_segments = rec.chain.clone();
         wal_segments.push(n);
-        let live_tables: Vec<u64> = version
+        let live_tables: BTreeSet<u64> = version
             .levels
             .iter()
             .flatten()
             .map(|t| t.meta.number)
             .collect();
         let mut removed_top = false;
+        let mut strays = Vec::new();
         for name in fs.list(&dir)? {
             let dead = if let Some(t) = parse_table_name(&name) {
-                t < next_file && !live_tables.contains(&t)
+                if live_tables.contains(&t) {
+                    false
+                } else if removed.contains(&t) {
+                    true
+                } else {
+                    strays.push(name);
+                    continue;
+                }
             } else if let Some(x) = parse_manifest_name(&name) {
                 x != m
             } else {
@@ -940,6 +1075,7 @@ impl Db {
                 removed_top = true;
             }
         }
+        let lost_found = move_to_lost_found(&*fs, &dir, &strays, &lost_names)?;
         let mut removed_wal = false;
         for name in fs.list(&wal_dir)? {
             let dead = if let Some(s) = parse_log_name(&name) {
@@ -952,7 +1088,10 @@ impl Db {
                 removed_wal = true;
             }
         }
-        if removed_top {
+        // The source of the moves after their destination (synced by
+        // `move_to_lost_found`): a power loss between the two leaves a moved
+        // table in one directory or the other, never in neither.
+        if removed_top || !lost_found.is_empty() {
             fs.sync_dir(&dir)?;
         }
         if removed_wal {
@@ -974,7 +1113,11 @@ impl Db {
             dir,
             opts,
             table_opts,
-            writer: Mutex::new(Writer { wal, last_seq }),
+            writer: Mutex::new(Writer {
+                wal,
+                last_seq,
+                unsynced: false,
+            }),
             state: Mutex::new(BgState {
                 manifest,
                 pending: VecDeque::new(),
@@ -995,10 +1138,12 @@ impl Db {
             poisoned: AtomicBool::new(false),
             snapshots: Arc::new(Snapshots::default()),
             cache,
+            _lock: store_lock,
         });
         let mut db = Db {
             core,
             workers: Vec::new(),
+            lost_found,
         };
         if threads {
             // On a failed spawn `db` drops, which joins any worker started.
@@ -1077,7 +1222,9 @@ impl Db {
         let mut w = self.core.writer();
         self.core.check()?;
         let r = w.wal.sync();
-        self.core.guard(r)
+        self.core.guard(r)?;
+        w.unsynced = false;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1147,25 +1294,43 @@ impl Db {
         self.core.run_background_once()
     }
 
-    /// Stops and joins the background workers, and closes the store.
-    /// Returns the error of a failed worker step if there was one, else
-    /// `Poisoned` if the store is poisoned. Pending work is not run: its
-    /// writes are in the WAL. `Drop` does the same and ignores the error.
+    /// Stops and joins the background workers, then syncs the WAL if it
+    /// holds records not yet synced (slice 026, DUR-4), and closes the
+    /// store, releasing its lock. On `Ok` every acknowledged write is
+    /// durable, `sync_writes` or not.
+    ///
+    /// Returns the first error: that of a failed worker step if there was
+    /// one, else `Poisoned` if the store is poisoned, else the WAL sync's
+    /// error. Pending work is not run: its writes are in the WAL.
+    ///
+    /// `Drop` without `close` stops and joins the workers too, but does
+    /// **not** sync the WAL: writes acknowledged without a sync may then be
+    /// lost to a power loss (a process crash keeps them).
     pub fn close(mut self) -> Result<()> {
         self.stop_workers();
         let err = self.core.state().error.take();
-        match err {
-            Some(e) => Err(e),
-            None => self.core.check(),
+        if let Some(e) = err {
+            return Err(e);
         }
+        let mut w = self.core.writer();
+        self.core.check()?;
+        if w.unsynced {
+            let r = w.wal.sync();
+            self.core.guard(r)?;
+            w.unsynced = false;
+        }
+        Ok(())
     }
 
     /// The tables the open that returned this `Db` moved to
-    /// `<dir>/lost+found/` (slice 026, DUR-2): their file names
-    /// (`{n:016x}.gtb`), ascending. Empty if it moved none.
+    /// `<dir>/lost+found/` (slice 026, DUR-2): their file names there,
+    /// ascending. A name is the table's own (`{n:016x}.gtb`) unless
+    /// `lost+found` already held a file of that name, in which case it is
+    /// `{n:016x}.gtb.{k}` with the smallest free `k >= 1`. Empty if it moved
+    /// none.
     #[doc(hidden)]
     pub fn lost_found(&self) -> Vec<String> {
-        todo!("slice 026: Db::lost_found")
+        self.lost_found.clone()
     }
 
     /// The shape of the current version.
@@ -1551,13 +1716,18 @@ impl Core {
             let r = self.guard(r)?;
             let rolled = w.wal.rollover(r, first);
             self.guard(rolled)?;
+            w.unsynced = false;
             self.state().wal_segments.push(r);
         }
+        // Set before the append: whatever happens to it, the segment may now
+        // hold bytes no sync covered.
+        w.unsynced = true;
         let appended = w.wal.append(first, batch.body());
         self.guard(appended)?;
         if sync {
             let synced = w.wal.sync();
             self.guard(synced)?;
+            w.unsynced = false;
         }
 
         // Publish (ruling 1, see `Core::pin`): (1) take the memtable from
@@ -1634,6 +1804,9 @@ impl Core {
         let r = self.guard(r)?;
         let rolled = w.wal.rollover(r, w.last_seq + 1);
         self.guard(rolled)?;
+        // The rollover synced the segment it left, and the new one holds
+        // only its synced header.
+        w.unsynced = false;
 
         let mut st = self.state();
         st.wal_segments.push(r);

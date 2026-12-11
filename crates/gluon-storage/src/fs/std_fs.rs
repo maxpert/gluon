@@ -40,7 +40,7 @@
 //! The WAL, the manifest and every other file are opened as by [`StdFs`].
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
@@ -490,11 +490,39 @@ impl Fs for StdFs {
         RandomState::new().hash_one(DRAWS.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Slice 026: `File::try_lock` on `path`, created if missing.
+    /// Slice 026: an exclusive `File::try_lock` (`flock(LOCK_EX | LOCK_NB)`
+    /// on unix) on `path`, created if missing and never truncated or
+    /// deleted. The lock belongs to the open file description, so a second
+    /// lock from this process conflicts as one from another process does. A
+    /// held lock is an [`io::ErrorKind::WouldBlock`] error. The guard keeps
+    /// the file open; closing it on drop releases the lock, and the OS
+    /// releases it when the process dies.
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
-        todo!("slice 026: StdFs::lock {}", path.display())
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Box::new(StdLock { _file: file })),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{} is locked by another holder", path.display()),
+            )),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
     }
 }
+
+/// A lock held by [`StdFs::lock`]: the locked file, open. Dropping it
+/// closes the file, which releases the lock.
+#[derive(Debug)]
+struct StdLock {
+    _file: File,
+}
+
+impl FileLock for StdLock {}
 
 /// [`StdFs`] with table files read and written around the OS page cache,
 /// and read aligned; see [`StdFs::uncached`] and the module notes. Every

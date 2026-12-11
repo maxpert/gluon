@@ -34,6 +34,12 @@
 //!   later power loss of the image can still drop it. Bytes still in a
 //!   writer died with the process: no image has them, and the writer of a
 //!   crashed file system hands nothing over afterwards.
+//! - **Locks** ([`Fs::lock`], slice 026) are a registry of held paths, shared
+//!   by clones. They are process state, not disk state: no file is created,
+//!   and a crash image of either kind starts with none held.
+//! - **Cross-directory renames** are logged against the target directory
+//!   only, so syncing the target makes one durable. Callers still sync both
+//!   (target first), as a real file system may need.
 //!
 //! Known limits of the model (slice 014 review, L2 and L3); both are milder
 //! than Linux, so a test passing here does not cover them:
@@ -149,6 +155,9 @@ struct State {
     mutating_ops: u64,
     /// Nonces drawn so far ([`Fs::nonce`]); a crash image starts again at 0.
     nonces: u64,
+    /// Paths locked by [`Fs::lock`] and not yet released. A crash image
+    /// starts with none: a dead process holds no lock.
+    locks: BTreeSet<PathBuf>,
 }
 
 /// In-memory [`Fs`] with crash simulation. Cloning shares the same state.
@@ -190,6 +199,7 @@ impl SimFs {
                 fail_syncs: false,
                 mutating_ops: 0,
                 nonces: 0,
+                locks: BTreeSet::new(),
             })),
         }
     }
@@ -325,6 +335,7 @@ fn image_state(
         fail_syncs: false,
         mutating_ops: 0,
         nonces: 0,
+        locks: BTreeSet::new(),
     }
 }
 
@@ -543,6 +554,22 @@ impl ReadableFile for SimReadable {
     }
 }
 
+/// A lock held on a [`SimFs`]; dropping it releases the path in the
+/// registry of the file system it was taken on (a crash image has its own).
+#[derive(Debug)]
+struct SimLock {
+    fs: SimFs,
+    path: PathBuf,
+}
+
+impl FileLock for SimLock {}
+
+impl Drop for SimLock {
+    fn drop(&mut self) {
+        lock(&self.fs.state).locks.remove(&self.path);
+    }
+}
+
 fn not_found(p: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, format!("{}", p.display()))
 }
@@ -620,8 +647,9 @@ impl Fs for SimFs {
         SimFs::tick(&mut st)?;
         let node = st.names.remove(from).ok_or_else(|| not_found(from))?;
         st.names.insert(to.to_path_buf(), node);
-        // Logged against the target directory; the engine renames within one
-        // directory only.
+        // Logged against the target directory, as one atomic operation. The
+        // engine renames within one directory, except open's moves into
+        // `lost+found` (slice 026), which sync the target, then the source.
         SimFs::log_dir_op(
             &mut st,
             parent(to),
@@ -701,10 +729,29 @@ impl Fs for SimFs {
         SimRng::new(i).next_u64()
     }
 
-    /// Slice 026: a registry of held paths, shared by clones and emptied by
-    /// [`SimFs::crash`].
+    /// Slice 026: a registry of held paths, shared by clones; a crash image
+    /// starts with an empty one ([`SimFs::crash`]). No file is created and
+    /// nothing is counted as a mutating operation, so locking changes no
+    /// crash image. A held path is a [`io::ErrorKind::WouldBlock`] error, as
+    /// [`super::StdFs`] reports it; the parent directory must exist.
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
-        todo!("slice 026: SimFs::lock {}", path.display())
+        let mut st = lock(&self.state);
+        if st.powered_off {
+            return Err(power_lost());
+        }
+        if !st.dirs.contains(&parent(path)) {
+            return Err(not_found(&parent(path)));
+        }
+        if !st.locks.insert(path.to_path_buf()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{} is locked", path.display()),
+            ));
+        }
+        Ok(Box::new(SimLock {
+            fs: self.clone(),
+            path: path.to_path_buf(),
+        }))
     }
 }
 
