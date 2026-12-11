@@ -226,3 +226,34 @@ pub(crate) fn scan(
     }
     Ok(out)
 }
+
+/// One source for [`scan_sources`]. Test hook (slice 019); not API.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ScanSource {
+    /// A memtable, read as a user scan reads it.
+    Mem(Arc<Memtable>),
+    /// One table (an L0 table), read as a user scan reads it.
+    Table(Arc<crate::table::Table>),
+    /// One level: non-overlapping tables sorted by key, each with the
+    /// metadata its builder returned.
+    Level(Vec<(crate::table::TableMeta, Arc<crate::table::Table>)>),
+}
+
+/// [`scan`] over `sources`, listed newest first, with the merge's key
+/// comparisons made through `kernels`. Test hook (slice 019): it lets the
+/// tests build any mix of sources and force a SIMD level. Results must
+/// equal `Db::scan`'s for the same sources and must not depend on
+/// `kernels`. Not API.
+#[doc(hidden)]
+pub fn scan_sources(
+    sources: Vec<ScanSource>,
+    snapshot: Seq,
+    start: &[u8],
+    end: Option<&[u8]>,
+    limit: usize,
+    kernels: &'static gluon_simd::Kernels,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let _ = (sources, snapshot, start, end, limit, kernels);
+    todo!("slice 019: scan over explicit sources at a chosen SIMD level")
+}

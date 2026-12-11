@@ -877,6 +877,7 @@ pub mod testing {
     pub use crate::filter::{
         DEFAULT_MILLIBITS_PER_KEY, FilterReader, SALT, build_filter, filter_blocks,
     };
+    pub use crate::iter::{ScanSource, scan_sources};
 }
 
 #[cfg(test)]
