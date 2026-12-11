@@ -13,6 +13,8 @@ mod coding;
 mod compaction;
 pub mod db;
 pub mod error;
+#[doc(hidden)]
+pub mod fence;
 mod filter;
 pub mod fs;
 mod iter;

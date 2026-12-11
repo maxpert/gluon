@@ -32,6 +32,7 @@ use crate::block::{
 use crate::cache::BlockCache;
 use crate::coding::{Reader, SEED_FILE, get_u32, get_u64, put_varint, xxh3, xxh3_parts};
 use crate::error::{Error, Result};
+use crate::fence::{FenceIndex, FenceKeys};
 use crate::filter::{DEFAULT_MILLIBITS_PER_KEY, FilterReader, build_filter};
 use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, MAX_VALUE_LEN, Seq, cmp_internal, key_hash};
@@ -379,6 +380,37 @@ pub struct Table {
     filter_blocks: u32,
     index: Vec<Handle>,
     index_keys: Vec<u8>,
+    /// SIMD fence index over `index` (slice 017): how `resolve_get` and
+    /// `resolve_seek` search it.
+    fence: FenceIndex,
+}
+
+/// The index entries as the fence index reads them.
+#[derive(Debug, Clone, Copy)]
+struct IndexKeys<'a> {
+    index: &'a [Handle],
+    keys: &'a [u8],
+}
+
+impl FenceKeys for IndexKeys<'_> {
+    #[inline]
+    fn count(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn key(&self, i: usize) -> &[u8] {
+        // `parse_index` built every range inside `keys`.
+        self.index
+            .get(i)
+            .and_then(|h| self.keys.get(h.key_start..h.key_end))
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    fn seq(&self, i: usize) -> Seq {
+        self.index.get(i).map_or(0, |h| h.seq)
+    }
 }
 
 /// Reads `len` bytes at `off`.
@@ -471,6 +503,10 @@ impl Table {
         let framed = read_at(&*file, index_off, index_len + TRAILER_LEN as u64)?;
         let plen = check_trailer(&framed, BLOCK_INDEX)?;
         let (index, index_keys) = parse_index(&framed[..plen], filter_off)?;
+        let fence = FenceIndex::build(&IndexKeys {
+            index: &index,
+            keys: &index_keys,
+        });
 
         Ok(Arc::new(Table {
             file,
@@ -481,6 +517,7 @@ impl Table {
             filter_blocks,
             index,
             index_keys,
+            fence,
         }))
     }
 
@@ -510,18 +547,28 @@ impl Table {
     /// the newest visible version, even when the key's versions span blocks
     /// (E-B4): every earlier block ends below it, and that block's last
     /// entry is at or above it. No I/O.
+    ///
+    /// The search goes through the fence index (slice 017), which equals
+    /// `partition_point` of `cmp_internal(index key, key, snapshot) ==
+    /// Less` over the index.
     pub(crate) fn resolve_get(&self, key: &[u8], snapshot: Seq) -> Option<BlockHandle> {
-        let i = self.index.partition_point(|h| {
-            cmp_internal(self.handle_key(h), h.seq, key, snapshot) == Ordering::Less
-        });
-        self.block_handle(i)
+        self.block_handle(self.resolve_get_position(key, snapshot))
     }
 
     /// Step 1 for a seek: the block holding the first entry whose user key
-    /// is `>= key`. Every earlier block ends below `key`. No I/O.
+    /// is `>= key`. Every earlier block ends below `key`. No I/O. Through
+    /// the fence index, as `resolve_get`.
     pub(crate) fn resolve_seek(&self, key: &[u8]) -> Option<BlockHandle> {
-        let i = self.index.partition_point(|h| self.handle_key(h) < key);
-        self.block_handle(i)
+        self.block_handle(self.resolve_seek_position(key))
+    }
+
+    /// The index entries, for the fence index.
+    #[inline]
+    fn index_keys(&self) -> IndexKeys<'_> {
+        IndexKeys {
+            index: &self.index,
+            keys: &self.index_keys,
+        }
     }
 
     /// Step 2, into `spare` if the file can reuse it (iterators pass the
@@ -602,6 +649,46 @@ impl Table {
         // A point read fills the cache.
         let block = self.block(h, true)?;
         self.search_block(&block, key, hash, snapshot)
+    }
+
+    /// Number of data blocks: entries in the index.
+    pub fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Index entry `i`: data block `i`'s last internal key `(key, seq)`.
+    pub fn index_entry(&self, i: usize) -> Option<(&[u8], Seq)> {
+        self.index.get(i).map(|h| (self.handle_key(h), h.seq))
+    }
+
+    /// The position of the block [`Table::resolve_get`] picks for `(key,
+    /// snapshot)`, found through the fence index (slice 017), or
+    /// `block_count()` if none.
+    pub fn resolve_get_position(&self, key: &[u8], snapshot: Seq) -> usize {
+        self.fence
+            .search_get(&self.index_keys(), key, snapshot, self.kernels)
+    }
+
+    /// The position of the block [`Table::resolve_seek`] picks for `key`,
+    /// found through the fence index (slice 017), or `block_count()` if
+    /// none.
+    pub fn resolve_seek_position(&self, key: &[u8]) -> usize {
+        self.fence
+            .search_seek(&self.index_keys(), key, self.kernels)
+    }
+
+    /// Bytes of memory the fence index built at open holds (slice 017,
+    /// requirement 3).
+    pub fn fence_memory_bytes(&self) -> usize {
+        self.fence.memory_bytes()
+    }
+
+    /// Bytes of memory the table's in-memory index holds: the handles, the
+    /// index keys and the fence index (slice 017, requirement 3).
+    pub fn index_memory_bytes(&self) -> usize {
+        size_of::<Handle>() * self.index.capacity()
+            + self.index_keys.capacity()
+            + self.fence.memory_bytes()
     }
 
     /// Filter probe for a `key_hash`.
