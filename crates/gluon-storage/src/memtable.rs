@@ -11,9 +11,12 @@
 //! without locks. Entries are never modified or removed after insert.
 //!
 //! - **Comparator.** [`InternalKey`]'s `Ord` is the hot operation of every
-//!   seek. It finds the first differing byte with the SIMD `mismatch`
-//!   kernel, then decides by one byte compare, or by length and then seq
-//!   (descending) when one key is a prefix of the other.
+//!   seek. Slice 016: each key carries an inline `u64` prefix (its first 8
+//!   bytes, big-endian, zero-padded; [`key_prefix`]), compared first. Only
+//!   on a prefix tie does it read the boxed key: the length decides when
+//!   either key is at most 8 bytes long, otherwise the SIMD `mismatch`
+//!   kernel finds the first differing byte after the prefix, and the seq
+//!   (descending) breaks a full tie.
 //! - **Lookups do not allocate.** The map key borrows as `dyn LookupKey`,
 //!   so `get` and the iterators seek with a stack-held `(key, seq)` probe.
 //! - **Iterators stream.** [`Memtable::range`] and [`Memtable::iter`] hold
@@ -41,11 +44,14 @@ use crate::key::{Kind, Seq};
 /// only; it is used to decide when to flush, never persisted.
 ///
 /// Unchanged from the `BTreeMap` memtable so that flushes happen at the
-/// same sizes. A skiplist node really costs a reference count (8 bytes)
-/// and a tower (8 per level, 2 levels on average) plus allocator slack;
-/// charging that accurately belongs to the memory-budget work (out of scope
-/// for slice F1).
-const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + 16;
+/// same sizes: 64 bytes on 64-bit targets. Slice 016's inline prefix grew
+/// `InternalKey` by 8 bytes, but the charge still counts the pre-016 key
+/// struct (boxed key plus seq), pending the maintainer's ruling on the
+/// measured heap cost (`tests/memtable_prefix_heap.rs`). A skiplist node
+/// really costs a reference count (8 bytes) and a tower (8 per level, 2
+/// levels on average) plus allocator slack; charging that accurately
+/// belongs to the memory-budget work (out of scope for slice F1).
+const ENTRY_OVERHEAD: usize = size_of::<Box<[u8]>>() + size_of::<Seq>() + size_of::<Entry>() + 16;
 
 /// Largest number of entries one refill of an iterator's buffer reads.
 pub(crate) const REFILL: usize = 64;
@@ -94,7 +100,8 @@ impl fmt::Debug for Memtable {
 /// decides. When the shorter key is a prefix of the other, the length
 /// decides, then the seq. The kernel table is resolved once per process
 /// (`gluon_simd::kernels` caches it); each call costs one predictable
-/// indirect call into the kernel.
+/// indirect call into the kernel (`gluon_simd` has no static entry point
+/// for `mismatch`; see requirement 3 in the slice 016 notes below).
 #[inline]
 pub(crate) fn cmp_internal_simd(a: &[u8], aseq: Seq, b: &[u8], bseq: Seq) -> Ordering {
     let i = gluon_simd::kernels().mismatch(a, b);
@@ -106,6 +113,9 @@ pub(crate) fn cmp_internal_simd(a: &[u8], aseq: Seq, b: &[u8], bseq: Seq) -> Ord
     }
 }
 
+/// Bytes of the user key the inline prefix holds.
+const PREFIX_LEN: usize = 8;
+
 /// The inline prefix of a user key (slice 016, requirement 1): its first 8
 /// bytes read as a big-endian `u64`, zero-padded on the right when the key
 /// is shorter than 8 bytes.
@@ -114,25 +124,67 @@ pub(crate) fn cmp_internal_simd(a: &[u8], aseq: Seq, b: &[u8], bseq: Seq) -> Ord
 /// key_prefix(b)` then `a < b`. Equal prefixes decide nothing (`b"ab"` and
 /// `b"ab\0"` share one), so the comparator falls back to the key length or
 /// the full key on a tie.
+#[inline]
 pub fn key_prefix(key: &[u8]) -> u64 {
-    let _ = key;
-    todo!("slice 016: key_prefix")
+    if let Some(head) = key.first_chunk::<PREFIX_LEN>() {
+        return u64::from_be_bytes(*head);
+    }
+    let mut b = [0u8; PREFIX_LEN];
+    // `key.len() < PREFIX_LEN` here, so the copy is in bounds.
+    b[..key.len()].copy_from_slice(key);
+    u64::from_be_bytes(b)
 }
 
-/// Owned map key: a user key and the version's sequence number, ordered by
-/// [`cmp_internal_simd`] (user key ascending, then seq descending).
+/// Internal-key order with the inline prefix compared first (slice 016,
+/// requirement 1); equal to [`cmp_internal_simd`] (and so to
+/// [`crate::key::cmp_internal`]) whenever `ap == key_prefix(a)` and `bp ==
+/// key_prefix(b)`.
+///
+/// - Different prefixes decide: big-endian `u64` order is unsigned byte
+///   order over the first 8 bytes, and zero padding never reverses it (a
+///   padded byte is 0, the smallest real byte).
+/// - Equal prefixes and both keys longer than 8 bytes: bytes `0..8` are
+///   equal, so the SIMD compare starts at byte 8.
+/// - Equal prefixes and one key at most 8 bytes long: every byte of the
+///   shorter key is a real byte equal to the other key's byte at the same
+///   position, so the shorter key is a prefix of the longer (or they are
+///   equal) and the length decides, then the seq. This is how padding is
+///   told from a real `0x00`: `b"ab"` and `b"ab\0"` tie on the prefix and
+///   the shorter sorts first.
+#[inline]
+fn cmp_prefixed(ap: u64, a: &[u8], aseq: Seq, bp: u64, b: &[u8], bseq: Seq) -> Ordering {
+    if ap != bp {
+        return ap.cmp(&bp);
+    }
+    match (a.get(PREFIX_LEN..), b.get(PREFIX_LEN..)) {
+        (Some(ra), Some(rb)) if !ra.is_empty() && !rb.is_empty() => {
+            cmp_internal_simd(ra, aseq, rb, bseq)
+        }
+        _ => a.len().cmp(&b.len()).then_with(|| bseq.cmp(&aseq)),
+    }
+}
+
+/// Owned map key: the inline prefix, a user key and the version's sequence
+/// number, ordered by [`cmp_prefixed`] (user key ascending, then seq
+/// descending).
+///
+/// The prefix comes first so that a seek's compare reads it from the
+/// skiplist node itself; the boxed key bytes (a dependent load) are read
+/// only on a prefix tie.
 #[derive(Debug)]
 pub struct InternalKey {
-    key: Box<[u8]>,
+    prefix: u64,
     seq: Seq,
+    key: Box<[u8]>,
 }
 
 impl InternalKey {
     /// An internal key owning a copy of `key`.
     pub fn new(key: &[u8], seq: Seq) -> Self {
         InternalKey {
-            key: key.into(),
+            prefix: key_prefix(key),
             seq,
+            key: key.into(),
         }
     }
 
@@ -148,7 +200,7 @@ impl InternalKey {
 
     /// The inline prefix this key carries: [`key_prefix`] of its user key.
     pub fn prefix(&self) -> u64 {
-        todo!("slice 016: InternalKey::prefix")
+        self.prefix
     }
 }
 
@@ -163,26 +215,39 @@ struct Entry {
 /// key type borrows as `dyn LookupKey`, which lets reads seek with a
 /// [`Probe`] that borrows the caller's key instead of copying it.
 trait LookupKey {
-    fn parts(&self) -> (&[u8], Seq);
+    /// `(prefix, user key, seq)`, where `prefix` is `key_prefix(user key)`.
+    fn parts(&self) -> (u64, &[u8], Seq);
 }
 
-/// Borrowed lookup key for seeks.
+/// Borrowed lookup key for seeks. Its prefix is computed once, when it is
+/// built, not on every compare of the seek.
 struct Probe<'k> {
+    prefix: u64,
     key: &'k [u8],
     seq: Seq,
 }
 
+impl<'k> Probe<'k> {
+    fn new(key: &'k [u8], seq: Seq) -> Self {
+        Probe {
+            prefix: key_prefix(key),
+            key,
+            seq,
+        }
+    }
+}
+
 impl LookupKey for InternalKey {
     #[inline]
-    fn parts(&self) -> (&[u8], Seq) {
-        (&self.key, self.seq)
+    fn parts(&self) -> (u64, &[u8], Seq) {
+        (self.prefix, &self.key, self.seq)
     }
 }
 
 impl LookupKey for Probe<'_> {
     #[inline]
-    fn parts(&self) -> (&[u8], Seq) {
-        (self.key, self.seq)
+    fn parts(&self) -> (u64, &[u8], Seq) {
+        (self.prefix, self.key, self.seq)
     }
 }
 
@@ -203,14 +268,14 @@ impl PartialOrd for dyn LookupKey + '_ {
 impl Ord for dyn LookupKey + '_ {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        let (a, aseq) = self.parts();
-        let (b, bseq) = other.parts();
-        cmp_internal_simd(a, aseq, b, bseq)
+        let (ap, a, aseq) = self.parts();
+        let (bp, b, bseq) = other.parts();
+        cmp_prefixed(ap, a, aseq, bp, b, bseq)
     }
 }
 
 // `InternalKey`'s own order must agree with its borrowed form's (the
-// `Borrow` contract); both are `cmp_internal_simd`.
+// `Borrow` contract); both are `cmp_prefixed`.
 impl PartialEq for InternalKey {
     fn eq(&self, other: &Self) -> bool {
         self.seq == other.seq && self.key == other.key
@@ -228,7 +293,14 @@ impl PartialOrd for InternalKey {
 impl Ord for InternalKey {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp_internal_simd(&self.key, self.seq, &other.key, other.seq)
+        cmp_prefixed(
+            self.prefix,
+            &self.key,
+            self.seq,
+            other.prefix,
+            &other.key,
+            other.seq,
+        )
     }
 }
 
@@ -307,7 +379,7 @@ impl Memtable {
     /// The newest version of `key` whose seq is `<= snapshot`, as
     /// `(seq, kind, value)`.
     pub fn get(&self, key: &[u8], snapshot: Seq) -> Option<(Seq, Kind, Vec<u8>)> {
-        let probe = Probe { key, seq: snapshot };
+        let probe = Probe::new(key, snapshot);
         let probe: &dyn LookupKey = &probe;
         // In internal order, the first entry at or after `(key, snapshot)`
         // is either the newest version of `key` with seq <= snapshot, or an
@@ -446,10 +518,7 @@ impl Cursor {
         }
         // Seq::MAX sorts before every version of `key`, so `Included` takes
         // them all, including one at `MAX_SEQ`.
-        let probe = Probe {
-            key: &self.key,
-            seq: self.after.unwrap_or(Seq::MAX),
-        };
+        let probe = Probe::new(&self.key, self.after.unwrap_or(Seq::MAX));
         let probe: &dyn LookupKey = &probe;
         let lo = match self.after {
             None => Bound::Included(probe),
@@ -569,6 +638,14 @@ mod ruling_tests {
             .map(|i| (key(2 * i), i + 1, Kind::Value, i.to_le_bytes().to_vec()))
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// maintainer ruling (slice 016): the inline prefix does not change
+    /// the per-entry charge (64 bytes on 64-bit targets).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn entry_overhead_is_unchanged_by_the_inline_prefix() {
+        assert_eq!(super::ENTRY_OVERHEAD, 64);
     }
 
     /// Review finding 1: every entry costs at least one byte, so a flood of
