@@ -415,6 +415,33 @@ pub fn entry_stats_data_blocks(stats: &str) -> Option<u64> {
     rest.split(',').next()?.trim().parse().ok()
 }
 
+impl RocksEngine {
+    /// `rocksdb.block-cache-entry-stats` and its data-block count, taken
+    /// from a fresh collection. The `rocksdb` crate exposes no live entry
+    /// count, and RocksDB re-collects this property at most every 10 s on
+    /// a foreground call (a read inside that window returns the earlier
+    /// collection, with `last_copies` > 0, which describes an older
+    /// cache). So this polls until a collection is fresh; the report is
+    /// taken after the timed region, so the wait is not measured. If no
+    /// fresh collection arrives in about 16 s the count is `None`.
+    fn fresh_entry_stats(&self) -> (String, Option<u64>) {
+        let mut detail = String::new();
+        for _ in 0..32 {
+            detail = self
+                .property("rocksdb.block-cache-entry-stats")
+                .unwrap_or_default();
+            if let Some(n) = entry_stats_data_blocks(&detail) {
+                return (detail, Some(n));
+            }
+            if !detail.contains("last_copies:") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        (detail, None)
+    }
+}
+
 impl Engine for RocksEngine {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.db.get_opt(key, &Self::read_opts()).map_err(err)
@@ -458,16 +485,14 @@ impl Engine for RocksEngine {
     }
 
     fn cache_report(&self) -> CacheReport {
-        let detail = self
-            .property("rocksdb.block-cache-entry-stats")
-            .unwrap_or_default();
+        let (detail, entries) = self.fresh_entry_stats();
         CacheReport {
             kind: format!("rocksdb-{}", self.cfg.cache_kind.name()),
             capacity_bytes: self.cfg.block_cache_bytes as u64,
             usage_bytes: self.cache.get_usage() as u64,
             pinned_usage_bytes: Some(self.cache.get_pinned_usage() as u64),
             shards: self.cache_shard_bits().map(|b| 1u64 << b),
-            data_block_entries: entry_stats_data_blocks(&detail),
+            data_block_entries: entries,
             charge_policy: match self.cfg.cache_kind {
                 RocksCacheKind::Lru => {
                     "kFullChargeCacheMetadata: block charge + LRUHandle (sizeof - 1 + 16 B key)"
