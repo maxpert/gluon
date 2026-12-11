@@ -21,6 +21,7 @@
 //! checks that they tile the file exactly.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -705,14 +706,7 @@ impl Table {
     /// An iterator that probes the block cache and fills it only if `fill`.
     /// User scans fill; flush and compaction do not (slice 012, ruling).
     pub(crate) fn iter_with(self: &Arc<Self>, fill: bool) -> TableIter {
-        TableIter {
-            table: Arc::clone(self),
-            fill,
-            next_block: 0,
-            cur: None,
-            spare: None,
-            pos: 0,
-        }
+        TableIter::new(Arc::clone(self), fill)
     }
 }
 
@@ -765,11 +759,26 @@ fn parse_index(payload: &[u8], data_end: u64) -> Result<(Vec<Handle>, Vec<u8>)> 
     Ok((index, keys))
 }
 
+/// Capacity a [`TableIter`] key buffer starts with (slice 019). A buffer
+/// is sized once, on first use, so a scan passing over keys of mixed
+/// lengths up to this size never grows it: hidden entries cost no
+/// allocation. A longer key grows the buffer by doubling, so at most
+/// `log2(MAX_KEY_LEN / KEY_BUF_BYTES)` times per buffer however many
+/// entries pass.
+const KEY_BUF_BYTES: usize = 128;
+
 /// Iterates a table's entries in internal order.
 ///
 /// Each block comes through the block cache: a cached block is used in
 /// place; a missed one is read, verified and, if the iterator fills,
 /// cached (slice 012, requirement 4).
+///
+/// It is a lending cursor (slice 019): [`TableIter::advance`] decodes the
+/// next entry's user key into a buffer the iterator owns and reuses, and
+/// the accessors lend the current entry until the next step. The value is
+/// borrowed from the block itself. Nothing is allocated per entry once the
+/// key buffers have grown to the longest key. [`TableIter::next`] copies
+/// the entry out, for callers that want it owned.
 #[derive(Debug)]
 pub struct TableIter {
     table: Arc<Table>,
@@ -785,9 +794,59 @@ pub struct TableIter {
     spare: Option<BlockBuf>,
     /// Next entry of the current block.
     pos: usize,
+    /// Whether the fields below hold a current entry.
+    valid: bool,
+    /// The current entry's user key.
+    key: Vec<u8>,
+    /// The previous entry's user key: `advance` swaps the two buffers and
+    /// decodes into `key`, so `skip_user_key` compares without copying.
+    prev: Vec<u8>,
+    seq: Seq,
+    kind: Kind,
+    /// The current entry's value: a byte range of the current block.
+    value: Range<usize>,
+    /// Counts the blocks this iterator has made current, so each one has
+    /// its own number, never reused.
+    block_no: u64,
+    /// The block number `key` was last decoded from, if any: then it
+    /// starts with that block's common prefix, which the next decode from
+    /// the same block keeps instead of copying.
+    key_block: Option<u64>,
+    /// As `key_block`, for `prev`.
+    prev_block: Option<u64>,
 }
 
 impl TableIter {
+    fn new(table: Arc<Table>, fill: bool) -> Self {
+        TableIter {
+            table,
+            fill,
+            next_block: 0,
+            cur: None,
+            spare: None,
+            pos: 0,
+            valid: false,
+            key: Vec::new(),
+            prev: Vec::new(),
+            seq: 0,
+            kind: Kind::Value,
+            value: 0..0,
+            block_no: 0,
+            key_block: None,
+            prev_block: None,
+        }
+    }
+
+    /// Points the iterator at `table`, before its first entry, keeping its
+    /// buffers (a level moving to its next table).
+    pub(crate) fn reset(&mut self, table: &Arc<Table>) {
+        self.release();
+        self.table = Arc::clone(table);
+        self.next_block = 0;
+        self.pos = 0;
+        self.valid = false;
+    }
+
     /// Whether blocks this iterator reads go into the cache. Such a block
     /// is read into a fresh buffer sized to it, never into `spare`: a
     /// buffer left over from a larger block (one the cache rejected, say)
@@ -826,11 +885,12 @@ impl TableIter {
         Ok(b)
     }
 
-    /// Positions the iterator so that `next` returns the first entry whose
-    /// user key is `>= key`.
+    /// Positions the iterator so that the next step reaches the first
+    /// entry whose user key is `>= key`. No entry is current until then.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
         self.release();
         self.pos = 0;
+        self.valid = false;
         match self.table.resolve_seek(key) {
             None => self.next_block = self.table.index.len(),
             Some(h) => {
@@ -838,32 +898,123 @@ impl TableIter {
                 let b = self.load(h)?;
                 self.pos = b.reader(self.table.kernels).seek(key)?;
                 self.cur = Some(b);
+                self.block_no += 1;
                 self.next_block = h.index + 1;
             }
         }
         Ok(())
     }
 
-    /// The next entry, or `None` at the end.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<Entry>> {
+    /// Steps to the next entry; `Ok(false)` at the end. A block that fails
+    /// verification, or an entry that fails to decode, is an `Err` and
+    /// leaves no entry current.
+    pub(crate) fn advance(&mut self) -> Result<bool> {
+        self.valid = false;
         loop {
             if let Some(b) = &self.cur {
                 if self.pos < b.layout.len() {
-                    let e = b.reader(self.table.kernels).entry(self.pos)?;
+                    std::mem::swap(&mut self.key, &mut self.prev);
+                    std::mem::swap(&mut self.key_block, &mut self.prev_block);
+                    if self.key.capacity() < KEY_BUF_BYTES {
+                        // Once per buffer: typical keys then never grow it,
+                        // whatever mix of key lengths the scan passes over.
+                        self.key.reserve(KEY_BUF_BYTES);
+                    }
+                    let has_prefix = self.key_block == Some(self.block_no);
+                    self.key_block = None;
+                    let (seq, kind, value) = b.reader(self.table.kernels).entry_into(
+                        self.pos,
+                        &mut self.key,
+                        has_prefix,
+                    )?;
+                    self.key_block = Some(self.block_no);
                     self.pos += 1;
-                    return Ok(Some(e));
+                    self.seq = seq;
+                    self.kind = kind;
+                    self.value = value;
+                    self.valid = true;
+                    return Ok(true);
                 }
                 self.release();
             }
             let Some(h) = self.table.block_handle(self.next_block) else {
-                return Ok(None);
+                return Ok(false);
             };
             let b = self.load(h)?;
             self.cur = Some(b);
+            self.block_no += 1;
             self.pos = 0;
             self.next_block += 1;
         }
+    }
+
+    /// Whether the current entry's user key equals the one before it (the
+    /// entry the previous step left current). Meaningful only after a step
+    /// from a current entry.
+    #[inline]
+    pub(crate) fn same_key_as_prev(&self) -> bool {
+        self.key == self.prev
+    }
+
+    /// Steps past every remaining version of the current user key, to the
+    /// first entry with a larger one; `Ok(false)` at the end.
+    pub(crate) fn skip_user_key(&mut self) -> Result<bool> {
+        if !self.valid {
+            return self.advance();
+        }
+        loop {
+            if !self.advance()? {
+                return Ok(false);
+            }
+            if !self.same_key_as_prev() {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// The current entry's user key (empty if there is none).
+    #[inline]
+    pub(crate) fn key(&self) -> &[u8] {
+        if self.valid { &self.key } else { &[] }
+    }
+
+    /// The current entry's seq.
+    #[inline]
+    pub(crate) fn seq(&self) -> Seq {
+        self.seq
+    }
+
+    /// The current entry's kind.
+    #[inline]
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The current entry's value, borrowed from its block (empty if there
+    /// is none).
+    #[inline]
+    pub(crate) fn value(&self) -> &[u8] {
+        if !self.valid {
+            return &[];
+        }
+        self.cur
+            .as_deref()
+            .and_then(|b| b.buf.get(self.value.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The next entry, copied out, or `None` at the end.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Entry>> {
+        if !self.advance()? {
+            return Ok(None);
+        }
+        Ok(Some(Entry {
+            key: self.key.clone(),
+            seq: self.seq,
+            kind: self.kind,
+            value: self.value().to_vec(),
+        }))
     }
 }
 
