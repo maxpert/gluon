@@ -29,6 +29,7 @@ use gluon_simd::Kernels;
 use crate::block::{
     BLOCK_MAX_ENTRIES, BlockBuilder, BlockLayout, BlockReader, DEFAULT_BLOCK_BYTES, Entry,
 };
+use crate::cache::BlockCache;
 use crate::coding::{Reader, SEED_FILE, get_u32, get_u64, put_varint, xxh3, xxh3_parts};
 use crate::error::{Error, Result};
 use crate::filter::{DEFAULT_MILLIBITS_PER_KEY, FilterReader, build_filter};
@@ -327,6 +328,8 @@ pub(crate) struct BlockHandle {
 }
 
 /// A data block read by handle: verified against its trailer and parsed.
+/// This is what the block cache holds (slice 012), so a hit is searched
+/// with no checksum and no re-parse.
 #[derive(Debug)]
 pub(crate) struct DataBlock {
     buf: Vec<u8>,
@@ -337,7 +340,19 @@ impl DataBlock {
     pub(crate) fn reader(&self, kernels: &'static Kernels) -> BlockReader<'_> {
         BlockReader::from_layout(&self.buf, self.layout, kernels)
     }
+
+    /// The bytes the block cache charges for this block besides
+    /// `cache::ENTRY_OVERHEAD`: the framed block, payload plus the 16-byte
+    /// trailer, which is what its buffer was sized to when it was read.
+    /// Not the buffer's capacity, which a reused buffer could inflate
+    /// (review 1, L2); cached blocks are read into fresh buffers anyway.
+    fn cache_len(&self) -> u64 {
+        (self.buf.len() + TRAILER_LEN) as u64
+    }
 }
+
+/// The block cache a `Db` shares between its tables.
+pub(crate) type SharedCache = Arc<BlockCache<DataBlock>>;
 
 /// An open, verified table.
 ///
@@ -348,6 +363,10 @@ impl DataBlock {
 #[derive(Debug)]
 pub struct Table {
     file: Arc<dyn ReadableFile>,
+    /// The file number: the first half of the block cache key.
+    number: u64,
+    /// The store's block cache, if it has one.
+    cache: Option<SharedCache>,
     kernels: &'static Kernels,
     /// The `GF1` payload; checked by `FilterReader::parse` at open.
     filter: Vec<u8>,
@@ -377,6 +396,27 @@ impl Table {
         path: &Path,
         number: u64,
         kernels: &'static Kernels,
+    ) -> Result<Arc<Table>> {
+        Self::open_inner(fs, path, number, kernels, None)
+    }
+
+    /// As `open`, reading data blocks through `cache` (slice 012). Index
+    /// and filter blocks stay in the table, outside the cache.
+    pub(crate) fn open_cached(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        number: u64,
+        cache: Option<SharedCache>,
+    ) -> Result<Arc<Table>> {
+        Self::open_inner(fs, path, number, gluon_simd::kernels(), cache)
+    }
+
+    fn open_inner(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        number: u64,
+        kernels: &'static Kernels,
+        cache: Option<SharedCache>,
     ) -> Result<Arc<Table>> {
         let file = fs.open(path)?;
         let size = file.len();
@@ -428,6 +468,8 @@ impl Table {
 
         Ok(Arc::new(Table {
             file,
+            number,
+            cache,
             kernels,
             filter,
             filter_blocks,
@@ -486,11 +528,39 @@ impl Table {
         BlockLayout::parse(buf)
     }
 
-    /// Step 2: reads, verifies and parses the data block at `h`.
+    /// Step 2: reads, verifies and parses the data block at `h`. Bypasses
+    /// the cache.
     pub(crate) fn read_block(&self, h: BlockHandle) -> Result<DataBlock> {
         let mut buf = Vec::new();
         let layout = self.read_block_into(h, &mut buf)?;
         Ok(DataBlock { buf, layout })
+    }
+
+    /// The cached block at `h`, if the store has a cache and it holds the
+    /// block: no `Fs` call, no checksum, no parse.
+    fn cached(&self, h: BlockHandle) -> Option<Arc<DataBlock>> {
+        self.cache.as_ref()?.get(self.number, h.offset)
+    }
+
+    /// Caches `block`, the verified block at `h`.
+    fn fill(&self, h: BlockHandle, block: &Arc<DataBlock>) {
+        if let Some(c) = &self.cache {
+            c.insert(self.number, h.offset, Arc::clone(block), block.cache_len());
+        }
+    }
+
+    /// Step 2 through the block cache (slice 012, requirement 4): probe the
+    /// cache; on a miss read and verify the block, and cache it if `fill`.
+    /// A block that fails verification is an error and is not cached.
+    pub(crate) fn block(&self, h: BlockHandle, fill: bool) -> Result<Arc<DataBlock>> {
+        if let Some(b) = self.cached(h) {
+            return Ok(b);
+        }
+        let b = Arc::new(self.read_block(h)?);
+        if fill {
+            self.fill(h, &b);
+        }
+        Ok(b)
     }
 
     /// Step 3: the newest version of `key` in `block` with `seq <= snapshot`.
@@ -523,7 +593,8 @@ impl Table {
         let Some(h) = self.resolve_get(key, snapshot) else {
             return Ok(None);
         };
-        let block = self.read_block(h)?;
+        // A point read fills the cache.
+        let block = self.block(h, true)?;
         self.search_block(&block, key, hash, snapshot)
     }
 
@@ -532,13 +603,21 @@ impl Table {
         FilterReader::from_parsed(&self.filter, self.filter_blocks).may_contain(hash)
     }
 
-    /// An iterator positioned before the first entry.
+    /// An iterator positioned before the first entry. It probes the block
+    /// cache and fills it, as a user scan does.
     pub fn iter(self: &Arc<Self>) -> TableIter {
+        self.iter_with(true)
+    }
+
+    /// An iterator that probes the block cache and fills it only if `fill`.
+    /// User scans fill; flush and compaction do not (slice 012, ruling).
+    pub(crate) fn iter_with(self: &Arc<Self>, fill: bool) -> TableIter {
         TableIter {
             table: Arc::clone(self),
+            fill,
             next_block: 0,
-            buf: Vec::new(),
-            layout: None,
+            cur: None,
+            spare: Vec::new(),
             pos: 0,
         }
     }
@@ -594,32 +673,79 @@ fn parse_index(payload: &[u8], data_end: u64) -> Result<(Vec<Handle>, Vec<u8>)> 
 }
 
 /// Iterates a table's entries in internal order.
+///
+/// Each block comes through the block cache: a cached block is used in
+/// place; a missed one is read, verified and, if the iterator fills,
+/// cached (slice 012, requirement 4).
 #[derive(Debug)]
 pub struct TableIter {
     table: Arc<Table>,
+    /// Whether blocks read on a miss are cached (user scans) or not (flush
+    /// and compaction).
+    fill: bool,
     /// Next block to load when the current one is exhausted.
     next_block: usize,
-    /// Payload of the current block, reused across blocks.
-    buf: Vec<u8>,
-    layout: Option<BlockLayout>,
+    /// The current block, if one is loaded.
+    cur: Option<Arc<DataBlock>>,
+    /// A buffer to read the next missed block into: the last block's, when
+    /// nothing else (no cache) held it.
+    spare: Vec<u8>,
     /// Next entry of the current block.
     pos: usize,
 }
 
 impl TableIter {
+    /// Whether blocks this iterator reads go into the cache. Such a block
+    /// is read into a fresh buffer sized to it, never into `spare`: a
+    /// buffer left over from a larger block (one the cache rejected, say)
+    /// would be held, and its capacity kept, by every block cached after
+    /// it (review 1, L2).
+    fn fills(&self) -> bool {
+        self.fill && self.table.cache.is_some()
+    }
+
+    /// Drops the current block, keeping its buffer for the next miss if
+    /// the cache does not hold it and this iterator does not fill.
+    fn release(&mut self) {
+        if let Some(b) = self.cur.take()
+            && !self.fills()
+            && let Ok(b) = Arc::try_unwrap(b)
+        {
+            self.spare = b.buf;
+        }
+    }
+
+    /// The block at `h`, from the cache or read (and cached if `fill`).
+    fn load(&mut self, h: BlockHandle) -> Result<Arc<DataBlock>> {
+        if let Some(b) = self.table.cached(h) {
+            return Ok(b);
+        }
+        let mut buf = if self.fills() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.spare)
+        };
+        let t = &self.table;
+        let layout = t.read_block_into(h, &mut buf)?;
+        let b = Arc::new(DataBlock { buf, layout });
+        if self.fill {
+            t.fill(h, &b);
+        }
+        Ok(b)
+    }
+
     /// Positions the iterator so that `next` returns the first entry whose
     /// user key is `>= key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
-        let t = Arc::clone(&self.table);
-        self.layout = None;
+        self.release();
         self.pos = 0;
-        match t.resolve_seek(key) {
-            None => self.next_block = t.index.len(),
+        match self.table.resolve_seek(key) {
+            None => self.next_block = self.table.index.len(),
             Some(h) => {
                 self.next_block = h.index;
-                let layout = t.read_block_into(h, &mut self.buf)?;
-                self.pos = BlockReader::from_layout(&self.buf, layout, t.kernels).seek(key)?;
-                self.layout = Some(layout);
+                let b = self.load(h)?;
+                self.pos = b.reader(self.table.kernels).seek(key)?;
+                self.cur = Some(b);
                 self.next_block = h.index + 1;
             }
         }
@@ -630,20 +756,19 @@ impl TableIter {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Entry>> {
         loop {
-            if let Some(layout) = self.layout {
-                if self.pos < layout.len() {
-                    let r = BlockReader::from_layout(&self.buf, layout, self.table.kernels);
-                    let e = r.entry(self.pos)?;
+            if let Some(b) = &self.cur {
+                if self.pos < b.layout.len() {
+                    let e = b.reader(self.table.kernels).entry(self.pos)?;
                     self.pos += 1;
                     return Ok(Some(e));
                 }
-                self.layout = None;
+                self.release();
             }
             let Some(h) = self.table.block_handle(self.next_block) else {
                 return Ok(None);
             };
-            let layout = self.table.read_block_into(h, &mut self.buf)?;
-            self.layout = Some(layout);
+            let b = self.load(h)?;
+            self.cur = Some(b);
             self.pos = 0;
             self.next_block += 1;
         }

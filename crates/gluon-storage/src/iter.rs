@@ -55,9 +55,12 @@ impl Source {
     }
 
     /// A source over one level of non-overlapping tables sorted by key.
-    pub(crate) fn level(tables: Vec<Arc<TableHandle>>) -> Source {
+    /// Its table iterators fill the block cache if `fill` (user scans) and
+    /// only probe it otherwise (compaction).
+    pub(crate) fn level(tables: Vec<Arc<TableHandle>>, fill: bool) -> Source {
         Source::Level(LevelIter {
             tables,
+            fill,
             next: 0,
             cur: None,
         })
@@ -103,6 +106,8 @@ pub(crate) struct MemSource {
 /// after the other.
 pub(crate) struct LevelIter {
     tables: Vec<Arc<TableHandle>>,
+    /// Whether the table iterators fill the block cache.
+    fill: bool,
     /// Next table to open when the current one is exhausted.
     next: usize,
     cur: Option<TableIter>,
@@ -118,7 +123,7 @@ impl LevelIter {
         self.cur = None;
         self.next = i;
         if let Some(t) = self.tables.get(i) {
-            let mut it = t.table.iter();
+            let mut it = t.table.iter_with(self.fill);
             it.seek(key)?;
             self.cur = Some(it);
             self.next = i + 1;
@@ -137,7 +142,7 @@ impl LevelIter {
             let Some(t) = self.tables.get(self.next) else {
                 return Ok(None);
             };
-            self.cur = Some(t.table.iter());
+            self.cur = Some(t.table.iter_with(self.fill));
             self.next += 1;
         }
     }
