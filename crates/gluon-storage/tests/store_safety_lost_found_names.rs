@@ -1,10 +1,10 @@
-//! Slice 026, maintainer ruling on reading 9: names in `lost+found`.
+//! Slice 026, maintainer ruling on reading 9: names in `lost/`.
 //!
-//! - **(i) Never overwrite.** When `lost+found/<name>` already exists, open
+//! - **(i) Never overwrite.** When `lost/<name>` already exists, open
 //!   moves the table to `<name>.1`, `.2`, and so on: the first free suffix.
-//!   `Db::lost_found` lists the names the tables got there.
+//!   `Db::lost_files` lists the names the tables got there.
 //! - **(ii) Numbers are never reused.** Open's `next_file` counts the table
-//!   numbers found in `lost+found`, suffixed names included, so that no
+//!   numbers found in `lost/`, suffixed names included, so that no
 //!   number the store allocates later collides with a table kept there.
 //!
 //! Each runs over `SimFs` and `StdFs`.
@@ -56,7 +56,7 @@ fn build(fs: &Arc<dyn Fs>, d: &Path, seed: u64) -> Model {
 }
 
 /// Every number used by a store file name in `dir` and `dir/wal` (not in
-/// `lost+found`).
+/// `lost/`).
 fn store_numbers(fs: &dyn Fs, d: &Path) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for dd in [d.to_path_buf(), d.join("wal")] {
@@ -79,16 +79,16 @@ fn store_numbers(fs: &dyn Fs, d: &Path) -> BTreeSet<u64> {
 // ---------------------------------------------------------------------------
 // (i) Never overwrite
 
-/// Unreferenced tables whose names `lost+found` already holds (one of them
+/// Unreferenced tables whose names `lost/` already holds (one of them
 /// with its `.1` taken too) are moved to the first free suffix; nothing in
-/// `lost+found` changes, and a later open moves nothing.
+/// `lost/` changes, and a later open moves nothing.
 fn never_overwrites(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     let m = build(&fs, d, 0x26_8000);
     let used = used_numbers(&*fs, d);
     let low = (1..).find(|n| !used.contains(n)).unwrap();
     let high = used.last().unwrap() + 1000;
     assert!(low < *used.last().unwrap(), "{ctx}: a free number below");
-    let lf = d.join(LOST_FOUND);
+    let lf = d.join(LOST_DIR);
     let (nl, nh) = (table_name(low), table_name(high));
     let earlier: BTreeMap<String, Vec<u8>> = [
         (nl.clone(), b"earlier low".to_vec()),
@@ -109,7 +109,7 @@ fn never_overwrites(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     let mut want_moved = vec![format!("{nh}.2"), format!("{nl}.1")];
     want_moved.sort();
     assert_eq!(
-        db.lost_found(),
+        db.lost_files(),
         want_moved,
         "{ctx}: the names the tables got"
     );
@@ -119,7 +119,7 @@ fn never_overwrites(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     assert_eq!(
         lost_found_files(&*fs, d),
         want,
-        "{ctx}: lost+found after the move"
+        "{ctx}: lost/ after the move"
     );
     let top = tables(&*fs, d);
     assert!(
@@ -131,7 +131,7 @@ fn never_overwrites(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
 
     for round in 0..2 {
         let db = Db::open(Arc::clone(&fs), d, opts()).unwrap();
-        assert!(db.lost_found().is_empty(), "{ctx}: later open {round}");
+        assert!(db.lost_files().is_empty(), "{ctx}: later open {round}");
         assert_eq!(lost_found_files(&*fs, d), want, "{ctx}: later open {round}");
         assert_db_eq(&db, &m, &universe(), &format!("{ctx}: later open {round}"));
         db.close().unwrap();
@@ -161,7 +161,7 @@ fn moves_never_overwrite_in_lost_found_std() {
     never_overwrites(Arc::new(StdFs), &t.path().join("store"), "StdFs");
 }
 
-/// An unreferenced table whose name `lost+found` holds, and whose every
+/// An unreferenced table whose name `lost/` holds, and whose every
 /// suffix up to `.9` is taken too, goes to `.10`.
 #[test]
 fn moves_take_the_first_free_suffix() {
@@ -170,7 +170,7 @@ fn moves_take_the_first_free_suffix() {
     let d = Path::new("/db");
     let m = build(&fs, d, 0x26_8200);
     let n = table_name(0x7fff_0000);
-    let lf = d.join(LOST_FOUND);
+    let lf = d.join(LOST_DIR);
     plant(&*fs, &lf.join(&n), b"0");
     for k in 1..=9 {
         plant(
@@ -181,7 +181,7 @@ fn moves_take_the_first_free_suffix() {
     }
     plant(&*fs, &d.join(&n), b"newest");
     let db = Db::open(Arc::clone(&fs), d, opts()).unwrap();
-    assert_eq!(db.lost_found(), vec![format!("{n}.10")]);
+    assert_eq!(db.lost_files(), vec![format!("{n}.10")]);
     let lfs = lost_found_files(&*fs, d);
     assert_eq!(lfs.len(), 11);
     assert_eq!(lfs.get(&n).map(Vec::as_slice), Some(&b"0"[..]));
@@ -201,7 +201,7 @@ fn moves_take_the_first_free_suffix() {
 // ---------------------------------------------------------------------------
 // (ii) Numbers are never reused
 
-/// Tables in `lost+found` with numbers far above every number in use, one
+/// Tables in `lost/` with numbers far above every number in use, one
 /// of them under a suffixed name, raise `next_file`: every number the store
 /// allocates afterwards (WAL segments, manifests, tables), in this open and
 /// later ones, is above them, and so is the manifest's `next_file`.
@@ -209,7 +209,7 @@ fn numbers_are_never_reused(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     let mut m = build(&fs, d, 0x26_8300);
     let top = *used_numbers(&*fs, d).last().unwrap();
     let (a, b) = (top + 500, top + 900);
-    let lf = d.join(LOST_FOUND);
+    let lf = d.join(LOST_DIR);
     plant(&*fs, &lf.join(table_name(a)), b"kept a");
     plant(&*fs, &lf.join(format!("{}.3", table_name(b))), b"kept b");
     plant(&*fs, &lf.join("note.txt"), b"anything");
@@ -221,7 +221,7 @@ fn numbers_are_never_reused(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     for round in 0..2 {
         let db =
             Db::open(Arc::clone(&fs), d, opts()).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
-        assert!(db.lost_found().is_empty(), "{ctx}: round {round}");
+        assert!(db.lost_files().is_empty(), "{ctx}: round {round}");
         for _ in 0..150 {
             let (batch, after) = rand_batch(&mut rng, &u, &m);
             db.write(&batch, false).unwrap();
@@ -242,7 +242,7 @@ fn numbers_are_never_reused(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
         for x in &fresh {
             assert!(
                 *x > b,
-                "{ctx}: round {round}: number {x:#x} is not above lost+found's {b:#x} (fresh: \
+                "{ctx}: round {round}: number {x:#x} is not above lost/'s {b:#x} (fresh: \
                  {fresh:x?})"
             );
         }

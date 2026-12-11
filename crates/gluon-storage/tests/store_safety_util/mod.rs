@@ -32,8 +32,8 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 pub type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// The `lost+found` directory's name under the store directory.
-pub const LOST_FOUND: &str = "lost+found";
+/// The name of the directory under the store directory that holds lost files (`lost/`).
+pub const LOST_DIR: &str = "lost";
 
 // ---------------------------------------------------------------------------
 // Seeds
@@ -249,7 +249,7 @@ pub fn tables(fs: &dyn Fs, dir: &Path) -> BTreeMap<String, Vec<u8>> {
 /// Every file in `<dir>/lost+found/`, by name, with its bytes; empty if the
 /// directory does not exist.
 pub fn lost_found_files(fs: &dyn Fs, dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    let lf = dir.join(LOST_FOUND);
+    let lf = dir.join(LOST_DIR);
     let Ok(names) = fs.list(&lf) else {
         return BTreeMap::new();
     };
@@ -290,7 +290,7 @@ pub fn plant(fs: &dyn Fs, p: &Path, bytes: &[u8]) {
 /// `dir/lost+found` (tables, manifests, segments, seals).
 pub fn used_numbers(fs: &dyn Fs, dir: &Path) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
-    for d in [dir.to_path_buf(), dir.join("wal"), dir.join(LOST_FOUND)] {
+    for d in [dir.to_path_buf(), dir.join("wal"), dir.join(LOST_DIR)] {
         for n in fs.list(&d).unwrap_or_default() {
             let stem = n
                 .strip_prefix("MANIFEST-")
@@ -530,7 +530,7 @@ pub fn check_open(fs: &Arc<dyn Fs>, dir: &Path, db: &Db, pre: &PreOpen, ctx: &st
         );
     }
     assert_eq!(
-        db.lost_found(),
+        db.lost_files(),
         moved,
         "{ctx}: Db::lost_found must list exactly the tables this open moved"
     );

@@ -276,7 +276,7 @@ fn unreferenced_tables_are_moved(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     let db = Db::open(Arc::clone(&fs), d, opts(Background::Inline)).unwrap();
     check_open(&fs, d, &db, &pre, ctx);
     assert_eq!(
-        db.lost_found(),
+        db.lost_files(),
         planted.keys().cloned().collect::<Vec<_>>(),
         "{ctx}: both planted tables are moved"
     );
@@ -288,7 +288,7 @@ fn unreferenced_tables_are_moved(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
         let pre = pre_open(&fs, d);
         let db = Db::open(Arc::clone(&fs), d, opts(Background::Inline)).unwrap();
         check_open(&fs, d, &db, &pre, &format!("{ctx}: later open {round}"));
-        assert!(db.lost_found().is_empty(), "{ctx}: later open {round}");
+        assert!(db.lost_files().is_empty(), "{ctx}: later open {round}");
         assert_eq!(
             lost_found_files(&*fs, d),
             planted,
@@ -332,7 +332,7 @@ fn moves_are_durable_when_open_returns() {
         plant(&*fs, &dir().join(n), &vec![i as u8; 100 + i]);
     }
     let db = Db::open(Arc::clone(&fs), dir(), opts(Background::Inline)).unwrap();
-    assert_eq!(db.lost_found(), names);
+    assert_eq!(db.lost_files(), names);
     let mut rng = SimRng::new(0x26_1100);
     for i in 0..64 {
         let img = sim.crash(gluon_storage::fs::CrashKind::PowerLoss, &mut rng);
@@ -357,7 +357,7 @@ fn moves_are_durable_when_open_returns() {
             "image {i}"
         );
         assert!(
-            db.lost_found().is_empty(),
+            db.lost_files().is_empty(),
             "image {i}: nothing left to move"
         );
     }
@@ -376,7 +376,7 @@ fn guard_lost_found_content_is_never_touched() {
     db.put(b"k", b"v").unwrap();
     db.flush().unwrap();
     db.close().unwrap();
-    let lf = dir().join(LOST_FOUND);
+    let lf = dir().join(LOST_DIR);
     plant(&*fs, &lf.join(table_name(1)), b"not a table");
     plant(&*fs, &lf.join(table_name(0x7fff_0000)), b"");
     plant(&*fs, &lf.join("note.txt"), b"anything");
@@ -580,7 +580,7 @@ fn compaction_cut_after_its_edit_deletes_the_inputs() {
                 .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
             check_open(&fs, dir(), &db, &pre, &ctx);
             assert!(
-                db.lost_found().is_empty(),
+                db.lost_files().is_empty(),
                 "{ctx}: provably dead inputs are not moved"
             );
             assert!(lost_found_files(&*fs, dir()).is_empty(), "{ctx}");
@@ -654,7 +654,7 @@ fn compaction_cut_before_its_edit_moves_the_outputs() {
             check_open(&fs, dir(), &db, &pre, &ctx);
             if !edit_durable {
                 assert_eq!(
-                    db.lost_found(),
+                    db.lost_files(),
                     outputs,
                     "{ctx}: the uncommitted outputs are moved"
                 );
@@ -671,7 +671,7 @@ fn compaction_cut_before_its_edit_moves_the_outputs() {
                 "{ctx}: lost+found after a compaction"
             );
             let db = Db::open(Arc::clone(&fs), dir(), quiet()).unwrap();
-            assert!(db.lost_found().is_empty(), "{ctx}: nothing more to move");
+            assert!(db.lost_files().is_empty(), "{ctx}: nothing more to move");
             assert_db_eq(&db, &m, &universe(), &format!("{ctx}: reopened"));
         },
     );
@@ -746,7 +746,7 @@ fn flush_edit_lost_to_tail_damage_moves_its_table() {
             let db = Db::open(Arc::clone(&fs), dir(), quiet())
                 .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
             check_open(&fs, dir(), &db, &pre, &ctx);
-            assert_eq!(db.lost_found(), flushed, "{ctx}");
+            assert_eq!(db.lost_files(), flushed, "{ctx}");
             assert_db_eq(&db, &m, &u, &ctx);
         },
     );
@@ -1065,7 +1065,7 @@ fn lost_found_crash_cycles() {
                 .unwrap_or_else(|e| panic!("{}: open: {e}", r.ctx()));
             check_open(&fs, dir(), &db, &pre, &r.ctx());
             assert!(
-                db.lost_found().is_empty(),
+                db.lost_files().is_empty(),
                 "{}: a clean reopen moves nothing",
                 r.ctx()
             );
@@ -1080,7 +1080,7 @@ fn lost_found_crash_cycles() {
             r.step = format!("cycle {cycle}, {end:?}");
             let (img, db) = r.reopen(img, &BTreeMap::new(), &BTreeMap::new());
             r.sim = img;
-            cycle_moves += db.lost_found().len() as u64;
+            cycle_moves += db.lost_files().len() as u64;
             let got = db.scan(b"", None, usize::MAX).unwrap();
             let Some(k) = (lo..states.len()).find(|&k| pairs(&states[k]) == got) else {
                 panic!(

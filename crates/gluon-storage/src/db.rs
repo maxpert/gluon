@@ -9,8 +9,12 @@
 //! <dir>/{n:016x}.gtb        tables (table.rs)
 //! <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
 //! <dir>/LOCK                the store lock (slice 026); empty, never deleted
-//! <dir>/lost+found/         unreferenced tables open could not prove dead
-//!                           (slice 026); never deleted or opened by the engine
+//! <dir>/lost/              lost files: unreferenced tables open could not
+//!                           prove dead (slice 026), kept as LevelDB's and
+//!                           RocksDB's `RepairDB` keep `<db>/lost/`; never
+//!                           deleted or opened by the engine. A plain
+//!                           `lost+found` (fsck's, on a mount root) is never
+//!                           touched.
 //! ```
 //!
 //! Every number comes from one `next_file` counter.
@@ -122,8 +126,16 @@ const CURRENT_TMP: &str = "CURRENT.tmp";
 const WAL_DIR: &str = "wal";
 /// The lock file, under the store directory (slice 026).
 const LOCK_FILE: &str = "LOCK";
-/// Where open moves unreferenced tables it cannot prove dead (slice 026).
-const LOST_FOUND: &str = "lost+found";
+/// The lost-files directory: where open moves unreferenced tables it cannot
+/// prove dead (slice 026), named after the `<db>/lost/` of LevelDB's and
+/// RocksDB's `RepairDB`. Not `lost+found`: on an ext4 mount root that one
+/// belongs to `fsck` (`root:root 0700`), and the engine never touches it
+/// (review 1, F1).
+const LOST_DIR: &str = "lost";
+/// Table numbers in `lost/` at or above this do not count toward
+/// `next_file`: allocation never reaches them, so they stay inert instead
+/// of overflowing the counter (review 1, F5).
+const LOST_NUMBER_LIMIT: u64 = u64::MAX / 2;
 
 /// Bound on the compactions one call runs back to back. Triggered
 /// compaction ends on its own (levels are bounded and each step moves data
@@ -647,8 +659,8 @@ pub struct Db {
     /// The worker threads (`Background::Threads`), joined by `close` or
     /// `Drop`.
     workers: Vec<JoinHandle<()>>,
-    /// The tables the open moved to `lost+found`, by their name there.
-    lost_found: Vec<String>,
+    /// The tables the open moved to `lost/`, by their name there.
+    lost_files: Vec<String>,
 }
 
 impl fmt::Debug for Db {
@@ -701,7 +713,7 @@ fn wal_number(name: &str) -> Option<u64> {
     parse_log_name(name).or_else(|| parse_seal_name(name))
 }
 
-/// The table number of a name in `lost+found`: `{n:016x}.gtb`, or that with
+/// The table number of a name in `lost/`: `{n:016x}.gtb`, or that with
 /// a `.{k}` suffix (decimal digits) that a move added to avoid an existing
 /// name.
 fn lost_table_number(name: &str) -> Option<u64> {
@@ -732,18 +744,23 @@ fn free_name(taken: &BTreeSet<String>, name: &str) -> String {
     }
 }
 
-/// Moves the table files `names` of `dir` to `dir/lost+found/` (slice 026)
-/// and returns their names there, ascending. `present` lists what
-/// `lost+found` held (read under the store lock); no file there is
-/// overwritten ([`free_name`]).
+/// Moves the table files `names` of `dir` to the lost-files directory
+/// `dir/lost/` (slice 026) and returns their names there,
+/// ascending. `present` lists what `lost/` held (read under the
+/// store lock); no file there is overwritten ([`free_name`]).
 ///
-/// Order: create `lost+found` and sync `dir`, so its entry is durable
-/// before anything is renamed into it; for each table, sync its data
-/// ([`Fs::sync_file`]: a crashed process may have left bytes of it only in
-/// the page cache, and what open saw is what is kept), then rename it;
-/// sync `lost+found`. The caller then syncs `dir`, the source, so that a
-/// power loss never drops a moved table from both directories.
-fn move_to_lost_found(
+/// The exact sequence (pinned by `tests/store_safety_review1.rs`):
+///
+/// 1. create `lost/`, then `sync_dir(dir)`, so its entry
+///    is durable before anything is renamed into it;
+/// 2. per table, [`Fs::sync_file`] (a crashed process may have left bytes
+///    of it only in the page cache; what open saw is what is kept), then
+///    `rename`;
+/// 3. `sync_dir(lost)`, the destination, then `sync_dir(dir)`, the
+///    source.
+///
+/// With nothing to move it does nothing at all.
+fn move_to_lost(
     fs: &dyn Fs,
     dir: &Path,
     names: &[String],
@@ -752,7 +769,7 @@ fn move_to_lost_found(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let lost_dir = dir.join(LOST_FOUND);
+    let lost_dir = dir.join(LOST_DIR);
     fs.create_dir_all(&lost_dir)?;
     fs.sync_dir(dir)?;
     let mut taken: BTreeSet<String> = present.iter().cloned().collect();
@@ -761,11 +778,21 @@ fn move_to_lost_found(
         let to = free_name(&taken, name);
         let from = dir.join(name);
         fs.sync_file(&from)?;
+        // Why this order holds where a cross-directory rename is not one
+        // atomic, journalled step and each directory's entries become
+        // durable only through that directory's own sync: the data is
+        // durable before any name moves; the destination directory's entry
+        // was made durable above; and the destination is synced before the
+        // source. A power loss at any point therefore leaves the table under
+        // its old name, its new name, or both (one inode, two names; the
+        // next open moves the stray name again, under a free suffix), never
+        // under neither, and whatever name survives reaches durable bytes.
         fs.rename(&from, &lost_dir.join(&to))?;
         taken.insert(to.clone());
         moved.push(to);
     }
     fs.sync_dir(&lost_dir)?;
+    fs.sync_dir(dir)?;
     moved.sort();
     Ok(moved)
 }
@@ -852,20 +879,26 @@ impl Db {
     /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.
     /// 6. Seals the WAL tail as recovery read it.
     /// 7. Creates WAL segment N continuing the tail.
+    ///
+    ///    Then deletes the provably dead tables (slice 026, DUR-2): the
+    ///    unreferenced ones a `RemoveTable` edit of the recovered manifest
+    ///    (the one `CURRENT` named, up to its torn tail) names, and syncs
+    ///    `dir`. This comes before step 8 replaces that manifest, so an open
+    ///    dying here leaves the proof for the next one.
     /// 8. Installs manifest M with a snapshot of the version, the recovered
     ///    `log_number` and `next_file` above every number in use or present,
-    ///    tables in `lost+found` included (suffixed names too), so a table
-    ///    restored from there later never collides with a newer one.
-    /// 9. Garbage (slice 026, DUR-2). An unreferenced table is deleted only
-    ///    when a `RemoveTable` edit of the recovered manifest (the one
-    ///    `CURRENT` named, up to its torn tail) names it; every other one is
-    ///    moved to `<dir>/lost+found/` (see [`Db::lost_found`]), never
-    ///    overwriting a file there. WAL segments off the chain, stray seals,
-    ///    old manifests and `CURRENT.tmp` are deleted. Then the directories
-    ///    are synced: `lost+found` before the store directory.
+    ///    tables in `lost/` included (suffixed names too; numbers at or
+    ///    above `u64::MAX / 2` excepted), so a table restored from `lost/`
+    ///    later never collides with a newer one.
+    /// 9. Garbage. Every other unreferenced table is moved to the
+    ///    lost-files directory `<dir>/lost/` (see [`Db::lost_files`]),
+    ///    never overwriting a file there. WAL segments off the chain, stray
+    ///    seals, old manifests and `CURRENT.tmp` are deleted. Then the
+    ///    directories are synced: `lost/` before the store directory.
     ///
-    /// Any failure before step 9 deletes and moves nothing of the old store.
-    /// Nothing in `lost+found` is ever deleted, changed or opened.
+    /// Any failure before the deletes of step 7 deletes and moves nothing
+    /// of the old store. Nothing in `lost/` is ever deleted, changed or
+    /// opened, and a plain `<dir>/lost+found` is never read or touched.
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
         opts.check()?;
         let dir = dir.to_path_buf();
@@ -890,19 +923,24 @@ impl Db {
 
         let top = fs.list(&dir)?;
         let wal_names = fs.list(&wal_dir)?;
-        let lost_dir = dir.join(LOST_FOUND);
+        let lost_dir = dir.join(LOST_DIR);
         let lost_names = match fs.list(&lost_dir) {
             Ok(names) => names,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
-        // The largest number of any store file present, tables in
-        // lost+found included (ruling on reading 9 (ii)).
+        // The largest number of any store file present, tables in lost/
+        // included (ruling on reading 9 (ii)) unless their number is huge.
         let present_max = top
             .iter()
             .filter_map(|n| top_number(n))
             .chain(wal_names.iter().filter_map(|n| wal_number(n)))
-            .chain(lost_names.iter().filter_map(|n| lost_table_number(n)))
+            .chain(
+                lost_names
+                    .iter()
+                    .filter_map(|n| lost_table_number(n))
+                    .filter(|&n| n < LOST_NUMBER_LIMIT),
+            )
             .max();
 
         // 2. The manifest, or a new store (reading 7).
@@ -1028,6 +1066,33 @@ impl Db {
         let n = alloc_number(&mut next_file)?;
         let wal = WalWriter::create(&fs, &dir, n, prev, prev_end, last_seq + 1)?;
 
+        // Provably dead tables (slice 026 rule (a)): a RemoveTable edit of the
+        // recovered manifest names them. Deleted, and the directory synced,
+        // before step 8 replaces that manifest with a snapshot that no longer
+        // names them: an open that dies here leaves the proof in place, and
+        // the next open deletes them instead of moving them to lost/ (review 1,
+        // F2). Rule (b), a table this open rebuilt, never applies: open
+        // builds no table.
+        let live_tables: BTreeSet<u64> = version
+            .levels
+            .iter()
+            .flatten()
+            .map(|t| t.meta.number)
+            .collect();
+        let mut deleted_dead = false;
+        for name in &top {
+            if let Some(t) = parse_table_name(name)
+                && !live_tables.contains(&t)
+                && removed.contains(&t)
+            {
+                fs.remove(&dir.join(name))?;
+                deleted_dead = true;
+            }
+        }
+        if deleted_dead {
+            fs.sync_dir(&dir)?;
+        }
+
         // 8. A new manifest. The replayed data is still only in the WAL, so
         //    log_number stays the recovered floor.
         let m = alloc_number(&mut next_file)?;
@@ -1039,43 +1104,36 @@ impl Db {
         };
         let manifest = ManifestWriter::create(&fs, &dir, m, &snapshot)?;
 
-        // 9. Garbage, now that the new manifest is installed. An
-        //    unreferenced table is provably dead only if (a) a RemoveTable
-        //    edit of the recovered manifest names it, or (b) this open
-        //    rebuilt it; (b) never applies, as open builds no table. Every
-        //    other unreferenced table, below next_file or not, is kept in
-        //    lost+found (decision Q5).
+        // 9. Garbage, now that the new manifest is installed. The provably
+        //    dead tables are gone already; every other unreferenced table,
+        //    below next_file or not, is kept in lost/
+        //    (decision Q5).
         let mut wal_segments = rec.chain.clone();
         wal_segments.push(n);
-        let live_tables: BTreeSet<u64> = version
-            .levels
-            .iter()
-            .flatten()
-            .map(|t| t.meta.number)
-            .collect();
         let mut removed_top = false;
         let mut strays = Vec::new();
         for name in fs.list(&dir)? {
-            let dead = if let Some(t) = parse_table_name(&name) {
-                if live_tables.contains(&t) {
-                    false
-                } else if removed.contains(&t) {
-                    true
-                } else {
+            if let Some(t) = parse_table_name(&name) {
+                if !live_tables.contains(&t) {
                     strays.push(name);
-                    continue;
                 }
-            } else if let Some(x) = parse_manifest_name(&name) {
-                x != m
-            } else {
-                name == CURRENT_TMP
+                continue;
+            }
+            let dead = match parse_manifest_name(&name) {
+                Some(x) => x != m,
+                None => name == CURRENT_TMP,
             };
             if dead {
                 fs.remove(&dir.join(&name))?;
                 removed_top = true;
             }
         }
-        let lost_found = move_to_lost_found(&*fs, &dir, &strays, &lost_names)?;
+        // Syncs `dir` last when it moves anything, which also makes the
+        // removals above durable.
+        let lost_files = move_to_lost(&*fs, &dir, &strays, &lost_names)?;
+        if removed_top && lost_files.is_empty() {
+            fs.sync_dir(&dir)?;
+        }
         let mut removed_wal = false;
         for name in fs.list(&wal_dir)? {
             let dead = if let Some(s) = parse_log_name(&name) {
@@ -1087,12 +1145,6 @@ impl Db {
                 fs.remove(&wal_dir.join(&name))?;
                 removed_wal = true;
             }
-        }
-        // The source of the moves after their destination (synced by
-        // `move_to_lost_found`): a power loss between the two leaves a moved
-        // table in one directory or the other, never in neither.
-        if removed_top || !lost_found.is_empty() {
-            fs.sync_dir(&dir)?;
         }
         if removed_wal {
             fs.sync_dir(&wal_dir)?;
@@ -1143,7 +1195,7 @@ impl Db {
         let mut db = Db {
             core,
             workers: Vec::new(),
-            lost_found,
+            lost_files,
         };
         if threads {
             // On a failed spawn `db` drops, which joins any worker started.
@@ -1322,15 +1374,15 @@ impl Db {
         Ok(())
     }
 
-    /// The tables the open that returned this `Db` moved to
-    /// `<dir>/lost+found/` (slice 026, DUR-2): their file names there,
-    /// ascending. A name is the table's own (`{n:016x}.gtb`) unless
-    /// `lost+found` already held a file of that name, in which case it is
+    /// The tables the open that returned this `Db` moved to the lost-files
+    /// directory `<dir>/lost/` (slice 026, DUR-2): their file names there,
+    /// ascending. A name is the table's own (`{n:016x}.gtb`) unless `lost/`
+    /// already held a file of that name, in which case it is
     /// `{n:016x}.gtb.{k}` with the smallest free `k >= 1`. Empty if it moved
     /// none.
     #[doc(hidden)]
-    pub fn lost_found(&self) -> Vec<String> {
-        self.lost_found.clone()
+    pub fn lost_files(&self) -> Vec<String> {
+        self.lost_files.clone()
     }
 
     /// The shape of the current version.

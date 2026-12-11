@@ -649,7 +649,7 @@ impl Fs for SimFs {
         st.names.insert(to.to_path_buf(), node);
         // Logged against the target directory, as one atomic operation. The
         // engine renames within one directory, except open's moves into
-        // `lost+found` (slice 026), which sync the target, then the source.
+        // `lost/` (slice 026), which sync the target, then the source.
         SimFs::log_dir_op(
             &mut st,
             parent(to),

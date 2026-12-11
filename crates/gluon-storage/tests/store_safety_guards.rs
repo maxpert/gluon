@@ -170,7 +170,7 @@ fn wal_garbage_is_deleted(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     );
     check_nothing_in_lost_found(&*fs, d, &planted, ctx);
     assert!(
-        !fs.exists(&wal.join(LOST_FOUND)),
+        !fs.exists(&wal.join(LOST_DIR)),
         "{ctx}: no lost+found for WAL segments"
     );
     db.close().unwrap();
