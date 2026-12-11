@@ -227,6 +227,19 @@ impl Kernels {
     }
 }
 
+/// Hints the CPU to bring the cache line holding `ptr` into the L1 data
+/// cache for a read (slice 024): `prfm pldl1keep` on aarch64,
+/// `_mm_prefetch` with `_MM_HINT_T0` on x86-64, nothing elsewhere.
+///
+/// Safe for any pointer value, null, dangling, unaligned or unmapped
+/// included: a prefetch never faults, never reads into Rust-visible state
+/// and never changes memory. It is a hint only; no result may depend on it.
+#[inline(always)]
+pub fn prefetch_read<T>(ptr: *const T) {
+    let _ = ptr;
+    todo!("slice 024: prefetch_read")
+}
+
 /// The process-wide kernel table, chosen on first use.
 ///
 /// # Panics

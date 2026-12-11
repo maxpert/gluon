@@ -1101,6 +1101,41 @@ pub mod testing {
     pub fn cache_usage(table: &Table) -> u64 {
         table.cache.as_ref().map_or(0, |c| c.usage())
     }
+
+    /// Reads of a data block's handle (its offset and length in the file)
+    /// from a table's index made on the calling thread so far, in debug
+    /// builds; `None` in release builds, which keep no counter (slice 024,
+    /// acceptance 2). Reads of the index keys and seqs by the fence search
+    /// are not handle reads. A block-cache hit makes none: the cache is
+    /// keyed by `(table number, block index)` and the handle is read only
+    /// on a miss.
+    pub fn debug_handle_reads() -> Option<u64> {
+        todo!("slice 024: testing::debug_handle_reads")
+    }
+
+    /// Calls to `gluon_simd::prefetch_read` the table read path made on the
+    /// calling thread so far, in debug builds; `None` in release builds
+    /// (slice 024, requirement 3). Always 0 more while prefetch is off.
+    pub fn debug_prefetches() -> Option<u64> {
+        todo!("slice 024: testing::debug_prefetches")
+    }
+
+    /// Whether the read path prefetches in this process: `false` when
+    /// `GLUON_PREFETCH=0`, `true` otherwise (slice 024, requirement 3).
+    pub fn prefetch_enabled() -> bool {
+        todo!("slice 024: testing::prefetch_enabled")
+    }
+
+    /// Data block `index` of `table`, through the block lookup path of a
+    /// point read (slice 024, requirement 1): the table's cache, if any, is
+    /// probed by `(table number, index)`; on a miss the block's handle is
+    /// read, and the block is read, verified and cached. Returns the
+    /// block's payload length. An `index` at or past `block_count()` is an
+    /// error, never a panic, and reads and caches nothing.
+    pub fn block_payload_len(table: &Table, index: usize) -> Result<u64> {
+        let _ = (table, index);
+        todo!("slice 024: testing::block_payload_len")
+    }
 }
 
 #[cfg(test)]
