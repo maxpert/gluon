@@ -184,6 +184,9 @@ pub struct LsmShape {
     pub tables: Vec<usize>,
     /// Table file bytes per level, as `tables`.
     pub bytes: Vec<u64>,
+    /// Entries (versions) per level, as `tables`: the sum of the tables'
+    /// recorded entry counts (slice 022 tests).
+    pub entries: Vec<u64>,
 }
 
 impl Default for Options {
@@ -1118,6 +1121,12 @@ impl Db {
                 .levels
                 .iter()
                 .map(|l| compaction::level_bytes(l))
+                .collect(),
+            entries: sv
+                .version
+                .levels
+                .iter()
+                .map(|l| l.iter().map(|t| t.meta.entries).sum())
                 .collect(),
         }
     }

@@ -360,6 +360,105 @@ impl AlignedBuf {
     pub fn align(&self) -> usize {
         self.align
     }
+
+    /// A copy of `src` at an address that is a multiple of `align`, of
+    /// exactly `src.len()` bytes (slice 022, requirement 5). The bytes are
+    /// copied into fresh memory, never zeroed first. Errors as
+    /// [`AlignedBuf::zeroed`]: `InvalidInput` for an `align` that is not a
+    /// power of two or a length that, rounded up to `align`, does not fit
+    /// an `isize`; `OutOfMemory` if the allocation fails. `src` empty is
+    /// allowed.
+    pub fn copy_from(src: &[u8], align: usize) -> io::Result<AlignedBuf> {
+        let _ = (src, align);
+        todo!("slice 022: AlignedBuf::copy_from")
+    }
+
+    /// `len` bytes at an address that is a multiple of `align`, for reads
+    /// to fill, never zeroed first (slice 022, requirement 5). See
+    /// [`ReadBuf`] for the fill-or-error contract. Errors as
+    /// [`AlignedBuf::zeroed`].
+    pub fn for_read(len: usize, align: usize) -> io::Result<ReadBuf> {
+        let _ = (len, align);
+        todo!("slice 022: AlignedBuf::for_read")
+    }
+}
+
+/// An aligned buffer that reads fill from the front, made by
+/// [`AlignedBuf::for_read`] (slice 022). Its first [`ReadBuf::filled`]
+/// bytes are initialised and readable; the rest are not, and safe code can
+/// never observe them: a `ReadBuf` does not deref to `[u8]`, and
+/// [`ReadBuf::finish`] either errors (the buffer is freed) or writes zeros
+/// over the unfilled tail before handing out the [`AlignedBuf`]. A
+/// `ReadBuf` dropped unfinished, after a failed read for one, frees its
+/// memory and exposes nothing.
+#[derive(Debug)]
+pub struct ReadBuf {
+    // Stub (slice 022 red tests): the implementation picks the fields.
+    _buf: AlignedBuf,
+    _filled: usize,
+}
+
+impl ReadBuf {
+    /// The buffer's length: what [`ReadBuf::finish`] returns.
+    pub fn len(&self) -> usize {
+        todo!("slice 022: ReadBuf::len")
+    }
+
+    /// Whether the buffer's length is 0.
+    pub fn is_empty(&self) -> bool {
+        todo!("slice 022: ReadBuf::is_empty")
+    }
+
+    /// The alignment the buffer was allocated with.
+    pub fn align(&self) -> usize {
+        todo!("slice 022: ReadBuf::align")
+    }
+
+    /// The address of the buffer's first byte (a multiple of `align` when
+    /// `len > 0`). Never dereferenced by safe code.
+    pub fn as_ptr(&self) -> *const u8 {
+        todo!("slice 022: ReadBuf::as_ptr")
+    }
+
+    /// How many bytes from the front are filled.
+    pub fn filled(&self) -> usize {
+        todo!("slice 022: ReadBuf::filled")
+    }
+
+    /// The filled bytes, `[0, filled)`.
+    pub fn filled_bytes(&self) -> &[u8] {
+        todo!("slice 022: ReadBuf::filled_bytes")
+    }
+
+    /// Copies `src` to `[filled, filled + src.len())` and advances
+    /// `filled`. If `src` does not fit in what is left, this is an
+    /// `InvalidInput` error and nothing is written.
+    pub fn fill_from(&mut self, src: &[u8]) -> io::Result<()> {
+        let _ = src;
+        todo!("slice 022: ReadBuf::fill_from")
+    }
+
+    /// One `pread(2)` of up to `len - filled` bytes at `offset` of `fd`
+    /// into `[filled, len)`, as [`pread`] (and recorded like it by
+    /// [`record_preads`], with `len - filled` as the length asked for and
+    /// the address of byte `filled`). Advances `filled` by the count read
+    /// and returns it: short, or 0, only at the end of the file. An error
+    /// leaves `filled` unchanged.
+    #[cfg(unix)]
+    pub fn pread(&mut self, fd: BorrowedFd<'_>, offset: u64) -> io::Result<usize> {
+        let _ = (fd, offset);
+        todo!("slice 022: ReadBuf::pread")
+    }
+
+    /// Ends the fill. Fewer than `min` bytes filled (a `min` above `len`
+    /// included) is an `UnexpectedEof` error, and the buffer is freed.
+    /// Otherwise the bytes `[filled, len)` are set to 0 and the whole
+    /// `len`-byte buffer is returned; `finish(len)` is the strict
+    /// fill-or-error form.
+    pub fn finish(self, min: usize) -> io::Result<AlignedBuf> {
+        let _ = min;
+        todo!("slice 022: ReadBuf::finish")
+    }
 }
 
 impl Drop for AlignedBuf {
