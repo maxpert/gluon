@@ -159,3 +159,29 @@ fn clones_cross_threads() {
     drop(shared);
     assert_eq!(SharedBuf::ref_count(&s), 1);
 }
+
+/// Review L2: the last drop frees the allocation only after every other
+/// clone's reads of it. Another thread reads a clone's bytes and drops it;
+/// this thread waits, with a relaxed load, until it holds the last
+/// reference, then drops it. Without the `Acquire` fence in `Drop`, the
+/// free is not ordered after the other thread's reads, and Miri reports a
+/// data race:
+/// `PROPTEST_CASES=16 scripts/heavy cargo +nightly miri test -p gluon-sys --test shared_buf`.
+#[test]
+fn the_last_drop_is_ordered_after_other_clones_reads() {
+    let want: u64 = pattern(256, 6).iter().map(|&b| u64::from(b)).sum();
+    for _ in 0..8 {
+        let s = SharedBuf::copy_from(&pattern(256, 6), 8).unwrap();
+        let c = s.clone();
+        let h = std::thread::spawn(move || {
+            let sum: u64 = c.iter().map(|&b| u64::from(b)).sum();
+            drop(c);
+            sum
+        });
+        while SharedBuf::ref_count(&s) != 1 {
+            std::thread::yield_now();
+        }
+        drop(s);
+        assert_eq!(h.join().unwrap(), want);
+    }
+}

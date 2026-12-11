@@ -102,10 +102,9 @@ use crate::table::CachedBlock;
 ///   buffer, its count in the trailer's place, and `len` is the whole
 ///   allocation (the framed length);
 /// - copied out of a larger buffer (the aligned range of an uncached
-///   `StdFs` read), `len` is the payload's length, as slice 021 charges a
-///   copy; the copy's allocation also holds the count, 8 to 15 bytes past
-///   the payload with its alignment padding, which is left inside the
-///   allocator slack slice 021 allows a copy (see the slice 024 report).
+///   `StdFs` read), `len` is the copy's whole allocation: the payload, its
+///   padding to the count's alignment and the count, 8 to 15 bytes past
+///   the payload.
 pub const ENTRY_OVERHEAD: u64 = {
     let slot = 2 * size_of::<Slot>();
     let bucket = ((size_of::<((u64, u64), MapEntry<CachedBlock>)>() + 1) * 16).div_ceil(7);

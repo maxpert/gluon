@@ -331,6 +331,38 @@ struct Handle {
     len: u32,
 }
 
+mod handles {
+    //! A table's block handles, behind one counted accessor (review L3):
+    //! the vector is private to this module, so the rest of `table.rs`
+    //! can read a handle only through [`Handles::get`], which counts it
+    //! for `testing::debug_handle_reads`.
+
+    use super::Handle;
+
+    /// Each data block's handle, in index order.
+    #[derive(Debug)]
+    pub(super) struct Handles(Vec<Handle>);
+
+    impl Handles {
+        pub(super) fn new(v: Vec<Handle>) -> Handles {
+            Handles(v)
+        }
+
+        /// Handle `i`, if any: a handle read, counted in debug builds.
+        #[inline]
+        pub(super) fn get(&self, i: usize) -> Option<Handle> {
+            #[cfg(debug_assertions)]
+            super::HANDLE_READS.with(|c| c.set(c.get() + 1));
+            self.0.get(i).copied()
+        }
+
+        /// Bytes of memory the handles hold. Reads no handle.
+        pub(super) fn memory_bytes(&self) -> usize {
+            size_of::<Handle>() * self.0.capacity()
+        }
+    }
+}
+
 /// Where a data block lives (guardrail G2: blocks are found only through
 /// index handles, never by adding up block lengths). `index` is the block's
 /// position in the table's index, so a scan can ask for the next one.
@@ -424,17 +456,16 @@ pub(crate) fn prefetch_span(data: &[u8], from: usize, to: usize) {
 /// - **Oversized read** (an uncached `StdFs`'s aligned range): the payload
 ///   is copied once into a fresh allocation of the payload plus the count
 ///   (slice 021's copy, now with the count in it), and the read buffer is
-///   dropped. The charge is the payload's length, as slice 021 charges a
-///   copy (`tests/cache_sized_*` pin it); the count and its alignment
-///   padding, 8 to 15 bytes past the payload, are left inside the
-///   allocator slack slice 021 allows a copy.
+///   dropped. The charge is the copy's whole allocation: the payload, its
+///   padding to the count's alignment and the count (maintainer ruling,
+///   rule 8: an honest charge).
 #[derive(Debug, Clone)]
 pub(crate) struct CachedBlock(SharedBuf);
 
 impl CachedBlock {
     /// `buf`, a verified block's payload (its range ends at the payload,
     /// the trailer cut off), as a cached block, and the bytes to charge
-    /// for it (see the type). On a failed allocation, the block as read
+    /// for it: always the whole allocation the cache keeps (see the type). On a failed allocation, the block as read
     /// (`Err(Some)`), or nothing (`Err(None)`) if the buffer was already
     /// given up.
     fn new(buf: BlockBuf) -> std::result::Result<(CachedBlock, u64), Option<BlockBuf>> {
@@ -444,7 +475,10 @@ impl CachedBlock {
             // Copied into fresh memory, line-aligned, never zero-filled
             // first (slice 022).
             return match SharedBuf::copy_from(&buf, LINE) {
-                Ok(s) => Ok((CachedBlock(s), plen as u64)),
+                Ok(s) => {
+                    let charge = s.alloc_len() as u64;
+                    Ok((CachedBlock(s), charge))
+                }
                 Err(_) => Err(Some(buf)),
             };
         }
@@ -457,7 +491,10 @@ impl CachedBlock {
             Err(inner) => inner
                 .get(..plen)
                 .and_then(|p| SharedBuf::copy_from(p, LINE).ok())
-                .map(|s| (CachedBlock(s), plen as u64))
+                .map(|s| {
+                    let charge = s.alloc_len() as u64;
+                    (CachedBlock(s), charge)
+                })
                 .ok_or(None),
         }
     }
@@ -547,7 +584,7 @@ pub struct Table {
     index_keys: Vec<u8>,
     /// Each data block's handle, in the same order: read only on a cache
     /// miss (slice 024).
-    handles: Vec<Handle>,
+    handles: handles::Handles,
     /// SIMD fence index over `index` (slice 017): how point reads and
     /// seeks find a block's position.
     fence: FenceIndex,
@@ -691,7 +728,7 @@ impl Table {
             filter_blocks,
             index,
             index_keys,
-            handles,
+            handles: handles::Handles::new(handles),
             fence,
             front: AtomicU32::new(0),
         }))
@@ -712,8 +749,6 @@ impl Table {
     /// Handle of data block `i`, if the table has one. Counted as a handle
     /// read in debug builds (`testing::debug_handle_reads`).
     pub(crate) fn block_handle(&self, i: usize) -> Option<BlockHandle> {
-        #[cfg(debug_assertions)]
-        HANDLE_READS.with(|c| c.set(c.get() + 1));
         self.handles.get(i).map(|h| BlockHandle {
             index: i,
             offset: h.offset,
@@ -851,10 +886,10 @@ impl Table {
     /// verification is an error and is not cached. An `i` at or past
     /// [`Table::block_count`] is an error that reads and caches nothing.
     pub(crate) fn block_at(&self, i: usize, fill: bool) -> Result<DataBlock> {
-        if i >= self.handles.len() {
+        if i >= self.block_count() {
             return Err(Error::InvalidArgument(format!(
                 "data block {i} of a table of {} blocks",
-                self.handles.len()
+                self.block_count()
             )));
         }
         if let Some(b) = self.cached_at(i) {
@@ -947,7 +982,7 @@ impl Table {
     /// index keys and the fence index (slice 017, requirement 3).
     pub fn index_memory_bytes(&self) -> usize {
         size_of::<IndexKey>() * self.index.capacity()
-            + size_of::<Handle>() * self.handles.capacity()
+            + self.handles.memory_bytes()
             + self.index_keys.capacity()
             + self.fence.memory_bytes()
     }
@@ -1459,6 +1494,53 @@ mod tests {
             t.read_block(handles[0]).is_err(),
             "the read is the only I/O"
         );
+    }
+
+    /// Review L3: every read of a block's handle is counted, and only the
+    /// reads a miss needs happen. Point reads and scans over a cached
+    /// table: a miss reads exactly one handle, a hit none, and a lookup
+    /// past the end none. (`Handles` keeps the handles private to a module
+    /// whose only element accessor counts, so a new uncounted read does not
+    /// compile.)
+    #[cfg(debug_assertions)]
+    #[test]
+    fn every_handle_read_is_counted_and_only_misses_read() {
+        let reads = || testing::debug_handle_reads().unwrap();
+        let fs = fs();
+        let path = Path::new("db/12.gtb");
+        let o = TableOptions {
+            block_bytes: 256,
+            ..TableOptions::default()
+        };
+        let mut b = TableBuilder::new(&fs, path, 12, o).unwrap();
+        for k in 0..300u32 {
+            let key = format!("key{k:04}").into_bytes();
+            b.add(&key, 1, Kind::Value, &key).unwrap();
+        }
+        b.finish().unwrap();
+        let t = testing::open_with_cache(&fs, path, 12, 8 << 20).unwrap();
+        let n = t.block_count();
+        assert!(n > 10, "premise: {n} blocks");
+        for i in 0..n {
+            let (k, s) = t.index_entry(i).map(|(k, s)| (k.to_vec(), s)).unwrap();
+            let r0 = reads();
+            assert!(t.get(&k, s).unwrap().is_some());
+            assert_eq!(reads() - r0, 1, "block {i}: a miss reads one handle");
+            let r0 = reads();
+            assert!(t.get(&k, s).unwrap().is_some());
+            assert_eq!(reads() - r0, 0, "block {i}: a hit reads none");
+        }
+        let r0 = reads();
+        let mut it = t.iter();
+        let mut count = 0;
+        while it.next().unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 300);
+        for bad in [n, n + 1, usize::MAX] {
+            assert!(t.block_at(bad, true).is_err());
+        }
+        assert_eq!(reads() - r0, 0, "a cached scan and bad indexes read none");
     }
 
     #[test]
