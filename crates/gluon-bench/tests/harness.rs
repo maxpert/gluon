@@ -1135,6 +1135,9 @@ impl Fs for DoubleReadFs {
     fn nonce(&self) -> u64 {
         self.0.nonce()
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.0.lock(path)
+    }
 }
 
 /// readrandom over a loaded, flushed store. `double` puts the planted

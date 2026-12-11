@@ -316,6 +316,24 @@ impl Ledger {
         live > 0 && live.saturating_add(bytes) > self.limits.memtables
     }
 
+    /// Whether a WAL replay must flush (slice 028, DUR-7): the memtables
+    /// are over their share plus what the metadata share leaves unused.
+    ///
+    /// A replay may borrow the metadata share's slack (the store has only
+    /// opened its tables, whose metadata is charged already) but never the
+    /// block cache's or the background reserve's, so every live byte
+    /// stays within the budget. A log written under the same options never
+    /// holds more than the memtables share, so this flushes only when the
+    /// memtables shrank or a damaged manifest put the floor back; the
+    /// excess is then flushed by the write path (Inline), the workers
+    /// (Threads) or `run_background_once` (Manual) after open.
+    pub(crate) fn replay_over(&self) -> bool {
+        let used = self
+            .memtables()
+            .saturating_add(self.metadata.load(Ordering::Relaxed));
+        used > self.limits.memtables.saturating_add(self.limits.metadata)
+    }
+
     /// A memtable insert.
     pub(crate) fn charge_memtable(&self, bytes: u64) {
         self.memtables.fetch_add(bytes, Ordering::AcqRel);

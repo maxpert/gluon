@@ -40,7 +40,7 @@
 //! The WAL, the manifest and every other file are opened as by [`StdFs`].
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gluon_sys::{AlignedBuf, Alignment};
 
-use super::{BlockBuf, Fs, ReadableFile, WritableFile};
+use super::{BlockBuf, FileLock, Fs, ReadableFile, WritableFile};
 
 /// Real files through `std::fs`. Appends are buffered in user space up to
 /// 1 MiB; [`WritableFile::flush`] hands the buffer to the kernel in one
@@ -489,7 +489,40 @@ impl Fs for StdFs {
         static DRAWS: AtomicU64 = AtomicU64::new(0);
         RandomState::new().hash_one(DRAWS.fetch_add(1, Ordering::Relaxed))
     }
+
+    /// Slice 026: an exclusive `File::try_lock` (`flock(LOCK_EX | LOCK_NB)`
+    /// on unix) on `path`, created if missing and never truncated or
+    /// deleted. The lock belongs to the open file description, so a second
+    /// lock from this process conflicts as one from another process does. A
+    /// held lock is an [`io::ErrorKind::WouldBlock`] error. The guard keeps
+    /// the file open; closing it on drop releases the lock, and the OS
+    /// releases it when the process dies.
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Box::new(StdLock { _file: file })),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{} is locked by another holder", path.display()),
+            )),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
 }
+
+/// A lock held by [`StdFs::lock`]: the locked file, open. Dropping it
+/// closes the file, which releases the lock.
+#[derive(Debug)]
+struct StdLock {
+    _file: File,
+}
+
+impl FileLock for StdLock {}
 
 /// [`StdFs`] with table files read and written around the OS page cache,
 /// and read aligned; see [`StdFs::uncached`] and the module notes. Every
@@ -543,5 +576,9 @@ impl Fs for UncachedStdFs {
 
     fn nonce(&self) -> u64 {
         StdFs.nonce()
+    }
+
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        StdFs.lock(path)
     }
 }

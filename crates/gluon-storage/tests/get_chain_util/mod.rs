@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use gluon_storage::fence::debug_search_count;
-use gluon_storage::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
+use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, WritableFile};
 use gluon_storage::testing;
 
 /// The 16-byte trailer after every block payload (m0-plan §P3).
@@ -135,6 +135,9 @@ impl Fs for CountFs {
     }
     fn nonce(&self) -> u64 {
         self.inner.nonce()
+    }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock(path)
     }
 }
 

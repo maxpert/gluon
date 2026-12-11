@@ -269,6 +269,9 @@ impl Fs for HookFs {
     fn nonce(&self) -> u64 {
         self.inner.nonce()
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock(path)
+    }
 }
 
 // ---------------------------------------------------------------------------

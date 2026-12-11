@@ -8,6 +8,13 @@
 //! <dir>/MANIFEST-{n:016x}   the manifest (manifest.rs)
 //! <dir>/{n:016x}.gtb        tables (table.rs)
 //! <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
+//! <dir>/LOCK                the store lock (slice 026); empty, never deleted
+//! <dir>/lost/              lost files: unreferenced tables open could not
+//!                           prove dead (slice 026), kept as LevelDB's and
+//!                           RocksDB's `RepairDB` keep `<db>/lost/`; never
+//!                           deleted or opened by the engine. A plain
+//!                           `lost+found` (fsck's, on a mount root) is never
+//!                           touched.
 //! ```
 //!
 //! Every number comes from one `next_file` counter.
@@ -79,7 +86,11 @@
 //! - Compaction: outputs synced, directory synced, one manifest edit that
 //!   adds the outputs and removes the inputs synced, and only then the
 //!   inputs deleted.
-//! - Open: see [`Db::open`].
+//! - Open: see [`Db::open`]. The store lock is held from before open reads
+//!   anything until the `Db` and its workers are gone.
+//! - Close: the workers are joined, then the WAL is synced if it holds
+//!   unsynced records, so `close` returning `Ok` means every acknowledged
+//!   write is durable. `Drop` does not sync.
 //!
 //! Any I/O error on the write, flush or compaction path, in the foreground
 //! or on a worker thread, poisons the store: every later write, flush,
@@ -87,7 +98,7 @@
 //! writers stalled on background work wake with it, and [`Db::close`]
 //! returns it. Reads keep working.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -103,7 +114,7 @@ use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::BlockCache;
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
-use crate::fs::Fs;
+use crate::fs::{FileLock, Fs};
 use crate::iter::{self, Source};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
@@ -114,6 +125,18 @@ use crate::wal::{self, WalWriter};
 const CURRENT: &str = "CURRENT";
 const CURRENT_TMP: &str = "CURRENT.tmp";
 const WAL_DIR: &str = "wal";
+/// The lock file, under the store directory (slice 026).
+const LOCK_FILE: &str = "LOCK";
+/// The lost-files directory: where open moves unreferenced tables it cannot
+/// prove dead (slice 026), named after the `<db>/lost/` of LevelDB's and
+/// RocksDB's `RepairDB`. Not `lost+found`: on an ext4 mount root that one
+/// belongs to `fsck` (`root:root 0700`), and the engine never touches it
+/// (review 1, F1).
+const LOST_DIR: &str = "lost";
+/// Table numbers in `lost/` at or above this do not count toward
+/// `next_file`: allocation never reaches them, so they stay inert instead
+/// of overflowing the counter (review 1, F5).
+const LOST_NUMBER_LIMIT: u64 = u64::MAX / 2;
 
 /// Bound on the compactions one call runs back to back. Triggered
 /// compaction ends on its own (levels are bounded and each step moves data
@@ -449,6 +472,10 @@ struct Writer {
     wal: WalWriter,
     /// The last seq assigned (and published).
     last_seq: Seq,
+    /// The WAL may hold records that are not yet synced: set before every
+    /// append, cleared by a successful sync or rollover (which syncs the
+    /// segment it leaves). `close` syncs only when it is set.
+    unsynced: bool,
 }
 
 /// A sealed memtable waiting for its flush.
@@ -636,6 +663,11 @@ struct Core {
     cache: Option<SharedCache>,
     /// The memory budget's shares and live counters (slice 028).
     ledger: Arc<Ledger>,
+    /// The store lock (slice 026), held until the last owner of the core
+    /// (the `Db` or a worker thread) is gone. The last field, so that it is
+    /// dropped after the WAL and manifest writers, whose drop may still
+    /// hand bytes to the OS.
+    _lock: Box<dyn FileLock>,
 }
 
 impl fmt::Debug for Core {
@@ -653,6 +685,8 @@ pub struct Db {
     /// The worker threads (`Background::Threads`), joined by `close` or
     /// `Drop`.
     workers: Vec<JoinHandle<()>>,
+    /// The tables the open moved to `lost/`, by their name there.
+    lost_files: Vec<String>,
 }
 
 impl fmt::Debug for Db {
@@ -703,6 +737,90 @@ fn top_number(name: &str) -> Option<u64> {
 
 fn wal_number(name: &str) -> Option<u64> {
     parse_log_name(name).or_else(|| parse_seal_name(name))
+}
+
+/// The table number of a name in `lost/`: `{n:016x}.gtb`, or that with
+/// a `.{k}` suffix (decimal digits) that a move added to avoid an existing
+/// name.
+fn lost_table_number(name: &str) -> Option<u64> {
+    if let Some(n) = parse_table_name(name) {
+        return Some(n);
+    }
+    let (stem, k) = name.rsplit_once('.')?;
+    if k.is_empty() || !k.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    parse_table_name(stem)
+}
+
+/// `name` if `taken` does not hold it, else `name.{k}` for the smallest
+/// `k >= 1` it does not hold.
+fn free_name(taken: &BTreeSet<String>, name: &str) -> String {
+    if !taken.contains(name) {
+        return name.to_owned();
+    }
+    // `taken` is finite, so at most `taken.len()` suffixes are tried.
+    let mut k = 0u64;
+    loop {
+        k = k.saturating_add(1);
+        let cand = format!("{name}.{k}");
+        if !taken.contains(&cand) {
+            return cand;
+        }
+    }
+}
+
+/// Moves the table files `names` of `dir` to the lost-files directory
+/// `dir/lost/` (slice 026) and returns their names there,
+/// ascending. `present` lists what `lost/` held (read under the
+/// store lock); no file there is overwritten ([`free_name`]).
+///
+/// The exact sequence (pinned by `tests/store_safety_review1.rs`):
+///
+/// 1. create `lost/`, then `sync_dir(dir)`, so its entry
+///    is durable before anything is renamed into it;
+/// 2. per table, [`Fs::sync_file`] (a crashed process may have left bytes
+///    of it only in the page cache; what open saw is what is kept), then
+///    `rename`;
+/// 3. `sync_dir(lost)`, the destination, then `sync_dir(dir)`, the
+///    source.
+///
+/// With nothing to move it does nothing at all.
+fn move_to_lost(
+    fs: &dyn Fs,
+    dir: &Path,
+    names: &[String],
+    present: &[String],
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lost_dir = dir.join(LOST_DIR);
+    fs.create_dir_all(&lost_dir)?;
+    fs.sync_dir(dir)?;
+    let mut taken: BTreeSet<String> = present.iter().cloned().collect();
+    let mut moved = Vec::with_capacity(names.len());
+    for name in names {
+        let to = free_name(&taken, name);
+        let from = dir.join(name);
+        fs.sync_file(&from)?;
+        // Why this order holds where a cross-directory rename is not one
+        // atomic, journalled step and each directory's entries become
+        // durable only through that directory's own sync: the data is
+        // durable before any name moves; the destination directory's entry
+        // was made durable above; and the destination is synced before the
+        // source. A power loss at any point therefore leaves the table under
+        // its old name, its new name, or both (one inode, two names; the
+        // next open moves the stray name again, under a free suffix), never
+        // under neither, and whatever name survives reaches durable bytes.
+        fs.rename(&from, &lost_dir.join(&to))?;
+        taken.insert(to.clone());
+        moved.push(to);
+    }
+    fs.sync_dir(&lost_dir)?;
+    fs.sync_dir(dir)?;
+    moved.sort();
+    Ok(moved)
 }
 
 /// The directory holding `dir`'s entry.
@@ -808,36 +926,31 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
 }
 
 /// WAL replay at open (slice 028, DUR-7): the records stream in one
-/// segment at a time and fill memtables as the write path filled them.
+/// segment at a time into one memtable, as before slice 028.
 ///
-/// - **Seals.** At the end of a segment, a memtable of `memtable_bytes` or
-///   more is sealed, with the successor segment as its log number and the
-///   segment's last seq as its last seq: exactly what the switch that
-///   rolled the WAL to that successor recorded. Every switch rolls the
-///   WAL, and a memtable that reached `memtable_bytes` was switched at the
-///   next write, so the memtables come back as they were (memtables sealed
-///   early by a flush call merge into the next). They go to the flush
-///   queue, oldest first; the last memtable stays the active one.
-/// - **Flushes.** If the memtables pass their share (a log written with
-///   other options, or before slice 028), the oldest sealed memtable is
-///   written as an L0 table at once, and the floor moves to its log
-///   number. The table is synced with its directory entry; the manifest
-///   snapshot open writes next references it with the new floor, and only
-///   then are the segments below the floor deleted. A crash before the
-///   snapshot leaves an unreferenced table, which the next open deletes.
+/// At the end of each segment, if the memtable would put the ledger past
+/// the budget (`Ledger::replay_over`: the memtables share plus the
+/// metadata share's unused bytes), the whole memtable is written as an L0
+/// table at once, keeping the newest version of each key (no reader exists
+/// yet), and the floor moves to the successor segment. A log written under
+/// the same options never gets there; a log written with larger
+/// memtables, or read from a floor a damaged manifest put back, may. The
+/// table is synced with its directory entry; the manifest snapshot open
+/// writes next references it with the new floor, and only then are the
+/// segments below the floor deleted. A crash before the snapshot leaves an
+/// unreferenced table, which the next open moves to `lost/` (slice 026).
 ///
-/// Recovery holds the memtables (within their share) and one segment's
-/// bytes, never the whole log.
+/// Recovery holds one memtable (within the budget) and one segment's
+/// bytes, never the whole log. It seals no memtable, so the first write
+/// after open never waits for a flush queue slot; a memtable above
+/// `memtable_bytes` or above the share is sealed by that write.
 struct Replay<'a> {
     out: TableOut<'a>,
-    memtable_bytes: usize,
     cur: Memtable,
-    /// Sealed memtables, oldest first.
-    sealed: VecDeque<Sealed>,
     /// Tables the replay flushed, oldest first.
     flushed: Vec<Arc<TableHandle>>,
-    /// The WAL floor: the manifest's, or the log number of the last
-    /// memtable flushed.
+    /// The WAL floor: the manifest's, or the successor of the last segment
+    /// flushed.
     floor: u64,
     next_file: &'a mut u64,
 }
@@ -852,25 +965,13 @@ impl Replay<'_> {
                 }
             }
             wal::ReplayEvent::SegmentEnd { next, last_seq } => {
-                if !self.cur.is_empty() && self.cur.approximate_bytes() >= self.memtable_bytes {
-                    let fresh = Memtable::charged(Arc::clone(self.out.ledger));
-                    let mem = std::mem::replace(&mut self.cur, fresh);
-                    self.sealed.push_back(Sealed {
-                        mem: Arc::new(mem),
-                        log_number: next,
-                        last_seq,
-                    });
-                }
-                let ledger = self.out.ledger;
-                while ledger.memtables() > ledger.limits.memtables
-                    && let Some(s) = self.sealed.pop_front()
-                {
+                if !self.cur.is_empty() && self.out.ledger.replay_over() {
                     let n = alloc_number(self.next_file)?;
-                    // No reader exists yet: keep the newest version of
-                    // each key.
                     self.flushed
-                        .push(write_l0(&self.out, &s.mem, n, s.last_seq)?);
-                    self.floor = s.log_number;
+                        .push(write_l0(&self.out, &self.cur, n, last_seq)?);
+                    // Drops the flushed memtable, releasing its charge.
+                    self.cur = Memtable::charged(Arc::clone(self.out.ledger));
+                    self.floor = next;
                 }
             }
         }
@@ -883,24 +984,48 @@ impl Db {
     ///
     /// 1. Creates `dir` and `dir/wal`, and syncs `dir`'s parent, `dir` and
     ///    `dir/wal`.
+    ///
+    ///    Then takes the store lock, an exclusive [`Fs::lock`] on
+    ///    `<dir>/LOCK` (slice 026, DUR-1), before anything else is read or
+    ///    written. A lock another `Db` holds (in this process or another)
+    ///    is [`Error::Busy`], and the open has changed nothing. The lock is
+    ///    held until the `Db` and its worker threads are gone.
     /// 2. Recovers the manifest. With no `CURRENT`, a directory holding a
     ///    table is `Corruption` (nothing is deleted); otherwise the store is
     ///    new: the leftovers of a first open that never completed
     ///    (`MANIFEST-*`, `CURRENT.tmp`, `wal/*.log`, `wal/*.seal`) are
     ///    deleted and the directories synced.
     /// 3. Opens every table of the version, verifying its footer.
-    /// 4. Recovers the WAL from the manifest's `log_number` and replays it
-    ///    into a new memtable at the records' seqs.
+    /// 4. Recovers the WAL from the manifest's `log_number` and replays it,
+    ///    one segment at a time, into a new memtable at the records' seqs
+    ///    (slice 028). When, at a segment end, the memtable passes the
+    ///    memtables share plus the metadata share's unused bytes
+    ///    (`Ledger::replay_over`), it is flushed to an L0 table (synced,
+    ///    its directory entry synced) and the floor raised to the next
+    ///    segment; the snapshot of step 8 records both.
     /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.
     /// 6. Seals the WAL tail as recovery read it.
     /// 7. Creates WAL segment N continuing the tail.
-    /// 8. Installs manifest M with a snapshot of the version, the recovered
-    ///    `log_number` and `next_file` above every number in use or present.
-    /// 9. Deletes unreferenced tables, WAL segments off the chain, stray
-    ///    seals, old manifests and `CURRENT.tmp`, then syncs the
-    ///    directories.
     ///
-    /// Any failure before step 9 deletes nothing of the old store.
+    ///    Then deletes the provably dead tables (slice 026, DUR-2): the
+    ///    unreferenced ones a `RemoveTable` edit of the recovered manifest
+    ///    (the one `CURRENT` named, up to its torn tail) names, and syncs
+    ///    `dir`. This comes before step 8 replaces that manifest, so an open
+    ///    dying here leaves the proof for the next one.
+    /// 8. Installs manifest M with a snapshot of the version, the recovered
+    ///    `log_number` and `next_file` above every number in use or present,
+    ///    tables in `lost/` included (suffixed names too; numbers at or
+    ///    above `u64::MAX / 2` excepted), so a table restored from `lost/`
+    ///    later never collides with a newer one.
+    /// 9. Garbage. Every other unreferenced table is moved to the
+    ///    lost-files directory `<dir>/lost/` (see [`Db::lost_files`]),
+    ///    never overwriting a file there. WAL segments off the chain, stray
+    ///    seals, old manifests and `CURRENT.tmp` are deleted. Then the
+    ///    directories are synced: `lost/` before the store directory.
+    ///
+    /// Any failure before the deletes of step 7 deletes and moves nothing
+    /// of the old store. Nothing in `lost/` is ever deleted, changed or
+    /// opened, and a plain `<dir>/lost+found` is never read or touched.
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
         let limits = opts.check()?;
         let ledger = Arc::new(Ledger::new(limits));
@@ -914,18 +1039,41 @@ impl Db {
         fs.sync_dir(&dir)?;
         fs.sync_dir(&wal_dir)?;
 
+        // The store lock, before anything is read (slice 026). Step 1 only
+        // creates directories that already exist in an open store, and the
+        // lock file lives in `dir`.
+        let store_lock = fs.lock(&dir.join(LOCK_FILE)).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => {
+                Error::Busy(format!("{}: the store is open: {e}", dir.display()))
+            }
+            _ => Error::Io(e),
+        })?;
+
         let top = fs.list(&dir)?;
         let wal_names = fs.list(&wal_dir)?;
-        // The largest number of any store file present.
+        let lost_dir = dir.join(LOST_DIR);
+        let lost_names = match fs.list(&lost_dir) {
+            Ok(names) => names,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        // The largest number of any store file present, tables in lost/
+        // included (ruling on reading 9 (ii)) unless their number is huge.
         let present_max = top
             .iter()
             .filter_map(|n| top_number(n))
             .chain(wal_names.iter().filter_map(|n| wal_number(n)))
+            .chain(
+                lost_names
+                    .iter()
+                    .filter_map(|n| lost_table_number(n))
+                    .filter(|&n| n < LOST_NUMBER_LIMIT),
+            )
             .max();
 
         // 2. The manifest, or a new store (reading 7).
-        let state = if top.iter().any(|n| n == CURRENT) {
-            manifest::recover(&fs, &dir)?
+        let (state, removed) = if top.iter().any(|n| n == CURRENT) {
+            manifest::recover_with_removed(&fs, &dir)?
         } else {
             if let Some(t) = top.iter().find(|n| parse_table_name(n).is_some()) {
                 return Err(Error::corruption(format!(
@@ -954,7 +1102,7 @@ impl Db {
             if removed_wal {
                 fs.sync_dir(&wal_dir)?;
             }
-            VersionState::default()
+            (VersionState::default(), BTreeSet::new())
         };
         check_version(&state.levels)?;
 
@@ -1010,8 +1158,8 @@ impl Db {
             next_file = next_file.max(above);
         }
 
-        //    The replay streams, one segment at a time, into memtables as
-        //    the write path filled them (see `Replay`).
+        //    The replay streams, one segment at a time, into one memtable,
+        //    flushed whole when past the budget (see `Replay`).
         let mut replay = Replay {
             out: TableOut {
                 fs: &fs,
@@ -1023,9 +1171,7 @@ impl Db {
                 cache: &cache,
                 ledger: &ledger,
             },
-            memtable_bytes: opts.memtable_bytes,
             cur: Memtable::charged(Arc::clone(&ledger)),
-            sealed: VecDeque::new(),
             flushed: Vec::new(),
             floor,
             next_file: &mut next_file,
@@ -1033,7 +1179,6 @@ impl Db {
         let end = chain.replay(|ev| replay.event(ev))?;
         let Replay {
             cur: mem,
-            mut sealed,
             flushed,
             floor,
             ..
@@ -1064,15 +1209,6 @@ impl Db {
                 t.number, t.max_seq
             )));
         }
-        // The sealed memtables' flushes record the seq counter as open
-        // leaves it: the manifest's last seq never goes back, and the
-        // snapshot below records `last_seq` already. It is safe for the same
-        // reason as any flush's: segment N, which starts at `last_seq + 1`,
-        // is above every sealed memtable's log number, so recovery from
-        // any of them reads up to `last_seq` at least.
-        for s in &mut sealed {
-            s.last_seq = last_seq;
-        }
 
         // 6. Seal the tail exactly as recovery read it (decision 16).
         let (prev, prev_end) = match end.tail {
@@ -1083,6 +1219,35 @@ impl Db {
         // 7. A new segment continuing the tail.
         let n = alloc_number(&mut next_file)?;
         let wal = WalWriter::create(&fs, &dir, n, prev, prev_end, last_seq + 1)?;
+
+        // Provably dead tables (slice 026 rule (a)): a RemoveTable edit of the
+        // recovered manifest names them. Deleted, and the directory synced,
+        // before step 8 replaces that manifest with a snapshot that no longer
+        // names them: an open that dies here leaves the proof in place, and
+        // the next open deletes them instead of moving them to lost/ (review 1,
+        // F2). Rule (b), a table this open rebuilt, never applies: the only
+        // tables open builds are the replay's flushes (slice 028), which are
+        // in the version. A flush of an earlier open that died before its
+        // manifest is unreferenced and goes to lost/ in step 9.
+        let live_tables: BTreeSet<u64> = version
+            .levels
+            .iter()
+            .flatten()
+            .map(|t| t.meta.number)
+            .collect();
+        let mut deleted_dead = false;
+        for name in &top {
+            if let Some(t) = parse_table_name(name)
+                && !live_tables.contains(&t)
+                && removed.contains(&t)
+            {
+                fs.remove(&dir.join(name))?;
+                deleted_dead = true;
+            }
+        }
+        if deleted_dead {
+            fs.sync_dir(&dir)?;
+        }
 
         // 8. A new manifest. The replayed data is still only in the WAL, so
         //    log_number stays the recovered floor, raised only past the
@@ -1096,8 +1261,11 @@ impl Db {
         };
         let manifest = ManifestWriter::create(&fs, &dir, m, &snapshot)?;
 
-        // 9. Garbage, now that the new manifest is installed. Segments below
-        //    the floor were flushed by the replay.
+        // 9. Garbage, now that the new manifest is installed. The provably
+        //    dead tables are gone already; every other unreferenced table,
+        //    below next_file or not, is kept in lost/
+        //    (decision Q5). WAL segments below the floor were flushed by
+        //    the replay (slice 028).
         let mut wal_segments: Vec<u64> = chain
             .chain
             .iter()
@@ -1105,25 +1273,29 @@ impl Db {
             .filter(|&s| s >= floor)
             .collect();
         wal_segments.push(n);
-        let live_tables: Vec<u64> = version
-            .levels
-            .iter()
-            .flatten()
-            .map(|t| t.meta.number)
-            .collect();
         let mut removed_top = false;
+        let mut strays = Vec::new();
         for name in fs.list(&dir)? {
-            let dead = if let Some(t) = parse_table_name(&name) {
-                t < next_file && !live_tables.contains(&t)
-            } else if let Some(x) = parse_manifest_name(&name) {
-                x != m
-            } else {
-                name == CURRENT_TMP
+            if let Some(t) = parse_table_name(&name) {
+                if !live_tables.contains(&t) {
+                    strays.push(name);
+                }
+                continue;
+            }
+            let dead = match parse_manifest_name(&name) {
+                Some(x) => x != m,
+                None => name == CURRENT_TMP,
             };
             if dead {
                 fs.remove(&dir.join(&name))?;
                 removed_top = true;
             }
+        }
+        // Syncs `dir` last when it moves anything, which also makes the
+        // removals above durable.
+        let lost_files = move_to_lost(&*fs, &dir, &strays, &lost_names)?;
+        if removed_top && lost_files.is_empty() {
+            fs.sync_dir(&dir)?;
         }
         let mut removed_wal = false;
         for name in fs.list(&wal_dir)? {
@@ -1137,9 +1309,6 @@ impl Db {
                 removed_wal = true;
             }
         }
-        if removed_top {
-            fs.sync_dir(&dir)?;
-        }
         if removed_wal {
             fs.sync_dir(&wal_dir)?;
         }
@@ -1150,25 +1319,28 @@ impl Db {
         };
         let sv = SuperVersion {
             mem: Arc::new(mem),
-            imms: sealed.iter().rev().map(|s| Arc::clone(&s.mem)).collect(),
+            imms: Vec::new(),
             version: Arc::new(version),
         };
-        let sealed_count = sealed.len() as u64;
         let threads = opts.background == Background::Threads;
         let core = Arc::new(Core {
             fs,
             dir,
             opts,
             table_opts,
-            writer: Mutex::new(Writer { wal, last_seq }),
+            writer: Mutex::new(Writer {
+                wal,
+                last_seq,
+                unsynced: false,
+            }),
             state: Mutex::new(BgState {
                 manifest,
-                pending: sealed,
+                pending: VecDeque::new(),
                 wal_segments,
                 compact_pointers: Vec::new(),
                 flushing: false,
                 compacting: false,
-                sealed: sealed_count,
+                sealed: 0,
                 flushed: 0,
                 shutdown: false,
                 error: None,
@@ -1182,10 +1354,12 @@ impl Db {
             snapshots: Arc::new(Snapshots::default()),
             cache,
             ledger,
+            _lock: store_lock,
         });
         let mut db = Db {
             core,
             workers: Vec::new(),
+            lost_files,
         };
         if threads {
             // On a failed spawn `db` drops, which joins any worker started.
@@ -1241,6 +1415,14 @@ impl Db {
     /// memtable, while `max_imms` sealed memtables await their flush. In
     /// `Manual` mode only another thread's [`Db::run_background_once`] can
     /// end such a wait.
+    ///
+    /// The memtables share (slice 028): a write whose memtable charge
+    /// would take the live memtable bytes (active and sealed memtables,
+    /// each counted until dropped) past `memtable_bytes × (max_imms + 1)`
+    /// seals the memtable. `Inline` then flushes at once; `Threads` waits
+    /// until the flushes bring the bytes back within the share. `Manual`
+    /// does not wait on bytes, only on the sealed count above. A batch
+    /// larger than the share goes in once no memtable bytes are live.
     pub fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
         self.core.write(batch, sync)
     }
@@ -1264,7 +1446,9 @@ impl Db {
         let mut w = self.core.writer();
         self.core.check()?;
         let r = w.wal.sync();
-        self.core.guard(r)
+        self.core.guard(r)?;
+        w.unsynced = false;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1334,17 +1518,43 @@ impl Db {
         self.core.run_background_once()
     }
 
-    /// Stops and joins the background workers, and closes the store.
-    /// Returns the error of a failed worker step if there was one, else
-    /// `Poisoned` if the store is poisoned. Pending work is not run: its
-    /// writes are in the WAL. `Drop` does the same and ignores the error.
+    /// Stops and joins the background workers, then syncs the WAL if it
+    /// holds records not yet synced (slice 026, DUR-4), and closes the
+    /// store, releasing its lock. On `Ok` every acknowledged write is
+    /// durable, `sync_writes` or not.
+    ///
+    /// Returns the first error: that of a failed worker step if there was
+    /// one, else `Poisoned` if the store is poisoned, else the WAL sync's
+    /// error. Pending work is not run: its writes are in the WAL.
+    ///
+    /// `Drop` without `close` stops and joins the workers too, but does
+    /// **not** sync the WAL: writes acknowledged without a sync may then be
+    /// lost to a power loss (a process crash keeps them).
     pub fn close(mut self) -> Result<()> {
         self.stop_workers();
         let err = self.core.state().error.take();
-        match err {
-            Some(e) => Err(e),
-            None => self.core.check(),
+        if let Some(e) = err {
+            return Err(e);
         }
+        let mut w = self.core.writer();
+        self.core.check()?;
+        if w.unsynced {
+            let r = w.wal.sync();
+            self.core.guard(r)?;
+            w.unsynced = false;
+        }
+        Ok(())
+    }
+
+    /// The tables the open that returned this `Db` moved to the lost-files
+    /// directory `<dir>/lost/` (slice 026, DUR-2): their file names there,
+    /// ascending. A name is the table's own (`{n:016x}.gtb`) unless `lost/`
+    /// already held a file of that name, in which case it is
+    /// `{n:016x}.gtb.{k}` with the smallest free `k >= 1`. Empty if it moved
+    /// none.
+    #[doc(hidden)]
+    pub fn lost_files(&self) -> Vec<String> {
+        self.lost_files.clone()
     }
 
     /// The shape of the current version.
@@ -1766,19 +1976,33 @@ impl Core {
                 self.seal(&mut w, true)?;
             }
         }
-        self.wait_for_memtables(charge)?;
+        // Inline and Threads wait until the batch fits the share (Inline:
+        // only for readers still holding a flushed memtable). Manual keeps
+        // its stall semantics: it stalls on sealed memtables (`seal` above
+        // waits for a slot) and L0, never on bytes, since only another
+        // thread's `run_background_once` could free them; its live bytes
+        // stay within `max_imms + 1` memtables, each sealed once full or
+        // once the share was over.
+        if self.opts.background != Background::Manual {
+            self.wait_for_memtables(charge)?;
+        }
         if w.wal.len() >= self.opts.wal_segment_bytes {
             let r = alloc_shared(&self.next_file);
             let r = self.guard(r)?;
             let rolled = w.wal.rollover(r, first);
             self.guard(rolled)?;
+            w.unsynced = false;
             self.state().wal_segments.push(r);
         }
+        // Set before the append: whatever happens to it, the segment may now
+        // hold bytes no sync covered.
+        w.unsynced = true;
         let appended = w.wal.append(first, batch.body());
         self.guard(appended)?;
         if sync {
             let synced = w.wal.sync();
             self.guard(synced)?;
+            w.unsynced = false;
         }
 
         // Publish (ruling 1, see `Core::pin`): (1) take the memtable from
@@ -1870,6 +2094,9 @@ impl Core {
         let r = self.guard(r)?;
         let rolled = w.wal.rollover(r, w.last_seq + 1);
         self.guard(rolled)?;
+        // The rollover synced the segment it left, and the new one holds
+        // only its synced header.
+        w.unsynced = false;
 
         let mut st = self.state();
         st.wal_segments.push(r);

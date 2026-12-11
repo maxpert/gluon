@@ -839,6 +839,9 @@ impl Fs for RecordingFs {
     fn nonce(&self) -> u64 {
         self.nonce.unwrap_or_else(|| self.inner.nonce())
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock(path)
+    }
 }
 
 /// The operations `create` performs, in order.
@@ -1061,6 +1064,9 @@ fn default_sync_file_is_unsupported() {
         }
         fn nonce(&self) -> u64 {
             self.0.nonce()
+        }
+        fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+            self.0.lock(path)
         }
     }
     let fs = Minimal(new_fs());

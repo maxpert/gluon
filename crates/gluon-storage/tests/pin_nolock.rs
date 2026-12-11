@@ -204,6 +204,9 @@ impl Fs for Marked {
     fn nonce(&self) -> u64 {
         in_fs(|| self.0.nonce())
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        in_fs(|| self.0.lock(path))
+    }
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
         in_fs(|| self.0.read_all(path))
     }

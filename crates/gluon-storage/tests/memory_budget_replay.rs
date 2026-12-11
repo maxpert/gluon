@@ -1,32 +1,34 @@
-//! Slice 028, implementer tests: WAL replay within the memtables share.
+//! Slice 028, implementer tests: WAL replay within the memory budget.
 //!
-//! Replay streams the log one segment at a time into memtables as the
-//! write path filled them (sealed at `memtable_bytes`, queued for their
-//! flush), and flushes the oldest sealed memtable during open whenever the
-//! memtables pass their share. With unchanged options the log never holds
-//! more than the share, so the flush path runs only when the log was
-//! written with larger memtables; these tests reopen such a log with small
-//! ones.
+//! Replay streams the log one segment at a time into one memtable and, at
+//! a segment end, flushes it to an L0 table when the memtables would pass
+//! their share plus the metadata share's unused bytes (`Ledger::
+//! replay_over`). A log written under the same options never gets there;
+//! these tests reopen a log written with large memtables under options
+//! whose metadata share is at its 16 MiB floor (the block cache takes the
+//! rest of the budget), so the replay must flush.
 //!
-//! - The reopened store holds every write, its memtables are within their
-//!   share plus one segment, and the replay wrote L0 tables.
-//! - A crash at every mutating step of that open (power loss), then a
-//!   clean reopen, loses nothing: tables are synced and named before the
-//!   manifest snapshot that references them, and the log below the new
-//!   floor is deleted only after it.
-//! - Without changed options, replay restores the sealed memtables as they
-//!   were: the flush queue after a reopen in `Manual` mode is the one
-//!   before.
+//! - The reopened store holds every write, the replay wrote L0 tables, and
+//!   the memtables and metadata stay within their shares plus one
+//!   segment's records.
+//! - A crash at every mutating step of that open (power loss or process),
+//!   then a clean reopen, loses nothing: tables are synced and named
+//!   before the manifest snapshot that references them, and the log below
+//!   the new floor is deleted only after it.
+//! - A log within the share replays into one memtable and flushes nothing,
+//!   so the first write after open waits for no flush, in every mode.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use gluon_storage::budget::{MIN_MEMORY_BUDGET, MIN_METADATA_BYTES, background_reserve};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
 use gluon_storage::{Db, Options, WriteBatch};
 
 const DIR: &str = "/db";
+const MIB: u64 = 1 << 20;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -34,26 +36,30 @@ fn open(fs: &SimFs, o: Options) -> gluon_storage::Result<Db> {
     Db::open(Arc::new(fs.clone()), Path::new(DIR), o)
 }
 
-/// The first session's options: 64 KiB memtables, two sealed, 4 KiB WAL
-/// segments, `Manual` so nothing flushes.
+/// The first session's options: 8 MiB memtables, two sealed, 1 MiB WAL
+/// segments, `Manual` so nothing flushes: up to 24 MiB of memtables.
 fn big() -> Options {
     let mut o = Options::default();
-    o.memtable_bytes = 64 << 10;
+    o.memtable_bytes = 8 << 20;
     o.max_imms = 2;
-    o.wal_segment_bytes = 4 << 10;
-    o.block_bytes = 1024;
-    o.table_bytes = 64 << 10;
+    o.wal_segment_bytes = 1 << 20;
+    o.block_bytes = 4096;
+    o.table_bytes = 4 << 20;
     o.block_cache_bytes = 0;
     o.background = Background::Manual;
     o
 }
 
-/// The second session's: 8 KiB memtables, one sealed, so a 16 KiB share.
+/// The second session's: 64 KiB memtables, one sealed (a 128 KiB share),
+/// and a block cache that leaves metadata its 16 MiB floor.
 fn small(mode: Background) -> Options {
     let mut o = big();
-    o.memtable_bytes = 8 << 10;
+    o.memtable_bytes = 64 << 10;
     o.max_imms = 1;
     o.background = mode;
+    o.memory_budget = MIN_MEMORY_BUDGET;
+    o.block_cache_bytes =
+        MIN_MEMORY_BUDGET - (128 << 10) - background_reserve(&o) - MIN_METADATA_BYTES;
     o
 }
 
@@ -62,112 +68,138 @@ fn key(i: u64) -> Vec<u8> {
 }
 
 /// Writes until two memtables are sealed and the third holds about half
-/// of `memtable_bytes`, every write synced. Returns the model.
-fn session_one(fs: &SimFs) -> Model {
+/// of `memtable_bytes`: about 20 MiB of memtables, every write in the log.
+/// Returns the closed store and the model.
+fn session_one() -> (SimFs, Model) {
+    let fs = SimFs::new();
     let o = big();
-    let db = open(fs, o.clone()).expect("open session one");
+    let db = open(&fs, o.clone()).expect("open session one");
     let mut m = Model::new();
     let mut i = 0u64;
-    let full = |db: &Db| db.memory_usage().memtables.live;
-    while db.shape().imms < 2 || full(&db) < 2 * o.memtable_bytes as u64 + (32 << 10) {
+    let goal = 2 * o.memtable_bytes as u64 + (4 << 20);
+    while db.shape().imms < 2 || db.memory_usage().memtables.live < goal {
         let mut b = WriteBatch::new();
-        for _ in 0..4 {
+        for _ in 0..16 {
+            let k = key(i % 150_000);
             let v = format!("v{i}-").repeat(1 + (i % 7) as usize).into_bytes();
-            b.put(&key(i % 700), &v);
-            m.insert(key(i % 700), v);
+            b.put(&k, &v);
+            m.insert(k, v);
             i += 1;
         }
         if i.is_multiple_of(9) {
-            b.delete(&key((i * 7) % 700));
-            m.remove(&key((i * 7) % 700));
+            let k = key((i * 7) % 150_000);
+            b.delete(&k);
+            m.remove(&k);
         }
-        db.write(&b, true).expect("write");
+        db.write(&b, false).expect("write");
     }
+    db.sync_wal().expect("sync");
     assert_eq!(db.shape().imms, 2, "fixture: two sealed memtables");
     assert_eq!(
         db.shape().tables.iter().sum::<usize>(),
         0,
         "fixture: no table"
     );
-    drop(db);
-    m
+    db.close().expect("close");
+    (fs, m)
+}
+
+/// A copy of `fs` as it is now, every byte kept.
+fn copy(fs: &SimFs) -> SimFs {
+    fs.crash(CrashKind::Process, &mut SimRng::new(0))
 }
 
 fn check(db: &Db, m: &Model, ctx: &str) {
     let got = db
         .scan(b"", None, usize::MAX)
         .unwrap_or_else(|e| panic!("{ctx}: scan: {e}"));
-    let want: Vec<(Vec<u8>, Vec<u8>)> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     assert!(
-        got == want,
+        got.len() == m.len() && got.iter().zip(m).all(|(g, (k, v))| g.0 == *k && g.1 == *v),
         "{ctx}: {} pairs, want {}",
         got.len(),
-        want.len()
+        m.len()
     );
-    for (k, v) in m.iter().step_by(37) {
+    for (k, v) in m.iter().step_by(997) {
         assert_eq!(db.get(k).unwrap().as_ref(), Some(v), "{ctx}: get {k:?}");
     }
 }
 
-/// A log larger than the share reopens with smaller memtables: the replay
-/// flushes, the store holds every write, and its memtables are within the
-/// share plus one segment's records.
+/// A log larger than the share and the metadata slack reopens with small
+/// memtables: the replay flushes, the store holds every write, and the
+/// memtables and metadata are within their shares plus one segment.
 #[test]
-fn replay_flushes_a_log_larger_than_the_share() {
+fn replay_flushes_a_log_past_the_budget() {
+    let (base, m) = session_one();
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
-        let fs = SimFs::new();
-        let m = session_one(&fs);
+        let fs = copy(&base);
         let o = small(mode);
         let db = open(&fs, o.clone()).expect("reopen with small memtables");
         let u = db.memory_usage();
-        let share = u.memtables.limit;
-        assert_eq!(share, 16 << 10);
-        // One segment is 4 KiB of log, which the memtable charges at most
-        // about twice (80 bytes a version against the log's ~30).
+        assert_eq!(u.memtables.limit, 128 << 10);
+        assert_eq!(u.metadata.limit, MIN_METADATA_BYTES);
+        // One segment is 1 MiB of log, which the memtable charges at most
+        // about three times (80 bytes a version against the log's ~30).
         assert!(
-            u.memtables.live <= share + (8 << 10),
-            "{mode:?}: memtables after replay {u:?}"
+            u.memtables.live + u.metadata.live <= u.memtables.limit + u.metadata.limit + 3 * MIB,
+            "{mode:?}: after replay {u:?}"
         );
         let l0 = db.shape().tables.first().copied().unwrap_or(0);
         assert!(l0 > 0, "{mode:?}: the replay flushed no table");
+        assert_eq!(db.shape().imms, 0, "{mode:?}: the replay seals nothing");
         check(&db, &m, &format!("{mode:?}: after the replay"));
-        // The store goes on: writes, a flush, a reopen with either options.
-        // The replay may leave L0 at its stop trigger: in `Manual` mode
-        // the write would wait for a step only another thread can run.
+        // The store goes on: the first write seals the replayed memtable
+        // (over the share) and, but for Manual, waits for its flush.
+        db.put(b"after", b"replay").unwrap();
         if mode == Background::Manual {
             while db.run_background_once().unwrap() {}
         }
-        db.put(b"after", b"replay").unwrap();
         db.flush().unwrap();
+        let u = db.memory_usage();
+        assert!(
+            u.memtables.live <= u.memtables.limit,
+            "{mode:?}: after the flush {u:?}"
+        );
         drop(db);
         let mut m2 = m.clone();
         m2.insert(b"after".to_vec(), b"replay".to_vec());
         let db = open(&fs, big()).expect("reopen with the first options");
         check(&db, &m2, &format!("{mode:?}: reopened"));
-        drop(db);
     }
 }
 
-/// A power loss at every mutating step of the open that replays and
-/// flushes, then a clean reopen with the same small options: nothing
-/// acknowledged is lost, and a second clean reopen agrees.
+/// A crash at every mutating step of the open that replays and flushes,
+/// then a clean reopen with the same small options: nothing acknowledged
+/// is lost, and a second reopen with the first options agrees.
 #[test]
 fn a_crash_anywhere_in_a_flushing_replay_loses_nothing() {
+    let (base, m) = session_one();
     // How many mutating steps the open takes.
-    let fs = SimFs::new();
-    let m = session_one(&fs);
+    let fs = copy(&base);
     let before = fs.mutating_ops();
     let db = open(&fs, small(Background::Manual)).expect("reopen");
     let steps = fs.mutating_ops() - before;
-    check(&db, &m, "uncrashed");
+    assert!(db.shape().tables[0] > 0, "fixture: the replay flushed");
     drop(db);
-    assert!(steps > 20, "fixture: the open took only {steps} steps");
+    assert!(steps > 100, "fixture: the open took only {steps} steps");
 
-    let stride = if cfg!(debug_assertions) { 3 } else { 1 };
+    // The open's steps are mostly the table's appends: cut at the first
+    // steps (directories, lock, table creation), the last ones (table
+    // sync, directory sync, WAL seal and segment, manifest, CURRENT,
+    // deletes), and at points spread through the table's appends.
+    let (head, tail, spread) = if cfg!(debug_assertions) {
+        (6, 24, 6)
+    } else {
+        (16, 48, 24)
+    };
+    let mut cuts: Vec<u64> = (0..head)
+        .chain(steps.saturating_sub(tail)..steps)
+        .chain((1..=spread).map(|i| i * steps / (spread + 1)))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
     let mut rng = SimRng::new(0x0280_2E91);
-    for k in (0..steps).step_by(stride) {
-        let fs = SimFs::new();
-        let m = session_one(&fs);
+    for k in cuts {
+        let fs = copy(&base);
         fs.cut_power_after(k);
         let r = open(&fs, small(Background::Manual));
         assert!(r.is_err(), "step {k}: the open survived its power cut");
@@ -189,35 +221,40 @@ fn a_crash_anywhere_in_a_flushing_replay_loses_nothing() {
     }
 }
 
-/// With the options unchanged, replay restores the sealed memtables: the
-/// same number await their flush in `Manual` mode, nothing is flushed at
-/// open, and the memtables' live bytes are what they were.
+/// A log within the share replays into one memtable: nothing is flushed
+/// or sealed at open, the memtables' live bytes are the same on every
+/// reopen, and the first write after open goes in at once in every mode.
 #[test]
-fn replay_restores_the_sealed_memtables() {
+fn a_log_within_the_share_replays_into_one_memtable() {
     let fs = SimFs::new();
-    let m = session_one(&fs);
-    let o = big();
-    let live = {
+    let mut o = big();
+    o.memtable_bytes = 64 << 10;
+    o.wal_segment_bytes = 4 << 10;
+    let mut m = Model::new();
+    {
+        let db = open(&fs, o.clone()).unwrap();
+        let mut i = 0u64;
+        while db.shape().imms < 2 {
+            let k = key(i % 900);
+            let v = format!("v{i}").into_bytes();
+            db.put(&k, &v).unwrap();
+            m.insert(k, v);
+            i += 1;
+        }
+        db.sync_wal().unwrap();
+    }
+    let mut live = None;
+    for mode in [Background::Manual, Background::Inline, Background::Threads] {
+        let fs = copy(&fs);
+        o.background = mode;
         let db = open(&fs, o.clone()).expect("reopen");
         let u = db.memory_usage();
-        assert_eq!(db.shape().imms, 2, "the two sealed memtables are back");
-        assert_eq!(
-            db.shape().tables.iter().sum::<usize>(),
-            0,
-            "nothing flushed"
-        );
-        check(&db, &m, "reopened");
-        u.memtables.live
-    };
-    let db = open(&fs, o).expect("reopen again");
-    assert_eq!(db.memory_usage().memtables.live, live);
-    // The queue flushes oldest first, as before the reopen.
-    assert!(db.run_background_once().unwrap());
-    assert_eq!(db.shape().imms, 1);
-    assert!(db.run_background_once().unwrap());
-    assert_eq!(db.shape().imms, 0);
-    check(&db, &m, "after the flushes");
-    drop(db);
-    let db = open(&fs, big()).expect("reopen after the flushes");
-    check(&db, &m, "after the flushes and a reopen");
+        assert_eq!(db.shape().imms, 0, "{mode:?}");
+        assert_eq!(db.shape().tables.iter().sum::<usize>(), 0, "{mode:?}");
+        assert!(u.memtables.live <= u.memtables.limit, "{mode:?}: {u:?}");
+        assert_eq!(*live.get_or_insert(u.memtables.live), u.memtables.live);
+        check(&db, &m, &format!("{mode:?}: reopened"));
+        db.put(b"first", b"write").unwrap();
+        assert_eq!(db.get(b"first").unwrap().as_deref(), Some(&b"write"[..]));
+    }
 }

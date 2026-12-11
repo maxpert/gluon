@@ -148,6 +148,9 @@ impl Fs for MemFs {
     fn nonce(&self) -> u64 {
         0x5031
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        todo!("slice 026: MemFs::lock {}", path.display())
+    }
 }
 
 // ───────────────────────────── data ─────────────────────────────
