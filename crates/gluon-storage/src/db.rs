@@ -104,6 +104,44 @@ pub struct Options {
     /// Capacity of the block cache shared by every table, in bytes
     /// (slice 012). Default 8 MiB; 0 disables the cache.
     pub block_cache_bytes: u64,
+    /// Where flushes and compactions run (slice 018). Default
+    /// [`Background::Threads`].
+    pub background: Background,
+    /// Writes wait while this many sealed memtables await their flush
+    /// (slice 018; RocksDB's `max_write_buffer_number`). Default 2; at
+    /// least 1.
+    pub max_imms: usize,
+    /// Writes wait while L0 holds this many tables (slice 018; RocksDB's
+    /// `level0_stop_writes_trigger`). Default 12; at least 1.
+    pub l0_stop_trigger: usize,
+}
+
+/// Where flushes and compactions run (slice 018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    /// On the writer's thread, under the writer mutex: the pre-018
+    /// behaviour, kept for deterministic tests.
+    Inline,
+    /// On worker threads the `Db` owns, joined by [`Db::close`] or `Drop`.
+    Threads,
+    /// No worker threads: sealed memtables and triggered compactions wait
+    /// until [`Db::run_background_once`] runs them on the caller's thread.
+    /// For deterministic tests under `SimFs`.
+    Manual,
+}
+
+/// The shape of the current version, for tests and measurement
+/// (slice 018).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LsmShape {
+    /// Sealed memtables not yet flushed.
+    pub imms: usize,
+    /// Tables per level, L0 first. Levels past the last non-empty one may
+    /// be absent.
+    pub tables: Vec<usize>,
+    /// Table file bytes per level, as `tables`.
+    pub bytes: Vec<u64>,
 }
 
 impl Default for Options {
@@ -119,6 +157,9 @@ impl Default for Options {
             sync_writes: false,
             max_batch_bytes: MAX_BATCH_BYTES,
             block_cache_bytes: 8 << 20,
+            background: Background::Threads,
+            max_imms: 2,
+            l0_stop_trigger: 12,
         }
     }
 }
@@ -304,6 +345,14 @@ pub struct Snapshot {
 impl fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Snapshot").field("seq", &self.seq).finish()
+    }
+}
+
+impl Snapshot {
+    /// The seq this snapshot reads at (slice 018 tests).
+    #[doc(hidden)]
+    pub fn seq(&self) -> Seq {
+        todo!("slice 018")
     }
 }
 
@@ -1147,6 +1196,26 @@ impl Db {
         }
         self.fs.sync_dir(&self.dir)?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Background work (slice 018)
+
+    /// Runs one pending flush or compaction step on the caller's thread.
+    /// Returns whether there was one.
+    pub fn run_background_once(&self) -> Result<bool> {
+        todo!("slice 018")
+    }
+
+    /// Stops and joins the background workers.
+    pub fn close(self) -> Result<()> {
+        todo!("slice 018")
+    }
+
+    /// The shape of the current version.
+    #[doc(hidden)]
+    pub fn shape(&self) -> LsmShape {
+        todo!("slice 018")
     }
 
     // -----------------------------------------------------------------------
