@@ -140,11 +140,12 @@ impl Store {
     /// A store with the block cache off.
     fn open(table_bytes: u64) -> Store {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
-        let opts = Options {
-            block_cache_bytes: 0,
-            table_bytes,
-            l0_compaction_trigger: 64,
-            ..Options::default()
+        let opts = {
+            let mut o = Options::default();
+            o.block_cache_bytes = 0;
+            o.table_bytes = table_bytes;
+            o.l0_compaction_trigger = 64;
+            o
         };
         let db = Db::open(Arc::clone(&fs), Path::new(DIR), opts).unwrap();
         Store { fs, db }

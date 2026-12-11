@@ -220,11 +220,14 @@ impl Fs for CountingFs {
 
 /// Large enough that no write flushes the memtable or rolls the WAL.
 fn roomy() -> Options {
-    Options {
-        memtable_bytes: 256 << 20,
-        wal_segment_bytes: 256 << 20,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 256 << 20;
+        o.wal_segment_bytes = 256 << 20;
+        o.sync_writes = false;
+        // Slice 028: these shares exceed the 256 MiB default budget.
+        o.memory_budget = 1 << 40;
+        o
     }
 }
 
@@ -392,9 +395,10 @@ fn one_os_write_per_unsynced_batch() {
 #[test]
 fn a_synced_write_is_one_os_write_and_one_sync() {
     let fs = CountingFs::new(SimFs::new());
-    let opts = Options {
-        sync_writes: true,
-        ..roomy()
+    let opts = {
+        let mut o = roomy();
+        o.sync_writes = true;
+        o
     };
     let db = Db::open(fs.dyn_fs(), Path::new(DIR), opts).unwrap();
     for (i, &len) in VALUE_SIZES.iter().enumerate() {
@@ -419,16 +423,17 @@ fn a_synced_write_is_one_os_write_and_one_sync() {
 #[test]
 fn nothing_stays_in_the_process_across_rollovers_and_flushes() {
     let fs = CountingFs::new(SimFs::new());
-    let opts = Options {
-        memtable_bytes: 4096,
-        wal_segment_bytes: 2048,
-        block_bytes: 256,
-        table_bytes: 4096,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 16 << 10,
-        level_multiplier: 2,
-        sync_writes: false,
-        ..Options::default()
+    let opts = {
+        let mut o = Options::default();
+        o.memtable_bytes = 4096;
+        o.wal_segment_bytes = 2048;
+        o.block_bytes = 256;
+        o.table_bytes = 4096;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 16 << 10;
+        o.level_multiplier = 2;
+        o.sync_writes = false;
+        o
     };
     let db = Db::open(fs.dyn_fs(), Path::new(DIR), opts).unwrap();
     let mut rng = SimRng::new(0x0001_40F1);

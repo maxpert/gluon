@@ -40,9 +40,10 @@ fn key(i: u32) -> Vec<u8> {
 }
 
 fn opts() -> Options {
-    Options {
-        block_bytes: 128,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.block_bytes = 128;
+        o
     }
 }
 

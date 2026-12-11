@@ -56,17 +56,20 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn options(cache: u64) -> Options {
-    Options {
-        memtable_bytes: 256 << 20,
-        wal_segment_bytes: 256 << 20,
-        block_bytes: 4096,
-        table_bytes: 64 << 20,
-        l0_compaction_trigger: 64,
-        l0_stop_trigger: 64,
-        sync_writes: false,
-        block_cache_bytes: cache,
-        background: Background::Inline,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 256 << 20;
+        o.wal_segment_bytes = 256 << 20;
+        o.block_bytes = 4096;
+        o.table_bytes = 64 << 20;
+        o.l0_compaction_trigger = 64;
+        o.l0_stop_trigger = 64;
+        o.sync_writes = false;
+        o.block_cache_bytes = cache;
+        o.background = Background::Inline;
+        // Slice 028: these shares exceed the 256 MiB default budget.
+        o.memory_budget = 1 << 40;
+        o
     }
 }
 

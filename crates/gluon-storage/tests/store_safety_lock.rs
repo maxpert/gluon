@@ -46,20 +46,22 @@ fn dir() -> &'static Path {
 }
 
 fn opts(mode: Background) -> Options {
-    Options {
-        memtable_bytes: 4 << 10,
-        wal_segment_bytes: 2 << 10,
-        block_bytes: 256,
-        table_bytes: 4 << 10,
-        l0_compaction_trigger: 3,
-        level_base_bytes: 16 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: 64 << 10,
-        background: mode,
-        max_imms: 2,
-        l0_stop_trigger: 12,
-        ..Options::default()
+    {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = Options::default();
+        o.memtable_bytes = 4 << 10;
+        o.wal_segment_bytes = 2 << 10;
+        o.block_bytes = 256;
+        o.table_bytes = 4 << 10;
+        o.l0_compaction_trigger = 3;
+        o.level_base_bytes = 16 << 10;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o.block_cache_bytes = 64 << 10;
+        o.background = mode;
+        o.max_imms = 2;
+        o.l0_stop_trigger = 12;
+        o
     }
 }
 
@@ -364,9 +366,11 @@ fn open_succeeds_after_a_crash_while_the_old_db_lives() {
 fn racing_open_is_busy_while_the_workers_still_run() {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
-    let o = Options {
-        memtable_bytes: 2 << 10,
-        ..opts(Background::Threads)
+    let o = {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = opts(Background::Threads);
+        o.memtable_bytes = 2 << 10;
+        o
     };
     let db = Db::open(hook.clone(), dir(), o.clone()).unwrap();
     let gate = Gate::new();
@@ -567,9 +571,11 @@ fn open_takes_the_lock_before_reading_anything() {
 // Db::open on StdFs
 
 fn std_opts() -> Options {
-    Options {
-        background: Background::Inline,
-        ..opts(Background::Inline)
+    {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = opts(Background::Inline);
+        o.background = Background::Inline;
+        o
     }
 }
 
@@ -595,14 +601,12 @@ fn std_second_open_in_this_process_is_busy_and_touches_nothing() {
         plant(&*fs, &d.join(table_name(0x7fff_0000)), b"orphan");
         let before = tree(&*fs, &d);
         for mode in [Background::Inline, Background::Threads] {
-            let r = Db::open(
-                Arc::clone(&fs),
-                &d,
-                Options {
-                    background: mode,
-                    ..std_opts()
-                },
-            );
+            let r = Db::open(Arc::clone(&fs), &d, {
+                // `Options` is `#[non_exhaustive]` (slice 028).
+                let mut o = std_opts();
+                o.background = mode;
+                o
+            });
             assert!(
                 is_busy(&r),
                 "{name}: second open: {:?}",

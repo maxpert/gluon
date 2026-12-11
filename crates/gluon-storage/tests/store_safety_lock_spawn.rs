@@ -32,9 +32,11 @@ const CYCLES: u32 = 400;
 const SPAWNERS: usize = 2;
 
 fn opts() -> Options {
-    Options {
-        background: Background::Inline,
-        ..Options::default()
+    {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = Options::default();
+        o.background = Background::Inline;
+        o
     }
 }
 

@@ -886,13 +886,14 @@ fn canary_comparator_without_seq_tie_break_fails_the_differential() {
 
 /// Sizes large enough that nothing flushes: every scan reads the memtable.
 fn roomy() -> Options {
-    Options {
-        memtable_bytes: 64 << 20,
-        wal_segment_bytes: 64 << 20,
-        table_bytes: 8 << 20,
-        level_base_bytes: 64 << 20,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 64 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.table_bytes = 8 << 20;
+        o.level_base_bytes = 64 << 20;
+        o.sync_writes = false;
+        o
     }
 }
 

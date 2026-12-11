@@ -34,17 +34,18 @@ use gluon_storage::{Db, Options};
 const MAX_OPEN_PER_LEVEL: usize = 2;
 
 fn options(base: u64, mult: u64) -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        block_bytes: 256,
-        table_bytes: 1024,
-        l0_compaction_trigger: 1000,
-        l0_stop_trigger: 1000,
-        level_base_bytes: base,
-        level_multiplier: mult,
-        block_cache_bytes: 0,
-        background: Background::Inline,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 20;
+        o.block_bytes = 256;
+        o.table_bytes = 1024;
+        o.l0_compaction_trigger = 1000;
+        o.l0_stop_trigger = 1000;
+        o.level_base_bytes = base;
+        o.level_multiplier = mult;
+        o.block_cache_bytes = 0;
+        o.background = Background::Inline;
+        o
     }
 }
 

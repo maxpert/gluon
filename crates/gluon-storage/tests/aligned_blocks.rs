@@ -356,16 +356,17 @@ fn detected_alignment_block_reads_are_one_aligned_read_each() {
 }
 
 fn db_opts(cache: u64) -> Options {
-    Options {
-        memtable_bytes: 64 << 20,
-        wal_segment_bytes: 64 << 20,
-        block_bytes: 4096,
-        table_bytes: 64 << 20,
-        l0_compaction_trigger: 64,
-        level_base_bytes: 64 << 20,
-        sync_writes: false,
-        block_cache_bytes: cache,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 64 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.block_bytes = 4096;
+        o.table_bytes = 64 << 20;
+        o.l0_compaction_trigger = 64;
+        o.level_base_bytes = 64 << 20;
+        o.sync_writes = false;
+        o.block_cache_bytes = cache;
+        o
     }
 }
 

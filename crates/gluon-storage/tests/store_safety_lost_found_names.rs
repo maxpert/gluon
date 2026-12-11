@@ -22,19 +22,19 @@ use gluon_storage::{Db, Options};
 use store_safety_util::*;
 
 fn opts() -> Options {
-    Options {
-        memtable_bytes: 3 << 10,
-        wal_segment_bytes: 2 << 10,
-        block_bytes: 256,
-        table_bytes: 3 << 10,
-        l0_compaction_trigger: 3,
-        level_base_bytes: 12 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: 0,
-        background: Background::Inline,
-        ..Options::default()
-    }
+    // Field assignments: `Options` is `#[non_exhaustive]` (slice 028).
+    let mut o = Options::default();
+    o.memtable_bytes = 3 << 10;
+    o.wal_segment_bytes = 2 << 10;
+    o.block_bytes = 256;
+    o.table_bytes = 3 << 10;
+    o.l0_compaction_trigger = 3;
+    o.level_base_bytes = 12 << 10;
+    o.level_multiplier = 4;
+    o.sync_writes = false;
+    o.block_cache_bytes = 0;
+    o.background = Background::Inline;
+    o
 }
 
 /// A closed store with a table and a WAL tail; returns the model.

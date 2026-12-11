@@ -46,20 +46,21 @@ use gluon_storage::{Db, Error, Options};
 const MODES: [Background; 3] = [Background::Inline, Background::Manual, Background::Threads];
 
 fn options(mode: Background, base: u64, mult: u64) -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        wal_segment_bytes: 64 << 20,
-        block_bytes: 256,
-        table_bytes: 1024,
-        l0_compaction_trigger: 1000,
-        l0_stop_trigger: 1000,
-        level_base_bytes: base,
-        level_multiplier: mult,
-        sync_writes: false,
-        block_cache_bytes: 0,
-        background: mode,
-        max_imms: 8,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.block_bytes = 256;
+        o.table_bytes = 1024;
+        o.l0_compaction_trigger = 1000;
+        o.l0_stop_trigger = 1000;
+        o.level_base_bytes = base;
+        o.level_multiplier = mult;
+        o.sync_writes = false;
+        o.block_cache_bytes = 0;
+        o.background = mode;
+        o.max_imms = 8;
+        o
     }
 }
 

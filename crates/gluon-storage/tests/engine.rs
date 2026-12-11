@@ -46,31 +46,33 @@ const DIR: &str = "/db";
 
 /// Small sizes, so that flush, WAL rollover and compaction happen often.
 fn small() -> Options {
-    Options {
-        memtable_bytes: 2048,
-        wal_segment_bytes: 4096,
-        block_bytes: 256,
-        table_bytes: 2048,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 8192,
-        level_multiplier: 4,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048;
+        o.wal_segment_bytes = 4096;
+        o.block_bytes = 256;
+        o.table_bytes = 2048;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 8192;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o
     }
 }
 
 /// Sizes large enough that nothing flushes on its own.
 fn roomy() -> Options {
-    Options {
-        memtable_bytes: 64 << 20,
-        wal_segment_bytes: 64 << 20,
-        block_bytes: 4096,
-        table_bytes: 8 << 20,
-        l0_compaction_trigger: 4,
-        level_base_bytes: 64 << 20,
-        level_multiplier: 10,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 64 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.block_bytes = 4096;
+        o.table_bytes = 8 << 20;
+        o.l0_compaction_trigger = 4;
+        o.level_base_bytes = 64 << 20;
+        o.level_multiplier = 10;
+        o.sync_writes = false;
+        o
     }
 }
 
@@ -825,11 +827,12 @@ fn compaction_keeps_what_live_snapshots_see() {
 #[test]
 fn versions_of_one_key_survive_tiny_compaction_outputs() {
     let fs = SimFs::new();
-    let opts = || Options {
-        memtable_bytes: 1024,
-        table_bytes: 512,
-        block_bytes: 128,
-        ..small()
+    let opts = || {
+        let mut o = small();
+        o.memtable_bytes = 1024;
+        o.table_bytes = 512;
+        o.block_bytes = 128;
+        o
     };
     let db = open(&fs, opts());
     let mut m = Model::new();

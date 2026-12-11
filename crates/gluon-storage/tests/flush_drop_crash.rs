@@ -84,25 +84,26 @@ fn mode_of(seed: u64) -> Background {
 
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0022_C4A5);
-    Options {
+    {
+        let mut o = Options::default();
         // Only `flush()` seals: the memtable never fills by itself.
-        memtable_bytes: 8 << 20,
-        wal_segment_bytes: if r.chance(1, 2) {
+        o.memtable_bytes = 8 << 20;
+        o.wal_segment_bytes = if r.chance(1, 2) {
             1024 + r.below(4096)
         } else {
             64 << 20
-        },
-        block_bytes: 64 + r.below(512) as usize,
-        table_bytes: 1024 + r.below(4096),
-        l0_compaction_trigger: 10_000,
-        l0_stop_trigger: 10_000,
-        level_base_bytes: 1 << 40,
-        level_multiplier: 10,
-        sync_writes: false,
-        block_cache_bytes: if r.chance(1, 2) { 0 } else { 32 << 10 },
-        background: mode_of(seed),
-        max_imms: 8,
-        ..Options::default()
+        };
+        o.block_bytes = 64 + r.below(512) as usize;
+        o.table_bytes = 1024 + r.below(4096);
+        o.l0_compaction_trigger = 10_000;
+        o.l0_stop_trigger = 10_000;
+        o.level_base_bytes = 1 << 40;
+        o.level_multiplier = 10;
+        o.sync_writes = false;
+        o.block_cache_bytes = if r.chance(1, 2) { 0 } else { 32 << 10 };
+        o.background = mode_of(seed);
+        o.max_imms = 8;
+        o
     }
 }
 

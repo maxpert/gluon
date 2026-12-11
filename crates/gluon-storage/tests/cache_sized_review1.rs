@@ -258,16 +258,15 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
 /// payload range used and whether the compaction read anything.
 fn compaction(cache: u64) -> (Shapes, u64, u64) {
     let sized = SizedFs::new(Arc::new(SimFs::new()), Mode::Wide);
-    let db = Db::open(
-        sized.arc(),
-        Path::new(DIR),
-        Options {
-            block_cache_bytes: cache,
-            l0_compaction_trigger: 64,
-            l0_stop_trigger: 64,
-            ..Options::default()
-        },
-    )
+    let db = Db::open(sized.arc(), Path::new(DIR), {
+        let mut o = Options::default();
+        o.block_cache_bytes = cache;
+        o.l0_compaction_trigger = 64;
+        o.l0_stop_trigger = 64;
+        // Slice 028: these shares exceed the 256 MiB default budget.
+        o.memory_budget = 1 << 40;
+        o
+    })
     .unwrap();
     for round in 0..4u32 {
         let mut b = WriteBatch::new();

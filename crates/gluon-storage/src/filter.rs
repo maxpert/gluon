@@ -63,24 +63,108 @@ fn masks(hash: u64) -> [u32; 8] {
 /// Encodes a `GF1` filter over `hashes`, one `key_hash` per distinct user
 /// key; `n_keys` is `hashes.len()`.
 pub fn build_filter(hashes: &[u64], millibits_per_key: u32) -> Vec<u8> {
-    let nb = filter_blocks(hashes.len() as u64, millibits_per_key);
-    let mut words = vec![[0u32; 8]; nb as usize];
-    for &h in hashes {
-        let w = &mut words[block_of(h, nb)];
-        for (wi, m) in w.iter_mut().zip(masks(h)) {
-            *wi |= m;
-        }
+    build_filter_iter(hashes.len(), hashes.iter().copied(), millibits_per_key)
+}
+
+/// As [`build_filter`], over the `n_keys` hashes `hashes` yields. The
+/// bytes are [`build_filter`]'s.
+pub(crate) fn build_filter_iter(
+    n_keys: usize,
+    hashes: impl Iterator<Item = u64>,
+    millibits_per_key: u32,
+) -> Vec<u8> {
+    let mut f = FilterBuilder::new(n_keys, millibits_per_key);
+    hashes.for_each(|h| f.add(h));
+    f.finish()
+}
+
+/// A `GF1` filter being built for a known number of keys, one hash at a
+/// time (slice 028). It sets the bits in the encoded buffer itself, so a
+/// build holds the filter once and no list of hashes; given the same
+/// hashes in any order it makes [`build_filter`]'s bytes.
+#[derive(Debug)]
+pub(crate) struct FilterBuilder {
+    out: Vec<u8>,
+    nb: u32,
+    added: usize,
+}
+
+impl FilterBuilder {
+    /// A filter sized for `n_keys` keys.
+    pub(crate) fn new(n_keys: usize, millibits_per_key: u32) -> Self {
+        let nb = filter_blocks(n_keys as u64, millibits_per_key);
+        let mut out = vec![0u8; HEADER_LEN + BLOCK_LEN * nb as usize];
+        out[..4].copy_from_slice(&[LAYOUT_V1, HASH_XXH3_TABLE, 0, 0]);
+        out[4..8].copy_from_slice(&nb.to_le_bytes());
+        FilterBuilder { out, nb, added: 0 }
     }
-    let mut out = Vec::with_capacity(HEADER_LEN + BLOCK_LEN * nb as usize);
-    out.extend_from_slice(&[LAYOUT_V1, HASH_XXH3_TABLE, 0, 0]);
-    out.extend_from_slice(&nb.to_le_bytes());
-    out.resize(HEADER_LEN, 0);
-    for block in &words {
-        for w in block {
-            out.extend_from_slice(&w.to_le_bytes());
+
+    /// Adds one key's `key_hash`.
+    pub(crate) fn add(&mut self, h: u64) {
+        let at = HEADER_LEN + BLOCK_LEN * block_of(h, self.nb);
+        // `block_of < nb`, so the block is inside `out`.
+        let block = &mut self.out[at..at + BLOCK_LEN];
+        for (w, m) in block.as_chunks_mut::<4>().0.iter_mut().zip(masks(h)) {
+            *w = (u32::from_le_bytes(*w) | m).to_le_bytes();
         }
+        self.added += 1;
     }
-    out
+
+    /// Hashes added so far.
+    pub(crate) fn added(&self) -> usize {
+        self.added
+    }
+
+    /// The encoded filter.
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+/// Hashes per chunk of [`HashChunks`]: 64 KiB.
+pub(crate) const HASH_CHUNK: usize = 8192;
+
+/// A table builder's filter hashes, in fixed chunks rather than one `Vec`
+/// (slice 028): the buffer grows by one chunk at a time, so it holds at
+/// most one chunk more than the hashes, never the doubling slack of a
+/// `Vec` nor a reallocation's second copy.
+#[derive(Debug, Default)]
+pub(crate) struct HashChunks {
+    chunks: Vec<Vec<u64>>,
+    len: usize,
+}
+
+impl HashChunks {
+    pub(crate) fn push(&mut self, h: u64) {
+        match self.chunks.last_mut() {
+            Some(c) if c.len() < HASH_CHUNK => c.push(h),
+            _ => {
+                let mut c = Vec::with_capacity(HASH_CHUNK);
+                c.push(h);
+                self.chunks.push(c);
+            }
+        }
+        self.len += 1;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Bytes of memory the chunks hold.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.chunks.len() * HASH_CHUNK * size_of::<u64>()
+            + self.chunks.capacity() * size_of::<Vec<u64>>()
+    }
+
+    /// The encoded `GF1` filter over the hashes ([`build_filter`]'s bytes).
+    pub(crate) fn build(&self, millibits_per_key: u32) -> Vec<u8> {
+        build_filter_iter(
+            self.len,
+            self.chunks.iter().flatten().copied(),
+            millibits_per_key,
+        )
+    }
 }
 
 /// A parsed, bounds-checked view of a `GF1` filter.
@@ -140,5 +224,47 @@ impl<'a> FilterReader<'a> {
             hit &= get_u32(block, 4 * i) & m != 0;
         }
         hit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Slice 028: the one-pass builder, in any hash order, and the chunked
+    /// hash list make `build_filter`'s bytes.
+    #[test]
+    fn filter_builder_and_hash_chunks_make_build_filters_bytes() {
+        for n in [
+            0usize,
+            1,
+            7,
+            100,
+            HASH_CHUNK - 1,
+            HASH_CHUNK,
+            3 * HASH_CHUNK + 5,
+        ] {
+            let hashes: Vec<u64> = (0..n as u64)
+                .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 7))
+                .collect();
+            let want = build_filter(&hashes, DEFAULT_MILLIBITS_PER_KEY);
+            let mut f = FilterBuilder::new(n, DEFAULT_MILLIBITS_PER_KEY);
+            hashes.iter().rev().for_each(|&h| f.add(h));
+            assert_eq!(f.added(), n);
+            assert_eq!(f.finish(), want, "{n} hashes, reversed");
+            let mut c = HashChunks::default();
+            hashes.iter().for_each(|&h| c.push(h));
+            assert_eq!(c.len(), n);
+            assert_eq!(
+                c.build(DEFAULT_MILLIBITS_PER_KEY),
+                want,
+                "{n} hashes, chunked"
+            );
+            assert!(c.memory_bytes() >= n * 8, "{n} hashes");
+            assert!(
+                c.memory_bytes() <= n * 8 + HASH_CHUNK * 8 + 64 * 24,
+                "{n} hashes"
+            );
+        }
     }
 }

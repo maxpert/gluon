@@ -234,16 +234,17 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
 /// happen often.
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0505_0505);
-    Options {
-        memtable_bytes: 1024 + r.below(3072) as usize,
-        wal_segment_bytes: 1024 + r.below(4096),
-        block_bytes: 128 + r.below(512) as usize,
-        table_bytes: 1024 + r.below(3072),
-        l0_compaction_trigger: 2 + r.below(3) as usize,
-        level_base_bytes: 4096 + r.below(8192),
-        level_multiplier: 2 + r.below(3),
-        sync_writes: r.chance(1, 2),
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1024 + r.below(3072) as usize;
+        o.wal_segment_bytes = 1024 + r.below(4096);
+        o.block_bytes = 128 + r.below(512) as usize;
+        o.table_bytes = 1024 + r.below(3072);
+        o.l0_compaction_trigger = 2 + r.below(3) as usize;
+        o.level_base_bytes = 4096 + r.below(8192);
+        o.level_multiplier = 2 + r.below(3);
+        o.sync_writes = r.chance(1, 2);
+        o
     }
 }
 
@@ -1221,16 +1222,17 @@ fn crash_cycles_recover_a_valid_prefix() {
 
 /// Large enough that nothing flushes on its own.
 fn roomy(sync_writes: bool) -> Options {
-    Options {
-        memtable_bytes: 64 << 20,
-        wal_segment_bytes: 64 << 20,
-        block_bytes: 4096,
-        table_bytes: 8 << 20,
-        l0_compaction_trigger: 4,
-        level_base_bytes: 64 << 20,
-        level_multiplier: 10,
-        sync_writes,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 64 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.block_bytes = 4096;
+        o.table_bytes = 8 << 20;
+        o.l0_compaction_trigger = 4;
+        o.level_base_bytes = 64 << 20;
+        o.level_multiplier = 10;
+        o.sync_writes = sync_writes;
+        o
     }
 }
 
@@ -1404,9 +1406,10 @@ fn failed_sync_then_same_boot_reopen_then_power_loss() {
             let mut rng = SimRng::new(seed ^ 0xF5_9A7E);
             let u = universe();
             let via_process = seed % 2 == 1;
-            let opts = || Options {
-                sync_writes: true,
-                ..options(seed)
+            let opts = || {
+                let mut o = options(seed);
+                o.sync_writes = true;
+                o
             };
             let fs = SimFs::new();
             let db = open_on(&fs, opts()).unwrap();

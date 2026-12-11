@@ -65,17 +65,18 @@ fn show(k: &[u8]) -> String {
 /// Tiny blocks and tables, so that flushes and compactions are frequent
 /// and every table has many index entries.
 fn opts(block_bytes: usize) -> Options {
-    Options {
-        memtable_bytes: 3000,
-        wal_segment_bytes: 8192,
-        block_bytes,
-        table_bytes: 6000,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 12_000,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: 64 << 10,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 3000;
+        o.wal_segment_bytes = 8192;
+        o.block_bytes = block_bytes;
+        o.table_bytes = 6000;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 12_000;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o.block_cache_bytes = 64 << 10;
+        o
     }
 }
 

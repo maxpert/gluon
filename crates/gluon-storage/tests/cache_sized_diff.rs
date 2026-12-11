@@ -46,17 +46,18 @@ fn config(seed: u64) -> (Mode, usize, u64) {
 }
 
 fn opts(block: usize, cache: u64) -> Options {
-    Options {
-        memtable_bytes: 48 << 10,
-        wal_segment_bytes: 64 << 10,
-        block_bytes: block,
-        table_bytes: 96 << 10,
-        l0_compaction_trigger: 3,
-        level_base_bytes: 256 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: cache,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 48 << 10;
+        o.wal_segment_bytes = 64 << 10;
+        o.block_bytes = block;
+        o.table_bytes = 96 << 10;
+        o.l0_compaction_trigger = 3;
+        o.level_base_bytes = 256 << 10;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o.block_cache_bytes = cache;
+        o
     }
 }
 

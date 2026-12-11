@@ -27,6 +27,7 @@ use gluon_bench::threaded::{
 use gluon_bench::workload::{
     Distribution, LoadOrder, Op, Workload, WorkloadSpec, generate, load_ops,
 };
+use gluon_storage::budget;
 use gluon_storage::db::Background;
 use gluon_storage::fs::StdFs;
 use gluon_storage::{Db, Options};
@@ -62,6 +63,11 @@ ENGINE (sizes take K/M/G suffixes):
   --gluon-background inline|threads  (threads) where Gluon flushes and compacts; RocksDB
                             always uses background threads
   --max-imms N (2)  --l0-stop-trigger N (12)   Gluon write-stall limits
+  --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
+                            memtable-bytes x (max-imms + 1) + block cache + background
+                            reserve + 16M of metadata, at least 256M); the meta line
+                            records it with rss_before_open, rss_after_open and
+                            peak_rss_bytes
   --warmup-pct P (10)       untimed warm-up before the timed pass: P% of --ops, drawn
                             from the same workload with its own seed (0 turns it off)
   --warmup-scan             warm up with one full user scan of the key space instead
@@ -312,6 +318,22 @@ struct EngineSel {
     rocks_jobs: Option<u64>,
     /// `--settle`: what to do after the load flush or before the warm-up.
     settle: Settle,
+    /// `--memory-budget`: Gluon's budget; `None` for [`default_budget`].
+    memory_budget: Option<u64>,
+}
+
+/// Gluon's memory budget when `--memory-budget` is not given (slice 028):
+/// the shares the options configure plus the minimums, so that any
+/// configuration opens: memtables `memtable_bytes × (max_imms + 1)`, the
+/// block cache, the background reserve, and the 16 MiB metadata floor; at
+/// least the 256 MiB minimum budget.
+fn default_budget(o: &Options) -> u64 {
+    let memtables = (o.memtable_bytes as u64).saturating_mul((o.max_imms as u64).saturating_add(1));
+    memtables
+        .saturating_add(o.block_cache_bytes)
+        .saturating_add(budget::background_reserve(o))
+        .saturating_add(budget::MIN_METADATA_BYTES)
+        .max(budget::MIN_MEMORY_BUDGET)
 }
 
 /// `--settle`: how a store is settled before it is measured.
@@ -361,6 +383,7 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         rocks_cache,
         rocks_default_readahead: a.take("rocks-default-readahead").is_some(),
         rocks_jobs: a.num("rocks-jobs")?,
+        memory_budget: a.num("memory-budget")?,
         settle: match a.take("settle").as_deref() {
             None | Some("none") => Settle::None,
             Some("levels") => Settle::Levels,
@@ -505,6 +528,7 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         return open_rocks(dir, opts, sel);
     }
     opts.block_cache_bytes = sel.block_cache;
+    opts.memory_budget = sel.memory_budget.unwrap_or_else(|| default_budget(&opts));
     let base = if sel.uncached {
         StdFs::uncached()
     } else {
@@ -577,6 +601,7 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         ("background_work", background_name(o.background).to_string()),
         ("max_imms", o.max_imms.to_string()),
         ("l0_stop_trigger", o.l0_stop_trigger.to_string()),
+        ("memory_budget", o.memory_budget.to_string()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))

@@ -35,20 +35,22 @@ fn dir() -> &'static Path {
 }
 
 fn opts(mode: Background) -> Options {
-    Options {
-        memtable_bytes: 4 << 10,
-        wal_segment_bytes: 3 << 10,
-        block_bytes: 256,
-        table_bytes: 4 << 10,
-        l0_compaction_trigger: 3,
-        level_base_bytes: 16 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: 0,
-        background: mode,
-        max_imms: 2,
-        l0_stop_trigger: 12,
-        ..Options::default()
+    {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = Options::default();
+        o.memtable_bytes = 4 << 10;
+        o.wal_segment_bytes = 3 << 10;
+        o.block_bytes = 256;
+        o.table_bytes = 4 << 10;
+        o.l0_compaction_trigger = 3;
+        o.level_base_bytes = 16 << 10;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o.block_cache_bytes = 0;
+        o.background = mode;
+        o.max_imms = 2;
+        o.l0_stop_trigger = 12;
+        o
     }
 }
 
@@ -213,9 +215,11 @@ fn guard_close_with_nothing_unsynced_does_not_sync() {
 fn guard_close_returns_the_worker_cause_before_the_sync_error() {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
-    let o = Options {
-        memtable_bytes: 2 << 10,
-        ..opts(Background::Threads)
+    let o = {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = opts(Background::Threads);
+        o.memtable_bytes = 2 << 10;
+        o
     };
     let db = Db::open(hook.clone(), dir(), o).unwrap();
     hook.set_hook(|ev| match ev {

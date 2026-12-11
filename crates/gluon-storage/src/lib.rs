@@ -7,6 +7,7 @@
 
 pub mod batch;
 mod block;
+pub mod budget;
 #[doc(hidden)]
 pub mod cache;
 mod coding;
@@ -24,6 +25,7 @@ pub mod manifest;
 #[doc(hidden)]
 pub mod memtable;
 mod table;
+pub mod table_cache;
 #[doc(hidden)]
 pub mod wal;
 

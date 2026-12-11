@@ -78,32 +78,36 @@ fn dir() -> &'static Path {
 }
 
 fn opts(mode: Background) -> Options {
-    Options {
-        memtable_bytes: 3 << 10,
-        wal_segment_bytes: 2 << 10,
-        block_bytes: 256,
-        table_bytes: 3 << 10,
-        l0_compaction_trigger: 3,
-        level_base_bytes: 12 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: 32 << 10,
-        background: mode,
-        max_imms: 2,
-        l0_stop_trigger: 12,
-        ..Options::default()
+    {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = Options::default();
+        o.memtable_bytes = 3 << 10;
+        o.wal_segment_bytes = 2 << 10;
+        o.block_bytes = 256;
+        o.table_bytes = 3 << 10;
+        o.l0_compaction_trigger = 3;
+        o.level_base_bytes = 12 << 10;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o.block_cache_bytes = 32 << 10;
+        o.background = mode;
+        o.max_imms = 2;
+        o.l0_stop_trigger = 12;
+        o
     }
 }
 
 /// Options under which nothing is triggered by size: flushes and
 /// compactions happen only when a test asks.
 fn quiet() -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        wal_segment_bytes: 1 << 20,
-        l0_compaction_trigger: 64,
-        level_base_bytes: 64 << 20,
-        ..opts(Background::Manual)
+    {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = opts(Background::Manual);
+        o.memtable_bytes = 1 << 20;
+        o.wal_segment_bytes = 1 << 20;
+        o.l0_compaction_trigger = 64;
+        o.level_base_bytes = 64 << 20;
+        o
     }
 }
 

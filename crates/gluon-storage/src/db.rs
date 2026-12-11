@@ -44,15 +44,16 @@
 //!   builds, compaction merges, table and directory syncs and file
 //!   deletions run outside it.
 //!
-//! **Lock order:** writer mutex, then state lock, then the snapshot list's
-//! lock (a leaf; nothing is taken under it). Background work never takes
-//! the writer mutex. In `Threads` and `Manual` modes no thread holds both
-//! the writer mutex and the state lock across I/O: the writer takes the
-//! state lock only to install the switched memtable or to record a WAL
-//! segment, after the WAL I/O. `Inline` mode is the exception by design:
-//! it runs flushes and compactions on the writer's thread with the writer
-//! mutex held (the pre-018 behaviour), so its manifest edits are written
-//! with both held.
+//! **Lock order:** `Core::manual` (held only by `Db::compact_all`, across
+//! the whole call), then the writer mutex, then the state lock, then the
+//! snapshot list's lock (a leaf; nothing is taken under it). Background
+//! work never takes `Core::manual` or the writer mutex. In `Threads` and
+//! `Manual` modes no thread holds both the writer mutex and the state lock
+//! across I/O: the writer takes the state lock only to install the
+//! switched memtable or to record a WAL segment, after the WAL I/O.
+//! `Inline` mode is the exception by design: it runs flushes and
+//! compactions on the writer's thread with the writer mutex held (the
+//! pre-018 behaviour), so its manifest edits are written with both held.
 //!
 //! **Background modes** ([`Background`]): `Inline` runs every flush and
 //! compaction a write triggers before the write; `Threads` runs them on two
@@ -109,7 +110,8 @@ use std::thread::{self, JoinHandle};
 
 use arc_swap::{ArcSwap, Guard};
 
-use crate::batch::{BatchIter, BatchOp, WriteBatch};
+use crate::batch::{BatchIter, WriteBatch};
+use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::BlockCache;
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
@@ -117,7 +119,7 @@ use crate::fs::{FileLock, Fs};
 use crate::iter::{self, Source};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
-use crate::memtable::Memtable;
+use crate::memtable::{self, Memtable};
 use crate::table::{self, SharedCache, Table, TableBuilder, TableOptions, table_path};
 use crate::wal::{self, WalWriter};
 
@@ -142,8 +144,11 @@ const LOST_NUMBER_LIMIT: u64 = u64::MAX / 2;
 /// down); this only guards against a hang if that reasoning were wrong.
 const MAX_COMPACTIONS_PER_CALL: usize = 1024;
 
-/// Engine options (m0-plan §P5).
+/// Engine options (m0-plan §P5). The struct is `#[non_exhaustive]` (slice
+/// 028, API-11): outside this crate, start from `Options::default()` and
+/// assign the fields to change.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Options {
     /// Flush the memtable once its approximate size reaches this.
     pub memtable_bytes: usize,
@@ -162,9 +167,16 @@ pub struct Options {
     /// Whether [`Db::put`] and [`Db::delete`] sync the WAL.
     pub sync_writes: bool,
     /// Largest encoded batch body ([`WriteBatch::encoded_len`]) a write
-    /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB, which
-    /// is also the default: one batch must not push a flushed table's index
-    /// block past its `u32` length.
+    /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB: one
+    /// batch must not push a flushed table's index block past its `u32`
+    /// length. Default 192 MiB, the default memtables share (slice 028).
+    ///
+    /// Slice 028: a batch is also refused (`InvalidArgument`) by its memtable
+    /// charge, not only by its encoded size: one whose charge (its keys,
+    /// values and 80 bytes a version) is above the memtables share plus the
+    /// metadata share's unused bytes at the time of the write. A batch
+    /// whose charge is above the memtables share alone waits until every
+    /// memtable is flushed and goes in alone.
     pub max_batch_bytes: usize,
     /// Capacity of the block cache shared by every table, in bytes
     /// (slice 012). Default 8 MiB; 0 disables the cache.
@@ -180,6 +192,18 @@ pub struct Options {
     /// `level0_stop_writes_trigger`). Default 12; at least 1. The effective
     /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
     pub l0_stop_trigger: usize,
+    /// The one memory budget every in-memory structure draws from, in
+    /// bytes (slice 028). Default and minimum 256 MiB. Open splits it into
+    /// the memtables share (`memtable_bytes × (max_imms + 1)`), the block
+    /// cache (`block_cache_bytes`), the background reserve
+    /// ([`crate::budget::background_reserve`]) and table metadata (the
+    /// rest, at least 16 MiB), and refuses options whose shares do not fit.
+    pub memory_budget: u64,
+    /// The most table files the table cache keeps open (slice 029, a
+    /// class 2 derived option). `None`, the default, derives it from the
+    /// process's `RLIMIT_NOFILE` soft limit: half of it, at least 64 and at
+    /// most 65,536. `Some(n)` overrides it.
+    pub max_open_files: Option<usize>,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -224,11 +248,13 @@ impl Default for Options {
             level_base_bytes: 256 << 20,
             level_multiplier: 10,
             sync_writes: false,
-            max_batch_bytes: MAX_BATCH_BYTES,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             block_cache_bytes: 8 << 20,
             background: Background::Inline,
             max_imms: 2,
             l0_stop_trigger: 12,
+            memory_budget: budget::MIN_MEMORY_BUDGET,
+            max_open_files: None,
         }
     }
 }
@@ -272,6 +298,13 @@ pub(crate) const MAX_TABLE_BYTES: u64 = 1 << 30;
 /// measures the ratio, so a format change that breaks it fails.
 pub(crate) const MAX_BATCH_BYTES: usize = 256 << 20;
 
+/// The default `max_batch_bytes`: `min(MAX_BATCH_BYTES, the default
+/// memtables share)`, 64 MiB × 3 = 192 MiB (slice 028 ruling). A 64 MiB
+/// value still fits.
+pub(crate) const DEFAULT_MAX_BATCH_BYTES: usize = 192 << 20;
+
+const _: () = assert!(DEFAULT_MAX_BATCH_BYTES <= MAX_BATCH_BYTES);
+
 /// Index bytes one batch byte can produce in a flushed table, at most. See
 /// [`MAX_BATCH_BYTES`].
 pub(crate) const INDEX_BYTES_PER_BATCH_BYTE: u64 = 7;
@@ -298,12 +331,14 @@ impl Options {
     ///   deepest level.
     /// - `max_imms` and `l0_stop_trigger` at least 1: with 0, a write would
     ///   wait for a stall that can never clear.
+    /// - `memory_budget` at least 256 MiB, and the shares within it (slice
+    ///   028, [`Limits::of`]); returns the shares.
     ///
     /// `wal_segment_bytes` has no limit: the WAL rolls before a write once
     /// the segment is at least that long, so any value works (0 rolls
     /// before every write). The size comparisons and the level targets
     /// saturate, so no value overflows.
-    fn check(&self) -> Result<()> {
+    fn check(&self) -> Result<Limits> {
         let bad = |m: String| Err(Error::InvalidArgument(m));
         if self.block_bytes > table::MAX_BLOCK_BYTES {
             return bad(format!(
@@ -345,13 +380,13 @@ impl Options {
         if self.l0_stop_trigger == 0 {
             return bad("l0_stop_trigger must be at least 1".into());
         }
-        Ok(())
+        Limits::of(self)
     }
 
     /// L0 table count at which writes stall: `l0_stop_trigger` raised to
     /// `l0_compaction_trigger` (slice 018 ruling), so that a stall always
     /// has a compaction to wait for.
-    fn l0_stop(&self) -> usize {
+    pub(crate) fn l0_stop(&self) -> usize {
         self.l0_stop_trigger.max(self.l0_compaction_trigger)
     }
 }
@@ -485,6 +520,11 @@ struct BgState {
     flushing: bool,
     /// A compaction step is running (one at a time).
     compacting: bool,
+    /// While a `Db::compact_all` runs: the level its next step compacts.
+    /// Any other compaction may start only if its output level is at most
+    /// this (`Core::begin_compaction`), so none removes a table from a
+    /// level the call has yet to compact.
+    manual_floor: Option<usize>,
     /// Memtables sealed so far this session.
     sealed: u64,
     /// Sealed memtables whose flush edit is synced and installed.
@@ -514,7 +554,8 @@ enum Want {
     /// (`Db::compact`).
     L0,
     /// Every table of this level and of the next, if this level is
-    /// non-empty (one step of `Db::compact_all`).
+    /// non-empty (one step of `Db::compact_all`, the only caller, so
+    /// `BgState::manual_floor` never declines it).
     Level(usize),
 }
 
@@ -605,6 +646,31 @@ impl Drop for ClaimGuard<'_> {
     }
 }
 
+/// Holds `BgState::manual_floor` set for one `Db::compact_all` call
+/// (`Core::compact_all`, step 0). Dropping it, on return or unwind, clears
+/// the floor and wakes the worker and every waiter (`Db::compact` waits for
+/// it). Never dropped with the state lock held.
+#[derive(Debug)]
+struct ManualFloor<'a> {
+    core: &'a Core,
+}
+
+impl ManualFloor<'_> {
+    /// Sets the floor to L0. `Core::manual` and the writer mutex held.
+    fn set(core: &Core) -> ManualFloor<'_> {
+        core.state().manual_floor = Some(0);
+        ManualFloor { core }
+    }
+}
+
+impl Drop for ManualFloor<'_> {
+    fn drop(&mut self) {
+        self.core.state().manual_floor = None;
+        self.core.work.notify_all();
+        self.core.progress.notify_all();
+    }
+}
+
 /// What the `Db` and its worker threads share.
 struct Core {
     fs: Arc<dyn Fs>,
@@ -612,6 +678,9 @@ struct Core {
     opts: Options,
     table_opts: TableOptions,
     writer: Mutex<Writer>,
+    /// Serialises `Db::compact_all` calls: one at a time owns
+    /// `BgState::manual_floor`. Taken before the writer mutex.
+    manual: Mutex<()>,
     /// The state lock: see [`BgState`] and the module docs.
     state: Mutex<BgState>,
     /// Signals the workers: a memtable was sealed, a flush or compaction
@@ -637,6 +706,8 @@ struct Core {
     /// The block cache every table shares (slice 012); `None` when
     /// `block_cache_bytes` is 0.
     cache: Option<SharedCache>,
+    /// The memory budget's shares and live counters (slice 028).
+    ledger: Arc<Ledger>,
     /// The store lock (slice 026), held until the last owner of the core
     /// (the `Db` or a worker thread) is gone. The last field, so that it is
     /// dropped after the WAL and manifest writers, whose drop may still
@@ -857,6 +928,142 @@ fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     Ok(())
 }
 
+/// Where a flush writes its table: what `write_l0` needs of the store,
+/// which open has before the `Core` exists (slice 028: recovery flushes
+/// through it too).
+struct TableOut<'a> {
+    fs: &'a Arc<dyn Fs>,
+    dir: &'a Path,
+    table_opts: TableOptions,
+    cache: &'a Option<SharedCache>,
+    ledger: &'a Arc<Ledger>,
+}
+
+/// Writes `imm` as table `n` in L0 order, keeping per user key every
+/// version above `oldest` and the newest at or below it (see
+/// `Core::build_l0`), syncs it and the directory, and opens it. The
+/// builder's buffers count against the background share, the open table
+/// against the metadata share.
+fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
+    let path = table_path(out.dir, n);
+    // The filter's hashes come from the memtable at the end (slice 028),
+    // not from a list kept while the table is written.
+    let mut b = TableBuilder::new(out.fs, &path, n, out.table_opts)?
+        .charged(out.ledger)
+        .without_hashes();
+    // Internal order: user keys ascending, each key's versions newest
+    // first, as the rule needs.
+    let mut rule = DropRule::new(oldest, false);
+    let mut prev: Option<Vec<u8>> = None;
+    for (key, seq, kind, value) in imm.iter() {
+        if prev.as_deref() != Some(key.as_slice()) {
+            rule.next_key();
+        }
+        if rule.keep(seq, kind) {
+            b.add(&key, seq, kind, &value)?;
+        }
+        prev = Some(key);
+    }
+    let meta = manifest_meta(b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?);
+    out.fs.sync_dir(out.dir)?;
+    let table = Table::open_cached(out.fs, &path, n, out.cache.clone(), Some(out.ledger))?;
+    Ok(Arc::new(TableHandle { meta, table }))
+}
+
+/// WAL replay at open (slice 028, DUR-7): the records stream in one
+/// segment at a time into one memtable, as before slice 028.
+///
+/// At the end of each segment, and of the tail (review F5), if the
+/// memtable puts the ledger past the budget (`Ledger::replay_over`: the
+/// memtables share plus the metadata share's unused bytes), the whole
+/// memtable is written as an L0 table at once, keeping the newest version
+/// of each key (no reader exists yet), and the floor moves to the
+/// successor segment (for the tail: the new segment open creates). The
+/// check counts the segment being read too (up to `wal_segment_bytes` of
+/// raw bytes), so even a log written under the same options can get there
+/// at its last segment ends: open then writes at most one extra L0 table,
+/// and nothing is lost. Beyond that, a log written with larger memtables,
+/// or read from a floor a damaged manifest put back, may. The table is synced with its directory entry; the manifest
+/// snapshot open writes next references it with the new floor, and only
+/// then are the segments below the floor deleted. A crash before the
+/// snapshot leaves an unreferenced table, which the next open moves to
+/// `lost/` (slice 026).
+///
+/// The bound is per segment: between two checks the replay holds the
+/// memtable plus one segment's records, and the segment's raw bytes while
+/// it reads them ([`Held`], charged to the memtables share). After open
+/// the memtables may stay over their share, within the budget, until the
+/// first flush: the first write seals the replayed memtable (an accepted
+/// limit of acceptance 2). The replay seals no memtable, so that write
+/// never waits for a flush queue slot.
+struct Replay<'a> {
+    out: TableOut<'a>,
+    cur: Memtable,
+    held: Held,
+    /// Tables the replay flushed, oldest first.
+    flushed: Vec<Arc<TableHandle>>,
+    /// The WAL floor: the manifest's, or the successor of the last segment
+    /// flushed.
+    floor: u64,
+    next_file: &'a mut u64,
+}
+
+/// The raw bytes of the segment the replay is reading, charged to the
+/// memtables share while it holds them (review F5); released on drop.
+struct Held {
+    ledger: Arc<Ledger>,
+    bytes: u64,
+}
+
+impl Held {
+    fn set(&mut self, bytes: u64) {
+        self.ledger.charge_memtable(bytes);
+        self.ledger.release_memtable(self.bytes);
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.ledger.release_memtable(self.bytes);
+    }
+}
+
+impl Replay<'_> {
+    fn event(&mut self, ev: wal::ReplayEvent<'_>) -> Result<()> {
+        match ev {
+            wal::ReplayEvent::Record(seq, body) => {
+                for (i, op) in BatchIter::new(body)?.enumerate() {
+                    let op = op?;
+                    self.cur.insert(op.key, seq + i as u64, op.kind, op.value);
+                }
+            }
+            wal::ReplayEvent::SegmentEnd { next, last_seq } => {
+                if self.flush_if_over(last_seq)? {
+                    self.floor = next;
+                }
+            }
+            wal::ReplayEvent::Held(bytes) => self.held.set(bytes),
+        }
+        Ok(())
+    }
+
+    /// Flushes the memtable, whose records all have seqs up to `last_seq`,
+    /// if it puts the ledger past the budget. Returns whether it did; the
+    /// caller moves the floor.
+    fn flush_if_over(&mut self, last_seq: Seq) -> Result<bool> {
+        if self.cur.is_empty() || !self.out.ledger.replay_over() {
+            return Ok(false);
+        }
+        let n = alloc_number(self.next_file)?;
+        self.flushed
+            .push(write_l0(&self.out, &self.cur, n, last_seq)?);
+        // Drops the flushed memtable, releasing its charge.
+        self.cur = Memtable::charged(Arc::clone(self.out.ledger));
+        Ok(true)
+    }
+}
+
 impl Db {
     /// Opens (or creates) the store in `dir`.
     ///
@@ -874,8 +1081,13 @@ impl Db {
     ///    (`MANIFEST-*`, `CURRENT.tmp`, `wal/*.log`, `wal/*.seal`) are
     ///    deleted and the directories synced.
     /// 3. Opens every table of the version, verifying its footer.
-    /// 4. Recovers the WAL from the manifest's `log_number` and replays it
-    ///    into a new memtable at the records' seqs.
+    /// 4. Recovers the WAL from the manifest's `log_number` and replays it,
+    ///    one segment at a time, into a new memtable at the records' seqs
+    ///    (slice 028). When, at a segment end, the memtable passes the
+    ///    memtables share plus the metadata share's unused bytes
+    ///    (`Ledger::replay_over`), it is flushed to an L0 table (synced,
+    ///    its directory entry synced) and the floor raised to the next
+    ///    segment; the snapshot of step 8 records both.
     /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.
     /// 6. Seals the WAL tail as recovery read it.
     /// 7. Creates WAL segment N continuing the tail.
@@ -900,7 +1112,8 @@ impl Db {
     /// of the old store. Nothing in `lost/` is ever deleted, changed or
     /// opened, and a plain `<dir>/lost+found` is never read or touched.
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
-        opts.check()?;
+        let limits = opts.check()?;
+        let ledger = Arc::new(Ledger::new(limits));
         let dir = dir.to_path_buf();
         let wal_dir = dir.join(WAL_DIR);
 
@@ -993,7 +1206,7 @@ impl Db {
             let mut level = Vec::with_capacity(metas.len());
             for m in metas {
                 let path = table_path(&dir, m.number);
-                let table = Table::open_cached(&fs, &path, m.number, cache.clone())
+                let table = Table::open_cached(&fs, &path, m.number, cache.clone(), Some(&ledger))
                     .map_err(|e| missing_is_corruption(e, &path))?;
                 level.push(Arc::new(TableHandle {
                     meta: m.clone(),
@@ -1003,49 +1216,23 @@ impl Db {
             version.levels.push(level);
         }
 
-        // 4. The WAL from the floor, replayed.
+        // 4. The WAL chain from the floor (headers only), and next_file:
+        //    above every number recorded, referenced or present (slice 004
+        //    ruling on decision 5), before the replay, which may flush.
         let floor = state.log_number;
-        let rec = wal::recover(&fs, &dir, floor)?;
-        if rec.tail.is_none() && floor > 0 {
+        let mut chain = wal::find_chain(&fs, &dir, floor)?;
+        if chain.tail().is_none() && floor > 0 {
             return Err(Error::corruption(format!(
                 "WAL floor segment {floor} is missing"
             )));
         }
-        let mem = Memtable::new();
-        for (seq, body) in &rec.records {
-            for (i, op) in BatchIter::new(body)?.enumerate() {
-                let op = op?;
-                mem.insert(op.key, seq + i as u64, op.kind, op.value);
-            }
-        }
-
-        // 5. The seq counter. A WAL tail continues from the manifest's
-        //    last_seq at least (a flush records LastSeq(s) only after the
-        //    segment starting at s + 1 exists), so the new segment below
-        //    can continue it.
-        if rec.tail.is_some() && rec.max_seq < state.last_seq {
-            return Err(Error::corruption(format!(
-                "WAL ends at seq {}, below the manifest's last seq {}",
-                rec.max_seq, state.last_seq
-            )));
-        }
-        let last_seq = state.last_seq.max(rec.max_seq);
-        if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
-            return Err(Error::corruption(format!(
-                "table {} holds seq {}, above the last seq {last_seq}",
-                t.number, t.max_seq
-            )));
-        }
-
-        // next_file: above every number recorded, referenced or present
-        // (slice 004 ruling on decision 5).
         let referenced = state
             .levels
             .iter()
             .flatten()
             .map(|t| t.number)
-            .chain(rec.chain.iter().copied())
-            .chain(rec.garbage.iter().copied())
+            .chain(chain.chain.iter().copied())
+            .chain(chain.garbage.iter().copied())
             .chain(present_max)
             .max();
         let mut next_file = state.next_file.max(1);
@@ -1056,8 +1243,71 @@ impl Db {
             next_file = next_file.max(above);
         }
 
+        //    The replay streams, one segment at a time, into one memtable,
+        //    flushed whole when past the budget (see `Replay`).
+        let mut replay = Replay {
+            out: TableOut {
+                fs: &fs,
+                dir: &dir,
+                table_opts: TableOptions {
+                    block_bytes: opts.block_bytes,
+                    ..TableOptions::default()
+                },
+                cache: &cache,
+                ledger: &ledger,
+            },
+            cur: Memtable::charged(Arc::clone(&ledger)),
+            held: Held {
+                ledger: Arc::clone(&ledger),
+                bytes: 0,
+            },
+            flushed: Vec::new(),
+            floor,
+            next_file: &mut next_file,
+        };
+        let end = chain.replay(|ev| replay.event(ev))?;
+
+        // 5. The seq counter. A WAL tail continues from the manifest's
+        //    last_seq at least (a flush records LastSeq(s) only after the
+        //    segment starting at s + 1 exists), so the new segment below
+        //    can continue it.
+        if end.tail.is_some() && end.max_seq < state.last_seq {
+            return Err(Error::corruption(format!(
+                "WAL ends at seq {}, below the manifest's last seq {}",
+                end.max_seq, state.last_seq
+            )));
+        }
+        let last_seq = state.last_seq.max(end.max_seq);
+        if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
+            return Err(Error::corruption(format!(
+                "table {} holds seq {}, above the last seq {last_seq}",
+                t.number, t.max_seq
+            )));
+        }
+
+        //    The budget at the tail's end too (review F5): a tail flushed
+        //    here moves the floor to segment N of step 7, so that the
+        //    snapshot of step 8 drops the whole old log.
+        let tail_flushed = replay.flush_if_over(last_seq)?;
+        let Replay {
+            cur: mem,
+            held,
+            flushed,
+            mut floor,
+            ..
+        } = replay;
+        drop(held);
+        if !flushed.is_empty() {
+            if version.levels.is_empty() {
+                version.levels.push(Vec::new());
+            }
+            for h in flushed {
+                version.levels[0].insert(0, h);
+            }
+        }
+
         // 6. Seal the tail exactly as recovery read it (decision 16).
-        let (prev, prev_end) = match rec.tail {
+        let (prev, prev_end) = match end.tail {
             Some(tail) => (tail.0, wal::seal_recovered(&fs, &dir, tail)?),
             None => (0, 0),
         };
@@ -1065,14 +1315,19 @@ impl Db {
         // 7. A new segment continuing the tail.
         let n = alloc_number(&mut next_file)?;
         let wal = WalWriter::create(&fs, &dir, n, prev, prev_end, last_seq + 1)?;
+        if tail_flushed {
+            floor = n;
+        }
 
         // Provably dead tables (slice 026 rule (a)): a RemoveTable edit of the
         // recovered manifest names them. Deleted, and the directory synced,
         // before step 8 replaces that manifest with a snapshot that no longer
         // names them: an open that dies here leaves the proof in place, and
         // the next open deletes them instead of moving them to lost/ (review 1,
-        // F2). Rule (b), a table this open rebuilt, never applies: open
-        // builds no table.
+        // F2). Rule (b), a table this open rebuilt, never applies: the only
+        // tables open builds are the replay's flushes (slice 028), which are
+        // in the version. A flush of an earlier open that died before its
+        // manifest is unreferenced and goes to lost/ in step 9.
         let live_tables: BTreeSet<u64> = version
             .levels
             .iter()
@@ -1094,7 +1349,8 @@ impl Db {
         }
 
         // 8. A new manifest. The replayed data is still only in the WAL, so
-        //    log_number stays the recovered floor.
+        //    log_number stays the recovered floor, raised only past the
+        //    segments the replay flushed to the tables in this snapshot.
         let m = alloc_number(&mut next_file)?;
         let snapshot = VersionState {
             levels: version.metas(),
@@ -1107,8 +1363,14 @@ impl Db {
         // 9. Garbage, now that the new manifest is installed. The provably
         //    dead tables are gone already; every other unreferenced table,
         //    below next_file or not, is kept in lost/
-        //    (decision Q5).
-        let mut wal_segments = rec.chain.clone();
+        //    (decision Q5). WAL segments below the floor were flushed by
+        //    the replay (slice 028).
+        let mut wal_segments: Vec<u64> = chain
+            .chain
+            .iter()
+            .copied()
+            .filter(|&s| s >= floor)
+            .collect();
         wal_segments.push(n);
         let mut removed_top = false;
         let mut strays = Vec::new();
@@ -1170,6 +1432,7 @@ impl Db {
                 last_seq,
                 unsynced: false,
             }),
+            manual: Mutex::new(()),
             state: Mutex::new(BgState {
                 manifest,
                 pending: VecDeque::new(),
@@ -1177,6 +1440,7 @@ impl Db {
                 compact_pointers: Vec::new(),
                 flushing: false,
                 compacting: false,
+                manual_floor: None,
                 sealed: 0,
                 flushed: 0,
                 shutdown: false,
@@ -1190,6 +1454,7 @@ impl Db {
             poisoned: AtomicBool::new(false),
             snapshots: Arc::new(Snapshots::default()),
             cache,
+            ledger,
             _lock: store_lock,
         });
         let mut db = Db {
@@ -1242,15 +1507,24 @@ impl Db {
     /// Commits `batch` atomically and returns the seq of its last op. `Ok`
     /// means durable iff `sync`.
     ///
-    /// An empty batch, a batch over `Options::max_batch_bytes`, a key or
-    /// value over its limit, or a seq above `MAX_SEQ` is `InvalidArgument`
-    /// and changes nothing.
+    /// An empty batch, a batch over `Options::max_batch_bytes`, a batch
+    /// whose memtable charge is above the memtables share plus the metadata
+    /// share's unused bytes, a key or value over its limit, or a seq above
+    /// `MAX_SEQ` is `InvalidArgument` and changes nothing.
     ///
     /// In `Threads` and `Manual` modes the write first waits while L0 holds
     /// the effective `l0_stop_trigger` tables, and, if it must seal the
     /// memtable, while `max_imms` sealed memtables await their flush. In
     /// `Manual` mode only another thread's [`Db::run_background_once`] can
     /// end such a wait.
+    ///
+    /// The memtables share (slice 028): a write whose memtable charge
+    /// would take the live memtable bytes (active and sealed memtables,
+    /// each counted until dropped) past `memtable_bytes × (max_imms + 1)`
+    /// seals the memtable. `Inline` then flushes at once; `Threads` waits
+    /// until the flushes bring the bytes back within the share. `Manual`
+    /// does not wait on bytes, only on the sealed count above. A batch
+    /// larger than the share goes in once no memtable bytes are live.
     pub fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
         self.core.write(batch, sync)
     }
@@ -1322,15 +1596,26 @@ impl Db {
     ///
     /// In `Inline` and `Manual` modes no write runs meanwhile (the writer
     /// mutex is held, as in [`Db::compact`]). In `Threads` mode writes and
-    /// flushes go on, and each step claims the compaction slot, so a
-    /// background compaction may run between two steps but never beside
-    /// one. Two consequences, as in RocksDB:
+    /// flushes go on, and each step claims the compaction slot, so no
+    /// other compaction runs beside a step. Between two steps another
+    /// compaction may start only if it writes no deeper than the level the
+    /// next step compacts: none may take a table from a level the call has
+    /// yet to reach, or that level could be empty when the call gets there,
+    /// its step skipped, and the level below it never rewritten by a full
+    /// merge. So no background compaction starts between the call's
+    /// memtable switch and its first step, and later ones move only data
+    /// flushed after the call started (L0 into L1 once the first step is
+    /// done, and so on). [`Db::compact`] waits for the call to end;
+    /// [`Db::run_background_once`] skips what it holds back; calls to
+    /// `compact_all` run one at a time. The consequences, as in RocksDB:
     ///
     /// - L0 tables flushed after the call started may remain in L0 (or be
-    ///   moved by the first step if they exist when it begins).
-    /// - A background compaction running between two steps may have moved
-    ///   tables already, and writes during the call can push D over its
-    ///   target afterwards, in which case the worker moves tables on.
+    ///   moved by the first step if they exist when it begins), or be moved
+    ///   by background compactions into the levels the steps have passed.
+    /// - Writes during the call can push D over its target afterwards, in
+    ///   which case the worker moves tables on.
+    /// - A writer stalled on L0's stop trigger before the first step waits
+    ///   for that step.
     ///
     /// A failed step poisons the store, as any compaction does.
     pub fn compact_all(&self) -> Result<()> {
@@ -1339,8 +1624,9 @@ impl Db {
 
     /// Runs one pending flush or compaction step on the caller's thread:
     /// the oldest sealed memtable's flush if there is one, else a triggered
-    /// compaction. Returns whether there was one. A failed step poisons the
-    /// store and returns its error; on a poisoned store this is
+    /// compaction. Returns whether there was one; a compaction that a
+    /// running [`Db::compact_all`] holds back counts as none. A failed step
+    /// poisons the store and returns its error; on a poisoned store this is
     /// `Poisoned`. For `Background::Manual`; harmless in the other modes.
     pub fn run_background_once(&self) -> Result<bool> {
         self.core.run_background_once()
@@ -1426,6 +1712,47 @@ impl Db {
     /// Read-only; takes each cache shard's read lock in turn.
     pub fn cache_entries(&self) -> u64 {
         self.core.cache.as_ref().map_or(0, |c| c.entries())
+    }
+
+    /// Live memory per share of the memory budget, and each share's limit
+    /// (slice 028). Reads atomics only; takes no lock but the block
+    /// cache's (none: its usage is an atomic per shard).
+    ///
+    /// - memtables: every memtable's charge, from its first insert until
+    ///   it is dropped (a flushed one a reader still holds included);
+    /// - block cache: [`Db::cache_usage`];
+    /// - background: the buffers of the table builders running now;
+    /// - metadata: every open table's [`metadata
+    ///   bytes`](crate::testing::Table::metadata_bytes), until the table is
+    ///   dropped (a removed one a reader still holds included). Over its
+    ///   share it sets `over` and nothing else (slice 029 adds paging).
+    pub fn memory_usage(&self) -> MemoryUsage {
+        let l = &self.core.ledger;
+        let (memtables, background, metadata) = l.live();
+        let share = |limit, live| Share { limit, live };
+        MemoryUsage {
+            budget: l.limits.budget,
+            memtables: share(l.limits.memtables, memtables),
+            block_cache: share(l.limits.block_cache, self.cache_usage()),
+            background: share(l.limits.background, background),
+            metadata: share(l.limits.metadata, metadata),
+            over: metadata > l.limits.metadata,
+        }
+    }
+
+    /// The table cache's counters (slice 029), for tests and measurement.
+    #[doc(hidden)]
+    pub fn table_cache_stats(&self) -> crate::table_cache::TableCacheStats {
+        todo!("slice 029: Db::table_cache_stats")
+    }
+
+    /// Gets every table the current version names through the table cache
+    /// (slice 029): a table not open is opened, a pinned one is used as it
+    /// is. Returns how many tables the version names. A table that can be
+    /// neither opened nor found pinned is an error. For tests.
+    #[doc(hidden)]
+    pub fn check_table_cache(&self) -> Result<u64> {
+        todo!("slice 029: Db::check_table_cache")
     }
 
     /// The newest visible value of `key`.
@@ -1610,6 +1937,7 @@ impl Core {
         drop(st);
         self.work.notify_all();
         self.progress.notify_all();
+        self.ledger.wake();
     }
 
     /// Poisons the store on any error. Callers check their arguments
@@ -1730,7 +2058,29 @@ impl Core {
         if batch.is_empty() {
             return Err(Error::InvalidArgument("empty write batch".into()));
         }
-        let ops: Vec<BatchOp<'_>> = BatchIter::new(batch.body())?.collect::<Result<_>>()?;
+        // What the memtable will charge the batch (slice 028), decoded in a
+        // pass that holds nothing: the ops are decoded again to insert.
+        let mut charge = 0u64;
+        for op in BatchIter::new(batch.body())? {
+            let op = op?;
+            let value = if op.kind == Kind::Value {
+                op.value.len()
+            } else {
+                0
+            };
+            charge = charge.saturating_add(memtable::entry_charge(op.key.len(), value) as u64);
+        }
+        // A batch may borrow the metadata share's unused bytes, as a
+        // replay does, but no more (review round 2, L3): the memtables
+        // alone would then pass the budget.
+        let most = self.ledger.memtables_headroom();
+        if charge > most {
+            return Err(Error::InvalidArgument(format!(
+                "a batch whose memtable charge is {charge} B, above {most} B: the memtables \
+                 share {} B plus the metadata share's unused bytes",
+                self.ledger.limits.memtables
+            )));
+        }
 
         let mut w = self.writer();
         self.check()?;
@@ -1746,12 +2096,15 @@ impl Core {
             })?;
 
         // Make room first, so that a failed flush or seal leaves the write
-        // unapplied.
+        // unapplied. Room is a memtable below `memtable_bytes` and, slice
+        // 028, room for the batch's charge in the memtables share, whose
+        // live bytes count every memtable until it is dropped.
         let inline = self.opts.background == Background::Inline;
         if !inline {
             self.wait_for_l0()?;
         }
-        if self.current().mem.approximate_bytes() >= self.opts.memtable_bytes {
+        let full = self.current().mem.approximate_bytes() >= self.opts.memtable_bytes;
+        if full || self.ledger.memtables_over(charge) {
             if inline {
                 // The pre-018 path: flush and compact before the write,
                 // with the writer mutex held.
@@ -1760,8 +2113,20 @@ impl Core {
                 self.flush_until(target, true)?;
                 self.compact_sync(false)?;
             } else {
+                // Sealing hands the memtable to a flush, which is what
+                // frees memtable bytes.
                 self.seal(&mut w, true)?;
             }
+        }
+        // Inline and Threads wait until the batch fits the share (Inline:
+        // only for readers still holding a flushed memtable). Manual keeps
+        // its stall semantics: it stalls on sealed memtables (`seal` above
+        // waits for a slot) and L0, never on bytes, since only another
+        // thread's `run_background_once` could free them; its live bytes
+        // stay within `max_imms + 1` memtables, each sealed once full or
+        // once the share was over.
+        if self.opts.background != Background::Manual {
+            self.wait_for_memtables(charge)?;
         }
         if w.wal.len() >= self.opts.wal_segment_bytes {
             let r = alloc_shared(&self.next_file);
@@ -1791,7 +2156,12 @@ impl Core {
         // that loads an older `visible` filters these seqs out, so the batch
         // appears all at once.
         let mem = Arc::clone(&self.current().mem);
-        for (i, op) in ops.iter().enumerate() {
+        // The same bytes decoded without error above; a failure here would
+        // leave the WAL ahead of the memtable, so it poisons the store.
+        let decoded = BatchIter::new(batch.body());
+        let decoded = self.guard(decoded)?;
+        for (i, op) in decoded.enumerate() {
+            let op = self.guard(op)?;
             mem.insert(op.key, first + i as u64, op.kind, op.value);
         }
         w.last_seq = last;
@@ -1814,6 +2184,21 @@ impl Core {
             st = wait(&self.progress, st);
         }
         drop(st);
+        self.check()
+    }
+
+    /// Waits while `bytes` more would take the memtables over their share
+    /// (slice 028). Writer mutex held, so later writers queue behind this
+    /// one. What frees the bytes is a memtable's drop: a flush (on the
+    /// flush worker, or another thread's `run_background_once` in `Manual`
+    /// mode, as for `max_imms`; `Inline` mode flushed everything already)
+    /// or a reader unpinning a flushed memtable. Each drop wakes this.
+    fn wait_for_memtables(&self, bytes: u64) -> Result<()> {
+        if !self.ledger.memtables_over(bytes) {
+            return Ok(());
+        }
+        self.ledger
+            .wait_for_memtables(bytes, || self.is_poisoned())?;
         self.check()
     }
 
@@ -1863,7 +2248,7 @@ impl Core {
         let mut st = self.state();
         st.wal_segments.push(r);
         self.install(&mut st, |cur| SuperVersion {
-            mem: Arc::new(Memtable::new()),
+            mem: Arc::new(Memtable::charged(Arc::clone(&self.ledger))),
             imms: std::iter::once(Arc::clone(&mem))
                 .chain(cur.imms.iter().cloned())
                 .collect(),
@@ -2045,25 +2430,14 @@ impl Core {
     fn build_l0(&self, imm: &Memtable) -> Result<Arc<TableHandle>> {
         let oldest = self.compaction_oldest();
         let n = alloc_shared(&self.next_file)?;
-        let path = table_path(&self.dir, n);
-        let mut b = TableBuilder::new(&self.fs, &path, n, self.table_opts)?;
-        // Internal order: user keys ascending, each key's versions newest
-        // first, as the rule needs.
-        let mut rule = DropRule::new(oldest, false);
-        let mut prev: Option<Vec<u8>> = None;
-        for (key, seq, kind, value) in imm.iter() {
-            if prev.as_deref() != Some(key.as_slice()) {
-                rule.next_key();
-            }
-            if rule.keep(seq, kind) {
-                b.add(&key, seq, kind, &value)?;
-            }
-            prev = Some(key);
-        }
-        let meta = manifest_meta(b.finish()?);
-        self.fs.sync_dir(&self.dir)?;
-        let table = Table::open_cached(&self.fs, &path, n, self.cache.clone())?;
-        Ok(Arc::new(TableHandle { meta, table }))
+        let out = TableOut {
+            fs: &self.fs,
+            dir: &self.dir,
+            table_opts: self.table_opts,
+            cache: &self.cache,
+            ledger: &self.ledger,
+        };
+        write_l0(&out, imm, n, oldest)
     }
 
     /// Releases a step's claim, poisons on failure (keeping `error` for
@@ -2086,6 +2460,9 @@ impl Core {
         drop(st);
         self.work.notify_all();
         self.progress.notify_all();
+        if failed {
+            self.ledger.wake();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2101,21 +2478,35 @@ impl Core {
 
     /// The full compaction (see [`Db::compact_all`]).
     ///
+    /// 0. Take `Core::manual` (one call at a time), then the writer mutex,
+    ///    then set the floor (`BgState::manual_floor`) to L0: from here no
+    ///    other compaction starts that takes a table from a level the steps
+    ///    have yet to reach. The floor is set only with the writer mutex
+    ///    held: a writer stalled on L0 holds it while it waits for a
+    ///    compaction, and a floor set before would hold that compaction
+    ///    back while this call waits for the writer.
     /// 1. Flush every memtable, as `flush` does, but without running the
     ///    triggered compactions that `flush` runs in `Inline` and `Manual`
     ///    modes: the steps below compact everything anyway, and a no-op
     ///    call must write nothing.
     /// 2. Once no compaction runs, D starts as the deepest non-empty level
     ///    (L1 if only L0 holds tables); none means an empty store: done.
-    /// 3. For L = 0, 1, ..., claim the compaction slot (waiting for a
-    ///    running step), pick every table of L and of L+1 from the version
-    ///    current then, and run it through `compaction_body`: the same
-    ///    durability ordering, `oldest` and `bottom` as every compaction.
-    ///    An empty L is skipped.
+    /// 3. For L = 0, 1, ..., raise the floor to L, claim the compaction
+    ///    slot (waiting for a running step), pick every table of L and of
+    ///    L+1 from the version current then, and run it through
+    ///    `compaction_body`: the same durability ordering, `oldest` and
+    ///    `bottom` as every compaction. An empty L is skipped. With the
+    ///    floor, an L the steps reach is empty only if it was empty when
+    ///    the steps began and so was every level above it: the first
+    ///    non-empty level's step writes its outputs into the next level
+    ///    (never none: `bottom` is false while D lies below), and nothing
+    ///    else removes a table at or below the floor. So the step into D
+    ///    runs, with `bottom`, over every table of D, unless no level above
+    ///    D held a table (the no-op case).
     /// 4. When L reaches D, D is extended by one, and step 3 runs for L = D,
     ///    if D is not the deepest level and either the bytes of D and below
-    ///    exceed `level_target(D)` or a level below D holds a table (a
-    ///    background compaction between two steps moved one there).
+    ///    exceed `level_target(D)` or a level below D holds a table (which
+    ///    the floor rules out while the call runs; kept as a guard).
     ///    Otherwise done.
     ///
     /// D is decided from the merged bytes in step 4, not from the bytes of
@@ -2125,13 +2516,17 @@ impl Core {
     /// choice of the same D would run. A store already in one level within
     /// its target runs no step and writes nothing.
     ///
-    /// Lock order as `flush` and `compact`: the writer mutex (held
-    /// throughout in `Inline` and `Manual` modes, only for the seal in
-    /// `Threads`), then the state lock, never across a merge.
+    /// Lock order: `Core::manual`, then as `flush` and `compact`: the
+    /// writer mutex (held throughout in `Inline` and `Manual` modes, only
+    /// for the seal in `Threads`), then the state lock, never across a
+    /// merge. The floor is cleared on every exit, an unwind included, and
+    /// in `Inline` and `Manual` modes before the writer mutex is released.
     fn compact_all(&self) -> Result<()> {
         let threads = self.opts.background == Background::Threads;
+        let _one = lock(&self.manual);
         let mut w = self.writer();
         self.check()?;
+        let floor = ManualFloor::set(self);
         self.seal(&mut w, threads)?;
         let target = self.state().sealed;
         let _w = if threads {
@@ -2140,12 +2535,19 @@ impl Core {
         } else {
             Some(w)
         };
+        // Declared after `_w`, so dropped (the floor cleared) before it.
+        let _floor = floor;
         self.flush_until(target, !threads)?;
 
         let mut deepest: Option<usize> = None;
         let mut level = 0;
         loop {
             let mut st = self.state();
+            if st.manual_floor != Some(level) {
+                st.manual_floor = Some(level);
+                // The worker may have declined a pick the new floor allows.
+                self.work.notify_all();
+            }
             while st.compacting {
                 self.check()?;
                 st = wait(&self.progress, st);
@@ -2195,12 +2597,17 @@ impl Core {
 
     /// Runs compaction steps on the caller's thread until no trigger fires,
     /// the first one L0 into L1 if `l0_first` and L0 holds a table. Waits
-    /// for a step another thread is running rather than run beside it.
+    /// for a step another thread is running rather than run beside it, and
+    /// for a running `compact_all` to end (`BgState::manual_floor`): its
+    /// floor would decline these picks. Only `Db::compact` in `Threads`
+    /// mode can find one running: every other caller holds the writer
+    /// mutex, which `compact_all` holds while its floor is set in `Inline`
+    /// and `Manual` modes.
     fn compact_sync(&self, l0_first: bool) -> Result<()> {
         let mut st = self.state();
         let mut l0 = l0_first;
         for _ in 0..MAX_COMPACTIONS_PER_CALL {
-            while st.compacting {
+            while st.compacting || st.manual_floor.is_some() {
                 self.check()?;
                 st = wait(&self.progress, st);
             }
@@ -2222,6 +2629,18 @@ impl Core {
 
     /// Claims a compaction, if none is running and one is due (see
     /// [`Want`]). State lock held.
+    ///
+    /// While a `compact_all` runs, a pick other than its own step is
+    /// declined if its output level is deeper than `BgState::manual_floor`,
+    /// the level the call compacts next: its upper inputs would come from
+    /// that level or a deeper one, and could empty a level before the call
+    /// reaches it. The call would then skip that level's step, and the
+    /// level below would not get the full merge (`bottom`, every table)
+    /// the call promises. A pick whose output is at most the floor takes
+    /// its upper inputs from levels the steps have passed, which hold only
+    /// data flushed after the call started, and removes a table of the
+    /// floor's level only to add its outputs there; while the floor is
+    /// above D, `bottom` is false for it, so those outputs are never none.
     fn begin_compaction(&self, st: &mut BgState, want: Want) -> Option<CompactionJob> {
         if st.compacting || self.is_poisoned() {
             return None;
@@ -2238,6 +2657,11 @@ impl Core {
                 &st.compact_pointers,
             ),
         }?;
+        if !matches!(want, Want::Level(_))
+            && st.manual_floor.is_some_and(|f| pick.output_level() > f)
+        {
+            return None;
+        }
         let bottom = version.is_bottom(pick.output_level());
         st.compacting = true;
         Some(CompactionJob { pick, bottom })
@@ -2314,6 +2738,7 @@ impl Core {
             table_bytes: self.opts.table_bytes,
             oldest: self.compaction_oldest(),
             bottom: job.bottom,
+            ledger: &self.ledger,
         };
 
         // Outputs synced, then their directory entries.
@@ -2324,7 +2749,13 @@ impl Core {
         let mut handles = Vec::with_capacity(outputs.len());
         for m in outputs {
             let path = table_path(&self.dir, m.number);
-            let table = Table::open_cached(&self.fs, &path, m.number, self.cache.clone())?;
+            let table = Table::open_cached(
+                &self.fs,
+                &path,
+                m.number,
+                self.cache.clone(),
+                Some(&self.ledger),
+            )?;
             handles.push(Arc::new(TableHandle {
                 meta: manifest_meta(m),
                 table,
@@ -2905,6 +3336,8 @@ mod tests {
             let opts = Options {
                 memtable_bytes: 1 << 30,
                 block_bytes: 0,
+                // Slice 028: room for three 1 GiB memtables.
+                memory_budget: 1 << 40,
                 ..small()
             };
             let db = open(&fs, opts).unwrap();
@@ -3017,5 +3450,225 @@ mod tests {
                 (b"z".to_vec(), 9, Kind::Value)
             ]
         );
+    }
+
+    /// Slice 028: a flush builds its filter from the memtable's key hashes
+    /// at the end (`write_l0`, `Memtable::for_each_key_hash`) instead of a
+    /// list kept while writing. The table's bytes must be exactly those of
+    /// a builder that keeps the list: same entries, same filter. Several
+    /// versions per key, tombstones, and a drop rule that drops some.
+    #[test]
+    fn a_flush_writes_the_bytes_of_a_builder_that_keeps_its_hashes() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let mem = Memtable::charged(Arc::clone(&ledger));
+        let mut seq = 0;
+        for round in 0..5u64 {
+            for i in 0..3000u64 {
+                if (i + round) % 3 != 0 {
+                    continue;
+                }
+                seq += 1;
+                let k = format!("key{:06}", i * 7919 % 3001).into_bytes();
+                if (i + round) % 11 == 0 {
+                    mem.insert(&k, seq, Kind::Tombstone, b"");
+                } else {
+                    mem.insert(&k, seq, Kind::Value, format!("v{seq}").as_bytes());
+                }
+            }
+        }
+        let opts = TableOptions {
+            block_bytes: 512,
+            ..TableOptions::default()
+        };
+        for oldest in [0, seq / 2, seq] {
+            let (a, b) = (Path::new("/a"), Path::new("/b"));
+            fs.create_dir_all(a).unwrap();
+            fs.create_dir_all(b).unwrap();
+            let out = TableOut {
+                fs: &fs,
+                dir: a,
+                table_opts: opts,
+                cache: &None,
+                ledger: &ledger,
+            };
+            let n = 7 + oldest;
+            let handle = write_l0(&out, &mem, n, oldest).unwrap();
+            let mut builder = TableBuilder::new(&fs, &table_path(b, n), n, opts).unwrap();
+            let mut rule = DropRule::new(oldest, false);
+            let mut prev: Option<Vec<u8>> = None;
+            for (key, seq, kind, value) in mem.iter() {
+                if prev.as_deref() != Some(key.as_slice()) {
+                    rule.next_key();
+                }
+                if rule.keep(seq, kind) {
+                    builder.add(&key, seq, kind, &value).unwrap();
+                }
+                prev = Some(key);
+            }
+            let meta = builder.finish().unwrap();
+            assert_eq!(manifest_meta(meta), handle.meta, "oldest {oldest}");
+            assert_eq!(
+                fs.read_all(&table_path(a, n)).unwrap(),
+                fs.read_all(&table_path(b, n)).unwrap(),
+                "oldest {oldest}: the flushed table's bytes"
+            );
+            // Charged while it lives, released when it goes.
+            let charged = ledger.live().2;
+            assert_eq!(charged, handle.table.metadata_bytes() as u64);
+            drop(handle);
+            assert_eq!(ledger.live(), (mem.approximate_bytes() as u64, 0, 0));
+        }
+    }
+
+    /// Slice 028: the memtables share's live bytes count a memtable from
+    /// its first insert until it is dropped, and a writer waiting for room
+    /// wakes when one is dropped.
+    #[test]
+    fn a_memtable_counts_until_dropped_and_its_drop_wakes_a_waiter() {
+        let o = Options {
+            memtable_bytes: 1 << 20,
+            ..Options::default()
+        };
+        let ledger = Arc::new(Ledger::new(Limits::of(&o).unwrap()));
+        let share = ledger.limits.memtables;
+        let m = Memtable::charged(Arc::clone(&ledger));
+        m.insert(b"k", 1, Kind::Value, &vec![0u8; (share / 2) as usize]);
+        let live = ledger.memtables();
+        assert_eq!(live, m.approximate_bytes() as u64);
+        assert!(!ledger.memtables_over(share - live));
+        assert!(ledger.memtables_over(share - live + 1));
+        let waiter = {
+            let ledger = Arc::clone(&ledger);
+            thread::spawn(move || ledger.wait_for_memtables(share, || false))
+        };
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must wait while the memtable lives"
+        );
+        drop(m);
+        waiter.join().unwrap().unwrap();
+        assert_eq!(ledger.memtables(), 0);
+        // With no memtable bytes live, even a write over the whole share
+        // goes in (alone).
+        assert!(!ledger.memtables_over(share * 2));
+    }
+
+    /// Review round 2, L2: while the replay holds a segment's raw bytes,
+    /// they count in the memtables share (`Held`), so that the segment-end
+    /// check sees them; they are released once the segment is let go, and
+    /// whatever is held is released if the replay is dropped.
+    #[test]
+    fn replay_charges_the_segment_it_holds_to_the_memtables() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = Path::new("/db");
+        let o = Options {
+            wal_segment_bytes: 4 << 10,
+            background: Background::Manual,
+            ..Options::default()
+        };
+        {
+            let db = Db::open(Arc::clone(&fs), dir, o.clone()).unwrap();
+            for i in 0..400u32 {
+                db.put(format!("key{i:05}").as_bytes(), &[1u8; 40]).unwrap();
+            }
+            db.close().unwrap();
+        }
+        let ledger = Arc::new(Ledger::new(Limits::of(&o).unwrap()));
+        let floor = manifest::recover(&fs, dir).unwrap().log_number;
+        let mut chain = wal::find_chain(&fs, dir, floor).unwrap();
+        assert!(chain.chain.len() >= 3, "fixture: {:?}", chain.chain);
+        let mut next_file = 1 << 20;
+        let cache = None;
+        let mut replay = Replay {
+            out: TableOut {
+                fs: &fs,
+                dir,
+                table_opts: TableOptions::default(),
+                cache: &cache,
+                ledger: &ledger,
+            },
+            cur: Memtable::charged(Arc::clone(&ledger)),
+            held: Held {
+                ledger: Arc::clone(&ledger),
+                bytes: 0,
+            },
+            flushed: Vec::new(),
+            floor,
+            next_file: &mut next_file,
+        };
+        let mut held = 0u64;
+        let mut while_held = 0;
+        chain
+            .replay(|ev| {
+                if let wal::ReplayEvent::Held(b) = &ev {
+                    held = *b;
+                }
+                replay.event(ev)?;
+                let want = replay.cur.approximate_bytes() as u64 + held;
+                assert_eq!(ledger.memtables(), want, "held {held} B");
+                if held > 0 {
+                    while_held += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            while_held > 400,
+            "fixture: {while_held} events with a segment held"
+        );
+        assert_eq!(held, 0);
+        assert_eq!(ledger.memtables(), replay.cur.approximate_bytes() as u64);
+        // A replay dropped while it holds a segment releases it too.
+        replay.event(wal::ReplayEvent::Held(4096)).unwrap();
+        drop(replay);
+        assert_eq!(ledger.memtables(), 0);
+    }
+
+    /// Review round 2, L3: a write borrows only the metadata share's
+    /// unused bytes. With metadata 1 MiB short of its share, a batch whose
+    /// charge is above the memtables share plus that 1 MiB (but well below
+    /// the share plus the whole metadata share) is refused before the WAL;
+    /// a small batch still goes in.
+    #[test]
+    fn a_batch_borrows_only_the_unused_metadata_share() {
+        let sim = SimFs::new();
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        let dir = Path::new("/db");
+        let db = Db::open(Arc::clone(&fs), dir, Options::default()).unwrap();
+        let ledger = Arc::clone(&db.core.ledger);
+        let (memtables, metadata) = (ledger.limits.memtables, ledger.limits.metadata);
+        let live = ledger.live().2;
+        let fill =
+            budget::Charge::new(&ledger, budget::Kind::Metadata, metadata - live - (1 << 20));
+        let per = memtable::entry_charge(0, 0) as u64;
+        let n = (memtables + (2 << 20)) / per;
+        assert!(
+            n * per < memtables + metadata / 2,
+            "fixture: within the old limit"
+        );
+        let mut b = WriteBatch::new();
+        for _ in 0..n {
+            b.delete(b"");
+        }
+        let wal_bytes = || -> u64 {
+            let wal = dir.join(WAL_DIR);
+            fs.list(&wal)
+                .unwrap()
+                .iter()
+                .map(|f| fs.read_all(&wal.join(f)).unwrap().len() as u64)
+                .sum()
+        };
+        let before = wal_bytes();
+        match db.write(&b, false) {
+            Err(Error::InvalidArgument(msg)) => assert!(msg.contains("unused"), "{msg}"),
+            other => panic!("a batch past the unused metadata was not refused: {other:?}"),
+        }
+        assert_eq!(wal_bytes(), before);
+        drop(b);
+        db.put(b"k", b"v").unwrap();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        drop(fill);
     }
 }

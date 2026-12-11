@@ -29,18 +29,20 @@ use gluon_storage::{Db, Options};
 use store_safety_util::*;
 
 fn opts() -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        wal_segment_bytes: 1 << 20,
-        block_bytes: 256,
-        table_bytes: 3 << 10,
-        l0_compaction_trigger: 64,
-        level_base_bytes: 64 << 20,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: 0,
-        background: Background::Manual,
-        ..Options::default()
+    {
+        // `Options` is `#[non_exhaustive]` (slice 028).
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 20;
+        o.wal_segment_bytes = 1 << 20;
+        o.block_bytes = 256;
+        o.table_bytes = 3 << 10;
+        o.l0_compaction_trigger = 64;
+        o.level_base_bytes = 64 << 20;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o.block_cache_bytes = 0;
+        o.background = Background::Manual;
+        o
     }
 }
 
