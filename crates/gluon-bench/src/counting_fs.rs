@@ -204,6 +204,9 @@ impl Fs for CountingFs {
     fn nonce(&self) -> u64 {
         self.inner.nonce()
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock(path)
+    }
     // `read_all` is the trait's default: `open`, then one `read_exact_at`
     // of the file's length, so it counts as one read op.
 }

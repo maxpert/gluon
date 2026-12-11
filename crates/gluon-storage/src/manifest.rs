@@ -68,7 +68,7 @@
 //!
 //! Recovery reads only; it never deletes, renames or writes anything.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -451,6 +451,8 @@ struct Replay {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
+    /// Every table number a replayed `RemoveTable` named (slice 026).
+    removed: BTreeSet<u64>,
 }
 
 impl Replay {
@@ -472,6 +474,7 @@ impl Replay {
                 }
                 Tag::RemoveTable(_, n) => {
                     self.tables.remove(&n);
+                    self.removed.insert(n);
                 }
             }
         }
@@ -782,6 +785,14 @@ fn later_frame_after(b: &[u8], pos: usize, index: u64, nonce: u64) -> bool {
 /// Reads `CURRENT` and the manifest it names, and replays every edit.
 /// Accepts a torn final edit. Deletes nothing.
 pub fn recover(fs: &Arc<dyn Fs>, dir: &Path) -> Result<VersionState> {
+    recover_with_removed(fs, dir).map(|(state, _)| state)
+}
+
+/// [`recover`], plus the number of every table a `RemoveTable` edit of the
+/// replayed records names (slice 026): the tables the recovered manifest
+/// proves dead, which open may delete. Only the manifest `CURRENT` names
+/// counts, up to its torn tail.
+pub fn recover_with_removed(fs: &Arc<dyn Fs>, dir: &Path) -> Result<(VersionState, BTreeSet<u64>)> {
     let number = parse_current(&read_referenced(fs, &dir.join(CURRENT))?)?;
     let b = read_referenced(fs, &manifest_path(dir, number))?;
     let nonce = check_header(&b, number)?;
@@ -805,7 +816,8 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path) -> Result<VersionState> {
     if index == 0 {
         return Err(Error::corruption("manifest has no intact snapshot record"));
     }
-    Ok(replay.into_state())
+    let removed = std::mem::take(&mut replay.removed);
+    Ok((replay.into_state(), removed))
 }
 
 /// `dir/MANIFEST-{number:016x}`.

@@ -147,6 +147,10 @@ pub trait ReadableFile: Send + Sync + Debug {
     }
 }
 
+/// A held lock from [`Fs::lock`] (slice 026). Dropping it releases the
+/// lock. It carries no operations: holding it is the point.
+pub trait FileLock: Send + Sync + Debug {}
+
 /// The file-system operations the engine needs.
 pub trait Fs: Send + Sync + Debug {
     /// Creates a directory and its parents.
@@ -185,6 +189,18 @@ pub trait Fs: Send + Sync + Debug {
     /// [`StdFs`] draws it from OS-seeded randomness, and [`SimFs`] derives it
     /// deterministically from a per-instance counter, so crash seeds replay.
     fn nonce(&self) -> u64;
+    /// Takes an exclusive lock on the file at `path` without blocking
+    /// (slice 026, DUR-1), creating the file if it is missing; the file is
+    /// never deleted. The lock is held until the returned guard drops. A lock
+    /// already held, by this process or another, is an error, and nothing
+    /// else changes.
+    ///
+    /// Required, with no default, so that a wrapper `Fs` that forgets to
+    /// forward it fails to compile instead of opening a store unlocked.
+    /// [`StdFs`] locks the file itself (`File::try_lock`); [`SimFs`] keeps a
+    /// registry of held paths, which [`SimFs::crash`] empties (a dead
+    /// process holds no lock). `Db::open` locks `<dir>/LOCK`.
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>>;
 
     /// Reads a whole file.
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {

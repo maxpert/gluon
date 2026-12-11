@@ -480,6 +480,9 @@ impl Fs for CountingFs {
     fn nonce(&self) -> u64 {
         self.inner.nonce()
     }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock(path)
+    }
 }
 
 fn sample_run(object_id: u64) -> gluon_lab::ingest::FrozenRun {
