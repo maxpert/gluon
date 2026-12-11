@@ -20,6 +20,7 @@
 //! - Unused lanes of the `kinds` line are 0.
 
 mod builder;
+mod layout;
 mod model;
 mod reader;
 
@@ -30,7 +31,8 @@ pub use reader::{Group, GroupEntry, Reader};
 
 pub use crate::page::{PAGE_SIZE, PAYLOAD_END, Page};
 
-use gluon_storage::Result;
+use gluon_storage::{Error, Result};
+use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Largest allowed inline cutoff `C` (`INLINE_LIMIT`, §1.1).
 pub const INLINE_LIMIT: usize = 2048;
@@ -83,8 +85,21 @@ impl Cutoffs {
     /// `InvalidArgument` when `inline_max > 2,048` or
     /// `old_inline_max > inline_max` (§1.1, "Range").
     pub fn new(inline_max: usize, old_inline_max: usize) -> Result<Cutoffs> {
-        let _ = (inline_max, old_inline_max);
-        todo!("slice 027: Cutoffs::new")
+        if inline_max > INLINE_LIMIT {
+            return Err(Error::InvalidArgument(format!(
+                "inline_value_max {inline_max} is above {INLINE_LIMIT}"
+            )));
+        }
+        if old_inline_max > inline_max {
+            return Err(Error::InvalidArgument(format!(
+                "old_version_inline_max {old_inline_max} is above inline_value_max {inline_max}"
+            )));
+        }
+        // Both are at most 2,048, so they fit a u16.
+        Ok(Cutoffs {
+            inline_max: inline_max as u16,
+            old_inline_max: old_inline_max as u16,
+        })
     }
 
     /// `C`.
@@ -101,8 +116,29 @@ impl Cutoffs {
     /// its `SAME_KEY` bit (it is an older version of its key in the table).
     /// `InvalidArgument` when `len > 67,108,864`.
     pub fn class(&self, len: usize, same_key: bool) -> Result<ValueKind> {
-        let _ = (len, same_key);
-        todo!("slice 027: Cutoffs::class")
+        if len > LARGE_VALUE_MAX {
+            return Err(Error::InvalidArgument(format!(
+                "a value of {len} bytes is above {LARGE_VALUE_MAX}"
+            )));
+        }
+        Ok(self.class_of(len, same_key))
+    }
+
+    /// [`Cutoffs::class`] for `len ≤ LARGE_VALUE_MAX`; longer lengths are
+    /// classed `Large` (the parser checks the upper bound separately).
+    pub(crate) fn class_of(&self, len: usize, same_key: bool) -> ValueKind {
+        let limit = if same_key {
+            self.old_inline_max()
+        } else {
+            self.inline_max()
+        };
+        if len == 0 || (len <= RUN_VALUE_MAX && len <= limit) {
+            ValueKind::Inline
+        } else if len <= RUN_VALUE_MAX {
+            ValueKind::Run
+        } else {
+            ValueKind::Large
+        }
     }
 }
 
@@ -153,6 +189,9 @@ pub struct GroupTable {
 /// (little-endian) with `SEED_FILE`. Key pages and large directory pages
 /// carry `XXH3-64(page[0x000..0xFF8], object_seed)` in their trailer.
 pub fn object_seed(object_id: u64, nonce: u64) -> u64 {
-    let _ = (object_id, nonce);
-    todo!("slice 027: object_seed")
+    let mut b = [0u8; 36];
+    // store_uuid (16 zero bytes) and origin_shard (u32 0) stay zero.
+    b[20..28].copy_from_slice(&object_id.to_le_bytes());
+    b[28..36].copy_from_slice(&nonce.to_le_bytes());
+    xxh3_64_with_seed(&b, SEED_FILE)
 }
