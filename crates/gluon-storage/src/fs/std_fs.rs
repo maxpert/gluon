@@ -2,24 +2,40 @@
 //!
 //! [`StdFs::uncached`] (slice 012) is the same file system with the OS page
 //! cache bypassed for table files (`*.gtb`), so every cached table byte is
-//! inside the process, in the block cache:
+//! inside the process, in the block cache.
+//!
+//! Reads of table files are aligned (slice 015). A read of
+//! `[off, off + len)` is one OS read (`gluon_sys::pread`) of
+//! `[floor(off, A), ceil(off + len, A))` into a buffer aligned to `M`, and
+//! the requested range is exposed from that buffer:
+//! [`ReadableFile::read_block`] returns the aligned buffer itself, with no
+//! copy; [`ReadableFile::read_exact_at`] copies the range into the
+//! caller's buffer. `A` and `M` are the override given to
+//! [`StdFs::uncached_with_alignment`], else `gluon_sys::io_alignment` of
+//! the table file, detected once per file when it is opened (tables are
+//! opened once and kept open).
 //!
 //! - macOS: `F_NOCACHE` on the descriptor of every table file opened or
-//!   created, for reads and writes alike.
-//! - Linux: not `O_DIRECT`, whose alignment rules the engine's unaligned
-//!   block reads do not meet yet. The slice allows the fallback taken
-//!   instead: `posix_fadvise(DONTNEED)` on the range after each table read,
-//!   and on the whole file after each table sync.
-//!   - `DONTNEED` drops only the whole pages inside the range. A block
-//!     rarely covers whole pages (blocks are about 4 KiB at unaligned
-//!     offsets), so the per-read drop mostly leaves the pages it read in
-//!     the page cache. Only the whole-file drop after a table sync is
-//!     reliably effective (the pages are clean then).
-//!   - So Linux's uncached mode is **not** equivalent to RocksDB's
-//!     `use_direct_reads`: table reads still fill the page cache, outside
-//!     the process. A like-for-like Linux comparison needs `O_DIRECT` with
-//!     aligned reads, which is still to come.
-//! - Other platforms: the same as [`StdFs`].
+//!   created, for reads and writes alike. `F_NOCACHE` does not require
+//!   alignment, but an unaligned read goes through the VM in whole pages
+//!   (about 20 KiB of device traffic per ~4 KiB block); an aligned one
+//!   moves only the aligned range.
+//! - Linux: table files are opened for reading with `O_DIRECT`, which the
+//!   aligned reads satisfy as long as the alignment is at least what the
+//!   device needs (the detected one is; an override below it makes reads
+//!   fail with `EINVAL`). Where the `O_DIRECT` open fails (a file system
+//!   without direct I/O, such as `tmpfs` before Linux 6.6), the file is
+//!   opened normally and each aligned read is followed by
+//!   `posix_fadvise(DONTNEED)` on the aligned range, which, being whole
+//!   pages, drops them. Writes to table files are unchanged: buffered,
+//!   with `posix_fadvise(DONTNEED)` on the whole file after each sync.
+//!   Untested on Linux in slice 015 (built and linted only).
+//! - Other unix platforms: aligned reads (to the override, or 4 KiB),
+//!   without any page cache bypass.
+//!
+//! A table file's length is taken once at open: tables are immutable once
+//! written, so a read reaching past that length is `UnexpectedEof` without
+//! an OS read.
 //!
 //! The WAL, the manifest and every other file are opened as by [`StdFs`].
 
@@ -27,12 +43,15 @@ use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Fs, ReadableFile, WritableFile};
+use gluon_sys::{AlignedBuf, Alignment};
+
+use super::{BlockBuf, Fs, ReadableFile, WritableFile};
 
 /// Real files through `std::fs`. Writes are buffered in user space up to
 /// 1 MiB and flushed on [`WritableFile::sync`].
@@ -41,18 +60,57 @@ pub struct StdFs;
 
 const WRITE_BUFFER: usize = 1 << 20;
 
+/// The alignments [`StdFs::uncached_with_alignment`] accepts: those
+/// `gluon_sys::io_alignment` can report.
+const OVERRIDE_RANGE: std::ops::RangeInclusive<usize> = 512..=65536;
+
 impl StdFs {
     /// Real files whose table reads and writes bypass the OS page cache
-    /// (slice 012): `F_NOCACHE` on macOS, `O_DIRECT` (or
-    /// `posix_fadvise(DONTNEED)` after each read) on Linux. Every byte read
-    /// or written is the same as through [`StdFs`].
+    /// (slice 012): `F_NOCACHE` on macOS, `O_DIRECT` reads (or
+    /// `posix_fadvise(DONTNEED)` after each read, where `O_DIRECT` cannot
+    /// be opened) on Linux. Every byte read or written is the same as
+    /// through [`StdFs`].
     ///
-    /// Table files are the ones named `*.gtb`. Linux takes the
-    /// `posix_fadvise` fallback, which drops only whole pages and so is
-    /// not equivalent to direct reads (see the module notes). The WAL and
-    /// the manifest are opened as by [`StdFs`].
+    /// Table files are the ones named `*.gtb`; their reads are aligned to
+    /// the alignment detected for each file when it is opened (slice 015;
+    /// see the module notes). The WAL and the manifest are opened as by
+    /// [`StdFs`].
     pub fn uncached() -> Arc<dyn Fs> {
-        Arc::new(UncachedStdFs)
+        Arc::new(UncachedStdFs { alignment: None })
+    }
+
+    /// As [`StdFs::uncached`], with the alignment of uncached reads set
+    /// explicitly instead of detected (slice 015, requirement 1: for tests
+    /// and odd devices). Each uncached read of `[off, off + len)` reads
+    /// `[floor(off, a.offset), ceil(off + len, a.offset))` into a buffer
+    /// aligned to `a.memory`.
+    ///
+    /// Either field not a power of two (0 included), or outside
+    /// 512..=65,536 (the range `gluon_sys::io_alignment` reports), is an
+    /// `InvalidInput` error (review 1, L2).
+    pub fn uncached_with_alignment(alignment: Alignment) -> io::Result<Arc<dyn Fs>> {
+        let valid = |v: usize| v.is_power_of_two() && OVERRIDE_RANGE.contains(&v);
+        if !valid(alignment.offset) || !valid(alignment.memory) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "alignment {alignment:?}: each field must be a power of two in \
+                     {}..={}",
+                    OVERRIDE_RANGE.start(),
+                    OVERRIDE_RANGE.end()
+                ),
+            ));
+        }
+        Ok(Arc::new(UncachedStdFs {
+            alignment: Some(alignment),
+        }))
+    }
+
+    /// The alignment [`StdFs::uncached`] detects for files at `path` (a
+    /// directory or a file), for a benchmark's meta line or a log:
+    /// `gluon_sys::io_alignment` on macOS and Linux, 4 KiB elsewhere.
+    pub fn io_alignment(path: &Path) -> io::Result<Alignment> {
+        Ok(detect(&File::open(path)?))
     }
 
     fn create_file(path: &Path, uncached: bool) -> io::Result<Box<dyn WritableFile>> {
@@ -68,18 +126,58 @@ impl StdFs {
         }))
     }
 
-    fn open_file(path: &Path, uncached: bool) -> io::Result<Arc<dyn ReadableFile>> {
+    fn open_file(path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
         let file = File::open(path)?;
-        if uncached {
-            bypass_page_cache(&file)?;
-        }
         let len = file.metadata()?.len();
-        Ok(Arc::new(StdReadable {
+        Ok(Arc::new(StdReadable { file, len }))
+    }
+
+    /// Opens a table file for [`StdFs::uncached`]: around the page cache,
+    /// with aligned reads (`alignment`, or detected on the file).
+    fn open_table(path: &Path, alignment: Option<Alignment>) -> io::Result<Arc<dyn ReadableFile>> {
+        let (file, direct) = open_uncached(path)?;
+        let len = file.metadata()?.len();
+        let align = alignment.unwrap_or_else(|| detect(&file));
+        Ok(Arc::new(AlignedReadable {
             file,
             len,
-            uncached,
+            align,
+            direct,
         }))
     }
+}
+
+/// The alignment of direct I/O on `file`'s file system.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn detect(file: &File) -> Alignment {
+    gluon_sys::io_alignment(file.as_fd())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn detect(_file: &File) -> Alignment {
+    Alignment {
+        offset: 4096,
+        memory: 4096,
+    }
+}
+
+/// Linux: opens `path` with `O_DIRECT`; if that fails, opens it normally
+/// (each read then drops its pages instead). Returns whether it is direct.
+#[cfg(target_os = "linux")]
+fn open_uncached(path: &Path) -> io::Result<(File, bool)> {
+    match gluon_sys::open_direct(path) {
+        Ok(f) => Ok((f, true)),
+        Err(_) => Ok((File::open(path)?, false)),
+    }
+}
+
+/// Elsewhere: opens `path` and bypasses the page cache where the platform
+/// has a per-descriptor flag (macOS `F_NOCACHE`).
+#[cfg(not(target_os = "linux"))]
+fn open_uncached(path: &Path) -> io::Result<(File, bool)> {
+    let file = File::open(path)?;
+    bypass_page_cache(&file)?;
+    Ok((file, false))
 }
 
 /// Whether `path` names a table file, the only files [`StdFs::uncached`]
@@ -91,7 +189,6 @@ fn is_table(path: &Path) -> bool {
 /// macOS: sets `F_NOCACHE` on `file`'s descriptor.
 #[cfg(target_os = "macos")]
 fn bypass_page_cache(file: &File) -> io::Result<()> {
-    use std::os::fd::AsFd;
     gluon_sys::set_nocache(file.as_fd(), true)
 }
 
@@ -107,7 +204,6 @@ fn bypass_page_cache(_file: &File) -> io::Result<()> {
 /// changes no byte read or written, only what the page cache keeps.
 #[cfg(target_os = "linux")]
 fn drop_cached(file: &File, offset: u64, len: u64) {
-    use std::os::fd::AsFd;
     let _ = gluon_sys::drop_cached(file.as_fd(), offset, len);
 }
 
@@ -161,18 +257,112 @@ impl WritableFile for StdWritable {
 struct StdReadable {
     file: File,
     len: u64,
-    /// A table file opened through [`StdFs::uncached`].
-    uncached: bool,
 }
 
 impl ReadableFile for StdReadable {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let r = self.file.read_exact_at(buf, offset);
-        if self.uncached {
-            drop_cached(&self.file, offset, buf.len() as u64);
-        }
-        r
+        self.file.read_exact_at(buf, offset)
     }
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+/// A table file opened through [`StdFs::uncached`]: every read is one
+/// aligned OS read (see the module notes).
+#[derive(Debug)]
+struct AlignedReadable {
+    file: File,
+    /// The file's length at open; tables do not change once written.
+    len: u64,
+    align: Alignment,
+    /// Opened with `O_DIRECT` (Linux). Otherwise, on Linux, each read is
+    /// followed by `posix_fadvise(DONTNEED)` on the range it read.
+    direct: bool,
+}
+
+impl AlignedReadable {
+    /// Reads `[offset, offset + len)` (`len > 0`, inside the file) as one
+    /// OS read of `[floor(offset, A), ceil(offset + len, A))` into a
+    /// buffer aligned to `M`: `spare` if it is large enough and aligned
+    /// enough, else a fresh one of exactly that size. Returns the buffer
+    /// and where the range starts in it.
+    fn read_aligned(
+        &self,
+        offset: u64,
+        len: usize,
+        spare: Option<AlignedBuf>,
+    ) -> io::Result<(AlignedBuf, usize)> {
+        let eof = || {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "read of {len} B at {offset} past the end of a {} B file",
+                    self.len
+                ),
+            )
+        };
+        let end = u64::try_from(len)
+            .ok()
+            .and_then(|l| offset.checked_add(l))
+            .filter(|&e| e <= self.len)
+            .ok_or_else(eof)?;
+        // Powers of two (checked by the override, guaranteed by detection).
+        let a = self.align.offset as u64;
+        let lo = offset & !(a - 1);
+        // `end <= self.len`, a file length, so far below `u64::MAX`.
+        let hi = end.checked_add(a - 1).ok_or_else(eof)? & !(a - 1);
+        let too_big = |_| io::Error::new(io::ErrorKind::InvalidInput, "read larger than memory");
+        let n = usize::try_from(hi - lo).map_err(too_big)?;
+        let need = usize::try_from(end - lo).map_err(too_big)?;
+        let mem = self.align.memory;
+        let mut buf = match spare {
+            Some(b) if b.len() >= n && b.align() >= mem => b,
+            _ => AlignedBuf::zeroed(n, mem)?,
+        };
+        // One OS read; it comes back short only at the end of the file,
+        // past `need`. A short count short of `need` is continued only
+        // from a position that keeps offset and buffer aligned.
+        let step = self.align.offset.max(mem);
+        let mut got = 0;
+        while got < need {
+            let r = gluon_sys::pread(self.file.as_fd(), &mut buf[got..n], lo + got as u64)?;
+            if r == 0 {
+                break;
+            }
+            got += r;
+            if got % step != 0 {
+                break;
+            }
+        }
+        if !self.direct {
+            drop_cached(&self.file, lo, n as u64);
+        }
+        if got < need {
+            return Err(eof());
+        }
+        Ok((buf, (offset - lo) as usize))
+    }
+}
+
+impl ReadableFile for AlignedReadable {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let (b, start) = self.read_aligned(offset, buf.len(), None)?;
+        buf.copy_from_slice(&b[start..start + buf.len()]);
+        Ok(())
+    }
+
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        if len == 0 {
+            return BlockBuf::new(AlignedBuf::zeroed(0, 1)?, 0, 0);
+        }
+        let (b, start) = self.read_aligned(offset, len, spare.map(BlockBuf::into_inner))?;
+        BlockBuf::new(b, start, len)
+    }
+
     fn len(&self) -> u64 {
         self.len
     }
@@ -188,7 +378,7 @@ impl Fs for StdFs {
     }
 
     fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
-        StdFs::open_file(path, false)
+        StdFs::open_file(path)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -233,11 +423,14 @@ impl Fs for StdFs {
     }
 }
 
-/// [`StdFs`] with table files read and written around the OS page cache;
-/// see [`StdFs::uncached`] and the module notes. Every other call is
-/// [`StdFs`]'s.
+/// [`StdFs`] with table files read and written around the OS page cache,
+/// and read aligned; see [`StdFs::uncached`] and the module notes. Every
+/// other call is [`StdFs`]'s.
 #[derive(Debug, Default, Clone, Copy)]
-struct UncachedStdFs;
+struct UncachedStdFs {
+    /// The override; `None` detects per table file at open.
+    alignment: Option<Alignment>,
+}
 
 impl Fs for UncachedStdFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -249,7 +442,11 @@ impl Fs for UncachedStdFs {
     }
 
     fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
-        StdFs::open_file(path, is_table(path))
+        if is_table(path) {
+            StdFs::open_table(path, self.alignment)
+        } else {
+            StdFs::open_file(path)
+        }
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {

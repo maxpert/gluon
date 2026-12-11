@@ -65,7 +65,7 @@ use crate::table::DataBlock;
 /// Bytes charged per entry on top of the block's length (slice 012,
 /// requirement 1): the cache's own per-entry memory and the block's `Arc`
 /// header, so that `usage()` is the memory the cache holds. On a 64-bit
-/// target, as of this slice, it is 80 + 58 + 144 = 282 bytes:
+/// target, as of slice 015, it is 80 + 58 + 160 = 298 bytes:
 ///
 /// - **Ring slot**, `2 × size_of::<Slot>()` = 2 × 40: key, value pointer,
 ///   charge and reference bit; doubled because the ring `Vec` grows by
@@ -76,15 +76,16 @@ use crate::table::DataBlock;
 ///   (7/16 of its buckets in use).
 /// - **The `Arc<DataBlock>` allocation**, rounded up to the allocator's
 ///   16-byte quantum: the strong and weak counts (16) and the `DataBlock`
-///   header (128: buffer pointer, capacity and length, and the parsed
-///   layout), 144 in all.
+///   header (144: the buffer's pointer, length and alignment, the block's
+///   start and length in it, and the parsed layout), 160 in all.
 ///
 /// The derivation is computed below from `size_of`, so it follows the
 /// types; a unit test pins the 64-bit figure so a change is noticed.
 ///
-/// The block's buffer itself is the `len` the engine passes: the framed
-/// block, payload plus the 16-byte trailer, which is what a cached block's
-/// buffer is sized to (it is always read into a fresh buffer).
+/// The block's buffer itself is the `len` the engine passes: the whole
+/// buffer the block was read into (it is always a fresh one). That is the
+/// framed block, payload plus the 16-byte trailer, or on an uncached
+/// `StdFs` the aligned range around it (slice 015).
 pub const ENTRY_OVERHEAD: u64 = {
     let slot = 2 * size_of::<Slot<DataBlock>>();
     let bucket = ((size_of::<((u64, u64), usize)>() + 1) * 16).div_ceil(7);
@@ -407,8 +408,8 @@ mod tests {
         if size_of::<usize>() == 8 {
             assert_eq!(size_of::<Slot<DataBlock>>(), 40);
             assert_eq!(size_of::<((u64, u64), usize)>(), 24);
-            assert_eq!(size_of::<DataBlock>(), 128);
-            assert_eq!(ENTRY_OVERHEAD, 282, "update the derivation comment");
+            assert_eq!(size_of::<DataBlock>(), 144);
+            assert_eq!(ENTRY_OVERHEAD, 298, "update the derivation comment");
         }
         assert!(ENTRY_OVERHEAD >= (size_of::<Slot<DataBlock>>() + size_of::<DataBlock>()) as u64);
     }
