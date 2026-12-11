@@ -23,7 +23,8 @@
 //! - A whole level (slice 023, `Db::compact_all`): every table of level n
 //!   and every table of level n+1, overlapping or not, into n+1. A full
 //!   compaction runs one such pick per level, from L0 down to the deepest
-//!   non-empty level.
+//!   non-empty level, and on down while the level it reached is over its
+//!   target.
 //!
 //! # Dropping
 //!

@@ -1103,15 +1103,23 @@ impl Db {
 
     /// Full manual compaction (slice 023; RocksDB's
     /// `CompactRange(nullptr, nullptr)`): flushes every memtable, then moves
-    /// every table into the deepest non-empty level D (L1 if only L0 holds
-    /// tables). Synchronous in every mode.
+    /// every table into one level D. Synchronous in every mode.
+    ///
+    /// D is the shallowest level, at or below the deepest non-empty one (L1
+    /// if only L0 holds tables), whose target size
+    /// (`level_base_bytes × level_multiplier^(D-1)`) holds the merged data,
+    /// and at most the deepest level. So the result is one level that is
+    /// not over its target, and the triggers leave it alone. D is decided
+    /// as the steps go: once the data is merged into a level that is over
+    /// its target, the next step moves it one level down.
     ///
     /// For each level L from 0 to D − 1 it runs one ordinary compaction of
     /// every table of L and every table of L+1 into L+1, skipping an empty
-    /// L. Tombstones are dropped only by the last step that has nothing
+    /// L (so data may pass through levels: L0 into L1, then L1 into L2).
+    /// Tombstones are dropped only by the last step that has nothing
     /// below its output, and versions a live snapshot can read are kept.
-    /// On a store already in one level with an empty memtable it writes
-    /// nothing.
+    /// On a store already in one level that is within its target, with an
+    /// empty memtable, it writes nothing; one over its target moves down.
     ///
     /// In `Inline` and `Manual` modes no write runs meanwhile (the writer
     /// mutex is held, as in [`Db::compact`]). In `Threads` mode writes and
@@ -1121,9 +1129,9 @@ impl Db {
     ///
     /// - L0 tables flushed after the call started may remain in L0 (or be
     ///   moved by the first step if they exist when it begins).
-    /// - Once the call returns, the compaction worker may move tables of D
-    ///   further down if D is over its target size, and one running between
-    ///   steps may have done so already.
+    /// - A background compaction running between two steps may have moved
+    ///   tables already, and writes during the call can push D over its
+    ///   target afterwards, in which case the worker moves tables on.
     ///
     /// A failed step poisons the store, as any compaction does.
     pub fn compact_all(&self) -> Result<()> {
@@ -1864,13 +1872,25 @@ impl Core {
     ///    triggered compactions that `flush` runs in `Inline` and `Manual`
     ///    modes: the steps below compact everything anyway, and a no-op
     ///    call must write nothing.
-    /// 2. Once no compaction runs, D is the deepest non-empty level (L1 if
-    ///    only L0 holds tables); none means an empty store: done.
-    /// 3. For L in 0..D, claim the compaction slot (waiting for a running
-    ///    step), pick every table of L and of L+1 from the version current
-    ///    then, and run it through `compaction_body`: the same durability
-    ///    ordering, `oldest` and `bottom` as every compaction. An empty L is
-    ///    skipped.
+    /// 2. Once no compaction runs, D starts as the deepest non-empty level
+    ///    (L1 if only L0 holds tables); none means an empty store: done.
+    /// 3. For L = 0, 1, ..., claim the compaction slot (waiting for a
+    ///    running step), pick every table of L and of L+1 from the version
+    ///    current then, and run it through `compaction_body`: the same
+    ///    durability ordering, `oldest` and `bottom` as every compaction.
+    ///    An empty L is skipped.
+    /// 4. When L reaches D, D is extended by one, and step 3 runs for L = D,
+    ///    if D is not the deepest level and either the bytes of D and below
+    ///    exceed `level_target(D)` or a level below D holds a table (a
+    ///    background compaction between two steps moved one there).
+    ///    Otherwise done.
+    ///
+    /// D is decided from the merged bytes in step 4, not from the bytes of
+    /// the inputs before the call: those count every shadowed version and
+    /// droppable tombstone, and would move a store whose merged data fits a
+    /// level one level too deep. The steps run are the ones an up-front
+    /// choice of the same D would run. A store already in one level within
+    /// its target runs no step and writes nothing.
     ///
     /// Lock order as `flush` and `compact`: the writer mutex (held
     /// throughout in `Inline` and `Manual` modes, only for the seal in
@@ -1909,7 +1929,10 @@ impl Core {
                 }
             };
             if level >= d {
-                return Ok(());
+                if !self.must_move_down(d) {
+                    return Ok(());
+                }
+                deepest = Some(d + 1);
             }
             if let Some(job) = self.begin_compaction(&mut st, Want::Level(level)) {
                 drop(st);
@@ -1917,6 +1940,24 @@ impl Core {
             }
             level += 1;
         }
+    }
+
+    /// Whether `compact_all`, having merged everything into level `d`, must
+    /// move it one level down: `d` is not the deepest level, and either the
+    /// bytes of `d` and the levels below exceed `d`'s target, or a level
+    /// below `d` holds a table. State lock held, no compaction running.
+    fn must_move_down(&self, d: usize) -> bool {
+        if d + 1 >= MAX_LEVELS {
+            return false;
+        }
+        let version = Arc::clone(&self.current().version);
+        let below = version.levels.iter().skip(d + 1).any(|l| !l.is_empty());
+        let bytes = version.levels.iter().skip(d).fold(0u64, |acc, l| {
+            acc.saturating_add(compaction::level_bytes(l))
+        });
+        let target =
+            compaction::level_target(self.opts.level_base_bytes, self.opts.level_multiplier, d);
+        below || bytes > target
     }
 
     /// Runs compaction steps on the caller's thread until no trigger fires,
