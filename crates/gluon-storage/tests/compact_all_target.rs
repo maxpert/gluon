@@ -376,3 +376,46 @@ fn deepest_level_still_wins_when_deeper() {
         assert_eq!(st.shape().tables, after.tables, "{ctx}: moved once idle");
     }
 }
+
+/// A store in one level whose bytes equal that level's target exactly
+/// (review low 1): it is within its target (the triggers fire only above
+/// it), so `compact_all` is a no-op that writes nothing, in every mode.
+#[test]
+fn one_level_exactly_at_its_target_is_a_no_op() {
+    for mode in MODES {
+        let ctx = format!("{mode:?}, L1 at its target");
+        let mut st = Store::new(options(Background::Inline, 1 << 30, 10), 0x23_1006, &ctx);
+        st.round(0, 1, 0);
+        st.flush();
+        st.round(1, 2, 5);
+        st.flush();
+        st.compact();
+        let s = st.shape();
+        assert_eq!(non_empty(&s), vec![1], "{ctx}: fixture: {s:?}");
+        assert!(s.tables[1] > 1, "{ctx}: fixture: {s:?}");
+        // L1's target is exactly its bytes.
+        st.reopen_with(options(mode, s.bytes[1], 10));
+        assert_eq!(st.shape(), s, "{ctx}: the reopen changed the shape");
+
+        let raw = st.raw();
+        let files = all_files(&raw);
+        let numbers = numbers_by_level(&raw);
+        st.db()
+            .compact_all()
+            .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
+        assert_eq!(st.shape(), s, "{ctx}: shape changed");
+        assert_eq!(
+            numbers_by_level(&raw),
+            numbers,
+            "{ctx}: the tables changed: a level at its target is not over it"
+        );
+        assert!(
+            all_files(&raw) == files,
+            "{ctx}: files were created, removed or changed: a no-op writes nothing"
+        );
+        // Background idle: nothing is due either.
+        st.compact();
+        assert_eq!(st.shape(), s, "{ctx}: moved once idle");
+        st.check_reads("after compact_all");
+    }
+}

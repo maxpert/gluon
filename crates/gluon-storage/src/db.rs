@@ -2420,6 +2420,52 @@ mod tests {
         fs.list(d).unwrap()
     }
 
+    /// `compact_all`'s extension rule: a table below D moves D down even
+    /// when D and below fit D's target (the `below` term; reachable only if
+    /// a background compaction runs in the instant between two steps, so
+    /// it is checked here on a fixed version), and the bytes term alone
+    /// stops at the deepest non-empty level and at `MAX_LEVELS - 1`.
+    #[test]
+    fn compact_all_moves_down_while_a_level_below_holds_a_table() {
+        let fs = SimFs::new();
+        let spread = Options {
+            level_base_bytes: 2048,
+            level_multiplier: 2,
+            ..small()
+        };
+        let db = open(&fs, spread).unwrap();
+        for i in 0..400u32 {
+            let v = format!("value-{i:04}-{}", "x".repeat(40));
+            db.put(format!("k{i:04}").as_bytes(), v.as_bytes()).unwrap();
+        }
+        db.flush().unwrap();
+        db.compact().unwrap();
+        db.close().unwrap();
+
+        // Every target huge: only the `below` term can ask for a move.
+        let huge = Options {
+            level_base_bytes: 1 << 40,
+            ..small()
+        };
+        let db = open(&fs, huge).unwrap();
+        let shape = db.shape();
+        let levels: Vec<usize> = (1..shape.tables.len())
+            .filter(|&l| shape.tables[l] > 0)
+            .collect();
+        assert!(levels.len() >= 2, "fixture: {shape:?}");
+        let (top, last) = (levels[0], levels[levels.len() - 1]);
+        assert!(
+            db.core.must_move_down(top),
+            "a table below L{top}: {shape:?}"
+        );
+        assert!(
+            !db.core.must_move_down(last),
+            "nothing below L{last}: {shape:?}"
+        );
+        assert!(!db.core.must_move_down(MAX_LEVELS - 1));
+        db.close().unwrap();
+    }
+
     /// Open step 9 and the amendment: stray seals, an unreferenced table,
     /// `CURRENT.tmp` and old manifests are deleted, and every number the
     /// open allocates is above every file that was present (`next_file`).
