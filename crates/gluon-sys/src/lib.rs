@@ -18,8 +18,11 @@
 //!
 //! - [`io_alignment`] detects the offset and memory alignment that direct
 //!   I/O needs on a file's file system (a derived parameter, §0.1).
-//! - [`AlignedBuf`] is a zero-filled buffer at an aligned address; it
-//!   derefs to `[u8]`.
+//! - [`AlignedBuf`] is a buffer at an aligned address; it derefs to
+//!   `[u8]`. Since slice 022 it can be made without zero-filling: by
+//!   copying ([`AlignedBuf::copy_from`]) or by reading into a [`ReadBuf`]
+//!   ([`AlignedBuf::for_read`]), which keeps every byte that was never
+//!   written out of reach of safe code.
 //! - [`pread`] is the positional read the uncached `StdFs` issues for its
 //!   table reads. [`record_preads`] records the calls the current thread
 //!   makes through it (offset, length and buffer address): that is how the
@@ -291,9 +294,14 @@ fn logical_block_size(fd: BorrowedFd<'_>) -> Option<u64> {
     .find_map(|p| std::fs::read_to_string(p).ok()?.trim().parse().ok())
 }
 
-/// A zero-filled heap buffer whose address is a multiple of its alignment
-/// (slice 015). Derefs to `[u8]` of exactly the length asked for. `Send`
-/// and `Sync`, so a cached block can hold one.
+/// A heap buffer whose address is a multiple of its alignment (slice 015).
+/// Derefs to `[u8]` of exactly the length asked for. `Send` and `Sync`,
+/// so a cached block can hold one.
+///
+/// Every byte is initialised whichever constructor made it: zeroed at
+/// allocation ([`AlignedBuf::zeroed`]), copied in
+/// ([`AlignedBuf::copy_from`]), or filled and zero-padded by
+/// [`ReadBuf::finish`] (slice 022).
 pub struct AlignedBuf {
     /// The allocation, or for `len = 0` a dangling pointer equal to
     /// `align` (non-null and aligned, never dereferenced or freed).
@@ -319,6 +327,75 @@ impl std::fmt::Debug for AlignedBuf {
     }
 }
 
+/// How [`alloc_aligned`] obtains memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// `alloc_zeroed`: every byte 0.
+    Zero,
+    /// `alloc`: the bytes are uninitialised, and the caller must write each
+    /// one before safe code can read it.
+    Uninit,
+}
+
+/// `len` bytes at an address that is a multiple of `align`: the shared
+/// checks and allocation of every [`AlignedBuf`] constructor. Returns the
+/// pointer, which for `len = 0` is the dangling `align` (nothing is
+/// allocated) and otherwise a live allocation of
+/// `Layout::from_size_align(len, align)`, freed by whoever ends up owning
+/// it ([`AlignedBuf`] or [`ReadBuf`], whose `Drop`s rebuild that layout).
+///
+/// `align` not a power of two, or `len` rounded up to `align` not fitting
+/// an `isize`, is `InvalidInput`; an allocation failure is `OutOfMemory`.
+fn alloc_aligned(len: usize, align: usize, fill: Fill) -> io::Result<NonNull<u8>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("aligned buffer of {len} B at alignment {align}"),
+        )
+    };
+    if !align.is_power_of_two() {
+        return Err(invalid());
+    }
+    // Checks that `len` rounded up to `align` fits in an `isize`.
+    let layout = Layout::from_size_align(len, align).map_err(|_| invalid())?;
+    if len == 0 {
+        return NonNull::new(std::ptr::without_provenance_mut(align)).ok_or_else(invalid);
+    }
+    let p = match fill {
+        // SAFETY: `layout` has a non-zero size (`len > 0`) and a valid
+        // power-of-two alignment (checked by `Layout::from_size_align`).
+        Fill::Zero => unsafe { std::alloc::alloc_zeroed(layout) },
+        // SAFETY: as above. The bytes are uninitialised; the caller writes
+        // them before exposing them (see `Fill::Uninit`).
+        Fill::Uninit => unsafe { std::alloc::alloc(layout) },
+    };
+    NonNull::new(p).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("aligned buffer of {len} B at alignment {align}"),
+        )
+    })
+}
+
+/// Frees what [`alloc_aligned`] returned for `(len, align)`; nothing for
+/// `len = 0`.
+///
+/// # Safety
+///
+/// `ptr` must come from `alloc_aligned(len, align, _)`, which succeeded,
+/// and must not be used, or freed again, afterwards.
+unsafe fn free_aligned(ptr: NonNull<u8>, len: usize, align: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: by the contract, `ptr` was allocated with exactly this
+    // layout (`alloc_aligned` checked it with `from_size_align`), and this
+    // is its only free.
+    unsafe {
+        std::alloc::dealloc(ptr.as_ptr(), Layout::from_size_align_unchecked(len, align));
+    }
+}
+
 impl AlignedBuf {
     /// `len` zero bytes at an address that is a multiple of `align`.
     /// `align` must be a power of two, and `len` rounded up to `align`
@@ -326,33 +403,7 @@ impl AlignedBuf {
     /// not a panic. `len = 0` is allowed. An allocation failure is an
     /// `OutOfMemory` error.
     pub fn zeroed(len: usize, align: usize) -> io::Result<AlignedBuf> {
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("aligned buffer of {len} B at alignment {align}"),
-            )
-        };
-        if !align.is_power_of_two() {
-            return Err(invalid());
-        }
-        // Checks that `len` rounded up to `align` fits in an `isize`.
-        let layout = Layout::from_size_align(len, align).map_err(|_| invalid())?;
-        if len == 0 {
-            return Ok(AlignedBuf {
-                ptr: NonNull::new(std::ptr::without_provenance_mut(align)).ok_or_else(invalid)?,
-                len,
-                align,
-            });
-        }
-        // SAFETY: `layout` has a non-zero size (`len > 0`) and a valid
-        // power-of-two alignment (checked by `Layout::from_size_align`).
-        let p = unsafe { std::alloc::alloc_zeroed(layout) };
-        let ptr = NonNull::new(p).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("aligned buffer of {len} B at alignment {align}"),
-            )
-        })?;
+        let ptr = alloc_aligned(len, align, Fill::Zero)?;
         Ok(AlignedBuf { ptr, len, align })
     }
 
@@ -360,22 +411,49 @@ impl AlignedBuf {
     pub fn align(&self) -> usize {
         self.align
     }
+
+    /// A copy of `src` at an address that is a multiple of `align`, of
+    /// exactly `src.len()` bytes (slice 022, requirement 5). The bytes are
+    /// copied into fresh memory, never zeroed first. Errors as
+    /// [`AlignedBuf::zeroed`]: `InvalidInput` for an `align` that is not a
+    /// power of two or a length that, rounded up to `align`, does not fit
+    /// an `isize`; `OutOfMemory` if the allocation fails. `src` empty is
+    /// allowed.
+    pub fn copy_from(src: &[u8], align: usize) -> io::Result<AlignedBuf> {
+        let len = src.len();
+        let ptr = alloc_aligned(len, align, Fill::Uninit)?;
+        if len > 0 {
+            // SAFETY: `src` is `len` readable bytes; `ptr` is a fresh
+            // allocation of `len` writable bytes, so the two cannot
+            // overlap. After the copy every byte of the allocation is
+            // initialised, which `AlignedBuf`'s `Deref` relies on.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr(), len) };
+        }
+        Ok(AlignedBuf { ptr, len, align })
+    }
+
+    /// `len` bytes at an address that is a multiple of `align`, for reads
+    /// to fill, never zeroed first (slice 022, requirement 5). See
+    /// [`ReadBuf`] for the fill-or-error contract. Errors as
+    /// [`AlignedBuf::zeroed`].
+    pub fn for_read(len: usize, align: usize) -> io::Result<ReadBuf> {
+        let ptr = alloc_aligned(len, align, Fill::Uninit)?;
+        Ok(ReadBuf {
+            ptr,
+            len,
+            align,
+            filled: 0,
+        })
+    }
 }
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        if self.len == 0 {
-            return;
-        }
-        // SAFETY: `len > 0`, so `ptr` came from `alloc_zeroed` with this
-        // very layout (`zeroed` checked it, and neither field changes),
-        // and it is freed only here, once.
-        unsafe {
-            std::alloc::dealloc(
-                self.ptr.as_ptr(),
-                Layout::from_size_align_unchecked(self.len, self.align),
-            );
-        }
+        // SAFETY: `ptr` came from `alloc_aligned(self.len, self.align, _)`
+        // (in `zeroed`, `copy_from`, or the `for_read` that a
+        // `ReadBuf::finish` handed over), neither field ever changes, and
+        // this is the only place it is freed.
+        unsafe { free_aligned(self.ptr, self.len, self.align) }
     }
 }
 
@@ -383,10 +461,11 @@ impl Deref for AlignedBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         // SAFETY: for `len > 0`, `ptr` is a live allocation of `len` bytes,
-        // all initialised (zeroed at allocation, later written only through
-        // `deref_mut`), owned by `self` and borrowed here for `&self`'s
-        // lifetime. For `len = 0`, `ptr` is non-null and aligned, which is
-        // all an empty slice needs.
+        // all initialised (see the type's docs: zeroed, copied in, or
+        // filled and zero-padded by `ReadBuf::finish`; later written only
+        // through `deref_mut`), owned by `self` and borrowed here for
+        // `&self`'s lifetime. For `len = 0`, `ptr` is non-null and aligned,
+        // which is all an empty slice needs.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -395,6 +474,189 @@ impl DerefMut for AlignedBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
         // SAFETY: as in `deref`; `&mut self` makes the borrow unique.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+/// An aligned buffer that reads fill from the front, made by
+/// [`AlignedBuf::for_read`] (slice 022). Its first [`ReadBuf::filled`]
+/// bytes are initialised and readable; the rest are not, and safe code can
+/// never observe them: a `ReadBuf` does not deref to `[u8]`, and
+/// [`ReadBuf::finish`] either errors (the buffer is freed) or writes zeros
+/// over the unfilled tail before handing out the [`AlignedBuf`]. A
+/// `ReadBuf` dropped unfinished, after a failed read for one, frees its
+/// memory and exposes nothing.
+///
+/// The bytes past `filled` are only ever written through raw pointers
+/// (a copy, the kernel's `pread`, or `write_bytes`), never through a
+/// reference, so no `&[u8]` or `&mut [u8]` ever covers an uninitialised
+/// byte.
+pub struct ReadBuf {
+    /// As [`AlignedBuf::ptr`]: from `alloc_aligned(len, align, Uninit)`.
+    ptr: NonNull<u8>,
+    len: usize,
+    align: usize,
+    /// `[0, filled)` is initialised; `filled <= len`.
+    filled: usize,
+}
+
+// SAFETY: a `ReadBuf` owns its allocation outright, like an `AlignedBuf`;
+// moving it to another thread moves that ownership.
+unsafe impl Send for ReadBuf {}
+// SAFETY: `&ReadBuf` reads only the initialised prefix (`filled_bytes`)
+// and plain fields; every write needs `&mut self` or `self`.
+unsafe impl Sync for ReadBuf {}
+
+impl std::fmt::Debug for ReadBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadBuf")
+            .field("len", &self.len)
+            .field("align", &self.align)
+            .field("filled", &self.filled)
+            .finish()
+    }
+}
+
+impl ReadBuf {
+    /// The buffer's length: what [`ReadBuf::finish`] returns.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the buffer's length is 0.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The alignment the buffer was allocated with.
+    pub fn align(&self) -> usize {
+        self.align
+    }
+
+    /// The address of the buffer's first byte (a multiple of `align` when
+    /// `len > 0`). Never dereferenced by safe code.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// How many bytes from the front are filled.
+    pub fn filled(&self) -> usize {
+        self.filled
+    }
+
+    /// The filled bytes, `[0, filled)`.
+    pub fn filled_bytes(&self) -> &[u8] {
+        // SAFETY: `[0, filled)` lies inside the allocation (`filled <=
+        // len`) and every byte of it was written (the type's invariant).
+        // For `filled = 0` the pointer is non-null and aligned, which is
+        // all an empty slice needs. Borrowed for `&self`'s lifetime; every
+        // write needs `&mut self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.filled) }
+    }
+
+    /// The first unfilled byte and how many follow it, `[filled, len)`.
+    fn spare(&mut self) -> (*mut u8, usize) {
+        // `filled <= len`, so the result is inside the allocation or one
+        // past its end (for `len = 0`, the dangling pointer itself), with
+        // the allocation's provenance. Callers write through it only when
+        // the second value is non-zero.
+        let p = self.ptr.as_ptr().wrapping_add(self.filled);
+        (p, self.len - self.filled)
+    }
+
+    /// Copies `src` to `[filled, filled + src.len())` and advances
+    /// `filled`. If `src` does not fit in what is left, this is an
+    /// `InvalidInput` error and nothing is written.
+    pub fn fill_from(&mut self, src: &[u8]) -> io::Result<()> {
+        let (dst, room) = self.spare();
+        if src.len() > room {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fill of {} B into {room} B left of a {} B read buffer",
+                    src.len(),
+                    self.len
+                ),
+            ));
+        }
+        if !src.is_empty() {
+            // SAFETY: `dst` is the start of `room >= src.len()` writable
+            // bytes of this buffer's allocation, which `src` (a shared
+            // borrow alive while `&mut self` is) cannot overlap. Raw
+            // pointers only: no reference covers the uninitialised bytes.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+        }
+        self.filled += src.len();
+        Ok(())
+    }
+
+    /// One `pread(2)` of up to `len - filled` bytes at `offset` of `fd`
+    /// into `[filled, len)`, as [`pread`] (and recorded like it by
+    /// [`record_preads`], with `len - filled` as the length asked for and
+    /// the address of byte `filled`). Advances `filled` by the count read
+    /// and returns it: short, or 0, only at the end of the file. An error
+    /// leaves `filled` unchanged.
+    #[cfg(unix)]
+    pub fn pread(&mut self, fd: BorrowedFd<'_>, offset: u64) -> io::Result<usize> {
+        let (dst, room) = self.spare();
+        // SAFETY: `dst` is the start of `room` writable bytes of this
+        // buffer's allocation, borrowed uniquely through `&mut self` for
+        // the call.
+        let n = unsafe { pread_raw(fd, dst, room, offset) }?;
+        // `pread` never returns more than it was asked for; a kernel that
+        // did would be a broken one, and is an error, not a bad `filled`.
+        if n > room {
+            return Err(io::Error::other(format!(
+                "pread returned {n} B for {room} B asked"
+            )));
+        }
+        self.filled += n;
+        Ok(n)
+    }
+
+    /// Ends the fill. Fewer than `min` bytes filled (a `min` above `len`
+    /// included) is an `UnexpectedEof` error, and the buffer is freed.
+    /// Otherwise the bytes `[filled, len)` are set to 0 and the whole
+    /// `len`-byte buffer is returned; `finish(len)` is the strict
+    /// fill-or-error form.
+    pub fn finish(mut self, min: usize) -> io::Result<AlignedBuf> {
+        if self.filled < min {
+            // `self` drops here and frees the allocation.
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "read buffer filled {} B of the {min} B needed ({} B long)",
+                    self.filled, self.len
+                ),
+            ));
+        }
+        let (dst, room) = self.spare();
+        if room > 0 {
+            // SAFETY: `dst` is the start of the `room` unfilled bytes of
+            // this buffer's allocation, owned by `self`. After this every
+            // byte of `[0, len)` is initialised, which `AlignedBuf`'s
+            // `Deref` relies on.
+            unsafe { std::ptr::write_bytes(dst, 0, room) };
+        }
+        // The allocation moves to the `AlignedBuf` with the same `len` and
+        // `align`, so its `Drop` frees it with the layout it was made
+        // with; `ManuallyDrop` keeps `ReadBuf`'s `Drop` from freeing it
+        // too.
+        let me = std::mem::ManuallyDrop::new(self);
+        Ok(AlignedBuf {
+            ptr: me.ptr,
+            len: me.len,
+            align: me.align,
+        })
+    }
+}
+
+impl Drop for ReadBuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `alloc_aligned(self.len, self.align,
+        // Uninit)` in `for_read`; the fields never change, and `finish`
+        // hands the allocation over without running this. Freeing reads no
+        // byte, so the uninitialised tail is never observed.
+        unsafe { free_aligned(self.ptr, self.len, self.align) }
     }
 }
 
@@ -426,6 +688,26 @@ thread_local! {
 /// While [`record_preads`] runs on this thread, the call is recorded.
 #[cfg(unix)]
 pub fn pread(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    // SAFETY: `buf` is a live, writable slice of `buf.len()` bytes, borrowed
+    // uniquely for the call.
+    unsafe { pread_raw(fd, buf.as_mut_ptr(), buf.len(), offset) }
+}
+
+/// [`pread`] into `len` bytes at `ptr`, which may be uninitialised: the
+/// kernel writes them and no reference to them is made here. Recorded as
+/// [`pread`] is.
+///
+/// # Safety
+///
+/// `ptr` must be valid for writes of `len` bytes for the whole call, and
+/// nothing else may access those bytes meanwhile.
+#[cfg(unix)]
+unsafe fn pread_raw(
+    fd: BorrowedFd<'_>,
+    ptr: *mut u8,
+    len: usize,
+    offset: u64,
+) -> io::Result<usize> {
     let off = libc::off_t::try_from(offset).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -438,16 +720,16 @@ pub fn pread(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> io::Result<usiz
             v.push(Pread {
                 fd: raw,
                 offset,
-                len: buf.len(),
-                addr: buf.as_ptr() as usize,
+                len,
+                addr: ptr as usize,
             });
         }
     });
     loop {
-        // SAFETY: `fd` is a descriptor borrowed open for this call; `buf`
-        // is a live, writable slice of `buf.len()` bytes, the most `pread`
-        // writes. The kernel keeps no pointer after the call.
-        let r = unsafe { libc::pread(raw, buf.as_mut_ptr().cast(), buf.len(), off) };
+        // SAFETY: `fd` is a descriptor borrowed open for this call; `ptr`
+        // is valid for writes of `len` bytes (the caller's contract), the
+        // most `pread` writes. The kernel keeps no pointer after the call.
+        let r = unsafe { libc::pread(raw, ptr.cast(), len, off) };
         if let Ok(n) = usize::try_from(r) {
             return Ok(n);
         }

@@ -385,10 +385,10 @@ impl DataBlock {
         if self.buf.alloc_len() <= len.saturating_add(TRAILER_LEN) {
             return self;
         }
-        let Ok(mut copy) = AlignedBuf::zeroed(len, 1) else {
+        // Copied into fresh memory, never zero-filled first (slice 022).
+        let Ok(copy) = AlignedBuf::copy_from(&self.buf, 1) else {
             return self;
         };
-        copy.copy_from_slice(&self.buf);
         match BlockBuf::new(copy, 0, len) {
             Ok(buf) => DataBlock {
                 buf,

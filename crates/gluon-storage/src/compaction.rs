@@ -32,6 +32,9 @@
 //! - that newest one is dropped too if it is a tombstone and no level below
 //!   the output holds data (`bottom`): nothing older remains for it to hide.
 //!
+//! [`DropRule`] is the rule. Since slice 022 a flush applies it too
+//! (`Core::build_l0`), always with `bottom = false`.
+//!
 //! # Outputs
 //!
 //! An output is cut once its estimated size reaches `table_bytes`, and only
@@ -172,6 +175,49 @@ pub(crate) fn pick_triggered(
     None
 }
 
+/// The drop rule (see the module docs), fed one user key's versions at a
+/// time, newest first. Shared by compaction and flush (slice 022) so the
+/// two cannot drift apart.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DropRule {
+    /// The oldest seq any reader can read at.
+    oldest: Seq,
+    /// Tombstones at or below `oldest` hide nothing below the output.
+    bottom: bool,
+    /// Whether the current key's newest version at or below `oldest` has
+    /// been seen.
+    seen_old: bool,
+}
+
+impl DropRule {
+    /// The rule at `oldest`; `bottom` as [`Job::bottom`]. A flush passes
+    /// `false`: older data may sit below L0.
+    pub(crate) fn new(oldest: Seq, bottom: bool) -> DropRule {
+        DropRule {
+            oldest,
+            bottom,
+            seen_old: false,
+        }
+    }
+
+    /// The next version is of a new user key.
+    pub(crate) fn next_key(&mut self) {
+        self.seen_old = false;
+    }
+
+    /// Whether to keep the current key's next version (newest first).
+    pub(crate) fn keep(&mut self, seq: Seq, kind: Kind) -> bool {
+        if seq > self.oldest {
+            true
+        } else if !self.seen_old {
+            self.seen_old = true;
+            !(kind == Kind::Tombstone && self.bottom)
+        } else {
+            false
+        }
+    }
+}
+
 /// What a compaction's merge needs besides its inputs.
 #[derive(Debug)]
 pub(crate) struct Job<'a> {
@@ -213,9 +259,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     // The output being written and its estimated size.
     let mut out: Option<(TableBuilder, u64)> = None;
     let mut cur_key: Option<Vec<u8>> = None;
-    // Whether the current key's newest version at or below `oldest` has
-    // been seen.
-    let mut seen_old = false;
+    let mut rule = DropRule::new(job.oldest, job.bottom);
     while let Some(e) = it.next()? {
         if cur_key.as_deref() != Some(e.key.as_slice()) {
             // A user-key boundary: the only place an output may be cut.
@@ -227,17 +271,9 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
                 outputs.push(b.finish()?);
             }
             cur_key = Some(e.key.clone());
-            seen_old = false;
+            rule.next_key();
         }
-        let keep = if e.seq > job.oldest {
-            true
-        } else if !seen_old {
-            seen_old = true;
-            !(e.kind == Kind::Tombstone && job.bottom)
-        } else {
-            false
-        };
-        if !keep {
+        if !rule.keep(e.seq, e.kind) {
             continue;
         }
         let (b, size) = match out.as_mut() {
