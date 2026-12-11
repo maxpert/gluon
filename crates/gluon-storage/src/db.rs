@@ -1088,6 +1088,13 @@ impl Db {
         self.core.compact()
     }
 
+    /// Full manual compaction (slice 023): flushes every memtable, then
+    /// moves every table into the deepest non-empty level. Synchronous in
+    /// every mode.
+    pub fn compact_all(&self) -> Result<()> {
+        todo!("slice 023: Db::compact_all")
+    }
+
     /// Runs one pending flush or compaction step on the caller's thread:
     /// the oldest sealed memtable's flush if there is one, else a triggered
     /// compaction. Returns whether there was one. A failed step poisons the

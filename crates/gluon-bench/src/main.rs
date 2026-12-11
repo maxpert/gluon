@@ -332,6 +332,7 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         settle: match a.take("settle").as_deref() {
             None | Some("none") => false,
             Some("compact") => true,
+            Some("levels") => todo!("slice 023: --settle levels"),
             Some(v) => return Err(format!("--settle: unknown mode {v:?} (none or compact)")),
         },
     };

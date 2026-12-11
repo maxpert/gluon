@@ -1,0 +1,993 @@
+//! Slice 023, acceptance 3: power loss at every point of a multi-step
+//! `Db::compact_all`.
+//!
+//! # The model
+//!
+//! As in `crash.rs`: `states[0]` is the store when a cycle begins and
+//! `states[i]` the state after the i-th attempted write. After a crash and
+//! reopen the store must equal `states[k]` for some `lo <= k <= hi`: `lo`
+//! is the last acknowledged durable point (a synced write, or a `flush()`
+//! or `compact_all()` that returned `Ok`), `hi` the last attempted write.
+//! When the cycle ends in a `Process` crash only, every acknowledged write
+//! survives: `k >= acked`. A compaction step changes no logical state, so a
+//! cut inside one may lose nothing and resurrect nothing.
+//!
+//! `compact_all` first flushes the memtable (requirement 1) with an
+//! ordinary flush, whose edit is synced before any compaction step starts.
+//! So once a cut lands in a step, every write before the call is durable:
+//! the recovered store must be exactly the newest state.
+//!
+//! # A cycle
+//!
+//! 1. Random ops: writes over a small key universe (sync or not, edge keys
+//!    among them, deletes), snapshots taken, read and released, `flush()`,
+//!    `compact()`, and now and then a `compact_all()` that must complete.
+//! 2. The fault. `compact()` settles the store; a few rounds of writes and
+//!    `flush()` add L0 tables; more writes fill the memtable. D (the
+//!    deepest non-empty level once the memtable is flushed) is computed
+//!    from the shape, so the call runs D steps: phase 0 is its flush,
+//!    phase s+1 the step L(s)→L(s+1). The plan is one of:
+//!    - a power cut by the `HookFs` hook at a point of step s, for s in
+//!      0..D: the k-th output append (mid-merge), the first output sync,
+//!      the directory sync before the edit, the edit's append (before the
+//!      edit), the edit's sync, the first input removal (after the edit),
+//!      a later input removal or the directory sync after the removals
+//!      (while inputs are deleted);
+//!    - a cut at a point of the flush phase;
+//!    - a cut after a random number of mutating operations;
+//!    - none: the call completes.
+//! 3. A power loss, a process crash, or a process crash then a power loss
+//!    of its image; the manifest of the image is checked against the
+//!    point (before the edit: the step's inputs are all still listed and
+//!    none of its outputs; after it: the outputs and none of the inputs);
+//!    then reopen and check the data. Half the time a `compact_all` then
+//!    runs on the recovered store, to completion.
+//!
+//! Aimed cuts also check durability rule 3 from the hook's log (outputs
+//! synced, then the directory, before the edit; no input removed before
+//! the edit is synced), and once every removal of a step ran, that the
+//! removed tables are exactly the step's inputs: every table of L and
+//! every table of L+1.
+//!
+//! Modes rotate by seed: `Manual`, `Inline`, `Threads`. In `Threads` the
+//! store is closed and reopened before the faulted call with level targets
+//! no level reaches: the slot is claimed per step (requirement 3), so a
+//! triggered background compaction may run between two steps, and its
+//! edit would shift the phases the hook aims at. With 20 or more seeds,
+//! every point class must have fired at step 0 and at step 1.
+//!
+//! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
+//! one. A failure names its seed.
+
+mod bg_util;
+mod compact_all_util;
+mod flush_drop_util;
+
+use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bg_util::HookFs;
+use compact_all_util::*;
+use flush_drop_util::{Model, diff, panic_text, rand_value, seeds, show};
+use gluon_storage::db::Background;
+use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
+use gluon_storage::key::Seq;
+use gluon_storage::manifest::recover;
+use gluon_storage::{Db, Options, Snapshot, WriteBatch};
+
+const CYCLES: u32 = 4;
+const SEEDS_FOR_COUNTERS: usize = 20;
+
+fn mode_of(seed: u64) -> Background {
+    match seed % 3 {
+        0 => Background::Manual,
+        1 => Background::Inline,
+        _ => Background::Threads,
+    }
+}
+
+fn options(seed: u64) -> Options {
+    let mut r = SimRng::new(seed ^ 0x0023_C4A5);
+    Options {
+        // Only `flush()` and `compact_all()` seal: the memtable never
+        // fills by itself.
+        memtable_bytes: 8 << 20,
+        wal_segment_bytes: if r.chance(1, 2) {
+            1024 + r.below(4096)
+        } else {
+            64 << 20
+        },
+        block_bytes: 128 + r.below(512) as usize,
+        table_bytes: 1024 + r.below(2048),
+        // L0 never triggers; level targets small, so `compact()` spreads
+        // the data over L1 and L2.
+        l0_compaction_trigger: 10_000,
+        l0_stop_trigger: 10_000,
+        level_base_bytes: (8 << 10) + r.below(8 << 10),
+        level_multiplier: 8 + r.below(8),
+        sync_writes: false,
+        block_cache_bytes: if r.chance(1, 2) { 0 } else { 32 << 10 },
+        background: mode_of(seed),
+        max_imms: 8,
+        ..Options::default()
+    }
+}
+
+fn universe() -> Vec<Vec<u8>> {
+    let mut u: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"\x00".to_vec(),
+        b"\xff".to_vec(),
+        vec![0xFF; 8],
+        vec![0xFF; 300],
+    ];
+    for i in 0..195 {
+        u.push(format!("key{i:03}").into_bytes());
+    }
+    u
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// A point of step `s` (phase `s + 1`).
+    Step(u64, Point),
+    /// A point of the flush (phase 0).
+    Flush(Point),
+    /// A cut after this many mutating operations from the call's start.
+    Ops(u64),
+    None,
+}
+
+/// Point classes, for the counters.
+const CLASSES: [&str; 4] = ["merge", "before edit", "after edit", "deleting inputs"];
+
+fn class(p: Point) -> usize {
+    match p {
+        Point::OutputAppend(_) | Point::OutputSync => 0,
+        Point::DirSync | Point::EditAppend => 1,
+        Point::EditSync | Point::FirstRemove => 2,
+        Point::Remove(_) | Point::RemoveDirSync => 3,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    PowerLoss,
+    Process,
+    ProcessThenPowerLoss,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Counters {
+    /// `fired[step][class]`, steps 0 and 1 (deeper steps count as 1).
+    fired: [[u64; 4]; 2],
+    flush_cuts: u64,
+    ops_cuts: u64,
+    none: u64,
+    /// Faults whose call had D >= 2 (two steps or more).
+    multi_step: u64,
+    ends: [u64; 3],
+    completed: u64,
+    snapshot_reads: u64,
+}
+
+impl Counters {
+    fn add(&mut self, o: &Counters) {
+        for s in 0..2 {
+            for c in 0..4 {
+                self.fired[s][c] += o.fired[s][c];
+            }
+        }
+        for i in 0..3 {
+            self.ends[i] += o.ends[i];
+        }
+        self.flush_cuts += o.flush_cuts;
+        self.ops_cuts += o.ops_cuts;
+        self.none += o.none;
+        self.multi_step += o.multi_step;
+        self.completed += o.completed;
+        self.snapshot_reads += o.snapshot_reads;
+    }
+}
+
+/// What the image's manifest must show after an aimed cut.
+#[derive(Debug, Clone)]
+enum Expect {
+    /// The step did not commit: its inputs all listed, no output.
+    NotApplied {
+        inputs: BTreeSet<u64>,
+        outputs: BTreeSet<u64>,
+    },
+    /// The step committed: its outputs listed in `level`, no input, levels
+    /// above `level` empty.
+    Applied {
+        inputs: BTreeSet<u64>,
+        outputs: BTreeSet<u64>,
+        level: usize,
+    },
+    Either,
+}
+
+struct Run {
+    seed: u64,
+    rng: SimRng,
+    u: Vec<Vec<u8>>,
+    sim: SimFs,
+    fs: Arc<HookFs>,
+    db: Option<Db>,
+    states: Vec<Model>,
+    /// `seqs[i]`: the largest seq returned by a write up to `states[i]`.
+    seqs: Vec<Seq>,
+    lo: usize,
+    acked: usize,
+    snaps: Vec<(Snapshot, usize)>,
+    cycle: u32,
+    trail: Vec<String>,
+    c: Counters,
+}
+
+impl Run {
+    fn new(seed: u64) -> Run {
+        let sim = SimFs::new();
+        let fs = HookFs::over(&sim);
+        Run {
+            seed,
+            rng: SimRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0023),
+            u: universe(),
+            sim,
+            fs,
+            db: None,
+            states: vec![Model::new()],
+            seqs: vec![0],
+            lo: 0,
+            acked: 0,
+            snaps: Vec::new(),
+            cycle: 0,
+            trail: Vec::new(),
+            c: Counters::default(),
+        }
+    }
+
+    fn raw(&self) -> Arc<dyn Fs> {
+        Arc::new(self.sim.clone())
+    }
+
+    fn ctx(&self) -> String {
+        let n = self.trail.len();
+        format!(
+            "{:?} seed {} (GLUON_CRASH_SEED={}), cycle {} (lo {}, hi {}; recent: {})",
+            mode_of(self.seed),
+            self.seed,
+            self.seed,
+            self.cycle,
+            self.lo,
+            self.states.len() - 1,
+            self.trail[n.saturating_sub(12)..].join(", ")
+        )
+    }
+
+    fn note(&mut self, s: impl Into<String>) {
+        self.trail.push(s.into());
+    }
+
+    fn db(&self) -> &Db {
+        self.db.as_ref().expect("open")
+    }
+
+    fn current(&self) -> &Model {
+        self.states.last().unwrap()
+    }
+
+    fn hi(&self) -> usize {
+        self.states.len() - 1
+    }
+
+    // -- open ---------------------------------------------------------------
+
+    fn open_and_check(&mut self, only_process_crashes: bool) {
+        let fs: Arc<dyn Fs> = self.fs.clone();
+        let db = Db::open(fs, dir(), options(self.seed))
+            .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
+        let got = db
+            .scan(b"", None, usize::MAX)
+            .unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", self.ctx()));
+        let hi = self.hi();
+        let lo = if only_process_crashes {
+            self.lo.max(self.acked)
+        } else {
+            self.lo
+        };
+        let k = (lo..=hi)
+            .find(|&k| pairs_of(&self.states[k]) == got)
+            .unwrap_or_else(|| {
+                let want = pairs_of(&self.states[hi]);
+                panic!(
+                    "{}: recovered store is no state in {lo}..={hi}: lost or resurrected data \
+                     (vs newest: {})",
+                    self.ctx(),
+                    diff(&got, &want)
+                )
+            });
+        for key in &self.u {
+            assert_eq!(
+                db.get(key).unwrap().as_ref(),
+                self.states[k].get(key),
+                "{}: get {} after reopen (state {k})",
+                self.ctx(),
+                show(key)
+            );
+        }
+        let floor = self.seqs[k];
+        let model = self.states[k].clone();
+        self.states = vec![model];
+        self.seqs = vec![floor];
+        self.lo = 0;
+        self.acked = 0;
+        self.db = Some(db);
+        // The next seq is above every write the recovered state holds.
+        let probe = self.u[5].clone();
+        let v = b"probe".to_vec();
+        let s = self
+            .db()
+            .put(&probe, &v)
+            .unwrap_or_else(|e| panic!("{}: first write after reopen: {e}", self.ctx()));
+        assert!(
+            s > floor,
+            "{}: first seq {s} after reopen is not above {floor}",
+            self.ctx()
+        );
+        let mut m = self.current().clone();
+        m.insert(probe, v);
+        self.states.push(m);
+        self.seqs.push(s);
+    }
+
+    /// `Threads` only: a clean close, and a reopen with level targets no
+    /// level reaches, so that no background compaction runs during the
+    /// faulted call. (The slot is claimed per step, so a triggered
+    /// compaction may legitimately run between two steps; it would add an
+    /// edit and shift the phases the hook aims at.) Snapshots do not
+    /// survive it. The next crash reopens with the seed's options.
+    fn reopen_quiet(&mut self) {
+        self.note("reopen with quiet targets");
+        self.snaps.clear();
+        let db = self.db.take().expect("open");
+        db.close()
+            .unwrap_or_else(|e| panic!("{}: close: {e}", self.ctx()));
+        let opts = Options {
+            level_base_bytes: 1 << 40,
+            ..options(self.seed)
+        };
+        let fs: Arc<dyn Fs> = self.fs.clone();
+        self.db = Some(
+            Db::open(fs, dir(), opts)
+                .unwrap_or_else(|e| panic!("{}: quiet reopen: {e}", self.ctx())),
+        );
+        self.check_latest("after a clean reopen");
+    }
+
+    // -- ops ----------------------------------------------------------------
+
+    fn write(&mut self, sync: bool) {
+        let mut b = WriteBatch::new();
+        let mut after = self.current().clone();
+        let n = 1 + self.rng.below(4);
+        for _ in 0..n {
+            let k = self.u[self.rng.below(self.u.len() as u64) as usize].clone();
+            if self.rng.chance(3, 4) {
+                let v = rand_value(&mut self.rng);
+                b.put(&k, &v);
+                after.insert(k, v);
+            } else {
+                b.delete(&k);
+                after.remove(&k);
+            }
+        }
+        let s = self
+            .db()
+            .write(&b, sync)
+            .unwrap_or_else(|e| panic!("{}: write: {e}", self.ctx()));
+        self.states.push(after);
+        self.seqs.push(s);
+        self.acked = self.hi();
+        if sync {
+            self.lo = self.acked;
+        }
+    }
+
+    fn writes(&mut self, n: u64) {
+        for _ in 0..n {
+            let sync = self.rng.chance(1, 6);
+            self.write(sync);
+        }
+    }
+
+    fn snapshot_reads(&mut self) {
+        for (snap, idx) in &self.snaps {
+            let want = pairs_of(&self.states[*idx]);
+            let got = self
+                .db()
+                .scan_at(snap, b"", None, usize::MAX)
+                .unwrap_or_else(|e| panic!("{}: scan_at: {e}", self.ctx()));
+            if got != want {
+                panic!(
+                    "{}: snapshot at {} (state {idx}): {}",
+                    self.ctx(),
+                    snap.seq(),
+                    diff(&got, &want)
+                );
+            }
+            self.c.snapshot_reads += 1;
+        }
+    }
+
+    fn check_latest(&self, what: &str) {
+        let got = self
+            .db()
+            .scan(b"", None, usize::MAX)
+            .unwrap_or_else(|e| panic!("{}: {what}: scan: {e}", self.ctx()));
+        let want = pairs_of(self.current());
+        if got != want {
+            panic!("{}: {what}: {}", self.ctx(), diff(&got, &want));
+        }
+    }
+
+    /// A `compact_all` that must complete: every write is durable, the
+    /// data unchanged, and (outside `Threads`, where a worker may move the
+    /// bottom level on) the tables in one level.
+    fn compact_all_ok(&mut self) {
+        self.note("compact_all");
+        self.db()
+            .compact_all()
+            .unwrap_or_else(|e| panic!("{}: compact_all: {e}", self.ctx()));
+        self.lo = self.hi();
+        self.c.completed += 1;
+        self.check_latest("after compact_all");
+        self.snapshot_reads();
+        if mode_of(self.seed) != Background::Threads {
+            let s = self.db().shape();
+            assert!(
+                non_empty(&s).len() <= 1 && s.tables.first().copied().unwrap_or(0) == 0,
+                "{}: compact_all left more than one level: {s:?}",
+                self.ctx()
+            );
+        }
+    }
+
+    fn random_ops(&mut self, n: u64) {
+        for _ in 0..n {
+            match self.rng.below(100) {
+                0..=64 => {
+                    let sync = self.rng.chance(1, 5);
+                    self.write(sync);
+                }
+                65..=72 => {
+                    if self.snaps.len() < 3 {
+                        self.note("snapshot");
+                        let s = self.db().snapshot();
+                        self.snaps.push((s, self.hi()));
+                    }
+                }
+                73..=79 => {
+                    if !self.snaps.is_empty() {
+                        self.note("drop snapshot");
+                        let i = self.rng.below(self.snaps.len() as u64) as usize;
+                        self.snaps.remove(i);
+                    }
+                }
+                80..=84 => self.snapshot_reads(),
+                85..=91 => {
+                    self.note("flush");
+                    self.db()
+                        .flush()
+                        .unwrap_or_else(|e| panic!("{}: flush: {e}", self.ctx()));
+                    self.lo = self.hi();
+                }
+                92..=97 => {
+                    self.note("compact");
+                    self.db()
+                        .compact()
+                        .unwrap_or_else(|e| panic!("{}: compact: {e}", self.ctx()));
+                    self.lo = self.hi();
+                }
+                _ => self.compact_all_ok(),
+            }
+        }
+    }
+
+    // -- the fault ----------------------------------------------------------
+
+    fn pick_point(&mut self) -> Point {
+        match self.rng.below(10) {
+            0 | 1 => Point::OutputAppend(self.rng.below(12)),
+            2 => Point::OutputSync,
+            3 => Point::DirSync,
+            4 => Point::EditAppend,
+            5 => Point::EditSync,
+            6 => Point::FirstRemove,
+            7 | 8 => Point::Remove(1 + self.rng.below(6)),
+            _ => Point::RemoveDirSync,
+        }
+    }
+
+    fn pick_plan(&mut self, d: u64) -> Plan {
+        match self.rng.below(20) {
+            0..=13 => {
+                // Steps past the first and second are rarer; weight 0 and 1.
+                let s = if d >= 2 && self.rng.chance(1, 2) {
+                    1 + self.rng.below(d - 1)
+                } else {
+                    0
+                };
+                let p = self.pick_point();
+                Plan::Step(s, p)
+            }
+            14 => {
+                let p = match self.rng.below(3) {
+                    0 => Point::OutputAppend(self.rng.below(4)),
+                    1 => Point::EditAppend,
+                    _ => Point::EditSync,
+                };
+                Plan::Flush(p)
+            }
+            15..=17 => Plan::Ops(self.rng.below(60)),
+            _ => Plan::None,
+        }
+    }
+
+    /// Settles the store, adds L0 tables and a memtable, then runs
+    /// `compact_all` with the planned fault.
+    fn faulty_compact_all(&mut self) {
+        self.note("settle");
+        self.db()
+            .compact()
+            .unwrap_or_else(|e| panic!("{}: compact: {e}", self.ctx()));
+        if mode_of(self.seed) == Background::Threads {
+            self.reopen_quiet();
+        }
+        for _ in 0..self.rng.below(3) {
+            let n = 5 + self.rng.below(30);
+            self.writes(n);
+            self.db()
+                .flush()
+                .unwrap_or_else(|e| panic!("{}: flush: {e}", self.ctx()));
+            self.lo = self.hi();
+        }
+        let n = 1 + self.rng.below(30);
+        self.writes(n);
+        self.snapshot_reads();
+
+        let shape = self.db().shape();
+        let d = target_level(&shape, true).expect("the memtable holds writes") as u64;
+        if d >= 2 {
+            self.c.multi_step += 1;
+        }
+        let before = numbers_by_level(&self.raw());
+        let plan = self.pick_plan(d);
+        self.note(format!(
+            "compact_all with {plan:?} (D {d}, {:?})",
+            shape.tables
+        ));
+
+        let aim = match plan {
+            Plan::Step(s, p) => Some((s + 1, p)),
+            Plan::Flush(p) => Some((0, p)),
+            Plan::Ops(_) | Plan::None => None,
+        };
+        let phases = Arc::new(Mutex::new(Phases::default()));
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let (phases, fired, sim) = (Arc::clone(&phases), Arc::clone(&fired), self.sim.clone());
+            self.fs.set_hook(move |ev| {
+                if fired.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let hit = phases.lock().unwrap_or_else(|e| e.into_inner()).on(ev, aim);
+                if hit {
+                    fired.store(true, Ordering::SeqCst);
+                    sim.cut_power();
+                }
+                Ok(())
+            });
+        }
+        if let Plan::Ops(k) = plan {
+            self.sim.cut_power_after(k);
+        }
+        let r = self.db().compact_all();
+        self.fs.clear_hook();
+        if !self.sim.is_powered_off() {
+            // Disarm an op-count cut the call did not reach.
+            self.sim.cut_power_after(u64::MAX);
+        }
+        let ph = phases.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let fired = fired.load(Ordering::SeqCst);
+
+        let mut expect = Expect::Either;
+        if let Some((e, p)) = aim {
+            if fired {
+                match plan {
+                    Plan::Step(s, _) => {
+                        self.c.fired[s.min(1) as usize][class(p)] += 1;
+                    }
+                    _ => self.c.flush_cuts += 1,
+                }
+                assert!(
+                    r.is_err(),
+                    "{}: compact_all returned Ok after the power cut at {plan:?}",
+                    self.ctx()
+                );
+            } else {
+                let created = ph.created_in(e);
+                let allowed = match p {
+                    Point::OutputAppend(_) | Point::Remove(_) => true,
+                    Point::OutputSync | Point::DirSync => created.is_empty(),
+                    _ => false,
+                };
+                assert!(
+                    allowed,
+                    "{}: compact_all never reached its cut {plan:?} (D {d}): {r:?}; log {}",
+                    self.ctx(),
+                    show_log(&ph.log)
+                );
+            }
+            if let Plan::Step(s, _) = plan {
+                expect = self.check_step_log(&ph, s, e, p, fired, &before);
+            }
+        } else if let Plan::Ops(_) = plan {
+            if self.sim.is_powered_off() {
+                self.c.ops_cuts += 1;
+            }
+        } else {
+            self.c.none += 1;
+        }
+
+        match r {
+            Ok(()) => {
+                assert!(
+                    !self.sim.is_powered_off(),
+                    "{}: compact_all returned Ok with the power cut ({plan:?})",
+                    self.ctx()
+                );
+                self.lo = self.hi();
+                self.c.completed += 1;
+                self.check_latest("after compact_all");
+                self.snapshot_reads();
+            }
+            Err(e) => {
+                assert!(
+                    self.sim.is_powered_off(),
+                    "{}: compact_all failed with power on: {e}",
+                    self.ctx()
+                );
+                if matches!(plan, Plan::Step(..)) && fired {
+                    // The flush (phase 0) committed before any step ran.
+                    self.lo = self.hi();
+                }
+            }
+        }
+        self.crash_and_check(expect);
+    }
+
+    /// The hook's log of a step cut: rule 3, and the inputs of the step.
+    /// Returns what the crash image's manifest must show.
+    fn check_step_log(
+        &self,
+        ph: &Phases,
+        s: u64,
+        e: u64,
+        p: Point,
+        fired: bool,
+        before: &[Vec<u64>],
+    ) -> Expect {
+        let ctx = format!("{}: step {s} cut at {p:?}", self.ctx());
+        if !fired {
+            return Expect::Either;
+        }
+        ph.check_rule_3(e, &ctx);
+        // The step's inputs: every table of L(s) and of L(s+1) when it
+        // began. L0 holds the flush's table (phase 0) too; a level above
+        // the first step's output holds the previous step's outputs.
+        let level = s as usize;
+        let at = |l: usize| -> BTreeSet<u64> {
+            before
+                .get(l)
+                .map(|v| v.iter().copied().collect())
+                .unwrap_or_default()
+        };
+        let mut inputs: BTreeSet<u64> = if level == 0 {
+            let mut i = at(0);
+            i.extend(ph.created_in(0));
+            i
+        } else {
+            ph.created_in(e - 1).into_iter().collect()
+        };
+        inputs.extend(at(level + 1));
+        let outputs: BTreeSet<u64> = ph.created_in(e).into_iter().collect();
+        if p == Point::RemoveDirSync {
+            let removed: BTreeSet<u64> = ph.removed_in(e + 1).into_iter().collect();
+            assert_eq!(
+                removed,
+                inputs,
+                "{ctx}: the step removed other tables than its inputs (every table of L{level} \
+                 and L{})",
+                level + 1
+            );
+        }
+        if p.before_edit() {
+            Expect::NotApplied { inputs, outputs }
+        } else if p.after_edit() {
+            Expect::Applied {
+                inputs,
+                outputs,
+                level: level + 1,
+            }
+        } else {
+            Expect::Either
+        }
+    }
+
+    fn crash_and_check(&mut self, expect: Expect) {
+        let end = match self.rng.below(3) {
+            0 => End::PowerLoss,
+            1 => End::Process,
+            _ => End::ProcessThenPowerLoss,
+        };
+        self.note(format!("crash {end:?}"));
+        self.c.ends[end as usize] += 1;
+        self.snaps.clear();
+        let image = match end {
+            End::PowerLoss => self.sim.crash(CrashKind::PowerLoss, &mut self.rng),
+            End::Process => self.sim.crash(CrashKind::Process, &mut self.rng),
+            End::ProcessThenPowerLoss => self
+                .sim
+                .crash(CrashKind::Process, &mut self.rng)
+                .crash(CrashKind::PowerLoss, &mut self.rng),
+        };
+        self.db = None;
+        self.sim = image;
+        self.fs = HookFs::over(&self.sim);
+
+        let raw = self.raw();
+        let m = recover(&raw, dir())
+            .unwrap_or_else(|e| panic!("{}: recover the image's manifest: {e}", self.ctx()));
+        let listed: BTreeSet<u64> = m.levels.iter().flatten().map(|t| t.number).collect();
+        match &expect {
+            Expect::NotApplied { inputs, outputs } => {
+                assert!(
+                    inputs.is_subset(&listed),
+                    "{}: cut before the step's edit, yet inputs {:?} are not in the manifest",
+                    self.ctx(),
+                    inputs.difference(&listed).collect::<Vec<_>>()
+                );
+                assert!(
+                    outputs.is_disjoint(&listed),
+                    "{}: cut before the step's edit, yet outputs are in the manifest",
+                    self.ctx()
+                );
+            }
+            Expect::Applied {
+                inputs,
+                outputs,
+                level,
+            } => {
+                assert!(
+                    inputs.is_disjoint(&listed),
+                    "{}: cut after the step's synced edit, yet inputs {:?} are in the manifest",
+                    self.ctx(),
+                    inputs.intersection(&listed).collect::<Vec<_>>()
+                );
+                let at: BTreeSet<u64> = m
+                    .levels
+                    .get(*level)
+                    .map(|l| l.iter().map(|t| t.number).collect())
+                    .unwrap_or_default();
+                assert!(
+                    outputs.is_subset(&at),
+                    "{}: cut after the step's synced edit, yet its outputs are not all in L{level}",
+                    self.ctx()
+                );
+                for (l, tables) in m.levels.iter().enumerate().take(*level) {
+                    assert!(
+                        tables.is_empty(),
+                        "{}: after step into L{level} committed, L{l} still holds {} tables",
+                        self.ctx(),
+                        tables.len()
+                    );
+                }
+            }
+            Expect::Either => {}
+        }
+        self.open_and_check(end == End::Process);
+        // Strays (outputs no edit names, inputs an edit dropped) are gone.
+        let raw = self.raw();
+        if mode_of(self.seed) != Background::Threads {
+            assert_eq!(
+                table_file_numbers(&*raw),
+                all_numbers(&raw),
+                "{}: table files after reopen are not the manifest's",
+                self.ctx()
+            );
+        }
+        if self.rng.chance(1, 2) {
+            self.compact_all_ok();
+        }
+    }
+
+    fn run(mut self) -> Counters {
+        self.open_and_check(true);
+        for cycle in 0..CYCLES {
+            self.cycle = cycle;
+            let n = 40 + self.rng.below(80);
+            self.random_ops(n);
+            self.faulty_compact_all();
+        }
+        self.c
+    }
+}
+
+fn pairs_of(m: &Model) -> Vec<(Vec<u8>, Vec<u8>)> {
+    m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+#[test]
+fn power_loss_at_every_point_of_a_multi_step_compact_all() {
+    let seeds = seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", 100);
+    let mut total = Counters::default();
+    for &seed in &seeds {
+        match catch_unwind(AssertUnwindSafe(|| Run::new(seed).run())) {
+            Ok(c) => total.add(&c),
+            Err(p) => panic!(
+                "seed {seed} failed (replay with GLUON_CRASH_SEED={seed}): {}",
+                panic_text(&*p)
+            ),
+        }
+    }
+    eprintln!("{} seeds: {total:?}", seeds.len());
+    if seeds.len() >= SEEDS_FOR_COUNTERS {
+        for (s, row) in total.fired.iter().enumerate() {
+            for (c, n) in row.iter().enumerate() {
+                assert!(
+                    *n > 0,
+                    "no cut fired at step {s}, class {:?}: {total:?}",
+                    CLASSES[c]
+                );
+            }
+        }
+        assert!(total.multi_step > 0, "no fault had two steps: {total:?}");
+        assert!(total.flush_cuts > 0, "no cut in the flush phase: {total:?}");
+        assert!(total.ops_cuts > 0, "no op-count cut landed: {total:?}");
+        assert!(
+            total.none > 0,
+            "no compact_all ran to completion in a fault: {total:?}"
+        );
+        for (i, n) in total.ends.iter().enumerate() {
+            assert!(*n > 0, "no cycle ended in crash kind {i}: {total:?}");
+        }
+        assert!(total.snapshot_reads > 0, "no snapshot was read: {total:?}");
+    }
+    assert!(total.completed > 0, "no compact_all completed: {total:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A deterministic case: `bottom` per step
+
+/// Every key is deleted over a store in L1 and L2; `compact_all` is cut
+/// right before step 1's edit. Step 0 (L0→L1) had L2 below its output, so
+/// `bottom` was false and it must have kept every tombstone: the recovered
+/// store reads no key, and L1 holds a tombstone for each.
+#[test]
+fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
+    for mode in [Background::Inline, Background::Manual, Background::Threads] {
+        for crash_seed in 0..4u64 {
+            let ctx = format!("{mode:?}, crash seed {crash_seed}");
+            let sim = SimFs::new();
+            let hook = HookFs::over(&sim);
+            let opts = Options {
+                memtable_bytes: 8 << 20,
+                block_bytes: 256,
+                table_bytes: 1024,
+                l0_compaction_trigger: 10_000,
+                l0_stop_trigger: 10_000,
+                level_base_bytes: 16 << 10,
+                level_multiplier: 16,
+                block_cache_bytes: 0,
+                background: mode,
+                max_imms: 8,
+                ..Options::default()
+            };
+            let fs: Arc<dyn Fs> = hook.clone();
+            let db = Db::open(Arc::clone(&fs), dir(), opts.clone()).unwrap();
+            let u = keys(300);
+            for (i, k) in u.iter().enumerate() {
+                db.put(
+                    k,
+                    format!("value-{i:04}-..............................").as_bytes(),
+                )
+                .unwrap();
+            }
+            db.flush().unwrap();
+            db.compact().unwrap();
+            let s = db.shape();
+            assert_eq!(non_empty(&s), [1, 2], "{ctx}: fixture: {s:?}");
+            db.close().unwrap();
+            // From here on no level reaches its target: no background
+            // compaction runs between the steps or after the reopen, so
+            // the phases are the call's own and the reopened store is
+            // left as the crash left it.
+            let opts = Options {
+                level_base_bytes: 1 << 40,
+                ..opts
+            };
+            let db = Db::open(fs, dir(), opts.clone()).unwrap();
+            for k in &u {
+                db.delete(k).unwrap();
+            }
+            let phases = Arc::new(Mutex::new(Phases::default()));
+            let fired = Arc::new(AtomicBool::new(false));
+            {
+                let (phases, fired, sim) = (Arc::clone(&phases), Arc::clone(&fired), sim.clone());
+                // Phase 0 the flush, 1 step 0, 2 step 1.
+                hook.set_hook(move |ev| {
+                    if fired.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let hit = phases
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on(ev, Some((2, Point::EditAppend)));
+                    if hit {
+                        fired.store(true, Ordering::SeqCst);
+                        sim.cut_power();
+                    }
+                    Ok(())
+                });
+            }
+            let r = db.compact_all();
+            hook.clear_hook();
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "{ctx}: step 1 never reached its edit"
+            );
+            assert!(r.is_err(), "{ctx}: compact_all returned Ok after the cut");
+            drop(db);
+            let mut rng = SimRng::new(crash_seed);
+            let image = sim.crash(CrashKind::PowerLoss, &mut rng);
+            let raw: Arc<dyn Fs> = Arc::new(image.clone());
+
+            let m = recover(&raw, dir()).unwrap();
+            assert!(
+                m.levels.first().is_none_or(Vec::is_empty),
+                "{ctx}: step 0's edit was synced; L0 must be empty"
+            );
+            let (l1, _) = level_entries(&raw, 1);
+            let tombstones = l1.iter().filter(|v| v.value.is_none()).count();
+            assert_eq!(
+                tombstones,
+                u.len(),
+                "{ctx}: step 0 into L1, with L2 below, must keep a tombstone per key ({} \
+                 entries in L1)",
+                l1.len()
+            );
+            let db = Db::open(raw, dir(), opts).unwrap();
+            let got = db.scan(b"", None, usize::MAX).unwrap();
+            assert!(
+                got.is_empty(),
+                "{ctx}: {} deleted keys resurrected, first {}",
+                got.len(),
+                show(&got[0].0)
+            );
+            for k in &u {
+                assert_eq!(db.get(k).unwrap(), None, "{ctx}: get {}", show(k));
+            }
+            db.compact_all().unwrap();
+            assert!(
+                db.shape().tables.iter().all(|n| *n == 0),
+                "{ctx}: every version is droppable at the bottom: {:?}",
+                db.shape()
+            );
+            assert!(db.put(b"x", b"y").is_ok(), "{ctx}: write");
+        }
+    }
+}
