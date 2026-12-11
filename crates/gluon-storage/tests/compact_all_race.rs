@@ -62,21 +62,20 @@ const LONG: Duration = Duration::from_secs(60);
 const ROUNDS: u32 = 32;
 
 fn options(mode: Background) -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        block_bytes: 256,
-        table_bytes: 1 << 20,
-        // Two L0 tables trigger an L0 → L1 compaction.
-        l0_compaction_trigger: 2,
-        l0_stop_trigger: 10_000,
-        // No level is ever over its target: only L0's count triggers.
-        level_base_bytes: 1 << 40,
-        level_multiplier: 16,
-        block_cache_bytes: 0,
-        background: mode,
-        max_imms: 8,
-        ..Options::default()
-    }
+    let mut o = Options::default();
+    o.memtable_bytes = 1 << 20;
+    o.block_bytes = 256;
+    o.table_bytes = 1 << 20;
+    // Two L0 tables trigger an L0 → L1 compaction.
+    o.l0_compaction_trigger = 2;
+    o.l0_stop_trigger = 10_000;
+    // No level is ever over its target: only L0's count triggers.
+    o.level_base_bytes = 1 << 40;
+    o.level_multiplier = 16;
+    o.block_cache_bytes = 0;
+    o.background = mode;
+    o.max_imms = 8;
+    o
 }
 
 fn a(i: u32) -> Vec<u8> {
@@ -273,10 +272,11 @@ fn threads_a_writer_stalled_on_l0_does_not_deadlock_compact_all() {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
     let fs: Arc<dyn Fs> = hook.clone();
-    let opts = Options {
-        l0_compaction_trigger: 2,
-        l0_stop_trigger: 3,
-        ..options(Background::Threads)
+    let opts = {
+        let mut o = options(Background::Threads);
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 3;
+        o
     };
 
     // L1 with no level over its target, then closed.
@@ -308,14 +308,11 @@ fn threads_a_writer_stalled_on_l0_does_not_deadlock_compact_all() {
         });
     }
     let db = Arc::new(
-        Db::open(
-            Arc::clone(&fs),
-            dir(),
-            Options {
-                level_base_bytes: 1,
-                ..opts
-            },
-        )
+        Db::open(Arc::clone(&fs), dir(), {
+            let mut o = opts;
+            o.level_base_bytes = 1;
+            o
+        })
         .expect("reopen"),
     );
     let _open = OpenOnDrop(Arc::clone(&gate));
