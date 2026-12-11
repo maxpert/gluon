@@ -1139,7 +1139,7 @@ impl Db {
     /// The newest visible value of `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (sv, seq) = self.pin();
-        Ok(lookup(&sv, seq, &[key])?.pop().flatten())
+        get_one(&sv, seq, key)
     }
 
     /// [`Db::get`] for every key, as one batch.
@@ -1191,7 +1191,7 @@ impl Db {
     // snapshot needs (see `Db::snapshot`). The same holds for `scan_at`.
     pub fn get_at(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let sv = self.pin().0;
-        Ok(lookup(&sv, snap.seq, &[key])?.pop().flatten())
+        get_one(&sv, snap.seq, key)
     }
 
     /// Live pairs with `start <= key < end` (no upper bound if `end` is
@@ -1988,14 +1988,70 @@ fn sources(sv: &SuperVersion) -> Vec<Source> {
     out
 }
 
-/// Point lookups of `keys` at `snapshot`, as one batch: every key is hashed
-/// first, then the sources are resolved newest first, each for the keys
-/// still unresolved. A tombstone resolves its key to `None`.
+/// The newest visible value of `key` at `snapshot`: the single-key path of
+/// `Db::get` and `Db::get_at` (slice 020). It walks the memtable, the
+/// sealed memtables, L0 newest first, then the one table per deeper level
+/// whose bounds hold `key` (a binary search over the level's table
+/// bounds), and stops at the first version found. Each table is probed in
+/// the G3 steps (`Table::get_hashed`): filter, fence search, block through
+/// the cache, block search. It holds only stack state, so a cached read
+/// allocates nothing but the returned value; a read that misses the cache
+/// adds the block buffer and its `Arc`.
+fn get_one(sv: &SuperVersion, snapshot: Seq, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
+        if let Some((_, kind, value)) = mem.get(key, snapshot) {
+            return Ok(visible(kind, value));
+        }
+    }
+    let hash = key_hash(key);
+    let mut levels = sv.version.levels.iter();
+    if let Some(l0) = levels.next() {
+        for t in l0.iter().filter(|t| in_range(t, key)) {
+            if let Some((_, kind, value)) = t.table.get_hashed(key, hash, snapshot)? {
+                return Ok(visible(kind, value));
+            }
+        }
+    }
+    for level in levels {
+        let Some(t) = level_table(level, key) else {
+            continue;
+        };
+        if let Some((_, kind, value)) = t.table.get_hashed(key, hash, snapshot)? {
+            return Ok(visible(kind, value));
+        }
+    }
+    Ok(None)
+}
+
+/// The value a found version reads as: `None` for a tombstone.
+#[inline]
+fn visible(kind: Kind, value: Vec<u8>) -> Option<Vec<u8>> {
+    (kind == Kind::Value).then_some(value)
+}
+
+/// The only table of a sorted, non-overlapping level that can hold `key`:
+/// the first whose largest key is `>= key`, if its smallest is `<= key`.
+#[inline]
+fn level_table<'a>(level: &'a [Arc<TableHandle>], key: &[u8]) -> Option<&'a TableHandle> {
+    let ti = level.partition_point(|t| t.meta.largest.as_slice() < key);
+    level
+        .get(ti)
+        .map(|t| &**t)
+        .filter(|t| t.meta.smallest.as_slice() <= key)
+}
+
+/// Point lookups of `keys` at `snapshot`, as one batch (`Db::multi_get`):
+/// the sources are resolved newest first, each for the keys still
+/// unresolved. A tombstone resolves its key to `None`.
+///
+/// Scratch is O(1) allocations per call (slice 020, requirement 3): besides
+/// the result, five buffers sized by `keys.len()` (`pending`, `hashes`,
+/// `resolved`, `by_table`, `probes`), allocated once and reused with
+/// `clear()` for every table and level, so none grows.
 fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
-    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
-    let mut resolved = vec![false; keys.len()];
-    let mut pending: Vec<usize> = (0..keys.len()).collect();
+    let n = keys.len();
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
+    let mut pending: Vec<usize> = (0..n).collect();
 
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
         if pending.is_empty() {
@@ -2003,14 +2059,28 @@ fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option
         }
         pending.retain(|&i| match mem.get(keys[i], snapshot) {
             Some((_, kind, value)) => {
-                if kind == Kind::Value {
-                    out[i] = Some(value);
-                }
+                out[i] = visible(kind, value);
                 false
             }
             None => true,
         });
     }
+    if pending.is_empty() {
+        return Ok(out);
+    }
+
+    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+    let mut resolved = vec![false; n];
+    let mut probes: Vec<(BlockHandle, usize)> = Vec::with_capacity(pending.len());
+    let mut by_table: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
+    let mut batch = Batch {
+        keys,
+        hashes: &hashes,
+        snapshot,
+        out: &mut out,
+        resolved: &mut resolved,
+        probes: &mut probes,
+    };
 
     let mut levels = sv.version.levels.iter();
     if let Some(l0) = levels.next() {
@@ -2018,13 +2088,9 @@ fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option
             if pending.is_empty() {
                 return Ok(out);
             }
-            let cand: Vec<usize> = pending
-                .iter()
-                .copied()
-                .filter(|&i| in_range(t, keys[i]))
-                .collect();
-            probe_table(t, keys, &hashes, &cand, snapshot, &mut out, &mut resolved)?;
-            pending.retain(|&i| !resolved[i]);
+            let cand = pending.iter().copied().filter(|&i| in_range(t, keys[i]));
+            batch.probe_table(t, cand)?;
+            pending.retain(|&i| !batch.resolved[i]);
         }
     }
     for level in levels {
@@ -2032,23 +2098,20 @@ fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option
             break;
         }
         // Fence search over table bounds: each key's only candidate table.
-        let mut by_table: Vec<(usize, usize)> = pending
-            .iter()
-            .filter_map(|&i| {
-                let ti = level.partition_point(|t| t.meta.largest.as_slice() < keys[i]);
-                level
-                    .get(ti)
-                    .filter(|t| t.meta.smallest.as_slice() <= keys[i])
-                    .map(|_| (ti, i))
-            })
-            .collect();
+        by_table.clear();
+        by_table.extend(pending.iter().filter_map(|&i| {
+            let ti = level.partition_point(|t| t.meta.largest.as_slice() < keys[i]);
+            level
+                .get(ti)
+                .filter(|t| t.meta.smallest.as_slice() <= keys[i])
+                .map(|_| (ti, i))
+        }));
         by_table.sort_unstable();
         for group in by_table.chunk_by(|a, b| a.0 == b.0) {
-            let cand: Vec<usize> = group.iter().map(|&(_, i)| i).collect();
             let t = &level[group[0].0];
-            probe_table(t, keys, &hashes, &cand, snapshot, &mut out, &mut resolved)?;
+            batch.probe_table(t, group.iter().map(|&(_, i)| i))?;
         }
-        pending.retain(|&i| !resolved[i]);
+        pending.retain(|&i| !batch.resolved[i]);
     }
     Ok(out)
 }
@@ -2057,43 +2120,49 @@ fn in_range(t: &TableHandle, key: &[u8]) -> bool {
     t.meta.smallest.as_slice() <= key && key <= t.meta.largest.as_slice()
 }
 
-/// Looks up the keys `cand` (indexes into `keys`) in one table, in the
-/// three steps of guardrail G3: probe the filter with each key's hash and
-/// resolve the key to a block handle (no I/O); read each block once; search
-/// it for every key that resolved to it. A key found (a value or a
-/// tombstone) is marked in `resolved`, and its value written to `out`.
-fn probe_table(
-    t: &TableHandle,
-    keys: &[&[u8]],
-    hashes: &[u64],
-    cand: &[usize],
+/// The state of one `multi_get` batch that `probe_table` works on: the
+/// keys and their hashes, the results, and the reused `probes` buffer.
+struct Batch<'a> {
+    keys: &'a [&'a [u8]],
+    hashes: &'a [u64],
     snapshot: Seq,
-    out: &mut [Option<Vec<u8>>],
-    resolved: &mut [bool],
-) -> Result<()> {
-    let table = &t.table;
-    let mut probes: Vec<(BlockHandle, usize)> = cand
-        .iter()
-        .copied()
-        .filter(|&i| table.may_contain(hashes[i]))
-        .filter_map(|i| table.resolve_get(keys[i], snapshot).map(|h| (h, i)))
-        .collect();
-    probes.sort_by_key(|&(h, i)| (h.index, i));
-    for group in probes.chunk_by(|a, b| a.0.index == b.0.index) {
-        // Through the block cache; a point read fills it.
-        let block = table.block(group[0].0, true)?;
-        for &(_, i) in group {
-            if let Some((_, kind, value)) =
-                table.search_block(&block, keys[i], hashes[i], snapshot)?
-            {
-                if kind == Kind::Value {
-                    out[i] = Some(value);
+    out: &'a mut [Option<Vec<u8>>],
+    resolved: &'a mut [bool],
+    probes: &'a mut Vec<(BlockHandle, usize)>,
+}
+
+impl Batch<'_> {
+    /// Looks up the keys `cand` (indexes into `keys`) in one table, in the
+    /// three steps of guardrail G3: probe the filter with each key's hash
+    /// and resolve the key to a block handle (no I/O); read each block
+    /// once; search it for every key that resolved to it. A key found (a
+    /// value or a tombstone) is marked in `resolved`, and its value written
+    /// to `out`.
+    fn probe_table(&mut self, t: &TableHandle, cand: impl Iterator<Item = usize>) -> Result<()> {
+        let table = &t.table;
+        let (keys, hashes, snapshot) = (self.keys, self.hashes, self.snapshot);
+        self.probes.clear();
+        self.probes.extend(
+            cand.filter(|&i| table.may_contain(hashes[i]))
+                .filter_map(|i| table.resolve_get(keys[i], snapshot).map(|h| (h, i))),
+        );
+        // Unstable sort: `(index, i)` is unique, and the stable sort would
+        // allocate a merge buffer for more than 20 keys.
+        self.probes.sort_unstable_by_key(|&(h, i)| (h.index, i));
+        for group in self.probes.chunk_by(|a, b| a.0.index == b.0.index) {
+            // Through the block cache; a point read fills it.
+            let block = table.block(group[0].0, true)?;
+            for &(_, i) in group {
+                if let Some((_, kind, value)) =
+                    table.search_block(&block, keys[i], hashes[i], snapshot)?
+                {
+                    self.out[i] = visible(kind, value);
+                    self.resolved[i] = true;
                 }
-                resolved[i] = true;
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Implementer tests for choices the slice left open (see the slice
