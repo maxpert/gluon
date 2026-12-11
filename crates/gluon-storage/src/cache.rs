@@ -82,8 +82,9 @@ use crate::table::DataBlock;
 /// The derivation is computed below from `size_of`, so it follows the
 /// types; a unit test pins the 64-bit figure so a change is noticed.
 ///
-/// The block's buffer itself is the `len` the engine passes: its heap
-/// capacity, the payload plus the 16-byte trailer the read left in it.
+/// The block's buffer itself is the `len` the engine passes: the framed
+/// block, payload plus the 16-byte trailer, which is what a cached block's
+/// buffer is sized to (it is always read into a fresh buffer).
 pub const ENTRY_OVERHEAD: u64 = {
     let slot = 2 * size_of::<Slot<DataBlock>>();
     let bucket = ((size_of::<((u64, u64), usize)>() + 1) * 16).div_ceil(7);

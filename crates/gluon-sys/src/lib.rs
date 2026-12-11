@@ -11,7 +11,10 @@
 //! which the engine's reads do not have yet). [`drop_cached`] instead asks
 //! the kernel to drop a range's clean pages (`posix_fadvise(DONTNEED)`),
 //! which the uncached `StdFs` calls after each table read and after each
-//! table sync.
+//! table sync. The kernel drops only whole pages inside the range, so a
+//! drop over one unaligned ~4 KiB block mostly drops nothing; only the
+//! whole-file drop after a sync is reliably effective. This is not
+//! equivalent to direct I/O.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io;
@@ -90,7 +93,7 @@ pub fn fd_path(fd: RawFd) -> io::Result<PathBuf> {
 /// Asks the kernel to drop the clean cached pages of `len` bytes at
 /// `offset` of `fd` (`posix_fadvise(POSIX_FADV_DONTNEED)`); `len = 0`
 /// means to the end of the file. Advisory: dirty pages stay until written
-/// back.
+/// back, and only pages wholly inside the range are dropped.
 #[cfg(target_os = "linux")]
 pub fn drop_cached(fd: BorrowedFd<'_>, offset: u64, len: u64) -> io::Result<()> {
     let bad = |_| io::Error::from(io::ErrorKind::InvalidInput);

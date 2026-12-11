@@ -342,10 +342,12 @@ impl DataBlock {
     }
 
     /// The bytes the block cache charges for this block besides
-    /// `cache::ENTRY_OVERHEAD`: its buffer's heap capacity (the payload and
-    /// the 16-byte trailer the read left behind it).
+    /// `cache::ENTRY_OVERHEAD`: the framed block, payload plus the 16-byte
+    /// trailer, which is what its buffer was sized to when it was read.
+    /// Not the buffer's capacity, which a reused buffer could inflate
+    /// (review 1, L2); cached blocks are read into fresh buffers anyway.
     fn cache_len(&self) -> u64 {
-        self.buf.capacity() as u64
+        (self.buf.len() + TRAILER_LEN) as u64
     }
 }
 
@@ -693,10 +695,20 @@ pub struct TableIter {
 }
 
 impl TableIter {
+    /// Whether blocks this iterator reads go into the cache. Such a block
+    /// is read into a fresh buffer sized to it, never into `spare`: a
+    /// buffer left over from a larger block (one the cache rejected, say)
+    /// would be held, and its capacity kept, by every block cached after
+    /// it (review 1, L2).
+    fn fills(&self) -> bool {
+        self.fill && self.table.cache.is_some()
+    }
+
     /// Drops the current block, keeping its buffer for the next miss if
-    /// the cache does not hold it.
+    /// the cache does not hold it and this iterator does not fill.
     fn release(&mut self) {
         if let Some(b) = self.cur.take()
+            && !self.fills()
             && let Ok(b) = Arc::try_unwrap(b)
         {
             self.spare = b.buf;
@@ -705,11 +717,15 @@ impl TableIter {
 
     /// The block at `h`, from the cache or read (and cached if `fill`).
     fn load(&mut self, h: BlockHandle) -> Result<Arc<DataBlock>> {
-        let t = &self.table;
-        if let Some(b) = t.cached(h) {
+        if let Some(b) = self.table.cached(h) {
             return Ok(b);
         }
-        let mut buf = std::mem::take(&mut self.spare);
+        let mut buf = if self.fills() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.spare)
+        };
+        let t = &self.table;
         let layout = t.read_block_into(h, &mut buf)?;
         let b = Arc::new(DataBlock { buf, layout });
         if self.fill {

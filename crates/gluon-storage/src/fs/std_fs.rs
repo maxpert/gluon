@@ -9,8 +9,16 @@
 //! - Linux: not `O_DIRECT`, whose alignment rules the engine's unaligned
 //!   block reads do not meet yet. The slice allows the fallback taken
 //!   instead: `posix_fadvise(DONTNEED)` on the range after each table read,
-//!   and on the whole file after each table sync (its pages are clean then,
-//!   so the kernel drops them).
+//!   and on the whole file after each table sync.
+//!   - `DONTNEED` drops only the whole pages inside the range. A block
+//!     rarely covers whole pages (blocks are about 4 KiB at unaligned
+//!     offsets), so the per-read drop mostly leaves the pages it read in
+//!     the page cache. Only the whole-file drop after a table sync is
+//!     reliably effective (the pages are clean then).
+//!   - So Linux's uncached mode is **not** equivalent to RocksDB's
+//!     `use_direct_reads`: table reads still fill the page cache, outside
+//!     the process. A like-for-like Linux comparison needs `O_DIRECT` with
+//!     aligned reads, which is still to come.
 //! - Other platforms: the same as [`StdFs`].
 //!
 //! The WAL, the manifest and every other file are opened as by [`StdFs`].
@@ -40,8 +48,9 @@ impl StdFs {
     /// or written is the same as through [`StdFs`].
     ///
     /// Table files are the ones named `*.gtb`. Linux takes the
-    /// `posix_fadvise` fallback (see the module notes). The WAL and the
-    /// manifest are opened as by [`StdFs`].
+    /// `posix_fadvise` fallback, which drops only whole pages and so is
+    /// not equivalent to direct reads (see the module notes). The WAL and
+    /// the manifest are opened as by [`StdFs`].
     pub fn uncached() -> Arc<dyn Fs> {
         Arc::new(UncachedStdFs)
     }
