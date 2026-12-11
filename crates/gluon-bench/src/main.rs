@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gluon_bench::counting_fs::CountingFs;
-use gluon_bench::engine::{Engine, IoProbe};
+use gluon_bench::engine::{CacheReport, Engine, IoProbe, gluon_cache_report};
 use gluon_bench::histogram::LatencySummary;
 use gluon_bench::process;
 use gluon_bench::profile::{fold_sample_output, lock_wait, top_self_frames};
@@ -56,9 +56,16 @@ RUN:
 ENGINE (sizes take K/M/G suffixes):
   --memtable-bytes --wal-segment-bytes --block-bytes --table-bytes
   --l0-trigger --level-base-bytes --level-multiplier --sync-writes
+  --warmup-pct P (10)       untimed warm-up before the timed pass: P% of --ops, drawn
+                            from the same workload with its own seed (0 turns it off)
 ENGINE SELECTION:
   --engine gluon|rocksdb    (gluon) rocksdb needs a build with --features rocksdb
-  --block-cache SIZE        (8M) RocksDB block cache; 512M holds the whole dataset
+  --block-cache SIZE        (8M) block cache capacity, either engine
+  --uncached                bypass the OS file cache: Gluon StdFs::uncached() (tables),
+                            RocksDB use_direct_reads + use_direct_io_for_flush_and_compaction
+  --rocks-cache lru|hyperclock  (hyperclock) RocksDB block cache implementation
+  --rocks-default-readahead keep RocksDB's default readahead (reference rows only);
+                            otherwise max_auto_readahead_size = compaction_readahead_size = 0
   --rocks-jobs N            RocksDB background jobs (default: half the cores)
 OUTPUT:
   --out FILE   append JSON lines to FILE instead of printing them
@@ -72,7 +79,7 @@ struct Args {
     positional: Vec<String>,
 }
 
-const BOOL_FLAGS: &[&str] = &["sync-writes"];
+const BOOL_FLAGS: &[&str] = &["sync-writes", "uncached", "rocks-default-readahead"];
 
 impl Args {
     fn parse(args: &[String]) -> Result<Args, Failure> {
@@ -198,12 +205,24 @@ struct Store {
     name: String,
     /// Flush to tables, and for RocksDB wait for compactions to settle.
     flush: Box<dyn Fn() -> Result<(), Failure>>,
+    /// The block cache's accounting now.
+    cache: Box<dyn Fn() -> CacheReport>,
+    /// The settings the engine runs with, as `(name, value)`: for RocksDB,
+    /// read back from the `OPTIONS` file it persisted on open.
+    settings: Vec<(String, String)>,
+    /// `uncached` or `buffered`: the record's `io_mode`.
+    io_mode: &'static str,
 }
 
 /// Which engine, and its own options.
+#[derive(Debug, Clone, PartialEq)]
 struct EngineSel {
     rocksdb: bool,
     block_cache: u64,
+    uncached: bool,
+    /// `lru` or `hyperclock`.
+    rocks_cache: String,
+    rocks_default_readahead: bool,
     rocks_jobs: Option<u64>,
 }
 
@@ -213,29 +232,123 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         Some("rocksdb") => true,
         Some(e) => return Err(format!("--engine: unknown engine {e:?}")),
     };
-    Ok(EngineSel {
+    let rocks_cache = match a.take("rocks-cache").as_deref() {
+        None | Some("hyperclock") => "hyperclock",
+        Some("lru") => "lru",
+        Some(c) => {
+            return Err(format!(
+                "--rocks-cache: unknown cache {c:?} (lru or hyperclock)"
+            ));
+        }
+    }
+    .to_string();
+    let sel = EngineSel {
         rocksdb,
         block_cache: a.num("block-cache")?.unwrap_or(8 << 20),
+        uncached: a.take("uncached").is_some(),
+        rocks_cache,
+        rocks_default_readahead: a.take("rocks-default-readahead").is_some(),
         rocks_jobs: a.num("rocks-jobs")?,
-    })
+    };
+    if !sel.rocksdb && (sel.rocks_default_readahead || sel.rocks_jobs.is_some()) {
+        return Err("--rocks-* options need --engine rocksdb".to_string());
+    }
+    Ok(sel)
 }
 
-fn open_store(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failure> {
+/// What opening the store cost.
+struct Opened {
+    rss_before: Option<u64>,
+    rss_after: Option<u64>,
+    open_ns: u64,
+}
+
+/// [`open_store`], with the resident set sampled around it.
+fn open_measured(dir: &Path, opts: Options, sel: &EngineSel) -> Result<(Store, Opened), Failure> {
+    let rss_before = process::resident_bytes();
+    let t = Instant::now();
+    let store = open_store(dir, opts, sel)?;
+    let open_ns = t.elapsed().as_nanos() as u64;
+    let opened = Opened {
+        rss_before,
+        rss_after: process::resident_bytes(),
+        open_ns,
+    };
+    Ok((store, opened))
+}
+
+/// The variant name of the record's `engine` field.
+fn variant_name(sel: &EngineSel) -> String {
+    let mib = sel.block_cache >> 20;
+    if sel.rocksdb {
+        let ra = if sel.rocks_default_readahead {
+            "-ra"
+        } else {
+            ""
+        };
+        format!("rocksdb-{}-{mib}m-cache{ra}", sel.rocks_cache)
+    } else {
+        format!("gluon-{mib}m-cache")
+    }
+}
+
+fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, Failure> {
     if sel.rocksdb {
         return open_rocks(dir, opts, sel);
     }
-    let io = CountingFs::new(Arc::new(StdFs));
+    opts.block_cache_bytes = sel.block_cache;
+    let base = if sel.uncached {
+        StdFs::uncached()
+    } else {
+        Arc::new(StdFs)
+    };
+    let io = CountingFs::new(base);
+    let db_dir = dir.join("db");
     let db = Arc::new(
-        Db::open(Arc::new(io.clone()), &dir.join("db"), opts)
+        Db::open(Arc::new(io.clone()), &db_dir, opts.clone())
             .map_err(|e| format!("open {}: {e}", dir.display()))?,
     );
     let flusher = Arc::clone(&db);
+    let reporter = Arc::clone(&db);
+    let capacity = opts.block_cache_bytes;
+    let settings = gluon_settings(&opts, sel);
     Ok(Store {
         engine: db,
         probe: Arc::new(io),
-        name: "gluon-m0".to_string(),
+        name: variant_name(sel),
         flush: Box::new(move || flusher.flush().map_err(|e| format!("flush: {e}"))),
+        cache: Box::new(move || gluon_cache_report(&reporter, capacity, &db_dir)),
+        settings,
+        io_mode: if sel.uncached { "uncached" } else { "buffered" },
     })
+}
+
+/// Gluon's settings for the meta line.
+fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
+    [
+        ("memtable_bytes", o.memtable_bytes.to_string()),
+        ("wal_segment_bytes", o.wal_segment_bytes.to_string()),
+        ("block_bytes", o.block_bytes.to_string()),
+        ("table_bytes", o.table_bytes.to_string()),
+        ("l0_compaction_trigger", o.l0_compaction_trigger.to_string()),
+        ("level_base_bytes", o.level_base_bytes.to_string()),
+        ("level_multiplier", o.level_multiplier.to_string()),
+        ("sync_writes", o.sync_writes.to_string()),
+        ("block_cache_bytes", o.block_cache_bytes.to_string()),
+        (
+            "fs",
+            if sel.uncached {
+                "StdFs::uncached (F_NOCACHE on *.gtb)"
+            } else {
+                "StdFs (buffered)"
+            }
+            .to_string(),
+        ),
+        ("background_work", "inline in the writer".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
 }
 
 #[cfg(feature = "rocksdb")]
@@ -243,12 +356,15 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
     use gluon_bench::rocksdb_engine::{RocksConfig, RocksEngine};
     let cfg = RocksConfig {
         block_cache_bytes: to_usize(sel.block_cache, "--block-cache")?,
+        cache_kind: sel.rocks_cache.parse()?,
         write_buffer_bytes: opts.memtable_bytes,
         max_background_jobs: sel
             .rocks_jobs
             .map(|j| i32::try_from(j).map_err(|_| "--rocks-jobs is too large".to_string()))
             .transpose()?,
         sync_writes: opts.sync_writes,
+        direct_io: sel.uncached,
+        default_readahead: sel.rocks_default_readahead,
     };
     let e = Arc::new(
         RocksEngine::open(&dir.join("db"), &cfg)
@@ -258,10 +374,29 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
     // measured.
     e.flush_and_settle().map_err(|e| format!("settle: {e}"))?;
     let flusher = Arc::clone(&e);
+    let reporter = Arc::clone(&e);
+    let mut settings = Vec::new();
+    for (section, keys) in ROCKS_SETTINGS {
+        for key in *keys {
+            let v = e
+                .applied_option(section, key)
+                .unwrap_or_else(|| "?".to_string());
+            settings.push(((*key).to_string(), v));
+        }
+    }
+    settings.push((
+        "block_cache_name".to_string(),
+        e.cache_name().unwrap_or_else(|| "?".to_string()),
+    ));
+    settings.push((
+        "block_cache_num_shard_bits".to_string(),
+        e.cache_shard_bits()
+            .map_or_else(|| "?".to_string(), |b| b.to_string()),
+    ));
     Ok(Store {
         engine: Arc::clone(&e) as Arc<dyn Engine>,
         probe: e,
-        name: format!("rocksdb-{}m-cache", sel.block_cache >> 20),
+        name: variant_name(sel),
         flush: Box::new(move || {
             let t = Instant::now();
             flusher
@@ -270,8 +405,54 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
             eprintln!("rocksdb settled in {:.1} s", t.elapsed().as_secs_f64());
             Ok(())
         }),
+        cache: Box::new(move || reporter.cache_report()),
+        settings,
+        io_mode: if sel.uncached { "uncached" } else { "buffered" },
     })
 }
+
+/// The RocksDB options the meta line reads back from the `OPTIONS` file.
+#[cfg(feature = "rocksdb")]
+const ROCKS_SETTINGS: &[(&str, &[&str])] = &[
+    (
+        "DBOptions",
+        &[
+            "use_direct_reads",
+            "use_direct_io_for_flush_and_compaction",
+            "compaction_readahead_size",
+            "max_background_jobs",
+            "bytes_per_sync",
+            "enable_pipelined_write",
+        ],
+    ),
+    (
+        "CFOptions \"default\"",
+        &[
+            "write_buffer_size",
+            "max_write_buffer_number",
+            "level0_file_num_compaction_trigger",
+            "level_compaction_dynamic_level_bytes",
+            "max_bytes_for_level_base",
+            "max_bytes_for_level_multiplier",
+            "target_file_size_base",
+            "compression",
+            "bottommost_compression",
+        ],
+    ),
+    (
+        "TableOptions/BlockBasedTable \"default\"",
+        &[
+            "block_size",
+            "format_version",
+            "filter_policy",
+            "whole_key_filtering",
+            "data_block_index_type",
+            "cache_index_and_filter_blocks",
+            "pin_l0_filter_and_index_blocks_in_cache",
+            "max_auto_readahead_size",
+        ],
+    ),
+];
 
 #[cfg(not(feature = "rocksdb"))]
 fn open_rocks(_: &Path, _: Options, sel: &EngineSel) -> Result<Store, Failure> {
@@ -339,6 +520,37 @@ struct MetaLine {
     writer_coverage: Option<f64>,
     reader_span_ns: Option<[u64; 2]>,
     writer_span_ns: Option<[u64; 2]>,
+    // Slice 013. Defaults keep older meta lines readable by `report`.
+    /// The record's `engine` (the variant).
+    #[serde(default)]
+    engine: String,
+    /// `uncached` or `buffered`.
+    #[serde(default)]
+    io_mode: String,
+    /// Untimed warm-up ops before the timed pass.
+    #[serde(default)]
+    warmup_ops: u64,
+    /// Resident set size just before and just after the store opened.
+    #[serde(default)]
+    rss_before_open: Option<u64>,
+    #[serde(default)]
+    rss_after_open: Option<u64>,
+    /// Wall time of the open (for RocksDB, including its settle).
+    #[serde(default)]
+    open_ns: u64,
+    /// Peak RSS and peak physical footprint at the end of the run.
+    #[serde(default)]
+    peak_rss_bytes: u64,
+    #[serde(default)]
+    peak_phys_footprint_bytes: Option<u64>,
+    /// The cache's accounting after the warm-up and after the timed pass.
+    #[serde(default)]
+    cache_after_warmup: Option<CacheReport>,
+    #[serde(default)]
+    cache: Option<CacheReport>,
+    /// The engine's settings (RocksDB: read back from its `OPTIONS` file).
+    #[serde(default)]
+    settings: Vec<(String, String)>,
 }
 
 impl MetaLine {
@@ -359,7 +571,32 @@ impl MetaLine {
             writer_coverage: None,
             reader_span_ns: None,
             writer_span_ns: None,
+            engine: String::new(),
+            io_mode: String::new(),
+            warmup_ops: 0,
+            rss_before_open: None,
+            rss_after_open: None,
+            open_ns: 0,
+            peak_rss_bytes: 0,
+            peak_phys_footprint_bytes: None,
+            cache_after_warmup: None,
+            cache: None,
+            settings: Vec::new(),
         }
+    }
+
+    /// Fills in what the store and process know at the end of a run.
+    fn with_store(mut self, store: &Store, opened: &Opened) -> MetaLine {
+        self.engine.clone_from(&store.name);
+        self.io_mode = store.io_mode.to_string();
+        self.rss_before_open = opened.rss_before;
+        self.rss_after_open = opened.rss_after;
+        self.open_ns = opened.open_ns;
+        self.peak_rss_bytes = process::peak_rss_bytes();
+        self.peak_phys_footprint_bytes = process::peak_phys_footprint_bytes();
+        self.cache = Some((store.cache)());
+        self.settings.clone_from(&store.settings);
+        self
     }
 
     fn json(&self) -> Result<String, Failure> {
@@ -425,7 +662,7 @@ fn cmd_load(mut a: Args) -> Result<(), Failure> {
         ));
     }
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let store = open_store(&dir, opts, &sel)?;
+    let (store, opened) = open_measured(&dir, opts, &sel)?;
     let (db, io) = (&*store.engine, &*store.probe);
     let spec = WorkloadSpec {
         op_count: spec.key_count,
@@ -465,10 +702,11 @@ fn cmd_load(mut a: Args) -> Result<(), Failure> {
         LoadOrder::Random => "load-random",
     }
     .to_string();
+    rec.io_mode = store.io_mode.to_string();
     rec.dir = dir.display().to_string();
     rec.reads_per_query = report.query_reads_per_query();
     out.json(&rec.to_json_line())?;
-    let mut meta = MetaLine::new(Workload::FillRandom, false);
+    let mut meta = MetaLine::new(Workload::FillRandom, false).with_store(&store, &opened);
     meta.workload = rec.workload.clone();
     meta.write_ops_per_sec = rec.ops_per_sec;
     meta.background_read_ops = report.background_read_ops();
@@ -497,26 +735,39 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     let write_ops = a.num("write-ops")?;
     let readers = a.num("readers")?;
     let writers = a.num("writers")?;
+    let warmup_pct = a.num("warmup-pct")?.unwrap_or(DEFAULT_WARMUP_PCT);
+    if warmup_pct > 100 {
+        return Err(format!(
+            "--warmup-pct must be at most 100, got {warmup_pct}"
+        ));
+    }
     let opts = engine_options(&mut a)?;
     let sel = engine_sel(&mut a)?;
     let mut out = Out::new(a.take("out"))?;
     a.finish()?;
 
-    let store = open_store(&dir, opts, &sel)?;
+    let (store, opened) = open_measured(&dir, opts, &sel)?;
     let (db, io) = (&*store.engine, &*store.probe);
     let dir_str = dir.display().to_string();
+    let threaded = readers.is_some() || writers.is_some();
+    let warm_writes = !threaded || writers.unwrap_or(0) > 0;
+    let warmup_ops = warmup(db, io, workload, &spec, warmup_pct, warm_writes)?;
+    let cache_after_warmup = Some((store.cache)());
 
-    if readers.is_none() && writers.is_none() {
+    if !threaded {
         let report =
             run_engine(db, generate(workload, &spec), io).map_err(|e| format!("run: {e}"))?;
         let mut rec = RunRecord::new(workload, &spec, &report);
         rec.engine.clone_from(&store.name);
+        rec.io_mode = store.io_mode.to_string();
         rec.dir = dir_str;
         // Queries only: flush and compaction reads are in `read_ops` but
         // not here (they are in the meta line).
         rec.reads_per_query = report.query_reads_per_query();
         out.json(&rec.to_json_line())?;
-        let mut meta = MetaLine::new(workload, false);
+        let mut meta = MetaLine::new(workload, false).with_store(&store, &opened);
+        meta.warmup_ops = warmup_ops;
+        meta.cache_after_warmup = cache_after_warmup;
         meta.read_ops_per_sec = rec.ops_per_sec;
         meta.query_reads_per_query = report.query_reads_per_query();
         meta.query_read_ops = report.query_read_ops;
@@ -549,6 +800,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
 
     let mut rec = threaded_record(workload, &spec, &r, cpu_ns, dir_str);
     rec.engine.clone_from(&store.name);
+    rec.io_mode = store.io_mode.to_string();
     let queries = r.read_counts.reads + r.read_counts.scans + r.write_counts.reads;
     let qrpq = if queries == 0 {
         0.0
@@ -557,7 +809,9 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     };
     rec.reads_per_query = qrpq;
     out.json(&rec.to_json_line())?;
-    let mut meta = MetaLine::new(workload, true);
+    let mut meta = MetaLine::new(workload, true).with_store(&store, &opened);
+    meta.warmup_ops = warmup_ops;
+    meta.cache_after_warmup = cache_after_warmup;
     meta.readers = r.readers as u64;
     meta.writers = r.writers as u64;
     meta.read_ops_per_sec = r.read_ops_per_sec;
@@ -578,6 +832,47 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     out.json(&meta.json()?)?;
     print!("{}", format_table(&[rec]));
     Ok(())
+}
+
+/// The warm-up's share of `--ops` by default (slice 013: 10%, the same
+/// for every engine).
+const DEFAULT_WARMUP_PCT: u64 = 10;
+
+/// Added to the spec's seed for the warm-up's ops, so the timed pass does
+/// not replay them ("WARM").
+const WARMUP_SEED_SALT: u64 = 0x5741_524D;
+
+/// The untimed warm-up: the first `pct`% of `spec.op_count` ops of
+/// `workload` drawn with the seed plus [`WARMUP_SEED_SALT`], on this thread.
+/// The spec is otherwise the run's, so the key chooser (and Zipf's hot
+/// set) is the same. With `writes` false only the reads are run, so a
+/// read-only threaded run stays read-only. Returns the ops run.
+fn warmup(
+    db: &dyn Engine,
+    io: &dyn IoProbe,
+    workload: Workload,
+    spec: &WorkloadSpec,
+    pct: u64,
+    writes: bool,
+) -> Result<u64, Failure> {
+    let n = spec.op_count.saturating_mul(pct) / 100;
+    if n == 0 {
+        return Ok(0);
+    }
+    let warm = WorkloadSpec {
+        seed: spec.seed.wrapping_add(WARMUP_SEED_SALT),
+        ..spec.clone()
+    };
+    let n = usize::try_from(n).map_err(|_| "--warmup-pct: too many ops".to_string())?;
+    let ops = generate(workload, &warm).take(n);
+    let report = if writes {
+        run_engine(db, ops, io)
+    } else {
+        let (reads, _) = split_ops(ops);
+        run_engine(db, reads, io)
+    }
+    .map_err(|e| format!("warm-up: {e}"))?;
+    Ok(report.counts.ops)
 }
 
 /// The threaded run as one record: all ops, the readers' latencies, and
