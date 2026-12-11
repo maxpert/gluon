@@ -686,6 +686,7 @@ fn counting_fs_counts_zero_length_calls_as_ops() {
     let mut w = fs.create(&p("/z/f")).unwrap();
     w.append(&[]).unwrap();
     w.append(&[9u8; 3]).unwrap();
+    w.flush().unwrap(); // slice 014: appended bytes reach the OS on flush
     let r = fs.open(&p("/z/f")).unwrap();
     r.read_exact_at(3, &mut []).unwrap();
     r.read_exact_at(0, &mut [0u8; 3]).unwrap();
@@ -774,6 +775,8 @@ fn counting_fs_random_scripts_exact() {
                     let (path, w) = &mut writers[i];
                     w.append(&data)
                         .unwrap_or_else(|e| panic!("{ctx}: append: {e}"));
+                    // Slice 014: appended bytes reach the OS on flush.
+                    w.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
                     shadow.get_mut(&*path).unwrap().extend_from_slice(&data);
                     want.write_ops += 1;
                     want.write_bytes += len as u64;
