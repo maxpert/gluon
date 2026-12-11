@@ -143,6 +143,14 @@ pub fn open_direct(path: &std::path::Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Raises the process's `RLIMIT_NOFILE` soft limit to its hard limit
+/// (slice 029), capped on macOS by `kern.maxfilesperproc`, and returns the
+/// soft limit in force after the call. Opt-in: the engine never calls it;
+/// applications and `gluon-bench` do.
+pub fn raise_nofile_limit() -> io::Result<u64> {
+    todo!("slice 029: raise_nofile_limit")
+}
+
 /// The alignment that direct (uncached) I/O needs on one file system
 /// (slice 015). Both values are powers of two; [`io_alignment`] returns
 /// values in 512 B..=64 KiB.

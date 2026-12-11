@@ -199,6 +199,11 @@ pub struct Options {
     /// ([`crate::budget::background_reserve`]) and table metadata (the
     /// rest, at least 16 MiB), and refuses options whose shares do not fit.
     pub memory_budget: u64,
+    /// The most table files the table cache keeps open (slice 029, a
+    /// class 2 derived option). `None`, the default, derives it from the
+    /// process's `RLIMIT_NOFILE` soft limit: half of it, at least 64 and at
+    /// most 65,536. `Some(n)` overrides it.
+    pub max_open_files: Option<usize>,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -249,6 +254,7 @@ impl Default for Options {
             max_imms: 2,
             l0_stop_trigger: 12,
             memory_budget: budget::MIN_MEMORY_BUDGET,
+            max_open_files: None,
         }
     }
 }
@@ -1732,6 +1738,21 @@ impl Db {
             metadata: share(l.limits.metadata, metadata),
             over: metadata > l.limits.metadata,
         }
+    }
+
+    /// The table cache's counters (slice 029), for tests and measurement.
+    #[doc(hidden)]
+    pub fn table_cache_stats(&self) -> crate::table_cache::TableCacheStats {
+        todo!("slice 029: Db::table_cache_stats")
+    }
+
+    /// Gets every table the current version names through the table cache
+    /// (slice 029): a table not open is opened, a pinned one is used as it
+    /// is. Returns how many tables the version names. A table that can be
+    /// neither opened nor found pinned is an error. For tests.
+    #[doc(hidden)]
+    pub fn check_table_cache(&self) -> Result<u64> {
+        todo!("slice 029: Db::check_table_cache")
     }
 
     /// The newest visible value of `key`.
