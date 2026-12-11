@@ -18,6 +18,8 @@ pub enum Error {
     /// An earlier write or sync failed, so the engine can no longer promise
     /// durability. Every later write returns this until the store is reopened.
     Poisoned,
+    /// Another open `Db` (in this process or another) holds the store's lock.
+    Busy(String),
 }
 
 impl Error {
@@ -33,6 +35,7 @@ impl fmt::Display for Error {
             Error::Corruption(m) => write!(f, "corruption: {m}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             Error::Poisoned => write!(f, "store poisoned by an earlier write failure; reopen it"),
+            Error::Busy(m) => write!(f, "store busy: {m}"),
         }
     }
 }
