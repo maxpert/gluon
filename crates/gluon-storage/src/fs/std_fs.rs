@@ -60,6 +60,10 @@ pub struct StdFs;
 
 const WRITE_BUFFER: usize = 1 << 20;
 
+/// The alignments [`StdFs::uncached_with_alignment`] accepts: those
+/// `gluon_sys::io_alignment` can report.
+const OVERRIDE_RANGE: std::ops::RangeInclusive<usize> = 512..=65536;
+
 impl StdFs {
     /// Real files whose table reads and writes bypass the OS page cache
     /// (slice 012): `F_NOCACHE` on macOS, `O_DIRECT` reads (or
@@ -81,13 +85,20 @@ impl StdFs {
     /// `[floor(off, a.offset), ceil(off + len, a.offset))` into a buffer
     /// aligned to `a.memory`.
     ///
-    /// Either field not a power of two (0 included) is an `InvalidInput`
-    /// error.
+    /// Either field not a power of two (0 included), or outside
+    /// 512..=65,536 (the range `gluon_sys::io_alignment` reports), is an
+    /// `InvalidInput` error (review 1, L2).
     pub fn uncached_with_alignment(alignment: Alignment) -> io::Result<Arc<dyn Fs>> {
-        if !alignment.offset.is_power_of_two() || !alignment.memory.is_power_of_two() {
+        let valid = |v: usize| v.is_power_of_two() && OVERRIDE_RANGE.contains(&v);
+        if !valid(alignment.offset) || !valid(alignment.memory) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("alignment {alignment:?}: each field must be a power of two"),
+                format!(
+                    "alignment {alignment:?}: each field must be a power of two in \
+                     {}..={}",
+                    OVERRIDE_RANGE.start(),
+                    OVERRIDE_RANGE.end()
+                ),
             ));
         }
         Ok(Arc::new(UncachedStdFs {
