@@ -598,6 +598,44 @@ impl Table {
         self.search_block(&block, key, hash, snapshot)
     }
 
+    /// Number of data blocks: entries in the index.
+    pub fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Index entry `i`: data block `i`'s last internal key `(key, seq)`.
+    pub fn index_entry(&self, i: usize) -> Option<(&[u8], Seq)> {
+        self.index.get(i).map(|h| (self.handle_key(h), h.seq))
+    }
+
+    /// The position of the block [`Table::resolve_get`] picks for `(key,
+    /// snapshot)`, found through the fence index (slice 017), or
+    /// `block_count()` if none.
+    pub fn resolve_get_position(&self, key: &[u8], snapshot: Seq) -> usize {
+        let _ = (key, snapshot);
+        todo!("slice 017: resolve_get through the fence index")
+    }
+
+    /// The position of the block [`Table::resolve_seek`] picks for `key`,
+    /// found through the fence index (slice 017), or `block_count()` if
+    /// none.
+    pub fn resolve_seek_position(&self, key: &[u8]) -> usize {
+        let _ = key;
+        todo!("slice 017: resolve_seek through the fence index")
+    }
+
+    /// Bytes of memory the fence index built at open holds (slice 017,
+    /// requirement 3).
+    pub fn fence_memory_bytes(&self) -> usize {
+        todo!("slice 017: fence memory")
+    }
+
+    /// Bytes of memory the table's in-memory index holds: the handles, the
+    /// index keys and the fence index (slice 017, requirement 3).
+    pub fn index_memory_bytes(&self) -> usize {
+        todo!("slice 017: index memory")
+    }
+
     /// Filter probe for a `key_hash`.
     pub fn may_contain(&self, hash: u64) -> bool {
         FilterReader::from_parsed(&self.filter, self.filter_blocks).may_contain(hash)
