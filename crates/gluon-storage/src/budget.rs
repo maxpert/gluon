@@ -7,7 +7,38 @@
 //! 16 MiB). [`Db::memory_usage`](crate::Db::memory_usage) reports each
 //! share's limit and live bytes.
 //!
-//! Red-phase stub: the types only. The implementer fills in the ledger.
+//! # The shares
+//!
+//! | Share | Limit | Live bytes | Bounded by |
+//! |---|---|---|---|
+//! | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until the memtable is dropped, sealed and flushed ones included | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
+//! | block cache | `block_cache_bytes` | the cache's own charge | the cache |
+//! | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
+//! | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing | not yet (slice 029): `over` reports an overrun |
+//!
+//! # The ledger
+//!
+//! [`Ledger`] holds the limits and the live counters. Each structure
+//! charges itself: a memtable on every insert and releases its total when
+//! dropped; a table on open and on drop ([`Charge`]); a table builder as
+//! its buffers grow. The counters are atomics, so `memory_usage` takes no
+//! engine lock.
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+
+use crate::db::{Background, Options};
+use crate::error::{Error, Result};
+
+const MIB: u64 = 1 << 20;
+
+/// The smallest budget a store opens with (decision "Minimum memory
+/// budget").
+pub const MIN_MEMORY_BUDGET: u64 = 256 * MIB;
+
+/// The metadata share's floor.
+pub const MIN_METADATA_BYTES: u64 = 16 * MIB;
 
 /// One share of the memory budget: its limit, fixed at open, and the bytes
 /// the structures it covers hold now.
@@ -38,4 +69,338 @@ pub struct MemoryUsage {
     /// Metadata's live bytes exceed its limit. Phase 1 only reports this;
     /// slice 029 pages metadata to enforce the share.
     pub over: bool,
+}
+
+// ---------------------------------------------------------------------------
+// The background reserve
+
+/// The measured worst-case entry: a 16-byte key and a 16-byte value
+/// (maintainer ruling on slice 028). Smaller entries put more keys into
+/// a table of the same size; see [`background_reserve`].
+const TINY_KEY: u64 = 16;
+const TINY_VALUE: u64 = 16;
+
+/// What compaction's output-size estimate counts for a tiny entry: key,
+/// value and its 16-byte overhead (`compaction::ENTRY_OVERHEAD`). An
+/// output cut at `table_bytes` holds at most `table_bytes / 48` tiny keys,
+/// plus the one key the cut waits for.
+const TINY_OUTPUT_ENTRY: u64 = TINY_KEY + TINY_VALUE + crate::compaction::ENTRY_OVERHEAD;
+
+/// Filter-hash bytes a compaction output keeps per distinct key.
+const HASH_BYTES: u64 = 8;
+
+/// A table builder's file write buffer (`StdFs` buffers up to 1 MiB).
+const WRITE_BUFFER: u64 = MIB;
+
+/// Per job, besides its blocks: the block builder's full per-entry
+/// columns (256 entries × 26 bytes), the filter-hash chunk being filled
+/// ([`crate::filter::HASH_CHUNK`] × 8 bytes), the flush's memtable cursor
+/// (64 entries), the merge's current entry, and the manifest edit and the
+/// version copy an install makes.
+const JOB_FIXED: u64 = 512 << 10;
+
+/// Bytes one data block costs a job: the block builder's key and value
+/// heaps and the encode buffer, each up to twice the block with `Vec`
+/// growth.
+fn block_cost(block_bytes: u64) -> u64 {
+    block_bytes.saturating_mul(4)
+}
+
+/// One merge input's buffers: its current data block (read into a buffer
+/// that an uncached `StdFs` aligns, up to 8 KiB more) and its key buffers.
+fn head_cost(block_bytes: u64) -> u64 {
+    block_bytes.saturating_add(8 << 10).saturating_add(512)
+}
+
+/// The reserve for one flush: the job's fixed buffers and its blocks. The
+/// flush keeps no per-key buffer: its filter's hashes are read back from
+/// the memtable at the end (`Memtable::for_each_key_hash`), and the index
+/// and filter it builds are the new table's metadata, charged to the
+/// metadata share. So a flush's reserve does not grow with the memtable.
+fn flush_reserve(o: &Options) -> u64 {
+    JOB_FIXED
+        .saturating_add(WRITE_BUFFER)
+        .saturating_add(block_cost(o.block_bytes as u64))
+}
+
+/// The reserve for one compaction: the job's fixed buffers and its
+/// blocks; one merge head per input source (every L0 table: L0 holds at
+/// most the stop trigger's tables plus the sealed memtables flushed while
+/// writes stall; and the level below); and the output's filter hashes,
+/// one per distinct key of an output cut at `table_bytes`, at most
+/// `table_bytes / 48 + 1` keys of the measured worst case. The output's
+/// index and filter are its metadata, as for a flush.
+fn compaction_reserve(o: &Options) -> u64 {
+    let block = o.block_bytes as u64;
+    let heads = (o.l0_stop() as u64)
+        .saturating_add(o.max_imms as u64)
+        .saturating_add(1);
+    let keys = (o.table_bytes / TINY_OUTPUT_ENTRY).saturating_add(1);
+    JOB_FIXED
+        .saturating_add(WRITE_BUFFER)
+        .saturating_add(block_cost(block))
+        .saturating_add(heads.saturating_mul(head_cost(block)))
+        .saturating_add(keys.saturating_mul(HASH_BYTES))
+}
+
+/// The background share: the working buffers of the flush and compaction
+/// jobs that can run at once.
+///
+/// ```text
+/// flush      = 1.5 MiB + 4 × block_bytes
+/// compaction = 1.5 MiB + 4 × block_bytes
+///              + (l0 stop + max_imms + 1) × (block_bytes + 8.5 KiB)
+///              + 8 × (table_bytes / 48 + 1)
+/// reserve    = max(flush, compaction)   Inline, Manual: one job at a time
+///            = flush + compaction       Threads: one flush and one compaction
+/// ```
+///
+/// 1.5 MiB is the job's file write buffer (1 MiB) and its fixed buffers
+/// (512 KiB); `4 × block_bytes` its block builder and encode buffer;
+/// each merge head holds a block; a compaction output keeps an 8-byte
+/// filter hash per distinct key, and at most `table_bytes / 48 + 1` keys
+/// of the measured worst case (16-byte key and value) fit an output.
+/// Defaults: 12.4 MiB inline and manual, 13.9 MiB with threads.
+///
+/// What a job builds that outlives it, the new table's index and filter,
+/// is charged to the metadata share as it is built. The formula depends
+/// on the options only, never on the budget, and not on `memtable_bytes`
+/// (a flush keeps no per-key buffer).
+///
+/// Not covered: entries smaller than 16 + 16 bytes (an output of them
+/// holds more keys than the formula's), and an entry larger than a block
+/// (a block holds at least one entry, so a large value costs a job about
+/// three times its size). `tests/memory_budget_reserve.rs` measures a
+/// flush and a compaction of tiny entries at the defaults against it.
+pub fn background_reserve(o: &Options) -> u64 {
+    let (flush, compaction) = reserve_terms(o);
+    match o.background {
+        Background::Threads => flush.saturating_add(compaction),
+        Background::Inline | Background::Manual => flush.max(compaction),
+    }
+}
+
+/// The two terms of [`background_reserve`]: one flush's reserve and one
+/// compaction's. For the measurement test.
+#[doc(hidden)]
+pub fn reserve_terms(o: &Options) -> (u64, u64) {
+    (flush_reserve(o), compaction_reserve(o))
+}
+
+/// `memtable_bytes × (max_imms + 1)`, or `None` if it overflows `u64`.
+pub(crate) fn memtables_share(o: &Options) -> Option<u64> {
+    (o.memtable_bytes as u64).checked_mul((o.max_imms as u64).checked_add(1)?)
+}
+
+// ---------------------------------------------------------------------------
+// The shares at open
+
+/// The limits fixed at open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub budget: u64,
+    pub memtables: u64,
+    pub block_cache: u64,
+    pub background: u64,
+    pub metadata: u64,
+}
+
+impl Limits {
+    /// Splits `o.memory_budget` into the shares, or says why it cannot:
+    /// below 256 MiB, or memtables + block cache + background + 16 MiB
+    /// over the budget (or over `u64`). The refusal names every share and
+    /// its size in bytes.
+    pub(crate) fn of(o: &Options) -> Result<Limits> {
+        let budget = o.memory_budget;
+        if budget < MIN_MEMORY_BUDGET {
+            return Err(Error::InvalidArgument(format!(
+                "memory_budget {budget} B is below the minimum {MIN_MEMORY_BUDGET} B (256 MiB)"
+            )));
+        }
+        let background = background_reserve(o);
+        let block_cache = o.block_cache_bytes;
+        let refuse = |memtables: Option<u64>| {
+            let mem = match memtables {
+                Some(m) => format!("{m} B"),
+                None => "over 2^64 B".to_string(),
+            };
+            Err(Error::InvalidArgument(format!(
+                "the memory shares do not fit memory_budget {budget} B: memtables {mem} \
+                 (memtable_bytes {} × (max_imms {} + 1)) + block cache {block_cache} B + \
+                 background {background} B + metadata at least {MIN_METADATA_BYTES} B",
+                o.memtable_bytes, o.max_imms
+            )))
+        };
+        let Some(memtables) = memtables_share(o) else {
+            return refuse(None);
+        };
+        let fixed = memtables
+            .checked_add(block_cache)
+            .and_then(|s| s.checked_add(background));
+        let metadata = match fixed.and_then(|f| budget.checked_sub(f)) {
+            Some(m) if m >= MIN_METADATA_BYTES => m,
+            _ => return refuse(Some(memtables)),
+        };
+        Ok(Limits {
+            budget,
+            memtables,
+            block_cache,
+            background,
+            metadata,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The ledger
+
+/// Which share a [`Charge`] counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Metadata,
+    Background,
+}
+
+/// The live counters of one store, and its limits.
+///
+/// The memtables counter also wakes writers waiting for room
+/// ([`Ledger::wait_for_memtables`]): a memtable's drop releases its charge
+/// and notifies them. The `room` mutex is a leaf of the lock order: it is
+/// taken under the writer mutex or the state lock, and nothing is taken
+/// under it.
+pub(crate) struct Ledger {
+    pub limits: Limits,
+    memtables: AtomicU64,
+    metadata: AtomicU64,
+    background: AtomicU64,
+    room: Mutex<()>,
+    freed: Condvar,
+}
+
+impl fmt::Debug for Ledger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ledger")
+            .field("limits", &self.limits)
+            .field("memtables", &self.memtables())
+            .field("metadata", &self.metadata.load(Ordering::Relaxed))
+            .field("background", &self.background.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Ledger {
+    pub(crate) fn new(limits: Limits) -> Ledger {
+        Ledger {
+            limits,
+            memtables: AtomicU64::new(0),
+            metadata: AtomicU64::new(0),
+            background: AtomicU64::new(0),
+            room: Mutex::new(()),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// The memtables' live bytes.
+    pub(crate) fn memtables(&self) -> u64 {
+        self.memtables.load(Ordering::Acquire)
+    }
+
+    /// Whether a write of `bytes` must wait for memtable bytes to be
+    /// freed: they would take the memtables over their share, and some
+    /// memtable holds bytes. With none, any write is admitted, so a batch
+    /// larger than the whole share (which `max_batch_bytes` allows when
+    /// the share is small) goes in alone instead of waiting forever; the
+    /// share is then over by that batch until its memtable is flushed.
+    pub(crate) fn memtables_over(&self, bytes: u64) -> bool {
+        let live = self.memtables();
+        live > 0 && live.saturating_add(bytes) > self.limits.memtables
+    }
+
+    /// A memtable insert.
+    pub(crate) fn charge_memtable(&self, bytes: u64) {
+        self.memtables.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// A memtable's drop: releases its charge and wakes waiting writers.
+    pub(crate) fn release_memtable(&self, bytes: u64) {
+        self.memtables.fetch_sub(bytes, Ordering::AcqRel);
+        self.wake();
+    }
+
+    /// Wakes every writer waiting for room (a memtable dropped, or the
+    /// store was poisoned). Taking the lock first means a waiter that
+    /// checked the counter under it is already waiting.
+    pub(crate) fn wake(&self) {
+        drop(self.room.lock().unwrap_or_else(PoisonError::into_inner));
+        self.freed.notify_all();
+    }
+
+    /// Waits until `bytes` more fit the memtables share, or `stop()`
+    /// (the store is poisoned) says to give up, which is `Poisoned`.
+    pub(crate) fn wait_for_memtables(&self, bytes: u64, stop: impl Fn() -> bool) -> Result<()> {
+        let mut g = self.room.lock().unwrap_or_else(PoisonError::into_inner);
+        while self.memtables_over(bytes) {
+            if stop() {
+                return Err(Error::Poisoned);
+            }
+            g = self.freed.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        Ok(())
+    }
+
+    fn counter(&self, kind: Kind) -> &AtomicU64 {
+        match kind {
+            Kind::Metadata => &self.metadata,
+            Kind::Background => &self.background,
+        }
+    }
+
+    /// The live bytes of the shares this ledger counts: (memtables,
+    /// background, metadata).
+    pub(crate) fn live(&self) -> (u64, u64, u64) {
+        (
+            self.memtables(),
+            self.background.load(Ordering::Relaxed),
+            self.metadata.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Bytes charged to one share while this lives; released on drop.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    ledger: std::sync::Arc<Ledger>,
+    kind: Kind,
+    bytes: u64,
+}
+
+impl Charge {
+    /// Charges `bytes` to `kind`.
+    pub(crate) fn new(ledger: &std::sync::Arc<Ledger>, kind: Kind, bytes: u64) -> Charge {
+        ledger.counter(kind).fetch_add(bytes, Ordering::Relaxed);
+        Charge {
+            ledger: std::sync::Arc::clone(ledger),
+            kind,
+            bytes,
+        }
+    }
+
+    /// Makes the charge `bytes`.
+    pub(crate) fn set(&mut self, bytes: u64) {
+        let c = self.ledger.counter(self.kind);
+        if bytes >= self.bytes {
+            c.fetch_add(bytes - self.bytes, Ordering::Relaxed);
+        } else {
+            c.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.ledger
+            .counter(self.kind)
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }

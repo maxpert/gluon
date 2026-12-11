@@ -99,7 +99,7 @@ use std::thread::{self, JoinHandle};
 use arc_swap::{ArcSwap, Guard};
 
 use crate::batch::{BatchIter, BatchOp, WriteBatch};
-use crate::budget::MemoryUsage;
+use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::BlockCache;
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
@@ -107,7 +107,7 @@ use crate::fs::Fs;
 use crate::iter::{self, Source};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
-use crate::memtable::Memtable;
+use crate::memtable::{self, Memtable};
 use crate::table::{self, SharedCache, Table, TableBuilder, TableOptions, table_path};
 use crate::wal::{self, WalWriter};
 
@@ -143,9 +143,12 @@ pub struct Options {
     /// Whether [`Db::put`] and [`Db::delete`] sync the WAL.
     pub sync_writes: bool,
     /// Largest encoded batch body ([`WriteBatch::encoded_len`]) a write
-    /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB, which
-    /// is also the default: one batch must not push a flushed table's index
-    /// block past its `u32` length.
+    /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB: one
+    /// batch must not push a flushed table's index block past its `u32`
+    /// length. Default 192 MiB, the default memtables share (slice 028).
+    /// A batch whose memtable charge (its keys, values and 80 bytes a
+    /// version) is larger than the memtables share waits until every
+    /// memtable is flushed and goes in alone.
     pub max_batch_bytes: usize,
     /// Capacity of the block cache shared by every table, in bytes
     /// (slice 012). Default 8 MiB; 0 disables the cache.
@@ -162,7 +165,11 @@ pub struct Options {
     /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
     pub l0_stop_trigger: usize,
     /// The one memory budget every in-memory structure draws from, in
-    /// bytes (slice 028). Default and minimum 256 MiB.
+    /// bytes (slice 028). Default and minimum 256 MiB. Open splits it into
+    /// the memtables share (`memtable_bytes × (max_imms + 1)`), the block
+    /// cache (`block_cache_bytes`), the background reserve
+    /// ([`crate::budget::background_reserve`]) and table metadata (the
+    /// rest, at least 16 MiB), and refuses options whose shares do not fit.
     pub memory_budget: u64,
 }
 
@@ -208,12 +215,12 @@ impl Default for Options {
             level_base_bytes: 256 << 20,
             level_multiplier: 10,
             sync_writes: false,
-            max_batch_bytes: MAX_BATCH_BYTES,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             block_cache_bytes: 8 << 20,
             background: Background::Inline,
             max_imms: 2,
             l0_stop_trigger: 12,
-            memory_budget: 256 << 20,
+            memory_budget: budget::MIN_MEMORY_BUDGET,
         }
     }
 }
@@ -257,6 +264,13 @@ pub(crate) const MAX_TABLE_BYTES: u64 = 1 << 30;
 /// measures the ratio, so a format change that breaks it fails.
 pub(crate) const MAX_BATCH_BYTES: usize = 256 << 20;
 
+/// The default `max_batch_bytes`: `min(MAX_BATCH_BYTES, the default
+/// memtables share)`, 64 MiB × 3 = 192 MiB (slice 028 ruling). A 64 MiB
+/// value still fits.
+pub(crate) const DEFAULT_MAX_BATCH_BYTES: usize = 192 << 20;
+
+const _: () = assert!(DEFAULT_MAX_BATCH_BYTES <= MAX_BATCH_BYTES);
+
 /// Index bytes one batch byte can produce in a flushed table, at most. See
 /// [`MAX_BATCH_BYTES`].
 pub(crate) const INDEX_BYTES_PER_BATCH_BYTE: u64 = 7;
@@ -283,12 +297,14 @@ impl Options {
     ///   deepest level.
     /// - `max_imms` and `l0_stop_trigger` at least 1: with 0, a write would
     ///   wait for a stall that can never clear.
+    /// - `memory_budget` at least 256 MiB, and the shares within it (slice
+    ///   028, [`Limits::of`]); returns the shares.
     ///
     /// `wal_segment_bytes` has no limit: the WAL rolls before a write once
     /// the segment is at least that long, so any value works (0 rolls
     /// before every write). The size comparisons and the level targets
     /// saturate, so no value overflows.
-    fn check(&self) -> Result<()> {
+    fn check(&self) -> Result<Limits> {
         let bad = |m: String| Err(Error::InvalidArgument(m));
         if self.block_bytes > table::MAX_BLOCK_BYTES {
             return bad(format!(
@@ -330,13 +346,13 @@ impl Options {
         if self.l0_stop_trigger == 0 {
             return bad("l0_stop_trigger must be at least 1".into());
         }
-        Ok(())
+        Limits::of(self)
     }
 
     /// L0 table count at which writes stall: `l0_stop_trigger` raised to
     /// `l0_compaction_trigger` (slice 018 ruling), so that a stall always
     /// has a compaction to wait for.
-    fn l0_stop(&self) -> usize {
+    pub(crate) fn l0_stop(&self) -> usize {
         self.l0_stop_trigger.max(self.l0_compaction_trigger)
     }
 }
@@ -618,6 +634,8 @@ struct Core {
     /// The block cache every table shares (slice 012); `None` when
     /// `block_cache_bytes` is 0.
     cache: Option<SharedCache>,
+    /// The memory budget's shares and live counters (slice 028).
+    ledger: Arc<Ledger>,
 }
 
 impl fmt::Debug for Core {
@@ -747,6 +765,119 @@ fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     Ok(())
 }
 
+/// Where a flush writes its table: what `write_l0` needs of the store,
+/// which open has before the `Core` exists (slice 028: recovery flushes
+/// through it too).
+struct TableOut<'a> {
+    fs: &'a Arc<dyn Fs>,
+    dir: &'a Path,
+    table_opts: TableOptions,
+    cache: &'a Option<SharedCache>,
+    ledger: &'a Arc<Ledger>,
+}
+
+/// Writes `imm` as table `n` in L0 order, keeping per user key every
+/// version above `oldest` and the newest at or below it (see
+/// `Core::build_l0`), syncs it and the directory, and opens it. The
+/// builder's buffers count against the background share, the open table
+/// against the metadata share.
+fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
+    let path = table_path(out.dir, n);
+    // The filter's hashes come from the memtable at the end (slice 028),
+    // not from a list kept while the table is written.
+    let mut b = TableBuilder::new(out.fs, &path, n, out.table_opts)?
+        .charged(out.ledger)
+        .without_hashes();
+    // Internal order: user keys ascending, each key's versions newest
+    // first, as the rule needs.
+    let mut rule = DropRule::new(oldest, false);
+    let mut prev: Option<Vec<u8>> = None;
+    for (key, seq, kind, value) in imm.iter() {
+        if prev.as_deref() != Some(key.as_slice()) {
+            rule.next_key();
+        }
+        if rule.keep(seq, kind) {
+            b.add(&key, seq, kind, &value)?;
+        }
+        prev = Some(key);
+    }
+    let meta = manifest_meta(b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?);
+    out.fs.sync_dir(out.dir)?;
+    let table = Table::open_cached(out.fs, &path, n, out.cache.clone(), Some(out.ledger))?;
+    Ok(Arc::new(TableHandle { meta, table }))
+}
+
+/// WAL replay at open (slice 028, DUR-7): the records stream in one
+/// segment at a time and fill memtables as the write path filled them.
+///
+/// - **Seals.** At the end of a segment, a memtable of `memtable_bytes` or
+///   more is sealed, with the successor segment as its log number and the
+///   segment's last seq as its last seq: exactly what the switch that
+///   rolled the WAL to that successor recorded. Every switch rolls the
+///   WAL, and a memtable that reached `memtable_bytes` was switched at the
+///   next write, so the memtables come back as they were (memtables sealed
+///   early by a flush call merge into the next). They go to the flush
+///   queue, oldest first; the last memtable stays the active one.
+/// - **Flushes.** If the memtables pass their share (a log written with
+///   other options, or before slice 028), the oldest sealed memtable is
+///   written as an L0 table at once, and the floor moves to its log
+///   number. The table is synced with its directory entry; the manifest
+///   snapshot open writes next references it with the new floor, and only
+///   then are the segments below the floor deleted. A crash before the
+///   snapshot leaves an unreferenced table, which the next open deletes.
+///
+/// Recovery holds the memtables (within their share) and one segment's
+/// bytes, never the whole log.
+struct Replay<'a> {
+    out: TableOut<'a>,
+    memtable_bytes: usize,
+    cur: Memtable,
+    /// Sealed memtables, oldest first.
+    sealed: VecDeque<Sealed>,
+    /// Tables the replay flushed, oldest first.
+    flushed: Vec<Arc<TableHandle>>,
+    /// The WAL floor: the manifest's, or the log number of the last
+    /// memtable flushed.
+    floor: u64,
+    next_file: &'a mut u64,
+}
+
+impl Replay<'_> {
+    fn event(&mut self, ev: wal::ReplayEvent<'_>) -> Result<()> {
+        match ev {
+            wal::ReplayEvent::Record(seq, body) => {
+                for (i, op) in BatchIter::new(body)?.enumerate() {
+                    let op = op?;
+                    self.cur.insert(op.key, seq + i as u64, op.kind, op.value);
+                }
+            }
+            wal::ReplayEvent::SegmentEnd { next, last_seq } => {
+                if !self.cur.is_empty() && self.cur.approximate_bytes() >= self.memtable_bytes {
+                    let fresh = Memtable::charged(Arc::clone(self.out.ledger));
+                    let mem = std::mem::replace(&mut self.cur, fresh);
+                    self.sealed.push_back(Sealed {
+                        mem: Arc::new(mem),
+                        log_number: next,
+                        last_seq,
+                    });
+                }
+                let ledger = self.out.ledger;
+                while ledger.memtables() > ledger.limits.memtables
+                    && let Some(s) = self.sealed.pop_front()
+                {
+                    let n = alloc_number(self.next_file)?;
+                    // No reader exists yet: keep the newest version of
+                    // each key.
+                    self.flushed
+                        .push(write_l0(&self.out, &s.mem, n, s.last_seq)?);
+                    self.floor = s.log_number;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Db {
     /// Opens (or creates) the store in `dir`.
     ///
@@ -771,7 +902,8 @@ impl Db {
     ///
     /// Any failure before step 9 deletes nothing of the old store.
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
-        opts.check()?;
+        let limits = opts.check()?;
+        let ledger = Arc::new(Ledger::new(limits));
         let dir = dir.to_path_buf();
         let wal_dir = dir.join(WAL_DIR);
 
@@ -841,7 +973,7 @@ impl Db {
             let mut level = Vec::with_capacity(metas.len());
             for m in metas {
                 let path = table_path(&dir, m.number);
-                let table = Table::open_cached(&fs, &path, m.number, cache.clone())
+                let table = Table::open_cached(&fs, &path, m.number, cache.clone(), Some(&ledger))
                     .map_err(|e| missing_is_corruption(e, &path))?;
                 level.push(Arc::new(TableHandle {
                     meta: m.clone(),
@@ -851,49 +983,23 @@ impl Db {
             version.levels.push(level);
         }
 
-        // 4. The WAL from the floor, replayed.
+        // 4. The WAL chain from the floor (headers only), and next_file:
+        //    above every number recorded, referenced or present (slice 004
+        //    ruling on decision 5), before the replay, which may flush.
         let floor = state.log_number;
-        let rec = wal::recover(&fs, &dir, floor)?;
-        if rec.tail.is_none() && floor > 0 {
+        let chain = wal::find_chain(&fs, &dir, floor)?;
+        if chain.tail().is_none() && floor > 0 {
             return Err(Error::corruption(format!(
                 "WAL floor segment {floor} is missing"
             )));
         }
-        let mem = Memtable::new();
-        for (seq, body) in &rec.records {
-            for (i, op) in BatchIter::new(body)?.enumerate() {
-                let op = op?;
-                mem.insert(op.key, seq + i as u64, op.kind, op.value);
-            }
-        }
-
-        // 5. The seq counter. A WAL tail continues from the manifest's
-        //    last_seq at least (a flush records LastSeq(s) only after the
-        //    segment starting at s + 1 exists), so the new segment below
-        //    can continue it.
-        if rec.tail.is_some() && rec.max_seq < state.last_seq {
-            return Err(Error::corruption(format!(
-                "WAL ends at seq {}, below the manifest's last seq {}",
-                rec.max_seq, state.last_seq
-            )));
-        }
-        let last_seq = state.last_seq.max(rec.max_seq);
-        if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
-            return Err(Error::corruption(format!(
-                "table {} holds seq {}, above the last seq {last_seq}",
-                t.number, t.max_seq
-            )));
-        }
-
-        // next_file: above every number recorded, referenced or present
-        // (slice 004 ruling on decision 5).
         let referenced = state
             .levels
             .iter()
             .flatten()
             .map(|t| t.number)
-            .chain(rec.chain.iter().copied())
-            .chain(rec.garbage.iter().copied())
+            .chain(chain.chain.iter().copied())
+            .chain(chain.garbage.iter().copied())
             .chain(present_max)
             .max();
         let mut next_file = state.next_file.max(1);
@@ -904,8 +1010,72 @@ impl Db {
             next_file = next_file.max(above);
         }
 
+        //    The replay streams, one segment at a time, into memtables as
+        //    the write path filled them (see `Replay`).
+        let mut replay = Replay {
+            out: TableOut {
+                fs: &fs,
+                dir: &dir,
+                table_opts: TableOptions {
+                    block_bytes: opts.block_bytes,
+                    ..TableOptions::default()
+                },
+                cache: &cache,
+                ledger: &ledger,
+            },
+            memtable_bytes: opts.memtable_bytes,
+            cur: Memtable::charged(Arc::clone(&ledger)),
+            sealed: VecDeque::new(),
+            flushed: Vec::new(),
+            floor,
+            next_file: &mut next_file,
+        };
+        let end = chain.replay(|ev| replay.event(ev))?;
+        let Replay {
+            cur: mem,
+            mut sealed,
+            flushed,
+            floor,
+            ..
+        } = replay;
+        if !flushed.is_empty() {
+            if version.levels.is_empty() {
+                version.levels.push(Vec::new());
+            }
+            for h in flushed {
+                version.levels[0].insert(0, h);
+            }
+        }
+
+        // 5. The seq counter. A WAL tail continues from the manifest's
+        //    last_seq at least (a flush records LastSeq(s) only after the
+        //    segment starting at s + 1 exists), so the new segment below
+        //    can continue it.
+        if end.tail.is_some() && end.max_seq < state.last_seq {
+            return Err(Error::corruption(format!(
+                "WAL ends at seq {}, below the manifest's last seq {}",
+                end.max_seq, state.last_seq
+            )));
+        }
+        let last_seq = state.last_seq.max(end.max_seq);
+        if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
+            return Err(Error::corruption(format!(
+                "table {} holds seq {}, above the last seq {last_seq}",
+                t.number, t.max_seq
+            )));
+        }
+        // The sealed memtables' flushes record the seq counter as open
+        // leaves it: the manifest's last seq never goes back, and the
+        // snapshot below records `last_seq` already. It is safe for the same
+        // reason as any flush's: segment N, which starts at `last_seq + 1`,
+        // is above every sealed memtable's log number, so recovery from
+        // any of them reads up to `last_seq` at least.
+        for s in &mut sealed {
+            s.last_seq = last_seq;
+        }
+
         // 6. Seal the tail exactly as recovery read it (decision 16).
-        let (prev, prev_end) = match rec.tail {
+        let (prev, prev_end) = match end.tail {
             Some(tail) => (tail.0, wal::seal_recovered(&fs, &dir, tail)?),
             None => (0, 0),
         };
@@ -915,7 +1085,8 @@ impl Db {
         let wal = WalWriter::create(&fs, &dir, n, prev, prev_end, last_seq + 1)?;
 
         // 8. A new manifest. The replayed data is still only in the WAL, so
-        //    log_number stays the recovered floor.
+        //    log_number stays the recovered floor, raised only past the
+        //    segments the replay flushed to the tables in this snapshot.
         let m = alloc_number(&mut next_file)?;
         let snapshot = VersionState {
             levels: version.metas(),
@@ -925,8 +1096,14 @@ impl Db {
         };
         let manifest = ManifestWriter::create(&fs, &dir, m, &snapshot)?;
 
-        // 9. Garbage, now that the new manifest is installed.
-        let mut wal_segments = rec.chain.clone();
+        // 9. Garbage, now that the new manifest is installed. Segments below
+        //    the floor were flushed by the replay.
+        let mut wal_segments: Vec<u64> = chain
+            .chain
+            .iter()
+            .copied()
+            .filter(|&s| s >= floor)
+            .collect();
         wal_segments.push(n);
         let live_tables: Vec<u64> = version
             .levels
@@ -973,9 +1150,10 @@ impl Db {
         };
         let sv = SuperVersion {
             mem: Arc::new(mem),
-            imms: Vec::new(),
+            imms: sealed.iter().rev().map(|s| Arc::clone(&s.mem)).collect(),
             version: Arc::new(version),
         };
+        let sealed_count = sealed.len() as u64;
         let threads = opts.background == Background::Threads;
         let core = Arc::new(Core {
             fs,
@@ -985,12 +1163,12 @@ impl Db {
             writer: Mutex::new(Writer { wal, last_seq }),
             state: Mutex::new(BgState {
                 manifest,
-                pending: VecDeque::new(),
+                pending: sealed,
                 wal_segments,
                 compact_pointers: Vec::new(),
                 flushing: false,
                 compacting: false,
-                sealed: 0,
+                sealed: sealed_count,
                 flushed: 0,
                 shutdown: false,
                 error: None,
@@ -1003,6 +1181,7 @@ impl Db {
             poisoned: AtomicBool::new(false),
             snapshots: Arc::new(Snapshots::default()),
             cache,
+            ledger,
         });
         let mut db = Db {
             core,
@@ -1212,9 +1391,29 @@ impl Db {
     }
 
     /// Live memory per share of the memory budget, and each share's limit
-    /// (slice 028).
+    /// (slice 028). Reads atomics only; takes no lock but the block
+    /// cache's (none: its usage is an atomic per shard).
+    ///
+    /// - memtables: every memtable's charge, from its first insert until
+    ///   it is dropped (a flushed one a reader still holds included);
+    /// - block cache: [`Db::cache_usage`];
+    /// - background: the buffers of the table builders running now;
+    /// - metadata: every open table's [`metadata
+    ///   bytes`](crate::testing::Table::metadata_bytes), until the table is
+    ///   dropped (a removed one a reader still holds included). Over its
+    ///   share it sets `over` and nothing else (slice 029 adds paging).
     pub fn memory_usage(&self) -> MemoryUsage {
-        todo!("slice 028: Db::memory_usage")
+        let l = &self.core.ledger;
+        let (memtables, background, metadata) = l.live();
+        let share = |limit, live| Share { limit, live };
+        MemoryUsage {
+            budget: l.limits.budget,
+            memtables: share(l.limits.memtables, memtables),
+            block_cache: share(l.limits.block_cache, self.cache_usage()),
+            background: share(l.limits.background, background),
+            metadata: share(l.limits.metadata, metadata),
+            over: metadata > l.limits.metadata,
+        }
     }
 
     /// The newest visible value of `key`.
@@ -1399,6 +1598,7 @@ impl Core {
         drop(st);
         self.work.notify_all();
         self.progress.notify_all();
+        self.ledger.wake();
     }
 
     /// Poisons the store on any error. Callers check their arguments
@@ -1520,6 +1720,15 @@ impl Core {
             return Err(Error::InvalidArgument("empty write batch".into()));
         }
         let ops: Vec<BatchOp<'_>> = BatchIter::new(batch.body())?.collect::<Result<_>>()?;
+        // What the memtable will charge the batch (slice 028).
+        let charge = ops.iter().fold(0u64, |acc, op| {
+            let value = if op.kind == Kind::Value {
+                op.value.len()
+            } else {
+                0
+            };
+            acc.saturating_add(memtable::entry_charge(op.key.len(), value) as u64)
+        });
 
         let mut w = self.writer();
         self.check()?;
@@ -1535,12 +1744,15 @@ impl Core {
             })?;
 
         // Make room first, so that a failed flush or seal leaves the write
-        // unapplied.
+        // unapplied. Room is a memtable below `memtable_bytes` and, slice
+        // 028, room for the batch's charge in the memtables share, whose
+        // live bytes count every memtable until it is dropped.
         let inline = self.opts.background == Background::Inline;
         if !inline {
             self.wait_for_l0()?;
         }
-        if self.current().mem.approximate_bytes() >= self.opts.memtable_bytes {
+        let full = self.current().mem.approximate_bytes() >= self.opts.memtable_bytes;
+        if full || self.ledger.memtables_over(charge) {
             if inline {
                 // The pre-018 path: flush and compact before the write,
                 // with the writer mutex held.
@@ -1549,9 +1761,12 @@ impl Core {
                 self.flush_until(target, true)?;
                 self.compact_sync(false)?;
             } else {
+                // Sealing hands the memtable to a flush, which is what
+                // frees memtable bytes.
                 self.seal(&mut w, true)?;
             }
         }
+        self.wait_for_memtables(charge)?;
         if w.wal.len() >= self.opts.wal_segment_bytes {
             let r = alloc_shared(&self.next_file);
             let r = self.guard(r)?;
@@ -1601,6 +1816,21 @@ impl Core {
         self.check()
     }
 
+    /// Waits while `bytes` more would take the memtables over their share
+    /// (slice 028). Writer mutex held, so later writers queue behind this
+    /// one. What frees the bytes is a memtable's drop: a flush (on the
+    /// flush worker, or another thread's `run_background_once` in `Manual`
+    /// mode, as for `max_imms`; `Inline` mode flushed everything already)
+    /// or a reader unpinning a flushed memtable. Each drop wakes this.
+    fn wait_for_memtables(&self, bytes: u64) -> Result<()> {
+        if !self.ledger.memtables_over(bytes) {
+            return Ok(());
+        }
+        self.ledger
+            .wait_for_memtables(bytes, || self.is_poisoned())?;
+        self.check()
+    }
+
     /// Waits while `max_imms` sealed memtables await their flush (RocksDB's
     /// `max_write_buffer_number`). Writer mutex held: only the writer adds
     /// sealed memtables, so once below the limit it stays below until this
@@ -1644,7 +1874,7 @@ impl Core {
         let mut st = self.state();
         st.wal_segments.push(r);
         self.install(&mut st, |cur| SuperVersion {
-            mem: Arc::new(Memtable::new()),
+            mem: Arc::new(Memtable::charged(Arc::clone(&self.ledger))),
             imms: std::iter::once(Arc::clone(&mem))
                 .chain(cur.imms.iter().cloned())
                 .collect(),
@@ -1826,25 +2056,14 @@ impl Core {
     fn build_l0(&self, imm: &Memtable) -> Result<Arc<TableHandle>> {
         let oldest = self.compaction_oldest();
         let n = alloc_shared(&self.next_file)?;
-        let path = table_path(&self.dir, n);
-        let mut b = TableBuilder::new(&self.fs, &path, n, self.table_opts)?;
-        // Internal order: user keys ascending, each key's versions newest
-        // first, as the rule needs.
-        let mut rule = DropRule::new(oldest, false);
-        let mut prev: Option<Vec<u8>> = None;
-        for (key, seq, kind, value) in imm.iter() {
-            if prev.as_deref() != Some(key.as_slice()) {
-                rule.next_key();
-            }
-            if rule.keep(seq, kind) {
-                b.add(&key, seq, kind, &value)?;
-            }
-            prev = Some(key);
-        }
-        let meta = manifest_meta(b.finish()?);
-        self.fs.sync_dir(&self.dir)?;
-        let table = Table::open_cached(&self.fs, &path, n, self.cache.clone())?;
-        Ok(Arc::new(TableHandle { meta, table }))
+        let out = TableOut {
+            fs: &self.fs,
+            dir: &self.dir,
+            table_opts: self.table_opts,
+            cache: &self.cache,
+            ledger: &self.ledger,
+        };
+        write_l0(&out, imm, n, oldest)
     }
 
     /// Releases a step's claim, poisons on failure (keeping `error` for
@@ -1867,6 +2086,9 @@ impl Core {
         drop(st);
         self.work.notify_all();
         self.progress.notify_all();
+        if failed {
+            self.ledger.wake();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2095,6 +2317,7 @@ impl Core {
             table_bytes: self.opts.table_bytes,
             oldest: self.compaction_oldest(),
             bottom: job.bottom,
+            ledger: &self.ledger,
         };
 
         // Outputs synced, then their directory entries.
@@ -2105,7 +2328,13 @@ impl Core {
         let mut handles = Vec::with_capacity(outputs.len());
         for m in outputs {
             let path = table_path(&self.dir, m.number);
-            let table = Table::open_cached(&self.fs, &path, m.number, self.cache.clone())?;
+            let table = Table::open_cached(
+                &self.fs,
+                &path,
+                m.number,
+                self.cache.clone(),
+                Some(&self.ledger),
+            )?;
             handles.push(Arc::new(TableHandle {
                 meta: manifest_meta(m),
                 table,
@@ -2800,5 +3029,108 @@ mod tests {
                 (b"z".to_vec(), 9, Kind::Value)
             ]
         );
+    }
+
+    /// Slice 028: a flush builds its filter from the memtable's key hashes
+    /// at the end (`write_l0`, `Memtable::for_each_key_hash`) instead of a
+    /// list kept while writing. The table's bytes must be exactly those of
+    /// a builder that keeps the list: same entries, same filter. Several
+    /// versions per key, tombstones, and a drop rule that drops some.
+    #[test]
+    fn a_flush_writes_the_bytes_of_a_builder_that_keeps_its_hashes() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let mem = Memtable::charged(Arc::clone(&ledger));
+        let mut seq = 0;
+        for round in 0..5u64 {
+            for i in 0..3000u64 {
+                if (i + round) % 3 != 0 {
+                    continue;
+                }
+                seq += 1;
+                let k = format!("key{:06}", i * 7919 % 3001).into_bytes();
+                if (i + round) % 11 == 0 {
+                    mem.insert(&k, seq, Kind::Tombstone, b"");
+                } else {
+                    mem.insert(&k, seq, Kind::Value, format!("v{seq}").as_bytes());
+                }
+            }
+        }
+        let opts = TableOptions {
+            block_bytes: 512,
+            ..TableOptions::default()
+        };
+        for oldest in [0, seq / 2, seq] {
+            let (a, b) = (Path::new("/a"), Path::new("/b"));
+            fs.create_dir_all(a).unwrap();
+            fs.create_dir_all(b).unwrap();
+            let out = TableOut {
+                fs: &fs,
+                dir: a,
+                table_opts: opts,
+                cache: &None,
+                ledger: &ledger,
+            };
+            let n = 7 + oldest;
+            let handle = write_l0(&out, &mem, n, oldest).unwrap();
+            let mut builder = TableBuilder::new(&fs, &table_path(b, n), n, opts).unwrap();
+            let mut rule = DropRule::new(oldest, false);
+            let mut prev: Option<Vec<u8>> = None;
+            for (key, seq, kind, value) in mem.iter() {
+                if prev.as_deref() != Some(key.as_slice()) {
+                    rule.next_key();
+                }
+                if rule.keep(seq, kind) {
+                    builder.add(&key, seq, kind, &value).unwrap();
+                }
+                prev = Some(key);
+            }
+            let meta = builder.finish().unwrap();
+            assert_eq!(manifest_meta(meta), handle.meta, "oldest {oldest}");
+            assert_eq!(
+                fs.read_all(&table_path(a, n)).unwrap(),
+                fs.read_all(&table_path(b, n)).unwrap(),
+                "oldest {oldest}: the flushed table's bytes"
+            );
+            // Charged while it lives, released when it goes.
+            let charged = ledger.live().2;
+            assert_eq!(charged, handle.table.metadata_bytes() as u64);
+            drop(handle);
+            assert_eq!(ledger.live(), (mem.approximate_bytes() as u64, 0, 0));
+        }
+    }
+
+    /// Slice 028: the memtables share's live bytes count a memtable from
+    /// its first insert until it is dropped, and a writer waiting for room
+    /// wakes when one is dropped.
+    #[test]
+    fn a_memtable_counts_until_dropped_and_its_drop_wakes_a_waiter() {
+        let o = Options {
+            memtable_bytes: 1 << 20,
+            ..Options::default()
+        };
+        let ledger = Arc::new(Ledger::new(Limits::of(&o).unwrap()));
+        let share = ledger.limits.memtables;
+        let m = Memtable::charged(Arc::clone(&ledger));
+        m.insert(b"k", 1, Kind::Value, &vec![0u8; (share / 2) as usize]);
+        let live = ledger.memtables();
+        assert_eq!(live, m.approximate_bytes() as u64);
+        assert!(!ledger.memtables_over(share - live));
+        assert!(ledger.memtables_over(share - live + 1));
+        let waiter = {
+            let ledger = Arc::clone(&ledger);
+            thread::spawn(move || ledger.wait_for_memtables(share, || false))
+        };
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must wait while the memtable lives"
+        );
+        drop(m);
+        waiter.join().unwrap().unwrap();
+        assert_eq!(ledger.memtables(), 0);
+        // With no memtable bytes live, even a write over the whole share
+        // goes in (alone).
+        assert!(!ledger.memtables_over(share * 2));
     }
 }

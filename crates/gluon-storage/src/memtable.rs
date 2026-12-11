@@ -43,7 +43,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use crossbeam_epoch as epoch;
 use crossbeam_skiplist::base::{self, SkipList};
 
-use crate::key::{Kind, Seq};
+use crate::budget::Ledger;
+use crate::key::{Kind, Seq, key_hash};
 
 /// Estimated bookkeeping bytes per entry on top of its key and value bytes,
 /// derived from the current types: the map's key and value structs (the key
@@ -55,7 +56,8 @@ use crate::key::{Kind, Seq};
 /// allocator. With 16-byte keys and 100-byte values the charge matches the
 /// bytes the memtable requests from the allocator
 /// (`tests/memtable_prefix_heap.rs`).
-const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + NODE_OVERHEAD;
+pub(crate) const ENTRY_OVERHEAD: usize =
+    size_of::<InternalKey>() + size_of::<Entry>() + NODE_OVERHEAD;
 
 /// Skiplist node bytes besides the key and value it embeds: the node's
 /// reference-count-and-height word, and its tower of next pointers.
@@ -94,6 +96,10 @@ pub struct Memtable {
     /// Stored (release) after the entry is in the map, so a reader that
     /// loads it (acquire) finds every entry up to it in the map.
     max_seq: AtomicU64,
+    /// The store's memory ledger (slice 028), if this memtable is charged
+    /// to one: every insert adds its charge, and the drop releases the
+    /// total, so a sealed or flushed memtable counts until it is gone.
+    ledger: Option<Arc<Ledger>>,
 }
 
 impl fmt::Debug for Memtable {
@@ -340,6 +346,16 @@ impl Default for Memtable {
 impl Memtable {
     /// An empty memtable.
     pub fn new() -> Self {
+        Memtable::with_ledger(None)
+    }
+
+    /// An empty memtable charged to `ledger`'s memtables share (slice
+    /// 028).
+    pub(crate) fn charged(ledger: Arc<Ledger>) -> Self {
+        Memtable::with_ledger(Some(ledger))
+    }
+
+    fn with_ledger(ledger: Option<Arc<Ledger>>) -> Self {
         Memtable {
             // `epoch::pin` pins on the default collector, so the map must
             // use it too (the skiplist asserts that a guard's collector is
@@ -347,6 +363,7 @@ impl Memtable {
             map: Arc::new(SkipList::new(epoch::default_collector().clone())),
             bytes: AtomicUsize::new(0),
             max_seq: AtomicU64::new(0),
+            ledger,
         }
     }
 
@@ -370,10 +387,7 @@ impl Memtable {
             !self.map.contains_key(&ikey, guard),
             "memtable: duplicate insert of (key, seq {seq})"
         );
-        let added = key
-            .len()
-            .saturating_add(value.len())
-            .saturating_add(ENTRY_OVERHEAD);
+        let added = entry_charge(key.len(), value.len());
         // `insert` hands back a counted entry for the new node; release it
         // at once so the node's count returns to its installed levels.
         self.map
@@ -396,6 +410,9 @@ impl Memtable {
             AtomicOrdering::Relaxed,
         ) {
             cur = now;
+        }
+        if let Some(l) = &self.ledger {
+            l.charge_memtable(added as u64);
         }
         // After the map insert, so that `max_seq` never names an entry a
         // reader cannot find yet (`iter` relies on this).
@@ -438,6 +455,28 @@ impl Memtable {
         self.max_seq.load(AtomicOrdering::Acquire)
     }
 
+    /// Calls `f` with the `key_hash` of each distinct user key that has a
+    /// version at or below [`Memtable::max_seq`], in key order (slice 028).
+    /// A flush builds its table's filter from this rather than keep a hash
+    /// per key while it writes: every user key of the memtable keeps a
+    /// version in the table, so these are the table's keys. Walks the map
+    /// under one epoch guard and copies nothing but the previous key.
+    pub(crate) fn for_each_key_hash(&self, f: &mut dyn FnMut(u64)) {
+        let max_seq = self.max_seq();
+        let guard = &epoch::pin();
+        let mut prev: Option<Vec<u8>> = None;
+        for e in self.map.iter(guard) {
+            let k = e.key();
+            if k.seq > max_seq || prev.as_deref() == Some(&*k.key) {
+                continue;
+            }
+            f(key_hash(&k.key));
+            let p = prev.get_or_insert_with(Vec::new);
+            p.clear();
+            p.extend_from_slice(&k.key);
+        }
+    }
+
     /// A point-in-time iterator over `(key, seq, kind, value)` in internal
     /// order: exactly the entries present when it was called.
     ///
@@ -450,6 +489,26 @@ impl Memtable {
         let max_seq = self.max_seq();
         MemIter(Cursor::new(Arc::clone(&self.map), b"", max_seq))
     }
+}
+
+impl Drop for Memtable {
+    /// Releases the memtable's charge (slice 028). Iterators that still
+    /// hold the map keep its entries alive a little longer; they are
+    /// transient and uncounted.
+    fn drop(&mut self) {
+        if let Some(l) = &self.ledger {
+            l.release_memtable(self.approximate_bytes() as u64);
+        }
+    }
+}
+
+/// What [`Memtable::insert`] charges one version: its key and value bytes
+/// (a tombstone's value is empty) and [`ENTRY_OVERHEAD`]. The write path
+/// sums it over a batch before inserting (slice 028).
+pub(crate) fn entry_charge(key_len: usize, value_len: usize) -> usize {
+    key_len
+        .saturating_add(value_len)
+        .saturating_add(ENTRY_OVERHEAD)
 }
 
 impl Memtable {
