@@ -1,13 +1,19 @@
 //! The block cache (slice 012): verified data blocks shared by every table
-//! of a `Db`, keyed by (table file number, block offset) and charged by
+//! of a `Db`, keyed by (table file number, block index) and charged by
 //! bytes.
 //!
-//! - **Key.** `(file, offset)`. File numbers are never reused, so a deleted
-//!   table's entries are never wrong; they age out.
-//! - **Value.** An `Arc` of the verified block. A hit returns that `Arc`:
-//!   no copy, no checksum, no `Fs` call. The engine caches parsed
-//!   `table::DataBlock`s (the verified payload plus its checked layout), so
-//!   a hit does not re-parse the block either.
+//! - **Key.** `(file, index)`: the table's file number and the block's
+//!   position in the table's index (slice 024, requirement 1), so a point
+//!   read probes the cache with the position the fence search returns and
+//!   reads the block's handle (its offset and length) only on a miss. File
+//!   numbers are never reused, so a deleted table's entries are never
+//!   wrong; they age out.
+//! - **Value.** A shared handle to the verified block, `H`: an `Arc<V>` by
+//!   default, and for the engine a `table::CachedBlock`, whose one
+//!   allocation holds the block's bytes and its reference count (slice
+//!   024, requirement 2). A hit returns a clone of the handle: no copy, no
+//!   checksum, no `Fs` call, and no parse (the layout was checked when the
+//!   block was cached and is read back from the block's header).
 //! - **Charge.** `len + ENTRY_OVERHEAD` per entry, where `len` is the
 //!   block's byte length as the caller passes it. The total charge never
 //!   exceeds the capacity, except transiently by one entry per shard on
@@ -19,14 +25,17 @@
 //! # Algorithm: sharded CLOCK
 //!
 //! Each shard is a CLOCK ring (second chance, an approximation of LRU)
-//! under its own `RwLock`, with a hash map from key to ring slot. RocksDB's
+//! under its own `RwLock`, with a hash map from key to the entry: its
+//! value and its ring slot. The value lives in the map, not the ring
+//! (slice 024), so a hit reads the map's bucket and then, independently,
+//! the slot's reference bit and the block: no load waits on the slot. RocksDB's
 //! default is sharded LRU under a per-shard mutex, and its newer
 //! `HyperClockCache` is CLOCK; CLOCK is chosen here because a hit only sets
 //! the slot's reference bit, an atomic store, so it needs no exclusive
 //! lock and moves nothing:
 //!
-//! - `get` takes the shard's read lock, finds the slot, sets its reference
-//!   bit and clones the `Arc`. It never allocates, and hits on one shard
+//! - `get` takes the shard's read lock, finds the entry in the map, sets
+//!   its slot's reference bit and clones its handle. It never allocates, and hits on one shard
 //!   run in parallel. The writer thread's compaction iterators probe the
 //!   cache through `get` only, so the writer never allocates while it holds
 //!   a shard lock (requirement 2; `tests/pin_nolock.rs` stalls the writer
@@ -51,48 +60,55 @@
 //!
 //! The map's hasher is a fixed mix of the two key words, not
 //! `RandomState`: the engine uses no ambient randomness, and the keys are
-//! not chosen by an adversary (file numbers and index offsets).
+//! not chosen by an adversary (file numbers and block indexes).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::table::DataBlock;
+use crate::table::CachedBlock;
 
 /// Bytes charged per entry on top of the block's length (slice 012,
-/// requirement 1): the cache's own per-entry memory and the block's `Arc`
-/// header, so that `usage()` is the memory the cache holds. On a 64-bit
-/// target, as of slice 015, it is 80 + 58 + 160 = 298 bytes:
+/// requirement 1): the cache's own per-entry memory, so that `usage()` is
+/// the memory the cache holds. Recomputed in slice 024, when the block's
+/// `Arc` header went away: a cached block is now one allocation holding its
+/// bytes and its reference count (requirement 2), so the overhead is the
+/// cache's ring slot and map bucket only. On a 64-bit target it is
+/// 64 + 94 = 158 bytes:
 ///
-/// - **Ring slot**, `2 × size_of::<Slot>()` = 2 × 40: key, value pointer,
-///   charge and reference bit; doubled because the ring `Vec` grows by
-///   doubling, so up to half its slots can be spare at the high-water mark.
-/// - **Map bucket**, `ceil((size_of::<((u64, u64), usize)>() + 1) × 16/7)`
-///   = ceil(25 × 16/7) = 58: a key and slot index plus the map's one
-///   control byte, at the lowest load the map has right after it doubles
-///   (7/16 of its buckets in use).
-/// - **The `Arc<DataBlock>` allocation**, rounded up to the allocator's
-///   16-byte quantum: the strong and weak counts (16) and the `DataBlock`
-///   header (144: the buffer's pointer, length and alignment, the block's
-///   start and length in it, and the parsed layout), 160 in all.
+/// - **Ring slot**, `2 × size_of::<Slot>()` = 2 × 32: key, charge and
+///   reference bit; doubled because the ring `Vec` grows by doubling, so up
+///   to half its slots can be spare at the high-water mark.
+/// - **Map bucket**, `ceil((b + 1) × 16/7)` = ceil(41 × 16/7) = 94, where
+///   `b = size_of::<((u64, u64), MapEntry<CachedBlock>)>()` = 40: a key,
+///   the slot index and the block's handle (pointer, length and the two
+///   bytes that rebuild its layout), plus the map's one control byte, at
+///   the lowest load the map has right after it doubles (7/16 of its
+///   buckets in use).
 ///
 /// The derivation is computed below from `size_of`, so it follows the
-/// types; a unit test pins the 64-bit figure so a change is noticed.
+/// types; a unit test pins the 64-bit figure so a change is noticed. Caches
+/// of other handle types (tests use `Arc<V>`) are charged the same
+/// constant.
 ///
-/// The block's buffer itself is the `len` the engine passes: the whole
-/// buffer the cached block holds (it is always a fresh one). Blocks are
-/// right-sized before they are cached (slice 021), so that is the framed
-/// block, payload plus the 16-byte trailer, when it was read into a buffer
-/// of exactly that size, and the payload alone when it was copied out of a
-/// larger one (the aligned range of an uncached `StdFs` read).
+/// The block's own allocation is the `len` the engine passes (see
+/// `table::CachedBlock`):
+///
+/// - read into a buffer of exactly its framed length, the block keeps that
+///   buffer, its count in the trailer's place, and `len` is the whole
+///   allocation (the framed length);
+/// - copied out of a larger buffer (the aligned range of an uncached
+///   `StdFs` read), `len` is the copy's whole allocation: the payload, its
+///   padding to the count's alignment and the count, 8 to 15 bytes past
+///   the payload.
 pub const ENTRY_OVERHEAD: u64 = {
-    let slot = 2 * size_of::<Slot<DataBlock>>();
-    let bucket = ((size_of::<((u64, u64), usize)>() + 1) * 16).div_ceil(7);
-    let arc = (2 * size_of::<usize>() + size_of::<DataBlock>()).div_ceil(16) * 16;
-    (slot + bucket + arc) as u64
+    let slot = 2 * size_of::<Slot>();
+    let bucket = ((size_of::<((u64, u64), MapEntry<CachedBlock>)>() + 1) * 16).div_ceil(7);
+    (slot + bucket) as u64
 };
 
 /// Each shard gets at least this much capacity (RocksDB's rule).
@@ -124,9 +140,9 @@ pub fn shard_count(cores: usize, capacity: u64) -> usize {
 
 /// The fixed hash of a key. `seed` separates the shard choice from the
 /// map's bucket choice, so the keys of one shard still spread over its map.
-fn mix(file: u64, offset: u64, seed: u64) -> u64 {
+fn mix(file: u64, index: u64, seed: u64) -> u64 {
     // The 64-bit finaliser of MurmurHash3 over both words.
-    let mut h = file ^ seed ^ offset.rotate_left(32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut h = file ^ seed ^ index.rotate_left(32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= h >> 33;
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     h ^= h >> 33;
@@ -163,21 +179,29 @@ impl Hasher for KeyHasher {
     }
 }
 
-type Map = HashMap<(u64, u64), usize, BuildHasherDefault<KeyHasher>>;
+type Map<H> = HashMap<(u64, u64), MapEntry<H>, BuildHasherDefault<KeyHasher>>;
 
-/// One ring slot. `value` is `None` while the slot is free.
-struct Slot<V> {
+/// A held entry, as the map stores it: the value and its ring slot.
+struct MapEntry<H> {
+    value: H,
+    slot: usize,
+}
+
+/// One ring slot. `charge` is 0, and the key not in the map, while the
+/// slot is free.
+struct Slot {
     key: (u64, u64),
-    value: Option<Arc<V>>,
     charge: u64,
     /// CLOCK's reference bit: set by a hit (under the read lock), cleared
     /// by the hand.
     referenced: AtomicBool,
+    /// Whether the slot holds an entry.
+    used: bool,
 }
 
-struct ShardInner<V> {
-    map: Map,
-    ring: Vec<Slot<V>>,
+struct ShardInner<H> {
+    map: Map<H>,
+    ring: Vec<Slot>,
     /// Ring slots that are free.
     free: Vec<usize>,
     /// The next slot the hand looks at; `< ring.len()` once the ring is not
@@ -189,36 +213,36 @@ struct ShardInner<V> {
 
 /// One shard, on its own cache lines so that shards do not share them.
 #[repr(align(128))]
-struct Shard<V> {
-    inner: RwLock<ShardInner<V>>,
+struct Shard<H> {
+    inner: RwLock<ShardInner<H>>,
     /// The charge held, stored under the write lock, read with no lock.
     usage: AtomicU64,
     /// This shard's share of the capacity.
     capacity: u64,
 }
 
-impl<V> Shard<V> {
-    fn read(&self) -> RwLockReadGuard<'_, ShardInner<V>> {
+impl<H> Shard<H> {
+    fn read(&self) -> RwLockReadGuard<'_, ShardInner<H>> {
         // Nothing under the lock panics between two consistent states, so
         // a poisoned lock's data is still consistent.
         self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, ShardInner<V>> {
+    fn write(&self) -> RwLockWriteGuard<'_, ShardInner<H>> {
         self.inner.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl<V> ShardInner<V> {
+impl<H> ShardInner<H> {
     /// Frees slot `i`, which holds an entry, and returns its value so the
     /// caller can drop it.
-    fn remove_slot(&mut self, i: usize) -> Option<Arc<V>> {
+    fn remove_slot(&mut self, i: usize) -> Option<H> {
         let slot = &mut self.ring[i];
-        let value = slot.value.take();
+        slot.used = false;
         self.usage -= slot.charge;
         slot.charge = 0;
         let key = slot.key;
-        self.map.remove(&key);
+        let value = self.map.remove(&key).map(|e| e.value);
         self.free.push(i);
         value
     }
@@ -233,7 +257,7 @@ impl<V> ShardInner<V> {
             let i = self.hand;
             self.hand = if i + 1 == n { 0 } else { i + 1 };
             let slot = &mut self.ring[i];
-            if slot.value.is_none() {
+            if !slot.used {
                 continue;
             }
             let referenced = slot.referenced.get_mut();
@@ -246,15 +270,17 @@ impl<V> ShardInner<V> {
     }
 }
 
-/// A sharded, byte-charged cache of `Arc<V>` keyed by `(file, offset)`.
-pub struct BlockCache<V> {
-    shards: Box<[Shard<V>]>,
+/// A sharded, byte-charged cache of shared handles `H` (by default
+/// `Arc<V>`) keyed by `(file, index)`.
+pub struct BlockCache<V: ?Sized, H = Arc<V>> {
+    shards: Box<[Shard<H>]>,
     /// `log2(shards.len())`.
     shard_bits: u32,
     capacity: u64,
+    _value: PhantomData<fn(&V)>,
 }
 
-impl<V> fmt::Debug for BlockCache<V> {
+impl<V: ?Sized, H> fmt::Debug for BlockCache<V, H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockCache")
             .field("capacity", &self.capacity)
@@ -263,7 +289,7 @@ impl<V> fmt::Debug for BlockCache<V> {
     }
 }
 
-impl<V: Send + Sync> BlockCache<V> {
+impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// A cache of `capacity` bytes, with [`shard_count`] of the machine's
     /// available parallelism and `capacity` as its shard count.
     pub fn new(capacity: u64) -> Self {
@@ -280,7 +306,7 @@ impl<V: Send + Sync> BlockCache<V> {
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
         let shards = shards.max(1).next_power_of_two();
         let share = capacity / shards as u64;
-        let shards: Box<[Shard<V>]> = (0..shards)
+        let shards: Box<[Shard<H>]> = (0..shards)
             .map(|_| Shard {
                 inner: RwLock::new(ShardInner {
                     map: Map::default(),
@@ -297,6 +323,7 @@ impl<V: Send + Sync> BlockCache<V> {
             shard_bits: shards.len().trailing_zeros(),
             shards,
             capacity,
+            _value: PhantomData,
         }
     }
 
@@ -310,57 +337,60 @@ impl<V: Send + Sync> BlockCache<V> {
         self.shards.len()
     }
 
-    fn shard(&self, file: u64, offset: u64) -> &Shard<V> {
+    fn shard(&self, file: u64, index: u64) -> &Shard<H> {
         let i = if self.shard_bits == 0 {
             0
         } else {
-            (mix(file, offset, SHARD_SEED) >> (64 - self.shard_bits)) as usize
+            (mix(file, index, SHARD_SEED) >> (64 - self.shard_bits)) as usize
         };
         &self.shards[i]
     }
 
-    /// The cached block at `(file, offset)`, if any: the `Arc` that was
-    /// inserted, not a copy.
+    /// The cached block at `(file, index)`, if any: a clone of the handle
+    /// that was inserted, not a copy of the block.
     ///
     /// Takes the shard's read lock and allocates nothing.
-    pub fn get(&self, file: u64, offset: u64) -> Option<Arc<V>> {
-        let shard = self.shard(file, offset);
+    pub fn get(&self, file: u64, index: u64) -> Option<H> {
+        let shard = self.shard(file, index);
         if shard.capacity == 0 {
             return None;
         }
         let g = shard.read();
-        let &i = g.map.get(&(file, offset))?;
-        let slot = g.ring.get(i)?;
-        let value = slot.value.as_ref()?;
-        // Load first: a hot slot's bit is usually set already, and a plain
-        // load leaves its cache line shared between readers.
-        if !slot.referenced.load(Ordering::Relaxed) {
+        let e = g.map.get(&(file, index))?;
+        // The value is cloned from the map's bucket; the slot's line is
+        // touched only for its reference bit, which nothing waits on.
+        let value = e.value.clone();
+        if let Some(slot) = g.ring.get(e.slot)
+            // Load first: a hot slot's bit is usually set already, and a
+            // plain load leaves its cache line shared between readers.
+            && !slot.referenced.load(Ordering::Relaxed)
+        {
             slot.referenced.store(true, Ordering::Relaxed);
         }
-        Some(Arc::clone(value))
+        Some(value)
     }
 
-    /// Caches `value`, a block of `len` bytes, at `(file, offset)`,
+    /// Caches `value`, a block of `len` bytes, at `(file, index)`,
     /// charging `len + ENTRY_OVERHEAD` and evicting as needed.
     ///
     /// A key already held keeps its entry, which gets a hit: blocks never
     /// change under a key, as file numbers are never reused. If the charge
     /// differs, which the engine never does, the new entry replaces it.
-    pub fn insert(&self, file: u64, offset: u64, value: Arc<V>, len: u64) {
-        let shard = self.shard(file, offset);
+    pub fn insert(&self, file: u64, index: u64, value: H, len: u64) {
+        let shard = self.shard(file, index);
         let charge = len.saturating_add(ENTRY_OVERHEAD);
         if charge > shard.capacity {
             return;
         }
-        let key = (file, offset);
+        let key = (file, index);
         // A replaced value is dropped after the lock is released. Evicted
         // ones are dropped under it: a free or a count decrement, never an
         // allocation.
-        let mut old: Option<Arc<V>> = None;
+        let mut old: Option<H> = None;
         {
             let mut g = shard.write();
             let g = &mut *g;
-            if let Some(&i) = g.map.get(&key) {
+            if let Some(i) = g.map.get(&key).map(|e| e.slot) {
                 let slot = &mut g.ring[i];
                 if slot.charge == charge {
                     *slot.referenced.get_mut() = true;
@@ -371,9 +401,9 @@ impl<V: Send + Sync> BlockCache<V> {
             g.evict_for(charge, shard.capacity);
             let slot = Slot {
                 key,
-                value: Some(value),
                 charge,
                 referenced: AtomicBool::new(false),
+                used: true,
             };
             let i = match g.free.pop() {
                 Some(i) => {
@@ -385,7 +415,7 @@ impl<V: Send + Sync> BlockCache<V> {
                     g.ring.len() - 1
                 }
             };
-            g.map.insert(key, i);
+            g.map.insert(key, MapEntry { value, slot: i });
             g.usage += charge;
             shard.usage.store(g.usage, Ordering::Relaxed);
         }
@@ -424,12 +454,12 @@ mod tests {
     #[test]
     fn entry_overhead_matches_its_derivation_on_64_bit() {
         if size_of::<usize>() == 8 {
-            assert_eq!(size_of::<Slot<DataBlock>>(), 40);
-            assert_eq!(size_of::<((u64, u64), usize)>(), 24);
-            assert_eq!(size_of::<DataBlock>(), 144);
-            assert_eq!(ENTRY_OVERHEAD, 298, "update the derivation comment");
+            assert_eq!(size_of::<Slot>(), 32);
+            assert_eq!(size_of::<CachedBlock>(), 16);
+            assert_eq!(size_of::<((u64, u64), MapEntry<CachedBlock>)>(), 40);
+            assert_eq!(ENTRY_OVERHEAD, 158, "update the derivation comment");
         }
-        assert!(ENTRY_OVERHEAD >= (size_of::<Slot<DataBlock>>() + size_of::<DataBlock>()) as u64);
+        assert!(ENTRY_OVERHEAD >= (size_of::<Slot>() + size_of::<MapEntry<CachedBlock>>()) as u64);
     }
 
     /// The hand skips free slots and evicts only what is needed: one big

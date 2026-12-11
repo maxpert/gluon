@@ -235,7 +235,14 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
         s.copy, big_blocks,
         "iter_with(true): {s:?}: expected one right-sized copy per block-sized block"
     );
-    let payload: u64 = bl.iter().map(|b| b.len + ENTRY_OVERHEAD).sum();
+    // Slice 024 (maintainer ruling, rule 8: honest charge): a copy is
+    // charged its allocation, the payload rounded up to a word plus the
+    // word-sized reference count.
+    let w = std::mem::size_of::<usize>() as u64;
+    let payload: u64 = bl
+        .iter()
+        .map(|b| b.len.next_multiple_of(w) + w + ENTRY_OVERHEAD)
+        .sum();
     assert_eq!(
         testing::cache_usage(&t),
         payload,
@@ -342,8 +349,21 @@ fn cache_entries_counts_the_cached_blocks() {
             db.get(&b.last_key).unwrap();
         }
         assert_eq!(db.cache_entries(), bl.len() as u64, "{ctx}: hits add none");
-        let framed = if mode == Mode::Forward { TRAILER } else { 0 };
-        let want: u64 = bl.iter().map(|b| b.len + framed + ENTRY_OVERHEAD).sum();
+        // Slice 024 (maintainer ruling, rule 8: honest charge): an exact
+        // read is charged its framed buffer, a copy its allocation (the
+        // payload rounded up to a word plus the word-sized count).
+        let w = std::mem::size_of::<usize>() as u64;
+        let want: u64 = bl
+            .iter()
+            .map(|b| {
+                let held = if mode == Mode::Forward {
+                    b.len + TRAILER
+                } else {
+                    b.len.next_multiple_of(w) + w
+                };
+                held + ENTRY_OVERHEAD
+            })
+            .sum();
         assert_eq!(db.cache_usage(), want, "{ctx}: usage");
     }
 
