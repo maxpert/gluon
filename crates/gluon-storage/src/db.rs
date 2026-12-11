@@ -14,16 +14,48 @@
 //!
 //! # Concurrency
 //!
-//! Writes, flushes and compactions run inline under one writer mutex, so
-//! seqs are assigned and published in order. Readers take no lock (fix F2,
-//! `the design notes`): they load the current
-//! [`SuperVersion`] (memtable, sealed memtables, version) from an
-//! [`ArcSwap`], then the visible seq from an atomic, and read through the
-//! pinned `Arc`s. A table a compaction removed stays readable through its
-//! handle until the last reader drops it. Only `snapshot()` and a
-//! snapshot's drop take a lock: the snapshot list's. The ordering
-//! arguments are on `Db::pin`, `Db::install`, `Db::write` and
-//! [`Db::snapshot`].
+//! Readers take no lock (fix F2, `the design notes`):
+//! they load the current [`SuperVersion`] (memtable, sealed memtables,
+//! version) from an [`ArcSwap`], then the visible seq from an atomic, and
+//! read through the pinned `Arc`s. A table a compaction removed stays
+//! readable through its handle until the last reader drops it. Only
+//! `snapshot()` and a snapshot's drop take a lock: the snapshot list's.
+//!
+//! Writers and background work (slice 018) use two locks:
+//!
+//! - **The writer mutex** covers only the write: seq assignment, the WAL
+//!   append (and its sync if asked), the memtable insert, the `visible`
+//!   publish, and the memtable switch (seal into the sealed list, roll the
+//!   WAL to a new segment, signal the flush worker). A write that must
+//!   stall (`max_imms` sealed memtables, or L0 at its stop trigger) waits
+//!   on a condition variable with the writer mutex held, so writes stay in
+//!   seq order and later writers queue behind it.
+//! - **The state lock** (`Core::state`, the manifest/version lock) covers
+//!   the manifest edit and its sync, every install of a new super version,
+//!   and the bookkeeping of background work (sealed memtables awaiting
+//!   flush, live WAL segments, compaction pointers, which step runs). Table
+//!   builds, compaction merges, table and directory syncs and file
+//!   deletions run outside it.
+//!
+//! **Lock order:** writer mutex, then state lock, then the snapshot list's
+//! lock (a leaf; nothing is taken under it). Background work never takes
+//! the writer mutex. In `Threads` and `Manual` modes no thread holds both
+//! the writer mutex and the state lock across I/O: the writer takes the
+//! state lock only to install the switched memtable or to record a WAL
+//! segment, after the WAL I/O. `Inline` mode is the exception by design:
+//! it runs flushes and compactions on the writer's thread with the writer
+//! mutex held (the pre-018 behaviour), so its manifest edits are written
+//! with both held.
+//!
+//! **Background modes** ([`Background`]): `Inline` runs every flush and
+//! compaction a write triggers before the write; `Threads` runs them on two
+//! threads the `Db` owns, one for flushes and one for compactions, joined
+//! by [`Db::close`] or `Drop`; `Manual` runs none until
+//! [`Db::run_background_once`]. One flush and one compaction run at a time
+//! at most; flushes go oldest sealed memtable first.
+//!
+//! The ordering arguments are on `Core::pin`, `Core::install`,
+//! `Core::write`, `Core::compaction_oldest` and [`Db::snapshot`].
 //!
 //! Data blocks are read through one block cache shared by every table
 //! (slice 012, `cache.rs`), which takes per-shard locks only, never a
@@ -37,24 +69,31 @@
 //!   write (slice 014), so a process crash never loses an acknowledged
 //!   write, synced or not. A failed append, flush or sync poisons the store
 //!   and the write is never published.
-//! - Flush: roll the WAL to segment R (syncing the old one), seal the
-//!   memtable, build and sync the table, sync the directory, append and sync
-//!   the manifest edit, and only then delete the WAL segments below R.
+//! - Memtable switch: roll the WAL to segment R (syncing the old one), then
+//!   seal the memtable, recording R and the last seq it holds.
+//! - Flush, oldest sealed memtable first: build and sync the table, sync
+//!   the directory, append and sync the manifest edit (log number R and the
+//!   sealed memtable's last seq, not the current ones), and only then
+//!   delete the WAL segments below R.
 //! - Compaction: outputs synced, directory synced, one manifest edit that
 //!   adds the outputs and removes the inputs synced, and only then the
 //!   inputs deleted.
 //! - Open: see [`Db::open`].
 //!
-//! Any I/O error on the write, flush or compaction path poisons the store:
-//! every later write, flush, compaction or `sync_wal` returns
-//! [`Error::Poisoned`]. Reads keep working.
+//! Any I/O error on the write, flush or compaction path, in the foreground
+//! or on a worker thread, poisons the store: every later write, flush,
+//! compaction, background step or `sync_wal` returns [`Error::Poisoned`],
+//! writers stalled on background work wake with it, and [`Db::close`]
+//! returns it. Reads keep working.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use arc_swap::{ArcSwap, Guard};
 
@@ -106,6 +145,45 @@ pub struct Options {
     /// Capacity of the block cache shared by every table, in bytes
     /// (slice 012). Default 8 MiB; 0 disables the cache.
     pub block_cache_bytes: u64,
+    /// Where flushes and compactions run (slice 018). Default
+    /// [`Background::Inline`]; `Threads` is opt-in.
+    pub background: Background,
+    /// A write that must seal the memtable while this many sealed
+    /// memtables await their flush waits (slice 018; RocksDB's
+    /// `max_write_buffer_number`). Default 2; at least 1.
+    pub max_imms: usize,
+    /// Writes wait while L0 holds this many tables (slice 018; RocksDB's
+    /// `level0_stop_writes_trigger`). Default 12; at least 1. The effective
+    /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
+    pub l0_stop_trigger: usize,
+}
+
+/// Where flushes and compactions run (slice 018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    /// On the writer's thread, under the writer mutex: the pre-018
+    /// behaviour, kept for deterministic tests.
+    Inline,
+    /// On worker threads the `Db` owns, joined by [`Db::close`] or `Drop`.
+    Threads,
+    /// No worker threads: sealed memtables and triggered compactions wait
+    /// until [`Db::run_background_once`] runs them on the caller's thread.
+    /// For deterministic tests under `SimFs`.
+    Manual,
+}
+
+/// The shape of the current version, for tests and measurement
+/// (slice 018).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LsmShape {
+    /// Sealed memtables not yet flushed.
+    pub imms: usize,
+    /// Tables per level, L0 first. Levels past the last non-empty one may
+    /// be absent.
+    pub tables: Vec<usize>,
+    /// Table file bytes per level, as `tables`.
+    pub bytes: Vec<u64>,
 }
 
 impl Default for Options {
@@ -121,6 +199,9 @@ impl Default for Options {
             sync_writes: false,
             max_batch_bytes: MAX_BATCH_BYTES,
             block_cache_bytes: 8 << 20,
+            background: Background::Inline,
+            max_imms: 2,
+            l0_stop_trigger: 12,
         }
     }
 }
@@ -188,6 +269,8 @@ impl Options {
     ///   at least 1: with 0, every level's target is 0 (or L0 always
     ///   triggers), and every compaction call pushes all data to the
     ///   deepest level.
+    /// - `max_imms` and `l0_stop_trigger` at least 1: with 0, a write would
+    ///   wait for a stall that can never clear.
     ///
     /// `wal_segment_bytes` has no limit: the WAL rolls before a write once
     /// the segment is at least that long, so any value works (0 rolls
@@ -229,7 +312,20 @@ impl Options {
         if self.level_multiplier == 0 {
             return bad("level_multiplier must be at least 1".into());
         }
+        if self.max_imms == 0 {
+            return bad("max_imms must be at least 1".into());
+        }
+        if self.l0_stop_trigger == 0 {
+            return bad("l0_stop_trigger must be at least 1".into());
+        }
         Ok(())
+    }
+
+    /// L0 table count at which writes stall: `l0_stop_trigger` raised to
+    /// `l0_compaction_trigger` (slice 018 ruling), so that a stall always
+    /// has a compaction to wait for.
+    fn l0_stop(&self) -> usize {
+        self.l0_stop_trigger.max(self.l0_compaction_trigger)
     }
 }
 
@@ -290,10 +386,6 @@ impl Snapshots {
             }
         }
     }
-
-    fn oldest(&self) -> Option<Seq> {
-        lock(&self.live).keys().next().copied()
-    }
 }
 
 /// A consistent read view: every write published before it, none after.
@@ -309,6 +401,14 @@ impl fmt::Debug for Snapshot {
     }
 }
 
+impl Snapshot {
+    /// The seq this snapshot reads at (slice 018 tests).
+    #[doc(hidden)]
+    pub fn seq(&self) -> Seq {
+        self.seq
+    }
+}
+
 impl Drop for Snapshot {
     fn drop(&mut self) {
         self.list.release(self.seq);
@@ -319,40 +419,62 @@ impl Drop for Snapshot {
 #[derive(Debug)]
 struct Writer {
     wal: WalWriter,
-    manifest: ManifestWriter,
-    next_file: u64,
     /// The last seq assigned (and published).
     last_seq: Seq,
+}
+
+/// A sealed memtable waiting for its flush.
+#[derive(Debug, Clone)]
+struct Sealed {
+    mem: Arc<Memtable>,
+    /// The WAL segment the switch rolled to: every write in `mem` is in a
+    /// segment below it, and every later write in it or above. The flush's
+    /// edit records it as the log number.
+    log_number: u64,
+    /// The writer's last seq when `mem` was sealed: the newest seq in it.
+    /// The flush's edit records it as the last seq.
+    last_seq: Seq,
+}
+
+/// The manifest and the bookkeeping of background work, under the state
+/// lock (the manifest/version lock; see the module docs for the lock
+/// order).
+#[derive(Debug)]
+struct BgState {
+    manifest: ManifestWriter,
+    /// Sealed memtables awaiting their flush, oldest first. The current
+    /// super version's `imms` holds the same memtables, newest first.
+    pending: VecDeque<Sealed>,
     /// Live WAL segments, ascending: the recovered chain, then every
     /// segment this session created.
     wal_segments: Vec<u64>,
     /// Per level, the largest key of the last table compacted out of it.
     compact_pointers: Vec<Vec<u8>>,
-    poisoned: bool,
+    /// A flush step is running (one at a time, so oldest first).
+    flushing: bool,
+    /// A compaction step is running (one at a time).
+    compacting: bool,
+    /// Memtables sealed so far this session.
+    sealed: u64,
+    /// Sealed memtables whose flush edit is synced and installed.
+    flushed: u64,
+    /// The workers must stop (`close` or `Drop`).
+    shutdown: bool,
+    /// The first error of a worker thread, for [`Db::close`].
+    error: Option<Error>,
 }
 
-impl Writer {
-    fn check(&self) -> Result<()> {
-        if self.poisoned {
-            Err(Error::Poisoned)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Poisons the store on any error. Callers check their arguments
-    /// before the first fallible step, so an error here comes from I/O or
-    /// from state that may now be half changed (a rolled WAL, a sealed
-    /// memtable), and nothing may build on it.
-    fn guard<T>(&mut self, r: Result<T>) -> Result<T> {
-        if r.is_err() {
-            self.poisoned = true;
-        }
-        r
-    }
+/// One compaction a step runs, picked under the state lock.
+#[derive(Debug)]
+struct CompactionJob {
+    pick: Pick,
+    /// No level below the output holds data (see `compaction::Job`). Only
+    /// compactions change the levels below L0, and one runs at a time, so
+    /// this stays true until the job commits.
+    bottom: bool,
 }
 
-/// Takes the next number from the store's file-number counter.
+/// Takes the next number from a file-number counter held by one thread.
 pub(crate) fn alloc_number(next_file: &mut u64) -> Result<u64> {
     let n = *next_file;
     *next_file = n
@@ -361,35 +483,140 @@ pub(crate) fn alloc_number(next_file: &mut u64) -> Result<u64> {
     Ok(n)
 }
 
+/// Takes the next number from the store's shared file-number counter
+/// (slice 018: the writer, the flush and the compaction allocate
+/// concurrently).
+///
+/// `Relaxed` is enough: the read-modify-write makes every number unique,
+/// and an edit's `next_file` is loaded under the state lock after the
+/// allocation of every number the manifest references (this thread's by
+/// program order, other edits' through the lock), so it is above all of
+/// them.
+pub(crate) fn alloc_shared(next_file: &AtomicU64) -> Result<u64> {
+    // A compare-exchange loop rather than `fetch_update`, which the current
+    // toolchain deprecates and whose replacement is newer than the MSRV.
+    let mut n = next_file.load(Ordering::Relaxed);
+    loop {
+        let after = n
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption("file number counter overflow"))?;
+        match next_file.compare_exchange_weak(n, after, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(n),
+            Err(cur) => n = cur,
+        }
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// An open store. `Send + Sync`.
-pub struct Db {
+fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(g).unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The kind of background step a claim is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepKind {
+    Flush,
+    Compaction,
+}
+
+/// Holds a step's claim (`BgState::flushing` or `compacting`) while the step
+/// runs, on whatever thread (slice 018 review, L1). [`ClaimGuard::release`]
+/// ends it normally. If the step panics instead, the guard's drop releases
+/// the claim, poisons the store and records the panic as its error, and
+/// wakes every waiter: a step that died must not leave `flush`, `compact`,
+/// a stalled writer or a worker waiting forever for its claim. Whatever the
+/// step changed is not trusted after a panic, hence the poison.
+///
+/// The guard lives in `run_flush`/`run_compaction`, outside the step body,
+/// so by the time it drops on unwind every lock the body held (the state
+/// lock included) has been released.
+#[derive(Debug)]
+struct ClaimGuard<'a> {
+    core: &'a Core,
+    kind: StepKind,
+}
+
+impl ClaimGuard<'_> {
+    /// The step returned: release the claim; `failed` poisons.
+    fn release(self, failed: bool) {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.core.finish_step(this.kind, failed, None);
+    }
+}
+
+impl Drop for ClaimGuard<'_> {
+    /// Only reached if the step unwound (`release` skips it).
+    fn drop(&mut self) {
+        let what = match self.kind {
+            StepKind::Flush => "flush",
+            StepKind::Compaction => "compaction",
+        };
+        let e = Error::Io(io::Error::other(format!(
+            "a background {what} step panicked"
+        )));
+        self.core.finish_step(self.kind, true, Some(e));
+    }
+}
+
+/// What the `Db` and its worker threads share.
+struct Core {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
     opts: Options,
     table_opts: TableOptions,
     writer: Mutex<Writer>,
-    /// The current super version. Stored only under the writer mutex
-    /// (`Db::install`); loaded by readers with no lock.
+    /// The state lock: see [`BgState`] and the module docs.
+    state: Mutex<BgState>,
+    /// Signals the workers: a memtable was sealed, a flush or compaction
+    /// finished (more may be due), or shutdown.
+    work: Condvar,
+    /// Signals waiters (stalled writers, `flush`, `compact`): a flush or a
+    /// compaction installed or finished, or the store was poisoned.
+    progress: Condvar,
+    /// The current super version. Stored only under the state lock
+    /// (`Core::install`); loaded by readers with no lock.
     current: ArcSwap<SuperVersion>,
     /// The newest seq readers may see. Stored (`Release`) only under the
     /// writer mutex, after the memtable inserts of every seq up to it;
     /// loaded with `Acquire`.
     visible: AtomicU64,
+    /// The next file number (`alloc_shared`).
+    next_file: AtomicU64,
+    /// Set by any failed write, flush or compaction step; never cleared.
+    /// Set under the state lock or followed by taking it, then both
+    /// condition variables are notified, so no waiter misses it.
+    poisoned: AtomicBool,
     snapshots: Arc<Snapshots>,
     /// The block cache every table shares (slice 012); `None` when
     /// `block_cache_bytes` is 0.
     cache: Option<SharedCache>,
 }
 
+impl fmt::Debug for Core {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Core")
+            .field("dir", &self.dir)
+            .field("opts", &self.opts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An open store. `Send + Sync`.
+pub struct Db {
+    core: Arc<Core>,
+    /// The worker threads (`Background::Threads`), joined by `close` or
+    /// `Drop`.
+    workers: Vec<JoinHandle<()>>,
+}
+
 impl fmt::Debug for Db {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Db")
-            .field("dir", &self.dir)
-            .field("opts", &self.opts)
+            .field("dir", &self.core.dir)
+            .field("opts", &self.core.opts)
             .finish_non_exhaustive()
     }
 }
@@ -724,104 +951,79 @@ impl Db {
             imms: Vec::new(),
             version: Arc::new(version),
         };
-        Ok(Db {
+        let threads = opts.background == Background::Threads;
+        let core = Arc::new(Core {
             fs,
             dir,
             opts,
             table_opts,
-            writer: Mutex::new(Writer {
-                wal,
+            writer: Mutex::new(Writer { wal, last_seq }),
+            state: Mutex::new(BgState {
                 manifest,
-                next_file,
-                last_seq,
+                pending: VecDeque::new(),
                 wal_segments,
                 compact_pointers: Vec::new(),
-                poisoned: false,
+                flushing: false,
+                compacting: false,
+                sealed: 0,
+                flushed: 0,
+                shutdown: false,
+                error: None,
             }),
+            work: Condvar::new(),
+            progress: Condvar::new(),
             current: ArcSwap::from_pointee(sv),
             visible: AtomicU64::new(last_seq),
+            next_file: AtomicU64::new(next_file),
+            poisoned: AtomicBool::new(false),
             snapshots: Arc::new(Snapshots::default()),
             cache,
-        })
+        });
+        let mut db = Db {
+            core,
+            workers: Vec::new(),
+        };
+        if threads {
+            // On a failed spawn `db` drops, which joins any worker started.
+            db.spawn("gluon-flush", flush_worker)?;
+            db.spawn("gluon-compact", compaction_worker)?;
+        }
+        Ok(db)
+    }
+
+    /// Starts a worker thread the `Db` owns. A panic in it poisons the
+    /// store, so that no waiter is left waiting for a step that died.
+    fn spawn(&mut self, name: &str, f: fn(&Core)) -> Result<()> {
+        let core = Arc::clone(&self.core);
+        let h = thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                if catch_unwind(AssertUnwindSafe(|| f(&core))).is_err() {
+                    core.poison();
+                }
+            })?;
+        self.workers.push(h);
+        Ok(())
+    }
+
+    /// Signals shutdown and joins the workers. A worker finishes the step
+    /// it is running and starts no other; pending work stays in the WAL and
+    /// is recovered by the next open.
+    fn stop_workers(&mut self) {
+        if self.workers.is_empty() {
+            return;
+        }
+        self.core.state().shutdown = true;
+        self.core.work.notify_all();
+        self.core.progress.notify_all();
+        for h in self.workers.drain(..) {
+            // A panic was caught in the thread and poisoned the store.
+            let _ = h.join();
+        }
     }
 
     // -----------------------------------------------------------------------
     // Writes
-
-    /// The writer state. A panic while it was held may have left it half
-    /// updated, so the store is poisoned then.
-    fn writer(&self) -> MutexGuard<'_, Writer> {
-        self.writer.lock().unwrap_or_else(|e| {
-            let mut w = e.into_inner();
-            w.poisoned = true;
-            w
-        })
-    }
-
-    /// The current super version and the visible seq, for one read. Takes
-    /// no lock. The guard must not outlive the read.
-    ///
-    /// Order: the version first, then the seq (ruling 1; RocksDB's order in
-    /// `GetImpl`). Why a read pinned so is linearizable:
-    ///
-    /// - **It sees every write acknowledged before it began.** Such a write
-    ///   inserted into the memtable of a version that was `store`d before
-    ///   the inserts (`Db::install`), then stored `visible` with `Release`,
-    ///   all before the acknowledgement. The `load` here comes after the
-    ///   acknowledgement, so by coherence it returns that version or a later
-    ///   one; every later one holds the write too, in its memtable, a sealed
-    ///   memtable or a table (each install moves data in one step and never
-    ///   drops it). The `Acquire` load of `visible` comes after too, so it
-    ///   returns that write's seq or a larger one, and synchronises with the
-    ///   `Release` store, so the memtable inserts are visible to the read.
-    /// - **What it sees is a consistent prefix.** If a memtable switch falls
-    ///   between the two loads, the seq may run ahead of the pinned version.
-    ///   The read then sees exactly the pinned version's writes: every write
-    ///   in a later memtable has a larger seq than every write in the pinned
-    ///   ones, so this is the store as of a commit point while the pinned
-    ///   version was current. A write still in flight in the pinned memtable
-    ///   has a seq above `visible` and is filtered out.
-    /// - **Compaction kept what it needs.** A compaction computes
-    ///   `oldest <= last_seq` with `visible == last_seq`, and installs its
-    ///   version after that. The version load acquires that install, so
-    ///   the seq loaded next is at least `last_seq >= oldest`. Compaction
-    ///   keeps, per key, every version above `oldest` and the newest at or
-    ///   below it, so the newest version at or below the read's seq is in
-    ///   the pinned tables, which are immutable.
-    /// - **A reader never goes back.** Its next pin loads a version and a
-    ///   seq no older than these (coherence), and the same argument covers
-    ///   any compaction in between.
-    ///
-    /// The reverse order (seq, then version) is wrong: a compaction between
-    /// the two loads may drop the version visible at that seq, because a
-    /// per-read seq is not registered as a snapshot.
-    ///
-    /// A `Guard` rather than `load_full`: while a per-thread slot is free it
-    /// pins the version without touching the shared reference count, which
-    /// all readers would otherwise contend on. A writer that replaces the
-    /// version meanwhile pays the guard's reference for it and never waits.
-    fn pin(&self) -> (Guard<Arc<SuperVersion>>, Seq) {
-        let sv = self.current.load();
-        (sv, self.visible.load(Ordering::Acquire))
-    }
-
-    /// The current super version, for the writer path. With the writer
-    /// mutex held it is the last one installed.
-    fn current(&self) -> Arc<SuperVersion> {
-        self.current.load_full()
-    }
-
-    /// Replaces the current super version. Writer mutex held: installs and
-    /// writes are serialised, so `f` sees the last version installed and
-    /// nothing else replaces it meanwhile.
-    ///
-    /// The new version is published (`store`, which releases) before this
-    /// returns, so before any write goes into its new memtable (ruling 2):
-    /// a write never lands in a memtable that readers cannot reach.
-    fn install(&self, f: impl FnOnce(&SuperVersion) -> SuperVersion) {
-        let next = f(&self.current());
-        self.current.store(Arc::new(next));
-    }
 
     /// Commits `batch` atomically and returns the seq of its last op. `Ok`
     /// means durable iff `sync`.
@@ -829,335 +1031,109 @@ impl Db {
     /// An empty batch, a batch over `Options::max_batch_bytes`, a key or
     /// value over its limit, or a seq above `MAX_SEQ` is `InvalidArgument`
     /// and changes nothing.
+    ///
+    /// In `Threads` and `Manual` modes the write first waits while L0 holds
+    /// the effective `l0_stop_trigger` tables, and, if it must seal the
+    /// memtable, while `max_imms` sealed memtables await their flush. In
+    /// `Manual` mode only another thread's [`Db::run_background_once`] can
+    /// end such a wait.
     pub fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
-        if batch.encoded_len() > self.opts.max_batch_bytes {
-            return Err(Error::InvalidArgument(format!(
-                "batch of {} bytes above max_batch_bytes {}",
-                batch.encoded_len(),
-                self.opts.max_batch_bytes
-            )));
-        }
-        batch.validate()?;
-        if batch.is_empty() {
-            return Err(Error::InvalidArgument("empty write batch".into()));
-        }
-        let ops: Vec<BatchOp<'_>> = BatchIter::new(batch.body())?.collect::<Result<_>>()?;
-
-        let mut w = self.writer();
-        w.check()?;
-        let first = w.last_seq + 1;
-        let last = first
-            .checked_add(u64::from(batch.len()) - 1)
-            .filter(|&l| l <= MAX_SEQ)
-            .ok_or_else(|| {
-                Error::InvalidArgument(format!(
-                    "a batch of {} ops at seq {first} would pass MAX_SEQ",
-                    batch.len()
-                ))
-            })?;
-
-        // Make room first: a full memtable is flushed before the write, so
-        // a failed flush leaves the write unapplied.
-        if self.current().mem.approximate_bytes() >= self.opts.memtable_bytes {
-            self.flush_locked(&mut w)?;
-            self.compact_triggered(&mut w)?;
-        }
-        if w.wal.len() >= self.opts.wal_segment_bytes {
-            let r = alloc_number(&mut w.next_file);
-            let r = w.guard(r)?;
-            let rolled = w.wal.rollover(r, first);
-            w.guard(rolled)?;
-            w.wal_segments.push(r);
-        }
-        let appended = w.wal.append(first, batch.body());
-        w.guard(appended)?;
-        if sync {
-            let synced = w.wal.sync();
-            w.guard(synced)?;
-        }
-
-        // Publish (ruling 1, see `Db::pin`): (1) take the memtable from the
-        // current version, which under the writer mutex is the last one
-        // installed, so already reachable by readers; (2) insert; (3) store
-        // `visible` with `Release`, so a reader whose `Acquire` load returns
-        // `last` also sees these inserts. A reader that loads an older
-        // `visible` filters these seqs out, so the batch appears all at
-        // once. Nothing installs a version between (1) and (3): installs
-        // take the writer mutex too.
-        let mem = Arc::clone(&self.current().mem);
-        for (i, op) in ops.iter().enumerate() {
-            mem.insert(op.key, first + i as u64, op.kind, op.value);
-        }
-        w.last_seq = last;
-        self.visible.store(last, Ordering::Release);
-        Ok(last)
+        self.core.write(batch, sync)
     }
 
     /// Sets `key` to `value`, syncing iff `Options::sync_writes`.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<Seq> {
         let mut b = WriteBatch::new();
         b.put(key, value);
-        self.write(&b, self.opts.sync_writes)
+        self.write(&b, self.core.opts.sync_writes)
     }
 
     /// Deletes `key`, syncing iff `Options::sync_writes`.
     pub fn delete(&self, key: &[u8]) -> Result<Seq> {
         let mut b = WriteBatch::new();
         b.delete(key);
-        self.write(&b, self.opts.sync_writes)
+        self.write(&b, self.core.opts.sync_writes)
     }
 
     /// Makes every write so far durable.
     pub fn sync_wal(&self) -> Result<()> {
-        let mut w = self.writer();
-        w.check()?;
+        let mut w = self.core.writer();
+        self.core.check()?;
         let r = w.wal.sync();
-        w.guard(r)
+        self.core.guard(r)
     }
 
     // -----------------------------------------------------------------------
-    // Flush
+    // Flush and compaction
 
-    /// Flushes the memtable to an L0 table, then runs the compactions the
-    /// triggers ask for. On `Ok` every write so far is durable.
+    /// Flushes the memtable and every sealed memtable to L0 tables, oldest
+    /// first. On `Ok` every write before the call is in a synced table
+    /// whose manifest edit is synced, so durable.
+    ///
+    /// In `Inline` and `Manual` modes this runs on the caller's thread, and
+    /// then runs the compactions the triggers ask for. In `Threads` mode the
+    /// flush worker does the flushes, and this does not wait for the
+    /// compactions that follow.
     pub fn flush(&self) -> Result<()> {
-        let mut w = self.writer();
-        w.check()?;
-        self.flush_locked(&mut w)?;
-        self.compact_triggered(&mut w)
+        self.core.flush()
     }
-
-    /// The flush protocol. Writer mutex held. Does nothing if the memtable
-    /// is empty: every write is then in a synced table already.
-    fn flush_locked(&self, w: &mut Writer) -> Result<()> {
-        let sv = self.current();
-        if sv.mem.is_empty() {
-            return Ok(());
-        }
-        // 1. Roll the WAL to R; this syncs the old segment.
-        let r = alloc_number(&mut w.next_file);
-        let r = w.guard(r)?;
-        let first = w.last_seq + 1;
-        let rolled = w.wal.rollover(r, first);
-        w.guard(rolled)?;
-        w.wal_segments.push(r);
-
-        // 2. Seal the memtable; reads see it until the edit is installed.
-        let imm = Arc::clone(&sv.mem);
-        self.install(|cur| SuperVersion {
-            mem: Arc::new(Memtable::new()),
-            imms: std::iter::once(Arc::clone(&imm))
-                .chain(cur.imms.iter().cloned())
-                .collect(),
-            version: Arc::clone(&cur.version),
-        });
-
-        // 3. The table, synced, and its directory entry synced.
-        let built = self.build_l0(w, &imm);
-        let handle = w.guard(built)?;
-
-        // 4. The manifest edit, synced.
-        let mut edit = VersionEdit::new();
-        edit.add_table(0, handle.meta.clone())
-            .log_number(r)
-            .last_seq(w.last_seq)
-            .next_file(w.next_file);
-        let appended = w.manifest.append(&edit);
-        w.guard(appended)?;
-        self.install(|cur| {
-            let mut version = (*cur.version).clone();
-            if version.levels.is_empty() {
-                version.levels.push(Vec::new());
-            }
-            version.levels[0].insert(0, Arc::clone(&handle));
-            SuperVersion {
-                mem: Arc::clone(&cur.mem),
-                imms: cur
-                    .imms
-                    .iter()
-                    .filter(|m| !Arc::ptr_eq(m, &imm))
-                    .cloned()
-                    .collect(),
-                version: Arc::new(version),
-            }
-        });
-
-        // 5. The WAL segments below R are no longer needed.
-        let old: Vec<u64> = w.wal_segments.iter().copied().filter(|&s| s < r).collect();
-        if !old.is_empty() {
-            let wal_dir = self.dir.join(WAL_DIR);
-            for s in &old {
-                let removed = self.fs.remove(&wal::segment_path(&self.dir, *s));
-                w.guard(removed.map_err(Error::from))?;
-            }
-            w.wal_segments.retain(|&s| s >= r);
-            let synced = self.fs.sync_dir(&wal_dir);
-            w.guard(synced.map_err(Error::from))?;
-        }
-        Ok(())
-    }
-
-    /// Writes `imm` as a new table, syncs it and the directory, and opens
-    /// it.
-    fn build_l0(&self, w: &mut Writer, imm: &Memtable) -> Result<Arc<TableHandle>> {
-        let n = alloc_number(&mut w.next_file)?;
-        let path = table_path(&self.dir, n);
-        let mut b = TableBuilder::new(&self.fs, &path, n, self.table_opts)?;
-        for (key, seq, kind, value) in imm.iter() {
-            b.add(&key, seq, kind, &value)?;
-        }
-        let meta = manifest_meta(b.finish()?);
-        self.fs.sync_dir(&self.dir)?;
-        let table = Table::open_cached(&self.fs, &path, n, self.cache.clone())?;
-        Ok(Arc::new(TableHandle { meta, table }))
-    }
-
-    // -----------------------------------------------------------------------
-    // Compaction
 
     /// Runs compaction now: L0 into L1 if L0 holds a table, then whatever
-    /// the triggers ask for.
+    /// the triggers ask for, until none does. Synchronous in every mode.
     pub fn compact(&self) -> Result<()> {
-        let mut w = self.writer();
-        w.check()?;
-        let version = Arc::clone(&self.current().version);
-        if let Some(pick) = compaction::pick_l0(&version) {
-            self.compact_once(&mut w, &pick)?;
-        }
-        self.compact_triggered(&mut w)
+        self.core.compact()
     }
 
-    /// Runs the compactions the triggers ask for, until none does.
-    fn compact_triggered(&self, w: &mut Writer) -> Result<()> {
-        for _ in 0..MAX_COMPACTIONS_PER_CALL {
-            let version = Arc::clone(&self.current().version);
-            let Some(pick) = compaction::pick_triggered(
-                &version,
-                self.opts.l0_compaction_trigger,
-                self.opts.level_base_bytes,
-                self.opts.level_multiplier,
-                &w.compact_pointers,
-            ) else {
-                return Ok(());
-            };
-            self.compact_once(w, &pick)?;
-        }
-        Ok(())
+    /// Runs one pending flush or compaction step on the caller's thread:
+    /// the oldest sealed memtable's flush if there is one, else a triggered
+    /// compaction. Returns whether there was one. A failed step poisons the
+    /// store and returns its error; on a poisoned store this is
+    /// `Poisoned`. For `Background::Manual`; harmless in the other modes.
+    pub fn run_background_once(&self) -> Result<bool> {
+        self.core.run_background_once()
     }
 
-    /// One compaction: merge, commit with one synced edit, install, and
-    /// then delete the inputs. Writer mutex held.
-    fn compact_once(&self, w: &mut Writer, pick: &Pick) -> Result<()> {
-        let r = self.compact_commit(w, pick);
-        w.guard(r)
+    /// Stops and joins the background workers, and closes the store.
+    /// Returns the error of a failed worker step if there was one, else
+    /// `Poisoned` if the store is poisoned. Pending work is not run: its
+    /// writes are in the WAL. `Drop` does the same and ignores the error.
+    pub fn close(mut self) -> Result<()> {
+        self.stop_workers();
+        let err = self.core.state().error.take();
+        match err {
+            Some(e) => Err(e),
+            None => self.core.check(),
+        }
     }
 
-    fn compact_commit(&self, w: &mut Writer, pick: &Pick) -> Result<()> {
-        let out_level = pick.output_level();
-        let out_level_u8 = u8::try_from(out_level)
-            .ok()
-            .filter(|&l| usize::from(l) < MAX_LEVELS)
-            .ok_or_else(|| Error::corruption(format!("compaction into L{out_level}")))?;
-        let level_u8 = out_level_u8 - 1;
-        let version = Arc::clone(&self.current().version);
-        // The writer mutex is held, so no write publishes meanwhile and
-        // `visible == last_seq`. `oldest()` reads the list under its lock; a
-        // snapshot that registers after that reads `visible` under the same
-        // lock, so it gets `last_seq`, which is at least `oldest` (see
-        // `Db::snapshot`).
-        let oldest = self
-            .snapshots
-            .oldest()
-            .map_or(w.last_seq, |s| s.min(w.last_seq));
-        let job = Job {
-            fs: &self.fs,
-            dir: &self.dir,
-            table_opts: self.table_opts,
-            table_bytes: self.opts.table_bytes,
-            oldest,
-            bottom: version.is_bottom(out_level),
-        };
-
-        // Outputs synced, then their directory entries.
-        let outputs = compaction::run(&job, pick, &mut w.next_file)?;
-        if !outputs.is_empty() {
-            self.fs.sync_dir(&self.dir)?;
+    /// The shape of the current version.
+    #[doc(hidden)]
+    pub fn shape(&self) -> LsmShape {
+        let sv = self.core.current.load();
+        LsmShape {
+            imms: sv.imms.len(),
+            tables: sv.version.levels.iter().map(Vec::len).collect(),
+            bytes: sv
+                .version
+                .levels
+                .iter()
+                .map(|l| compaction::level_bytes(l))
+                .collect(),
         }
-        let mut handles = Vec::with_capacity(outputs.len());
-        for m in outputs {
-            let path = table_path(&self.dir, m.number);
-            let table = Table::open_cached(&self.fs, &path, m.number, self.cache.clone())?;
-            handles.push(Arc::new(TableHandle {
-                meta: manifest_meta(m),
-                table,
-            }));
-        }
-
-        // One edit removes the inputs and adds the outputs.
-        let mut edit = VersionEdit::new();
-        for t in &pick.upper {
-            edit.remove_table(level_u8, t.meta.number);
-        }
-        for t in &pick.lower {
-            edit.remove_table(out_level_u8, t.meta.number);
-        }
-        for h in &handles {
-            edit.add_table(out_level_u8, h.meta.clone());
-        }
-        edit.next_file(w.next_file);
-        w.manifest.append(&edit)?;
-
-        let gone: Vec<u64> = pick
-            .upper
-            .iter()
-            .chain(&pick.lower)
-            .map(|t| t.meta.number)
-            .collect();
-        self.install(|cur| {
-            let mut version = (*cur.version).clone();
-            while version.levels.len() <= out_level {
-                version.levels.push(Vec::new());
-            }
-            for l in [pick.level, out_level] {
-                version.levels[l].retain(|t| !gone.contains(&t.meta.number));
-            }
-            let lower = &mut version.levels[out_level];
-            lower.extend(handles.iter().cloned());
-            lower.sort_by(|a, b| a.meta.smallest.cmp(&b.meta.smallest));
-            while version.levels.last().is_some_and(Vec::is_empty) {
-                version.levels.pop();
-            }
-            SuperVersion {
-                mem: Arc::clone(&cur.mem),
-                imms: cur.imms.clone(),
-                version: Arc::new(version),
-            }
-        });
-        if pick.level > 0
-            && let Some(t) = pick.upper.last()
-        {
-            if w.compact_pointers.len() <= pick.level {
-                w.compact_pointers.resize(pick.level + 1, Vec::new());
-            }
-            w.compact_pointers[pick.level] = t.meta.largest.clone();
-        }
-
-        // Only now, with the edit durable, the inputs go. Readers pinning
-        // the old version keep them open.
-        for n in &gone {
-            self.fs.remove(&table_path(&self.dir, *n))?;
-        }
-        self.fs.sync_dir(&self.dir)?;
-        Ok(())
     }
 
     // -----------------------------------------------------------------------
     // Reads
 
+    /// See `Core::pin`.
+    fn pin(&self) -> (Guard<Arc<SuperVersion>>, Seq) {
+        self.core.pin()
+    }
+
     /// The block cache's total charge in bytes (slice 012): what the memory
     /// budget will charge for it. 0 when `block_cache_bytes` is 0.
     pub fn cache_usage(&self) -> u64 {
-        self.cache.as_ref().map_or(0, |c| c.usage())
+        self.core.cache.as_ref().map_or(0, |c| c.usage())
     }
 
     /// The newest visible value of `key`.
@@ -1176,31 +1152,32 @@ impl Db {
     //
     // Reading `visible` and registering the seq happen together under the
     // snapshot list's lock (ruling 3). That makes them atomic with respect
-    // to a compaction's `oldest()` read, which takes the same lock with the
-    // writer mutex held, so `visible == last_seq` throughout it:
+    // to a compaction's read of the list and of `visible`, which happen
+    // together under the same lock (`Core::compaction_oldest`, where the
+    // argument is given in full):
     //
     // - If this critical section comes first, the compaction sees the
     //   snapshot and keeps every version it needs.
-    // - If the compaction's comes first, the lock orders the writer's
-    //   earlier `visible` store before this load, so
-    //   `seq >= last_seq >= oldest`. The compaction keeps, per key, every
-    //   version above `oldest` and the newest at or below it, which covers
-    //   the newest at or below `seq`. Every later compaction sees the
-    //   snapshot.
+    // - If the compaction's comes first, the lock orders its `visible` load
+    //   before this one, so `seq >= visible_c >= oldest`. The compaction
+    //   keeps, per key, every version above `oldest` and the newest at or
+    //   below it, which covers the newest at or below `seq`. Every later
+    //   compaction sees the snapshot.
     //
     // Reading `visible` before taking the lock would break this: a
     // compaction with no snapshot live could run between the read and the
     // registration and drop a version visible at the stale seq.
     pub fn snapshot(&self) -> Snapshot {
+        let snapshots = &self.core.snapshots;
         let seq = {
-            let mut live = lock(&self.snapshots.live);
-            let seq = self.visible.load(Ordering::Acquire);
+            let mut live = lock(&snapshots.live);
+            let seq = self.core.visible.load(Ordering::Acquire);
             *live.entry(seq).or_insert(0) += 1;
             seq
         };
         Snapshot {
             seq,
-            list: Arc::clone(&self.snapshots),
+            list: Arc::clone(snapshots),
         }
     }
 
@@ -1240,6 +1217,753 @@ impl Db {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let sv = self.pin().0;
         iter::scan(sources(&sv), snap.seq, start, end, limit)
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.stop_workers();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workers
+
+/// The flush worker: flushes sealed memtables, oldest first, until told to
+/// stop or the store is poisoned. Waits on `work` when there is none.
+fn flush_worker(core: &Core) {
+    let mut st = core.state();
+    loop {
+        if st.shutdown || core.is_poisoned() {
+            return;
+        }
+        // Checked and waited for under one hold of the lock, and every
+        // change that makes work signals `work` after changing the state
+        // under it: no wakeup is lost.
+        match core.begin_flush(&mut st) {
+            Some(job) => {
+                drop(st);
+                if let Err(e) = core.run_flush(job) {
+                    core.record(e);
+                }
+                st = core.state();
+            }
+            None => st = wait(&core.work, st),
+        }
+    }
+}
+
+/// The compaction worker: runs triggered compactions until none fires, then
+/// waits on `work` (a flush or a compaction finishing signals it).
+fn compaction_worker(core: &Core) {
+    let mut st = core.state();
+    loop {
+        if st.shutdown || core.is_poisoned() {
+            return;
+        }
+        match core.begin_compaction(&mut st, false) {
+            Some(job) => {
+                drop(st);
+                if let Err(e) = core.run_compaction(job) {
+                    core.record(e);
+                }
+                st = core.state();
+            }
+            None => st = wait(&core.work, st),
+        }
+    }
+}
+
+impl Core {
+    // -----------------------------------------------------------------------
+    // Locks and poison
+
+    /// The writer state. A panic while it was held may have left it half
+    /// updated, so the store is poisoned then.
+    fn writer(&self) -> MutexGuard<'_, Writer> {
+        match self.writer.lock() {
+            Ok(w) => w,
+            Err(e) => {
+                let w = e.into_inner();
+                self.poison();
+                w
+            }
+        }
+    }
+
+    /// The state lock.
+    fn state(&self) -> MutexGuard<'_, BgState> {
+        lock(&self.state)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_poisoned() {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Poisons the store and wakes every waiter. The flag is set under the
+    /// state lock, so a waiter that checked it under the lock is waiting by
+    /// the time the notification comes. Never called with the state lock
+    /// held.
+    fn poison(&self) {
+        let st = self.state();
+        self.poisoned.store(true, Ordering::Release);
+        drop(st);
+        self.work.notify_all();
+        self.progress.notify_all();
+    }
+
+    /// Poisons the store on any error. Callers check their arguments
+    /// before the first fallible step, so an error here comes from I/O or
+    /// from state that may now be half changed (a rolled WAL, a sealed
+    /// memtable), and nothing may build on it.
+    fn guard<T>(&self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.poison();
+        }
+        r
+    }
+
+    /// Keeps the first error of a worker step for [`Db::close`].
+    fn record(&self, e: Error) {
+        let mut st = self.state();
+        if st.error.is_none() {
+            st.error = Some(e);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Versions
+
+    /// The current super version and the visible seq, for one read. Takes
+    /// no lock. The guard must not outlive the read.
+    ///
+    /// Order: the version first, then the seq (ruling 1; RocksDB's order in
+    /// `GetImpl`). Why a read pinned so is linearizable:
+    ///
+    /// - **It sees every write acknowledged before it began.** Such a write
+    ///   inserted into the memtable of a version that was `store`d before
+    ///   the inserts (`Core::install`), then stored `visible` with
+    ///   `Release`, all before the acknowledgement. The `load` here comes
+    ///   after the acknowledgement, so by coherence it returns that version
+    ///   or a later one; every later one holds the write too, in its
+    ///   memtable, a sealed memtable or a table (each install moves data in
+    ///   one step and never drops it). The `Acquire` load of `visible` comes
+    ///   after too, so it returns that write's seq or a larger one, and
+    ///   synchronises with the `Release` store, so the memtable inserts are
+    ///   visible to the read.
+    /// - **What it sees is a consistent prefix.** If a memtable switch falls
+    ///   between the two loads, the seq may run ahead of the pinned version.
+    ///   The read then sees exactly the pinned version's writes: every write
+    ///   in a later memtable has a larger seq than every write in the pinned
+    ///   ones, so this is the store as of a commit point while the pinned
+    ///   version was current. A write still in flight in the pinned memtable
+    ///   has a seq above `visible` and is filtered out.
+    /// - **Compaction kept what it needs.** A compaction loads `visible_c`
+    ///   and computes `oldest <= visible_c` (`Core::compaction_oldest`),
+    ///   then installs its version. The version load here acquires that
+    ///   install, so the seq loaded next is at least `visible_c >= oldest`
+    ///   (coherence: `visible` only grows). Compaction keeps, per key, every
+    ///   version above `oldest` and the newest at or below it, so the newest
+    ///   version at or below the read's seq is in the pinned tables, which
+    ///   are immutable. A read that pinned the version before the install
+    ///   reads the inputs, which stay open while it holds them.
+    /// - **A reader never goes back.** Its next pin loads a version and a
+    ///   seq no older than these (coherence), and the same argument covers
+    ///   any compaction in between.
+    ///
+    /// The reverse order (seq, then version) is wrong: a compaction between
+    /// the two loads may drop the version visible at that seq, because a
+    /// per-read seq is not registered as a snapshot.
+    ///
+    /// A `Guard` rather than `load_full`: while a per-thread slot is free it
+    /// pins the version without touching the shared reference count, which
+    /// all readers would otherwise contend on. A writer that replaces the
+    /// version meanwhile pays the guard's reference for it and never waits.
+    fn pin(&self) -> (Guard<Arc<SuperVersion>>, Seq) {
+        let sv = self.current.load();
+        (sv, self.visible.load(Ordering::Acquire))
+    }
+
+    /// The current super version. Its memtable is stable under the writer
+    /// mutex (only the writer switches it); its sealed list and version are
+    /// stable under the state lock.
+    fn current(&self) -> Arc<SuperVersion> {
+        self.current.load_full()
+    }
+
+    /// L0's table count in the current version.
+    fn l0_tables(&self) -> usize {
+        self.current
+            .load()
+            .version
+            .levels
+            .first()
+            .map_or(0, Vec::len)
+    }
+
+    /// Replaces the current super version. State lock held (the `_st`
+    /// borrow is the proof): installs are serialised, so `f` sees the last
+    /// version installed and nothing else replaces it meanwhile.
+    ///
+    /// The new version is published (`store`, which releases) before this
+    /// returns. A memtable switch installs under the writer mutex too, so
+    /// before any write goes into the new memtable (ruling 2): a write
+    /// never lands in a memtable that readers cannot reach. Flush and
+    /// compaction installs keep the memtable as it is.
+    fn install(&self, _st: &mut BgState, f: impl FnOnce(&SuperVersion) -> SuperVersion) {
+        let next = f(&self.current());
+        self.current.store(Arc::new(next));
+    }
+
+    // -----------------------------------------------------------------------
+    // Writes
+
+    fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
+        if batch.encoded_len() > self.opts.max_batch_bytes {
+            return Err(Error::InvalidArgument(format!(
+                "batch of {} bytes above max_batch_bytes {}",
+                batch.encoded_len(),
+                self.opts.max_batch_bytes
+            )));
+        }
+        batch.validate()?;
+        if batch.is_empty() {
+            return Err(Error::InvalidArgument("empty write batch".into()));
+        }
+        let ops: Vec<BatchOp<'_>> = BatchIter::new(batch.body())?.collect::<Result<_>>()?;
+
+        let mut w = self.writer();
+        self.check()?;
+        let first = w.last_seq + 1;
+        let last = first
+            .checked_add(u64::from(batch.len()) - 1)
+            .filter(|&l| l <= MAX_SEQ)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "a batch of {} ops at seq {first} would pass MAX_SEQ",
+                    batch.len()
+                ))
+            })?;
+
+        // Make room first, so that a failed flush or seal leaves the write
+        // unapplied.
+        let inline = self.opts.background == Background::Inline;
+        if !inline {
+            self.wait_for_l0()?;
+        }
+        if self.current().mem.approximate_bytes() >= self.opts.memtable_bytes {
+            if inline {
+                // The pre-018 path: flush and compact before the write,
+                // with the writer mutex held.
+                self.seal(&mut w, false)?;
+                let target = self.state().sealed;
+                self.flush_until(target, true)?;
+                self.compact_sync(false)?;
+            } else {
+                self.seal(&mut w, true)?;
+            }
+        }
+        if w.wal.len() >= self.opts.wal_segment_bytes {
+            let r = alloc_shared(&self.next_file);
+            let r = self.guard(r)?;
+            let rolled = w.wal.rollover(r, first);
+            self.guard(rolled)?;
+            self.state().wal_segments.push(r);
+        }
+        let appended = w.wal.append(first, batch.body());
+        self.guard(appended)?;
+        if sync {
+            let synced = w.wal.sync();
+            self.guard(synced)?;
+        }
+
+        // Publish (ruling 1, see `Core::pin`): (1) take the memtable from
+        // the current version: only a switch replaces it, and switches run
+        // under the writer mutex, so it is the last one installed and
+        // already reachable by readers (background installs keep it);
+        // (2) insert; (3) store `visible` with `Release`, so a reader whose
+        // `Acquire` load returns `last` also sees these inserts. A reader
+        // that loads an older `visible` filters these seqs out, so the batch
+        // appears all at once.
+        let mem = Arc::clone(&self.current().mem);
+        for (i, op) in ops.iter().enumerate() {
+            mem.insert(op.key, first + i as u64, op.kind, op.value);
+        }
+        w.last_seq = last;
+        self.visible.store(last, Ordering::Release);
+        Ok(last)
+    }
+
+    /// Waits while L0 holds the effective stop trigger's tables (RocksDB's
+    /// `level0_stop_writes_trigger`). Writer mutex held, so later writers
+    /// queue behind this one. A compaction install signals `progress`
+    /// under the state lock, which this checks under, so no wakeup is lost.
+    fn wait_for_l0(&self) -> Result<()> {
+        let stop = self.opts.l0_stop();
+        if self.l0_tables() < stop {
+            return Ok(());
+        }
+        let mut st = self.state();
+        while self.l0_tables() >= stop {
+            self.check()?;
+            st = wait(&self.progress, st);
+        }
+        drop(st);
+        self.check()
+    }
+
+    /// Waits while `max_imms` sealed memtables await their flush (RocksDB's
+    /// `max_write_buffer_number`). Writer mutex held: only the writer adds
+    /// sealed memtables, so once below the limit it stays below until this
+    /// writer seals.
+    fn wait_for_room(&self) -> Result<()> {
+        let full = |c: &Core| c.current.load().imms.len() >= c.opts.max_imms;
+        if !full(self) {
+            return Ok(());
+        }
+        let mut st = self.state();
+        while full(self) {
+            self.check()?;
+            st = wait(&self.progress, st);
+        }
+        drop(st);
+        self.check()
+    }
+
+    /// The memtable switch. Writer mutex held. Does nothing if the
+    /// memtable is empty. With `room`, first waits for a free sealed slot.
+    ///
+    /// 1. Roll the WAL to R; this syncs the old segment, so every write in
+    ///    the memtable is durable once R exists.
+    /// 2. Under the state lock: record R, install a super version with a
+    ///    new memtable and the old one sealed, and queue the old one for its
+    ///    flush with log number R and the last seq it holds.
+    /// 3. Signal the flush worker.
+    fn seal(&self, w: &mut Writer, room: bool) -> Result<()> {
+        let mem = Arc::clone(&self.current().mem);
+        if mem.is_empty() {
+            return Ok(());
+        }
+        if room {
+            self.wait_for_room()?;
+        }
+        let r = alloc_shared(&self.next_file);
+        let r = self.guard(r)?;
+        let rolled = w.wal.rollover(r, w.last_seq + 1);
+        self.guard(rolled)?;
+
+        let mut st = self.state();
+        st.wal_segments.push(r);
+        self.install(&mut st, |cur| SuperVersion {
+            mem: Arc::new(Memtable::new()),
+            imms: std::iter::once(Arc::clone(&mem))
+                .chain(cur.imms.iter().cloned())
+                .collect(),
+            version: Arc::clone(&cur.version),
+        });
+        st.pending.push_back(Sealed {
+            mem,
+            log_number: r,
+            last_seq: w.last_seq,
+        });
+        st.sealed += 1;
+        drop(st);
+        self.work.notify_all();
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Flush
+
+    fn flush(&self) -> Result<()> {
+        let mut w = self.writer();
+        self.check()?;
+        if self.opts.background == Background::Threads {
+            self.seal(&mut w, true)?;
+            let target = self.state().sealed;
+            drop(w);
+            return self.flush_until(target, false);
+        }
+        self.seal(&mut w, false)?;
+        let target = self.state().sealed;
+        self.flush_until(target, true)?;
+        self.compact_sync(false)
+    }
+
+    /// Returns once the first `target` sealed memtables are flushed. With
+    /// `run_here` it runs the flush steps itself (`Inline`, `Manual`),
+    /// waiting only for a step another thread is running; otherwise the
+    /// flush worker runs them.
+    fn flush_until(&self, target: u64, run_here: bool) -> Result<()> {
+        let mut st = self.state();
+        loop {
+            self.check()?;
+            if st.flushed >= target {
+                return Ok(());
+            }
+            if run_here && let Some(job) = self.begin_flush(&mut st) {
+                drop(st);
+                self.run_flush(job)?;
+                st = self.state();
+                continue;
+            }
+            st = wait(&self.progress, st);
+        }
+    }
+
+    /// Claims the oldest sealed memtable's flush, if no flush is running.
+    /// State lock held.
+    fn begin_flush(&self, st: &mut BgState) -> Option<Sealed> {
+        if st.flushing || self.is_poisoned() {
+            return None;
+        }
+        let job = st.pending.front()?.clone();
+        st.flushing = true;
+        Some(job)
+    }
+
+    /// Runs a claimed flush, then releases the claim; an error or a panic
+    /// poisons (see [`ClaimGuard`]).
+    fn run_flush(&self, job: Sealed) -> Result<()> {
+        let guard = ClaimGuard {
+            core: self,
+            kind: StepKind::Flush,
+        };
+        let r = self.flush_body(&job);
+        guard.release(r.is_err());
+        r
+    }
+
+    /// The flush protocol, for the oldest sealed memtable.
+    ///
+    /// 1. Build the table, sync it, sync the directory, open it. No lock.
+    /// 2. Under the state lock: append and sync the manifest edit (the
+    ///    table, the memtable's log number R and last seq, `next_file`),
+    ///    then install the table in L0 (newest first: the memtables are
+    ///    flushed in seal order) with the memtable removed.
+    /// 3. With the edit durable, delete the WAL segments below R and sync
+    ///    the WAL directory. No lock; the flush claim keeps the next flush
+    ///    from starting meanwhile.
+    fn flush_body(&self, job: &Sealed) -> Result<()> {
+        let handle = self.build_l0(&job.mem)?;
+        let old: Vec<u64> = {
+            let mut st = self.state();
+            let mut edit = VersionEdit::new();
+            edit.add_table(0, handle.meta.clone())
+                .log_number(job.log_number)
+                .last_seq(job.last_seq)
+                .next_file(self.next_file.load(Ordering::Relaxed));
+            st.manifest.append(&edit)?;
+            self.install(&mut st, |cur| {
+                let mut version = (*cur.version).clone();
+                if version.levels.is_empty() {
+                    version.levels.push(Vec::new());
+                }
+                version.levels[0].insert(0, Arc::clone(&handle));
+                SuperVersion {
+                    mem: Arc::clone(&cur.mem),
+                    imms: cur
+                        .imms
+                        .iter()
+                        .filter(|m| !Arc::ptr_eq(m, &job.mem))
+                        .cloned()
+                        .collect(),
+                    version: Arc::new(version),
+                }
+            });
+            let front = st.pending.pop_front();
+            debug_assert!(front.is_some_and(|s| Arc::ptr_eq(&s.mem, &job.mem)));
+            st.flushed += 1;
+            let r = job.log_number;
+            let old = st.wal_segments.iter().copied().filter(|&s| s < r).collect();
+            st.wal_segments.retain(|&s| s >= r);
+            old
+        };
+        // A sealed slot is free and L0 grew: wake stalled writers and the
+        // compaction worker now, not after the deletions.
+        self.progress.notify_all();
+        self.work.notify_all();
+
+        if !old.is_empty() {
+            for s in &old {
+                self.fs.remove(&wal::segment_path(&self.dir, *s))?;
+            }
+            self.fs.sync_dir(&self.dir.join(WAL_DIR))?;
+        }
+        Ok(())
+    }
+
+    /// Writes `imm` as a new table, syncs it and the directory, and opens
+    /// it.
+    fn build_l0(&self, imm: &Memtable) -> Result<Arc<TableHandle>> {
+        let n = alloc_shared(&self.next_file)?;
+        let path = table_path(&self.dir, n);
+        let mut b = TableBuilder::new(&self.fs, &path, n, self.table_opts)?;
+        for (key, seq, kind, value) in imm.iter() {
+            b.add(&key, seq, kind, &value)?;
+        }
+        let meta = manifest_meta(b.finish()?);
+        self.fs.sync_dir(&self.dir)?;
+        let table = Table::open_cached(&self.fs, &path, n, self.cache.clone())?;
+        Ok(Arc::new(TableHandle { meta, table }))
+    }
+
+    /// Releases a step's claim, poisons on failure (keeping `error` for
+    /// [`Db::close`] if it is the first), and wakes the workers and every
+    /// waiter. Never called with the state lock held.
+    fn finish_step(&self, kind: StepKind, failed: bool, error: Option<Error>) {
+        let mut st = self.state();
+        match kind {
+            StepKind::Flush => st.flushing = false,
+            StepKind::Compaction => st.compacting = false,
+        }
+        if failed {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        if let Some(e) = error
+            && st.error.is_none()
+        {
+            st.error = Some(e);
+        }
+        drop(st);
+        self.work.notify_all();
+        self.progress.notify_all();
+    }
+
+    // -----------------------------------------------------------------------
+    // Compaction
+
+    fn compact(&self) -> Result<()> {
+        // Inline and Manual keep the pre-018 behaviour: no write runs
+        // meanwhile.
+        let _w = (self.opts.background != Background::Threads).then(|| self.writer());
+        self.check()?;
+        self.compact_sync(true)
+    }
+
+    /// Runs compaction steps on the caller's thread until no trigger fires,
+    /// the first one L0 into L1 if `l0_first` and L0 holds a table. Waits
+    /// for a step another thread is running rather than run beside it.
+    fn compact_sync(&self, l0_first: bool) -> Result<()> {
+        let mut st = self.state();
+        let mut l0 = l0_first;
+        for _ in 0..MAX_COMPACTIONS_PER_CALL {
+            while st.compacting {
+                self.check()?;
+                st = wait(&self.progress, st);
+            }
+            self.check()?;
+            let manual = std::mem::take(&mut l0);
+            match self.begin_compaction(&mut st, manual) {
+                Some(job) => {
+                    drop(st);
+                    self.run_compaction(job)?;
+                    st = self.state();
+                }
+                None if manual => {}
+                None => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Claims a compaction, if none is running and one is due: with
+    /// `l0`, every L0 table (if any); otherwise what the triggers ask for.
+    /// State lock held.
+    fn begin_compaction(&self, st: &mut BgState, l0: bool) -> Option<CompactionJob> {
+        if st.compacting || self.is_poisoned() {
+            return None;
+        }
+        let version = Arc::clone(&self.current().version);
+        let pick = if l0 {
+            compaction::pick_l0(&version)
+        } else {
+            compaction::pick_triggered(
+                &version,
+                self.opts.l0_compaction_trigger,
+                self.opts.level_base_bytes,
+                self.opts.level_multiplier,
+                &st.compact_pointers,
+            )
+        }?;
+        let bottom = version.is_bottom(pick.output_level());
+        st.compacting = true;
+        Some(CompactionJob { pick, bottom })
+    }
+
+    /// Runs a claimed compaction, then releases the claim; an error or a
+    /// panic poisons (see [`ClaimGuard`]).
+    fn run_compaction(&self, job: CompactionJob) -> Result<()> {
+        let guard = ClaimGuard {
+            core: self,
+            kind: StepKind::Compaction,
+        };
+        let r = self.compaction_body(&job);
+        guard.release(r.is_err());
+        r
+    }
+
+    /// The oldest seq any reader can still read at, for a compaction's drop
+    /// rules: the oldest live snapshot, or `visible` if there is none.
+    //
+    // F2 ruling 3 with background compaction. The compaction no longer
+    // holds the writer mutex, so `visible` moves while it runs; what keeps
+    // the argument is that the list and `visible` are read together under
+    // the snapshot list's lock, and `snapshot()` reads `visible` and
+    // registers under the same lock. Let `visible_c` be the value loaded
+    // here, so `oldest <= visible_c`.
+    //
+    // - A snapshot whose critical section comes first is in the list, so
+    //   `oldest <= its seq`.
+    // - One whose critical section comes after loads `visible` after this
+    //   load (the lock orders the two), and `visible` only grows (stored
+    //   under the writer mutex with increasing values), so by coherence its
+    //   seq is `>= visible_c >= oldest`.
+    // - A read with no snapshot pins the version after loading it, then
+    //   `visible`: if it pinned the compaction's install, which comes after
+    //   this load, its seq is `>= visible_c` too (see `Core::pin`); if it
+    //   pinned an older version, it reads the inputs, which are untouched.
+    //
+    // So every reader of the outputs reads at a seq `>= oldest`. The merge
+    // keeps, per key, every version above `oldest` and the newest at or
+    // below it, which is the newest at or below any such seq. Writes that
+    // publish after this load have larger seqs and are kept whatever they
+    // are; they are in memtables anyway, not in the inputs.
+    fn compaction_oldest(&self) -> Seq {
+        let live = lock(&self.snapshots.live);
+        let visible = self.visible.load(Ordering::Acquire);
+        live.keys().next().map_or(visible, |&s| s.min(visible))
+    }
+
+    /// One compaction.
+    ///
+    /// 1. Merge and write the outputs, each synced, then sync the directory
+    ///    and open them. No lock: writes, flushes and readers go on.
+    /// 2. Under the state lock: one manifest edit that removes the inputs
+    ///    and adds the outputs, synced, then the install. The inputs are
+    ///    still in the version: only compactions remove tables, and one
+    ///    runs at a time; flushes only add L0 tables, which are newer than
+    ///    every input.
+    /// 3. With the edit durable, delete the inputs and sync the directory.
+    ///    No lock; the compaction claim keeps the next one from starting.
+    fn compaction_body(&self, job: &CompactionJob) -> Result<()> {
+        let pick = &job.pick;
+        let out_level = pick.output_level();
+        let out_level_u8 = u8::try_from(out_level)
+            .ok()
+            .filter(|&l| usize::from(l) < MAX_LEVELS)
+            .ok_or_else(|| Error::corruption(format!("compaction into L{out_level}")))?;
+        let level_u8 = out_level_u8 - 1;
+        let cjob = Job {
+            fs: &self.fs,
+            dir: &self.dir,
+            table_opts: self.table_opts,
+            table_bytes: self.opts.table_bytes,
+            oldest: self.compaction_oldest(),
+            bottom: job.bottom,
+        };
+
+        // Outputs synced, then their directory entries.
+        let outputs = compaction::run(&cjob, pick, &self.next_file)?;
+        if !outputs.is_empty() {
+            self.fs.sync_dir(&self.dir)?;
+        }
+        let mut handles = Vec::with_capacity(outputs.len());
+        for m in outputs {
+            let path = table_path(&self.dir, m.number);
+            let table = Table::open_cached(&self.fs, &path, m.number, self.cache.clone())?;
+            handles.push(Arc::new(TableHandle {
+                meta: manifest_meta(m),
+                table,
+            }));
+        }
+
+        // One edit removes the inputs and adds the outputs.
+        let mut edit = VersionEdit::new();
+        for t in &pick.upper {
+            edit.remove_table(level_u8, t.meta.number);
+        }
+        for t in &pick.lower {
+            edit.remove_table(out_level_u8, t.meta.number);
+        }
+        for h in &handles {
+            edit.add_table(out_level_u8, h.meta.clone());
+        }
+        let gone: Vec<u64> = pick
+            .upper
+            .iter()
+            .chain(&pick.lower)
+            .map(|t| t.meta.number)
+            .collect();
+        {
+            let mut st = self.state();
+            edit.next_file(self.next_file.load(Ordering::Relaxed));
+            st.manifest.append(&edit)?;
+            self.install(&mut st, |cur| {
+                let mut version = (*cur.version).clone();
+                while version.levels.len() <= out_level {
+                    version.levels.push(Vec::new());
+                }
+                for l in [pick.level, out_level] {
+                    version.levels[l].retain(|t| !gone.contains(&t.meta.number));
+                }
+                let lower = &mut version.levels[out_level];
+                lower.extend(handles.iter().cloned());
+                lower.sort_by(|a, b| a.meta.smallest.cmp(&b.meta.smallest));
+                while version.levels.last().is_some_and(Vec::is_empty) {
+                    version.levels.pop();
+                }
+                SuperVersion {
+                    mem: Arc::clone(&cur.mem),
+                    imms: cur.imms.clone(),
+                    version: Arc::new(version),
+                }
+            });
+            if pick.level > 0
+                && let Some(t) = pick.upper.last()
+            {
+                if st.compact_pointers.len() <= pick.level {
+                    st.compact_pointers.resize(pick.level + 1, Vec::new());
+                }
+                st.compact_pointers[pick.level] = t.meta.largest.clone();
+            }
+        }
+        // L0 may have shrunk: wake writers stalled on it now.
+        self.progress.notify_all();
+
+        // Only now, with the edit durable, the inputs go. Readers pinning
+        // the old version keep them open.
+        for n in &gone {
+            self.fs.remove(&table_path(&self.dir, *n))?;
+        }
+        self.fs.sync_dir(&self.dir)?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Background steps
+
+    fn run_background_once(&self) -> Result<bool> {
+        self.check()?;
+        let job = self.begin_flush(&mut self.state());
+        if let Some(job) = job {
+            self.run_flush(job)?;
+            return Ok(true);
+        }
+        let job = self.begin_compaction(&mut self.state(), false);
+        if let Some(job) = job {
+            self.run_compaction(job)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -1504,6 +2228,38 @@ mod tests {
         let db = open(&fs, small()).unwrap();
         assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
         assert!(matches!(db.put(b"c", b"3"), Err(Error::InvalidArgument(_))));
+    }
+
+    /// The shared file-number counter (slice 018) hands out each number
+    /// once, and reports overflow instead of wrapping to reuse numbers.
+    #[test]
+    fn shared_file_numbers_are_unique_and_never_wrap() {
+        let next = AtomicU64::new(7);
+        assert_eq!(alloc_shared(&next).unwrap(), 7);
+        assert_eq!(alloc_shared(&next).unwrap(), 8);
+        assert_eq!(next.load(Ordering::Relaxed), 9);
+        let next = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(alloc_shared(&next).unwrap(), u64::MAX - 1);
+        assert!(matches!(alloc_shared(&next), Err(Error::Corruption(_))));
+        assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
+
+        let next = Arc::new(AtomicU64::new(1));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let next = Arc::clone(&next);
+                std::thread::spawn(move || {
+                    (0..1000)
+                        .map(|_| alloc_shared(&next).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<u64> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, (1..=4000).collect::<Vec<u64>>());
     }
 
     /// An empty batch is `InvalidArgument` and does not poison.
