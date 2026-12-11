@@ -105,14 +105,15 @@ pub struct Options {
     /// (slice 012). Default 8 MiB; 0 disables the cache.
     pub block_cache_bytes: u64,
     /// Where flushes and compactions run (slice 018). Default
-    /// [`Background::Threads`].
+    /// [`Background::Inline`]; `Threads` is opt-in.
     pub background: Background,
-    /// Writes wait while this many sealed memtables await their flush
-    /// (slice 018; RocksDB's `max_write_buffer_number`). Default 2; at
-    /// least 1.
+    /// A write that must seal the memtable while this many sealed
+    /// memtables await their flush waits (slice 018; RocksDB's
+    /// `max_write_buffer_number`). Default 2; at least 1.
     pub max_imms: usize,
     /// Writes wait while L0 holds this many tables (slice 018; RocksDB's
-    /// `level0_stop_writes_trigger`). Default 12; at least 1.
+    /// `level0_stop_writes_trigger`). Default 12; at least 1. The effective
+    /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
     pub l0_stop_trigger: usize,
 }
 
@@ -157,7 +158,7 @@ impl Default for Options {
             sync_writes: false,
             max_batch_bytes: MAX_BATCH_BYTES,
             block_cache_bytes: 8 << 20,
-            background: Background::Threads,
+            background: Background::Inline,
             max_imms: 2,
             l0_stop_trigger: 12,
         }

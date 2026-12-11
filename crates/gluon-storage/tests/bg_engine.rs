@@ -7,23 +7,23 @@
 //! `bg_stress.rs`. The seam that holds background work at a chosen point is
 //! `HookFs` (`bg_util/mod.rs`).
 //!
-//! Readings these tests rely on (see the red-commit report):
-//! - `Background::Manual` (a `#[doc(hidden)]` variant added with the red
-//!   commit): no worker threads; sealed memtables and triggered compactions
-//!   wait for `run_background_once`. The rulings name `Inline` and
-//!   `Threads` only, but `Inline` has no pending work and `Threads` races
-//!   with the caller, so a deterministic `run_background_once` needs a third
-//!   mode. These tests never let a write reach a stall in this mode.
+//! maintainer rulings these tests pin:
+//! - `Background::Manual`: no worker threads; sealed memtables and triggered
+//!   compactions wait for `run_background_once`. These tests never let a
+//!   write reach a stall in this mode. `flush()` and `compact()` run
+//!   synchronously on the caller's thread, as in `Inline`.
 //! - `Db::shape()` (`#[doc(hidden)]`) reports sealed memtables and tables and
 //!   bytes per level of the current version.
-//! - The stall at `max_imms` is read loosely: writes stall with
-//!   `max_imms - 1` or `max_imms` sealed memtables, and before
-//!   `max_imms + 2` memtables' worth of writes. Whether the stall starts
-//!   when `imms == max_imms` or one switch earlier (RocksDB's
-//!   `max_write_buffer_number` counts the active memtable) is not pinned.
-//! - `flush()` in `Threads` mode returns `Ok` only once every write before
-//!   it is durable; whether it also waits for the compactions it triggers
-//!   is not pinned (the tests call it on a helper thread when it matters).
+//! - The default mode is `Inline`; `Threads` is opt-in.
+//! - The effective L0 stop trigger is
+//!   `max(l0_stop_trigger, l0_compaction_trigger)`; only 0 is rejected.
+//! - A write that must seal the memtable while `imms == max_imms` waits.
+//! - `flush()` in `Threads` returns once every earlier write is in a synced
+//!   table with its edit synced (every sealed memtable flushed), without
+//!   waiting for the compactions that follow. `compact()` in `Threads`
+//!   returns once the L0 -> L1 step is done and no trigger fires.
+//! - `close()` returns the poison error if a background step failed, and
+//!   `Ok` after joining the workers otherwise; `Drop` ignores errors.
 
 mod bg_util;
 
@@ -67,12 +67,12 @@ fn quiescent(s: &LsmShape, o: &Options) -> bool {
 // ---------------------------------------------------------------------------
 // Options
 
-/// Rulings: the default mode is `Threads`, `max_imms` 2 and
-/// `l0_stop_trigger` 12.
+/// Rulings: the default mode is `Inline` (existing tests stay
+/// deterministic), `max_imms` 2 and `l0_stop_trigger` 12.
 #[test]
-fn options_default_to_threads_two_imms_and_l0_stop_at_twelve() {
+fn options_default_to_inline_two_imms_and_l0_stop_at_twelve() {
     let o = Options::default();
-    assert_eq!(o.background, Background::Threads);
+    assert_eq!(o.background, Background::Inline);
     assert_eq!(o.max_imms, 2);
     assert_eq!(o.l0_stop_trigger, 12);
 }
@@ -80,7 +80,8 @@ fn options_default_to_threads_two_imms_and_l0_stop_at_twelve() {
 /// With `max_imms` 0 every write would wait forever for a flush that never
 /// frees a slot, and with `l0_stop_trigger` 0 every write would wait for an
 /// L0 below zero tables: both are `InvalidArgument`. The smallest values
-/// that make sense open.
+/// that make sense open, and so does a stop trigger below the compaction
+/// trigger (it is raised to it, as RocksDB sanitises).
 #[test]
 fn options_reject_zero_max_imms_and_zero_l0_stop_trigger() {
     for (name, o) in [
@@ -117,7 +118,62 @@ fn options_reject_zero_max_imms_and_zero_l0_stop_trigger() {
             .unwrap_or_else(|e| panic!("{mode:?}: max_imms 1, stop = trigger: {e}"));
         db.put(b"k", b"v").unwrap();
         within("close", SHORT, move || db.close()).unwrap();
+        let o = Options {
+            l0_compaction_trigger: 4,
+            l0_stop_trigger: 2,
+            ..base(mode)
+        };
+        let db = open(Arc::new(SimFs::new()), o)
+            .unwrap_or_else(|e| panic!("{mode:?}: stop below the trigger: {e}"));
+        within("close", SHORT, move || db.close()).unwrap();
     }
+}
+
+/// Problem 2 ruling: with `l0_compaction_trigger` 64 and the default stop
+/// trigger 12, the effective stop trigger is 64. Writes go on while L0
+/// grows well past 12 (no compaction fires below 64), with no deadlock.
+#[test]
+fn a_stop_trigger_below_the_compaction_trigger_is_raised_to_it() {
+    let opts = Options {
+        memtable_bytes: 4 << 10,
+        l0_compaction_trigger: 64,
+        max_imms: 2,
+        ..base(Background::Threads)
+    };
+    assert_eq!(opts.l0_stop_trigger, 12);
+    let db = Arc::new(open(Arc::new(SimFs::new()), opts).unwrap());
+    let d = Arc::clone(&db);
+    let m = within(
+        "writes past 12 L0 tables with the compaction trigger at 64",
+        LONG,
+        move || {
+            let mut m = Model::new();
+            // Entries of 406 B plus the memtable's overhead: from 11 per
+            // memtable (no overhead) down to 6 (300 B of overhead), so 300
+            // writes seal between 27 and 50 memtables.
+            for i in 0..300u32 {
+                let k = format!("k{i:05}").into_bytes();
+                let v = value(&format!("v{i}"), 400);
+                d.put(&k, &v).unwrap();
+                m.insert(k, v);
+            }
+            m
+        },
+    );
+    let d2 = Arc::clone(&db);
+    assert!(
+        wait_until(LONG, move || d2.shape().imms == 0),
+        "flushes never finished: {:?}",
+        db.shape()
+    );
+    let s = db.shape();
+    assert!(
+        (20..64).contains(&l0(&s)),
+        "L0 should hold every flushed table, past 12 and below 64: {s:?}"
+    );
+    assert_db_eq(&db, &m, &[], "stop trigger raised");
+    let db = Arc::try_unwrap(db).expect("no other handle");
+    within("close", LONG, move || db.close()).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -577,9 +633,9 @@ fn per_memtable(memtable_bytes: usize, entry: usize) -> u64 {
 }
 
 /// Acceptance 3, `max_imms` (3 here). Every flush is held at its table
-/// sync. Two writers fill memtables and seal them, and then stall with
-/// `max_imms - 1` or `max_imms` sealed (never more), below `max_imms + 2`
-/// memtables' worth of writes. Reads go on during the stall. Once the flushes are
+/// sync. Two writers fill memtables and seal them, and then stall exactly
+/// when a write must seal with `max_imms` sealed (never more), so within
+/// `max_imms + 1` memtables' worth of writes. Reads go on during the stall. Once the flushes are
 /// released, both writers finish, and no write is lost or reordered.
 #[test]
 fn writes_stall_at_max_imms_until_a_flush_finishes_then_proceed() {
@@ -616,7 +672,7 @@ fn writes_stall_at_max_imms_until_a_flush_finishes_then_proceed() {
             w.total
         )
     };
-    let bound = (opts.max_imms as u64 + 2) * per_memtable(opts.memtable_bytes, 208) + 2;
+    let bound = (opts.max_imms as u64 + 1) * per_memtable(opts.memtable_bytes, 208) + 2;
     assert!(
         p <= bound,
         "{p} writes completed with every flush held, above {bound}"
@@ -624,7 +680,7 @@ fn writes_stall_at_max_imms_until_a_flush_finishes_then_proceed() {
     assert!(gate.waiting() >= 1, "no flush is held");
     let s = db.shape();
     assert!(
-        (opts.max_imms - 1..=opts.max_imms).contains(&s.imms) && max_imms <= opts.max_imms,
+        s.imms == opts.max_imms && max_imms <= opts.max_imms,
         "sealed memtables during the stall: {s:?}, most seen {max_imms}"
     );
     let d = Arc::clone(&db);
@@ -1038,4 +1094,235 @@ fn manual_drain_ends_with_no_trigger_firing() {
     assert!(quiescent(&s, &opts), "{s:?}");
     assert!(s.tables.len() > 2, "data never reached L2: {s:?}");
     assert_db_eq(&db, &m, &[], "end");
+}
+
+// ---------------------------------------------------------------------------
+// Problem 4 rulings: flush, compact and close semantics
+
+/// `flush()` in `Threads` returns once every write before it is in a
+/// synced table with its edit synced (every sealed memtable flushed), and
+/// does not wait for the compactions that follow: here every compaction is
+/// held at its first input read for the whole call. A power loss right
+/// after it returns keeps every write, though none was synced.
+#[test]
+fn threads_flush_makes_earlier_writes_durable_without_waiting_for_compactions() {
+    let sim = SimFs::new();
+    let fs = HookFs::over(&sim);
+    let opts = Options {
+        memtable_bytes: 4 << 10,
+        max_imms: 4,
+        l0_compaction_trigger: 2,
+        l0_stop_trigger: 64,
+        ..base(Background::Threads)
+    };
+    let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
+    let gate = Gate::new();
+    let _open = OpenOnDrop(Arc::clone(&gate));
+    {
+        let gate = Arc::clone(&gate);
+        fs.set_hook(move |ev| {
+            if matches!(ev, Ev::Read { path, offset: 0, .. } if is_table(path)) {
+                gate.pass();
+            }
+            Ok(())
+        });
+    }
+    let d = Arc::clone(&db);
+    let m = within("writes and flush with compactions held", SHORT, move || {
+        let mut m = Model::new();
+        // About 3 to 6 memtables' worth: L0 reaches the trigger.
+        for i in 0..150u32 {
+            let k = format!("k{i:05}").into_bytes();
+            let v = value(&format!("v{i}"), 100);
+            d.put(&k, &v).unwrap();
+            m.insert(k, v);
+        }
+        d.flush().unwrap();
+        m
+    });
+    assert!(!gate.is_open(), "the gate opened early");
+    let s = db.shape();
+    assert_eq!(s.imms, 0, "flush returned with sealed memtables: {s:?}");
+    assert!(
+        l0(&s) >= opts.l0_compaction_trigger,
+        "no compaction should have finished: {s:?}"
+    );
+    assert!(
+        gate.wait_waiters(1, LONG),
+        "a compaction is due but never started: {s:?}"
+    );
+    let img = sim.crash(CrashKind::PowerLoss, &mut SimRng::new(0x18f1));
+    gate.open();
+    let db = Arc::try_unwrap(db).expect("no other handle");
+    within("drop after the crash", LONG, move || drop(db));
+    let db = open(Arc::new(img), base(Background::Inline)).unwrap();
+    assert_db_eq(&db, &m, &[], "recovered after flush() returned");
+}
+
+/// `compact()` in `Threads` is synchronous from the caller's view: when it
+/// returns, the L0 -> L1 step is done (L0 empty, with no writes meanwhile)
+/// and no compaction trigger fires.
+#[test]
+fn threads_compact_returns_once_l0_is_compacted_and_no_trigger_fires() {
+    let opts = Options {
+        block_bytes: 512,
+        table_bytes: 4 << 10,
+        l0_compaction_trigger: 4,
+        level_base_bytes: 8 << 10,
+        level_multiplier: 2,
+        ..base(Background::Threads)
+    };
+    let db = open(Arc::new(SimFs::new()), opts.clone()).unwrap();
+    let mut m = Model::new();
+    for round in 0..2u32 {
+        for i in 0..1500u32 {
+            let k = format!("k{:05}", (i * 7 + round) % 2000).into_bytes();
+            let v = value(&format!("r{round}-{i}"), 40);
+            db.put(&k, &v).unwrap();
+            m.insert(k, v);
+        }
+        db.flush().unwrap();
+    }
+    db.compact().unwrap();
+    let s = db.shape();
+    assert_eq!(
+        l0(&s),
+        0,
+        "compact() returned before L0 was compacted: {s:?}"
+    );
+    assert!(
+        quiescent(&s, &opts),
+        "compact() returned with a trigger firing: {s:?}"
+    );
+    assert!(s.tables.len() > 2, "data never went below L1: {s:?}");
+    assert_db_eq(&db, &m, &[], "after compact()");
+    within("close", LONG, move || db.close()).unwrap();
+}
+
+/// `flush()` and `compact()` in `Manual` run synchronously on the caller's
+/// thread, as in `Inline`: `flush()` flushes every sealed memtable (oldest
+/// first) and the active one and runs the compactions the triggers ask
+/// for; `compact()` compacts L0 and whatever the triggers ask for. Either
+/// way nothing is left for `run_background_once`.
+#[test]
+fn manual_flush_and_compact_run_synchronously_like_inline() {
+    let sim = SimFs::new();
+    let opts = Options {
+        memtable_bytes: 4 << 10,
+        max_imms: 6,
+        l0_compaction_trigger: 2,
+        l0_stop_trigger: 64,
+        ..base(Background::Manual)
+    };
+    let db = open(Arc::new(sim.clone()), opts.clone()).unwrap();
+    let mut m = Model::new();
+    let mut i = 0u32;
+    let mut put = |db: &Db, m: &mut Model| {
+        let k = format!("k{:04}", i % 400).into_bytes();
+        let v = value(&format!("v{i}"), 100);
+        db.put(&k, &v).unwrap();
+        m.insert(k, v);
+        i += 1;
+    };
+    while db.shape().imms < 2 {
+        put(&db, &mut m);
+    }
+    for _ in 0..5 {
+        put(&db, &mut m);
+    }
+    db.flush().unwrap();
+    let s = db.shape();
+    assert!(quiescent(&s, &opts), "after flush(): {s:?}");
+    assert!(
+        !db.run_background_once().unwrap(),
+        "work left after flush()"
+    );
+    assert_db_eq(&db, &m, &[], "after flush()");
+
+    let img = sim.crash(CrashKind::PowerLoss, &mut SimRng::new(0x18c0));
+    drop(db);
+    let db = open(Arc::new(img), opts.clone()).unwrap();
+    assert_db_eq(&db, &m, &[], "recovered after flush()");
+
+    // At least one L0 table below the trigger, then compact().
+    for _ in 0..3 {
+        if l0(&db.shape()) > 0 {
+            break;
+        }
+        for _ in 0..5 {
+            put(&db, &mut m);
+        }
+        db.flush().unwrap();
+    }
+    assert!(l0(&db.shape()) > 0, "{:?}", db.shape());
+    db.compact().unwrap();
+    let s = db.shape();
+    assert!(
+        l0(&s) == 0 && quiescent(&s, &opts),
+        "after compact(): {s:?}"
+    );
+    assert!(
+        !db.run_background_once().unwrap(),
+        "work left after compact()"
+    );
+    assert_db_eq(&db, &m, &[], "after compact()");
+}
+
+/// `close()` returns the poison error when a background step failed, even
+/// if no write saw it (`Drop` ignores it). In `Threads` the failure is a
+/// worker's flush; in `Manual` a `run_background_once` step's.
+#[test]
+fn close_returns_the_error_of_a_failed_background_step() {
+    for mode in [Background::Threads, Background::Manual] {
+        let sim = SimFs::new();
+        let fs = HookFs::over(&sim);
+        let opts = Options {
+            memtable_bytes: 4 << 10,
+            max_imms: 4,
+            l0_compaction_trigger: 100,
+            l0_stop_trigger: 200,
+            ..base(mode)
+        };
+        let db = Arc::new(open(fs.clone(), opts).unwrap());
+        let failed = Arc::new(AtomicBool::new(false));
+        {
+            let failed = Arc::clone(&failed);
+            fs.set_hook(move |ev| match ev {
+                Ev::Sync(p) if is_table(p) => {
+                    failed.store(true, Ordering::SeqCst);
+                    Err(injected())
+                }
+                _ => Ok(()),
+            });
+        }
+        let d = Arc::clone(&db);
+        within(
+            &format!("{mode:?}: writes until a seal"),
+            SHORT,
+            move || {
+                let mut i = 0u32;
+                while d.shape().imms == 0 {
+                    assert!(i < 3000, "no memtable sealed");
+                    if d.put(format!("k{i:05}").as_bytes(), &[7; 100]).is_err() {
+                        break;
+                    }
+                    i += 1;
+                }
+            },
+        );
+        if mode == Background::Manual {
+            assert!(db.run_background_once().is_err(), "the failing step");
+        }
+        let f = Arc::clone(&failed);
+        assert!(
+            wait_until(LONG, move || f.load(Ordering::SeqCst)),
+            "{mode:?}: no background flush ran"
+        );
+        let db = Arc::try_unwrap(db).expect("no other handle");
+        let r = within(&format!("{mode:?}: close"), LONG, move || db.close());
+        assert!(
+            r.is_err(),
+            "{mode:?}: close() after a failed background step: {r:?}"
+        );
+    }
 }
