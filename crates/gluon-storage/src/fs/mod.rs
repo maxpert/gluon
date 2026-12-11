@@ -26,12 +26,38 @@ pub use sim::{CrashKind, SimFs, SimRng};
 pub use std_fs::StdFs;
 
 /// A file being written sequentially.
+///
+/// A byte appended to it is in one of three states (slice 014):
+///
+/// 1. **In the process**: [`WritableFile::append`] may keep it in a
+///    user-space buffer. A process crash loses it.
+/// 2. **Handed to the OS**: [`WritableFile::flush`] (or `sync`) has passed
+///    it to the kernel (`write(2)` completed). A process crash keeps it; a
+///    power loss may lose it.
+/// 3. **Durable**: [`WritableFile::sync`] has returned. Both crashes keep it.
+///
+/// Dropping a writer hands what it still holds to the OS, ignoring errors,
+/// as `std::io::BufWriter` does. Nothing may rely on that for durability.
 pub trait WritableFile: Send + Debug {
-    /// Appends `data`. Not durable until [`WritableFile::sync`] returns.
+    /// Appends `data`. The bytes may stay in the process until
+    /// [`WritableFile::flush`] or [`WritableFile::sync`]; they are not
+    /// durable until `sync` returns.
     fn append(&mut self, data: &[u8]) -> io::Result<()>;
-    /// Makes every appended byte durable (`fdatasync`, or `F_FULLFSYNC` on macOS).
+    /// Hands every byte appended so far to the OS, as one OS write of
+    /// whatever is still in the process, and returns once it is handed over.
+    /// A process crash then keeps those bytes; a power loss may still lose
+    /// them. With nothing in the process it does nothing.
+    ///
+    /// The default does nothing, which is right only for a file whose
+    /// `append` already reaches the OS. A wrapper around another
+    /// `WritableFile` must forward it.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Hands every appended byte to the OS and makes it durable
+    /// (`fdatasync`, or `F_FULLFSYNC` on macOS).
     fn sync(&mut self) -> io::Result<()>;
-    /// Bytes appended so far.
+    /// Bytes appended so far, including any still in the process.
     fn len(&self) -> u64;
     /// Whether nothing has been appended.
     fn is_empty(&self) -> bool {

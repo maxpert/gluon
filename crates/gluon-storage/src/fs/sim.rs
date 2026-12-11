@@ -687,9 +687,11 @@ mod tests {
         g.sync().unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         g.append(b" and not").unwrap();
+        g.flush().unwrap(); // slice 014: handed to the OS, not synced
         let p = Path::new("/db/x");
         let mut f = fs.create(p).unwrap();
         f.append(&[7u8; 4096]).unwrap(); // data and entry never synced
+        f.flush().unwrap();
 
         let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
         assert_eq!(img.read_all(p).unwrap(), vec![7u8; 4096]);
@@ -731,6 +733,7 @@ mod tests {
         let p = Path::new("/db/x");
         let mut f = fs.create(p).unwrap();
         f.append(&[7u8; 4096]).unwrap();
+        f.flush().unwrap(); // slice 014: handed to the OS, not synced
         let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
         img.sync_file(p).unwrap();
         img.sync_dir(Path::new("/db")).unwrap();
@@ -815,6 +818,7 @@ mod tests {
         let mut f = fs.create(p).unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         f.append(b"abc").unwrap();
+        f.flush().unwrap(); // slice 014: handed to the OS, not synced
         fs.set_fail_syncs(true);
         assert!(fs.sync_file(p).is_err());
         fs.set_fail_syncs(false);
@@ -832,6 +836,7 @@ mod tests {
         let mut f = fs.create(p).unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         f.append(&[3u8; 3000]).unwrap();
+        f.flush().unwrap(); // slice 014: handed to the OS before the drop
         drop(f);
         fs.sync_file(p).unwrap();
         assert_eq!(
