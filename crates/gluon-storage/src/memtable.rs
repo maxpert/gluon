@@ -5,10 +5,17 @@
 //! sequence number and see the newest version at or below it. Tombstones are
 //! entries like any other; the memtable does not hide them.
 //!
-//! Slice F1: a concurrent skiplist ([`crossbeam_skiplist::SkipMap`]) keyed by
-//! [`InternalKey`], as in LevelDB, RocksDB and Pebble. One writer inserts
-//! (the engine's writer mutex serialises writers); readers seek and walk
-//! without locks. Entries are never modified or removed after insert.
+//! Slice F1: a concurrent skiplist keyed by [`InternalKey`], as in LevelDB,
+//! RocksDB and Pebble. One writer inserts (the engine's writer mutex
+//! serialises writers); readers seek and walk without locks. Entries are
+//! never modified or removed after insert.
+//!
+//! - **No reference counts on reads (slice 016).** The map is
+//!   [`crossbeam_skiplist::base::SkipList`] on the default epoch collector.
+//!   Every call pins its own epoch guard and drops it before returning, so
+//!   no guard outlives a call. Reads use the guard-scoped `lower_bound` and
+//!   `range`, which write no per-node count. Only `insert` touches a count,
+//!   on the writer's own new node, and releases it at once.
 //!
 //! - **Comparator.** [`InternalKey`]'s `Ord` is the hot operation of every
 //!   seek. Slice 016: each key carries an inline `u64` prefix (its first 8
@@ -34,24 +41,32 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
-use crossbeam_skiplist::SkipMap;
-use crossbeam_skiplist::map::Entry as MapEntry;
+use crossbeam_epoch as epoch;
+use crossbeam_skiplist::base::{self, SkipList};
 
 use crate::key::{Kind, Seq};
 
-/// Estimated bookkeeping bytes per entry on top of its key and value bytes:
-/// the map's key and value structs plus 16 for node overhead. An estimate
-/// only; it is used to decide when to flush, never persisted.
+/// Estimated bookkeeping bytes per entry on top of its key and value bytes,
+/// derived from the current types: the map's key and value structs (the key
+/// includes slice 016's 8-byte inline prefix) plus the skiplist node's own
+/// fields ([`NODE_OVERHEAD`]). 80 bytes on 64-bit targets. An estimate only;
+/// it is used to decide when to flush, never persisted.
 ///
-/// Unchanged from the `BTreeMap` memtable so that flushes happen at the
-/// same sizes: 64 bytes on 64-bit targets. Slice 016's inline prefix grew
-/// `InternalKey` by 8 bytes, but the charge still counts the pre-016 key
-/// struct (boxed key plus seq), pending the maintainer's ruling on the
-/// measured heap cost (`tests/memtable_prefix_heap.rs`). A skiplist node
-/// really costs a reference count (8 bytes) and a tower (8 per level, 2
-/// levels on average) plus allocator slack; charging that accurately
-/// belongs to the memory-budget work (out of scope for slice F1).
-const ENTRY_OVERHEAD: usize = size_of::<Box<[u8]>>() + size_of::<Seq>() + size_of::<Entry>() + 16;
+/// Allocator rounding (size classes) is left out: it depends on the
+/// allocator. With 16-byte keys and 100-byte values the charge matches the
+/// bytes the memtable requests from the allocator
+/// (`tests/memtable_prefix_heap.rs`).
+const ENTRY_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>() + NODE_OVERHEAD;
+
+/// Skiplist node bytes besides the key and value it embeds: the node's
+/// reference-count-and-height word, and its tower of next pointers.
+/// `crossbeam_skiplist` draws a tower height of `k` with probability
+/// `2^-k` (one plus the trailing zeros of a random word), so a tower holds
+/// [`AVG_TOWER_POINTERS`] pointers on average.
+const NODE_OVERHEAD: usize = size_of::<AtomicUsize>() + AVG_TOWER_POINTERS * size_of::<usize>();
+
+/// Mean tower height of a `crossbeam_skiplist` node (see [`NODE_OVERHEAD`]).
+const AVG_TOWER_POINTERS: usize = 2;
 
 /// Largest number of entries one refill of an iterator's buffer reads.
 pub(crate) const REFILL: usize = 64;
@@ -61,7 +76,7 @@ pub(crate) const REFILL: usize = 64;
 /// copies; later refills read [`REFILL`].
 const FIRST_REFILL: usize = 32;
 
-type Map = SkipMap<InternalKey, Entry>;
+type Map = SkipList<InternalKey, Entry>;
 
 /// One item of [`MemRange`] and [`MemIter`]: `(key, seq, kind, value)`.
 type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
@@ -324,7 +339,10 @@ impl Memtable {
     /// An empty memtable.
     pub fn new() -> Self {
         Memtable {
-            map: Arc::new(SkipMap::new()),
+            // `epoch::pin` pins on the default collector, so the map must
+            // use it too (the skiplist asserts that a guard's collector is
+            // its own).
+            map: Arc::new(SkipList::new(epoch::default_collector().clone())),
             bytes: AtomicUsize::new(0),
             max_seq: AtomicU64::new(0),
         }
@@ -345,21 +363,27 @@ impl Memtable {
             Kind::Tombstone => &[],
         };
         let ikey = InternalKey::new(key, seq);
+        let guard = &epoch::pin();
         debug_assert!(
-            !self.map.contains_key(&ikey),
+            !self.map.contains_key(&ikey, guard),
             "memtable: duplicate insert of (key, seq {seq})"
         );
         let added = key
             .len()
             .saturating_add(value.len())
             .saturating_add(ENTRY_OVERHEAD);
-        self.map.insert(
-            ikey,
-            Entry {
-                kind,
-                value: value.into(),
-            },
-        );
+        // `insert` hands back a counted entry for the new node; release it
+        // at once so the node's count returns to its installed levels.
+        self.map
+            .insert(
+                ikey,
+                Entry {
+                    kind,
+                    value: value.into(),
+                },
+                guard,
+            )
+            .release(guard);
         // Saturating add. A CAS loop rather than `fetch_add` so the count
         // never wraps; with one writer the first attempt succeeds.
         let mut cur = self.bytes.load(AtomicOrdering::Relaxed);
@@ -384,7 +408,10 @@ impl Memtable {
         // In internal order, the first entry at or after `(key, snapshot)`
         // is either the newest version of `key` with seq <= snapshot, or an
         // entry of a larger key (no such version exists).
-        let e = self.map.lower_bound(Bound::Included(probe))?;
+        // The guard lives until this call returns; the result is copied out
+        // under it.
+        let guard = &epoch::pin();
+        let e = self.map.lower_bound(Bound::Included(probe), guard)?;
         let (ikey, entry) = (e.key(), e.value());
         if *ikey.key != *key {
             return None;
@@ -445,9 +472,11 @@ impl Memtable {
 /// The shared iterator: a position in the map and a bounded buffer of
 /// entries copied out of it.
 ///
-/// `SkipMap`'s own iterators borrow the map, and an iterator that owns its
-/// `Arc` cannot also hold a borrow of it without `unsafe`. So the cursor
-/// re-seeks: each refill finds the first entry past its position (one
+/// The skiplist's own iterators borrow the map and an epoch guard, and an
+/// iterator that owns its `Arc` cannot also hold a borrow of it without
+/// `unsafe`; holding a guard across calls would also stall reclamation and
+/// tie the iterator to its thread. So the cursor re-seeks under a fresh
+/// guard on each refill, and drops the guard before returning: each refill finds the first entry past its position (one
 /// O(log n) seek), copies up to [`REFILL`] entries into the buffer by
 /// walking level 0, and moves its position to the last entry read.
 struct Cursor {
@@ -525,8 +554,12 @@ impl Cursor {
             Some(_) => Bound::Excluded(probe),
         };
         let mut read = 0;
-        let mut last: Option<MapEntry<'_, InternalKey, Entry>> = None;
-        for e in self.map.range::<dyn LookupKey, _>((lo, Bound::Unbounded)) {
+        let guard = &epoch::pin();
+        let mut last: Option<base::Entry<'_, '_, InternalKey, Entry>> = None;
+        for e in self
+            .map
+            .range::<dyn LookupKey, _>((lo, Bound::Unbounded), guard)
+        {
             let (k, v) = (e.key(), e.value());
             if k.seq <= self.max_seq {
                 self.buf
@@ -640,12 +673,24 @@ mod ruling_tests {
         assert_eq!(got, want);
     }
 
-    /// maintainer ruling (slice 016): the inline prefix does not change
-    /// the per-entry charge (64 bytes on 64-bit targets).
-    #[cfg(target_pointer_width = "64")]
+    /// maintainer ruling (slice 016): the charge is derived from the
+    /// current types (the key with its inline prefix, the value, and the
+    /// skiplist node's count word and average two-pointer tower), so it
+    /// does not undercount them.
     #[test]
-    fn entry_overhead_is_unchanged_by_the_inline_prefix() {
-        assert_eq!(super::ENTRY_OVERHEAD, 64);
+    fn entry_overhead_matches_the_size_formula_on_current_types() {
+        use std::mem::size_of;
+        use std::sync::atomic::AtomicUsize;
+        let want = size_of::<super::InternalKey>()
+            + size_of::<super::Entry>()
+            + size_of::<AtomicUsize>()
+            + 2 * size_of::<usize>();
+        assert_eq!(super::ENTRY_OVERHEAD, want);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<super::InternalKey>(), 32);
+            assert_eq!(super::ENTRY_OVERHEAD, 80);
+        }
     }
 
     /// Review finding 1: every entry costs at least one byte, so a flood of
