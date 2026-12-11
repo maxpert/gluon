@@ -71,7 +71,8 @@
 //!   and the write is never published.
 //! - Memtable switch: roll the WAL to segment R (syncing the old one), then
 //!   seal the memtable, recording R and the last seq it holds.
-//! - Flush, oldest sealed memtable first: build and sync the table, sync
+//! - Flush, oldest sealed memtable first: build and sync the table (only
+//!   the versions some reader can still see, slice 022), sync
 //!   the directory, append and sync the manifest edit (log number R and the
 //!   sealed memtable's last seq, not the current ones), and only then
 //!   delete the WAL segments below R.
@@ -99,7 +100,7 @@ use arc_swap::{ArcSwap, Guard};
 
 use crate::batch::{BatchIter, BatchOp, WriteBatch};
 use crate::cache::BlockCache;
-use crate::compaction::{self, Job, MAX_LEVELS, Pick};
+use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
 use crate::fs::Fs;
 use crate::iter::{self, Source};
@@ -1718,13 +1719,62 @@ impl Core {
     }
 
     /// Writes `imm` as a new table, syncs it and the directory, and opens
-    /// it.
+    /// it. Versions shadowed for every reader are dropped (slice 022), by
+    /// compaction's rule with no tombstone exception: per user key, every
+    /// version above `oldest` and the newest at or below it are kept, a
+    /// tombstone included, since older data may sit below L0.
+    //
+    // Why dropping is safe: ruling 3, as for compaction (see
+    // `Core::compaction_oldest`, which computes `oldest` here too). It is
+    // computed once, before the merge, with the snapshot list's lock as
+    // the leaf of the lock order: a flush in `Inline` mode holds the
+    // writer mutex here, a flush in `Manual` or `Threads` mode holds no
+    // engine lock, and none holds the state lock while it builds. Let
+    // `visible_c` be the `visible` loaded with it, so
+    // `oldest <= visible_c`. Who can read this table's versions:
+    //
+    // - A snapshot registered before that critical section is in the list,
+    //   so `oldest <= its seq`. One registered after loads `visible` after
+    //   it (`Db::snapshot` reads and registers under the same lock), and
+    //   `visible` only grows, so its seq is `>= visible_c >= oldest`. Both
+    //   hold whether the snapshot is taken or released concurrently with
+    //   the flush, in any mode: a release only raises the true oldest.
+    // - A read with no snapshot pins a super version, then loads `visible`
+    //   (`Core::pin`). If it pinned the install of this table, which comes
+    //   after the `visible_c` load, its seq is `>= visible_c` (coherence).
+    //   If it pinned an earlier super version, it reads the sealed
+    //   memtable itself, which the flush does not change; its `Arc` keeps
+    //   it alive after the install.
+    //
+    // So every reader of the table reads at a seq `>= oldest`, and the
+    // newest version of a key at or below such a seq is either above
+    // `oldest` (kept) or the newest at or below `oldest` (kept). A dropped
+    // version is older than a kept one of the same key in this memtable,
+    // which is newer than everything below it in the LSM (sealed
+    // memtables flush oldest first), so no reader's answer changes; a kept
+    // tombstone still hides what lies below. Writes published after the
+    // `visible_c` load have seqs above `oldest` and are kept whatever they
+    // are. The flush's edit still records the sealed memtable's own
+    // `last_seq` and `log_number` (`Core::flush_body`), even when a
+    // version that carried them is dropped, so recovery and WAL deletion
+    // are unchanged.
     fn build_l0(&self, imm: &Memtable) -> Result<Arc<TableHandle>> {
+        let oldest = self.compaction_oldest();
         let n = alloc_shared(&self.next_file)?;
         let path = table_path(&self.dir, n);
         let mut b = TableBuilder::new(&self.fs, &path, n, self.table_opts)?;
+        // Internal order: user keys ascending, each key's versions newest
+        // first, as the rule needs.
+        let mut rule = DropRule::new(oldest, false);
+        let mut prev: Option<Vec<u8>> = None;
         for (key, seq, kind, value) in imm.iter() {
-            b.add(&key, seq, kind, &value)?;
+            if prev.as_deref() != Some(key.as_slice()) {
+                rule.next_key();
+            }
+            if rule.keep(seq, kind) {
+                b.add(&key, seq, kind, &value)?;
+            }
+            prev = Some(key);
         }
         let meta = manifest_meta(b.finish()?);
         self.fs.sync_dir(&self.dir)?;
@@ -1827,8 +1877,9 @@ impl Core {
         r
     }
 
-    /// The oldest seq any reader can still read at, for a compaction's drop
-    /// rules: the oldest live snapshot, or `visible` if there is none.
+    /// The oldest seq any reader can still read at, for the drop rule of a
+    /// compaction or (slice 022) a flush: the oldest live snapshot, or
+    /// `visible` if there is none.
     //
     // F2 ruling 3 with background compaction. The compaction no longer
     // holds the writer mutex, so `visible` moves while it runs; what keeps
@@ -2429,6 +2480,10 @@ mod tests {
                 ..small()
             };
             let db = open(&fs, opts).unwrap();
+            // Since slice 022 a flush drops versions shadowed for every
+            // reader; a snapshot taken before the batch keeps all 200, the
+            // worst case the bound must cover.
+            let snap = db.snapshot();
             let mut batch = WriteBatch::new();
             for i in 0..200 {
                 add(&mut batch, i);
@@ -2436,6 +2491,7 @@ mod tests {
             db.write(&batch, false).unwrap();
             let mem_bytes = db.pin().0.mem.approximate_bytes() as u64;
             db.flush().unwrap();
+            drop(snap);
             let sv = db.pin().0;
             assert_eq!(sv.version.levels[0].len(), 1, "{name}");
             let t = &sv.version.levels[0][0];

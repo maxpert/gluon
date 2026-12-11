@@ -344,33 +344,73 @@ impl AlignedReadable {
         let n = usize::try_from(hi - lo).map_err(too_big)?;
         let need = usize::try_from(end - lo).map_err(too_big)?;
         let mem = self.align.memory;
-        let mut buf = match spare {
-            Some(b) if b.len() >= n && b.align() >= mem => b,
-            _ => AlignedBuf::zeroed(n, mem)?,
-        };
         // One OS read; it comes back short only at the end of the file,
         // past `need`. A short count short of `need` is continued only
         // from a position that keeps offset and buffer aligned.
         let step = self.align.offset.max(mem);
-        let mut got = 0;
-        while got < need {
-            let r = gluon_sys::pread(self.file.as_fd(), &mut buf[got..n], lo + got as u64)?;
-            if r == 0 {
-                break;
+        let buf = match spare {
+            // A reused buffer is already initialised: read straight into it.
+            Some(mut b) if b.len() >= n && b.align() >= mem => {
+                let got = fill_aligned(need, step, |got| {
+                    gluon_sys::pread(self.file.as_fd(), &mut b[got..n], lo + got as u64)
+                });
+                self.after_read(lo, n);
+                if got? < need {
+                    return Err(eof());
+                }
+                b
             }
-            got += r;
-            if got % step != 0 {
-                break;
+            // A fresh one is not zero-filled first (slice 022): the read
+            // fills it from the front, and `finish` zeroes whatever the
+            // end of the file left unread past `need`. A failed or short
+            // read drops it without exposing a byte.
+            _ => {
+                let mut rb = AlignedBuf::for_read(n, mem)?;
+                // `got` is `rb.filled()`: the buffer is filled only here.
+                let got = fill_aligned(need, step, |got| {
+                    rb.pread(self.file.as_fd(), lo + got as u64)
+                });
+                self.after_read(lo, n);
+                if got? < need {
+                    return Err(eof());
+                }
+                rb.finish(need)?
             }
-        }
+        };
+        Ok((buf, (offset - lo) as usize))
+    }
+
+    /// After an OS read of `[lo, lo + n)`: drops the range's cached pages
+    /// unless the file was opened `O_DIRECT`. Runs whether the read
+    /// succeeded or not.
+    fn after_read(&self, lo: u64, n: usize) {
         if !self.direct {
             drop_cached(&self.file, lo, n as u64);
         }
-        if got < need {
-            return Err(eof());
-        }
-        Ok((buf, (offset - lo) as usize))
     }
+}
+
+/// Issues `read(got)` (one OS read at byte `got` of the aligned range,
+/// returning the count) until `need` bytes are read, the file ends (a
+/// count of 0), or a count leaves `got` off a multiple of `step`, from
+/// which a continued read would be unaligned. Returns the bytes read.
+fn fill_aligned(
+    need: usize,
+    step: usize,
+    mut read: impl FnMut(usize) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut got = 0;
+    while got < need {
+        let r = read(got)?;
+        if r == 0 {
+            break;
+        }
+        got += r;
+        if got % step != 0 {
+            break;
+        }
+    }
+    Ok(got)
 }
 
 impl ReadableFile for AlignedReadable {
