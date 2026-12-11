@@ -46,6 +46,21 @@ pub struct Group {
     pub entries: Vec<GroupEntry>,
 }
 
+/// One entry of a verified key page, its value not read: what a scan
+/// planner sees before it fetches values (lab aid for `p3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryInfo {
+    pub key: Vec<u8>,
+    pub seq: Seq,
+    pub kind: ValueKind,
+    /// `SAME_KEY`: an older version of the previous entry's key.
+    pub same_key: bool,
+    /// The value's bytes in the group's run, `rend[i-1]..rend[i]` (empty
+    /// unless `kind` is `Run`).
+    pub rstart: u32,
+    pub rend: u32,
+}
+
 fn corrupt(msg: impl Into<String>) -> Error {
     Error::Corruption(format!("GB2 group: {}", msg.into()))
 }
@@ -741,6 +756,33 @@ impl<'a> Reader<'a> {
             value.extend_from_slice(&padded[..seg_len]);
         }
         Ok(value)
+    }
+
+    /// The key page at logical page `p`, verified, without reading its run
+    /// or large values: its `run_pages` and its entries.
+    pub fn key_page_info(&self, p: u32) -> Result<(u32, Vec<EntryInfo>)> {
+        if !self.is_key_page(p) {
+            return Err(corrupt(format!("page {p} is not a key page")));
+        }
+        let kp = parse_key_page(
+            self.pages[p as usize].bytes(),
+            u64::from(p),
+            &self.meta,
+            self.seed,
+        )?;
+        let entries = kp
+            .entries
+            .into_iter()
+            .map(|e| EntryInfo {
+                key: e.key,
+                seq: e.seq,
+                kind: e.kind,
+                same_key: e.same_key,
+                rstart: e.rstart,
+                rend: e.rend,
+            })
+            .collect();
+        Ok((kp.run_pages, entries))
     }
 
     /// The group whose key page is logical page `p`. The key page is

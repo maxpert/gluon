@@ -9,8 +9,8 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 use super::layout::*;
 use super::{
     Cutoffs, DIR_ENTRIES, GroupRef, GroupTable, Kind, LARGE_VALUE_MAX, MAX_RUN_BYTES, PAGE_SIZE,
-    PAGE_TYPE_DATA, PAGE_TYPE_LARGE_DIR, Page, SEED_FILE, SEGMENT_SIZE, Seq, TableMeta, ValueKind,
-    object_seed,
+    PAGE_TYPE_DATA, PAGE_TYPE_LARGE_DIR, PAYLOAD_END, Page, SEED_FILE, SEGMENT_SIZE, Seq,
+    TableMeta, ValueKind, object_seed,
 };
 
 /// One entry of the open key page.
@@ -63,6 +63,24 @@ pub struct GroupBuilder {
     /// trailers name the final logical page, known at `finish`).
     large: Vec<Page>,
     large_dirs: Vec<usize>,
+
+    tie_min_fill: TieMinFill,
+}
+
+/// When design 03's tie rule (close a page of 16 or more entries before an
+/// entry that would shorten `cp_len` by more than 4 bytes) applies.
+///
+/// Not in design 04: a lab parameter for the P3 review, which found that the
+/// rule leaves key pages with runs one entity wide on hierarchical keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TieMinFill {
+    /// The spec's rule: whenever the page holds 16 or more entries.
+    Always,
+    /// Only once the page is at least this many percent full (1..=100); see
+    /// `GroupBuilder::tie_applies` for how fill is measured.
+    AtLeast(u8),
+    /// Never.
+    Off,
 }
 
 /// Bytes of key `key`'s suffix under prefix length `cp`: what follows the
@@ -90,7 +108,21 @@ impl GroupBuilder {
             last: None,
             large: Vec::new(),
             large_dirs: Vec::new(),
+            tie_min_fill: TieMinFill::Always,
         }
+    }
+
+    /// Sets when design 03's tie rule applies (lab parameter for the P3
+    /// review; [`TieMinFill::Always`] is the spec's rule and the default).
+    pub fn with_tie_min_fill(mut self, t: TieMinFill) -> GroupBuilder {
+        self.tie_min_fill = t;
+        self
+    }
+
+    /// Reserves room for `pages` more group-region pages, so that a large
+    /// build does not reallocate (a peak-memory aid for `p3`).
+    pub fn reserve_pages(&mut self, pages: usize) {
+        self.pages.reserve(pages);
     }
 
     /// Appends one entry. `InvalidArgument` for a key over 1,024 bytes, a
@@ -204,8 +236,8 @@ impl GroupBuilder {
                 let cp = self.cp.min(common_prefix(&first.key, key));
                 // Tie rule (design 03 §1.3): a page of 16 or more entries
                 // closes before an entry that would shorten cp_len by more
-                // than 4 bytes.
-                if self.open.len() >= 16 && self.cp - cp > 4 {
+                // than 4 bytes, once the page is `tie_min_fill` full.
+                if self.open.len() >= 16 && self.cp - cp > 4 && self.tie_applies() {
                     return false;
                 }
                 let sum = if cp == self.cp {
@@ -236,6 +268,32 @@ impl GroupBuilder {
             run_len.div_ceil(PAGE_SIZE),
         );
         s.fits()
+    }
+
+    /// Whether the open page is full enough for the tie rule to apply.
+    ///
+    /// The fill of a page is the largest of its three capacity shares:
+    /// payload bytes used (the derived layout's end over 4,072), run bytes
+    /// over 262,144, and `n` over 256. It is the share of whichever close
+    /// rule the page is nearest to.
+    fn tie_applies(&self) -> bool {
+        let pct = match self.tie_min_fill {
+            TieMinFill::Always => return true,
+            TieMinFill::Off => return false,
+            TieMinFill::AtLeast(p) => usize::from(p),
+        };
+        let n = self.open.len();
+        let s = Sections::derive(
+            n,
+            seq_width(self.seq_max - self.seq_min),
+            !self.run.is_empty(),
+            self.cp + self.suffix_sum,
+            self.vheap.len(),
+            self.run.len().div_ceil(PAGE_SIZE),
+        );
+        100 * s.end >= pct * PAYLOAD_END
+            || 100 * self.run.len() >= pct * MAX_RUN_BYTES
+            || 100 * n >= pct * MAX_ENTRIES
     }
 
     /// Builds one large extent (§1.5): directory pages, then each 64 KiB

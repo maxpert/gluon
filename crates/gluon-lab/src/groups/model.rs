@@ -92,10 +92,11 @@ impl ModelStats {
     }
 }
 
-/// What the model keeps of one entry: enough to cost its value.
+/// What the model keeps of one entry: enough to cost its value. Its key
+/// is `keys[prev key_end..key_end]` of its page.
 #[derive(Debug)]
 struct ModelEntry {
-    key: Vec<u8>,
+    key_end: u32,
     kind: ValueKind,
     rstart: u32,
     rend: u32,
@@ -108,12 +109,25 @@ struct ModelEntry {
 struct ModelPage {
     page: u32,
     run_pages: u32,
+    /// The entries' keys back to back (one allocation per page).
+    keys: Vec<u8>,
     entries: Vec<ModelEntry>,
+}
+
+impl ModelPage {
+    fn key(&self, i: usize) -> &[u8] {
+        let start = if i == 0 {
+            0
+        } else {
+            self.entries[i - 1].key_end as usize
+        };
+        &self.keys[start..self.entries[i].key_end as usize]
+    }
 }
 
 /// Frame classes of §2.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Class {
+pub enum FrameClass {
     Data,
     Key,
     Run,
@@ -122,7 +136,7 @@ enum Class {
 /// One LRU list: page → (tick, class), and tick → page.
 #[derive(Debug, Default)]
 struct Lru {
-    by_page: HashMap<u32, (u64, Class)>,
+    by_page: HashMap<u32, (u64, FrameClass)>,
     by_tick: BTreeMap<u64, u32>,
 }
 
@@ -131,29 +145,31 @@ impl Lru {
         self.by_page.len()
     }
 
-    fn insert(&mut self, page: u32, class: Class, tick: u64) {
+    fn insert(&mut self, page: u32, class: FrameClass, tick: u64) {
         if let Some((old, _)) = self.by_page.insert(page, (tick, class)) {
             self.by_tick.remove(&old);
         }
         self.by_tick.insert(tick, page);
     }
 
-    fn remove(&mut self, page: u32) -> Option<Class> {
+    fn remove(&mut self, page: u32) -> Option<FrameClass> {
         let (tick, class) = self.by_page.remove(&page)?;
         self.by_tick.remove(&tick);
         Some(class)
     }
 
-    fn pop_oldest(&mut self) -> Option<(u32, Class)> {
+    fn pop_oldest(&mut self) -> Option<(u32, FrameClass)> {
         let (_, page) = self.by_tick.pop_first()?;
         let (_, class) = self.by_page.remove(&page)?;
         Some((page, class))
     }
 }
 
-/// The page cache: protected `Key` frames, and everything else.
+/// The page cache of the model: protected `Key` frames, and everything else,
+/// each in LRU order (see the module notes). Public so that `p3` can cost
+/// scans through the same cache.
 #[derive(Debug)]
-struct Cache {
+pub struct PageCache {
     budget: usize,
     share: usize,
     protected: Lru,
@@ -161,28 +177,49 @@ struct Cache {
     tick: u64,
 }
 
-impl Cache {
+impl PageCache {
+    /// An empty cache of `budget` frames, `share` of them protected for
+    /// `Key` frames (`share ≤ budget` is the caller's to ensure).
+    pub fn new(budget: usize, share: usize) -> PageCache {
+        PageCache {
+            budget,
+            share: share.min(budget),
+            protected: Lru::default(),
+            general: Lru::default(),
+            tick: 0,
+        }
+    }
+
+    /// Frames held.
+    pub fn len(&self) -> usize {
+        self.protected.len() + self.general.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.tick += 1;
         self.tick
     }
 
-    fn contains(&self, page: u32) -> bool {
+    pub fn contains(&self, page: u32) -> bool {
         self.protected.by_page.contains_key(&page) || self.general.by_page.contains_key(&page)
     }
 
     /// A hit: refresh recency (and re-protect a demoted `Key` frame).
-    fn touch(&mut self, page: u32) {
+    pub fn touch(&mut self, page: u32) {
         let t = self.next_tick();
         if self.protected.by_page.contains_key(&page) {
-            self.protected.insert(page, Class::Key, t);
+            self.protected.insert(page, FrameClass::Key, t);
         } else if let Some(class) = self.general.remove(page) {
             self.place(page, class, t);
         }
     }
 
     /// Admits a page just read.
-    fn admit(&mut self, page: u32, class: Class) {
+    pub fn admit(&mut self, page: u32, class: FrameClass) {
         if self.contains(page) {
             self.touch(page);
             return;
@@ -191,8 +228,8 @@ impl Cache {
         self.place(page, class, t);
     }
 
-    fn place(&mut self, page: u32, class: Class, t: u64) {
-        if class == Class::Key {
+    fn place(&mut self, page: u32, class: FrameClass, t: u64) {
+        if class == FrameClass::Key {
             self.protected.insert(page, class, t);
             while self.protected.len() > self.share {
                 if let Some((p, c)) = self.protected.pop_oldest() {
@@ -217,7 +254,7 @@ pub struct ColdReadModel<'t> {
     table: &'t GroupTable,
     cfg: CacheConfig,
     pages: Vec<ModelPage>,
-    cache: Cache,
+    cache: PageCache,
     stats: ModelStats,
     /// Gets whose key page was cached (lab instrumentation for P3).
     key_page_cached: u64,
@@ -250,20 +287,22 @@ impl<'t> ColdReadModel<'t> {
                 &table.meta,
                 seed,
             )?;
-            let entries = kp
-                .entries
-                .into_iter()
-                .map(|e| ModelEntry {
-                    large_pages: e.large.map_or(0, |r| r.pages() as u32),
-                    key: e.key,
+            let mut keys = Vec::new();
+            let mut entries = Vec::with_capacity(kp.entries.len());
+            for e in kp.entries {
+                keys.extend_from_slice(&e.key);
+                entries.push(ModelEntry {
+                    key_end: keys.len() as u32,
                     kind: e.kind,
                     rstart: e.rstart,
                     rend: e.rend,
-                })
-                .collect();
+                    large_pages: e.large.map_or(0, |r| r.pages() as u32),
+                });
+            }
             pages.push(ModelPage {
                 page: p,
                 run_pages: kp.run_pages,
+                keys,
                 entries,
             });
         }
@@ -271,13 +310,7 @@ impl<'t> ColdReadModel<'t> {
             table,
             cfg,
             pages,
-            cache: Cache {
-                budget: cfg.budget_pages,
-                share: cfg.key_share_pages,
-                protected: Lru::default(),
-                general: Lru::default(),
-                tick: 0,
-            },
+            cache: PageCache::new(cfg.budget_pages, cfg.key_share_pages),
             stats: ModelStats::default(),
             key_page_cached: 0,
         })
@@ -300,10 +333,19 @@ impl<'t> ColdReadModel<'t> {
             return Ok(cost);
         };
         // The newest version is the key's first entry, on this page.
-        let i = mp.entries.partition_point(|e| e.key.as_slice() < key);
-        let Some(e) = mp.entries.get(i).filter(|e| e.key == key) else {
+        let (mut lo, mut hi) = (0usize, mp.entries.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if mp.key(mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == mp.entries.len() || mp.key(lo) != key {
             return Ok(cost);
-        };
+        }
+        let e = &mp.entries[lo];
         let (p, run_pages) = (mp.page, mp.run_pages);
         let (kind, rstart, rend, large_pages) = (e.kind, e.rstart, e.rend, e.large_pages);
 
@@ -315,16 +357,16 @@ impl<'t> ColdReadModel<'t> {
         } else {
             cost.reads += 1;
             let class = if run_pages >= 1 {
-                Class::Key
+                FrameClass::Key
             } else {
-                Class::Data
+                FrameClass::Data
             };
             if run_pages <= self.cfg.gap {
                 whole_group = true;
                 cost.pages += 1 + run_pages;
                 self.cache.admit(p, class);
                 for j in 0..run_pages {
-                    self.cache.admit(p + 1 + j, Class::Run);
+                    self.cache.admit(p + 1 + j, FrameClass::Run);
                 }
             } else {
                 cost.pages += 1;
@@ -357,7 +399,7 @@ impl<'t> ColdReadModel<'t> {
                     prev = Some(q);
                 }
                 for q in missing {
-                    self.cache.admit(q, Class::Run);
+                    self.cache.admit(q, FrameClass::Run);
                 }
             }
             ValueKind::Large => {
@@ -377,6 +419,37 @@ impl<'t> ColdReadModel<'t> {
 
     pub fn stats(&self) -> ModelStats {
         self.stats
+    }
+
+    /// Admits every key page, in fence order, as if each had been read (lab
+    /// aid: the "key pages fully resident" case of P3). Counts no read.
+    pub fn preload_key_pages(&mut self) {
+        for i in 0..self.pages.len() {
+            let (p, run_pages) = (self.pages[i].page, self.pages[i].run_pages);
+            let class = if run_pages >= 1 {
+                FrameClass::Key
+            } else {
+                FrameClass::Data
+            };
+            self.cache.admit(p, class);
+        }
+    }
+
+    /// Empties the cache and the counters and takes a new configuration,
+    /// keeping the parsed key pages (lab aid: one parse per table in `p3`).
+    /// `InvalidArgument` as [`ColdReadModel::new`].
+    pub fn reset(&mut self, cfg: CacheConfig) -> Result<()> {
+        if cfg.key_share_pages > cfg.budget_pages {
+            return Err(Error::InvalidArgument(format!(
+                "key share of {} frames is above the budget of {}",
+                cfg.key_share_pages, cfg.budget_pages
+            )));
+        }
+        self.cfg = cfg;
+        self.cache = PageCache::new(cfg.budget_pages, cfg.key_share_pages);
+        self.stats = ModelStats::default();
+        self.key_page_cached = 0;
+        Ok(())
     }
 
     /// Gets, since the model was created, that found their key in the

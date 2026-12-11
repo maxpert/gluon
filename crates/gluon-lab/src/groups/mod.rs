@@ -24,10 +24,10 @@ mod layout;
 mod model;
 mod reader;
 
-pub use builder::GroupBuilder;
+pub use builder::{GroupBuilder, TieMinFill};
 pub use gluon_storage::key::{Kind, Seq};
-pub use model::{CacheConfig, ColdReadModel, GetCost, ModelStats};
-pub use reader::{Group, GroupEntry, Reader};
+pub use model::{CacheConfig, ColdReadModel, FrameClass, GetCost, ModelStats, PageCache};
+pub use reader::{EntryInfo, Group, GroupEntry, Reader};
 
 pub use crate::page::{PAGE_SIZE, PAYLOAD_END, Page};
 
