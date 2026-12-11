@@ -719,6 +719,11 @@ fn writes_stall_at_l0_stop_trigger_until_compaction_catches_up_then_proceed() {
         db.put(format!("seed{i:02}").as_bytes(), b"x").unwrap();
     }
     db.flush().unwrap();
+    // maintainer fix: the seed table only exists to hold a compaction on;
+    // delete its keys so the final scan's model (the writers' keys) is exact.
+    for i in 0..20u32 {
+        db.delete(format!("seed{i:02}").as_bytes()).unwrap();
+    }
     let pre = table_files(&*fs);
     assert_eq!(pre.len(), 1, "{pre:?}");
     let gate = Gate::new();
