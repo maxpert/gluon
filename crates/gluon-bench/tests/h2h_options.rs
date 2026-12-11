@@ -231,6 +231,49 @@ fn warmup_scan_fills_the_cache() {
     assert!(recs[1].read_ops > 0);
 }
 
+/// Every run records the cores it kept busy and its thread counts; a
+/// threaded run's peak includes its reader and writer threads.
+#[test]
+fn runs_record_cpu_cores_and_threads() {
+    let t = TempDir::new("cores");
+    let out = t.0.join("out.jsonl");
+    let o = out.to_str().unwrap();
+    let d = t.s();
+    ok(&["load", "--dir", d, "--keys", "20000"]);
+    ok(&[
+        "run",
+        "readrandom",
+        "--dir",
+        d,
+        "--ops",
+        "200000",
+        "--out",
+        o,
+    ]);
+    ok(&[
+        "run",
+        "ycsb-c",
+        "--dir",
+        d,
+        "--ops",
+        "400000",
+        "--readers",
+        "3",
+        "--writers",
+        "1",
+        "--out",
+        o,
+    ]);
+    let (_, metas) = lines(&out);
+    for (m, min_threads) in [(&metas[0], 1), (&metas[1], 1 + 3 + 1)] {
+        let c = m["cpu_cores"].as_f64().expect("cpu_cores");
+        assert!(c > 0.05 && c < 64.0, "{c}");
+        assert!(m["threads_after_open"].as_u64() >= Some(1));
+        let p = m["threads_peak"].as_u64().expect("threads_peak");
+        assert!(p >= min_threads, "peak {p} < {min_threads}");
+    }
+}
+
 #[test]
 fn warmup_pct_is_parsed_and_bounded() {
     let t = TempDir::new("warm");

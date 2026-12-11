@@ -270,6 +270,37 @@ struct Opened {
     rss_before: Option<u64>,
     rss_after: Option<u64>,
     open_ns: u64,
+    threads_after: Option<u64>,
+}
+
+/// Runs `f` while a sampler thread reads the process's thread count every
+/// 20 ms; returns `f`'s result and the largest count seen, less the
+/// sampler itself. RocksDB's background threads and the harness's reader
+/// and writer threads are all in it.
+fn sample_threads<T>(f: impl FnOnce() -> T) -> (T, Option<u64>) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let stop = AtomicBool::new(false);
+    let peak = AtomicU64::new(0);
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(n) = process::thread_count() {
+                    peak.fetch_max(n, Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let out = f();
+        stop.store(true, Ordering::Relaxed);
+        out
+    });
+    let p = peak.load(Ordering::Relaxed);
+    (out, (p > 0).then(|| p - 1))
+}
+
+/// CPU time over wall time: the cores the process kept busy.
+fn cores(cpu_ns: u64, wall_ns: u64) -> Option<f64> {
+    (wall_ns > 0).then(|| cpu_ns as f64 / wall_ns as f64)
 }
 
 /// [`open_store`], with the resident set sampled around it.
@@ -282,6 +313,7 @@ fn open_measured(dir: &Path, opts: Options, sel: &EngineSel) -> Result<(Store, O
         rss_before,
         rss_after: process::resident_bytes(),
         open_ns,
+        threads_after: process::thread_count(),
     };
     Ok((store, opened))
 }
@@ -548,6 +580,17 @@ struct MetaLine {
     /// Wall time of the warm-up.
     #[serde(default)]
     warmup_ns: u64,
+    /// Process CPU time (user plus system) over the timed pass's wall
+    /// time: the cores the process kept busy, background threads included.
+    #[serde(default)]
+    cpu_cores: Option<f64>,
+    /// Process threads just after open, and the most seen during the timed
+    /// pass (reader and writer threads and RocksDB's background threads
+    /// included; the sampler itself excluded).
+    #[serde(default)]
+    threads_after_open: Option<u64>,
+    #[serde(default)]
+    threads_peak: Option<u64>,
     /// Resident set size just before and just after the store opened.
     #[serde(default)]
     rss_before_open: Option<u64>,
@@ -595,6 +638,9 @@ impl MetaLine {
             warmup_kind: String::new(),
             warmup_scanned_entries: 0,
             warmup_ns: 0,
+            cpu_cores: None,
+            threads_after_open: None,
+            threads_peak: None,
             rss_before_open: None,
             rss_after_open: None,
             open_ns: 0,
@@ -613,6 +659,7 @@ impl MetaLine {
         self.rss_before_open = opened.rss_before;
         self.rss_after_open = opened.rss_after;
         self.open_ns = opened.open_ns;
+        self.threads_after_open = opened.threads_after;
         self.peak_rss_bytes = process::peak_rss_bytes();
         self.peak_phys_footprint_bytes = process::peak_phys_footprint_bytes();
         self.cache = Some((store.cache)());
@@ -789,8 +836,15 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     };
 
     if !threaded {
-        let report =
-            run_engine(db, generate(workload, &spec), io).map_err(|e| format!("run: {e}"))?;
+        let (t, cpu0) = (Instant::now(), process::cpu_time_ns());
+        let (report, threads_peak) =
+            sample_threads(|| run_engine(db, generate(workload, &spec), io));
+        let report = report.map_err(|e| format!("run: {e}"))?;
+        // Wall time here includes the op generator, as the CPU time does.
+        let run_cores = cores(
+            process::cpu_time_ns().saturating_sub(cpu0),
+            t.elapsed().as_nanos() as u64,
+        );
         let mut rec = RunRecord::new(workload, &spec, &report);
         rec.engine.clone_from(&store.name);
         rec.io_mode = store.io_mode.to_string();
@@ -803,6 +857,8 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         warm_meta(&mut meta);
         meta.cache_after_warmup = cache_after_warmup;
         meta.read_ops_per_sec = rec.ops_per_sec;
+        meta.cpu_cores = run_cores;
+        meta.threads_peak = threads_peak;
         meta.query_reads_per_query = report.query_reads_per_query();
         meta.query_read_ops = report.query_read_ops;
         meta.background_read_ops = report.background_read_ops();
@@ -827,10 +883,12 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     if let Some(n) = write_ops {
         writes.truncate(to_usize(n, "--write-ops")?);
     }
-    let cpu0 = process::cpu_time_ns();
-    let (r, detail) = run_threaded_engine_detailed(db, reads, writes, threads, io)
-        .map_err(|e| format!("run: {e}"))?;
+    let (t, cpu0) = (Instant::now(), process::cpu_time_ns());
+    let (result, threads_peak) =
+        sample_threads(|| run_threaded_engine_detailed(db, reads, writes, threads, io));
+    let (r, detail) = result.map_err(|e| format!("run: {e}"))?;
     let cpu_ns = process::cpu_time_ns().saturating_sub(cpu0);
+    let run_cores = cores(cpu_ns, t.elapsed().as_nanos() as u64);
 
     let mut rec = threaded_record(workload, &spec, &r, cpu_ns, dir_str);
     rec.engine.clone_from(&store.name);
@@ -850,6 +908,8 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     meta.writers = r.writers as u64;
     meta.read_ops_per_sec = r.read_ops_per_sec;
     meta.write_ops_per_sec = r.write_ops_per_sec;
+    meta.cpu_cores = run_cores;
+    meta.threads_peak = threads_peak;
     meta.query_reads_per_query = qrpq;
     meta.query_read_ops = detail.query_read_ops;
     meta.background_read_ops = r.io.read_ops.saturating_sub(detail.query_read_ops);
