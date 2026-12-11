@@ -31,9 +31,15 @@
 //! - **K1-K3, key-only pages** (`C` = 0, decision "Key pages hold keys
 //!   only"). Values of 16 B to 8,000 B, three key shapes. K1: space and
 //!   key-page density against `C` = 1,024 and the `GB1` baseline. K2:
-//!   reads per hit and key-page hits by budget and key share, and the key
-//!   pages fully resident. K3: scans of 10, 100 and 1,000 entries with
-//!   selective fetch, against reading whole groups and against `GB1`.
+//!   reads per hit and key-page hits by budget and key share, against the
+//!   same data inline, and the key pages fully resident. K3: scans of 10,
+//!   100 and 1,000 entries with selective fetch, against reading whole
+//!   groups and against `GB1`. K2 and K3 run at server NVMe's gap (1) and
+//!   the M3's (4).
+//!
+//! Gaps follow design 03 §4.5: `g` counts the pages strictly between two
+//! reads, so a cold key page and its run are one read when the run is at
+//! most `g + 1` pages ([`model_gap`]).
 
 use std::time::Instant;
 
@@ -49,6 +55,17 @@ const OBJECT_ID: u64 = 0x0000_0000_0027_0001;
 const NONCE: u64 = 0x5EED_0027_0000_0001;
 /// The coalescing gap of the M3 (design 03 §1.7, §4.5): 4 pages.
 const GAP_M3: u32 = 4;
+/// The coalescing gap of server NVMe (design 03 §1.7): 1 page.
+const GAP_NVME: u32 = 1;
+/// The device gaps K2 and K3 report side by side.
+const GAPS: [u32; 2] = [GAP_NVME, GAP_M3];
+
+/// The model's `gap` for design 03 §4.5's device gap `g`, which counts the
+/// pages strictly between two reads: a cold key page and its run are one
+/// read when the run is at most `g + 1` pages (review round 2, M2).
+fn model_gap(g: u32) -> u32 {
+    CacheConfig::for_device_gap(0, 0, g).gap
+}
 /// Overflow cutoff of the baseline (design 03 §1.3).
 const GB1_INLINE_MAX: usize = 2048;
 /// The tie-rule setting the report recommends; K1-K3 use it.
@@ -113,7 +130,7 @@ fn main() {
             v1(v1_mib);
             v2(v2_mib, gets);
             v6(v6_mib, gets / 4);
-            tie(tie_mib, gets / 2);
+            tie(tie_mib, gets / 4);
             k1(k1_mib);
             k2(k2_mib, gets / 4);
             k3(k3_mib);
@@ -121,7 +138,7 @@ fn main() {
         "v1" => v1(v1_mib),
         "v2" => v2(v2_mib, gets),
         "v6" => v6(v6_mib, gets / 4),
-        "tie" => tie(tie_mib, gets / 2),
+        "tie" => tie(tie_mib, gets / 4),
         "k1" => k1(k1_mib),
         "k2" => k2(k2_mib, gets / 4),
         "k3" => k3(k3_mib),
@@ -469,7 +486,8 @@ fn v2(mib: u64, gets: u64) {
     println!(
         "## V2: device reads per hit, cold-start uniform gets of {len}-byte values\n\n\
          {mib} MiB of keys + values per key shape. Budgets are a share of those logical bytes, \
-         in 4 KiB frames; the key share is a share of the budget. Gap g = {GAP_M3} pages. \
+         in 4 KiB frames; the key share is a share of the budget. Gap g = {GAP_M3} pages (a cold \
+         key page brings a run of up to g + 1 pages in the same read). \
          {gets} uniform gets per cell from a cold cache: \"all\" counts every get, \"steady\" \
          the second half. \"Index % of budget\": fence plus a {FILTER_BITS_PER_KEY}-bit-per-key \
          filter, which the model holds outside the budget (uncharged). C = 0 builds the same \
@@ -510,7 +528,7 @@ fn v2(mib: u64, gets: u64) {
                     let cfg = CacheConfig {
                         budget_pages: budget,
                         key_share_pages: key_share,
-                        gap: GAP_M3,
+                        gap: model_gap(GAP_M3),
                     };
                     let r = run_gets(&mut model, &keys, cfg, gets, 0x0002_0001 + budget_pct);
                     let index_pct = 100.0 * index as f64 / (budget * PAGE_SIZE) as f64;
@@ -726,16 +744,19 @@ fn v6(mib: u64, gets: u64) {
          Gain proxies: pages a latest-snapshot full scan reads with selective fetch (key pages \
          plus run pages holding a newest run value), and latest-snapshot reads per hit over \
          {gets} uniform gets at budgets of 5, 30 and 60% of the logical bytes (key share 25%), \
-         steady half, at gap {GAP_M3} and at gap 0. A key-page miss at gap {GAP_M3} reads and \
-         admits the whole group when its run is at most {GAP_M3} pages: a policy choice of the \
-         model (§4.5's coalescing), not of the layout.\n"
+         steady half, at gaps g = {GAP_M3} and {GAP_NVME}, and with the key page always read \
+         alone (\"alone\"). A key-page miss at gap g reads and admits the whole group when its \
+         run is at most g + 1 pages: a policy choice of the model (§4.5's coalescing), not of \
+         the layout.\n"
     );
     println!(
         "| values | old share f | O | stored MiB | space vs O=C | key pages vs O=C | \
-         groups with a run | latest-scan pages vs O=C | reads/hit 5% g=4 | 5% g=0 | \
-         30% g=4 | 30% g=0 | 60% g=4 | 60% g=0 | pages/hit 5% g=4 |"
+         groups with a run | latest-scan pages vs O=C | reads/hit 5% g=4 | 5% g=1 | 5% alone | \
+         30% g=4 | 30% g=1 | 30% alone | 60% g=4 | 60% g=1 | 60% alone | pages/hit 5% g=4 |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!(
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    );
     let mut raw = Vec::new();
     for mix in [ValueMix::Fixed(100), ValueMix::Fixed(512), ValueMix::Mixed] {
         for f in [0.10f64, 0.30, 0.50] {
@@ -750,18 +771,19 @@ fn v6(mib: u64, gets: u64) {
                 let scan = latest_scan_pages(&t);
                 let mut model = ColdReadModel::new(&t, EMPTY_CACHE)
                     .unwrap_or_else(|e| fail(&format!("model: {e}")));
-                let mut rph = [0.0f64; 6];
+                let mut rph = [0.0f64; 9];
                 let mut pph = 0.0;
                 for (bi, budget_pct) in [5u64, 30, 60].into_iter().enumerate() {
                     let budget = (s.useful * budget_pct / 100 / PAGE_SIZE as u64) as usize;
-                    for (gi, gap) in [GAP_M3, 0].into_iter().enumerate() {
+                    let gaps = [model_gap(GAP_M3), model_gap(GAP_NVME), 0];
+                    for (gi, gap) in gaps.into_iter().enumerate() {
                         let cfg = CacheConfig {
                             budget_pages: budget,
                             key_share_pages: budget / 4,
                             gap,
                         };
                         let r = run_gets(&mut model, &keys, cfg, gets, 0x0006_0002);
-                        rph[2 * bi + gi] = r.steady_rph;
+                        rph[3 * bi + gi] = r.steady_rph;
                         if bi == 0 && gi == 0 {
                             pph = r.steady_pph;
                         }
@@ -773,7 +795,7 @@ fn v6(mib: u64, gets: u64) {
             for (o, s, gwr, scan, rph, pph) in cells {
                 println!(
                     "| {} | {:.0}% | {o} | {:.1} | **{:.3}x** | {:.3}x | {} | {:.3}x | {:.3} | {:.3} | \
-                     {:.3} | {:.3} | {:.3} | {:.3} | {:.2} |",
+                     {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} |",
                     mix.name(),
                     f * 100.0,
                     s.stored() as f64 / MIB as f64,
@@ -787,15 +809,21 @@ fn v6(mib: u64, gets: u64) {
                     rph[3],
                     rph[4],
                     rph[5],
+                    rph[6],
+                    rph[7],
+                    rph[8],
                     pph,
                 );
                 raw.push(format!(
                     "{{\"exp\":\"v6\",\"values\":\"{}\",\"old_share\":{f},\"c\":{c},\"o\":{o},\
                      \"entries\":{},\"useful\":{},\"key_pages\":{},\"group_pages\":{},\
                      \"groups_with_run\":{gwr},\"stored\":{},\"latest_scan_pages\":{scan},\
-                     \"reads_per_hit_5_g4\":{:.5},\"reads_per_hit_5_g0\":{:.5},\
-                     \"reads_per_hit_30_g4\":{:.5},\"reads_per_hit_30_g0\":{:.5},\
-                     \"reads_per_hit_60_g4\":{:.5},\"reads_per_hit_60_g0\":{:.5},\
+                     \"reads_per_hit_5_g4\":{:.5},\"reads_per_hit_5_g1\":{:.5},\
+                     \"reads_per_hit_5_alone\":{:.5},\
+                     \"reads_per_hit_30_g4\":{:.5},\"reads_per_hit_30_g1\":{:.5},\
+                     \"reads_per_hit_30_alone\":{:.5},\
+                     \"reads_per_hit_60_g4\":{:.5},\"reads_per_hit_60_g1\":{:.5},\
+                     \"reads_per_hit_60_alone\":{:.5},\
                      \"pages_per_hit_5_g4\":{pph:.5}}}",
                     mix.name(),
                     s.entries,
@@ -809,6 +837,9 @@ fn v6(mib: u64, gets: u64) {
                     rph[3],
                     rph[4],
                     rph[5],
+                    rph[6],
+                    rph[7],
+                    rph[8],
                 ));
             }
         }
@@ -835,8 +866,8 @@ fn tie(mib: u64, gets: u64) {
         "## Tie sweep: shape 3 by keys per entity, under each tie_min_fill setting\n\n\
          Space: {space_mib} MiB of keys + values per cell, useful bytes over stored bytes, and \
          entries per key page in brackets. Reads: {mib} MiB of keys + values, {gets} \
-         uniform gets per cell, steady half, gap {GAP_M3}; a setting that builds the same \
-         partition as one before it repeats its numbers.\n"
+         uniform gets per cell, steady half, at gaps g = {GAP_NVME} and {GAP_M3}; a setting that \
+         builds the same partition as one before it repeats its numbers.\n"
     );
     let mut raw = Vec::new();
     for (c, lens) in [(1024usize, [1100usize, 1536, 4500]), (0, [100, 1536, 4500])] {
@@ -878,20 +909,22 @@ fn tie(mib: u64, gets: u64) {
     }
 
     let budgets = [2u64, 5, 10];
-    let shares = [25u64, 50, 100];
+    let shares = [50u64, 100];
     for (c, len) in [(1024usize, 1536usize), (0, 100)] {
         println!(
             "### Reads per hit (steady), C = {c}, {len}-byte values\n\n\
-             Cells: budget / key share. Key pages as a share of the group pages. (C = 0 with \
-             1,536-byte values builds the same tables as C = 1,024.)\n"
+             Cells: gap / budget / key share. Key pages as a share of the group pages. (C = 0 \
+             with 1,536-byte values builds the same tables as C = 1,024.)\n"
         );
         print!("| keys per entity | tie | key pages | entries / key page |");
-        for b in budgets {
-            for sh in shares {
-                print!(" {b}% / {sh}% |");
+        for g in GAPS {
+            for b in budgets {
+                for sh in shares {
+                    print!(" g={g} {b}% / {sh}% |");
+                }
             }
         }
-        println!("\n|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        println!("\n|---:|---|---:|---:|{}", "---:|".repeat(12));
         let n = (mib * MIB).div_ceil((30 + len) as u64) as usize;
         let logical = (n * (30 + len)) as u64;
         for per in PERS {
@@ -907,16 +940,18 @@ fn tie(mib: u64, gets: u64) {
                     let mut model = ColdReadModel::new(&tb, EMPTY_CACHE)
                         .unwrap_or_else(|e| fail(&format!("model: {e}")));
                     let mut cells = Vec::new();
-                    for b in budgets {
-                        let budget = (logical * b / 100 / PAGE_SIZE as u64) as usize;
-                        for sh in shares {
-                            let cfg = CacheConfig {
-                                budget_pages: budget,
-                                key_share_pages: budget * sh as usize / 100,
-                                gap: GAP_M3,
-                            };
-                            let r = run_gets(&mut model, &keys, cfg, gets, 0x0007_0001 + b);
-                            cells.push(r.steady_rph);
+                    for g in GAPS {
+                        for b in budgets {
+                            let budget = (logical * b / 100 / PAGE_SIZE as u64) as usize;
+                            for sh in shares {
+                                let cfg = CacheConfig {
+                                    budget_pages: budget,
+                                    key_share_pages: budget * sh as usize / 100,
+                                    gap: model_gap(g),
+                                };
+                                let r = run_gets(&mut model, &keys, cfg, gets, 0x0007_0001 + b);
+                                cells.push(r.steady_rph);
+                            }
                         }
                     }
                     seen.push((part, cells.clone()));
@@ -928,18 +963,16 @@ fn tie(mib: u64, gets: u64) {
                     pct(s.key_pages as f64 / s.group_pages as f64),
                     s.entries as f64 / s.key_pages as f64
                 );
+                let per_gap = budgets.len() * shares.len();
                 for (i, x) in cells.iter().enumerate() {
-                    if i == 4 {
-                        print!(" **{x:.3}** |");
-                    } else {
-                        print!(" {x:.3} |");
-                    }
+                    print!(" {x:.3} |");
                     raw.push(format!(
                         "{{\"exp\":\"tie_reads\",\"c\":{c},\"value\":{len},\"per\":{per},\
-                         \"tie\":\"{}\",\"budget_pct\":{},\"key_share_pct\":{},\
+                         \"tie\":\"{}\",\"gap\":{},\"budget_pct\":{},\"key_share_pct\":{},\
                          \"key_pages\":{},\"group_pages\":{},\"reads_per_hit_steady\":{x:.5}}}",
                         tie_name(t),
-                        budgets[i / shares.len()],
+                        GAPS[i / per_gap],
+                        budgets[(i % per_gap) / shares.len()],
                         shares[i % shares.len()],
                         s.key_pages,
                         s.group_pages
@@ -1044,100 +1077,152 @@ fn k1(mib: u64) {
 fn k2(mib: u64, gets: u64) {
     let t0 = Instant::now();
     let budgets = [2u64, 5, 10];
-    let shares = [0u64, 25, 50, 100];
+    let shares = [0u64, 50, 100];
     println!(
         "## K2: key-only pages (C = 0), point reads\n\n\
-         {mib} MiB of keys + values per cell, tie rule at {}, gap {GAP_M3}. {gets} cold-start \
-         uniform gets per cell; steady half. Cells: reads per hit, then the share of gets \
-         whose key page was cached, at each budget (share of the logical bytes) and key \
-         share (share of the budget). \"Resident\": every key page preloaded into a budget of \
-         exactly the key pages (its size as a share of the logical bytes), all of it \
-         protected. \"Index\": fence plus a {FILTER_BITS_PER_KEY}-bit-per-key filter as a \
-         share of the logical bytes, held outside the budget (uncharged).\n",
+         {mib} MiB of keys + values per cell, tie rule at {}. {gets} cold-start uniform gets \
+         per cell; steady half; one row per device gap g (a cold key page brings a run of up \
+         to g + 1 pages in the same read). Cells: reads per hit, then the share of gets whose \
+         key page was cached, at each budget (share of the logical bytes) and key share \
+         (share of the budget). \"Inline\": the same keys and values built at C = 1,024 \
+         (values up to 1,024 B inline, so no runs) through the same model; from 1,100 B the \
+         C = 1,024 table is the C = 0 table. \"Resident\": every key page preloaded into a \
+         budget of exactly the key pages (its size as a share of the logical bytes), all of \
+         it protected; the gap does not matter there. \"Index\": fence plus a \
+         {FILTER_BITS_PER_KEY}-bit-per-key filter as a share of the logical bytes, held \
+         outside the budget (uncharged).\n",
         tie_name(TIE_REC)
     );
-    print!("| value B | key shape | key pages | index |");
+    print!("| value B | key shape | g | key pages | index |");
     for b in budgets {
         for sh in shares {
             print!(" {b}%/{sh}% |");
         }
     }
-    println!(" resident: budget | resident: reads/hit | resident: pages/hit |");
-    println!("|---:|---|---:|---:|{}---:|---:|---:|", "---:|".repeat(12));
+    println!(
+        " inline 2% | inline 5% | inline 10% | resident: budget | resident: reads/hit | \
+         resident: pages/hit |"
+    );
+    println!("|---:|---|---:|---:|---:|{}", "---:|".repeat(15));
     let mut raw = Vec::new();
     for len in K_LENS {
         for shape in K_SHAPES {
             let n = (mib * MIB).div_ceil((key_len(shape) + len) as u64) as usize;
             let keys = make_keys(shape, n, 0x000C_0000 + len as u64);
             let logical = (n * (key_len(shape) + len)) as u64;
+            let budget_of = |b: u64| (logical * b / 100 / PAGE_SIZE as u64) as usize;
+
+            // The inline baseline (L2): same keys and values at C = 1,024.
+            let mut inline = [f64::NAN; 3];
+            if len <= 1024 {
+                let (ti, si) = build_uniform_t(&keys, len, cut(1024, 0), TIE_REC);
+                if si.run_pages() != 0 {
+                    fail("K2: the inline baseline has runs");
+                }
+                let mut mi = ColdReadModel::new(&ti, EMPTY_CACHE)
+                    .unwrap_or_else(|e| fail(&format!("model: {e}")));
+                for (bi, b) in budgets.into_iter().enumerate() {
+                    let cfg = CacheConfig {
+                        budget_pages: budget_of(b),
+                        key_share_pages: 0,
+                        gap: model_gap(GAP_M3),
+                    };
+                    let r = run_gets(&mut mi, &keys, cfg, gets, 0x000C_0001 + b);
+                    inline[bi] = r.steady_rph;
+                    raw.push(format!(
+                        "{{\"exp\":\"k2_inline\",\"value\":{len},\"shape\":\"{}\",\
+                         \"entries\":{n},\"logical\":{logical},\"budget_pct\":{b},\
+                         \"key_pages\":{},\"reads_per_hit_steady\":{:.5},\
+                         \"pages_per_hit_steady\":{:.5}}}",
+                        shape.name(),
+                        si.key_pages,
+                        r.steady_rph,
+                        r.steady_pph
+                    ));
+                }
+            }
+
             let (t, s) = build_uniform_t(&keys, len, cut(0, 0), TIE_REC);
             spot_check(&t, &keys, len, 500, 0xC0FFEE + len as u64);
             let index = index_bytes(&t, s.entries);
             let mut model = ColdReadModel::new(&t, EMPTY_CACHE)
                 .unwrap_or_else(|e| fail(&format!("model: {e}")));
-            print!(
-                "| {len} | {}{} | {} | {} |",
-                shape.name(),
-                per_entity(shape, n),
-                s.key_pages,
-                pct(index as f64 / logical as f64)
-            );
-            for b in budgets {
-                let budget = (logical * b / 100 / PAGE_SIZE as u64) as usize;
-                for sh in shares {
-                    let cfg = CacheConfig {
-                        budget_pages: budget,
-                        key_share_pages: budget * sh as usize / 100,
-                        gap: GAP_M3,
-                    };
-                    let r = run_gets(&mut model, &keys, cfg, gets, 0x000C_0001 + b);
-                    if sh == 50 && b == 5 {
-                        print!(" **{:.3}** {} |", r.steady_rph, pct(r.steady_key_hits));
-                    } else {
-                        print!(" {:.3} {} |", r.steady_rph, pct(r.steady_key_hits));
-                    }
-                    raw.push(format!(
-                        "{{\"exp\":\"k2\",\"value\":{len},\"shape\":\"{}\",\"entries\":{n},\
-                         \"logical\":{logical},\"budget_pct\":{b},\"budget_pages\":{budget},\
-                         \"key_share_pct\":{sh},\"key_pages\":{},\"group_pages\":{},\
-                         \"index_bytes\":{index},\"reads_per_hit_steady\":{:.5},\
-                         \"pages_per_hit_steady\":{:.5},\"key_page_hit_steady\":{:.5}}}",
-                        shape.name(),
-                        s.key_pages,
-                        s.group_pages,
-                        r.steady_rph,
-                        r.steady_pph,
-                        r.steady_key_hits
-                    ));
-                }
-            }
+
+            // Key pages resident (any gap).
             let kp = s.key_pages as usize;
             let cfg = CacheConfig {
                 budget_pages: kp,
                 key_share_pages: kp,
-                gap: GAP_M3,
+                gap: model_gap(GAP_NVME),
             };
             model
                 .reset(cfg)
                 .unwrap_or_else(|e| fail(&format!("model reset: {e}")));
             model.preload_key_pages();
-            let r = run_gets_warm(&mut model, &keys, gets, 0x000C_0009);
+            let res = run_gets_warm(&mut model, &keys, gets, 0x000C_0009);
             let need = (s.key_pages * PAGE_SIZE as u64) as f64 / logical as f64;
-            println!(
-                " {} | {:.3} | {:.2} |",
-                pct(need),
-                r.steady_rph,
-                r.steady_pph
-            );
             raw.push(format!(
                 "{{\"exp\":\"k2_resident\",\"value\":{len},\"shape\":\"{}\",\"entries\":{n},\
                  \"logical\":{logical},\"budget_pages\":{kp},\"reads_per_hit_steady\":{:.5},\
                  \"pages_per_hit_steady\":{:.5},\"key_page_hit_steady\":{:.5}}}",
                 shape.name(),
-                r.steady_rph,
-                r.steady_pph,
-                r.steady_key_hits
+                res.steady_rph,
+                res.steady_pph,
+                res.steady_key_hits
             ));
+
+            for g in GAPS {
+                print!(
+                    "| {len} | {}{} | {g} | {} | {} |",
+                    shape.name(),
+                    per_entity(shape, n),
+                    s.key_pages,
+                    pct(index as f64 / logical as f64)
+                );
+                for b in budgets {
+                    let budget = budget_of(b);
+                    for sh in shares {
+                        let cfg = CacheConfig {
+                            budget_pages: budget,
+                            key_share_pages: budget * sh as usize / 100,
+                            gap: model_gap(g),
+                        };
+                        let r = run_gets(&mut model, &keys, cfg, gets, 0x000C_0001 + b);
+                        if sh == 100 && b == 5 {
+                            print!(" **{:.3}** {} |", r.steady_rph, pct(r.steady_key_hits));
+                        } else {
+                            print!(" {:.3} {} |", r.steady_rph, pct(r.steady_key_hits));
+                        }
+                        raw.push(format!(
+                            "{{\"exp\":\"k2\",\"value\":{len},\"shape\":\"{}\",\"entries\":{n},\
+                             \"logical\":{logical},\"gap\":{g},\"budget_pct\":{b},\
+                             \"budget_pages\":{budget},\"key_share_pct\":{sh},\"key_pages\":{},\
+                             \"group_pages\":{},\"index_bytes\":{index},\
+                             \"reads_per_hit_steady\":{:.5},\"pages_per_hit_steady\":{:.5},\
+                             \"key_page_hit_steady\":{:.5}}}",
+                            shape.name(),
+                            s.key_pages,
+                            s.group_pages,
+                            r.steady_rph,
+                            r.steady_pph,
+                            r.steady_key_hits
+                        ));
+                    }
+                }
+                for x in inline {
+                    if x.is_nan() {
+                        print!(" same |");
+                    } else {
+                        print!(" {x:.3} |");
+                    }
+                }
+                println!(
+                    " {} | {:.3} | {:.2} |",
+                    pct(need),
+                    res.steady_rph,
+                    res.steady_pph
+                );
+            }
         }
     }
     println!("\nK2 wall time {:.1} s\n", t0.elapsed().as_secs_f64());
@@ -1345,21 +1430,49 @@ fn push_range(want: &mut Vec<(u32, FrameClass)>, first: u32, last: u32, class: F
 
 /// The scan simulation's caches and costs.
 struct ScanSim {
-    /// Selective fetch, adjacent ranges only (`g` = 0).
-    sel: PageCache,
-    /// Selective fetch at `g` = `GAP_M3`.
-    sel_gap: PageCache,
-    whole: PageCache,
-    gb1: PageCache,
-    /// Selective, selective at `g` = 4, whole groups, GB1.
-    cost: [ScanCost; 4],
+    /// One cache per layout of [`LAYOUTS`].
+    caches: Vec<PageCache>,
+    cost: [ScanCost; LAYOUTS.len()],
+}
+
+/// How a scan reads one layout.
+#[derive(Debug, Clone, Copy)]
+enum ScanLayout {
+    /// `C` = 0, selective fetch at device gap `g`.
+    Selective(u32),
+    /// `C` = 0, every page of the spanned groups, at device gap `g`.
+    Whole(u32),
+    /// The `GB1`-style layout at device gap `g`.
+    Gb1(u32),
+}
+
+/// K3's layouts: selective fetch coalescing adjacent ranges only (`g` = 0),
+/// then each layout at server NVMe's and the M3's gap.
+const LAYOUTS: [ScanLayout; 7] = [
+    ScanLayout::Selective(0),
+    ScanLayout::Selective(GAP_NVME),
+    ScanLayout::Selective(GAP_M3),
+    ScanLayout::Whole(GAP_NVME),
+    ScanLayout::Whole(GAP_M3),
+    ScanLayout::Gb1(GAP_NVME),
+    ScanLayout::Gb1(GAP_M3),
+];
+
+fn layout_name(l: ScanLayout) -> String {
+    match l {
+        ScanLayout::Selective(0) => "sel_adj".to_string(),
+        ScanLayout::Selective(g) => format!("sel_g{g}"),
+        ScanLayout::Whole(g) => format!("whole_g{g}"),
+        ScanLayout::Gb1(g) => format!("gb1_g{g}"),
+    }
 }
 
 /// Selective fetch over groups `g0..=g1` at coalescing gap `gap`.
 ///
 /// 1. The key pages: each cold one is read; a group whose run is at most
-///    `gap` pages is read whole with it (the gap rule of gets). Cold key pages
-///    coalesce under `gap` like any pages.
+///    `gap + 1` pages is read whole with it (the gap rule of gets: at most
+///    `gap` pages lie between the key page and any page of its run). Cold
+///    key pages coalesce under `gap` like any pages.
 /// 2. The values: the pages of the qualified visible entries (`fetched`,
 ///    ascending) not already read whole in step 1, coalesced under `gap`.
 ///
@@ -1378,7 +1491,7 @@ fn selective(
         let (kp, run) = st.groups[g as usize];
         if cache.contains(kp) {
             want.push((kp, FrameClass::Key));
-        } else if run <= gap {
+        } else if run <= gap + 1 {
             whole.push(g);
             want.push((kp, FrameClass::Key));
             for j in 0..run {
@@ -1432,52 +1545,51 @@ fn scan_once(
     }
     let groups = (st.group[first_entry], st.group[last_entry]);
 
-    selective(st, &mut sim.sel, &mut sim.cost[0], groups, &fetched, 0);
-    selective(
-        st,
-        &mut sim.sel_gap,
-        &mut sim.cost[1],
-        groups,
-        &fetched,
-        GAP_M3,
-    );
-
-    // Whole groups: every page of the touched groups, which are adjacent.
-    let mut want = Vec::new();
-    for g in groups.0..=groups.1 {
-        let (kp, run) = st.groups[g as usize];
-        want.push((kp, FrameClass::Key));
-        for j in 0..run {
-            want.push((kp + 1 + j, FrameClass::Run));
+    for (i, &layout) in LAYOUTS.iter().enumerate() {
+        let (cache, cost) = (&mut sim.caches[i], &mut sim.cost[i]);
+        match layout {
+            ScanLayout::Selective(g) => selective(st, cache, cost, groups, &fetched, g),
+            ScanLayout::Whole(g) => {
+                // Every page of the touched groups, which are adjacent.
+                let mut want = Vec::new();
+                for grp in groups.0..=groups.1 {
+                    let (kp, run) = st.groups[grp as usize];
+                    want.push((kp, FrameClass::Key));
+                    for j in 0..run {
+                        want.push((kp + 1 + j, FrameClass::Run));
+                    }
+                }
+                fetch(cache, &want, g, false, cost);
+            }
+            ScanLayout::Gb1(g) => {
+                // The data pages walked, then the overflow extents of the
+                // fetched values (`Bypass`: never cached, design 03 §2.4).
+                let mut want = Vec::new();
+                for p in st.dpage[first_entry]..=st.dpage[last_entry] {
+                    want.push((p, FrameClass::Data));
+                }
+                fetch(cache, &want, g, false, cost);
+                want.clear();
+                for &e in &fetched {
+                    if st.opages[e] > 0 {
+                        push_range(
+                            &mut want,
+                            st.ofirst[e],
+                            st.ofirst[e] + st.opages[e] - 1,
+                            FrameClass::Run,
+                        );
+                    }
+                }
+                fetch(cache, &want, g, true, cost);
+            }
         }
     }
-    fetch(&mut sim.whole, &want, GAP_M3, false, &mut sim.cost[2]);
-
-    // GB1: the data pages walked, then the overflow extents of the fetched
-    // values (`Bypass`: never cached, design 03 §2.4).
-    want.clear();
-    for p in st.dpage[first_entry]..=st.dpage[last_entry] {
-        want.push((p, FrameClass::Data));
-    }
-    fetch(&mut sim.gb1, &want, GAP_M3, false, &mut sim.cost[3]);
-    want.clear();
-    for &e in &fetched {
-        if st.opages[e] > 0 {
-            push_range(
-                &mut want,
-                st.ofirst[e],
-                st.ofirst[e] + st.opages[e] - 1,
-                FrameClass::Run,
-            );
-        }
-    }
-    fetch(&mut sim.gb1, &want, GAP_M3, true, &mut sim.cost[3]);
 }
 
 fn k3(mib: u64) {
     let t0 = Instant::now();
     let f = 0.30f64;
-    let share = 50u64;
+    let share = 100u64;
     println!(
         "## K3: key-only pages (C = 0), scans with selective fetch\n\n\
          {mib} MiB of keys + values per cell; old versions are {:.0}% of the entries (as V6), \
@@ -1487,18 +1599,21 @@ fn k3(mib: u64) {
          pages for selective fetch (key page, then the coalesced value pages), whole groups \
          (key page and whole run, adjacent groups in one read), and the GB1-style layout (data \
          pages, then overflow extents, which are never cached). Selective fetch reads the \
-         cold key pages first, then the value pages; \"selective\" coalesces adjacent pages \
-         only, \"selective g=4\" reads through gaps of up to {GAP_M3} pages and reads a group \
-         whose run is at most {GAP_M3} pages whole with its key page. Whole groups and GB1 also \
-         read through gaps of up to {GAP_M3} pages. Key share {share}% for the C = 0 \
-         layouts; budget as a share of the logical bytes of all versions.\n",
+         cold key pages first, then the value pages; \"sel adj\" coalesces adjacent pages \
+         only (g = 0); the others read through gaps of up to g pages (g = {GAP_NVME}, server \
+         NVMe; g = {GAP_M3}, the M3), and selective fetch reads a group whose run is at most \
+         g + 1 pages whole with its key page. Key share {share}% for the C = 0 layouts; budget \
+         as a share of the logical bytes of all versions. Cells: reads / pages per scan.\n",
         f * 100.0
     );
+    print!("| value B | key shape | N | snapshot | budget | qualify |");
+    for l in LAYOUTS {
+        print!(" {} |", layout_name(l));
+    }
     println!(
-        "| value B | key shape | N | snapshot | budget | qualify | selective reads | pages | \
-         selective g=4 reads | pages | whole-group reads | pages | GB1 reads | pages |"
+        "\n|---:|---|---:|---|---:|---:|{}",
+        "---:|".repeat(LAYOUTS.len())
     );
-    println!("|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     let mut raw = Vec::new();
     for len in K_LENS {
         for shape in K_SHAPES {
@@ -1528,14 +1643,17 @@ fn k3(mib: u64) {
                                         .is_multiple_of(5)
                             };
                             let mut sim = ScanSim {
-                                sel: PageCache::new(budget, budget * share as usize / 100),
-                                sel_gap: PageCache::new(budget, budget * share as usize / 100),
-                                whole: PageCache::new(budget, budget * share as usize / 100),
-                                gb1: PageCache::new(budget, 0),
-                                cost: [ScanCost::default(); 4],
+                                caches: LAYOUTS
+                                    .iter()
+                                    .map(|l| match l {
+                                        ScanLayout::Gb1(_) => PageCache::new(budget, 0),
+                                        _ => PageCache::new(budget, budget * share as usize / 100),
+                                    })
+                                    .collect(),
+                                cost: [ScanCost::default(); LAYOUTS.len()],
                             };
                             let mut rng = SimRng::new(0x000D_0002 + n as u64 + budget_pct);
-                            let mut steady = [ScanCost::default(); 4];
+                            let mut steady = [ScanCost::default(); LAYOUTS.len()];
                             for i in 0..scans {
                                 let start = rng.below(nkeys as u64) as usize;
                                 if i == scans / 2 {
@@ -1550,25 +1668,26 @@ fn k3(mib: u64) {
                                     (sim.cost[i].pages - steady[i].pages) as f64 / m,
                                 )
                             };
-                            let (sr, sp) = per(0);
-                            let (hr, hp) = per(1);
-                            let (wr, wp) = per(2);
-                            let (gr, gp) = per(3);
-                            println!(
-                                "| {len} | {}{} | {n} | {snap_name} | {budget_pct}% | {q}% | \
-                                 **{sr:.2}** | **{sp:.1}** | {hr:.2} | {hp:.1} | {wr:.2} | \
-                                 {wp:.1} | {gr:.2} | {gp:.1} |",
+                            print!(
+                                "| {len} | {}{} | {n} | {snap_name} | {budget_pct}% | {q}% |",
                                 shape.name(),
                                 per_entity(shape, nkeys),
                             );
+                            let mut fields = String::new();
+                            for (i, &l) in LAYOUTS.iter().enumerate() {
+                                let (r, pg) = per(i);
+                                print!(" {r:.2} / {pg:.1} |");
+                                let name = layout_name(l);
+                                fields.push_str(&format!(
+                                    ",\"{name}_reads\":{r:.4},\"{name}_pages\":{pg:.3}"
+                                ));
+                            }
+                            println!();
                             raw.push(format!(
                                 "{{\"exp\":\"k3\",\"value\":{len},\"shape\":\"{}\",\"keys\":{nkeys},\
                                  \"entries\":{},\"n\":{n},\"snapshot\":\"{snap_name}\",\
-                                 \"budget_pct\":{budget_pct},\"qualify_pct\":{q},\"scans\":{scans},\
-                                 \"sel_reads\":{sr:.4},\"sel_pages\":{sp:.3},\
-                                 \"selgap_reads\":{hr:.4},\"selgap_pages\":{hp:.3},\
-                                 \"whole_reads\":{wr:.4},\"whole_pages\":{wp:.3},\
-                                 \"gb1_reads\":{gr:.4},\"gb1_pages\":{gp:.3}}}",
+                                 \"budget_pct\":{budget_pct},\"qualify_pct\":{q},\"scans\":{scans}\
+                                 {fields}}}",
                                 shape.name(),
                                 st.seq.len(),
                             ));

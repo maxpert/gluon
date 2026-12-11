@@ -8,7 +8,8 @@
 //! - A `get` reads at the latest sequence number.
 //! - **Key page.** Cached: no read. Cold: one read. When the key page is
 //!   cold and its `run_pages ≤ gap`, that one read covers the whole group,
-//!   and every page of it is admitted.
+//!   and every page of it is admitted. For design 03 §4.5's device gap `g`,
+//!   `gap` is `g + 1` ([`CacheConfig::for_device_gap`]).
 //! - A key's versions that continue (`CONT_NEXT`) take the next key page,
 //!   at `p + 1 + run_pages`, by the same rule.
 //! - **Run value.** The pages of the value's interval in the run, from
@@ -56,9 +57,27 @@ pub struct CacheConfig {
     pub budget_pages: usize,
     /// Protected share for `Key` frames (`key_page_share`, §2.4), in frames.
     pub key_share_pages: usize,
-    /// The coalescing gap `g` (design 03 §4.5): a cold key page whose group
-    /// has at most `gap` run pages is read with its whole group.
+    /// The most run pages a cold key page brings in the same read: a cold
+    /// key page whose group has at most `gap` run pages is read with its
+    /// whole group. Under design 03 §4.5's coalescing gap `g` (the pages
+    /// strictly between two reads), that is `g + 1`: build it with
+    /// [`CacheConfig::for_device_gap`]. (The field keeps the meaning the
+    /// slice's red tests give it.)
     pub gap: u32,
+}
+
+impl CacheConfig {
+    /// A configuration for design 03 §4.5's device gap `g`: the pages
+    /// strictly between two ranges that one read still covers. A run of up
+    /// to `g + 1` pages leaves at most `g` pages between the key page and
+    /// any page of it, so `gap` is `g + 1`.
+    pub fn for_device_gap(budget_pages: usize, key_share_pages: usize, g: u32) -> CacheConfig {
+        CacheConfig {
+            budget_pages,
+            key_share_pages,
+            gap: g + 1,
+        }
+    }
 }
 
 /// The cost of one `get`.

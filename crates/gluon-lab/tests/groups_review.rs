@@ -10,6 +10,9 @@
 //!   check the report lists as beyond the spec has a case only it rejects.
 //! - **`tie_min_fill`** (finding 1): `Always` is the default and the spec's
 //!   rule; the other settings follow a greedy oracle written here.
+//! - **Round 2.** `AtLeast(p)` closes pages, each fill clause deciding a
+//!   close on its own (M1); the model reads a run of `g + 1` pages with its
+//!   key page at device gap `g` (M2).
 
 mod groups_util;
 
@@ -713,4 +716,164 @@ fn check_large_segment_padding_is_zero_even_with_matching_hashes() {
         is_corruption(&got),
         "fixed case \"segment padding byte set, hashes recomputed\": want Corruption, got {got:?}"
     );
+}
+
+// ───────────────────────────── round 2, M1: the gated tie rule closes pages ─────────────────────────────
+
+/// Which of `AtLeast(p)`'s fill clauses held, `[payload, run, n]`, at each
+/// close that the gated tie rule alone made (no hard rule would have closed).
+fn gated_closes(m: &Model, c: usize, o: usize, p: u8) -> Vec<[bool; 3]> {
+    let es = oracle_entries(m, c, o);
+    let p = usize::from(p);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for i in 1..es.len() {
+        let open = &es[start..i];
+        let mut with = open.to_vec();
+        with.push(es[i].clone());
+        let l = layout(&with);
+        let hard = l.end > PAYLOAD_END || with.len() > 256 || l.run_len > MAX_RUN_BYTES;
+        let old_cp = common_prefix(&open[0].key, &open[open.len() - 1].key);
+        let new_cp = common_prefix(&open[0].key, &es[i].key).min(old_cp);
+        let mut close = hard;
+        if !hard && open.len() >= 16 && old_cp - new_cp > 4 {
+            let lo = layout(open);
+            let clauses = [
+                100 * lo.end >= p * PAYLOAD_END,
+                100 * lo.run_len >= p * MAX_RUN_BYTES,
+                100 * open.len() >= p * 256,
+            ];
+            if clauses.iter().any(|&x| x) {
+                out.push(clauses);
+                close = true;
+            }
+        }
+        if close {
+            start = i;
+        }
+    }
+    out
+}
+
+/// Builds `m` under `AtLeast(p)`; checks the partition against the oracle,
+/// that it differs from `Off` and from `Always`, that the table reads back,
+/// and that some gated close was made by clause `only` alone (0 payload,
+/// 1 run, 2 n).
+#[track_caller]
+fn expect_gated_close(m: &Model, c: usize, p: u8, only: usize, ctx: &str) {
+    let closes = gated_closes(m, c, 0, p);
+    let mut want = [false; 3];
+    want[only] = true;
+    assert!(
+        closes.contains(&want),
+        "{ctx}: test bug: no close by clause {only} alone; closes {closes:?}"
+    );
+    let t = TieMinFill::AtLeast(p);
+    let tb = build_tie(m, c, 0, t);
+    let got: Vec<usize> = key_page_numbers(&tb)
+        .iter()
+        .map(|&q| hdr(tb.pages[q as usize].bytes()).n)
+        .collect();
+    assert_eq!(got, oracle_partition(m, c, 0, t), "{ctx}: partition");
+    let off: Vec<usize> = {
+        let tb = build_tie(m, c, 0, TieMinFill::Off);
+        key_page_numbers(&tb)
+            .iter()
+            .map(|&q| hdr(tb.pages[q as usize].bytes()).n)
+            .collect()
+    };
+    assert_ne!(
+        got, off,
+        "{ctx}: the gated rule must close a page Off does not"
+    );
+    let r = Reader::open(&tb.pages, tb.meta).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+    let all = r.scan().unwrap_or_else(|e| panic!("{ctx}: scan: {e}"));
+    assert_eq!(all.len(), m.len(), "{ctx}: entries");
+}
+
+#[test]
+fn tie_min_fill_run_clause_closes_at_75() {
+    // 4,500 B run values: 44 entries fill 75% of the run cap, while the
+    // payload and n stay far below 75%.
+    let m = entity_model(150, 6, 4500);
+    expect_gated_close(&m, 1024, 75, 1, "150/entity 4,500 B C=1,024 AtLeast(75)");
+}
+
+#[test]
+fn tie_min_fill_payload_clause_closes_at_50() {
+    // 30 B inline values: the payload passes 50% long before n reaches 128.
+    let m = entity_model(200, 6, 30);
+    expect_gated_close(&m, 1024, 50, 0, "200/entity 30 B C=1,024 AtLeast(50)");
+}
+
+#[test]
+fn tie_min_fill_n_clause_closes_at_50() {
+    // Empty values and keys sharing all but their last bytes: a few payload
+    // bytes per entry, so a page of one 140-key entity is 55% full by n
+    // with its payload under 50% (the helper checks that only n decided).
+    let m = entity_model(140, 6, 0);
+    expect_gated_close(&m, 1024, 50, 2, "140/entity 0 B C=1,024 AtLeast(50)");
+}
+
+#[test]
+fn tie_min_fill_run_clause_closes_at_50_with_key_only_pages() {
+    // C = 0, 4,500 B: a 40-key entity fills 69% of the run cap, with n at
+    // 16% and a key page that holds keys only.
+    let m = entity_model(40, 6, 4500);
+    expect_gated_close(&m, 0, 50, 1, "40/entity 4,500 B C=0 AtLeast(50)");
+}
+
+// ───────────────────────────── round 2, M2: the device gap ─────────────────────────────
+
+/// Design 03 §4.5's gap `g` counts the pages strictly between two reads, so
+/// a cold key page and a run of `g + 1` pages are one read; a run of
+/// `g + 2` pages is not. `CacheConfig::for_device_gap` maps `g` onto the
+/// model's whole-group limit.
+#[test]
+fn model_gap_reads_a_run_of_g_plus_one_whole() {
+    for g in [0u32, 1, 4] {
+        for run in [g + 1, g + 2] {
+            // Four keys whose run values fill exactly `run` pages.
+            let total = run as usize * PAGE_SIZE;
+            let mut rng = SimRng::new(0x5EED + u64::from(run));
+            let mut m = Model::default();
+            for i in 0..4u64 {
+                let len = total / 4 - usize::from(i == 3) * 8;
+                m.put(
+                    format!("k{i}").as_bytes(),
+                    1 + i,
+                    Kind::Value,
+                    &value_bytes(&mut rng, len),
+                );
+            }
+            let ctx = format!("g = {g}, run = {run}");
+            let t = build(&m, 0, 0, &ctx);
+            assert_eq!(
+                hdr(t.pages[0].bytes()).run_pages,
+                run as usize,
+                "{ctx}: run_pages"
+            );
+            let cfg = CacheConfig::for_device_gap(64, 64, g);
+            let mut model = ColdReadModel::new(&t, cfg).expect("model");
+            let got = model.get(b"k3").expect("get");
+            let want = if run <= g + 1 {
+                GetCost {
+                    found: true,
+                    reads: 1,
+                    pages: 1 + run,
+                }
+            } else {
+                // Key page, then the last value's pages.
+                let start = 3 * (total / 4);
+                let end = start + total / 4 - 8;
+                let span = end.div_ceil(PAGE_SIZE) - start / PAGE_SIZE;
+                GetCost {
+                    found: true,
+                    reads: 2,
+                    pages: 1 + span as u32,
+                }
+            };
+            assert_eq!(got, want, "{ctx}: cold get of the last value");
+        }
+    }
 }
