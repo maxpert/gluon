@@ -10,7 +10,9 @@
 //!   block's byte length as the caller passes it. The total charge never
 //!   exceeds the capacity, except transiently by one entry per shard on
 //!   insert. Capacity 0 caches nothing.
-//! - **Shards.** [`shard_count`] of the core count unless given; a lookup
+//! - **Shards.** [`shard_count`] of the core count and the capacity unless
+//!   given (maintainer ruling: RocksDB's rule, so small caches still
+//!   cache); a lookup
 //!   on one shard does not block lookups on other shards.
 //!
 //! RED STUB (slice 012 red commit): every body is `todo!()`. The interface
@@ -24,10 +26,11 @@ use std::sync::Arc;
 /// states the value and how it was derived (slice 012, requirement 1).
 pub const ENTRY_OVERHEAD: u64 = 0;
 
-/// Shard count for `cores` cores: the next power of two at or above
-/// `4 * cores`, capped at 64.
-pub fn shard_count(cores: usize) -> usize {
-    let _ = cores;
+/// Shard count for `cores` cores and `capacity` bytes: the smaller of the
+/// next power of two at or above `4 * cores` (capped at 64) and the largest
+/// power of two at or below `capacity / 512 KiB`; at least 1.
+pub fn shard_count(cores: usize, capacity: u64) -> usize {
+    let _ = (cores, capacity);
     todo!("slice 012: shard_count")
 }
 
@@ -44,7 +47,7 @@ impl<V> fmt::Debug for BlockCache<V> {
 
 impl<V: Send + Sync> BlockCache<V> {
     /// A cache of `capacity` bytes, with [`shard_count`] of the machine's
-    /// available parallelism as its shard count.
+    /// available parallelism and `capacity` as its shard count.
     pub fn new(capacity: u64) -> Self {
         let _ = capacity;
         todo!("slice 012: BlockCache::new")

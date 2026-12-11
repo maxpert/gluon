@@ -4,9 +4,8 @@
 //! - Results are identical with `block_cache_bytes` 0, 8 KiB and 64 MiB on
 //!   a differential workload with flushes and compactions, and match a
 //!   `BTreeMap` model. Seeds: `GLUON_CACHE_SEEDS` (default 8),
-//!   `GLUON_CACHE_SEED=n` replays one. 256 KiB is added: split evenly over
-//!   64 shards, 8 KiB is 128 B a shard, less than one 256 B block, so it
-//!   may cache nothing; 256 KiB caches and evicts on any shard count.
+//!   `GLUON_CACHE_SEED=n` replays one. 256 KiB is added as a size that
+//!   holds many 256 B blocks and still evicts.
 //! - A second `get` of the same key makes no `Fs` read; with
 //!   `block_cache_bytes = 0` every `get` of a table key reads.
 //! - Stale keys: after compaction deletes tables, reads stay correct.
@@ -21,10 +20,11 @@
 //!
 //! - **Bound.** With no read in flight, `cache_usage() <= block_cache_bytes`
 //!   (the excess of one entry per shard is transient, during an insert).
-//! - **Fill.** "Scans and compaction reads do not fill the cache": after
-//!   flushes, compactions and scans but no point read, `cache_usage()` is
-//!   0. Index and filter blocks stay outside the cache, so flushing and
-//!   opening tables charge nothing either.
+//! - **Fill** (maintainer ruling). Point reads and user scans fill the
+//!   cache; flush and compaction reads do not: after flushes and
+//!   compactions but no read, `cache_usage()` is 0. Index and filter blocks
+//!   stay outside the cache, so flushing and opening tables charge nothing
+//!   either.
 //! - **Probe.** The table iterator probes the cache (requirement 4), so a
 //!   scan over blocks that point reads cached makes no `Fs` read.
 
@@ -385,20 +385,53 @@ fn flush_and_compaction_do_not_fill_the_cache() {
     assert!(s.db.cache_usage() > 0, "point reads filled nothing");
 }
 
-/// "Scans ... do not fill the cache."
+/// User scans fill the cache (maintainer ruling, RocksDB parity:
+/// `ReadOptions::fill_cache` defaults to true for iterators too): a second
+/// scan over the same range reads nothing. The store has an L1 and an L0
+/// table, so both the level and the L0 iterators are covered. A full scan
+/// and a bounded scan with a limit each run on a fresh store.
 #[test]
-fn scans_do_not_fill_the_cache() {
-    let sim = SimFs::new();
-    let s = Store::open(&sim, roomy(64 * MIB)).unwrap();
-    for i in 0..2000 {
-        s.db.put(&key(i), &[b'x'; 40]).unwrap();
+fn user_scans_fill_the_cache() {
+    type Range = (&'static [u8], Option<Vec<u8>>, usize);
+    let ranges: [Range; 2] = [(b"", None, usize::MAX), (b"key000500", Some(key(900)), 100)];
+    for (start, end, limit) in ranges {
+        let ctx = format!("scan from {} limit {limit}", show(start));
+        let sim = SimFs::new();
+        let s = Store::open(&sim, roomy(64 * MIB)).unwrap();
+        let mut m = Model::new();
+        for i in 0..2000 {
+            let v = vec![b'x'; 40];
+            s.db.put(&key(i), &v).unwrap();
+            m.insert(key(i), v);
+        }
+        s.db.flush().unwrap();
+        s.db.compact().unwrap();
+        for i in (0..2000).step_by(3) {
+            let v = format!("new-{i}").into_bytes();
+            s.db.put(&key(i), &v).unwrap();
+            m.insert(key(i), v);
+        }
+        s.db.flush().unwrap();
+        assert_eq!(s.db.cache_usage(), 0, "{ctx}: filled before the scan");
+
+        let want: Vec<(Vec<u8>, Vec<u8>)> = m
+            .range(start.to_vec()..)
+            .take_while(|(k, _)| end.as_ref().is_none_or(|e| *k < e))
+            .take(limit)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert!(!want.is_empty());
+        let (cold, got) = s.counted(|db| db.scan(start, end.as_deref(), limit).unwrap());
+        assert!(got == want, "{ctx}: first scan differs from the model");
+        assert!(cold > 0, "{ctx}: a cold scan read nothing");
+        assert!(s.db.cache_usage() > 0, "{ctx}: a user scan filled nothing");
+        let (warm, got) = s.counted(|db| db.scan(start, end.as_deref(), limit).unwrap());
+        assert!(got == want, "{ctx}: second scan differs from the model");
+        assert_eq!(
+            warm, 0,
+            "{ctx}: the second scan over the same range read the Fs"
+        );
     }
-    s.db.flush().unwrap();
-    let all = s.db.scan(b"", None, usize::MAX).unwrap();
-    assert_eq!(all.len(), 2000);
-    let some = s.db.scan(&key(500), Some(&key(900)), 100).unwrap();
-    assert_eq!(some.len(), 100);
-    assert_eq!(s.db.cache_usage(), 0, "a scan filled the cache");
 }
 
 /// Requirement 4: the table iterator probes the cache. Once point reads
@@ -464,8 +497,8 @@ fn usage_charges_the_block_bytes() {
 /// `cache_usage()` never exceeds the capacity across point reads of a store
 /// several times larger than the cache, and the cache holds something.
 ///
-/// 1 MiB, so that even split over the most shards allowed (64), each shard
-/// holds a few 4 KiB blocks.
+/// 1 MiB (two shards by `shard_count`), so the cache holds many 4 KiB
+/// blocks and evicts.
 #[test]
 fn usage_stays_within_capacity() {
     const CAP: u64 = MIB;
@@ -587,7 +620,7 @@ fn corrupt_block_is_an_error_and_not_cached() {
 }
 
 // ---------------------------------------------------------------------------
-// Differential: cache sizes 0, 8 KiB and 64 MiB
+// Differential: cache sizes 0, 8 KiB, 256 KiB and 64 MiB
 
 /// One seeded workload; returns the transcript of every read's result.
 fn run_workload(seed: u64, cache: u64) -> Vec<String> {

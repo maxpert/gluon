@@ -5,7 +5,7 @@
 //! - `BlockCache::<V>::new(capacity)` and `with_shards(capacity, shards)`;
 //! - `get(file, offset) -> Option<Arc<V>>`;
 //! - `insert(file, offset, Arc<V>, len)` charging `len + ENTRY_OVERHEAD`;
-//! - `usage()`, `capacity()`, `shards()`, and `shard_count(cores)`.
+//! - `usage()`, `capacity()`, `shards()`, and `shard_count(cores, capacity)`.
 //!
 //! Readings of the slice these tests rely on:
 //!
@@ -403,9 +403,16 @@ fn hit_working_set_is_kept_over_cold_blocks() {
 // ---------------------------------------------------------------------------
 // Shards
 
-/// Requirement 2: the next power of two at or above 4 × cores, capped at 64.
+/// Requirement 2 with the maintainer's ruling (RocksDB's rule): the
+/// smaller of the next power of two at or above 4 × cores (capped at 64)
+/// and the largest power of two at or below `capacity / 512 KiB`, at least
+/// 1. So 8 MiB on 12 cores is 16 shards, and 256 KiB is one.
 #[test]
-fn shard_count_is_next_power_of_two_of_four_per_core_capped_at_64() {
+fn shard_count_follows_cores_and_capacity() {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    // The core limit alone: 1 GiB allows 2048 shards, so it never binds.
     for (cores, want) in [
         (1usize, 4usize),
         (2, 8),
@@ -414,19 +421,46 @@ fn shard_count_is_next_power_of_two_of_four_per_core_capped_at_64() {
         (5, 32),
         (8, 32),
         (9, 64),
+        (12, 64),
         (16, 64),
         (17, 64),
+        (64, 64),
         (1000, 64),
     ] {
-        assert_eq!(shard_count(cores), want, "shard_count({cores})");
+        assert_eq!(shard_count(cores, GIB), want, "shard_count({cores}, 1 GiB)");
     }
-    let c = Cache::new(1 << 20);
-    let s = c.shards();
-    assert!(
-        s.is_power_of_two() && (4..=64).contains(&s),
-        "default shard count {s}"
-    );
-    assert_eq!(c.capacity(), 1 << 20);
+    // The capacity limit, at 1, 12 and 64 cores.
+    for (capacity, want) in [
+        (0u64, [1usize, 1, 1]),
+        (8 * KIB, [1, 1, 1]),
+        (256 * KIB, [1, 1, 1]),
+        (512 * KIB - 1, [1, 1, 1]),
+        (512 * KIB, [1, 1, 1]),
+        (MIB, [2, 2, 2]),
+        (3 * MIB, [4, 4, 4]),
+        (8 * MIB, [4, 16, 16]),
+        (GIB, [4, 64, 64]),
+        (u64::MAX, [4, 64, 64]),
+    ] {
+        for (cores, w) in [1usize, 12, 64].into_iter().zip(want) {
+            assert_eq!(
+                shard_count(cores, capacity),
+                w,
+                "shard_count({cores}, {capacity})"
+            );
+        }
+    }
+    // `new` applies the rule: small caches get one shard whatever the core
+    // count, and no cache gets more than the capacity allows.
+    for (capacity, most) in [(8 * KIB, 1usize), (256 * KIB, 1), (8 * MIB, 16), (GIB, 64)] {
+        let c = Cache::new(capacity);
+        let s = c.shards();
+        assert!(
+            s.is_power_of_two() && s <= most,
+            "Cache::new({capacity}) has {s} shards, at most {most} allowed"
+        );
+        assert_eq!(c.capacity(), capacity);
+    }
 }
 
 // ---------------------------------------------------------------------------
