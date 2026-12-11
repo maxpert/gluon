@@ -959,6 +959,45 @@ mod ruling_tests {
         assert!(!r.skip_user_key());
     }
 
+    /// Slice 019, review 1 (L3): `skip_user_key` on a cursor with a
+    /// `max_seq` (as `iter()` makes), where the last entry a refill reads
+    /// is above `max_seq`, so its position is a different key from the
+    /// current one. The skip must restart after the current key, not after
+    /// the position, or it would also skip the position key's visible
+    /// versions.
+    #[test]
+    fn skip_user_key_with_max_seq_restarts_after_the_current_key() {
+        use super::{Cursor, FIRST_REFILL};
+        use std::sync::Arc;
+        let m = Memtable::new();
+        // FIRST_REFILL - 1 versions of `a`, then `b`'s hidden version, so
+        // the first refill ends on `b@1000`, which it does not buffer.
+        let hidden = 1000;
+        let a_versions = FIRST_REFILL as u64 - 1;
+        for seq in 1..=a_versions {
+            m.insert(b"a", seq, Kind::Value, b"a");
+        }
+        m.insert(b"b", hidden, Kind::Value, b"hidden");
+        m.insert(b"b", 50, Kind::Value, b"b");
+        m.insert(b"c", 60, Kind::Value, b"c");
+        let mut c = Cursor::new(Arc::clone(&m.map), b"", 100);
+        assert!(c.advance());
+        assert_eq!(
+            (c.cur_key(), c.slot().unwrap().seq),
+            (&b"a"[..], a_versions)
+        );
+        // The refill's position is past the current key.
+        assert_eq!(c.key, b"b");
+        assert!(c.skip_user_key());
+        assert_eq!(
+            (c.cur_key(), c.slot().unwrap().seq, c.cur_value()),
+            (&b"b"[..], 50, &b"b"[..])
+        );
+        assert!(c.skip_user_key());
+        assert_eq!(c.cur_key(), b"c");
+        assert!(!c.skip_user_key());
+    }
+
     /// maintainer ruling (slice 016): the charge is derived from the
     /// current types (the key with its inline prefix, the value, and the
     /// skiplist node's count word and average two-pointer tower), so it
