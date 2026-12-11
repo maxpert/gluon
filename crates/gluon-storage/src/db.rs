@@ -1727,9 +1727,10 @@ impl Core {
     // Why dropping is safe: ruling 3, as for compaction (see
     // `Core::compaction_oldest`, which computes `oldest` here too). It is
     // computed once, before the merge, with the snapshot list's lock as
-    // the leaf of the lock order: a flush in `Inline` mode holds the
-    // writer mutex here, a flush in `Manual` or `Threads` mode holds no
-    // engine lock, and none holds the state lock while it builds. Let
+    // the leaf of the lock order: a flush in `Inline` mode, or from
+    // `Db::flush` in `Manual` mode, holds the writer mutex here; a flush
+    // from the `Threads` worker or `run_background_once` holds no engine
+    // lock; and none holds the state lock while it builds. Let
     // `visible_c` be the `visible` loaded with it, so
     // `oldest <= visible_c`. Who can read this table's versions:
     //
