@@ -10,6 +10,7 @@ description = "SIMD-first storage engine for the Gluon key-value store"
 arc-swap = "1"
 crossbeam-skiplist = "0.1"
 gluon-simd = { path = "../gluon-simd" }
+gluon-sys = { path = "../gluon-sys" }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [lints]

@@ -151,6 +151,8 @@ fn m1_options_at_their_limits_flush_and_compact() {
         level_multiplier: 1,
         sync_writes: true,
         max_batch_bytes: 256 << 20,
+        // Slice 012 added this field; it has no limit, so the default.
+        block_cache_bytes: 8 << 20,
     };
     let fs = SimFs::new();
     let db = open_on(Arc::new(fs.clone()), opts.clone()).unwrap();

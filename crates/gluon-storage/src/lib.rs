@@ -7,6 +7,8 @@
 
 pub mod batch;
 mod block;
+#[doc(hidden)]
+pub mod cache;
 mod coding;
 mod compaction;
 pub mod db;

@@ -297,7 +297,15 @@ dependencies = [
  "arc-swap",
  "crossbeam-skiplist",
  "gluon-simd",
+ "gluon-sys",
  "xxhash-rust",
+]
+
+[[package]]
+name = "gluon-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
