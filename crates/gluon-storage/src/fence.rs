@@ -71,6 +71,35 @@ pub trait FenceKeys {
 /// Lanes per node.
 const FANOUT: usize = 16;
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Fence searches run on this thread (debug builds only): lets tests
+    /// check that `Table`'s point and seek paths go through the fence.
+    static SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one fence search on this thread; nothing in release builds.
+#[inline(always)]
+fn count_search() {
+    #[cfg(debug_assertions)]
+    SEARCHES.with(|c| c.set(c.get() + 1));
+}
+
+/// The number of fence searches ([`FenceIndex::search_get`] and
+/// [`FenceIndex::search_seek`]) run on the calling thread so far, in debug
+/// builds; `None` in release builds, which keep no counter. For tests.
+#[doc(hidden)]
+pub fn debug_search_count() -> Option<u64> {
+    #[cfg(debug_assertions)]
+    {
+        Some(SEARCHES.with(std::cell::Cell::get))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+}
+
 /// One node: 16 little-endian `i32` heads, one cache line.
 #[derive(Debug, Clone, Copy)]
 #[repr(C, align(64))]
@@ -362,6 +391,7 @@ impl FenceIndex {
         snapshot: Seq,
         kernels: &Kernels,
     ) -> usize {
+        count_search();
         let (p, eq) = self.lower_bound(keys, key, kernels);
         if !eq {
             return p;
@@ -406,6 +436,7 @@ impl FenceIndex {
         key: &[u8],
         kernels: &Kernels,
     ) -> usize {
+        count_search();
         self.lower_bound(keys, key, kernels).0
     }
 
