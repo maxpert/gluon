@@ -15,12 +15,23 @@
 //! drop over one unaligned ~4 KiB block mostly drops nothing; only the
 //! whole-file drop after a sync is reliably effective. This is not
 //! equivalent to direct I/O.
+//!
+//! Slice 015 adds aligned uncached reads:
+//!
+//! - [`io_alignment`] detects the offset and memory alignment that direct
+//!   I/O needs on a file's file system (a derived parameter, §0.1).
+//! - [`AlignedBuf`] is a zero-filled buffer at an aligned address; it
+//!   derefs to `[u8]`.
+//! - [`pread`] is the positional read the uncached `StdFs` issues for its
+//!   table reads. [`record_preads`] records the calls the current thread
+//!   makes through it (offset, length and buffer address): that is how the
+//!   tests observe that every uncached read reaching the OS is aligned.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io;
+use std::ops::{Deref, DerefMut};
 #[cfg(target_os = "macos")]
 use std::os::fd::RawFd;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -107,4 +118,103 @@ pub fn drop_cached(fd: BorrowedFd<'_>, offset: u64, len: u64) -> io::Result<()> 
         return Err(io::Error::from_raw_os_error(r));
     }
     Ok(())
+}
+
+/// The alignment that direct (uncached) I/O needs on one file system
+/// (slice 015). Both values are powers of two; [`io_alignment`] returns
+/// values in 512 B..=64 KiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Alignment {
+    /// File offsets and lengths of uncached reads are multiples of this.
+    pub offset: usize,
+    /// Uncached reads land in buffers whose address is a multiple of this.
+    pub memory: usize,
+}
+
+/// The alignment direct I/O needs on the file system of `fd`, a file or a
+/// directory (slice 015, requirement 1):
+///
+/// - Linux: `statx` `STATX_DIOALIGN` (`dio_offset_align`,
+///   `dio_mem_align`); if unavailable, the device's logical block size
+///   (`BLKSSZGET`); else 4,096.
+/// - macOS: `fstatfs` `f_bsize` for the offset, `sysconf(_SC_PAGESIZE)`
+///   for the memory alignment.
+///
+/// Never fails: a probe that fails falls back. Both fields are powers of
+/// two in 512..=65,536.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn io_alignment(fd: BorrowedFd<'_>) -> Alignment {
+    let _ = fd.as_raw_fd();
+    todo!("slice 015: io_alignment")
+}
+
+/// A zero-filled heap buffer whose address is a multiple of its alignment
+/// (slice 015). Derefs to `[u8]` of exactly the length asked for. `Send`
+/// and `Sync`, so a cached block can hold one.
+#[derive(Debug)]
+pub struct AlignedBuf {
+    len: usize,
+    align: usize,
+}
+
+impl AlignedBuf {
+    /// `len` zero bytes at an address that is a multiple of `align`.
+    /// `align` must be a power of two, and `len` rounded up to `align`
+    /// must fit in an `isize`; otherwise this is an `InvalidInput` error,
+    /// not a panic. `len = 0` is allowed.
+    pub fn zeroed(len: usize, align: usize) -> io::Result<AlignedBuf> {
+        let _ = (len, align);
+        todo!("slice 015: AlignedBuf::zeroed")
+    }
+
+    /// The alignment the buffer was allocated with.
+    pub fn align(&self) -> usize {
+        let _ = self.len;
+        self.align
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        todo!("slice 015: AlignedBuf::deref")
+    }
+}
+
+impl DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        todo!("slice 015: AlignedBuf::deref_mut")
+    }
+}
+
+/// One call made through [`pread`], as [`record_preads`] records it: what
+/// the kernel was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pread {
+    /// The descriptor read.
+    pub fd: i32,
+    /// The file offset asked for.
+    pub offset: u64,
+    /// The length asked for (`buf.len()`), not the count returned.
+    pub len: usize,
+    /// The buffer's address.
+    pub addr: usize,
+}
+
+/// One `pread(2)` of up to `buf.len()` bytes at `offset` of `fd`; returns
+/// the count read, which is short only at the end of the file (0 at or
+/// past it). An offset that does not fit `off_t` is an error.
+///
+/// While [`record_preads`] runs on this thread, the call is recorded.
+#[cfg(unix)]
+pub fn pread(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    let _ = (fd.as_raw_fd(), buf, offset);
+    todo!("slice 015: pread")
+}
+
+/// Runs `f` and returns its result with every [`pread`] this thread made
+/// while it ran, in order. Calls made by other threads are not recorded.
+pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
+    let _ = f;
+    todo!("slice 015: record_preads")
 }

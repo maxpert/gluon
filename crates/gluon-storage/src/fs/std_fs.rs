@@ -55,6 +55,19 @@ impl StdFs {
         Arc::new(UncachedStdFs)
     }
 
+    /// As [`StdFs::uncached`], with the alignment of uncached reads set
+    /// explicitly instead of detected (slice 015, requirement 1: for tests
+    /// and odd devices). Each uncached read of `[off, off + len)` reads
+    /// `[floor(off, a.offset), ceil(off + len, a.offset))` into a buffer
+    /// aligned to `a.memory`.
+    ///
+    /// Either field not a power of two (0 included) is an `InvalidInput`
+    /// error.
+    pub fn uncached_with_alignment(alignment: gluon_sys::Alignment) -> io::Result<Arc<dyn Fs>> {
+        let _ = alignment;
+        todo!("slice 015: StdFs::uncached_with_alignment")
+    }
+
     fn create_file(path: &Path, uncached: bool) -> io::Result<Box<dyn WritableFile>> {
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         if uncached {
