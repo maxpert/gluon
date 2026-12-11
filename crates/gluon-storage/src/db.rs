@@ -33,8 +33,10 @@
 //! # Durability orderings
 //!
 //! - Write: the WAL append, and its sync if asked, come before the memtable
-//!   insert and the publish. A failed append or sync poisons the store and
-//!   the write is never published.
+//!   insert and the publish. The append hands the record to the OS in one
+//!   write (slice 014), so a process crash never loses an acknowledged
+//!   write, synced or not. A failed append, flush or sync poisons the store
+//!   and the write is never published.
 //! - Flush: roll the WAL to segment R (syncing the old one), seal the
 //!   memtable, build and sync the table, sync the directory, append and sync
 //!   the manifest edit, and only then delete the WAL segments below R.

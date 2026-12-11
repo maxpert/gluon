@@ -432,6 +432,9 @@ impl WritableFile for CountingFile {
         self.counts.appends.fetch_add(1, Ordering::Relaxed);
         self.inner.append(data)
     }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
     fn sync(&mut self) -> io::Result<()> {
         self.counts.syncs.fetch_add(1, Ordering::Relaxed);
         self.inner.sync()
