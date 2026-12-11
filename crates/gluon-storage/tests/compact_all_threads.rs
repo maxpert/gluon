@@ -49,18 +49,19 @@ fn thread_name() -> String {
 }
 
 fn build_options(mode: Background) -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        block_bytes: 256,
-        table_bytes: 1024,
-        l0_compaction_trigger: 10_000,
-        l0_stop_trigger: 10_000,
-        level_base_bytes: 16 << 10,
-        level_multiplier: 16,
-        block_cache_bytes: 0,
-        background: mode,
-        max_imms: 8,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 20;
+        o.block_bytes = 256;
+        o.table_bytes = 1024;
+        o.l0_compaction_trigger = 10_000;
+        o.l0_stop_trigger = 10_000;
+        o.level_base_bytes = 16 << 10;
+        o.level_multiplier = 16;
+        o.block_cache_bytes = 0;
+        o.background = mode;
+        o.max_imms = 8;
+        o
     }
 }
 
@@ -171,12 +172,13 @@ fn writers_and_readers_run_during_compact_all() {
     let raw: Arc<dyn Fs> = Arc::new(sim.clone());
     let m0 = build(&fs, 0x23_0004);
 
-    let opts = Options {
+    let opts = {
+        let mut o = build_options(Background::Threads);
         // Writers flush every few KiB; nothing triggers a compaction.
-        memtable_bytes: 4096,
-        level_base_bytes: 1 << 30,
-        background: Background::Threads,
-        ..build_options(Background::Threads)
+        o.memtable_bytes = 4096;
+        o.level_base_bytes = 1 << 30;
+        o.background = Background::Threads;
+        o
     };
     let db = Arc::new(Db::open(Arc::clone(&fs), dir(), opts.clone()).unwrap());
     let gate = Gate::new();
@@ -367,11 +369,12 @@ fn compact_all_waits_for_a_running_background_compaction() {
     let hook = HookFs::over(&sim);
     let fs: Arc<dyn Fs> = hook.clone();
     let raw: Arc<dyn Fs> = Arc::new(sim.clone());
-    let opts = Options {
-        l0_compaction_trigger: 2,
-        level_base_bytes: 1 << 30,
-        background: Background::Threads,
-        ..build_options(Background::Threads)
+    let opts = {
+        let mut o = build_options(Background::Threads);
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 1 << 30;
+        o.background = Background::Threads;
+        o
     };
     let db = Arc::new(Db::open(Arc::clone(&fs), dir(), opts.clone()).unwrap());
     let gate = Gate::new();
@@ -490,12 +493,13 @@ fn a_background_compaction_waits_for_compact_all() {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
     let fs: Arc<dyn Fs> = hook.clone();
-    let opts = Options {
-        memtable_bytes: 4096,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 1 << 30,
-        background: Background::Threads,
-        ..build_options(Background::Threads)
+    let opts = {
+        let mut o = build_options(Background::Threads);
+        o.memtable_bytes = 4096;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 1 << 30;
+        o.background = Background::Threads;
+        o
     };
     let db = Arc::new(Db::open(Arc::clone(&fs), dir(), opts.clone()).unwrap());
     let gate = Gate::new();

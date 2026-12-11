@@ -52,20 +52,21 @@ const MAX_OBS_PER_READER: usize = 4000;
 const MAX_SNAP_OBS: usize = 200;
 
 fn options(seed: u64) -> Options {
-    Options {
-        memtable_bytes: 8 << 10,
-        wal_segment_bytes: 16 << 10,
-        block_bytes: 512,
-        table_bytes: 8 << 10,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 32 << 10,
-        level_multiplier: 3,
-        sync_writes: false,
-        block_cache_bytes: if seed.is_multiple_of(2) { 0 } else { 64 << 10 },
-        background: Background::Threads,
-        max_imms: 2,
-        l0_stop_trigger: 4,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 8 << 10;
+        o.wal_segment_bytes = 16 << 10;
+        o.block_bytes = 512;
+        o.table_bytes = 8 << 10;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 32 << 10;
+        o.level_multiplier = 3;
+        o.sync_writes = false;
+        o.block_cache_bytes = if seed.is_multiple_of(2) { 0 } else { 64 << 10 };
+        o.background = Background::Threads;
+        o.max_imms = 2;
+        o.l0_stop_trigger = 4;
+        o
     }
 }
 
@@ -382,13 +383,11 @@ fn stress(seed: u64) {
     assert_db_eq(&db, &m, &[], "after the stress");
     let db = Arc::try_unwrap(db).expect("every thread is joined");
     db.close().unwrap();
-    let db = open(
-        Arc::new(sim),
-        Options {
-            background: Background::Inline,
-            ..opts
-        },
-    )
+    let db = open(Arc::new(sim), {
+        let mut o = opts;
+        o.background = Background::Inline;
+        o
+    })
     .unwrap();
     assert_db_eq(&db, &m, &[], "reopened after the stress");
 }

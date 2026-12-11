@@ -127,16 +127,17 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
 /// compaction happen between unsynced writes. Never `sync_writes`.
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0140_0140);
-    Options {
-        memtable_bytes: 2048 + r.below(6144) as usize,
-        wal_segment_bytes: 1024 + r.below(6144),
-        block_bytes: 128 + r.below(512) as usize,
-        table_bytes: 2048 + r.below(4096),
-        l0_compaction_trigger: 2 + r.below(3) as usize,
-        level_base_bytes: 8192 + r.below(8192),
-        level_multiplier: 2 + r.below(3),
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048 + r.below(6144) as usize;
+        o.wal_segment_bytes = 1024 + r.below(6144);
+        o.block_bytes = 128 + r.below(512) as usize;
+        o.table_bytes = 2048 + r.below(4096);
+        o.l0_compaction_trigger = 2 + r.below(3) as usize;
+        o.level_base_bytes = 8192 + r.below(8192);
+        o.level_multiplier = 2 + r.below(3);
+        o.sync_writes = false;
+        o
     }
 }
 
@@ -422,21 +423,23 @@ fn every_unsynced_write_is_back_after_a_process_crash() {
     for (writes, roomy) in [(1usize, true), (2, true), (50, true), (400, false)] {
         let ctx = format!("{writes} writes, roomy {roomy}");
         let opts = if roomy {
-            Options {
-                sync_writes: false,
-                ..Options::default()
+            {
+                let mut o = Options::default();
+                o.sync_writes = false;
+                o
             }
         } else {
-            Options {
-                memtable_bytes: 4096,
-                wal_segment_bytes: 2048,
-                block_bytes: 256,
-                table_bytes: 4096,
-                l0_compaction_trigger: 2,
-                level_base_bytes: 16 << 10,
-                level_multiplier: 2,
-                sync_writes: false,
-                ..Options::default()
+            {
+                let mut o = Options::default();
+                o.memtable_bytes = 4096;
+                o.wal_segment_bytes = 2048;
+                o.block_bytes = 256;
+                o.table_bytes = 4096;
+                o.l0_compaction_trigger = 2;
+                o.level_base_bytes = 16 << 10;
+                o.level_multiplier = 2;
+                o.sync_writes = false;
+                o
             }
         };
         let fs = SimFs::new();

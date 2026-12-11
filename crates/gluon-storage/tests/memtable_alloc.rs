@@ -189,13 +189,16 @@ fn range_and_take_50_allocates_independent_of_memtable_size() {
 #[test]
 fn db_scan_of_50_allocates_independent_of_memtable_size() {
     let fs = SimFs::new();
-    let opts = Options {
-        memtable_bytes: 256 << 20,
-        wal_segment_bytes: 256 << 20,
-        table_bytes: 8 << 20,
-        level_base_bytes: 256 << 20,
-        sync_writes: false,
-        ..Options::default()
+    let opts = {
+        let mut o = Options::default();
+        o.memtable_bytes = 256 << 20;
+        o.wal_segment_bytes = 256 << 20;
+        o.table_bytes = 8 << 20;
+        o.level_base_bytes = 256 << 20;
+        o.sync_writes = false;
+        // Slice 028: these shares exceed the 256 MiB default budget.
+        o.memory_budget = 1 << 40;
+        o
     };
     let db = Db::open(Arc::new(fs), Path::new("/db"), opts).expect("open");
     let mut i = 0;

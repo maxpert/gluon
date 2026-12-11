@@ -20,7 +20,7 @@ use std::time::Duration;
 use bg_util::*;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
-use gluon_storage::{Db, Error, Options};
+use gluon_storage::{Db, Error};
 
 const SHORT: Duration = Duration::from_secs(10);
 
@@ -57,10 +57,11 @@ fn assert_poisoned_not_wedged(db: Arc<Db>, m: &Model, ctx: &str) {
 fn a_compaction_panicking_on_the_callers_thread_poisons_threads_mode() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        l0_compaction_trigger: 3,
-        l0_stop_trigger: 3,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.l0_compaction_trigger = 3;
+        o.l0_stop_trigger = 3;
+        o
     };
     let db = Arc::new(open(fs.clone(), opts).unwrap());
     let mut m = Model::new();
@@ -107,12 +108,13 @@ fn a_step_panicking_in_run_background_once_poisons_manual_mode() {
         };
         let sim = SimFs::new();
         let fs = HookFs::over(&sim);
-        let opts = Options {
-            memtable_bytes: 4 << 10,
-            max_imms: 6,
-            l0_compaction_trigger: 2,
-            l0_stop_trigger: 64,
-            ..base(Background::Manual)
+        let opts = {
+            let mut o = base(Background::Manual);
+            o.memtable_bytes = 4 << 10;
+            o.max_imms = 6;
+            o.l0_compaction_trigger = 2;
+            o.l0_stop_trigger = 64;
+            o
         };
         let db = Arc::new(open(fs.clone(), opts).unwrap());
         let mut m = Model::new();
@@ -180,12 +182,13 @@ fn concurrent_steps_never_flush_one_sealed_memtable_twice() {
         let ctx = format!("round {round}");
         let sim = SimFs::new();
         let fs = HookFs::over(&sim);
-        let opts = Options {
-            memtable_bytes: 4 << 10,
-            max_imms: 8,
-            l0_compaction_trigger: 100,
-            l0_stop_trigger: 200,
-            ..base(Background::Manual)
+        let opts = {
+            let mut o = base(Background::Manual);
+            o.memtable_bytes = 4 << 10;
+            o.max_imms = 8;
+            o.l0_compaction_trigger = 100;
+            o.l0_stop_trigger = 200;
+            o
         };
         let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
         let mut m = Model::new();

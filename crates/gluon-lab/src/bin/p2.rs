@@ -572,11 +572,14 @@ fn run_m0(spec: &RunSpec, wal: bool) -> Result<Stats, String> {
             files: Mutex::default(),
         })
     };
-    let opts = Options {
-        memtable_bytes: 1 << 30,
-        l0_compaction_trigger: 1_000_000,
-        sync_writes: false,
-        ..Options::default()
+    let opts = {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 30;
+        o.l0_compaction_trigger = 1_000_000;
+        o.sync_writes = false;
+        // Slice 028: these shares exceed the 256 MiB default budget.
+        o.memory_budget = 1 << 40;
+        o
     };
     let db = Db::open(fs, &spec.dir, opts).map_err(|e| format!("open: {e}"))?;
     let mut gen_ = Gen::new(spec.workload, spec.ops, 1);

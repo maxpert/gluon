@@ -142,11 +142,12 @@ fn dropping_a_writer_hands_its_bytes_to_the_os() {
 // A real process crash
 
 fn opts() -> Options {
-    Options {
-        memtable_bytes: 64 << 20,
-        wal_segment_bytes: 64 << 20,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 64 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.sync_writes = false;
+        o
     }
 }
 

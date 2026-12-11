@@ -74,15 +74,16 @@ fn show(k: &[u8]) -> String {
 }
 
 fn opts(seed: u64) -> Options {
-    Options {
-        memtable_bytes: 6 << 10,
-        block_bytes: 256,
-        table_bytes: 8 << 10,
-        l0_compaction_trigger: 3,
-        level_base_bytes: 24 << 10,
-        level_multiplier: 3,
-        block_cache_bytes: [0, 64 << 10, 8 << 20][(seed % 3) as usize],
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 6 << 10;
+        o.block_bytes = 256;
+        o.table_bytes = 8 << 10;
+        o.l0_compaction_trigger = 3;
+        o.level_base_bytes = 24 << 10;
+        o.level_multiplier = 3;
+        o.block_cache_bytes = [0, 64 << 10, 8 << 20][(seed % 3) as usize];
+        o
     }
 }
 

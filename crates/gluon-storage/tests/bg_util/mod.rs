@@ -542,20 +542,21 @@ pub fn open(fs: Arc<dyn Fs>, opts: Options) -> gluon_storage::Result<Db> {
 /// Options with nothing triggered by size, in `mode`; tests override
 /// what they exercise.
 pub fn base(mode: Background) -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        wal_segment_bytes: 64 << 20,
-        block_bytes: 1024,
-        table_bytes: 1 << 20,
-        l0_compaction_trigger: 4,
-        level_base_bytes: 64 << 20,
-        level_multiplier: 10,
-        sync_writes: false,
-        block_cache_bytes: 0,
-        background: mode,
-        max_imms: 2,
-        l0_stop_trigger: 12,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.block_bytes = 1024;
+        o.table_bytes = 1 << 20;
+        o.l0_compaction_trigger = 4;
+        o.level_base_bytes = 64 << 20;
+        o.level_multiplier = 10;
+        o.sync_writes = false;
+        o.block_cache_bytes = 0;
+        o.background = mode;
+        o.max_imms = 2;
+        o.l0_stop_trigger = 12;
+        o
     }
 }
 

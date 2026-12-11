@@ -280,10 +280,13 @@ fn db_get_cached_ns_per_op() {
     for shape in 1..=3 {
         let (keys, _) = keys_and_misses(shape);
         let sim = SimFs::new();
-        let opts = Options {
-            block_bytes: 4096,
-            block_cache_bytes: 1 << 30,
-            ..Options::default()
+        let opts = {
+            let mut o = Options::default();
+            o.block_bytes = 4096;
+            o.block_cache_bytes = 1 << 30;
+            // Slice 028: these shares exceed the 256 MiB default budget.
+            o.memory_budget = 1 << 40;
+            o
         };
         let db = Db::open(Arc::new(sim), Path::new("/db"), opts).unwrap();
         let value = [7u8; 100];

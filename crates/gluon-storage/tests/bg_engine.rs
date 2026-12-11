@@ -85,20 +85,16 @@ fn options_default_to_inline_two_imms_and_l0_stop_at_twelve() {
 #[test]
 fn options_reject_zero_max_imms_and_zero_l0_stop_trigger() {
     for (name, o) in [
-        (
-            "max_imms 0",
-            Options {
-                max_imms: 0,
-                ..base(Background::Inline)
-            },
-        ),
-        (
-            "l0_stop_trigger 0",
-            Options {
-                l0_stop_trigger: 0,
-                ..base(Background::Inline)
-            },
-        ),
+        ("max_imms 0", {
+            let mut o = base(Background::Inline);
+            o.max_imms = 0;
+            o
+        }),
+        ("l0_stop_trigger 0", {
+            let mut o = base(Background::Inline);
+            o.l0_stop_trigger = 0;
+            o
+        }),
     ] {
         let r = open(Arc::new(SimFs::new()), o);
         assert!(
@@ -108,20 +104,22 @@ fn options_reject_zero_max_imms_and_zero_l0_stop_trigger() {
         );
     }
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
-        let o = Options {
-            max_imms: 1,
-            l0_compaction_trigger: 4,
-            l0_stop_trigger: 4,
-            ..base(mode)
+        let o = {
+            let mut o = base(mode);
+            o.max_imms = 1;
+            o.l0_compaction_trigger = 4;
+            o.l0_stop_trigger = 4;
+            o
         };
         let db = open(Arc::new(SimFs::new()), o)
             .unwrap_or_else(|e| panic!("{mode:?}: max_imms 1, stop = trigger: {e}"));
         db.put(b"k", b"v").unwrap();
         within("close", SHORT, move || db.close()).unwrap();
-        let o = Options {
-            l0_compaction_trigger: 4,
-            l0_stop_trigger: 2,
-            ..base(mode)
+        let o = {
+            let mut o = base(mode);
+            o.l0_compaction_trigger = 4;
+            o.l0_stop_trigger = 2;
+            o
         };
         let db = open(Arc::new(SimFs::new()), o)
             .unwrap_or_else(|e| panic!("{mode:?}: stop below the trigger: {e}"));
@@ -134,11 +132,12 @@ fn options_reject_zero_max_imms_and_zero_l0_stop_trigger() {
 /// grows well past 12 (no compaction fires below 64), with no deadlock.
 #[test]
 fn a_stop_trigger_below_the_compaction_trigger_is_raised_to_it() {
-    let opts = Options {
-        memtable_bytes: 4 << 10,
-        l0_compaction_trigger: 64,
-        max_imms: 2,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.memtable_bytes = 4 << 10;
+        o.l0_compaction_trigger = 64;
+        o.max_imms = 2;
+        o
     };
     assert_eq!(opts.l0_stop_trigger, 12);
     let db = Arc::new(open(Arc::new(SimFs::new()), opts).unwrap());
@@ -214,11 +213,12 @@ fn load_round(db: &Db, m: &mut Model, round: u32, n: u32, vlen: usize) {
 fn no_write_waits_on_a_compaction(hold: Hold) {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        block_bytes: 4096,
-        table_bytes: 64 << 10,
-        l0_compaction_trigger: 4,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.block_bytes = 4096;
+        o.table_bytes = 64 << 10;
+        o.l0_compaction_trigger = 4;
+        o
     };
     let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
     let mut m = Model::new();
@@ -354,12 +354,13 @@ fn no_write_waits_on_a_compaction_held_while_deleting_its_inputs() {
 fn no_write_waits_on_a_flush_below_max_imms() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        memtable_bytes: 16 << 10,
-        max_imms: 3,
-        l0_compaction_trigger: 100,
-        l0_stop_trigger: 200,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.memtable_bytes = 16 << 10;
+        o.max_imms = 3;
+        o.l0_compaction_trigger = 100;
+        o.l0_stop_trigger = 200;
+        o
     };
     let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
     let gate = Gate::new();
@@ -428,9 +429,10 @@ fn snapshots_taken_around_a_held_compaction_read_what_they_saw() {
         let ctx = format!("snapshot live before the compaction: {with_old_snapshot}");
         let sim = SimFs::new();
         let fs = HookFs::over(&sim);
-        let opts = Options {
-            l0_compaction_trigger: 2,
-            ..base(Background::Threads)
+        let opts = {
+            let mut o = base(Background::Threads);
+            o.l0_compaction_trigger = 2;
+            o
         };
         let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
         db.put(b"a", b"1").unwrap();
@@ -513,14 +515,15 @@ fn snapshots_taken_around_a_held_compaction_read_what_they_saw() {
 /// writes or calls but `shape()`.
 #[test]
 fn l0_drains_below_the_trigger_after_a_burst_with_no_further_calls() {
-    let opts = Options {
-        memtable_bytes: 4 << 10,
-        block_bytes: 512,
-        table_bytes: 8 << 10,
-        l0_compaction_trigger: 4,
-        level_base_bytes: 32 << 10,
-        level_multiplier: 4,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.memtable_bytes = 4 << 10;
+        o.block_bytes = 512;
+        o.table_bytes = 8 << 10;
+        o.l0_compaction_trigger = 4;
+        o.level_base_bytes = 32 << 10;
+        o.level_multiplier = 4;
+        o
     };
     let db = Arc::new(open(Arc::new(SimFs::new()), opts.clone()).unwrap());
     let mut rng = SimRng::new(0x018_0002);
@@ -641,12 +644,13 @@ fn per_memtable(memtable_bytes: usize, entry: usize) -> u64 {
 fn writes_stall_at_max_imms_until_a_flush_finishes_then_proceed() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        memtable_bytes: 8 << 10,
-        max_imms: 3,
-        l0_compaction_trigger: 100,
-        l0_stop_trigger: 200,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.memtable_bytes = 8 << 10;
+        o.max_imms = 3;
+        o.l0_compaction_trigger = 100;
+        o.l0_stop_trigger = 200;
+        o
     };
     let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
     let gate = Gate::new();
@@ -707,12 +711,13 @@ fn writes_stall_at_max_imms_until_a_flush_finishes_then_proceed() {
 fn writes_stall_at_l0_stop_trigger_until_compaction_catches_up_then_proceed() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        memtable_bytes: 8 << 10,
-        max_imms: 8,
-        l0_compaction_trigger: 2,
-        l0_stop_trigger: 4,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.memtable_bytes = 8 << 10;
+        o.max_imms = 8;
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 4;
+        o
     };
     let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
     for i in 0..20u32 {
@@ -778,12 +783,13 @@ fn writes_stall_at_l0_stop_trigger_until_compaction_catches_up_then_proceed() {
 fn a_failed_background_flush_poisons_threads_mode() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        memtable_bytes: 8 << 10,
-        max_imms: 2,
-        l0_compaction_trigger: 100,
-        l0_stop_trigger: 200,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.memtable_bytes = 8 << 10;
+        o.max_imms = 2;
+        o.l0_compaction_trigger = 100;
+        o.l0_stop_trigger = 200;
+        o
     };
     let db = Arc::new(open(fs.clone(), opts).unwrap());
     fs.set_hook(|ev| match ev {
@@ -835,12 +841,13 @@ fn a_failed_background_step_poisons_manual_mode() {
         let ctx = if compaction { "compaction" } else { "flush" };
         let sim = SimFs::new();
         let fs = HookFs::over(&sim);
-        let opts = Options {
-            memtable_bytes: 4 << 10,
-            max_imms: 6,
-            l0_compaction_trigger: 2,
-            l0_stop_trigger: 64,
-            ..base(Background::Manual)
+        let opts = {
+            let mut o = base(Background::Manual);
+            o.memtable_bytes = 4 << 10;
+            o.max_imms = 6;
+            o.l0_compaction_trigger = 2;
+            o.l0_stop_trigger = 64;
+            o
         };
         let db = open(fs.clone(), opts).unwrap();
         let mut m = Model::new();
@@ -888,10 +895,11 @@ fn close_and_drop_join_the_workers() {
     for use_close in [true, false] {
         let ctx = if use_close { "close" } else { "drop" };
         let sim = Arc::new(SimFs::new());
-        let opts = Options {
-            memtable_bytes: 4 << 10,
-            l0_compaction_trigger: 2,
-            ..base(Background::Threads)
+        let opts = {
+            let mut o = base(Background::Threads);
+            o.memtable_bytes = 4 << 10;
+            o.l0_compaction_trigger = 2;
+            o
         };
         let db = open(sim.clone() as Arc<dyn Fs>, opts).unwrap();
         let mut m = Model::new();
@@ -920,13 +928,14 @@ fn close_and_drop_join_the_workers() {
 /// triggers is done when it returns, so nothing is ever pending.
 #[test]
 fn inline_mode_leaves_no_background_work() {
-    let opts = Options {
-        memtable_bytes: 2 << 10,
-        l0_compaction_trigger: 2,
-        table_bytes: 4 << 10,
-        level_base_bytes: 8 << 10,
-        level_multiplier: 2,
-        ..base(Background::Inline)
+    let opts = {
+        let mut o = base(Background::Inline);
+        o.memtable_bytes = 2 << 10;
+        o.l0_compaction_trigger = 2;
+        o.table_bytes = 4 << 10;
+        o.level_base_bytes = 8 << 10;
+        o.level_multiplier = 2;
+        o
     };
     let db = open(Arc::new(SimFs::new()), opts.clone()).unwrap();
     let mut m = Model::new();
@@ -953,12 +962,13 @@ fn inline_mode_leaves_no_background_work() {
 #[test]
 fn manual_mode_defers_flushes_and_compactions_until_asked() {
     let sim = SimFs::new();
-    let opts = Options {
-        memtable_bytes: 4 << 10,
-        max_imms: 6,
-        l0_compaction_trigger: 2,
-        l0_stop_trigger: 64,
-        ..base(Background::Manual)
+    let opts = {
+        let mut o = base(Background::Manual);
+        o.memtable_bytes = 4 << 10;
+        o.max_imms = 6;
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 64;
+        o
     };
     let db = open(Arc::new(sim.clone()), opts.clone()).unwrap();
     let mut m = Model::new();
@@ -1013,12 +1023,13 @@ fn manual_mode_defers_flushes_and_compactions_until_asked() {
 #[test]
 fn manual_flush_order_is_oldest_sealed_memtable_first() {
     let sim = SimFs::new();
-    let opts = Options {
-        memtable_bytes: 4 << 10,
-        max_imms: 6,
-        l0_compaction_trigger: 8,
-        l0_stop_trigger: 64,
-        ..base(Background::Manual)
+    let opts = {
+        let mut o = base(Background::Manual);
+        o.memtable_bytes = 4 << 10;
+        o.max_imms = 6;
+        o.l0_compaction_trigger = 8;
+        o.l0_stop_trigger = 64;
+        o
     };
     let db = open(Arc::new(sim.clone()), opts.clone()).unwrap();
     let mut m = Model::new();
@@ -1060,16 +1071,17 @@ fn manual_flush_order_is_oldest_sealed_memtable_first() {
 /// unchanged.
 #[test]
 fn manual_drain_ends_with_no_trigger_firing() {
-    let opts = Options {
-        memtable_bytes: 2 << 10,
-        block_bytes: 256,
-        table_bytes: 2 << 10,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 8 << 10,
-        level_multiplier: 2,
-        max_imms: 6,
-        l0_stop_trigger: 64,
-        ..base(Background::Manual)
+    let opts = {
+        let mut o = base(Background::Manual);
+        o.memtable_bytes = 2 << 10;
+        o.block_bytes = 256;
+        o.table_bytes = 2 << 10;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 8 << 10;
+        o.level_multiplier = 2;
+        o.max_imms = 6;
+        o.l0_stop_trigger = 64;
+        o
     };
     let db = open(Arc::new(SimFs::new()), opts.clone()).unwrap();
     let mut rng = SimRng::new(0x018_0004);
@@ -1113,12 +1125,13 @@ fn manual_drain_ends_with_no_trigger_firing() {
 fn threads_flush_makes_earlier_writes_durable_without_waiting_for_compactions() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
-    let opts = Options {
-        memtable_bytes: 4 << 10,
-        max_imms: 4,
-        l0_compaction_trigger: 2,
-        l0_stop_trigger: 64,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.memtable_bytes = 4 << 10;
+        o.max_imms = 4;
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 64;
+        o
     };
     let db = Arc::new(open(fs.clone(), opts.clone()).unwrap());
     let gate = Gate::new();
@@ -1169,13 +1182,14 @@ fn threads_flush_makes_earlier_writes_durable_without_waiting_for_compactions() 
 /// and no compaction trigger fires.
 #[test]
 fn threads_compact_returns_once_l0_is_compacted_and_no_trigger_fires() {
-    let opts = Options {
-        block_bytes: 512,
-        table_bytes: 4 << 10,
-        l0_compaction_trigger: 4,
-        level_base_bytes: 8 << 10,
-        level_multiplier: 2,
-        ..base(Background::Threads)
+    let opts = {
+        let mut o = base(Background::Threads);
+        o.block_bytes = 512;
+        o.table_bytes = 4 << 10;
+        o.l0_compaction_trigger = 4;
+        o.level_base_bytes = 8 << 10;
+        o.level_multiplier = 2;
+        o
     };
     let db = open(Arc::new(SimFs::new()), opts.clone()).unwrap();
     let mut m = Model::new();
@@ -1212,12 +1226,13 @@ fn threads_compact_returns_once_l0_is_compacted_and_no_trigger_fires() {
 #[test]
 fn manual_flush_and_compact_run_synchronously_like_inline() {
     let sim = SimFs::new();
-    let opts = Options {
-        memtable_bytes: 4 << 10,
-        max_imms: 6,
-        l0_compaction_trigger: 2,
-        l0_stop_trigger: 64,
-        ..base(Background::Manual)
+    let opts = {
+        let mut o = base(Background::Manual);
+        o.memtable_bytes = 4 << 10;
+        o.max_imms = 6;
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 64;
+        o
     };
     let db = open(Arc::new(sim.clone()), opts.clone()).unwrap();
     let mut m = Model::new();
@@ -1281,12 +1296,13 @@ fn close_returns_the_error_of_a_failed_background_step() {
     for mode in [Background::Threads, Background::Manual] {
         let sim = SimFs::new();
         let fs = HookFs::over(&sim);
-        let opts = Options {
-            memtable_bytes: 4 << 10,
-            max_imms: 4,
-            l0_compaction_trigger: 100,
-            l0_stop_trigger: 200,
-            ..base(mode)
+        let opts = {
+            let mut o = base(mode);
+            o.memtable_bytes = 4 << 10;
+            o.max_imms = 4;
+            o.l0_compaction_trigger = 100;
+            o.l0_stop_trigger = 200;
+            o
         };
         let db = Arc::new(open(fs.clone(), opts).unwrap());
         let failed = Arc::new(AtomicBool::new(false));

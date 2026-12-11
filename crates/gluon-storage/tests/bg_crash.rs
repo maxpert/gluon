@@ -146,24 +146,25 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
 /// and compactions trigger often. `Manual` mode throughout.
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0180_0180);
-    Options {
-        memtable_bytes: 1024 + r.below(3072) as usize,
-        wal_segment_bytes: if r.chance(1, 2) {
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1024 + r.below(3072) as usize;
+        o.wal_segment_bytes = if r.chance(1, 2) {
             1024 + r.below(4096)
         } else {
             64 << 20
-        },
-        block_bytes: 128 + r.below(512) as usize,
-        table_bytes: 1024 + r.below(3072),
-        l0_compaction_trigger: 2 + r.below(3) as usize,
-        level_base_bytes: 4096 + r.below(8192),
-        level_multiplier: 2 + r.below(3),
-        sync_writes: false,
-        block_cache_bytes: if r.chance(1, 2) { 0 } else { 64 << 10 },
-        background: Background::Manual,
-        max_imms: 8,
-        l0_stop_trigger: 64,
-        ..Options::default()
+        };
+        o.block_bytes = 128 + r.below(512) as usize;
+        o.table_bytes = 1024 + r.below(3072);
+        o.l0_compaction_trigger = 2 + r.below(3) as usize;
+        o.level_base_bytes = 4096 + r.below(8192);
+        o.level_multiplier = 2 + r.below(3);
+        o.sync_writes = false;
+        o.block_cache_bytes = if r.chance(1, 2) { 0 } else { 64 << 10 };
+        o.background = Background::Manual;
+        o.max_imms = 8;
+        o.l0_stop_trigger = 64;
+        o
     }
 }
 

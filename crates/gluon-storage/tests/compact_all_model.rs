@@ -55,20 +55,21 @@ const OPS: u64 = 360;
 const MAX_SNAPS: usize = 4;
 
 fn options(mode: Background, rng: &mut SimRng) -> Options {
-    Options {
-        memtable_bytes: 2048 + rng.below(4096) as usize,
-        wal_segment_bytes: 4096 + rng.below(1 << 16),
-        block_bytes: 128 + rng.below(512) as usize,
-        table_bytes: 1024 + rng.below(2048),
-        l0_compaction_trigger: 2 + rng.below(3) as usize,
-        l0_stop_trigger: 64,
-        level_base_bytes: (8 << 10) + rng.below(8 << 10),
-        level_multiplier: 2 + rng.below(8),
-        sync_writes: false,
-        block_cache_bytes: if rng.chance(1, 2) { 0 } else { 64 << 10 },
-        background: mode,
-        max_imms: 8,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048 + rng.below(4096) as usize;
+        o.wal_segment_bytes = 4096 + rng.below(1 << 16);
+        o.block_bytes = 128 + rng.below(512) as usize;
+        o.table_bytes = 1024 + rng.below(2048);
+        o.l0_compaction_trigger = 2 + rng.below(3) as usize;
+        o.l0_stop_trigger = 64;
+        o.level_base_bytes = (8 << 10) + rng.below(8 << 10);
+        o.level_multiplier = 2 + rng.below(8);
+        o.sync_writes = false;
+        o.block_cache_bytes = if rng.chance(1, 2) { 0 } else { 64 << 10 };
+        o.background = mode;
+        o.max_imms = 8;
+        o
     }
 }
 

@@ -7,6 +7,7 @@
 
 pub mod batch;
 mod block;
+pub mod budget;
 #[doc(hidden)]
 pub mod cache;
 mod coding;

@@ -33,16 +33,17 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 const DIR: &str = "/db";
 
 fn small() -> Options {
-    Options {
-        memtable_bytes: 2048,
-        wal_segment_bytes: 4096,
-        block_bytes: 256,
-        table_bytes: 2048,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 8192,
-        level_multiplier: 4,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048;
+        o.wal_segment_bytes = 4096;
+        o.block_bytes = 256;
+        o.table_bytes = 2048;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 8192;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o
     }
 }
 
@@ -59,9 +60,10 @@ fn open_on(fs: Arc<dyn Fs>, opts: Options) -> Result<Db, Error> {
 #[test]
 fn m1_block_bytes_above_the_builder_limit_is_rejected_at_open() {
     let fs = SimFs::new();
-    let opts = Options {
-        block_bytes: 2 << 30,
-        ..small()
+    let opts = {
+        let mut o = small();
+        o.block_bytes = 2 << 30;
+        o
     };
     let r = open_on(Arc::new(fs.clone()), opts);
     assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
@@ -81,48 +83,36 @@ fn m1_block_bytes_above_the_builder_limit_is_rejected_at_open() {
 #[test]
 fn m1_every_option_past_its_limit_is_rejected_at_open() {
     let cases = [
-        (
-            "block_bytes",
-            Options {
-                block_bytes: (1 << 30) + 1,
-                ..small()
-            },
-        ),
-        (
-            "memtable_bytes",
-            Options {
-                memtable_bytes: (1 << 30) + 1,
-                ..small()
-            },
-        ),
-        (
-            "table_bytes",
-            Options {
-                table_bytes: (1 << 30) + 1,
-                ..small()
-            },
-        ),
-        (
-            "level_base_bytes",
-            Options {
-                level_base_bytes: 0,
-                ..small()
-            },
-        ),
-        (
-            "l0_compaction_trigger",
-            Options {
-                l0_compaction_trigger: 0,
-                ..small()
-            },
-        ),
-        (
-            "level_multiplier",
-            Options {
-                level_multiplier: 0,
-                ..small()
-            },
-        ),
+        ("block_bytes", {
+            let mut o = small();
+            o.block_bytes = (1 << 30) + 1;
+            o
+        }),
+        ("memtable_bytes", {
+            let mut o = small();
+            o.memtable_bytes = (1 << 30) + 1;
+            o
+        }),
+        ("table_bytes", {
+            let mut o = small();
+            o.table_bytes = (1 << 30) + 1;
+            o
+        }),
+        ("level_base_bytes", {
+            let mut o = small();
+            o.level_base_bytes = 0;
+            o
+        }),
+        ("l0_compaction_trigger", {
+            let mut o = small();
+            o.l0_compaction_trigger = 0;
+            o
+        }),
+        ("level_multiplier", {
+            let mut o = small();
+            o.level_multiplier = 0;
+            o
+        }),
     ];
     for (what, opts) in cases {
         let fs = SimFs::new();
@@ -141,23 +131,27 @@ fn m1_every_option_past_its_limit_is_rejected_at_open() {
 /// and compaction accept.
 #[test]
 fn m1_options_at_their_limits_flush_and_compact() {
-    let opts = Options {
-        memtable_bytes: 1 << 30,
-        wal_segment_bytes: 0,
-        block_bytes: 1 << 30,
-        table_bytes: 1 << 30,
-        l0_compaction_trigger: 1,
-        level_base_bytes: 1,
-        level_multiplier: 1,
-        sync_writes: true,
-        max_batch_bytes: 256 << 20,
+    let opts = {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 30;
+        o.wal_segment_bytes = 0;
+        o.block_bytes = 1 << 30;
+        o.table_bytes = 1 << 30;
+        o.l0_compaction_trigger = 1;
+        o.level_base_bytes = 1;
+        o.level_multiplier = 1;
+        o.sync_writes = true;
+        o.max_batch_bytes = 256 << 20;
         // Slice 012 added this field; it has no limit, so the default.
-        block_cache_bytes: 8 << 20,
+        o.block_cache_bytes = 8 << 20;
         // Slice 018 added these: inline keeps this test's pre-018
         // behaviour, and 1 is the lower limit of both counts.
-        background: gluon_storage::db::Background::Inline,
-        max_imms: 1,
-        l0_stop_trigger: 1,
+        o.background = gluon_storage::db::Background::Inline;
+        o.max_imms = 1;
+        o.l0_stop_trigger = 1;
+        // Slice 028: these shares exceed the 256 MiB default budget.
+        o.memory_budget = 1 << 40;
+        o
     };
     let fs = SimFs::new();
     let db = open_on(Arc::new(fs.clone()), opts.clone()).unwrap();
@@ -378,16 +372,17 @@ fn is_wal_dir(p: &Path) -> bool {
 /// tables have several blocks and compaction several outputs. Every write
 /// syncs, so every acknowledged write must survive a power loss.
 fn fault_opts() -> Options {
-    Options {
-        memtable_bytes: 1 << 20,
-        wal_segment_bytes: 1 << 20,
-        block_bytes: 128,
-        table_bytes: 512,
-        l0_compaction_trigger: 64,
-        level_base_bytes: 1 << 30,
-        level_multiplier: 10,
-        sync_writes: true,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 20;
+        o.wal_segment_bytes = 1 << 20;
+        o.block_bytes = 128;
+        o.table_bytes = 512;
+        o.l0_compaction_trigger = 64;
+        o.level_base_bytes = 1 << 30;
+        o.level_multiplier = 10;
+        o.sync_writes = true;
+        o
     }
 }
 
@@ -738,9 +733,10 @@ fn range(model: &Model, start: &[u8], end: Option<&[u8]>, limit: usize) -> Vec<(
 fn l2_reads_see_the_sealed_memtable_after_its_flush_fails() {
     let sim = SimFs::new();
     let ffs = FaultFs::new(sim.clone());
-    let opts = Options {
-        sync_writes: false,
-        ..fault_opts()
+    let opts = {
+        let mut o = fault_opts();
+        o.sync_writes = false;
+        o
     };
     let db = open_on(Arc::new(ffs.clone()), opts).unwrap();
     let mut model = Model::new();
@@ -819,9 +815,10 @@ fn l2_reads_see_the_sealed_memtable_after_its_flush_fails() {
 #[test]
 fn batch_over_max_batch_bytes_is_invalid_and_does_not_poison() {
     let fs = SimFs::new();
-    let opts = Options {
-        max_batch_bytes: 1024,
-        ..small()
+    let opts = {
+        let mut o = small();
+        o.max_batch_bytes = 1024;
+        o
     };
     let db = open_on(Arc::new(fs.clone()), opts.clone()).unwrap();
     let mut big = WriteBatch::new();
@@ -877,13 +874,11 @@ fn batch_over_max_batch_bytes_is_invalid_and_does_not_poison() {
 fn max_batch_bytes_above_256_mib_is_rejected_at_open() {
     for over in [(256 << 20) + 1, u32::MAX as usize] {
         let fs = SimFs::new();
-        let r = open_on(
-            Arc::new(fs.clone()),
-            Options {
-                max_batch_bytes: over,
-                ..small()
-            },
-        );
+        let r = open_on(Arc::new(fs.clone()), {
+            let mut o = small();
+            o.max_batch_bytes = over;
+            o
+        });
         assert!(
             matches!(r, Err(Error::InvalidArgument(_))),
             "max_batch_bytes {over}: {:?}",
@@ -896,13 +891,11 @@ fn max_batch_bytes_above_256_mib_is_rejected_at_open() {
     }
 
     let fs = SimFs::new();
-    let db = open_on(
-        Arc::new(fs),
-        Options {
-            max_batch_bytes: 256 << 20,
-            ..small()
-        },
-    )
+    let db = open_on(Arc::new(fs), {
+        let mut o = small();
+        o.max_batch_bytes = 256 << 20;
+        o
+    })
     .unwrap();
     db.put(b"k", b"v").unwrap();
 }
@@ -916,12 +909,13 @@ fn max_batch_bytes_above_256_mib_is_rejected_at_open() {
 #[test]
 fn oversized_batch_is_rejected_before_the_make_room_flush() {
     let fs = SimFs::new();
-    let opts = Options {
-        memtable_bytes: 512,
-        wal_segment_bytes: 1 << 20,
-        l0_compaction_trigger: 64,
-        max_batch_bytes: 1024,
-        ..small()
+    let opts = {
+        let mut o = small();
+        o.memtable_bytes = 512;
+        o.wal_segment_bytes = 1 << 20;
+        o.l0_compaction_trigger = 64;
+        o.max_batch_bytes = 1024;
+        o
     };
     let db = open_on(Arc::new(fs.clone()), opts).unwrap();
     db.put(b"full", &[1u8; 900]).unwrap();

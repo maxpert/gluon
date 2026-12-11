@@ -35,19 +35,20 @@ fn a_background_failure_while_compact_all_waits_is_reported() {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
     let fs: Arc<dyn Fs> = hook.clone();
-    let opts = Options {
-        memtable_bytes: 1 << 20,
-        block_bytes: 256,
-        table_bytes: 1024,
+    let opts = {
+        let mut o = Options::default();
+        o.memtable_bytes = 1 << 20;
+        o.block_bytes = 256;
+        o.table_bytes = 1024;
         // The second flush triggers a background L0 → L1 compaction.
-        l0_compaction_trigger: 2,
-        l0_stop_trigger: 10_000,
-        level_base_bytes: 1 << 30,
-        level_multiplier: 16,
-        block_cache_bytes: 0,
-        background: Background::Threads,
-        max_imms: 8,
-        ..Options::default()
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 10_000;
+        o.level_base_bytes = 1 << 30;
+        o.level_multiplier = 16;
+        o.block_cache_bytes = 0;
+        o.background = Background::Threads;
+        o.max_imms = 8;
+        o
     };
     let db = Arc::new(Db::open(Arc::clone(&fs), dir(), opts).expect("open"));
     let gate = Gate::new();

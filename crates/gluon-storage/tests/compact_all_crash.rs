@@ -90,28 +90,29 @@ fn mode_of(seed: u64) -> Background {
 
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0023_C4A5);
-    Options {
+    {
+        let mut o = Options::default();
         // Only `flush()` and `compact_all()` seal: the memtable never
         // fills by itself.
-        memtable_bytes: 8 << 20,
-        wal_segment_bytes: if r.chance(1, 2) {
+        o.memtable_bytes = 8 << 20;
+        o.wal_segment_bytes = if r.chance(1, 2) {
             1024 + r.below(4096)
         } else {
             64 << 20
-        },
-        block_bytes: 128 + r.below(512) as usize,
-        table_bytes: 1024 + r.below(2048),
+        };
+        o.block_bytes = 128 + r.below(512) as usize;
+        o.table_bytes = 1024 + r.below(2048);
         // L0 never triggers; level targets small, so `compact()` spreads
         // the data over L1 and L2.
-        l0_compaction_trigger: 10_000,
-        l0_stop_trigger: 10_000,
-        level_base_bytes: (8 << 10) + r.below(8 << 10),
-        level_multiplier: 8 + r.below(8),
-        sync_writes: false,
-        block_cache_bytes: if r.chance(1, 2) { 0 } else { 32 << 10 },
-        background: mode_of(seed),
-        max_imms: 8,
-        ..Options::default()
+        o.l0_compaction_trigger = 10_000;
+        o.l0_stop_trigger = 10_000;
+        o.level_base_bytes = (8 << 10) + r.below(8 << 10);
+        o.level_multiplier = 8 + r.below(8);
+        o.sync_writes = false;
+        o.block_cache_bytes = if r.chance(1, 2) { 0 } else { 32 << 10 };
+        o.background = mode_of(seed);
+        o.max_imms = 8;
+        o
     }
 }
 
@@ -356,9 +357,10 @@ impl Run {
         let db = self.db.take().expect("open");
         db.close()
             .unwrap_or_else(|e| panic!("{}: close: {e}", self.ctx()));
-        let opts = Options {
-            level_base_bytes: 1 << 40,
-            ..options(self.seed)
+        let opts = {
+            let mut o = options(self.seed);
+            o.level_base_bytes = 1 << 40;
+            o
         };
         let fs: Arc<dyn Fs> = self.fs.clone();
         self.db = Some(
@@ -884,18 +886,19 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
             let ctx = format!("{mode:?}, crash seed {crash_seed}");
             let sim = SimFs::new();
             let hook = HookFs::over(&sim);
-            let opts = Options {
-                memtable_bytes: 8 << 20,
-                block_bytes: 256,
-                table_bytes: 1024,
-                l0_compaction_trigger: 10_000,
-                l0_stop_trigger: 10_000,
-                level_base_bytes: 16 << 10,
-                level_multiplier: 16,
-                block_cache_bytes: 0,
-                background: mode,
-                max_imms: 8,
-                ..Options::default()
+            let opts = {
+                let mut o = Options::default();
+                o.memtable_bytes = 8 << 20;
+                o.block_bytes = 256;
+                o.table_bytes = 1024;
+                o.l0_compaction_trigger = 10_000;
+                o.l0_stop_trigger = 10_000;
+                o.level_base_bytes = 16 << 10;
+                o.level_multiplier = 16;
+                o.block_cache_bytes = 0;
+                o.background = mode;
+                o.max_imms = 8;
+                o
             };
             let fs: Arc<dyn Fs> = hook.clone();
             let db = Db::open(Arc::clone(&fs), dir(), opts.clone()).unwrap();
@@ -916,9 +919,10 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
             // compaction runs between the steps or after the reopen, so
             // the phases are the call's own and the reopened store is
             // left as the crash left it.
-            let opts = Options {
-                level_base_bytes: 1 << 40,
-                ..opts
+            let opts = {
+                let mut o = opts;
+                o.level_base_bytes = 1 << 40;
+                o
             };
             let db = Db::open(fs, dir(), opts.clone()).unwrap();
             for k in &u {

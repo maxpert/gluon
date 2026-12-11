@@ -99,6 +99,7 @@ use std::thread::{self, JoinHandle};
 use arc_swap::{ArcSwap, Guard};
 
 use crate::batch::{BatchIter, BatchOp, WriteBatch};
+use crate::budget::MemoryUsage;
 use crate::cache::BlockCache;
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
@@ -119,8 +120,11 @@ const WAL_DIR: &str = "wal";
 /// down); this only guards against a hang if that reasoning were wrong.
 const MAX_COMPACTIONS_PER_CALL: usize = 1024;
 
-/// Engine options (m0-plan §P5).
+/// Engine options (m0-plan §P5). The struct is `#[non_exhaustive]` (slice
+/// 028, API-11): outside this crate, start from `Options::default()` and
+/// assign the fields to change.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Options {
     /// Flush the memtable once its approximate size reaches this.
     pub memtable_bytes: usize,
@@ -157,6 +161,9 @@ pub struct Options {
     /// `level0_stop_writes_trigger`). Default 12; at least 1. The effective
     /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
     pub l0_stop_trigger: usize,
+    /// The one memory budget every in-memory structure draws from, in
+    /// bytes (slice 028). Default and minimum 256 MiB.
+    pub memory_budget: u64,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -206,6 +213,7 @@ impl Default for Options {
             background: Background::Inline,
             max_imms: 2,
             l0_stop_trigger: 12,
+            memory_budget: 256 << 20,
         }
     }
 }
@@ -1201,6 +1209,12 @@ impl Db {
     /// Read-only; takes each cache shard's read lock in turn.
     pub fn cache_entries(&self) -> u64 {
         self.core.cache.as_ref().map_or(0, |c| c.entries())
+    }
+
+    /// Live memory per share of the memory budget, and each share's limit
+    /// (slice 028).
+    pub fn memory_usage(&self) -> MemoryUsage {
+        todo!("slice 028: Db::memory_usage")
     }
 
     /// The newest visible value of `key`.
@@ -2672,6 +2686,8 @@ mod tests {
             let opts = Options {
                 memtable_bytes: 1 << 30,
                 block_bytes: 0,
+                // Slice 028: room for three 1 GiB memtables.
+                memory_budget: 1 << 40,
                 ..small()
             };
             let db = open(&fs, opts).unwrap();

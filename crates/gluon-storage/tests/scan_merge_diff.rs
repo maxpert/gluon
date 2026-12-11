@@ -1085,17 +1085,18 @@ fn corrupt_data_block_is_an_error_not_a_panic() {
 // ---------------------------------------------------------------------------
 
 fn db_opts(rng: &mut SimRng) -> Options {
-    Options {
-        memtable_bytes: 1024 + rng.below(4096) as usize,
-        wal_segment_bytes: 4096,
-        block_bytes: [0usize, 64, 256, 4096][rng.below(4) as usize],
-        table_bytes: 1024 + rng.below(4096),
-        l0_compaction_trigger: 2 + rng.below(4) as usize,
-        level_base_bytes: 4096 + rng.below(8192),
-        level_multiplier: 2 + rng.below(3),
-        sync_writes: false,
-        block_cache_bytes: [0u64, 4096, 1 << 20][rng.below(3) as usize],
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 1024 + rng.below(4096) as usize;
+        o.wal_segment_bytes = 4096;
+        o.block_bytes = [0usize, 64, 256, 4096][rng.below(4) as usize];
+        o.table_bytes = 1024 + rng.below(4096);
+        o.l0_compaction_trigger = 2 + rng.below(4) as usize;
+        o.level_base_bytes = 4096 + rng.below(8192);
+        o.level_multiplier = 2 + rng.below(3);
+        o.sync_writes = false;
+        o.block_cache_bytes = [0u64, 4096, 1 << 20][rng.below(3) as usize];
+        o
     }
 }
 

@@ -73,16 +73,17 @@ fn first_seed() -> u64 {
 /// load flushes about once, and a run's writes flush once or twice, while
 /// small blocks still give each lookup a block read.
 fn small() -> Options {
-    Options {
-        memtable_bytes: 12 << 10,
-        wal_segment_bytes: 64 << 10,
-        block_bytes: 256,
-        table_bytes: 64 << 10,
-        l0_compaction_trigger: 4,
-        level_base_bytes: 256 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 12 << 10;
+        o.wal_segment_bytes = 64 << 10;
+        o.block_bytes = 256;
+        o.table_bytes = 64 << 10;
+        o.l0_compaction_trigger = 4;
+        o.level_base_bytes = 256 << 10;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o
     }
 }
 

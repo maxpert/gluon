@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// An engine error.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// An operating-system or simulated I/O error.
     Io(io::Error),

@@ -121,16 +121,17 @@ fn large_uncacheable_block_does_not_spoil_the_blocks_after_it() {
         inner: sim.clone(),
         reads: Arc::new(Mutex::new(Vec::new())),
     };
-    let opts = Options {
-        memtable_bytes: 64 << 20,
-        wal_segment_bytes: 64 << 20,
-        block_bytes: 4096,
-        table_bytes: 8 << 20,
-        l0_compaction_trigger: 64,
-        level_base_bytes: 64 << 20,
-        sync_writes: false,
-        block_cache_bytes: CAP,
-        ..Options::default()
+    let opts = {
+        let mut o = Options::default();
+        o.memtable_bytes = 64 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.block_bytes = 4096;
+        o.table_bytes = 8 << 20;
+        o.l0_compaction_trigger = 64;
+        o.level_base_bytes = 64 << 20;
+        o.sync_writes = false;
+        o.block_cache_bytes = CAP;
+        o
     };
     let db = Db::open(Arc::new(fs.clone()), Path::new(DIR), opts).unwrap();
     let mut want = Vec::new();

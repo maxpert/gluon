@@ -28,14 +28,11 @@ fn spec() -> WorkloadSpec {
 
 fn store() -> (Db, CountingFs) {
     let io = CountingFs::new(Arc::new(SimFs::new()));
-    let db = Db::open(
-        Arc::new(io.clone()),
-        std::path::Path::new("/e"),
-        Options {
-            memtable_bytes: 2048,
-            ..Options::default()
-        },
-    )
+    let db = Db::open(Arc::new(io.clone()), std::path::Path::new("/e"), {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048;
+        o
+    })
     .expect("open");
     let load: Vec<Op> = load_ops(&spec(), LoadOrder::Sequential).collect();
     run(&db, load, &io).expect("load");

@@ -124,16 +124,17 @@ fn for_each_seed(test: &str, f: impl Fn(u64)) {
 /// Small sizes (as in `tests/engine.rs`), so that flush, WAL rollover and
 /// compaction happen every few dozen writes.
 fn small() -> Options {
-    Options {
-        memtable_bytes: 2048,
-        wal_segment_bytes: 4096,
-        block_bytes: 256,
-        table_bytes: 2048,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 8192,
-        level_multiplier: 4,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048;
+        o.wal_segment_bytes = 4096;
+        o.block_bytes = 256;
+        o.table_bytes = 2048;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 8192;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o
     }
 }
 
@@ -141,16 +142,17 @@ fn small() -> Options {
 /// flush, so shadowed versions are dropped all the time unless a snapshot
 /// keeps them.
 fn churn() -> Options {
-    Options {
-        memtable_bytes: 512,
-        wal_segment_bytes: 2048,
-        block_bytes: 128,
-        table_bytes: 1024,
-        l0_compaction_trigger: 1,
-        level_base_bytes: 4096,
-        level_multiplier: 2,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 512;
+        o.wal_segment_bytes = 2048;
+        o.block_bytes = 128;
+        o.table_bytes = 1024;
+        o.l0_compaction_trigger = 1;
+        o.level_base_bytes = 4096;
+        o.level_multiplier = 2;
+        o.sync_writes = false;
+        o
     }
 }
 

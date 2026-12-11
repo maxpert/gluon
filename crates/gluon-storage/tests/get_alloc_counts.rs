@@ -212,9 +212,10 @@ fn value(i: u32, tag: u8, len: usize) -> Vec<u8> {
 /// Options that never compact on their own: every table stays where the
 /// test put it.
 fn opts() -> Options {
-    Options {
-        l0_compaction_trigger: 64,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.l0_compaction_trigger = 64;
+        o
     }
 }
 
@@ -492,9 +493,10 @@ fn l1_hit_under_l0_allocates_only_the_value() {
 /// path.
 #[test]
 fn l1_many_tables_hit_and_miss() {
-    let s = Store::open(Options {
-        table_bytes: 16 << 10,
-        ..opts()
+    let s = Store::open({
+        let mut o = opts();
+        o.table_bytes = 16 << 10;
+        o
     });
     s.put_range(0..N, 0, VLEN);
     s.db.flush().unwrap();
@@ -576,9 +578,10 @@ const UN: u32 = 8000;
 
 impl Uncached {
     fn new(cache: u64) -> Uncached {
-        let s = Store::open(Options {
-            block_cache_bytes: cache,
-            ..opts()
+        let s = Store::open({
+            let mut o = opts();
+            o.block_cache_bytes = cache;
+            o
         });
         s.put_range(0..UN, 0, VLEN_BIG);
         s.db.flush().unwrap();
@@ -686,9 +689,10 @@ fn uncached_tombstone_allocates_buffer_and_entry_only() {
 /// keep, so the same bound holds.
 #[test]
 fn no_cache_hit_allocates_value_and_buffer() {
-    let s = Store::open(Options {
-        block_cache_bytes: 0,
-        ..opts()
+    let s = Store::open({
+        let mut o = opts();
+        o.block_cache_bytes = 0;
+        o
     });
     s.put_range(0..UN / 4, 0, VLEN_BIG);
     s.db.flush().unwrap();
@@ -711,9 +715,10 @@ fn no_cache_hit_allocates_value_and_buffer() {
 /// (`i % 5 == 3`) a fifth of the keys; and the memtable overwriting
 /// `i % 10 == 4`. Returns it with its model.
 fn layered() -> (Store, BTreeMap<Vec<u8>, Vec<u8>>) {
-    let s = Store::open(Options {
-        table_bytes: 16 << 10,
-        ..opts()
+    let s = Store::open({
+        let mut o = opts();
+        o.table_bytes = 16 << 10;
+        o
     });
     let mut model = BTreeMap::new();
     s.put_range(0..N, 0, VLEN);
@@ -794,9 +799,10 @@ fn multi_get_scratch_is_constant() {
 /// count block reads.
 #[test]
 fn multi_get_reads_each_block_once() {
-    let s = Store::open(Options {
-        block_cache_bytes: 0,
-        ..opts()
+    let s = Store::open({
+        let mut o = opts();
+        o.block_cache_bytes = 0;
+        o
     });
     s.put_range(0..UN / 4, 0, VLEN_BIG);
     s.db.flush().unwrap();
@@ -841,9 +847,12 @@ fn get_cached_ns_and_allocs_per_op() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1_000_000);
-    let s = Store::open(Options {
-        block_cache_bytes: 1 << 30,
-        ..Options::default()
+    let s = Store::open({
+        let mut o = Options::default();
+        o.block_cache_bytes = 1 << 30;
+        // Slice 028: these shares exceed the 256 MiB default budget.
+        o.memory_budget = 1 << 40;
+        o
     });
     s.put_range(0..n, 0, 100);
     s.db.flush().unwrap();

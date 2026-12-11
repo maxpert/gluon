@@ -78,26 +78,27 @@ fn dir() -> &'static Path {
 }
 
 fn options(mode: Background, rng: &mut SimRng) -> Options {
-    Options {
-        memtable_bytes: 2048 + rng.below(4096) as usize,
-        wal_segment_bytes: if rng.chance(1, 2) {
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048 + rng.below(4096) as usize;
+        o.wal_segment_bytes = if rng.chance(1, 2) {
             1024 + rng.below(4096)
         } else {
             64 << 20
-        },
-        block_bytes: 128 + rng.below(512) as usize,
-        table_bytes: 2048 + rng.below(4096),
+        };
+        o.block_bytes = 128 + rng.below(512) as usize;
+        o.table_bytes = 2048 + rng.below(4096);
         // Nothing compacts by itself: every flushed table stays in L0
         // until `compact()`, so it can be read back.
-        l0_compaction_trigger: 10_000,
-        l0_stop_trigger: 10_000,
-        level_base_bytes: 1 << 40,
-        level_multiplier: 10,
-        sync_writes: false,
-        block_cache_bytes: if rng.chance(1, 2) { 0 } else { 32 << 10 },
-        background: mode,
-        max_imms: 8,
-        ..Options::default()
+        o.l0_compaction_trigger = 10_000;
+        o.l0_stop_trigger = 10_000;
+        o.level_base_bytes = 1 << 40;
+        o.level_multiplier = 10;
+        o.sync_writes = false;
+        o.block_cache_bytes = if rng.chance(1, 2) { 0 } else { 32 << 10 };
+        o.background = mode;
+        o.max_imms = 8;
+        o
     }
 }
 
@@ -825,15 +826,16 @@ fn held_flush(seed: u64, release_s0: bool, ctx: &str) {
     let sim = SimFs::new();
     let raw: Arc<dyn Fs> = Arc::new(sim.clone());
     let fs = HookFs::over(&sim);
-    let o = Options {
-        memtable_bytes: 8 << 20,
-        block_bytes: 256,
-        l0_compaction_trigger: 10_000,
-        l0_stop_trigger: 10_000,
-        level_base_bytes: 1 << 40,
-        block_cache_bytes: if seed.is_multiple_of(2) { 0 } else { 64 << 10 },
-        background: Background::Threads,
-        ..Options::default()
+    let o = {
+        let mut o = Options::default();
+        o.memtable_bytes = 8 << 20;
+        o.block_bytes = 256;
+        o.l0_compaction_trigger = 10_000;
+        o.l0_stop_trigger = 10_000;
+        o.level_base_bytes = 1 << 40;
+        o.block_cache_bytes = if seed.is_multiple_of(2) { 0 } else { 64 << 10 };
+        o.background = Background::Threads;
+        o
     };
     let db = Arc::new(Db::open(fs.clone(), dir(), o.clone()).unwrap());
     let sh = Arc::new(Shared {

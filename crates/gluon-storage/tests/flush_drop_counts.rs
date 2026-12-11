@@ -42,20 +42,21 @@ fn dir() -> &'static Path {
 
 /// Nothing seals or compacts by itself.
 fn opts(mode: Background) -> Options {
-    Options {
-        memtable_bytes: 8 << 20,
-        wal_segment_bytes: 64 << 20,
-        block_bytes: 512,
-        table_bytes: 1 << 20,
-        l0_compaction_trigger: 1000,
-        l0_stop_trigger: 1000,
-        level_base_bytes: 1 << 40,
-        level_multiplier: 10,
-        sync_writes: false,
-        block_cache_bytes: 0,
-        background: mode,
-        max_imms: 8,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 8 << 20;
+        o.wal_segment_bytes = 64 << 20;
+        o.block_bytes = 512;
+        o.table_bytes = 1 << 20;
+        o.l0_compaction_trigger = 1000;
+        o.l0_stop_trigger = 1000;
+        o.level_base_bytes = 1 << 40;
+        o.level_multiplier = 10;
+        o.sync_writes = false;
+        o.block_cache_bytes = 0;
+        o.background = mode;
+        o.max_imms = 8;
+        o
     }
 }
 
@@ -591,9 +592,10 @@ fn a_flush_that_drops_versions_records_the_sealed_last_seq_and_log_number() {
     for more in [0usize, 5] {
         let ctx = format!("{more} writes after the seal");
         let mut rng = SimRng::new(0x0022_0004 + more as u64);
-        let mut s = Store::with(Options {
-            memtable_bytes: 4096,
-            ..opts(Background::Manual)
+        let mut s = Store::with({
+            let mut o = opts(Background::Manual);
+            o.memtable_bytes = 4096;
+            o
         });
         let sealed_last = seal_with_more_behind(&mut s, &mut rng, more, false);
         // The sealing write (two ops) and `more` single writes are in the

@@ -121,18 +121,19 @@ fn value(rng: &mut SimRng) -> Vec<u8> {
 fn options(rng: &mut SimRng) -> Options {
     let block_bytes = [256usize, 1024, 4096][rng.below(3) as usize];
     let cache = [16u64 << 10, 64 << 10, 1 << 20][rng.below(3) as usize];
-    Options {
-        memtable_bytes: 4096 + rng.below(12_288) as usize,
-        wal_segment_bytes: 64 << 10,
-        block_bytes,
-        table_bytes: 16 << 10,
-        l0_compaction_trigger: 3 + rng.below(3) as usize,
-        level_base_bytes: 48 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        block_cache_bytes: cache,
-        background: Background::Inline,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 4096 + rng.below(12_288) as usize;
+        o.wal_segment_bytes = 64 << 10;
+        o.block_bytes = block_bytes;
+        o.table_bytes = 16 << 10;
+        o.l0_compaction_trigger = 3 + rng.below(3) as usize;
+        o.level_base_bytes = 48 << 10;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o.block_cache_bytes = cache;
+        o.background = Background::Inline;
+        o
     }
 }
 

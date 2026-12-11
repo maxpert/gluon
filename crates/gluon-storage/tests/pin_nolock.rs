@@ -221,16 +221,17 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 fn small() -> Options {
-    Options {
-        memtable_bytes: 2048,
-        wal_segment_bytes: 4096,
-        block_bytes: 256,
-        table_bytes: 2048,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 8192,
-        level_multiplier: 4,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 2048;
+        o.wal_segment_bytes = 4096;
+        o.block_bytes = 256;
+        o.table_bytes = 2048;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 8192;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o
     }
 }
 

@@ -32,16 +32,17 @@ fn spec(seed: u64) -> WorkloadSpec {
 }
 
 fn small() -> Options {
-    Options {
-        memtable_bytes: 8 << 10,
-        wal_segment_bytes: 64 << 10,
-        block_bytes: 256,
-        table_bytes: 16 << 10,
-        l0_compaction_trigger: 2,
-        level_base_bytes: 32 << 10,
-        level_multiplier: 4,
-        sync_writes: false,
-        ..Options::default()
+    {
+        let mut o = Options::default();
+        o.memtable_bytes = 8 << 10;
+        o.wal_segment_bytes = 64 << 10;
+        o.block_bytes = 256;
+        o.table_bytes = 16 << 10;
+        o.l0_compaction_trigger = 2;
+        o.level_base_bytes = 32 << 10;
+        o.level_multiplier = 4;
+        o.sync_writes = false;
+        o
     }
 }
 

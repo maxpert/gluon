@@ -554,14 +554,11 @@ fn run_differential(
     let probes: Vec<Vec<u8>> = pool.iter().chain(&absent).cloned().collect();
 
     let mut ing = Ingest::new(capacity, sort);
-    let db = Db::open(
-        Arc::new(SimFs::new()),
-        Path::new("/m0"),
-        Options {
-            sync_writes: false,
-            ..Options::default()
-        },
-    )
+    let db = Db::open(Arc::new(SimFs::new()), Path::new("/m0"), {
+        let mut o = Options::default();
+        o.sync_writes = false;
+        o
+    })
     .map_err(|e| format!("M0 open: {e}"))?;
     let mut model = Model::new();
     let mut cursor = 0usize;
