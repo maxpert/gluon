@@ -3587,12 +3587,11 @@ impl Core {
                 self.opts.max_batch_bytes
             )));
         }
-        batch.validate()?;
-        if batch.is_empty() {
-            return Err(Error::InvalidArgument("empty write batch".into()));
-        }
         // What the memtable will charge the batch (slice 028), decoded in a
         // pass that holds nothing: the ops are decoded again to insert.
+        // Slice 033: refused for its charge before the limits of
+        // `batch.validate` (keys, values, ops), so that a batch over the
+        // shares is reported as such whatever its op count.
         let mut charge = 0u64;
         for op in BatchIter::new(batch.body())? {
             let op = op?;
@@ -3613,6 +3612,12 @@ impl Core {
                  share {} B plus the metadata share's unused bytes",
                 self.ledger.limits.memtables
             )));
+        }
+        // The WAL v2 limits (slice 033): keys of at most 1 KiB, values of at
+        // most 64 MiB, at most 2^20 ops; `InvalidArgument`, nothing written.
+        batch.validate()?;
+        if batch.is_empty() {
+            return Err(Error::InvalidArgument("empty write batch".into()));
         }
 
         let mut w = self.writer();

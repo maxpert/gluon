@@ -141,8 +141,7 @@ use std::sync::Arc;
 
 use crate::batch::validate_body;
 use crate::coding::{
-    SEED_WAL, SEED_WAL_HEAD, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, xxh3,
-    xxh3_parts,
+    SEED_WAL, SEED_WAL_HEAD, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, xxh3, xxh3_parts,
 };
 use crate::error::{Error, Result};
 use crate::fs::{Fs, ReadableFile, WritableFile};
