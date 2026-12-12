@@ -31,16 +31,16 @@
 //! 0x00 u32 body_len  0x04 u8 version = 2  0x05 u8 kind  0x06 u16 flags
 //! 0x08 u64 seq
 //! 0x10 u32 synced_end  segment offset
-//! 0x14 u32 head_check  low 32 bits of XXH3-64(header[0x00..0x14], SEED_WAL_HEAD ^ H)
-//! 0x18 u64 checksum    XXH3-64(header[0x00..0x18] ‖ body, SEED_WAL ^ H)
+//! 0x14 u32 head_check  low 32 bits of XXH3-64(header[0x00..0x14], SEED_WAL_HEAD ^ N)
+//! 0x18 u64 checksum    XXH3-64(header[0x00..0x18] ‖ body, SEED_WAL ^ N)
 //! 0x20 body, then u64 link = XXH3-64(checksum bytes, seed = previous link,
 //!      or the segment header's checksum for the first record)
 //! ```
 //!
-//! `H` is the segment header's stored checksum (bytes 0x38..0x40): the
+//! `N` is the segment's number, parsed from its file name (u64): the
 //! review round 1 amendment of the slice binds each record to its segment
-//! instance by seed. Every golden vector below was regenerated from this
-//! encoder, never from the engine.
+//! by seed. Every golden vector below was regenerated from this encoder,
+//! never from the engine.
 //!
 //! Decision the slice file leaves open, taken here (see the slice report):
 //! `SEED_WAL_HEAD` is `u64::from_le_bytes(*b"GLN-WALH")`, in the style of
@@ -140,17 +140,28 @@ fn header_checksum(seg: &[u8]) -> u64 {
     u64::from_le_bytes(seg[0x38..0x40].try_into().unwrap())
 }
 
-/// The seeds of the records of the segment whose header checksum is `h`
-/// (review round 1 amendment): `(SEED_WAL_HEAD ^ h, SEED_WAL ^ h)`.
-fn seeds_of(h: u64) -> (u64, u64) {
-    (SEED_WAL_HEAD ^ h, SEED_WAL ^ h)
+/// The seeds of the records of segment `n` (its number, from its file
+/// name; review round 1 amendment): `(SEED_WAL_HEAD ^ n, SEED_WAL ^ n)`.
+fn seeds_of(n: u64) -> (u64, u64) {
+    (SEED_WAL_HEAD ^ n, SEED_WAL ^ n)
+}
+
+/// The number of the segment file at `path`: its name, `{n:016x}.log`.
+fn seg_number(path: &Path) -> u64 {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.len() == 20 && name.ends_with(".log"),
+        "segment name {name}"
+    );
+    u64::from_str_radix(&name[..16], 16).unwrap()
 }
 
 /// The seeds of the 3bc7f69 encoding, before the amendment: the plain
-/// `SEED_WAL_HEAD` and `SEED_WAL`, bound to no segment. A record image
-/// with these seeds is one no segment's writer produces any more; tests
-/// use it as a foreign image (one that today's engine still accepts, so
-/// that they fail before the amendment is implemented).
+/// `SEED_WAL_HEAD` and `SEED_WAL`, bound to no segment (they equal the
+/// seeds of number 0, which no segment has). A record image with these
+/// seeds is one no segment's writer produces any more; tests use it as a
+/// foreign image (one that today's engine still accepts, so that they fail
+/// before the amendment is implemented).
 const UNBOUND: (u64, u64) = (SEED_WAL_HEAD, SEED_WAL);
 
 /// Appends a v2 record to `out`, seeded with `seeds` (`(head_check seed,
@@ -186,17 +197,16 @@ fn push_record_seeded(
     link
 }
 
-/// Appends a v2 record of the segment whose header checksum is `seg_h` to
-/// `out`; returns its link.
+/// Appends a v2 record of segment `seg_n` to `out`; returns its link.
 fn push_record_v2(
     out: &mut Vec<u8>,
-    seg_h: u64,
+    seg_n: u64,
     seq: Seq,
     synced_end: u64,
     body: &[u8],
     prev_link: u64,
 ) -> u64 {
-    push_record_seeded(out, seeds_of(seg_h), seq, synced_end, body, prev_link)
+    push_record_seeded(out, seeds_of(seg_n), seq, synced_end, body, prev_link)
 }
 
 /// A v2 record image with `seeds`: returns its bytes and its link.
@@ -237,10 +247,9 @@ fn segment_v2(
     recs: &[(Seq, u64, Vec<u8>)],
 ) -> Vec<u8> {
     let mut seg = seg_header(2, number, prev, prev_end, first_seq);
-    let h = header_checksum(&seg);
-    let mut link = h;
+    let mut link = header_checksum(&seg);
     for (seq, se, body) in recs {
-        link = push_record_v2(&mut seg, h, *seq, *se, body, link);
+        link = push_record_v2(&mut seg, number, *seq, *se, body, link);
     }
     seg
 }
@@ -322,11 +331,11 @@ fn fields(seg: &[u8], at: usize) -> Fields {
 }
 
 /// Checks, at their offsets and without the encoder, that the record at
-/// `at` (previous link `prev_link`) has a valid checksum, `head_check` and
-/// link; returns its end and link.
-fn check_record_at(what: &str, seg: &[u8], at: usize, prev_link: u64) -> (usize, u64) {
+/// `at` of segment `n` (previous link `prev_link`) has a valid checksum,
+/// `head_check` and link; returns its end and link.
+fn check_record_at(what: &str, seg: &[u8], n: u64, at: usize, prev_link: u64) -> (usize, u64) {
     let u64_at = |o: usize| u64::from_le_bytes(seg[o..o + 8].try_into().unwrap());
-    let (seed_head, seed_sum) = seeds_of(header_checksum(seg));
+    let (seed_head, seed_sum) = seeds_of(n);
     let body_len = u32::from_le_bytes(seg[at..at + 4].try_into().unwrap()) as usize;
     let body = &seg[at + RHDR..at + RHDR + body_len];
     let mut covered = seg[at..at + 0x18].to_vec();
@@ -423,50 +432,50 @@ const GOLDEN_HEADER: &str = "\
 const GOLDEN_RECORDS: &str = "\
     474c554f4e57414c020000000000000007000000000000000600000000000000\
     3412000000000000640000000000000000000000000000009a601a85f6f3f463\
-    0800000002010000640000000000000040000000d1b4e73ff6cac6214d6f3f6d\
-    0100000001000000c5d16404f891433819000000020100006500000000000000\
-    4000000022f3a7da4e0624883d434b4c0200000001000805ffffffffffffffff\
-    76616c75650200016bb662fb3d06196dcf0a0000000201000067000000000000\
-    0040000000286996749da1a8bfb739f77701000000020003ffffffbde46411c5\
-    e2562348000000020100006800000000000000400000000803107b77edc94fdd\
-    f1ed4b010000000100043c77696465a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
+    08000000020100006400000000000000400000004bf30c2668386e3e2c3744dd\
+    010000000100000051507b39c49887cb19000000020100006500000000000000\
+    40000000025131f0de297b10209e635a0200000001000805ffffffffffffffff\
+    76616c75650200016b3a5de75ab22d100a0a0000000201000067000000000000\
+    0040000000156974f337b799e0244959ff01000000020003ffffffacf2d2a958\
+    9e89454800000002010000680000000000000040000000d45d0cfdfb6eca5372\
+    98be12010000000100043c77696465a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
     a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
-    a7a7a7a7a7a7a7a7a7a7a76c164f8ee22e1804";
+    a7a7a7a7a7a7a7a7a7a7a7e761e1d9253945b0";
 
 /// Segment 1 of the `synced_end` script (see the test).
 const GOLDEN_SYNCED_END_1: &str = "\
     474c554f4e57414c020000000000000001000000000000000000000000000000\
     000000000000000001000000000000000000000000000000504d5df35e0f73af\
-    0c00000002010000010000000000000040000000a70ff8e784d72f2ac6bb54b7\
-    0100000001000103610000008d8a761377b564cf160000000201000002000000\
-    00000000400000001db76b922749decf169fcd8d010000000100010d62010101\
-    01010101010101010101a28779fcd2cf733a2000000002010000030000000000\
-    0000b200000013706cd8d6fd9a8e7633852a0100000001000117630202020202\
-    020202020202020202020202020202020202816a3175cfc485f92a0000000201\
-    00000400000000000000fa000000b2b5a09d9ea93452f98abca9010000000100\
+    0c00000002010000010000000000000040000000e8d65ae20667a28b6206b818\
+    0100000001000103610000008fc3616d2b7d8b90160000000201000002000000\
+    00000000400000000fb647f7fcf3280535ef3dfa010000000100010d62010101\
+    01010101010101010101fcbc906ca3d35ec12000000002010000030000000000\
+    0000b2000000f22f0b72c563f0f24447bdbe0100000001000117630202020202\
+    020202020202020202020202020202020202633302481d33ebfc2a0000000201\
+    00000400000000000000fa000000b18e09468ef5a85594cbce8e010000000100\
     0121640303030303030303030303030303030303030303030303030303030303\
-    030303039c49e40eb33bbd8d";
+    03030303a8d253de7d985798";
 /// Segment 2 of the `synced_end` script.
 const GOLDEN_SYNCED_END_2: &str = "\
     474c554f4e57414c020000000000000002000000000000000100000000000000\
     4c010000000000000500000000000000000000000000000096bdbd179b991bb2\
-    3400000002010000050000000000000040000000607013f2be3c6bc5e4709d05\
+    34000000020100000500000000000000400000008a2b592f264abfe0802deebe\
     010000000100012b650404040404040404040404040404040404040404040404\
-    040404040404040404040404040404040404040421231c7d1f30d76c3e000000\
-    0201000006000000000000009c000000c5e5a8dcad98b994d1ba52fb01000000\
+    0404040404040404040404040404040404040404d974f192e2aec8433e000000\
+    0201000006000000000000009c000000c1c9d17b2b2ca1a8f19f6f4701000000\
     0100013566050505050505050505050505050505050505050505050505050505\
-    0505050505050505050505050505050505050505050505050505fa9d833baf58\
-    5911";
+    05050505050505050505050505050505050505050505050505053b27807b16e2\
+    3c14";
 
 /// The sealed tail of the seal test.
 const GOLDEN_SEALED: &str = "\
     474c554f4e57414c020000000000000003000000000000000000000000000000\
     000000000000000009000000000000000000000000000000e9471717b1f3d0d0\
-    0d00000002010000090000000000000040000000d8b4d1065908ccb69eed65fb\
-    010000000100020373616f6e65e6bc8ba2c5f1bee02d000000020100000a0000\
-    000000000040000000dbc1380445ce6602c577dbf1020000000100021e73625a\
+    0d00000002010000090000000000000040000000a5241d8f0d35142a1fd493c8\
+    010000000100020373616f6e65773229948e0705eb2d000000020100000a0000\
+    000000000040000000c9f7667ac32f9929a5043f77020000000100021e73625a\
     5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a020002\
-    73619ec2c939713c77b7";
+    736185c88d66f79b25ba";
 
 /// Red test 1: the v2 segment header, byte for byte. Version 2 at 0x08;
 /// the field at 0x30 stays reserved and 0.
@@ -547,7 +556,7 @@ fn golden_v2_records() {
             &body[..],
             "{what}: body"
         );
-        (at, link) = check_record_at(&what, &file, at, link);
+        (at, link) = check_record_at(&what, &file, 7, at, link);
     }
     assert_eq!(at, file.len());
 }
@@ -1086,12 +1095,11 @@ fn bad_at_recovery(what: &str, bad: Vec<u8>, chain_too: bool) {
     let end_bad = end_a + (RHDR + bad.len() + LINK) as u64;
     // Built in place, the large body copied once.
     let mut seg1 = seg_header(2, 1, 0, 0, 1);
-    let seg_h = header_checksum(&seg1);
-    let mut link = seg_h;
-    link = push_record_v2(&mut seg1, seg_h, 1, h, &a, link);
-    link = push_record_v2(&mut seg1, seg_h, 2, end_a, &bad, link);
+    let mut link = header_checksum(&seg1);
+    link = push_record_v2(&mut seg1, 1, 1, h, &a, link);
+    link = push_record_v2(&mut seg1, 1, 2, end_a, &bad, link);
     drop(bad);
-    push_record_v2(&mut seg1, seg_h, 2 + n_bad, end_bad, &c, link);
+    push_record_v2(&mut seg1, 1, 2 + n_bad, end_bad, &c, link);
     let len1 = seg1.len() as u64;
 
     let tail = if chain_too {
@@ -1178,36 +1186,20 @@ enum ImageSeeds {
     /// The seeds of the segment it is written into: a forgery made by
     /// someone who knows the segment, or a record's own bytes.
     Own,
-    /// The seeds of another segment instance (the same header but for the
-    /// segment number, one more): an image copied from another segment,
-    /// such as a backup of WAL bytes. It must never verify.
+    /// The seeds of another segment (its number one more): an image
+    /// copied from another segment, such as a backup of WAL bytes. It
+    /// must never verify.
     Other,
     /// The unbound seeds of 3bc7f69 (see [`UNBOUND`]): it must never
     /// verify either; today's engine still accepts it.
     Unbound,
 }
 
-/// The seeds `which` names, for an image written into the segment whose
-/// header is `head` (its first 64 bytes).
-fn image_seeds(which: ImageSeeds, head: &[u8]) -> (u64, u64) {
+/// The seeds `which` names, for an image written into segment `n`.
+fn image_seeds(which: ImageSeeds, n: u64) -> (u64, u64) {
     match which {
-        ImageSeeds::Own => seeds_of(header_checksum(head)),
-        ImageSeeds::Other => {
-            let u64_at = |o: usize| u64::from_le_bytes(head[o..o + 8].try_into().unwrap());
-            let other = seg_header(
-                2,
-                u64_at(0x10) + 1,
-                u64_at(0x18),
-                u64_at(0x20),
-                u64_at(0x28),
-            );
-            assert_ne!(
-                header_checksum(&other),
-                header_checksum(head),
-                "fixture: another segment instance"
-            );
-            seeds_of(header_checksum(&other))
-        }
+        ImageSeeds::Own => seeds_of(n),
+        ImageSeeds::Other => seeds_of(n + 1),
         ImageSeeds::Unbound => UNBOUND,
     }
 }
@@ -1248,15 +1240,17 @@ fn store_with_image(
     let fs = SimFs::new();
     let db = open(&fs, true).unwrap();
     db_put(&db, b"k0", b"v0", true);
-    // The segment D goes into exists now: its header gives the seeds.
-    let head = fs.read_all(&newest_log(&fs)).unwrap();
-    let (v, image) = value_with_image(image_seeds(which, &head[..HDR]), synced_end);
+    // The segment D goes into exists now: its number gives the seeds.
+    let path = newest_log(&fs);
+    let head = fs.read_all(&path).unwrap();
+    let (v, image) = value_with_image(image_seeds(which, seg_number(&path)), synced_end);
     db_put(&db, b"big", &v, synced);
     db_put(&db, b"k2", b"v2", synced);
     let img = fs.crash(CrashKind::Process, &mut SimRng::new(3));
     drop(db);
     let seg = newest_log(&img);
     let b = img.read_all(&seg).unwrap();
+    assert_eq!(seg, path, "fixture: D is in that segment");
     assert_eq!(b[..HDR], head[..HDR], "fixture: D is in that segment");
     let recs = wal_records(&b);
     assert_eq!(recs.len(), 3, "fixture: k0, D and k2 in the tail");
@@ -1416,8 +1410,8 @@ fn a_forged_image_in_a_torn_record() {
 /// copied from other segments, such as backups of WAL bytes, never
 /// verify." D and `k2` are unsynced and a crash tears D, as in
 /// [`a_forged_image_in_a_torn_record`], but the image in D's value carries
-/// another segment's seeds ([`ImageSeeds::Other`]: the same header but for
-/// the segment number) or the unbound seeds of 3bc7f69
+/// another segment's seeds ([`ImageSeeds::Other`]: another segment
+/// number) or the unbound seeds of 3bc7f69
 /// ([`ImageSeeds::Unbound`]). Such an image is no record of this segment,
 /// so even a tear in D's own header, which hides D's extent, never
 /// refuses: every paranoid open serves `k0` alone.
@@ -1491,7 +1485,8 @@ fn store_with_image_in_r3(which: ImageSeeds) -> R3Store {
         let fs = SimFs::new();
         let db = open(&fs, true).unwrap();
         db_put(&db, b"k0", b"v0", true);
-        let head = fs.read_all(&newest_log(&fs)).unwrap()[..HDR].to_vec();
+        let path = newest_log(&fs);
+        let head = (fs.read_all(&path).unwrap()[..HDR].to_vec(), path);
         db_put(&db, b"big", &[b'd'; 300], false);
         db_put(&db, b"k2", &value(image), false);
         let img = fs.crash(CrashKind::Process, &mut SimRng::new(5));
@@ -1499,7 +1494,7 @@ fn store_with_image_in_r3(which: ImageSeeds) -> R3Store {
         (img, head)
     };
     // A first history with a placeholder of the image's length finds the
-    // image's offset and the segment's header; the second, the same
+    // image's offset and the segment (its header and path); the second, the same
     // history with the image, puts it there.
     let placeholder = vec![0xEE; n];
     let (img, head) = history(&placeholder);
@@ -1509,7 +1504,7 @@ fn store_with_image_in_r3(which: ImageSeeds) -> R3Store {
         .position(|w| w == &placeholder[..])
         .expect("fixture: the placeholder is in the segment");
     let (image, _) = record_seeded(
-        image_seeds(which, &head),
+        image_seeds(which, seg_number(&head.1)),
         M2_IMAGE_SEQ,
         at as u64,
         &batch(&[put(FORGED, b"x")]),
@@ -1675,7 +1670,7 @@ fn a_record_whose_seq_is_not_above_the_last_good_one_is_no_proof() {
             b[d.0 + RHDR + 20..d.0 + RHDR + 120].fill(0);
         }
         let at = b.len() as u64;
-        let (v, _) = record_seeded(image_seeds(which, &base[..HDR]), seq, at, &body_v, 0);
+        let (v, _) = record_seeded(image_seeds(which, 1), seq, at, &body_v, 0);
         b.extend_from_slice(&v);
         b
     };
@@ -1714,9 +1709,9 @@ fn a_record_whose_seq_is_not_above_the_last_good_one_is_no_proof() {
 /// record after M's last one, does not verify in M. Both segments are
 /// written by the engine with the same first two records, so the copy
 /// lands at the offset it had in N, with the seq M expects next and a
-/// `synced_end` (its own offset) that M accepts. Only the seeds tell them
-/// apart: the copy keeps N's link, or (so that the link does not decide)
-/// gets M's.
+/// `synced_end` (its own offset) that M accepts. Only the seeds (numbers
+/// 7 and 8) tell them apart: the copy keeps N's link, or (so that the link
+/// does not decide) gets M's.
 ///
 /// - As M's next record: recovery stops before it (M's two records).
 /// - As a proof: in a segment 8 whose second record D is unsynced and
@@ -1801,6 +1796,133 @@ fn a_record_copied_from_another_segment_does_not_verify() {
     let fs = build(&[(8, seg)]);
     if tail_damaged_at(&fs, store()) {
         failures.push("as a proof after a torn D: read as damage".to_string());
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures: {failures:#?}",
+        failures.len()
+    );
+}
+
+/// The variants of a header whose stored checksum H (bytes 0x38..0x40)
+/// is damaged: each of its 8 bytes flipped (XOR 0xFF) alone, and all 8.
+fn h_flips(seg: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for at in 0x38..0x40 {
+        let mut c = seg.to_vec();
+        c[at] ^= 0xFF;
+        out.push((format!("header byte {at:#x} flipped"), c));
+    }
+    let mut c = seg.to_vec();
+    for x in &mut c[0x38..0x40] {
+        *x ^= 0xFF;
+    }
+    out.push(("header bytes 0x38..0x40 flipped".to_string(), c));
+    out
+}
+
+/// Review round 1, the ruling on the seed (main 2357551): records are
+/// seeded with the segment number from the file name, not with the
+/// header's stored checksum H, so that a damaged header leaves its records
+/// provable. The newest segment holds the sync-acked `k1` and `k2`; any
+/// byte of its H flipped (and all 8 of them) makes its header bad, and its
+/// records still prove it synced: the paranoid open fails with
+/// `Corruption` and changes no file, never a silent loss of `k1` and `k2`;
+/// the non-paranoid open serves `k0`, keeps the segment in `lost/` byte
+/// for byte and reports it (ruling 7, as `r7_damaged_header_*` expect).
+#[test]
+fn a_damaged_header_checksum_leaves_the_segments_records_provable() {
+    let base = SimFs::new();
+    let db = open(&base, true).unwrap();
+    db_put(&db, b"k0", b"v0", true);
+    db.close().unwrap();
+    let db = open(&base, true).unwrap();
+    db_put(&db, b"k1", b"v1", true);
+    db_put(&db, b"k2", b"v2", true);
+    drop(db);
+    let base = base.crash(CrashKind::PowerLoss, &mut SimRng::new(5));
+    let seg = newest_log(&base);
+    let bytes = base.read_all(&seg).unwrap();
+    assert_eq!(
+        wal_records(&bytes).len(),
+        2,
+        "fixture: k1 and k2 in {seg:?}"
+    );
+    let mut failures = Vec::new();
+    for (what, c) in h_flips(&bytes) {
+        let fs = base.fork();
+        rewrite(&fs, &seg, &c);
+        let before = tree(&fs, Path::new(DIR));
+        let paranoid = fs.fork();
+        match open(&paranoid, true) {
+            Err(Error::Corruption(_)) => {
+                if let Some(d) = audit_util::tree_diff(&before, &tree(&paranoid, Path::new(DIR))) {
+                    failures.push(format!("{what}: a refused open changed {d}"));
+                }
+            }
+            Ok(db) => failures.push(format!(
+                "{what}: paranoid open succeeded: k1 = {:?}",
+                db.get(b"k1").map(|v| v.is_some())
+            )),
+            Err(e) => failures.push(format!("{what}: paranoid: {e}")),
+        }
+        match open(&fs, false) {
+            Ok(db) => {
+                if db.get(b"k0").unwrap().as_deref() != Some(&b"v0"[..]) {
+                    failures.push(format!("{what}: not paranoid: k0 is not served"));
+                }
+                let kept: Vec<String> = tree(&fs, &Path::new(DIR).join("lost"))
+                    .into_iter()
+                    .filter(|(_, b)| *b == c)
+                    .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                if kept.len() != 1 || db.recovery_report().damaged_wal != kept {
+                    failures.push(format!(
+                        "{what}: not paranoid: kept in lost/ {kept:?}, reported {:?}",
+                        db.recovery_report().damaged_wal
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!("{what}: not paranoid: {e}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures: {failures:#?}",
+        failures.len()
+    );
+}
+
+/// The same at the WAL API, over a segment built by the reference encoder:
+/// segment 2 (the newest, `prev` 1) holds three records, each appended
+/// after a sync of everything before it (so each one's `synced_end` is its
+/// own offset), seeded with N = 2. With any byte of its H flipped, its
+/// header is bad: `holds_record` finds a record that proves it synced, and
+/// `find_chain` reports it as damaged, not as plain garbage.
+#[test]
+fn a_damaged_header_checksum_leaves_the_records_provable_at_the_wal_api() {
+    let s1 = segment_v2(1, 0, 0, 1, &[(1, HDR as u64, batch(&[put(b"k0", b"v0")]))]);
+    let mut recs = Vec::new();
+    let mut at = HDR as u64;
+    for i in 0..3u64 {
+        let body = batch(&[put(format!("k{}", i + 1).as_bytes(), &[b'v'; 100])]);
+        let len = (RHDR + body.len() + LINK) as u64;
+        recs.push((2 + i, at, body));
+        at += len;
+    }
+    let s2 = segment_v2(2, 1, s1.len() as u64, 2, &recs);
+    let mut failures = Vec::new();
+    for (what, c) in h_flips(&s2) {
+        let fs = build(&[(1, s1.clone()), (2, c)]);
+        match gluon_storage::wal::holds_record(&dynfs(&fs), store(), 2, &mut |_| {}) {
+            Ok(true) => {}
+            other => failures.push(format!("{what}: holds_record: {other:?}")),
+        }
+        match find_chain(&dynfs(&fs), store(), 0) {
+            Ok(chain) if chain.damaged == [2] => {}
+            Ok(chain) => failures.push(format!("{what}: find_chain: {chain:?}")),
+            Err(e) => failures.push(format!("{what}: find_chain: {e}")),
+        }
     }
     assert!(
         failures.is_empty(),

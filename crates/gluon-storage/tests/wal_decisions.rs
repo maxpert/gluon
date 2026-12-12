@@ -136,24 +136,30 @@ fn next_seq(recs: &[Rec], first: Seq) -> Seq {
     recs.last().map(|r| r.seq + op_count(r)).unwrap_or(first)
 }
 
-/// A segment: header, then the records chained from the header checksum.
+/// A segment whose file is named for `h.number`: header, then the records
+/// chained from the header checksum.
 fn segment(h: &Hdr, recs: &[Rec]) -> Vec<u8> {
+    segment_in(h.number, h, recs)
+}
+
+/// A segment for the file of segment `n`: header `h` (whose number may
+/// differ), then the records chained from the header checksum and seeded
+/// with `n` (slice 033, review round 1 amendment: `SEED_WAL_HEAD ^ n` and
+/// `SEED_WAL ^ n`, the number from the file name).
+fn segment_in(n: u64, h: &Hdr, recs: &[Rec]) -> Vec<u8> {
     let mut seg = encode_header(h);
-    // The header checksum H: the first link, and (slice 033, review round
-    // 1 amendment) the value the record seeds are XORed with.
-    let seg_h = u64::from_le_bytes(seg[56..64].try_into().unwrap());
-    let mut link = seg_h;
+    let mut link = u64::from_le_bytes(seg[56..64].try_into().unwrap());
     for r in recs {
         let mut head = (r.body.len() as u32).to_le_bytes().to_vec();
         head.extend_from_slice(&[r.version, r.kind]);
         head.extend_from_slice(&r.flags.to_le_bytes());
         head.extend_from_slice(&r.seq.to_le_bytes());
         head.extend_from_slice(&(HDR as u32).to_le_bytes()); // synced_end
-        let head_check = xxh3(&head, SEED_WAL_HEAD ^ seg_h) as u32;
+        let head_check = xxh3(&head, SEED_WAL_HEAD ^ n) as u32;
         head.extend_from_slice(&head_check.to_le_bytes());
         let mut covered = head.clone();
         covered.extend_from_slice(&r.body);
-        let checksum = xxh3(&covered, SEED_WAL ^ seg_h);
+        let checksum = xxh3(&covered, SEED_WAL ^ n);
         head.extend_from_slice(&checksum.to_le_bytes());
         seg.extend_from_slice(&head);
         seg.extend_from_slice(&r.body);
@@ -454,7 +460,10 @@ fn strict_header_on_the_tail_is_garbage() {
     let a = vec![rec(1, 1), rec(2, 2)];
     let b = vec![rec(4, 1)];
     for (what, h) in bad_headers(hdr(2, 1, len_of(&a), 4)) {
-        let segs = vec![(1, segment(&hdr(1, 0, 0, 1), &a)), (2, segment(&h, &b))];
+        let segs = vec![
+            (1, segment(&hdr(1, 0, 0, 1), &a)),
+            (2, segment_in(2, &h, &b)),
+        ];
         let r = ok(recover_segs(&segs, 1), what);
         assert_eq!(r.records, bodies(&a), "{what}");
         assert_eq!(r.tail, Some((1, len_of(&a))), "{what}");
@@ -469,7 +478,7 @@ fn strict_header_on_the_chain_is_corruption() {
     let a = vec![rec(1, 1), rec(2, 2)];
     for (what, h) in bad_headers(hdr(1, 0, 0, 1)) {
         let segs = vec![
-            (1, segment(&h, &a)),
+            (1, segment_in(1, &h, &a)),
             (2, segment(&hdr(2, 1, len_of(&a), 4), &[])),
         ];
         expect_corruption(recover_segs(&segs, 1), what);

@@ -1784,9 +1784,9 @@ mod tests {
 
     /// `SEED_WAL` and the `head_check` seed, as the slice file and the
     /// golden vectors fix them (literals, so that a changed constant in
-    /// `coding.rs` fails here). Review round 1 amendment: a record of the
-    /// segment whose header checksum is H is seeded with `T_SEED_HEAD ^ H`
-    /// and `T_SEED_WAL ^ H`.
+    /// `coding.rs` fails here). Review round 1 amendment: a record of
+    /// segment N (the number of its file) is seeded with `T_SEED_HEAD ^ N`
+    /// and `T_SEED_WAL ^ N`.
     const T_SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
     const T_SEED_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
     /// The v2 record header and the trailing link.
@@ -1812,43 +1812,43 @@ mod tests {
     }
 
     /// The first 24 bytes of a v2 record header (kind 1, flags 0) of the
-    /// segment whose header checksum is `seg_h`: `body_len`, version, kind,
+    /// segment `seg_n` (its file's number): `body_len`, version, kind,
     /// flags, seq, `synced_end` (u32) and the `head_check` (the low 32 bits
     /// of XXH3-64 of the 20 bytes before it, seeded with
-    /// `T_SEED_HEAD ^ seg_h`).
-    fn v2_fields(seg_h: u64, body_len: u32, seq: Seq, synced_end: u64) -> Vec<u8> {
+    /// `T_SEED_HEAD ^ seg_n`).
+    fn v2_fields(seg_n: u64, body_len: u32, seq: Seq, synced_end: u64) -> Vec<u8> {
         let mut h = body_len.to_le_bytes().to_vec();
         h.extend_from_slice(&[2, 1, 0, 0]);
         h.extend_from_slice(&seq.to_le_bytes());
         h.extend_from_slice(&u32::try_from(synced_end).unwrap().to_le_bytes());
-        let hc = t_xxh3(&h, T_SEED_HEAD ^ seg_h) as u32;
+        let hc = t_xxh3(&h, T_SEED_HEAD ^ seg_n) as u32;
         h.extend_from_slice(&hc.to_le_bytes());
         h
     }
 
     /// A v2 record header with the given `checksum` (right or wrong) and a
     /// `head_check` that verifies.
-    fn v2_head(seg_h: u64, body_len: u32, seq: Seq, synced_end: u64, checksum: u64) -> Vec<u8> {
-        let mut h = v2_fields(seg_h, body_len, seq, synced_end);
+    fn v2_head(seg_n: u64, body_len: u32, seq: Seq, synced_end: u64, checksum: u64) -> Vec<u8> {
+        let mut h = v2_fields(seg_n, body_len, seq, synced_end);
         h.extend_from_slice(&checksum.to_le_bytes());
         h
     }
 
-    /// A valid v2 record of the segment whose header checksum is `seg_h`,
+    /// A valid v2 record of segment `seg_n` (its file's number),
     /// chained to `prev_link`; returns it and its link.
     fn v2_record(
-        seg_h: u64,
+        seg_n: u64,
         seq: Seq,
         synced_end: u64,
         body: &[u8],
         prev_link: u64,
     ) -> (Vec<u8>, u64) {
-        let fields = v2_fields(seg_h, u32::try_from(body.len()).unwrap(), seq, synced_end);
+        let fields = v2_fields(seg_n, u32::try_from(body.len()).unwrap(), seq, synced_end);
         let mut covered = fields.clone();
         covered.extend_from_slice(body);
-        let checksum = t_xxh3(&covered, T_SEED_WAL ^ seg_h);
+        let checksum = t_xxh3(&covered, T_SEED_WAL ^ seg_n);
         let mut r = v2_head(
-            seg_h,
+            seg_n,
             u32::try_from(body.len()).unwrap(),
             seq,
             synced_end,
@@ -1888,16 +1888,15 @@ mod tests {
     /// `synced_end` is its own offset (above any earlier bad record's, never
     /// past its own), and it claims a body that runs to the segment's end;
     /// its checksum is wrong. A scan that checksummed every one of them
-    /// would hash about `len² / 64` bytes. Each is seeded with the
-    /// segment's stored header checksum (bytes 0x38..0x40).
-    fn craft_candidates(seg: &mut [u8], from: usize) {
+    /// would hash about `len² / 64` bytes. Each is seeded with `seg_n`,
+    /// the number of the file `seg` is planted as.
+    fn craft_candidates(seg: &mut [u8], seg_n: u64, from: usize) {
         let len = seg.len();
-        let seg_h = get_u64(seg, HEADER_CHECKED);
         let mut p = from;
         let mut seq = 1;
         while p + V2_HEAD + V2_LINK <= len {
             let body = u32::try_from(len - p - V2_HEAD - V2_LINK).unwrap();
-            let h = v2_head(seg_h, body, seq, p as u64, 0x0BAD_0BAD_0BAD_0BAD);
+            let h = v2_head(seg_n, body, seq, p as u64, 0x0BAD_0BAD_0BAD_0BAD);
             seg[p..p + V2_HEAD].copy_from_slice(&h);
             seq += 1;
             p += V2_HEAD;
@@ -1942,14 +1941,11 @@ mod tests {
         seg[..HEADER_LEN].copy_from_slice(&v2_segment_header(1, 0, 0, 1));
         let d = HEADER_LEN;
         assert_ne!(
-            t_xxh3(
-                &seg[d..d + 0x14],
-                T_SEED_HEAD ^ get_u64(&seg, HEADER_CHECKED)
-            ) as u32,
+            t_xxh3(&seg[d..d + 0x14], T_SEED_HEAD ^ 1) as u32,
             0,
             "fixture: D's zero header fails its head_check"
         );
-        craft_candidates(&mut seg, d + V2_HEAD);
+        craft_candidates(&mut seg, 1, d + V2_HEAD);
         let (fs, dir) = planted(&seg);
         drop(seg);
         let bound = 2 * len as u64;
@@ -1976,10 +1972,10 @@ mod tests {
         let mut seg = vec![0u8; len];
         seg[..HEADER_LEN].copy_from_slice(&v2_segment_header(1, 0, 0, 1));
         let d = HEADER_LEN;
-        let h = v2_head(get_u64(&seg, HEADER_CHECKED), 10, 1, d as u64, 0x0BAD);
+        let h = v2_head(1, 10, 1, d as u64, 0x0BAD);
         seg[d..d + V2_HEAD].copy_from_slice(&h);
         let d_end = d + V2_HEAD + 10 + V2_LINK;
-        craft_candidates(&mut seg, d_end);
+        craft_candidates(&mut seg, 1, d_end);
         let (fs, dir) = planted(&seg);
         drop(seg);
         let bound = 2 * len as u64;
@@ -2004,7 +2000,7 @@ mod tests {
     fn v2_holds_record_checksums_at_most_twice_the_segment() {
         let len = default_segment_len();
         let mut seg = vec![0u8; len];
-        craft_candidates(&mut seg, HEADER_LEN);
+        craft_candidates(&mut seg, 1, HEADER_LEN);
         let (fs, dir) = planted(&seg);
         drop(seg);
         let bound = 2 * len as u64;
@@ -2025,8 +2021,8 @@ mod tests {
     #[test]
     fn scan_meter_counts_v2_checksummed_bytes() {
         let mut seg = v2_segment_header(1, 0, 0, 1);
-        let seg_h = get_u64(&seg, HEADER_CHECKED);
-        let mut link = seg_h;
+        let seg_n = 1; // planted as segment 1
+        let mut link = get_u64(&seg, HEADER_CHECKED);
         let bodies = [
             one_put(b"a", b"1"),
             one_put(b"bb", &[7u8; 700]),
@@ -2035,7 +2031,7 @@ mod tests {
         let mut want = 0u64;
         for (i, body) in bodies.iter().enumerate() {
             let at = seg.len() as u64;
-            let (r, l) = v2_record(seg_h, 1 + i as u64, at, body, link);
+            let (r, l) = v2_record(seg_n, 1 + i as u64, at, body, link);
             seg.extend_from_slice(&r);
             link = l;
             want += (0x18 + body.len()) as u64;
@@ -2058,15 +2054,15 @@ mod tests {
     #[test]
     fn a_forged_header_in_a_damaged_value_does_not_hide_its_successor() {
         let mut seg = v2_segment_header(1, 0, 0, 1);
-        let seg_h = get_u64(&seg, HEADER_CHECKED);
-        let mut link = seg_h;
+        let seg_n = 1; // planted as segment 1
+        let mut link = get_u64(&seg, HEADER_CHECKED);
         let mut starts = Vec::new();
         for i in 0..4u64 {
             let at = seg.len();
             starts.push(at);
             // Each record appended after a sync of everything before it.
             let body = one_put(format!("k{i}").as_bytes(), &[b'v'; 3000]);
-            let (r, l) = v2_record(seg_h, i + 1, at as u64, &body, link);
+            let (r, l) = v2_record(seg_n, i + 1, at as u64, &body, link);
             seg.extend_from_slice(&r);
             link = l;
         }
@@ -2087,7 +2083,7 @@ mod tests {
         let mut forged = seg.clone();
         let f = d + V2_HEAD + 1000;
         let claim = forged.len() - 16 - f - V2_HEAD - V2_LINK;
-        let h = v2_head(seg_h, u32::try_from(claim).unwrap(), 2, f as u64, 0x0BAD);
+        let h = v2_head(seg_n, u32::try_from(claim).unwrap(), 2, f as u64, 0x0BAD);
         forged[f..f + V2_HEAD].copy_from_slice(&h);
         assert!(f + V2_HEAD < v, "fixture: the forged header lies in D");
         assert!(f + V2_HEAD + claim > v, "fixture: its claim covers V");
@@ -2124,8 +2120,7 @@ mod tests {
         let len = default_segment_len();
         // N (number 2): real records of about 4 KiB each, filling `len`.
         let mut n_seg = v2_segment_header(2, 1, 4096, 1);
-        let n_h = get_u64(&n_seg, HEADER_CHECKED);
-        let mut link = n_h;
+        let mut link = get_u64(&n_seg, HEADER_CHECKED);
         let mut starts = Vec::new();
         let mut i = 0u64;
         loop {
@@ -2135,7 +2130,7 @@ mod tests {
             }
             let at = n_seg.len();
             starts.push(at);
-            let (r, l) = v2_record(n_h, i + 1, at as u64, &body, link);
+            let (r, l) = v2_record(2, i + 1, at as u64, &body, link);
             n_seg.extend_from_slice(&r);
             link = l;
             i += 1;
@@ -2148,10 +2143,9 @@ mod tests {
             // claims a body ending at `claim_end` (its checksum is M's, so
             // over N's bytes it fails).
             let mut sector = v2_segment_header(1, 0, 0, 1);
-            let m_h = get_u64(&sector, HEADER_CHECKED);
             let body_len = claim_end - HEADER_LEN - V2_HEAD - V2_LINK;
             sector.extend_from_slice(&v2_head(
-                m_h,
+                1, // M's record, seeded with M's number
                 u32::try_from(body_len).unwrap(),
                 1,
                 HEADER_LEN as u64,

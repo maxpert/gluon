@@ -12,9 +12,9 @@
 //! `synced_end` lies past the new segment's first bad record. Before the
 //! amendment they counted as proof that synced bytes were damaged, and the
 //! paranoid open refused a torn tail. Each record is now bound to its
-//! segment instance by seed (`SEED_WAL_HEAD ^ H`, `SEED_WAL ^ H`, H the
-//! segment header's stored checksum), so X's records never verify in
-//! another segment.
+//! segment by seed (`SEED_WAL_HEAD ^ N`, `SEED_WAL ^ N`, N the segment's
+//! number from its file name), so X's records (segment 1) never verify in
+//! segment 2.
 //!
 //! Two tests: one through `Db` (two power losses, paranoid opens) and one
 //! at the WAL API (`find_chain`, `Chain::tail_damaged`, `recover`).
