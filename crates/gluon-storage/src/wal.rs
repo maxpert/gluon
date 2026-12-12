@@ -1477,6 +1477,32 @@ mod tests {
         }
     }
 
+    /// Slice 030 review round 4, 3: `append` refuses a body over
+    /// `MAX_BODY_LEN`, the cap damage detection trusts, writing nothing and
+    /// staying usable. (The zeroed body is never touched: the length is
+    /// checked first.)
+    #[test]
+    fn append_refuses_a_body_over_the_cap() {
+        let sim = SimFs::new();
+        let dir = Path::new("/db");
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        fs.create_dir_all(&wal_dir(dir)).unwrap();
+        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+        let len = w.len();
+        let big = vec![0u8; MAX_BODY_LEN + 1];
+        match w.append(1, &big) {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains(&format!("above {MAX_BODY_LEN}")), "{m}");
+            }
+            r => panic!("a body of {} bytes: {r:?}", big.len()),
+        }
+        drop(big);
+        assert_eq!(w.len(), len, "nothing written");
+        let mut b = WriteBatch::new();
+        b.put(b"k", b"v");
+        w.append(1, b.body()).unwrap();
+    }
+
     /// Slice 030 review round 3, L3: the seal and `Chain::tail_damaged`
     /// (its unkept branch) charge the tail's whole length before they read
     /// it, and release it after.

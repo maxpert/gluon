@@ -1121,10 +1121,12 @@ fn round3_new_store_under_an_exec_only_ancestor_opens_std() {
 }
 
 /// Round 3, M1: the error of a new store whose directory entries cannot be
-/// synced names the directory and what to do. Creating the store directory
-/// beforehand helps when the failed sync is of a directory above its
-/// parent (`/a`, where this open created `/a/b`), not of its parent
-/// (`/a/b`), which holds the store directory's entry either way.
+/// synced names the directory and what to do. Creating the directories
+/// beforehand, and syncing them, helps when the failed sync is of a
+/// directory above the store directory's parent (`/a`, where this open
+/// created `/a/b`), not of its parent (`/a/b`), which holds the store
+/// directory's entry either way. Round 4: creating the store directory
+/// alone, unsynced, is never advised: a retry would see it as existing.
 #[test]
 fn round3_new_store_error_names_the_unsyncable_directory() {
     for (up, yourself) in [("/a/b", false), ("/a", true)] {
@@ -1141,10 +1143,11 @@ fn round3_new_store_error_names_the_unsyncable_directory() {
         };
         assert!(m.contains(&format!("make {up} readable")), "{m}");
         assert_eq!(
-            m.contains("create the store directory yourself"),
+            m.contains("create and sync the directories down to /a/b yourself"),
             yourself,
             "{m}"
         );
+        assert!(!m.contains("create the store directory yourself"), "{m}");
     }
 }
 
@@ -1262,4 +1265,187 @@ fn round3_unchained_record_exactly_at_the_damaged_records_end_is_corruption() {
     let (fs, seg, r) = round3_tail();
     let flips: Vec<(usize, u8)> = (r[8].0 + 8..r[8].1).map(|at| (at, 0x11)).collect();
     round3_flips_are_corruption(&fs, &seg, &flips);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 030 review, round 4: regression tests for the accepted findings.
+// ---------------------------------------------------------------------------
+
+/// Whether every one of 20 power losses of `fs` keeps `k`, opening each
+/// image.
+fn round4_k_survives_power_losses(fs: &SimFs, store: &Path) -> Vec<u64> {
+    let mut lost = Vec::new();
+    let mut rng = SimRng::new(4);
+    for seed in 0..20u64 {
+        let img = fs.crash(CrashKind::PowerLoss, &mut rng);
+        let kept = Db::open(Arc::new(img), store, opts(true))
+            .ok()
+            .and_then(|db| db.get(b"k").unwrap());
+        if kept.as_deref() != Some(&b"v"[..]) {
+            lost.push(seed);
+        }
+    }
+    lost
+}
+
+/// `/a` durable, every sync of `/a` failing with `kind`, `count` times.
+fn round4_fs(kind: io::ErrorKind, count: u64) -> SimFs {
+    let fs = SimFs::new();
+    fs.create_dir_all(Path::new("/a")).unwrap();
+    fs.sync_dir(Path::new("/")).unwrap();
+    fs.fail_next(SimOp::SyncDir, |p| p == Path::new("/a"), kind, count);
+    fs
+}
+
+/// Round 4, 1 (high), the reviewer's repro: the first open of a new store
+/// under `/a`, whose syncs fail, fails; so must a retry, which must not
+/// take the directories the failed open created for old ones. Once `/a`
+/// syncs, an open and a synced put survive every power loss.
+#[test]
+fn round4_retry_after_a_failed_new_store_open_still_fails() {
+    let store = Path::new("/a/b/db");
+    let fs = round4_fs(io::ErrorKind::PermissionDenied, u64::MAX);
+    for attempt in ["first open", "retry"] {
+        match Db::open(Arc::new(fs.clone()), store, opts(true)) {
+            Ok(_) => panic!("{attempt}: a store whose entry in /a was never synced opened"),
+            Err(Error::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}"),
+            Err(e) => panic!("{attempt}: {e}"),
+        }
+    }
+    fs.clear_faults();
+    let db = Db::open(Arc::new(fs.clone()), store, opts(true)).unwrap();
+    sync_put(&db, "k", "v");
+    let lost = round4_k_survives_power_losses(&fs, store);
+    drop(db);
+    assert!(lost.is_empty(), "k lost after power losses {lost:?}");
+}
+
+/// Round 4, 1: a new store's open that fails on a sync of `/a` with an
+/// error that is never ignored (once) is retried; the retry opens, and must
+/// make the entry of `/a/b` durable, not take it for an old one: a failed
+/// sync drops the directory's pending entries (as `SimFs` models it).
+#[test]
+fn round4_retry_after_an_ancestor_sync_io_error_is_durable() {
+    let store = Path::new("/a/b/db");
+    let fs = round4_fs(io::ErrorKind::Other, 1);
+    assert!(
+        Db::open(Arc::new(fs.clone()), store, opts(true)).is_err(),
+        "fixture: the first open fails"
+    );
+    let db = Db::open(Arc::new(fs.clone()), store, opts(true)).unwrap();
+    sync_put(&db, "k", "v");
+    let lost = round4_k_survives_power_losses(&fs, store);
+    drop(db);
+    assert!(lost.is_empty(), "k lost after power losses {lost:?}");
+}
+
+/// Round 4, 1: a failed open of a new store leaves none of the directories
+/// it created, and every directory it found.
+#[test]
+fn round4_a_failed_new_store_open_leaves_no_directory_it_created() {
+    // `/a` fails: `/a/b`, the store and `wal/` were created by the open.
+    let fs = round4_fs(io::ErrorKind::PermissionDenied, u64::MAX);
+    assert!(Db::open(Arc::new(fs.clone()), Path::new("/a/b/db"), opts(true)).is_err());
+    assert!(fs.exists(Path::new("/a")));
+    for gone in ["/a/b", "/a/b/db", "/a/b/db/wal"] {
+        assert!(!fs.exists(Path::new(gone)), "{gone} left behind");
+    }
+    // The same with an error that is never ignored.
+    let fs = round4_fs(io::ErrorKind::Other, 1);
+    assert!(Db::open(Arc::new(fs.clone()), Path::new("/a/b/db"), opts(true)).is_err());
+    for gone in ["/a/b", "/a/b/db", "/a/b/db/wal"] {
+        assert!(
+            !fs.exists(Path::new(gone)),
+            "{gone} left behind (I/O error)"
+        );
+    }
+    // `/a/b` exists and fails: only the store and `wal/` were created.
+    let fs = SimFs::new();
+    fs.create_dir_all(Path::new("/a/b")).unwrap();
+    fs.fail_next(
+        SimOp::SyncDir,
+        |p| p == Path::new("/a/b"),
+        io::ErrorKind::PermissionDenied,
+        u64::MAX,
+    );
+    assert!(Db::open(Arc::new(fs.clone()), Path::new("/a/b/db"), opts(true)).is_err());
+    assert!(
+        fs.exists(Path::new("/a/b")),
+        "/a/b was there before the open"
+    );
+    assert!(!fs.exists(Path::new("/a/b/db")), "/a/b/db left behind");
+}
+
+/// Round 4, 1 (StdFs): a new store under `a`, mode 0311 (write and search,
+/// no read): the open fails, leaves neither `a/b` nor anything in it, and
+/// so does its retry. Once `a` is readable, the store opens. Skipped where
+/// the mode does not stop reads (root).
+#[cfg(unix)]
+#[test]
+fn round4_retry_under_an_exec_only_ancestor_still_fails_std() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "gluon-durability_audit_rulings-round4-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let a = base.join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o311)).unwrap();
+    if std::fs::read_dir(&a).is_ok() {
+        eprintln!("skipped: mode 0311 does not stop reads here");
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    let store = a.join("b").join("db");
+    let fs: Arc<dyn Fs> = Arc::new(gluon_storage::fs::StdFs);
+    let attempts: Vec<_> = (0..2)
+        .map(|_| {
+            let r = Db::open(Arc::clone(&fs), &store, opts(true)).map(|_| ());
+            (r, a.join("b").exists())
+        })
+        .collect();
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let reopened = Db::open(Arc::clone(&fs), &store, opts(true)).map(|db| {
+        sync_put(&db, "k", "v");
+        db.close()
+    });
+    let _ = std::fs::remove_dir_all(&base);
+    for (i, (r, left)) in attempts.into_iter().enumerate() {
+        match r {
+            Ok(()) => panic!("attempt {i}: a store whose entry in a was never synced opened"),
+            Err(Error::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}"),
+            Err(e) => panic!("attempt {i}: {e}"),
+        }
+        assert!(!left, "attempt {i}: a/b left behind");
+    }
+    reopened.unwrap().unwrap();
+}
+
+/// Round 4, 2: the store directory exists (made by the caller, unsynced),
+/// so the open creates only `wal/`; the sync of its parent `/a/b`, which
+/// holds the store directory's entry, still must succeed for a new store.
+#[test]
+fn round4_the_store_directorys_parent_is_strict_when_the_directory_exists() {
+    let fs = SimFs::new();
+    fs.create_dir_all(Path::new("/a/b")).unwrap();
+    fs.sync_dir(Path::new("/")).unwrap();
+    fs.sync_dir(Path::new("/a")).unwrap();
+    fs.create_dir_all(Path::new("/a/b/db")).unwrap();
+    fs.fail_next(
+        SimOp::SyncDir,
+        |p| p == Path::new("/a/b"),
+        io::ErrorKind::PermissionDenied,
+        u64::MAX,
+    );
+    match Db::open(Arc::new(fs.clone()), Path::new("/a/b/db"), opts(true)) {
+        Ok(_) => panic!("a new store whose entry in /a/b was never synced opened"),
+        Err(Error::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}"),
+        Err(e) => panic!("{e}"),
+    }
+    assert!(
+        fs.exists(Path::new("/a/b/db")),
+        "the caller's directory was removed"
+    );
 }
