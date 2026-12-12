@@ -31,9 +31,11 @@
 mod builder;
 mod layout;
 mod parse;
+mod view;
 
 pub use builder::GroupBuilder;
 pub use parse::{KeyPage, parse_key_page, read_large};
+pub use view::{KeyPageView, validate_key_page};
 
 use crate::coding::{SEED_FILE, xxh3};
 use crate::error::{Error, Result};
@@ -387,6 +389,12 @@ pub mod canary {
         RunCapOnMixed,
         /// The builder ignores rule 5.
         RunCapIgnored,
+        /// Slice 035, K2: `KeyPageView::seek` returns the first entry of
+        /// the head tie run, without the binary search by full key.
+        K2NoTieSearch,
+        /// Slice 035, K3: `KeyPageView::find` and `get` do not follow a
+        /// tie run past the end of the group it starts in.
+        K3StopAtGroupEnd,
     }
 
     thread_local! {

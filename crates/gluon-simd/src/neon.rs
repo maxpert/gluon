@@ -13,6 +13,17 @@ pub(crate) static KERNELS: Kernels = Kernels {
     rank16_i32,
     match16_u8,
     mismatch,
+    // Slice 035 red commit: scalar stubs until the NEON kernels land.
+    xxh3_4088: crate::page::xxh3_4088_unsafe,
+    xxh3_4096: crate::page::xxh3_4096_unsafe,
+    validate_groups: crate::page::validate_groups_unsafe,
+    heads16: crate::page::heads16_unsafe,
+    prefix_sum_u16: crate::page::prefix_sum_u16_unsafe,
+    prefix_sum_u32: crate::page::prefix_sum_u32_unsafe,
+    leaf_position_sum: crate::page::leaf_position_sum_unsafe,
+    seq_column: crate::page::seq_column_unsafe,
+    copy_slack: crate::page::copy_slack_unsafe,
+    wanted_pages: crate::page::wanted_pages_unsafe,
 };
 
 /// Bit weights 1, 2, 4, ... 128 for each half of a 16-byte mask.
