@@ -1059,3 +1059,200 @@ fn round2_the_read_of_a_bad_header_segment_is_charged() {
         report.memtables_peak
     );
 }
+
+// ---------------------------------------------------------------------------
+// Slice 030 review, round 3: regression tests for the accepted findings.
+// ---------------------------------------------------------------------------
+
+/// Round 3, M1 (SimFs): a new store under an ancestor that exists, durably,
+/// but cannot be synced (EACCES on `/a`, every time) opens: no entry this
+/// open made lives in `/a`. Its synced puts survive a power loss.
+#[test]
+fn round3_new_store_under_an_existing_unsyncable_ancestor_opens() {
+    let store = Path::new("/a/b/db");
+    let fs = SimFs::new();
+    fs.create_dir_all(Path::new("/a/b")).unwrap();
+    fs.sync_dir(Path::new("/")).unwrap();
+    fs.sync_dir(Path::new("/a")).unwrap();
+    let fs = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(1));
+    assert!(fs.exists(Path::new("/a/b")), "fixture: /a/b is durable");
+    fs.fail_next(
+        SimOp::SyncDir,
+        |p| p == Path::new("/a"),
+        io::ErrorKind::PermissionDenied,
+        u64::MAX,
+    );
+    let db = Db::open(Arc::new(fs.clone()), store, opts(true))
+        .unwrap_or_else(|e| panic!("a new store under an existing /a/b: {e}"));
+    assert!(fs.faults_fired() > 0, "fixture: the sync of /a failed");
+    sync_put(&db, "k", "v");
+    let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(2));
+    drop(db);
+    let db = Db::open(Arc::new(img), store, opts(true)).unwrap();
+    assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+}
+
+/// Round 3, M1 (StdFs): a new store under `x/y`, where `x` exists with
+/// mode 0311 (write and search, no read), opens.
+#[cfg(unix)]
+#[test]
+fn round3_new_store_under_an_exec_only_ancestor_opens_std() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "gluon-durability_audit_rulings-round3-m1-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let x = base.join("x");
+    std::fs::create_dir_all(x.join("y")).unwrap();
+    std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o311)).unwrap();
+    let store = x.join("y").join("db");
+    let fs: Arc<dyn Fs> = Arc::new(gluon_storage::fs::StdFs);
+    let r = Db::open(Arc::clone(&fs), &store, opts(true)).map(|db| {
+        sync_put(&db, "k", "v");
+        db.close()
+    });
+    std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+    match r {
+        Ok(closed) => closed.unwrap(),
+        Err(e) => panic!("a new store under a mode-0311 ancestor: {e}"),
+    }
+}
+
+/// Round 3, M1: the error of a new store whose parent cannot be synced
+/// names that directory and what to do.
+#[test]
+fn round3_new_store_error_names_the_unsyncable_directory() {
+    let fs = SimFs::new();
+    fs.fail_next(
+        SimOp::SyncDir,
+        |p| p == Path::new("/a/b"),
+        io::ErrorKind::PermissionDenied,
+        1,
+    );
+    let e = Db::open(Arc::new(fs.clone()), Path::new("/a/b/db"), opts(true))
+        .err()
+        .expect("a new store under an unsyncable parent fails open");
+    let m = e.to_string();
+    assert!(
+        m.contains("make /a/b readable") && m.contains("create the store directory yourself"),
+        "{m}"
+    );
+}
+
+/// Round 3, M2: `n` sync-acked records of about 50 bytes, after a power
+/// loss; returns the segment and its records.
+fn round3_tail() -> (SimFs, PathBuf, Vec<(usize, usize)>) {
+    let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
+    let r = wal_records(&fs.read_all(&seg).unwrap());
+    assert_eq!(r.len(), 10, "fixture: 10 records");
+    (fs, seg, r)
+}
+
+/// XORs each `(offset, x)` into `seg` and asserts a paranoid open refuses.
+fn round3_flips_are_corruption(fs: &SimFs, seg: &Path, flips: &[(usize, u8)]) {
+    let mut b = fs.read_all(seg).unwrap();
+    for &(at, x) in flips {
+        b[at] ^= x;
+    }
+    rewrite(fs, seg, &b);
+    let r = open(fs, true).map(|db| {
+        (0..10)
+            .filter(|i| db.get(format!("k{i}").as_bytes()).unwrap().is_some())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        matches!(r, Err(Error::Corruption(_))),
+        "flips {flips:?}: open kept keys {r:?}"
+    );
+}
+
+/// Round 3, M2: D's length raised past the end of the file (an illegal
+/// length) and its checksum flipped: the records after D prove damage.
+#[test]
+fn round3_length_up_past_eof_and_checksum_is_corruption() {
+    let (fs, seg, r) = round3_tail();
+    let d = r[3].0;
+    round3_flips_are_corruption(&fs, &seg, &[(d + 3, 0x80), (d + 0x10, 0x01)]);
+}
+
+/// Round 3, M2: D's whole 24-byte header XORed with 0x5a.
+#[test]
+fn round3_whole_header_xor_is_corruption() {
+    let (fs, seg, r) = round3_tail();
+    let d = r[3].0;
+    let flips: Vec<(usize, u8)> = (d..d + audit_util::WAL_RECORD_HEADER_LEN)
+        .map(|at| (at, 0x5a))
+        .collect();
+    round3_flips_are_corruption(&fs, &seg, &flips);
+}
+
+/// Round 3, M2 guard: unsynced records torn by a power loss (each of 300
+/// seeds, zero-extended tails) never read as damage: a tear zeroes or cuts
+/// bytes, so it never makes an illegal length.
+#[test]
+fn round3_power_loss_after_unsynced_records_is_not_corruption() {
+    let mut refused = Vec::new();
+    for seed in 0..300u64 {
+        let fs = SimFs::new();
+        fs.set_zero_extend(true);
+        let db = open(&fs, true).unwrap();
+        rr_put(&db, "k0", b"v0", true);
+        for i in 1..6 {
+            rr_put(&db, &format!("k{i}"), &vec![b'a' + i as u8; 300 * i], false);
+        }
+        let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+        drop(db);
+        match open(&img, true) {
+            Ok(db) => assert!(db.get(b"k0").unwrap().is_some(), "seed {seed}: k0 lost"),
+            Err(Error::Corruption(m)) => refused.push((seed, m)),
+            Err(e) => panic!("seed {seed}: {e}"),
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "{} of 300 refused, first: {:?}",
+        refused.len(),
+        &refused[..refused.len().min(3)]
+    );
+}
+
+/// Round 3, L1: with no `CURRENT` but WAL records, open refuses with
+/// `Corruption` (F2) even when an ancestor's sync fails, on `/a` or on the
+/// store directory's own parent `/a/b`.
+#[test]
+fn round3_f2_missing_current_with_an_ancestor_error_is_corruption() {
+    let store = Path::new("/a/b/db");
+    for ancestor in ["/a", "/a/b"] {
+        let fs = SimFs::new();
+        let db = Db::open(Arc::new(fs.clone()), store, opts(true)).unwrap();
+        sync_put(&db, "k", "v");
+        db.close().unwrap();
+        let current = store.join("CURRENT");
+        fs.remove(&current).unwrap();
+        fs.sync_dir(store).unwrap();
+        fs.fail_next(
+            SimOp::SyncDir,
+            move |p| p == Path::new(ancestor),
+            io::ErrorKind::PermissionDenied,
+            1,
+        );
+        let r = Db::open(Arc::new(fs.clone()), store, opts(true));
+        assert!(
+            matches!(r, Err(Error::Corruption(_))),
+            "{ancestor}: {:?}",
+            r.err()
+        );
+    }
+}
+
+/// Round 3, L2 (pins `p >= e`, not `p > e`): D = record 8 damaged from its
+/// seq on, through its link; record 9, the last, starts exactly where D's
+/// intact length ends it and does not chain to it: proof of damage.
+#[test]
+fn round3_unchained_record_exactly_at_the_damaged_records_end_is_corruption() {
+    let (fs, seg, r) = round3_tail();
+    let flips: Vec<(usize, u8)> = (r[8].0 + 8..r[8].1).map(|at| (at, 0x11)).collect();
+    round3_flips_are_corruption(&fs, &seg, &flips);
+}

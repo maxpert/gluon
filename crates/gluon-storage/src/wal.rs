@@ -1392,6 +1392,119 @@ mod tests {
         }
     }
 
+    type EvLog = Arc<Mutex<Vec<String>>>;
+
+    /// A file whose reads are logged.
+    #[derive(Debug)]
+    struct LogFile {
+        inner: Arc<dyn ReadableFile>,
+        log: EvLog,
+    }
+
+    impl ReadableFile for LogFile {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.log.lock().unwrap().push("read".into());
+            self.inner.read_exact_at(offset, buf)
+        }
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+    }
+
+    /// A `SimFs` whose files log their reads.
+    #[derive(Debug)]
+    struct LogFs {
+        inner: SimFs,
+        log: EvLog,
+    }
+
+    impl Fs for LogFs {
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.inner.create_dir_all(path)
+        }
+        fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+            self.inner.create(path)
+        }
+        fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+            Ok(Arc::new(LogFile {
+                inner: self.inner.open(path)?,
+                log: Arc::clone(&self.log),
+            }))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+        fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn nonce(&self) -> u64 {
+            self.inner.nonce()
+        }
+        fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+            self.inner.lock(path)
+        }
+    }
+
+    /// Slice 030 review round 3, L3: the seal and `Chain::tail_damaged`
+    /// (its unkept branch) charge the tail's whole length before they read
+    /// it, and release it after.
+    #[test]
+    fn whole_tail_reads_are_charged_before_they_happen() {
+        let sim = SimFs::new();
+        let dir = Path::new("/db");
+        let log: EvLog = Arc::new(Mutex::new(Vec::new()));
+        let fs: Arc<dyn Fs> = Arc::new(LogFs {
+            inner: sim.clone(),
+            log: Arc::clone(&log),
+        });
+        fs.create_dir_all(&wal_dir(dir)).unwrap();
+        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+        for i in 0..20u64 {
+            let mut b = WriteBatch::new();
+            b.put(format!("k{i}").as_bytes(), &[b'v'; 100]);
+            w.append(i + 1, b.body()).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        let len = sim.read_all(&segment_path(dir, 1)).unwrap().len() as u64;
+        let held = |log: &EvLog| {
+            let log = Arc::clone(log);
+            move |n: u64| log.lock().unwrap().push(format!("held {n}"))
+        };
+        let check = |what: &str| {
+            let got = std::mem::take(&mut *log.lock().unwrap());
+            let first_read = got.iter().position(|e| e == "read");
+            let charge = got.iter().position(|e| *e == format!("held {len}"));
+            assert!(
+                charge.is_some() && first_read.is_some() && charge < first_read,
+                "{what}: the charge of {len} bytes must come before the read: {got:?}"
+            );
+            assert_eq!(
+                got.last().map(String::as_str),
+                Some("held 0"),
+                "{what}: {got:?}"
+            );
+        };
+
+        let chain = find_chain(&fs, dir, 0).unwrap();
+        log.lock().unwrap().clear();
+        assert!(!chain.tail_damaged(held(&log)).unwrap());
+        check("tail_damaged");
+
+        let mut h = held(&log);
+        seal_recovered_charged(&fs, dir, 1, &mut h).unwrap();
+        check("seal_recovered_charged");
+    }
+
     /// Review round 2, L1: a segment whose header, when replay reopens it,
     /// is valid but not the one `find_chain` read (here: another
     /// `first_seq`) is `Corruption`. A check of validity alone would read
