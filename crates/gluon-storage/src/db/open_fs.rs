@@ -16,7 +16,9 @@
 //!     retried over NFS returns ENOENT), or fail before taking effect.
 //!     After a failed one `CURRENT` is read back: it commits if its first
 //!     line names the newest manifest the attempt created, or if the read
-//!     fails (the conservative choice: nothing is removed);
+//!     fails (the conservative choice: nothing is removed). Slice 031: the
+//!     read-back reads at most that name and a newline, into a buffer
+//!     charged to the background share of the attempt's ledger;
 //!   - every [`WritableFile::sync`] first calls [`WritableFile::flush`]
 //!     (ruling 2), so that a `StorageFull` from the sync itself comes from
 //!     the fsync (delayed allocation, NFS), not from handing bytes to the
@@ -45,6 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::budget::{self, Ledger};
 use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 
 /// What an [`OpenFs`] recorded during one attempt of an open.
@@ -72,11 +75,19 @@ struct Shared {
     active: AtomicBool,
     deny: bool,
     track: Mutex<Track>,
+    /// The running attempt's ledger (slice 031): the `CURRENT` read-back
+    /// is charged to its background share. Set by [`OpenFs::restart`],
+    /// cleared by [`OpenFs::finish`].
+    ledger: Mutex<Option<Arc<Ledger>>>,
 }
 
 impl Shared {
     fn track(&self) -> MutexGuard<'_, Track> {
         self.track.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ledger(&self) -> MutexGuard<'_, Option<Arc<Ledger>>> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn active(&self) -> bool {
@@ -145,6 +156,7 @@ impl OpenFs {
                 active: AtomicBool::new(!deny),
                 deny,
                 track: Mutex::default(),
+                ledger: Mutex::default(),
             }),
         }
     }
@@ -159,9 +171,11 @@ impl OpenFs {
         OpenFs::new(inner, dir, true)
     }
 
-    /// Forgets what the last attempt recorded, before the next one.
-    pub(super) fn restart(&self) {
+    /// Forgets what the last attempt recorded, before the next one, which
+    /// charges `ledger`.
+    pub(super) fn restart(&self, ledger: &Arc<Ledger>) {
         *self.shared.track() = Track::default();
+        *self.shared.ledger() = Some(Arc::clone(ledger));
     }
 
     /// The files the attempt created that a failed open removes: none once
@@ -188,6 +202,11 @@ impl OpenFs {
     /// cannot be read, or the attempt created no manifest, the attempt counts
     /// as committed, the conservative choice: nothing is removed. The open
     /// fails with the rename's error either way.
+    ///
+    /// Slice 031 (the 032 lows): it reads at most the name and a newline,
+    /// which decides the first line as well as the whole file would (one
+    /// open and one read, as a whole-file read), into a buffer charged to
+    /// the background share of the attempt's ledger while it lives.
     fn current_names_new_manifest(&self) -> bool {
         let newest = self.shared.track().created.iter().rev().find_map(|p| {
             p.file_name()
@@ -198,8 +217,20 @@ impl OpenFs {
         let Some(name) = newest else {
             return true;
         };
-        match self.inner.read_all(&self.shared.current) {
-            Ok(b) => b.split(|&c| c == b'\n').next() == Some(name.as_bytes()),
+        let Ok(f) = self.inner.open(&self.shared.current) else {
+            return true;
+        };
+        let want = name.len() as u64 + 1;
+        let Ok(n) = usize::try_from(f.len().min(want)) else {
+            return true;
+        };
+        let ledger = self.shared.ledger().clone();
+        let _charge = ledger
+            .as_ref()
+            .map(|l| budget::Charge::new(l, budget::Kind::Background, n as u64));
+        let mut b = vec![0u8; n];
+        match f.read_exact_at(0, &mut b) {
+            Ok(()) => b.split(|&c| c == b'\n').next() == Some(name.as_bytes()),
             Err(_) => true,
         }
     }
@@ -208,6 +239,7 @@ impl OpenFs {
     pub(super) fn finish(&self) {
         self.shared.active.store(false, Ordering::Release);
         *self.shared.track() = Track::default();
+        *self.shared.ledger() = None;
     }
 }
 

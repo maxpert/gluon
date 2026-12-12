@@ -704,10 +704,25 @@ const TEAR_SECTOR: usize = 512;
 /// torn tail. Real devices may also tear inside a sector or expose
 /// stale bytes (G4, G14, slice 031), which would read as damage here.
 ///
-/// Cost: one pass over the bytes after D, plus a checksum of the claimed
-/// body at each offset whose record header has the right version, kind,
-/// flags and a seq above the last good one. Crafted bytes can make that
-/// quadratic in the segment's length (slice 031).
+/// Cost (slice 031, red test 5): linear in the segment's length, at most
+/// twice it checksummed. One pass over the bytes after D; at each offset
+/// whose record header has the right version, kind and flags, a seq above
+/// the last good one and a claimed record that ends inside the segment (a
+/// candidate), the claimed record is checksummed, but only if the offset
+/// lies at or past the end of every candidate checksummed before it (the
+/// frontier): the candidates checksummed are disjoint, at most the
+/// segment's length in all. The one exception is the offset where D's
+/// stored length ends it (its successor if that length is intact, the
+/// common case), checked even inside the frontier: at most one more
+/// segment's length. The scan jumps over the frontier's bytes.
+///
+/// So a V that starts inside a candidate checksummed before it, which
+/// failed or was rejected (a false header in D's value, or one that damage
+/// forged, whose claimed length reaches past V), is not seen, unless it
+/// starts where D's stored length ends; that too reads as torn. Before
+/// slice 031 every candidate was checksummed, and crafted bytes (a
+/// candidate every 16 bytes, each claiming the rest of the segment) made
+/// the scan quadratic in the segment's length.
 fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
     let d = end.at;
     let Some(head) = seg.get(d..).and_then(|b| b.get(..RECORD_HEADER_LEN)) else {
@@ -730,51 +745,72 @@ fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
         .filter(|&e| e <= seg.len())
         .filter(|&e| get_u64(seg, e - LINK_LEN) == via_checksum);
     let mut p = d + 1;
+    // Every candidate checksummed so far ends at or before this.
+    let mut frontier = p;
     while p
         .checked_add(RECORD_HEADER_LEN + LINK_LEN)
         .is_some_and(|e| e <= seg.len())
     {
-        // An unchained V inside D's stored extent may be a record image in
-        // D's own value (review round 2): only one at or past that extent
-        // counts.
-        if let Some(chained) = chained_record_at(seg, p, end.next_seq, via_checksum, by_len)
-            && (chained || by_len.is_none_or(|e| p >= e))
-        {
-            let to = match framed {
-                _ if chained => p,
-                Some(e) if p >= e => e,
-                _ => p,
-            };
-            return !has_zero_piece(seg, d, to);
+        if p < frontier && by_len != Some(p) {
+            // Inside the frontier: on to D's stored end if it lies there,
+            // else to the frontier.
+            p = by_len
+                .filter(|&e| e > p && e < frontier)
+                .unwrap_or(frontier);
+            continue;
+        }
+        if let Some(c) = candidate_at(seg, p, end.next_seq) {
+            frontier = frontier.max(c.end);
+            if let Some((checksum, body_end)) = c.record {
+                let chained = chains_to_d(seg, p, checksum, body_end, via_checksum, by_len);
+                // An unchained V inside D's stored extent may be a record
+                // image in D's own value (review round 2): only one at or
+                // past that extent counts.
+                if chained || by_len.is_none_or(|e| p >= e) {
+                    let to = match framed {
+                        _ if chained => p,
+                        Some(e) if p >= e => e,
+                        _ => p,
+                    };
+                    return !has_zero_piece(seg, d, to);
+                }
+            }
         }
         p += 1;
     }
     false
 }
 
-/// The record at `p`, if it is a valid record (see [`valid_record_at`])
-/// with a seq of at least `min_seq`: whether its link chains to the record
-/// before it as [`damaged_not_torn`] describes. `None` if it is no valid
-/// record.
-fn chained_record_at(
+/// Whether the valid record at `p` (its checksum and where its body ends)
+/// chains to the record before it as [`damaged_not_torn`] describes.
+fn chains_to_d(
     seg: &[u8],
     p: usize,
-    min_seq: Seq,
+    checksum: u64,
+    body_end: usize,
     via_checksum: u64,
     by_len: Option<usize>,
-) -> Option<bool> {
-    let (checksum, body_end) = valid_record_at(seg, p, min_seq)?;
+) -> bool {
     let link = get_u64(seg, body_end);
     let via_stored = by_len == Some(p) && link == next_link(checksum, get_u64(seg, p - LINK_LEN));
-    Some(link == next_link(checksum, via_checksum) || via_stored)
+    link == next_link(checksum, via_checksum) || via_stored
 }
 
-/// The record at `p`, if its version, kind, flags, seq (at least
-/// `min_seq`, and its last op at most [`MAX_SEQ`]), checksum and body
-/// verify, whatever its link: its checksum and where its body ends. The
-/// header fields and seq are checked before the checksum, so most offsets
-/// cost no hashing.
-fn valid_record_at(seg: &[u8], p: usize, min_seq: Seq) -> Option<(u64, usize)> {
+/// A candidate record that [`candidate_at`] checksummed.
+struct Candidate {
+    /// Offset just past its claimed link: the end of the bytes it claims.
+    end: usize,
+    /// Its checksum and where its body ends, if it is a valid record.
+    record: Option<(u64, usize)>,
+}
+
+/// The candidate record at `p`: `None`, with nothing hashed, unless its
+/// version, kind and flags are right, its seq is at least `min_seq` and
+/// at least one, and at most [`MAX_SEQ`], and the record its length claims
+/// ends inside `seg`. Otherwise its claimed bytes are checksummed, and it
+/// is a valid record if the checksum, its body and its last op's seq
+/// verify, whatever its link.
+fn candidate_at(seg: &[u8], p: usize, min_seq: Seq) -> Option<Candidate> {
     let h = seg.get(p..p.checked_add(RECORD_HEADER_LEN)?)?;
     if h[4] != RECORD_VERSION || h[5] != KIND_BATCH || get_u16(h, 6) != 0 {
         return None;
@@ -785,22 +821,24 @@ fn valid_record_at(seg: &[u8], p: usize, min_seq: Seq) -> Option<(u64, usize)> {
     }
     let body_start = p + RECORD_HEADER_LEN;
     let body_end = body_start.checked_add(usize::try_from(get_u32(h, 0)).ok()?)?;
-    let rec_end = body_end.checked_add(LINK_LEN)?;
-    if rec_end > seg.len() {
+    let end = body_end.checked_add(LINK_LEN)?;
+    if end > seg.len() {
         return None;
     }
     let checksum = get_u64(h, 0x10);
     let body = &seg[body_start..body_end];
-    if record_checksum(&h[..RECORD_CHECKED], body) != checksum {
-        return None;
-    }
-    match validate_body(body) {
-        Ok(n) if n > 0 => {
-            last_seq(seq, n)?;
-            Some((checksum, body_end))
-        }
-        _ => None,
-    }
+    let record = (record_checksum(&h[..RECORD_CHECKED], body) == checksum)
+        .then(|| validate_body(body).ok())
+        .flatten()
+        .filter(|&n| n > 0 && last_seq(seq, n).is_some())
+        .map(|_| (checksum, body_end));
+    Some(Candidate { end, record })
+}
+
+/// The record at `p`, if it is a valid one (see [`candidate_at`]): its
+/// checksum and where its body ends.
+fn valid_record_at(seg: &[u8], p: usize, min_seq: Seq) -> Option<(u64, usize)> {
+    candidate_at(seg, p, min_seq)?.record
 }
 
 /// Whether some piece of `seg[d..p)`, cut at [`TEAR_SECTOR`] boundaries of
@@ -819,7 +857,7 @@ fn has_zero_piece(seg: &[u8], d: usize, p: usize) -> bool {
 
 /// Slice 030 (ruling 7 and F2): whether the segment `seg` (a whole file,
 /// read from segment `number`) holds a record: a valid record (see
-/// [`valid_record_at`]) at any offset after the header, with a seq of at
+/// [`candidate_at`]) at any offset after the header, with a seq of at
 /// least the header's `first_seq` if the header is valid. Its link is not
 /// checked, and the first record need not be the one (review round 1): the
 /// damage that broke the header may reach into the records after it.
@@ -828,16 +866,30 @@ fn has_zero_piece(seg: &[u8], d: usize, p: usize) -> bool {
 /// segments are never reused, so a crash leaves at most a header and never
 /// a record behind a bad one: a record there proves the header was damaged
 /// after it was synced. Likewise a first open that never completed wrote no
-/// record (F2). The scan costs what [`damaged_not_torn`]'s does.
+/// record (F2).
+///
+/// Cost (slice 031, ruling 4): as [`damaged_not_torn`]'s, with no
+/// exception to the frontier, so at most the segment's length checksummed.
+/// A record that starts inside a candidate checksummed before it is not
+/// seen: the first record, right after the header, is always checked, and
+/// one whose length is intact puts the frontier at the next.
 fn segment_holds_record(seg: &[u8], number: u64) -> bool {
     let min_seq = decode_header(seg, number).map_or(1, |h| h.first_seq);
     let mut p = HEADER_LEN;
+    let mut frontier = p;
     while p
         .checked_add(RECORD_HEADER_LEN + LINK_LEN)
         .is_some_and(|e| e <= seg.len())
     {
-        if valid_record_at(seg, p, min_seq).is_some() {
-            return true;
+        if p < frontier {
+            p = frontier;
+            continue;
+        }
+        if let Some(c) = candidate_at(seg, p, min_seq) {
+            if c.record.is_some() {
+                return true;
+            }
+            frontier = c.end;
         }
         p += 1;
     }
@@ -1736,5 +1788,68 @@ mod tests {
         let one = scan_meter::bytes();
         assert!(one > (1 << 16) - 200, "{one}");
         scan_meter::reset(u64::MAX);
+    }
+
+    /// Slice 031 (the frontier's one exception, added by the implementer):
+    /// a false record header in a damaged record D's value, whose claimed
+    /// length reaches past D's successor V and the records after it, does
+    /// not hide V. The scan checks the offset where D's stored length ends
+    /// it even inside the frontier that header sets, and stays within twice
+    /// the segment's length.
+    #[test]
+    fn a_false_header_in_a_damaged_value_does_not_hide_its_successor() {
+        let sim = SimFs::new();
+        let dir = Path::new("/db");
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        fs.create_dir_all(&wal_dir(dir)).unwrap();
+        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+        for i in 0..4u64 {
+            let mut b = WriteBatch::new();
+            b.put(format!("k{i}").as_bytes(), &[b'v'; 3000]);
+            w.append(i + 1, b.body()).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        let seg = sim.read_all(&segment_path(dir, 1)).unwrap();
+        let rec_end = |at: usize| at + RECORD_HEADER_LEN + get_u32(&seg, at) as usize + LINK_LEN;
+        // D is the second record, V the third.
+        let d = rec_end(HEADER_LEN);
+        let v = rec_end(d);
+        let end = ReadEnd {
+            at: d,
+            next_seq: 2,
+            link: get_u64(&seg, d - LINK_LEN),
+            why: Some("record checksum mismatch"),
+        };
+
+        // The baseline: a flipped bit in D's value is damage.
+        let mut flipped = seg.clone();
+        flipped[d + RECORD_HEADER_LEN + 100] ^= 1;
+        assert!(damaged_not_torn(&flipped, &end), "fixture: a flipped bit");
+
+        // A header 1000 bytes into D's body (version, kind, flags and a
+        // seq that pass) claiming a record that ends 16 bytes before the
+        // segment does.
+        let mut forged = seg.clone();
+        let f = d + RECORD_HEADER_LEN + 1000;
+        let claim = forged.len() - 16 - f - RECORD_HEADER_LEN - LINK_LEN;
+        forged[f..f + 4].copy_from_slice(&u32::try_from(claim).unwrap().to_le_bytes());
+        forged[f + 4] = RECORD_VERSION;
+        forged[f + 5] = KIND_BATCH;
+        forged[f + 6..f + 8].fill(0);
+        forged[f + 8..f + 16].copy_from_slice(&2u64.to_le_bytes());
+        assert!(f + RECORD_HEADER_LEN + claim + LINK_LEN > forged.len() - 32);
+        assert!(f < v, "fixture: the false header lies in D");
+        assert!(
+            candidate_at(&forged, f, 2).is_some(),
+            "fixture: a candidate"
+        );
+        let bound = 2 * forged.len() as u64;
+        scan_meter::reset(bound);
+        let damaged = damaged_not_torn(&forged, &end);
+        let hashed = scan_meter::bytes();
+        scan_meter::reset(u64::MAX);
+        assert!(damaged, "V, at D's stored end, proves the damage");
+        assert!(hashed <= bound, "checksummed {hashed} B");
     }
 }

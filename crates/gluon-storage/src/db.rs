@@ -891,8 +891,10 @@ pub struct RecoveryReport {
     pub unreferenced: Vec<String>,
     /// Slice 031 (the 032 lows): the most the open charged to the
     /// background share of the memory budget at once, among them the
-    /// buffers `lost/` copies and compares a file through and the
-    /// `CURRENT` read-back. Stub: always 0 until the slice is implemented.
+    /// buffers `lost/` copies and compares a file through, the `CURRENT`
+    /// read-back, a replay's flushes and the `RESERVE` writes: the highest
+    /// of its attempts' peaks (each attempt charges a ledger of its own),
+    /// the last one's counting step 10.
     pub background_peak: u64,
 }
 
@@ -1013,17 +1015,34 @@ const TABLE_FOOTER_LEN: u64 = 64;
 /// Bytes read at a time when `lost/` compares or copies a file.
 const LOST_CHUNK: usize = 64 << 10;
 
+/// The buffer `lost/` compares or copies `len` bytes through: at most
+/// [`LOST_CHUNK`] bytes, and no more than `len`.
+fn lost_chunk(len: u64) -> Result<usize> {
+    usize::try_from(len.min(LOST_CHUNK as u64))
+        .map_err(|_| Error::corruption("chunk larger than memory"))
+}
+
 /// Whether `a` and `b`, both `len` bytes, hold the same bytes, the last
 /// `masked` bytes left out (slice 030, F6). A read error of `a` (the file
 /// open is about to act on) is returned; one of `b` (a file in `lost/`)
-/// only means "not the same".
-fn same_bytes(a: &dyn ReadableFile, b: &dyn ReadableFile, len: u64, masked: u64) -> Result<bool> {
+/// only means "not the same". Its two buffers, of at most [`LOST_CHUNK`]
+/// bytes each, are charged to the background share of `ledger` while they
+/// live (slice 031).
+fn same_bytes(
+    a: &dyn ReadableFile,
+    b: &dyn ReadableFile,
+    len: u64,
+    masked: u64,
+    ledger: &Arc<Ledger>,
+) -> Result<bool> {
     if b.len() != len {
         return Ok(false);
     }
     let end = len.saturating_sub(masked);
-    let mut x = vec![0u8; LOST_CHUNK];
-    let mut y = vec![0u8; LOST_CHUNK];
+    let chunk = lost_chunk(end)?;
+    let _charge = budget::Charge::new(ledger, budget::Kind::Background, 2 * chunk as u64);
+    let mut x = vec![0u8; chunk];
+    let mut y = vec![0u8; chunk];
     let mut off = 0u64;
     while off < end {
         let n = usize::try_from((end - off).min(LOST_CHUNK as u64))
@@ -1061,6 +1080,9 @@ struct LostDir<'a> {
     fs: &'a dyn Fs,
     /// The store directory.
     dir: &'a Path,
+    /// The open's ledger: the buffers files here are compared and copied
+    /// through are charged to its background share (slice 031).
+    ledger: &'a Arc<Ledger>,
     /// `dir/lost`.
     path: PathBuf,
     /// The names in it: those open listed (under the store lock), and
@@ -1073,10 +1095,16 @@ struct LostDir<'a> {
 }
 
 impl<'a> LostDir<'a> {
-    fn new(fs: &'a dyn Fs, dir: &'a Path, present: &[String]) -> LostDir<'a> {
+    fn new(
+        fs: &'a dyn Fs,
+        dir: &'a Path,
+        ledger: &'a Arc<Ledger>,
+        present: &[String],
+    ) -> LostDir<'a> {
         LostDir {
             fs,
             dir,
+            ledger,
             path: dir.join(LOST_DIR),
             taken: present.iter().cloned().collect(),
             lens: None,
@@ -1134,7 +1162,7 @@ impl<'a> LostDir<'a> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            if same_bytes(src, &*f, len, masked)? {
+            if same_bytes(src, &*f, len, masked, self.ledger)? {
                 return Ok(Some(name));
             }
         }
@@ -1273,7 +1301,7 @@ impl<'a> LostDir<'a> {
         let to = free_name(&self.taken, name);
         let dest = self.path.join(&to);
         let mut out = self.fs.create(&tmp)?;
-        let copied = copy_file(&*f, &mut *out, len);
+        let copied = copy_file(&*f, &mut *out, len, self.ledger);
         drop(out);
         let placed = copied
             .and_then(|()| self.fs.sync_dir(self.dir).map_err(Error::from))
@@ -1289,9 +1317,18 @@ impl<'a> LostDir<'a> {
 }
 
 /// Copies the first `len` bytes of `from` to `out`, a chunk at a time,
-/// each handed to the OS, then syncs `out`.
-fn copy_file(from: &dyn ReadableFile, out: &mut dyn WritableFile, len: u64) -> Result<()> {
-    let mut buf = vec![0u8; LOST_CHUNK];
+/// each handed to the OS, then syncs `out`. Its buffer, of at most
+/// [`LOST_CHUNK`] bytes, is charged to the background share of `ledger`
+/// while it lives (slice 031).
+fn copy_file(
+    from: &dyn ReadableFile,
+    out: &mut dyn WritableFile,
+    len: u64,
+    ledger: &Arc<Ledger>,
+) -> Result<()> {
+    let chunk = lost_chunk(len)?;
+    let _charge = budget::Charge::new(ledger, budget::Kind::Background, chunk as u64);
+    let mut buf = vec![0u8; chunk];
     let mut off = 0u64;
     while off < len {
         let n = usize::try_from((len - off).min(LOST_CHUNK as u64))
@@ -1876,21 +1913,31 @@ fn keep_reserve(
 }
 
 /// Slice 032 (review round 1, ruling 1): removes a leftover
-/// `<dir>/RESERVE.tmp`, a crash's, then syncs `dir`; never renames it into
-/// place. Run by every read-write open under the store lock, before it
-/// recovers, with the reserve on or off, so that its space is free for the
-/// open's own writes. A read-only open leaves it.
-fn remove_reserve_tmp(fs: &dyn Fs, dir: &Path) -> Result<()> {
-    let tmp = dir.join(RESERVE_TMP);
-    if !fs.exists(&tmp) {
-        return Ok(());
+/// `<dir>/RESERVE.tmp`, a crash's, never renaming it into place; slice 031
+/// (the 032 lows), likewise a leftover `<dir>/LOST.tmp`, a crash's copy on
+/// its way into `lost/` (whole there under its new name if the rename
+/// reached the disk; else the damaged segment it copied is still in `wal/`,
+/// as the seal runs only after the copy's rename and the sync of `lost/`).
+/// Then syncs `dir` if it removed either. Run by every read-write open under
+/// the store lock, before it recovers, with the reserve on or off, so that
+/// their space is free for the open's own writes. A read-only open leaves
+/// them.
+fn remove_leftover_tmps(fs: &dyn Fs, dir: &Path) -> Result<()> {
+    let mut removed = false;
+    for name in [RESERVE_TMP, LOST_TMP] {
+        let tmp = dir.join(name);
+        if !fs.exists(&tmp) {
+            continue;
+        }
+        match fs.remove(&tmp) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    match fs.remove(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+    if removed {
+        fs.sync_dir(dir)?;
     }
-    fs.sync_dir(dir)?;
     Ok(())
 }
 
@@ -2008,8 +2055,8 @@ impl Db {
     ///     is grown through `RESERVE.tmp`, renamed over it), removed if
     ///     `reserve_bytes` is `Some(0)`, else left alone (`keep_reserve`).
     ///     Its length is read right after the lock, before the open writes
-    ///     anything; then a leftover `RESERVE.tmp` is removed and `dir`
-    ///     synced. Out of space here, the open succeeds without it
+    ///     anything; then a leftover `RESERVE.tmp`, and since slice 031 a
+    ///     leftover `LOST.tmp`, is removed and `dir` synced. Out of space here, the open succeeds without it
     ///     ([`RecoveryReport::reserve_missing`]).
     ///
     /// Any failure before step 6 writes nothing of the old store but the
@@ -2095,16 +2142,23 @@ impl Db {
         // reserve can make room.
         let reserve_path = dir.join(RESERVE_FILE);
         let mut reserve_have = reserve_len(&*fs, &dir)?;
-        remove_reserve_tmp(&*fs, &dir)?;
+        remove_leftover_tmps(&*fs, &dir)?;
         let mut released = false;
         // What each attempt set aside in `lost/`, kept across a rerun.
         let mut aside = SetAside::default();
+        // Slice 031: the background share's peak over the failed attempts.
+        let mut background_peak = 0;
         let rec = loop {
-            ofs.restart();
+            // Each attempt charges a ledger of its own, and so does its
+            // `CURRENT` read-back.
+            let ledger = Arc::new(Ledger::new(limits));
+            ofs.restart(&ledger);
             let mode = Mode::ReadWrite {
                 ancestor_error: ancestor_error.as_ref(),
             };
-            let failed = match Db::recover(&fs, &wfs, &dir, &opts, limits, mode, &mut aside) {
+            let attempt = Db::recover(&fs, &wfs, &dir, &opts, &ledger, mode, &mut aside);
+            background_peak = background_peak.max(ledger.background_peak());
+            let failed = match attempt {
                 Ok(rec) => break rec,
                 Err(f) => f,
             };
@@ -2146,7 +2200,7 @@ impl Db {
             memtables_peak: rec.memtables_peak,
             reserve_released: released,
             reserve_missing,
-            background_peak: 0,
+            background_peak: background_peak.max(rec.ledger.background_peak()),
         };
         Db::assemble(fs, dir, opts, rec, store_lock, report)
     }
@@ -2196,7 +2250,8 @@ impl Db {
             }
         })?;
         let mut aside = SetAside::default();
-        let rec = match Db::recover(&rfs, &rfs, &dir, &opts, limits, Mode::ReadOnly, &mut aside) {
+        let ledger = Arc::new(Ledger::new(limits));
+        let rec = match Db::recover(&rfs, &rfs, &dir, &opts, &ledger, Mode::ReadOnly, &mut aside) {
             Ok(rec) => rec,
             Err(Failed::Error(e)) => return Err(e),
             // Only a read-write open creates directories.
@@ -2209,25 +2264,25 @@ impl Db {
             memtables_peak: rec.memtables_peak,
             reserve_released: false,
             reserve_missing: false,
-            background_peak: 0,
+            background_peak: rec.ledger.background_peak(),
         };
         Db::assemble(rfs, dir, opts, rec, store_lock, report)
     }
 
     /// Steps 2 to 9 of [`Db::open`] (2 to 5 for a read-only open), under
-    /// the store lock: one attempt. Reads go through `fs`, writes through
-    /// `wfs`.
+    /// the store lock: one attempt, charging `ledger`, a new one. Reads go
+    /// through `fs`, writes through `wfs`.
     fn recover(
         fs: &Arc<dyn Fs>,
         wfs: &Arc<dyn Fs>,
         dir: &Path,
         opts: &Options,
-        limits: Limits,
+        ledger: &Arc<Ledger>,
         mode: Mode<'_>,
         aside: &mut SetAside,
     ) -> std::result::Result<Recovered, Failed> {
         let read_only = matches!(mode, Mode::ReadOnly);
-        let ledger = Arc::new(Ledger::new(limits));
+        let ledger = Arc::clone(ledger);
         // The most open charges the memtables share at once (`Held`).
         let peak = Arc::new(AtomicU64::new(0));
         let dir = dir.to_path_buf();
@@ -2609,7 +2664,7 @@ impl Db {
         //    damaged tail (F3, `paranoid_checks` off) is kept whole in
         //    lost/ first: the seal replaces it with the records before the
         //    damage, and the bytes after it are evidence.
-        let mut lost = LostDir::new(&**wfs, &dir, &lost_names);
+        let mut lost = LostDir::new(&**wfs, &dir, &ledger, &lost_names);
         //    Slice 032 follow-up: the damaged segments (ruling 7, newer than
         //    the tail or below it; `paranoid_checks` off) are copied into
         //    lost/ here, each copy synced and its entry synced, before step 7
@@ -4545,7 +4600,7 @@ impl Batch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::SimFs;
+    use crate::fs::{SimFs, SimOp};
 
     const DIR: &str = "/db";
 
@@ -5315,5 +5370,39 @@ mod tests {
         db.put(b"k", b"v").unwrap();
         assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
         drop(fill);
+    }
+
+    /// Slice 031 (the 032 lows, added by the implementer): the `CURRENT`
+    /// read-back after a failed rename onto `CURRENT` reads at most the new
+    /// manifest's name and a newline, charged to the background share of
+    /// the attempt's ledger, and releases it; a `CURRENT` that names
+    /// another manifest leaves the attempt uncommitted, so its files go.
+    #[test]
+    fn current_read_back_is_bounded_and_charged() {
+        let sim = SimFs::new();
+        let dir = Path::new(DIR);
+        sim.create_dir_all(dir).unwrap();
+        // An old CURRENT, longer than the read-back reads.
+        let old = format!("MANIFEST-{:016x}\n{}", 1, "x".repeat(4096));
+        put_file(&sim, &dir.join(CURRENT), old.as_bytes());
+        let ofs = OpenFs::tracking(Arc::new(sim.clone()), dir);
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        ofs.restart(&ledger);
+        let manifest = format!("MANIFEST-{:016x}", 2);
+        drop(ofs.create(&dir.join(&manifest)).unwrap());
+        drop(ofs.create(&dir.join(CURRENT_TMP)).unwrap());
+        sim.fail_next(
+            SimOp::Rename,
+            |p| p.ends_with(CURRENT),
+            io::ErrorKind::Other,
+            1,
+        );
+        assert!(
+            ofs.rename(&dir.join(CURRENT_TMP), &dir.join(CURRENT))
+                .is_err()
+        );
+        assert_eq!(ledger.background_peak(), manifest.len() as u64 + 1);
+        assert_eq!(ledger.live().1, 0, "released");
+        assert_eq!(ofs.take_partial().len(), 2, "not committed");
     }
 }

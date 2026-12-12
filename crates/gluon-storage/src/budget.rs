@@ -296,6 +296,8 @@ pub(crate) struct Ledger {
     memtables: AtomicU64,
     metadata: AtomicU64,
     background: AtomicU64,
+    /// The most the background share held at once (slice 031).
+    background_peak: AtomicU64,
     room: Mutex<()>,
     freed: Condvar,
 }
@@ -318,6 +320,7 @@ impl Ledger {
             memtables: AtomicU64::new(0),
             metadata: AtomicU64::new(0),
             background: AtomicU64::new(0),
+            background_peak: AtomicU64::new(0),
             room: Mutex::new(()),
             freed: Condvar::new(),
         }
@@ -410,6 +413,21 @@ impl Ledger {
         }
     }
 
+    /// The most the background share has held at once since this ledger
+    /// was made (slice 031: an open's `RecoveryReport::background_peak`).
+    pub(crate) fn background_peak(&self) -> u64 {
+        self.background_peak.load(Ordering::Relaxed)
+    }
+
+    /// Adds `bytes` to `kind`, raising the background peak.
+    fn add(&self, kind: Kind, bytes: u64) {
+        let was = self.counter(kind).fetch_add(bytes, Ordering::Relaxed);
+        if kind == Kind::Background {
+            self.background_peak
+                .fetch_max(was.saturating_add(bytes), Ordering::Relaxed);
+        }
+    }
+
     /// The live bytes of the shares this ledger counts: (memtables,
     /// background, metadata).
     pub(crate) fn live(&self) -> (u64, u64, u64) {
@@ -432,7 +450,7 @@ pub(crate) struct Charge {
 impl Charge {
     /// Charges `bytes` to `kind`.
     pub(crate) fn new(ledger: &std::sync::Arc<Ledger>, kind: Kind, bytes: u64) -> Charge {
-        ledger.counter(kind).fetch_add(bytes, Ordering::Relaxed);
+        ledger.add(kind, bytes);
         Charge {
             ledger: std::sync::Arc::clone(ledger),
             kind,
@@ -442,11 +460,12 @@ impl Charge {
 
     /// Makes the charge `bytes`.
     pub(crate) fn set(&mut self, bytes: u64) {
-        let c = self.ledger.counter(self.kind);
         if bytes >= self.bytes {
-            c.fetch_add(bytes - self.bytes, Ordering::Relaxed);
+            self.ledger.add(self.kind, bytes - self.bytes);
         } else {
-            c.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+            self.ledger
+                .counter(self.kind)
+                .fetch_sub(self.bytes - bytes, Ordering::Relaxed);
         }
         self.bytes = bytes;
     }
