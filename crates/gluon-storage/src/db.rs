@@ -2020,8 +2020,12 @@ impl Db {
     ///      tail whose header is bad but which holds a record (ruling 7);
     ///      since the slice 032 follow-up, likewise one below the tail and
     ///      off the chain (at or above the floor, or below it); or a tail
-    ///      whose reading stops at a damaged record that a valid one chained
-    ///      to it follows (F3; see `wal::Chain::tail_damaged`). Without it,
+    ///      whose reading stops at a damaged record D that a later record of
+    ///      the same segment proves synced: its `head_check` and checksum
+    ///      verify (under the segment's seeds), its `synced_end` lies past
+    ///      D and its seq is at least the one D should have had; links are
+    ///      not checked (F3, WAL v2; see `wal::Chain::tail_damaged`).
+    ///      Without it,
     ///      recovery stops at the damage and step 6 keeps the damaged
     ///      segments in `lost/` (see [`Db::recovery_report`]).
     /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.

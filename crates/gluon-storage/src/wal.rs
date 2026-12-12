@@ -125,7 +125,10 @@
 //! the segment that passes these checks proves a bad header damaged.
 //!
 //! The scan is linear: each offset gets at most one `head_check` (20 bytes
-//! hashed, after cheaper byte checks), and a body is checksummed only for a
+//! hashed, after cheaper byte checks), plus at most one repeat at the
+//! offset where the framed walk hands off to the byte scan (re-review
+//! note: framing failed there before any checksum, and the byte scan starts
+//! at that offset), and a body is checksummed only for a
 //! framed record of the walk or for a candidate whose header passes, in one
 //! of two layers of disjoint extents (see [`find_proof`]), so the bytes
 //! checksummed are at most twice the segment's length.
@@ -2308,5 +2311,54 @@ mod tests {
             "the walk checksummed the framed records: {hashed} B"
         );
         assert!(!damaged.expect("tail_damaged"), "no record proves D synced");
+    }
+
+    /// Slice 033 re-review, low finding 1: a power loss cuts the segment
+    /// inside the record R3 that follows the damaged record D, and the
+    /// framed walk from D's end meets R3, whose header verifies but whose
+    /// stored length reaches past the file's end. R1 was synced; D and R3
+    /// (4000-byte values) were appended after it, unsynced, so both carry
+    /// `synced_end` = D's offset and nothing proves D synced. 512 bytes of
+    /// D's body are zeroed and the file ends 1000 bytes into R3. The walk
+    /// must treat R3 as a framing failure (its extent is not in the file)
+    /// and fall back to the byte scan: a tear, not damage, and no panic
+    /// (without the extent check, checksumming R3 sliced past the end).
+    #[test]
+    fn a_framed_record_cut_by_the_files_end_is_a_tear_not_a_panic() {
+        let mut seg = v2_segment_header(1, 0, 0, 1);
+        let seg_n = 1; // planted as segment 1
+        let link = get_u64(&seg, HEADER_CHECKED);
+        // R1, appended after the segment header's sync, then synced.
+        let (r1, link) = v2_record(seg_n, 1, HEADER_LEN as u64, &one_put(b"r1", b"v"), link);
+        seg.extend_from_slice(&r1);
+        let d = seg.len();
+        // D and R3, appended after R1's sync and never synced.
+        let (rd, link) = v2_record(seg_n, 2, d as u64, &one_put(b"d", &[b'v'; 4000]), link);
+        seg.extend_from_slice(&rd);
+        let r3 = seg.len();
+        let (rr3, _) = v2_record(seg_n, 3, d as u64, &one_put(b"r3", &[b'w'; 4000]), link);
+        seg.extend_from_slice(&rr3);
+
+        let body = d + V2_HEAD + 1000;
+        seg[body..body + 512].fill(0);
+        seg.truncate(r3 + 1000);
+        assert!(r3 + rr3.len() > seg.len(), "fixture: R3 is cut");
+        assert!(
+            r3 + V2_HEAD + V2_LINK <= seg.len(),
+            "fixture: R3's header is whole"
+        );
+        assert!(
+            framed_end(&seg, seg_n, d) == Some(r3),
+            "fixture: D's header verifies"
+        );
+        assert!(
+            framed_end(&seg, seg_n, r3).is_some_and(|e| e > seg.len()),
+            "fixture: R3's header verifies and claims bytes past the end"
+        );
+
+        let (fs, dir) = planted(&seg);
+        let chain = find_chain(&fs, dir, 0).expect("find_chain");
+        let damaged = chain.tail_damaged(|_| {}).expect("tail_damaged");
+        assert!(!damaged, "nothing proves D synced: a tear, not damage");
     }
 }
