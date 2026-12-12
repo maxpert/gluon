@@ -242,6 +242,11 @@ fn three_states_in_one_file() {
 /// one sector, survive a power loss together or not at all. Two flushes
 /// are two writes, which a power loss may keep out of order (the control,
 /// which shows that the seeds are enough to see the difference).
+///
+/// The control's two flushes sit in different 512-byte sectors: a sector
+/// keeps a prefix of its own write history (a device writes the page-cache
+/// sector whole, slice 031 M1), so "b without a" inside one sector cannot
+/// happen, while sector 1 surviving without sector 0 can.
 #[test]
 fn one_flush_is_one_os_write() {
     let a = [b'a'; 10];
@@ -263,19 +268,24 @@ fn one_flush_is_one_os_write() {
         );
     }
 
+    // `a` padded to fill sector 0 exactly, so `b` starts sector 1.
+    let a_sector = [b'a'; 512];
     let fs = durable_db();
     let mut f = file(&fs, "x");
-    f.append(&a).unwrap();
+    f.append(&a_sector).unwrap();
     f.flush().unwrap();
     f.append(&b).unwrap();
     f.flush().unwrap();
-    let mut b_without_a = [0u8; 20];
-    b_without_a[10..].copy_from_slice(&b);
+    let mut b_without_a = vec![0u8; a_sector.len()];
+    b_without_a.extend_from_slice(&b);
+    let out_of_order = power_losses(&fs, 128, 12)
+        .iter()
+        .filter(|img| read(img, "x") == b_without_a)
+        .count();
     assert!(
-        power_losses(&fs, 128, 12)
-            .iter()
-            .any(|img| read(img, "x") == b_without_a),
-        "control: two flushes never persisted out of order in 128 power losses"
+        out_of_order > 0,
+        "control: two flushes in different sectors never persisted out of \
+         order in 128 power losses"
     );
 }
 
