@@ -48,7 +48,24 @@
 //! the whole open, measured on a fork (G1), instead of its first 60 ops.
 //! `faults` and `rot` are not wired into this harness (its `check_open`
 //! oracle has no notion of an injected error); `crash.rs` and
-//! `table_cache_crash.rs` carry them.
+//! `table_cache_crash.rs` carry them. Nor is `full` (slice 032), for the
+//! same reason: an open that runs out of space is an injected error to
+//! `check_open`; `full_disk_*` and `crash.rs` cover it, including the
+//! `lost/` copy on a full disk.
+//!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
+//! Slice 031 knobs, honoured by the seeded harness through its `SimFs`:
+//! `reorder` (G3: the open's renames into `lost/` and its manifest install
+//! may survive a power loss out of order), `stale` (G4) and `torn-sector`
+//! (G14). `evict` (G7) is applied to process images but inert: no sync
+//! fails in this harness, so nothing is lost to evict.
 //!
 //! Readings these tests rely on (see the slice report):
 //! - The recovered manifest is the one `CURRENT` names, up to its torn tail.
@@ -959,12 +976,31 @@ impl Run {
                 };
                 img.cut_power_after(n);
             }
-            match Db::open(Arc::clone(&fs), dir(), opts(self.mode())) {
+            // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
+            let refusals = audit_util::v1_tail_refusals();
+            let r = audit_util::open_tolerating_v1_tail(&img, dir(), |p| {
+                Db::open(
+                    Arc::clone(&fs),
+                    dir(),
+                    audit_util::paranoid(opts(self.mode()), p),
+                )
+            });
+            let refused = audit_util::v1_tail_refusals() > refusals;
+            match r {
                 Ok(db) if !img.is_powered_off() => {
                     // Disarm a cut the open did not reach.
                     img.cut_power_after(u64::MAX);
                     let ctx = format!("{} (after {cuts} cut opens)", self.ctx());
-                    check_open(&fs, dir(), &db, &pre, &ctx);
+                    // After a v1 tail refusal the open with paranoid_checks
+                    // off copied the refused segment into lost+found
+                    // (`RecoveryReport::damaged_wal`): expected, besides
+                    // the tables the rule moves.
+                    let wal = if refused {
+                        db.recovery_report().damaged_wal
+                    } else {
+                        Vec::new()
+                    };
+                    check_open_with_wal_copies(&fs, dir(), &db, &pre, &ctx, &wal);
                     let lf = lost_found_files(&*fs, dir());
                     let t = tables(&*fs, dir());
                     for (n, b) in must_keep {
@@ -1128,6 +1164,10 @@ fn lost_found_crash_cycles() {
         s.cycle_moves += cycle_moves;
     });
     let s = seen.into_inner().unwrap_or_else(|e| e.into_inner());
+    eprintln!(
+        "lost_found_crash_cycles: {s:?}, v1_tail_refusals: {}",
+        audit_util::v1_tail_refusals()
+    );
     if s.seeds >= 20 {
         assert!(
             s.must_keep > 0 && s.may_go > 0 && s.cut_opens > 0 && s.cycle_moves > 0,

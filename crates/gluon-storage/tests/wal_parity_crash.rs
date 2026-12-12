@@ -14,12 +14,40 @@
 //!
 //! Seeds: `GLUON_PARITY_SEEDS` (default 24), `GLUON_PARITY_SEED=n` replays
 //! one. Every failure names its seed.
+//!
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`; slice 031),
+//! all off by default, honoured by the seeded harness (`cycles`):
+//!
+//! - `tears`: zero extension on power loss, partial process writes and
+//!   counted `create_dir_all` (G5, G6, G9);
+//! - `open-cut`: a reopen may be cut anywhere in the open, crashed and
+//!   retried (`audit_util::cut_opens`); after a cut open the life is
+//!   checked as after a power loss (a valid prefix holding `lo`);
+//! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
+//!   the run (G3, G4, G14);
+//! - `evict`: applied to process images, but inert here: no sync fails in
+//!   this suite, so nothing is lost to evict.
+//!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
+//! Not honoured: `faults`, `rot`, `full`. This suite's oracle is exact for
+//! process crashes (every acknowledged write, or that plus the cut write);
+//! a one-off fault, a flipped bit or a full disk changes what is owed, and
+//! `crash.rs` carries those oracles for the same write path.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
+
+mod audit_util;
 
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
 use gluon_storage::{Db, Options, WriteBatch};
@@ -236,7 +264,8 @@ fn cycles(seed: u64) -> u64 {
     let mut rng = SimRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x014);
     let u = universe();
     let opts = options(seed);
-    let mut fs = SimFs::new();
+    let knobs = audit_util::Knobs::from_env();
+    let mut fs = knobs.sim();
     let mut db = open_on(&fs, opts.clone()).unwrap_or_else(|e| panic!("first open: {e}"));
     // The store's content when the life began: durable, since an open seals
     // what it recovered.
@@ -345,7 +374,7 @@ fn cycles(seed: u64) -> u64 {
             states.len() - 1,
             trail[trail.len().saturating_sub(8)..].join(", ")
         );
-        let img = match end {
+        let mut img = match end {
             End::Process | End::CutWriteThenProcess => fs.crash(CrashKind::Process, &mut rng),
             End::ProcessTwice => fs
                 .crash(CrashKind::Process, &mut rng)
@@ -357,11 +386,22 @@ fn cycles(seed: u64) -> u64 {
         };
         drop(db);
 
-        db = open_on(&img, opts.clone()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+        // Slice 031 (`open-cut`): the open may be cut and crashed first.
+        let cuts = audit_util::cut_opens(&knobs, &mut img, &mut rng, |f| open_on(f, opts.clone()));
+        let ctx = if cuts > 0 {
+            format!("{ctx}; {cuts} cut opens")
+        } else {
+            ctx
+        };
+        // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
+        db = audit_util::open_tolerating_v1_tail(&img, Path::new(DIR), |p| {
+            open_on(&img, audit_util::paranoid(opts.clone(), p))
+        })
+        .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
         fs = img;
         let got = contents(&db, &u, &ctx);
         let hi = states.len() - 1;
-        let k = if end.process_only() {
+        let k = if end.process_only() && cuts == 0 {
             if acked > lo {
                 unsynced_acks_checked += 1;
             }
@@ -405,8 +445,9 @@ fn unsynced_acknowledged_writes_survive_process_crashes() {
     let total: u64 = checked.iter().sum();
     eprintln!(
         "unsynced_acknowledged_writes_survive_process_crashes: {} seeds, {total} process \
-         crashes after unsynced acknowledged writes",
-        checked.len()
+         crashes after unsynced acknowledged writes, v1_tail_refusals: {}",
+        checked.len(),
+        audit_util::v1_tail_refusals()
     );
     if checked.len() >= 8 {
         assert!(

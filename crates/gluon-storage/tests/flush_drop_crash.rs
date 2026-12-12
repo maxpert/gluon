@@ -49,7 +49,35 @@
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
+//!
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`; slice 031),
+//! all off by default, honoured:
+//!
+//! - `tears`: zero extension on power loss, partial process writes and
+//!   counted `create_dir_all` (G5, G6, G9);
+//! - `open-cut`: a reopen may be cut anywhere in the open, crashed and
+//!   retried (`audit_util::cut_opens`); a reopen after a cut open no
+//!   longer counts as after process crashes only;
+//! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
+//!   the run (G3, G4, G14);
+//! - `evict`: applied to process images, but inert here: no sync fails in
+//!   this suite, so nothing is lost to evict.
+//!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
+//! Not honoured: `faults`, `rot`, `full`. The suite's faults are aimed
+//! power cuts inside one flush, checked against rule 3 through the hook's
+//! log; a one-off fault of any op kind, a flipped bit or a full disk needs
+//! the oracles `crash.rs` and `table_cache_crash.rs` carry for the same
+//! flush path.
 
+mod audit_util;
 mod bg_util;
 mod flush_drop_util;
 
@@ -224,13 +252,17 @@ struct Run {
     trail: Vec<String>,
     c: Counters,
     first_violation: Option<String>,
+    /// Slice 031: the opt-in knobs.
+    knobs: audit_util::Knobs,
 }
 
 impl Run {
     fn new(seed: u64) -> Run {
-        let sim = SimFs::new();
+        let knobs = audit_util::Knobs::from_env();
+        let sim = knobs.sim();
         let fs = HookFs::over(&sim);
         Run {
+            knobs,
             seed,
             rng: SimRng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x0022),
             u: universe(),
@@ -293,8 +325,25 @@ impl Run {
     /// Opens the store (after a crash: its image) and checks it against the
     /// model; then flushes what was replayed and starts a session.
     fn open_and_check(&mut self, only_process_crashes: bool) {
-        let db = Db::open(self.fs.clone(), dir(), options(self.seed))
-            .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
+        // Slice 031 (`open-cut`): the open may be cut anywhere and crashed
+        // (perhaps by a power loss) before it is retried.
+        let o = options(self.seed);
+        let mut img = self.sim.clone();
+        let cuts = audit_util::cut_opens(&self.knobs, &mut img, &mut self.rng, |f| {
+            Db::open(Arc::new(f.clone()), dir(), o.clone())
+        });
+        if cuts > 0 {
+            self.note(format!("{cuts} cut opens"));
+            self.sim = img;
+            self.fs = HookFs::over(&self.sim);
+            self.raw = Arc::new(self.sim.clone());
+        }
+        let only_process_crashes = only_process_crashes && cuts == 0;
+        // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
+        let db = audit_util::open_tolerating_v1_tail(&self.sim, dir(), |p| {
+            Db::open(self.fs.clone(), dir(), audit_util::paranoid(o.clone(), p))
+        })
+        .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
         let got = db
             .scan(b"", None, usize::MAX)
             .unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", self.ctx()));
@@ -791,7 +840,11 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
             ),
         }
     }
-    eprintln!("{} seeds: {total:?}", seeds.len());
+    eprintln!(
+        "{} seeds: {total:?}, v1_tail_refusals: {}",
+        seeds.len(),
+        audit_util::v1_tail_refusals()
+    );
     if seeds.len() >= SEEDS_FOR_COUNTERS {
         for (i, n) in total.plans.iter().enumerate() {
             assert!(

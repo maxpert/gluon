@@ -20,11 +20,30 @@
 //! - Recovery reads a non-tail segment only up to its successor's
 //!   `prev_end`; bytes after that point are never read.
 //!
-//! Slice 030: with `GLUON_AUDIT_KNOBS` naming `tears` (or `all`; see
-//! `tests/audit_util/mod.rs`), the seeded harness's `SimFs` gets zero
-//! extension on power loss, partial process writes and counted
-//! `create_dir_all` (G5, G6, G9). Off by default; the other knobs
-//! (`open-cut`, `faults`, `rot`) are not wired into this suite.
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
+//! default, honoured by the seeded harness (`crash_cycles`):
+//!
+//! - `tears` (slice 030): zero extension on power loss, partial process
+//!   writes and counted `create_dir_all` (G5, G6, G9);
+//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on the
+//!   harness's `SimFs` (G3, G4, G14): a segment's create may survive
+//!   without its predecessor's, a dropped tail may hold a deleted
+//!   segment's bytes, and a record may tear inside a sector;
+//! - `evict` (slice 031): applied to process images, but inert here: no
+//!   sync fails in the seeded harness, so nothing is lost to evict (the
+//!   sync-failure canary is a fixed test; `durability_g7_evict.rs` covers
+//!   eviction at the engine level).
+//!
+//! Not honoured, each for a reason:
+//! - `open-cut`: there is no `Db::open` here; the harness's reader writes
+//!   nothing, and every writer call is already cut at random;
+//! - `faults`: the harness's oracle models a failed call only as a power
+//!   cut; one-off WAL faults are covered at the engine level by `crash.rs`
+//!   and `table_cache_crash.rs` (`Target::Wal`);
+//! - `rot`: the reader tests (criteria 4, 6, 8, 9) flip and truncate every
+//!   byte of hand-built segments deterministically;
+//! - `full`: the WAL writer has no `NoSpace` contract of its own; a full
+//!   disk is covered at the engine level (`full_disk_*`, `crash.rs`).
 
 #![allow(clippy::needless_range_loop)]
 
