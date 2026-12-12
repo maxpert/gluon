@@ -355,12 +355,15 @@ struct Counters {
     fault_in_run: u64,
     /// ... an open fault fired and the open failed.
     fault_in_open: u64,
-    /// ... an open fault (`StorageFull` on an append, a hand-over or a
-    /// create) fired and the open succeeded by releasing `RESERVE` and
-    /// rerunning (slice 032, maintainer ruling 4' (a)).
+    /// ... an open fault (`StorageFull` on an append, a hand-over, a
+    /// create, a rename or a directory creation) fired and the open
+    /// succeeded by releasing `RESERVE` and rerunning (slice 032,
+    /// maintainer ruling 4' (a), review round 1 finding 4).
     fault_in_open_reserve_released: u64,
-    /// ... an open fault (the same kinds) fired on `RESERVE` itself and the
-    /// open succeeded without it (ruling 4' (b)).
+    /// ... an open fault (`StorageFull` on an append, a hand-over, a create
+    /// or a sync) fired on a reserve file and the open succeeded without it
+    /// (ruling 4' (b), review round 1 finding 5; see
+    /// `audit_util::reserve_tolerance`).
     fault_in_open_reserve_missing: u64,
     /// ... and a later open with free space and no fault recreated it at
     /// full size.

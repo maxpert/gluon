@@ -21,8 +21,8 @@ use gluon_storage::{Db, Error, Options};
 
 #[allow(unused_imports)]
 pub use crate::audit_util::{
-    disk_filled, fill_disk, filler_len, free_disk, is_no_space, panic_text, seeds, shrink_filler,
-    tree, tree_diff,
+    disk_filled, fill_disk, filler_len, free_disk, is_no_space, is_reserve_file, panic_text, seeds,
+    shrink_filler, tree, tree_diff,
 };
 
 pub const DIR: &str = "/db";
@@ -310,6 +310,23 @@ pub fn for_each_seed(test: &str, default: u64, f: impl Fn(u64)) {
     }
 }
 
+/// Runs `f` on every case and panics once at the end, with every case that
+/// failed, so that one failing case does not hide the others.
+pub fn every_case<C>(test: &str, cases: impl IntoIterator<Item = C>, f: impl Fn(C)) {
+    let mut failed = Vec::new();
+    for c in cases {
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| f(c))) {
+            failed.push(panic_text(&*p));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{test}: {} case(s) failed:\n- {}",
+        failed.len(),
+        failed.join("\n- ")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // RecFs: records every mutating call
 
@@ -487,4 +504,96 @@ impl Fs for RecFs {
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         self.sim.lock(path)
     }
+    // Review round 1, finding 6: forwarded explicitly, so that a read-only
+    // open through this wrapper never falls back to `lock`, which may
+    // create the lock file.
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.sim.lock_existing(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fwd: forwards every call, with an optional rename hook
+
+/// A rename hook of [`Fwd`]: called instead of the inner rename, with the
+/// inner file system.
+pub type RenameHook = dyn Fn(&dyn Fs, &Path, &Path) -> io::Result<()> + Send + Sync;
+
+/// An `Fs` that forwards every call to `inner`, `lock_existing` included
+/// (review round 1, finding 6), except that `rename` goes through `hook`
+/// when there is one.
+#[derive(Clone)]
+pub struct Fwd {
+    pub inner: Arc<dyn Fs>,
+    pub hook: Option<Arc<RenameHook>>,
+}
+
+impl fmt::Debug for Fwd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fwd")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Fs for Fwd {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir(path)
+    }
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_dir(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        self.inner.create(path)
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        self.inner.open(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        match &self.hook {
+            Some(h) => h(&*self.inner, from, to),
+            None => self.inner.rename(from, to),
+        }
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_file(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock(path)
+    }
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock_existing(path)
+    }
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.inner.read_all(path)
+    }
+}
+
+/// The files directly in `dir` on `fs` that are reserve files
+/// ([`is_reserve_file`]): `RESERVE` and any file an open grows it through.
+pub fn reserve_files(fs: &SimFs) -> Vec<String> {
+    fs.list(dir())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| is_reserve_file(dir(), &dir().join(n)))
+        .filter(|n| fs.list(&dir().join(n)).is_err())
+        .collect()
 }

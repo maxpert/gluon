@@ -1,9 +1,14 @@
 //! Slice 032, tests the implementer added beside the red tests: decisions
 //! the spec left open, pinned.
 //!
-//! - Only a `StorageFull` from a create, an append or a hand-over is "out
-//!   of space" (ruling 2): one from a rename, an fsync or a read is not
+//! - Only a `StorageFull` from a create, an append, a hand-over (ruling 2),
+//!   a rename or a directory creation (review round 1, finding 4) is "out
+//!   of space": one from an fsync, a read, a file open or a list is not
 //!   retried, and `RESERVE` stays.
+//! - Review round 1, finding 5: a `StorageFull` from the fsync of a new or
+//!   grown `RESERVE` leaves it missing (removed, its directory synced) and
+//!   the open succeeds; any other fsync error of it fails the open, as does
+//!   a failure to remove it.
 //! - A read-only open lists the files a read-write open would delete or
 //!   move to `lost/` in `RecoveryReport::unreferenced`, and leaves them.
 //! - A read-only open in `Background::Threads` mode starts no worker and
@@ -33,13 +38,14 @@ fn store_with_reserve(o: &Options) -> (SimFs, Model) {
     (fs, m)
 }
 
-/// A `StorageFull` that is not out of space (a rename's, a read's, a
-/// file open's) fails the open with `NoSpace`; it does not release the
-/// reserve.
+/// A `StorageFull` that is not out of space (a read's, a file open's, a
+/// list's, a directory fsync's) fails the open with `NoSpace`; it does not
+/// release the reserve. (Review round 1, finding 4: a rename's is out of
+/// space, see `storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns`.)
 #[test]
-fn storage_full_from_a_rename_or_a_read_is_not_retried() {
+fn storage_full_from_a_read_an_open_a_list_or_a_sync_dir_is_not_retried() {
     let o = opts(R);
-    for op in [SimOp::Rename, SimOp::Read, SimOp::Open, SimOp::SyncDir] {
+    for op in [SimOp::Read, SimOp::Open, SimOp::List, SimOp::SyncDir] {
         let (fs, m) = store_with_reserve(&o);
         let res = reserve_path();
         fs.fail_next(
@@ -63,6 +69,85 @@ fn storage_full_from_a_rename_or_a_read_is_not_retried() {
         check_acked(&db, &m, None).unwrap();
         assert!(!db.recovery_report().reserve_released);
     }
+}
+
+/// [`store_with_reserve`], plus a stray table in the store directory that
+/// the next read-write open moves to `lost/` (so that it creates `lost/`
+/// and renames into it), and acknowledged writes in the WAL tail (so that
+/// it seals the tail, a rename onto it).
+fn store_with_reserve_and_stray(o: &Options) -> (SimFs, Model) {
+    let (fs, mut m) = store_with_reserve(o);
+    let db = open(&fs, o.clone()).unwrap();
+    put_acked(&db, &mut m, "b", 20, 100);
+    drop(db);
+    let stray = dir().join("00000000000000f0.gtb");
+    let mut f = fs.create(&stray).unwrap();
+    f.append(b"a stray table, unreferenced").unwrap();
+    f.sync().unwrap();
+    drop(f);
+    fs.sync_dir(dir()).unwrap();
+    reserve_is_full_size(&fs, reserve_of(o)).unwrap();
+    (fs, m)
+}
+
+/// Review round 1, finding 4: a `StorageFull` from a rename or a directory
+/// creation in a read-write open is out of space, as one from a create, an
+/// append or a hand-over is: the open releases `RESERVE`, reruns once,
+/// succeeds and reports `reserve_released`. Each rename the open makes
+/// (the seal's onto the tail, the manifest's onto `CURRENT`, the stray's
+/// into `lost/`) and its creation of `lost/` are failed in turn.
+#[test]
+fn storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns() {
+    type Pred = fn(&Path) -> bool;
+    let cases: [(&str, SimOp, Pred); 4] = [
+        ("the seal's rename onto the tail", SimOp::Rename, |p| {
+            p.parent() == Some(dir().join("wal").as_path())
+                && p.extension().is_some_and(|e| e == "log")
+        }),
+        ("the rename onto CURRENT", SimOp::Rename, |p| {
+            p == dir().join("CURRENT")
+        }),
+        ("the rename into lost/", SimOp::Rename, |p| {
+            p.starts_with(dir().join("lost"))
+        }),
+        ("the creation of lost/", SimOp::CreateDir, |p| {
+            p == dir().join("lost")
+        }),
+    ];
+    let o = opts(R);
+    let test = "storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns";
+    every_case(test, cases, |(what, op, pred)| {
+        let (fs, m) = store_with_reserve_and_stray(&o);
+        fs.fail_next(op, pred, io::ErrorKind::StorageFull, 1);
+        let r = open(&fs, o.clone());
+        assert_eq!(
+            fs.faults_fired(),
+            1,
+            "{what}: fixture: the open never made it"
+        );
+        fs.clear_faults();
+        let db = r.unwrap_or_else(|e| {
+            panic!(
+                "{what}: a StorageFull there is out of space; the open must release RESERVE and \
+                 rerun, got {e:?}"
+            )
+        });
+        let rep = db.recovery_report();
+        assert!(rep.reserve_released, "{what}: {rep:?}");
+        assert!(!rep.reserve_missing, "{what}: the disk has space: {rep:?}");
+        reserve_is_full_size(&fs, R).unwrap_or_else(|e| panic!("{what}: {e}"));
+        check_acked(&db, &m, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let lost = fs.list(&dir().join("lost")).unwrap_or_default();
+        assert_eq!(
+            lost.len(),
+            1,
+            "{what}: the stray must be in lost/: {lost:?}"
+        );
+        assert!(
+            !fs.exists(&dir().join("00000000000000f0.gtb")),
+            "{what}: the stray is still in the store directory"
+        );
+    });
 }
 
 /// A `StorageFull` injected on an append in open is out of space: the open
@@ -305,38 +390,216 @@ fn a_fault_in_the_cleanup_of_a_failed_attempt_fails_the_open() {
     check_acked(&db, &m, None).unwrap();
 }
 
-/// An fsync of a new `RESERVE` that fails with `StorageFull` is an fsync
-/// failure, not out of space: the open fails with `NoSpace` rather than
-/// succeeding without the reserve.
-#[test]
-fn a_failed_fsync_of_a_new_reserve_fails_the_open() {
-    let o = opts(R);
+// ---------------------------------------------------------------------------
+// Review round 1, finding 5: a StorageFull fsync of a new or grown RESERVE
+
+/// A closed store with acknowledged writes and no reserve, written with
+/// `reserve_bytes = 0`; with `planted`, a durable `RESERVE` of that many
+/// zeros (a reserve the next open with `R` must grow).
+fn store_for_reserve_sync(planted: Option<u64>) -> (SimFs, Model) {
     let fs = SimFs::new();
     let db = open(&fs, opts(0)).unwrap();
     let mut m = Model::new();
     put_acked(&db, &mut m, "a", 10, 100);
     db.close().unwrap();
-    let res = reserve_path();
+    if let Some(len) = planted {
+        let mut f = fs.create(&reserve_path()).unwrap();
+        f.append(&vec![0u8; len as usize]).unwrap();
+        f.sync().unwrap();
+        drop(f);
+        fs.sync_dir(dir()).unwrap();
+    }
+    (fs, m)
+}
+
+/// The path a fault fired on, recorded by its predicate.
+type FiredOn = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
+
+/// Arms one fault of `op` and `kind` on the first reserve file
+/// ([`is_reserve_file`]: `RESERVE`, or a file the open grows it through)
+/// the open calls `op` on; returns where it fired.
+fn fail_reserve_op(fs: &SimFs, op: SimOp, kind: io::ErrorKind) -> FiredOn {
+    let fired = FiredOn::default();
+    let f = std::sync::Arc::clone(&fired);
     fs.fail_next(
-        SimOp::Sync,
-        move |p: &Path| p == res,
-        io::ErrorKind::StorageFull,
+        op,
+        move |p: &Path| {
+            let yes = is_reserve_file(dir(), p);
+            if yes {
+                *f.lock().unwrap() = Some(p.to_path_buf());
+            }
+            yes
+        },
+        kind,
         1,
     );
-    let r = open(&fs, o.clone());
-    assert_eq!(fs.faults_fired(), 1, "fixture: the reserve is synced");
+    fired
+}
+
+/// After a power loss of `fs`, an open with a reserve and space to spare
+/// succeeds, holds every acknowledged write and makes `RESERVE` whole.
+fn power_loss_then_whole(fs: &SimFs, m: &Model, seed: u64, ctx: &str) {
+    let img = fs.crash(
+        gluon_storage::fs::CrashKind::PowerLoss,
+        &mut gluon_storage::fs::SimRng::new(seed),
+    );
+    let db =
+        open(&img, opts(R)).unwrap_or_else(|e| panic!("{ctx}: open after a power loss: {e:?}"));
+    check_acked(&db, m, None).unwrap_or_else(|e| panic!("{ctx}: after a power loss: {e}"));
+    let rep = db.recovery_report();
     assert!(
-        matches!(&r, Err(e) if is_no_space(e)),
-        "want NoSpace, got {:?}",
+        !rep.reserve_missing && !rep.reserve_released,
+        "{ctx}: an open with space after a power loss: {rep:?}"
+    );
+    reserve_is_full_size(&img, R).unwrap_or_else(|e| panic!("{ctx}: after a power loss: {e}"));
+    let extra: Vec<String> = reserve_files(&img)
+        .into_iter()
+        .filter(|n| n != RESERVE_NAME)
+        .collect();
+    assert!(
+        extra.is_empty(),
+        "{ctx}: files left beside RESERVE: {extra:?}"
+    );
+}
+
+/// Review round 1, finding 5: when the fsync of a new or grown reserve
+/// fails with `StorageFull` (delayed allocation, NFS), the open succeeds
+/// without it: the file whose fsync failed is removed and its directory
+/// synced after the removal, and the report says `reserve_missing`, not
+/// `reserve_released`. For a new reserve, no reserve file is left at all.
+///
+/// For a grown one (a shorter `RESERVE` was there), the test asserts only
+/// that the file whose fsync failed is gone, durably, and that whatever
+/// reserve file is left is a `RESERVE` shorter than `R`: whether the old,
+/// shorter `RESERVE` must survive (finding 8 keeps it when growing runs out
+/// of space) or must go (finding 5 says "RESERVE is removed") is left open.
+#[test]
+fn a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing() {
+    let test = "a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing";
+    every_case(
+        test,
+        [("new", None), ("grown", Some(R / 2))],
+        |(what, planted)| {
+            let (fs, m) = store_for_reserve_sync(planted);
+            let rec = RecFs::new(fs.clone());
+            let fired = fail_reserve_op(&fs, SimOp::Sync, io::ErrorKind::StorageFull);
+            let r = open_on(rec.arc(), opts(R));
+            assert_eq!(
+                fs.faults_fired(),
+                1,
+                "{what}: fixture: no reserve file synced"
+            );
+            fs.clear_faults();
+            let db = r.unwrap_or_else(|e| {
+            panic!(
+                "{what}: a StorageFull fsync of the reserve must leave it missing, not fail the \
+                 open; got {e:?}"
+            )
+        });
+            let rep = db.recovery_report();
+            assert!(
+                rep.reserve_missing && !rep.reserve_released,
+                "{what}: want reserve_missing and not reserve_released: {rep:?}"
+            );
+            check_acked(&db, &m, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let bad = fired.lock().unwrap().clone().unwrap();
+            assert!(
+                !fs.exists(&bad),
+                "{what}: {} (its fsync failed) must be removed",
+                bad.display()
+            );
+            let log = rec.take();
+            let removed = log
+                .iter()
+                .position(|r| *r == Rec::Remove(bad.clone()))
+                .unwrap_or_else(|| panic!("{what}: {} never removed: {log:?}", bad.display()));
+            assert!(
+                log[removed..].contains(&Rec::SyncDir(dir().to_path_buf())),
+                "{what}: no sync_dir({DIR}) after removing {}: {log:?}",
+                bad.display()
+            );
+            let left = reserve_files(&fs);
+            match planted {
+                None => assert!(left.is_empty(), "{what}: reserve files left: {left:?}"),
+                Some(_) => {
+                    assert!(
+                        left.iter().all(|n| n == RESERVE_NAME),
+                        "{what}: files left beside RESERVE: {left:?}"
+                    );
+                    if let Some(b) = reserve_bytes_on(&fs) {
+                        assert!(
+                            (b.len() as u64) < R,
+                            "{what}: RESERVE is whole ({} B) but the report says reserve_missing",
+                            b.len()
+                        );
+                    }
+                }
+            }
+            drop(db);
+            // Durably: the removal survives a power loss.
+            let img = fs.fork().crash(
+                gluon_storage::fs::CrashKind::PowerLoss,
+                &mut gluon_storage::fs::SimRng::new(5),
+            );
+            assert!(
+                !img.exists(&bad),
+                "{what}: {} is back after a power loss",
+                bad.display()
+            );
+            power_loss_then_whole(&fs, &m, 3, what);
+        },
+    );
+}
+
+/// Review round 1, finding 5: any other fsync error of a new or grown
+/// reserve (EIO here) still fails the open.
+#[test]
+fn an_eio_fsync_of_a_new_or_grown_reserve_fails_the_open() {
+    let test = "an_eio_fsync_of_a_new_or_grown_reserve_fails_the_open";
+    every_case(
+        test,
+        [("new", None), ("grown", Some(R / 2))],
+        |(what, planted)| {
+            let (fs, m) = store_for_reserve_sync(planted);
+            let _fired = fail_reserve_op(&fs, SimOp::Sync, io::ErrorKind::Other);
+            let r = open(&fs, opts(R));
+            assert_eq!(
+                fs.faults_fired(),
+                1,
+                "{what}: fixture: no reserve file synced"
+            );
+            fs.clear_faults();
+            assert!(
+                r.is_err(),
+                "{what}: an EIO fsync of the reserve must fail the open, got {:?}",
+                r.as_ref().map(|db| db.recovery_report())
+            );
+            drop(r);
+            // Slice 030: after a failed fsync, only a power loss.
+            power_loss_then_whole(&fs, &m, 3, what);
+        },
+    );
+}
+
+/// Review round 1, finding 5: if removing the reserve whose fsync failed
+/// with `StorageFull` fails too, the open fails.
+#[test]
+fn a_failed_removal_of_a_reserve_whose_fsync_ran_out_of_space_fails_the_open() {
+    let (fs, m) = store_for_reserve_sync(None);
+    let _sync = fail_reserve_op(&fs, SimOp::Sync, io::ErrorKind::StorageFull);
+    let _remove = fail_reserve_op(&fs, SimOp::Remove, io::ErrorKind::Other);
+    let r = open(&fs, opts(R));
+    assert_eq!(
+        fs.faults_fired(),
+        2,
+        "fixture: the open must have synced the reserve, then tried to remove it"
+    );
+    fs.clear_faults();
+    assert!(
+        r.is_err(),
+        "the open must fail when the bad reserve cannot be removed, got {:?}",
         r.as_ref().map(|db| db.recovery_report())
     );
     drop(r);
-    fs.clear_faults();
-    let img = fs.crash(
-        gluon_storage::fs::CrashKind::PowerLoss,
-        &mut gluon_storage::fs::SimRng::new(3),
-    );
-    let db = open(&img, o).unwrap();
-    check_acked(&db, &m, None).unwrap();
-    reserve_is_full_size(&img, R).unwrap();
+    power_loss_then_whole(&fs, &m, 3, "removal failed");
 }

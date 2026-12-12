@@ -263,38 +263,76 @@ impl FaultRecord {
     }
 }
 
-/// Slice 032 (maintainer ruling 4'): why an open may return `Ok` over a
-/// fault that fired in it.
+/// Slice 032 (maintainer ruling 4', review round 1 findings 4 and 5): why
+/// an open may return `Ok` over a fault that fired in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveTolerance {
     /// (a) The open ran out of space, released `RESERVE` and reran.
     Released,
-    /// (b) The fault was out of space on `RESERVE` itself, in the open's
+    /// (b) The fault was out of space on `RESERVE` itself (or on the file
+    /// the open grows it through, see [`is_reserve_file`]), in the open's
     /// last step (creating it), which succeeds without it.
     Missing,
 }
 
-/// Slice 032 (maintainer ruling 4'): whether an open of the store at
-/// `dir` that returned `Ok` with `report` may have done so over the fired
-/// fault `plan` (`fired_on`: the path it fired on). `None`: the fault was
-/// swallowed. Both cases need `StorageFull` on `Append`, `Flush` or
-/// `Create`; (a) needs `reserve_released`, (b) the fault on `dir/RESERVE`
-/// and `reserve_missing` without `reserve_released`.
+/// Slice 032: whether `p` is the store's reserve file, or a file an open
+/// writes it through: an entry directly in `dir` that is no store file or
+/// directory (not a table, a manifest, `CURRENT`, `CURRENT.tmp`, `LOCK`,
+/// `wal` or `lost`).
+///
+/// Name-agnostic on purpose (review round 1, finding 8): growing a short
+/// `RESERVE` without removing it first needs a second name (`Fs` has no
+/// way to extend a file), and the spec names none.
+pub fn is_reserve_file(dir: &Path, p: &Path) -> bool {
+    if p.parent() != Some(dir) {
+        return false;
+    }
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    !(matches!(name, "CURRENT" | "CURRENT.tmp" | "LOCK" | "wal" | "lost")
+        || name.starts_with("MANIFEST-")
+        || name.ends_with(".gtb"))
+}
+
+/// Slice 032 (maintainer ruling 4', review round 1 findings 4 and 5):
+/// whether an open of the store at `dir` that returned `Ok` with `report`
+/// may have done so over the fired fault `plan` (`fired_on`: the path it
+/// fired on). `None`: the fault was swallowed. Both cases need
+/// `StorageFull`:
+///
+/// - (a) on `Append`, `Flush`, `Create`, `Rename` or `CreateDir` (finding
+///   4: a rename or a directory creation that fails with `StorageFull` ran
+///   out of space too), with `reserve_released`;
+/// - (b) on `Append`, `Flush`, `Create` or `Sync` (finding 5: an fsync of
+///   a new or grown reserve that reports `StorageFull` leaves it missing),
+///   fired on a reserve file ([`is_reserve_file`]), with `reserve_missing`
+///   and not `reserve_released`.
 pub fn reserve_tolerance(
     plan: &FaultPlan,
     fired_on: Option<&Path>,
     dir: &Path,
     report: &RecoveryReport,
 ) -> Option<ReserveTolerance> {
-    if plan.kind != io::ErrorKind::StorageFull
-        || !matches!(plan.op, SimOp::Append | SimOp::Flush | SimOp::Create)
-    {
+    if plan.kind != io::ErrorKind::StorageFull {
         return None;
     }
-    if report.reserve_released {
+    let releases = matches!(
+        plan.op,
+        SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Rename | SimOp::CreateDir
+    );
+    if releases && report.reserve_released {
         return Some(ReserveTolerance::Released);
     }
-    if report.reserve_missing && fired_on == Some(dir.join(RESERVE).as_path()) {
+    let misses = matches!(
+        plan.op,
+        SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Sync
+    );
+    if misses
+        && report.reserve_missing
+        && !report.reserve_released
+        && fired_on.is_some_and(|p| is_reserve_file(dir, p))
+    {
         return Some(ReserveTolerance::Missing);
     }
     None

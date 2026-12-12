@@ -184,11 +184,13 @@ fn fixture_with(phase: Phase, o: &Options) -> (SimFs, Option<Db>, Log) {
 /// with the options `o`. Returns `None` if the phase has fewer than `k + 1`
 /// such ops (the fault never fired), else the failures found.
 ///
-/// Slice 032 (ruling 2, maintainer ruling 3): an open that runs out of
-/// space on a create, an append or a hand-over (`Flush`) releases
-/// `RESERVE` and reruns once, so it may return `Ok` over a `StorageFull`
-/// on `Append`, `Flush` or `Create`, but only if its `RecoveryReport` says
-/// `reserve_released`. Every other swallowed fault fails the case.
+/// Slice 032 (ruling 2, maintainer ruling 3, review round 1 finding 4):
+/// an open that runs out of space on a create, an append, a hand-over
+/// (`Flush`), a rename or a directory creation releases `RESERVE` and
+/// reruns once, so it may return `Ok` over a `StorageFull` on `Append`,
+/// `Flush`, `Create`, `Rename` or `CreateDir`, but only if its
+/// `RecoveryReport` says `reserve_released`. Every other swallowed fault
+/// fails the case.
 fn fault_case(
     phase: Phase,
     op: SimOp,
@@ -227,10 +229,15 @@ fn fault_case(
         return None;
     }
     fs.clear_faults();
+    // Review round 1, finding 4: a `StorageFull` from a rename or a
+    // directory creation is out of space too.
     let reserve_rerun = |released: bool| {
         released
             && kind == io::ErrorKind::StorageFull
-            && matches!(op, SimOp::Append | SimOp::Flush | SimOp::Create)
+            && matches!(
+                op,
+                SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Rename | SimOp::CreateDir
+            )
     };
     match &result {
         Ok(released) if reserve_rerun(*released) => {}
