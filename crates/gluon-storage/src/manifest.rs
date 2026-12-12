@@ -34,9 +34,13 @@
 //! "MANIFEST-{n:016x}\n{h:016x}\n", h = XXH3-64("MANIFEST-{n:016x}\n", SEED_FILE)
 //! ```
 //!
-//! A new manifest holds exactly one record, the snapshot: `LogNumber`,
-//! `NextFile`, `LastSeq`, then one `AddTable` per table sorted by (level,
-//! number). Later records are the edits, in append order.
+//! A new manifest holds one record, the snapshot: `LogNumber`, `NextFile`,
+//! `LastSeq`, then one `AddTable` per table sorted by (level, number).
+//! Later records are the edits, in append order. Slice 030 (F1): the
+//! manifest an open installs may hold one more record, written with the
+//! snapshot, that carries the proof of tables still on disk that an edit of
+//! the previous manifest removed: per table, `AddTable` then `RemoveTable`
+//! (see [`ManifestWriter::create_carrying`]). The format is unchanged.
 //!
 //! # Recovery rules (decision 7)
 //!
@@ -451,8 +455,9 @@ struct Replay {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
-    /// Every table number a replayed `RemoveTable` named (slice 026).
-    removed: BTreeSet<u64>,
+    /// Every table a replayed `RemoveTable` named (slice 026), with the
+    /// level and metadata it had (slice 030, F1).
+    removed: BTreeMap<u64, (u8, TableMeta)>,
 }
 
 impl Replay {
@@ -473,8 +478,9 @@ impl Replay {
                     self.tables.insert(m.number, (level, m));
                 }
                 Tag::RemoveTable(_, n) => {
-                    self.tables.remove(&n);
-                    self.removed.insert(n);
+                    if let Some(t) = self.tables.remove(&n) {
+                        self.removed.insert(n, t);
+                    }
                 }
             }
         }
@@ -571,6 +577,24 @@ impl ManifestWriter {
         number: u64,
         snapshot: &VersionState,
     ) -> Result<Self> {
+        Self::create_carrying(fs, dir, number, snapshot, &[])
+    }
+
+    /// [`ManifestWriter::create`], with a second record written and synced
+    /// with the snapshot when `carry` is not empty (slice 030, F1): for each
+    /// `(level, meta)`, `AddTable(level, meta)` then `RemoveTable(level,
+    /// meta.number)`. The version it recovers to is the snapshot's; what it
+    /// adds is that [`recover_with_removed`] names those tables, so the
+    /// proof that they are dead survives an open that dies before it
+    /// deletes them. A carried table must not be in the snapshot
+    /// (`InvalidArgument`, nothing written).
+    pub fn create_carrying(
+        fs: &Arc<dyn Fs>,
+        dir: &Path,
+        number: u64,
+        snapshot: &VersionState,
+        carry: &[(u8, TableMeta)],
+    ) -> Result<Self> {
         let tags = snapshot_tags(snapshot)?;
         validate(&tags, |_| None, 0)
             .map_err(|e| Error::InvalidArgument(format!("manifest snapshot: {e}")))?;
@@ -578,6 +602,29 @@ impl ManifestWriter {
         let nonce = fs.nonce();
         let mut bytes = header_bytes(number, nonce);
         encode_record(&mut bytes, 0, &payload, nonce)?;
+        let snapshot_tables: BTreeMap<u64, u8> = tags
+            .iter()
+            .filter_map(|t| match t {
+                Tag::AddTable(l, m) => Some((m.number, *l)),
+                _ => None,
+            })
+            .collect();
+        let mut next_index = 1;
+        if !carry.is_empty() {
+            let mut edit = Vec::with_capacity(2 * carry.len());
+            for (level, meta) in carry {
+                edit.push(Tag::AddTable(*level, meta.clone()));
+                edit.push(Tag::RemoveTable(*level, meta.number));
+            }
+            validate(
+                &edit,
+                |n| snapshot_tables.get(&n).copied(),
+                snapshot.last_seq,
+            )
+            .map_err(|e| Error::InvalidArgument(format!("manifest carried proof: {e}")))?;
+            encode_record(&mut bytes, 1, &encode_payload(&edit), nonce)?;
+            next_index = 2;
+        }
 
         // 1. A stale CURRENT.tmp would make the create below fail.
         let tmp = dir.join(CURRENT_TMP);
@@ -598,19 +645,12 @@ impl ManifestWriter {
         fs.rename(&tmp, &dir.join(CURRENT))?;
         fs.sync_dir(dir)?;
 
-        let tables = tags
-            .iter()
-            .filter_map(|t| match t {
-                Tag::AddTable(l, m) => Some((m.number, *l)),
-                _ => None,
-            })
-            .collect();
         Ok(ManifestWriter {
             file,
             number,
             nonce,
-            next_index: 1,
-            tables,
+            next_index,
+            tables: snapshot_tables,
             last_seq: snapshot.last_seq,
             poisoned: false,
         })
@@ -793,6 +833,17 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path) -> Result<VersionState> {
 /// proves dead, which open may delete. Only the manifest `CURRENT` names
 /// counts, up to its torn tail.
 pub fn recover_with_removed(fs: &Arc<dyn Fs>, dir: &Path) -> Result<(VersionState, BTreeSet<u64>)> {
+    recover_with_dead(fs, dir).map(|(state, dead)| (state, dead.into_keys().collect()))
+}
+
+/// [`recover_with_removed`], with the level and metadata each removed table
+/// had when it was added (slice 030, F1: open carries them into its new
+/// manifest, see [`ManifestWriter::create_carrying`]).
+#[allow(clippy::type_complexity)]
+pub fn recover_with_dead(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+) -> Result<(VersionState, BTreeMap<u64, (u8, TableMeta)>)> {
     let number = parse_current(&read_referenced(fs, &dir.join(CURRENT))?)?;
     let b = read_referenced(fs, &manifest_path(dir, number))?;
     let nonce = check_header(&b, number)?;
