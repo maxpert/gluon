@@ -24,6 +24,8 @@ pub mod key;
 pub mod manifest;
 #[doc(hidden)]
 pub mod memtable;
+#[doc(hidden)]
+pub mod page;
 mod table;
 pub mod table_cache;
 #[doc(hidden)]
