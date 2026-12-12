@@ -60,13 +60,14 @@
 //!   longer counts as after process crashes only;
 //! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
 //!   the run (G3, G4, G14);
-//! - `evict`: applied to process images, but inert here: no sync fails in
-//!   this suite, so nothing is lost to evict.
 //!
 //! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
 //! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
 //! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
 //! v2 synced-length watermark tells such a tail from damage by proof.
+//!
+//! Not honoured: `evict`: no sync fails in this suite, so a process image
+//! never holds a lost write to evict (its firing counter stays 0).
 //!
 //! Not honoured: `faults`, `rot`, `full`. The suite's faults are aimed
 //! power cuts inside one flush, checked against rule 3 through the hook's
@@ -839,7 +840,12 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
             ),
         }
     }
-    eprintln!("{} seeds: {total:?}", seeds.len());
+    eprintln!("{} seeds: {total:?}", seeds.len(),);
+    // Slice 031 (review L5): what the new knobs changed.
+    eprintln!(
+        "flush_drop_crash: knob firings: {}",
+        audit_util::knob_firings()
+    );
     if seeds.len() >= SEEDS_FOR_COUNTERS {
         for (i, n) in total.plans.iter().enumerate() {
             assert!(

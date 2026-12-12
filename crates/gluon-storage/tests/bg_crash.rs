@@ -1178,6 +1178,8 @@ fn background_crash_cycles_recover_a_valid_prefix() {
         "background_crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}",
         per_seed.len(),
     );
+    // Slice 031 (review L5): what the new knobs changed.
+    eprintln!("bg_crash: knob firings: {}", audit_util::knob_firings());
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;
     }

@@ -34,16 +34,20 @@
 //!
 //! - `tears` (slice 030): zero extension on power loss, partial process
 //!   writes and counted `create_dir_all` (G5, G6, G9);
-//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on the
-//!   harness's `SimFs` (G3, G4, G14): a segment's create may survive
-//!   without its predecessor's, a dropped tail may hold a deleted
-//!   segment's bytes, and a record may tear inside a sector;
-//! - `evict` (slice 031): applied to process images, but inert here: no
-//!   sync fails in the seeded harness, so nothing is lost to evict (the
-//!   sync-failure canary is a fixed test; `durability_g7_evict.rs` covers
-//!   eviction at the engine level).
+//! - `stale`, `torn-sector` (slice 031): device models on the harness's
+//!   `SimFs` (G4, G14): a dropped tail may hold a deleted segment's bytes,
+//!   and a record may tear inside a sector;
 //!
 //! Not honoured, each for a reason:
+//! - `reorder` (slice 031): a segment's create is synced, file and
+//!   directory, before anything else happens in `wal/`, and the harness
+//!   removes no segment, so two directory operations are never pending
+//!   together and there is nothing to reorder (its firing counter stays 0;
+//!   `crash.rs` and `durability_g3_reorder.rs` cover it at the engine
+//!   level);
+//! - `evict` (slice 031): no sync fails in the seeded harness, so a
+//!   process image never holds a lost write to evict (the sync-failure
+//!   canary is a fixed test; `durability_g7_evict.rs` covers eviction);
 //! - `open-cut`: there is no `Db::open` here; the harness's reader writes
 //!   nothing, and every writer call is already cut at random;
 //! - `faults`: the harness's oracle models a failed call only as a power
@@ -1579,4 +1583,7 @@ fn mixed_crash_cycles_never_resurrect() {
             }
         });
     });
+    // Slice 031 (review L5): what the new knobs changed (counted over this
+    // binary's tests so far).
+    eprintln!("wal_crash: knob firings: {}", audit_util::knob_firings());
 }

@@ -25,13 +25,14 @@
 //!   checked as after a power loss (a valid prefix holding `lo`);
 //! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
 //!   the run (G3, G4, G14);
-//! - `evict`: applied to process images, but inert here: no sync fails in
-//!   this suite, so nothing is lost to evict.
 //!
 //! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
 //! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
 //! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
 //! v2 synced-length watermark tells such a tail from damage by proof.
+//!
+//! Not honoured: `evict`: no sync fails in this suite, so a process image
+//! never holds a lost write to evict (its firing counter stays 0).
 //!
 //! Not honoured: `faults`, `rot`, `full`. This suite's oracle is exact for
 //! process crashes (every acknowledged write, or that plus the cut write);
@@ -442,6 +443,11 @@ fn unsynced_acknowledged_writes_survive_process_crashes() {
         "unsynced_acknowledged_writes_survive_process_crashes: {} seeds, {total} process \
          crashes after unsynced acknowledged writes",
         checked.len(),
+    );
+    // Slice 031 (review L5): what the new knobs changed.
+    eprintln!(
+        "wal_parity_crash: knob firings: {}",
+        audit_util::knob_firings()
     );
     if checked.len() >= 8 {
         assert!(

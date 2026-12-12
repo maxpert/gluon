@@ -69,13 +69,15 @@
 //!   cut open no longer counts as after process crashes only;
 //! - `reorder`, `stale`, `torn-sector` (slice 031): device models on every
 //!   `SimFs` of the run (G3, G4, G14);
-//! - `evict` (slice 031): applied to process images, but inert here: no
-//!   sync fails in this suite, so no write is ever lost to evict.
 //!
 //! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
 //! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
 //! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
 //! v2 synced-length watermark tells such a tail from damage by proof.
+//!
+//! Not honoured: `evict` (slice 031): no sync fails in this suite, so a
+//! process image never holds a lost write to evict (its firing counter stays
+//! 0).
 //!
 //! Not honoured: `faults`, `rot`, `full`. The suite's oracle checks the
 //! manifest of each crash image against the cut point of a compaction
@@ -889,7 +891,12 @@ fn power_loss_at_every_point_of_a_multi_step_compact_all() {
             ),
         }
     }
-    eprintln!("{} seeds: {total:?}", seeds.len());
+    eprintln!("{} seeds: {total:?}", seeds.len(),);
+    // Slice 031 (review L5): what the new knobs changed.
+    eprintln!(
+        "compact_all_crash: knob firings: {}",
+        audit_util::knob_firings()
+    );
     if seeds.len() >= SEEDS_FOR_COUNTERS {
         for (s, row) in total.fired.iter().enumerate() {
             for (c, n) in row.iter().enumerate() {

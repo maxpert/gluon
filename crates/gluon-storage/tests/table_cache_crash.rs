@@ -58,13 +58,18 @@
 //! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
 //! v2 synced-length watermark tells such a tail from damage by proof.
 //!
-//! Slice 031 knobs (part of `all`, off by default), all honoured:
+//! Slice 031 knobs (part of `all`, off by default):
 //!
-//! - `reorder` (G3), `stale` (G4) and `torn-sector` (G14): device models
-//!   on every `SimFs` of the run, applied at each power loss;
-//! - `evict` (G7): process images evict what a failed sync lost, and so
-//!   does the running file system before a same-boot reopen. Every write
-//!   here is synced, so the model (sync-acknowledged writes) is unchanged.
+//! - `reorder` (G3), `stale` (G4) and `torn-sector` (G14), honoured:
+//!   device models on every `SimFs` of the run, applied at each power loss;
+//! - `evict` (G7), not honoured: the only failed syncs here are `faults`
+//!   on a sync, and after one only a power loss precedes the reopen
+//!   (slice 030 ruling), so no process image or same-boot reopen ever holds
+//!   a lost write to evict (its firing counter stays 0). `crash.rs`,
+//!   `bg_crash.rs` and `durability_g7_evict.rs` cover eviction.
+//!
+//! Each run prints how many images each of these knobs changed (review
+//! L5).
 
 mod audit_util;
 mod table_cache_util;
@@ -634,6 +639,11 @@ fn crash_cycles_with_max_open_files_4() {
         RESERVE_MISSING.load(Ordering::Relaxed),
         RESERVE_RECREATED.load(Ordering::Relaxed),
         READ_BACK.load(Ordering::Relaxed),
+    );
+    // Slice 031 (review L5): what the new knobs changed.
+    eprintln!(
+        "table_cache_crash: knob firings: {}",
+        audit_util::knob_firings()
     );
     let total: u64 = runs.iter().map(|r| r.0).sum();
     let over = runs.iter().filter(|r| r.1 > MAX_OPEN).count();

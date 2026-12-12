@@ -11,10 +11,14 @@
 //!   ignored), as `std::io::BufWriter` does; the engine never relies on it.
 //! - **File data.** Bytes handed to the OS since the file's last `sync` are
 //!   pending. At a power loss each pending write (one `flush`, or the
-//!   hand-over inside a `sync`) independently survives whole, is lost, or is
-//!   torn: a random subset of its 512-byte sectors persists. A later write
-//!   can survive while an earlier one is lost; the gap reads as zeros.
-//!   Synced bytes always survive.
+//!   hand-over inside a `sync`) draws a fate: it survives whole, is lost, or
+//!   is torn (each 512-byte sector it touches kept or dropped). The device
+//!   writes a sector from the page cache whole, so each sector keeps a
+//!   prefix of its write history (slice 031, review M1): once one write's
+//!   part of a sector is dropped, every later write's part of that sector
+//!   is dropped too. A later write can survive in sectors of its own while
+//!   an earlier one is lost; the gap reads as zeros. Synced bytes always
+//!   survive.
 //! - **Failed sync.** A `sync` that fails still hands its bytes over (the
 //!   `write(2)` succeeded), then marks the file's pending writes as lost, as
 //!   Linux does after `EIO`: they stay readable until a crash, a later
@@ -170,7 +174,10 @@
 //!   the bytes at the same offsets of a recently deleted file, when one is
 //!   long enough, or random bytes. Each dropped region draws its source.
 //!   To bound memory, only the first [`STALE_MAX`] bytes of a dropped region
-//!   are filled; the rest stays zero.
+//!   are filled; the rest stays zero. Only blocks allocated after the last
+//!   sync can hold stale bytes (review L1): filling starts at the durable
+//!   length rounded up to 4 KiB, so `[durable_len, block end)` reads as
+//!   written or zeros, and so does a lost write below that point.
 //! - **Eviction after a failed sync** ([`SimFs::set_evict`], G7). A
 //!   [`CrashKind::Process`] image drops the pages a failed sync lost, each
 //!   lost write drawing one of: still cached (readable, as without the
@@ -184,9 +191,11 @@
 //!   [`SimFs::set_page_tears`], G14). A torn pending write normally keeps or
 //!   drops each 512-byte sector it touches whole. With torn sectors, each
 //!   sector is kept, dropped, or cut: a non-empty strict prefix of the
-//!   write's bytes in it persists (a device without power-loss protection).
-//!   With page tears, 4 KiB pages are the unit instead. With both, each
-//!   torn write draws which of the two it uses.
+//!   write's bytes in it persists (a device without power-loss protection),
+//!   and the sector's later writes are dropped, so the sector keeps a byte
+//!   prefix of its content as of the last write kept. With page tears,
+//!   4 KiB pages are the unit instead, with the same prefix rule. With
+//!   both, each file draws which of the two its power loss uses.
 //!
 //! Every file of a crash image (not of a fork) remembers what it held
 //! before the first crash of the chain that made it, and its synced length
@@ -208,6 +217,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{FileLock, Fs, ReadableFile, WritableFile};
@@ -358,6 +368,33 @@ struct Node {
     rotted: bool,
 }
 
+/// Slice 031 (review L5): images each new model knob changed, in this
+/// process (one test binary): `reorder`, `stale`, `evict`, `torn-sector`.
+/// Diagnostics only: nothing reads them to decide anything.
+static FIRINGS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the new model knobs changed in one image (see [`FIRINGS`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct Fired {
+    reorder: bool,
+    stale: bool,
+    evict: bool,
+    torn: bool,
+}
+
+impl Fired {
+    fn count(self) {
+        for (i, on) in [self.reorder, self.stale, self.evict, self.torn]
+            .into_iter()
+            .enumerate()
+        {
+            if on {
+                FIRINGS[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Slice 031 (ruling 1): a file's bytes as written before a crash, and the
 /// length of them a sync had made durable.
 #[derive(Debug)]
@@ -478,6 +515,10 @@ struct State {
     graveyard: Vec<Data>,
     /// Slice 031: what the capacity failed, by operation and path.
     full_log: Vec<(SimOp, PathBuf)>,
+    /// Slice 031 (review L2): the files whose lost pages eviction dropped:
+    /// by the process crash that made this image, or by
+    /// [`SimFs::evict_lost`] on this file system.
+    evicted: BTreeSet<PathBuf>,
     ops_left: Option<u64>,
     powered_off: bool,
     fail_syncs: bool,
@@ -658,15 +699,52 @@ impl SimFs {
     /// that wrote the files is closed. Returns how many lost writes it
     /// evicted. Not an operation: nothing is counted.
     pub fn evict_lost(&self, rng: &mut SimRng) -> u64 {
-        let st = lock(&self.state);
+        let mut st = lock(&self.state);
         let mut seen: BTreeSet<*const Mutex<Node>> = BTreeSet::new();
         let mut evicted = 0;
-        for n in st.names.values() {
+        let mut paths = Vec::new();
+        for (p, n) in &st.names {
             if seen.insert(Arc::as_ptr(n)) {
-                evicted += evict_node(&mut lock(n), rng);
+                let k = evict_node(&mut lock(n), rng);
+                if k > 0 {
+                    paths.push(p.clone());
+                }
+                evicted += k;
             }
         }
+        st.evicted.extend(paths);
+        if evicted > 0 {
+            Fired {
+                evict: true,
+                ..Fired::default()
+            }
+            .count();
+        }
         evicted
+    }
+
+    /// Slice 031 (review L2): the files whose lost pages eviction dropped,
+    /// by the process crash that made this image or by
+    /// [`SimFs::evict_lost`] here. Ascending.
+    pub fn evicted_paths(&self) -> Vec<PathBuf> {
+        lock(&self.state).evicted.iter().cloned().collect()
+    }
+
+    /// Slice 031 (review L5): how many images each new model knob changed
+    /// in this process (one test binary), in order `reorder`, `stale`,
+    /// `evict`, `torn-sector`. An image counts for a knob if the knob made
+    /// a difference to it: a directory operation kept out of its
+    /// directory's order; a stale byte filled in; a lost write evicted (or
+    /// [`SimFs::evict_lost`] evicting one); a sector cut inside itself, or
+    /// a torn write kept or dropped by 4 KiB pages.
+    pub fn knob_firings() -> [(&'static str, u64); 4] {
+        let n = |i: usize| FIRINGS[i].load(Ordering::Relaxed);
+        [
+            ("reorder", n(0)),
+            ("stale", n(1)),
+            ("evict", n(2)),
+            ("torn-sector", n(3)),
+        ]
     }
 
     /// Slice 031 (G14): whether a torn sector may keep a non-empty strict
@@ -1113,6 +1191,7 @@ fn image_state(img: Image, knobs: Knobs) -> State {
         dir_seq: img.dir_seq,
         graveyard: img.graveyard,
         full_log: Vec::new(),
+        evicted: BTreeSet::new(),
         ops_left: None,
         powered_off: false,
         fail_syncs: false,
@@ -1238,17 +1317,25 @@ fn process_image(st: &State, mut rng: Option<&mut SimRng>) -> State {
             (d.clone(), ops)
         })
         .collect();
+    let mut evicted = BTreeSet::new();
     if st.knobs.evict
         && let Some(rng) = rng
     {
         let mut seen: BTreeSet<*const Mutex<Node>> = BTreeSet::new();
-        for n in names.values() {
-            if seen.insert(Arc::as_ptr(n)) {
-                evict_node(&mut lock(n), rng);
+        for (p, n) in &names {
+            if seen.insert(Arc::as_ptr(n)) && evict_node(&mut lock(n), rng) > 0 {
+                evicted.insert(p.clone());
             }
         }
+        if !evicted.is_empty() {
+            Fired {
+                evict: true,
+                ..Fired::default()
+            }
+            .count();
+        }
     }
-    image_state(
+    let mut img = image_state(
         Image {
             names,
             durable_names,
@@ -1259,13 +1346,16 @@ fn process_image(st: &State, mut rng: Option<&mut SimRng>) -> State {
             graveyard: st.graveyard.clone(),
         },
         st.knobs,
-    )
+    );
+    img.evicted = evicted;
+    img
 }
 
 /// After a power loss: durable state, plus the pending directory operations
 /// `keep` keeps (by default a random prefix of each directory's), plus a
 /// random fate for each pending append.
 fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
+    let mut fired = Fired::default();
     let mut names = st.durable_names.clone();
     let mut dirs = st.durable_dirs.clone();
     match keep {
@@ -1293,6 +1383,7 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
                 }
                 _ => {
                     for ops in st.dir_log.values() {
+                        let mut dropped_one = false;
                         for l in ops {
                             let p = if matches!(l.op, DirOp::Create(_, _, true)) {
                                 3
@@ -1301,6 +1392,11 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
                             };
                             if rng.chance(p, 4) {
                                 kept.push(l);
+                                // Kept after an earlier one was dropped: out
+                                // of the directory's order.
+                                fired.reorder |= dropped_one;
+                            } else {
+                                dropped_one = true;
                             }
                         }
                     }
@@ -1329,7 +1425,7 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
             .entry(Arc::as_ptr(&node))
             .or_insert_with(|| {
                 let before = lock(&node);
-                let data = power_loss_data(&before, rng, &st.knobs, &st.graveyard);
+                let data = power_loss_data(&before, rng, &st.knobs, &st.graveyard, &mut fired);
                 let durable_len = data.len();
                 Arc::new(Mutex::new(Node {
                     data,
@@ -1342,6 +1438,7 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
             .clone();
         new_names.insert(path, image);
     }
+    fired.count();
     image_state(
         Image {
             names: new_names.clone(),
@@ -1361,45 +1458,81 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
 /// that did not survive reading as zeros. Slice 031: torn sectors and page
 /// tears (G14) change how a torn write persists, and stale reads (G4) fill
 /// what did not survive with stale bytes.
-fn power_loss_data(n: &Node, rng: &mut SimRng, knobs: &Knobs, graveyard: &[Data]) -> Data {
+///
+/// Slice 031 (review M1): the device writes a unit (a 512-byte sector, or
+/// with page tears a 4 KiB page) from the page cache whole, so what
+/// survives of each unit is a prefix of its write history: once one
+/// write's part of the unit is dropped, every later write's part of it is
+/// dropped too. Each pending write draws a fate (lost, whole, or torn:
+/// per unit kept or dropped, or with torn sectors cut to a prefix); a unit
+/// then keeps its writes' parts up to the first that is not kept whole,
+/// that one's prefix included. A cut sector so keeps a byte prefix of its
+/// content as of the last write kept.
+fn power_loss_data(
+    n: &Node,
+    rng: &mut SimRng,
+    knobs: &Knobs,
+    graveyard: &[Data],
+    fired: &mut Fired,
+) -> Data {
+    #[derive(Clone, Copy)]
+    enum Part {
+        Drop,
+        Whole,
+        Prefix(u64),
+    }
     let mut out = n.data.prefix(n.durable_len);
     // Slice 031 (G4): the pending bytes that survived, with stale reads on.
     let mut kept: Vec<(u64, u64)> = Vec::new();
-    let mut keep = |out: &mut Data, lo: u64, hi: u64| {
-        write_at(out, &n.data, lo, hi);
-        if knobs.stale {
-            kept.push((lo, hi));
-        }
-    };
+    // The unit, drawn per file: with both tear modes, sectors that may be
+    // cut, or whole pages.
+    let page =
+        knobs.page_tears && !n.pending.is_empty() && (!knobs.torn_sectors || rng.chance(1, 2));
+    let unit = if page { PAGE } else { SECTOR };
+    let intra = knobs.torn_sectors && !page;
+    // Each pending write's part of each unit it touches, in write order.
+    let mut units: BTreeMap<u64, Vec<(u64, u64, Part)>> = BTreeMap::new();
     for &(off, len) in &n.pending {
-        match rng.below(3) {
-            0 => {}
-            1 => keep(&mut out, off, off + len),
-            _ => {
-                // Torn: each sector (slice 031: or page) the append touches
-                // persists or not, or (torn sectors) keeps a prefix.
-                let page = knobs.page_tears && (!knobs.torn_sectors || rng.chance(1, 2));
-                let unit = if page { PAGE } else { SECTOR };
-                let intra = knobs.torn_sectors && !page;
-                let mut s = off - off % unit;
-                while s < off + len {
-                    let lo = s.max(off);
-                    let hi = (s + unit).min(off + len);
-                    if intra {
-                        match rng.below(3) {
-                            0 => {}
-                            1 => keep(&mut out, lo, hi),
-                            _ if hi - lo >= 2 => {
-                                let k = 1 + rng.below(hi - lo - 1);
-                                keep(&mut out, lo, lo + k);
-                            }
-                            _ => keep(&mut out, lo, hi),
-                        }
-                    } else if rng.chance(1, 2) {
-                        keep(&mut out, lo, hi);
-                    }
-                    s += unit;
+        let fate = rng.below(3);
+        fired.torn |= page && fate == 2;
+        let mut s = off - off % unit;
+        while s < off + len {
+            let lo = s.max(off);
+            let hi = (s + unit).min(off + len);
+            let part = match fate {
+                0 => Part::Drop,
+                1 => Part::Whole,
+                _ if intra => match rng.below(3) {
+                    0 => Part::Drop,
+                    1 => Part::Whole,
+                    _ if hi - lo >= 2 => Part::Prefix(1 + rng.below(hi - lo - 1)),
+                    _ => Part::Whole,
+                },
+                _ if rng.chance(1, 2) => Part::Whole,
+                _ => Part::Drop,
+            };
+            units.entry(s / unit).or_default().push((lo, hi, part));
+            s += unit;
+        }
+    }
+    for parts in units.values() {
+        let start = parts[0].0;
+        let mut end = start;
+        for &(lo, hi, part) in parts {
+            match part {
+                Part::Whole => end = hi,
+                Part::Prefix(k) => {
+                    end = lo + k;
+                    fired.torn = true;
+                    break;
                 }
+                Part::Drop => break,
+            }
+        }
+        if end > start {
+            write_at(&mut out, &n.data, start, end);
+            if knobs.stale {
+                kept.push((start, end));
             }
         }
     }
@@ -1418,7 +1551,7 @@ fn power_loss_data(n: &Node, rng: &mut SimRng, knobs: &Knobs, graveyard: &[Data]
         out.zero(off as usize, (off + len) as usize);
     }
     if knobs.stale {
-        fill_stale(&mut out, n, &kept, rng, graveyard);
+        fired.stale |= fill_stale(&mut out, n, &kept, rng, graveyard);
     }
     out
 }
@@ -1428,7 +1561,18 @@ fn power_loss_data(n: &Node, rng: &mut SimRng, knobs: &Knobs, graveyard: &[Data]
 /// that `kept` does not cover, with stale bytes: those at the same offsets
 /// of one file of `graveyard` that reaches them, or random bytes; each
 /// region draws its source. At most [`STALE_MAX`] bytes of each.
-fn fill_stale(out: &mut Data, n: &Node, kept: &[(u64, u64)], rng: &mut SimRng, graveyard: &[Data]) {
+///
+/// Slice 031 (review L1): only blocks allocated after the last sync can
+/// hold stale bytes, so filling starts at the durable length rounded up to
+/// 4 KiB; bytes in `[durable_len, block end)` read as written or zeros.
+/// Returns whether it filled any byte.
+fn fill_stale(
+    out: &mut Data,
+    n: &Node,
+    kept: &[(u64, u64)],
+    rng: &mut SimRng,
+    graveyard: &[Data],
+) -> bool {
     let len = out.len() as u64;
     // Every byte that did not survive: lost writes, and the gaps of `kept`
     // past the durable length.
@@ -1452,7 +1596,14 @@ fn fill_stale(out: &mut Data, n: &Node, kept: &[(u64, u64)], rng: &mut SimRng, g
         dropped.push((at, len));
     }
     dropped.sort_unstable();
+    let floor = (n.durable_len as u64).div_ceil(PAGE) * PAGE;
+    let mut filled = false;
     for (lo, hi) in dropped {
+        let lo = lo.max(floor);
+        if lo >= hi {
+            continue;
+        }
+        filled = true;
         let hi = hi.min(lo + STALE_MAX);
         let fits: Vec<&Data> = graveyard.iter().filter(|d| d.len() as u64 >= hi).collect();
         let pick = rng.below(fits.len() as u64 + 1) as usize;
@@ -1471,6 +1622,7 @@ fn fill_stale(out: &mut Data, n: &Node, kept: &[(u64, u64)], rng: &mut SimRng, g
         src.extend_from_slice(&bytes);
         out.copy_from(&src, lo as usize, hi as usize);
     }
+    filled
 }
 
 fn write_at(out: &mut Data, src: &Data, lo: u64, hi: u64) {
@@ -3382,11 +3534,14 @@ mod tests {
     }
 
     /// With the slice 031 knobs off, crash images and the generator's draws
-    /// are exactly those of the model before slice 031: the fingerprint was
-    /// taken from the slice 030/032 code (main at 000787d).
+    /// are fixed. The fingerprint was first taken from the slice 030/032
+    /// code (main at 000787d, `0xc908_b117_866b_3b1a`), proving the knobs,
+    /// off, changed nothing; the review's M1 then changed the knobs-off
+    /// model on purpose (a sector keeps a prefix of its write history), so
+    /// it pins that model now.
     #[test]
     fn slice_031_knobs_off_change_no_draw_and_no_byte() {
-        assert_eq!(knobs_off_fingerprint(), 0xc908_b117_866b_3b1a);
+        assert_eq!(knobs_off_fingerprint(), 0x53ba_c685_f9d8_af26);
     }
 
     /// Every slice 031 knob set and cleared again is off.
@@ -3574,15 +3729,19 @@ mod tests {
     /// synced bytes changed. Without, zeros.
     #[test]
     fn stale_reads_fill_dropped_regions() {
+        // Slice 031 (review L1): stale bytes start at the block after the
+        // durable length, so the synced part is one whole block.
         let p = Path::new("/db/x");
+        let mut synced = vec![b'.'; 4096];
+        synced[..6].copy_from_slice(b"synced");
         let setup = |on: bool| {
             let fs = durable_db();
             fs.set_stale_reads(on);
-            synced_unlinked(&fs, "dead", &[0x77; 4096]);
+            synced_unlinked(&fs, "dead", &[0x77; 8192]);
             fs.remove(Path::new("/db/dead")).unwrap();
             let mut f = fs.create(p).unwrap();
             fs.sync_dir(Path::new("/db")).unwrap();
-            f.append(b"synced").unwrap();
+            f.append(&synced).unwrap();
             f.sync().unwrap();
             f.append(&[1u8; 600]).unwrap();
             f.flush().unwrap();
@@ -3590,20 +3749,20 @@ mod tests {
             f.flush().unwrap();
             fs
         };
-        let gap = 6..606usize;
+        let gap = 4096..4696usize;
         for i in power_losses(&setup(false), 64, 47) {
             let b = i.read_all(p).unwrap();
-            assert!(b.starts_with(b"synced"));
-            if b.len() > 606 {
+            assert!(b.starts_with(&synced));
+            if b.len() > 4696 {
                 assert!(b[gap.clone()].iter().all(|&x| x == 0 || x == 1));
             }
         }
         let (mut dead, mut random) = (false, false);
-        for i in power_losses(&setup(true), 128, 48) {
+        for i in power_losses(&setup(true), 512, 48) {
             let b = i.read_all(p).unwrap();
-            assert!(b.starts_with(b"synced"), "synced bytes changed");
-            assert!(b.len() <= 1206);
-            if b.len() == 1206 && b[gap.clone()].iter().all(|&x| x != 1) {
+            assert!(b.starts_with(&synced), "synced bytes changed");
+            assert!(b.len() <= 5296);
+            if b.len() == 5296 && b[gap.clone()].iter().all(|&x| x != 1) {
                 let g = &b[gap.clone()];
                 dead |= g.iter().all(|&x| x == 0x77);
                 random |= g.iter().any(|&x| x != 0x77 && x != 0);
@@ -3617,11 +3776,37 @@ mod tests {
         assert!(random, "no dropped region read random bytes");
     }
 
-    /// G4: what a failed sync lost reads as stale bytes after a power loss,
-    /// and so does a zero extension.
+    /// G4: what a failed sync lost, in a block allocated after the last
+    /// sync, reads as stale bytes after a power loss, and so does a zero
+    /// extension; a lost write in a block a later sync made durable reads
+    /// as zeros (review L1: no stale bytes below the durable length's
+    /// block end).
     #[test]
     fn stale_reads_fill_lost_writes_and_extensions() {
         let p = Path::new("/db/x");
+        let (fs, mut f) = durable_file(&[b'a'; 4096]);
+        fs.set_stale_reads(true);
+        f.append(&[5u8; 100]).unwrap();
+        fs.fail_next(SimOp::Sync, any, io::ErrorKind::Other, 1);
+        assert!(f.sync().is_err());
+        f.append(b"!").unwrap();
+        f.flush().unwrap();
+        let mut stale = false;
+        for i in power_losses(&fs, 32, 49) {
+            let b = i.read_all(p).unwrap();
+            assert!(b.len() <= 4197);
+            assert!(b[..4096].iter().all(|&x| x == b'a'));
+            if b.len() == 4197 && b[4196] == b'!' {
+                stale |= b[4096..4196].iter().any(|&x| x != 0);
+            }
+            assert!(
+                b.len() <= 4096 || !b[4096..].iter().take(100).all(|&x| x == 5),
+                "lost bytes came back"
+            );
+        }
+        assert!(stale, "lost bytes in a new block never read stale bytes");
+        // The same lost write, then a sync that makes its block durable:
+        // zeros, never stale.
         let (fs, mut f) = durable_file(b"abc");
         fs.set_stale_reads(true);
         f.append(&[5u8; 100]).unwrap();
@@ -3634,10 +3819,12 @@ mod tests {
             assert_eq!(b.len(), 104);
             assert_eq!(&b[..3], b"abc");
             assert_eq!(b[103], b'!');
-            assert!(b[3..103].iter().any(|&x| x != 0), "lost bytes read zeros");
-            assert!(b[3..103].iter().any(|&x| x != 5), "lost bytes came back");
+            assert!(
+                b[3..103].iter().all(|&x| x == 0),
+                "lost bytes below the block end"
+            );
         }
-        let (fs, mut f) = durable_file(b"abc");
+        let (fs, mut f) = durable_file(&[b'a'; 4096]);
         fs.set_stale_reads(true);
         fs.set_zero_extend(true);
         f.append(&[9u8; 300]).unwrap();
@@ -3645,8 +3832,8 @@ mod tests {
         let mut stale = false;
         for i in power_losses(&fs, 64, 50) {
             let b = i.read_all(p).unwrap();
-            assert!(b.starts_with(b"abc"));
-            stale |= b[3..].iter().any(|&x| x != 0 && x != 9);
+            assert!(b[..4096].iter().all(|&x| x == b'a'));
+            stale |= b[4096..].iter().any(|&x| x != 0 && x != 9);
         }
         assert!(stale, "no extension read stale bytes");
     }
@@ -3839,6 +4026,114 @@ mod tests {
         );
         assert_eq!(fs.full_rejections_on(SimOp::Rename, x), 0);
         assert_eq!(fs.full_rejections(), 2);
+    }
+
+    /// Slice 031 (review M1): two writes in one sector. The device writes
+    /// the sector whole, so no power-loss image holds the second write's
+    /// bytes while the first's are lost, with any tear mode; and every
+    /// outcome the prefix rule allows occurs.
+    #[test]
+    fn a_later_write_in_a_sector_never_survives_an_earlier_lost_one() {
+        let x = Path::new("/db/x");
+        for (torn, page) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut seen = [false; 3]; // nothing, the first only, both
+            for seed in 0..2000 {
+                let (fs, mut f) = durable_file(&[7u8; 100]);
+                fs.set_torn_sectors(torn);
+                fs.set_page_tears(page);
+                f.append(&[1u8; 150]).unwrap();
+                f.flush().unwrap();
+                f.append(&[2u8; 150]).unwrap();
+                f.flush().unwrap();
+                let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+                let b = img.read_all(x).unwrap();
+                let at = |i: usize| b.get(i).copied().unwrap_or(0);
+                assert!(
+                    b[..100].iter().all(|&c| c == 7),
+                    "seed {seed}: synced bytes"
+                );
+                let first_all = (100..250).all(|i| at(i) == 1);
+                let second_any = (250..400).any(|i| at(i) == 2);
+                assert!(
+                    !second_any || first_all,
+                    "torn {torn}, page {page}, seed {seed}: the second write's bytes survived \
+                     while the first's were lost"
+                );
+                // A kept region is a prefix: no byte kept after a lost one.
+                let kept: Vec<bool> = (100..400)
+                    .map(|i| at(i) == if i < 250 { 1 } else { 2 })
+                    .collect();
+                let first_gap = kept.iter().position(|&k| !k).unwrap_or(kept.len());
+                assert!(
+                    kept[first_gap..].iter().all(|&k| !k),
+                    "torn {torn}, page {page}, seed {seed}: bytes kept after a lost one"
+                );
+                let second_all = (250..400).all(|i| at(i) == 2);
+                let first_any = (100..250).any(|i| at(i) == 1);
+                seen[if second_all && first_all {
+                    2
+                } else if first_any {
+                    1
+                } else {
+                    0
+                }] = true;
+            }
+            assert!(
+                seen.iter().all(|&s| s),
+                "torn {torn}, page {page}: outcomes {seen:?}"
+            );
+        }
+    }
+
+    /// Slice 031 (review L1): stale bytes fill only blocks allocated after
+    /// the last sync: `[durable_len, block end)` reads as written or zeros.
+    #[test]
+    fn stale_reads_start_at_the_next_block_after_the_durable_length() {
+        let x = Path::new("/db/x");
+        let mut stale = 0;
+        for seed in 0..200 {
+            let (fs, mut f) = durable_file(&[7u8; 700]);
+            fs.set_stale_reads(true);
+            f.append(&[9u8; 6000]).unwrap();
+            f.flush().unwrap();
+            let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+            let b = img.read_all(x).unwrap();
+            for (i, &c) in b.iter().enumerate().take(4096).skip(700) {
+                assert!(c == 0 || c == 9, "seed {seed}: byte {i} is {c:#x}, stale");
+            }
+            stale += usize::from(b.iter().skip(4096).any(|&c| c != 0 && c != 9));
+        }
+        assert!(stale > 0, "no image filled the next block with stale bytes");
+    }
+
+    /// Slice 031 (review L2, L5): a process image records which files
+    /// eviction dropped pages of, and the firing counters count it.
+    #[test]
+    fn evicted_paths_name_the_files_eviction_dropped_pages_of() {
+        let x = Path::new("/db/x");
+        let before = SimFs::knob_firings()[2].1;
+        let mut named = 0;
+        for seed in 0..32 {
+            let (fs, mut f) = durable_file(b"abc");
+            fs.set_evict(true);
+            f.append(b"defgh").unwrap();
+            fs.set_fail_syncs(true);
+            assert!(f.sync().is_err());
+            fs.set_fail_syncs(false);
+            assert!(fs.evicted_paths().is_empty());
+            let img = fs.crash(CrashKind::Process, &mut SimRng::new(seed));
+            let changed = img.read_all(x).unwrap() != b"abcdefgh";
+            let paths = img.evicted_paths();
+            assert_eq!(changed, paths == vec![x.to_path_buf()], "seed {seed}");
+            named += usize::from(changed);
+            let img = img.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+            assert!(
+                img.evicted_paths().is_empty(),
+                "a power loss evicts nothing"
+            );
+        }
+        assert!(named > 0);
+        assert!(SimFs::knob_firings()[2].1 >= before + named as u64);
     }
 
     /// Slice 031 (ruling 1): `synced_len`, and `crash_tail_only` over crash

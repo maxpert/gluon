@@ -21,28 +21,29 @@
 //! # WAL v2 (slice 033, red test 3)
 //!
 //! Under WAL v1 the strict WAL test was ignored (maintainer ruling 1):
-//! v1 could not tell these tails from damage. Its seven failing seeds (of
-//! 200, release) were the evidence. In each, a record D in the unsynced
-//! tail tore inside a sector (a prefix of the sector kept, the rest
-//! zeros), a later record V survived intact, and no whole 512-byte piece
-//! of D was zero, so v1's `damaged_not_torn` called it damage. Pieces are
-//! D's 512-byte pieces, bytes kept of each.
+//! v1 could not tell these tails from damage. After the slice 031 review's
+//! M1 (a sector or page keeps a prefix of its write history, so no
+//! impossible tears), three of the 200 seeds (release) failed under v1,
+//! and they were the evidence. In each, a record D in
+//! the unsynced tail tore inside a sector (a prefix of the sector kept, the
+//! rest zeros), a later record V in sectors of its own survived intact,
+//! and no whole 512-byte piece of D was zero, so v1's `damaged_not_torn`
+//! called it damage. Pieces are D's parts of the 512-byte sectors, bytes kept of
+//! each.
 //!
 //! | Seed | D (record, bytes) | D's header | D's link | Pieces kept | V |
 //! |---|---|---|---|---|---|
-//! | 12 | 7, [9432, 9495) | intact | all zero | 34/63 | 9, intact |
-//! | 77 | 9, [17400, 17723) | torn: bytes 4..8 zero (`23010000 01010000` read as `23010000 00000000`) | all zero | 4/8, 239/315 | 10 |
-//! | 89 | 3, [1531, 1797) | intact | all zero | 5/5, 31/261 | 4 |
-//! | 130 | 11, [11395, 12955) | intact | intact | 313/381, 443/512, 512/512, 155/155 | 12 |
-//! | 134 | 5, [3692, 4100) | intact | partly zero (page tear at 4096) | 404/404, 1/4 | 8 |
-//! | 135 | 12, [9521, 9600) | all zero | all zero | 0/79 | 14 |
-//! | 143 | 12, [10941, 11015) | torn: seq zero | all zero | 8/74 | 13 |
+//! | 89 | 3, [1531, 1797) | intact | all zero | 5/5, 31/261 | 5, intact |
+//! | 96 | 8, [15519, 16823) | intact | intact | 168/353, 512/512, 439/439 | 9, intact |
+//! | 143 | 12, [10941, 11015) | torn: its first 8 bytes (length, version, kind, flags) kept, its seq and the rest zero | all zero | 8/74 | 14, intact |
 //!
-//! (Historical: offsets are v1's, and under v2 each record is 16 bytes
-//! longer, so the same seeds tear other bytes; the slice 031 fix to the
-//! tear model, which keeps a prefix of each sector's write history, also
-//! changes which seeds tear what. No test pins these seed numbers: the
-//! strict test asserts the property over the whole seed range.)
+//! A header checksum alone told only seed 143 from damage (its header is
+//! torn); seeds 89 and 96 have intact headers, and seed 96 an intact link
+//! too (a body sector's suffix is zero), so they need the watermark.
+//! (Historical: offsets are v1's, and under v2 each record is 8 bytes
+//! longer, so the same seeds tear other bytes. No test pins these seed
+//! numbers: the strict test asserts the property over the whole seed
+//! range.)
 //!
 //! WAL v2 decides by the synced-length watermark: every record of the
 //! unsynced tail carries a `synced_end` at or below the first unsynced

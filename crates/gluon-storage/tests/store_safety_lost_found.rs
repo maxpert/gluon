@@ -61,8 +61,9 @@
 //! Slice 031 knobs, honoured by the seeded harness through its `SimFs`:
 //! `reorder` (G3: the open's renames into `lost/` and its manifest install
 //! may survive a power loss out of order), `stale` (G4) and `torn-sector`
-//! (G14). `evict` (G7) is applied to process images but inert: no sync
-//! fails in this harness, so nothing is lost to evict.
+//! (G14). Not honoured: `evict` (G7): no sync fails in this suite, so a
+//! process image never holds a lost write to evict (its firing counter stays
+//! 0).
 //!
 //! Readings these tests rely on (see the slice report):
 //! - The recovered manifest is the one `CURRENT` names, up to its torn tail.
@@ -1148,7 +1149,12 @@ fn lost_found_crash_cycles() {
         s.cycle_moves += cycle_moves;
     });
     let s = seen.into_inner().unwrap_or_else(|e| e.into_inner());
-    eprintln!("lost_found_crash_cycles: {s:?}");
+    eprintln!("lost_found_crash_cycles: {s:?}",);
+    // Slice 031 (review L5): what the new knobs changed.
+    eprintln!(
+        "store_safety_lost_found: knob firings: {}",
+        audit_util::knob_firings()
+    );
     if s.seeds >= 20 {
         assert!(
             s.must_keep > 0 && s.may_go > 0 && s.cut_opens > 0 && s.cycle_moves > 0,

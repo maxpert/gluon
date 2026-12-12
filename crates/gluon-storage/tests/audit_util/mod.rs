@@ -52,8 +52,9 @@
 //! - `evict` (G7): a process crash image evicts what a failed sync lost
 //!   (`SimFs::set_evict`); a harness that reopens in the same boot after a
 //!   failed sync calls [`evict_same_boot`] first, and drops its "every
-//!   acknowledged write survives a process crash" floor for a session in
-//!   which a sync failed ([`process_floor_holds`]);
+//!   acknowledged write survives a process crash" floor for a process image
+//!   in which eviction dropped pages of a WAL segment
+//!   ([`process_floor_holds`]);
 //! - `torn-sector` (G14): a torn sector may keep a prefix of itself, and a
 //!   torn write may instead keep or drop whole 4 KiB pages
 //!   (`SimFs::set_torn_sectors` and `SimFs::set_page_tears`).
@@ -210,15 +211,31 @@ pub fn evict_same_boot(knobs: &Knobs, fs: &SimFs, rng: &mut SimRng) {
     }
 }
 
-/// Slice 031 (G7, `evict` knob): whether a harness's "every acknowledged
-/// write survives a process crash" floor still holds after a session in
-/// which a sync failed (`sync_failed_in_session`). With eviction on it does
-/// not: the failed sync lost the acknowledged unsynced writes before it,
-/// and a process image (or a same-boot reopen) may have evicted them, as
-/// Linux may (the `SimFs` "Known limits" this knob closes). Writes
-/// acknowledged by a successful sync are still owed.
-pub fn process_floor_holds(knobs: &Knobs, sync_failed_in_session: bool) -> bool {
-    !(knobs.evict && sync_failed_in_session)
+/// Slice 031 (G7, `evict` knob; review L2): whether a harness's "every
+/// acknowledged write survives a process crash" floor still holds for the
+/// process image `img` of the store in `dir`. It does not only when
+/// eviction actually dropped pages of a WAL segment in that image
+/// (`SimFs::evicted_paths`), which needs a failed sync of that segment:
+/// the failed sync lost the acknowledged unsynced writes before it, and
+/// eviction made that visible, as Linux may (the `SimFs` "Known limits"
+/// this knob closes). Writes acknowledged by a successful sync are still
+/// owed.
+pub fn process_floor_holds(knobs: &Knobs, img: &SimFs, dir: &Path) -> bool {
+    let wal = dir.join("wal");
+    !(knobs.evict
+        && img.evicted_paths().iter().any(|p| {
+            p.parent() == Some(wal.as_path()) && p.extension().is_some_and(|e| e == "log")
+        }))
+}
+
+/// Slice 031 (review L5): how many images each new model knob changed in
+/// this test binary (`SimFs::knob_firings`), as one line to print.
+pub fn knob_firings() -> String {
+    SimFs::knob_firings()
+        .iter()
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// How many mutating ops an open of `fs` takes, measured on a fork (G1):
