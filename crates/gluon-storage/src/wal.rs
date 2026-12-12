@@ -71,7 +71,11 @@
 //!   even when the zeros are a record's own (a value of 512 aligned zero
 //!   bytes) and the damage is elsewhere in it. Nothing in the v1 framing
 //!   tells the two apart, and a tear after unsynced writes must keep
-//!   opening.
+//!   opening;
+//! - a damaged length field that claims more bytes than the record has
+//!   reads as torn when no later record chains to the damaged one: a valid
+//!   record inside the claimed extent may be the image of a record in the
+//!   damaged record's own value, so only one past it proves damage.
 //!
 //! A record is good only if, besides its checksum and link, its version,
 //! kind and flags are as above, its body is a well-formed batch of at least
@@ -615,7 +619,10 @@ const TEAR_SECTOR: usize = 512;
 /// record's): the log went on past D. V's checksum and seq filter keep a
 /// torn write from forging it, and segments are never reused, so V was
 /// written to this segment after D. V need not chain to D (review round 1):
-/// the damage may span D's end and the records after it.
+/// the damage may span D's end and the records after it. But an unchained V
+/// counts only at or past the end D's stored length gives it (review round
+/// 2): inside that extent, V may be the image of a record in D's own value,
+/// and D itself torn by a crash. A V that chains to D counts anywhere.
 ///
 /// Unsynced records persist out of order, though (review 01, D-B2): V may
 /// have reached the disk while part of what lies before it did not. A
@@ -633,8 +640,10 @@ const TEAR_SECTOR: usize = 512;
 /// Known limits, both towards "torn" (the pre-030 behaviour) and left to
 /// the synced-length watermark of WAL v2: a damaged D that holds an
 /// all-zero piece of its own (a value with 512 aligned zero bytes) reads as
-/// torn; and the last record of a segment has no V, so damage to it reads
-/// as a torn tail. Real devices may also tear inside a sector or expose
+/// torn; a damaged length field that claims more bytes than D has (and
+/// whose damage also breaks the chain to the next record) reads as torn;
+/// and the last record of a segment has no V, so damage to it reads as a
+/// torn tail. Real devices may also tear inside a sector or expose
 /// stale bytes (G4, G14, slice 031), which would read as damage here.
 ///
 /// Cost: one pass over the bytes after D, plus a checksum of the claimed
@@ -664,7 +673,12 @@ fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
         .checked_add(RECORD_HEADER_LEN + LINK_LEN)
         .is_some_and(|e| e <= seg.len())
     {
-        if let Some(chained) = chained_record_at(seg, p, end.next_seq, via_checksum, by_len) {
+        // An unchained V inside D's stored extent may be a record image in
+        // D's own value (review round 2): only one at or past that extent
+        // counts.
+        if let Some(chained) = chained_record_at(seg, p, end.next_seq, via_checksum, by_len)
+            && (chained || by_len.is_none_or(|e| p >= e))
+        {
             let to = match framed {
                 _ if chained => p,
                 Some(e) if p >= e => e,
@@ -1022,12 +1036,18 @@ impl Chain {
             return Ok(false);
         };
         let header = *header;
-        let bytes = match kept {
-            Some(b) => b.clone(),
-            None => read_whole(&*self.fs.open(&segment_path(&self.dir, header.number))?)?,
+        // Charged before the read, as the bytes come in (review round 2).
+        let r = match kept {
+            Some(b) => {
+                held(b.len() as u64);
+                Self::check_tail(header, b.clone())
+            }
+            None => {
+                let f = self.fs.open(&segment_path(&self.dir, header.number))?;
+                held(f.len());
+                read_whole(&*f).and_then(|bytes| Self::check_tail(header, bytes))
+            }
         };
-        held(bytes.len() as u64);
-        let r = Self::check_tail(header, bytes);
         held(0);
         r
     }
@@ -1237,12 +1257,34 @@ impl From<u64> for SealTarget {
 /// on the tail yet, so recovering it again is safe. The cost is one rewrite
 /// of one segment per open.
 pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>) -> Result<u64> {
+    seal_recovered_charged(fs, dir, tail, &mut |_| {})
+}
+
+/// [`seal_recovered`], telling `held` the bytes of the tail it reads whole
+/// before it reads them, and 0 once it lets them go (slice 030 review
+/// round 2), so that the caller can charge them as it charges the
+/// replay's segment.
+pub fn seal_recovered_charged(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    tail: impl Into<SealTarget>,
+    held: &mut dyn FnMut(u64),
+) -> Result<u64> {
+    let tail = tail.into();
+    let f = fs.open(&segment_path(dir, tail.number))?;
+    held(f.len());
+    let r = read_whole(&*f).and_then(|bytes| seal_bytes(fs, dir, tail, bytes));
+    held(0);
+    r
+}
+
+/// The rest of [`seal_recovered`], on the tail's `bytes` as read.
+fn seal_bytes(fs: &Arc<dyn Fs>, dir: &Path, tail: SealTarget, bytes: Vec<u8>) -> Result<u64> {
     let SealTarget {
         number: tail,
         end: expected,
-    } = tail.into();
+    } = tail;
     let log = segment_path(dir, tail);
-    let bytes = fs.read_all(&log)?;
     let header = decode_header(&bytes, tail)
         .ok_or_else(|| Error::corruption(format!("WAL tail segment {tail} has a bad header")))?;
     // Where recovery stops in a tail depends on its bytes alone.

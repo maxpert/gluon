@@ -764,10 +764,9 @@ pub struct RecoveryReport {
     /// The names in `lost/` of the WAL segments whose recovery stopped at a
     /// damaged record that a valid record follows (F3), ascending.
     pub damaged_wal: Vec<String>,
-    /// The most the open charged to the memtables share at once: its
-    /// memtables and the raw WAL bytes it held (slice 030 review round 2).
-    ///
-    /// STUB (review round 2 red tests): always 0 until the fix.
+    /// The most the open charged to the memtables share, its memtables and
+    /// the raw WAL bytes it held, as seen each time it took hold of raw WAL
+    /// bytes (slice 030 review round 2).
     pub memtables_peak: u64,
 }
 
@@ -1136,11 +1135,13 @@ const EBADF: i32 = 9;
 /// mode 0300), and `EBADF` or `EINVAL` syncing it (a file system that does
 /// not sync directories). Any other error fails open.
 ///
-/// Open cannot tell which ancestors it created itself without reading the
-/// file system before the store lock (slice 026), so the rule covers every
-/// ancestor. An ancestor created inside a parent that cannot be opened or
-/// synced cannot be made durable by any means, so failing open would only
-/// make the store unusable.
+/// Ignored only for an existing store (one with `CURRENT`), whose
+/// directories were made durable when it was created; open cannot tell
+/// which ancestors it created without reading the file system before the
+/// store lock (slice 026). A new store fails open with the first such
+/// error instead (review round 2): its own directory's entry, or an
+/// ancestor this open created, may not be durable, and a power loss would
+/// take every write it acknowledged.
 fn ancestor_sync_ignorable(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -1288,16 +1289,30 @@ struct Replay<'a> {
     next_file: &'a mut u64,
 }
 
-/// The raw bytes of the segment the replay is reading, charged to the
-/// memtables share while it holds them (review F5); released on drop.
+/// Raw WAL bytes open holds (the segment the replay is reading, or one it
+/// reads whole to check), charged to the memtables share while it holds
+/// them (review F5; slice 030 review rounds 1 and 2); released on drop.
+/// `peak` keeps the most the memtables share was charged when a charge
+/// was taken (the open's [`RecoveryReport::memtables_peak`]).
 struct Held {
     ledger: Arc<Ledger>,
     bytes: u64,
+    peak: Arc<AtomicU64>,
 }
 
 impl Held {
+    fn new(ledger: &Arc<Ledger>, peak: &Arc<AtomicU64>) -> Held {
+        Held {
+            ledger: Arc::clone(ledger),
+            bytes: 0,
+            peak: Arc::clone(peak),
+        }
+    }
+
     fn set(&mut self, bytes: u64) {
         self.ledger.charge_memtable(bytes);
+        self.peak
+            .fetch_max(self.ledger.memtables(), Ordering::Relaxed);
         self.ledger.release_memtable(self.bytes);
         self.bytes = bytes;
     }
@@ -1359,7 +1374,10 @@ impl Db {
     ///
     /// 1. Creates `dir` and `dir/wal`, and syncs, deepest first, the parent
     ///    of `dir` and of every ancestor of `dir`, so that any directory it
-    ///    created is durable (slice 030, F7), then `dir` and `dir/wal`.
+    ///    created is durable (slice 030, F7), then `dir` and `dir/wal`. An
+    ///    ancestor whose sync fails with EACCES, EISDIR, EBADF or EINVAL is
+    ///    passed over for an existing store; a new store then fails open
+    ///    with that error, since it could not be made durable.
     ///
     ///    Then takes the store lock, an exclusive [`Fs::lock`] on
     ///    `<dir>/LOCK` (slice 026, DUR-1), before anything else is read or
@@ -1430,6 +1448,8 @@ impl Db {
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
         let limits = opts.check()?;
         let ledger = Arc::new(Ledger::new(limits));
+        // The most open charges the memtables share at once (`Held`).
+        let peak = Arc::new(AtomicU64::new(0));
         let dir = dir.to_path_buf();
         let wal_dir = dir.join(WAL_DIR);
 
@@ -1443,16 +1463,22 @@ impl Db {
         //    synced at every open, so that a store whose first open died
         //    before its syncs is covered by the next open in the same boot.
         //    An ancestor's sync may fail where it cannot help (review round
-        //    1): see `ancestor_sync_ignorable`. `dir` and `dir/wal` fail on
-        //    every error.
+        //    1): see `ancestor_sync_ignorable`. Such an error is kept, and
+        //    fails the open of a new store in step 2 (review round 2).
+        //    `dir` and `dir/wal` fail on every error.
         fs.create_dir_all(&dir)?;
         fs.create_dir_all(&wal_dir)?;
+        let mut ancestor_error: Option<(PathBuf, io::Error)> = None;
         let mut at = dir.clone();
         loop {
             let up = parent_dir(&at);
             match fs.sync_dir(&up) {
                 Ok(()) => {}
-                Err(e) if ancestor_sync_ignorable(&e) => {}
+                Err(e) if ancestor_sync_ignorable(&e) => {
+                    if ancestor_error.is_none() {
+                        ancestor_error = Some((up.clone(), e));
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
             if up == at || parent_dir(&up) == up {
@@ -1499,6 +1525,21 @@ impl Db {
         let (state, dead) = if top.iter().any(|n| n == CURRENT) {
             manifest::recover_with_dead(&fs, &dir)?
         } else {
+            // Review round 2: a new store's directory, or an ancestor this
+            // open may have created, has an entry no sync made durable, so a
+            // power loss could take the store and every write it acked.
+            if let Some((up, e)) = ancestor_error {
+                return Err(Error::Io(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{}: creating a new store needs its directory's ancestors synced, \
+                         but syncing {} failed: {e}; create the store directory's parent \
+                         beforehand, or make its ancestors readable",
+                        dir.display(),
+                        up.display()
+                    ),
+                )));
+            }
             if let Some(t) = top.iter().find(|n| parse_table_name(n).is_some()) {
                 return Err(Error::corruption(format!(
                     "{}: no CURRENT, but table {t} exists",
@@ -1511,10 +1552,7 @@ impl Db {
             // segment header.
             //    Each segment read counts against the memtables share, as
             //    the replay's do (`Held`).
-            let mut held = Held {
-                ledger: Arc::clone(&ledger),
-                bytes: 0,
-            };
+            let mut held = Held::new(&ledger, &peak);
             for name in &wal_names {
                 if let Some(n) = parse_log_name(name)
                     && wal::holds_record(&fs, &dir, n, &mut |b| held.set(b))?
@@ -1593,10 +1631,7 @@ impl Db {
         //    A segment with a bad header is read whole to look for records
         //    (ruling 7); its bytes count as the replay's do (`Held`).
         let mut chain = {
-            let mut held = Held {
-                ledger: Arc::clone(&ledger),
-                bytes: 0,
-            };
+            let mut held = Held::new(&ledger, &peak);
             wal::find_chain_charged(&fs, &dir, floor, &mut |b| held.set(b))?
         };
         if chain.tail().is_none() && floor > 0 {
@@ -1616,10 +1651,7 @@ impl Db {
             if chain.chain.len() > 1 {
                 // Its bytes count against the memtables share, as the
                 // replay's do (`Held`).
-                let mut held = Held {
-                    ledger: Arc::clone(&ledger),
-                    bytes: 0,
-                };
+                let mut held = Held::new(&ledger, &peak);
                 if chain.tail_damaged(|b| held.set(b))? {
                     return Err(tail_damage(chain.tail()));
                 }
@@ -1671,10 +1703,7 @@ impl Db {
                 tables: &tables,
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
-            held: Held {
-                ledger: Arc::clone(&ledger),
-                bytes: 0,
-            },
+            held: Held::new(&ledger, &peak),
             flushed: Vec::new(),
             floor,
             next_file: &mut next_file,
@@ -1736,7 +1765,11 @@ impl Db {
                     let name = format!("{:016x}.log", tail.0);
                     damaged_wal.push(lost.copy_in(&log, &name)?);
                 }
-                (tail.0, wal::seal_recovered(&fs, &dir, tail)?)
+                // The seal reads the tail whole: charged as the replay's
+                // segment is (`Held`).
+                let mut held = Held::new(&ledger, &peak);
+                let end = wal::seal_recovered_charged(&fs, &dir, tail, &mut |b| held.set(b))?;
+                (tail.0, end)
             }
             None => (0, 0),
         };
@@ -1852,7 +1885,7 @@ impl Db {
         let report = RecoveryReport {
             lost_files: lost_files.clone(),
             damaged_wal,
-            memtables_peak: 0,
+            memtables_peak: peak.load(Ordering::Relaxed),
         };
 
         let table_opts = TableOptions {
@@ -4174,10 +4207,7 @@ mod tests {
                 tables: &tables,
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
-            held: Held {
-                ledger: Arc::clone(&ledger),
-                bytes: 0,
-            },
+            held: Held::new(&ledger, &Arc::new(AtomicU64::new(0))),
             flushed: Vec::new(),
             floor,
             next_file: &mut next_file,
