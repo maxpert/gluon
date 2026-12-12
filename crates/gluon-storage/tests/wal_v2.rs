@@ -917,6 +917,25 @@ fn a_synced_end_past_the_records_own_offset_is_a_bad_record() {
     bad_synced_end("first record, synced_end 65", &recs, 0);
 }
 
+/// maintainer ruling (slice 033, open item 2): a `synced_end` below the
+/// segment header's length (64) is a bad record: on the first record (63
+/// and 0) and on a later one (0, also lower than the previous record's).
+#[test]
+fn a_synced_end_below_the_segment_header_is_a_bad_record() {
+    for low in [HDR as u64 - 1, 0] {
+        let a = batch(&[put(b"a", b"1")]);
+        let b = batch(&[put(b"b", b"2")]);
+        let at_b = (HDR + RHDR + a.len() + LINK) as u64;
+        let recs = vec![(1, low, a), (2, at_b, b)];
+        bad_synced_end(&format!("first record, synced_end {low}"), &recs, 0);
+    }
+    let a = batch(&[put(b"a", b"1")]);
+    let b = batch(&[put(b"b", b"2")]);
+    let c = batch(&[put(b"c", b"3")]);
+    let recs = vec![(1, HDR as u64, a), (2, 0, b), (3, HDR as u64, c)];
+    bad_synced_end("second record, synced_end 0", &recs, 1);
+}
+
 /// Ruling 7: `synced_end` lower than the previous record's in the same
 /// segment is a bad record (one lower, and back to 64).
 #[test]

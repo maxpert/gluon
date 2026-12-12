@@ -761,7 +761,7 @@ fn tail_edits() -> Vec<Vec<Tag>> {
         base_snapshot(),
         vec![LogNumber(4)],
         vec![LastSeq(200)],
-        vec![Add(3, meta(0x10, &[0x41; 1500], &[0x42; 1500], 1, 150))],
+        vec![Add(3, meta(0x10, &[0x41; 1024], &[0x42; 1024], 1, 150))],
     ]
 }
 

@@ -19,8 +19,13 @@ use std::cmp::Ordering;
 use std::env;
 
 use gluon_storage::fs::SimRng;
-use gluon_storage::key::{MAX_KEY_LEN, MAX_SEQ, Seq};
+use gluon_storage::key::{MAX_SEQ, Seq};
 use gluon_storage::memtable::InternalKey;
+
+/// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
+/// Written out rather than taken from `key::MAX_KEY_LEN` so that the
+/// maximum-size scenarios pin the limit.
+const MAX_KEY_LEN: usize = 1024;
 
 /// The oracle: unsigned lexicographic bytes (a proper prefix sorts first),
 /// then the larger seq first. Written out byte by byte so that it shares no

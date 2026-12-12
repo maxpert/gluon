@@ -29,8 +29,13 @@ use std::env;
 use std::sync::Arc;
 
 use gluon_storage::fs::SimRng;
-use gluon_storage::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, cmp_internal};
+use gluon_storage::key::{Kind, MAX_SEQ, Seq, cmp_internal};
 use gluon_storage::memtable::{InternalKey, Memtable, key_prefix};
+
+/// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
+/// Written out rather than taken from `key::MAX_KEY_LEN` so that the
+/// maximum-size scenarios pin the limit.
+const MAX_KEY_LEN: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Helpers

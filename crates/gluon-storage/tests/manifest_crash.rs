@@ -88,7 +88,7 @@ use std::sync::Arc;
 
 use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
-use gluon_storage::key::{MAX_KEY_LEN, MAX_SEQ, Seq};
+use gluon_storage::key::{MAX_SEQ, Seq};
 use gluon_storage::manifest::{
     ManifestWriter, TableMeta, VersionEdit, VersionState, manifest_path, recover,
 };
@@ -150,6 +150,11 @@ enum Tag {
 }
 
 use Tag::{Add, LastSeq, LogNumber, NextFile, Remove};
+
+/// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
+/// Written out rather than taken from `key::MAX_KEY_LEN` so that the
+/// maximum-size scenarios pin the limit.
+const MAX_KEY_LEN: usize = 1024;
 
 fn meta(
     number: u64,
@@ -571,7 +576,7 @@ impl Model {
             .collect()
     }
 
-    /// A short description for failure messages (keys can be 64 KiB).
+    /// A short description for failure messages (keys can be 1 KiB).
     fn summary(&self) -> String {
         format!(
             "log_number {} next_file {} last_seq {} tables {:?}",

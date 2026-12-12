@@ -69,10 +69,11 @@
 //!   `audit_util`);
 //! - `rot`: a crash may flip one synced bit of a store file (G8). The
 //!   reopen may then fail with `Corruption`, or a read may, which ends the
-//!   seed; a recovery may fall below `lo` only if the flip hit the newest
-//!   record of a WAL segment, or a segment header (the second is a gap no
-//!   slice-030 fix closes: see `rot_loss_allowed`). The seed ends after
-//!   the first rot is verified.
+//!   seed; a recovery may fall below `lo` only if the flip hit a WAL record
+//!   that no later record's `synced_end` covers (slice 033), or a segment
+//!   header (a gap no slice-030 fix closes: see `rot_loss_allowed`), and
+//!   then only to the state before the rotted record's batch (`rot_floor`).
+//!   The seed ends after the first rot is verified.
 //! - `full` (slice 032; not part of `all`): a cycle may start by filling
 //!   the disk (`audit_util::fill_disk`: a filler file of 1 B to 64 KiB, and
 //!   the capacity set to what is held plus 0 to 16 KiB). A call that then
@@ -554,6 +555,12 @@ struct Run {
     /// Slice 031: the rotted WAL segment's bytes before the flip, to judge
     /// the rot again after a later crash (see [`Run::rejudge_rot`]).
     rot_before: Option<Vec<u8>>,
+    /// Slice 031 final review: the seq of the first op of the first record
+    /// an allowed rot loss may drop (the rotted record R, or the segment's
+    /// first record for a rot in its header); `None` if it can drop none.
+    /// The loss excuses R and what follows it, never a write acknowledged
+    /// before R's batch ([`Run::rot_floor`]).
+    rot_seq: Option<Seq>,
     /// Slice 030: the seed ended on a rot that was detected.
     rot_ended: bool,
     /// Slice 032: `fs.full_rejections()` when the store last opened.
@@ -593,6 +600,7 @@ impl Run {
             fault_sync: false,
             rot: None,
             rot_before: None,
+            rot_seq: None,
             rot_ended: false,
             full_base: 0,
             reserve_due: false,
@@ -1448,7 +1456,7 @@ impl Run {
             None => self.lo,
         };
         let lo = if self.rot.as_ref().is_some_and(|r| r.1) {
-            0
+            self.rot_floor(lo)
         } else {
             lo
         };
@@ -1505,6 +1513,25 @@ impl Run {
     /// dropped the unsynced record that followed the rotted synced one.
     /// Slice 033 (WAL v2): only a surviving record whose `synced_end`
     /// covers the rotted record (is above its start) proves it synced.
+    /// Slice 031 final review: the floor of a recovery after an allowed rot
+    /// loss, given the floor `lo` without it. The loss excuses the rotted
+    /// record R and what follows it, so the floor drops only to the state
+    /// just after the last write before R's batch (every op of which has a
+    /// seq below R's first, `rot_seq`). With nothing the rot can drop, the
+    /// floor stays `lo`. If R's batch precedes this cycle's base state
+    /// (`seqs[0]` is at or above R's seq), the model cannot express the
+    /// state before it, and the floor is 0, as before this bound.
+    fn rot_floor(&self, lo: usize) -> usize {
+        let Some(r_seq) = self.rot_seq else {
+            return lo;
+        };
+        let before = match self.seqs.iter().copied().filter(|&s| s < r_seq).max() {
+            Some(prev) => self.seqs.partition_point(|&s| s < prev),
+            None => 0,
+        };
+        lo.min(before)
+    }
+
     fn rejudge_rot(&mut self, img: &SimFs) {
         let (Some((r, allowed)), Some(before)) = (self.rot.as_mut(), self.rot_before.as_ref())
         else {
@@ -1513,7 +1540,12 @@ impl Run {
         if *allowed {
             return;
         }
-        let now = gluon_storage::fs::Fs::read_all(img, &r.path).unwrap_or_default();
+        // Slice 031 final review: a segment the open deleted (a cut open at
+        // step 9) says nothing about which records survive; leave `allowed`
+        // as it is.
+        let Ok(now) = gluon_storage::fs::Fs::read_all(img, &r.path) else {
+            return;
+        };
         let off = r.offset as usize;
         let recs = audit_util::wal_records(before);
         let d = recs
@@ -1555,6 +1587,10 @@ impl Run {
             let allowed = rot_loss_allowed(&r, before.get(&r.path).map(Vec::as_slice));
             self.note(format!("rot {r:?} (loss allowed: {allowed})"));
             self.rot_before = before.get(&r.path).cloned();
+            self.rot_seq = self
+                .rot_before
+                .as_deref()
+                .and_then(|seg| first_lost_seq(seg, r.offset as usize));
             self.rot = Some((r, allowed));
             self.c.rot += 1;
         }
@@ -1570,6 +1606,21 @@ impl Run {
 /// the newest segment makes it garbage, so its records are dropped silently
 /// (`src/wal.rs`: "the newest invalid header is garbage"). Recorded in the
 /// slice 030 test report.
+/// Slice 031 final review: the seq of the first op of the first record a
+/// rot at `off` of the WAL segment `seg` (its bytes before the flip) may
+/// drop: the record holding `off`, or the first record for a rot in the
+/// segment header; `None` past the records or in a segment without any.
+fn first_lost_seq(seg: &[u8], off: usize) -> Option<Seq> {
+    let recs = audit_util::wal_records(seg);
+    let &(start, _) = if off < audit_util::WAL_HEADER_LEN {
+        recs.first()?
+    } else {
+        recs.iter().find(|&&(a, b)| a <= off && off < b)?
+    };
+    let at = start + audit_util::WAL_SEQ_AT;
+    Some(u64::from_le_bytes(seg[at..at + 8].try_into().unwrap()))
+}
+
 fn rot_loss_allowed(r: &Rot, seg: Option<&[u8]>) -> bool {
     let Some(seg) = seg else { return false };
     audit_util::wal_rot_loss_allowed(seg, r.offset as usize)

@@ -1,7 +1,9 @@
 //! Slice 002, review round 1 regression tests (items 12 to 16 of
 //! `the design notes`).
 //!
-//! - Item 12: exact cut rule; `cp_len` cap at 65,535, with a golden.
+//! - Item 12: exact cut rule; `cp_len` cap at 65,535, with a golden. Since
+//!   slice 033 (1 KiB keys engine-wide) the cap is a crafted table, which
+//!   the reader must reject as `Corruption`.
 //! - Item 13 + 14: hostile blocks whose frame checksum is recomputed, so only
 //!   the structural checks can catch them.
 //! - Item 16: guardrails G1 (filter density from the `GF1` header) and G2
@@ -329,23 +331,121 @@ fn item12_cut_rule_is_exact() {
 }
 
 // ───────────────────── item 12: cp_len cap ─────────────────────
+//
+// Slice 033 (maintainer ruling on the engine-wide key limit): keys are at
+// most 1,024 bytes everywhere, the table layer included. The builder
+// refuses a longer key, so the cp_len cap (65,535, reached only by a key
+// longer than that) is no longer reachable through it. The cap scenario
+// moved to a crafted table: hand-built bytes (below, pinned as written by
+// the slice 002 builder when 64 KiB keys were legal) whose only defect is
+// a key past the limit. The reader must reject it with `Corruption`, never
+// panic.
 
-/// Versions of one 65,536-byte key: the common prefix of the first and last
-/// key is the whole key, capped at 65,535, so each rest is one byte.
+/// A piece of a crafted file: hex bytes, or a run of one byte.
+enum Piece {
+    Hex(&'static str),
+    Run(u8, usize),
+}
+
+fn expand(pieces: &[Piece]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in pieces {
+        match p {
+            Piece::Hex(h) => {
+                let h: String = h.split_whitespace().collect();
+                assert!(h.len().is_multiple_of(2), "odd hex");
+                for i in (0..h.len()).step_by(2) {
+                    out.push(u8::from_str_radix(&h[i..i + 2], 16).unwrap());
+                }
+            }
+            Piece::Run(b, n) => out.resize(out.len() + n, *b),
+        }
+    }
+    out
+}
+
+/// Table 77: one data block holding three versions of one 65,536-byte key
+/// (65,535 `p` bytes then `q`) at seqs 9 (value "x"), 8 (tombstone) and 7
+/// (value "yy"); the common prefix of the block's first and last key is
+/// the whole key, capped at 65,535, so each rest is one byte.
 fn cp_cap_entries() -> Vec<Entry> {
     let mut k = vec![b'p'; 65_536];
     k[65_535] = b'q';
     vec![val(&k, 9, b"x"), tomb(&k, 8), val(&k, 7, b"yy")]
 }
 
-/// XXH3-64 (seed 0) of the block built from `cp_cap_entries()`. Pinned from
-/// the implementation; the fields it depends on are asserted by hand below.
+/// XXH3-64 (seed 0) of table 77's data block payload. Pinned from the
+/// slice 002 implementation; the fields it depends on are asserted by
+/// hand below.
 const CP_CAP_GOLDEN: u64 = 17967044564330802880;
 
+/// Every frame checksum and the footer checksum of `file` verify, and the
+/// footer names `number`: the file is a well-formed table but for what
+/// its entries hold.
+fn check_frames(file: &[u8], number: u64, ctx: &str) -> Layout {
+    let f = &file[file.len() - FOOTER..];
+    assert_eq!(&f[..8], b"GLUONTBL", "{ctx}: footer magic");
+    assert_eq!(
+        u64_at(f, 0x38),
+        xxh3(&f[..0x38], SEED_FILE),
+        "{ctx}: footer checksum"
+    );
+    assert_eq!(u64_at(f, 0x30), number, "{ctx}: footer file number");
+    let l = layout(file);
+    let frames: Vec<Frame> = l.data.iter().copied().chain([l.filter, l.index]).collect();
+    for fr in frames {
+        let t = fr.off + fr.len;
+        assert_eq!(
+            u64_at(file, t + 8),
+            xxh3(&file[fr.off..t + 8], SEED_FILE),
+            "{ctx}: frame at {} checksum",
+            fr.off
+        );
+    }
+    l
+}
+
+/// Opens table `number` holding `bytes` and runs every reader operation
+/// over `keys`; requires `Corruption` from one of them, and no panic.
+fn expect_corruption(bytes: &[u8], number: u64, keys: &[Vec<u8>], ctx: &str) {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let fs = new_fs();
+        let path = PathBuf::from(format!("db/{number:016x}.gtb"));
+        let mut f = fs.create(&path).unwrap();
+        f.append(bytes).unwrap();
+        f.sync().unwrap();
+        drop(f);
+        let run = || -> Result<(), Error> {
+            let t = Table::open(&fs, &path, number)?;
+            for k in keys {
+                for s in [0, 7, 8, 9, MAX_SEQ] {
+                    t.get(k, s)?;
+                }
+                let mut it = t.iter();
+                it.seek(k)?;
+                it.next()?;
+            }
+            read_all(&t)?;
+            Ok(())
+        };
+        run()
+    }));
+    match r {
+        Err(_) => panic!("{ctx}: panicked"),
+        Ok(Err(Error::Corruption(_))) => {}
+        Ok(other) => panic!("{ctx}: expected Corruption, got {other:?}"),
+    }
+}
+
+/// Guard: table 77 is well formed but for its key length, and its data
+/// block is the cp_len-capped block, field by field.
 #[test]
-fn item12_cp_len_cap_golden() {
-    let es = cp_cap_entries();
-    let b = build_block(&es);
+fn item12_cp_len_cap_crafted_table_is_well_formed() {
+    let file = expand(CP_CAP_TABLE);
+    let l = check_frames(&file, 77, "table 77");
+    assert_eq!(l.data.len(), 1, "one data block");
+    let fr = l.data[0];
+    let b = &file[fr.off..fr.off + fr.len];
     // Header by hand. kheap = the 65,535 prefix bytes and no suffixes, which
     // is exactly the narrow limit: not WIDE. A key repeats (no UNIQUE_KEYS)
     // and a rest is 1 byte (no ALL_PLAIN), so flags are 0.
@@ -356,18 +456,18 @@ fn item12_cp_len_cap_golden() {
         "n = 3, cp_len = 65,535"
     );
     assert_eq!(b[8], 1, "seq_w = 1 (9 - 7)");
-    assert_eq!(u32_at(&b, 0x0C), 0x100, "seq_off after one group");
-    assert_eq!(u32_at(&b, 0x10), 0x108, "vend_off = align8(0x100 + 3)");
-    assert_eq!(u32_at(&b, 0x14), 0x110, "kheap_off = align8(0x108 + 3 * 2)");
-    assert_eq!(u32_at(&b, 0x18), 65_535, "kheap_len = cp_len");
+    assert_eq!(u32_at(b, 0x0C), 0x100, "seq_off after one group");
+    assert_eq!(u32_at(b, 0x10), 0x108, "vend_off = align8(0x100 + 3)");
+    assert_eq!(u32_at(b, 0x14), 0x110, "kheap_off = align8(0x108 + 3 * 2)");
+    assert_eq!(u32_at(b, 0x18), 65_535, "kheap_len = cp_len");
     assert_eq!(
-        u32_at(&b, 0x1C),
+        u32_at(b, 0x1C),
         0x1_0110,
         "vheap_off = align8(0x110 + 65,535)"
     );
-    assert_eq!(u32_at(&b, 0x20), 3, "vheap_len");
-    assert_eq!(u64_at(&b, 0x28), 7);
-    assert_eq!(u64_at(&b, 0x30), 9);
+    assert_eq!(u32_at(b, 0x20), 3, "vheap_len");
+    assert_eq!(u64_at(b, 0x28), 7);
+    assert_eq!(u64_at(b, 0x30), 9);
     // Heads: rest "q" -> [00 00 00 'q' ^ 0x80]; hints[0] the same.
     let h = [0x00, 0x00, 0x00, b'q' ^ 0x80];
     assert_eq!(&b[0x40..0x44], &h);
@@ -396,49 +496,57 @@ fn item12_cp_len_cap_golden() {
     );
     assert_eq!(&b[b.len() - 3..], b"xyy");
     assert_eq!(b.len(), 0x1_0110 + 3);
-    // One more prefix byte would need cp_len 65,536: the cap keeps the block
-    // narrow, and the last key byte becomes the 1-byte rest.
-    assert_eq!(xxh3(&b, 0), CP_CAP_GOLDEN, "golden");
+    assert_eq!(xxh3(b, 0), CP_CAP_GOLDEN, "golden");
+    // The index names the block by its last key, the whole 65,536 bytes.
+    let (ks, ke) = l.index_keys[0];
+    assert_eq!(file[ks..ke], cp_cap_entries()[2].key[..], "index key");
+
+    // Table 78: one entry, a key of 1,025 `k` bytes at seq 5, value "v".
+    let file = expand(KEY_1025_TABLE);
+    let l = check_frames(&file, 78, "table 78");
+    let (ks, ke) = l.index_keys[0];
+    assert_eq!(file[ks..ke], [b'k'; 1025][..], "table 78 index key");
 }
 
+/// Slice 033: the reader rejects a table holding a key past the 1,024-byte
+/// limit with `Corruption`, never a panic: the cp_len-capped table 77
+/// (65,536-byte keys) and table 78 (one key one byte past the limit).
 #[test]
-fn item12_cp_len_cap_round_trip() {
-    // Blocks of one 65,536-byte key (cap applies) and of two keys sharing
-    // 65,535 bytes, at several block sizes, through the table.
-    let mut k2 = vec![b'p'; 65_536];
-    k2[65_535] = b'r';
-    let mut es = cp_cap_entries();
-    es.push(val(&k2, 6, b"z"));
+fn item12_a_crafted_table_with_a_key_past_the_limit_is_corruption() {
+    let k77 = cp_cap_entries()[0].key.clone();
+    expect_corruption(
+        &expand(CP_CAP_TABLE),
+        77,
+        &[k77, vec![b'p'; 65_535], b"a".to_vec()],
+        "table 77 (65,536-byte keys)",
+    );
+    expect_corruption(
+        &expand(KEY_1025_TABLE),
+        78,
+        &[vec![b'k'; 1025], vec![b'k'; 1024], b"a".to_vec()],
+        "table 78 (a 1,025-byte key)",
+    );
+}
+
+/// Slice 033: the table builder refuses a key past 1,024 bytes with
+/// `InvalidArgument` (`FF` and `00` keys alike) and accepts one of 1,024,
+/// which round-trips.
+#[test]
+fn item12_builder_refuses_a_key_past_the_limit() {
     let fs = new_fs();
-    for (i, bb) in [1usize, 8192, 1 << 20].into_iter().enumerate() {
-        let number = 40 + i as u64;
-        let path = write_table(&fs, number, opts(bb), &es);
-        let file = fs.read_all(&path).unwrap();
-        for fr in layout(&file).data {
-            let p = &file[fr.off..fr.off + fr.len];
-            assert_eq!(u16::from_le_bytes([p[6], p[7]]), 65_535, "block_bytes {bb}");
-        }
-        let t = Table::open(&fs, &path, number).unwrap();
-        assert_eq!(read_all(&t).unwrap(), es, "block_bytes {bb}");
-        let mut probes: Vec<Vec<u8>> = es.iter().map(|e| e.key.clone()).collect();
-        probes.extend([vec![b'p'; 65_535], vec![b'p'; 65_536], {
-            let mut k = vec![b'p'; 65_535];
-            k.extend([b'q', 0]);
-            k
-        }]);
-        for p in &probes {
-            for s in 0..12 {
-                assert_eq!(
-                    t.get(p, s).unwrap(),
-                    model_get(&es, p, s),
-                    "block_bytes {bb}"
-                );
-            }
-            let mut it = t.iter();
-            it.seek(p).unwrap();
-            assert_eq!(it.next().unwrap().as_ref(), es.get(model_seek(&es, p)));
-        }
+    for fill in [0xFFu8, 0x00] {
+        let path = PathBuf::from(format!("db/{:016x}.gtb", 60 + u64::from(fill & 1)));
+        let mut b = TableBuilder::new(&fs, &path, 60 + u64::from(fill & 1), opts(4096)).unwrap();
+        let r = b.add(&vec![fill; 1025], 5, Kind::Value, b"v");
+        assert!(
+            matches!(r, Err(Error::InvalidArgument(_))),
+            "a 1,025-byte {fill:02x} key: {r:?}"
+        );
     }
+    let es = vec![val(&[0xFF; 1024], 5, b"v"), tomb(&[0xFF; 1024], 4)];
+    let path = write_table(&fs, 62, opts(4096), &es);
+    let t = Table::open(&fs, &path, 62).unwrap();
+    assert_eq!(read_all(&t).unwrap(), es, "1,024-byte keys round-trip");
 }
 
 // ───────────────────── items 13 + 14: hostile blocks ─────────────────────
@@ -858,3 +966,71 @@ fn r2_unused_kinds_lane_rejected() {
         }
     }
 }
+
+// ───────────────────── crafted tables (item 12) ─────────────────────
+
+/// Table 77 (see [`cp_cap_entries`]), as the slice 002 builder wrote it.
+const CP_CAP_TABLE: &[Piece] = &[
+    Piece::Hex(
+        "\
+        010000000300ffff01000000000100000801000010010000ffff000010010100\
+        0300000000000000070000000000000009000000000000000000000000000000\
+        000000f1ffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7f\
+        ffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7f\
+        000000f1000000f1000000f1ffffff7fffffff7fffffff7fffffff7fffffff7f\
+        ffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7f\
+        80808000000000000000000000000000ffffffffffffffffffffffffffffffff\
+        ffffffffffffffffffffffffffffffff18999800000000000000000000000000\
+        02010000000000000100010003000000",
+    ),
+    Piece::Run(0x70, 65535),
+    Piece::Hex(
+        "\
+        00787979010000001301010043a211205e6b5640010100000100000000000000\
+        0000000000000000000000000000000000000000000000000000000000000000\
+        0000000000000000000000000000000000000000000800000000000200040000\
+        0000001000008000000000200000008040000000030000006000000016a70b15\
+        2e1b0227808004",
+    ),
+    Piece::Run(0x70, 65535),
+    Piece::Hex(
+        "\
+        7107000000000000000000000000000000130101000200000017000100a6a61c\
+        6ebbe27904474c554f4e54424c01000000000000002301010000000000600000\
+        0000000000930101000000000017000100000000004d0000000000000074252c\
+        9c73439ccd",
+    ),
+];
+
+/// Table 78: one value, a key of 1,025 `k` bytes at seq 5, value "v".
+const KEY_1025_TABLE: &[Piece] = &[
+    Piece::Hex(
+        "\
+        0100010001000104000000000000000000010000080100000104000010050000\
+        0100000000000000050000000000000005000000000000000000000000000000\
+        00000080ffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7f\
+        ffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7f\
+        00000080ffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7f\
+        ffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7f\
+        6600000000000000000000000000000001040104010401040104010401040104\
+        0104010401040104010401040104010420000000000000000000000000000000\
+        0100000000000000",
+    ),
+    Piece::Run(0x6b, 1025),
+    Piece::Hex(
+        "\
+        0000000000000076010000001105000064fca0295c4452f90101000001000000\
+        0000000000000000000000000000000000000000000000000000000000000000\
+        0000000000000000000000000000000000000000000000000000001000000020\
+        0000008002000000000000800000200000020000000000010300000060000000\
+        66a5aa051079157c8108",
+    ),
+    Piece::Run(0x6b, 1025),
+    Piece::Hex(
+        "\
+        050000000000000000000000000000001105000002000000170400008756a30b\
+        243fabea474c554f4e54424c0100000000000000210500000000000060000000\
+        00000000910500000000000017040000000000004e00000000000000576957bd\
+        7f06615d",
+    ),
+];

@@ -918,7 +918,7 @@ fn tail_fixture() -> (Vec<u8>, Vec<usize>) {
             base_snapshot(),
             vec![LogNumber(4)],
             vec![LastSeq(200)],
-            vec![Add(3, meta(0x10, &[0x41; 1500], &[0x42; 1500]))],
+            vec![Add(3, meta(0x10, &[0x41; 1024], &[0x42; 1024]))],
         ],
     )
 }

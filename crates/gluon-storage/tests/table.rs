@@ -611,16 +611,24 @@ fn c1_wide_threshold_is_exactly_65535() {
         assert_eq!(got[2] & 0x04 != 0, wide, "vheap_len {len}");
         check_against_oracle(&entries, &format!("vheap_len {len}"));
     }
-    // kheap_len = (L1 - 4) + (L2 - 4) with cp = 0.
-    for (l2, wide) in [(25_543usize, false), (25_544, true)] {
-        let mut k1 = vec![b'x'; 40_000];
-        k1[0] = b'a';
-        let mut k2 = vec![b'y'; l2];
-        k2[0] = b'b';
-        let entries = vec![val(&k1, 1, b"v"), val(&k2, 1, b"w")];
+    // kheap_len = sum of (L_i - 4) with cp = 0. Slice 033: keys are at most
+    // 1,024 bytes, so 64 keys of 1,024 bytes (64 x 1,020 = 65,280) and a
+    // last key of L bytes reach the threshold (was two keys of 40,000 and
+    // about 25,000 bytes).
+    for (l_last, wide) in [(259usize, false), (260, true)] {
+        let mut entries: Vec<Entry> = (0..64u8)
+            .map(|i| {
+                let mut k = vec![b'x'; 1024];
+                k[0] = i;
+                val(&k, 1, b"v")
+            })
+            .collect();
+        let mut last = vec![b'y'; l_last];
+        last[0] = 64;
+        entries.push(val(&last, 1, b"w"));
         let got = build_block(&entries);
         let kheap_len = u32::from_le_bytes(got[0x18..0x1C].try_into().unwrap());
-        assert_eq!(kheap_len as usize, 40_000 + l2 - 8);
+        assert_eq!(kheap_len as usize, 64 * 1020 + l_last - 4);
         assert_eq!(got[2] & 0x04 != 0, wide, "kheap_len {kheap_len}");
         check_against_oracle(&entries, &format!("kheap_len {kheap_len}"));
     }
@@ -1117,7 +1125,8 @@ fn c2_block_keys_shorter_than_head_after_prefix() {
 
 #[test]
 fn c2_block_long_shared_prefix() {
-    let prefix = vec![0x5A; 2000];
+    // Slice 033: keys are at most 1,024 bytes (was a 2,000-byte prefix).
+    let prefix = vec![0x5A; 1000];
     let entries: Vec<Entry> = (0..40u32)
         .map(|i| {
             let mut k = prefix.clone();
@@ -1128,7 +1137,7 @@ fn c2_block_long_shared_prefix() {
             val(&k, 100, &i.to_le_bytes())
         })
         .collect();
-    check_block_named(entries, "2000-byte prefix");
+    check_block_named(entries, "1000-byte prefix");
 }
 
 #[test]
