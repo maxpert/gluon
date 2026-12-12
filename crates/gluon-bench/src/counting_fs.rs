@@ -207,6 +207,9 @@ impl Fs for CountingFs {
     fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
         self.inner.lock(path)
     }
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock_existing(path)
+    }
     // `read_all` is the trait's default: `open`, then one `read_exact_at`
     // of the file's length, so it counts as one read op.
 }

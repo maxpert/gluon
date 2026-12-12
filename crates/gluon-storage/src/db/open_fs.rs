@@ -9,17 +9,23 @@
 //!     created file renamed elsewhere leaves the record (the seal's
 //!     `.seal`, renamed over the tail, is the tail now), and a rename onto
 //!     `CURRENT` commits the open: the new manifest is current, every file
-//!     created before it is referenced, and nothing is removed after it;
+//!     created before it is referenced, and nothing is removed after it.
+//!     The rename commits once it is attempted, whatever it returns
+//!     (review round 1, finding 2): a rename can complete and still fail
+//!     (a non-idempotent rename retried over NFS returns ENOENT);
 //!   - every [`WritableFile::sync`] first calls [`WritableFile::flush`]
 //!     (ruling 2), so that a `StorageFull` from the sync itself comes from
 //!     the fsync (delayed allocation, NFS), not from handing bytes to the
-//!     OS. A `StorageFull` from a `create`, an `append` or a hand-over
-//!     means out of space; one from the fsync, [`Fs::sync_file`] or
-//!     [`Fs::sync_dir`] does not, and the open is not rerun after it, as
+//!     OS. A `StorageFull` from a `create`, an `append`, a hand-over, a
+//!     `rename`, a `create_dir` or a `create_dir_all` (review round 1,
+//!     finding 4) means out of space; one from the fsync, [`Fs::sync_file`]
+//!     or [`Fs::sync_dir`] does not, and the open is not rerun after it, as
 //!     no in-process retry of a failed fsync is safe (slice 030,
 //!     fsyncgate). [`OpenFs::out_of_space`] tells the two apart. A
-//!     `StorageFull` from any other call (a rename, a read) is not out of
-//!     space either: the open fails with it.
+//!     `StorageFull` from any other call (a read, a file open, a list) is
+//!     not out of space either: the open fails with it. (A `create_dir` of
+//!     step 1, before the store lock, is not retried: `Db::open` returns
+//!     its error before any attempt.)
 //!
 //!   Once the open ends ([`OpenFs::finish`]) it passes every call straight
 //!   through and records nothing: the WAL and manifest writers the open
@@ -42,15 +48,15 @@ use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 struct Track {
     /// Files created and not since renamed away, in creation order.
     created: Vec<PathBuf>,
-    /// A rename onto `CURRENT` succeeded: the attempt's manifest is
-    /// installed.
+    /// A rename onto `CURRENT` was attempted: the attempt's manifest may be
+    /// installed (review round 1, finding 2: even if the rename failed).
     committed: bool,
     /// An fsync (`sync` after a successful `flush`, `sync_file`,
     /// `sync_dir`) failed with `StorageFull`.
     fsync_full: bool,
-    /// A `create`, an `append` or a hand-over to the OS (`flush`, or the
-    /// flush before a sync) failed with `StorageFull`: out of space
-    /// (ruling 2).
+    /// A `create`, an `append`, a hand-over to the OS (`flush`, or the
+    /// flush before a sync), a `rename` or a directory creation failed with
+    /// `StorageFull`: out of space (ruling 2; review round 1, finding 4).
     out_of_space: bool,
 }
 
@@ -165,8 +171,8 @@ impl OpenFs {
     }
 
     /// Whether the attempt ran out of space (ruling 2): a `create`, an
-    /// `append` or a hand-over to the OS failed with `StorageFull`, and no
-    /// fsync did. Only then may the open release the reserve and rerun.
+    /// `append`, a hand-over to the OS, a `rename` or a directory creation
+    /// failed with `StorageFull`, and no fsync did. Only then may the open release the reserve and rerun.
     pub(super) fn out_of_space(&self) -> bool {
         let t = self.shared.track();
         t.out_of_space && !t.fsync_full
@@ -222,12 +228,14 @@ impl WritableFile for OpenWritable {
 impl Fs for OpenFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         self.shared.denied("create_dir_all", path)?;
-        self.inner.create_dir_all(path)
+        let r = self.inner.create_dir_all(path);
+        self.shared.note_write(r)
     }
 
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         self.shared.denied("create_dir", path)?;
-        self.inner.create_dir(path)
+        let r = self.inner.create_dir(path);
+        self.shared.note_write(r)
     }
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
@@ -254,13 +262,14 @@ impl Fs for OpenFs {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.shared.denied("rename", from)?;
-        self.inner.rename(from, to)?;
+        if self.shared.active() && to == self.shared.current {
+            // Finding 2: committed on the attempt, before its result.
+            self.shared.track().committed = true;
+        }
+        let r = self.inner.rename(from, to);
+        self.shared.note_write(r)?;
         if self.shared.active() {
-            let mut t = self.shared.track();
-            t.created.retain(|p| p != from && p != to);
-            if to == self.shared.current {
-                t.committed = true;
-            }
+            self.shared.track().created.retain(|p| p != from && p != to);
         }
         Ok(())
     }

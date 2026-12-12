@@ -230,11 +230,20 @@ pub trait Fs: Send + Sync + Debug {
     /// writes nothing: the file at `path` must exist already, and a missing
     /// one is an error of kind `NotFound`; nothing is created.
     ///
-    /// The default calls [`Fs::lock`], for a file system whose `lock`
-    /// creates nothing ([`SimFs`] keeps a registry and makes no file).
-    /// [`StdFs`] opens the file without creating it.
+    /// The default fails with `io::ErrorKind::Unsupported` and never calls
+    /// [`Fs::lock`], which may create the file (review round 1, finding 6,
+    /// ruling 5): a wrapper `Fs` must forward it explicitly. [`StdFs`] opens
+    /// the file without creating it; [`SimFs`] keeps a registry and makes
+    /// no file, so its version is its `lock`.
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
-        self.lock(path)
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{}: this file system does not implement Fs::lock_existing, which a \
+                 read-only open needs",
+                path.display()
+            ),
+        ))
     }
 
     /// Reads a whole file.

@@ -156,6 +156,11 @@ const LOST_DIR: &str = "lost";
 /// when it runs out of space. Not a store file: recovery never reads,
 /// moves or reports it.
 const RESERVE_FILE: &str = "RESERVE";
+/// The file a read-write open grows `RESERVE` through (slice 032, review
+/// round 1, ruling 1): written in full and synced, then renamed over
+/// `RESERVE`. A leftover one is a crash's: a read-write open removes it
+/// and never renames it into place.
+const RESERVE_TMP: &str = "RESERVE.tmp";
 /// The largest append of the reserve's zeros, and the buffer it is
 /// written from (slice 032).
 const RESERVE_CHUNK: u64 = 1 << 20;
@@ -248,14 +253,20 @@ pub struct Options {
     ///
     /// A read-write open creates the file, when it is missing or of
     /// another size, as its last step (zeros, synced, its directory entry
-    /// synced). If that runs out of space the open still succeeds and
-    /// reports [`RecoveryReport::reserve_missing`]. When any earlier step of
-    /// a read-write open runs out of space (`StorageFull` from a create, a
-    /// write or a hand-over to the OS) and `RESERVE` exists, the open
-    /// removes it, syncs the directory, and runs once more from the start
+    /// synced). A shorter one is grown through `RESERVE.tmp` (written in
+    /// full, synced, renamed over `RESERVE`, the directory synced), so that
+    /// its bytes stay held until the larger one is in place; a leftover
+    /// `RESERVE.tmp` is removed by every read-write open. If writing the
+    /// reserve runs out of space (its fsync included) the open still
+    /// succeeds, without it or with the old, shorter one, and reports
+    /// [`RecoveryReport::reserve_missing`]. When any earlier step of a
+    /// read-write open runs out of space (`StorageFull` from a create, a
+    /// write, a hand-over to the OS, a rename or a directory creation after
+    /// the store lock) and `RESERVE` exists, the open removes it, syncs the
+    /// directory, and runs once more from the start
     /// ([`RecoveryReport::reserve_released`]); a `StorageFull` from an
-    /// fsync itself is not retried, and the open fails with
-    /// [`Error::NoSpace`]. A running store that runs out of space does not
+    /// fsync, a read or a directory creation before the lock is not
+    /// retried, and the open fails with [`Error::NoSpace`]. A running store that runs out of space does not
     /// release it: it poisons, and the reserve is for the next open.
     ///
     /// Limit: on a copy-on-write file system (btrfs, ZFS) removing a file
@@ -847,7 +858,9 @@ impl fmt::Debug for Core {
 #[non_exhaustive]
 pub struct RecoveryReport {
     /// The names in `lost/` of every file the open moved there, tables and
-    /// WAL segments, ascending: what [`Db::lost_files`] returns.
+    /// WAL segments, ascending: what [`Db::lost_files`] returns. After a
+    /// rerun (`reserve_released`), with what the failed first attempt set
+    /// aside (slice 032, review round 1, finding 7).
     pub lost_files: Vec<String>,
     /// The names in `lost/` of the WAL segments whose recovery stopped at a
     /// damaged record that a valid record follows (F3), ascending.
@@ -859,9 +872,9 @@ pub struct RecoveryReport {
     /// Slice 032: the open removed `RESERVE` after running out of space,
     /// and reran (see [`Options::reserve_bytes`]).
     pub reserve_released: bool,
-    /// Slice 032: the open could not create `RESERVE` for lack of space,
-    /// so there is none: the next open on a full disk has nothing to
-    /// release.
+    /// Slice 032: the open could not create (or grow) `RESERVE` for lack
+    /// of space, so there is none, or only the old, shorter one: the next
+    /// open on a full disk has that much, or nothing, to release.
     pub reserve_missing: bool,
     /// Slice 032: a read-only open only (empty otherwise). The store files
     /// a read-write open would delete or move to `lost/`, left in place:
@@ -1665,6 +1678,18 @@ fn lock_error(dir: &Path, e: io::Error) -> Error {
     }
 }
 
+/// Slice 032 (review round 1, finding 7): the names in `lost/` that the
+/// attempts of one read-write open set aside, kept across a rerun, so that
+/// the final [`RecoveryReport`] names what a failed first attempt copied or
+/// moved there (a rerun finds the tail it copied already sealed).
+#[derive(Debug, Default)]
+struct SetAside {
+    /// Damaged WAL segments (`damaged_wal`).
+    damaged_wal: Vec<String>,
+    /// Unreferenced tables (with `damaged_wal`, `lost_files`).
+    lost_files: Vec<String>,
+}
+
 /// Slice 032 (ruling 4): after a failed attempt of an open, removes the
 /// files it created and left behind, `partial` ([`OpenFs::take_partial`]:
 /// none once its manifest is installed), newest first, then syncs their
@@ -1723,22 +1748,32 @@ fn reserve_len(fs: &dyn Fs, dir: &Path) -> Result<Option<u64>> {
 /// Step 10 of a read-write open (slice 032): makes `<dir>/RESERVE`, whose
 /// length was `have` ([`reserve_len`]; nothing else touches it meanwhile),
 /// exactly `want` zero bytes, through `fs` (the open's [`OpenFs`]).
-/// Returns whether it is missing for lack of space.
+/// Returns whether it is missing (or, grown, still short) for lack of
+/// space.
 ///
 /// - `want` 0: an existing file is removed, then `dir` is synced.
 /// - A file of exactly `want` bytes is left alone (its bytes are never
 ///   read).
-/// - Otherwise an existing file is removed and a new one written: zeros,
+/// - None there: a new one is written in place ([`write_zeros`]: zeros,
 ///   appended and handed to the OS at most [`RESERVE_CHUNK`] at a time
-///   from one buffer charged to the background share, then synced, then
-///   `dir` synced.
+///   from one buffer charged to the background share, then synced), then
+///   `dir` is synced.
+/// - A longer one, or an empty one (a crash's, mid-creation: it holds no
+///   space, so there is nothing to keep): removed, then written as a new
+///   one (removing a longer one first frees the space the shorter one
+///   needs).
+/// - A shorter one (review round 1, finding 8 and ruling 1): never removed
+///   first. `RESERVE.tmp` is written in full and synced, renamed over
+///   `RESERVE`, then `dir` is synced; until the rename the old one's bytes
+///   stay held.
 ///
-/// If that runs out of space (`NoSpace` from a create, an append or a
-/// hand-over, as `out_of_space` says; not from the fsync, which is an
-/// fsync failure like any other), the partial file is removed, `dir`
-/// synced, and `Ok(true)` returned: the open succeeds without a reserve.
-/// Any other failure removes the partial file (best effort) and fails the
-/// open; the store is recovered by then, and the next open finds the file
+/// Out of space (review round 1, finding 5: `NoSpace` from the create, an
+/// append, a hand-over or the fsync of the file written, or from the
+/// rename), the file written is removed, `dir` synced, and `Ok(true)`
+/// returned: the open succeeds without the reserve, or with the old,
+/// shorter one. A failure of that removal or sync fails the open, as does
+/// any other failure (after a best-effort removal of the file written);
+/// the store is recovered by then, and the next open finds the reserve
 /// missing or short and writes it again.
 fn keep_reserve(
     fs: &dyn Fs,
@@ -1746,27 +1781,39 @@ fn keep_reserve(
     have: Option<u64>,
     want: u64,
     ledger: &Arc<Ledger>,
-    out_of_space: &dyn Fn() -> bool,
 ) -> Result<bool> {
     let path = dir.join(RESERVE_FILE);
-    if have == Some(want) || (have.is_none() && want == 0) {
-        return Ok(false);
+    match have {
+        Some(h) if h == want => return Ok(false),
+        None if want == 0 => return Ok(false),
+        Some(h) if want == 0 || h > want || h == 0 => {
+            fs.remove(&path)?;
+            if want == 0 {
+                fs.sync_dir(dir)?;
+                return Ok(false);
+            }
+        }
+        _ => {}
     }
-    if have.is_some() {
-        fs.remove(&path)?;
+    // Grown through RESERVE.tmp when a shorter one is there, else written
+    // in place.
+    let grow = have.is_some_and(|h| h > 0 && h < want);
+    let written = if grow {
+        dir.join(RESERVE_TMP)
+    } else {
+        path.clone()
+    };
+    let mut r = write_zeros(fs, &written, want, ledger);
+    if grow && r.is_ok() {
+        r = fs.rename(&written, &path).map_err(Error::from);
     }
-    if want == 0 {
-        fs.sync_dir(dir)?;
-        return Ok(false);
-    }
-    let written = write_zeros(fs, &path, want, ledger);
-    match written {
+    match r {
         Ok(()) => {
             fs.sync_dir(dir)?;
             Ok(false)
         }
-        Err(Error::NoSpace(_)) if out_of_space() => {
-            match fs.remove(&path) {
+        Err(Error::NoSpace(_)) => {
+            match fs.remove(&written) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -1775,12 +1822,31 @@ fn keep_reserve(
             Ok(true)
         }
         Err(e) => {
-            if fs.remove(&path).is_ok() {
+            if fs.remove(&written).is_ok() {
                 let _ = fs.sync_dir(dir);
             }
             Err(e)
         }
     }
+}
+
+/// Slice 032 (review round 1, ruling 1): removes a leftover
+/// `<dir>/RESERVE.tmp`, a crash's, then syncs `dir`; never renames it into
+/// place. Run by every read-write open under the store lock, before it
+/// recovers, with the reserve on or off, so that its space is free for the
+/// open's own writes. A read-only open leaves it.
+fn remove_reserve_tmp(fs: &dyn Fs, dir: &Path) -> Result<()> {
+    let tmp = dir.join(RESERVE_TMP);
+    if !fs.exists(&tmp) {
+        return Ok(());
+    }
+    match fs.remove(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    fs.sync_dir(dir)?;
+    Ok(())
 }
 
 /// Creates `path` holding `len` zero bytes, synced (see [`keep_reserve`]).
@@ -1880,10 +1946,12 @@ impl Db {
     /// 10. Slice 032: `<dir>/RESERVE` (see [`Options::reserve_bytes`]),
     ///     the last write of the open: created if missing or of another
     ///     size (zeros, at most 1 MiB an append from a buffer charged to
-    ///     the background share, synced, then `dir` synced), removed if
-    ///     `reserve_bytes` is `Some(0)`, else left alone. Its length is read
-    ///     with the store's other files, before the open writes anything.
-    ///     Out of space here, the open succeeds without it
+    ///     the background share, synced, then `dir` synced; a shorter one
+    ///     is grown through `RESERVE.tmp`, renamed over it), removed if
+    ///     `reserve_bytes` is `Some(0)`, else left alone (`keep_reserve`).
+    ///     Its length is read right after the lock, before the open writes
+    ///     anything; then a leftover `RESERVE.tmp` is removed and `dir`
+    ///     synced. Out of space here, the open succeeds without it
     ///     ([`RecoveryReport::reserve_missing`]).
     ///
     /// Any failure before step 6 writes nothing of the old store but the
@@ -1967,13 +2035,16 @@ impl Db {
         // reserve can make room.
         let reserve_path = dir.join(RESERVE_FILE);
         let mut reserve_have = reserve_len(&*fs, &dir)?;
+        remove_reserve_tmp(&*fs, &dir)?;
         let mut released = false;
+        // What each attempt set aside in `lost/`, kept across a rerun.
+        let mut aside = SetAside::default();
         let rec = loop {
             ofs.restart();
             let mode = Mode::ReadWrite {
                 ancestor_error: ancestor_error.as_ref(),
             };
-            let failed = match Db::recover(&fs, &wfs, &dir, &opts, limits, mode) {
+            let failed = match Db::recover(&fs, &wfs, &dir, &opts, limits, mode, &mut aside) {
                 Ok(rec) => break rec,
                 Err(f) => f,
             };
@@ -1986,7 +2057,8 @@ impl Db {
                 Failed::Error(e) => e,
             };
             // Ruling 2: out of space is a `StorageFull` from a create, a
-            // write or a hand-over (`OpenFs::out_of_space`); one from an
+            // write, a hand-over, a rename or a directory creation (review
+            // round 1, finding 4; `OpenFs::out_of_space`); one from an
             // fsync is not retried (slice 030: no in-process retry after a
             // failed fsync), nor one from any other call.
             if released
@@ -2004,15 +2076,8 @@ impl Db {
         };
 
         // 10. The reserve, the open's last write (slice 032).
-        ofs.restart();
-        let reserve_missing = keep_reserve(
-            &*wfs,
-            &dir,
-            reserve_have,
-            reserve_size(&opts),
-            &rec.ledger,
-            &|| ofs.out_of_space(),
-        )?;
+        let reserve_missing =
+            keep_reserve(&*wfs, &dir, reserve_have, reserve_size(&opts), &rec.ledger)?;
         ofs.finish();
         let report = RecoveryReport {
             lost_files: rec.lost_files.clone(),
@@ -2069,7 +2134,8 @@ impl Db {
                 lock_error(&dir, e)
             }
         })?;
-        let rec = match Db::recover(&rfs, &rfs, &dir, &opts, limits, Mode::ReadOnly) {
+        let mut aside = SetAside::default();
+        let rec = match Db::recover(&rfs, &rfs, &dir, &opts, limits, Mode::ReadOnly, &mut aside) {
             Ok(rec) => rec,
             Err(Failed::Error(e)) => return Err(e),
             // Only a read-write open creates directories.
@@ -2096,6 +2162,7 @@ impl Db {
         opts: &Options,
         limits: Limits,
         mode: Mode<'_>,
+        aside: &mut SetAside,
     ) -> std::result::Result<Recovered, Failed> {
         let read_only = matches!(mode, Mode::ReadOnly);
         let ledger = Arc::new(Ledger::new(limits));
@@ -2446,13 +2513,12 @@ impl Db {
         //    lost/ first: the seal replaces it with the records before the
         //    damage, and the bytes after it are evidence.
         let mut lost = LostDir::new(&**wfs, &dir, &lost_names);
-        let mut damaged_wal = Vec::new();
         let (prev, prev_end) = match end.tail {
             Some(tail) => {
                 if end.damaged {
                     let log = wal::segment_path(&dir, tail.0);
                     let name = format!("{:016x}.log", tail.0);
-                    damaged_wal.push(lost.copy_in(&log, &name)?);
+                    aside.damaged_wal.push(lost.copy_in(&log, &name)?);
                 }
                 // The seal reads the tail whole: charged as the replay's
                 // segment is (`Held`).
@@ -2535,7 +2601,7 @@ impl Db {
         }
         // Syncs `dir` last when it has strays, which also makes the
         // removals above durable.
-        let mut lost_files = lost.move_in(&dir, &strays, true)?;
+        aside.lost_files.extend(lost.move_in(&dir, &strays, true)?);
         if removed_top && strays.is_empty() {
             wfs.sync_dir(&dir)?;
         }
@@ -2545,7 +2611,9 @@ impl Db {
             .iter()
             .map(|s| format!("{s:016x}.log"))
             .collect();
-        damaged_wal.extend(lost.move_in(&wal_dir, &damaged_names, false)?);
+        aside
+            .damaged_wal
+            .extend(lost.move_in(&wal_dir, &damaged_names, false)?);
         drop(lost);
         let mut removed_wal = false;
         for name in fs.list(&wal_dir)? {
@@ -2562,8 +2630,12 @@ impl Db {
         if removed_wal {
             wfs.sync_dir(&wal_dir)?;
         }
+        // Slice 032 (review round 1, finding 7): with what an earlier,
+        // failed attempt of this open set aside.
+        let mut damaged_wal = aside.damaged_wal.clone();
         damaged_wal.sort();
         damaged_wal.dedup();
+        let mut lost_files = aside.lost_files.clone();
         lost_files.extend(damaged_wal.iter().cloned());
         lost_files.sort();
         lost_files.dedup();

@@ -1391,6 +1391,12 @@ impl Fs for SimFs {
             path: path.to_path_buf(),
         }))
     }
+
+    /// Slice 032 (ruling 5): as [`Fs::lock`]; `SimFs` creates no lock
+    /// file, so there is none to require.
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        Fs::lock(self, path)
+    }
 }
 
 /// Slice 032 (maintainer ruling 1): a file's bytes, kept as runs of
