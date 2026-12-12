@@ -19,6 +19,13 @@
 //!   call succeeded still records the names already moved, so the report
 //!   of the rerun names every file the open set aside: for stray tables
 //!   and for damaged WAL segments.
+//! - Damaged WAL segments are never deleted (maintainer ruling on review
+//!   round 2: a pre-existing medium finding, fixed here). An open that
+//!   installs its manifest and then fails, or loses power, before it has
+//!   set the damaged segments aside must not leave them to the next open
+//!   as off-chain garbage: at every point each damaged segment's bytes are
+//!   in `wal/` or `lost/`, and after the next open they are in `lost/`
+//!   exactly once.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default as each test says),
 //! `GLUON_AUDIT_SEED=n` replays one. A failure names its seed.
@@ -32,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use audit_util::{FaultPlan, ReserveTolerance, Target, reserve_tolerance, wal_records};
+use audit_util::{FaultPlan, ReserveTolerance, Target, open_ops, reserve_tolerance, wal_records};
 use full_disk_util::*;
 use gluon_storage::Options;
 use gluon_storage::budget::{MIN_MEMORY_BUDGET, MIN_METADATA_BYTES, background_reserve};
@@ -773,4 +780,201 @@ fn a_rerun_after_a_failed_move_into_lost_reports_every_damaged_segment() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     check_acked(&db, &m, None).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Damaged WAL segments are never deleted (ruling on review round 2)
+
+/// The names of the files directly in `d` on `fs` that hold exactly
+/// `bytes`.
+fn holders(fs: &SimFs, d: &Path, bytes: &[u8]) -> Vec<String> {
+    let mut v: Vec<String> = fs
+        .list(d)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| fs.read_all(&d.join(n)).ok().as_deref() == Some(bytes))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Arms one EIO on the first `Rename` or `Remove` of a damaged segment's
+/// original path in `wal/`, whichever the open makes first: today's open
+/// renames it into `lost/`, the fixed one removes it once its copy is in
+/// `lost/`; both after the manifest commit. The fault on the other op stays
+/// armed but never fires (a shared flag) until `clear_faults`.
+fn fail_first_move_or_removal(fs: &SimFs, damaged: &[(String, Vec<u8>)]) {
+    let wal = dir().join("wal");
+    let paths: Arc<Vec<PathBuf>> = Arc::new(damaged.iter().map(|(n, _)| wal.join(n)).collect());
+    let fired = Arc::new(AtomicBool::new(false));
+    for op in [SimOp::Rename, SimOp::Remove] {
+        let (paths, fired) = (Arc::clone(&paths), Arc::clone(&fired));
+        fs.fail_next(
+            op,
+            move |p: &Path| paths.iter().any(|d| d == p) && !fired.swap(true, Ordering::SeqCst),
+            io::ErrorKind::Other,
+            1,
+        );
+    }
+}
+
+/// Ruling on review round 2, no rerun: two damaged segments (ruling 7,
+/// `paranoid_checks` off) and EIO on the open's first rename or removal of
+/// one of them, after its manifest commit (`CURRENT` changed), so the open
+/// fails. The next plain open, in the same boot, succeeds; each damaged
+/// segment's exact bytes are in `lost/`, in exactly one file; that file is
+/// named exactly once in the next open's `damaged_wal` (and so once in its
+/// `lost_files`); and `wal/` no longer holds them.
+#[test]
+fn damaged_segments_survive_an_open_that_fails_after_its_commit() {
+    let (fs, m, damaged) = two_damaged_segments();
+    let o = no_paranoid(opts(R));
+    let current_before = fs.read_all(&dir().join("CURRENT")).unwrap();
+    fail_first_move_or_removal(&fs, &damaged);
+    let r = open(&fs, o.clone());
+    assert_eq!(
+        fs.faults_fired(),
+        1,
+        "fixture: the open never renamed or removed a damaged segment"
+    );
+    fs.clear_faults();
+    assert!(
+        r.is_err(),
+        "fixture: the open must fail with the EIO, got {:?}",
+        r.as_ref().map(|db| db.recovery_report())
+    );
+    drop(r);
+    assert_ne!(
+        fs.read_all(&dir().join("CURRENT")).unwrap(),
+        current_before,
+        "fixture: the fault must fire after the manifest commit"
+    );
+    let wal = dir().join("wal");
+    let mut failures = Vec::new();
+    for (name, bytes) in &damaged {
+        if holders(&fs, &wal, bytes).is_empty() && holders(&fs, &lost_dir(), bytes).is_empty() {
+            failures.push(format!(
+                "after the failed open, damaged segment {name}'s bytes are in neither wal/ nor lost/"
+            ));
+        }
+    }
+
+    let db = open(&fs, o.clone()).unwrap_or_else(|e| panic!("the next open: {e:?}"));
+    let rep = db.recovery_report();
+    let wal_names = fs.list(&wal).unwrap_or_default();
+    for (name, bytes) in &damaged {
+        if !holders(&fs, &wal, bytes).is_empty() || wal_names.contains(name) {
+            failures.push(format!(
+                "damaged segment {name} is still in wal/ after the next open"
+            ));
+        }
+        let in_lost = holders(&fs, &lost_dir(), bytes);
+        if in_lost.len() != 1 {
+            failures.push(format!(
+                "damaged segment {name}: {} file(s) in lost/ hold its bytes ({in_lost:?}), want 1; \
+                 lost/ = {:?}, wal/ = {wal_names:?}",
+                in_lost.len(),
+                lost_names(&fs)
+            ));
+            continue;
+        }
+        let held = &in_lost[0];
+        for (what, names) in [
+            ("damaged_wal", &rep.damaged_wal),
+            ("lost_files", &rep.lost_files),
+        ] {
+            let n = names.iter().filter(|x| *x == held).count();
+            if n != 1 {
+                failures.push(format!(
+                    "damaged segment {name} (lost/{held}): named {n} time(s) in the next open's \
+                     {what} {names:?}, want once"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_acked(&db, &m, None).unwrap();
+}
+
+const ENDS: [&str; 3] = ["PowerLoss", "Process", "ProcessThenPowerLoss"];
+
+fn end_image(img: &SimFs, end: &str, rng: &mut SimRng) -> SimFs {
+    match end {
+        "PowerLoss" => img.crash(CrashKind::PowerLoss, rng),
+        "Process" => img.crash(CrashKind::Process, rng),
+        _ => img
+            .crash(CrashKind::Process, rng)
+            .crash(CrashKind::PowerLoss, rng),
+    }
+}
+
+/// Ruling on review round 2, crash sweep: power is cut at every mutating op
+/// of an open that finds two damaged segments (`paranoid_checks` off), and
+/// each cut is ended in each crash kind (power loss, process crash, process
+/// crash then power loss), for 2 seeds (`GLUON_AUDIT_SEEDS`). After each
+/// cut, every damaged segment's exact bytes are in a file in `wal/` or in
+/// `lost/`. The next open succeeds and holds every acknowledged write, and
+/// then each damaged segment's bytes are in `lost/`, in exactly one file.
+/// Every failing cut is listed.
+#[test]
+fn damaged_segments_survive_a_power_cut_anywhere_in_the_open() {
+    let (fs, m, damaged) = two_damaged_segments();
+    let o = no_paranoid(opts(R));
+    let total = open_ops(&fs, |f| open(f, o.clone()).is_ok());
+    assert!(total > 0, "fixture: the open writes");
+    let wal = dir().join("wal");
+    for_each_seed(
+        "damaged_segments_survive_a_power_cut_anywhere_in_the_open",
+        2,
+        |seed| {
+            let mut rng = SimRng::new(seed ^ 0xDA3A);
+            let mut failures = Vec::new();
+            for n in 0..total {
+                for end in ENDS {
+                    let ctx = format!("cut after {n} of {total} ops, {end}");
+                    let img = fs.fork();
+                    img.cut_power_after(n);
+                    let res = open(&img, o.clone());
+                    assert!(img.is_powered_off(), "{ctx}: fixture: the cut did not land");
+                    drop(res);
+                    let img = end_image(&img, end, &mut rng);
+                    for (name, bytes) in &damaged {
+                        if holders(&img, &wal, bytes).is_empty()
+                            && holders(&img, &lost_dir(), bytes).is_empty()
+                        {
+                            failures.push(format!(
+                                "{ctx}: damaged segment {name}'s bytes are in neither wal/ nor lost/"
+                            ));
+                        }
+                    }
+                    let db = match open(&img, o.clone()) {
+                        Ok(db) => db,
+                        Err(e) => {
+                            failures.push(format!("{ctx}: the next open failed: {e:?}"));
+                            continue;
+                        }
+                    };
+                    if let Err(e) = check_acked(&db, &m, None) {
+                        failures.push(format!("{ctx}: {e}"));
+                    }
+                    for (name, bytes) in &damaged {
+                        let in_lost = holders(&img, &lost_dir(), bytes);
+                        if in_lost.len() != 1 {
+                            failures.push(format!(
+                                "{ctx}: after the next open, {} file(s) in lost/ hold damaged \
+                                 segment {name}'s bytes ({in_lost:?}), want 1",
+                                in_lost.len()
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} failure(s):\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        },
+    );
 }
