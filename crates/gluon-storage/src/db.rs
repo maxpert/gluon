@@ -1149,6 +1149,99 @@ fn ancestor_sync_ignorable(e: &io::Error) -> bool {
     ) || e.raw_os_error() == Some(EBADF)
 }
 
+/// Step 1 of [`Db::open`]: creates `wal_dir` and every missing directory
+/// above it, one at a time, top down, appending each one this call created
+/// to `created`, and syncs each directory's entry in its parent. Returns
+/// the first ignorable sync error (see [`ancestor_sync_ignorable`]) of a
+/// directory that may hold a new entry: `dir`'s parent, or the parent of a
+/// directory in `created`.
+fn make_store_dirs(
+    fs: &dyn Fs,
+    dir: &Path,
+    wal_dir: &Path,
+    created: &mut Vec<PathBuf>,
+) -> io::Result<Option<(PathBuf, io::Error)>> {
+    let mut to_create: Vec<&Path> = wal_dir
+        .ancestors()
+        // Not a root, nor the empty path above a relative one.
+        .filter(|p| p.parent().is_some() && !p.as_os_str().is_empty())
+        .collect();
+    to_create.reverse();
+    for d in to_create {
+        match fs.create_dir(d) {
+            Ok(()) => created.push(d.to_path_buf()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut new_entries: BTreeSet<PathBuf> = created.iter().map(|d| parent_dir(d)).collect();
+    new_entries.insert(parent_dir(dir));
+    let mut ancestor_error = None;
+    let mut at = dir.to_path_buf();
+    loop {
+        let up = parent_dir(&at);
+        match fs.sync_dir(&up) {
+            Ok(()) => {}
+            Err(e) if ancestor_sync_ignorable(&e) => {
+                if ancestor_error.is_none() && new_entries.contains(&up) {
+                    ancestor_error = Some((up.clone(), e));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        if up == at || parent_dir(&up) == up {
+            break;
+        }
+        at = up;
+    }
+    fs.sync_dir(dir)?;
+    fs.sync_dir(wal_dir)?;
+    Ok(ancestor_error)
+}
+
+/// After a failed open of a new store (review round 4): releases `lock`,
+/// then removes what the open created, the lock file if it created `dir`,
+/// then the directories in `created`, deepest first. Their entries were
+/// never made durable, and a retry must create them again rather than take
+/// them for durable ones. A path already gone is fine; any other failure
+/// is added to `e`, which is returned with its kind.
+fn undo_created(
+    fs: &dyn Fs,
+    dir: &Path,
+    created: &[PathBuf],
+    lock: Option<Box<dyn FileLock>>,
+    e: io::Error,
+) -> io::Error {
+    drop(lock);
+    let mut failed = Vec::new();
+    let lock_file = created
+        .iter()
+        .any(|d| d == dir)
+        .then(|| dir.join(LOCK_FILE));
+    let removals = lock_file
+        .iter()
+        .map(|f| (f, fs.remove(f)))
+        .chain(created.iter().rev().map(|d| (d, fs.remove_dir(d))));
+    for (path, r) in removals {
+        match r {
+            Err(r) if r.kind() != io::ErrorKind::NotFound => {
+                failed.push(format!("{}: {r}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    if failed.is_empty() {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{e}; removing the directories this open created also failed: {}",
+            failed.join("; ")
+        ),
+    )
+}
+
 /// The directory holding `dir`'s entry.
 fn parent_dir(dir: &Path) -> PathBuf {
     match dir.parent() {
@@ -1469,47 +1562,21 @@ impl Db {
         //    at a time, top down, to tell which it created
         //    (`Fs::create_dir`); that reads no store state before the lock.
         //    Elsewhere the error is ignored, as for an existing store.
-        //    Residual: an intermediate directory that an earlier open
-        //    created, and died before syncing, under a parent whose sync
-        //    fails, is not seen as new; a power loss may take it, and the
-        //    store under it, with every write acknowledged meanwhile.
         //    `dir` and `dir/wal` fail on every error.
-        let mut new_entries = BTreeSet::from([parent_dir(&dir)]);
-        let mut to_create: Vec<&Path> = wal_dir
-            .ancestors()
-            // Not a root, nor the empty path above a relative one.
-            .filter(|p| p.parent().is_some() && !p.as_os_str().is_empty())
-            .collect();
-        to_create.reverse();
-        for d in to_create {
-            match fs.create_dir(d) {
-                Ok(()) => {
-                    new_entries.insert(parent_dir(d));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let mut ancestor_error: Option<(PathBuf, io::Error)> = None;
-        let mut at = dir.clone();
-        loop {
-            let up = parent_dir(&at);
-            match fs.sync_dir(&up) {
-                Ok(()) => {}
-                Err(e) if ancestor_sync_ignorable(&e) => {
-                    if ancestor_error.is_none() && new_entries.contains(&up) {
-                        ancestor_error = Some((up.clone(), e));
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-            if up == at || parent_dir(&up) == up {
-                break;
-            }
-            at = up;
-        }
-        fs.sync_dir(&dir)?;
-        fs.sync_dir(&wal_dir)?;
+        //    An open that fails here, or on that check in step 2, removes
+        //    the directories it created (review round 4), so that a retry
+        //    creates them again and stays strict, rather than taking them
+        //    for old ones whose entries are durable.
+        //    Residual: an intermediate directory that an earlier open
+        //    created and then crashed (rather than returned an error)
+        //    before syncing, under a parent whose sync fails, is not seen as
+        //    new; a power loss may take it, and the store under it, with
+        //    every write acknowledged meanwhile.
+        let mut created = Vec::new();
+        let ancestor_error = match make_store_dirs(&*fs, &dir, &wal_dir, &mut created) {
+            Ok(a) => a,
+            Err(e) => return Err(undo_created(&*fs, &dir, &created, None, e).into()),
+        };
 
         // The store lock, before anything is read (slice 026). Step 1 only
         // creates directories that already exist in an open store, and the
@@ -1576,17 +1643,23 @@ impl Db {
             // the damage checks above (review round 3, L1): a store that
             // lost its `CURRENT` is `Corruption`, whatever its ancestors.
             if let Some((up, e)) = ancestor_error {
-                // Creating the store directory beforehand helps only when
-                // the failed sync is not of its own parent.
-                let fix = if up == parent_dir(&dir) {
+                // Creating (and syncing) the directories beforehand helps
+                // only when the failed sync is not of the store directory's
+                // parent, which is synced for a new store whoever made it.
+                // The directories this open made are removed (review round
+                // 4): a retry must not take them for durable ones.
+                let parent = parent_dir(&dir);
+                let fix = if up == parent {
                     format!("make {} readable", up.display())
                 } else {
                     format!(
-                        "make {} readable, or create the store directory yourself",
-                        up.display()
+                        "make {} readable, or create and sync the directories down to {} \
+                         yourself",
+                        up.display(),
+                        parent.display()
                     )
                 };
-                return Err(Error::Io(io::Error::new(
+                let e = io::Error::new(
                     e.kind(),
                     format!(
                         "{}: a new store's directory entries must be made durable, but \
@@ -1594,7 +1667,8 @@ impl Db {
                         dir.display(),
                         up.display()
                     ),
-                )));
+                );
+                return Err(undo_created(&*fs, &dir, &created, Some(store_lock), e).into());
             }
             // A first open that never completed acknowledged nothing.
             let mut removed_top = false;

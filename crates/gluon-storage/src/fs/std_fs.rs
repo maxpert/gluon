@@ -459,6 +459,10 @@ impl Fs for StdFs {
         }
     }
 
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
     fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
         StdFs::create_file(path, false)
     }
@@ -581,6 +585,10 @@ impl Fs for UncachedStdFs {
 
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         StdFs.create_dir(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        StdFs.remove_dir(path)
     }
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {

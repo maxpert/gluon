@@ -257,6 +257,7 @@ enum DirOp {
     Rename(PathBuf, PathBuf),
     Remove(PathBuf),
     Mkdir(PathBuf),
+    Rmdir(PathBuf),
 }
 
 #[derive(Debug)]
@@ -598,6 +599,9 @@ fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<Path
         DirOp::Mkdir(p) => {
             dirs.insert(p.clone());
         }
+        DirOp::Rmdir(p) => {
+            dirs.remove(p);
+        }
     }
 }
 
@@ -695,6 +699,7 @@ fn process_image(st: &State, rng: Option<&mut SimRng>) -> State {
                     DirOp::Rename(a, b) => DirOp::Rename(a.clone(), b.clone()),
                     DirOp::Remove(p) => DirOp::Remove(p.clone()),
                     DirOp::Mkdir(p) => DirOp::Mkdir(p.clone()),
+                    DirOp::Rmdir(p) => DirOp::Rmdir(p.clone()),
                 })
                 .collect();
             (d.clone(), ops)
@@ -1085,6 +1090,28 @@ impl Fs for SimFs {
         Ok(())
     }
 
+    /// A mutating operation, faulted as [`SimOp::Remove`]. Pending in the
+    /// parent until it is synced, like `create_dir`.
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        let mut st = lock(&self.state);
+        SimFs::tick_op(&mut st, SimOp::Remove, &[path])?;
+        if !st.dirs.contains(path) {
+            return Err(not_found(path));
+        }
+        let inside = |q: &PathBuf| q.parent() == Some(path);
+        if st.names.keys().any(inside) || st.dirs.iter().any(inside) {
+            return Err(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                format!("{}", path.display()),
+            ));
+        }
+        st.dirs.remove(path);
+        if !is_root(path) {
+            SimFs::log_dir_op(&mut st, parent(path), DirOp::Rmdir(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
         self.check_op(SimOp::List, &[dir])?;
         let st = lock(&self.state);
@@ -1330,6 +1357,46 @@ mod tests {
         assert!(imgs.iter().any(|i| !i.exists(Path::new("/a/b"))));
         let imgs = power_losses(&setup(true), 64, 8);
         assert!(imgs.iter().all(|i| i.exists(Path::new("/a/b"))));
+    }
+
+    /// Slice 030 review round 4: `remove_dir` removes only an empty
+    /// directory, and the removal is pending in its parent until synced.
+    #[test]
+    fn remove_dir_removes_an_empty_directory_pending_in_its_parent() {
+        let fs = SimFs::new();
+        assert_eq!(
+            fs.remove_dir(Path::new("/x")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs.create_dir_all(Path::new("/a/b")).unwrap();
+        assert_eq!(
+            fs.remove_dir(Path::new("/a")).unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty
+        );
+        fs.create(Path::new("/a/b/f")).unwrap();
+        assert_eq!(
+            fs.remove_dir(Path::new("/a/b")).unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty
+        );
+        fs.remove(Path::new("/a/b/f")).unwrap();
+        fs.remove_dir(Path::new("/a/b")).unwrap();
+        assert!(!fs.exists(Path::new("/a/b")) && fs.exists(Path::new("/a")));
+
+        let setup = |sync_parent: bool| {
+            let fs = SimFs::new();
+            fs.create_dir_all(Path::new("/a/b")).unwrap();
+            fs.sync_dir(Path::new("/")).unwrap();
+            fs.sync_dir(Path::new("/a")).unwrap();
+            fs.remove_dir(Path::new("/a/b")).unwrap();
+            if sync_parent {
+                fs.sync_dir(Path::new("/a")).unwrap();
+            }
+            fs
+        };
+        let imgs = power_losses(&setup(false), 64, 9);
+        assert!(imgs.iter().any(|i| i.exists(Path::new("/a/b"))));
+        let imgs = power_losses(&setup(true), 64, 10);
+        assert!(imgs.iter().all(|i| !i.exists(Path::new("/a/b"))));
     }
 
     /// 13b: a new directory is durable only after its parent is synced.
