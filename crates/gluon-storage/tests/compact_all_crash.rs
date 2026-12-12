@@ -72,6 +72,14 @@
 //! - `evict` (slice 031): applied to process images, but inert here: no
 //!   sync fails in this suite, so no write is ever lost to evict.
 //!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
 //! Not honoured: `faults`, `rot`, `full`. The suite's oracle checks the
 //! manifest of each crash image against the cut point of a compaction
 //! step; a one-off fault of any op kind, a flipped bit or a full disk
@@ -325,8 +333,12 @@ impl Run {
             self.fs = HookFs::over(&self.sim);
         }
         let only_process_crashes = only_process_crashes && cuts == 0;
+        // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
         let fs: Arc<dyn Fs> = self.fs.clone();
-        let db = Db::open(fs, dir(), o).unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
+        let db = audit_util::open_tolerating_v1_tail(&self.sim, dir(), |p| {
+            Db::open(Arc::clone(&fs), dir(), audit_util::paranoid(o.clone(), p))
+        })
+        .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
         let got = db
             .scan(b"", None, usize::MAX)
             .unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", self.ctx()));
@@ -882,7 +894,11 @@ fn power_loss_at_every_point_of_a_multi_step_compact_all() {
             ),
         }
     }
-    eprintln!("{} seeds: {total:?}", seeds.len());
+    eprintln!(
+        "{} seeds: {total:?}, v1_tail_refusals: {}",
+        seeds.len(),
+        audit_util::v1_tail_refusals()
+    );
     if seeds.len() >= SEEDS_FOR_COUNTERS {
         for (s, row) in total.fired.iter().enumerate() {
             for (c, n) in row.iter().enumerate() {

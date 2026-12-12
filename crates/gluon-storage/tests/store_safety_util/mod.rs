@@ -500,6 +500,22 @@ pub fn same_table_bytes(a: &[u8], b: &[u8]) -> bool {
 /// - what `lost+found` held is untouched;
 /// - `Db::lost_found` lists exactly the tables this open moved.
 pub fn check_open(fs: &Arc<dyn Fs>, dir: &Path, db: &Db, pre: &PreOpen, ctx: &str) {
+    check_open_with_wal_copies(fs, dir, db, pre, ctx, &[]);
+}
+
+/// [`check_open`], where the open may also have copied the WAL segments
+/// `wal` (names in `lost+found`) there: slice 031, ruling 1, an open with
+/// `paranoid_checks` off after a WAL v1 tail refusal copies the refused
+/// segment (`RecoveryReport::damaged_wal`). Those names may appear in
+/// `lost+found` and in `Db::lost_found`, besides the tables.
+pub fn check_open_with_wal_copies(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    db: &Db,
+    pre: &PreOpen,
+    ctx: &str,
+    wal: &[String],
+) {
     let after = tables(&**fs, dir);
     let lf = lost_found_files(&**fs, dir);
     let mut moved = Vec::new();
@@ -568,13 +584,17 @@ pub fn check_open(fs: &Arc<dyn Fs>, dir: &Path, db: &Db, pre: &PreOpen, ctx: &st
     }
     for name in lf.keys() {
         assert!(
-            pre.lost_found.contains_key(name) || moved.contains(name),
+            pre.lost_found.contains_key(name) || moved.contains(name) || wal.contains(name),
             "{ctx}: lost+found/{name} appeared from nowhere"
         );
     }
+    let listed: Vec<String> = db
+        .lost_files()
+        .into_iter()
+        .filter(|n| !wal.contains(n))
+        .collect();
     assert_eq!(
-        db.lost_files(),
-        moved,
+        listed, moved,
         "{ctx}: Db::lost_found must list exactly the tables this open moved"
     );
 }

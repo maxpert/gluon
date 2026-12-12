@@ -188,6 +188,14 @@
 //!   With page tears, 4 KiB pages are the unit instead. With both, each
 //!   torn write draws which of the two it uses.
 //!
+//! Every file of a crash image (not of a fork) remembers what it held
+//! before the first crash of the chain that made it, and its synced length
+//! then (`SimFs::synced_len`: the durable length less anything a failed
+//! sync lost). `SimFs::crash_tail_only` tells whether every byte the
+//! crashes changed lies at or past that length, which the harness's WAL
+//! v1 tail rule needs (slice 031, ruling 1). `SimFs::rot` marks a file, so
+//! it never is. This draws nothing and changes no byte.
+//!
 //! # Zero runs (slice 032)
 //!
 //! A file's bytes are kept as runs of literal bytes and runs of zeros: a
@@ -341,9 +349,48 @@ struct Node {
     pending: Vec<(u64, u64)>,
     /// Appends a failed sync dropped: (offset, len). Zeros after a power loss.
     lost: Vec<(u64, u64)>,
+    /// Slice 031 (ruling 1): in a crash image, what the file held before
+    /// the first crash of the chain that made this image, and its synced
+    /// length then (see [`SimFs::crash_tail_only`]). `None` outside crash
+    /// images, and in forks.
+    origin: Option<Arc<Origin>>,
+    /// Slice 031: [`SimFs::rot`] flipped a bit of this file.
+    rotted: bool,
+}
+
+/// Slice 031 (ruling 1): a file's bytes as written before a crash, and the
+/// length of them a sync had made durable.
+#[derive(Debug)]
+struct Origin {
+    written: Data,
+    synced: u64,
 }
 
 impl Node {
+    /// The length of this file a successful sync made durable: its durable
+    /// length, less anything a failed sync lost below it.
+    fn synced_len(&self) -> u64 {
+        let lost = self.lost.iter().map(|&(o, _)| o).min();
+        lost.map_or(self.durable_len as u64, |o| o.min(self.durable_len as u64))
+    }
+
+    /// The origin of a crash image of this file: its own, if it is itself
+    /// in a crash image (the chain's first crash is what was written), or
+    /// what it holds now.
+    fn origin_for_crash(&self) -> Arc<Origin> {
+        match &self.origin {
+            Some(o) if o.synced <= self.synced_len() => Arc::clone(o),
+            Some(o) => Arc::new(Origin {
+                written: o.written.clone(),
+                synced: self.synced_len().min(o.synced),
+            }),
+            None => Arc::new(Origin {
+                written: self.data.clone(),
+                synced: self.synced_len(),
+            }),
+        }
+    }
+
     /// A sync of this file: makes its pending appends durable, or on failure
     /// marks them lost.
     fn sync(&mut self, fail: bool) -> io::Result<()> {
@@ -646,6 +693,51 @@ impl SimFs {
             .count() as u64
     }
 
+    /// Slice 031 (ruling 1): the length of the file at `path` a successful
+    /// sync has made durable (its durable length, less anything a failed
+    /// sync lost below it); `None` if there is no such file.
+    pub fn synced_len(&self, path: &Path) -> Option<u64> {
+        let st = lock(&self.state);
+        st.names.get(path).map(|n| lock(n).synced_len())
+    }
+
+    /// Slice 031 (ruling 1): whether the file at `path` is in a crash image
+    /// (through any chain of crashes) and every byte the crashes changed,
+    /// compared with what was written before the chain's first crash, lies
+    /// at or past the synced length it had then. Bytes written since are
+    /// past it too, so they count as such. False for a file no crash made,
+    /// a fork's, a file [`SimFs::rot`] flipped a bit of, or a missing one.
+    pub fn crash_tail_only(&self, path: &Path) -> bool {
+        let st = lock(&self.state);
+        let Some(n) = st.names.get(path) else {
+            return false;
+        };
+        let n = lock(n);
+        let Some(o) = n.origin.as_ref() else {
+            return false;
+        };
+        if n.rotted {
+            return false;
+        }
+        let synced = o.synced as usize;
+        if n.data.len() < synced || o.written.len() < synced {
+            return false;
+        }
+        const CHUNK: usize = 64 << 10;
+        let (mut a, mut b) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+        let mut at = 0;
+        while at < synced {
+            let len = CHUNK.min(synced - at);
+            n.data.read(at, &mut a[..len]);
+            o.written.read(at, &mut b[..len]);
+            if a[..len] != b[..len] {
+                return false;
+            }
+            at += len;
+        }
+        true
+    }
+
     /// Slice 030: a copy of the file system as it is now, as a new file
     /// system, leaving `self` running: the image a process crash would leave
     /// at this instant, with no write in flight. Model knobs (and, slice
@@ -794,6 +886,7 @@ impl SimFs {
         let offset = rng.below(n.durable_len as u64);
         let mask = 1u8 << rng.below(8);
         n.data.xor(offset as usize, mask);
+        n.rotted = true;
         Some(Rot {
             path: p.clone(),
             offset,
@@ -1119,6 +1212,18 @@ fn process_image(st: &State, mut rng: Option<&mut SimRng>) -> State {
     };
     let names = map_names(&st.names);
     let durable_names = map_names(&st.durable_names);
+    if rng.is_some() {
+        // Slice 031 (ruling 1): a crash image records what was written.
+        for (p, n) in &names {
+            if let Some(before) = st.names.get(p) {
+                let o = lock(before).origin_for_crash();
+                let mut n = lock(n);
+                if n.origin.is_none() {
+                    n.origin = Some(o);
+                }
+            }
+        }
+    }
     let dir_log = st
         .dir_log
         .iter()
@@ -1223,11 +1328,14 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
         let image = images
             .entry(Arc::as_ptr(&node))
             .or_insert_with(|| {
-                let data = power_loss_data(&lock(&node), rng, &st.knobs, &st.graveyard);
+                let before = lock(&node);
+                let data = power_loss_data(&before, rng, &st.knobs, &st.graveyard);
                 let durable_len = data.len();
                 Arc::new(Mutex::new(Node {
                     data,
                     durable_len,
+                    origin: Some(before.origin_for_crash()),
+                    rotted: before.rotted,
                     ..Node::default()
                 }))
             })
@@ -3731,5 +3839,52 @@ mod tests {
         );
         assert_eq!(fs.full_rejections_on(SimOp::Rename, x), 0);
         assert_eq!(fs.full_rejections(), 2);
+    }
+
+    /// Slice 031 (ruling 1): `synced_len`, and `crash_tail_only` over crash
+    /// chains with every tear mode: a crash changes a file only at or past
+    /// its synced length; a fork, a file no crash made, and a rotted file
+    /// are not "crash tail only".
+    #[test]
+    fn crash_tail_only_holds_for_crash_images_and_not_for_rot() {
+        let x = Path::new("/db/x");
+        let mut tails = 0;
+        for seed in 0..64 {
+            let (fs, mut f) = durable_file(&[7u8; 700]);
+            fs.set_zero_extend(true);
+            fs.set_stale_reads(true);
+            fs.set_torn_sectors(true);
+            fs.set_page_tears(true);
+            fs.set_evict(true);
+            f.append(&[9u8; 3000]).unwrap();
+            f.flush().unwrap();
+            if seed % 2 == 1 {
+                fs.set_fail_syncs(true);
+                assert!(f.sync().is_err());
+                fs.set_fail_syncs(false);
+            }
+            assert_eq!(fs.synced_len(x), Some(700));
+            assert!(
+                !fs.crash_tail_only(x),
+                "a running file system is no crash image"
+            );
+            assert!(!fs.fork().crash_tail_only(x), "a fork is no crash image");
+            let written = fs.read_all(x).unwrap();
+            let mut rng = SimRng::new(seed);
+            let kind = if seed % 3 == 0 {
+                CrashKind::Process
+            } else {
+                CrashKind::PowerLoss
+            };
+            let img = fs.crash(kind, &mut rng);
+            assert!(img.crash_tail_only(x), "seed {seed}: {kind:?}");
+            let img = img.crash(CrashKind::PowerLoss, &mut rng);
+            assert!(img.crash_tail_only(x), "seed {seed}: then a power loss");
+            tails += u32::from(img.read_all(x).unwrap() != written);
+            assert!(!img.crash_tail_only(Path::new("/db/none")));
+            img.rot(&mut rng, |p| p == x).unwrap();
+            assert!(!img.crash_tail_only(x), "seed {seed}: a rotted file");
+        }
+        assert!(tails > 0, "no crash changed the tail");
     }
 }

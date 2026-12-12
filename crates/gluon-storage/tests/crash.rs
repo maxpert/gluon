@@ -88,6 +88,14 @@
 //!   onto `CURRENT` ran out of space consumed, having released `RESERVE`
 //!   (`audit_util::read_back_tolerance`), and nothing wider.
 //!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
 //! Slice 031 knobs (part of `all`, off by default), all honoured:
 //!
 //! - `reorder` (G3): a power loss keeps each pending directory operation
@@ -126,9 +134,9 @@ mod audit_util;
 
 use audit_util::{
     FaultPlan, Knobs, ReserveTolerance, check_failed_open, current_rename_rejections, disk_filled,
-    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, process_floor_holds,
-    read_back_tolerance, reserve_absent_or_partial, reserve_full_size, reserve_len, reserve_size,
-    reserve_tolerance, wal_records,
+    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, open_tolerating_v1_tail,
+    paranoid, process_floor_holds, read_back_tolerance, reserve_absent_or_partial,
+    reserve_full_size, reserve_len, reserve_size, reserve_tolerance, wal_records,
 };
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -1162,7 +1170,11 @@ impl Run {
                 let record = p.arm(&img, self.seed ^ u64::from(self.cycle));
                 plan = Some((p, record));
             }
-            let r = open_on(&img, self.opts());
+            // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
+            let o = self.opts();
+            let r = open_tolerating_v1_tail(&img, Path::new(DIR), |p| {
+                open_on(&img, paranoid(o.clone(), p))
+            });
             let fired = faulted && img.faults_fired() > base;
             // Slice 030 (ruling): after a failed sync, only a power loss.
             let sync_fired = fired && plan.as_ref().is_some_and(|(p, _)| p.fails_sync());
@@ -1635,8 +1647,9 @@ fn crash_cycles_recover_a_valid_prefix() {
         c.add(s);
     }
     eprintln!(
-        "crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}",
-        per_seed.len()
+        "crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}, v1_tail_refusals: {}",
+        per_seed.len(),
+        audit_util::v1_tail_refusals()
     );
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;

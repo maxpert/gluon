@@ -63,6 +63,14 @@
 //! - `evict`: applied to process images, but inert here: no sync fails in
 //!   this suite, so nothing is lost to evict.
 //!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
 //! Not honoured: `faults`, `rot`, `full`. The suite's faults are aimed
 //! power cuts inside one flush, checked against rule 3 through the hook's
 //! log; a one-off fault of any op kind, a flipped bit or a full disk needs
@@ -331,8 +339,11 @@ impl Run {
             self.raw = Arc::new(self.sim.clone());
         }
         let only_process_crashes = only_process_crashes && cuts == 0;
-        let db = Db::open(self.fs.clone(), dir(), o)
-            .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
+        // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
+        let db = audit_util::open_tolerating_v1_tail(&self.sim, dir(), |p| {
+            Db::open(self.fs.clone(), dir(), audit_util::paranoid(o.clone(), p))
+        })
+        .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
         let got = db
             .scan(b"", None, usize::MAX)
             .unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", self.ctx()));
@@ -829,7 +840,11 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
             ),
         }
     }
-    eprintln!("{} seeds: {total:?}", seeds.len());
+    eprintln!(
+        "{} seeds: {total:?}, v1_tail_refusals: {}",
+        seeds.len(),
+        audit_util::v1_tail_refusals()
+    );
     if seeds.len() >= SEEDS_FOR_COUNTERS {
         for (i, n) in total.plans.iter().enumerate() {
             assert!(

@@ -67,6 +67,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gluon_storage::Options;
@@ -229,6 +230,89 @@ pub fn open_ops(fs: &SimFs, open: impl FnOnce(&SimFs) -> bool) -> u64 {
     let before = probe.mutating_ops();
     let _ok = open(&probe);
     probe.mutating_ops() - before
+}
+
+// ---------------------------------------------------------------------------
+// WAL v1 tail refusals (slice 031, ruling 1)
+
+/// Paranoid opens refused with a WAL v1 tail refusal that
+/// [`open_tolerating_v1_tail`] accepted, in this test binary (one suite).
+pub static V1_TAIL_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// How many v1 tail refusals this test binary has accepted so far.
+pub fn v1_tail_refusals() -> u64 {
+    V1_TAIL_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// The segment a paranoid open's refusal of a damaged WAL tail names
+/// ("WAL segment N: a damaged record before a valid one chained to it"),
+/// or `None` for any other error.
+pub fn v1_tail_segment(e: &gluon_storage::Error) -> Option<u64> {
+    let gluon_storage::Error::Corruption(m) = e else {
+        return None;
+    };
+    let rest = m.strip_prefix("WAL segment ")?;
+    let (n, why) = rest.split_once(':')?;
+    if !why
+        .trim_start()
+        .starts_with("a damaged record before a valid one chained to it")
+    {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// Slice 031 (maintainer ruling 1): whether `e`, from a paranoid open of
+/// the store in `dir` on the crash image `fs`, is a WAL v1 tail refusal the
+/// harness accepts: the refusal of a damaged tail in segment N, where every
+/// byte the crash image changed in that segment, compared with what was
+/// written, lies at or past the segment's synced length then
+/// (`SimFs::crash_tail_only`). WAL v1 cannot tell such a tail from damage
+/// (the seven seeds in `durability_g14_torn.rs`); the v2 synced-length
+/// watermark will.
+pub fn is_v1_tail_refusal(fs: &SimFs, dir: &Path, e: &gluon_storage::Error) -> bool {
+    let Some(n) = v1_tail_segment(e) else {
+        return false;
+    };
+    fs.crash_tail_only(&dir.join("wal").join(format!("{n:016x}.log")))
+}
+
+/// Slice 031 (ruling 1): opens a store with `open(true)` (`paranoid_checks`
+/// on). If that open refuses with a WAL v1 tail refusal the harness accepts
+/// ([`is_v1_tail_refusal`]), it is counted ([`V1_TAIL_REFUSALS`]) and the
+/// same image is opened again with `open(false)` (`paranoid_checks` off),
+/// whose result is returned. The caller judges it as it judges any open:
+/// with no fault, no cut and room on the disk, an error is a failure (a
+/// `Corruption` is returned naming both opens); an error its fault, cut or
+/// full disk explains (`NoSpace` on a full disk, say) is handled as such,
+/// and the retry meets the same rule. What the open recovered is checked
+/// against the caller's model as always, so it must hold every synced,
+/// acknowledged write. Anything else is returned as it is. `fs` is the
+/// `SimFs` under the open.
+pub fn open_tolerating_v1_tail<T>(
+    fs: &SimFs,
+    dir: &Path,
+    mut open: impl FnMut(bool) -> gluon_storage::Result<T>,
+) -> gluon_storage::Result<T> {
+    match open(true) {
+        Err(e) if !fs.is_powered_off() && is_v1_tail_refusal(fs, dir, &e) => {
+            V1_TAIL_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            open(false).map_err(|e2| match e2 {
+                gluon_storage::Error::Corruption(m) => gluon_storage::Error::Corruption(format!(
+                    "a WAL v1 tail refusal ({e}) was accepted, but the open with \
+                         paranoid_checks off then failed: {m}"
+                )),
+                e2 => e2,
+            })
+        }
+        r => r,
+    }
+}
+
+/// [`Options`] with `paranoid_checks` set to `paranoid`.
+pub fn paranoid(mut o: Options, paranoid: bool) -> Options {
+    o.paranoid_checks = paranoid;
+    o
 }
 
 /// A crash of `fs` drawn from `rng`: a power loss, a process crash, or a

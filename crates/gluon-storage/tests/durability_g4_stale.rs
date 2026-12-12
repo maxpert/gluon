@@ -13,9 +13,13 @@
 //!   checksum and body, but another segment's link chain. The link rejects
 //!   it: recovery stops there, and the record's value is never replayed.
 //!   With `paranoid_checks` off the open recovers exactly the synced
-//!   prefix; with it on the open may also refuse with `Corruption` (the
-//!   copied record and the intact record after it look like damage under
-//!   the WAL v1 framing; see the slice report), but never replays it.
+//!   prefix; with it on the open may also refuse, but only with a WAL v1
+//!   tail refusal (maintainer ruling 1, `audit_util::is_v1_tail_refusal`:
+//!   every byte the crash changed in the segment lies at or past its synced
+//!   length; the copied record and the intact record after it look like
+//!   damage under the WAL v1 framing), and then the same image opens with
+//!   `paranoid_checks` off to exactly the synced prefix. It never replays
+//!   the copied record.
 //! - **Manifest.** A manifest tail whose dropped region holds a frame from
 //!   an older manifest, at the same offset: its checks are seeded with the
 //!   other manifest's nonce, so the nonce rejects it, and the recovered
@@ -35,11 +39,11 @@ mod audit_util;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use audit_util::wal_records;
+use audit_util::{is_v1_tail_refusal, wal_records};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::manifest;
-use gluon_storage::{Db, Error, Options, WriteBatch};
+use gluon_storage::{Db, Options, WriteBatch};
 
 const DIR: &str = "/db";
 /// Power-loss seeds tried for a matching image.
@@ -158,7 +162,19 @@ fn wal_shape(paranoid: bool) -> (usize, usize) {
         }
         checked += 1;
         let ctx = format!("paranoid {paranoid}, seed {s}");
-        match open(&img, paranoid) {
+        let r = match open(&img, paranoid) {
+            Err(e) if paranoid && is_v1_tail_refusal(&img, Path::new(DIR), &e) => {
+                // Ruling 1: a v1 tail refusal; the image must open with
+                // paranoid_checks off.
+                refused += 1;
+                eprintln!("{ctx}: paranoid open refused (a v1 tail refusal): {e}");
+                Ok(open(&img, false).unwrap_or_else(|e2| {
+                    panic!("{ctx}: after a v1 tail refusal, the open with paranoid_checks off failed: {e2:?}")
+                }))
+            }
+            r => r,
+        };
+        match r {
             Ok(db) => {
                 let got = db.scan(b"", None, usize::MAX).expect("scan");
                 for (k, v) in &got {
@@ -173,11 +189,7 @@ fn wal_shape(paranoid: bool) -> (usize, usize) {
                     .collect();
                 assert_eq!(got, want, "{ctx}: not exactly the synced prefix");
             }
-            Err(Error::Corruption(e)) if paranoid => {
-                refused += 1;
-                eprintln!("{ctx}: paranoid open refused: {e}");
-            }
-            Err(e) => panic!("{ctx}: open failed: {e:?}"),
+            Err(e) => panic!("{ctx}: open failed (not a v1 tail refusal): {e:?}"),
         }
         if checked == WANT {
             break;
@@ -197,8 +209,10 @@ fn g4_wal_link_rejects_a_record_from_a_deleted_segment() {
     );
 }
 
-/// The same with `paranoid_checks` on: the open recovers the synced prefix
-/// or refuses with `Corruption`; it never replays the copied record.
+/// The same with `paranoid_checks` on: the open recovers the synced prefix,
+/// or refuses only with a WAL v1 tail refusal (ruling 1) after which the
+/// image opens with `paranoid_checks` off to the synced prefix; it never
+/// replays the copied record.
 #[test]
 fn g4_wal_paranoid_never_replays_a_record_from_a_deleted_segment() {
     let (checked, refused) = wal_shape(true);

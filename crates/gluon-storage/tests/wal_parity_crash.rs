@@ -28,6 +28,14 @@
 //! - `evict`: applied to process images, but inert here: no sync fails in
 //!   this suite, so nothing is lost to evict.
 //!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
 //! Not honoured: `faults`, `rot`, `full`. This suite's oracle is exact for
 //! process crashes (every acknowledged write, or that plus the cut write);
 //! a one-off fault, a flipped bit or a full disk changes what is owed, and
@@ -385,7 +393,11 @@ fn cycles(seed: u64) -> u64 {
         } else {
             ctx
         };
-        db = open_on(&img, opts.clone()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+        // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
+        db = audit_util::open_tolerating_v1_tail(&img, Path::new(DIR), |p| {
+            open_on(&img, audit_util::paranoid(opts.clone(), p))
+        })
+        .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
         fs = img;
         let got = contents(&db, &u, &ctx);
         let hi = states.len() - 1;
@@ -433,8 +445,9 @@ fn unsynced_acknowledged_writes_survive_process_crashes() {
     let total: u64 = checked.iter().sum();
     eprintln!(
         "unsynced_acknowledged_writes_survive_process_crashes: {} seeds, {total} process \
-         crashes after unsynced acknowledged writes",
-        checked.len()
+         crashes after unsynced acknowledged writes, v1_tail_refusals: {}",
+        checked.len(),
+        audit_util::v1_tail_refusals()
     );
     if checked.len() >= 8 {
         assert!(

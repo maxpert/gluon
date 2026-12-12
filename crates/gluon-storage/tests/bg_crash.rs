@@ -58,6 +58,14 @@
 //!   sync failure, may evict what the failed sync lost (G7). The model owes
 //!   only sync-acknowledged writes here already, so it is unchanged.
 //!
+//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
+//! damaged WAL tail is accepted only as a WAL v1 tail refusal
+//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
+//! changed in that segment lies at or past its synced length, and the same
+//! image then opens with `paranoid_checks` off and is checked against the
+//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
+//! watermark removes the need (format track).
+//!
 //! Not honoured: `faults`, `rot`, `full`. This suite injects its faults at
 //! precise background steps through hooks, and its oracle models only a
 //! sync failure (every sync fails from a point on); a one-off fault of any
@@ -1047,8 +1055,12 @@ impl Run {
         }
         self.sim = img;
         self.fs = HookFs::over(&self.sim);
-        let db = open(self.fs.clone(), self.opts())
-            .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
+        // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
+        let o = self.opts();
+        let db = audit_util::open_tolerating_v1_tail(&self.sim, Path::new(DIR), |p| {
+            open(self.fs.clone(), audit_util::paranoid(o.clone(), p))
+        })
+        .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
         self.db = Some(db);
         self.sync_failing = false;
         let k = self.verify_recovered();
@@ -1169,8 +1181,9 @@ fn background_crash_cycles_recover_a_valid_prefix() {
         c.add(s);
     }
     eprintln!(
-        "background_crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}",
-        per_seed.len()
+        "background_crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}, v1_tail_refusals: {}",
+        per_seed.len(),
+        audit_util::v1_tail_refusals()
     );
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;

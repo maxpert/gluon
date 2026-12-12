@@ -1702,6 +1702,27 @@ mod tests {
         assert!(!damaged, "no record of the crafted segment verifies");
     }
 
+    /// Slice 031 (ruling 4), red: `segment_holds_record` has the same bound.
+    /// Over the crafted 64 MiB segment (its header valid, so candidates need
+    /// a seq of at least its `first_seq`, which they all have), the bytes it
+    /// checksums are at most twice the segment's length; no record in it
+    /// verifies, so it holds none.
+    #[test]
+    fn segment_holds_record_checksums_at_most_twice_the_segment() {
+        let len = usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap();
+        let (seg, _) = crafted_segment(len);
+        let bound = 2 * len as u64;
+        scan_meter::reset(bound);
+        let holds = segment_holds_record(&seg, 1);
+        let hashed = scan_meter::bytes();
+        scan_meter::reset(u64::MAX);
+        assert!(
+            hashed <= bound,
+            "checksummed {hashed} B of a {len} B segment"
+        );
+        assert!(!holds, "no record of the crafted segment verifies");
+    }
+
     /// The meter itself: it counts what `record_checksum` hashes, and one
     /// candidate of the crafted segment costs about the whole segment.
     #[test]
