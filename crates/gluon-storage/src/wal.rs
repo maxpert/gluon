@@ -58,11 +58,20 @@
 //! Slice 030 reports, without changing what is recovered, damage that the
 //! log itself proves was done to synced bytes, so that the engine can
 //! refuse it or keep the evidence: a tail whose first bad record a valid
-//! record chained to it follows, the bad one not torn by a crash
+//! record follows, the bad bytes not torn by a crash
 //! ([`ChainEnd::damaged`]); and a segment newer than the tail whose header
-//! is bad although a record follows it ([`Chain::damaged`]). Damage to the
-//! last record of a segment is not told from a torn tail: that needs the
-//! synced-length watermark of WAL v2.
+//! is bad although it holds a record ([`Chain::damaged`]).
+//!
+//! Known limits, left to the synced-length watermark of WAL v2, both of
+//! which recover the prefix as a torn tail would, never more:
+//!
+//! - damage to the last record of a segment is not told from a torn tail;
+//! - a crash drops whole sectors of an unsynced write, which read as zeros,
+//!   so bad bytes that hold an all-zero, sector-aligned piece read as torn,
+//!   even when the zeros are a record's own (a value of 512 aligned zero
+//!   bytes) and the damage is elsewhere in it. Nothing in the v1 framing
+//!   tells the two apart, and a tear after unsynced writes must keep
+//!   opening.
 //!
 //! A record is good only if, besides its checksum and link, its version,
 //! kind and flags are as above, its body is a well-formed batch of at least
@@ -601,28 +610,25 @@ const TEAR_SECTOR: usize = 512;
 /// record (`end`), holds proof that the bad record was damaged after it was
 /// written, rather than torn by a crash before it was synced.
 ///
-/// The proof is a valid record after the bad record D (the log went on past
-/// it), with D's extent known, so that D can be checked for a tear (below):
-///
-/// - a valid record V whose link chains to D: its link is the one that
-///   follows D's link, which is either D's stored link (the 8 bytes before
-///   V, when D's stored length ends exactly at V) or the link D's stored
-///   checksum gives. One flipped bit leaves at least one of the two
-///   intact, so V proves D was written whole and V after it; a torn write
-///   never forges such a V (a valid checksum and a 64-bit link), and a
-///   stray copy of a record elsewhere in the log fails the link. D is then
-///   `[d, V)`;
-/// - or D's own framing is intact (its stored link, where its stored length
-///   ends it, is the link its stored checksum gives) and any valid record
-///   follows that end: D is then `[d, end)`. This covers a damaged D whose
-///   successor was itself torn by a crash while a later record survived.
+/// The proof is a valid record V somewhere after the bad record D (its
+/// checksum, fields and body verify, and its seq is above the last good
+/// record's): the log went on past D. V's checksum and seq filter keep a
+/// torn write from forging it, and segments are never reused, so V was
+/// written to this segment after D. V need not chain to D (review round 1):
+/// the damage may span D's end and the records after it.
 ///
 /// Unsynced records persist out of order, though (review 01, D-B2): V may
-/// have reached the disk while part of D did not. A crash drops whole
-/// sectors of a write, and a dropped sector reads as zeros, so D is then
-/// torn, not damaged, if any sector-aligned piece of it, `[d, p)` cut at
-/// [`TEAR_SECTOR`] boundaries, is all zeros. Only a bad D with no such
-/// piece is proof of damage.
+/// have reached the disk while part of what lies before it did not. A
+/// crash drops whole sectors of a write, and a dropped sector reads as
+/// zeros, so D is torn, not damaged, if any sector-aligned piece of the
+/// bytes from D to V, cut at [`TEAR_SECTOR`] boundaries, is all zeros. Only
+/// D's own bytes are checked when they are known: when V chains to D (its
+/// link follows D's stored checksum, or D's stored link when D's stored
+/// length ends at V), D is `[d, V)`; when D's own framing is intact (its
+/// stored link, where its stored length ends it, is the link its stored
+/// checksum gives) and V lies past that end, D is `[d, end)`, so that a
+/// crash tearing the record after a damaged D does not hide the damage.
+/// Otherwise the whole span `[d, V)` is checked.
 ///
 /// Known limits, both towards "torn" (the pre-030 behaviour) and left to
 /// the synced-length watermark of WAL v2: a damaged D that holds an
@@ -631,8 +637,10 @@ const TEAR_SECTOR: usize = 512;
 /// as a torn tail. Real devices may also tear inside a sector or expose
 /// stale bytes (G4, G14, slice 031), which would read as damage here.
 ///
-/// Linear in the bytes after D, plus one checksum per offset whose record
-/// header has the right version, kind, flags and a later seq.
+/// Cost: one pass over the bytes after D, plus a checksum of the claimed
+/// body at each offset whose record header has the right version, kind,
+/// flags and a seq above the last good one. Crafted bytes can make that
+/// quadratic in the segment's length (slice 031).
 fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
     let d = end.at;
     let Some(head) = seg.get(d..).and_then(|b| b.get(..RECORD_HEADER_LEN)) else {
@@ -657,39 +665,47 @@ fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
         .is_some_and(|e| e <= seg.len())
     {
         if let Some(chained) = chained_record_at(seg, p, end.next_seq, via_checksum, by_len) {
-            if chained {
-                // V is D's successor, so D is exactly `[d, p)`.
-                return !has_zero_piece(seg, d, p);
-            }
-            if let Some(e) = framed
-                && p >= e
-            {
-                // A valid record after a D whose framing is intact (the
-                // record between them torn, say): D is exactly `[d, e)`.
-                return !has_zero_piece(seg, d, e);
-            }
+            let to = match framed {
+                _ if chained => p,
+                Some(e) if p >= e => e,
+                _ => p,
+            };
+            return !has_zero_piece(seg, d, to);
         }
         p += 1;
     }
     false
 }
 
-/// The record at `p`, if it is a valid record with a seq above `after`:
-/// whether its link chains to the record before it as
-/// [`damaged_not_torn`] describes. `None` if it is no valid record.
+/// The record at `p`, if it is a valid record (see [`valid_record_at`])
+/// with a seq of at least `min_seq`: whether its link chains to the record
+/// before it as [`damaged_not_torn`] describes. `None` if it is no valid
+/// record.
 fn chained_record_at(
     seg: &[u8],
     p: usize,
-    after: Seq,
+    min_seq: Seq,
     via_checksum: u64,
     by_len: Option<usize>,
 ) -> Option<bool> {
+    let (checksum, body_end) = valid_record_at(seg, p, min_seq)?;
+    let link = get_u64(seg, body_end);
+    let via_stored = by_len == Some(p) && link == next_link(checksum, get_u64(seg, p - LINK_LEN));
+    Some(link == next_link(checksum, via_checksum) || via_stored)
+}
+
+/// The record at `p`, if its version, kind, flags, seq (at least
+/// `min_seq`, and its last op at most [`MAX_SEQ`]), checksum and body
+/// verify, whatever its link: its checksum and where its body ends. The
+/// header fields and seq are checked before the checksum, so most offsets
+/// cost no hashing.
+fn valid_record_at(seg: &[u8], p: usize, min_seq: Seq) -> Option<(u64, usize)> {
     let h = seg.get(p..p.checked_add(RECORD_HEADER_LEN)?)?;
     if h[4] != RECORD_VERSION || h[5] != KIND_BATCH || get_u16(h, 6) != 0 {
         return None;
     }
     let seq = get_u64(h, 0x08);
-    if seq <= after || seq > MAX_SEQ {
+    if seq < min_seq.max(1) || seq > MAX_SEQ {
         return None;
     }
     let body_start = p + RECORD_HEADER_LEN;
@@ -703,12 +719,13 @@ fn chained_record_at(
     if record_checksum(&h[..RECORD_CHECKED], body) != checksum {
         return None;
     }
-    if !matches!(validate_body(body), Ok(n) if n > 0) {
-        return None;
+    match validate_body(body) {
+        Ok(n) if n > 0 => {
+            last_seq(seq, n)?;
+            Some((checksum, body_end))
+        }
+        _ => None,
     }
-    let link = get_u64(seg, body_end);
-    let via_stored = by_len == Some(p) && link == next_link(checksum, get_u64(seg, p - LINK_LEN));
-    Some(link == next_link(checksum, via_checksum) || via_stored)
 }
 
 /// Whether some piece of `seg[d..p)`, cut at [`TEAR_SECTOR`] boundaries of
@@ -726,47 +743,52 @@ fn has_zero_piece(seg: &[u8], d: usize, p: usize) -> bool {
 }
 
 /// Slice 030 (ruling 7 and F2): whether the segment `seg` (a whole file,
-/// read from segment `number`) holds a record: with a valid header, a valid
-/// first record; with an invalid one, a record at the first record's
-/// offset whose checksum, fields, body and link verify, the link seeded by
-/// the header's stored checksum or by the checksum its bytes give (one
-/// flipped bit leaves one of the two right).
+/// read from segment `number`) holds a record: a valid record (see
+/// [`valid_record_at`]) at any offset after the header, with a seq of at
+/// least the header's `first_seq` if the header is valid. Its link is not
+/// checked, and the first record need not be the one (review round 1): the
+/// damage that broke the header may reach into the records after it.
 ///
-/// A segment's header is synced before any record is appended to it, so a
-/// crash leaves at most a header and never a record behind a bad one: a
-/// record there proves the header was damaged after it was synced.
+/// A segment's header is synced before any record is appended to it, and
+/// segments are never reused, so a crash leaves at most a header and never
+/// a record behind a bad one: a record there proves the header was damaged
+/// after it was synced. Likewise a first open that never completed wrote no
+/// record (F2). The scan costs what [`damaged_not_torn`]'s does.
 fn segment_holds_record(seg: &[u8], number: u64) -> bool {
-    if let Some(header) = decode_header(seg, number) {
-        return parse_record(seg, HEADER_LEN, header.checksum, header.first_seq).is_ok();
+    let min_seq = decode_header(seg, number).map_or(1, |h| h.first_seq);
+    let mut p = HEADER_LEN;
+    while p
+        .checked_add(RECORD_HEADER_LEN + LINK_LEN)
+        .is_some_and(|e| e <= seg.len())
+    {
+        if valid_record_at(seg, p, min_seq).is_some() {
+            return true;
+        }
+        p += 1;
     }
-    let Some(h) = seg.get(..HEADER_LEN) else {
-        return false;
-    };
-    let seeds = [
-        get_u64(h, HEADER_CHECKED),
-        xxh3(&h[..HEADER_CHECKED], SEED_WAL),
-    ];
-    seeds.iter().any(|&seed| {
-        let Some(rh) = seg.get(HEADER_LEN..HEADER_LEN + RECORD_HEADER_LEN) else {
-            return false;
-        };
-        let seq = get_u64(rh, 0x08);
-        // The seq the record claims stands in for the header's `first_seq`:
-        // `parse_record` checks everything else.
-        seq != 0 && parse_record(seg, HEADER_LEN, seed, seq).is_ok()
-    })
+    false
 }
 
 /// Slice 030 (F2, ruling 1): whether WAL segment `n` of the store in `dir`
 /// holds at least one record (see [`segment_holds_record`]). Reads the
-/// whole file; a read error is returned.
-pub fn holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
+/// whole file, and tells `held` the bytes it holds while it does (then 0),
+/// so that the caller can charge them as it charges the replay's segment
+/// (review round 1); a read error is returned.
+pub fn holds_record(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    n: u64,
+    held: &mut dyn FnMut(u64),
+) -> Result<bool> {
     let f = fs.open(&segment_path(dir, n))?;
-    if f.len() <= HEADER_LEN as u64 {
+    let len = f.len();
+    if len <= HEADER_LEN as u64 {
         return Ok(false);
     }
-    let bytes = read_whole(&*f)?;
-    Ok(segment_holds_record(&bytes, n))
+    held(len);
+    let r = read_whole(&*f).map(|bytes| segment_holds_record(&bytes, n));
+    held(0);
+    r
 }
 
 /// Reads segment `n`'s header: `None` if the file is shorter than a
@@ -858,12 +880,29 @@ pub struct ChainEnd {
 /// manifest's `log_number`) onwards, reading headers only. See
 /// [`recover`].
 pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
-    find_chain_inner(fs, dir, floor, false)
+    find_chain_inner(fs, dir, floor, false, &mut |_| {})
+}
+
+/// [`find_chain`], telling `held` the bytes it holds while it reads a
+/// segment with a bad header whole (see [`holds_record`]).
+pub fn find_chain_charged(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    floor: u64,
+    held: &mut dyn FnMut(u64),
+) -> Result<Chain> {
+    find_chain_inner(fs, dir, floor, false, held)
 }
 
 /// [`find_chain`]; with `whole`, each segment read is read whole and its
 /// bytes kept, so that [`recover`] opens each file once.
-fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Result<Chain> {
+fn find_chain_inner(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    floor: u64,
+    whole: bool,
+    held: &mut dyn FnMut(u64),
+) -> Result<Chain> {
     let mut numbers: Vec<u64> = fs
         .list(&wal_dir(dir))?
         .iter()
@@ -888,7 +927,7 @@ fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Re
                 "WAL floor segment {n} has a bad header"
             )));
         }
-        if holds_record(fs, dir, n)? {
+        if holds_record(fs, dir, n, held)? {
             damaged.push(n);
         }
     }
@@ -1108,7 +1147,7 @@ impl Chain {
 /// bad record in the tail ends the log there. The engine streams instead
 /// ([`find_chain`], [`Chain::replay`]); this is their composition.
 pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
-    let mut chain = find_chain_inner(fs, dir, floor, true)?;
+    let mut chain = find_chain_inner(fs, dir, floor, true, &mut |_| {})?;
     let mut records = Vec::new();
     let end = chain.replay(|ev| {
         if let ReplayEvent::Record(seq, body) = ev {

@@ -1120,6 +1120,29 @@ impl<'a> LostDir<'a> {
     }
 }
 
+/// `EBADF` on Linux and Apple platforms, which `io::ErrorKind` does not
+/// name.
+const EBADF: i32 = 9;
+
+/// Whether an error from syncing an ancestor directory above the store
+/// directory is ignored (slice 030, F7, review round 1), as PostgreSQL's
+/// `fsync_fname_ext` ignores them for a directory: `EACCES` or `EISDIR`
+/// opening it (a parent the process may write and search but not read, as
+/// mode 0300), and `EBADF` or `EINVAL` syncing it (a file system that does
+/// not sync directories). Any other error fails open.
+///
+/// Open cannot tell which ancestors it created itself without reading the
+/// file system before the store lock (slice 026), so the rule covers every
+/// ancestor. An ancestor created inside a parent that cannot be opened or
+/// synced cannot be made durable by any means, so failing open would only
+/// make the store unusable.
+fn ancestor_sync_ignorable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory | io::ErrorKind::InvalidInput
+    ) || e.raw_os_error() == Some(EBADF)
+}
+
 /// The directory holding `dir`'s entry.
 fn parent_dir(dir: &Path) -> PathBuf {
     match dir.parent() {
@@ -1411,13 +1434,22 @@ impl Db {
         //    ancestor's parent is synced, not only those of the ancestors
         //    that were missing: telling which were missing would read the
         //    file system before the lock (slice 026), and syncing a
-        //    directory with nothing pending is cheap.
+        //    directory with nothing pending is cheap. Every ancestor is
+        //    synced at every open, so that a store whose first open died
+        //    before its syncs is covered by the next open in the same boot.
+        //    An ancestor's sync may fail where it cannot help (review round
+        //    1): see `ancestor_sync_ignorable`. `dir` and `dir/wal` fail on
+        //    every error.
         fs.create_dir_all(&dir)?;
         fs.create_dir_all(&wal_dir)?;
         let mut at = dir.clone();
         loop {
             let up = parent_dir(&at);
-            fs.sync_dir(&up)?;
+            match fs.sync_dir(&up) {
+                Ok(()) => {}
+                Err(e) if ancestor_sync_ignorable(&e) => {}
+                Err(e) => return Err(e.into()),
+            }
             if up == at || parent_dir(&up) == up {
                 break;
             }
@@ -1472,9 +1504,15 @@ impl Db {
             // after a `CURRENT` existed, so its absence is damage, not a new
             // store. A first open that never completed leaves at most a
             // segment header.
+            //    Each segment read counts against the memtables share, as
+            //    the replay's do (`Held`).
+            let mut held = Held {
+                ledger: Arc::clone(&ledger),
+                bytes: 0,
+            };
             for name in &wal_names {
                 if let Some(n) = parse_log_name(name)
-                    && wal::holds_record(&fs, &dir, n)?
+                    && wal::holds_record(&fs, &dir, n, &mut |b| held.set(b))?
                 {
                     return Err(Error::corruption(format!(
                         "{}: no CURRENT, but WAL segment {name} holds records",
@@ -1547,7 +1585,15 @@ impl Db {
         //    above every number recorded, referenced or present (slice 004
         //    ruling on decision 5), before the replay, which may flush.
         let floor = state.log_number;
-        let mut chain = wal::find_chain(&fs, &dir, floor)?;
+        //    A segment with a bad header is read whole to look for records
+        //    (ruling 7); its bytes count as the replay's do (`Held`).
+        let mut chain = {
+            let mut held = Held {
+                ledger: Arc::clone(&ledger),
+                bytes: 0,
+            };
+            wal::find_chain_charged(&fs, &dir, floor, &mut |b| held.set(b))?
+        };
         if chain.tail().is_none() && floor > 0 {
             return Err(Error::corruption(format!(
                 "WAL floor segment {floor} is missing"
