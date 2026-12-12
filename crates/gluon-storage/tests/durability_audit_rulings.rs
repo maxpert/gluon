@@ -351,3 +351,408 @@ fn ruling4_sync_wal_after_a_background_poison_syncs_then_returns_poisoned() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Slice 030 review, round 1: regression tests for the accepted findings.
+// ---------------------------------------------------------------------------
+
+/// A tail of `n` sync-acked records, key `k{i}` and value `value(i)`, after
+/// a power loss with `seed`.
+fn acked_tail_with(n: usize, seed: u64, value: impl Fn(usize) -> Vec<u8>) -> (SimFs, PathBuf) {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    for i in 0..n {
+        let mut b = WriteBatch::new();
+        b.put(format!("k{i}").as_bytes(), &value(i));
+        db.write(&b, true).unwrap();
+    }
+    drop(db);
+    let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+    let logs: Vec<String> = names(&img, &wal_dir())
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .collect();
+    assert_eq!(logs.len(), 1, "fixture: one segment, {logs:?}");
+    (img, wal_dir().join(&logs[0]))
+}
+
+/// How many of `k0..k{n}` `fs` serves after a paranoid open, or the error.
+fn paranoid_open(fs: &SimFs, n: usize) -> Result<usize, Error> {
+    let db = open(fs, true)?;
+    Ok((0..n)
+        .filter(|i| db.get(format!("k{i}").as_bytes()).unwrap().is_some())
+        .count())
+}
+
+/// Review finding 1 (repro 1): damage across the end of record 2 (its
+/// link) and the start of record 3 (its header) leaves no record chained
+/// to record 2, but records 4 onwards are valid: proof of damage.
+#[test]
+fn review1_damage_across_two_records_is_corruption() {
+    let (fs, seg) = acked_tail_with(8, 7, |i| format!("v{i}-").repeat(4).into_bytes());
+    let mut b = fs.read_all(&seg).unwrap();
+    let recs = wal_records(&b);
+    assert_eq!(recs.len(), 8, "fixture: 8 records");
+    let hi2 = recs[2].1;
+    for x in &mut b[hi2 - 4..hi2 + 8] {
+        *x ^= 0x5a;
+    }
+    rewrite(&fs, &seg, &b);
+    let r = paranoid_open(&fs, 8);
+    assert!(
+        matches!(r, Err(Error::Corruption(_))),
+        "valid records after the damage: {r:?} keys served"
+    );
+}
+
+/// Review finding 1 (repro 2): a 512-byte run of random bytes in the
+/// middle of a 60-record tail is damage: valid records follow it.
+#[test]
+fn review1_random_sector_in_the_middle_of_the_tail_is_corruption() {
+    let (fs, seg) = acked_tail_with(60, 7, |i| format!("v{i}-").repeat(4).into_bytes());
+    let mut b = fs.read_all(&seg).unwrap();
+    assert!(b.len() > 2048, "fixture: a long tail, {} bytes", b.len());
+    let mut rng = SimRng::new(99);
+    for chunk in b[1024..1536].chunks_mut(8) {
+        let r = rng.next_u64().to_le_bytes();
+        let n = chunk.len();
+        chunk.copy_from_slice(&r[..n]);
+    }
+    rewrite(&fs, &seg, &b);
+    let r = paranoid_open(&fs, 60);
+    assert!(
+        matches!(r, Err(Error::Corruption(_))),
+        "valid records after the random sector: {r:?} keys served"
+    );
+}
+
+/// The newest segment, holding `k1..k{n}`, of a store whose older segment
+/// holds `k0`, after a power loss with seed 5.
+fn newest_of_two(n: usize) -> (SimFs, PathBuf) {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    sync_put(&db, "k0", "v0");
+    db.close().unwrap();
+    let db = open(&fs, true).unwrap();
+    for i in 1..=n {
+        sync_put(&db, &format!("k{i}"), &format!("v{i}"));
+    }
+    drop(db);
+    let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(5));
+    let mut logs: Vec<String> = names(&img, &wal_dir())
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .collect();
+    logs.sort();
+    assert_eq!(logs.len(), 2, "fixture: two segments, {logs:?}");
+    (img, wal_dir().join(&logs[1]))
+}
+
+/// XORs 0xa5 over the segment's header from 0x10 and its first record's
+/// first 8 bytes; returns the damaged bytes.
+fn damage_header_and_first_record(fs: &SimFs, seg: &Path) -> Vec<u8> {
+    let mut b = fs.read_all(seg).unwrap();
+    for x in &mut b[0x10..72] {
+        *x ^= 0xa5;
+    }
+    rewrite(fs, seg, &b);
+    b
+}
+
+/// Review finding 2: a bad header whose first record is damaged too still
+/// proves damage when a later record verifies: paranoid open fails and
+/// changes nothing.
+#[test]
+fn review2_bad_header_and_first_record_with_later_records_fails_open() {
+    let (fs, seg) = newest_of_two(5);
+    damage_header_and_first_record(&fs, &seg);
+    let before = tree(&fs, Path::new(DIR));
+    let r = open(&fs, true);
+    assert!(
+        matches!(r, Err(Error::Corruption(_))),
+        "a bad header with records behind it: {:?}",
+        r.as_ref().err()
+    );
+    drop(r);
+    if let Some(d) = tree_diff(&before, &tree(&fs, Path::new(DIR))) {
+        panic!("a refused open changed files: {d}");
+    }
+}
+
+/// Review finding 2, not paranoid: the segment is kept in `lost/` and
+/// reported, never deleted as garbage.
+#[test]
+fn review2_bad_header_and_first_record_is_kept_in_lost_when_not_paranoid() {
+    let (fs, seg) = newest_of_two(5);
+    let b = damage_header_and_first_record(&fs, &seg);
+    let db = open(&fs, false).unwrap_or_else(|e| panic!("non-paranoid open: {e}"));
+    assert_eq!(db.get(b"k0").unwrap().as_deref(), Some(&b"v0"[..]));
+    let kept: Vec<String> = tree(&fs, &Path::new(DIR).join("lost"))
+        .into_iter()
+        .filter(|(_, bytes)| *bytes == b)
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept.len(), 1, "the damaged segment is in lost/");
+    assert_eq!(db.recovery_report().damaged_wal, kept);
+}
+
+/// Review finding 3 (accepted limit): a damaged record whose own value
+/// holds a 512-byte aligned run of zeros reads as torn, so open recovers
+/// the prefix instead of refusing. Nothing in WAL v1's framing tells this
+/// from a crash that dropped that sector of an unsynced write; WAL v2's
+/// synced-length watermark will.
+#[test]
+#[ignore = "known limit until WAL v2: a zero run inside a damaged record reads as a tear"]
+fn review3_damage_in_a_record_with_a_zero_run_is_corruption() {
+    let (fs, seg) = acked_tail_with(4, 7, |_| vec![0u8; 1100]);
+    let mut b = fs.read_all(&seg).unwrap();
+    let recs = wal_records(&b);
+    b[recs[1].0 + 20] ^= 1;
+    rewrite(&fs, &seg, &b);
+    let r = paranoid_open(&fs, 4);
+    assert!(matches!(r, Err(Error::Corruption(_))), "{r:?}");
+}
+
+/// Review finding 4 (SimFs): an `InvalidInput` (EINVAL) from syncing an
+/// ancestor above the store directory is ignored, as PostgreSQL's
+/// `fsync_fname_ext` does; any other error there fails open, and the store
+/// directory's own sync fails open on every error.
+#[test]
+fn review4_ancestor_sync_einval_is_ignored_and_eio_fails() {
+    let nested = Path::new("/a/b/db");
+    let setup = || {
+        let fs = SimFs::new();
+        let db = Db::open(Arc::new(fs.clone()), nested, opts(true)).unwrap();
+        sync_put(&db, "k", "v");
+        db.close().unwrap();
+        fs
+    };
+    let fs = setup();
+    fs.fail_next(
+        SimOp::SyncDir,
+        |p| p == Path::new("/a"),
+        io::ErrorKind::InvalidInput,
+        1,
+    );
+    let db = Db::open(Arc::new(fs.clone()), nested, opts(true))
+        .unwrap_or_else(|e| panic!("EINVAL on an ancestor: {e}"));
+    assert_eq!(fs.faults_fired(), 1, "fixture: the fault fired");
+    assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    drop(db);
+
+    let fs = setup();
+    fs.fail_next(
+        SimOp::SyncDir,
+        |p| p == Path::new("/a"),
+        io::ErrorKind::Other,
+        1,
+    );
+    assert!(
+        Db::open(Arc::new(fs.clone()), nested, opts(true)).is_err(),
+        "EIO on an ancestor must fail open"
+    );
+    for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::PermissionDenied] {
+        let fs = setup();
+        fs.fail_next(SimOp::SyncDir, move |p| p == Path::new("/a/b/db"), kind, 1);
+        assert!(
+            Db::open(Arc::new(fs.clone()), nested, opts(true)).is_err(),
+            "{kind:?} on the store directory must fail open"
+        );
+    }
+}
+
+/// Review finding 4 (StdFs): a store under an ancestor the process may
+/// write and search but not read (mode 0300) reopens.
+#[cfg(unix)]
+#[test]
+fn review4_store_under_an_unreadable_ancestor_reopens() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "gluon-durability_audit_rulings-review4-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let a = base.join("a");
+    let store = a.join("b").join("db");
+    let fs: Arc<dyn Fs> = Arc::new(gluon_storage::fs::StdFs);
+    let db = Db::open(Arc::clone(&fs), &store, opts(true)).unwrap();
+    sync_put(&db, "k", "v");
+    db.close().unwrap();
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let r = Db::open(Arc::clone(&fs), &store, opts(true));
+    let got = r.map(|db| db.get(b"k").unwrap());
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+    match got {
+        Ok(v) => assert_eq!(v.as_deref(), Some(&b"v"[..])),
+        Err(e) => panic!("reopen under a mode-0300 ancestor: {e}"),
+    }
+}
+
+/// A store with one flushed table and one stray table (a flush whose
+/// manifest append failed), after a process crash, as in
+/// `durability_audit_f8.rs`.
+fn store_with_a_stray() -> (SimFs, PathBuf) {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    db.put(b"a", b"1").unwrap();
+    db.flush().unwrap();
+    db.put(b"b", b"2").unwrap();
+    let before = names(&fs, Path::new(DIR));
+    let manifest = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("MANIFEST-"))
+    };
+    fs.fail_next(SimOp::Append, manifest, io::ErrorKind::Other, 1);
+    assert!(db.flush().is_err(), "fixture: the flush fails at its edit");
+    drop(db);
+    let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
+    let stray: Vec<String> = names(&img, Path::new(DIR))
+        .into_iter()
+        .filter(|n| is_table(Path::new(n)) && !before.contains(n))
+        .collect();
+    assert_eq!(stray.len(), 1, "fixture: one stray, {stray:?}");
+    (img, Path::new(DIR).join(&stray[0]))
+}
+
+/// Review finding 5 (mutation M14): the stat of a stray is its own read.
+/// With `lost/` empty, F6 reads nothing of the stray, so a failed read
+/// can only be the stat's: open fails and moves nothing.
+#[test]
+fn review5_a_failed_stat_read_alone_fails_open_and_moves_nothing() {
+    let (fs, stray) = store_with_a_stray();
+    let s = stray.clone();
+    fs.fail_next(SimOp::Read, move |p| p == s, io::ErrorKind::Other, u64::MAX);
+    let r = open(&fs, true);
+    let fired = fs.faults_fired();
+    let failed = r.is_err();
+    drop(r);
+    fs.clear_faults();
+    assert!(
+        fired > 0 && failed,
+        "open failed {failed}, faults fired {fired}"
+    );
+    assert!(fs.exists(&stray), "the stray stays in place");
+    assert!(names(&fs, &Path::new(DIR).join("lost")).is_empty());
+}
+
+type OpLog = Vec<(&'static str, PathBuf)>;
+
+/// An `Fs` over a `SimFs` that records each mutating call and its path.
+#[derive(Debug)]
+struct OpRec {
+    inner: SimFs,
+    log: std::sync::Mutex<OpLog>,
+}
+
+impl OpRec {
+    fn push(&self, op: &'static str, p: &Path) {
+        self.log.lock().unwrap().push((op, p.to_path_buf()));
+    }
+}
+
+impl Fs for OpRec {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.push("create_dir_all", path);
+        self.inner.create_dir_all(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::WritableFile>> {
+        self.push("create", path);
+        self.inner.create(path)
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn gluon_storage::fs::ReadableFile>> {
+        self.inner.open(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.push("rename", from);
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.push("remove", path);
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.push("sync_dir", dir);
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.push("sync_file", path);
+        self.inner.sync_file(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.inner.lock(path)
+    }
+}
+
+/// Review finding 6 (mutation M13): a stray that `lost/` already holds is
+/// deleted only after `lost/` is synced (this open's moves made durable),
+/// and the store directory is synced after that delete, never between the
+/// moves and `lost/`'s sync.
+#[test]
+fn review6_duplicates_go_after_lost_is_synced_and_before_the_source_sync() {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    sync_put(&db, "a", "1");
+    db.close().unwrap();
+    let d = Path::new(DIR);
+    let lost = d.join("lost");
+    let plant = |p: &Path, bytes: &[u8]| {
+        fs.create_dir_all(p.parent().unwrap()).unwrap();
+        let mut f = fs.create(p).unwrap();
+        f.append(bytes).unwrap();
+        f.sync().unwrap();
+        fs.sync_dir(p.parent().unwrap()).unwrap();
+    };
+    let dup_bytes = vec![0x5au8; 300];
+    plant(&lost.join("00000000000000e0.gtb"), &dup_bytes);
+    fs.sync_dir(d).unwrap();
+    let moved = d.join("00000000000000f0.gtb");
+    let dup = d.join("00000000000000f1.gtb");
+    plant(&moved, &[0x33u8; 200]);
+    plant(&dup, &dup_bytes);
+
+    let rec = Arc::new(OpRec {
+        inner: fs.clone(),
+        log: std::sync::Mutex::new(Vec::new()),
+    });
+    let db = Db::open(rec.clone(), d, opts(true)).unwrap();
+    let log = rec.log.lock().unwrap().clone();
+    drop(db);
+    assert!(
+        !fs.exists(&dup) && !fs.exists(&moved),
+        "fixture: both handled"
+    );
+    let at = |op: &str, p: &Path| log.iter().position(|(o, q)| *o == op && q == p);
+    let rename = at("rename", &moved).expect("the stray is renamed into lost/");
+    let remove = at("remove", &dup).expect("the duplicate is removed");
+    let sync_lost = log
+        .iter()
+        .rposition(|(o, q)| *o == "sync_dir" && *q == lost)
+        .expect("lost/ is synced");
+    assert!(
+        rename < sync_lost && sync_lost < remove,
+        "the duplicate is removed before lost/ is synced: {log:?}"
+    );
+    assert!(
+        !log[rename..sync_lost]
+            .iter()
+            .any(|(o, q)| *o == "sync_dir" && q == d),
+        "the store directory is synced before lost/: {log:?}"
+    );
+    assert!(
+        log[remove..]
+            .iter()
+            .any(|(o, q)| *o == "sync_dir" && q == d),
+        "no sync of the store directory after the duplicate's removal: {log:?}"
+    );
+}
