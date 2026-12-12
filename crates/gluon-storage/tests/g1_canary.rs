@@ -30,7 +30,6 @@
 //! `a_run_page_is_never_parsed_as_a_key_page`), and "a passthrough that
 //! copies a group with `HAS_LARGE`" (G7).
 
-#![allow(unexpected_cfgs)]
 #![cfg(gluon_canary)]
 
 mod g1_util;

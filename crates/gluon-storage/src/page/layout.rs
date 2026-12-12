@@ -1,0 +1,257 @@
+//! Byte positions of a key page (design 04 §1.3, design 03 §1.2 and §1.3),
+//! shared by the builder and the parser so that both derive the section
+//! offsets the same way.
+
+use crate::coding::xxh3;
+use crate::key::HEAD_PAD;
+
+use super::{PAGE_SIZE, PAYLOAD_END, PageBuf};
+
+pub(super) const LAYOUT_GB2: u8 = 0x02;
+pub(super) const KIND_KEY_PAGE: u8 = 0;
+
+pub(super) const FLAG_UNIQUE_KEYS: u16 = 1 << 0;
+pub(super) const FLAG_ALL_PLAIN: u16 = 1 << 1;
+pub(super) const FLAG_CONT_PREV: u16 = 1 << 2;
+pub(super) const FLAG_CONT_NEXT: u16 = 1 << 3;
+pub(super) const FLAG_HAS_TOMBSTONE: u16 = 1 << 4;
+pub(super) const FLAG_HAS_LARGE: u16 = 1 << 5;
+pub(super) const FLAG_HAS_RUN: u16 = 1 << 6;
+pub(super) const FLAGS_KNOWN: u16 = 0x7F;
+
+/// `kinds` byte: bits 0-2 the value kind, bits 3-5 `4 − valid head bytes`,
+/// bit 6 zero, bit 7 `SAME_KEY`.
+pub(super) const KINDS_CODE: u8 = 0x07;
+pub(super) const KINDS_BIT6: u8 = 0x40;
+pub(super) const SAME_KEY: u8 = 0x80;
+
+/// Header fields.
+pub(super) const H_LAYOUT: usize = 0x00;
+pub(super) const H_KIND: usize = 0x01;
+pub(super) const H_FLAGS: usize = 0x02;
+pub(super) const H_N: usize = 0x04;
+pub(super) const H_CP_LEN: usize = 0x06;
+pub(super) const H_SEQ_W: usize = 0x08;
+pub(super) const H_ILEVEL: usize = 0x09;
+pub(super) const H_SEQ_OFF: usize = 0x0A;
+pub(super) const H_VEND_OFF: usize = 0x0C;
+pub(super) const H_KHEAP_OFF: usize = 0x0E;
+pub(super) const H_KHEAP_LEN: usize = 0x10;
+pub(super) const H_VHEAP_OFF: usize = 0x12;
+pub(super) const H_VHEAP_LEN: usize = 0x14;
+pub(super) const H_RUN_PAGES: usize = 0x16;
+pub(super) const H_SEQ_BASE: usize = 0x18;
+pub(super) const H_SEQ_MAX: usize = 0x20;
+pub(super) const H_AUX: usize = 0x28;
+pub(super) const H_REND_OFF: usize = 0x2C;
+pub(super) const H_RHASH_OFF: usize = 0x2E;
+pub(super) const H_PREFIX16: usize = 0x30;
+
+pub(super) const HINTS_OFF: usize = 0x40;
+pub(super) const GROUPS_OFF: usize = 0x80;
+pub(super) const GROUP_SIZE: usize = 128;
+/// Group-relative offsets of the tag, key-end and kinds lanes.
+pub(super) const G_TAGS: usize = 0x40;
+pub(super) const G_KEND: usize = 0x50;
+pub(super) const G_KINDS: usize = 0x70;
+
+/// Trailer fields (design 03 §1.2).
+pub(super) const T_OBJECT_ID: usize = 0xFE8;
+pub(super) const T_PAGE_NO: usize = 0xFF0;
+pub(super) const T_PAGE_TYPE: usize = 0xFF4;
+pub(super) const T_CODEC: usize = 0xFF5;
+pub(super) const T_RESERVED: usize = 0xFF6;
+pub(super) const T_CHECKSUM: usize = 0xFF8;
+
+/// Bytes of a large reference in the value heap (§1.5).
+pub(super) const LARGE_REF_LEN: usize = 16;
+
+/// Stored bytes of an unused head lane or hint: `HEAD_PAD` little-endian.
+pub(super) const HEAD_PAD_BYTES: [u8; 4] = HEAD_PAD.to_le_bytes();
+
+pub(super) fn align8(x: usize) -> usize {
+    x.div_ceil(8) * 8
+}
+
+/// Smallest allowed width (0, 1, 2, 4 or 8 bytes) that holds `span`.
+pub(super) fn seq_width(span: u64) -> usize {
+    match span {
+        0 => 0,
+        1..=0xFF => 1,
+        0x100..=0xFFFF => 2,
+        0x1_0000..=0xFFFF_FFFF => 4,
+        _ => 8,
+    }
+}
+
+/// The stored head of `rest` (design 01 §6.1) as page bytes: the first
+/// `min(4, len)` bytes, zero padded, big-endian, top bit flipped, stored
+/// little-endian.
+pub(super) fn stored_head(rest: &[u8]) -> [u8; 4] {
+    crate::key::head(rest).to_le_bytes()
+}
+
+/// The inverse of [`stored_head`]: the four head bytes as key bytes.
+pub(super) fn head_key_bytes(stored: [u8; 4]) -> [u8; 4] {
+    (u32::from_le_bytes(stored) ^ 0x8000_0000).to_be_bytes()
+}
+
+pub(super) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Bytes of `key`'s suffix in the key heap under prefix length `cp`: what
+/// follows the prefix and the (up to) 4 head bytes. `cp ≤ key.len()`.
+pub(super) fn suffix_len(key: &[u8], cp: usize) -> usize {
+    (key.len() - cp).saturating_sub(4)
+}
+
+/// Section offsets of a key page, all derived from six values, so a page
+/// has exactly one valid layout (§1.3: each section at the next multiple
+/// of 8 after the previous one, in the order seq, `vend`, `rend`, key heap,
+/// value heap, `rhash`).
+///
+/// Inputs are bounded by the callers (`n ≤ 256`, lengths ≤ 65,535,
+/// `run_pages ≤ 65,535`), so no sum overflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Sections {
+    pub seq_off: usize,
+    pub seq_end: usize,
+    pub vend_off: usize,
+    pub vend_end: usize,
+    /// 0 without a run.
+    pub rend_off: usize,
+    pub rend_end: usize,
+    pub kheap_off: usize,
+    pub kheap_end: usize,
+    pub vheap_off: usize,
+    pub vheap_end: usize,
+    /// 0 without a run.
+    pub rhash_off: usize,
+    /// End of the last section.
+    pub end: usize,
+}
+
+impl Sections {
+    pub(super) fn derive(
+        n: usize,
+        seq_w: usize,
+        has_run: bool,
+        kheap_len: usize,
+        vheap_len: usize,
+        run_pages: usize,
+    ) -> Sections {
+        let groups_end = GROUPS_OFF + GROUP_SIZE * n.div_ceil(16);
+        let (seq_off, seq_end) = if seq_w == 0 {
+            (0, groups_end)
+        } else {
+            (groups_end, groups_end + n * seq_w)
+        };
+        let vend_off = align8(seq_end);
+        let vend_end = vend_off + 2 * n;
+        let (rend_off, rend_end) = if has_run {
+            let r = align8(vend_end);
+            (r, r + 4 * n)
+        } else {
+            (0, vend_end)
+        };
+        let kheap_off = align8(rend_end);
+        let kheap_end = kheap_off + kheap_len;
+        let vheap_off = align8(kheap_end);
+        let vheap_end = vheap_off + vheap_len;
+        let (rhash_off, end) = if has_run {
+            let r = align8(vheap_end);
+            (r, r + 8 * run_pages)
+        } else {
+            (0, vheap_end)
+        };
+        Sections {
+            seq_off,
+            seq_end,
+            vend_off,
+            vend_end,
+            rend_off,
+            rend_end,
+            kheap_off,
+            kheap_end,
+            vheap_off,
+            vheap_end,
+            rhash_off,
+            end,
+        }
+    }
+
+    /// Whether the sections fit the payload (close rule 1, §1.4).
+    pub(super) fn fits(&self) -> bool {
+        self.end <= PAYLOAD_END
+    }
+
+    /// The byte ranges after the groups that hold no section: they must be
+    /// zero. Each range is `start..end` with `start ≤ end ≤ PAYLOAD_END`
+    /// when [`Sections::fits`].
+    pub(super) fn gaps(&self) -> [(usize, usize); 6] {
+        let rhash_start = if self.rhash_off == 0 {
+            self.vheap_end
+        } else {
+            self.rhash_off
+        };
+        let rend_start = if self.rend_off == 0 {
+            self.vend_end
+        } else {
+            self.rend_off
+        };
+        [
+            (self.seq_end, self.vend_off),
+            (self.vend_end, rend_start),
+            (self.rend_end, self.kheap_off),
+            (self.kheap_end, self.vheap_off),
+            (self.vheap_end, rhash_start),
+            (self.end, PAYLOAD_END),
+        ]
+    }
+}
+
+/// `u16` at `at` of a page (`at + 2 ≤ PAGE_SIZE`).
+pub(super) fn rd16(b: &PageBuf, at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+pub(super) fn rd32(b: &PageBuf, at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+pub(super) fn rd64(b: &PageBuf, at: usize) -> u64 {
+    let mut d = [0u8; 8];
+    d.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(d)
+}
+
+pub(super) fn wr16(b: &mut PageBuf, at: usize, v: u16) {
+    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+pub(super) fn wr32(b: &mut PageBuf, at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+pub(super) fn wr64(b: &mut PageBuf, at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Writes the common trailer and the object-seeded checksum
+/// (design 03 §1.2).
+pub(super) fn seal(b: &mut PageBuf, object_id: u64, page_no: u32, page_type: u8, seed: u64) {
+    wr64(b, T_OBJECT_ID, object_id);
+    wr32(b, T_PAGE_NO, page_no);
+    b[T_PAGE_TYPE] = page_type;
+    b[T_CODEC] = 0;
+    wr16(b, T_RESERVED, 0);
+    let sum = xxh3(&b[..T_CHECKSUM], seed);
+    wr64(b, T_CHECKSUM, sum);
+}
+
+pub(super) fn all_zero(b: &[u8]) -> bool {
+    b.iter().all(|&x| x == 0)
+}
+
+const _: () = assert!(PAGE_SIZE == T_CHECKSUM + 8);

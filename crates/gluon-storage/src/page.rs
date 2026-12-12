@@ -1,11 +1,5 @@
 //! `GB2` key pages with page groups (design 04 §1, slice 034).
 //!
-//! **STUB (slice 034 red tests).** Every signature below is the interface the
-//! red tests in `tests/g1_*.rs` and `gluon-lab/tests/g1_parity.rs` call. The
-//! bodies are `unimplemented!()`; the implementer replaces them. Only the
-//! canary switch (`canary`, compiled under `--cfg gluon_canary`) has a body,
-//! because it is test plumbing, not format code.
-//!
 //! A **group** is one key page (a `GB2` page of kind 0 with the common
 //! trailer) and the run pages after it (§1.2). Values over 65,536 bytes are
 //! extents in the **large region** after the group region (§1.5).
@@ -26,11 +20,24 @@
 //!
 //! Every rule failure is `Error::Corruption`, never a panic, and no
 //! allocation or read is sized from an unchecked field.
+//!
+//! Scalar code only (G2 adds the SIMD kernels). The builder keeps the open
+//! page's keys in one buffer and its entries as fixed-size records, so a
+//! page costs no allocation per entry once the buffers have grown.
+//!
+//! The parser and builder share one derivation of the section offsets
+//! (`layout::Sections`), so a page has exactly one valid layout.
 
-#![allow(unexpected_cfgs)]
+mod builder;
+mod layout;
+mod parse;
 
-use crate::error::Result;
-use crate::key::{Kind, Seq};
+pub use builder::GroupBuilder;
+pub use parse::{KeyPage, parse_key_page, read_large};
+
+use crate::coding::{SEED_FILE, xxh3};
+use crate::error::{Error, Result};
+use crate::key::{MAX_VALUE_LEN, Seq};
 
 /// Bytes in a page.
 pub const PAGE_SIZE: usize = 4096;
@@ -59,6 +66,8 @@ pub const PAGE_TYPE_DATA: u8 = 1;
 /// `page_type` of a large directory page (§1.5).
 pub const PAGE_TYPE_LARGE_DIR: u8 = 5;
 
+const _: () = assert!(LARGE_VALUE_MAX == MAX_VALUE_LEN);
+
 /// One page's bytes.
 pub type PageBuf = [u8; PAGE_SIZE];
 
@@ -77,6 +86,10 @@ pub enum ValueKind {
     Run = 4,
 }
 
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidArgument(msg.into())
+}
+
 /// A table's `(C, O)`: `inline_value_max` and `old_version_inline_max`
 /// (§1.1), with `O ≤ C ≤ 2,048`. The parser checks every kind against them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,8 +102,21 @@ impl Cutoffs {
     /// `InvalidArgument` when `inline_max > 2,048` or
     /// `old_inline_max > inline_max`.
     pub fn new(inline_max: usize, old_inline_max: usize) -> Result<Cutoffs> {
-        let _ = (inline_max, old_inline_max);
-        unimplemented!("slice 034: Cutoffs::new")
+        if inline_max > INLINE_LIMIT {
+            return Err(invalid(format!(
+                "inline_value_max {inline_max} is above {INLINE_LIMIT}"
+            )));
+        }
+        if old_inline_max > inline_max {
+            return Err(invalid(format!(
+                "old_version_inline_max {old_inline_max} is above inline_value_max {inline_max}"
+            )));
+        }
+        // Both are at most 2,048, so they fit a u16.
+        Ok(Cutoffs {
+            inline_max: inline_max as u16,
+            old_inline_max: old_inline_max as u16,
+        })
     }
 
     /// `C`.
@@ -106,8 +132,32 @@ impl Cutoffs {
     /// The class §1.1 gives a `Value` entry of `len` bytes; `same_key` is
     /// its `SAME_KEY` bit. `InvalidArgument` when `len > 67,108,864`.
     pub fn class(&self, len: usize, same_key: bool) -> Result<ValueKind> {
-        let _ = (len, same_key);
-        unimplemented!("slice 034: Cutoffs::class")
+        if len > LARGE_VALUE_MAX {
+            return Err(invalid(format!(
+                "a value of {len} bytes is above {LARGE_VALUE_MAX}"
+            )));
+        }
+        Ok(self.class_of(len, same_key))
+    }
+
+    /// The inline limit of an entry: `O` for an older version, else `C`.
+    fn limit(&self, same_key: bool) -> usize {
+        if same_key {
+            self.old_inline_max()
+        } else {
+            self.inline_max()
+        }
+    }
+
+    /// [`Cutoffs::class`] without the upper bound (longer is `Large`).
+    fn class_of(&self, len: usize, same_key: bool) -> ValueKind {
+        if len == 0 || (len <= RUN_VALUE_MAX && len <= self.limit(same_key)) {
+            ValueKind::Inline
+        } else if len <= RUN_VALUE_MAX {
+            ValueKind::Run
+        } else {
+            ValueKind::Large
+        }
     }
 }
 
@@ -141,12 +191,31 @@ impl BuilderConfig {
 
     /// `InvalidArgument` when any number is outside its range.
     pub fn validate(&self) -> Result<()> {
-        unimplemented!("slice 034: BuilderConfig::validate")
+        self.cutoffs()?;
+        if self.tie_min_fill > 100 {
+            return Err(invalid(format!(
+                "tie_min_fill {} is above 100",
+                self.tie_min_fill
+            )));
+        }
+        if self.small_value_max > SMALL_VALUE_LIMIT {
+            return Err(invalid(format!(
+                "small_value_max {} is above {SMALL_VALUE_LIMIT}",
+                self.small_value_max
+            )));
+        }
+        if !(1..=MAX_RUN_PAGES).contains(&self.run_cap_pages) {
+            return Err(invalid(format!(
+                "run cap {} is outside 1..={MAX_RUN_PAGES} pages",
+                self.run_cap_pages
+            )));
+        }
+        Ok(())
     }
 
     /// `(C, O)`; `InvalidArgument` as [`Cutoffs::new`].
     pub fn cutoffs(&self) -> Result<Cutoffs> {
-        unimplemented!("slice 034: BuilderConfig::cutoffs")
+        Cutoffs::new(self.inline_max, self.old_inline_max)
     }
 }
 
@@ -175,7 +244,12 @@ impl ObjectIdentity {
     /// `object_seed` = XXH3-64(`store_uuid` ‖ `origin_shard` ‖ `object_id`
     /// ‖ `nonce`, little-endian, seed = `SEED_FILE`) (design 03 §1.2).
     pub fn seed(&self) -> u64 {
-        unimplemented!("slice 034: ObjectIdentity::seed")
+        let mut b = [0u8; 36];
+        b[0..16].copy_from_slice(&self.store_uuid);
+        b[16..20].copy_from_slice(&self.origin_shard.to_le_bytes());
+        b[20..28].copy_from_slice(&self.object_id.to_le_bytes());
+        b[28..36].copy_from_slice(&self.nonce.to_le_bytes());
+        xxh3(&b, SEED_FILE)
     }
 }
 
@@ -212,36 +286,6 @@ pub struct GroupRegion {
     pub refs: Vec<GroupRef>,
 }
 
-/// The `GB2` group builder (§1.4, §1.5): scalar code.
-#[derive(Debug)]
-pub struct GroupBuilder {
-    _private: (),
-}
-
-impl GroupBuilder {
-    /// `InvalidArgument` when `config` is out of range.
-    pub fn new(config: BuilderConfig, object: ObjectIdentity) -> Result<GroupBuilder> {
-        let _ = (config, object);
-        unimplemented!("slice 034: GroupBuilder::new")
-    }
-
-    /// Appends one entry. Entries arrive in internal order (user key
-    /// ascending, seq descending). `InvalidArgument` for a key over 1,024
-    /// bytes, a value over 67,108,864 bytes, a tombstone with a value, a seq
-    /// above `MAX_SEQ`, or an entry out of internal order; a rejected `add`
-    /// leaves the builder unchanged.
-    pub fn add(&mut self, key: &[u8], seq: Seq, kind: Kind, value: &[u8]) -> Result<()> {
-        let _ = (key, seq, kind, value);
-        unimplemented!("slice 034: GroupBuilder::add")
-    }
-
-    /// Closes the last group and appends the large region.
-    /// `InvalidArgument` when no entry was added.
-    pub fn finish(self) -> Result<GroupRegion> {
-        unimplemented!("slice 034: GroupBuilder::finish")
-    }
-}
-
 /// What the parser needs from the table around a key page. G3 fills it from
 /// the footer; a frozen run fills it from its builder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +308,23 @@ pub struct LargeRef {
     pub first_page: u32,
     pub len: u32,
     pub check: u64,
+}
+
+impl LargeRef {
+    /// 64 KiB segments of the value.
+    fn segments(&self) -> u64 {
+        u64::from(self.len).div_ceil(SEGMENT_SIZE as u64)
+    }
+
+    /// Directory pages of the extent.
+    fn dir_pages(&self) -> u64 {
+        self.segments().div_ceil(DIR_ENTRIES as u64)
+    }
+
+    /// Pages of the extent: directory pages and the padded segments.
+    fn pages(&self) -> u64 {
+        self.dir_pages() + u64::from(self.len).div_ceil(PAGE_SIZE as u64)
+    }
 }
 
 /// Where an entry's value is.
@@ -291,113 +352,9 @@ pub struct PageEntry {
     pub value: ValueLoc,
 }
 
-/// A key page that passed every page-level rule of §1.8.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyPage {
-    _private: (),
-}
-
-/// Parses and verifies the key page `page` at logical page `page_no` of the
-/// table described by `ctx`: the trailer under `ctx.seed`, then every
-/// page-level rule of §1.8 ("Key page header", "Canonical form" within one
-/// page, "Kinds and columns", the group-position rules `page_no` and
-/// `page_no + run_pages < group_pages`, and each large reference's bounds).
-pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Result<KeyPage> {
-    let _ = (page, page_no, ctx);
-    unimplemented!("slice 034: parse_key_page")
-}
-
-impl KeyPage {
-    /// Logical page of this key page.
-    pub fn page_no(&self) -> u32 {
-        unimplemented!("slice 034: KeyPage::page_no")
-    }
-
-    /// The header's flags.
-    pub fn flags(&self) -> u16 {
-        unimplemented!("slice 034: KeyPage::flags")
-    }
-
-    pub fn cont_prev(&self) -> bool {
-        unimplemented!("slice 034: KeyPage::cont_prev")
-    }
-
-    pub fn cont_next(&self) -> bool {
-        unimplemented!("slice 034: KeyPage::cont_next")
-    }
-
-    /// The header's `run_pages`.
-    pub fn run_pages(&self) -> u32 {
-        unimplemented!("slice 034: KeyPage::run_pages")
-    }
-
-    /// `rend[n-1]`: the run's length (0 without a run).
-    pub fn run_len(&self) -> u32 {
-        unimplemented!("slice 034: KeyPage::run_len")
-    }
-
-    /// `ceil(vheap_off / 64)`: the front region in 64-byte lines.
-    pub fn front(&self) -> u8 {
-        unimplemented!("slice 034: KeyPage::front")
-    }
-
-    /// The entries, in page order.
-    pub fn entries(&self) -> &[PageEntry] {
-        unimplemented!("slice 034: KeyPage::entries")
-    }
-
-    /// Checks run page `j` (`j < run_pages`): XXH3-64 of its 4,096 bytes
-    /// with `SEED_FILE` equals `rhash[j]`, and for the last run page, the
-    /// bytes past the run's end are zero. `Corruption` otherwise, or when
-    /// `j ≥ run_pages`.
-    pub fn verify_run_page(&self, j: u32, run_page: &PageBuf) -> Result<()> {
-        let _ = (j, run_page);
-        unimplemented!("slice 034: KeyPage::verify_run_page")
-    }
-
-    /// Key page ordinal 0: `CONT_PREV` clear.
-    pub fn check_first(&self) -> Result<()> {
-        unimplemented!("slice 034: KeyPage::check_first")
-    }
-
-    /// The last key page: `CONT_NEXT` clear.
-    pub fn check_last(&self) -> Result<()> {
-        unimplemented!("slice 034: KeyPage::check_last")
-    }
-
-    /// `self` is the key page after `prev`: `prev`'s `CONT_NEXT` equals this
-    /// page's `CONT_PREV`, and entries stay in internal order across the
-    /// boundary.
-    pub fn check_after(&self, prev: &KeyPage) -> Result<()> {
-        let _ = prev;
-        unimplemented!("slice 034: KeyPage::check_after")
-    }
-
-    /// The key page was named by `r` (an index level 0 entry or a fence
-    /// entry): `r.page` is this page, the header's `run_pages` equals
-    /// `r.run`, `ceil(vheap_off / 64)` equals `r.front`, and the last entry
-    /// is `(r.last_key, r.last_seq)`.
-    pub fn check_ref(&self, r: &GroupRef) -> Result<()> {
-        let _ = r;
-        unimplemented!("slice 034: KeyPage::check_ref")
-    }
-}
-
-/// Reads and verifies one large extent (§1.5): `large_region[i]` is page
-/// `i` of the large region (logical page `ctx.group_pages + i`). Checks the
-/// directory pages' trailers (`page_type` 5, `page_no`, the object-seeded
-/// checksum) and their zero unused payload, `r.check` against the
-/// serialised entries, each padded segment against its entry, and the zero
-/// padding. `Corruption` on any failure, or when the extent passes
-/// `large_region`.
-pub fn read_large(r: &LargeRef, large_region: &[PageBuf], ctx: &TableContext) -> Result<Vec<u8>> {
-    let _ = (r, large_region, ctx);
-    unimplemented!("slice 034: read_large")
-}
-
 /// Planted bugs for the canary tests (design 04 §1.9), compiled only with
 /// `RUSTFLAGS='--cfg gluon_canary'`. A planted bug applies to the calling
-/// thread only. The implementer wires each one into the builder or parser.
+/// thread only.
 #[cfg(gluon_canary)]
 pub mod canary {
     use std::cell::Cell;
@@ -445,4 +402,35 @@ pub mod canary {
     pub fn planted() -> Option<Canary> {
         PLANTED.with(|p| p.get())
     }
+}
+
+/// Without `--cfg gluon_canary` nothing is ever planted, and every check
+/// below folds to `false`.
+#[cfg(not(gluon_canary))]
+mod canary {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Canary {
+        PadRunValues,
+        SkipRhash,
+        TrustRefRun,
+        OldVersionInline,
+        TieNeverGates,
+        TieAlwaysGates,
+        DropFillPayload,
+        DropFillRun,
+        DropFillCount,
+        RunCapOnMixed,
+        RunCapIgnored,
+    }
+
+    #[inline(always)]
+    pub(super) fn planted() -> Option<Canary> {
+        None
+    }
+}
+
+/// Whether the canary bug `c` is planted on this thread.
+#[inline(always)]
+fn planted(c: canary::Canary) -> bool {
+    canary::planted() == Some(c)
 }
