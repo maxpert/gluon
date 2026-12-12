@@ -24,7 +24,9 @@
 //! (`the design notes`): segment header version 2, a
 //! 32-byte record header with a u32 `synced_end` (64 for every record
 //! here, as the writer gives records appended with no sync since the
-//! segment's create) and a u32 `head_check` before the checksum. The version cases now treat 2 as the valid
+//! segment's create) and a u32 `head_check` before the checksum, both
+//! seeded with the segment header's checksum H (`SEED_WAL_HEAD ^ H` and
+//! `SEED_WAL ^ H`, the review round 1 amendment). The version cases now treat 2 as the valid
 //! version; version 1 (a v1 segment) is refused with `InvalidArgument`,
 //! which `tests/wal_v2.rs` covers, so the bad-version cases here use
 //! versions 0 and 3. Keys are at most 1,024 bytes.
@@ -188,9 +190,18 @@ fn header_checksum(seg: &[u8]) -> u64 {
 }
 
 /// One record with the given version and kind bytes (valid ones are 2 and 1),
-/// chained to `prev_link`, with `synced_end` 64 (v2). Returns the bytes and
-/// the record's link.
-fn record_raw(version: u8, kind: u8, seq: Seq, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
+/// chained to `prev_link`, with `synced_end` 64 (v2), in the segment whose
+/// header checksum is `seg_h`: `head_check` is seeded with
+/// `SEED_WAL_HEAD ^ seg_h` and the checksum with `SEED_WAL ^ seg_h` (slice
+/// 033, review round 1 amendment). Returns the bytes and the record's link.
+fn record_raw(
+    version: u8,
+    kind: u8,
+    seq: Seq,
+    body: &[u8],
+    seg_h: u64,
+    prev_link: u64,
+) -> (Vec<u8>, u64) {
     let mut r = Vec::with_capacity(FRAME as usize + body.len());
     r.extend_from_slice(&(body.len() as u32).to_le_bytes());
     r.push(version);
@@ -198,11 +209,11 @@ fn record_raw(version: u8, kind: u8, seq: Seq, body: &[u8], prev_link: u64) -> (
     r.extend_from_slice(&0u16.to_le_bytes()); // flags
     r.extend_from_slice(&seq.to_le_bytes());
     r.extend_from_slice(&(HDR as u32).to_le_bytes()); // synced_end
-    let head_check = xxh3(&r, SEED_WAL_HEAD) as u32;
+    let head_check = xxh3(&r, SEED_WAL_HEAD ^ seg_h) as u32;
     r.extend_from_slice(&head_check.to_le_bytes());
     let mut covered = r.clone();
     covered.extend_from_slice(body);
-    let checksum = xxh3(&covered, SEED_WAL);
+    let checksum = xxh3(&covered, SEED_WAL ^ seg_h);
     r.extend_from_slice(&checksum.to_le_bytes());
     r.extend_from_slice(body);
     let link = xxh3(&checksum.to_le_bytes(), prev_link);
@@ -220,10 +231,11 @@ fn segment_raw(
     vk: impl Fn(usize) -> (u8, u8),
 ) -> Vec<u8> {
     let mut seg = header_bytes(number, prev, prev_end, first_seq);
-    let mut link = header_checksum(&seg);
+    let seg_h = header_checksum(&seg);
+    let mut link = seg_h;
     for (i, (seq, body)) in recs.iter().enumerate() {
         let (v, k) = vk(i);
-        let (bytes, l) = record_raw(v, k, *seq, body, link);
+        let (bytes, l) = record_raw(v, k, *seq, body, seg_h, link);
         seg.extend_from_slice(&bytes);
         link = l;
     }
@@ -717,8 +729,9 @@ fn header_is_byte_exact() {
 #[test]
 fn golden_segment_bytes() {
     // Slice 033: the v2 layout, 32-byte record header (v1 was
-    // 0x97DB_9295_A494_27F7).
-    const GOLDEN: u64 = 0x8464_0FC0_3E72_826F;
+    // 0x97DB_9295_A494_27F7), records seeded with the header checksum
+    // (review round 1; before it, 0x8464_0FC0_3E72_826F).
+    const GOLDEN: u64 = 0x1820_23F5_CCD6_5042;
     let records: Vec<Rec> = vec![
         (100, batch(&[put(b"", b"")])),
         (101, batch(&[put(&[0xFF; 8], b"value"), del(b"k")])),
@@ -1262,10 +1275,11 @@ fn non_tail_bad_version_magic_or_kind_is_corruption() {
     let bad_header = |h: Vec<u8>, what: &str| {
         let mut m = segs.clone();
         // Records chain from the header checksum, so re-encode them too.
-        let mut link = header_checksum(&h);
+        let seg_h = header_checksum(&h);
+        let mut link = seg_h;
         let mut seg2 = h;
         for (s, b) in &groups[1] {
-            let (bytes, l) = record_raw(VERSION, 1, *s, b, link);
+            let (bytes, l) = record_raw(VERSION, 1, *s, b, seg_h, link);
             seg2.extend_from_slice(&bytes);
             link = l;
         }

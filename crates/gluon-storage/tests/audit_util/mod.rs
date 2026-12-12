@@ -798,21 +798,36 @@ fn wal_xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
 }
 
+/// The header checksum H of the WAL segment `seg` (bytes 0x38..0x40):
+/// slice 033's review round 1 amendment seeds each record's `head_check`
+/// with `WAL_HEAD_SEED ^ H` and its checksum with `WAL_SEED ^ H`.
+pub fn wal_segment_check(seg: &[u8]) -> u64 {
+    u64::from_le_bytes(seg[0x38..0x40].try_into().unwrap())
+}
+
 /// A v2 WAL record image, written from the slice 033 layout (not by the
-/// engine): kind 1, flags 0, the given seq and `synced_end` (u32), a
-/// `head_check` (the low 32 bits of XXH3-64 of bytes 0x00..0x14), a
-/// checksum over bytes 0x00..0x18 and `body`, and the link chained to
-/// `prev_link`. Returns the bytes and the link.
-pub fn wal_v2_record(seq: u64, synced_end: u64, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
+/// engine), for the segment whose header checksum is `seg_h`: kind 1,
+/// flags 0, the given seq and `synced_end` (u32), a `head_check` (the low
+/// 32 bits of XXH3-64 of bytes 0x00..0x14, seeded with
+/// `WAL_HEAD_SEED ^ seg_h`), a checksum over bytes 0x00..0x18 and `body`
+/// (seeded with `WAL_SEED ^ seg_h`), and the link chained to `prev_link`.
+/// Returns the bytes and the link.
+pub fn wal_v2_record(
+    seq: u64,
+    synced_end: u64,
+    body: &[u8],
+    seg_h: u64,
+    prev_link: u64,
+) -> (Vec<u8>, u64) {
     let mut h = (body.len() as u32).to_le_bytes().to_vec();
     h.extend_from_slice(&[2, 1, 0, 0]);
     h.extend_from_slice(&seq.to_le_bytes());
     h.extend_from_slice(&u32::try_from(synced_end).unwrap().to_le_bytes());
-    let head_check = wal_xxh3(&h, WAL_HEAD_SEED) as u32;
+    let head_check = wal_xxh3(&h, WAL_HEAD_SEED ^ seg_h) as u32;
     h.extend_from_slice(&head_check.to_le_bytes());
     let mut covered = h.clone();
     covered.extend_from_slice(body);
-    let checksum = wal_xxh3(&covered, WAL_SEED);
+    let checksum = wal_xxh3(&covered, WAL_SEED ^ seg_h);
     h.extend_from_slice(&checksum.to_le_bytes());
     h.extend_from_slice(body);
     let link = wal_xxh3(&checksum.to_le_bytes(), prev_link);
@@ -820,11 +835,16 @@ pub fn wal_v2_record(seq: u64, synced_end: u64, body: &[u8], prev_link: u64) -> 
     (h, link)
 }
 
-/// Whether the v2 record header at `at` in `seg` has a `head_check` that
-/// verifies.
+/// Whether the v2 record header at `at` in the segment `seg` (a whole
+/// segment, its header first) has a `head_check` that verifies under the
+/// segment's seed.
 pub fn wal_head_check_ok(seg: &[u8], at: usize) -> bool {
     seg.len() >= at + WAL_RECORD_HEADER_LEN
-        && wal_xxh3(&seg[at..at + WAL_HEAD_CHECK_AT], WAL_HEAD_SEED) as u32
+        && seg.len() >= WAL_HEADER_LEN
+        && wal_xxh3(
+            &seg[at..at + WAL_HEAD_CHECK_AT],
+            WAL_HEAD_SEED ^ wal_segment_check(seg),
+        ) as u32
             == u32::from_le_bytes(
                 seg[at + WAL_HEAD_CHECK_AT..at + WAL_HEAD_CHECK_AT + 4]
                     .try_into()

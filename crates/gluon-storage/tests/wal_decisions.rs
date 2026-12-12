@@ -139,18 +139,21 @@ fn next_seq(recs: &[Rec], first: Seq) -> Seq {
 /// A segment: header, then the records chained from the header checksum.
 fn segment(h: &Hdr, recs: &[Rec]) -> Vec<u8> {
     let mut seg = encode_header(h);
-    let mut link = u64::from_le_bytes(seg[56..64].try_into().unwrap());
+    // The header checksum H: the first link, and (slice 033, review round
+    // 1 amendment) the value the record seeds are XORed with.
+    let seg_h = u64::from_le_bytes(seg[56..64].try_into().unwrap());
+    let mut link = seg_h;
     for r in recs {
         let mut head = (r.body.len() as u32).to_le_bytes().to_vec();
         head.extend_from_slice(&[r.version, r.kind]);
         head.extend_from_slice(&r.flags.to_le_bytes());
         head.extend_from_slice(&r.seq.to_le_bytes());
         head.extend_from_slice(&(HDR as u32).to_le_bytes()); // synced_end
-        let head_check = xxh3(&head, SEED_WAL_HEAD) as u32;
+        let head_check = xxh3(&head, SEED_WAL_HEAD ^ seg_h) as u32;
         head.extend_from_slice(&head_check.to_le_bytes());
         let mut covered = head.clone();
         covered.extend_from_slice(&r.body);
-        let checksum = xxh3(&covered, SEED_WAL);
+        let checksum = xxh3(&covered, SEED_WAL ^ seg_h);
         head.extend_from_slice(&checksum.to_le_bytes());
         seg.extend_from_slice(&head);
         seg.extend_from_slice(&r.body);
