@@ -9,7 +9,9 @@
 //! - **Ruling 5** (`snapshots_repeat_while_compactions_run`): snapshots
 //!   are taken and dropped while compactions run. A snapshot sees every
 //!   write acknowledged before `snapshot()` was called, and reading again at
-//!   a live snapshot (`get_at`, `scan_at`) gives an identical result.
+//!   a live snapshot (`get_at`, `scan_at`) gives an identical result. The
+//!   writer waits on the snapshot threads at two points, so that each one
+//!   rereads a snapshot 50+ writes after taking it, whatever the scheduling.
 //! - **Ruling 3** (`new_snapshots_see_acked_writes_under_compaction`): only
 //!   short-lived snapshots, so most compactions see none live and drop
 //!   every shadowed version. A snapshot that reads the visible seq outside
@@ -56,9 +58,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -421,6 +423,13 @@ struct Shared {
     acked: AtomicU64,
     done: AtomicBool,
     failed: Mutex<Option<String>>,
+    /// Snapshot threads yet to take their anchor (see `snapshotter`). The
+    /// writer waits for 0 once a quarter of the schedule is acked. 0 unless
+    /// a test sets it.
+    anchors_untaken: AtomicUsize,
+    /// Snapshot threads yet to reread their anchor late. The writer waits
+    /// for 0 before its last batch. 0 unless a test sets it.
+    anchors_unread: AtomicUsize,
 }
 
 impl Shared {
@@ -435,7 +444,16 @@ impl Shared {
             acked: AtomicU64::new(0),
             done: AtomicBool::new(false),
             failed: Mutex::new(None),
+            anchors_untaken: AtomicUsize::new(0),
+            anchors_unread: AtomicUsize::new(0),
         })
+    }
+
+    /// Waits until `n` is 0 or some thread has failed.
+    fn wait_for_zero(&self, n: &AtomicUsize) {
+        while n.load(Ordering::Acquire) > 0 && self.failed.lock().unwrap().is_none() {
+            thread::yield_now();
+        }
     }
 
     fn acked(&self) -> u64 {
@@ -455,10 +473,17 @@ impl Shared {
 
     /// The writer: every batch of the schedule in order, with an explicit
     /// flush or compaction every so often on top of the ones the small
-    /// options trigger.
+    /// options trigger. Waits for `anchors_untaken` once a quarter of the
+    /// schedule is acked, and for `anchors_unread` before the last batch.
     fn write_all(&self) {
         let mut rng = SimRng::new(self.seed ^ 0xF1F1);
+        let quarter = self.sched.n / 4;
+        let final_batch = self.sched.batches.len().saturating_sub(1);
+        let mut anchors_waited = false;
         for (b, &(first, last)) in self.sched.batches.iter().enumerate() {
+            if b == final_batch {
+                self.wait_for_zero(&self.anchors_unread);
+            }
             if self.failed.lock().unwrap().is_some() {
                 break;
             }
@@ -467,6 +492,10 @@ impl Shared {
                 break;
             }
             self.acked.store(last, Ordering::Release);
+            if !anchors_waited && last >= quarter {
+                anchors_waited = true;
+                self.wait_for_zero(&self.anchors_untaken);
+            }
             if b % 97 == 96 {
                 let r = if rng.chance(1, 2) {
                     self.db.flush()
@@ -615,6 +644,8 @@ struct Held {
     full: Vec<Option<Vec<u8>>>,
     /// Acked writes when it was taken.
     taken_at: u64,
+    /// The thread's first snapshot (see `snapshotter`).
+    anchor: bool,
 }
 
 /// Reads every key at `snap`, with both `scan_at` and `get_at`, which must
@@ -676,10 +707,20 @@ fn reread(sh: &Shared, h: &Held, rng: &mut SimRng) -> Result<(), String> {
     Ok(())
 }
 
+/// A reread at least this many writes after its snapshot was taken is
+/// *late*: it reads across flushes and compactions.
+const LATE: u64 = 50;
+
 /// Snapshot thread `r`: holds up to 4 snapshots, taking, rereading and
-/// dropping them at random. Returns how many rereads happened at least 50
-/// writes after their snapshot was taken (so across flushes and
-/// compactions).
+/// dropping them at random. Returns how many rereads were late.
+///
+/// Its first snapshot is its *anchor*: it is not dropped until it has been
+/// read again in full once the writer is `LATE` writes past it. With
+/// `Shared::write_all` waiting for every anchor to be taken (a quarter of
+/// the way in) and for every anchor reread (before its last batch), each
+/// snapshot thread makes at least one late reread while the writer, and
+/// with it flushes and compactions, still runs, however the threads are
+/// scheduled.
 fn snapshotter(sh: &Shared, r: usize) -> u64 {
     let mut rng = SimRng::new(sh.seed.wrapping_mul(1000).wrapping_add(500 + r as u64));
     let who = format!("snapshot thread {r}");
@@ -687,9 +728,31 @@ fn snapshotter(sh: &Shared, r: usize) -> u64 {
     let mut floor = 0;
     let mut late_rereads = 0;
     let mut ops = 0u64;
+    let mut anchored = false;
+    let mut anchor_due = true;
     let res = (|| -> Result<(), String> {
         loop {
             let last = sh.stopped();
+            if anchor_due && let Some(h) = live.iter().find(|h| h.anchor) {
+                let now = sh.acked();
+                if now >= h.taken_at + LATE {
+                    let again = read_full(sh, &h.snap).map_err(|e| {
+                        format!(
+                            "op #{ops}: reread of the anchor taken at acked {} (now {now}): {e}",
+                            h.taken_at
+                        )
+                    })?;
+                    if again != h.full {
+                        return Err(format!(
+                            "op #{ops}: the anchor taken at acked {} changed by acked {now}",
+                            h.taken_at
+                        ));
+                    }
+                    late_rereads += 1;
+                    anchor_due = false;
+                    sh.anchors_unread.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
             if live.len() < 4 && (live.is_empty() || rng.chance(1, 3)) || last {
                 // Take: must see every acked write, and nothing older than
                 // what this thread saw before.
@@ -711,22 +774,29 @@ fn snapshotter(sh: &Shared, r: usize) -> u64 {
                     snap,
                     full,
                     taken_at: before,
+                    anchor: !anchored,
                 });
-            } else if rng.chance(1, 4) {
-                let i = rng.below(live.len() as u64) as usize;
-                drop(live.remove(i));
+                if !anchored {
+                    anchored = true;
+                    sh.anchors_untaken.fetch_sub(1, Ordering::AcqRel);
+                }
             } else {
+                let drop_it = rng.chance(1, 4);
                 let i = rng.below(live.len() as u64) as usize;
                 let h = &live[i];
-                let now = sh.acked();
-                reread(sh, h, &mut rng).map_err(|e| {
-                    format!(
-                        "op #{ops}: reread of a snapshot taken at acked {} (now {now}): {e}",
-                        h.taken_at
-                    )
-                })?;
-                if now >= h.taken_at + 50 {
-                    late_rereads += 1;
+                if drop_it && !(h.anchor && anchor_due) {
+                    drop(live.remove(i));
+                } else {
+                    let now = sh.acked();
+                    reread(sh, h, &mut rng).map_err(|e| {
+                        format!(
+                            "op #{ops}: reread of a snapshot taken at acked {} (now {now}): {e}",
+                            h.taken_at
+                        )
+                    })?;
+                    if now >= h.taken_at + LATE {
+                        late_rereads += 1;
+                    }
                 }
             }
             ops += 1;
@@ -812,25 +882,49 @@ fn quick_snapshotter(sh: &Shared, r: usize) {
 
 #[test]
 fn snapshots_repeat_while_compactions_run() {
+    // An anchor taken by the quarter mark must be reread `LATE` writes on,
+    // before the last batch.
+    assert!(
+        writes() >= 4 * LATE,
+        "GLUON_PIN_WRITES must be at least {} for this test",
+        4 * LATE
+    );
     for_each_seed("snapshots_repeat_while_compactions_run", |seed| {
         let sh = Shared::new(seed, churn());
+        let threads = readers().clamp(1, 6);
+        sh.anchors_untaken.store(threads, Ordering::Release);
+        sh.anchors_unread.store(threads, Ordering::Release);
         let late = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::new();
-        for r in 0..readers().clamp(1, 6) {
+        for r in 0..threads {
             let sh = Arc::clone(&sh);
             let late = Arc::clone(&late);
             handles.push(thread::spawn(move || {
-                let n = snapshotter(&sh, r);
-                late.fetch_add(n, Ordering::Relaxed);
+                // A panic stops the writer's waits for this thread.
+                match catch_unwind(AssertUnwindSafe(|| snapshotter(&sh, r))) {
+                    Ok(n) => {
+                        late.fetch_add(n, Ordering::Relaxed);
+                    }
+                    Err(p) => {
+                        sh.fail(
+                            &format!("snapshot thread {r}"),
+                            format!("panicked: {}", panic_text(&*p)),
+                        );
+                        resume_unwind(p);
+                    }
+                }
             }));
         }
         let w = Arc::clone(&sh);
         handles.push(thread::spawn(move || w.write_all()));
         sh.finish(handles);
-        // The test must have exercised rereads across compactions.
+        // The test must have exercised rereads across compactions: every
+        // snapshot thread rereads its anchor late.
+        let late = late.load(Ordering::Relaxed);
         assert!(
-            late.load(Ordering::Relaxed) > 0,
-            "seed {seed}: no snapshot was reread 50+ writes after it was taken"
+            late >= threads as u64,
+            "seed {seed}: {late} rereads {LATE}+ writes after their snapshot was taken, \
+             want at least one per snapshot thread ({threads})"
         );
     });
 }

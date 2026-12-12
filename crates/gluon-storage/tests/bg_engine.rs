@@ -349,7 +349,7 @@ fn no_write_waits_on_a_compaction_held_while_deleting_its_inputs() {
 /// Requirement 1 for flushes: with the first flush held at its table sync,
 /// writes go on into the new memtable and through one more memtable switch
 /// (2 sealed memtables, below `max_imms` 3), and the flush is still held
-/// when they return.
+/// when they return. The measured writes start once the flush is held.
 #[test]
 fn no_write_waits_on_a_flush_below_max_imms() {
     let sim = SimFs::new();
@@ -374,30 +374,42 @@ fn no_write_waits_on_a_flush_below_max_imms() {
             Ok(())
         });
     }
-    let (d, g) = (Arc::clone(&db), Arc::clone(&gate));
-    let m = within("writes while a flush is held", SHORT, move || {
-        let mut m = Model::new();
-        let mut i = 0u32;
-        let put = |m: &mut Model, i: &mut u32| {
-            let k = format!("k{:05}", *i).into_bytes();
-            let v = value(&format!("v{i}"), 200);
-            d.put(&k, &v).unwrap();
-            m.insert(k, v);
-            *i += 1;
-        };
-        // Until the first flush is held at its table sync.
-        while g.waiting() == 0 {
-            assert!(i < 2000, "no flush began after {i} writes of 210 B");
-            put(&mut m, &mut i);
-            if g.waiting() == 0 {
-                thread::yield_now();
-            }
+    let put = |db: &Db, m: &mut Model, i: &mut u32| {
+        let k = format!("k{:05}", *i).into_bytes();
+        let v = value(&format!("v{i}"), 200);
+        db.put(&k, &v).unwrap();
+        m.insert(k, v);
+        *i += 1;
+    };
+    // Until the first memtable is sealed. One put seals at most one
+    // memtable, and its flush cannot finish while the gate is closed.
+    let d = Arc::clone(&db);
+    let (m, i) = within("writes until the first seal", SHORT, move || {
+        let (mut m, mut i) = (Model::new(), 0u32);
+        while d.shape().imms == 0 {
+            assert!(i < 2000, "no memtable was sealed after {i} writes of 210 B");
+            put(&d, &mut m, &mut i);
         }
-        // 80 more: at most 16 KiB / 210 B < 79 fit in one memtable, so at
-        // least one more switch; each entry costs under 310 B, so at most
-        // one.
+        (m, i)
+    });
+    assert_eq!(db.shape().imms, 1, "after the first seal: {:?}", db.shape());
+    // No write runs until the flush is held, so the measured writes always
+    // start from exactly 1 sealed memtable, however slow the flush thread.
+    // (Writing on while it is slow to reach the gate could seal `max_imms`
+    // memtables first, and then a write rightly waits.)
+    assert!(
+        gate.wait_waiters(1, LONG),
+        "the first flush never reached its table sync: {:?}",
+        db.shape()
+    );
+    // 80 more: at most 16 KiB / 210 B < 79 fit in one memtable, so at
+    // least one more switch; each entry costs under 310 B, so at most one.
+    // That makes 2 sealed memtables, below `max_imms` 3: none may wait.
+    let d = Arc::clone(&db);
+    let m = within("writes while a flush is held", SHORT, move || {
+        let (mut m, mut i) = (m, i);
         for _ in 0..80 {
-            put(&mut m, &mut i);
+            put(&d, &mut m, &mut i);
         }
         m
     });
@@ -406,10 +418,7 @@ fn no_write_waits_on_a_flush_below_max_imms() {
         "the flush must still be held when the writes return"
     );
     let s = db.shape();
-    assert!(
-        (1..=3).contains(&s.imms),
-        "sealed memtables while the flush is held: {s:?}"
-    );
+    assert_eq!(s.imms, 2, "sealed memtables while the flush is held: {s:?}");
     gate.open();
     let (d2, o2) = (Arc::clone(&db), opts.clone());
     assert!(
