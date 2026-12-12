@@ -61,13 +61,18 @@
 //! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
 //! watermark removes the need (format track).
 //!
-//! Slice 031 knobs (part of `all`, off by default), all honoured:
+//! Slice 031 knobs (part of `all`, off by default):
 //!
-//! - `reorder` (G3), `stale` (G4) and `torn-sector` (G14): device models
-//!   on every `SimFs` of the run, applied at each power loss;
-//! - `evict` (G7): process images evict what a failed sync lost, and so
-//!   does the running file system before a same-boot reopen. Every write
-//!   here is synced, so the model (sync-acknowledged writes) is unchanged.
+//! - `reorder` (G3), `stale` (G4) and `torn-sector` (G14), honoured:
+//!   device models on every `SimFs` of the run, applied at each power loss;
+//! - `evict` (G7), not honoured: the only failed syncs here are `faults`
+//!   on a sync, and after one only a power loss precedes the reopen
+//!   (slice 030 ruling), so no process image or same-boot reopen ever holds
+//!   a lost write to evict (its firing counter stays 0). `crash.rs`,
+//!   `bg_crash.rs` and `durability_g7_evict.rs` cover eviction.
+//!
+//! Each run prints how many images each of these knobs changed (review
+//! L5).
 
 mod audit_util;
 mod table_cache_util;
@@ -186,7 +191,7 @@ fn open_store(
         };
         let fs = CapFs::new(Arc::new(sim.clone()), u64::MAX);
         // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
-        let r = open_tolerating_v1_tail(sim, Path::new(DIR), |p| {
+        let r = open_tolerating_v1_tail(knobs, sim, Path::new(DIR), |p| {
             open(fs.arc(), paranoid(o.clone(), p))
         });
         let fired = sim.faults_fired() > base;
@@ -645,6 +650,13 @@ fn crash_cycles_with_max_open_files_4() {
         READ_BACK.load(Ordering::Relaxed),
         audit_util::v1_tail_refusals()
     );
+    // Slice 031 (review L5, M2): what the new knobs changed; no v1
+    // tail refusal accepted with torn-sector and stale off.
+    eprintln!(
+        "table_cache_crash: knob firings: {}",
+        audit_util::knob_firings()
+    );
+    audit_util::check_no_v1_tail_refusals(&audit_util::Knobs::from_env());
     let total: u64 = runs.iter().map(|r| r.0).sum();
     let over = runs.iter().filter(|r| r.1 > MAX_OPEN).count();
     // A single replayed seed may legitimately stay within the bound.

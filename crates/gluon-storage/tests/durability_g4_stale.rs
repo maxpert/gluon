@@ -33,6 +33,11 @@
 //! power loss can read them back as stale blocks. Power-loss seeds are
 //! tried until one puts exactly those bytes in the dropped region; each
 //! failure names its seed.
+//!
+//! Only a block allocated after the last sync can hold stale bytes
+//! (`SimFs` review L1), so each workload pads its first write (a value for
+//! the WAL, a key for the manifest) until the synced length ends on a
+//! 4 KiB boundary: the dropped record or edit then starts a new block.
 
 mod audit_util;
 
@@ -106,23 +111,79 @@ fn value(tag: &str, i: usize) -> Vec<u8> {
     format!("{tag}-value-{i:04}-").repeat(6).into_bytes()
 }
 
+/// Pads of the WAL workload's values: the first (synced) ends the synced
+/// records on a 4 KiB boundary; the third (the dropped record) ends it on
+/// a sector boundary, so that the intact record after it has sectors of
+/// its own (a sector keeps a prefix of its write history).
+type Pad = (usize, usize);
+
+/// The WAL workload's value `i` of `tag`, padded by `pad`.
+fn wal_value(tag: &str, i: usize, pad: Pad) -> Vec<u8> {
+    let mut v = value(tag, i);
+    let extra = match i {
+        0 => pad.0,
+        2 => pad.1,
+        _ => 0,
+    };
+    v.resize(v.len() + extra, b'p');
+    v
+}
+
 /// Four records: two synced, two handed to the OS only; values tagged
-/// `tag` (same lengths for every tag).
-fn wal_workload(db: &Db, tag: &str) {
+/// `tag` (same lengths for every tag), padded by `pad`.
+fn wal_workload(db: &Db, tag: &str, pad: Pad) {
     for i in 0..4 {
-        write(db, format!("key{i}").as_bytes(), &value(tag, i), i < 2);
+        write(
+            db,
+            format!("key{i}").as_bytes(),
+            &wal_value(tag, i, pad),
+            i < 2,
+        );
     }
+}
+
+/// The pads (see [`Pad`]).
+fn wal_pad() -> Pad {
+    let ends = |pad: Pad| {
+        let fs = SimFs::new();
+        let db = open(&fs, true).expect("pad: open");
+        wal_workload(&db, "real", pad);
+        let recs = wal_records(&newest_segment(&fs).1);
+        (recs[1].1, recs[2].1)
+    };
+    let mut pad = (0, 0);
+    for _ in 0..16 {
+        let end = ends(pad).0 % 4096;
+        if end == 0 {
+            break;
+        }
+        pad.0 += 4096 - end;
+    }
+    for _ in 0..16 {
+        let (a, b) = ends(pad);
+        assert_eq!(a % 4096, 0, "fixture: no pad aligns the synced records");
+        if b % 512 == 0 {
+            return pad;
+        }
+        pad.1 += 512 - b % 512;
+    }
+    panic!("fixture: no pad ends the dropped record on a sector");
 }
 
 /// History 2 of the WAL shape: the same workload, all synced, in a later
 /// segment (one open and close first), so its links differ. Returns its
 /// segment's bytes.
-fn wal_history_2() -> Vec<u8> {
+fn wal_history_2(pad: Pad) -> Vec<u8> {
     let fs = SimFs::new();
     drop(open(&fs, true).expect("h2: first open"));
     let db = open(&fs, true).expect("h2: second open");
     for i in 0..4 {
-        write(&db, format!("key{i}").as_bytes(), &value("phan", i), true);
+        write(
+            &db,
+            format!("key{i}").as_bytes(),
+            &wal_value("phan", i, pad),
+            true,
+        );
     }
     drop(db);
     newest_segment(&fs).1
@@ -131,15 +192,18 @@ fn wal_history_2() -> Vec<u8> {
 /// Runs the WAL shape with `paranoid`; returns how many matching images it
 /// checked and how many the open refused.
 fn wal_shape(paranoid: bool) -> (usize, usize) {
-    let h2 = wal_history_2();
+    let pad = wal_pad();
+    let h2 = wal_history_2(pad);
     let fs = SimFs::new();
     fs.set_stale_reads(true);
     let db = open(&fs, paranoid).expect("h1: open");
-    wal_workload(&db, "real");
+    wal_workload(&db, "real", pad);
     let (seg_path, seg) = newest_segment(&fs.fork());
     let recs = wal_records(&seg);
     assert_eq!(recs.len(), 4, "fixture: four records in the tail");
     let (r3, r4) = (recs[2], recs[3]);
+    assert_eq!(r3.0 % 4096, 0, "fixture: the dropped record starts a block");
+    assert_eq!(r4.0 % 512, 0, "fixture: the intact record starts a sector");
     assert!(h2.len() >= r4.1, "fixture: history 2 covers the tail");
     assert_eq!(
         wal_records(&h2)[..4],
@@ -185,7 +249,7 @@ fn wal_shape(paranoid: bool) -> (usize, usize) {
                     );
                 }
                 let want: Vec<(Vec<u8>, Vec<u8>)> = (0..2)
-                    .map(|i| (format!("key{i}").into_bytes(), value("real", i)))
+                    .map(|i| (format!("key{i}").into_bytes(), wal_value("real", i, pad)))
                     .collect();
                 assert_eq!(got, want, "{ctx}: not exactly the synced prefix");
             }
@@ -240,15 +304,29 @@ fn current_manifest(fs: &SimFs) -> (PathBuf, Vec<u8>) {
     (p, b)
 }
 
+/// The manifest workload's key `i` of round `round`: the first key of
+/// round 0 (the smallest of edit 1) padded by `pad`.
+fn mkey(tag: &str, round: usize, i: usize, pad: usize) -> Vec<u8> {
+    let mut k = format!("{tag}-{round}-{i:03}").into_bytes();
+    if round == 0 && i == 0 {
+        k.resize(k.len() + pad, b'p');
+    }
+    k
+}
+
 /// The manifest workload: synced writes of `tag`-keyed keys, a flush (edit
 /// 1), more synced writes, a second flush (edit 2). Keys of every tag have
 /// the same length. With `fail`, the second flush's manifest sync fails.
-fn manifest_workload(fs: &SimFs, tag: &str, fail: bool) -> Db {
+/// With `only_first`, it stops after edit 1.
+fn manifest_workload(fs: &SimFs, tag: &str, fail: bool, pad: usize, only_first: bool) -> Db {
     let db = open(fs, true).expect("open");
     for round in 0..2 {
+        if round == 1 && only_first {
+            break;
+        }
         for i in 0..8 {
-            let k = format!("{tag}-{round}-{i:03}");
-            write(&db, k.as_bytes(), &value(tag, i), true);
+            let k = mkey(tag, round, i, pad);
+            write(&db, &k, &value(tag, i), true);
         }
         if round == 1 && fail {
             fs.fail_next(SimOp::Sync, is_manifest, std::io::ErrorKind::Other, 1);
@@ -260,6 +338,21 @@ fn manifest_workload(fs: &SimFs, tag: &str, fail: bool) -> Db {
     db
 }
 
+/// The pad that ends the manifest after edit 1 on a 4 KiB boundary.
+fn manifest_pad() -> usize {
+    let mut pad = 0;
+    for _ in 0..16 {
+        let fs = SimFs::new();
+        drop(manifest_workload(&fs, "real", false, pad, true));
+        let end = current_manifest(&fs).1.len() % 4096;
+        if end == 0 {
+            return pad;
+        }
+        pad += 4096 - end;
+    }
+    panic!("fixture: no pad aligns the manifest");
+}
+
 /// Red test 2, manifest (guard): a frame from another manifest (another
 /// nonce) in the dropped region of the tail is rejected; the recovered
 /// version never names the table it added, and every acked write is
@@ -267,16 +360,17 @@ fn manifest_workload(fs: &SimFs, tag: &str, fail: bool) -> Db {
 #[test]
 fn g4_manifest_nonce_rejects_a_frame_from_an_older_manifest() {
     // History 2: an extra nonce draw first, so its manifest's nonce differs.
+    let pad = manifest_pad();
     let fs2 = SimFs::new();
     let _ = fs2.nonce();
-    let db2 = manifest_workload(&fs2, "phan", false);
+    let db2 = manifest_workload(&fs2, "phan", false, pad, false);
     drop(db2);
     let (_, m2) = current_manifest(&fs2);
 
     let fs = SimFs::new();
     fs.set_stale_reads(true);
     fs.set_zero_extend(true);
-    let db = manifest_workload(&fs, "real", true);
+    let db = manifest_workload(&fs, "real", true, pad, false);
     let (mpath, m1) = current_manifest(&fs.fork());
     assert_eq!(
         m1.len(),
@@ -299,6 +393,11 @@ fn g4_manifest_nonce_rejects_a_frame_from_an_older_manifest() {
     assert!(
         synced_len < m1.len(),
         "fixture: the second edit is not durable"
+    );
+    assert_eq!(
+        synced_len % 4096,
+        0,
+        "fixture: the second edit starts a block"
     );
     let edit = synced_len..m1.len();
 
@@ -325,9 +424,14 @@ fn g4_manifest_nonce_rejects_a_frame_from_an_older_manifest() {
         let db = open(&img, true).unwrap_or_else(|e| panic!("{ctx}: open failed: {e:?}"));
         for round in 0..2 {
             for i in 0..8 {
-                let k = format!("real-{round}-{i:03}");
-                let got = db.get(k.as_bytes()).expect("get");
-                assert_eq!(got, Some(value("real", i)), "{ctx}: acked {k} lost");
+                let k = mkey("real", round, i, pad);
+                let got = db.get(&k).expect("get");
+                assert_eq!(
+                    got,
+                    Some(value("real", i)),
+                    "{ctx}: acked {} lost",
+                    String::from_utf8_lossy(&k)
+                );
             }
         }
         if checked == WANT {

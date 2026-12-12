@@ -60,10 +60,10 @@
 //!   harness's `SimFs` (G3, G4, G14): the install's directory operations
 //!   may survive out of order, a dropped tail may hold an older manifest's
 //!   bytes, and an edit may tear inside a sector;
-//! - `evict` (slice 031): applied to process images, but inert here: no
-//!   sync fails in this harness, so nothing is lost to evict.
 //!
 //! Not honoured, each for a reason:
+//! - `evict` (slice 031): no sync fails in this suite, so a process image
+//!   never holds a lost write to evict (its firing counter stays 0);
 //! - `open-cut`: recovery here is `manifest::recover`, which writes
 //!   nothing, so there is no open to cut; the harness already cuts the
 //!   install (`ManifestWriter::create`) and every append at random;
@@ -1830,6 +1830,11 @@ fn crash_cycles() {
         let got = recover_ok(&fs, "final");
         check_one_of(&got, &cands, "final");
     });
+    // Slice 031 (review L5): what the new knobs changed.
+    eprintln!(
+        "manifest_crash: knob firings: {}",
+        audit_util::knob_firings()
+    );
 }
 
 // ---------------------------------------------------------------------------

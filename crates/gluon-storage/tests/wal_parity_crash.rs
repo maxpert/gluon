@@ -25,8 +25,6 @@
 //!   checked as after a power loss (a valid prefix holding `lo`);
 //! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
 //!   the run (G3, G4, G14);
-//! - `evict`: applied to process images, but inert here: no sync fails in
-//!   this suite, so nothing is lost to evict.
 //!
 //! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
 //! damaged WAL tail is accepted only as a WAL v1 tail refusal
@@ -35,6 +33,9 @@
 //! image then opens with `paranoid_checks` off and is checked against the
 //! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
 //! watermark removes the need (format track).
+//!
+//! Not honoured: `evict`: no sync fails in this suite, so a process image
+//! never holds a lost write to evict (its firing counter stays 0).
 //!
 //! Not honoured: `faults`, `rot`, `full`. This suite's oracle is exact for
 //! process crashes (every acknowledged write, or that plus the cut write);
@@ -394,7 +395,7 @@ fn cycles(seed: u64) -> u64 {
             ctx
         };
         // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
-        db = audit_util::open_tolerating_v1_tail(&img, Path::new(DIR), |p| {
+        db = audit_util::open_tolerating_v1_tail(&knobs, &img, Path::new(DIR), |p| {
             open_on(&img, audit_util::paranoid(opts.clone(), p))
         })
         .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
@@ -449,6 +450,13 @@ fn unsynced_acknowledged_writes_survive_process_crashes() {
         checked.len(),
         audit_util::v1_tail_refusals()
     );
+    // Slice 031 (review L5, M2): what the new knobs changed; no v1
+    // tail refusal accepted with torn-sector and stale off.
+    eprintln!(
+        "wal_parity_crash: knob firings: {}",
+        audit_util::knob_firings()
+    );
+    audit_util::check_no_v1_tail_refusals(&audit_util::Knobs::from_env());
     if checked.len() >= 8 {
         assert!(
             total > 0,

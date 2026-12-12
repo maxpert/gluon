@@ -64,8 +64,9 @@
 //! Slice 031 knobs, honoured by the seeded harness through its `SimFs`:
 //! `reorder` (G3: the open's renames into `lost/` and its manifest install
 //! may survive a power loss out of order), `stale` (G4) and `torn-sector`
-//! (G14). `evict` (G7) is applied to process images but inert: no sync
-//! fails in this harness, so nothing is lost to evict.
+//! (G14). Not honoured: `evict` (G7): no sync fails in this suite, so a
+//! process image never holds a lost write to evict (its firing counter stays
+//! 0).
 //!
 //! Readings these tests rely on (see the slice report):
 //! - The recovered manifest is the one `CURRENT` names, up to its torn tail.
@@ -978,13 +979,18 @@ impl Run {
             }
             // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
             let refusals = audit_util::v1_tail_refusals();
-            let r = audit_util::open_tolerating_v1_tail(&img, dir(), |p| {
-                Db::open(
-                    Arc::clone(&fs),
-                    dir(),
-                    audit_util::paranoid(opts(self.mode()), p),
-                )
-            });
+            let r = audit_util::open_tolerating_v1_tail(
+                &audit_util::Knobs::from_env(),
+                &img,
+                dir(),
+                |p| {
+                    Db::open(
+                        Arc::clone(&fs),
+                        dir(),
+                        audit_util::paranoid(opts(self.mode()), p),
+                    )
+                },
+            );
             let refused = audit_util::v1_tail_refusals() > refusals;
             match r {
                 Ok(db) if !img.is_powered_off() => {
@@ -1168,6 +1174,13 @@ fn lost_found_crash_cycles() {
         "lost_found_crash_cycles: {s:?}, v1_tail_refusals: {}",
         audit_util::v1_tail_refusals()
     );
+    // Slice 031 (review L5, M2): what the new knobs changed; no v1
+    // tail refusal accepted with torn-sector and stale off.
+    eprintln!(
+        "store_safety_lost_found: knob firings: {}",
+        audit_util::knob_firings()
+    );
+    audit_util::check_no_v1_tail_refusals(&audit_util::Knobs::from_env());
     if s.seeds >= 20 {
         assert!(
             s.must_keep > 0 && s.may_go > 0 && s.cut_opens > 0 && s.cycle_moves > 0,

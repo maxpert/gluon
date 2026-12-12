@@ -52,8 +52,9 @@
 //! - `evict` (G7): a process crash image evicts what a failed sync lost
 //!   (`SimFs::set_evict`); a harness that reopens in the same boot after a
 //!   failed sync calls [`evict_same_boot`] first, and drops its "every
-//!   acknowledged write survives a process crash" floor for a session in
-//!   which a sync failed ([`process_floor_holds`]);
+//!   acknowledged write survives a process crash" floor for a process image
+//!   in which eviction dropped pages of a WAL segment
+//!   ([`process_floor_holds`]);
 //! - `torn-sector` (G14): a torn sector may keep a prefix of itself, and a
 //!   torn write may instead keep or drop whole 4 KiB pages
 //!   (`SimFs::set_torn_sectors` and `SimFs::set_page_tears`).
@@ -211,15 +212,31 @@ pub fn evict_same_boot(knobs: &Knobs, fs: &SimFs, rng: &mut SimRng) {
     }
 }
 
-/// Slice 031 (G7, `evict` knob): whether a harness's "every acknowledged
-/// write survives a process crash" floor still holds after a session in
-/// which a sync failed (`sync_failed_in_session`). With eviction on it does
-/// not: the failed sync lost the acknowledged unsynced writes before it,
-/// and a process image (or a same-boot reopen) may have evicted them, as
-/// Linux may (the `SimFs` "Known limits" this knob closes). Writes
-/// acknowledged by a successful sync are still owed.
-pub fn process_floor_holds(knobs: &Knobs, sync_failed_in_session: bool) -> bool {
-    !(knobs.evict && sync_failed_in_session)
+/// Slice 031 (G7, `evict` knob; review L2): whether a harness's "every
+/// acknowledged write survives a process crash" floor still holds for the
+/// process image `img` of the store in `dir`. It does not only when
+/// eviction actually dropped pages of a WAL segment in that image
+/// (`SimFs::evicted_paths`), which needs a failed sync of that segment:
+/// the failed sync lost the acknowledged unsynced writes before it, and
+/// eviction made that visible, as Linux may (the `SimFs` "Known limits"
+/// this knob closes). Writes acknowledged by a successful sync are still
+/// owed.
+pub fn process_floor_holds(knobs: &Knobs, img: &SimFs, dir: &Path) -> bool {
+    let wal = dir.join("wal");
+    !(knobs.evict
+        && img.evicted_paths().iter().any(|p| {
+            p.parent() == Some(wal.as_path()) && p.extension().is_some_and(|e| e == "log")
+        }))
+}
+
+/// Slice 031 (review L5): how many images each new model knob changed in
+/// this test binary (`SimFs::knob_firings`), as one line to print.
+pub fn knob_firings() -> String {
+    SimFs::knob_firings()
+        .iter()
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// How many mutating ops an open of `fs` takes, measured on a fork (G1):
@@ -289,13 +306,19 @@ pub fn is_v1_tail_refusal(fs: &SimFs, dir: &Path, e: &gluon_storage::Error) -> b
 /// against the caller's model as always, so it must hold every synced,
 /// acknowledged write. Anything else is returned as it is. `fs` is the
 /// `SimFs` under the open.
+///
+/// Review M2: only with `torn-sector` or `stale` on, the knobs that can make
+/// such a tail; with both off a v1 tail refusal is a failure, as before
+/// slice 031 ([`check_no_v1_tail_refusals`]).
 pub fn open_tolerating_v1_tail<T>(
+    knobs: &Knobs,
     fs: &SimFs,
     dir: &Path,
     mut open: impl FnMut(bool) -> gluon_storage::Result<T>,
 ) -> gluon_storage::Result<T> {
+    let tolerated = knobs.torn_sector || knobs.stale;
     match open(true) {
-        Err(e) if !fs.is_powered_off() && is_v1_tail_refusal(fs, dir, &e) => {
+        Err(e) if tolerated && !fs.is_powered_off() && is_v1_tail_refusal(fs, dir, &e) => {
             V1_TAIL_REFUSALS.fetch_add(1, Ordering::Relaxed);
             open(false).map_err(|e2| match e2 {
                 gluon_storage::Error::Corruption(m) => gluon_storage::Error::Corruption(format!(
@@ -306,6 +329,18 @@ pub fn open_tolerating_v1_tail<T>(
             })
         }
         r => r,
+    }
+}
+
+/// Review M2: with `torn-sector` and `stale` both off, no v1 tail refusal
+/// may have been accepted in this test binary.
+pub fn check_no_v1_tail_refusals(knobs: &Knobs) {
+    if !(knobs.torn_sector || knobs.stale) {
+        assert_eq!(
+            v1_tail_refusals(),
+            0,
+            "v1 tail refusals were accepted with torn-sector and stale off"
+        );
     }
 }
 

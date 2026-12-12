@@ -60,8 +60,6 @@
 //!   longer counts as after process crashes only;
 //! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
 //!   the run (G3, G4, G14);
-//! - `evict`: applied to process images, but inert here: no sync fails in
-//!   this suite, so nothing is lost to evict.
 //!
 //! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
 //! damaged WAL tail is accepted only as a WAL v1 tail refusal
@@ -70,6 +68,9 @@
 //! image then opens with `paranoid_checks` off and is checked against the
 //! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
 //! watermark removes the need (format track).
+//!
+//! Not honoured: `evict`: no sync fails in this suite, so a process image
+//! never holds a lost write to evict (its firing counter stays 0).
 //!
 //! Not honoured: `faults`, `rot`, `full`. The suite's faults are aimed
 //! power cuts inside one flush, checked against rule 3 through the hook's
@@ -340,7 +341,7 @@ impl Run {
         }
         let only_process_crashes = only_process_crashes && cuts == 0;
         // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
-        let db = audit_util::open_tolerating_v1_tail(&self.sim, dir(), |p| {
+        let db = audit_util::open_tolerating_v1_tail(&self.knobs, &self.sim, dir(), |p| {
             Db::open(self.fs.clone(), dir(), audit_util::paranoid(o.clone(), p))
         })
         .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
@@ -845,6 +846,13 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
         seeds.len(),
         audit_util::v1_tail_refusals()
     );
+    // Slice 031 (review L5, M2): what the new knobs changed; no v1
+    // tail refusal accepted with torn-sector and stale off.
+    eprintln!(
+        "flush_drop_crash: knob firings: {}",
+        audit_util::knob_firings()
+    );
+    audit_util::check_no_v1_tail_refusals(&audit_util::Knobs::from_env());
     if seeds.len() >= SEEDS_FOR_COUNTERS {
         for (i, n) in total.plans.iter().enumerate() {
             assert!(

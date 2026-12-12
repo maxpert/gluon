@@ -22,30 +22,30 @@
 //!
 //! The strict WAL test is ignored: WAL v1 cannot tell these tails from
 //! damage, and the fix is the WAL v2 synced-length watermark (format
-//! track). Its seven failing seeds (of 200, release) are the evidence. In
-//! each, a record D in the unsynced tail tore inside a sector (a prefix of
-//! the sector kept, the rest zeros), a later record V survived intact, and
-//! no whole 512-byte piece of D is zero, so `damaged_not_torn` calls it
-//! damage. Pieces are D's 512-byte pieces, bytes kept of each.
+//! track). After the review's M1 (a sector or page keeps a prefix of its
+//! write history, so no impossible tears), three of the 200 seeds
+//! (release) still fail, and they are the evidence. In each, a record D in
+//! the unsynced tail tore inside a sector (a prefix of the sector kept, the
+//! rest zeros), a later record V in sectors of its own survived intact,
+//! and no whole 512-byte piece of D is zero, so `damaged_not_torn` calls
+//! it damage. Pieces are D's parts of the 512-byte sectors, bytes kept of
+//! each.
 //!
 //! | Seed | D (record, bytes) | D's header | D's link | Pieces kept | V |
 //! |---|---|---|---|---|---|
-//! | 12 | 7, [9432, 9495) | intact | all zero | 34/63 | 9, intact |
-//! | 77 | 9, [17400, 17723) | torn: bytes 4..8 zero (`23010000 01010000` read as `23010000 00000000`) | all zero | 4/8, 239/315 | 10 |
-//! | 89 | 3, [1531, 1797) | intact | all zero | 5/5, 31/261 | 4 |
-//! | 130 | 11, [11395, 12955) | intact | intact | 313/381, 443/512, 512/512, 155/155 | 12 |
-//! | 134 | 5, [3692, 4100) | intact | partly zero (page tear at 4096) | 404/404, 1/4 | 8 |
-//! | 135 | 12, [9521, 9600) | all zero | all zero | 0/79 | 14 |
-//! | 143 | 12, [10941, 11015) | torn: seq zero | all zero | 8/74 | 13 |
+//! | 89 | 3, [1531, 1797) | intact | all zero | 5/5, 31/261 | 5, intact |
+//! | 96 | 8, [15519, 16823) | intact | intact | 168/353, 512/512, 439/439 | 9, intact |
+//! | 143 | 12, [10941, 11015) | torn: its first 8 bytes (length, version, kind, flags) kept, its seq and the rest zero | all zero | 8/74 | 14, intact |
 //!
-//! A header checksum alone would address only seeds 77, 135 and 143; seed
-//! 130 (header and link intact, a body sector's suffix zero) needs the
-//! synced-length watermark. Until then the green test applies the
-//! harness's rule (`audit_util::open_tolerating_v1_tail`): a paranoid
-//! open's refusal is accepted only when every byte the crash changed in
-//! the refused segment lies at or past its synced length, and the same
-//! image then opens with `paranoid_checks` off, holding every synced
-//! write and a prefix of the rest.
+//! A header checksum alone tells only seed 143 from damage (its header is
+//! torn); seeds 89 and 96 have intact headers, and seed 96 an intact link
+//! too (a body sector's suffix is zero), so they need the synced-length
+//! watermark. Until then the green test applies the harness's rule
+//! (`audit_util::open_tolerating_v1_tail`): a paranoid open's refusal is
+//! accepted only when every byte the crash changed in the refused segment
+//! lies at or past its synced length, and the same image then opens with
+//! `paranoid_checks` off, holding every synced write and a prefix of the
+//! rest.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default 200 in release, 40 in debug);
 //! `GLUON_AUDIT_SEED=s` replays one.

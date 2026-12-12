@@ -1057,7 +1057,7 @@ impl Run {
         self.fs = HookFs::over(&self.sim);
         // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
         let o = self.opts();
-        let db = audit_util::open_tolerating_v1_tail(&self.sim, Path::new(DIR), |p| {
+        let db = audit_util::open_tolerating_v1_tail(&self.knobs, &self.sim, Path::new(DIR), |p| {
             open(self.fs.clone(), audit_util::paranoid(o.clone(), p))
         })
         .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
@@ -1185,6 +1185,10 @@ fn background_crash_cycles_recover_a_valid_prefix() {
         per_seed.len(),
         audit_util::v1_tail_refusals()
     );
+    // Slice 031 (review L5, M2): what the new knobs changed; no v1
+    // tail refusal accepted with torn-sector and stale off.
+    eprintln!("bg_crash: knob firings: {}", audit_util::knob_firings());
+    audit_util::check_no_v1_tail_refusals(&audit_util::Knobs::from_env());
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;
     }

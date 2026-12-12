@@ -103,9 +103,10 @@
 //! - `stale` (G4): a power loss fills dropped regions with bytes of files
 //!   deleted earlier, or noise;
 //! - `evict` (G7): a process image, and a same-boot reopen after the
-//!   fsyncgate-shaped sync failure, may evict what a failed sync lost; the
-//!   process-crash floor ("every acknowledged write") then drops to the
-//!   sync-acknowledged writes (`audit_util::process_floor_holds`);
+//!   fsyncgate-shaped sync failure, may evict what a failed sync lost; when
+//!   a process image did evict pages of a WAL segment, the process-crash
+//!   floor ("every acknowledged write") drops to the sync-acknowledged
+//!   writes (`audit_util::process_floor_holds`, review L2);
 //! - `torn-sector` (G14): a power loss may keep a prefix of a 512-byte
 //!   sector, or keep and drop whole 4 KiB pages.
 //!
@@ -553,6 +554,9 @@ struct Run {
     /// Slice 030: the rot the last crash applied, if any, and whether a
     /// recovery below `lo` is then allowed.
     rot: Option<(Rot, bool)>,
+    /// Slice 031: the rotted WAL segment's bytes before the flip, to judge
+    /// the rot again after a later crash (see [`Run::rejudge_rot`]).
+    rot_before: Option<Vec<u8>>,
     /// Slice 030: the seed ended on a rot that was detected.
     rot_ended: bool,
     /// Slice 032: `fs.full_rejections()` when the store last opened.
@@ -591,6 +595,7 @@ impl Run {
             fault_base: 0,
             fault_sync: false,
             rot: None,
+            rot_before: None,
             rot_ended: false,
             full_base: 0,
             reserve_due: false,
@@ -1172,7 +1177,7 @@ impl Run {
             }
             // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
             let o = self.opts();
-            let r = open_tolerating_v1_tail(&img, Path::new(DIR), |p| {
+            let r = open_tolerating_v1_tail(&self.knobs, &img, Path::new(DIR), |p| {
                 open_on(&img, paranoid(o.clone(), p))
             });
             let fired = faulted && img.faults_fired() > base;
@@ -1193,6 +1198,12 @@ impl Run {
                     self.process_floor = None;
                 }
                 img = crash_image(&img, end, &mut self.rng);
+                // Slice 031 (review L2): the floor also goes if eviction
+                // dropped pages of a WAL segment in this process image.
+                if !process_floor_holds(&self.knobs, &img, Path::new(DIR)) {
+                    self.process_floor = None;
+                }
+                self.rejudge_rot(&img);
                 tries += 1;
                 continue;
             }
@@ -1303,6 +1314,11 @@ impl Run {
                             self.process_floor = None;
                         }
                         img = crash_image(&img, end, &mut self.rng);
+                        // Slice 031 (review L2), as above.
+                        if !process_floor_holds(&self.knobs, &img, Path::new(DIR)) {
+                            self.process_floor = None;
+                        }
+                        self.rejudge_rot(&img);
                     }
                     tries += 1;
                     continue;
@@ -1487,6 +1503,37 @@ impl Run {
 
     /// Slice 030 (`rot` knob): flips one synced bit of a store file of
     /// `img` (a table, a manifest, `CURRENT` or a WAL segment; not `lost/`).
+    /// Slice 031: judges a rot again on `img`, a crash image made after it
+    /// (a crash in an open). The flip may lose sync-acked writes once no
+    /// record after the rotted one survives as written: the rotted record
+    /// is then the segment's newest, which `rot_loss_allowed` already
+    /// allows (a torn tail cannot be told from it in WAL v1). Seen with
+    /// the review's M1 tears: a power loss after the rot dropped the
+    /// unsynced record that followed the rotted synced one.
+    fn rejudge_rot(&mut self, img: &SimFs) {
+        let (Some((r, allowed)), Some(before)) = (self.rot.as_mut(), self.rot_before.as_ref())
+        else {
+            return;
+        };
+        if *allowed {
+            return;
+        }
+        let now = gluon_storage::fs::Fs::read_all(img, &r.path).unwrap_or_default();
+        let off = r.offset as usize;
+        let survives = wal_records(before)
+            .into_iter()
+            .filter(|&(start, _)| start > off)
+            .any(|(start, end)| now.get(start..end) == before.get(start..end));
+        if !survives {
+            *allowed = true;
+            let note = format!(
+                "rot loss now allowed: no record after it survives in {}",
+                r.path.display()
+            );
+            self.note(note);
+        }
+    }
+
     fn maybe_rot(&mut self, img: &SimFs) {
         if !self.knobs.rot || !self.rng.chance(1, 4) {
             return;
@@ -1504,6 +1551,7 @@ impl Run {
         if let Some(r) = img.rot(&mut self.rng, store) {
             let allowed = rot_loss_allowed(&r, before.get(&r.path).map(Vec::as_slice));
             self.note(format!("rot {r:?} (loss allowed: {allowed})"));
+            self.rot_before = before.get(&r.path).cloned();
             self.rot = Some((r, allowed));
             self.c.rot += 1;
         }
@@ -1608,9 +1656,10 @@ fn crash_cycles(seed: u64) -> Counters {
         let img = crash_image(&r.fs, end, &mut r.rng);
         r.drop_db();
         crashes += 1;
-        // Slice 031 (`evict`): after a failed sync, a process image may
-        // have evicted what it lost; only sync-acknowledged writes are owed.
-        if end == End::Process && process_floor_holds(&r.knobs, r.sync_failing) {
+        // Slice 031 (`evict`, review L2): if the process image evicted
+        // pages a failed WAL sync lost, only sync-acknowledged writes are
+        // owed.
+        if end == End::Process && process_floor_holds(&r.knobs, &img, Path::new(DIR)) {
             r.process_floor = Some(r.acked);
         }
         r.fault_armed = false;
@@ -1651,6 +1700,10 @@ fn crash_cycles_recover_a_valid_prefix() {
         per_seed.len(),
         audit_util::v1_tail_refusals()
     );
+    // Slice 031 (review L5, M2): what the new knobs changed; no v1
+    // tail refusal accepted with torn-sector and stale off.
+    eprintln!("crash: knob firings: {}", audit_util::knob_firings());
+    audit_util::check_no_v1_tail_refusals(&audit_util::Knobs::from_env());
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;
     }
