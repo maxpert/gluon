@@ -1135,13 +1135,13 @@ const EBADF: i32 = 9;
 /// mode 0300), and `EBADF` or `EINVAL` syncing it (a file system that does
 /// not sync directories). Any other error fails open.
 ///
-/// Ignored only for an existing store (one with `CURRENT`), whose
-/// directories were made durable when it was created; open cannot tell
-/// which ancestors it created without reading the file system before the
-/// store lock (slice 026). A new store fails open with the first such
-/// error instead (review round 2): its own directory's entry, or an
-/// ancestor this open created, may not be durable, and a power loss would
-/// take every write it acknowledged.
+/// Ignored for an existing store (one with `CURRENT`), whose directories
+/// were made durable when it was created. A new store fails open with the
+/// first such error from a directory that may hold a new entry (review
+/// rounds 2 and 3): the store directory's parent, or the parent of a
+/// directory this open created. That entry may not be durable, and a power
+/// loss would take every write the store acknowledged. Other ancestors'
+/// errors are ignored for a new store too.
 fn ancestor_sync_ignorable(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -1456,18 +1456,40 @@ impl Db {
         // 1. The directories, durably (slice 001 decision 13b). Slice 030
         //    (F7): the entry of every directory this may have created is
         //    synced in its parent, deepest first, not only `dir`'s. Every
-        //    ancestor's parent is synced, not only those of the ancestors
-        //    that were missing: telling which were missing would read the
-        //    file system before the lock (slice 026), and syncing a
-        //    directory with nothing pending is cheap. Every ancestor is
-        //    synced at every open, so that a store whose first open died
-        //    before its syncs is covered by the next open in the same boot.
-        //    An ancestor's sync may fail where it cannot help (review round
-        //    1): see `ancestor_sync_ignorable`. Such an error is kept, and
-        //    fails the open of a new store in step 2 (review round 2).
+        //    ancestor's parent is synced, not only those of the directories
+        //    this open created, and at every open, so that a store whose
+        //    first open died before its syncs is covered by the next open in
+        //    the same boot; syncing a directory with nothing pending is
+        //    cheap. An ancestor's sync may fail where it cannot help (review
+        //    round 1): see `ancestor_sync_ignorable`. For a new store, such
+        //    an error fails the open in step 2 (review round 2) where an
+        //    entry may be new (review round 3): in `dir`'s parent, which
+        //    holds the store directory's entry, and in the parent of each
+        //    directory this open created. The directories are created one
+        //    at a time, top down, to tell which it created
+        //    (`Fs::create_dir`); that reads no store state before the lock.
+        //    Elsewhere the error is ignored, as for an existing store.
+        //    Residual: an intermediate directory that an earlier open
+        //    created, and died before syncing, under a parent whose sync
+        //    fails, is not seen as new; a power loss may take it, and the
+        //    store under it, with every write acknowledged meanwhile.
         //    `dir` and `dir/wal` fail on every error.
-        fs.create_dir_all(&dir)?;
-        fs.create_dir_all(&wal_dir)?;
+        let mut new_entries = BTreeSet::from([parent_dir(&dir)]);
+        let mut to_create: Vec<&Path> = wal_dir
+            .ancestors()
+            // Not a root, nor the empty path above a relative one.
+            .filter(|p| p.parent().is_some() && !p.as_os_str().is_empty())
+            .collect();
+        to_create.reverse();
+        for d in to_create {
+            match fs.create_dir(d) {
+                Ok(()) => {
+                    new_entries.insert(parent_dir(d));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let mut ancestor_error: Option<(PathBuf, io::Error)> = None;
         let mut at = dir.clone();
         loop {
@@ -1475,7 +1497,7 @@ impl Db {
             match fs.sync_dir(&up) {
                 Ok(()) => {}
                 Err(e) if ancestor_sync_ignorable(&e) => {
-                    if ancestor_error.is_none() {
+                    if ancestor_error.is_none() && new_entries.contains(&up) {
                         ancestor_error = Some((up.clone(), e));
                     }
                 }
@@ -1525,21 +1547,6 @@ impl Db {
         let (state, dead) = if top.iter().any(|n| n == CURRENT) {
             manifest::recover_with_dead(&fs, &dir)?
         } else {
-            // Review round 2: a new store's directory, or an ancestor this
-            // open may have created, has an entry no sync made durable, so a
-            // power loss could take the store and every write it acked.
-            if let Some((up, e)) = ancestor_error {
-                return Err(Error::Io(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{}: creating a new store needs its directory's ancestors synced, \
-                         but syncing {} failed: {e}; create the store directory's parent \
-                         beforehand, or make its ancestors readable",
-                        dir.display(),
-                        up.display()
-                    ),
-                )));
-            }
             if let Some(t) = top.iter().find(|n| parse_table_name(n).is_some()) {
                 return Err(Error::corruption(format!(
                     "{}: no CURRENT, but table {t} exists",
@@ -1562,6 +1569,32 @@ impl Db {
                         dir.display()
                     )));
                 }
+            }
+            // Review round 2: the store directory, or a directory this open
+            // created, has an entry no sync made durable, so a power loss
+            // could take the store and every write it acked. Checked after
+            // the damage checks above (review round 3, L1): a store that
+            // lost its `CURRENT` is `Corruption`, whatever its ancestors.
+            if let Some((up, e)) = ancestor_error {
+                // Creating the store directory beforehand helps only when
+                // the failed sync is not of its own parent.
+                let fix = if up == parent_dir(&dir) {
+                    format!("make {} readable", up.display())
+                } else {
+                    format!(
+                        "make {} readable, or create the store directory yourself",
+                        up.display()
+                    )
+                };
+                return Err(Error::Io(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{}: a new store's directory entries must be made durable, but \
+                         syncing {} failed: {e}; {fix}",
+                        dir.display(),
+                        up.display()
+                    ),
+                )));
             }
             // A first open that never completed acknowledged nothing.
             let mut removed_top = false;

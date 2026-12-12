@@ -72,10 +72,14 @@
 //!   bytes) and the damage is elsewhere in it. Nothing in the v1 framing
 //!   tells the two apart, and a tear after unsynced writes must keep
 //!   opening;
-//! - a damaged length field that claims more bytes than the record has
-//!   reads as torn when no later record chains to the damaged one: a valid
-//!   record inside the claimed extent may be the image of a record in the
-//!   damaged record's own value, so only one past it proves damage.
+//! - a damaged length field that claims more bytes than the record has,
+//!   but a length a writer could emit (at most 256 MiB), reads as torn when
+//!   no later record chains to the damaged one: a valid record inside the
+//!   claimed extent may be the image of a record in the damaged record's
+//!   own value, so only one past it proves damage. A length above that cap
+//!   is damage by itself, since a crash only cuts or zeroes bytes, so any
+//!   valid record after it proves damage. WAL v2 is to close the rest with
+//!   a checksum over the record header alone.
 //!
 //! A record is good only if, besides its checksum and link, its version,
 //! kind and flags are as above, its body is a well-formed batch of at least
@@ -115,6 +119,12 @@ const RECORD_CHECKED: usize = 0x10;
 const LINK_LEN: usize = 8;
 const RECORD_VERSION: u8 = 1;
 const KIND_BATCH: u8 = 1;
+/// The largest record body a writer emits: [`WalWriter::append`] refuses
+/// longer ones, and the engine's batches are capped at it
+/// (`max_batch_bytes`, slice 005). A stored `body_len` above it was never
+/// written: a crash only cuts or zeroes bytes, so such a length is damage
+/// (slice 030 review round 3, M2).
+const MAX_BODY_LEN: usize = crate::db::MAX_BATCH_BYTES;
 
 /// The fields of a valid segment header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +430,12 @@ impl WalWriter {
 /// Checks what `append` is given against what recovery accepts; returns
 /// `body_len` and the seq of the last op.
 fn check_record(seq: Seq, next_seq: Seq, body: &[u8]) -> Result<(u32, Seq)> {
+    if body.len() > MAX_BODY_LEN {
+        return Err(Error::InvalidArgument(format!(
+            "WAL record body of {} bytes above {MAX_BODY_LEN}",
+            body.len()
+        )));
+    }
     let body_len = u32::try_from(body.len())
         .map_err(|_| Error::InvalidArgument("WAL record body over 4 GiB".into()))?;
     let count =
@@ -622,7 +638,10 @@ const TEAR_SECTOR: usize = 512;
 /// the damage may span D's end and the records after it. But an unchained V
 /// counts only at or past the end D's stored length gives it (review round
 /// 2): inside that extent, V may be the image of a record in D's own value,
-/// and D itself torn by a crash. A V that chains to D counts anywhere.
+/// and D itself torn by a crash. A V that chains to D counts anywhere. A
+/// stored length above [`MAX_BODY_LEN`] gives D no extent (review round 3,
+/// M2): no writer emits it and a tear only cuts or zeroes bytes, so it is
+/// damage, and an unchained V anywhere after D counts.
 ///
 /// Unsynced records persist out of order, though (review 01, D-B2): V may
 /// have reached the disk while part of what lies before it did not. A
@@ -640,8 +659,9 @@ const TEAR_SECTOR: usize = 512;
 /// Known limits, both towards "torn" (the pre-030 behaviour) and left to
 /// the synced-length watermark of WAL v2: a damaged D that holds an
 /// all-zero piece of its own (a value with 512 aligned zero bytes) reads as
-/// torn; a damaged length field that claims more bytes than D has (and
-/// whose damage also breaks the chain to the next record) reads as torn;
+/// torn; a damaged length field that claims more bytes than D has, but no
+/// more than [`MAX_BODY_LEN`] (and whose damage also breaks the chain to
+/// the next record), reads as torn;
 /// and the last record of a segment has no V, so damage to it reads as a
 /// torn tail. Real devices may also tear inside a sector or expose
 /// stale bytes (G4, G14, slice 031), which would read as damage here.
@@ -657,9 +677,12 @@ fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
     };
     // D's successor's link seed, from D's stored checksum.
     let via_checksum = next_link(get_u64(head, 0x10), end.link);
-    // Where D ends by its stored length.
+    // Where D ends by its stored length; unknown if that length is one no
+    // writer emits (review round 3, M2): then the length itself is damage,
+    // and no part of the segment may be D's own value.
     let by_len = usize::try_from(get_u32(head, 0))
         .ok()
+        .filter(|&l| l <= MAX_BODY_LEN)
         .and_then(|l| (d + RECORD_HEADER_LEN).checked_add(l))
         .and_then(|e| e.checked_add(LINK_LEN));
     // D's framing is intact if, where its stored length ends it, its stored

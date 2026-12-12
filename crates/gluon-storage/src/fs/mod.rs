@@ -155,6 +155,17 @@ pub trait FileLock: Send + Sync + Debug {}
 pub trait Fs: Send + Sync + Debug {
     /// Creates a directory and its parents.
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+    /// Creates one directory, whose parent exists: `Ok` if this call created
+    /// it, `Err` of kind `AlreadyExists` if a directory is already there
+    /// (slice 030 review round 3: open tells which entries it made, without
+    /// reading the store before its lock).
+    ///
+    /// The default calls [`Fs::create_dir_all`] and so reports every
+    /// directory as created: a caller that is strict about the entries it
+    /// created stays strict.
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.create_dir_all(path)
+    }
     /// Creates a new file for appending. Fails if the file exists: the engine
     /// never reuses a file name.
     fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>>;

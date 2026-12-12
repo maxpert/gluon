@@ -1120,25 +1120,32 @@ fn round3_new_store_under_an_exec_only_ancestor_opens_std() {
     }
 }
 
-/// Round 3, M1: the error of a new store whose parent cannot be synced
-/// names that directory and what to do.
+/// Round 3, M1: the error of a new store whose directory entries cannot be
+/// synced names the directory and what to do. Creating the store directory
+/// beforehand helps when the failed sync is of a directory above its
+/// parent (`/a`, where this open created `/a/b`), not of its parent
+/// (`/a/b`), which holds the store directory's entry either way.
 #[test]
 fn round3_new_store_error_names_the_unsyncable_directory() {
-    let fs = SimFs::new();
-    fs.fail_next(
-        SimOp::SyncDir,
-        |p| p == Path::new("/a/b"),
-        io::ErrorKind::PermissionDenied,
-        1,
-    );
-    let e = Db::open(Arc::new(fs.clone()), Path::new("/a/b/db"), opts(true))
-        .err()
-        .expect("a new store under an unsyncable parent fails open");
-    let m = e.to_string();
-    assert!(
-        m.contains("make /a/b readable") && m.contains("create the store directory yourself"),
-        "{m}"
-    );
+    for (up, yourself) in [("/a/b", false), ("/a", true)] {
+        let fs = SimFs::new();
+        fs.fail_next(
+            SimOp::SyncDir,
+            move |p| p == Path::new(up),
+            io::ErrorKind::PermissionDenied,
+            1,
+        );
+        let m = match Db::open(Arc::new(fs.clone()), Path::new("/a/b/db"), opts(true)) {
+            Ok(_) => panic!("{up}: a new store under an unsyncable new entry opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(m.contains(&format!("make {up} readable")), "{m}");
+        assert_eq!(
+            m.contains("create the store directory yourself"),
+            yourself,
+            "{m}"
+        );
+    }
 }
 
 /// Round 3, M2: `n` sync-acked records of about 50 bytes, after a power

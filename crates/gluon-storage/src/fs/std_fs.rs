@@ -441,6 +441,24 @@ impl Fs for StdFs {
         fs::create_dir_all(path)
     }
 
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            // `mkdir` of a root may fail other than with `EEXIST` (`EISDIR`
+            // on macOS), and of a file with `EEXIST`: only a directory
+            // already there is `AlreadyExists`.
+            Err(_) if path.is_dir() => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{}: directory exists", path.display()),
+            )),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::other(format!(
+                "{}: exists and is not a directory",
+                path.display()
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
     fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
         StdFs::create_file(path, false)
     }
@@ -559,6 +577,10 @@ struct UncachedStdFs {
 impl Fs for UncachedStdFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         StdFs.create_dir_all(path)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        StdFs.create_dir(path)
     }
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {

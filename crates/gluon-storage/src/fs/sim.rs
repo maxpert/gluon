@@ -564,6 +564,22 @@ impl SimFs {
     fn log_dir_op(st: &mut State, dir: PathBuf, op: DirOp) {
         st.dir_log.entry(dir).or_default().push(op);
     }
+
+    /// Makes the directory `d`, whose parent exists: a pending entry in
+    /// its parent, or durable if it is a root. One mutating operation with
+    /// `set_count_create_dir`.
+    fn make_dir(st: &mut State, d: PathBuf) -> io::Result<()> {
+        if st.knobs.count_create_dir {
+            SimFs::tick(st)?;
+        }
+        st.dirs.insert(d.clone());
+        if is_root(&d) {
+            st.durable_dirs.insert(d);
+        } else {
+            SimFs::log_dir_op(st, parent(&d), DirOp::Mkdir(d));
+        }
+        Ok(())
+    }
 }
 
 fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<PathBuf>, op: &DirOp) {
@@ -977,17 +993,34 @@ impl Fs for SimFs {
             }
         }
         for d in missing.into_iter().rev() {
-            if st.knobs.count_create_dir {
-                SimFs::tick(&mut st)?;
-            }
-            st.dirs.insert(d.clone());
-            if is_root(&d) {
-                st.durable_dirs.insert(d);
-            } else {
-                SimFs::log_dir_op(&mut st, parent(&d), DirOp::Mkdir(d));
-            }
+            SimFs::make_dir(&mut st, d)?;
         }
         Ok(())
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        let mut st = lock(&self.state);
+        if st.powered_off {
+            return Err(power_lost());
+        }
+        if let Some(e) = SimFs::take_fault(&mut st, SimOp::CreateDir, &[path]) {
+            return Err(e);
+        }
+        if st.dirs.contains(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{}", path.display()),
+            ));
+        }
+        let up = parent(path);
+        if !is_root(path) && !st.dirs.contains(&up) {
+            // A root exists implicitly, as `create_dir_all` treats it.
+            if !is_root(&up) {
+                return Err(not_found(&up));
+            }
+            SimFs::make_dir(&mut st, up)?;
+        }
+        SimFs::make_dir(&mut st, path.to_path_buf())
     }
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
@@ -1267,6 +1300,36 @@ mod tests {
         for i in power_losses(&img, 32, 5) {
             assert_eq!(i.read_all(p).unwrap(), vec![7u8; 4096]);
         }
+    }
+
+    /// Slice 030 review round 3: `create_dir` makes one directory, whose
+    /// parent exists, pending in it like `create_dir_all`'s, and reports a
+    /// directory already there as `AlreadyExists`.
+    #[test]
+    fn create_dir_makes_one_directory_and_reports_existing_ones() {
+        let fs = SimFs::new();
+        fs.create_dir(Path::new("/a")).unwrap();
+        let e = fs.create_dir(Path::new("/a")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        let e = fs.create_dir(Path::new("/a/x/y")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(!fs.exists(Path::new("/a/x")));
+        // Pending until its parent is synced.
+        let setup = |sync_parent: bool| {
+            let fs = SimFs::new();
+            fs.create_dir(Path::new("/a")).unwrap();
+            fs.create_dir(Path::new("/a/b")).unwrap();
+            fs.sync_dir(Path::new("/")).unwrap();
+            if sync_parent {
+                fs.sync_dir(Path::new("/a")).unwrap();
+            }
+            fs
+        };
+        let imgs = power_losses(&setup(false), 64, 7);
+        assert!(imgs.iter().all(|i| i.exists(Path::new("/a"))));
+        assert!(imgs.iter().any(|i| !i.exists(Path::new("/a/b"))));
+        let imgs = power_losses(&setup(true), 64, 8);
+        assert!(imgs.iter().all(|i| i.exists(Path::new("/a/b"))));
     }
 
     /// 13b: a new directory is durable only after its parent is synced.
