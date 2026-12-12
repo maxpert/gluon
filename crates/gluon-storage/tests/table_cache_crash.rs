@@ -26,7 +26,7 @@
 
 mod table_cache_util;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
@@ -90,7 +90,10 @@ fn equals(db: &Db, m: &Model) -> Result<(), String> {
     Ok(())
 }
 
-fn crash_cycles(seed: u64) {
+/// Runs one seed; returns the tables the cache evicted over its cycles
+/// and the most tables a version held at any sampled point (after each
+/// open and each operation).
+fn crash_cycles(seed: u64) -> (u64, usize) {
     let mut rng = SimRng::new(seed ^ 0xC4A5);
     let mode = if seed.is_multiple_of(2) {
         Background::Inline
@@ -103,6 +106,7 @@ fn crash_cycles(seed: u64) {
     // The model with the failed write applied, if a write failed.
     let mut maybe: Option<Model> = None;
     let mut evicted = 0u64;
+    let mut peak_tables = 0usize;
     for cycle in 0..CYCLES {
         let ctx = format!("{mode:?}, cache {cache}, cycle {cycle}");
         let fs = CapFs::new(Arc::new(sim.clone()), u64::MAX);
@@ -123,6 +127,7 @@ fn crash_cycles(seed: u64) {
             (Err(e), None) => panic!("{ctx}: recovered store differs from the model: {e}"),
         }
         let tables = table_count(&db) as u64;
+        peak_tables = peak_tables.max(tables as usize);
         assert_eq!(
             db.check_table_cache()
                 .unwrap_or_else(|e| panic!("{ctx}: check_table_cache after recovery: {e}")),
@@ -134,6 +139,7 @@ fn crash_cycles(seed: u64) {
             sim.cut_power_after(rng.below(400));
         }
         'ops: for op in 0..250 {
+            peak_tables = peak_tables.max(table_count(&db));
             match rng.below(12) {
                 0..=5 => {
                     let n = 1 + rng.below(6);
@@ -214,6 +220,7 @@ fn crash_cycles(seed: u64) {
                 },
             }
         }
+        peak_tables = peak_tables.max(table_count(&db));
         evicted += db.table_cache_stats().evicted;
         drop(db);
         sim = crash(&sim, &mut rng);
@@ -229,19 +236,40 @@ fn crash_cycles(seed: u64) {
         });
     }
     db.close().unwrap();
+    // A seed whose versions held more than `MAX_OPEN` tables must have
+    // evicted: every table of a version was loaded, its file opened.
     assert!(
-        evicted > 0,
-        "fixture: the table cache never evicted in {CYCLES} cycles"
+        peak_tables <= MAX_OPEN || evicted > 0,
+        "the table cache never evicted in {CYCLES} cycles, with up to {peak_tables} tables \
+         and max_open_files {MAX_OPEN}"
     );
+    (evicted, peak_tables)
 }
 
 #[test]
 fn crash_cycles_with_max_open_files_4() {
+    // Per seed: (evicted, most tables held). A seed whose store never held
+    // more than `MAX_OPEN` tables has nothing to evict (slice 029
+    // maintainer ruling), so the fixture check is across seeds.
+    let runs = Mutex::new(Vec::new());
     for_each_seed(
         "crash_cycles_with_max_open_files_4",
         "GLUON_CRASH_SEEDS",
         "GLUON_CRASH_SEED",
         20,
-        crash_cycles,
+        |seed| {
+            let r = crash_cycles(seed);
+            runs.lock().unwrap().push(r);
+        },
+    );
+    let runs = runs.into_inner().unwrap();
+    let total: u64 = runs.iter().map(|r| r.0).sum();
+    let over = runs.iter().filter(|r| r.1 > MAX_OPEN).count();
+    // A single replayed seed may legitimately stay within the bound.
+    assert!(
+        total > 0 || over == 0 && runs.len() == 1,
+        "fixture: the table cache never evicted across {} seeds ({over} held more than \
+         {MAX_OPEN} tables)",
+        runs.len()
     );
 }

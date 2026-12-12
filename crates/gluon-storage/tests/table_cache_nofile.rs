@@ -84,6 +84,9 @@ fn raise_child() {
             b = WriteBatch::new();
         }
     }
+    if !b.is_empty() {
+        db.write(&b, false).expect("write");
+    }
     db.flush().expect("flush");
     db.compact().expect("compact");
     let tables = table_count(&db);
