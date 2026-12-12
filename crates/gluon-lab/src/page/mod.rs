@@ -21,7 +21,7 @@
 mod builder;
 mod fence;
 mod file;
-mod layout;
+pub(crate) mod layout;
 mod lookup;
 
 pub use builder::PageBuilder;

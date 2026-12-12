@@ -18,8 +18,14 @@
 //!   [`TableMeta`].
 //! - The key heap does not repeat the head bytes (design 01 §6.1).
 //! - Unused lanes of the `kinds` line are 0.
+//!
+//! Spike P4 adds the timed read path: [`fast`] (SIMD get and scan over key
+//! pages, P3's [`Reader`] as the oracle) and [`frames`] (the same over a
+//! file through a small page cache).
 
 mod builder;
+pub mod fast;
+pub mod frames;
 mod layout;
 mod model;
 mod reader;
