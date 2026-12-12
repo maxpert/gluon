@@ -584,14 +584,17 @@ fn review2_bad_header_and_first_record_is_kept_in_lost_when_not_paranoid() {
 /// damaged record whose own value holds a 512-byte aligned run of zeros
 /// read as torn under v1's zero-piece rule. Under v2, record 2's
 /// `synced_end` proves record 1 had been synced: `Corruption`, whether
-/// the flip is in record 1's header (byte 20, its `synced_end` field) or
+/// the flip is in record 1's header (byte 0x12, its `synced_end` field) or
 /// in its zero run.
 #[test]
 fn review3_damage_in_a_record_with_a_zero_run_is_corruption() {
     let (base, seg) = acked_tail_with(4, 7, |_| vec![0u8; 1100]);
     let recs = wal_records(&base.read_all(&seg).unwrap());
     assert_eq!(recs.len(), 4, "fixture: four records");
-    for at in [recs[1].0 + 20, recs[1].0 + 40 + 600] {
+    for at in [
+        recs[1].0 + audit_util::WAL_SYNCED_END_AT + 2,
+        recs[1].0 + audit_util::WAL_RECORD_HEADER_LEN + 600,
+    ] {
         let fs = base.fork();
         let mut b = fs.read_all(&seg).unwrap();
         b[at] ^= 1;
@@ -1285,7 +1288,7 @@ fn round3_length_up_past_eof_and_checksum_is_corruption() {
     );
 }
 
-/// Round 3, M2: D's whole 40-byte (v2) header XORed with 0x5a.
+/// Round 3, M2: D's whole 32-byte (v2) header XORed with 0x5a.
 #[test]
 fn round3_whole_header_xor_is_corruption() {
     let (fs, seg, r) = round3_tail();

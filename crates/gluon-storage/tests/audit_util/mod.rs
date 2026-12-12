@@ -764,15 +764,15 @@ pub fn tree_diff(
 // WAL layout: v2 (slice 033, `the design notes`)
 
 pub const WAL_HEADER_LEN: usize = 64;
-/// The v2 record header: `body_len`, version, kind, flags, seq,
-/// `synced_end`, checksum, `head_check`.
-pub const WAL_RECORD_HEADER_LEN: usize = 40;
+/// The v2 record header: `body_len` (u32), version, kind, flags (u16),
+/// seq (u64), `synced_end` (u32), `head_check` (u32), checksum (u64).
+pub const WAL_RECORD_HEADER_LEN: usize = 32;
 pub const WAL_LINK_LEN: usize = 8;
 /// Offsets in a v2 record header.
 pub const WAL_SEQ_AT: usize = 0x08;
 pub const WAL_SYNCED_END_AT: usize = 0x10;
+pub const WAL_HEAD_CHECK_AT: usize = 0x14;
 pub const WAL_CHECKSUM_AT: usize = 0x18;
-pub const WAL_HEAD_CHECK_AT: usize = 0x20;
 /// `SEED_WAL` and the v2 `head_check` seed (`src/coding.rs`).
 pub const WAL_SEED: u64 = u64::from_le_bytes(*b"GLN-WAL-");
 pub const WAL_HEAD_SEED: u64 = u64::from_le_bytes(*b"GLN-WALH");
@@ -782,20 +782,21 @@ fn wal_xxh3(b: &[u8], seed: u64) -> u64 {
 }
 
 /// A v2 WAL record image, written from the slice 033 layout (not by the
-/// engine): kind 1, flags 0, the given seq and `synced_end`, a checksum
-/// over bytes 0x00..0x18 and `body`, a `head_check` over 0x00..0x20, and
-/// the link chained to `prev_link`. Returns the bytes and the link.
+/// engine): kind 1, flags 0, the given seq and `synced_end` (u32), a
+/// `head_check` (the low 32 bits of XXH3-64 of bytes 0x00..0x14), a
+/// checksum over bytes 0x00..0x18 and `body`, and the link chained to
+/// `prev_link`. Returns the bytes and the link.
 pub fn wal_v2_record(seq: u64, synced_end: u64, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
     let mut h = (body.len() as u32).to_le_bytes().to_vec();
     h.extend_from_slice(&[2, 1, 0, 0]);
     h.extend_from_slice(&seq.to_le_bytes());
-    h.extend_from_slice(&synced_end.to_le_bytes());
+    h.extend_from_slice(&u32::try_from(synced_end).unwrap().to_le_bytes());
+    let head_check = wal_xxh3(&h, WAL_HEAD_SEED) as u32;
+    h.extend_from_slice(&head_check.to_le_bytes());
     let mut covered = h.clone();
     covered.extend_from_slice(body);
     let checksum = wal_xxh3(&covered, WAL_SEED);
     h.extend_from_slice(&checksum.to_le_bytes());
-    let head_check = wal_xxh3(&h, WAL_HEAD_SEED);
-    h.extend_from_slice(&head_check.to_le_bytes());
     h.extend_from_slice(body);
     let link = wal_xxh3(&checksum.to_le_bytes(), prev_link);
     h.extend_from_slice(&link.to_le_bytes());
@@ -806,8 +807,12 @@ pub fn wal_v2_record(seq: u64, synced_end: u64, body: &[u8], prev_link: u64) -> 
 /// verifies.
 pub fn wal_head_check_ok(seg: &[u8], at: usize) -> bool {
     seg.len() >= at + WAL_RECORD_HEADER_LEN
-        && wal_xxh3(&seg[at..at + WAL_HEAD_CHECK_AT], WAL_HEAD_SEED)
-            == u64::from_le_bytes(seg[at + WAL_HEAD_CHECK_AT..at + 40].try_into().unwrap())
+        && wal_xxh3(&seg[at..at + WAL_HEAD_CHECK_AT], WAL_HEAD_SEED) as u32
+            == u32::from_le_bytes(
+                seg[at + WAL_HEAD_CHECK_AT..at + WAL_HEAD_CHECK_AT + 4]
+                    .try_into()
+                    .unwrap(),
+            )
 }
 
 /// Slice 033 (WAL v2): whether rot at byte `off` of the WAL segment `seg`
@@ -832,11 +837,11 @@ pub fn wal_rot_loss_allowed(seg: &[u8], off: usize) -> bool {
 
 /// The `synced_end` field of the v2 record header at `at` in `seg`.
 pub fn wal_synced_end(seg: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(
-        seg[at + WAL_SYNCED_END_AT..at + WAL_SYNCED_END_AT + 8]
+    u64::from(u32::from_le_bytes(
+        seg[at + WAL_SYNCED_END_AT..at + WAL_SYNCED_END_AT + 4]
             .try_into()
             .unwrap(),
-    )
+    ))
 }
 
 /// The byte ranges of the records of a segment, parsed by their length

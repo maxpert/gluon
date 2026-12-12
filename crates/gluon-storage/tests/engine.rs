@@ -36,8 +36,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
-use gluon_storage::key::{MAX_KEY_LEN, MAX_VALUE_LEN, Seq};
+use gluon_storage::key::{MAX_VALUE_LEN, Seq};
 use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
+
+/// The largest key `Db` accepts: 1 KiB (decision Q1, API-12; slice 033
+/// makes it engine-wide). Written out rather than taken from
+/// `key::MAX_KEY_LEN` so that these tests pin the limit.
+const MAX_KEY_LEN: usize = 1024;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -478,6 +483,67 @@ fn oversized_key_or_value_is_invalid_argument_and_does_not_poison() {
     drop(db);
     let db = open(&fs, small());
     check(&db, &m, &[b"b".to_vec(), b"c".to_vec()], "reopened");
+}
+
+/// Slice 033 (API-12, decision Q1; maintainer ruling 4): the 1 KiB key
+/// limit is engine-wide. A 1,025-byte key is refused with
+/// `InvalidArgument` by `put` and by `write` (alone, and beside a valid op,
+/// synced or not), writes nothing, and does not poison; a 1,024-byte key
+/// (all `FF`, and all `00`) is accepted by both and survives a flush and a
+/// reopen. `key::MAX_KEY_LEN` and `wal::MAX_KEY_LEN` are the one limit.
+#[test]
+fn a_key_of_1025_bytes_is_refused_by_put_and_write() {
+    let fs = SimFs::new();
+    let db = open(&fs, small());
+    let mut m = Model::new();
+    let mut refused = Vec::new();
+    for fill in [0xFFu8, 0x00] {
+        let over = vec![fill; MAX_KEY_LEN + 1];
+        let r = db.put(&over, b"x");
+        assert!(
+            matches!(r, Err(Error::InvalidArgument(_))),
+            "put of a 1,025-byte {fill:02x} key: {r:?}"
+        );
+        for sync in [true, false] {
+            let mut b = WriteBatch::new();
+            b.put(&over, b"x");
+            let r = db.write(&b, sync);
+            assert!(
+                matches!(r, Err(Error::InvalidArgument(_))),
+                "write (sync {sync}) of a 1,025-byte {fill:02x} key: {r:?}"
+            );
+            let mut b = WriteBatch::new();
+            b.put(b"ok", b"in a bad batch").delete(&over);
+            let r = db.write(&b, sync);
+            assert!(
+                matches!(r, Err(Error::InvalidArgument(_))),
+                "write (sync {sync}) of a valid put and a 1,025-byte {fill:02x} delete: {r:?}"
+            );
+        }
+        refused.push(over);
+
+        let at = vec![fill; MAX_KEY_LEN];
+        db.put(&at, b"by put")
+            .unwrap_or_else(|e| panic!("put of a 1,024-byte {fill:02x} key: {e}"));
+        let mut at2 = at.clone();
+        at2[MAX_KEY_LEN - 1] ^= 1;
+        let mut b = WriteBatch::new();
+        b.put(&at2, b"by write");
+        db.write(&b, true)
+            .unwrap_or_else(|e| panic!("write of a 1,024-byte key: {e}"));
+        m.insert(at, b"by put".to_vec());
+        m.insert(at2, b"by write".to_vec());
+    }
+    refused.push(b"ok".to_vec());
+    check(&db, &m, &refused, "after the refusals");
+    db.flush().unwrap();
+    check(&db, &m, &refused, "after flush");
+    drop(db);
+    let db = open(&fs, small());
+    check(&db, &m, &refused, "reopened");
+
+    assert_eq!(gluon_storage::key::MAX_KEY_LEN, 1024, "key::MAX_KEY_LEN");
+    assert_eq!(gluon_storage::wal::MAX_KEY_LEN, 1024, "wal::MAX_KEY_LEN");
 }
 
 /// Spec ambiguity: an empty batch is neither required to succeed nor to

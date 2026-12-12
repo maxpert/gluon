@@ -12,7 +12,7 @@
 //!   tear modes, and a paranoid open. A failure prints the seed and the
 //!   bytes involved: the first record that differs from what was written
 //!   (D), each 512-byte piece of it (bytes kept, then whether the rest is
-//!   zeros), whether its 40-byte header and its 8-byte link survived, and
+//!   zeros), whether its 32-byte header and its 8-byte link survived, and
 //!   the next intact record (V) after it.
 //! - **Manifest**: per seed, a flush whose manifest edit's sync is struck
 //!   by a power cut (the edit handed over, not synced), a power loss with

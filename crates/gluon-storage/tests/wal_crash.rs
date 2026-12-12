@@ -22,9 +22,9 @@
 //!
 //! Slice 033 (WAL v2): the spec encoder writes the v2 layout
 //! (`the design notes`): segment header version 2, a
-//! 40-byte record header with `synced_end` (64 for every record here, as
-//! the writer gives records appended with no sync since the segment's
-//! create) and `head_check`. The version cases now treat 2 as the valid
+//! 32-byte record header with a u32 `synced_end` (64 for every record
+//! here, as the writer gives records appended with no sync since the
+//! segment's create) and a u32 `head_check` before the checksum. The version cases now treat 2 as the valid
 //! version; version 1 (a v1 segment) is refused with `InvalidArgument`,
 //! which `tests/wal_v2.rs` covers, so the bad-version cases here use
 //! versions 0 and 3. Keys are at most 1,024 bytes.
@@ -76,8 +76,8 @@ type Segs = BTreeMap<u64, Vec<u8>>;
 
 /// Segment header length.
 const HDR: u64 = 64;
-/// Record framing: 40-byte header (v2) plus 8-byte link.
-const FRAME: u64 = 48;
+/// Record framing: 32-byte header (v2) plus 8-byte link.
+const FRAME: u64 = 40;
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
 /// The v2 `head_check` seed (`src/coding.rs`, slice 033).
 const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
@@ -193,13 +193,13 @@ fn record_raw(version: u8, kind: u8, seq: Seq, body: &[u8], prev_link: u64) -> (
     r.push(kind);
     r.extend_from_slice(&0u16.to_le_bytes()); // flags
     r.extend_from_slice(&seq.to_le_bytes());
-    r.extend_from_slice(&HDR.to_le_bytes()); // synced_end
+    r.extend_from_slice(&(HDR as u32).to_le_bytes()); // synced_end
+    let head_check = xxh3(&r, SEED_WAL_HEAD) as u32;
+    r.extend_from_slice(&head_check.to_le_bytes());
     let mut covered = r.clone();
     covered.extend_from_slice(body);
     let checksum = xxh3(&covered, SEED_WAL);
     r.extend_from_slice(&checksum.to_le_bytes());
-    let head_check = xxh3(&r, SEED_WAL_HEAD);
-    r.extend_from_slice(&head_check.to_le_bytes());
     r.extend_from_slice(body);
     let link = xxh3(&checksum.to_le_bytes(), prev_link);
     r.extend_from_slice(&link.to_le_bytes());
@@ -712,8 +712,9 @@ fn header_is_byte_exact() {
 /// fixed XXH3-64 (seed 0) of the whole file.
 #[test]
 fn golden_segment_bytes() {
-    // Slice 033: the v2 layout (v1 was 0x97DB_9295_A494_27F7).
-    const GOLDEN: u64 = 0x11CE_57DE_FFE1_2244;
+    // Slice 033: the v2 layout, 32-byte record header (v1 was
+    // 0x97DB_9295_A494_27F7).
+    const GOLDEN: u64 = 0x8464_0FC0_3E72_826F;
     let records: Vec<Rec> = vec![
         (100, batch(&[put(b"", b"")])),
         (101, batch(&[put(&[0xFF; 8], b"value"), del(b"k")])),

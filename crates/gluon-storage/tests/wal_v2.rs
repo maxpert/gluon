@@ -15,21 +15,25 @@
 //! - **Refusals** (red test 2): a v1 segment is refused with
 //!   `InvalidArgument` naming the WAL version; a record one past each limit
 //!   (key, value, body, ops) is refused at write and is a bad record at
-//!   recovery.
+//!   recovery. maintainer rulings on the slice: a v1 segment header is
+//!   refused anywhere, including newer than the v2 chain (ruling 6); a
+//!   record whose `synced_end` is past its own offset, or lower than the
+//!   previous record's in the segment, is a bad record (ruling 7).
 //! - **Forgery** (red test 6): a value that embeds a valid v2 record image,
 //!   with any `synced_end`, never makes a synced damaged record read as a
 //!   tear and is never replayed; a tear in the embedding record's own
 //!   header may refuse, and then a non-paranoid open recovers the prefix.
 //!
-//! The record layout (version 2, 40-byte header, little-endian):
+//! The record layout (version 2, 32-byte header, little-endian; the
+//! maintainer's 32-byte ruling on the slice):
 //!
 //! ```text
 //! 0x00 u32 body_len  0x04 u8 version = 2  0x05 u8 kind  0x06 u16 flags
 //! 0x08 u64 seq
-//! 0x10 u64 synced_end
+//! 0x10 u32 synced_end  segment offset
+//! 0x14 u32 head_check  low 32 bits of XXH3-64(header[0x00..0x14], SEED_WAL_HEAD)
 //! 0x18 u64 checksum    XXH3-64(header[0x00..0x18] ‖ body, SEED_WAL)
-//! 0x20 u64 head_check  XXH3-64(header[0x00..0x20], SEED_WAL_HEAD)
-//! 0x28 body, then u64 link = XXH3-64(checksum bytes, seed = previous link,
+//! 0x20 body, then u64 link = XXH3-64(checksum bytes, seed = previous link,
 //!      or the segment header's checksum for the first record)
 //! ```
 //!
@@ -55,7 +59,7 @@ use gluon_storage::{Db, Error, Options, WriteBatch};
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
 const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
 const HDR: usize = 64;
-const RHDR: usize = 40;
+const RHDR: usize = 32;
 const LINK: usize = 8;
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
@@ -145,14 +149,14 @@ fn push_record_v2(
     h.push(1); // kind: batch
     h.extend_from_slice(&0u16.to_le_bytes()); // flags
     h.extend_from_slice(&seq.to_le_bytes());
-    h.extend_from_slice(&synced_end.to_le_bytes());
+    h.extend_from_slice(&u32::try_from(synced_end).unwrap().to_le_bytes());
+    let head_check = xxh3(&h, SEED_WAL_HEAD) as u32;
+    h.extend_from_slice(&head_check.to_le_bytes());
     let mut x = xxhash_rust::xxh3::Xxh3::with_seed(SEED_WAL);
     x.update(&h);
     x.update(body);
     let checksum = x.digest();
     h.extend_from_slice(&checksum.to_le_bytes());
-    let head_check = xxh3(&h, SEED_WAL_HEAD);
-    h.extend_from_slice(&head_check.to_le_bytes());
     assert_eq!(h.len(), RHDR);
     out.reserve(RHDR + body.len() + LINK);
     out.extend_from_slice(&h);
@@ -266,13 +270,14 @@ struct Fields {
 
 fn fields(seg: &[u8], at: usize) -> Fields {
     let u64_at = |o: usize| u64::from_le_bytes(seg[at + o..at + o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(seg[at + o..at + o + 4].try_into().unwrap());
     Fields {
-        body_len: u32::from_le_bytes(seg[at..at + 4].try_into().unwrap()),
+        body_len: u32_at(0x00),
         version: seg[at + 4],
         kind: seg[at + 5],
         flags: u16::from_le_bytes(seg[at + 6..at + 8].try_into().unwrap()),
         seq: u64_at(0x08),
-        synced_end: u64_at(0x10),
+        synced_end: u64::from(u32_at(0x10)),
     }
 }
 
@@ -288,8 +293,8 @@ fn check_record_at(what: &str, seg: &[u8], at: usize, prev_link: u64) -> (usize,
     let checksum = u64_at(at + 0x18);
     assert_eq!(checksum, xxh3(&covered, SEED_WAL), "{what}: checksum");
     assert_eq!(
-        u64_at(at + 0x20),
-        xxh3(&seg[at..at + 0x20], SEED_WAL_HEAD),
+        u32::from_le_bytes(seg[at + 0x14..at + 0x18].try_into().unwrap()),
+        xxh3(&seg[at..at + 0x14], SEED_WAL_HEAD) as u32,
         "{what}: head_check"
     );
     let end = at + RHDR + body_len + LINK;
@@ -377,52 +382,50 @@ const GOLDEN_HEADER: &str = "\
 const GOLDEN_RECORDS: &str = "\
     474c554f4e57414c020000000000000007000000000000000600000000000000\
     3412000000000000640000000000000000000000000000009a601a85f6f3f463\
-    080000000201000064000000000000004000000000000000afb76df889235748\
-    712915f8a9104bba0100000001000000f5938a7fa243b81b1900000002010000\
-    6500000000000000400000000000000009a1eef9e4931cc39e704f3555e3e4d2\
-    0200000001000805ffffffffffffffff76616c75650200016bb6a865896e54c3\
-    090a0000000201000067000000000000004000000000000000fd651de75aa59d\
-    32978011a25569483c01000000020003ffffff2e15a7161fac4d074800000002\
-    01000068000000000000004000000000000000141dc6884543801b81261e9d52\
-    840185010000000100043c77696465a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
+    0800000002010000640000000000000040000000157959321f04ab6879e460b9\
+    0100000001000000c0e07b7377ea328019000000020100006500000000000000\
+    4000000057a9874519309eba50c573bb0200000001000805ffffffffffffffff\
+    76616c75650200016bf12cbe479da5bdcf0a0000000201000067000000000000\
+    004000000098bab5d20feb6b5c5357896b01000000020003ffffff63e5c8c7f3\
+    23356f48000000020100006800000000000000400000006f2fb08f967e1c1e56\
+    106281010000000100043c77696465a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
     a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
-    a7a7a7a7a7a7a7a7a7a7a7f2cef057a971377b";
+    a7a7a7a7a7a7a7a7a7a7a7e4e3291bce65ba7b";
 
 /// Segment 1 of the `synced_end` script (see the test).
 const GOLDEN_SYNCED_END_1: &str = "\
     474c554f4e57414c020000000000000001000000000000000000000000000000\
     000000000000000001000000000000000000000000000000504d5df35e0f73af\
-    0c0000000201000001000000000000004000000000000000dab013c616b31019\
-    08edae19b006269f0100000001000103610000009e873e78426e59a916000000\
-    02010000020000000000000040000000000000001161c7868cd9bb1e5df1ee1a\
-    bab3f0c1010000000100010d620101010101010101010101010100814d8165da\
-    ee2820000000020100000300000000000000c200000000000000f30b6e4c5a36\
-    bcb18e605192e649a36d01000000010001176302020202020202020202020202\
-    0202020202020202020201f73ba599f071cb2a00000002010000040000000000\
-    0000120100000000000056e6d6382a19f923b08be8640f6a2586010000000100\
+    0c00000002010000010000000000000040000000ea4639af13a5657319f2c802\
+    01000000010001036100000095641ec57886ed94160000000201000002000000\
+    0000000040000000f16b21d4e675cfec567500eb010000000100010d62010101\
+    01010101010101010101904325eeeb90b0242000000002010000030000000000\
+    0000b200000077caa778efb8e1029d3cc97f0100000001000117630202020202\
+    020202020202020202020202020202020202a64d09bf3c3f78022a0000000201\
+    00000400000000000000fa000000b8a9ce0e26cfec52fa02d6b7010000000100\
     0121640303030303030303030303030303030303030303030303030303030303\
-    030303038ce95f2c3e774003";
+    0303030349fe42e14c79cac4";
 /// Segment 2 of the `synced_end` script.
 const GOLDEN_SYNCED_END_2: &str = "\
     474c554f4e57414c020000000000000002000000000000000100000000000000\
-    6c0100000000000005000000000000000000000000000000b9a5555ec4f9ec3e\
-    340000000201000005000000000000004000000000000000ad208ef90ac2804e\
-    a3d3cd8112e5546b010000000100012b65040404040404040404040404040404\
-    040404040404040404040404040404040404040404040404040404043e7d4d02\
-    a41847353e000000020100000600000000000000a4000000000000005868bde9\
-    566323faa484a63ac5e223b40100000001000135660505050505050505050505\
-    0505050505050505050505050505050505050505050505050505050505050505\
-    050505050505050505059dcd8ba1652d8d9f";
+    4c010000000000000500000000000000000000000000000096bdbd179b991bb2\
+    34000000020100000500000000000000400000008bbf3e53af66d6e198eb5789\
+    010000000100012b650404040404040404040404040404040404040404040404\
+    040404040404040404040404040404040404040474f6cfa2cc794b183e000000\
+    0201000006000000000000009c000000d335a206cc56a01077b159ca01000000\
+    0100013566050505050505050505050505050505050505050505050505050505\
+    0505050505050505050505050505050505050505050505050505d914ac10bb8d\
+    6b15";
 
 /// The sealed tail of the seal test.
 const GOLDEN_SEALED: &str = "\
     474c554f4e57414c020000000000000003000000000000000000000000000000\
     000000000000000009000000000000000000000000000000e9471717b1f3d0d0\
-    0d00000002010000090000000000000040000000000000002d18545a8a32fe60\
-    74f3ca3839ce1816010000000100020373616f6e65c57adfa0b8f410b72d0000\
-    00020100000a000000000000004000000000000000cfcc595a937d90773f04a3\
-    fd5f60d523020000000100021e73625a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\
-    5a5a5a5a5a5a5a5a5a5a5a5a5a0200027361be693abb7080e416";
+    0d00000002010000090000000000000040000000fa89d71e0a9a6f52be96fbdf\
+    010000000100020373616f6e652e75fe70c85ad7272d000000020100000a0000\
+    00000000004000000066ba8d582e029411e11a8289020000000100021e73625a\
+    5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a020002\
+    7361878b00203c247369";
 
 /// Red test 1: the v2 segment header, byte for byte. Version 2 at 0x08;
 /// the field at 0x30 stays reserved and 0.
@@ -721,6 +724,220 @@ fn a_store_with_a_v1_wal_is_refused_by_open() {
     }
 }
 
+/// maintainer ruling 6 (slice 033): a v1 segment header is refused with
+/// `InvalidArgument` wherever it is, including as a segment newer than the
+/// v2 chain that would otherwise be garbage: off the chain (`prev_end`
+/// does not match), past a gap, on the chain as the tail, with and without
+/// records, and with the floor at the v2 segment.
+#[test]
+fn a_v1_segment_newer_than_the_v2_chain_is_refused() {
+    let v2 = segment_v2(1, 0, 0, 1, &[(1, HDR as u64, batch(&[put(b"k", b"v")]))]);
+    let len = v2.len() as u64;
+    let rec = vec![(2, batch(&[put(b"x", b"y")]))];
+    type Segs = Vec<(u64, Vec<u8>)>;
+    let cases: Vec<(&str, Segs)> = vec![
+        (
+            "v1 segment 2 off the chain (prev_end 0), no records",
+            vec![(1, v2.clone()), (2, segment_v1(2, 1, 0, 2, &[]))],
+        ),
+        (
+            "v1 segment 2 off the chain (prev_end 0), with a record",
+            vec![(1, v2.clone()), (2, segment_v1(2, 1, 0, 2, &rec))],
+        ),
+        (
+            "v1 segment 3 past a gap",
+            vec![(1, v2.clone()), (3, segment_v1(3, 2, len, 2, &rec))],
+        ),
+        (
+            "v1 segment 2 on the chain as the tail",
+            vec![(1, v2.clone()), (2, segment_v1(2, 1, len, 2, &rec))],
+        ),
+    ];
+    for (what, segs) in cases {
+        for floor in [0, 1] {
+            let fs = build(&segs);
+            let ctx = format!("{what}, floor {floor}");
+            let m = invalid_argument(recover(&dynfs(&fs), store(), floor), &ctx);
+            assert!(
+                names_version(&m),
+                "{ctx}: the error must name the WAL version: {m}"
+            );
+        }
+    }
+}
+
+/// Ruling 6 through `Db::open`: a store with v2 segments and one more,
+/// newer segment with a v1 header (off the chain: `prev_end` 0) is refused
+/// with `InvalidArgument` naming the WAL version, with `paranoid_checks`
+/// on and off, and the open changes no file.
+#[test]
+fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
+    let fs = SimFs::new();
+    let db = Db::open(Arc::new(fs.clone()), store(), Options::default()).unwrap();
+    let mut b = WriteBatch::new();
+    b.put(b"k", b"v");
+    db.write(&b, true).unwrap();
+    drop(db);
+    let newest = names(&fs, &wal_dir())
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .map(|n| u64::from_str_radix(&n[..16], 16).unwrap())
+        .max()
+        .expect("fixture: WAL segments");
+    let n = newest + 1;
+    let p = segment_path(store(), n);
+    let mut f = fs.create(&p).unwrap();
+    f.append(&segment_v1(
+        n,
+        newest,
+        0,
+        2,
+        &[(2, batch(&[put(b"x", b"y")]))],
+    ))
+    .unwrap();
+    f.sync().unwrap();
+    drop(f);
+    fs.sync_dir(&wal_dir()).unwrap();
+    let before = tree(&fs, store());
+    for paranoid in [true, false] {
+        let mut o = Options::default();
+        o.paranoid_checks = paranoid;
+        let what = format!("paranoid {paranoid}");
+        let probe = fs.fork();
+        let m = invalid_argument(Db::open(Arc::new(probe.clone()), store(), o), &what);
+        assert!(
+            names_version(&m),
+            "{what}: the error must name the WAL version: {m}"
+        );
+        assert!(
+            tree(&probe, store()) == before,
+            "{what}: a refused open changes no file"
+        );
+    }
+}
+
+/// the maintainer's 32-byte-header ruling: `synced_end` is a u32 segment
+/// offset, so `wal_segment_bytes` above `u32::MAX` is refused at open with
+/// `InvalidArgument` (one past, 2^33, and `u64::MAX`), on a new store and
+/// on an existing one, and the refused open creates or changes no file;
+/// `u32::MAX` itself is accepted.
+#[test]
+fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
+    let over = [u64::from(u32::MAX) + 1, 1 << 33, u64::MAX];
+    let with = |bytes: u64| {
+        let mut o = Options::default();
+        o.wal_segment_bytes = bytes;
+        o
+    };
+    for &bytes in &over {
+        let fs = SimFs::new();
+        let what = format!("new store, wal_segment_bytes {bytes}");
+        invalid_argument(Db::open(Arc::new(fs.clone()), store(), with(bytes)), &what);
+        assert!(
+            tree(&fs, Path::new("/")).is_empty(),
+            "{what}: a refused open creates no file"
+        );
+    }
+    let fs = SimFs::new();
+    let db = Db::open(Arc::new(fs.clone()), store(), Options::default()).unwrap();
+    db.put(b"k", b"v").unwrap();
+    drop(db);
+    let before = tree(&fs, store());
+    for &bytes in &over {
+        let what = format!("existing store, wal_segment_bytes {bytes}");
+        invalid_argument(Db::open(Arc::new(fs.clone()), store(), with(bytes)), &what);
+        assert!(
+            tree(&fs, store()) == before,
+            "{what}: a refused open changes no file"
+        );
+    }
+    let db = Db::open(Arc::new(fs.clone()), store(), with(u64::from(u32::MAX)))
+        .unwrap_or_else(|e| panic!("wal_segment_bytes u32::MAX: {e}"));
+    assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+}
+
+/// maintainer ruling 7 (slice 033): a record whose `synced_end` is bad is
+/// a bad record, though its checksum, `head_check` and link verify. Bad
+/// means past the record's own offset, or lower than the `synced_end` of
+/// the record before it in the same segment. In the tail, the tail ends
+/// before it; on the chain (before a successor's `prev_end`) it is
+/// `Corruption`. Equal to its own offset, and equal to the previous
+/// record's, are valid (the fixture without the bad record round-trips).
+fn bad_synced_end(what: &str, recs: &[(Seq, u64, Vec<u8>)], bad: usize) {
+    // `recs` is valid but for record `bad`; the guard: with record `bad`
+    // and those after it dropped, every record and the tail end recover.
+    let good = segment_v2(1, 0, 0, 1, &recs[..bad]);
+    let fs = build(&[(1, good.clone())]);
+    let r = recover(&dynfs(&fs), store(), 0)
+        .unwrap_or_else(|e| panic!("{what}: fixture without the bad record: {e}"));
+    let want: Vec<(Seq, Vec<u8>)> = recs[..bad]
+        .iter()
+        .map(|(s, _, b)| (*s, b.clone()))
+        .collect();
+    assert!(r.records == want, "{what}: fixture without the bad record");
+    let end_good = good.len() as u64;
+
+    let seg1 = segment_v2(1, 0, 0, 1, recs);
+    let fs = build(&[(1, seg1.clone())]);
+    let r = recover(&dynfs(&fs), store(), 0).unwrap_or_else(|e| panic!("{what}: tail: {e}"));
+    assert!(
+        r.records == want,
+        "{what}: the tail ends before the bad record: {} records recovered, want {}",
+        r.records.len(),
+        want.len()
+    );
+    assert_eq!(r.tail, Some((1, end_good)), "{what}: tail end");
+
+    let next_seq = recs.last().map(|(s, _, b)| s + op_count(b)).unwrap();
+    let seg2 = segment_v2(2, 1, seg1.len() as u64, next_seq, &[]);
+    let fs = build(&[(1, seg1), (2, seg2)]);
+    match recover(&dynfs(&fs), store(), 0) {
+        Err(Error::Corruption(_)) => {}
+        other => panic!(
+            "{what}: on the chain: expected Corruption, got {:?}",
+            other.map(|r| r.records.len())
+        ),
+    }
+}
+
+/// Ruling 7: `synced_end` one past the record's own offset is a bad record.
+#[test]
+fn a_synced_end_past_the_records_own_offset_is_a_bad_record() {
+    let a = batch(&[put(b"a", b"1")]);
+    let b = batch(&[put(b"b", b"2")]);
+    let c = batch(&[put(b"c", b"3")]);
+    let at_b = (HDR + RHDR + a.len() + LINK) as u64;
+    let at_c = at_b + (RHDR + b.len() + LINK) as u64;
+    // A at 64 (its own offset), B one past its own offset, C at its own.
+    let recs = vec![(1, HDR as u64, a), (2, at_b + 1, b), (3, at_c, c)];
+    bad_synced_end("synced_end one past its own offset", &recs, 1);
+    // The first record of a segment, one past 64.
+    let a = batch(&[put(b"a", b"1")]);
+    let recs = vec![(1, HDR as u64 + 1, a)];
+    bad_synced_end("first record, synced_end 65", &recs, 0);
+}
+
+/// Ruling 7: `synced_end` lower than the previous record's in the same
+/// segment is a bad record (one lower, and back to 64).
+#[test]
+fn a_synced_end_lower_than_the_previous_records_is_a_bad_record() {
+    let a = batch(&[put(b"a", b"1")]);
+    let b = batch(&[put(b"b", b"2")]);
+    let c = batch(&[put(b"c", b"3")]);
+    let d = batch(&[put(b"d", b"4")]);
+    let at_b = (HDR + RHDR + a.len() + LINK) as u64;
+    for (what, low) in [("one lower", at_b - 1), ("back to 64", HDR as u64)] {
+        // A 64; B its own offset; C equal to B's (valid); D lower: bad.
+        let recs = vec![
+            (1, HDR as u64, a.clone()),
+            (2, at_b, b.clone()),
+            (3, at_b, c.clone()),
+            (4, low, d.clone()),
+        ];
+        bad_synced_end(&format!("synced_end {what}"), &recs, 3);
+    }
+}
+
 /// A one-put body with a key of `k` bytes and a value of `v` bytes.
 fn put_sized(k: usize, v: usize) -> Vec<u8> {
     batch(&[put(&vec![0xFF; k], &vec![0x11; v])])
@@ -997,7 +1214,8 @@ fn a_forged_image_never_turns_synced_damage_into_a_tear() {
             ("D's seq", d.0 + 8, 0x01),
             ("D's synced_end", d.0 + 0x10, 0x01),
             ("D's length", d.0 + 1, 0x01),
-            ("D's head_check", d.0 + 0x20, 0x01),
+            ("D's head_check", d.0 + 0x14, 0x01),
+            ("D's checksum", d.0 + 0x18, 0x01),
             ("D's link", d.1 - 4, 0x01),
         ];
         for (what, off, x) in damages {

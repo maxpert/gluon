@@ -133,13 +133,15 @@ pub const MAX_BODY_LEN: usize = crate::db::MAX_BATCH_BYTES;
 const SEGMENT_VERSION_V2: u32 = 2;
 /// WAL v2: the record header's version.
 const RECORD_VERSION_V2: u8 = 2;
-/// WAL v2 record header: `body_len`, version, kind, flags, seq,
-/// `synced_end`, checksum, `head_check`.
-const RECORD_HEADER_LEN_V2: usize = 40;
-/// WAL v2: bytes of the record header covered by the record checksum.
+/// WAL v2 record header: `body_len` (u32), version, kind, flags (u16),
+/// seq (u64), `synced_end` (u32), `head_check` (u32, the low 32 bits of
+/// XXH3-64 of bytes `0x00..0x14`), checksum (u64).
+const RECORD_HEADER_LEN_V2: usize = 32;
+/// WAL v2: bytes of the record header covered by the record checksum
+/// (with the body): everything before the checksum, `head_check` too.
 const RECORD_CHECKED_V2: usize = 0x18;
 /// WAL v2: bytes of the record header covered by `head_check`.
-const HEAD_CHECKED_V2: usize = 0x20;
+const HEAD_CHECKED_V2: usize = 0x14;
 /// WAL v2 limit: the longest key of an op in a record.
 pub const MAX_KEY_LEN: usize = 1024;
 /// WAL v2 limit: the longest value of an op in a record.
@@ -1744,7 +1746,7 @@ mod tests {
     const T_SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
     const T_SEED_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
     /// The v2 record header and the trailing link.
-    const V2_HEAD: usize = 40;
+    const V2_HEAD: usize = 32;
     const V2_LINK: usize = 8;
 
     fn t_xxh3(b: &[u8], seed: u64) -> u64 {
@@ -1765,12 +1767,16 @@ mod tests {
         h
     }
 
-    /// The first 24 bytes of a v2 record header (kind 1, flags 0).
+    /// The first 24 bytes of a v2 record header (kind 1, flags 0):
+    /// `body_len`, version, kind, flags, seq, `synced_end` (u32) and the
+    /// `head_check` (the low 32 bits of XXH3-64 of the 20 bytes before it).
     fn v2_fields(body_len: u32, seq: Seq, synced_end: u64) -> Vec<u8> {
         let mut h = body_len.to_le_bytes().to_vec();
         h.extend_from_slice(&[2, 1, 0, 0]);
         h.extend_from_slice(&seq.to_le_bytes());
-        h.extend_from_slice(&synced_end.to_le_bytes());
+        h.extend_from_slice(&u32::try_from(synced_end).unwrap().to_le_bytes());
+        let hc = t_xxh3(&h, T_SEED_HEAD) as u32;
+        h.extend_from_slice(&hc.to_le_bytes());
         h
     }
 
@@ -1779,8 +1785,6 @@ mod tests {
     fn v2_head(body_len: u32, seq: Seq, synced_end: u64, checksum: u64) -> Vec<u8> {
         let mut h = v2_fields(body_len, seq, synced_end);
         h.extend_from_slice(&checksum.to_le_bytes());
-        let hc = t_xxh3(&h, T_SEED_HEAD);
-        h.extend_from_slice(&hc.to_le_bytes());
         h
     }
 
@@ -1824,13 +1828,13 @@ mod tests {
         (fs, dir)
     }
 
-    /// Fills `seg` from `from` on with v2 record headers every 40 bytes,
+    /// Fills `seg` from `from` on with v2 record headers every 32 bytes,
     /// back to back: each one's `head_check` verifies, its seq rises from 1
     /// (above any last good seq of a segment whose `first_seq` is 1), its
     /// `synced_end` is its own offset (above any earlier bad record's, never
     /// past its own), and it claims a body that runs to the segment's end;
     /// its checksum is wrong. A scan that checksummed every one of them
-    /// would hash about `len² / 80` bytes.
+    /// would hash about `len² / 64` bytes.
     fn craft_candidates(seg: &mut [u8], from: usize) {
         let len = seg.len();
         let mut p = from;
@@ -1844,10 +1848,18 @@ mod tests {
         }
     }
 
-    /// The size a segment reaches at the default options
-    /// (`wal_segment_bytes`, 64 MiB).
+    /// The crafted segments' size: the size a segment reaches at the
+    /// default options (`wal_segment_bytes`, 64 MiB) in release, 4 MiB in
+    /// debug (maintainer ruling 10 on slice 033). The 2x bound is the
+    /// same property at either size; the smaller one keeps debug fast.
     fn default_segment_len() -> usize {
-        usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap()
+        let full = usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap();
+        assert_eq!(full, 64 << 20, "fixture: the default segment size");
+        if cfg!(debug_assertions) {
+            4 << 20
+        } else {
+            full
+        }
     }
 
     /// Runs `f` with the meter capped at `cap` bytes; returns its result
@@ -1861,7 +1873,7 @@ mod tests {
     }
 
     /// Red test 7: the tail's first record D (at 64) has a header that
-    /// fails its `head_check` (zeros), so its extent is unknown; every 40
+    /// fails its `head_check` (zeros), so its extent is unknown; every 32
     /// bytes after it a crafted candidate passes the header, `synced_end`
     /// and seq checks and claims the rest of the 64 MiB segment. Reading
     /// the tail and deciding damage checksum at most twice the segment's
@@ -1874,7 +1886,7 @@ mod tests {
         seg[..HEADER_LEN].copy_from_slice(&v2_segment_header(1, 0, 0, 1));
         let d = HEADER_LEN;
         assert_ne!(
-            t_xxh3(&seg[d..d + 32], T_SEED_HEAD),
+            t_xxh3(&seg[d..d + 0x14], T_SEED_HEAD) as u32,
             0,
             "fixture: D's zero header fails its head_check"
         );

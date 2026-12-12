@@ -9,8 +9,8 @@
 //! flags, a wrong number, a broken seq) under a valid checksum and link.
 //!
 //! Slice 033 (WAL v2): the encoder writes the v2 layout (segment header
-//! version 2; a 40-byte record header with `synced_end`, 64 here, and a
-//! `head_check` that verifies). Version 2 is the valid version; version 1
+//! version 2; a 32-byte record header with a u32 `synced_end`, 64 here,
+//! and a u32 `head_check` that verifies). Version 2 is the valid version; version 1
 //! (a v1 segment) is refused with `InvalidArgument` (`tests/wal_v2.rs`),
 //! so the bad-version cases here use 0, 3 and upper bits. The key limit at
 //! the edges is v2's, 1,024 bytes.
@@ -28,8 +28,8 @@ const HDR: u64 = 64;
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
 /// The v2 `head_check` seed (`src/coding.rs`, slice 033).
 const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
-/// Record framing: the v2 40-byte header and the 8-byte link.
-const FRAME: u64 = 48;
+/// Record framing: the v2 32-byte header and the 8-byte link.
+const FRAME: u64 = 40;
 /// The v2 key limit (slice 033).
 const WAL_MAX_KEY_LEN: usize = 1024;
 
@@ -145,14 +145,14 @@ fn segment(h: &Hdr, recs: &[Rec]) -> Vec<u8> {
         head.extend_from_slice(&[r.version, r.kind]);
         head.extend_from_slice(&r.flags.to_le_bytes());
         head.extend_from_slice(&r.seq.to_le_bytes());
-        head.extend_from_slice(&HDR.to_le_bytes()); // synced_end
+        head.extend_from_slice(&(HDR as u32).to_le_bytes()); // synced_end
+        let head_check = xxh3(&head, SEED_WAL_HEAD) as u32;
+        head.extend_from_slice(&head_check.to_le_bytes());
         let mut covered = head.clone();
         covered.extend_from_slice(&r.body);
         let checksum = xxh3(&covered, SEED_WAL);
         head.extend_from_slice(&checksum.to_le_bytes());
-        let head_check = xxh3(&head, SEED_WAL_HEAD);
         seg.extend_from_slice(&head);
-        seg.extend_from_slice(&head_check.to_le_bytes());
         seg.extend_from_slice(&r.body);
         link = xxh3(&checksum.to_le_bytes(), link);
         seg.extend_from_slice(&link.to_le_bytes());

@@ -5014,8 +5014,10 @@ mod tests {
             ("delete of 128-byte keys", |b, i| {
                 b.delete(&[i as u8; 128]);
             }),
-            ("put of 16 KiB keys", |b, i| {
-                b.put(&vec![i as u8; 16 << 10], b"");
+            // Slice 033: keys are at most 1 KiB (API-12), so the largest
+            // key shape is a 1 KiB key (was 16 KiB).
+            ("put of 1 KiB keys", |b, i| {
+                b.put(&vec![i as u8; 1 << 10], b"");
             }),
             ("put of 1-byte keys and values", |b, i| {
                 b.put(&[i as u8], &[0]);

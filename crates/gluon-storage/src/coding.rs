@@ -15,8 +15,8 @@ const fn seed(s: &[u8; 8]) -> u64 {
 pub const SEED_TABLE: u64 = seed(b"GLNTABLE");
 /// WAL segment headers and records.
 pub const SEED_WAL: u64 = seed(b"GLN-WAL-");
-/// WAL v2 record header check (`head_check`, slice 033): XXH3-64 over the
-/// record header's first 32 bytes.
+/// WAL v2 record header check (`head_check`, slice 033): the low 32 bits
+/// of XXH3-64 over the record header's first 20 bytes (`0x00..0x14`).
 pub const SEED_WAL_HEAD: u64 = seed(b"GLN-WALH");
 /// Tables, manifest and `CURRENT`.
 pub const SEED_FILE: u64 = seed(b"GLNFILE-");

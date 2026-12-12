@@ -273,7 +273,7 @@ fn covered_rot_cases(b: &[u8], recs: &[(usize, usize)], r: usize) -> Vec<(String
         ),
         (
             "header: head_check".to_string(),
-            flip(lo + audit_util::WAL_HEAD_CHECK_AT + 7, 0x80),
+            flip(lo + audit_util::WAL_HEAD_CHECK_AT + 3, 0x80),
         ),
         (
             "body".to_string(),

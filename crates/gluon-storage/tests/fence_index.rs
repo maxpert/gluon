@@ -46,7 +46,12 @@ use std::fmt::Write as _;
 use gluon_simd::{Kernels, SimdLevel};
 use gluon_storage::fence::{FenceIndex, FenceKeys};
 use gluon_storage::fs::SimRng;
-use gluon_storage::key::{MAX_KEY_LEN, MAX_SEQ, Seq, cmp_internal};
+use gluon_storage::key::{MAX_SEQ, Seq, cmp_internal};
+
+/// The largest key the engine accepts: 1 KiB (decision Q1, API-12;
+/// slice 033 makes it engine-wide). Written out rather than taken from
+/// `key::MAX_KEY_LEN` so that the maximum-size scenarios pin the limit.
+const MAX_KEY_LEN: usize = 1024;
 
 // ───────────────────────────── harness ─────────────────────────────
 
@@ -672,15 +677,15 @@ fn long_shared_prefix_and_tied_heads() {
     }
 }
 
-/// Keys of `MAX_KEY_LEN` bytes: the common prefix is up to 64 KiB long,
-/// more than a `u16` holds when all keys are equal.
+/// Keys of `MAX_KEY_LEN` (1 KiB) bytes: the common prefix is up to the
+/// whole key when all keys are equal.
 #[test]
 fn max_len_keys() {
     let base = vec![0x5A; MAX_KEY_LEN];
     // Equal keys at several seqs: the common prefix is the whole key.
     let e = Entries::new((0..40).map(|s| (base.clone(), s * 7)).collect());
     let mut rng = SimRng::new(10);
-    check_set("one 64 KiB key at 40 seqs", &e, &mut rng, usize::MAX);
+    check_set("one 1 KiB key at 40 seqs", &e, &mut rng, usize::MAX);
 
     // Keys differing only in the last byte.
     let keys: Vec<Vec<u8>> = (0..40u8)
@@ -691,7 +696,7 @@ fn max_len_keys() {
         })
         .collect();
     let e = Entries::one_version(keys);
-    check_set("64 KiB keys, last byte differs", &e, &mut rng, usize::MAX);
+    check_set("1 KiB keys, last byte differs", &e, &mut rng, usize::MAX);
 
     // Keys differing in the first byte.
     let keys: Vec<Vec<u8>> = (0..40u8)
@@ -702,7 +707,7 @@ fn max_len_keys() {
         })
         .collect();
     let e = Entries::one_version(keys);
-    check_set("64 KiB keys, first byte differs", &e, &mut rng, usize::MAX);
+    check_set("1 KiB keys, first byte differs", &e, &mut rng, usize::MAX);
 }
 
 /// Shape 3 as a table indexes it: every 32nd key of 100 tenants x 10
