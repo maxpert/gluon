@@ -10,6 +10,7 @@ rust-version = "1.91"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(gluon_canary)"] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
