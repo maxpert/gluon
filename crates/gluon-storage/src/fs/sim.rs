@@ -141,6 +141,14 @@
 //! - Directories hold no bytes.
 //!
 //! [`SimFs::full_rejections`] counts the operations the capacity failed.
+//!
+//! # Zero runs (slice 032)
+//!
+//! A file's bytes are kept as runs of literal bytes and runs of zeros: a
+//! hand-over of at least 4 KiB that is all zero holds no memory, so the
+//! engine's `RESERVE` file (256 MiB at the default options) and a test's
+//! filler cost nothing, in the running image or in any crash image. Every
+//! read, crash outcome and byte count is the same as with a flat buffer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -262,7 +270,8 @@ struct Knobs {
 
 #[derive(Debug, Default, Clone)]
 struct Node {
-    data: Vec<u8>,
+    /// Slice 032: runs of bytes and of zeros (see [`Data`]).
+    data: Data,
     durable_len: usize,
     /// Unsynced appends: (offset, len).
     pending: Vec<(u64, u64)>,
@@ -574,7 +583,7 @@ impl SimFs {
         let mut n = lock(node);
         let offset = rng.below(n.durable_len as u64);
         let mask = 1u8 << rng.below(8);
-        n.data[offset as usize] ^= mask;
+        n.data.xor(offset as usize, mask);
         Some(Rot {
             path: p.clone(),
             offset,
@@ -883,8 +892,8 @@ fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
 /// The bytes of `n` after a power loss. With `zero_extend` (slice 030, G5)
 /// the size may also reach the end of one pending or lost write, the bytes
 /// that did not survive reading as zeros.
-fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Vec<u8> {
-    let mut out = n.data[..n.durable_len].to_vec();
+fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Data {
+    let mut out = n.data.prefix(n.durable_len);
     for &(off, len) in &n.pending {
         match rng.below(3) {
             0 => {}
@@ -909,27 +918,19 @@ fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Vec<u8> {
             let i = rng.below(writes.len() as u64 + 1) as usize;
             if let Some(&(off, len)) = writes.get(i) {
                 let end = (off + len) as usize;
-                if out.len() < end {
-                    out.resize(end, 0);
-                }
+                out.resize_zeros(end);
             }
         }
     }
     // What a failed sync dropped never reaches the disk.
     for &(off, len) in &n.lost {
-        let lo = (off as usize).min(out.len());
-        let hi = ((off + len) as usize).min(out.len());
-        out[lo..hi].fill(0);
+        out.zero(off as usize, (off + len) as usize);
     }
     out
 }
 
-fn write_at(out: &mut Vec<u8>, src: &[u8], lo: u64, hi: u64) {
-    let (lo, hi) = (lo as usize, hi as usize);
-    if out.len() < hi {
-        out.resize(hi, 0);
-    }
-    out[lo..hi].copy_from_slice(&src[lo..hi]);
+fn write_at(out: &mut Data, src: &Data, lo: u64, hi: u64) {
+    out.copy_from(src, lo as usize, hi as usize);
 }
 
 /// A writer. `buf` holds the bytes still in the process (state 1 of the
@@ -938,7 +939,9 @@ fn write_at(out: &mut Vec<u8>, src: &[u8], lo: u64, hi: u64) {
 struct SimWritable {
     fs: SimFs,
     node: NodeRef,
-    buf: Vec<u8>,
+    /// Slice 032: runs, as the node's bytes are (see [`Data`]), so that a
+    /// large append of zeros is never copied.
+    buf: Data,
     /// The name it was created under (for [`SimFs::fail_next`]).
     path: PathBuf,
 }
@@ -946,16 +949,15 @@ struct SimWritable {
 /// Hands `buf` to the OS as one pending write of `node`. The caller holds
 /// the state lock and has ticked, so that the tick and the hand-over are one
 /// step.
-fn hand_over(node: &NodeRef, buf: &mut Vec<u8>) -> Option<(u64, u64)> {
+fn hand_over(node: &NodeRef, buf: &mut Data) -> Option<(u64, u64)> {
     if buf.is_empty() {
         return None;
     }
     let mut n = lock(node);
     let off = n.data.len() as u64;
     let len = buf.len() as u64;
-    n.data.extend_from_slice(buf);
+    n.data.append(buf);
     n.pending.push((off, len));
-    buf.clear();
     Some((off, len))
 }
 
@@ -1114,11 +1116,10 @@ impl ReadableFile for SimReadable {
         self.fs.check_op(SimOp::Read, &[&self.path])?;
         let n = lock(&self.node);
         let lo = usize::try_from(offset).map_err(io::Error::other)?;
-        let hi = lo
-            .checked_add(buf.len())
+        lo.checked_add(buf.len())
             .filter(|&h| h <= n.data.len())
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        buf.copy_from_slice(&n.data[lo..hi]);
+        n.data.read(lo, buf);
         Ok(())
     }
 
@@ -1225,7 +1226,7 @@ impl Fs for SimFs {
         Ok(Box::new(SimWritable {
             fs: self.clone(),
             node,
-            buf: Vec::new(),
+            buf: Data::default(),
             path: path.to_path_buf(),
         }))
     }
@@ -1391,6 +1392,455 @@ impl Fs for SimFs {
         }))
     }
 }
+
+/// Slice 032 (maintainer ruling 1): a file's bytes, kept as runs of
+/// literal bytes and runs of zeros, so that the engine's `RESERVE` file (and
+/// a test's filler) holds no memory: a hand-over of at least [`ZERO_RUN`]
+/// bytes that are all zero becomes a run of zeros. Every operation sees the
+/// same bytes a flat buffer would hold; only the memory differs.
+mod data {
+    /// The shortest hand-over kept as a run of zeros. Shorter zero writes
+    /// stay literal, so a file of small records stays one run.
+    pub(super) const ZERO_RUN: usize = 4096;
+
+    #[derive(Debug, Clone)]
+    enum Run {
+        Bytes(Vec<u8>),
+        Zeros(usize),
+    }
+
+    impl Run {
+        fn len(&self) -> usize {
+            match self {
+                Run::Bytes(b) => b.len(),
+                Run::Zeros(n) => *n,
+            }
+        }
+    }
+
+    /// Whether `b` is all zero: compared a page at a time against a page of
+    /// zeros (`memcmp`, fast in an unoptimised build too).
+    fn all_zero(b: &[u8]) -> bool {
+        static ZEROS: [u8; ZERO_RUN] = [0; ZERO_RUN];
+        b.chunks(ZERO_RUN).all(|c| c == &ZEROS[..c.len()])
+    }
+
+    /// See the module docs.
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct Data {
+        runs: Vec<Run>,
+        len: usize,
+        /// An empty buffer kept for the next run of literal bytes, so that
+        /// a writer's buffer keeps its allocation across hand-overs.
+        spare: Vec<u8>,
+    }
+
+    impl Data {
+        pub(super) fn len(&self) -> usize {
+            self.len
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        pub(super) fn clear(&mut self) {
+            for run in self.runs.drain(..) {
+                if let Run::Bytes(mut v) = run
+                    && v.capacity() > self.spare.capacity()
+                {
+                    v.clear();
+                    self.spare = v;
+                }
+            }
+            self.len = 0;
+        }
+
+        /// Appends every byte of `other`, then clears it (keeping its
+        /// buffer for reuse).
+        pub(super) fn append(&mut self, other: &mut Data) {
+            for run in &other.runs {
+                match run {
+                    Run::Bytes(v) => self.extend_bytes(v),
+                    Run::Zeros(n) => self.push(Run::Zeros(*n)),
+                }
+            }
+            other.clear();
+        }
+
+        fn push(&mut self, run: Run) {
+            let n = run.len();
+            if n == 0 {
+                return;
+            }
+            match (self.runs.last_mut(), run) {
+                (Some(Run::Zeros(z)), Run::Zeros(m)) => *z += m,
+                (Some(Run::Bytes(b)), Run::Bytes(c)) => b.extend_from_slice(&c),
+                (_, run) => self.runs.push(run),
+            }
+            self.len += n;
+        }
+
+        /// Appends `b`.
+        pub(super) fn extend_from_slice(&mut self, b: &[u8]) {
+            if b.len() >= ZERO_RUN && all_zero(b) {
+                self.push(Run::Zeros(b.len()));
+                return;
+            }
+            self.extend_bytes(b);
+        }
+
+        /// Extends with zeros to `end` bytes; a longer file is unchanged.
+        pub(super) fn resize_zeros(&mut self, end: usize) {
+            if end > self.len {
+                self.push(Run::Zeros(end - self.len));
+            }
+        }
+
+        /// Cuts the file to `end` bytes; a shorter file is unchanged.
+        pub(super) fn truncate(&mut self, end: usize) {
+            if end >= self.len {
+                return;
+            }
+            let mut at = 0;
+            let mut keep = 0;
+            for run in &mut self.runs {
+                let n = run.len();
+                if at + n <= end {
+                    at += n;
+                    keep += 1;
+                    continue;
+                }
+                let cut = end - at;
+                if cut > 0 {
+                    match run {
+                        Run::Bytes(b) => b.truncate(cut),
+                        Run::Zeros(z) => *z = cut,
+                    }
+                    keep += 1;
+                }
+                break;
+            }
+            self.runs.truncate(keep);
+            self.len = end;
+        }
+
+        /// The first `end` bytes (at most the whole file), as a new file.
+        pub(super) fn prefix(&self, end: usize) -> Data {
+            self.range(0, end.min(self.len))
+        }
+
+        /// Bytes `[lo, hi)`, which must be within the file, as a new file.
+        fn range(&self, lo: usize, hi: usize) -> Data {
+            let mut out = Data::default();
+            let mut at = 0;
+            for run in &self.runs {
+                let n = run.len();
+                let (a, b) = (lo.max(at), hi.min(at + n));
+                if a < b {
+                    match run {
+                        Run::Bytes(v) => out.push(Run::Bytes(v[a - at..b - at].to_vec())),
+                        Run::Zeros(_) => out.push(Run::Zeros(b - a)),
+                    }
+                }
+                at += n;
+                if at >= hi {
+                    break;
+                }
+            }
+            out
+        }
+
+        /// Fills `out` from offset `lo`; `lo + out.len()` must be within the
+        /// file.
+        pub(super) fn read(&self, lo: usize, out: &mut [u8]) {
+            let hi = lo + out.len();
+            let mut at = 0;
+            for run in &self.runs {
+                let n = run.len();
+                let (a, b) = (lo.max(at), hi.min(at + n));
+                if a < b {
+                    let dst = &mut out[a - lo..b - lo];
+                    match run {
+                        Run::Bytes(v) => dst.copy_from_slice(&v[a - at..b - at]),
+                        Run::Zeros(_) => dst.fill(0),
+                    }
+                }
+                at += n;
+                if at >= hi {
+                    break;
+                }
+            }
+        }
+
+        /// Replaces bytes `[lo, lo + src.len)` with `src`, first extending
+        /// the file with zeros to `lo` if it is shorter.
+        fn overwrite(&mut self, lo: usize, src: Data) {
+            self.resize_zeros(lo);
+            let hi = lo + src.len;
+            // In place, when the range lies inside one run of literal bytes.
+            let mut at = 0;
+            for run in &mut self.runs {
+                let n = run.len();
+                if lo >= at && hi <= at + n {
+                    if let Run::Bytes(v) = run {
+                        src.read(0, &mut v[lo - at..hi - at]);
+                        return;
+                    }
+                    break;
+                }
+                if at + n > lo {
+                    break;
+                }
+                at += n;
+            }
+            let tail = if hi < self.len {
+                self.range(hi, self.len)
+            } else {
+                Data::default()
+            };
+            self.truncate(lo);
+            for run in src.runs.into_iter().chain(tail.runs) {
+                self.push(run);
+            }
+        }
+
+        /// Copies bytes `[lo, hi)` of `src` to the same offsets here,
+        /// extending with zeros as needed (a pending write that survived a
+        /// power loss).
+        pub(super) fn copy_from(&mut self, src: &Data, lo: usize, hi: usize) {
+            if lo < self.len {
+                self.overwrite(lo, src.range(lo, hi));
+                return;
+            }
+            // Past the end (a power loss keeping the pending writes after
+            // the durable prefix, a sector at a time): appended run by run,
+            // with no new allocation for a run of zeros.
+            self.resize_zeros(lo);
+            let mut at = 0;
+            for run in &src.runs {
+                let n = run.len();
+                let (a, b) = (lo.max(at), hi.min(at + n));
+                if a < b {
+                    match run {
+                        Run::Bytes(v) => self.extend_bytes(&v[a - at..b - at]),
+                        Run::Zeros(_) => self.push(Run::Zeros(b - a)),
+                    }
+                }
+                at += n;
+                if at >= hi {
+                    break;
+                }
+            }
+        }
+
+        /// Appends `b` as literal bytes.
+        fn extend_bytes(&mut self, b: &[u8]) {
+            if b.is_empty() {
+                return;
+            }
+            if let Some(Run::Bytes(v)) = self.runs.last_mut() {
+                v.extend_from_slice(b);
+            } else {
+                let mut v = std::mem::take(&mut self.spare);
+                v.extend_from_slice(b);
+                self.runs.push(Run::Bytes(v));
+            }
+            self.len += b.len();
+        }
+
+        /// Zeros bytes `[lo, hi)`, clamped to the file.
+        pub(super) fn zero(&mut self, lo: usize, hi: usize) {
+            let hi = hi.min(self.len);
+            if lo < hi {
+                self.overwrite(
+                    lo,
+                    Data {
+                        runs: vec![Run::Zeros(hi - lo)],
+                        len: hi - lo,
+                        spare: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        /// Flips the bits of `mask` in the byte at `off`, within the file.
+        pub(super) fn xor(&mut self, off: usize, mask: u8) {
+            let mut b = [0u8];
+            self.read(off, &mut b);
+            b[0] ^= mask;
+            self.overwrite(
+                off,
+                Data {
+                    runs: vec![Run::Bytes(b.to_vec())],
+                    len: 1,
+                    spare: Vec::new(),
+                },
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A flat model of `d`.
+        fn flat(d: &Data) -> Vec<u8> {
+            let mut v = vec![0xAA; d.len()];
+            d.read(0, &mut v);
+            v
+        }
+
+        #[test]
+        fn runs_read_as_the_flat_bytes() {
+            let mut d = Data::default();
+            let mut m = Vec::new();
+            let z = vec![0u8; ZERO_RUN + 3];
+            for (i, chunk) in [&b"abc"[..], &z, b"de", &z, &z, b"", &[0u8; 5]]
+                .iter()
+                .enumerate()
+            {
+                d.extend_from_slice(chunk);
+                m.extend_from_slice(chunk);
+                assert_eq!(flat(&d), m, "after append {i}");
+            }
+            assert_eq!(d.runs.len(), 5, "two zero runs merged");
+            for lo in [0, 1, 3, 4, ZERO_RUN, ZERO_RUN + 5, m.len() - 1] {
+                for len in [0, 1, 7, ZERO_RUN] {
+                    let len = len.min(m.len() - lo);
+                    let mut out = vec![0xFF; len];
+                    d.read(lo, &mut out);
+                    assert_eq!(out, m[lo..lo + len], "read {lo}+{len}");
+                }
+            }
+            let p = d.prefix(ZERO_RUN + 4);
+            assert_eq!(flat(&p), m[..ZERO_RUN + 4]);
+            let mut t = d.clone();
+            t.truncate(ZERO_RUN + 5);
+            assert_eq!(flat(&t), m[..ZERO_RUN + 5]);
+            t.resize_zeros(ZERO_RUN + 9);
+            let mut mm = m[..ZERO_RUN + 5].to_vec();
+            mm.resize(ZERO_RUN + 9, 0);
+            assert_eq!(flat(&t), mm);
+        }
+
+        #[test]
+        fn overwrites_match_the_flat_model() {
+            let mut d = Data::default();
+            let mut m = Vec::new();
+            d.extend_from_slice(b"0123456789");
+            m.extend_from_slice(b"0123456789");
+            d.extend_from_slice(&[0u8; ZERO_RUN]);
+            m.extend_from_slice(&[0u8; ZERO_RUN]);
+            d.extend_from_slice(b"tail");
+            m.extend_from_slice(b"tail");
+            let src = d.clone();
+            // Copy into a shorter prefix, past its end.
+            let mut p = d.prefix(4);
+            let mut pm = m[..4].to_vec();
+            p.copy_from(&src, 8, ZERO_RUN + 12);
+            pm.resize(ZERO_RUN + 12, 0);
+            pm[8..ZERO_RUN + 12].copy_from_slice(&m[8..ZERO_RUN + 12]);
+            assert_eq!(flat(&p), pm);
+            // Zero a range across runs, clamped.
+            d.zero(5, ZERO_RUN + 12);
+            m[5..ZERO_RUN + 12].fill(0);
+            assert_eq!(flat(&d), m);
+            d.zero(ZERO_RUN + 13, 1 << 30);
+            let n = m.len();
+            m[ZERO_RUN + 13..n].fill(0);
+            assert_eq!(flat(&d), m);
+            // A bit flip inside a zero run and inside literal bytes.
+            d.xor(100, 0x10);
+            m[100] ^= 0x10;
+            d.xor(1, 0x01);
+            m[1] ^= 0x01;
+            assert_eq!(flat(&d), m);
+            assert_eq!(d.len(), m.len());
+        }
+
+        /// Differential: random operations on `Data` and on a flat buffer
+        /// read the same bytes.
+        #[test]
+        fn random_operations_match_the_flat_model() {
+            use super::super::SimRng;
+            for seed in 0..200u64 {
+                let mut rng = SimRng::new(seed);
+                let mut d = Data::default();
+                let mut m: Vec<u8> = Vec::new();
+                for step in 0..60 {
+                    let len = m.len();
+                    match rng.below(8) {
+                        0 | 1 => {
+                            let n = match rng.below(3) {
+                                0 => rng.below(16) as usize,
+                                1 => ZERO_RUN + rng.below(100) as usize,
+                                _ => rng.below(3 * ZERO_RUN as u64) as usize,
+                            };
+                            let b: Vec<u8> = if rng.chance(1, 2) {
+                                vec![0; n]
+                            } else {
+                                (0..n).map(|_| rng.below(3) as u8).collect()
+                            };
+                            d.extend_from_slice(&b);
+                            m.extend_from_slice(&b);
+                        }
+                        2 => {
+                            let end = rng.below(len as u64 + 10) as usize;
+                            d.truncate(end);
+                            m.truncate(end.min(len));
+                        }
+                        3 => {
+                            let end = rng.below(len as u64 + 2 * ZERO_RUN as u64) as usize;
+                            d.resize_zeros(end);
+                            if end > len {
+                                m.resize(end, 0);
+                            }
+                        }
+                        4 if len > 0 => {
+                            let lo = rng.below(len as u64) as usize;
+                            let hi = lo + rng.below((len - lo) as u64 + 1) as usize;
+                            let src = d.clone();
+                            let srcm = m.clone();
+                            let at = rng.below(lo as u64 + 1) as usize;
+                            let mut p = src.prefix(at);
+                            let mut pm = srcm[..at].to_vec();
+                            p.copy_from(&src, lo, hi);
+                            if pm.len() < hi {
+                                pm.resize(hi, 0);
+                            }
+                            pm[lo..hi].copy_from_slice(&srcm[lo..hi]);
+                            assert_eq!(flat(&p), pm, "seed {seed} step {step}: copy_from");
+                            d = p;
+                            m = pm;
+                        }
+                        5 if len > 0 => {
+                            let lo = rng.below(len as u64) as usize;
+                            let hi = lo + rng.below(2 * (len - lo) as u64 + 1) as usize;
+                            d.zero(lo, hi);
+                            m[lo..hi.min(len)].fill(0);
+                        }
+                        6 if len > 0 => {
+                            let off = rng.below(len as u64) as usize;
+                            let mask = 1u8 << rng.below(8);
+                            d.xor(off, mask);
+                            m[off] ^= mask;
+                        }
+                        _ => {
+                            let end = rng.below(len as u64 + 1) as usize;
+                            let p = d.prefix(end);
+                            assert_eq!(flat(&p), m[..end], "seed {seed} step {step}: prefix");
+                        }
+                    }
+                    assert_eq!(d.len(), m.len(), "seed {seed} step {step}: len");
+                    assert_eq!(flat(&d), m, "seed {seed} step {step}");
+                }
+            }
+        }
+    }
+}
+
+use data::Data;
 
 #[cfg(test)]
 mod tests {

@@ -58,8 +58,14 @@ impl std::error::Error for Error {
     }
 }
 
+/// Slice 032 (DUR-5, ruling 6): an `io::Error` of kind `StorageFull`
+/// (ENOSPC) becomes [`Error::NoSpace`]; every other one [`Error::Io`].
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
-        Error::Io(e)
+        if e.kind() == io::ErrorKind::StorageFull {
+            Error::NoSpace(e)
+        } else {
+            Error::Io(e)
+        }
     }
 }

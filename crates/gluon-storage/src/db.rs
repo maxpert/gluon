@@ -9,6 +9,8 @@
 //! <dir>/{n:016x}.gtb        tables (table.rs)
 //! <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
 //! <dir>/LOCK                the store lock (slice 026); empty, never deleted
+//! <dir>/RESERVE             zeros kept free for a full disk (slice 032);
+//!                           not part of any format
 //! <dir>/lost/              lost files: unreferenced tables open could not
 //!                           prove dead (slice 026), kept as LevelDB's and
 //!                           RocksDB's `RepairDB` keep `<db>/lost/`, and WAL
@@ -100,7 +102,15 @@
 //! or on a worker thread, poisons the store: every later write, flush,
 //! compaction, background step or `sync_wal` returns [`Error::Poisoned`],
 //! writers stalled on background work wake with it, and [`Db::close`]
-//! returns it. Reads keep working.
+//! returns it. Reads keep working. Slice 032: an error of kind
+//! `StorageFull` is [`Error::NoSpace`] for the call that hit it, and
+//! `close` returns `NoSpace` too (rather than `Poisoned`) when the disk
+//! filled; the store does not release `RESERVE` while it runs, that is for
+//! the next open.
+//!
+//! A store opened with [`Options::read_only`] (slice 032) has no WAL or
+//! manifest writer and no worker: every call that would write returns
+//! [`Error::ReadOnly`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -118,7 +128,7 @@ use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::BlockCache;
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
 use crate::error::{Error, Result};
-use crate::fs::{FileLock, Fs, ReadableFile};
+use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 use crate::iter::{self, Source};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
@@ -126,6 +136,10 @@ use crate::memtable::{self, Memtable};
 use crate::table::{self, SharedCache, Table, TableBuilder, TableOptions, table_path};
 use crate::table_cache::{self, TableCache};
 use crate::wal::{self, WalWriter};
+
+mod open_fs;
+
+use open_fs::OpenFs;
 
 const CURRENT: &str = "CURRENT";
 const CURRENT_TMP: &str = "CURRENT.tmp";
@@ -138,6 +152,13 @@ const LOCK_FILE: &str = "LOCK";
 /// belongs to `fsck` (`root:root 0700`), and the engine never touches it
 /// (review 1, F1).
 const LOST_DIR: &str = "lost";
+/// The reserve file (slice 032): zeros that a read-write open releases
+/// when it runs out of space. Not a store file: recovery never reads,
+/// moves or reports it.
+const RESERVE_FILE: &str = "RESERVE";
+/// The largest append of the reserve's zeros, and the buffer it is
+/// written from (slice 032).
+const RESERVE_CHUNK: u64 = 1 << 20;
 /// Table numbers in `lost/` at or above this do not count toward
 /// `next_file`: allocation never reaches them, so they stay inert instead
 /// of overflowing the counter (review 1, F5).
@@ -217,14 +238,41 @@ pub struct Options {
     /// be told from a torn write until WAL v2 records how far it was synced,
     /// so it ends recovery either way.
     pub paranoid_checks: bool,
-    /// Slice 032 (stub; behaviour not implemented yet): the size of
-    /// `<dir>/RESERVE`, a file of zeros that a read-write open releases
-    /// when it runs out of space. `None`, the default, is `2 ×
-    /// wal_segment_bytes + 2 × memtable_bytes`, computed at open from the
-    /// options given; `Some(0)` disables it.
+    /// Slice 032 (a full disk): the size of `<dir>/RESERVE`, a file of
+    /// zeros that keeps that much of the disk for the next open. `None`,
+    /// the default, is `2 × wal_segment_bytes + 2 × memtable_bytes`
+    /// (256 MiB at the defaults), computed at open from the options given:
+    /// room for the open to rewrite the WAL tail, start a segment and flush
+    /// what it replays. `Some(0)` disables it, and a read-write open then
+    /// removes an existing `RESERVE`.
+    ///
+    /// A read-write open creates the file, when it is missing or of
+    /// another size, as its last step (zeros, synced, its directory entry
+    /// synced). If that runs out of space the open still succeeds and
+    /// reports [`RecoveryReport::reserve_missing`]. When any earlier step of
+    /// a read-write open runs out of space (`StorageFull` from a create, a
+    /// write or a hand-over to the OS) and `RESERVE` exists, the open
+    /// removes it, syncs the directory, and runs once more from the start
+    /// ([`RecoveryReport::reserve_released`]); a `StorageFull` from an
+    /// fsync itself is not retried, and the open fails with
+    /// [`Error::NoSpace`]. A running store that runs out of space does not
+    /// release it: it poisons, and the reserve is for the next open.
+    ///
+    /// Limit: on a copy-on-write file system (btrfs, ZFS) removing a file
+    /// may not free its space at once (snapshots, delayed frees), so the
+    /// rerun may still find the disk full. A read-only open
+    /// ([`Options::read_only`]) then still serves every acknowledged write.
     pub reserve_bytes: Option<u64>,
-    /// Slice 032 (stub; behaviour not implemented yet): open the store
-    /// for reading only, writing nothing.
+    /// Slice 032: open the store for reading only. The open writes nothing
+    /// at all: no file or directory is created (not even `LOCK`, which
+    /// must exist), renamed, removed or synced, nothing goes to `lost/`.
+    /// It replays the WAL tail into memory, as a read-write open does, and
+    /// keeps it for the life of the handle; a replay that does not fit the
+    /// memtables share plus the metadata share's unused bytes is
+    /// `InvalidArgument`. Writes, [`Db::flush`], [`Db::compact`],
+    /// [`Db::compact_all`], [`Db::sync_wal`] and
+    /// [`Db::run_background_once`] return [`Error::ReadOnly`], and no
+    /// background work starts. For a full disk with no reserve left.
     pub read_only: bool,
 }
 
@@ -511,13 +559,31 @@ impl Drop for Snapshot {
 /// State only the writer touches, under the writer mutex.
 #[derive(Debug)]
 struct Writer {
-    wal: WalWriter,
+    /// `None` on a read-only store (slice 032).
+    wal: Option<WalWriter>,
     /// The last seq assigned (and published).
     last_seq: Seq,
     /// The WAL may hold records that are not yet synced: set before every
     /// append, cleared by a successful sync or rollover (which syncs the
     /// segment it leaves). `close` syncs only when it is set.
     unsynced: bool,
+}
+
+impl Writer {
+    /// The WAL writer; `ReadOnly` on a read-only store, whose public
+    /// calls that write refuse before they get here.
+    fn wal(&mut self) -> Result<&mut WalWriter> {
+        self.wal.as_mut().ok_or(Error::ReadOnly)
+    }
+}
+
+/// A copy of a `NoSpace` error (slice 032: kept for [`Db::close`], which
+/// returns it after the caller that hit it got the original).
+fn no_space_copy(e: &Error) -> Option<Error> {
+    match e {
+        Error::NoSpace(io) => Some(Error::NoSpace(io::Error::new(io.kind(), io.to_string()))),
+        _ => None,
+    }
 }
 
 /// A sealed memtable waiting for its flush.
@@ -538,7 +604,8 @@ struct Sealed {
 /// order).
 #[derive(Debug)]
 struct BgState {
-    manifest: ManifestWriter,
+    /// `None` on a read-only store (slice 032).
+    manifest: Option<ManifestWriter>,
     /// Sealed memtables awaiting their flush, oldest first. The current
     /// super version's `imms` holds the same memtables, newest first.
     pending: VecDeque<Sealed>,
@@ -564,6 +631,14 @@ struct BgState {
     shutdown: bool,
     /// The first error of a worker thread, for [`Db::close`].
     error: Option<Error>,
+}
+
+impl BgState {
+    /// The manifest writer; `ReadOnly` on a read-only store (see
+    /// [`Writer::wal`]).
+    fn manifest_mut(&mut self) -> Result<&mut ManifestWriter> {
+        self.manifest.as_mut().ok_or(Error::ReadOnly)
+    }
 }
 
 /// One compaction a step runs, picked under the state lock.
@@ -656,10 +731,12 @@ struct ClaimGuard<'a> {
 }
 
 impl ClaimGuard<'_> {
-    /// The step returned: release the claim; `failed` poisons.
-    fn release(self, failed: bool) {
+    /// The step returned: release the claim; an error poisons, and a
+    /// `NoSpace` is kept for [`Db::close`] (slice 032).
+    fn release(self, error: Option<&Error>) {
         let this = std::mem::ManuallyDrop::new(self);
-        this.core.finish_step(this.kind, failed, None);
+        this.core
+            .finish_step(this.kind, error.is_some(), error.and_then(no_space_copy));
     }
 }
 
@@ -779,12 +856,19 @@ pub struct RecoveryReport {
     /// the raw WAL bytes it held, as seen each time it took hold of raw WAL
     /// bytes (slice 030 review round 2).
     pub memtables_peak: u64,
-    /// Slice 032 (stub; always false for now): the open removed `RESERVE`
-    /// after running out of space, and reran.
+    /// Slice 032: the open removed `RESERVE` after running out of space,
+    /// and reran (see [`Options::reserve_bytes`]).
     pub reserve_released: bool,
-    /// Slice 032 (stub; always false for now): the open could not create
-    /// `RESERVE` for lack of space.
+    /// Slice 032: the open could not create `RESERVE` for lack of space,
+    /// so there is none: the next open on a full disk has nothing to
+    /// release.
     pub reserve_missing: bool,
+    /// Slice 032: a read-only open only (empty otherwise). The store files
+    /// a read-write open would delete or move to `lost/`, left in place:
+    /// unreferenced tables in the store directory, and `wal/` segments off
+    /// the chain or below its floor and stray seals (as `wal/{name}`).
+    /// Ascending.
+    pub unreferenced: Vec<String>,
 }
 
 /// Holds the version current when it was taken, as a long-lived reader
@@ -986,16 +1070,23 @@ impl<'a> LostDir<'a> {
         Ok(())
     }
 
-    /// The files in it with their lengths; one that cannot be opened is
-    /// left out (it is never a match).
-    fn lens(&mut self) -> &mut Vec<(String, u64)> {
-        let (fs, path, taken) = (self.fs, &self.path, &self.taken);
-        self.lens.get_or_insert_with(|| {
-            taken
-                .iter()
-                .filter_map(|n| fs.open(&path.join(n)).ok().map(|f| (n.clone(), f.len())))
-                .collect()
-        })
+    /// The files in it with their lengths. One that is gone (`NotFound`)
+    /// is left out; any other error opening one fails the open (slice 032:
+    /// a fault anywhere in an open fails it, slice 030; it was taken for
+    /// "no match").
+    fn lens(&mut self) -> Result<&mut Vec<(String, u64)>> {
+        if self.lens.is_none() {
+            let mut lens = Vec::with_capacity(self.taken.len());
+            for n in &self.taken {
+                match self.fs.open(&self.path.join(n)) {
+                    Ok(f) => lens.push((n.clone(), f.len())),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            self.lens = Some(lens);
+        }
+        Ok(self.lens.get_or_insert_with(Vec::new))
     }
 
     /// A file in it with the bytes of `src` (`len` bytes), the last
@@ -1007,14 +1098,16 @@ impl<'a> LostDir<'a> {
         masked: u64,
     ) -> Result<Option<String>> {
         let cands: Vec<String> = self
-            .lens()
+            .lens()?
             .iter()
             .filter(|(_, l)| *l == len)
             .map(|(n, _)| n.clone())
             .collect();
         for name in cands {
-            let Ok(f) = self.fs.open(&self.path.join(&name)) else {
-                continue;
+            let f = match self.fs.open(&self.path.join(&name)) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             };
             if same_bytes(src, &*f, len, masked)? {
                 return Ok(Some(name));
@@ -1122,23 +1215,38 @@ impl<'a> LostDir<'a> {
             return Ok(same);
         }
         let to = free_name(&self.taken, name);
-        let mut out = self.fs.create(&self.path.join(&to))?;
-        let mut buf = vec![0u8; LOST_CHUNK];
-        let mut off = 0u64;
-        while off < len {
-            let n = usize::try_from((len - off).min(LOST_CHUNK as u64))
-                .map_err(|_| Error::corruption("chunk larger than memory"))?;
-            f.read_exact_at(off, &mut buf[..n])?;
-            out.append(&buf[..n])?;
-            out.flush()?;
-            off += n as u64;
-        }
-        out.sync()?;
+        let dest = self.path.join(&to);
+        let mut out = self.fs.create(&dest)?;
+        let copied = copy_file(&*f, &mut *out, len);
         drop(out);
+        if let Err(e) = copied {
+            // Slice 032 (ruling 4): a partial copy this open made is not
+            // evidence; it goes (best effort), so a full disk does not
+            // leave a new partial file in lost/ at every open.
+            let _ = self.fs.remove(&dest);
+            return Err(e);
+        }
         self.fs.sync_dir(&self.path)?;
         self.added(to.clone(), len);
         Ok(to)
     }
+}
+
+/// Copies the first `len` bytes of `from` to `out`, a chunk at a time,
+/// each handed to the OS, then syncs `out`.
+fn copy_file(from: &dyn ReadableFile, out: &mut dyn WritableFile, len: u64) -> Result<()> {
+    let mut buf = vec![0u8; LOST_CHUNK];
+    let mut off = 0u64;
+    while off < len {
+        let n = usize::try_from((len - off).min(LOST_CHUNK as u64))
+            .map_err(|_| Error::corruption("chunk larger than memory"))?;
+        from.read_exact_at(off, &mut buf[..n])?;
+        out.append(&buf[..n])?;
+        out.flush()?;
+        off += n as u64;
+    }
+    out.sync()?;
+    Ok(())
 }
 
 /// `EBADF` on Linux and Apple platforms, which `io::ErrorKind` does not
@@ -1397,6 +1505,9 @@ struct Replay<'a> {
     /// flushed.
     floor: u64,
     next_file: &'a mut u64,
+    /// Slice 032: a read-only open, which cannot flush: a replay past the
+    /// budget is refused instead (ruling 3).
+    read_only: bool,
 }
 
 /// Raw WAL bytes open holds (the segment the replay is reading, or one it
@@ -1460,6 +1571,18 @@ impl Replay<'_> {
         if self.cur.is_empty() || !self.out.tables.ledger().replay_over() {
             return Ok(false);
         }
+        if self.read_only {
+            let ledger = self.out.tables.ledger();
+            return Err(Error::InvalidArgument(format!(
+                "the WAL replay holds {} B, above the {} B a replay may hold (the memtables \
+                 share {} B, memtable_bytes × (max_imms + 1), plus the metadata share's \
+                 unused bytes); a read-only open cannot flush it: raise memtable_bytes or \
+                 memory_budget, or open the store read-write",
+                ledger.memtables(),
+                ledger.memtables_headroom(),
+                ledger.limits.memtables,
+            )));
+        }
         let n = alloc_number(self.next_file)?;
         self.flushed
             .push(write_l0(&self.out, &self.cur, n, last_seq)?);
@@ -1477,6 +1600,209 @@ fn tail_damage(tail: Option<u64>) -> Error {
          (paranoid_checks; see Options::paranoid_checks)",
         tail.unwrap_or(0)
     ))
+}
+
+/// Which open [`Db::recover`] runs (slice 032).
+enum Mode<'a> {
+    /// Steps 2 to 9, with the ancestor-directory sync error step 1 found,
+    /// which fails the open of a new store.
+    ReadWrite {
+        ancestor_error: Option<&'a (PathBuf, io::Error)>,
+    },
+    /// Steps 2 to 5, writing nothing.
+    ReadOnly,
+}
+
+/// Why an attempt of [`Db::recover`] failed.
+enum Failed {
+    /// The open fails with this error.
+    Error(Error),
+    /// A new store's directory entry could not be made durable (review
+    /// round 2): the open removes the directories it created and fails
+    /// with this error.
+    Undo(io::Error),
+}
+
+impl From<Error> for Failed {
+    fn from(e: Error) -> Failed {
+        Failed::Error(e)
+    }
+}
+
+impl From<io::Error> for Failed {
+    fn from(e: io::Error) -> Failed {
+        Failed::Error(e.into())
+    }
+}
+
+/// What [`Db::recover`] built, for [`Db::assemble`].
+struct Recovered {
+    ledger: Arc<Ledger>,
+    cache: Option<SharedCache>,
+    tables: Arc<TableCache>,
+    version: Version,
+    mem: Memtable,
+    last_seq: Seq,
+    next_file: u64,
+    /// `None` for a read-only open.
+    wal: Option<WalWriter>,
+    /// `None` for a read-only open.
+    manifest: Option<ManifestWriter>,
+    wal_segments: Vec<u64>,
+    lost_files: Vec<String>,
+    damaged_wal: Vec<String>,
+    unreferenced: Vec<String>,
+    memtables_peak: u64,
+}
+
+/// The error of a failed store lock: `Busy` if another holder has it.
+fn lock_error(dir: &Path, e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock => {
+            Error::Busy(format!("{}: the store is open: {e}", dir.display()))
+        }
+        _ => e.into(),
+    }
+}
+
+/// Slice 032 (ruling 4): after a failed attempt of an open, removes the
+/// files it created and left behind, `partial` ([`OpenFs::take_partial`]:
+/// none once its manifest is installed), newest first, then syncs their
+/// directories. Never a file in `lost/`: `LostDir::copy_in` removes its own
+/// partial copy, and a whole one may be the only record of a damaged tail
+/// the seal has rewritten. It stops at the first error and returns it (a
+/// file gone already is no error): the open then fails with the attempt's
+/// error and is not rerun (a fault anywhere in an open fails it, slice 030;
+/// after a failed `sync_dir`, no more writes in this process). A file left
+/// behind is one the next open handles as it handles a crash's leftovers.
+fn remove_partial(fs: &dyn Fs, dir: &Path, partial: &[PathBuf]) -> io::Result<()> {
+    let lost = dir.join(LOST_DIR);
+    let mut dirs = BTreeSet::new();
+    for p in partial.iter().rev() {
+        if p.starts_with(&lost) {
+            continue;
+        }
+        match fs.remove(p) {
+            Ok(()) => {
+                dirs.insert(parent_dir(p));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for d in dirs.iter().rev() {
+        fs.sync_dir(d)?;
+    }
+    Ok(())
+}
+
+/// The size of `RESERVE` an open of `opts` keeps (slice 032):
+/// `reserve_bytes`, or by default `2 × wal_segment_bytes + 2 ×
+/// memtable_bytes`, saturating.
+fn reserve_size(opts: &Options) -> u64 {
+    opts.reserve_bytes.unwrap_or_else(|| {
+        let mem = u64::try_from(opts.memtable_bytes).unwrap_or(u64::MAX);
+        opts.wal_segment_bytes
+            .saturating_mul(2)
+            .saturating_add(mem.saturating_mul(2))
+    })
+}
+
+/// The length of `<dir>/RESERVE`, or `None` if there is none (slice 032).
+/// Read under the store lock before the open writes anything, as every
+/// other read of the open is (a read error fails the open with nothing
+/// changed).
+fn reserve_len(fs: &dyn Fs, dir: &Path) -> Result<Option<u64>> {
+    match fs.open(&dir.join(RESERVE_FILE)) {
+        Ok(f) => Ok(Some(f.len())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Step 10 of a read-write open (slice 032): makes `<dir>/RESERVE`, whose
+/// length was `have` ([`reserve_len`]; nothing else touches it meanwhile),
+/// exactly `want` zero bytes, through `fs` (the open's [`OpenFs`]).
+/// Returns whether it is missing for lack of space.
+///
+/// - `want` 0: an existing file is removed, then `dir` is synced.
+/// - A file of exactly `want` bytes is left alone (its bytes are never
+///   read).
+/// - Otherwise an existing file is removed and a new one written: zeros,
+///   appended and handed to the OS at most [`RESERVE_CHUNK`] at a time
+///   from one buffer charged to the background share, then synced, then
+///   `dir` synced.
+///
+/// If that runs out of space (`NoSpace` from a create, an append or a
+/// hand-over, as `out_of_space` says; not from the fsync, which is an
+/// fsync failure like any other), the partial file is removed, `dir`
+/// synced, and `Ok(true)` returned: the open succeeds without a reserve.
+/// Any other failure removes the partial file (best effort) and fails the
+/// open; the store is recovered by then, and the next open finds the file
+/// missing or short and writes it again.
+fn keep_reserve(
+    fs: &dyn Fs,
+    dir: &Path,
+    have: Option<u64>,
+    want: u64,
+    ledger: &Arc<Ledger>,
+    out_of_space: &dyn Fn() -> bool,
+) -> Result<bool> {
+    let path = dir.join(RESERVE_FILE);
+    if have == Some(want) || (have.is_none() && want == 0) {
+        return Ok(false);
+    }
+    if have.is_some() {
+        fs.remove(&path)?;
+    }
+    if want == 0 {
+        fs.sync_dir(dir)?;
+        return Ok(false);
+    }
+    let written = write_zeros(fs, &path, want, ledger);
+    match written {
+        Ok(()) => {
+            fs.sync_dir(dir)?;
+            Ok(false)
+        }
+        Err(Error::NoSpace(_)) if out_of_space() => {
+            match fs.remove(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            fs.sync_dir(dir)?;
+            Ok(true)
+        }
+        Err(e) => {
+            if fs.remove(&path).is_ok() {
+                let _ = fs.sync_dir(dir);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Creates `path` holding `len` zero bytes, synced (see [`keep_reserve`]).
+fn write_zeros(fs: &dyn Fs, path: &Path, len: u64, ledger: &Arc<Ledger>) -> Result<()> {
+    let chunk = len.min(RESERVE_CHUNK);
+    let _charge = budget::Charge::new(ledger, budget::Kind::Background, chunk);
+    let zeros = vec![
+        0u8;
+        usize::try_from(chunk).map_err(|_| Error::InvalidArgument(
+            "reserve chunk larger than memory".into()
+        ))?
+    ];
+    let mut f = fs.create(path)?;
+    let mut left = len;
+    while left > 0 {
+        let n = zeros.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        f.append(&zeros[..n])?;
+        f.flush()?;
+        left -= n as u64;
+    }
+    f.sync()?;
+    Ok(())
 }
 
 impl Db {
@@ -1551,17 +1877,52 @@ impl Db {
     ///    which are moved to `lost/`. Then the directories are synced:
     ///    `lost/` before the source.
     ///
+    /// 10. Slice 032: `<dir>/RESERVE` (see [`Options::reserve_bytes`]),
+    ///     the last write of the open: created if missing or of another
+    ///     size (zeros, at most 1 MiB an append from a buffer charged to
+    ///     the background share, synced, then `dir` synced), removed if
+    ///     `reserve_bytes` is `Some(0)`, else left alone. Its length is read
+    ///     with the store's other files, before the open writes anything.
+    ///     Out of space here, the open succeeds without it
+    ///     ([`RecoveryReport::reserve_missing`]).
+    ///
     /// Any failure before step 6 writes nothing of the old store but the
     /// replay's tables, and deletes and moves nothing. Nothing in `lost/`
     /// is ever deleted or changed, and a plain `<dir>/lost+found` is never
     /// read or touched.
+    ///
+    /// Slice 032 (a full disk):
+    /// - Every write of steps 2 to 10 goes through `OpenFs`: a file is
+    ///   handed to the OS (`flush`) before each `sync`, so that a
+    ///   `StorageFull` is out of space when a create, an append or a
+    ///   hand-over returns it, and an fsync failure when the sync does.
+    /// - A failed attempt removes the files it created and did not rename
+    ///   away (the partial `.seal`, the new segment, manifest and
+    ///   `CURRENT.tmp`, the replay's tables), then syncs their directories,
+    ///   unless its manifest was installed (`CURRENT` renamed onto it),
+    ///   after which every one of them is referenced. Never a file in
+    ///   `lost/`.
+    /// - If the attempt ran out of space and `RESERVE` exists, the open
+    ///   removes it, syncs `dir`, and runs steps 2 to 10 once more under
+    ///   the same lock ([`RecoveryReport::reserve_released`]). Every other
+    ///   failure, a second one included, fails the open; out of space, with
+    ///   [`Error::NoSpace`].
+    ///
+    /// With [`Options::read_only`] the open writes nothing at all: see
+    /// [`Options::read_only`].
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
         let limits = opts.check()?;
-        let ledger = Arc::new(Ledger::new(limits));
-        // The most open charges the memtables share at once (`Held`).
-        let peak = Arc::new(AtomicU64::new(0));
         let dir = dir.to_path_buf();
+        if opts.read_only {
+            return Db::open_read_only(fs, dir, opts, limits);
+        }
         let wal_dir = dir.join(WAL_DIR);
+        // Slice 032: the open writes through `OpenFs`, which records the
+        // files it creates (ruling 4: a failed attempt removes them), syncs
+        // each file only after handing its bytes over (ruling 2), and
+        // records an fsync that reported `StorageFull`.
+        let ofs = OpenFs::tracking(Arc::clone(&fs), &dir);
+        let wfs: Arc<dyn Fs> = Arc::new(ofs.clone());
 
         // 1. The directories, durably (slice 001 decision 13b). Slice 030
         //    (F7): the entry of every directory this may have created is
@@ -1590,7 +1951,7 @@ impl Db {
         //    new; a power loss may take it, and the store under it, with
         //    every write acknowledged meanwhile.
         let mut created = Vec::new();
-        let ancestor_error = match make_store_dirs(&*fs, &dir, &wal_dir, &mut created) {
+        let ancestor_error = match make_store_dirs(&*wfs, &dir, &wal_dir, &mut created) {
             Ok(a) => a,
             Err(e) => return Err(undo_created(&*fs, &dir, &created, None, e).into()),
         };
@@ -1598,15 +1959,159 @@ impl Db {
         // The store lock, before anything is read (slice 026). Step 1 only
         // creates directories that already exist in an open store, and the
         // lock file lives in `dir`.
-        let store_lock = fs.lock(&dir.join(LOCK_FILE)).map_err(|e| match e.kind() {
-            io::ErrorKind::WouldBlock => {
-                Error::Busy(format!("{}: the store is open: {e}", dir.display()))
+        let store_lock = fs
+            .lock(&dir.join(LOCK_FILE))
+            .map_err(|e| lock_error(&dir, e))?;
+
+        // Steps 2 to 9; slice 032: once more if the disk is full and the
+        // reserve can make room.
+        let reserve_path = dir.join(RESERVE_FILE);
+        let mut reserve_have = reserve_len(&*fs, &dir)?;
+        let mut released = false;
+        let rec = loop {
+            ofs.restart();
+            let mode = Mode::ReadWrite {
+                ancestor_error: ancestor_error.as_ref(),
+            };
+            let failed = match Db::recover(&fs, &wfs, &dir, &opts, limits, mode) {
+                Ok(rec) => break rec,
+                Err(f) => f,
+            };
+            // Ruling 4: the partial files this attempt created go.
+            let cleaned = remove_partial(&*fs, &dir, &ofs.take_partial());
+            let e = match failed {
+                Failed::Undo(e) => {
+                    return Err(undo_created(&*fs, &dir, &created, Some(store_lock), e).into());
+                }
+                Failed::Error(e) => e,
+            };
+            // Ruling 2: out of space is a `StorageFull` from a create, a
+            // write or a hand-over (`OpenFs::out_of_space`); one from an
+            // fsync is not retried (slice 030: no in-process retry after a
+            // failed fsync), nor one from any other call.
+            if released
+                || cleaned.is_err()
+                || !matches!(e, Error::NoSpace(_))
+                || !ofs.out_of_space()
+                || reserve_have.is_none()
+            {
+                return Err(e);
             }
-            _ => Error::Io(e),
+            fs.remove(&reserve_path)?;
+            fs.sync_dir(&dir)?;
+            reserve_have = None;
+            released = true;
+        };
+
+        // 10. The reserve, the open's last write (slice 032).
+        ofs.restart();
+        let reserve_missing = keep_reserve(
+            &*wfs,
+            &dir,
+            reserve_have,
+            reserve_size(&opts),
+            &rec.ledger,
+            &|| ofs.out_of_space(),
+        )?;
+        ofs.finish();
+        let report = RecoveryReport {
+            lost_files: rec.lost_files.clone(),
+            damaged_wal: rec.damaged_wal.clone(),
+            unreferenced: Vec::new(),
+            memtables_peak: rec.memtables_peak,
+            reserve_released: released,
+            reserve_missing,
+        };
+        Db::assemble(fs, dir, opts, rec, store_lock, report)
+    }
+
+    /// Slice 032: a read-only open (see [`Options::read_only`]). It writes
+    /// nothing at all: it creates no directory and no lock file, syncs
+    /// nothing, and leaves every unreferenced file where it is. Every call
+    /// goes through [`OpenFs`] in deny mode, so a path that tried to write
+    /// would fail instead.
+    ///
+    /// 1. `dir` must exist (`InvalidArgument` otherwise), and so must
+    ///    `<dir>/LOCK`, which is locked as a read-write open locks it but
+    ///    never created ([`Fs::lock_existing`]); a missing one is
+    ///    `InvalidArgument` naming it, a held one `Busy`.
+    /// 2. to 5. As a read-write open: the manifest, the tables, the WAL and
+    ///    its replay, with the same refusals (F1, F2, F3). With no
+    ///    `CURRENT`, a table or a WAL record is `Corruption`, as there, and
+    ///    otherwise there is no store: `InvalidArgument`, never "create".
+    ///    The replay cannot flush: one that would (it passes the memtables
+    ///    share plus the metadata share's unused bytes) is
+    ///    `InvalidArgument` naming `memtable_bytes`.
+    ///
+    /// Steps 6 to 9 are not run. The files a read-write open would delete
+    /// or move to `lost/` are listed in [`RecoveryReport::unreferenced`].
+    fn open_read_only(fs: Arc<dyn Fs>, dir: PathBuf, opts: Options, limits: Limits) -> Result<Db> {
+        let rfs: Arc<dyn Fs> = Arc::new(OpenFs::deny(fs, &dir));
+        match rfs.list(&dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::InvalidArgument(format!(
+                    "{}: no store there; a read-only open never creates one",
+                    dir.display()
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let lock_path = dir.join(LOCK_FILE);
+        let store_lock = rfs.lock_existing(&lock_path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Error::InvalidArgument(format!(
+                    "{}: LOCK is missing, and a read-only open does not create it ({e}); \
+                     open the store read-write once to create it",
+                    lock_path.display()
+                ))
+            } else {
+                lock_error(&dir, e)
+            }
         })?;
+        let rec = match Db::recover(&rfs, &rfs, &dir, &opts, limits, Mode::ReadOnly) {
+            Ok(rec) => rec,
+            Err(Failed::Error(e)) => return Err(e),
+            // Only a read-write open creates directories.
+            Err(Failed::Undo(e)) => return Err(e.into()),
+        };
+        let report = RecoveryReport {
+            lost_files: Vec::new(),
+            damaged_wal: Vec::new(),
+            unreferenced: rec.unreferenced.clone(),
+            memtables_peak: rec.memtables_peak,
+            reserve_released: false,
+            reserve_missing: false,
+        };
+        Db::assemble(rfs, dir, opts, rec, store_lock, report)
+    }
+
+    /// Steps 2 to 9 of [`Db::open`] (2 to 5 for a read-only open), under
+    /// the store lock: one attempt. Reads go through `fs`, writes through
+    /// `wfs`.
+    fn recover(
+        fs: &Arc<dyn Fs>,
+        wfs: &Arc<dyn Fs>,
+        dir: &Path,
+        opts: &Options,
+        limits: Limits,
+        mode: Mode<'_>,
+    ) -> std::result::Result<Recovered, Failed> {
+        let read_only = matches!(mode, Mode::ReadOnly);
+        let ledger = Arc::new(Ledger::new(limits));
+        // The most open charges the memtables share at once (`Held`).
+        let peak = Arc::new(AtomicU64::new(0));
+        let dir = dir.to_path_buf();
+        let wal_dir = dir.join(WAL_DIR);
 
         let top = fs.list(&dir)?;
-        let wal_names = fs.list(&wal_dir)?;
+        let wal_names = match fs.list(&wal_dir) {
+            Ok(names) => names,
+            // Slice 032: a read-only open creates no `wal/`; without one
+            // there is no store, which the checks below report.
+            Err(e) if read_only && e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
         let lost_dir = dir.join(LOST_DIR);
         let lost_names = match fs.list(&lost_dir) {
             Ok(names) => names,
@@ -1629,13 +2134,14 @@ impl Db {
 
         // 2. The manifest, or a new store (reading 7).
         let (state, dead) = if top.iter().any(|n| n == CURRENT) {
-            manifest::recover_with_dead(&fs, &dir)?
+            manifest::recover_with_dead(fs, &dir)?
         } else {
             if let Some(t) = top.iter().find(|n| parse_table_name(n).is_some()) {
                 return Err(Error::corruption(format!(
                     "{}: no CURRENT, but table {t} exists",
                     dir.display()
-                )));
+                ))
+                .into());
             }
             // Slice 030 (F2, ruling 1): a record in the WAL was written
             // after a `CURRENT` existed, so its absence is damage, not a new
@@ -1646,14 +2152,26 @@ impl Db {
             let mut held = Held::new(&ledger, &peak);
             for name in &wal_names {
                 if let Some(n) = parse_log_name(name)
-                    && wal::holds_record(&fs, &dir, n, &mut |b| held.set(b))?
+                    && wal::holds_record(fs, &dir, n, &mut |b| held.set(b))?
                 {
                     return Err(Error::corruption(format!(
                         "{}: no CURRENT, but WAL segment {name} holds records",
                         dir.display()
-                    )));
+                    ))
+                    .into());
                 }
             }
+            let ancestor_error = match mode {
+                // Slice 032: a read-only open never creates a store.
+                Mode::ReadOnly => {
+                    return Err(Error::InvalidArgument(format!(
+                        "{}: no store there (no CURRENT); a read-only open never creates one",
+                        dir.display()
+                    ))
+                    .into());
+                }
+                Mode::ReadWrite { ancestor_error } => ancestor_error,
+            };
             // Review round 2: the store directory, or a directory this open
             // created, has an entry no sync made durable, so a power loss
             // could take the store and every write it acked. Checked after
@@ -1666,7 +2184,7 @@ impl Db {
                 // The directories this open made are removed (review round
                 // 4): a retry must not take them for durable ones.
                 let parent = parent_dir(&dir);
-                let fix = if up == parent {
+                let fix = if *up == parent {
                     format!("make {} readable", up.display())
                 } else {
                     format!(
@@ -1676,7 +2194,7 @@ impl Db {
                         parent.display()
                     )
                 };
-                let e = io::Error::new(
+                return Err(Failed::Undo(io::Error::new(
                     e.kind(),
                     format!(
                         "{}: a new store's directory entries must be made durable, but \
@@ -1684,29 +2202,28 @@ impl Db {
                         dir.display(),
                         up.display()
                     ),
-                );
-                return Err(undo_created(&*fs, &dir, &created, Some(store_lock), e).into());
+                )));
             }
             // A first open that never completed acknowledged nothing.
             let mut removed_top = false;
             for name in &top {
                 if parse_manifest_name(name).is_some() || name == CURRENT_TMP {
-                    fs.remove(&dir.join(name))?;
+                    wfs.remove(&dir.join(name))?;
                     removed_top = true;
                 }
             }
             let mut removed_wal = false;
             for name in &wal_names {
                 if wal_number(name).is_some() {
-                    fs.remove(&wal_dir.join(name))?;
+                    wfs.remove(&wal_dir.join(name))?;
                     removed_wal = true;
                 }
             }
             if removed_top {
-                fs.sync_dir(&dir)?;
+                wfs.sync_dir(&dir)?;
             }
             if removed_wal {
-                fs.sync_dir(&wal_dir)?;
+                wfs.sync_dir(&wal_dir)?;
             }
             (VersionState::default(), BTreeMap::new())
         };
@@ -1718,7 +2235,7 @@ impl Db {
         let cache: Option<SharedCache> =
             (opts.block_cache_bytes > 0).then(|| Arc::new(BlockCache::new(opts.block_cache_bytes)));
         let tables = TableCache::new(
-            Arc::clone(&fs),
+            Arc::clone(fs),
             dir.clone(),
             cache.clone(),
             Arc::clone(&ledger),
@@ -1736,7 +2253,8 @@ impl Db {
                 return Err(Error::corruption(format!(
                     "table at L{l}, below the deepest level L{}",
                     MAX_LEVELS - 1
-                )));
+                ))
+                .into());
             }
             let mut level = Vec::with_capacity(metas.len());
             for m in metas {
@@ -1756,12 +2274,10 @@ impl Db {
         //    (ruling 7); its bytes count as the replay's do (`Held`).
         let mut chain = {
             let mut held = Held::new(&ledger, &peak);
-            wal::find_chain_charged(&fs, &dir, floor, &mut |b| held.set(b))?
+            wal::find_chain_charged(fs, &dir, floor, &mut |b| held.set(b))?
         };
         if chain.tail().is_none() && floor > 0 {
-            return Err(Error::corruption(format!(
-                "WAL floor segment {floor} is missing"
-            )));
+            return Err(Error::corruption(format!("WAL floor segment {floor} is missing")).into());
         }
         // Slice 030 (F3, ruling 7): damage the WAL proves, refused before
         // the replay writes anything. A damaged tail of a one-segment chain
@@ -1770,14 +2286,15 @@ impl Db {
             if let Some(n) = chain.damaged.first() {
                 return Err(Error::corruption(format!(
                     "WAL segment {n} has a bad header but holds records (paranoid_checks)"
-                )));
+                ))
+                .into());
             }
             if chain.chain.len() > 1 {
                 // Its bytes count against the memtables share, as the
                 // replay's do (`Held`).
                 let mut held = Held::new(&ledger, &peak);
                 if chain.tail_damaged(|b| held.set(b))? {
-                    return Err(tail_damage(chain.tail()));
+                    return Err(tail_damage(chain.tail()).into());
                 }
             }
         }
@@ -1795,7 +2312,8 @@ impl Db {
                 "no WAL segment holds the log from floor {floor}, but the manifest's last seq \
                  is {} and no table holds it",
                 state.last_seq
-            )));
+            ))
+            .into());
         }
         let referenced = state
             .levels
@@ -1815,10 +2333,11 @@ impl Db {
         }
 
         //    The replay streams, one segment at a time, into one memtable,
-        //    flushed whole when past the budget (see `Replay`).
+        //    flushed whole when past the budget (see `Replay`); a read-only
+        //    open refuses instead (slice 032, ruling 3).
         let mut replay = Replay {
             out: TableOut {
-                fs: &fs,
+                fs: wfs,
                 dir: &dir,
                 table_opts: TableOptions {
                     block_bytes: opts.block_bytes,
@@ -1831,10 +2350,11 @@ impl Db {
             flushed: Vec::new(),
             floor,
             next_file: &mut next_file,
+            read_only,
         };
         let end = chain.replay(|ev| replay.event(ev))?;
         if end.damaged && opts.paranoid_checks {
-            return Err(tail_damage(chain.tail()));
+            return Err(tail_damage(chain.tail()).into());
         }
 
         // 5. The seq counter. A WAL tail continues from the manifest's
@@ -1845,14 +2365,16 @@ impl Db {
             return Err(Error::corruption(format!(
                 "WAL ends at seq {}, below the manifest's last seq {}",
                 end.max_seq, state.last_seq
-            )));
+            ))
+            .into());
         }
         let last_seq = state.last_seq.max(end.max_seq);
         if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
             return Err(Error::corruption(format!(
                 "table {} holds seq {}, above the last seq {last_seq}",
                 t.number, t.max_seq
-            )));
+            ))
+            .into());
         }
 
         //    The budget at the tail's end too (review F5): a tail flushed
@@ -1876,11 +2398,54 @@ impl Db {
             }
         }
 
+        let live_tables: BTreeSet<u64> = version
+            .levels
+            .iter()
+            .flatten()
+            .map(|t| t.meta.number)
+            .collect();
+
+        if read_only {
+            // Slice 032: what a read-write open would delete or move to
+            // `lost/`, left in place and listed.
+            let mut unreferenced: Vec<String> = top
+                .iter()
+                .filter(|n| parse_table_name(n).is_some_and(|t| !live_tables.contains(&t)))
+                .cloned()
+                .collect();
+            unreferenced.extend(
+                wal_names
+                    .iter()
+                    .filter(|n| match parse_log_name(n) {
+                        Some(s) => s < floor || !chain.chain.contains(&s),
+                        None => parse_seal_name(n).is_some(),
+                    })
+                    .map(|n| format!("{WAL_DIR}/{n}")),
+            );
+            unreferenced.sort();
+            return Ok(Recovered {
+                ledger,
+                cache,
+                tables,
+                version,
+                mem,
+                last_seq,
+                next_file,
+                wal: None,
+                manifest: None,
+                wal_segments: Vec::new(),
+                lost_files: Vec::new(),
+                damaged_wal: Vec::new(),
+                unreferenced,
+                memtables_peak: peak.load(Ordering::Relaxed),
+            });
+        }
+
         // 6. Seal the tail exactly as recovery read it (decision 16). A
         //    damaged tail (F3, `paranoid_checks` off) is kept whole in
         //    lost/ first: the seal replaces it with the records before the
         //    damage, and the bytes after it are evidence.
-        let mut lost = LostDir::new(&*fs, &dir, &lost_names);
+        let mut lost = LostDir::new(&**wfs, &dir, &lost_names);
         let mut damaged_wal = Vec::new();
         let (prev, prev_end) = match end.tail {
             Some(tail) => {
@@ -1892,7 +2457,7 @@ impl Db {
                 // The seal reads the tail whole: charged as the replay's
                 // segment is (`Held`).
                 let mut held = Held::new(&ledger, &peak);
-                let end = wal::seal_recovered_charged(&fs, &dir, tail, &mut |b| held.set(b))?;
+                let end = wal::seal_recovered_charged(wfs, &dir, tail, &mut |b| held.set(b))?;
                 (tail.0, end)
             }
             None => (0, 0),
@@ -1900,7 +2465,7 @@ impl Db {
 
         // 7. A new segment continuing the tail.
         let n = alloc_number(&mut next_file)?;
-        let wal = WalWriter::create(&fs, &dir, n, prev, prev_end, last_seq + 1)?;
+        let wal = WalWriter::create(wfs, &dir, n, prev, prev_end, last_seq + 1)?;
         if tail_flushed {
             floor = n;
         }
@@ -1914,12 +2479,7 @@ impl Db {
         //    (slice 028), which are in the version. A flush of an earlier
         //    open that died before its manifest is unreferenced and goes to
         //    lost/ in step 9.
-        let live_tables: BTreeSet<u64> = version
-            .levels
-            .iter()
-            .flatten()
-            .map(|t| t.meta.number)
-            .collect();
+        //
         //    The provably dead tables still present (rule (a)): M carries
         //    their proof (F1), and step 9 deletes them.
         let carry: Vec<(u8, TableMeta)> = top
@@ -1935,17 +2495,18 @@ impl Db {
             next_file,
             last_seq,
         };
-        let manifest = ManifestWriter::create_carrying(&fs, &dir, m, &snapshot, &carry)?;
+        let manifest = ManifestWriter::create_carrying(wfs, &dir, m, &snapshot, &carry)?;
 
         // 9. Garbage, now that the new manifest is installed. First the
         //    provably dead tables (F1: only now, with a durable manifest
         //    that no longer references them); every other unreferenced
         //    table, below next_file or not, is kept in lost/ (decision Q5).
         //    WAL segments below the floor were flushed by the replay
-        //    (slice 028).
+        //    (slice 028). `RESERVE` (slice 032) is no store file: it is
+        //    neither removed nor moved here.
         let mut removed_top = false;
         for (_, meta) in &carry {
-            fs.remove(&table_path(&dir, meta.number))?;
+            wfs.remove(&table_path(&dir, meta.number))?;
             removed_top = true;
         }
         let mut wal_segments: Vec<u64> = chain
@@ -1968,7 +2529,7 @@ impl Db {
                 None => name == CURRENT_TMP,
             };
             if dead {
-                fs.remove(&dir.join(&name))?;
+                wfs.remove(&dir.join(&name))?;
                 removed_top = true;
             }
         }
@@ -1976,7 +2537,7 @@ impl Db {
         // removals above durable.
         let mut lost_files = lost.move_in(&dir, &strays, true)?;
         if removed_top && strays.is_empty() {
-            fs.sync_dir(&dir)?;
+            wfs.sync_dir(&dir)?;
         }
         //    Damaged segments (ruling 7, `paranoid_checks` off) are kept.
         let damaged_names: Vec<String> = chain
@@ -1994,26 +2555,61 @@ impl Db {
                 parse_seal_name(&name).is_some()
             };
             if dead {
-                fs.remove(&wal_dir.join(&name))?;
+                wfs.remove(&wal_dir.join(&name))?;
                 removed_wal = true;
             }
         }
         if removed_wal {
-            fs.sync_dir(&wal_dir)?;
+            wfs.sync_dir(&wal_dir)?;
         }
         damaged_wal.sort();
         damaged_wal.dedup();
         lost_files.extend(damaged_wal.iter().cloned());
         lost_files.sort();
         lost_files.dedup();
-        let report = RecoveryReport {
-            lost_files: lost_files.clone(),
+        Ok(Recovered {
+            ledger,
+            cache,
+            tables,
+            version,
+            mem,
+            last_seq,
+            next_file,
+            wal: Some(wal),
+            manifest: Some(manifest),
+            wal_segments,
+            lost_files,
             damaged_wal,
+            unreferenced: Vec::new(),
             memtables_peak: peak.load(Ordering::Relaxed),
-            reserve_released: false,
-            reserve_missing: false,
-        };
+        })
+    }
 
+    /// The `Db` over what an open recovered: no I/O, but for the worker
+    /// threads of `Background::Threads`, which a read-only store never
+    /// starts.
+    fn assemble(
+        fs: Arc<dyn Fs>,
+        dir: PathBuf,
+        opts: Options,
+        rec: Recovered,
+        store_lock: Box<dyn FileLock>,
+        report: RecoveryReport,
+    ) -> Result<Db> {
+        let Recovered {
+            ledger,
+            cache,
+            tables,
+            version,
+            mem,
+            last_seq,
+            next_file,
+            wal,
+            manifest,
+            wal_segments,
+            lost_files,
+            ..
+        } = rec;
         let table_opts = TableOptions {
             block_bytes: opts.block_bytes,
             ..TableOptions::default()
@@ -2023,7 +2619,7 @@ impl Db {
             imms: Vec::new(),
             version: Arc::new(version),
         };
-        let threads = opts.background == Background::Threads;
+        let threads = opts.background == Background::Threads && !opts.read_only;
         let core = Arc::new(Core {
             fs,
             dir,
@@ -2134,6 +2730,7 @@ impl Db {
     /// does not wait on bytes, only on the sealed count above. A batch
     /// larger than the share goes in once no memtable bytes are live.
     pub fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
+        self.core.writable()?;
         self.core.write(batch, sync)
     }
 
@@ -2158,15 +2755,17 @@ impl Db {
     /// then returns `Poisoned`; after a WAL failure it returns `Poisoned`
     /// at once.
     pub fn sync_wal(&self) -> Result<()> {
+        self.core.writable()?;
         let mut w = self.core.writer();
         if self.core.is_poisoned() {
-            if !w.wal.is_poisoned() {
-                w.wal.sync()?;
+            let wal = w.wal()?;
+            if !wal.is_poisoned() {
+                wal.sync()?;
                 w.unsynced = false;
             }
             return Err(Error::Poisoned);
         }
-        let r = w.wal.sync();
+        let r = w.wal().and_then(WalWriter::sync);
         self.core.guard(r)?;
         w.unsynced = false;
         Ok(())
@@ -2184,12 +2783,14 @@ impl Db {
     /// flush worker does the flushes, and this does not wait for the
     /// compactions that follow.
     pub fn flush(&self) -> Result<()> {
+        self.core.writable()?;
         self.core.flush()
     }
 
     /// Runs compaction now: L0 into L1 if L0 holds a table, then whatever
     /// the triggers ask for, until none does. Synchronous in every mode.
     pub fn compact(&self) -> Result<()> {
+        self.core.writable()?;
         self.core.compact()
     }
 
@@ -2238,6 +2839,7 @@ impl Db {
     ///
     /// A failed step poisons the store, as any compaction does.
     pub fn compact_all(&self) -> Result<()> {
+        self.core.writable()?;
         self.core.compact_all()
     }
 
@@ -2248,6 +2850,7 @@ impl Db {
     /// poisons the store and returns its error; on a poisoned store this is
     /// `Poisoned`. For `Background::Manual`; harmless in the other modes.
     pub fn run_background_once(&self) -> Result<bool> {
+        self.core.writable()?;
         self.core.run_background_once()
     }
 
@@ -2272,8 +2875,9 @@ impl Db {
         self.stop_workers();
         let err = self.core.state().error.take();
         let mut w = self.core.writer();
-        let synced = if w.unsynced && !w.wal.is_poisoned() {
-            let r = w.wal.sync();
+        let healthy = w.wal.as_ref().is_some_and(|wal| !wal.is_poisoned());
+        let synced = if w.unsynced && healthy {
+            let r = w.wal().and_then(WalWriter::sync);
             if r.is_ok() {
                 w.unsynced = false;
             }
@@ -2605,10 +3209,24 @@ impl Core {
     /// from state that may now be half changed (a rolled WAL, a sealed
     /// memtable), and nothing may build on it.
     fn guard<T>(&self, r: Result<T>) -> Result<T> {
-        if r.is_err() {
+        if let Err(e) = &r {
             self.poison();
+            // Slice 032: `close` reports a full disk as `NoSpace`.
+            if let Some(c) = no_space_copy(e) {
+                self.record(c);
+            }
         }
         r
+    }
+
+    /// Slice 032: `ReadOnly` on a read-only store, for every call that
+    /// would write.
+    fn writable(&self) -> Result<()> {
+        if self.opts.read_only {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
     }
 
     /// Keeps the first error of a worker step for [`Db::close`].
@@ -2788,10 +3406,10 @@ impl Core {
         if self.opts.background != Background::Manual {
             self.wait_for_memtables(charge)?;
         }
-        if w.wal.len() >= self.opts.wal_segment_bytes {
+        if w.wal()?.len() >= self.opts.wal_segment_bytes {
             let r = alloc_shared(&self.next_file);
             let r = self.guard(r)?;
-            let rolled = w.wal.rollover(r, first);
+            let rolled = w.wal().and_then(|wal| wal.rollover(r, first));
             self.guard(rolled)?;
             w.unsynced = false;
             self.state().wal_segments.push(r);
@@ -2799,10 +3417,10 @@ impl Core {
         // Set before the append: whatever happens to it, the segment may now
         // hold bytes no sync covered.
         w.unsynced = true;
-        let appended = w.wal.append(first, batch.body());
+        let appended = w.wal().and_then(|wal| wal.append(first, batch.body()));
         self.guard(appended)?;
         if sync {
-            let synced = w.wal.sync();
+            let synced = w.wal().and_then(WalWriter::sync);
             self.guard(synced)?;
             w.unsynced = false;
         }
@@ -2899,7 +3517,8 @@ impl Core {
         }
         let r = alloc_shared(&self.next_file);
         let r = self.guard(r)?;
-        let rolled = w.wal.rollover(r, w.last_seq + 1);
+        let next = w.last_seq + 1;
+        let rolled = w.wal().and_then(|wal| wal.rollover(r, next));
         self.guard(rolled)?;
         // The rollover synced the segment it left, and the new one holds
         // only its synced header.
@@ -2983,7 +3602,7 @@ impl Core {
             kind: StepKind::Flush,
         };
         let r = self.flush_body(&job);
-        guard.release(r.is_err());
+        guard.release(r.as_ref().err());
         r
     }
 
@@ -3006,7 +3625,7 @@ impl Core {
                 .log_number(job.log_number)
                 .last_seq(job.last_seq)
                 .next_file(self.next_file.load(Ordering::Relaxed));
-            st.manifest.append(&edit)?;
+            st.manifest_mut()?.append(&edit)?;
             self.install(&mut st, |cur| {
                 let mut version = (*cur.version).clone();
                 if version.levels.is_empty() {
@@ -3335,7 +3954,7 @@ impl Core {
             kind: StepKind::Compaction,
         };
         let r = self.compaction_body(job);
-        guard.release(r.is_err());
+        guard.release(r.as_ref().err());
         r
     }
 
@@ -3437,7 +4056,7 @@ impl Core {
         {
             let mut st = self.state();
             edit.next_file(self.next_file.load(Ordering::Relaxed));
-            st.manifest.append(&edit)?;
+            st.manifest_mut()?.append(&edit)?;
             self.install(&mut st, |cur| {
                 let mut version = (*cur.version).clone();
                 while version.levels.len() <= out_level {
@@ -4337,6 +4956,7 @@ mod tests {
             flushed: Vec::new(),
             floor,
             next_file: &mut next_file,
+            read_only: false,
         };
         let mut held = 0u64;
         let mut while_held = 0;
