@@ -18,6 +18,11 @@
 //! - `append` + `sync` per record: ns per record over 20k records, 100 B;
 //! - recovery (`wal::recover` of one segment, reading it and checking every
 //!   record): ns per MiB over a 64 MiB tail of 100-byte bodies.
+//!
+//! For profiling, `GLUON_WAL_BENCH_ONLY` picks one measure (`append16`,
+//! `append100`, `append1024`, `sync` or `recovery`) and
+//! `GLUON_WAL_BENCH_RUNS` overrides the 5 runs; unset, both leave the
+//! measurements above unchanged.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -70,6 +75,23 @@ fn fresh(fs: &Arc<dyn Fs>) -> PathBuf {
     dir
 }
 
+fn runs() -> usize {
+    std::env::var("GLUON_WAL_BENCH_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(RUNS)
+}
+
+/// Whether the measure `name` runs (all do unless `GLUON_WAL_BENCH_ONLY`
+/// names one).
+fn wanted(name: &str) -> bool {
+    match std::env::var("GLUON_WAL_BENCH_ONLY") {
+        Ok(only) => only == name,
+        Err(_) => true,
+    }
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
@@ -118,9 +140,13 @@ fn wal_microbench() {
     eprintln!("wal_bench: dir {}", base_dir().display());
     eprintln!("| measure | median ns | runs |");
     eprintln!("|---|---|---|");
+    let n_runs = runs();
     for len in [16usize, 100, 1024] {
+        if !wanted(&format!("append{len}")) {
+            continue;
+        }
         let body = body_of(len);
-        let runs: Vec<f64> = (0..RUNS)
+        let runs: Vec<f64> = (0..n_runs)
             .map(|_| time_appends(&fs, &body, 1_000_000, false))
             .collect();
         eprintln!(
@@ -129,17 +155,22 @@ fn wal_microbench() {
         );
     }
     let body = body_of(100);
-    let runs: Vec<f64> = (0..RUNS)
-        .map(|_| time_appends(&fs, &body, 20_000, true))
-        .collect();
-    eprintln!(
-        "| append + sync, 100 B body, ns/record | {:.1} | {runs:.1?} |",
-        median(runs.clone())
-    );
+    if wanted("sync") {
+        let runs: Vec<f64> = (0..n_runs)
+            .map(|_| time_appends(&fs, &body, 20_000, true))
+            .collect();
+        eprintln!(
+            "| append + sync, 100 B body, ns/record | {:.1} | {runs:.1?} |",
+            median(runs.clone())
+        );
+    }
+    if !wanted("recovery") {
+        return;
+    }
 
     let (dir, len) = tail_of(&fs, &body, 64 << 20);
     let mib = len as f64 / f64::from(1 << 20);
-    let runs: Vec<f64> = (0..RUNS)
+    let runs: Vec<f64> = (0..n_runs)
         .map(|_| {
             let start = Instant::now();
             let r = recover(&fs, Path::new(&dir), 0).unwrap();
