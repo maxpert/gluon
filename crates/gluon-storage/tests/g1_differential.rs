@@ -468,9 +468,19 @@ fn differential_300_versions_of_one_key_across_groups() {
         let co = cfg_co(c, o);
         let ctx = format!("300 versions (C, O) = ({c}, {o})");
         let r = build_and_check(&m, &co, &ctx, &mut rng);
+        // Where rule 1 closes the first page early (at `O` = 0 with `C` in
+        // {0, 512, 1,024}) the oracle gives two key pages; at (512, 512) and
+        // (2,048, 2,048) it gives at least three.
+        let strong = matches!((c, o), (512, 512) | (2048, 2048));
+        let (min_pages, min_joins) = if strong { (3, 2) } else { (2, 1) };
+        assert_eq!(
+            partition_of(&r),
+            oracle_sizes(&m, &co),
+            "{ctx}: partition against the §1.4 oracle"
+        );
         assert!(
-            r.key_pages >= 3,
-            "{ctx}: 300 versions must span several groups, got {} key pages",
+            r.key_pages >= min_pages,
+            "{ctx}: 300 versions must span several groups, want at least {min_pages} key pages, got {}",
             r.key_pages
         );
         // Every version reads back through the refs at its own snapshot.
@@ -495,17 +505,23 @@ fn differential_300_versions_of_one_key_across_groups() {
                     && hdr(&r.pages[w[1] as usize]).flags & CONT_PREV != 0
             })
             .count();
-        assert!(joined >= 2, "{ctx}: CONT_NEXT joins, got {joined}");
+        assert!(
+            joined >= min_joins,
+            "{ctx}: CONT_NEXT joins, want at least {min_joins}, got {joined}"
+        );
     }
 }
 
 #[test]
 fn differential_group_of_exactly_64_run_pages() {
     let mut rng = SimRng::new(64);
-    let m = lens_model(&[65_536, 65_536, 65_536, 65_536, 1], 64);
     for c in [0usize, 512] {
+        // The trailing value is `C + 1` bytes, a run value at every tested
+        // `C` (§1.1), so only the 64-page cap (§1.4 rule 4) closes the
+        // first group: 4 x 65,536 B is exactly 64 run pages.
+        let m = lens_model(&[65_536, 65_536, 65_536, 65_536, c + 1], 64);
         let co = cfg_co(c, 0);
-        let ctx = format!("4 x 65,536 B (C = {c})");
+        let ctx = format!("4 x 65,536 B then {} B (C = {c})", c + 1);
         let r = build_and_check(&m, &co, &ctx, &mut rng);
         let h = hdr(&r.pages[0]);
         assert_eq!(h.run_pages, 64, "{ctx}: a group of exactly 64 run pages");

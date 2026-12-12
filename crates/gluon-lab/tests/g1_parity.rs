@@ -949,10 +949,14 @@ fn review_cases() -> Vec<(String, Case)> {
         "control two pages".into(),
         two_pages(&first, &second, false),
     ));
+    // The lab's pages (groups_review.rs,
+    // `check_entries_stay_in_order_across_key_pages`): page 0 ends at
+    // "delta" and page 1 starts at "charlie2", below it.
+    let lab_first = three([b"bravo", b"charlie", b"delta"], [10, 12, 14]);
     let behind = three([b"charlie2", b"foxtrot", b"golf"], [20, 21, 22]);
     out.push((
         "page 1 starts before page 0 ends".into(),
-        two_pages(&first, &behind, false),
+        two_pages(&lab_first, &behind, false),
     ));
     out.push((
         "CONT_NEXT without CONT_PREV".into(),
