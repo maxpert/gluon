@@ -7,6 +7,13 @@
 //! Segments are built with a small encoder written from P1 here, so that a
 //! header or record can carry fields a correct writer never produces (non-zero
 //! flags, a wrong number, a broken seq) under a valid checksum and link.
+//!
+//! Slice 033 (WAL v2): the encoder writes the v2 layout (segment header
+//! version 2; a 40-byte record header with `synced_end`, 64 here, and a
+//! `head_check` that verifies). Version 2 is the valid version; version 1
+//! (a v1 segment) is refused with `InvalidArgument` (`tests/wal_v2.rs`),
+//! so the bad-version cases here use 0, 3 and upper bits. The key limit at
+//! the edges is v2's, 1,024 bytes.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +26,12 @@ use gluon_storage::wal::{Recovered, WalWriter, recover, seal_recovered, segment_
 
 const HDR: u64 = 64;
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
+/// The v2 `head_check` seed (`src/coding.rs`, slice 033).
+const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
+/// Record framing: the v2 40-byte header and the 8-byte link.
+const FRAME: u64 = 48;
+/// The v2 key limit (slice 033).
+const WAL_MAX_KEY_LEN: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Encoder (P1).
@@ -44,7 +57,7 @@ struct Hdr {
 fn hdr(number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> Hdr {
     Hdr {
         magic: *b"GLUONWAL",
-        version: 1,
+        version: 2,
         flags: 0,
         number,
         prev,
@@ -104,7 +117,7 @@ fn raw(seq: Seq, body: Vec<u8>) -> Rec {
     Rec {
         seq,
         body,
-        version: 1,
+        version: 2,
         kind: 1,
         flags: 0,
     }
@@ -132,11 +145,14 @@ fn segment(h: &Hdr, recs: &[Rec]) -> Vec<u8> {
         head.extend_from_slice(&[r.version, r.kind]);
         head.extend_from_slice(&r.flags.to_le_bytes());
         head.extend_from_slice(&r.seq.to_le_bytes());
+        head.extend_from_slice(&HDR.to_le_bytes()); // synced_end
         let mut covered = head.clone();
         covered.extend_from_slice(&r.body);
         let checksum = xxh3(&covered, SEED_WAL);
+        head.extend_from_slice(&checksum.to_le_bytes());
+        let head_check = xxh3(&head, SEED_WAL_HEAD);
         seg.extend_from_slice(&head);
-        seg.extend_from_slice(&checksum.to_le_bytes());
+        seg.extend_from_slice(&head_check.to_le_bytes());
         seg.extend_from_slice(&r.body);
         link = xxh3(&checksum.to_le_bytes(), link);
         seg.extend_from_slice(&link.to_le_bytes());
@@ -149,7 +165,7 @@ fn ends(recs: &[Rec]) -> Vec<u64> {
     let mut at = HDR;
     recs.iter()
         .map(|r| {
-            at += 32 + r.body.len() as u64;
+            at += FRAME + r.body.len() as u64;
             at
         })
         .collect()
@@ -373,11 +389,11 @@ fn bad_headers(h: Hdr) -> Vec<(&'static str, Hdr)> {
             },
         ),
         ("version 0", Hdr { version: 0, ..h }),
-        ("version 2", Hdr { version: 2, ..h }),
+        ("version 3", Hdr { version: 3, ..h }),
         (
-            "version 1 << 16",
+            "version 2 | 1 << 16",
             Hdr {
-                version: 1 | 1 << 16,
+                version: 2 | 1 << 16,
                 ..h
             },
         ),
@@ -512,23 +528,23 @@ fn bad_records(seq: Seq) -> Vec<(&'static str, Rec)> {
             },
         ),
         (
-            "version 1, kind 2",
+            "version 2, kind 2",
             Rec {
                 kind: 2,
                 ..rec(seq, 1)
             },
         ),
         (
-            "version 1, kind 0",
+            "version 2, kind 0",
             Rec {
                 kind: 0,
                 ..rec(seq, 1)
             },
         ),
         (
-            "version 2, kind 1",
+            "version 1, kind 1",
             Rec {
-                version: 2,
+                version: 1,
                 ..rec(seq, 1)
             },
         ),
@@ -1140,7 +1156,7 @@ fn append_rejects_records_recovery_would_reject() {
     let mut w = create(&fs, 1, 0, 0, MAX_SEQ - 1);
     for (what, bad) in bad_records(MAX_SEQ - 1) {
         // Version, kind and flags are not the caller's to choose.
-        if bad.version != 1 || bad.kind != 1 || bad.flags != 0 {
+        if bad.version != 2 || bad.kind != 1 || bad.flags != 0 {
             continue;
         }
         invalid_argument(w.append(bad.seq, &bad.body), what);
@@ -1163,11 +1179,12 @@ fn append_rejects_records_recovery_would_reject() {
 }
 
 /// A batch body at the key and value limits is accepted and recovered.
+/// Slice 033: the key limit is v2's, 1,024 bytes (key_len varint 0x80 0x08).
 #[test]
 fn bodies_at_the_limits_round_trip() {
     let mut b = 1u32.to_le_bytes().to_vec();
-    b.extend_from_slice(&[1, 0, 0x80, 0x80, 0x04, 0x80, 0x80, 0x80, 0x20]);
-    b.resize(b.len() + MAX_KEY_LEN + MAX_VALUE_LEN, 0x5A);
+    b.extend_from_slice(&[1, 0, 0x80, 0x08, 0x80, 0x80, 0x80, 0x20]);
+    b.resize(b.len() + WAL_MAX_KEY_LEN + MAX_VALUE_LEN, 0x5A);
     let fs = new_fs();
     let mut w = create(&fs, 1, 0, 0, 1);
     w.append(1, &b).unwrap();

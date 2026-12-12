@@ -12,8 +12,16 @@
 //!   in `Db::lost_files()` and `Db::recovery_report()`.
 //!
 //! A flip in the **last** record of the tail cannot be told from a torn
-//! tail without a synced-length watermark (deferred to WAL v2): there, open
-//! may recover the records before it.
+//! tail: there, open may recover the records before it.
+//!
+//! Slice 033 (WAL v2, red test 5): the proof is now the synced-length
+//! watermark. A record D is damaged, not torn, if and only if a later
+//! record's `synced_end` lies past D's offset (and that record's
+//! `head_check`, checksum and seq verify). Rot in each part of a covered
+//! record (its header, its body, its link, its length field) is
+//! `Corruption` with `paranoid_checks` on and a copy in `lost/` with it
+//! off. Rot after the last proven sync reads as a tear, as a crash could
+//! only have lost those bytes anyway.
 //!
 //! Also (G8): a flip anywhere in a table or the manifest is detected and
 //! never served: open fails with `Corruption`, or every read returns the
@@ -28,7 +36,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use audit_util::{names, seeds, tree, wal_records};
+use audit_util::{names, seeds, tree, tree_diff, wal_records};
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
@@ -219,6 +227,228 @@ fn f3_flip_anywhere_before_the_last_record_is_corruption() {
         failures.len(),
         recs.last().unwrap().1 - recs[0].0,
         &failures[..failures.len().min(4)]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 033 (WAL v2), red test 5: damage is still caught, by proof.
+// ---------------------------------------------------------------------------
+
+/// Sets the `body_len` field of the record at `lo` to `v`.
+fn set_len(b: &mut [u8], lo: usize, v: u32) {
+    b[lo..lo + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The rot cases of red test 5, over record `r` (not the last) of a
+/// sync-acked tail `b` with records `recs`: each a name and the bytes after
+/// the rot. Header (each field, `synced_end` and `head_check` included),
+/// body, link, and the length field (up and down by one, to zero, up past
+/// the end of the file, to exactly the next record's end, and `u32::MAX`).
+fn covered_rot_cases(b: &[u8], recs: &[(usize, usize)], r: usize) -> Vec<(String, Vec<u8>)> {
+    let (lo, hi) = recs[r];
+    let len = u32::from_le_bytes(b[lo..lo + 4].try_into().unwrap());
+    let flip = |at: usize, x: u8| {
+        let mut c = b.to_vec();
+        c[at] ^= x;
+        c
+    };
+    let with_len = |v: u32| {
+        let mut c = b.to_vec();
+        set_len(&mut c, lo, v);
+        c
+    };
+    let next_len = (recs[r + 1].1 - recs[r + 1].0) as u32;
+    let mut cases = vec![
+        ("header: version".to_string(), flip(lo + 4, 0x01)),
+        ("header: kind".to_string(), flip(lo + 5, 0x01)),
+        ("header: flags".to_string(), flip(lo + 6, 0x01)),
+        ("header: seq".to_string(), flip(lo + 8, 0x01)),
+        (
+            "header: synced_end".to_string(),
+            flip(lo + audit_util::WAL_SYNCED_END_AT, 0x01),
+        ),
+        (
+            "header: checksum".to_string(),
+            flip(lo + audit_util::WAL_CHECKSUM_AT, 0x01),
+        ),
+        (
+            "header: head_check".to_string(),
+            flip(lo + audit_util::WAL_HEAD_CHECK_AT + 7, 0x80),
+        ),
+        (
+            "body".to_string(),
+            flip(lo + audit_util::WAL_RECORD_HEADER_LEN + 5, 0x04),
+        ),
+        ("link".to_string(), flip(hi - 4, 0x20)),
+        ("length + 1".to_string(), with_len(len + 1)),
+        ("length - 1".to_string(), with_len(len - 1)),
+        ("length 0".to_string(), with_len(0)),
+        (
+            "length past the end of the file".to_string(),
+            with_len(len + b.len() as u32),
+        ),
+        (
+            "length to the next record's end".to_string(),
+            with_len(len + next_len),
+        ),
+        ("length u32::MAX".to_string(), with_len(u32::MAX)),
+    ];
+    // The whole header zeroed, as a dropped sector would leave it.
+    let mut z = b.to_vec();
+    z[lo..lo + audit_util::WAL_RECORD_HEADER_LEN].fill(0);
+    cases.push(("header zeroed".to_string(), z));
+    cases
+}
+
+/// Red test 5, paranoid: rot in each part of a synced record (record 1 of
+/// 3, every one sync-acked), before a later record whose `synced_end`
+/// covers it, fails the open with `Corruption` and changes no file.
+#[test]
+fn v2_rot_in_a_covered_record_is_corruption() {
+    let (base, seg) = acked_tail(3);
+    let bytes = base.read_all(&seg).unwrap();
+    let recs = wal_records(&bytes);
+    assert_eq!(recs.len(), 3, "fixture: three records");
+    assert!(
+        audit_util::wal_synced_end(&bytes, recs[2].0) > recs[1].0 as u64,
+        "fixture: record 2's synced_end covers record 1"
+    );
+    let mut failures = Vec::new();
+    for (what, damaged) in covered_rot_cases(&bytes, &recs, 1) {
+        let fs = base.fork();
+        rewrite(&fs, &seg, &damaged);
+        let before = tree(&fs, Path::new(DIR));
+        let r = open(&fs, true);
+        let outcome = match &r {
+            Ok(db) => format!("open succeeded: {}", show(&gets(db, 3))),
+            Err(e) => format!("open failed: {e}"),
+        };
+        let corrupt = matches!(r, Err(Error::Corruption(_)));
+        drop(r);
+        if !corrupt {
+            failures.push(format!("{what}: {outcome}"));
+        } else if let Some(d) = tree_diff(&before, &tree(&fs, Path::new(DIR))) {
+            failures.push(format!("{what}: the refused open changed files: {d}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Red test 5, not paranoid: the same rot recovers `k0` alone, keeps the
+/// segment byte for byte in `lost/`, and reports it.
+#[test]
+fn v2_rot_in_a_covered_record_is_kept_in_lost_when_not_paranoid() {
+    let (base, seg) = acked_tail(3);
+    let bytes = base.read_all(&seg).unwrap();
+    let recs = wal_records(&bytes);
+    assert_eq!(recs.len(), 3, "fixture: three records");
+    let lost = Path::new(DIR).join("lost");
+    let mut failures = Vec::new();
+    for (what, damaged) in covered_rot_cases(&bytes, &recs, 1) {
+        let fs = base.fork();
+        rewrite(&fs, &seg, &damaged);
+        let db = match open(&fs, false) {
+            Ok(db) => db,
+            Err(e) => {
+                failures.push(format!("{what}: non-paranoid open failed: {e}"));
+                continue;
+            }
+        };
+        let got = gets(&db, 3);
+        if got != vec![Some(val(0)), None, None] {
+            failures.push(format!("{what}: recovered {}", show(&got)));
+            continue;
+        }
+        let kept: Vec<String> = tree(&fs, &lost)
+            .into_iter()
+            .filter(|(_, b)| *b == damaged)
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        if kept.len() != 1 || db.recovery_report().damaged_wal != kept {
+            failures.push(format!(
+                "{what}: lost/ copies {kept:?}, damaged_wal {:?}",
+                db.recovery_report().damaged_wal
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Writes `k{i}` = `val(i)` for each `sync` flag in order, then takes a
+/// process crash image (every byte handed to the OS kept). Returns the
+/// image and the tail segment.
+fn tail_with_syncs(syncs: &[bool]) -> (SimFs, PathBuf) {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    for (i, &sync) in syncs.iter().enumerate() {
+        let mut b = WriteBatch::new();
+        b.put(&key(i), &val(i));
+        db.write(&b, sync).unwrap();
+    }
+    let img = fs.crash(CrashKind::Process, &mut SimRng::new(7));
+    drop(db);
+    let wal = Path::new(DIR).join("wal");
+    let logs: Vec<String> = names(&img, &wal)
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .collect();
+    assert_eq!(logs.len(), 1, "fixture: one segment, {logs:?}");
+    (img, wal.join(&logs[0]))
+}
+
+/// Red test 5, the rule's other side (a documented v2 limit): rot after the
+/// last proven sync reads as a tear. `k0` is sync-acked; `k1` to `k3` are
+/// handed to the OS only, so their `synced_end` is `k1`'s offset. A flip in
+/// `k1`'s body: no later record proves `k1` was synced, so the paranoid
+/// open recovers `k0` and reports nothing.
+#[test]
+fn v2_rot_after_the_last_proven_sync_reads_as_a_tear() {
+    let (fs, seg) = tail_with_syncs(&[true, false, false, false]);
+    let mut b = fs.read_all(&seg).unwrap();
+    let recs = wal_records(&b);
+    assert_eq!(recs.len(), 4, "fixture: four records");
+    for &(at, _) in &recs[1..] {
+        assert_eq!(
+            audit_util::wal_synced_end(&b, at),
+            recs[1].0 as u64,
+            "fixture: no record covers k1"
+        );
+    }
+    b[recs[1].0 + audit_util::WAL_RECORD_HEADER_LEN + 5] ^= 0x04;
+    rewrite(&fs, &seg, &b);
+    let db = open(&fs, true).unwrap_or_else(|e| panic!("rot after the last proven sync: {e}"));
+    let got = gets(&db, 4);
+    assert_eq!(got, vec![Some(val(0)), None, None, None], "{}", show(&got));
+    assert!(db.recovery_report().damaged_wal.is_empty());
+}
+
+/// Red test 5: a later sync covers an unsynced record. `k0` sync-acked,
+/// `k1` handed over only, `k2` and `k3` sync-acked: `k2`'s sync made `k1`
+/// durable, and `k3`'s `synced_end` (the length when that sync started)
+/// lies past `k1`. A flip in `k1`'s body is `Corruption`.
+#[test]
+fn v2_rot_in_a_record_a_later_sync_covered_is_corruption() {
+    let (fs, seg) = tail_with_syncs(&[true, false, true, true]);
+    let mut b = fs.read_all(&seg).unwrap();
+    let recs = wal_records(&b);
+    assert_eq!(recs.len(), 4, "fixture: four records");
+    assert_eq!(
+        audit_util::wal_synced_end(&b, recs[2].0),
+        recs[1].0 as u64,
+        "fixture: k2 was appended before the sync that covered k1"
+    );
+    assert_eq!(
+        audit_util::wal_synced_end(&b, recs[3].0),
+        recs[2].1 as u64,
+        "fixture: k3's synced_end is the length when k2's sync started"
+    );
+    b[recs[1].0 + audit_util::WAL_RECORD_HEADER_LEN + 5] ^= 0x04;
+    rewrite(&fs, &seg, &b);
+    let r = open(&fs, true);
+    assert!(
+        matches!(r, Err(Error::Corruption(_))),
+        "{:?}",
+        r.as_ref().map(|db| show(&gets(db, 4)))
     );
 }
 

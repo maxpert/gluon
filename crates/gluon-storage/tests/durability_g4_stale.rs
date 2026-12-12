@@ -12,14 +12,12 @@
 //!   a deleted segment: same seq, same offset, same length, a valid
 //!   checksum and body, but another segment's link chain. The link rejects
 //!   it: recovery stops there, and the record's value is never replayed.
-//!   With `paranoid_checks` off the open recovers exactly the synced
-//!   prefix; with it on the open may also refuse, but only with a WAL v1
-//!   tail refusal (maintainer ruling 1, `audit_util::is_v1_tail_refusal`:
-//!   every byte the crash changed in the segment lies at or past its synced
-//!   length; the copied record and the intact record after it look like
-//!   damage under the WAL v1 framing), and then the same image opens with
-//!   `paranoid_checks` off to exactly the synced prefix. It never replays
-//!   the copied record.
+//!   With `paranoid_checks` off or on, the open recovers exactly the
+//!   synced prefix, and never replays the copied record. Slice 033 (WAL
+//!   v2, red test 3): the paranoid open needs no refusal at all. The slice
+//!   031 tolerance of a WAL v1 tail refusal (ruling 1) is gone: the record
+//!   after the copy carries a `synced_end` at the copy's offset, so it
+//!   proves nothing about the copied bytes, and the tail reads as torn.
 //! - **Manifest.** A manifest tail whose dropped region holds a frame from
 //!   an older manifest, at the same offset: its checks are seeded with the
 //!   other manifest's nonce, so the nonce rejects it, and the recovered
@@ -39,7 +37,7 @@ mod audit_util;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use audit_util::{is_v1_tail_refusal, wal_records};
+use audit_util::wal_records;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::manifest;
@@ -129,8 +127,8 @@ fn wal_history_2() -> Vec<u8> {
 }
 
 /// Runs the WAL shape with `paranoid`; returns how many matching images it
-/// checked and how many the open refused.
-fn wal_shape(paranoid: bool) -> (usize, usize) {
+/// checked.
+fn wal_shape(paranoid: bool) -> usize {
     let h2 = wal_history_2();
     let fs = SimFs::new();
     fs.set_stale_reads(true);
@@ -150,7 +148,7 @@ fn wal_shape(paranoid: bool) -> (usize, usize) {
     bury(&fs, &h2);
     drop(db);
 
-    let (mut checked, mut refused) = (0, 0);
+    let mut checked = 0;
     for s in 0..MAX_SEEDS {
         let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(s));
         let Ok(b) = img.read_all(&seg_path) else {
@@ -162,19 +160,7 @@ fn wal_shape(paranoid: bool) -> (usize, usize) {
         }
         checked += 1;
         let ctx = format!("paranoid {paranoid}, seed {s}");
-        let r = match open(&img, paranoid) {
-            Err(e) if paranoid && is_v1_tail_refusal(&img, Path::new(DIR), &e) => {
-                // Ruling 1: a v1 tail refusal; the image must open with
-                // paranoid_checks off.
-                refused += 1;
-                eprintln!("{ctx}: paranoid open refused (a v1 tail refusal): {e}");
-                Ok(open(&img, false).unwrap_or_else(|e2| {
-                    panic!("{ctx}: after a v1 tail refusal, the open with paranoid_checks off failed: {e2:?}")
-                }))
-            }
-            r => r,
-        };
-        match r {
+        match open(&img, paranoid) {
             Ok(db) => {
                 let got = db.scan(b"", None, usize::MAX).expect("scan");
                 for (k, v) in &got {
@@ -189,38 +175,36 @@ fn wal_shape(paranoid: bool) -> (usize, usize) {
                     .collect();
                 assert_eq!(got, want, "{ctx}: not exactly the synced prefix");
             }
-            Err(e) => panic!("{ctx}: open failed (not a v1 tail refusal): {e:?}"),
+            Err(e) => panic!("{ctx}: open failed: {e:?}"),
         }
         if checked == WANT {
             break;
         }
     }
-    (checked, refused)
+    checked
 }
 
 /// Red test 2, WAL (guard): the link rejects a record copied from a
 /// deleted segment into the tail's dropped region; `paranoid_checks` off.
 #[test]
 fn g4_wal_link_rejects_a_record_from_a_deleted_segment() {
-    let (checked, _) = wal_shape(false);
+    let checked = wal_shape(false);
     assert!(
         checked > 0,
         "no power-loss seed put the copied record in the tail"
     );
 }
 
-/// The same with `paranoid_checks` on: the open recovers the synced prefix,
-/// or refuses only with a WAL v1 tail refusal (ruling 1) after which the
-/// image opens with `paranoid_checks` off to the synced prefix; it never
+/// The same with `paranoid_checks` on (slice 033, red test 3: strict):
+/// the open never refuses and recovers exactly the synced prefix; it never
 /// replays the copied record.
 #[test]
 fn g4_wal_paranoid_never_replays_a_record_from_a_deleted_segment() {
-    let (checked, refused) = wal_shape(true);
+    let checked = wal_shape(true);
     assert!(
         checked > 0,
         "no power-loss seed put the copied record in the tail"
     );
-    eprintln!("g4 wal paranoid: {refused} of {checked} matching images refused");
 }
 
 fn is_manifest(p: &Path) -> bool {

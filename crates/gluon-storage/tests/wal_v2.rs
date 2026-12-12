@@ -1,0 +1,1180 @@
+//! Slice 033 (`the design notes`): WAL v2, red tests 1, 2
+//! and 6. (Red test 3 is in `durability_g14_torn.rs` and
+//! `durability_g4_stale.rs`, 4 in the wired crash suites and `audit_util`,
+//! 5 in `durability_audit_f3.rs` and `durability_audit_rulings.rs`, 7 in
+//! the unit tests of `src/wal.rs`.)
+//!
+//! - **Golden bytes** (red test 1): byte-exact hex of a v2 segment header,
+//!   of one record per kind and flag combination (kind 1, flags 0 is the
+//!   only one the slice defines), of `synced_end` across create, append,
+//!   sync and rollover, and of a sealed tail. Each vector is computed by
+//!   the reference encoder below, written from the slice file's layout and
+//!   not from `src/wal.rs`; a test first checks the encoder against the
+//!   hex, then the engine against both, and parses the fields at their
+//!   offsets on their own.
+//! - **Refusals** (red test 2): a v1 segment is refused with
+//!   `InvalidArgument` naming the WAL version; a record one past each limit
+//!   (key, value, body, ops) is refused at write and is a bad record at
+//!   recovery.
+//! - **Forgery** (red test 6): a value that embeds a valid v2 record image,
+//!   with any `synced_end`, never makes a synced damaged record read as a
+//!   tear and is never replayed; a tear in the embedding record's own
+//!   header may refuse, and then a non-paranoid open recovers the prefix.
+//!
+//! The record layout (version 2, 40-byte header, little-endian):
+//!
+//! ```text
+//! 0x00 u32 body_len  0x04 u8 version = 2  0x05 u8 kind  0x06 u16 flags
+//! 0x08 u64 seq
+//! 0x10 u64 synced_end
+//! 0x18 u64 checksum    XXH3-64(header[0x00..0x18] ‖ body, SEED_WAL)
+//! 0x20 u64 head_check  XXH3-64(header[0x00..0x20], SEED_WAL_HEAD)
+//! 0x28 body, then u64 link = XXH3-64(checksum bytes, seed = previous link,
+//!      or the segment header's checksum for the first record)
+//! ```
+//!
+//! Decision the slice file leaves open, taken here (see the slice report):
+//! `SEED_WAL_HEAD` is `u64::from_le_bytes(*b"GLN-WALH")`, in the style of
+//! the other seeds of `src/coding.rs`. Every golden vector depends on it.
+
+mod audit_util;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use audit_util::{names, tree, wal_records, wal_synced_end};
+use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
+use gluon_storage::key::Seq;
+use gluon_storage::wal::{WalWriter, recover, seal_recovered, segment_path};
+use gluon_storage::{Db, Error, Options, WriteBatch};
+
+// ---------------------------------------------------------------------------
+// Reference encoder (slice 033 layout), independent of `src/wal.rs`.
+// ---------------------------------------------------------------------------
+
+const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
+const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
+const HDR: usize = 64;
+const RHDR: usize = 40;
+const LINK: usize = 8;
+
+fn xxh3(b: &[u8], seed: u64) -> u64 {
+    xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[derive(Clone)]
+enum Op {
+    Put(Vec<u8>, Vec<u8>),
+    Del(Vec<u8>),
+}
+
+fn put(k: &[u8], v: &[u8]) -> Op {
+    Op::Put(k.to_vec(), v.to_vec())
+}
+
+fn del(k: &[u8]) -> Op {
+    Op::Del(k.to_vec())
+}
+
+/// A `WriteBatch` body (`src/batch.rs`): `u32 count`, then per op `u8 op,
+/// varint keyspace = 0, varint key_len, [varint value_len], key, [value]`.
+fn batch(ops: &[Op]) -> Vec<u8> {
+    let mut b = (ops.len() as u32).to_le_bytes().to_vec();
+    for op in ops {
+        match op {
+            Op::Put(k, v) => {
+                b.push(1);
+                put_varint(&mut b, 0);
+                put_varint(&mut b, k.len() as u64);
+                put_varint(&mut b, v.len() as u64);
+                b.extend_from_slice(k);
+                b.extend_from_slice(v);
+            }
+            Op::Del(k) => {
+                b.push(2);
+                put_varint(&mut b, 0);
+                put_varint(&mut b, k.len() as u64);
+                b.extend_from_slice(k);
+            }
+        }
+    }
+    b
+}
+
+fn op_count(body: &[u8]) -> u64 {
+    u64::from(u32::from_le_bytes(body[..4].try_into().unwrap()))
+}
+
+/// A segment header of `version` (2, or 1 for the refusal tests).
+fn seg_header(version: u32, number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> Vec<u8> {
+    let mut h = b"GLUONWAL".to_vec();
+    h.extend_from_slice(&version.to_le_bytes());
+    h.extend_from_slice(&0u32.to_le_bytes());
+    for v in [number, prev, prev_end, first_seq, 0] {
+        h.extend_from_slice(&v.to_le_bytes());
+    }
+    let c = xxh3(&h, SEED_WAL);
+    h.extend_from_slice(&c.to_le_bytes());
+    assert_eq!(h.len(), HDR);
+    h
+}
+
+fn header_checksum(seg: &[u8]) -> u64 {
+    u64::from_le_bytes(seg[0x38..0x40].try_into().unwrap())
+}
+
+/// Appends a v2 record to `out`; returns its link. The checksum is
+/// streamed, so that a large body is not copied for it.
+fn push_record_v2(
+    out: &mut Vec<u8>,
+    seq: Seq,
+    synced_end: u64,
+    body: &[u8],
+    prev_link: u64,
+) -> u64 {
+    let mut h = (body.len() as u32).to_le_bytes().to_vec();
+    h.push(2); // version
+    h.push(1); // kind: batch
+    h.extend_from_slice(&0u16.to_le_bytes()); // flags
+    h.extend_from_slice(&seq.to_le_bytes());
+    h.extend_from_slice(&synced_end.to_le_bytes());
+    let mut x = xxhash_rust::xxh3::Xxh3::with_seed(SEED_WAL);
+    x.update(&h);
+    x.update(body);
+    let checksum = x.digest();
+    h.extend_from_slice(&checksum.to_le_bytes());
+    let head_check = xxh3(&h, SEED_WAL_HEAD);
+    h.extend_from_slice(&head_check.to_le_bytes());
+    assert_eq!(h.len(), RHDR);
+    out.reserve(RHDR + body.len() + LINK);
+    out.extend_from_slice(&h);
+    out.extend_from_slice(body);
+    let link = xxh3(&checksum.to_le_bytes(), prev_link);
+    out.extend_from_slice(&link.to_le_bytes());
+    link
+}
+
+/// A v2 record: returns its bytes and its link.
+fn record_v2(seq: Seq, synced_end: u64, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
+    let mut r = Vec::new();
+    let link = push_record_v2(&mut r, seq, synced_end, body, prev_link);
+    (r, link)
+}
+
+/// A v1 record (m0-plan §P1): 24-byte header, no `synced_end` or
+/// `head_check`.
+fn record_v1(seq: Seq, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
+    let mut h = (body.len() as u32).to_le_bytes().to_vec();
+    h.extend_from_slice(&[1, 1, 0, 0]);
+    h.extend_from_slice(&seq.to_le_bytes());
+    let mut covered = h.clone();
+    covered.extend_from_slice(body);
+    let checksum = xxh3(&covered, SEED_WAL);
+    h.extend_from_slice(&checksum.to_le_bytes());
+    h.extend_from_slice(body);
+    let link = xxh3(&checksum.to_le_bytes(), prev_link);
+    h.extend_from_slice(&link.to_le_bytes());
+    (h, link)
+}
+
+/// A v2 segment of `recs` (`(seq, synced_end, body)`).
+fn segment_v2(
+    number: u64,
+    prev: u64,
+    prev_end: u64,
+    first_seq: Seq,
+    recs: &[(Seq, u64, Vec<u8>)],
+) -> Vec<u8> {
+    let mut seg = seg_header(2, number, prev, prev_end, first_seq);
+    let mut link = header_checksum(&seg);
+    for (seq, se, body) in recs {
+        link = push_record_v2(&mut seg, *seq, *se, body, link);
+    }
+    seg
+}
+
+/// A v1 segment of `recs` (`(seq, body)`).
+fn segment_v1(
+    number: u64,
+    prev: u64,
+    prev_end: u64,
+    first_seq: Seq,
+    recs: &[(Seq, Vec<u8>)],
+) -> Vec<u8> {
+    let mut seg = seg_header(1, number, prev, prev_end, first_seq);
+    let mut link = header_checksum(&seg);
+    for (seq, body) in recs {
+        let (r, l) = record_v1(*seq, body, link);
+        seg.extend_from_slice(&r);
+        link = l;
+    }
+    seg
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    assert!(s.len().is_multiple_of(2), "odd hex");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Checks that the reference encoder gives `golden`, then that the engine
+/// wrote it, naming the first differing byte.
+fn check_golden(what: &str, golden: &str, encoder: &[u8], engine: &[u8]) {
+    let want = unhex(golden);
+    assert!(
+        encoder == want.as_slice(),
+        "{what}: the reference encoder drifted from the golden vector: {}",
+        hex(encoder)
+    );
+    if let Some(i) = (0..engine.len().max(want.len())).find(|&i| engine.get(i) != want.get(i)) {
+        panic!(
+            "{what}: first differing byte at offset {i:#x} (of {} written, {} golden): \
+             wrote {:?}, golden {:?}",
+            engine.len(),
+            want.len(),
+            engine.get(i),
+            want.get(i)
+        );
+    }
+}
+
+/// The fields of the v2 record header at `at`, parsed at their offsets.
+#[derive(Debug, PartialEq, Eq)]
+struct Fields {
+    body_len: u32,
+    version: u8,
+    kind: u8,
+    flags: u16,
+    seq: u64,
+    synced_end: u64,
+}
+
+fn fields(seg: &[u8], at: usize) -> Fields {
+    let u64_at = |o: usize| u64::from_le_bytes(seg[at + o..at + o + 8].try_into().unwrap());
+    Fields {
+        body_len: u32::from_le_bytes(seg[at..at + 4].try_into().unwrap()),
+        version: seg[at + 4],
+        kind: seg[at + 5],
+        flags: u16::from_le_bytes(seg[at + 6..at + 8].try_into().unwrap()),
+        seq: u64_at(0x08),
+        synced_end: u64_at(0x10),
+    }
+}
+
+/// Checks, at their offsets and without the encoder, that the record at
+/// `at` (previous link `prev_link`) has a valid checksum, `head_check` and
+/// link; returns its end and link.
+fn check_record_at(what: &str, seg: &[u8], at: usize, prev_link: u64) -> (usize, u64) {
+    let u64_at = |o: usize| u64::from_le_bytes(seg[o..o + 8].try_into().unwrap());
+    let body_len = u32::from_le_bytes(seg[at..at + 4].try_into().unwrap()) as usize;
+    let body = &seg[at + RHDR..at + RHDR + body_len];
+    let mut covered = seg[at..at + 0x18].to_vec();
+    covered.extend_from_slice(body);
+    let checksum = u64_at(at + 0x18);
+    assert_eq!(checksum, xxh3(&covered, SEED_WAL), "{what}: checksum");
+    assert_eq!(
+        u64_at(at + 0x20),
+        xxh3(&seg[at..at + 0x20], SEED_WAL_HEAD),
+        "{what}: head_check"
+    );
+    let end = at + RHDR + body_len + LINK;
+    let link = xxh3(&checksum.to_le_bytes(), prev_link);
+    assert_eq!(u64_at(end - LINK), link, "{what}: link");
+    (end, link)
+}
+
+// ---------------------------------------------------------------------------
+// File system helpers.
+// ---------------------------------------------------------------------------
+
+fn store() -> &'static Path {
+    Path::new("/db")
+}
+
+fn wal_dir() -> PathBuf {
+    segment_path(store(), 1).parent().unwrap().to_path_buf()
+}
+
+fn dynfs(fs: &SimFs) -> Arc<dyn Fs> {
+    Arc::new(fs.clone())
+}
+
+fn new_fs() -> SimFs {
+    let fs = SimFs::new();
+    fs.create_dir_all(&wal_dir()).unwrap();
+    let mut d = wal_dir();
+    while d.pop() {
+        fs.sync_dir(&d).unwrap();
+    }
+    fs
+}
+
+/// A file system holding `segs` (number, bytes), all durable.
+fn build(segs: &[(u64, Vec<u8>)]) -> SimFs {
+    let fs = new_fs();
+    for (n, bytes) in segs {
+        let mut f = fs.create(&segment_path(store(), *n)).unwrap();
+        if !bytes.is_empty() {
+            f.append(bytes).unwrap();
+        }
+        f.sync().unwrap();
+    }
+    fs.sync_dir(&wal_dir()).unwrap();
+    fs
+}
+
+/// Rewrites `path` on `fs` with `bytes`, durably.
+fn rewrite(fs: &SimFs, path: &Path, bytes: &[u8]) {
+    fs.remove(path).unwrap();
+    let mut f = fs.create(path).unwrap();
+    f.append(bytes).unwrap();
+    f.sync().unwrap();
+    fs.sync_dir(path.parent().unwrap()).unwrap();
+}
+
+fn create(fs: &SimFs, number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> WalWriter {
+    WalWriter::create(&dynfs(fs), store(), number, prev, prev_end, first_seq)
+        .unwrap_or_else(|e| panic!("create segment {number}: {e}"))
+}
+
+fn invalid_argument<T: std::fmt::Debug>(r: gluon_storage::Result<T>, ctx: &str) -> String {
+    match r {
+        Err(Error::InvalidArgument(m)) => m,
+        other => panic!("{ctx}: expected InvalidArgument, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Red test 1: golden bytes.
+// ---------------------------------------------------------------------------
+
+/// The segment header of `WalWriter::create(0x0123456789abcdef,
+/// 0x0123456789abcdee, 0xfedcba98, 0x00abcdef01234567)`.
+const GOLDEN_HEADER: &str = "\
+    474c554f4e57414c0200000000000000efcdab8967452301eecdab8967452301\
+    98badcfe0000000067452301efcdab00000000000000000067156897616acd6d";
+
+/// Segment 7 (prev 6, `prev_end` 0x1234, `first_seq` 100) with one record
+/// of kind 1 and flags 0 (the only combination the slice defines) per body
+/// shape: an empty put, a put of an `FF` key and a delete, a delete of an
+/// `FF` key, and a put of a 60-byte value; all appended before the one
+/// sync, so every `synced_end` is 64.
+const GOLDEN_RECORDS: &str = "\
+    474c554f4e57414c020000000000000007000000000000000600000000000000\
+    3412000000000000640000000000000000000000000000009a601a85f6f3f463\
+    080000000201000064000000000000004000000000000000afb76df889235748\
+    712915f8a9104bba0100000001000000f5938a7fa243b81b1900000002010000\
+    6500000000000000400000000000000009a1eef9e4931cc39e704f3555e3e4d2\
+    0200000001000805ffffffffffffffff76616c75650200016bb6a865896e54c3\
+    090a0000000201000067000000000000004000000000000000fd651de75aa59d\
+    32978011a25569483c01000000020003ffffff2e15a7161fac4d074800000002\
+    01000068000000000000004000000000000000141dc6884543801b81261e9d52\
+    840185010000000100043c77696465a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
+    a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
+    a7a7a7a7a7a7a7a7a7a7a7f2cef057a971377b";
+
+/// Segment 1 of the `synced_end` script (see the test).
+const GOLDEN_SYNCED_END_1: &str = "\
+    474c554f4e57414c020000000000000001000000000000000000000000000000\
+    000000000000000001000000000000000000000000000000504d5df35e0f73af\
+    0c0000000201000001000000000000004000000000000000dab013c616b31019\
+    08edae19b006269f0100000001000103610000009e873e78426e59a916000000\
+    02010000020000000000000040000000000000001161c7868cd9bb1e5df1ee1a\
+    bab3f0c1010000000100010d620101010101010101010101010100814d8165da\
+    ee2820000000020100000300000000000000c200000000000000f30b6e4c5a36\
+    bcb18e605192e649a36d01000000010001176302020202020202020202020202\
+    0202020202020202020201f73ba599f071cb2a00000002010000040000000000\
+    0000120100000000000056e6d6382a19f923b08be8640f6a2586010000000100\
+    0121640303030303030303030303030303030303030303030303030303030303\
+    030303038ce95f2c3e774003";
+/// Segment 2 of the `synced_end` script.
+const GOLDEN_SYNCED_END_2: &str = "\
+    474c554f4e57414c020000000000000002000000000000000100000000000000\
+    6c0100000000000005000000000000000000000000000000b9a5555ec4f9ec3e\
+    340000000201000005000000000000004000000000000000ad208ef90ac2804e\
+    a3d3cd8112e5546b010000000100012b65040404040404040404040404040404\
+    040404040404040404040404040404040404040404040404040404043e7d4d02\
+    a41847353e000000020100000600000000000000a4000000000000005868bde9\
+    566323faa484a63ac5e223b40100000001000135660505050505050505050505\
+    0505050505050505050505050505050505050505050505050505050505050505\
+    050505050505050505059dcd8ba1652d8d9f";
+
+/// The sealed tail of the seal test.
+const GOLDEN_SEALED: &str = "\
+    474c554f4e57414c020000000000000003000000000000000000000000000000\
+    000000000000000009000000000000000000000000000000e9471717b1f3d0d0\
+    0d00000002010000090000000000000040000000000000002d18545a8a32fe60\
+    74f3ca3839ce1816010000000100020373616f6e65c57adfa0b8f410b72d0000\
+    00020100000a000000000000004000000000000000cfcc595a937d90773f04a3\
+    fd5f60d523020000000100021e73625a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\
+    5a5a5a5a5a5a5a5a5a5a5a5a5a0200027361be693abb7080e416";
+
+/// Red test 1: the v2 segment header, byte for byte. Version 2 at 0x08;
+/// the field at 0x30 stays reserved and 0.
+#[test]
+fn golden_v2_segment_header() {
+    let (n, prev, prev_end, first) = (
+        0x0123_4567_89AB_CDEF,
+        0x0123_4567_89AB_CDEE,
+        0xFEDC_BA98,
+        0x00AB_CDEF_0123_4567,
+    );
+    let fs = new_fs();
+    let w = create(&fs, n, prev, prev_end, first);
+    assert_eq!(w.len(), HDR as u64);
+    let file = fs.read_all(&segment_path(store(), n)).unwrap();
+    let expected = seg_header(2, n, prev, prev_end, first);
+    check_golden("segment header", GOLDEN_HEADER, &expected, &file);
+    assert_eq!(&file[..8], b"GLUONWAL", "magic");
+    assert_eq!(file[0x08..0x0C], 2u32.to_le_bytes(), "version 2");
+    assert_eq!(file[0x0C..0x10], 0u32.to_le_bytes(), "flags");
+    assert_eq!(file[0x30..0x38], 0u64.to_le_bytes(), "reserved");
+    assert_eq!(
+        file[0x38..0x40],
+        xxh3(&file[..0x38], SEED_WAL).to_le_bytes(),
+        "header checksum"
+    );
+}
+
+/// The records of [`GOLDEN_RECORDS`].
+fn golden_records() -> Vec<(Seq, Vec<u8>)> {
+    vec![
+        (100, batch(&[put(b"", b"")])),
+        (101, batch(&[put(&[0xFF; 8], b"value"), del(b"k")])),
+        (103, batch(&[del(&[0xFF; 3])])),
+        (104, batch(&[put(b"wide", &[0xA7; 60])])),
+    ]
+}
+
+/// Red test 1: one record per kind and flag combination, byte for byte,
+/// and each field at its offset.
+#[test]
+fn golden_v2_records() {
+    let recs = golden_records();
+    let with_se: Vec<(Seq, u64, Vec<u8>)> = recs
+        .iter()
+        .map(|(s, b)| (*s, HDR as u64, b.clone()))
+        .collect();
+    let expected = segment_v2(7, 6, 0x1234, 100, &with_se);
+
+    let fs = new_fs();
+    let mut w = create(&fs, 7, 6, 0x1234, 100);
+    for (seq, body) in &recs {
+        w.append(*seq, body).unwrap();
+    }
+    w.sync().unwrap();
+    let file = fs.read_all(&segment_path(store(), 7)).unwrap();
+    assert_eq!(w.len(), file.len() as u64, "len()");
+    check_golden("records", GOLDEN_RECORDS, &expected, &file);
+
+    let mut at = HDR;
+    let mut link = header_checksum(&file);
+    for (i, (seq, body)) in recs.iter().enumerate() {
+        let what = format!("record {i}");
+        assert_eq!(
+            fields(&file, at),
+            Fields {
+                body_len: body.len() as u32,
+                version: 2,
+                kind: 1,
+                flags: 0,
+                seq: *seq,
+                synced_end: HDR as u64,
+            },
+            "{what}"
+        );
+        assert_eq!(
+            &file[at + RHDR..at + RHDR + body.len()],
+            &body[..],
+            "{what}: body"
+        );
+        (at, link) = check_record_at(&what, &file, at, link);
+    }
+    assert_eq!(at, file.len());
+}
+
+/// Red test 1: `synced_end` across create, append, sync and rollover. The
+/// script: segment 1 created; A and B appended (64: right after create);
+/// a sync; C appended (B's end: the length when the sync started); two
+/// syncs with nothing between them; D appended (C's end); a rollover to
+/// segment 2 (its sync of segment 1 does not reach segment 2); E appended
+/// (64); a sync; F appended (E's end); a sync. Each value never decreases
+/// within a segment and is never past the record's own offset.
+#[test]
+fn golden_v2_synced_end_across_create_append_sync_and_rollover() {
+    let bodies: Vec<Vec<u8>> = (0..6u8)
+        .map(|i| batch(&[put(&[b'a' + i], &vec![i; 10 * usize::from(i) + 3])]))
+        .collect();
+    // Each record's end by the layout, not by the engine: A to D in
+    // segment 1, E and F in segment 2.
+    let h = HDR as u64;
+    let rec_len = |i: usize| (RHDR + bodies[i].len() + LINK) as u64;
+    let ends: Vec<u64> = vec![
+        h + rec_len(0),
+        h + rec_len(0) + rec_len(1),
+        h + rec_len(0) + rec_len(1) + rec_len(2),
+        h + rec_len(0) + rec_len(1) + rec_len(2) + rec_len(3),
+        h + rec_len(4),
+        h + rec_len(4) + rec_len(5),
+    ];
+    let end1 = ends[3];
+    let fs = new_fs();
+    let mut w = create(&fs, 1, 0, 0, 1);
+    let app = |w: &mut WalWriter, i: usize| {
+        w.append(1 + i as u64, &bodies[i]).unwrap();
+    };
+    app(&mut w, 0); // A
+    app(&mut w, 1); // B
+    w.sync().unwrap();
+    app(&mut w, 2); // C
+    w.sync().unwrap();
+    w.sync().unwrap();
+    app(&mut w, 3); // D
+    w.rollover(2, 5).unwrap();
+    app(&mut w, 4); // E
+    w.sync().unwrap();
+    app(&mut w, 5); // F
+    w.sync().unwrap();
+
+    // (seq, synced_end, body) for each segment, from the script.
+    let seg1: Vec<(Seq, u64, Vec<u8>)> = vec![
+        (1, h, bodies[0].clone()),
+        (2, h, bodies[1].clone()),
+        (3, ends[1], bodies[2].clone()),
+        (4, ends[2], bodies[3].clone()),
+    ];
+    let seg2: Vec<(Seq, u64, Vec<u8>)> =
+        vec![(5, h, bodies[4].clone()), (6, ends[4], bodies[5].clone())];
+    let exp1 = segment_v2(1, 0, 0, 1, &seg1);
+    let exp2 = segment_v2(2, 1, end1, 5, &seg2);
+    let file1 = fs.read_all(&segment_path(store(), 1)).unwrap();
+    let file2 = fs.read_all(&segment_path(store(), 2)).unwrap();
+    // Both encoder checks first, so that a drift in either shows.
+    check_golden("segment 1", GOLDEN_SYNCED_END_1, &exp1, &exp1);
+    check_golden("segment 2", GOLDEN_SYNCED_END_2, &exp2, &exp2);
+    check_golden("segment 1", GOLDEN_SYNCED_END_1, &exp1, &file1);
+    check_golden("segment 2", GOLDEN_SYNCED_END_2, &exp2, &file2);
+
+    for (what, file, want) in [("segment 1", &file1, &seg1), ("segment 2", &file2, &seg2)] {
+        let mut at = HDR;
+        let mut prev = 0;
+        for (i, (_, se, body)) in want.iter().enumerate() {
+            let got = fields(file, at).synced_end;
+            assert_eq!(got, *se, "{what} record {i}: synced_end");
+            assert!(got >= prev, "{what} record {i}: synced_end decreased");
+            assert!(
+                got <= at as u64,
+                "{what} record {i}: synced_end past its offset"
+            );
+            prev = got;
+            at += RHDR + body.len() + LINK;
+        }
+    }
+}
+
+/// Red test 1: `seal_recovered`. A and B are synced, C is appended, and a
+/// tear cuts C (its last byte is lost). Recovery ends at B; the seal
+/// rewrites `[0, B's end)` byte for byte, with every field as written.
+#[test]
+fn golden_v2_seal_recovered() {
+    let bodies = [
+        batch(&[put(b"sa", b"one")]),
+        batch(&[put(b"sb", &[0x5A; 30]), del(b"sa")]),
+        batch(&[put(b"sc", b"three")]),
+    ];
+    let fs = new_fs();
+    let mut w = create(&fs, 3, 0, 0, 9);
+    w.append(9, &bodies[0]).unwrap();
+    w.append(10, &bodies[1]).unwrap();
+    w.sync().unwrap();
+    let end_b = w.len();
+    w.append(12, &bodies[2]).unwrap();
+    drop(w);
+    let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
+    let path = segment_path(store(), 3);
+    let full = img.read_all(&path).unwrap();
+    rewrite(&img, &path, &full[..full.len() - 1]);
+
+    let r = recover(&dynfs(&img), store(), 0).unwrap_or_else(|e| panic!("recover: {e}"));
+    assert_eq!(r.tail, Some((3, end_b)), "recovery ends at B");
+    let end = seal_recovered(&dynfs(&img), store(), (3, end_b)).unwrap();
+    assert_eq!(end, end_b);
+    let sealed = img.read_all(&path).unwrap();
+    let h = HDR as u64;
+    let exp = segment_v2(
+        3,
+        0,
+        0,
+        9,
+        &[(9, h, bodies[0].clone()), (10, h, bodies[1].clone())],
+    );
+    check_golden("sealed tail", GOLDEN_SEALED, &exp, &sealed);
+    // The segment after it starts again at 64.
+    let mut w = create(&img, 4, 3, end, 12);
+    w.append(12, &bodies[2]).unwrap();
+    let next = img.read_all(&segment_path(store(), 4)).unwrap();
+    assert_eq!(
+        fields(&next, HDR).synced_end,
+        h,
+        "the next segment's first record"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Red test 2: refusals.
+// ---------------------------------------------------------------------------
+
+/// Whether `m` names the WAL version.
+fn names_version(m: &str) -> bool {
+    m.to_lowercase().contains("version")
+}
+
+/// Red test 2: a v1 segment is refused with `InvalidArgument` naming the
+/// WAL version: alone with records, alone with none, and below a v2
+/// segment on the chain. Formats are unfrozen: there is no migration.
+#[test]
+fn a_v1_segment_is_refused_with_invalid_argument() {
+    let a = (1, batch(&[put(b"k", b"v")]));
+    let b = (2, batch(&[del(b"k")]));
+    let v1 = segment_v1(1, 0, 0, 1, &[a.clone(), b.clone()]);
+    let v1_empty = segment_v1(1, 0, 0, 1, &[]);
+    let v2_after = segment_v2(
+        2,
+        1,
+        v1.len() as u64,
+        3,
+        &[(3, HDR as u64, batch(&[put(b"x", b"y")]))],
+    );
+    type Segs = Vec<(u64, Vec<u8>)>;
+    let cases: Vec<(&str, Segs, u64)> = vec![
+        ("a v1 segment with records", vec![(1, v1.clone())], 0),
+        (
+            "a v1 segment with records, floor 1",
+            vec![(1, v1.clone())],
+            1,
+        ),
+        ("a v1 segment without records", vec![(1, v1_empty)], 1),
+        (
+            "a v1 segment below a v2 one",
+            vec![(1, v1), (2, v2_after)],
+            1,
+        ),
+    ];
+    for (what, segs, floor) in cases {
+        let fs = build(&segs);
+        let m = invalid_argument(recover(&dynfs(&fs), store(), floor), what);
+        assert!(
+            names_version(&m),
+            "{what}: the error must name the WAL version: {m}"
+        );
+    }
+}
+
+/// Red test 2, through `Db::open`: a store whose WAL segments are all v1
+/// (each header rewritten as version 1, its records dropped) is refused
+/// with `InvalidArgument` naming the WAL version, with `paranoid_checks`
+/// on and off.
+#[test]
+fn a_store_with_a_v1_wal_is_refused_by_open() {
+    let fs = SimFs::new();
+    let db = Db::open(Arc::new(fs.clone()), store(), Options::default()).unwrap();
+    let mut b = WriteBatch::new();
+    b.put(b"k", b"v");
+    db.write(&b, true).unwrap();
+    drop(db);
+    let logs: Vec<String> = names(&fs, &wal_dir())
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .collect();
+    assert!(!logs.is_empty(), "fixture: WAL segments");
+    for name in &logs {
+        let p = wal_dir().join(name);
+        let h = fs.read_all(&p).unwrap();
+        let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
+        let v1 = seg_header(1, u64_at(0x10), u64_at(0x18), u64_at(0x20), u64_at(0x28));
+        rewrite(&fs, &p, &v1);
+    }
+    for paranoid in [true, false] {
+        let mut o = Options::default();
+        o.paranoid_checks = paranoid;
+        let what = format!("paranoid {paranoid}");
+        let m = invalid_argument(Db::open(Arc::new(fs.fork()), store(), o), &what);
+        assert!(
+            names_version(&m),
+            "{what}: the error must name the WAL version: {m}"
+        );
+    }
+}
+
+/// A one-put body with a key of `k` bytes and a value of `v` bytes.
+fn put_sized(k: usize, v: usize) -> Vec<u8> {
+    batch(&[put(&vec![0xFF; k], &vec![0x11; v])])
+}
+
+/// A body of `n` deletes of the empty key (3 bytes each).
+fn deletes(n: u32) -> Vec<u8> {
+    let mut b = n.to_le_bytes().to_vec();
+    b.reserve(3 * n as usize);
+    for _ in 0..n {
+        b.extend_from_slice(&[2, 0, 0]);
+    }
+    b
+}
+
+/// A well-formed body above 256 MiB: five puts of 51.5 MiB values (each
+/// under the value limit), zero-filled in place.
+fn body_over_256_mib() -> Vec<u8> {
+    let vlen: usize = 51 * (1 << 20) + (1 << 19) + 1;
+    let mut b = 5u32.to_le_bytes().to_vec();
+    for i in 0..5u8 {
+        b.extend_from_slice(&[1, 0, 1]);
+        put_varint(&mut b, vlen as u64);
+        b.push(i);
+        b.resize(b.len() + vlen, 0);
+    }
+    assert!(b.len() > 256 << 20, "fixture: {} bytes", b.len());
+    b
+}
+
+/// Red test 2, at write: a record one past each limit is refused with
+/// `InvalidArgument`, writes nothing and leaves the writer usable; one at
+/// the limit is accepted. Key ≤ 1,024 bytes, value ≤ 64 MiB, at most 2²⁰
+/// ops; body ≤ 256 MiB (one past only: a body at the limit needs 256 MiB
+/// in the file system).
+#[test]
+fn append_refuses_a_record_one_past_each_limit() {
+    assert_eq!(gluon_storage::wal::MAX_KEY_LEN, 1024);
+    assert_eq!(gluon_storage::wal::MAX_VALUE_LEN, 64 << 20);
+    assert_eq!(gluon_storage::wal::MAX_BODY_LEN, 256 << 20);
+    assert_eq!(gluon_storage::wal::MAX_OPS, 1 << 20);
+
+    let fs = new_fs();
+    let mut w = create(&fs, 1, 0, 0, 1);
+    let mut seq = 1;
+    let over: Vec<(&str, Vec<u8>)> = vec![
+        ("key of 1025 bytes", put_sized(1025, 1)),
+        ("value of 64 MiB + 1", put_sized(1, (64 << 20) + 1)),
+        ("2^20 + 1 ops", deletes((1 << 20) + 1)),
+        ("body above 256 MiB", body_over_256_mib()),
+    ];
+    for (what, body) in over {
+        let len = w.len();
+        invalid_argument(w.append(seq, &body), what);
+        assert_eq!(w.len(), len, "{what}: nothing written");
+    }
+    let at: Vec<(&str, Vec<u8>)> = vec![
+        ("key of 1024 bytes", put_sized(1024, 1)),
+        ("value of 64 MiB", put_sized(1, 64 << 20)),
+        ("2^20 ops", deletes(1 << 20)),
+    ];
+    let mut want = Vec::new();
+    for (what, body) in at {
+        w.append(seq, &body)
+            .unwrap_or_else(|e| panic!("{what}: at the limit: {e}"));
+        let n = op_count(&body);
+        want.push((seq, body));
+        seq += n;
+    }
+    w.sync().unwrap();
+    drop(w);
+    let r = recover(&dynfs(&fs), store(), 0).unwrap();
+    assert!(r.records == want, "the records at the limits round-trip");
+}
+
+/// Red test 2, at recovery: a record one past a limit, with valid
+/// checksums, `head_check` and link, is a bad record. In the tail, the
+/// tail ends before it; on the chain (before a successor's `prev_end`), it
+/// is `Corruption`.
+fn bad_at_recovery(what: &str, bad: Vec<u8>, chain_too: bool) {
+    let a = batch(&[put(b"a", b"1")]);
+    let c = batch(&[put(b"c", b"3")]);
+    let h = HDR as u64;
+    let end_a = (HDR + RHDR + a.len() + LINK) as u64;
+    let n_bad = op_count(&bad);
+    let end_bad = end_a + (RHDR + bad.len() + LINK) as u64;
+    // Built in place, the large body copied once.
+    let mut seg1 = seg_header(2, 1, 0, 0, 1);
+    let mut link = header_checksum(&seg1);
+    link = push_record_v2(&mut seg1, 1, h, &a, link);
+    link = push_record_v2(&mut seg1, 2, end_a, &bad, link);
+    drop(bad);
+    push_record_v2(&mut seg1, 2 + n_bad, end_bad, &c, link);
+    let len1 = seg1.len() as u64;
+
+    let tail = if chain_too {
+        seg1.clone()
+    } else {
+        std::mem::take(&mut seg1)
+    };
+    let fs = build(&[(1, tail)]);
+    let r = recover(&dynfs(&fs), store(), 0).unwrap_or_else(|e| panic!("{what}: tail: {e}"));
+    assert_eq!(
+        r.records,
+        vec![(1, a.clone())],
+        "{what}: the tail ends before it"
+    );
+    assert_eq!(r.tail, Some((1, end_a)), "{what}: tail end");
+    drop(fs);
+
+    if chain_too {
+        let seg2 = segment_v2(2, 1, len1, 3 + n_bad, &[]);
+        let fs = build(&[(1, seg1), (2, seg2)]);
+        match recover(&dynfs(&fs), store(), 0) {
+            Err(Error::Corruption(_)) => {}
+            other => panic!(
+                "{what}: on the chain: expected Corruption, got {:?}",
+                other.map(|r| r.records.len())
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_key_one_past_the_limit_is_a_bad_record() {
+    bad_at_recovery("key of 1025 bytes", put_sized(1025, 1), true);
+}
+
+#[test]
+fn a_value_one_past_the_limit_is_a_bad_record() {
+    bad_at_recovery("value of 64 MiB + 1", put_sized(1, (64 << 20) + 1), true);
+}
+
+#[test]
+fn ops_one_past_the_limit_are_a_bad_record() {
+    bad_at_recovery("2^20 + 1 ops", deletes((1 << 20) + 1), true);
+}
+
+/// The body limit at recovery: the tail case only, to bound memory (the
+/// record is above 256 MiB).
+#[test]
+fn a_body_past_the_limit_is_a_bad_record() {
+    bad_at_recovery("body above 256 MiB", body_over_256_mib(), false);
+}
+
+// ---------------------------------------------------------------------------
+// Red test 6: forgery.
+// ---------------------------------------------------------------------------
+
+const DIR: &str = "/db";
+
+fn opts(paranoid: bool) -> Options {
+    let mut o = Options::default();
+    o.memtable_bytes = 1 << 20;
+    o.block_bytes = 256;
+    o.block_cache_bytes = 0;
+    o.paranoid_checks = paranoid;
+    o
+}
+
+fn open(fs: &SimFs, paranoid: bool) -> gluon_storage::Result<Db> {
+    Db::open(Arc::new(fs.clone()), Path::new(DIR), opts(paranoid))
+}
+
+fn db_put(db: &Db, k: &[u8], v: &[u8], sync: bool) {
+    let mut b = WriteBatch::new();
+    b.put(k, v);
+    db.write(&b, sync).unwrap();
+}
+
+/// The forged key: present only if the image were replayed.
+const FORGED: &[u8] = b"forged";
+
+/// A value that embeds a valid v2 record image: seq 2 (the seq D, the
+/// record that holds the value, has, so that a replay would accept it), a
+/// put of [`FORGED`], the given `synced_end`, a link chained to 0.
+fn value_with_image(synced_end: u64) -> (Vec<u8>, Vec<u8>) {
+    let (image, _) = record_v2(2, synced_end, &batch(&[put(FORGED, b"x")]), 0);
+    let mut v = vec![b'a'; 100];
+    v.extend_from_slice(&image);
+    v.extend_from_slice(&[b'b'; 1500]);
+    (v, image)
+}
+
+/// A store with `k0` (seq 1, sync-acked), then D = `big` (seq 2) whose
+/// value embeds a record image with `synced_end`, then `k2` (seq 3).
+/// `synced` says whether D and `k2` are sync-acked (else handed to the OS
+/// only). Returns a process-crash image (every byte kept), the segment,
+/// D's range and the image's offset.
+fn store_with_image(synced_end: u64, synced: bool) -> (SimFs, PathBuf, (usize, usize), usize) {
+    let (v, image) = value_with_image(synced_end);
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    db_put(&db, b"k0", b"v0", true);
+    db_put(&db, b"big", &v, synced);
+    db_put(&db, b"k2", b"v2", synced);
+    let img = fs.crash(CrashKind::Process, &mut SimRng::new(3));
+    drop(db);
+    let wal = Path::new(DIR).join("wal");
+    let mut logs: Vec<String> = names(&img, &wal)
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .collect();
+    logs.sort();
+    let seg = wal.join(logs.last().expect("fixture: a segment"));
+    let b = img.read_all(&seg).unwrap();
+    let recs = wal_records(&b);
+    assert_eq!(recs.len(), 3, "fixture: k0, D and k2 in the tail");
+    let d = recs[1];
+    let at = b
+        .windows(image.len())
+        .position(|w| w == &image[..])
+        .expect("fixture: the image is in the segment");
+    assert!(
+        at > d.0 && at + image.len() < d.1,
+        "fixture: the image is inside D"
+    );
+    (img, seg, d, at)
+}
+
+/// The `synced_end` values a forged image is tried with: 0, 64, around D's
+/// offset, the image's own offset and one past it, the segment's end and
+/// beyond, and `u64::MAX`. Needs D's and the image's offsets, which do not
+/// depend on the value's bytes; found with a first store.
+fn forged_synced_ends() -> Vec<u64> {
+    let (fs, seg, d, at) = store_with_image(0, true);
+    let len = fs.read_all(&seg).unwrap().len() as u64;
+    let (d, at) = (d.0 as u64, at as u64);
+    vec![
+        0,
+        64,
+        d - 1,
+        d,
+        d + 1,
+        at - 1,
+        at,
+        at + 1,
+        len,
+        len + 4096,
+        u64::MAX,
+    ]
+}
+
+/// What an open of `fs` served: `Ok(keys present)` or the error.
+fn served(fs: &SimFs, paranoid: bool) -> Result<Vec<&'static str>, Error> {
+    let db = open(fs, paranoid)?;
+    let mut got = Vec::new();
+    for k in ["k0", "big", "k2", "forged"] {
+        if db.get(k.as_bytes()).unwrap().is_some() {
+            got.push(k);
+        }
+    }
+    Ok(got)
+}
+
+/// Red test 6: a synced D, damaged in its body outside the image, in its
+/// header, or in its link, is never read as a tear, whatever the image's
+/// `synced_end`: the paranoid open refuses with `Corruption`, and the
+/// non-paranoid one recovers `k0` alone (never the image's key) and keeps
+/// the segment in `lost/`.
+#[test]
+fn a_forged_image_never_turns_synced_damage_into_a_tear() {
+    let mut failures = Vec::new();
+    for se in forged_synced_ends() {
+        let (base, seg, d, at) = store_with_image(se, true);
+        let b = base.read_all(&seg).unwrap();
+        assert!(
+            wal_synced_end(&b, wal_records(&b)[2].0) > d.0 as u64,
+            "fixture: k2's synced_end covers D"
+        );
+        let damages: Vec<(&str, usize, u8)> = vec![
+            ("D's body, after the image", d.1 - 100, 0x01),
+            ("D's body, before the image", at - 50, 0x01),
+            ("D's seq", d.0 + 8, 0x01),
+            ("D's synced_end", d.0 + 0x10, 0x01),
+            ("D's length", d.0 + 1, 0x01),
+            ("D's head_check", d.0 + 0x20, 0x01),
+            ("D's link", d.1 - 4, 0x01),
+        ];
+        for (what, off, x) in damages {
+            let ctx = format!("image synced_end {se}, rot in {what}");
+            let fs = base.fork();
+            let mut c = b.clone();
+            c[off] ^= x;
+            rewrite(&fs, &seg, &c);
+            match served(&fs.fork(), true) {
+                Err(Error::Corruption(_)) => {}
+                other => failures.push(format!("{ctx}: paranoid: {other:?}")),
+            }
+            match served(&fs, false) {
+                Ok(got) if got == ["k0"] => {
+                    let kept = tree(&fs, &Path::new(DIR).join("lost"))
+                        .values()
+                        .any(|x| *x == c);
+                    if !kept {
+                        failures.push(format!("{ctx}: not paranoid: the segment is not in lost/"));
+                    }
+                }
+                other => failures.push(format!("{ctx}: not paranoid: {other:?}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures: {failures:#?}",
+        failures.len()
+    );
+}
+
+/// Red test 6: D and `k2` are unsynced, and a crash tears D. A tear in D's
+/// own header (zeroed whole, or bytes 4..8 only) may refuse; then a
+/// non-paranoid open recovers `k0` alone. A tear in D's body (a sector
+/// after the image dropped, or D cut short), with D's header intact, never
+/// refuses. No open ever serves the image's key.
+#[test]
+fn a_forged_image_in_a_torn_record() {
+    let mut failures = Vec::new();
+    for se in forged_synced_ends() {
+        let (base, seg, d, at) = store_with_image(se, false);
+        let b = base.read_all(&seg).unwrap();
+        let sector = (at + 200).div_ceil(512) * 512;
+        assert!(
+            sector + 512 <= d.1,
+            "fixture: a whole sector of D after the image"
+        );
+        let mut torn: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+        let mut c = b.clone();
+        c[d.0..d.0 + RHDR].fill(0);
+        torn.push(("D's header zeroed", c, true));
+        let mut c = b.clone();
+        c[d.0 + 4..d.0 + 8].fill(0);
+        torn.push(("D's header bytes 4..8 zeroed", c, true));
+        let mut c = b.clone();
+        c[sector..sector + 512].fill(0);
+        torn.push(("a sector of D after the image zeroed", c, false));
+        torn.push(("D cut after the image", b[..at + 200].to_vec(), false));
+        for (what, c, may_refuse) in torn {
+            let ctx = format!("image synced_end {se}, {what}");
+            let fs = base.fork();
+            rewrite(&fs, &seg, &c);
+            match served(&fs.fork(), true) {
+                Ok(got) if got == ["k0"] => {}
+                Err(Error::Corruption(_)) if may_refuse => match served(&fs, false) {
+                    Ok(got) if got == ["k0"] => {}
+                    other => failures.push(format!("{ctx}: refused, then not paranoid: {other:?}")),
+                },
+                other => failures.push(format!("{ctx}: paranoid: {other:?}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures: {failures:#?}",
+        failures.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 031 review, finding L4: a misdirected write.
+// ---------------------------------------------------------------------------
+
+/// Review finding L4, through `Db::open`: the newest segment N's sector 0
+/// is overwritten by segment M's sector 0 (a misdirected write). M's first
+/// record claims more bytes than precede N's last record, so, read in N,
+/// its extent covers the start of every one of N's records; its checksum
+/// fails there. N's header now names M, so it is bad; N's records past
+/// sector 0, each sync-acked, carry a `synced_end` that proves synced
+/// bytes: N is damaged, not garbage (ruling 7). The paranoid open refuses
+/// with `Corruption` and changes nothing; the non-paranoid one recovers
+/// what M holds and keeps N in `lost/`, reported. (The cost bound for the
+/// same shape is pinned in `src/wal.rs`,
+/// `a_misdirected_sector_0_does_not_hide_the_segments_records`.)
+///
+/// The store: `wal_segment_bytes` 32 KiB, so M's one 33,000-byte record
+/// rolls the WAL; N then takes 30 records of 1,000 bytes (below the
+/// threshold) and one of 8,000 (past M's claimed end), all sync-acked,
+/// with no flush, so M stays the floor.
+#[test]
+fn a_misdirected_sector_0_on_the_newest_segment_is_damage() {
+    let mut o = opts(true);
+    o.wal_segment_bytes = 32 << 10;
+    o.background = gluon_storage::db::Background::Manual;
+    let logs = |fs: &SimFs| -> Vec<PathBuf> {
+        let wal = Path::new(DIR).join("wal");
+        let mut l: Vec<String> = names(fs, &wal)
+            .into_iter()
+            .filter(|n| n.ends_with(".log"))
+            .collect();
+        l.sort();
+        l.into_iter().map(|n| wal.join(n)).collect()
+    };
+    let fs = SimFs::new();
+    let db = Db::open(Arc::new(fs.clone()), Path::new(DIR), o.clone()).unwrap();
+    db_put(&db, b"m", &[b'M'; 33_000], true);
+    let m_path = logs(&fs).pop().expect("fixture: segment M");
+    let m_bytes = fs.read_all(&m_path).unwrap();
+    for i in 0..31 {
+        let v = vec![b'n'; if i < 30 { 1000 } else { 8000 }];
+        db_put(&db, format!("n{i:02}").as_bytes(), &v, true);
+    }
+    drop(db);
+    let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(4));
+    let all = logs(&img);
+    let n_path = all.last().unwrap().clone();
+    assert_ne!(n_path, m_path, "fixture: N is newer than M");
+    assert!(all.contains(&m_path), "fixture: M is still there");
+    let n_bytes = img.read_all(&n_path).unwrap();
+    let recs = wal_records(&n_bytes);
+    assert_eq!(recs.len(), 31, "fixture: 31 records in N");
+    let m_body = u32::from_le_bytes(m_bytes[HDR..HDR + 4].try_into().unwrap()) as usize;
+    let claim_end = HDR + RHDR + m_body + LINK;
+    assert!(
+        recs.iter().all(|&(s, _)| s < claim_end) && claim_end <= n_bytes.len(),
+        "fixture: M's first record, read in N, covers the start of every record of N \
+         (claim end {claim_end}, N {} B, records {recs:?})",
+        n_bytes.len()
+    );
+    assert!(
+        wal_synced_end(&n_bytes, recs[30].0) > 512,
+        "fixture: N's last record proves synced bytes past sector 0"
+    );
+    let mut damaged = n_bytes.clone();
+    damaged[..512].copy_from_slice(&m_bytes[..512]);
+    rewrite(&img, &n_path, &damaged);
+
+    let before = tree(&img, Path::new(DIR));
+    let r = Db::open(Arc::new(img.clone()), Path::new(DIR), o.clone());
+    let what = match &r {
+        Ok(db) => format!(
+            "open succeeded; n00 = {:?}",
+            db.get(b"n00").map(|v| v.is_some())
+        ),
+        Err(e) => format!("open failed: {e}"),
+    };
+    assert!(matches!(r, Err(Error::Corruption(_))), "paranoid: {what}");
+    drop(r);
+    if let Some(d) = audit_util::tree_diff(&before, &tree(&img, Path::new(DIR))) {
+        panic!("a refused open changed files: {d}");
+    }
+
+    let mut lax = o;
+    lax.paranoid_checks = false;
+    let db = Db::open(Arc::new(img.clone()), Path::new(DIR), lax)
+        .unwrap_or_else(|e| panic!("non-paranoid open: {e}"));
+    assert_eq!(
+        db.get(b"m").unwrap().map(|v| v.len()),
+        Some(33_000),
+        "M's record"
+    );
+    let kept: Vec<String> = tree(&img, &Path::new(DIR).join("lost"))
+        .into_iter()
+        .filter(|(_, b)| *b == damaged)
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept.len(), 1, "N is kept in lost/ byte for byte");
+    assert_eq!(db.recovery_report().damaged_wal, kept, "and reported");
+}

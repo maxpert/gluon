@@ -124,7 +124,28 @@ const KIND_BATCH: u8 = 1;
 /// (`max_batch_bytes`, slice 005). A stored `body_len` above it was never
 /// written: a crash only cuts or zeroes bytes, so such a length is damage
 /// (slice 030 review round 3, M2).
-const MAX_BODY_LEN: usize = crate::db::MAX_BATCH_BYTES;
+pub const MAX_BODY_LEN: usize = crate::db::MAX_BATCH_BYTES;
+
+// Slice 033 (WAL v2) stubs, for the red tests: the constants of the v2
+// format (`the design notes`, "Format"). Not yet used.
+
+/// WAL v2: the segment header's version.
+const SEGMENT_VERSION_V2: u32 = 2;
+/// WAL v2: the record header's version.
+const RECORD_VERSION_V2: u8 = 2;
+/// WAL v2 record header: `body_len`, version, kind, flags, seq,
+/// `synced_end`, checksum, `head_check`.
+const RECORD_HEADER_LEN_V2: usize = 40;
+/// WAL v2: bytes of the record header covered by the record checksum.
+const RECORD_CHECKED_V2: usize = 0x18;
+/// WAL v2: bytes of the record header covered by `head_check`.
+const HEAD_CHECKED_V2: usize = 0x20;
+/// WAL v2 limit: the longest key of an op in a record.
+pub const MAX_KEY_LEN: usize = 1024;
+/// WAL v2 limit: the longest value of an op in a record.
+pub const MAX_VALUE_LEN: usize = 64 << 20;
+/// WAL v2 limit: the most ops in one record.
+pub const MAX_OPS: u32 = 1 << 20;
 
 /// The fields of a valid segment header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +275,9 @@ pub struct WalWriter {
     link: u64,
     /// The seq the next record must have.
     next_seq: Seq,
+    /// Slice 033 (WAL v2) stub: the offset through which a completed sync
+    /// made the segment durable, written into each record. Not yet used.
+    synced_end: u64,
     /// Reused for every record, so that each one is a single `append`.
     buf: Vec<u8>,
     poisoned: bool,
@@ -296,6 +320,7 @@ impl WalWriter {
             len: HEADER_LEN as u64,
             link: checksum,
             next_seq: first_seq,
+            synced_end: HEADER_LEN as u64,
             buf: Vec::new(),
             poisoned: false,
         })
@@ -1702,154 +1727,395 @@ mod tests {
         }
     }
 
-    /// Slice 031, red test 5: a segment crafted so that a record header
-    /// with a valid version, kind and flags and a rising seq starts every
-    /// 16 bytes after a bad first record, each claiming a body that runs to
-    /// the end of the segment, `len` bytes in all.
-    fn crafted_segment(len: usize) -> (Vec<u8>, ReadEnd) {
-        let first_seq = 1;
-        let (header, checksum) = encode_header(1, 0, 0, first_seq);
-        let mut seg = vec![0u8; len];
-        seg[..HEADER_LEN].copy_from_slice(&header);
-        let mut p = HEADER_LEN;
-        let mut seq = first_seq;
-        while p + RECORD_HEADER_LEN + LINK_LEN <= len {
-            let body = u32::try_from(len - p - RECORD_HEADER_LEN - LINK_LEN).unwrap();
-            seg[p..p + 4].copy_from_slice(&body.to_le_bytes());
-            seg[p + 4] = RECORD_VERSION;
-            seg[p + 5] = KIND_BATCH;
-            seg[p + 6..p + 8].copy_from_slice(&[0, 0]);
-            seg[p + 8..p + 16].copy_from_slice(&seq.to_le_bytes());
-            seq += 1;
-            p += 16;
+    // -----------------------------------------------------------------------
+    // Slice 033 (WAL v2), red test 7: cost. The v1 crafted-segment tests of
+    // slice 031 (`damaged_not_torn`, `segment_holds_record` and the meter
+    // over v1 records) are rewritten here for the v2 layout. They reach the
+    // scan only through the public entry points (`find_chain` and
+    // `Chain::tail_damaged`, `holds_record`, `recover`), so that they do not
+    // depend on the scan's internal functions. The segments are built by a
+    // reference encoder written from the slice file's layout, not by
+    // `WalWriter`.
+    // -----------------------------------------------------------------------
+
+    /// `SEED_WAL` and the `head_check` seed, as the slice file and the
+    /// golden vectors fix them (literals, so that a changed constant in
+    /// `coding.rs` fails here).
+    const T_SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
+    const T_SEED_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
+    /// The v2 record header and the trailing link.
+    const V2_HEAD: usize = 40;
+    const V2_LINK: usize = 8;
+
+    fn t_xxh3(b: &[u8], seed: u64) -> u64 {
+        xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
+    }
+
+    /// A v2 segment header: "GLUONWAL", version 2, flags 0, number, prev,
+    /// `prev_end`, `first_seq`, reserved 0, XXH3 of bytes 0x00..0x38.
+    fn v2_segment_header(number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> Vec<u8> {
+        let mut h = b"GLUONWAL".to_vec();
+        h.extend_from_slice(&2u32.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        for v in [number, prev, prev_end, first_seq, 0] {
+            h.extend_from_slice(&v.to_le_bytes());
         }
-        let end = ReadEnd {
-            at: HEADER_LEN,
-            next_seq: first_seq,
-            link: checksum,
-            why: Some("record checksum mismatch"),
-        };
-        (seg, end)
+        let c = t_xxh3(&h, T_SEED_WAL);
+        h.extend_from_slice(&c.to_le_bytes());
+        h
     }
 
-    /// Slice 031, red test 5: `damaged_not_torn` is linear in the segment's
-    /// length. Over a crafted segment at the size a segment reaches at the
-    /// default options (`wal_segment_bytes`, 64 MiB), the bytes it
-    /// checksums are at most twice the segment's length (the meter panics
-    /// as soon as they pass that). No record in it verifies, so it is not
-    /// damage.
-    #[test]
-    fn damaged_not_torn_checksums_at_most_twice_the_segment() {
-        let len = usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap();
-        let (seg, end) = crafted_segment(len);
-        let bound = 2 * len as u64;
-        scan_meter::reset(bound);
-        let damaged = damaged_not_torn(&seg, &end);
-        let hashed = scan_meter::bytes();
-        scan_meter::reset(u64::MAX);
-        assert!(
-            hashed <= bound,
-            "checksummed {hashed} B of a {len} B segment"
+    /// The first 24 bytes of a v2 record header (kind 1, flags 0).
+    fn v2_fields(body_len: u32, seq: Seq, synced_end: u64) -> Vec<u8> {
+        let mut h = body_len.to_le_bytes().to_vec();
+        h.extend_from_slice(&[2, 1, 0, 0]);
+        h.extend_from_slice(&seq.to_le_bytes());
+        h.extend_from_slice(&synced_end.to_le_bytes());
+        h
+    }
+
+    /// A v2 record header with the given `checksum` (right or wrong) and a
+    /// `head_check` that verifies.
+    fn v2_head(body_len: u32, seq: Seq, synced_end: u64, checksum: u64) -> Vec<u8> {
+        let mut h = v2_fields(body_len, seq, synced_end);
+        h.extend_from_slice(&checksum.to_le_bytes());
+        let hc = t_xxh3(&h, T_SEED_HEAD);
+        h.extend_from_slice(&hc.to_le_bytes());
+        h
+    }
+
+    /// A valid v2 record chained to `prev_link`; returns it and its link.
+    fn v2_record(seq: Seq, synced_end: u64, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
+        let fields = v2_fields(u32::try_from(body.len()).unwrap(), seq, synced_end);
+        let mut covered = fields.clone();
+        covered.extend_from_slice(body);
+        let checksum = t_xxh3(&covered, T_SEED_WAL);
+        let mut r = v2_head(
+            u32::try_from(body.len()).unwrap(),
+            seq,
+            synced_end,
+            checksum,
         );
-        assert!(!damaged, "no record of the crafted segment verifies");
+        r.extend_from_slice(body);
+        let link = t_xxh3(&checksum.to_le_bytes(), prev_link);
+        r.extend_from_slice(&link.to_le_bytes());
+        (r, link)
     }
 
-    /// Slice 031 (ruling 4), red: `segment_holds_record` has the same bound.
-    /// Over the crafted 64 MiB segment (its header valid, so candidates need
-    /// a seq of at least its `first_seq`, which they all have), the bytes it
-    /// checksums are at most twice the segment's length; no record in it
-    /// verifies, so it holds none.
-    #[test]
-    fn segment_holds_record_checksums_at_most_twice_the_segment() {
-        let len = usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap();
-        let (seg, _) = crafted_segment(len);
-        let bound = 2 * len as u64;
-        scan_meter::reset(bound);
-        let holds = segment_holds_record(&seg, 1);
-        let hashed = scan_meter::bytes();
-        scan_meter::reset(u64::MAX);
-        assert!(
-            hashed <= bound,
-            "checksummed {hashed} B of a {len} B segment"
-        );
-        assert!(!holds, "no record of the crafted segment verifies");
+    /// A one-put batch body.
+    fn one_put(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut b = WriteBatch::new();
+        b.put(key, value);
+        b.body().to_vec()
     }
 
-    /// The meter itself: it counts what `record_checksum` hashes, and one
-    /// candidate of the crafted segment costs about the whole segment.
-    #[test]
-    fn scan_meter_counts_checksummed_bytes() {
-        scan_meter::reset(u64::MAX);
-        let _ = record_checksum(&[0u8; RECORD_CHECKED], &[1u8; 100]);
-        assert_eq!(scan_meter::bytes(), (RECORD_CHECKED + 100) as u64);
-        let (seg, _) = crafted_segment(1 << 16);
-        scan_meter::reset(u64::MAX);
-        assert!(valid_record_at(&seg, HEADER_LEN + 16, 1).is_none());
-        let one = scan_meter::bytes();
-        assert!(one > (1 << 16) - 200, "{one}");
-        scan_meter::reset(u64::MAX);
-    }
-
-    /// Slice 031 (the frontier's one exception, added by the implementer):
-    /// a false record header in a damaged record D's value, whose claimed
-    /// length reaches past D's successor V and the records after it, does
-    /// not hide V. The scan checks the offset where D's stored length ends
-    /// it even inside the frontier that header sets, and stays within twice
-    /// the segment's length.
-    #[test]
-    fn a_false_header_in_a_damaged_value_does_not_hide_its_successor() {
+    /// A store at `/db` on a fresh `SimFs` whose only WAL segment, number
+    /// 1, holds `seg`, durably.
+    fn planted(seg: &[u8]) -> (Arc<dyn Fs>, &'static Path) {
         let sim = SimFs::new();
         let dir = Path::new("/db");
-        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        let fs: Arc<dyn Fs> = Arc::new(sim);
         fs.create_dir_all(&wal_dir(dir)).unwrap();
-        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
-        for i in 0..4u64 {
-            let mut b = WriteBatch::new();
-            b.put(format!("k{i}").as_bytes(), &[b'v'; 3000]);
-            w.append(i + 1, b.body()).unwrap();
+        let mut f = fs.create(&segment_path(dir, 1)).unwrap();
+        f.append(seg).unwrap();
+        f.sync().unwrap();
+        drop(f);
+        fs.sync_dir(&wal_dir(dir)).unwrap();
+        (fs, dir)
+    }
+
+    /// Fills `seg` from `from` on with v2 record headers every 40 bytes,
+    /// back to back: each one's `head_check` verifies, its seq rises from 1
+    /// (above any last good seq of a segment whose `first_seq` is 1), its
+    /// `synced_end` is its own offset (above any earlier bad record's, never
+    /// past its own), and it claims a body that runs to the segment's end;
+    /// its checksum is wrong. A scan that checksummed every one of them
+    /// would hash about `len² / 80` bytes.
+    fn craft_candidates(seg: &mut [u8], from: usize) {
+        let len = seg.len();
+        let mut p = from;
+        let mut seq = 1;
+        while p + V2_HEAD + V2_LINK <= len {
+            let body = u32::try_from(len - p - V2_HEAD - V2_LINK).unwrap();
+            let h = v2_head(body, seq, p as u64, 0x0BAD_0BAD_0BAD_0BAD);
+            seg[p..p + V2_HEAD].copy_from_slice(&h);
+            seq += 1;
+            p += V2_HEAD;
         }
-        w.sync().unwrap();
-        drop(w);
-        let seg = sim.read_all(&segment_path(dir, 1)).unwrap();
-        let rec_end = |at: usize| at + RECORD_HEADER_LEN + get_u32(&seg, at) as usize + LINK_LEN;
-        // D is the second record, V the third.
-        let d = rec_end(HEADER_LEN);
-        let v = rec_end(d);
-        let end = ReadEnd {
-            at: d,
-            next_seq: 2,
-            link: get_u64(&seg, d - LINK_LEN),
-            why: Some("record checksum mismatch"),
-        };
+    }
+
+    /// The size a segment reaches at the default options
+    /// (`wal_segment_bytes`, 64 MiB).
+    fn default_segment_len() -> usize {
+        usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap()
+    }
+
+    /// Runs `f` with the meter capped at `cap` bytes; returns its result
+    /// and the bytes checksummed.
+    fn metered<T>(cap: u64, f: impl FnOnce() -> T) -> (T, u64) {
+        scan_meter::reset(cap);
+        let r = f();
+        let hashed = scan_meter::bytes();
+        scan_meter::reset(u64::MAX);
+        (r, hashed)
+    }
+
+    /// Red test 7: the tail's first record D (at 64) has a header that
+    /// fails its `head_check` (zeros), so its extent is unknown; every 40
+    /// bytes after it a crafted candidate passes the header, `synced_end`
+    /// and seq checks and claims the rest of the 64 MiB segment. Reading
+    /// the tail and deciding damage checksum at most twice the segment's
+    /// length (the meter panics as soon as they pass that). No candidate's
+    /// checksum verifies, so nothing proves damage.
+    #[test]
+    fn v2_damage_scan_checksums_at_most_twice_the_segment_after_a_bad_header() {
+        let len = default_segment_len();
+        let mut seg = vec![0u8; len];
+        seg[..HEADER_LEN].copy_from_slice(&v2_segment_header(1, 0, 0, 1));
+        let d = HEADER_LEN;
+        assert_ne!(
+            t_xxh3(&seg[d..d + 32], T_SEED_HEAD),
+            0,
+            "fixture: D's zero header fails its head_check"
+        );
+        craft_candidates(&mut seg, d + V2_HEAD);
+        let (fs, dir) = planted(&seg);
+        drop(seg);
+        let bound = 2 * len as u64;
+        let chain = find_chain(&fs, dir, 0).expect("find_chain");
+        assert_eq!(chain.tail(), Some(1), "fixture: a v2 tail");
+        let (damaged, hashed) = metered(bound, || chain.tail_damaged(|_| {}));
+        assert!(
+            hashed <= bound,
+            "checksummed {hashed} B of a {len} B segment"
+        );
+        assert!(
+            !damaged.expect("tail_damaged"),
+            "no record of the crafted segment verifies"
+        );
+    }
+
+    /// Red test 7: the same with D's header intact (its `head_check`
+    /// verifies, a 10-byte body, a wrong checksum), so its extent is known
+    /// and the crafted candidates start at its end, where a proof would
+    /// count.
+    #[test]
+    fn v2_damage_scan_checksums_at_most_twice_the_segment_after_a_framed_record() {
+        let len = default_segment_len();
+        let mut seg = vec![0u8; len];
+        seg[..HEADER_LEN].copy_from_slice(&v2_segment_header(1, 0, 0, 1));
+        let d = HEADER_LEN;
+        let h = v2_head(10, 1, d as u64, 0x0BAD);
+        seg[d..d + V2_HEAD].copy_from_slice(&h);
+        let d_end = d + V2_HEAD + 10 + V2_LINK;
+        craft_candidates(&mut seg, d_end);
+        let (fs, dir) = planted(&seg);
+        drop(seg);
+        let bound = 2 * len as u64;
+        let chain = find_chain(&fs, dir, 0).expect("find_chain");
+        assert_eq!(chain.tail(), Some(1), "fixture: a v2 tail");
+        let (damaged, hashed) = metered(bound, || chain.tail_damaged(|_| {}));
+        assert!(
+            hashed <= bound,
+            "checksummed {hashed} B of a {len} B segment"
+        );
+        assert!(
+            !damaged.expect("tail_damaged"),
+            "no record of the crafted segment verifies"
+        );
+    }
+
+    /// Red test 7 (ruling 7's scan): a segment whose header is bad (zeros)
+    /// and whose bytes from 64 on are crafted candidates. `holds_record`
+    /// checksums at most twice its length, and finds no record that proves
+    /// synced bytes.
+    #[test]
+    fn v2_holds_record_checksums_at_most_twice_the_segment() {
+        let len = default_segment_len();
+        let mut seg = vec![0u8; len];
+        craft_candidates(&mut seg, HEADER_LEN);
+        let (fs, dir) = planted(&seg);
+        drop(seg);
+        let bound = 2 * len as u64;
+        let (holds, hashed) = metered(bound, || holds_record(&fs, dir, 1, &mut |_| {}));
+        assert!(
+            hashed <= bound,
+            "checksummed {hashed} B of a {len} B segment"
+        );
+        assert!(
+            !holds.expect("holds_record"),
+            "no record of the crafted segment verifies"
+        );
+    }
+
+    /// The meter itself, over v2 records: recovering a clean v2 segment
+    /// checksums each record once, its header's first 0x18 bytes and its
+    /// body.
+    #[test]
+    fn scan_meter_counts_v2_checksummed_bytes() {
+        let mut seg = v2_segment_header(1, 0, 0, 1);
+        let mut link = get_u64(&seg, HEADER_CHECKED);
+        let bodies = [
+            one_put(b"a", b"1"),
+            one_put(b"bb", &[7u8; 700]),
+            one_put(b"", b""),
+        ];
+        let mut want = 0u64;
+        for (i, body) in bodies.iter().enumerate() {
+            let at = seg.len() as u64;
+            let (r, l) = v2_record(1 + i as u64, at, body, link);
+            seg.extend_from_slice(&r);
+            link = l;
+            want += (0x18 + body.len()) as u64;
+        }
+        let (fs, dir) = planted(&seg);
+        let (r, hashed) = metered(u64::MAX, || recover(&fs, dir, 0));
+        let r = r.expect("recover");
+        assert_eq!(r.records.len(), 3, "fixture: three v2 records recovered");
+        assert_eq!(hashed, want, "bytes checksummed by recovery");
+    }
+
+    /// Slice 031's frontier exception, rewritten for v2 (red tests 6 and
+    /// 7): a forged v2 record header in a damaged record D's value (its
+    /// `head_check` verifies, its seq and `synced_end` pass, and it claims
+    /// a body that reaches past D's successor V to 16 bytes before the
+    /// segment's end; its checksum is wrong) does not hide V. D's own
+    /// header verifies, so D's extent is known and V, at D's end, with a
+    /// `synced_end` past D, proves the damage. The scan stays within twice
+    /// the segment's length.
+    #[test]
+    fn a_forged_header_in_a_damaged_value_does_not_hide_its_successor() {
+        let mut seg = v2_segment_header(1, 0, 0, 1);
+        let mut link = get_u64(&seg, HEADER_CHECKED);
+        let mut starts = Vec::new();
+        for i in 0..4u64 {
+            let at = seg.len();
+            starts.push(at);
+            // Each record appended after a sync of everything before it.
+            let body = one_put(format!("k{i}").as_bytes(), &[b'v'; 3000]);
+            let (r, l) = v2_record(i + 1, at as u64, &body, link);
+            seg.extend_from_slice(&r);
+            link = l;
+        }
+        let (d, v) = (starts[1], starts[2]);
 
         // The baseline: a flipped bit in D's value is damage.
         let mut flipped = seg.clone();
-        flipped[d + RECORD_HEADER_LEN + 100] ^= 1;
-        assert!(damaged_not_torn(&flipped, &end), "fixture: a flipped bit");
-
-        // A header 1000 bytes into D's body (version, kind, flags and a
-        // seq that pass) claiming a record that ends 16 bytes before the
-        // segment does.
-        let mut forged = seg.clone();
-        let f = d + RECORD_HEADER_LEN + 1000;
-        let claim = forged.len() - 16 - f - RECORD_HEADER_LEN - LINK_LEN;
-        forged[f..f + 4].copy_from_slice(&u32::try_from(claim).unwrap().to_le_bytes());
-        forged[f + 4] = RECORD_VERSION;
-        forged[f + 5] = KIND_BATCH;
-        forged[f + 6..f + 8].fill(0);
-        forged[f + 8..f + 16].copy_from_slice(&2u64.to_le_bytes());
-        assert!(f + RECORD_HEADER_LEN + claim + LINK_LEN > forged.len() - 32);
-        assert!(f < v, "fixture: the false header lies in D");
+        flipped[d + V2_HEAD + 100] ^= 1;
+        let (fs, dir) = planted(&flipped);
+        let chain = find_chain(&fs, dir, 0).expect("find_chain");
         assert!(
-            candidate_at(&forged, f, 2).is_some(),
-            "fixture: a candidate"
+            chain.tail_damaged(|_| {}).expect("tail_damaged"),
+            "fixture: a flipped bit in a covered record is damage"
         );
+
+        // The forged header, 1000 bytes into D's body.
+        let mut forged = seg.clone();
+        let f = d + V2_HEAD + 1000;
+        let claim = forged.len() - 16 - f - V2_HEAD - V2_LINK;
+        let h = v2_head(u32::try_from(claim).unwrap(), 2, f as u64, 0x0BAD);
+        forged[f..f + V2_HEAD].copy_from_slice(&h);
+        assert!(f + V2_HEAD < v, "fixture: the forged header lies in D");
+        assert!(f + V2_HEAD + claim > v, "fixture: its claim covers V");
+        let (fs, dir) = planted(&forged);
         let bound = 2 * forged.len() as u64;
-        scan_meter::reset(bound);
-        let damaged = damaged_not_torn(&forged, &end);
-        let hashed = scan_meter::bytes();
-        scan_meter::reset(u64::MAX);
-        assert!(damaged, "V, at D's stored end, proves the damage");
+        let chain = find_chain(&fs, dir, 0).expect("find_chain");
+        let (damaged, hashed) = metered(bound, || chain.tail_damaged(|_| {}));
+        assert!(
+            damaged.expect("tail_damaged"),
+            "V, at D's end, with synced_end past D, proves the damage"
+        );
         assert!(hashed <= bound, "checksummed {hashed} B");
+    }
+
+    /// Slice 031 review, finding L4 (slice 033, red tests 6 and 7): a
+    /// misdirected write. Segment N's sector 0 holds segment M's sector 0:
+    /// M's segment header (so N's header is bad: it names M) and the start
+    /// of M's first record, whose header verifies and whose length claims
+    /// an extent that, in N, covers every one of N's real records that
+    /// starts after sector 0 (`claim_end` at or just before N's end). N's
+    /// real records each carry a `synced_end` at their own offset (each
+    /// was appended after a sync of everything before it), so N holds
+    /// records that prove synced bytes: it is damaged, not garbage. The
+    /// failing candidate's long extent must not hide them, and the scan
+    /// still checksums at most twice N's length.
+    ///
+    /// (Both can hold here: the one failing candidate costs about N's
+    /// length, and the first real record after it, which verifies, ends the
+    /// scan. Only crafted input with many overlapping long candidates forces
+    /// a choice between the bound and finding a hidden record; red test 7
+    /// pins the bound for that input, which holds no valid record.)
+    #[test]
+    fn a_misdirected_sector_0_does_not_hide_the_segments_records() {
+        let len = default_segment_len();
+        // N (number 2): real records of about 4 KiB each, filling `len`.
+        let mut n_seg = v2_segment_header(2, 1, 4096, 1);
+        let mut link = get_u64(&n_seg, HEADER_CHECKED);
+        let mut starts = Vec::new();
+        let mut i = 0u64;
+        loop {
+            let body = one_put(format!("n{i:06}").as_bytes(), &[b'n'; 4000]);
+            if n_seg.len() + V2_HEAD + body.len() + V2_LINK > len {
+                break;
+            }
+            let at = n_seg.len();
+            starts.push(at);
+            let (r, l) = v2_record(i + 1, at as u64, &body, link);
+            n_seg.extend_from_slice(&r);
+            link = l;
+            i += 1;
+        }
+        let n_len = n_seg.len();
+        assert!(starts.len() > 1000, "fixture: many records in N");
+
+        for claim_end in [n_len, n_len - 8, n_len - 4000] {
+            // M (number 1): its header and its first record's header, which
+            // claims a body ending at `claim_end` (its checksum is M's, so
+            // over N's bytes it fails).
+            let mut sector = v2_segment_header(1, 0, 0, 1);
+            let body_len = claim_end - HEADER_LEN - V2_HEAD - V2_LINK;
+            sector.extend_from_slice(&v2_head(
+                u32::try_from(body_len).unwrap(),
+                1,
+                HEADER_LEN as u64,
+                0x4D4D_4D4D_4D4D_4D4D,
+            ));
+            sector.resize(512, b'm');
+            let mut damaged = n_seg.clone();
+            damaged[..512].copy_from_slice(&sector);
+            let hidden = starts
+                .iter()
+                .filter(|&&s| s >= 512 && s < claim_end)
+                .count();
+            let after = starts.iter().filter(|&&s| s >= claim_end).count();
+            assert!(
+                hidden > 1000 && after <= 1,
+                "fixture: claim end {claim_end}: {hidden} records inside the extent, {after} after"
+            );
+            assert!(
+                decode_header(&damaged, 2).is_none(),
+                "fixture: N's header is bad"
+            );
+
+            let sim = SimFs::new();
+            let dir = Path::new("/db");
+            let fs: Arc<dyn Fs> = Arc::new(sim);
+            fs.create_dir_all(&wal_dir(dir)).unwrap();
+            let mut f = fs.create(&segment_path(dir, 2)).unwrap();
+            f.append(&damaged).unwrap();
+            f.sync().unwrap();
+            drop(f);
+            drop(damaged);
+            let bound = 2 * n_len as u64;
+            let (holds, hashed) = metered(bound, || holds_record(&fs, dir, 2, &mut |_| {}));
+            assert!(
+                hashed <= bound,
+                "claim end {claim_end}: checksummed {hashed} B of a {n_len} B segment"
+            );
+            assert!(
+                holds.expect("holds_record"),
+                "claim end {claim_end}: N's records past sector 0 prove it is damaged, not garbage"
+            );
+        }
     }
 }

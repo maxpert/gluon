@@ -190,7 +190,10 @@ fn small(paranoid: bool) -> Options {
 }
 
 /// About 20 MiB of writes in 1 MiB segments, nothing flushed, then a
-/// clean close.
+/// clean close. Slice 033 (WAL v2): the bulk is written unsynced, so the
+/// load ends with three synced writes: the last one's `synced_end` covers
+/// every record of the tail before the second-to-last, so damage to them
+/// is provable.
 fn big_log() -> SimFs {
     let fs = SimFs::new();
     let mut o = Options::default();
@@ -212,6 +215,11 @@ fn big_log() -> SimFs {
         }
         db.write(&b, false).unwrap();
     }
+    for j in 0..3 {
+        let mut b = WriteBatch::new();
+        b.put(format!("synced{j}").as_bytes(), b"v");
+        db.write(&b, true).unwrap();
+    }
     db.close().unwrap();
     fs
 }
@@ -219,6 +227,8 @@ fn big_log() -> SimFs {
 /// F3: the tail of a long chain, damaged before its last record, is
 /// refused before the replay of the segments below it flushes any table
 /// (the replay does flush without the damage), and no file changes.
+/// Slice 033: the damaged record lies before the last proven sync (the
+/// fixture checks that the last record's `synced_end` covers it).
 #[test]
 fn f3_a_damaged_tail_is_refused_before_the_replay_writes() {
     let fs = big_log();
@@ -245,6 +255,11 @@ fn f3_a_damaged_tail_is_refused_before_the_replay_writes() {
     let recs = wal_records(&b);
     assert!(recs.len() > 2, "fixture: records in the tail");
     let (lo, hi) = recs[recs.len() / 2];
+    let last = recs.last().unwrap().0;
+    assert!(
+        audit_util::wal_synced_end(&b, last) > lo as u64,
+        "fixture: the last record's synced_end covers the damaged record"
+    );
     b[lo + (hi - lo) / 2] ^= 0x10;
     rewrite(&fs, &tail, &b);
     let before = tree(&fs, Path::new(DIR));
@@ -278,8 +293,11 @@ fn acked_tail(n: usize) -> (SimFs, PathBuf) {
     (img, wal_dir().join(&logs[0]))
 }
 
-/// F3: a damaged record whose successor was torn by a crash (zeros) while
-/// a later record survived is still damage: its own framing is intact.
+/// F3: a damaged record whose successor reads as zeros while a later record
+/// survived is still damage. Slice 033 (WAL v2): every record here was
+/// sync-acked, so the later record's `synced_end` lies past the damaged
+/// record, which proves it had been synced (v1 relied on its intact
+/// framing instead).
 #[test]
 fn f3_damage_before_a_torn_record_is_still_corruption() {
     let (fs, seg) = acked_tail(5);
@@ -301,18 +319,82 @@ fn f3_damage_before_a_torn_record_is_still_corruption() {
 /// Guard (D-B2): a record torn by a crash (a dropped write reads as zeros)
 /// before one that survived out of order is a torn tail, not damage: open
 /// recovers the records before it.
+///
+/// Slice 033 (rewritten; v1 relied on the zero-piece rule): the scenario
+/// needs records 2 to 4 unsynced, as a crash can only drop unsynced bytes.
+/// `k0` and `k1` are sync-acked, `k2` to `k4` are handed to the OS only;
+/// record 2 then reads as zeros while records 3 and 4 survived. Their
+/// `synced_end` is record 2's offset, so nothing proves record 2 had been
+/// synced. (Under v2, the same zeros in a sync-acked tail are damage: see
+/// `f3_zeros_in_a_covered_record_are_corruption`.)
 #[test]
 fn f3_a_torn_record_before_a_surviving_one_is_a_torn_tail() {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    for i in 0..5 {
+        let mut b = WriteBatch::new();
+        b.put(
+            format!("k{i}").as_bytes(),
+            format!("v{i}-").repeat(4).as_bytes(),
+        );
+        db.write(&b, i < 2).unwrap();
+    }
+    // A process crash keeps every byte handed to the OS.
+    let img = fs.crash(CrashKind::Process, &mut SimRng::new(11));
+    drop(db);
+    let logs: Vec<String> = names(&img, &wal_dir())
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .collect();
+    assert_eq!(logs.len(), 1, "fixture: one segment, {logs:?}");
+    let seg = wal_dir().join(&logs[0]);
+    let mut b = img.read_all(&seg).unwrap();
+    let recs = wal_records(&b);
+    assert_eq!(recs.len(), 5, "fixture: five records");
+    let (lo, hi) = recs[2];
+    for &(at, _) in &recs[3..] {
+        assert_eq!(
+            audit_util::wal_synced_end(&b, at),
+            lo as u64,
+            "fixture: the unsynced records' synced_end is record 2's offset"
+        );
+    }
+    b[lo..hi].fill(0);
+    rewrite(&img, &seg, &b);
+    let db = open(&img, true).unwrap_or_else(|e| panic!("a torn record: {e}"));
+    assert!(db.get(b"k1").unwrap().is_some());
+    assert_eq!(db.get(b"k2").unwrap(), None);
+    assert_eq!(db.get(b"k3").unwrap(), None, "nothing past the tear");
+    assert!(db.recovery_report().damaged_wal.is_empty());
+}
+
+/// Slice 033: the same zeros in a sync-acked tail are damage, not a tear.
+/// Record 2 of five sync-acked records reads as zeros; record 3's
+/// `synced_end` lies past record 2's offset, so record 2 had been synced
+/// (v1's zero-piece rule called this a tear).
+#[test]
+fn f3_zeros_in_a_covered_record_are_corruption() {
     let (fs, seg) = acked_tail(5);
     let mut b = fs.read_all(&seg).unwrap();
     let recs = wal_records(&b);
     let (lo, hi) = recs[2];
+    assert!(
+        audit_util::wal_synced_end(&b, recs[3].0) > lo as u64,
+        "fixture: record 3 covers record 2"
+    );
     b[lo..hi].fill(0);
     rewrite(&fs, &seg, &b);
-    let db = open(&fs, true).unwrap_or_else(|e| panic!("a torn record: {e}"));
-    assert!(db.get(b"k1").unwrap().is_some());
-    assert_eq!(db.get(b"k2").unwrap(), None);
-    assert!(db.recovery_report().damaged_wal.is_empty());
+    let before = tree(&fs, Path::new(DIR));
+    let r = open(&fs, true);
+    assert!(
+        matches!(r, Err(Error::Corruption(_))),
+        "zeros over a covered record: {:?}",
+        r.as_ref().map(|db| db.get(b"k1").ok().flatten().is_some())
+    );
+    drop(r);
+    if let Some(d) = tree_diff(&before, &tree(&fs, Path::new(DIR))) {
+        panic!("a refused open changed files: {d}");
+    }
 }
 
 /// Offset of a WAL record's body (`src/wal.rs`).
@@ -386,7 +468,9 @@ fn paranoid_open(fs: &SimFs, n: usize) -> Result<usize, Error> {
 
 /// Review finding 1 (repro 1): damage across the end of record 2 (its
 /// link) and the start of record 3 (its header) leaves no record chained
-/// to record 2, but records 4 onwards are valid: proof of damage.
+/// to record 2, but records 4 onwards are valid: proof of damage. Slice
+/// 033: kept as is; under v2 the proof is record 4's `synced_end`, past
+/// record 2's offset, not a chain (v1's chain-to-D rule is gone).
 #[test]
 fn review1_damage_across_two_records_is_corruption() {
     let (fs, seg) = acked_tail_with(8, 7, |i| format!("v{i}-").repeat(4).into_bytes());
@@ -496,21 +580,28 @@ fn review2_bad_header_and_first_record_is_kept_in_lost_when_not_paranoid() {
     assert_eq!(db.recovery_report().damaged_wal, kept);
 }
 
-/// Review finding 3 (accepted limit): a damaged record whose own value
-/// holds a 512-byte aligned run of zeros reads as torn, so open recovers
-/// the prefix instead of refusing. Nothing in WAL v1's framing tells this
-/// from a crash that dropped that sector of an unsynced write; WAL v2's
-/// synced-length watermark will.
+/// Review finding 3 (an accepted v1 limit, closed by slice 033): a
+/// damaged record whose own value holds a 512-byte aligned run of zeros
+/// read as torn under v1's zero-piece rule. Under v2, record 2's
+/// `synced_end` proves record 1 had been synced: `Corruption`, whether
+/// the flip is in record 1's header (byte 20, its `synced_end` field) or
+/// in its zero run.
 #[test]
-#[ignore = "known limit until WAL v2: a zero run inside a damaged record reads as a tear"]
 fn review3_damage_in_a_record_with_a_zero_run_is_corruption() {
-    let (fs, seg) = acked_tail_with(4, 7, |_| vec![0u8; 1100]);
-    let mut b = fs.read_all(&seg).unwrap();
-    let recs = wal_records(&b);
-    b[recs[1].0 + 20] ^= 1;
-    rewrite(&fs, &seg, &b);
-    let r = paranoid_open(&fs, 4);
-    assert!(matches!(r, Err(Error::Corruption(_))), "{r:?}");
+    let (base, seg) = acked_tail_with(4, 7, |_| vec![0u8; 1100]);
+    let recs = wal_records(&base.read_all(&seg).unwrap());
+    assert_eq!(recs.len(), 4, "fixture: four records");
+    for at in [recs[1].0 + 20, recs[1].0 + 40 + 600] {
+        let fs = base.fork();
+        let mut b = fs.read_all(&seg).unwrap();
+        b[at] ^= 1;
+        rewrite(&fs, &seg, &b);
+        let r = paranoid_open(&fs, 4);
+        assert!(
+            matches!(r, Err(Error::Corruption(_))),
+            "flip at {at}: {r:?}"
+        );
+    }
 }
 
 /// Review finding 4 (SimFs): an `InvalidInput` (EINVAL) from syncing an
@@ -1180,14 +1271,21 @@ fn round3_flips_are_corruption(fs: &SimFs, seg: &Path, flips: &[(usize, u8)]) {
 
 /// Round 3, M2: D's length raised past the end of the file (an illegal
 /// length) and its checksum flipped: the records after D prove damage.
+/// Slice 033 (v1's illegal-length rule is gone): D's `head_check` fails,
+/// so its extent is unknown, and record 4's `synced_end`, past D's
+/// offset, proves the damage. The checksum is v2's, at 0x18.
 #[test]
 fn round3_length_up_past_eof_and_checksum_is_corruption() {
     let (fs, seg, r) = round3_tail();
     let d = r[3].0;
-    round3_flips_are_corruption(&fs, &seg, &[(d + 3, 0x80), (d + 0x10, 0x01)]);
+    round3_flips_are_corruption(
+        &fs,
+        &seg,
+        &[(d + 3, 0x80), (d + audit_util::WAL_CHECKSUM_AT, 0x01)],
+    );
 }
 
-/// Round 3, M2: D's whole 24-byte header XORed with 0x5a.
+/// Round 3, M2: D's whole 40-byte (v2) header XORed with 0x5a.
 #[test]
 fn round3_whole_header_xor_is_corruption() {
     let (fs, seg, r) = round3_tail();
@@ -1257,14 +1355,23 @@ fn round3_f2_missing_current_with_an_ancestor_error_is_corruption() {
     }
 }
 
-/// Round 3, L2 (pins `p >= e`, not `p > e`): D = record 8 damaged from its
-/// seq on, through its link; record 9, the last, starts exactly where D's
-/// intact length ends it and does not chain to it: proof of damage.
+/// Round 3, L2 (pinned `p >= e`, not `p > e`): D = record 8 damaged;
+/// record 9, the last, starts exactly where D's length ends it and does not
+/// chain to it: proof of damage.
+///
+/// Slice 033 (rewritten; v1's `p >= e` rule is gone): v2's rule 3 says a V
+/// "at or past D's end" counts when D's own header verifies. So D's header
+/// is left intact here and D is damaged from its body on, through its
+/// link; record 9, exactly at D's end, with a `synced_end` past D's
+/// offset, proves the damage. A second case damages D from its seq on (its
+/// `head_check` fails, its extent is unknown), as v1's test did.
 #[test]
 fn round3_unchained_record_exactly_at_the_damaged_records_end_is_corruption() {
-    let (fs, seg, r) = round3_tail();
-    let flips: Vec<(usize, u8)> = (r[8].0 + 8..r[8].1).map(|at| (at, 0x11)).collect();
-    round3_flips_are_corruption(&fs, &seg, &flips);
+    for from in [audit_util::WAL_RECORD_HEADER_LEN, audit_util::WAL_SEQ_AT] {
+        let (fs, seg, r) = round3_tail();
+        let flips: Vec<(usize, u8)> = (r[8].0 + from..r[8].1).map(|at| (at, 0x11)).collect();
+        round3_flips_are_corruption(&fs, &seg, &flips);
+    }
 }
 
 // ---------------------------------------------------------------------------

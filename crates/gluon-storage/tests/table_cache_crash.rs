@@ -53,13 +53,10 @@
 //!   of space consumed, having released `RESERVE`
 //!   (`audit_util::read_back_tolerance`), and nothing wider.
 //!
-//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
-//! damaged WAL tail is accepted only as a WAL v1 tail refusal
-//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
-//! changed in that segment lies at or past its synced length, and the same
-//! image then opens with `paranoid_checks` off and is checked against the
-//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
-//! watermark removes the need (format track).
+//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
+//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
+//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
+//! v2 synced-length watermark tells such a tail from damage by proof.
 //!
 //! Slice 031 knobs (part of `all`, off by default), all honoured:
 //!
@@ -78,9 +75,9 @@ use std::sync::{Arc, Mutex};
 
 use audit_util::{
     FaultPlan, Knobs, ReserveTolerance, check_failed_open, current_rename_rejections, disk_filled,
-    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, open_tolerating_v1_tail,
-    paranoid, power_loss, read_back_tolerance, reserve_absent_or_partial, reserve_full_size,
-    reserve_len, reserve_size, reserve_tolerance, wal_records,
+    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, paranoid, power_loss,
+    read_back_tolerance, reserve_absent_or_partial, reserve_full_size, reserve_len, reserve_size,
+    reserve_tolerance,
 };
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
@@ -185,10 +182,8 @@ fn open_store(
             None
         };
         let fs = CapFs::new(Arc::new(sim.clone()), u64::MAX);
-        // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
-        let r = open_tolerating_v1_tail(sim, Path::new(DIR), |p| {
-            open(fs.arc(), paranoid(o.clone(), p))
-        });
+        // Slice 033: paranoid, with no WAL v1 tail tolerance.
+        let r = open(fs.arc(), paranoid(o.clone(), true));
         let fired = sim.faults_fired() > base;
         // A failed sync: no retry before a power loss (module docs).
         let sync_fired = fired && plan.as_ref().is_some_and(|(p, _)| p.fails_sync());
@@ -319,12 +314,9 @@ fn maybe_rot(knobs: &Knobs, sim: &SimFs, rng: &mut SimRng) -> Option<(bool, Stri
     };
     let r = sim.rot(rng, store)?;
     let off = r.offset as usize;
-    let allowed = before.get(&r.path).is_some_and(|seg| {
-        off < audit_util::WAL_HEADER_LEN
-            || wal_records(seg)
-                .last()
-                .is_none_or(|&(start, _)| off >= start)
-    });
+    let allowed = before
+        .get(&r.path)
+        .is_some_and(|seg| audit_util::wal_rot_loss_allowed(seg, off));
     Some((allowed, format!("{r:?} (loss allowed: {allowed})")))
 }
 
@@ -636,14 +628,12 @@ fn crash_cycles_with_max_open_files_4() {
     eprintln!(
         "crash_cycles_with_max_open_files_4: {} seeds; opens over an injected StorageFull: \
          {} released RESERVE and reran (a), {} could not create RESERVE (b); \
-         {} later opens recreated it; {} over a fault the CURRENT read-back consumed; \
-         v1_tail_refusals: {}",
+         {} later opens recreated it; {} over a fault the CURRENT read-back consumed",
         runs.len(),
         RESERVE_RELEASED.load(Ordering::Relaxed),
         RESERVE_MISSING.load(Ordering::Relaxed),
         RESERVE_RECREATED.load(Ordering::Relaxed),
         READ_BACK.load(Ordering::Relaxed),
-        audit_util::v1_tail_refusals()
     );
     let total: u64 = runs.iter().map(|r| r.0).sum();
     let over = runs.iter().filter(|r| r.1 > MAX_OPEN).count();

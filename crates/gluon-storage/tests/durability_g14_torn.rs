@@ -12,21 +12,21 @@
 //!   tear modes, and a paranoid open. A failure prints the seed and the
 //!   bytes involved: the first record that differs from what was written
 //!   (D), each 512-byte piece of it (bytes kept, then whether the rest is
-//!   zeros), whether its 24-byte header and its 8-byte link survived, and
+//!   zeros), whether its 40-byte header and its 8-byte link survived, and
 //!   the next intact record (V) after it.
 //! - **Manifest**: per seed, a flush whose manifest edit's sync is struck
 //!   by a power cut (the edit handed over, not synced), a power loss with
 //!   both tear modes, and a paranoid open.
 //!
-//! # WAL v1 limit (maintainer ruling 1)
+//! # WAL v2 (slice 033, red test 3)
 //!
-//! The strict WAL test is ignored: WAL v1 cannot tell these tails from
-//! damage, and the fix is the WAL v2 synced-length watermark (format
-//! track). Its seven failing seeds (of 200, release) are the evidence. In
-//! each, a record D in the unsynced tail tore inside a sector (a prefix of
-//! the sector kept, the rest zeros), a later record V survived intact, and
-//! no whole 512-byte piece of D is zero, so `damaged_not_torn` calls it
-//! damage. Pieces are D's 512-byte pieces, bytes kept of each.
+//! Under WAL v1 the strict WAL test was ignored (maintainer ruling 1):
+//! v1 could not tell these tails from damage. Its seven failing seeds (of
+//! 200, release) were the evidence. In each, a record D in the unsynced
+//! tail tore inside a sector (a prefix of the sector kept, the rest
+//! zeros), a later record V survived intact, and no whole 512-byte piece
+//! of D was zero, so v1's `damaged_not_torn` called it damage. Pieces are
+//! D's 512-byte pieces, bytes kept of each.
 //!
 //! | Seed | D (record, bytes) | D's header | D's link | Pieces kept | V |
 //! |---|---|---|---|---|---|
@@ -38,14 +38,18 @@
 //! | 135 | 12, [9521, 9600) | all zero | all zero | 0/79 | 14 |
 //! | 143 | 12, [10941, 11015) | torn: seq zero | all zero | 8/74 | 13 |
 //!
-//! A header checksum alone would address only seeds 77, 135 and 143; seed
-//! 130 (header and link intact, a body sector's suffix zero) needs the
-//! synced-length watermark. Until then the green test applies the
-//! harness's rule (`audit_util::open_tolerating_v1_tail`): a paranoid
-//! open's refusal is accepted only when every byte the crash changed in
-//! the refused segment lies at or past its synced length, and the same
-//! image then opens with `paranoid_checks` off, holding every synced
-//! write and a prefix of the rest.
+//! (Historical: offsets are v1's, and under v2 each record is 16 bytes
+//! longer, so the same seeds tear other bytes; the slice 031 fix to the
+//! tear model, which keeps a prefix of each sector's write history, also
+//! changes which seeds tear what. No test pins these seed numbers: the
+//! strict test asserts the property over the whole seed range.)
+//!
+//! WAL v2 decides by the synced-length watermark: every record of the
+//! unsynced tail carries a `synced_end` at or below the first unsynced
+//! record's offset, so no later record proves that the torn bytes were
+//! synced, and the open recovers the prefix. The slice 031 tolerance
+//! (`audit_util::is_v1_tail_refusal`) is gone: the strict test runs, and
+//! any refusal fails it.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default 200 in release, 40 in debug);
 //! `GLUON_AUDIT_SEED=s` replays one.
@@ -55,10 +59,9 @@ mod bg_util;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use audit_util::{is_v1_tail_refusal, seeds, wal_records};
+use audit_util::{seeds, wal_records};
 use bg_util::{Ev, HookFs};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
@@ -134,7 +137,7 @@ fn describe_tear(path: &Path, pre: &[u8], img: &[u8]) -> String {
     };
     let (a, b) = recs[d];
     let _ = write!(out, "; D = record {d} at [{a}, {b}) ({} B)", b - a);
-    let hdr = same(a, a + 24);
+    let hdr = same(a, a + audit_util::WAL_RECORD_HEADER_LEN);
     let link = same(b - 8, b);
     let link_zero = img.len() >= b && img[b - 8..b].iter().all(|&x| x == 0);
     let _ = write!(
@@ -180,10 +183,8 @@ fn describe_tear(path: &Path, pre: &[u8], img: &[u8]) -> String {
     out
 }
 
-/// One WAL seed: `Err` describes a failure. With `tolerate`, a paranoid
-/// open's refusal is accepted as a WAL v1 tail refusal (ruling 1) and the
-/// image is reopened with `paranoid_checks` off; `Ok(true)` then.
-fn wal_seed(seed: u64, tolerate: bool) -> Result<bool, String> {
+/// One WAL seed: `Err` describes a failure.
+fn wal_seed(seed: u64) -> Result<(), String> {
     let mut rng = SimRng::new(seed ^ 0x1A_7EA2);
     let fs = torn_fs();
     let db = open(Arc::new(fs.clone())).map_err(|e| format!("first open: {e}"))?;
@@ -213,21 +214,8 @@ fn wal_seed(seed: u64, tolerate: bool) -> Result<bool, String> {
             .collect::<Vec<_>>()
             .join(" | ")
     };
-    let mut refused = false;
     let db = match open(Arc::new(img.clone())) {
         Ok(db) => db,
-        Err(e) if tolerate && is_v1_tail_refusal(&img, Path::new(DIR), &e) => {
-            refused = true;
-            let mut o = opts();
-            o.paranoid_checks = false;
-            Db::open(Arc::new(img.clone()), Path::new(DIR), o).map_err(|e2| {
-                format!(
-                    "a v1 tail refusal ({e}), then the open with paranoid_checks off failed: \
-                     {e2}; {}",
-                    tears()
-                )
-            })?
-        }
         Err(Error::Corruption(e)) => {
             return Err(format!(
                 "a paranoid open refused a torn tail with Corruption ({e}); {}",
@@ -252,7 +240,7 @@ fn wal_seed(seed: u64, tolerate: bool) -> Result<bool, String> {
             return Err(format!("recovered pair {i} is not the write: not a prefix"));
         }
     }
-    Ok(refused)
+    Ok(())
 }
 
 fn run_seeds(name: &str, default: (u64, u64), f: impl Fn(u64) -> Result<(), String>) {
@@ -279,32 +267,12 @@ fn run_seeds(name: &str, default: (u64, u64), f: impl Fn(u64) -> Result<(), Stri
     );
 }
 
-/// Red test 4, WAL, strict: a tear inside a sector, or of whole pages, at
-/// the tail of unsynced writes reads as torn; a paranoid open never
-/// refuses it. Ignored by ruling 1 (module docs): a WAL v1 limit.
+/// Red test 4 of slice 031, WAL, strict; slice 033, red test 3: a tear
+/// inside a sector, or of whole pages, at the tail of unsynced writes reads
+/// as torn; a paranoid open never refuses it. Un-ignored by WAL v2.
 #[test]
-#[ignore = "WAL v2 synced-length watermark (format track)"]
 fn g14_wal_tears_inside_sectors_read_as_torn() {
-    run_seeds("g14 wal", (40, 200), |s| wal_seed(s, false).map(|_| ()));
-}
-
-/// Red test 4, WAL, under ruling 1: the same seeds, a paranoid open's
-/// refusal accepted only as a WAL v1 tail refusal (every byte the crash
-/// changed in the refused segment at or past its synced length), after
-/// which the image opens with `paranoid_checks` off and holds every synced
-/// write and a prefix of the rest.
-#[test]
-fn g14_wal_tears_inside_sectors_under_the_v1_tail_rule() {
-    let refusals = AtomicU64::new(0);
-    run_seeds("g14 wal (v1 rule)", (40, 200), |s| {
-        let refused = wal_seed(s, true)?;
-        refusals.fetch_add(u64::from(refused), Ordering::Relaxed);
-        Ok(())
-    });
-    eprintln!(
-        "g14 wal (v1 rule): v1_tail_refusals: {}",
-        refusals.load(Ordering::Relaxed)
-    );
+    run_seeds("g14 wal", (40, 200), wal_seed);
 }
 
 fn is_manifest(p: &Path) -> bool {

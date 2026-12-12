@@ -88,13 +88,10 @@
 //!   onto `CURRENT` ran out of space consumed, having released `RESERVE`
 //!   (`audit_util::read_back_tolerance`), and nothing wider.
 //!
-//! Slice 031 (maintainer ruling 1): a paranoid open's refusal of a
-//! damaged WAL tail is accepted only as a WAL v1 tail refusal
-//! (`audit_util::open_tolerating_v1_tail`): every byte the crash image
-//! changed in that segment lies at or past its synced length, and the same
-//! image then opens with `paranoid_checks` off and is checked against the
-//! model as always. Counted as `v1_tail_refusals`. WAL v2's synced-length
-//! watermark removes the need (format track).
+//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
+//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
+//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
+//! v2 synced-length watermark tells such a tail from damage by proof.
 //!
 //! Slice 031 knobs (part of `all`, off by default), all honoured:
 //!
@@ -134,9 +131,9 @@ mod audit_util;
 
 use audit_util::{
     FaultPlan, Knobs, ReserveTolerance, check_failed_open, current_rename_rejections, disk_filled,
-    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, open_tolerating_v1_tail,
-    paranoid, process_floor_holds, read_back_tolerance, reserve_absent_or_partial,
-    reserve_full_size, reserve_len, reserve_size, reserve_tolerance, wal_records,
+    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, paranoid, process_floor_holds,
+    read_back_tolerance, reserve_absent_or_partial, reserve_full_size, reserve_len, reserve_size,
+    reserve_tolerance,
 };
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -1170,11 +1167,8 @@ impl Run {
                 let record = p.arm(&img, self.seed ^ u64::from(self.cycle));
                 plan = Some((p, record));
             }
-            // Slice 031 (ruling 1): a WAL v1 tail refusal is accepted.
-            let o = self.opts();
-            let r = open_tolerating_v1_tail(&img, Path::new(DIR), |p| {
-                open_on(&img, paranoid(o.clone(), p))
-            });
+            // Slice 033: paranoid, with no WAL v1 tail tolerance.
+            let r = open_on(&img, paranoid(self.opts(), true));
             let fired = faulted && img.faults_fired() > base;
             // Slice 030 (ruling): after a failed sync, only a power loss.
             let sync_fired = fired && plan.as_ref().is_some_and(|(p, _)| p.fails_sync());
@@ -1512,8 +1506,8 @@ impl Run {
 
 /// Slice 030: whether a flip at `r` may lose sync-acked writes without an
 /// error. Only in a WAL segment (`seg`, its bytes before the flip): in its
-/// newest record (a torn tail cannot be told from it without a synced-length
-/// watermark, deferred to WAL v2), or in its header.
+/// header, or (slice 033, WAL v2) in a record that no later record's
+/// `synced_end` covers (`audit_util::wal_rot_loss_allowed`).
 ///
 /// The header case is a gap no slice-030 fix closes: an invalid header in
 /// the newest segment makes it garbage, so its records are dropped silently
@@ -1521,14 +1515,7 @@ impl Run {
 /// slice 030 test report.
 fn rot_loss_allowed(r: &Rot, seg: Option<&[u8]>) -> bool {
     let Some(seg) = seg else { return false };
-    let off = r.offset as usize;
-    if off < audit_util::WAL_HEADER_LEN {
-        return true;
-    }
-    match wal_records(seg).last() {
-        Some(&(start, _)) => off >= start,
-        None => true,
-    }
+    audit_util::wal_rot_loss_allowed(seg, r.offset as usize)
 }
 
 fn crash_cycles(seed: u64) -> Counters {
@@ -1647,9 +1634,8 @@ fn crash_cycles_recover_a_valid_prefix() {
         c.add(s);
     }
     eprintln!(
-        "crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}, v1_tail_refusals: {}",
-        per_seed.len(),
-        audit_util::v1_tail_refusals()
+        "crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}",
+        per_seed.len()
     );
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;

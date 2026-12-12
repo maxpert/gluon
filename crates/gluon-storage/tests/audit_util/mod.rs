@@ -67,7 +67,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gluon_storage::Options;
@@ -230,83 +229,6 @@ pub fn open_ops(fs: &SimFs, open: impl FnOnce(&SimFs) -> bool) -> u64 {
     let before = probe.mutating_ops();
     let _ok = open(&probe);
     probe.mutating_ops() - before
-}
-
-// ---------------------------------------------------------------------------
-// WAL v1 tail refusals (slice 031, ruling 1)
-
-/// Paranoid opens refused with a WAL v1 tail refusal that
-/// [`open_tolerating_v1_tail`] accepted, in this test binary (one suite).
-pub static V1_TAIL_REFUSALS: AtomicU64 = AtomicU64::new(0);
-
-/// How many v1 tail refusals this test binary has accepted so far.
-pub fn v1_tail_refusals() -> u64 {
-    V1_TAIL_REFUSALS.load(Ordering::Relaxed)
-}
-
-/// The segment a paranoid open's refusal of a damaged WAL tail names
-/// ("WAL segment N: a damaged record before a valid one chained to it"),
-/// or `None` for any other error.
-pub fn v1_tail_segment(e: &gluon_storage::Error) -> Option<u64> {
-    let gluon_storage::Error::Corruption(m) = e else {
-        return None;
-    };
-    let rest = m.strip_prefix("WAL segment ")?;
-    let (n, why) = rest.split_once(':')?;
-    if !why
-        .trim_start()
-        .starts_with("a damaged record before a valid one chained to it")
-    {
-        return None;
-    }
-    n.parse().ok()
-}
-
-/// Slice 031 (maintainer ruling 1): whether `e`, from a paranoid open of
-/// the store in `dir` on the crash image `fs`, is a WAL v1 tail refusal the
-/// harness accepts: the refusal of a damaged tail in segment N, where every
-/// byte the crash image changed in that segment, compared with what was
-/// written, lies at or past the segment's synced length then
-/// (`SimFs::crash_tail_only`). WAL v1 cannot tell such a tail from damage
-/// (the seven seeds in `durability_g14_torn.rs`); the v2 synced-length
-/// watermark will.
-pub fn is_v1_tail_refusal(fs: &SimFs, dir: &Path, e: &gluon_storage::Error) -> bool {
-    let Some(n) = v1_tail_segment(e) else {
-        return false;
-    };
-    fs.crash_tail_only(&dir.join("wal").join(format!("{n:016x}.log")))
-}
-
-/// Slice 031 (ruling 1): opens a store with `open(true)` (`paranoid_checks`
-/// on). If that open refuses with a WAL v1 tail refusal the harness accepts
-/// ([`is_v1_tail_refusal`]), it is counted ([`V1_TAIL_REFUSALS`]) and the
-/// same image is opened again with `open(false)` (`paranoid_checks` off),
-/// whose result is returned. The caller judges it as it judges any open:
-/// with no fault, no cut and room on the disk, an error is a failure (a
-/// `Corruption` is returned naming both opens); an error its fault, cut or
-/// full disk explains (`NoSpace` on a full disk, say) is handled as such,
-/// and the retry meets the same rule. What the open recovered is checked
-/// against the caller's model as always, so it must hold every synced,
-/// acknowledged write. Anything else is returned as it is. `fs` is the
-/// `SimFs` under the open.
-pub fn open_tolerating_v1_tail<T>(
-    fs: &SimFs,
-    dir: &Path,
-    mut open: impl FnMut(bool) -> gluon_storage::Result<T>,
-) -> gluon_storage::Result<T> {
-    match open(true) {
-        Err(e) if !fs.is_powered_off() && is_v1_tail_refusal(fs, dir, &e) => {
-            V1_TAIL_REFUSALS.fetch_add(1, Ordering::Relaxed);
-            open(false).map_err(|e2| match e2 {
-                gluon_storage::Error::Corruption(m) => gluon_storage::Error::Corruption(format!(
-                    "a WAL v1 tail refusal ({e}) was accepted, but the open with \
-                         paranoid_checks off then failed: {m}"
-                )),
-                e2 => e2,
-            })
-        }
-        r => r,
-    }
 }
 
 /// [`Options`] with `paranoid_checks` set to `paranoid`.
@@ -839,11 +761,83 @@ pub fn tree_diff(
 }
 
 // ---------------------------------------------------------------------------
-// WAL layout (m0-plan §P1; `src/wal.rs` module docs)
+// WAL layout: v2 (slice 033, `the design notes`)
 
 pub const WAL_HEADER_LEN: usize = 64;
-pub const WAL_RECORD_HEADER_LEN: usize = 24;
+/// The v2 record header: `body_len`, version, kind, flags, seq,
+/// `synced_end`, checksum, `head_check`.
+pub const WAL_RECORD_HEADER_LEN: usize = 40;
 pub const WAL_LINK_LEN: usize = 8;
+/// Offsets in a v2 record header.
+pub const WAL_SEQ_AT: usize = 0x08;
+pub const WAL_SYNCED_END_AT: usize = 0x10;
+pub const WAL_CHECKSUM_AT: usize = 0x18;
+pub const WAL_HEAD_CHECK_AT: usize = 0x20;
+/// `SEED_WAL` and the v2 `head_check` seed (`src/coding.rs`).
+pub const WAL_SEED: u64 = u64::from_le_bytes(*b"GLN-WAL-");
+pub const WAL_HEAD_SEED: u64 = u64::from_le_bytes(*b"GLN-WALH");
+
+fn wal_xxh3(b: &[u8], seed: u64) -> u64 {
+    xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
+}
+
+/// A v2 WAL record image, written from the slice 033 layout (not by the
+/// engine): kind 1, flags 0, the given seq and `synced_end`, a checksum
+/// over bytes 0x00..0x18 and `body`, a `head_check` over 0x00..0x20, and
+/// the link chained to `prev_link`. Returns the bytes and the link.
+pub fn wal_v2_record(seq: u64, synced_end: u64, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
+    let mut h = (body.len() as u32).to_le_bytes().to_vec();
+    h.extend_from_slice(&[2, 1, 0, 0]);
+    h.extend_from_slice(&seq.to_le_bytes());
+    h.extend_from_slice(&synced_end.to_le_bytes());
+    let mut covered = h.clone();
+    covered.extend_from_slice(body);
+    let checksum = wal_xxh3(&covered, WAL_SEED);
+    h.extend_from_slice(&checksum.to_le_bytes());
+    let head_check = wal_xxh3(&h, WAL_HEAD_SEED);
+    h.extend_from_slice(&head_check.to_le_bytes());
+    h.extend_from_slice(body);
+    let link = wal_xxh3(&checksum.to_le_bytes(), prev_link);
+    h.extend_from_slice(&link.to_le_bytes());
+    (h, link)
+}
+
+/// Whether the v2 record header at `at` in `seg` has a `head_check` that
+/// verifies.
+pub fn wal_head_check_ok(seg: &[u8], at: usize) -> bool {
+    seg.len() >= at + WAL_RECORD_HEADER_LEN
+        && wal_xxh3(&seg[at..at + WAL_HEAD_CHECK_AT], WAL_HEAD_SEED)
+            == u64::from_le_bytes(seg[at + WAL_HEAD_CHECK_AT..at + 40].try_into().unwrap())
+}
+
+/// Slice 033 (WAL v2): whether rot at byte `off` of the WAL segment `seg`
+/// (its bytes before the rot) may lose synced writes without an error. In
+/// the segment header, yes (slice 030's gap, see `crash.rs`). In a record
+/// D at `d`, only if no later record proves that D had been synced: no
+/// record after D has a `synced_end` above `d`. As `synced_end` never
+/// decreases within a segment, that is the last record's; when D is the
+/// last record, its own `synced_end` is at most `d`. Past the last record,
+/// yes.
+pub fn wal_rot_loss_allowed(seg: &[u8], off: usize) -> bool {
+    if off < WAL_HEADER_LEN {
+        return true;
+    }
+    let recs = wal_records(seg);
+    let Some(&(d, _)) = recs.iter().find(|&&(a, b)| a <= off && off < b) else {
+        return true;
+    };
+    let &(last, _) = recs.last().expect("D is a record");
+    wal_synced_end(seg, last) <= d as u64
+}
+
+/// The `synced_end` field of the v2 record header at `at` in `seg`.
+pub fn wal_synced_end(seg: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(
+        seg[at + WAL_SYNCED_END_AT..at + WAL_SYNCED_END_AT + 8]
+            .try_into()
+            .unwrap(),
+    )
+}
 
 /// The byte ranges of the records of a segment, parsed by their length
 /// fields only (no checksum is checked), up to the first record that does

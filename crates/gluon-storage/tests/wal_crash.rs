@@ -20,6 +20,15 @@
 //! - Recovery reads a non-tail segment only up to its successor's
 //!   `prev_end`; bytes after that point are never read.
 //!
+//! Slice 033 (WAL v2): the spec encoder writes the v2 layout
+//! (`the design notes`): segment header version 2, a
+//! 40-byte record header with `synced_end` (64 for every record here, as
+//! the writer gives records appended with no sync since the segment's
+//! create) and `head_check`. The version cases now treat 2 as the valid
+//! version; version 1 (a v1 segment) is refused with `InvalidArgument`,
+//! which `tests/wal_v2.rs` covers, so the bad-version cases here use
+//! versions 0 and 3. Keys are at most 1,024 bytes.
+//!
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness (`crash_cycles`):
 //!
@@ -67,9 +76,13 @@ type Segs = BTreeMap<u64, Vec<u8>>;
 
 /// Segment header length.
 const HDR: u64 = 64;
-/// Record framing: 24-byte header plus 8-byte link.
-const FRAME: u64 = 32;
+/// Record framing: 40-byte header (v2) plus 8-byte link.
+const FRAME: u64 = 48;
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
+/// The v2 `head_check` seed (`src/coding.rs`, slice 033).
+const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
+/// The segment and record version.
+const VERSION: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // Spec encoder (P1), independent of wal.rs.
@@ -156,26 +169,37 @@ fn header_raw(
 }
 
 fn header_bytes(number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> Vec<u8> {
-    header_raw(b"GLUONWAL", 1, number, prev, prev_end, first_seq)
+    header_raw(
+        b"GLUONWAL",
+        u32::from(VERSION),
+        number,
+        prev,
+        prev_end,
+        first_seq,
+    )
 }
 
 fn header_checksum(seg: &[u8]) -> u64 {
     u64::from_le_bytes(seg[56..64].try_into().unwrap())
 }
 
-/// One record with the given version and kind bytes (valid ones are 1 and 1),
-/// chained to `prev_link`. Returns the bytes and the record's link.
+/// One record with the given version and kind bytes (valid ones are 2 and 1),
+/// chained to `prev_link`, with `synced_end` 64 (v2). Returns the bytes and
+/// the record's link.
 fn record_raw(version: u8, kind: u8, seq: Seq, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
-    let mut r = Vec::with_capacity(32 + body.len());
+    let mut r = Vec::with_capacity(FRAME as usize + body.len());
     r.extend_from_slice(&(body.len() as u32).to_le_bytes());
     r.push(version);
     r.push(kind);
     r.extend_from_slice(&0u16.to_le_bytes()); // flags
     r.extend_from_slice(&seq.to_le_bytes());
+    r.extend_from_slice(&HDR.to_le_bytes()); // synced_end
     let mut covered = r.clone();
     covered.extend_from_slice(body);
     let checksum = xxh3(&covered, SEED_WAL);
     r.extend_from_slice(&checksum.to_le_bytes());
+    let head_check = xxh3(&r, SEED_WAL_HEAD);
+    r.extend_from_slice(&head_check.to_le_bytes());
     r.extend_from_slice(body);
     let link = xxh3(&checksum.to_le_bytes(), prev_link);
     r.extend_from_slice(&link.to_le_bytes());
@@ -203,7 +227,7 @@ fn segment_raw(
 }
 
 fn segment_bytes(number: u64, prev: u64, prev_end: u64, first_seq: Seq, recs: &[Rec]) -> Vec<u8> {
-    segment_raw(number, prev, prev_end, first_seq, recs, |_| (1, 1))
+    segment_raw(number, prev, prev_end, first_seq, recs, |_| (VERSION, 1))
 }
 
 /// End offset of each record of a segment holding `recs`.
@@ -669,7 +693,7 @@ fn header_is_byte_exact() {
     let file = fs.read_all(&segment_path(store(), n)).unwrap();
     assert_eq!(file.len(), 64);
     assert_eq!(&file[0x00..0x08], b"GLUONWAL", "magic");
-    assert_eq!(file[0x08..0x0C], 1u32.to_le_bytes(), "version");
+    assert_eq!(file[0x08..0x0C], 2u32.to_le_bytes(), "version");
     assert_eq!(file[0x0C..0x10], 0u32.to_le_bytes(), "flags");
     assert_eq!(file[0x10..0x18], n.to_le_bytes(), "segment number");
     assert_eq!(file[0x18..0x20], prev.to_le_bytes(), "prev");
@@ -688,7 +712,8 @@ fn header_is_byte_exact() {
 /// fixed XXH3-64 (seed 0) of the whole file.
 #[test]
 fn golden_segment_bytes() {
-    const GOLDEN: u64 = 0x97DB_9295_A494_27F7;
+    // Slice 033: the v2 layout (v1 was 0x97DB_9295_A494_27F7).
+    const GOLDEN: u64 = 0x11CE_57DE_FFE1_2244;
     let records: Vec<Rec> = vec![
         (100, batch(&[put(b"", b"")])),
         (101, batch(&[put(&[0xFF; 8], b"value"), del(b"k")])),
@@ -772,7 +797,7 @@ fn round_trip_across_rollovers() {
 fn round_trip_edge_bodies() {
     let bodies = vec![
         batch(&[put(b"", b"")]),
-        batch(&[put(&vec![0xFF; 64 << 10], &[0xFF; 10])]),
+        batch(&[put(&[0xFF; 1024], &[0xFF; 10])]),
         batch(&[del(&[0xFF])]),
         batch(&[put(b"a", b"1"), del(b"a"), put(b"a", b"2")]),
         batch(&[put(b"big", &vec![0x3C; 1 << 20])]),
@@ -1136,23 +1161,24 @@ fn tail_byte_flip_stops_before_the_damaged_record() {
     }
 }
 
-/// A record with a valid checksum and link but version or kind other than 1
-/// ends the tail.
+/// A record with a valid checksum and link but a version other than 2 or a
+/// kind other than 1 ends the tail.
 #[test]
 fn tail_record_with_bad_version_or_kind_ends_the_tail() {
     let groups = three_groups();
     let firsts = first_seqs(&groups);
     for (what, vk) in [
-        ("version 2", (2u8, 1u8)),
+        ("version 1", (1u8, 1u8)),
+        ("version 3", (3, 1)),
         ("version 0", (0, 1)),
-        ("kind 2", (1, 2)),
-        ("kind 0", (1, 0)),
+        ("kind 2", (VERSION, 2)),
+        ("kind 0", (VERSION, 0)),
     ] {
         for bad in 0..groups[2].len() {
             let mut segs = encode_chain(1, &groups);
             let prev_end = segs[&2].len() as u64;
             let seg3 = segment_raw(3, 2, prev_end, firsts[2], &groups[2], |i| {
-                if i == bad { vk } else { (1, 1) }
+                if i == bad { vk } else { (VERSION, 1) }
             });
             segs.insert(3, seg3);
             let ctx = format!("tail record {bad} with {what}");
@@ -1234,7 +1260,7 @@ fn non_tail_bad_version_magic_or_kind_is_corruption() {
         let mut link = header_checksum(&h);
         let mut seg2 = h;
         for (s, b) in &groups[1] {
-            let (bytes, l) = record_raw(1, 1, *s, b, link);
+            let (bytes, l) = record_raw(VERSION, 1, *s, b, link);
             seg2.extend_from_slice(&bytes);
             link = l;
         }
@@ -1242,21 +1268,21 @@ fn non_tail_bad_version_magic_or_kind_is_corruption() {
         expect_corruption(recover_fs(&build(&m), 1), what);
     };
     bad_header(
-        header_raw(b"GLUONWAL", 2, 2, 1, len1, firsts[1]),
-        "segment 2 header version 2",
+        header_raw(b"GLUONWAL", 3, 2, 1, len1, firsts[1]),
+        "segment 2 header version 3",
     );
     bad_header(
-        header_raw(b"GLUONWAX", 1, 2, 1, len1, firsts[1]),
+        header_raw(b"GLUONWAX", 2, 2, 1, len1, firsts[1]),
         "segment 2 header magic",
     );
 
-    for (what, vk) in [("version 2", (2u8, 1u8)), ("kind 2", (1, 2))] {
+    for (what, vk) in [("version 1", (1u8, 1u8)), ("kind 2", (VERSION, 2))] {
         for bad in 0..groups[1].len() {
             let mut m = segs.clone();
             m.insert(
                 2,
                 segment_raw(2, 1, len1, firsts[1], &groups[1], |i| {
-                    if i == bad { vk } else { (1, 1) }
+                    if i == bad { vk } else { (VERSION, 1) }
                 }),
             );
             // Segment 3's prev_end still covers every record of segment 2.
