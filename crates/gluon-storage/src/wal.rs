@@ -24,12 +24,21 @@
 //! 0x08 u64 seq (seq of op 0)
 //! 0x10 u32 synced_end: the segment offset through which a completed sync
 //!          had made the segment durable when this record was appended
-//! 0x14 u32 head_check = low 32 bits of XXH3-64(bytes 0x00..0x14, SEED_WAL_HEAD)
-//! 0x18 u64 checksum = XXH3-64(bytes 0x00..0x18 ‖ body, SEED_WAL)
+//! 0x14 u32 head_check = low 32 bits of XXH3-64(bytes 0x00..0x14, SEED_WAL_HEAD ^ N)
+//! 0x18 u64 checksum = XXH3-64(bytes 0x00..0x18 ‖ body, SEED_WAL ^ N)
 //! 0x20 body (the WriteBatch body)
 //!      u64 link = XXH3-64(checksum bytes, seed = previous link, or the header
 //!                 checksum for the first record)
 //! ```
+//!
+//! N is the segment's number, as a u64, taken from its **file name**, never
+//! from the header's bytes (slice 033, review round 1 amendment). It binds
+//! each record to its segment: a stale or copied record of any other
+//! segment (an older inode's bytes read back after a power loss, say) does
+//! not verify, and segment numbers are never reused. A damaged segment
+//! header still leaves its records verifiable. The seal rewrites a segment
+//! under the same number, whole and synced, and nothing is appended to it
+//! after, so its old inode's bytes cannot come back inside it.
 //!
 //! `synced_end` is [`HEADER_LEN`] for a record appended before the segment's
 //! first completed sync, and after each successful [`WalWriter::sync`] the
@@ -99,37 +108,46 @@
 //! although a record in it proves it synced ([`Chain::damaged`],
 //! [`holds_record`]).
 //!
-//! The proof is a later record V, at an offset greater than D's, whose
-//! `head_check` verifies, whose `synced_end` is above D's offset and at most
-//! V's own offset, whose seq is at least the one D should have had, and
-//! whose checksum verifies. V's `synced_end` says a sync covering D's bytes
-//! had completed before V was written, so D's bytes were durable, and a
-//! crash cannot have torn them. When D's own header verifies, its extent is
-//! known, and only a V at or past D's end counts: inside it, V may be the
-//! image of a record in D's own value. Otherwise D is a tear and the prefix
-//! before it is what the log holds. A segment's header is synced before any
-//! record is appended to it, so any record that passes these checks proves
-//! a bad header damaged.
+//! The proof is a later record V of the same segment, at an offset greater
+//! than D's, whose `head_check` verifies, whose `synced_end` is above D's
+//! offset and at most V's own offset, whose seq is at least the one D
+//! should have had, and whose checksum verifies (both under the segment's
+//! seeds). V's `synced_end` says a sync covering D's bytes had completed
+//! before V was written, so D's bytes were durable, and a crash cannot have
+//! torn them. When D's own header verifies, its extent is known, and only a
+//! V at or past D's end counts: inside it, V may be the image of a record
+//! in D's own value. From D's end the scan walks framed records (review
+//! round 1, M2): each record whose `head_check` and checksum verify is
+//! tested as V and jumped over whole, so the images in its value are never
+//! candidates; a byte scan takes over only where framing fails. Otherwise D
+//! is a tear and the prefix before it is what the log holds. A segment's
+//! header is synced before any record is appended to it, so any record of
+//! the segment that passes these checks proves a bad header damaged.
 //!
 //! The scan is linear: each offset gets at most one `head_check` (20 bytes
 //! hashed, after cheaper byte checks), and a body is checksummed only for a
-//! candidate whose header passes, in one of two layers of disjoint extents
-//! (see [`find_proof`]), so the bytes checksummed are at most twice the
-//! segment's length.
+//! framed record of the walk or for a candidate whose header passes, in one
+//! of two layers of disjoint extents (see [`find_proof`]), so the bytes
+//! checksummed are at most twice the segment's length.
 //!
 //! Remaining limits, all towards "torn" (the prefix is recovered, as for a
 //! crash) or towards a refusal that a `paranoid_checks = false` open
 //! recovers from, never towards replaying a wrong record:
 //!
-//! - damage after the last proven sync reads as a tear: no later record
-//!   proves those bytes were synced, and a crash could only have lost them
-//!   anyway. Damage to the last record of a segment is the common case;
-//! - a value that embeds a forged record image (a valid record header and
-//!   body, with a `synced_end` past the record's offset) can make a tear in
-//!   its own record's header, which hides that record's extent, read as
-//!   damage. That is a false refusal, never a loss: an open with
-//!   `paranoid_checks` off recovers the prefix. The image is never
-//!   replayed: replay follows the link chain;
+//! - damage after the last proven sync reads as a tear, because no later
+//!   record proves those bytes were synced. That includes bytes that were
+//!   synced and acknowledged but that no later record covers (the last
+//!   record of a segment is the common case): if they rot, the open
+//!   recovers the prefix before them, as for a tear, as v1 did;
+//! - a value that embeds a forged record image carrying this segment's
+//!   seeds (a valid record header and body, with a `synced_end` past the
+//!   bad record) can make a tear read as damage when the image lies in a
+//!   torn record or past one (a tear in its own record's header hides that
+//!   record's extent, and a byte scan then reaches the image). That is a
+//!   false refusal, never a loss: an open with `paranoid_checks` off
+//!   recovers the prefix. The image is never replayed: replay follows the
+//!   link chain. Images copied from other segments, such as backups of WAL
+//!   bytes, never verify: their seeds name another segment;
 //! - a record that starts inside the extents of two candidates checksummed
 //!   before it (each failing) is not seen as a proof; only crafted bytes
 //!   with many overlapping candidates that pass the header checks reach
@@ -195,6 +213,10 @@ const _: () = assert!(MAX_BODY_LEN <= u32::MAX as usize);
 /// The fields of a valid segment header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SegmentHeader {
+    /// The segment's number from its file name, which seeds its records
+    /// (review round 1 amendment); [`decode_header`] checks that the
+    /// stored number equals it, but the seeds never come from header bytes.
+    file: u64,
     number: u64,
     prev: u64,
     prev_end: u64,
@@ -242,6 +264,7 @@ fn decode_header(seg: &[u8], number: u64) -> Option<SegmentHeader> {
         return None;
     }
     let header = SegmentHeader {
+        file: number,
         number: get_u64(h, 0x10),
         prev: get_u64(h, 0x18),
         prev_end: get_u64(h, 0x20),
@@ -429,9 +452,10 @@ impl WalWriter {
         put_u16(buf, 0); // flags
         put_u64(buf, seq);
         put_u32(buf, synced_end);
-        let head = head_check(buf);
+        // Bound to this segment by its number (review round 1 amendment).
+        let head = head_check(buf, self.number);
         put_u32(buf, head);
-        let checksum = record_checksum(&buf[..CHECKSUM_AT], body);
+        let checksum = record_checksum(&buf[..CHECKSUM_AT], body, self.number);
         put_u64(buf, checksum);
         buf.extend_from_slice(body);
         let link = next_link(checksum, self.link);
@@ -588,25 +612,28 @@ fn last_seq(seq: Seq, count: u32) -> Option<Seq> {
         .filter(|&l| l <= MAX_SEQ)
 }
 
-/// The `head_check` of a record header (at least its first 20 bytes): the
-/// low 32 bits of XXH3-64 of bytes `0x00..0x14` with `SEED_WAL_HEAD`.
-fn head_check(h: &[u8]) -> u32 {
+/// The `head_check` of a record header (at least its first 20 bytes) of
+/// segment `n` (its number, from its file name): the low 32 bits of
+/// XXH3-64 of bytes `0x00..0x14` with `SEED_WAL_HEAD ^ n` (review round 1
+/// amendment).
+fn head_check(h: &[u8], n: u64) -> u32 {
     // The low 32 bits, by definition of the field.
-    xxh3(&h[..HEAD_CHECK_AT], SEED_WAL_HEAD) as u32
+    xxh3(&h[..HEAD_CHECK_AT], SEED_WAL_HEAD ^ n) as u32
 }
 
-/// Whether the record header `h` (at least 24 bytes) has a `head_check`
-/// that verifies.
-fn head_ok(h: &[u8]) -> bool {
-    head_check(h) == get_u32(h, HEAD_CHECK_AT)
+/// Whether the record header `h` (at least 24 bytes) of segment `n` has a
+/// `head_check` that verifies.
+fn head_ok(h: &[u8], n: u64) -> bool {
+    head_check(h, n) == get_u32(h, HEAD_CHECK_AT)
 }
 
-/// The record checksum over its first 24 bytes and its body, which are not
-/// contiguous in the record.
-fn record_checksum(header: &[u8], body: &[u8]) -> u64 {
+/// The checksum of a record of segment `n` (its number, from its file
+/// name), over its first 24 bytes and its body, which are not contiguous
+/// in the record: XXH3-64 with `SEED_WAL ^ n` (review round 1 amendment).
+fn record_checksum(header: &[u8], body: &[u8], n: u64) -> u64 {
     #[cfg(test)]
     scan_meter::add((header.len() + body.len()) as u64);
-    xxh3_parts(&[header, body], SEED_WAL)
+    xxh3_parts(&[header, body], SEED_WAL ^ n)
 }
 
 /// Slice 031 (red test 5), test builds only: the bytes [`record_checksum`]
@@ -696,6 +723,7 @@ struct RecordAt {
 /// trusted.
 fn parse_record(
     seg: &[u8],
+    n: u64,
     at: usize,
     link: u64,
     expected: Seq,
@@ -706,7 +734,7 @@ fn parse_record(
         .filter(|&e| e <= seg.len())
         .ok_or("truncated record header")?;
     let h = &seg[at..body_start];
-    if !head_ok(h) {
+    if !head_ok(h, n) {
         return Err("record head_check mismatch");
     }
     let body_len = get_u32(h, 0) as usize;
@@ -722,7 +750,7 @@ fn parse_record(
         .ok_or("truncated record")?;
     let checksum = get_u64(h, CHECKSUM_AT);
     let body = &seg[body_start..body_end];
-    if record_checksum(&h[..CHECKSUM_AT], body) != checksum {
+    if record_checksum(&h[..CHECKSUM_AT], body, n) != checksum {
         return Err("record checksum mismatch");
     }
     let next = next_link(checksum, link);
@@ -789,7 +817,7 @@ fn read_records(
     let mut next_seq = seg.header.first_seq;
     let mut synced = HEADER_LEN;
     while at < limit {
-        match parse_record(bytes, at, link, next_seq, synced) {
+        match parse_record(bytes, seg.header.file, at, link, next_seq, synced) {
             Ok(r) => {
                 on_record(r.seq, &bytes[r.body_start..r.body_end])?;
                 link = r.link;
@@ -815,35 +843,69 @@ fn read_records(
     })
 }
 
-/// Slice 033 (rule 2): whether the tail `seg`, whose reading stopped at a
-/// bad record D (`end`), holds proof that D's bytes had been synced, so that
-/// D was damaged after it was written rather than torn by a crash.
+/// Slice 033 (rules 2 and 3): whether the tail `seg` of segment `n` (its
+/// number, from its file name), whose reading stopped at a bad record D
+/// (`end`), holds proof that D's bytes had been synced, so that D was
+/// damaged after it was written rather than torn by a crash.
 ///
-/// The proof is a later record V as the module docs say (see
-/// [`find_proof`]): V's `synced_end` is above D's offset. If D's own header
-/// verifies (its `head_check`, and a length within the limit), D's extent
-/// is known and only a V at or past D's end counts (rule 3): inside it, V
-/// may be the image of a record in D's own value. Otherwise any V after D's
-/// first byte counts.
-fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
+/// The proof is a later record V as the module docs say: V's `synced_end`
+/// is above D's offset. If D's own header verifies (its `head_check`, and
+/// a length within the limit), D's extent is known and only a V at or past
+/// D's end counts: inside it, V may be the image of a record in D's own
+/// value. From D's end the scan walks framed records (review round 1, M2):
+/// a record whose `head_check` and checksum verify is tested as V and then
+/// jumped over whole, so the record images in its value are never
+/// candidates. From the first offset where framing fails, and from D's
+/// first byte on when D's own header does not verify, it falls back to the
+/// byte scan of [`find_proof`].
+///
+/// Cost: the framed records walked are checksummed once each and are
+/// disjoint, and they end where the byte scan starts; the record where
+/// framing failed, if it was checksummed, joins the byte scan's first
+/// layer. So the bytes checksummed stay at most twice the segment's length,
+/// D's own checksum (in the strict read, before `d`'s end) included.
+fn damaged_not_torn(seg: &[u8], n: u64, end: &ReadEnd) -> bool {
     let d = end.at;
-    let from = framed_end(seg, d).unwrap_or(d + 1);
-    find_proof(seg, from, d, end.next_seq)
+    let min_seq = end.next_seq;
+    let Some(mut p) = framed_end(seg, n, d) else {
+        return find_proof(seg, n, d + 1, [d + 1, d + 1], d, min_seq);
+    };
+    // The framed walk from D's end.
+    while p
+        .checked_add(RECORD_HEADER_LEN + LINK_LEN)
+        .is_some_and(|e| e <= seg.len())
+    {
+        let Some(e) = framed_end(seg, n, p).filter(|&e| e <= seg.len()) else {
+            // Framing fails at `p` before any checksum.
+            return find_proof(seg, n, p, [p, p], d, min_seq);
+        };
+        let c = Candidate { end: e };
+        if !candidate_verifies(seg, n, p, c) {
+            // Framing fails at `p`; its claimed extent was checksummed, so
+            // it is the first layer's first member.
+            return find_proof(seg, n, p + 1, [e, p + 1], d, min_seq);
+        }
+        if proves(seg, p, d, min_seq) {
+            return true;
+        }
+        p = e;
+    }
+    false
 }
 
-/// Where the record at `d` ends by its stored length, if its header lies in
-/// `seg`, its `head_check` verifies and the length is within the limit;
-/// the end may lie past `seg`.
-fn framed_end(seg: &[u8], d: usize) -> Option<usize> {
-    let h = seg.get(d..d.checked_add(RECORD_HEADER_LEN)?)?;
-    if !head_ok(h) {
+/// Where the record at `p` of segment `n` ends by its stored length, if its
+/// header lies in `seg`, its `head_check` verifies and the length is within
+/// the limit; the end may lie past `seg`.
+fn framed_end(seg: &[u8], n: u64, p: usize) -> Option<usize> {
+    let h = seg.get(p..p.checked_add(RECORD_HEADER_LEN)?)?;
+    if !head_ok(h, n) {
         return None;
     }
     let body_len = get_u32(h, 0) as usize;
     if body_len > MAX_BODY_LEN {
         return None;
     }
-    (d + RECORD_HEADER_LEN + LINK_LEN).checked_add(body_len)
+    (p + RECORD_HEADER_LEN + LINK_LEN).checked_add(body_len)
 }
 
 /// A record at `p` that may prove bytes before `covers` synced (see
@@ -853,66 +915,77 @@ struct Candidate {
     end: usize,
 }
 
-/// The candidate record at `p`, for a proof that the byte at `covers` had
-/// been synced: `None`, with nothing checksummed, unless its version, kind
-/// and flags are right, its `synced_end` is above `covers`, at least
-/// [`HEADER_LEN`] and at most `p`, its seq is at least `min_seq` (and 1) and
-/// at most [`MAX_SEQ`], its `head_check` verifies (one 20-byte hash, after
-/// the byte checks), and the record its length claims ends inside `seg`.
-fn candidate_at(seg: &[u8], p: usize, covers: usize, min_seq: Seq) -> Option<Candidate> {
-    let h = seg.get(p..p.checked_add(RECORD_HEADER_LEN)?)?;
+/// Whether the record header at `p` (which lies in `seg`) passes the
+/// checks of a proof that the byte at `covers` had been synced, but for
+/// its `head_check` and checksum: its version, kind and flags are right,
+/// its `synced_end` is above `covers`, at least [`HEADER_LEN`] and at most
+/// `p`, and its seq is at least `min_seq` (and 1) and at most [`MAX_SEQ`].
+fn proves(seg: &[u8], p: usize, covers: usize, min_seq: Seq) -> bool {
+    let h = &seg[p..p + RECORD_HEADER_LEN];
     if h[4] != RECORD_VERSION || h[5] != KIND_BATCH || get_u16(h, 6) != 0 {
-        return None;
+        return false;
     }
     let synced_end = get_u32(h, SYNCED_END_AT) as usize;
     if synced_end <= covers || synced_end < HEADER_LEN || synced_end > p {
-        return None;
+        return false;
     }
     let seq = get_u64(h, 0x08);
-    if seq < min_seq.max(1) || seq > MAX_SEQ {
+    seq >= min_seq.max(1) && seq <= MAX_SEQ
+}
+
+/// The candidate record at `p` of segment `n`, for a proof that the byte at
+/// `covers` had been synced: `None`, with nothing checksummed, unless it
+/// passes [`proves`], its `head_check` verifies under the segment's seed
+/// (one 20-byte hash, after the byte checks), and the record its length
+/// claims ends inside `seg`.
+fn candidate_at(seg: &[u8], n: u64, p: usize, covers: usize, min_seq: Seq) -> Option<Candidate> {
+    p.checked_add(RECORD_HEADER_LEN)
+        .filter(|&e| e <= seg.len())?;
+    if !proves(seg, p, covers, min_seq) {
         return None;
     }
-    if !head_ok(h) {
-        return None;
-    }
-    let body_len = get_u32(h, 0) as usize;
-    if body_len > MAX_BODY_LEN {
-        return None;
-    }
-    let end = (p + RECORD_HEADER_LEN + LINK_LEN).checked_add(body_len)?;
+    let end = framed_end(seg, n, p)?;
     (end <= seg.len()).then_some(Candidate { end })
 }
 
-/// Whether the candidate at `p` (see [`candidate_at`]) is a record whose
-/// checksum verifies: the 64-bit checksum decides, the 32-bit `head_check`
-/// only filters.
-fn candidate_verifies(seg: &[u8], p: usize, c: Candidate) -> bool {
+/// Whether the candidate at `p` of segment `n` (see [`candidate_at`]) is a
+/// record whose checksum verifies under the segment's seed: the 64-bit
+/// checksum decides, the 32-bit `head_check` only filters.
+fn candidate_verifies(seg: &[u8], n: u64, p: usize, c: Candidate) -> bool {
     let h = &seg[p..p + RECORD_HEADER_LEN];
     let body = &seg[p + RECORD_HEADER_LEN..c.end - LINK_LEN];
-    record_checksum(&h[..CHECKSUM_AT], body) == get_u64(h, CHECKSUM_AT)
+    record_checksum(&h[..CHECKSUM_AT], body, n) == get_u64(h, CHECKSUM_AT)
 }
 
 /// Slice 033 (rules 2 and 4): whether some record at or after `from` in
-/// `seg` proves the byte at `covers` synced: a candidate (see
+/// `seg`, segment `n`, proves the byte at `covers` synced: a candidate (see
 /// [`candidate_at`]; `min_seq` is the seq the first bad record should have
-/// had) whose checksum verifies. Its link is not checked: the damage may
-/// span the records between.
+/// had) whose checksum verifies under the segment's seed. Its link is not
+/// checked: the damage may span the records between. A record of another
+/// segment (a stale or copied one) never verifies (review round 1, M1).
 ///
 /// Cost: linear in the segment's length. One pass over the offsets from
 /// `from` on, with a `head_check` at most once per offset; a candidate is
 /// checksummed only if its offset lies at or past the end of every
-/// candidate checksummed before it in one of two layers (two frontiers),
-/// and then joins that layer. The candidates of a layer are disjoint, so
-/// the bytes checksummed are at most twice the segment's length. The scan
-/// jumps over offsets inside both frontiers.
+/// candidate checksummed before it in one of two layers (`frontier`, where
+/// each layer's checksummed bytes end so far), and then joins that layer.
+/// The candidates of a layer are disjoint, so the bytes checksummed from
+/// `from` on are at most twice the segment's length. The scan jumps over
+/// offsets inside both frontiers.
 ///
 /// Two layers rather than one so that one long failing candidate (a
 /// misdirected sector, or a damaged length in a forged header) does not
 /// hide the real records inside its claimed extent: the first of them that
 /// verifies goes to the second layer and ends the scan (review L4 of slice
 /// 031). A record hidden under two failing candidates is not seen.
-fn find_proof(seg: &[u8], from: usize, covers: usize, min_seq: Seq) -> bool {
-    let mut frontier = [from, from];
+fn find_proof(
+    seg: &[u8],
+    n: u64,
+    from: usize,
+    mut frontier: [usize; 2],
+    covers: usize,
+    min_seq: Seq,
+) -> bool {
     let mut p = from;
     while p
         .checked_add(RECORD_HEADER_LEN + LINK_LEN)
@@ -923,10 +996,10 @@ fn find_proof(seg: &[u8], from: usize, covers: usize, min_seq: Seq) -> bool {
             p = free;
             continue;
         }
-        if let Some(c) = candidate_at(seg, p, covers, min_seq) {
+        if let Some(c) = candidate_at(seg, n, p, covers, min_seq) {
             let layer = usize::from(p < frontier[0]);
             frontier[layer] = c.end;
-            if candidate_verifies(seg, p, c) {
+            if candidate_verifies(seg, n, p, c) {
                 return true;
             }
         }
@@ -937,9 +1010,10 @@ fn find_proof(seg: &[u8], from: usize, covers: usize, min_seq: Seq) -> bool {
 
 /// Slice 030 (ruling 7 and F2), slice 033: whether the segment `seg` (a
 /// whole file, read from segment `number`) holds a record that proves it
-/// synced: a record (see [`candidate_at`]) at any offset after the header,
-/// with a seq of at least the header's `first_seq` if the header is valid.
-/// Its link is not checked, and the first record need not be the one: the
+/// synced: a record of this segment (see [`candidate_at`]; seeded with
+/// `number`, from the file name) at any offset after the header, with a
+/// seq of at least the header's `first_seq` if the header is valid. Its
+/// link is not checked, and the first record need not be the one: the
 /// damage that broke the header may reach into the records after it.
 ///
 /// A segment's header is synced before any record is appended to it, and
@@ -947,13 +1021,15 @@ fn find_proof(seg: &[u8], from: usize, covers: usize, min_seq: Seq) -> bool {
 /// a record behind a bad one: a record there proves the header was damaged
 /// after it was synced (every record's `synced_end` is at least the
 /// header's length). Likewise a first open that never completed wrote no
-/// record (F2).
+/// record (F2). The seed is the file name's number, never the header's
+/// bytes, so a damaged header leaves its records provable.
 ///
 /// Cost: as [`find_proof`]'s, at most twice the segment's length
 /// checksummed.
 fn segment_holds_record(seg: &[u8], number: u64) -> bool {
     let min_seq = decode_header(seg, number).map_or(1, |h| h.first_seq);
-    find_proof(seg, HEADER_LEN, 0, min_seq)
+    let from = HEADER_LEN;
+    find_proof(seg, number, from, [from, from], 0, min_seq)
 }
 
 /// Slice 030 (F2, ruling 1): whether WAL segment `n` of the store in `dir`
@@ -1250,7 +1326,7 @@ impl Chain {
         }
         let seg = Segment { header, bytes };
         let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?;
-        Ok(end.why.is_some() && damaged_not_torn(&seg.bytes, &end))
+        Ok(end.why.is_some() && damaged_not_torn(&seg.bytes, header.file, &end))
     }
 
     /// Reads the chain's records, oldest first, one segment at a time,
@@ -1334,7 +1410,7 @@ impl Chain {
                     let len = seg.bytes.len();
                     let end = read_records(&seg, len, &mut record)?;
                     tail_end = (end.at, end.next_seq);
-                    damaged = end.why.is_some() && damaged_not_torn(&seg.bytes, &end);
+                    damaged = end.why.is_some() && damaged_not_torn(&seg.bytes, header.file, &end);
                 }
             }
             drop(seg);
@@ -2188,5 +2264,49 @@ mod tests {
                 "claim end {claim_end}: N's records past sector 0 prove it is damaged, not garbage"
             );
         }
+    }
+
+    /// Review round 1, M2 (added by the implementer): the framed walk's
+    /// checksums count toward the 2x bound. D (at 64) has an intact header
+    /// and a wrong checksum; from its end, valid records of this segment
+    /// fill half of it, each with a `synced_end` of 64 (not past D: no
+    /// proof), so the walk checksums each once and jumps it; then crafted
+    /// candidates, every 32 bytes to the end, each claiming the rest. The
+    /// strict read, the walk and the byte scan together checksum at most
+    /// twice the segment's length, and nothing proves D synced.
+    #[test]
+    fn v2_framed_walk_and_byte_scan_checksum_at_most_twice_the_segment() {
+        let len = default_segment_len();
+        let mut seg = v2_segment_header(1, 0, 0, 1);
+        let d = HEADER_LEN;
+        seg.extend_from_slice(&v2_head(1, 10, 1, d as u64, 0x0BAD));
+        seg.extend_from_slice(&[0u8; 10 + V2_LINK]);
+        let mut walked = 0usize;
+        let mut seq = 2;
+        while seg.len() < len / 2 {
+            let body = one_put(b"w", &[b'w'; 4000]);
+            let (r, _) = v2_record(1, seq, d as u64, &body, 0);
+            seg.extend_from_slice(&r);
+            seq += 1;
+            walked += 1;
+        }
+        let from = seg.len();
+        seg.resize(len, 0);
+        craft_candidates(&mut seg, 1, from);
+        let (fs, dir) = planted(&seg);
+        drop(seg);
+        assert!(walked > 100, "fixture: {walked} framed records to walk");
+        let bound = 2 * len as u64;
+        let chain = find_chain(&fs, dir, 0).expect("find_chain");
+        let (damaged, hashed) = metered(bound, || chain.tail_damaged(|_| {}));
+        assert!(
+            hashed <= bound,
+            "checksummed {hashed} B of a {len} B segment"
+        );
+        assert!(
+            hashed > (len / 2) as u64,
+            "the walk checksummed the framed records: {hashed} B"
+        );
+        assert!(!damaged.expect("tail_damaged"), "no record proves D synced");
     }
 }

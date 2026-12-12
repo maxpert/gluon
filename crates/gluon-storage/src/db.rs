@@ -242,14 +242,17 @@ pub struct Options {
     /// process's `RLIMIT_NOFILE` soft limit: half of it, at least 64 and at
     /// most 65,536. `Some(n)` overrides it.
     pub max_open_files: Option<usize>,
-    /// Slice 030 (F3, ruling 7): when the WAL proves damage to records that
-    /// were synced (a damaged record followed by a valid one chained to it,
-    /// or a bad header on the newest segment followed by a record), open
-    /// fails with `Corruption` (true, the default) rather than recover what
-    /// precedes the damage and keep the original segment in `lost/` (see
-    /// [`Db::recovery_report`]). Damage to the last record of the log cannot
-    /// be told from a torn write until WAL v2 records how far it was synced,
-    /// so it ends recovery either way.
+    /// Slice 030 (F3, ruling 7), slice 033 (WAL v2): when the WAL proves
+    /// damage to records that were synced, open fails with `Corruption`
+    /// (true, the default) rather than recover what precedes the damage and
+    /// keep the original segment in `lost/` (see [`Db::recovery_report`]).
+    /// The proof is a later record of the same segment whose `synced_end`
+    /// (how far a completed sync had made the segment durable when it was
+    /// written) lies past the bad record, or, for a segment whose header is
+    /// bad, any record of that segment. A bad record that no later record
+    /// proves synced (the last record of the log, or anything after the
+    /// last proven sync) reads as a torn tail and ends recovery either way:
+    /// a crash may have cut it, and no record says otherwise.
     pub paranoid_checks: bool,
     /// Slice 032 (a full disk): the size of `<dir>/RESERVE`, a file of
     /// zeros that keeps that much of the disk for the next open. `None`,
@@ -1702,8 +1705,8 @@ impl Replay<'_> {
 /// 030, F3).
 fn tail_damage(tail: Option<u64>) -> Error {
     Error::corruption(format!(
-        "WAL segment {}: a damaged record before a valid one chained to it \
-         (paranoid_checks; see Options::paranoid_checks)",
+        "WAL segment {}: a damaged record that a later record proves synced \
+         (its synced_end lies past it; paranoid_checks; see Options::paranoid_checks)",
         tail.unwrap_or(0)
     ))
 }
