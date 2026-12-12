@@ -1433,3 +1433,382 @@ fn mutated_pages_with_valid_checksums_never_panic() {
         }
     }
 }
+
+// ───────────────────────────── one rule each, at page level (review round 1) ─────────────────────────────
+//
+// Each case below is a key page with a valid checksum that breaks exactly
+// one rule of §1.8 and keeps every other rule true, so it is rejected by
+// the rule it names. `Error::Corruption` carries only a message, so the
+// error type cannot tell rules apart; instead each case was shown to pass
+// with the parser as it is and to fail with that one rule disabled (the
+// review's mutants, named in each comment). Where a nearby case above is
+// rejected by an earlier rule (the walk's ref, the group position, or the
+// large `check`), the case here reads the page itself.
+
+/// The context of a one-page table at `(C, O)` = (1,024, 0) with no large
+/// region.
+fn one_page_ctx() -> TableContext {
+    TableContext {
+        object_id: ID.object_id,
+        seed: seed_of(&ID),
+        cutoffs: cut(1024, 0),
+        group_pages: 1,
+        large_pages: 0,
+    }
+}
+
+/// An oracle entry with an empty inline value.
+fn oe(key: &[u8], seq: Seq) -> OEntry {
+    OEntry {
+        key: key.to_vec(),
+        seq,
+        vk: ValueKind::Inline,
+        same_key: false,
+        value: Vec::new(),
+        large_ref: None,
+    }
+}
+
+/// `es` encoded by the spec oracle as key page `page_no` of `ID`, sealed.
+fn encode_entries(es: &[OEntry], cont_next: bool, page_no: u32) -> PageBuf {
+    encode_key_page(es, cont_next, page_no, ID.object_id, seed_of(&ID)).0
+}
+
+/// `parse_key_page`, where a panic or an allocation above
+/// [`PARSE_ALLOC_MAX`] fails the test.
+#[track_caller]
+fn parse_bounded(
+    b: &PageBuf,
+    page_no: u32,
+    ctx: &TableContext,
+    what: &str,
+) -> Result<KeyPage, Error> {
+    let before = allocated();
+    let got = catch_unwind(AssertUnwindSafe(|| parse_key_page(b, page_no, ctx)));
+    let used = allocated() - before;
+    let got = got.unwrap_or_else(|e| {
+        panic!(
+            "fixed case \"{what}\": parse_key_page panicked: {}",
+            panic_text(e.as_ref())
+        )
+    });
+    assert!(
+        used <= PARSE_ALLOC_MAX,
+        "fixed case \"{what}\": parse_key_page allocated {used} bytes"
+    );
+    got
+}
+
+#[track_caller]
+fn want_corrupt<T: std::fmt::Debug>(got: &Result<T, Error>, what: &str) {
+    assert!(
+        is_corruption(got),
+        "fixed case \"{what}\": want Corruption, got {got:?}"
+    );
+}
+
+#[test]
+fn n_of_257_on_an_otherwise_consistent_page() {
+    // P02 (n ≤ 256 not checked) panics in the entry loop. Keys "k000" ..:
+    // cp_len 1, three head bytes each, no suffix; 257 entries fit the
+    // payload (17 groups end at 0x900).
+    let keys = |n: usize| -> Vec<OEntry> {
+        (0..n)
+            .map(|i| oe(format!("k{i:03}").as_bytes(), 5))
+            .collect()
+    };
+    let ctx = one_page_ctx();
+    parse_bounded(&encode_entries(&keys(256), false, 0), 0, &ctx, "n = 256")
+        .expect("control: 256 entries parse");
+    let got = parse_bounded(&encode_entries(&keys(257), false, 0), 0, &ctx, "n = 257");
+    want_corrupt(&got, "n = 257, every other field consistent");
+}
+
+#[test]
+fn key_of_1025_bytes_with_cp_len_0() {
+    // P18 (the per-key 1,024-byte bound). cp_len is 0, so only the key's
+    // own length breaks a rule.
+    let ctx = one_page_ctx();
+    let ok = [oe(&[b'a'; 1024], 5), oe(b"b", 5)];
+    parse_bounded(&encode_entries(&ok, false, 0), 0, &ctx, "1,024-byte key")
+        .expect("control: a 1,024-byte key parses");
+    let bad = [oe(&[b'a'; 1025], 5), oe(b"b", 5)];
+    let b = encode_entries(&bad, false, 0);
+    assert_eq!(hdr(&b).cp, 0, "test bug: cp_len");
+    let got = parse_bounded(&b, 0, &ctx, "1,025-byte key");
+    want_corrupt(&got, "a 1,025-byte key, cp_len 0");
+}
+
+#[test]
+fn seq_max_above_max_seq_at_page_level() {
+    // P08. `canonical_seq_base_and_max_are_entry_seqs` has this page too, but
+    // its walk also rejects it through the ref's last seq; here the page is
+    // parsed alone. Seqs top - 2 ..= top: seq_base, seq_max and the deltas
+    // are all consistent.
+    let ctx = one_page_ctx();
+    let page = |top: u64| {
+        encode_entries(
+            &[
+                oe(b"alpha", top - 2),
+                oe(b"bravo", top - 1),
+                oe(b"charlie", top),
+            ],
+            false,
+            0,
+        )
+    };
+    parse_bounded(&page(MAX_SEQ), 0, &ctx, "seq_max = MAX_SEQ").expect("control: MAX_SEQ");
+    let b = page(MAX_SEQ + 1);
+    assert_eq!(hdr(&b).seq_max, MAX_SEQ + 1, "test bug: seq_max");
+    let got = parse_bounded(&b, 0, &ctx, "seq_max = MAX_SEQ + 1");
+    want_corrupt(&got, "seq_max = MAX_SEQ + 1");
+}
+
+#[test]
+fn same_key_on_entry_0_must_equal_cont_prev() {
+    // P21. Entry 0's SAME_KEY bit and the header's CONT_PREV, each set
+    // without the other.
+    let ctx = one_page_ctx();
+    let es = [oe(b"alpha", 7), oe(b"bravo", 8)];
+    let base = encode_entries(&es, false, 0);
+    parse_bounded(&base, 0, &ctx, "control").expect("control");
+    let mut b = base;
+    b[kinds_at(0)] |= SAME_KEY;
+    reseal_id(&mut b);
+    let got = parse_bounded(&b, 0, &ctx, "SAME_KEY on entry 0, CONT_PREV clear");
+    want_corrupt(&got, "SAME_KEY on entry 0, CONT_PREV clear");
+    let mut b = base;
+    put16(&mut b, 0x02, hdr(&base).flags | CONT_PREV);
+    reseal_id(&mut b);
+    let got = parse_bounded(&b, 0, &ctx, "CONT_PREV, entry 0's SAME_KEY clear");
+    want_corrupt(&got, "CONT_PREV, entry 0's SAME_KEY clear");
+}
+
+#[test]
+fn equal_key_and_seq_twice_in_a_page() {
+    // P22: internal order needs a strictly falling seq within a key.
+    let ctx = one_page_ctx();
+    let mut es = [oe(b"alpha", 7), oe(b"alpha", 6)];
+    es[1].same_key = true;
+    parse_bounded(&encode_entries(&es, false, 0), 0, &ctx, "seq 7 then 6")
+        .expect("control: seq 7 then 6");
+    es[1].seq = 7;
+    let got = parse_bounded(&encode_entries(&es, false, 0), 0, &ctx, "(alpha, 7) twice");
+    want_corrupt(&got, "(alpha, 7) twice");
+}
+
+#[test]
+fn same_key_on_a_different_key() {
+    // P23: SAME_KEY on an entry whose key is greater than the previous one.
+    let ctx = one_page_ctx();
+    let mut es = [oe(b"alpha", 7), oe(b"bravo", 6)];
+    parse_bounded(&encode_entries(&es, false, 0), 0, &ctx, "control").expect("control");
+    es[1].same_key = true;
+    let got = parse_bounded(&encode_entries(&es, false, 0), 0, &ctx, "SAME_KEY on bravo");
+    want_corrupt(&got, "SAME_KEY on a key that differs from the previous one");
+}
+
+/// Sets `vend[at]` of `base`'s key page 0 to `v`, re-seals it, and requires
+/// `Corruption` from the parser.
+#[track_caller]
+fn vend_case(base: &Case, at: usize, v: u16, what: &str) {
+    let ctx = base.meta.context();
+    parse_bounded(&base.pages[0], 0, &ctx, what).expect("control");
+    let mut b = base.pages[0];
+    let h = hdr(&b);
+    put16(&mut b, h.vend_off + 2 * at, v);
+    reseal_id(&mut b);
+    let got = parse_bounded(&b, 0, &ctx, what);
+    want_corrupt(&got, what);
+}
+
+#[test]
+fn large_slot_past_the_value_heap() {
+    // P24 (vend ≤ vheap_len) panics slicing the reference. t_large: vend =
+    // [10, 26], vheap_len 26; [11, 27] gives "a" an 11-byte inline value and
+    // "b" a 16-byte slot that ends one byte past the value heap.
+    let base = t_large();
+    let mut b = base.pages[0];
+    let h = hdr(&b);
+    assert_eq!(
+        (vend(&b, &h, 0), vend(&b, &h, 1), h.vheap_len),
+        (10, 26, 26),
+        "test bug: t_large's value heap"
+    );
+    put16(&mut b, h.vend_off, 11);
+    put16(&mut b, h.vend_off + 2, 27);
+    reseal_id(&mut b);
+    let got = parse_bounded(&b, 0, &base.meta.context(), "large slot past vheap");
+    want_corrupt(&got, "a large slot ending past the value heap");
+}
+
+#[test]
+fn tombstone_with_a_one_byte_slot() {
+    // P29. "a" inline "xyz", "b" a tombstone: vend = [3, 3] becomes [2, 3].
+    let mut m = Model::default();
+    m.put(b"a", 5, Kind::Value, b"xyz");
+    m.put(b"b", 6, Kind::Tombstone, &[]);
+    let co = cfg_co(1024, 0);
+    let base = Case::of(&build(&m, &co, "tombstone slot"), &co);
+    vend_case(&base, 0, 2, "a tombstone with a 1-byte value-heap slot");
+}
+
+#[test]
+fn run_value_with_a_one_byte_slot() {
+    // P30. "a" inline 100 B, "b" a 1,500 B RunValue: vend = [100, 100]
+    // becomes [99, 100].
+    let mut rng = SimRng::new(9);
+    let mut m = Model::default();
+    m.put(b"a", 5, Kind::Value, &value_bytes(&mut rng, 100));
+    m.put(b"b", 6, Kind::Value, &value_bytes(&mut rng, 1500));
+    let co = cfg_co(1024, 0);
+    let base = Case::of(&build(&m, &co, "run slot"), &co);
+    vend_case(&base, 0, 99, "a RunValue with a 1-byte value-heap slot");
+}
+
+#[test]
+fn large_slot_of_17_bytes() {
+    // P32 (a large slot is exactly 16 bytes). "a" large, "b" inline 10 B:
+    // vend = [16, 26] becomes [17, 26]; the slot's first 16 bytes are still
+    // the real reference.
+    let mut rng = SimRng::new(3);
+    let mut m = Model::default();
+    m.put(b"a", 6, Kind::Value, &value_bytes(&mut rng, 65_537));
+    m.put(b"b", 5, Kind::Value, &value_bytes(&mut rng, 10));
+    let co = cfg_co(1024, 0);
+    let base = Case::of(&build(&m, &co, "17-byte large slot"), &co);
+    let h = hdr(&base.pages[0]);
+    assert_eq!(vend(&base.pages[0], &h, 0), 16, "test bug: vend[0]");
+    vend_case(&base, 0, 17, "a 17-byte large slot");
+}
+
+#[test]
+fn run_pages_one_more_than_ceil_on_a_group_that_is_not_last() {
+    // P48. In `run_pages_out_of_range_or_disagreeing_with_rend` the group
+    // is the region's last, so the group-position rule rejects run_pages =
+    // 3 first. Here the context has room for a third run page.
+    let base = t_mix();
+    let mut ctx = base.meta.context();
+    ctx.group_pages = 100;
+    parse_bounded(&base.pages[0], 0, &ctx, "control").expect("control");
+    let mut b = base.pages[0];
+    assert_eq!(hdr(&b).run_pages, 2, "test bug: run_pages");
+    put16(&mut b, 0x16, 3);
+    reseal_id(&mut b);
+    let got = parse_bounded(&b, 0, &ctx, "run_pages = ceil + 1, group not last");
+    want_corrupt(
+        &got,
+        "run_pages = ceil(rend[n-1] / 4096) + 1, group not last",
+    );
+}
+
+/// t_large with b's reference `len` set to `len`: the parser's verdict on
+/// key page 0, then (if it accepts) `read_large` over the region.
+fn large_len_case(len: u32, what: &str) -> (Result<(), Error>, Result<(), Error>) {
+    let base = t_large();
+    let ctx = base.meta.context();
+    let mut b = base.pages[0];
+    let h = hdr(&b);
+    let at = h.vheap_off + vend(&b, &h, 0) + 4;
+    put32(&mut b, at, len);
+    reseal_id(&mut b);
+    let parsed = parse_bounded(&b, 0, &ctx, what);
+    let large = &base.pages[base.meta.group_pages as usize..];
+    let read = match &parsed {
+        Ok(kp) => {
+            let ValueLoc::Large(lr) = kp.entries()[1].value else {
+                panic!("{what}: test bug: entry 1 is not large");
+            };
+            match catch_unwind(AssertUnwindSafe(|| {
+                read_large(&lr, large, &ctx).map(|_| ())
+            })) {
+                Ok(r) => r,
+                Err(e) => panic!(
+                    "fixed case \"{what}\": read_large panicked: {}",
+                    panic_text(e.as_ref())
+                ),
+            }
+        }
+        Err(_) => Ok(()),
+    };
+    (parsed.map(|_| ()), read)
+}
+
+#[test]
+fn large_len_65536_is_rejected_by_the_parser() {
+    // P49. `large_reference_fields` has this case through the walk, where
+    // read_large's `check` also rejects it; the parser must reject it
+    // itself (the extent of a 65,536-byte value would fit the region).
+    let (parsed, read) = large_len_case(65_537, "len 65,537");
+    assert!(
+        parsed.is_ok() && read.is_ok(),
+        "control: {parsed:?} {read:?}"
+    );
+    let (parsed, _) = large_len_case(65_536, "len 65,536");
+    want_corrupt(&parsed, "parse_key_page: large len 65,536");
+}
+
+#[test]
+fn large_extent_one_page_past_the_region() {
+    // P50 (the extent bound) panics in read_large. len = 65,537 + 4,096: a
+    // directory page, 16 pages of segment 0, 2 of segment 1 = 19 pages in a
+    // large region of 18.
+    let (parsed, _) = large_len_case(65_537 + 4096, "extent of 19 pages");
+    want_corrupt(&parsed, "parse_key_page: extent one page past large_pages");
+}
+
+/// Two key pages of `ID` at pages 0 and 1, `p0` with CONT_NEXT, each parsed
+/// on its own.
+fn two_pages(p0: &[OEntry], p1: &[OEntry]) -> (KeyPage, KeyPage) {
+    let mut ctx = one_page_ctx();
+    ctx.group_pages = 2;
+    let k0 = parse_bounded(&encode_entries(p0, true, 0), 0, &ctx, "page 0").expect("page 0");
+    let k1 = parse_bounded(&encode_entries(p1, false, 1), 1, &ctx, "page 1").expect("page 1");
+    (k0, k1)
+}
+
+#[test]
+fn check_after_rejects_a_rising_seq_of_one_key_across_pages() {
+    // P52. Page 0 ends with (k, 7) and CONT_NEXT; page 1 starts with (k, 8)
+    // and CONT_PREV. Each page is consistent alone.
+    let p0 = [oe(b"a", 9), oe(b"k", 7)];
+    let mut p1 = [oe(b"k", 6), oe(b"z", 1)];
+    p1[0].same_key = true;
+    let (k0, k1) = two_pages(&p0, &p1);
+    k1.check_after(&k0).expect("control: (k, 7) then (k, 6)");
+    p1[0].seq = 8;
+    let (k0, k1) = two_pages(&p0, &p1);
+    want_corrupt(&k1.check_after(&k0), "(k, 7) then (k, 8) across pages");
+    p1[0].seq = 7;
+    let (k0, k1) = two_pages(&p0, &p1);
+    want_corrupt(&k1.check_after(&k0), "(k, 7) twice across pages");
+}
+
+#[test]
+fn check_after_rejects_cont_prev_joining_different_keys() {
+    // P67. Page 0 ends with k and CONT_NEXT; page 1 starts with m, SAME_KEY
+    // and CONT_PREV agreeing: in order, but the continuation joins two keys.
+    let p0 = [oe(b"a", 9), oe(b"k", 7)];
+    let mut p1 = [oe(b"m", 8), oe(b"z", 1)];
+    p1[0].same_key = true;
+    let (k0, k1) = two_pages(&p0, &p1);
+    want_corrupt(&k1.check_after(&k0), "CONT_NEXT/CONT_PREV joining k and m");
+}
+
+#[test]
+fn check_first_rejects_cont_prev_on_a_consistent_page() {
+    // P65. `key_page_trailer` sets CONT_PREV alone, which the parser rejects
+    // first (entry 0's SAME_KEY disagrees). Here entry 0 has SAME_KEY, so
+    // the page parses and only key page 0's rule rejects it.
+    let ctx = one_page_ctx();
+    let plain = [oe(b"k", 7), oe(b"z", 1)];
+    let kp = parse_bounded(&encode_entries(&plain, false, 0), 0, &ctx, "control").expect("control");
+    kp.check_first().expect("control: CONT_PREV clear");
+    let mut es = plain.clone();
+    es[0].same_key = true;
+    let b = encode_entries(&es, false, 0);
+    assert_ne!(hdr(&b).flags & CONT_PREV, 0, "test bug: CONT_PREV");
+    let kp = parse_bounded(&b, 0, &ctx, "CONT_PREV and SAME_KEY on key page 0")
+        .expect("a consistent CONT_PREV page parses");
+    want_corrupt(&kp.check_first(), "CONT_PREV on key page 0");
+}

@@ -34,6 +34,7 @@
 //! | `g-versions-o0`, `g-versions-oc` | 300 versions of one key and 3 of others, values 0–1,000 B | (512, 0, ...), (512, 512, ...) |
 //! | `g-cap` | 4 × 65,536 B (one group of exactly 64 run pages), then one more 65,536 B value | (0, 0, 75, 128, 2) |
 //! | `g-default` | the G-mixed input at the defaults | (512, 0, 75, 128, 2) |
+//! | `g-large` | values of 65,537 B and of 33 MiB + 1 (529 segments, two directory pages), between two small run values | (0, 0, 75, 128, 2) |
 //!
 //! Two spec gaps, recorded in the slice report: G-close's `(S, R)` = (128,
 //! 2) case has the same five numbers as its `tie_min_fill` = 75 case under
@@ -203,6 +204,22 @@ fn cap_input() -> Model {
     m
 }
 
+/// 33 MiB + 1: 529 segments of 64 KiB, so two directory pages of 509
+/// entries.
+const HUGE_LEN: usize = 33 * 1024 * 1024 + 1;
+
+/// G-large's input (§1.9): a value of 65,537 bytes and one of 33 MiB + 1,
+/// between two small values.
+fn large_input() -> Model {
+    let mut g = Mix(0x6B2_0006);
+    let mut m = Model::default();
+    m.put(b"large/a", 11, Kind::Value, &g.bytes(10));
+    m.put(b"large/b", 12, Kind::Value, &g.bytes(65_537));
+    m.put(b"large/c", 13, Kind::Value, &g.bytes(HUGE_LEN));
+    m.put(b"large/d", 14, Kind::Value, &g.bytes(100));
+    m
+}
+
 /// XXH3-64 (seed 0) of the input stream: per entry, key length, key, seq,
 /// kind, value length, value, all little-endian.
 fn input_hash(m: &Model) -> u64 {
@@ -356,6 +373,11 @@ fn golden_g_default() {
 }
 
 #[test]
+fn golden_g_large() {
+    golden("g-large", &large_input(), cfg(0, 0, 75, 128, 2));
+}
+
+#[test]
 fn golden_inputs_exercise_their_cases() {
     // Test-bug guards, from the oracle alone: the inputs reach what each
     // case is for.
@@ -380,4 +402,18 @@ fn golden_inputs_exercise_their_cases() {
     let v0 = oracle_region(&versions_input(), &cfg(512, 0, 75, 128, 2), GOLDEN_ID);
     let vc = oracle_region(&versions_input(), &cfg(512, 512, 75, 128, 2), GOLDEN_ID);
     assert_ne!(v0.pages, vc.pages, "g-versions: O = 0 and O = C differ");
+    // g-large: b's extent is 1 directory page and 17 segment pages; c's is
+    // 2 directory pages (page_type 5) and 8,449 segment pages.
+    let lg = oracle_region(&large_input(), &cfg(0, 0, 75, 128, 2), GOLDEN_ID);
+    assert_eq!(HUGE_LEN.div_ceil(SEGMENT_SIZE), 529, "g-large: segments");
+    assert_eq!(lg.large_pages, 18 + 2 + 8449, "g-large: large pages");
+    let dirs: Vec<u32> = (0..lg.large_pages)
+        .filter(|&i| {
+            let pg = &lg.pages[(lg.group_pages + i) as usize];
+            pg[0xFF4] == PAGE_TYPE_LARGE_DIR
+                && le32(pg, 0xFF0) == lg.group_pages + i
+                && le64(pg, 0xFE8) == GOLDEN_ID.object_id
+        })
+        .collect();
+    assert_eq!(dirs, vec![0, 18, 19], "g-large: directory pages");
 }

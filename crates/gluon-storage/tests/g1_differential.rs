@@ -630,3 +630,26 @@ fn empty_values_are_inline_and_all_plain_only_for_plain_pages() {
         "no ALL_PLAIN with a run"
     );
 }
+
+#[test]
+fn all_plain_with_exactly_4_key_bytes_past_cp() {
+    // §1.3: ALL_PLAIN means every entry is an inline Value with 4 valid
+    // head bytes. "k0000" and "k1111" share cp_len 1, so each key has
+    // exactly 4 bytes past the prefix (all head bytes, no suffix): the
+    // flag is set. With "k000" (3 bytes past the prefix) it is not.
+    let co = cfg_co(1024, 0);
+    for (first, plain) in [(b"k0000".as_slice(), true), (b"k000".as_slice(), false)] {
+        let mut m = Model::default();
+        m.put(first, 5, Kind::Value, b"v1");
+        m.put(b"k1111", 6, Kind::Value, b"v2");
+        let what = format!("ALL_PLAIN with {:?}", String::from_utf8_lossy(first));
+        let r = build(&m, &co, &what);
+        let h = hdr(&r.pages[0]);
+        assert_eq!(h.cp, 1, "{what}: test bug: cp_len");
+        assert_eq!(h.flags & ALL_PLAIN != 0, plain, "{what}: the flag");
+        assert_region_eq(&r, &oracle_region(&m, &co, ID), &what);
+        let back = read_scan(&r.pages, meta_of(&r, &co, ID))
+            .unwrap_or_else(|e| panic!("{what}: scan: {e}"));
+        assert_eq!(back.len(), 2, "{what}: entries read back");
+    }
+}

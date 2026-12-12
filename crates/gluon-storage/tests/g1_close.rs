@@ -214,3 +214,142 @@ fn the_parser_checks_no_close_decision() {
     let got = read_all(&pages, meta, &refs);
     assert!(got.is_ok(), "one entry per group must read: {got:?}");
 }
+
+// ───────────────────────────── each fill share at exact equality (review round 1) ─────────────────────────────
+//
+// §1.4 tests each share with `≥`. The cases below put the open page at
+// exactly `p` percent of one share (and below `p` of the other two) when
+// the tie rule's entity boundary arrives, so the page closes there; one
+// unit less and it runs on. Each partition is checked against the oracle
+// and spelled out.
+
+/// Keys `entity-aaaa/0000`, `entity-aaaa/0001`, ... with values of
+/// `a_lens`, then `entity-bbbb/0000`, ... with values of `b_lens`, all at
+/// seq 7. Within an entity a page's common prefix shrinks by at most one
+/// byte per key; at the boundary it shrinks to `entity-` (7 bytes), by more
+/// than 4, so the tie rule can close there and nowhere else.
+fn boundary_model(a_lens: &[usize], b_lens: &[usize]) -> Model {
+    let mut rng = SimRng::new(0xB0_0DA2);
+    let mut m = Model::default();
+    for (e, lens) in [("aaaa", a_lens), ("bbbb", b_lens)] {
+        for (j, &len) in lens.iter().enumerate() {
+            m.put(
+                format!("entity-{e}/{j:04}").as_bytes(),
+                7,
+                Kind::Value,
+                &value_bytes(&mut rng, len),
+            );
+        }
+    }
+    m
+}
+
+/// The open page at the boundary (entity a's entries) and its fill shares.
+fn shares_at_boundary(m: &Model, c: &BuilderConfig, a: usize) -> (Offs, [bool; 3]) {
+    let es = oracle_entries(m, c);
+    let open = &es[..a];
+    (layout(open), fill_shares(open, c))
+}
+
+#[test]
+fn fill_share_payload_at_exactly_tie_min_fill() {
+    // C = 1,024, S = 0, tie 50: 20 inline values, the last sized so that
+    // the open page's layout ends at 2,036 bytes, exactly 50% of 4,072.
+    let c = cfg(1024, 0, 50, 0, 2);
+    let mut a = vec![80usize; 20];
+    let (lo, _) = shares_at_boundary(&boundary_model(&a, &[]), &c, 20);
+    a[19] = (80 + PAYLOAD_END / 2)
+        .checked_sub(lo.end)
+        .expect("test bug: page already past 50%");
+    for (end, want) in [
+        (PAYLOAD_END / 2, vec![20, 10]),
+        (PAYLOAD_END / 2 - 1, vec![30]),
+    ] {
+        let mut lens = a.clone();
+        lens[19] -= PAYLOAD_END / 2 - end;
+        let m = boundary_model(&lens, &[80; 10]);
+        let (lo, shares) = shares_at_boundary(&m, &c, 20);
+        assert_eq!(lo.end, end, "test bug: layout end");
+        assert_eq!(lo.n, 20, "test bug: n");
+        assert_eq!(
+            shares,
+            [end == PAYLOAD_END / 2, false, false],
+            "test bug: shares at end {end}"
+        );
+        let sizes = named::partition_matches(&m, &c, &format!("payload share, end {end}"));
+        assert_eq!(
+            sizes, want,
+            "payload share: layout end {end} of 4,072 at tie 50"
+        );
+    }
+}
+
+#[test]
+fn fill_share_run_at_exactly_tie_min_fill() {
+    // C = 0, S = 0, tie 50: 16 run values of 8,192 B, a run of 131,072
+    // bytes, exactly 50% of 262,144. One byte less and the page runs on.
+    let c = cfg(0, 0, 50, 0, 2);
+    for (first, want) in [(8192usize, vec![16, 4]), (8191, vec![20])] {
+        let mut a = vec![8192usize; 16];
+        a[0] = first;
+        let m = boundary_model(&a, &[8192; 4]);
+        let (lo, shares) = shares_at_boundary(&m, &c, 16);
+        assert_eq!(lo.run_len, 15 * 8192 + first, "test bug: run length");
+        assert_eq!(
+            shares,
+            [false, first == 8192, false],
+            "test bug: shares with a first value of {first} B"
+        );
+        let sizes = named::partition_matches(&m, &c, &format!("run share, run {}", lo.run_len));
+        assert_eq!(
+            sizes, want,
+            "run share: a run of {} bytes of 262,144 at tie 50",
+            lo.run_len
+        );
+    }
+}
+
+#[test]
+fn fill_share_n_at_exactly_tie_min_fill() {
+    // Empty values, S = 0, tie 50: 128 entries are exactly 50% of 256;
+    // 127 are not.
+    let c = cfg(1024, 0, 50, 0, 2);
+    for (a, want) in [(128usize, vec![128, 10]), (127, vec![137])] {
+        let m = boundary_model(&vec![0; a], &[0; 10]);
+        let (_, shares) = shares_at_boundary(&m, &c, a);
+        assert_eq!(
+            shares,
+            [false, false, a == 128],
+            "test bug: shares at n = {a}"
+        );
+        let sizes = named::partition_matches(&m, &c, &format!("n share, n = {a}"));
+        assert_eq!(sizes, want, "n share: {a} entries of 256 at tie 50");
+    }
+}
+
+#[test]
+fn fill_share_run_limit_is_r_pages_while_every_run_value_is_at_most_s() {
+    // C = 0, (S, R) = (128, 2), tie 50: 40 run values of exactly S = 128 B,
+    // a run of 5,120 bytes. Rule 5 can still apply (every RunValue ≤ S), so
+    // the run share is over R × 4,096 = 8,192 bytes: 62.5%, and the page
+    // closes at the boundary. With 129 B values rule 5 cannot apply, the
+    // share is over 262,144 bytes, and the page runs on.
+    for (len, want) in [(128usize, vec![40, 10]), (129, vec![50])] {
+        let c = cfg(0, 0, 50, 128, 2);
+        let m = boundary_model(&[len; 40], &[len; 10]);
+        let es = oracle_entries(&m, &c);
+        assert_eq!(
+            rule5_live(&es[..40], &c),
+            len == 128,
+            "test bug: rule 5 live with {len} B values"
+        );
+        let (_, shares) = shares_at_boundary(&m, &c, 40);
+        assert_eq!(
+            shares,
+            [false, len == 128, false],
+            "test bug: shares with {len} B values"
+        );
+        let sizes = named::partition_matches(&m, &c, &format!("run limit, {len} B values"));
+        assert_eq!(sizes, want, "run limit with run values of {len} B, S = 128");
+    }
+}
