@@ -33,11 +33,31 @@
 //! `FileSrc` (module `frames`) for pages read from a file through a small
 //! page cache.
 //!
-//! Corrupt pages give `Error::Corruption`, never a panic: [`KeyView::parse`]
+//! Corrupt pages give `Error::Corruption`, never a panic: [`PageHead::decode`]
 //! checks in constant time every header field the search relies on and that
 //! the section offsets are the derived ones, so every column access for
 //! `i < n` is in bounds; values read from the columns are checked where
 //! they are used.
+//!
+//! **Spike P4b** removes the per-operation overheads P4's profiles showed,
+//! on both layouts alike:
+//!
+//! - **Decoded views.** A key page's header is decoded and checked once,
+//!   when the page becomes resident: [`ViewSrc::new`] for a fully cached
+//!   table, admission for `FileSrc`. The [`PageView`] (header fields plus a
+//!   copy of the 64-byte hint line, 128 bytes) is kept beside the frame, and
+//!   a lookup builds its [`KeyView`] from it without touching the page's
+//!   header line. [`MemSrc`] keeps P4's parse-per-access path.
+//! - **`loc` in one load.** `rend[i-1]` and `rend[i]` (and `vend[i-1]`,
+//!   `vend[i]`) are adjacent, so one 8-byte (4-byte) load gives both ends.
+//! - **Value prefetch.** On a tag match, before the key compare, the value's
+//!   first and last lines are prefetched: in the run, through the group's
+//!   run pages (resident contiguously in a [`ViewSrc`]), or in the value
+//!   heap. Only the column the entry's kind uses is prefetched.
+//! - **Lent scan values.** [`scan_lent`] returns each value as a [`VRef`]
+//!   into a resident page when it lies inside one page, and copies only
+//!   values that cross a page boundary. Whole-group fetch no longer copies
+//!   runs out first. [`scan`] is `scan_lent` plus a copy, for the tests.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -115,29 +135,81 @@ pub enum Loc {
     Large { first_page: u32, len: u32 },
 }
 
-/// A parsed, bounds-checked view of one `GB2` key page.
-#[derive(Debug, Clone, Copy)]
-pub struct KeyView<'a> {
-    b: &'a [u8; PAGE_SIZE],
-    n: usize,
-    g: usize,
-    cp: usize,
+/// The decoded header of one `GB2` key page: every field the search reads,
+/// checked once by [`PageHead::decode`]. Offsets are below 4,096, so they
+/// fit a `u16`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageHead {
+    seq_base: u64,
+    seq_max: u64,
+    n: u16,
+    cp: u16,
     flags: u16,
-    seq_w: usize,
-    seq_off: usize,
-    vend_off: usize,
-    rend_off: usize,
-    rhash_off: usize,
-    kheap_off: usize,
-    kheap_len: usize,
-    vheap_off: usize,
-    vheap_len: usize,
-    run_pages: usize,
-    seq_base: Seq,
-    seq_max: Seq,
+    seq_off: u16,
+    vend_off: u16,
+    rend_off: u16,
+    rhash_off: u16,
+    kheap_off: u16,
+    kheap_len: u16,
+    vheap_off: u16,
+    vheap_len: u16,
+    seq_w: u8,
+    run_pages: u8,
 }
 
-impl<'a> KeyView<'a> {
+/// A resident key page's decoded view: its header and a copy of its hint
+/// line. One 128-byte line, kept beside the frame (P4b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C, align(128))]
+pub struct PageView {
+    hints: [u8; 64],
+    head: PageHead,
+}
+
+impl Default for PageView {
+    fn default() -> Self {
+        PageView {
+            hints: [0; 64],
+            head: PageHead::default(),
+        }
+    }
+}
+
+impl PageView {
+    /// Decodes and checks key page `b` (see [`PageHead::decode`]).
+    pub fn decode(b: &[u8; PAGE_SIZE]) -> Result<PageView> {
+        Ok(PageView {
+            hints: *line64(b, HINTS_OFF),
+            head: PageHead::decode(b)?,
+        })
+    }
+
+    pub fn head(&self) -> &PageHead {
+        &self.head
+    }
+}
+
+impl PageHead {
+    /// Entries on the page.
+    pub fn len(&self) -> usize {
+        usize::from(self.n)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// The page's `run_pages`.
+    pub fn run_pages(&self) -> usize {
+        usize::from(self.run_pages)
+    }
+
+    /// `rhash[j]` of page `b` (the page this head was decoded from), the
+    /// expected XXH3 of run page `j` (`j < run_pages`).
+    pub fn rhash(&self, b: &[u8; PAGE_SIZE], j: usize) -> Option<u64> {
+        (j < self.run_pages()).then(|| rd64(b, usize::from(self.rhash_off) + 8 * j))
+    }
+
     /// Constant-time header checks (design 04 §1.8 as far as the search
     /// relies on them): layout and kind bytes, known flags, `1 <= n <= 256`,
     /// `seq_w` the smallest width for the seq range, `seq_max <= MAX_SEQ`,
@@ -145,7 +217,7 @@ impl<'a> KeyView<'a> {
     /// `HAS_RUN`, and every section offset equal to the derived one, inside
     /// the payload.
     #[inline(never)]
-    pub fn parse(b: &'a [u8; PAGE_SIZE]) -> Result<Self> {
+    pub fn decode(b: &[u8; PAGE_SIZE]) -> Result<PageHead> {
         if b[H_LAYOUT] != LAYOUT_GB2 || b[H_KIND] != KIND_KEY_PAGE {
             return Err(corrupt("not a GB2 key page"));
         }
@@ -185,25 +257,112 @@ impl<'a> KeyView<'a> {
         {
             return Err(corrupt("section offsets do not match the layout"));
         }
-        Ok(KeyView {
-            b,
-            n,
-            g: n.div_ceil(16),
-            cp,
-            flags,
-            seq_w,
-            seq_off: s.seq_off,
-            vend_off: s.vend_off,
-            rend_off: s.rend_off,
-            rhash_off: s.rhash_off,
-            kheap_off: s.kheap_off,
-            kheap_len,
-            vheap_off: s.vheap_off,
-            vheap_len,
-            run_pages,
+        // Every value below is bounded above (offsets < 4,096, n <= 256,
+        // run_pages <= 64, seq_w <= 8), so the narrowing casts are exact.
+        Ok(PageHead {
             seq_base,
             seq_max,
+            n: n as u16,
+            cp: cp as u16,
+            flags,
+            seq_off: s.seq_off as u16,
+            vend_off: s.vend_off as u16,
+            rend_off: s.rend_off as u16,
+            rhash_off: s.rhash_off as u16,
+            kheap_off: s.kheap_off as u16,
+            kheap_len: kheap_len as u16,
+            vheap_off: s.vheap_off as u16,
+            vheap_len: vheap_len as u16,
+            seq_w: seq_w as u8,
+            run_pages: run_pages as u8,
         })
+    }
+}
+
+/// A bounds-checked view of one `GB2` key page, built from its checked
+/// [`PageHead`]: the page's bytes, its hint line (in the page, or in a
+/// [`PageView`]) and, when the source holds them contiguously, its run
+/// pages.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyView<'a> {
+    b: &'a [u8; PAGE_SIZE],
+    hints: &'a [u8; 64],
+    /// The group's run pages when resident back to back (a [`ViewSrc`]),
+    /// else empty: the precomputed value page address of the group.
+    run: &'a [Page],
+    n: usize,
+    g: usize,
+    cp: usize,
+    flags: u16,
+    seq_w: usize,
+    seq_off: usize,
+    vend_off: usize,
+    rend_off: usize,
+    rhash_off: usize,
+    kheap_off: usize,
+    kheap_len: usize,
+    vheap_off: usize,
+    vheap_len: usize,
+    run_pages: usize,
+    /// `run_pages × 4,096`.
+    run_bytes: usize,
+    seq_base: Seq,
+    seq_max: Seq,
+}
+
+impl<'a> KeyView<'a> {
+    /// Decodes the header of `b` and views it (P4's parse-per-access path;
+    /// see [`PageHead::decode`]).
+    #[inline(never)]
+    pub fn parse(b: &'a [u8; PAGE_SIZE]) -> Result<Self> {
+        let h = PageHead::decode(b)?;
+        Ok(Self::from_head(b, line64(b, HINTS_OFF), &h, &[]))
+    }
+
+    /// The view of page `b` through its decoded view `v` (decoded from
+    /// `b`'s bytes when they were admitted), with its run pages `run` when
+    /// they are resident back to back (else empty).
+    #[inline]
+    pub fn of(b: &'a [u8; PAGE_SIZE], v: &'a PageView, run: &'a [Page]) -> Self {
+        Self::from_head(b, &v.hints, &v.head, run)
+    }
+
+    #[inline(always)]
+    fn from_head(
+        b: &'a [u8; PAGE_SIZE],
+        hints: &'a [u8; 64],
+        h: &PageHead,
+        run: &'a [Page],
+    ) -> Self {
+        let n = usize::from(h.n);
+        let run_pages = usize::from(h.run_pages);
+        KeyView {
+            b,
+            hints,
+            run: if run.len() == run_pages { run } else { &[] },
+            n,
+            g: n.div_ceil(16),
+            cp: usize::from(h.cp),
+            flags: h.flags,
+            seq_w: usize::from(h.seq_w),
+            seq_off: usize::from(h.seq_off),
+            vend_off: usize::from(h.vend_off),
+            rend_off: usize::from(h.rend_off),
+            rhash_off: usize::from(h.rhash_off),
+            kheap_off: usize::from(h.kheap_off),
+            kheap_len: usize::from(h.kheap_len),
+            vheap_off: usize::from(h.vheap_off),
+            vheap_len: usize::from(h.vheap_len),
+            run_pages,
+            run_bytes: run_pages * PAGE_SIZE,
+            seq_base: h.seq_base,
+            seq_max: h.seq_max,
+        }
+    }
+
+    /// The group's run pages when the source holds them back to back.
+    pub fn run(&self) -> &'a [Page] {
+        self.run
     }
 
     /// Entries on the page.
@@ -241,7 +400,7 @@ impl<'a> KeyView<'a> {
             return Ok(0);
         }
         let r = self.rend(self.n - 1);
-        if r as usize > self.run_pages * PAGE_SIZE {
+        if r as usize > self.run_bytes {
             return Err(corrupt("rend passes the run"));
         }
         Ok(r)
@@ -258,7 +417,7 @@ impl<'a> KeyView<'a> {
 
     #[inline]
     fn hints(&self) -> &'a [u8; 64] {
-        line64(self.b, HINTS_OFF)
+        self.hints
     }
 
     #[inline]
@@ -291,15 +450,32 @@ impl<'a> KeyView<'a> {
         self.b[Self::group_off(i / 16) + G_KINDS + i % 16]
     }
 
-    #[inline]
-    fn vend(&self, i: usize) -> usize {
-        usize::from(rd16(self.b, self.vend_off + 2 * i))
-    }
-
     /// `rend[i]`; only on a page with a run (`rend_off != 0`).
     #[inline]
     fn rend(&self, i: usize) -> u32 {
         rd32(self.b, self.rend_off + 4 * i)
+    }
+
+    /// `(vend[i-1], vend[i])` (`vend[-1]` = 0): one 4-byte load, the two
+    /// slots being adjacent.
+    #[inline(always)]
+    fn vend_pair(&self, i: usize) -> (usize, usize) {
+        if i == 0 {
+            return (0, usize::from(rd16(self.b, self.vend_off)));
+        }
+        let x = rd32(self.b, self.vend_off + 2 * (i - 1));
+        ((x & 0xFFFF) as usize, (x >> 16) as usize)
+    }
+
+    /// `(rend[i-1], rend[i])` (`rend[-1]` = 0): one 8-byte load. Only on a
+    /// page with a run (`rend_off != 0`).
+    #[inline(always)]
+    fn rend_pair(&self, i: usize) -> (u32, u32) {
+        if i == 0 {
+            return (0, self.rend(0));
+        }
+        let x = rd64(self.b, self.rend_off + 4 * (i - 1));
+        (x as u32, (x >> 32) as u32)
     }
 
     #[inline]
@@ -397,12 +573,8 @@ impl<'a> KeyView<'a> {
                 if self.rend_off == 0 {
                     return Err(corrupt("a run value on a page without a run"));
                 }
-                let s = if i == 0 { 0 } else { self.rend(i - 1) };
-                let e = self.rend(i);
-                if s > e
-                    || e as usize > self.run_pages * PAGE_SIZE
-                    || (e - s) as usize > RUN_VALUE_MAX
-                {
+                let (s, e) = self.rend_pair(i);
+                if s > e || e as usize > self.run_bytes || (e - s) as usize > RUN_VALUE_MAX {
                     return Err(corrupt("rend out of order or past the run"));
                 }
                 Ok(Loc::Run(s, e))
@@ -426,8 +598,7 @@ impl<'a> KeyView<'a> {
     /// Entry `i`'s slot in the value heap, relative to `vheap_off`.
     #[inline]
     fn vslot(&self, i: usize) -> Result<(usize, usize)> {
-        let s = if i == 0 { 0 } else { self.vend(i - 1) };
-        let e = self.vend(i);
+        let (s, e) = self.vend_pair(i);
         if s > e || e > self.vheap_len {
             return Err(corrupt("value ends out of order or past the value heap"));
         }
@@ -467,9 +638,13 @@ impl<'a> KeyView<'a> {
         Ok(cmp_bytes(k, self.suffix(i)?, nd.suffix))
     }
 
-    /// Prefetches the lines a hit on entry `i` reads next, so that their
-    /// misses overlap: the key heap at its suffix, its seq, and its `vend`
-    /// and `rend` slots.
+    /// Prefetches the lines a hit on entry `i` reads next, before its key
+    /// compare, so that their misses overlap with it: the key heap at its
+    /// suffix, its seq and, by its kind, the first and last line of its
+    /// value. The value's ends come from one load of the `rend` (`vend`)
+    /// pair; a run value is prefetched only when the run is resident back to
+    /// back (`self.run`). Nothing here is trusted: a prefetch never faults,
+    /// and `loc` checks the ends before any read.
     #[inline(always)]
     fn prefetch_entry(&self, i: usize) {
         let b = self.b.as_ptr();
@@ -478,9 +653,21 @@ impl<'a> KeyView<'a> {
         if self.seq_w > 0 {
             prefetch_read(b.wrapping_add(self.seq_off + i * self.seq_w));
         }
-        prefetch_read(b.wrapping_add(self.vend_off + 2 * i));
-        if self.rend_off != 0 {
-            prefetch_read(b.wrapping_add(self.rend_off + 4 * i));
+        match self.kind_byte(i) & 0x07 {
+            4 if self.rend_off != 0 && !self.run.is_empty() => {
+                let (s, e) = self.rend_pair(i);
+                prefetch_run(self.run, s as usize);
+                if e > s {
+                    prefetch_run(self.run, e as usize - 1);
+                }
+            }
+            4 if self.rend_off != 0 => {
+                prefetch_read(b.wrapping_add(self.rend_off + 4 * i));
+            }
+            // Inline: the `vend` line only. Loading the pair to prefetch the
+            // value too cost an inline get about 25 ns at 100 B (P4b): the
+            // value is on the page already being read.
+            _ => prefetch_read(b.wrapping_add(self.vend_off + 2 * i)),
         }
     }
 
@@ -597,6 +784,15 @@ impl<'a> KeyView<'a> {
             i += 1;
         }
         Ok(i)
+    }
+}
+
+/// Prefetches byte `off` of a run held in `run` (skipped when `off` is past
+/// it: the entry is corrupt and `loc` will say so).
+#[inline(always)]
+fn prefetch_run(run: &[Page], off: usize) {
+    if let Some(pg) = run.get(off / PAGE_SIZE) {
+        prefetch_read(pg.bytes().as_ptr().wrapping_add(off % PAGE_SIZE));
     }
 }
 
@@ -757,11 +953,29 @@ pub trait Src {
     fn want_keys(&mut self, idx: &FastIndex, ords: Range<usize>, whole: bool) -> Result<()>;
     /// The run pages holding bytes `start..end` of the run of the key page
     /// at logical page `key_page`, for each span. Spans are in page order.
-    fn want_values(&mut self, idx: &FastIndex, spans: &[(u32, u32, u32)]) -> Result<()>;
+    /// With `rule` (a scan), a source that reads applies design 04 §3.4's
+    /// whole-run rule per group.
+    fn want_values(&mut self, idx: &FastIndex, spans: &[(u32, u32, u32)], rule: bool)
+    -> Result<()>;
     /// Pages `first..first + count` of the table (a large extent).
     fn want_pages(&mut self, idx: &FastIndex, first: u32, count: u32) -> Result<()>;
     /// Logical page `p`, which a `want_*` of this operation made resident.
     fn page(&self, p: u32) -> Result<&[u8; PAGE_SIZE]>;
+    /// Key page `ord`'s view; a `want_key*` of this operation made it
+    /// resident. The default decodes the header on every call (P4's path,
+    /// kept by [`MemSrc`]); [`ViewSrc`] and `FileSrc` return the view
+    /// decoded when the page became resident.
+    #[inline]
+    fn view(&self, idx: &FastIndex, ord: usize) -> Result<KeyView<'_>> {
+        let p = idx
+            .page(ord)
+            .ok_or_else(|| corrupt("key page ordinal past the index"))?;
+        let v = KeyView::parse(self.page(p)?)?;
+        if v.run_pages as u32 != idx.run(ord) || v.n != idx.count(ord) {
+            return Err(corrupt("key page disagrees with the index"));
+        }
+        Ok(v)
+    }
 }
 
 /// Pages held in memory: the frames of a fully cached table.
@@ -780,7 +994,7 @@ impl Src for MemSrc<'_> {
         Ok(())
     }
     #[inline(always)]
-    fn want_values(&mut self, _: &FastIndex, _: &[(u32, u32, u32)]) -> Result<()> {
+    fn want_values(&mut self, _: &FastIndex, _: &[(u32, u32, u32)], _: bool) -> Result<()> {
         Ok(())
     }
     #[inline(always)]
@@ -793,6 +1007,88 @@ impl Src for MemSrc<'_> {
             .get(p as usize)
             .map(Page::bytes)
             .ok_or_else(|| corrupt("page past the table"))
+    }
+}
+
+/// A fully cached table with each key page's [`PageView`] decoded once, at
+/// construction (the cached frames' admission). The P4b cached path: a
+/// lookup reads the view line, never the page's header line, and gets the
+/// group's run pages as one slice.
+#[derive(Debug)]
+pub struct ViewSrc<'a> {
+    pages: &'a [Page],
+    views: Vec<PageView>,
+}
+
+impl<'a> ViewSrc<'a> {
+    /// Decodes every key page of `pages` that `idx` names, checking each
+    /// against the index (run pages, entry count) and that its run lies
+    /// inside `pages`.
+    pub fn new(pages: &'a [Page], idx: &FastIndex) -> Result<ViewSrc<'a>> {
+        let mut views = Vec::with_capacity(idx.key_pages());
+        for ord in 0..idx.key_pages() {
+            let p = idx.page(ord).unwrap_or(u32::MAX) as usize;
+            let page = pages
+                .get(p)
+                .ok_or_else(|| corrupt("key page past the table"))?;
+            let v = PageView::decode(page.bytes())?;
+            let run = v.head.run_pages();
+            if run as u32 != idx.run(ord) || v.head.len() != idx.count(ord) {
+                return Err(corrupt("key page disagrees with the index"));
+            }
+            if p + 1 + run > pages.len() {
+                return Err(corrupt("run passes the table"));
+            }
+            views.push(v);
+        }
+        Ok(ViewSrc { pages, views })
+    }
+
+    /// Bytes the decoded views hold.
+    pub fn memory_bytes(&self) -> usize {
+        self.views.len() * std::mem::size_of::<PageView>()
+    }
+}
+
+impl Src for ViewSrc<'_> {
+    #[inline(always)]
+    fn want_key(&mut self, _: &FastIndex, _: usize, _: bool) -> Result<()> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn want_keys(&mut self, _: &FastIndex, _: Range<usize>, _: bool) -> Result<()> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn want_values(&mut self, _: &FastIndex, _: &[(u32, u32, u32)], _: bool) -> Result<()> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn want_pages(&mut self, _: &FastIndex, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn page(&self, p: u32) -> Result<&[u8; PAGE_SIZE]> {
+        self.pages
+            .get(p as usize)
+            .map(Page::bytes)
+            .ok_or_else(|| corrupt("page past the table"))
+    }
+    #[inline(always)]
+    fn view(&self, idx: &FastIndex, ord: usize) -> Result<KeyView<'_>> {
+        let (Some(v), Some(p)) = (self.views.get(ord), idx.page(ord)) else {
+            return Err(corrupt("key page ordinal past the views"));
+        };
+        let p = p as usize;
+        let b = self
+            .pages
+            .get(p)
+            .ok_or_else(|| corrupt("key page past the table"))?;
+        let run = self
+            .pages
+            .get(p + 1..p + 1 + v.head.run_pages())
+            .unwrap_or(&[]);
+        Ok(KeyView::of(b.bytes(), v, run))
     }
 }
 
@@ -830,10 +1126,7 @@ pub fn get<S: Src>(
             .page(ord)
             .ok_or_else(|| corrupt("fence position past the key pages"))?;
         src.want_key(idx, ord, false)?;
-        let view = KeyView::parse(src.page(p)?)?;
-        if view.run_pages as u32 != idx.run(ord) {
-            return Err(corrupt("run_pages disagrees with the fence"));
-        }
+        let view = src.view(idx, ord)?;
         let step = if continued {
             view.search_continued(snapshot)?
         } else {
@@ -849,8 +1142,12 @@ pub fn get<S: Src>(
                 match view.loc(i)? {
                     Loc::Empty => {}
                     Loc::Inline(s, e) => copy_inline(view.bytes(), s, e, out),
+                    Loc::Run(s, e) if !view.run.is_empty() => {
+                        // The run is resident back to back: no lookups.
+                        copy_run_slice(view.run, s, e, out)?;
+                    }
                     Loc::Run(s, e) => {
-                        src.want_values(idx, &[(p, s, e)])?;
+                        src.want_values(idx, &[(p, s, e)], false)?;
                         copy_run(src, p, s, e, out)?;
                     }
                     Loc::Large { first_page, len } => {
@@ -892,6 +1189,23 @@ fn copy_run<S: Src>(src: &S, p: u32, s: u32, e: u32, out: &mut Vec<u8>) -> Resul
         let take = (PAGE_SIZE - at).min(end - off);
         let page = src.page(q as u32)?;
         out.extend_from_slice(&page[at..at + take]);
+        off += take;
+    }
+    Ok(())
+}
+
+/// Copies bytes `s..e` of a run held as the page slice `run` (`loc`
+/// checked `e <= run.len() × 4,096`; checked again here).
+#[inline(never)]
+fn copy_run_slice(run: &[Page], s: u32, e: u32, out: &mut Vec<u8>) -> Result<()> {
+    let (mut off, end) = (s as usize, e as usize);
+    while off < end {
+        let at = off % PAGE_SIZE;
+        let take = (PAGE_SIZE - at).min(end - off);
+        let page = run
+            .get(off / PAGE_SIZE)
+            .ok_or_else(|| corrupt("value past the run"))?;
+        out.extend_from_slice(&page.bytes()[at..at + take]);
         off += take;
     }
     Ok(())
@@ -952,14 +1266,28 @@ pub struct ScanSpec<'k> {
     pub simd: bool,
 }
 
+/// Where a scan's value is: lent from a resident page, or copied into the
+/// output's spill buffer (a value crossing a page boundary, or a large
+/// value). Valid until the source's next operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VRef {
+    /// Bytes `at..at + len` of logical page `p`.
+    Page { p: u32, at: u16, len: u16 },
+    /// Bytes `at..at + len` of [`ScanOut::spill`].
+    Spill { at: u32, len: u32 },
+}
+
 /// A scan's result, column by column: keys back to back with their ends,
-/// values back to back with their ends.
+/// and per entry a [`VRef`] to its value ([`scan_lent`]). [`scan`] also
+/// copies the values back to back into `vals`, with their ends in `vends`.
 #[derive(Debug, Default, Clone)]
 pub struct ScanOut {
     pub keys: Vec<u8>,
     pub kends: Vec<u32>,
     pub vals: Vec<u8>,
     pub vends: Vec<u32>,
+    pub refs: Vec<VRef>,
+    pub spill: Vec<u8>,
 }
 
 impl ScanOut {
@@ -968,6 +1296,8 @@ impl ScanOut {
         self.kends.clear();
         self.vals.clear();
         self.vends.clear();
+        self.refs.clear();
+        self.spill.clear();
     }
 
     /// Entries returned.
@@ -979,21 +1309,45 @@ impl ScanOut {
         self.kends.is_empty()
     }
 
-    /// Entry `i` as `(key, value)`.
-    pub fn entry(&self, i: usize) -> Option<(&[u8], &[u8])> {
+    /// Key of entry `i`.
+    pub fn key(&self, i: usize) -> Option<&[u8]> {
         let ks = if i == 0 {
             0
         } else {
             *self.kends.get(i - 1)? as usize
         };
+        let ke = *self.kends.get(i)? as usize;
+        self.keys.get(ks..ke)
+    }
+
+    /// Entry `i` as `(key, value)`, from the copied values ([`scan`]).
+    pub fn entry(&self, i: usize) -> Option<(&[u8], &[u8])> {
         let vs = if i == 0 {
             0
         } else {
             *self.vends.get(i - 1)? as usize
         };
-        let ke = *self.kends.get(i)? as usize;
         let ve = *self.vends.get(i)? as usize;
-        Some((self.keys.get(ks..ke)?, self.vals.get(vs..ve)?))
+        Some((self.key(i)?, self.vals.get(vs..ve)?))
+    }
+
+    /// Value of entry `i` from a [`scan_lent`], borrowed from `src` (the
+    /// source the scan ran on, before its next operation) or the spill.
+    #[inline]
+    pub fn value<'a, S: Src + ?Sized>(&'a self, src: &'a S, i: usize) -> Result<&'a [u8]> {
+        match self.refs.get(i) {
+            Some(&VRef::Page { p, at, len }) => {
+                let (at, len) = (usize::from(at), usize::from(len));
+                src.page(p)?
+                    .get(at..at + len)
+                    .ok_or_else(|| corrupt("lent value past its page"))
+            }
+            Some(&VRef::Spill { at, len }) => self
+                .spill
+                .get(at as usize..at as usize + len as usize)
+                .ok_or_else(|| corrupt("spilled value past the spill")),
+            None => Err(corrupt("no such scan entry")),
+        }
     }
 }
 
@@ -1006,9 +1360,13 @@ pub struct ScanStats {
     pub returned: u64,
     /// Key pages visited.
     pub key_pages: u64,
-    /// Run pages whose bytes were copied: the pages under the fetched
-    /// values (selective) or every run page of the spanned groups (whole).
+    /// Run pages the scan asked for its values: the pages under the
+    /// selected values (selective) or every run page of the spanned groups
+    /// (whole). A reading source may widen a selective request by the
+    /// whole-run rule; its `IoStats` count that.
     pub run_pages: u64,
+    /// Values copied into the spill (crossing a page boundary, or large).
+    pub spilled: u64,
 }
 
 /// One returned entry while a batch is decided: its key page and index,
@@ -1024,10 +1382,6 @@ struct Sel {
 pub struct Scratch {
     sel: Vec<Sel>,
     spans: Vec<(u32, u32, u32)>,
-    /// Whole-group copies: the runs of the batch's groups, and where each
-    /// group's run starts in `whole` (by key page ordinal).
-    whole: Vec<u8>,
-    whole_at: Vec<(usize, usize)>,
 }
 
 /// Whether the current user key has been resolved: its newest visible
@@ -1250,16 +1604,42 @@ fn check_deltas(v: &KeyView<'_>, base: usize, lanes: usize, span: u64) -> Result
 
 /// A range scan: the first `spec.limit` visible entries with user key
 /// `>= spec.start` at `spec.snapshot`, those passing `spec.filter` written
-/// to `out` with their values.
+/// to `out` with their values copied back to back ([`ScanOut::entry`]).
+/// [`scan_lent`] plus one copy of each value.
+pub fn scan<S: Src>(
+    src: &mut S,
+    idx: &FastIndex,
+    spec: &ScanSpec<'_>,
+    k: &Kernels,
+    sc: &mut Scratch,
+    out: &mut ScanOut,
+) -> Result<ScanStats> {
+    let stats = scan_lent(src, idx, spec, k, sc, out)?;
+    let mut vals = std::mem::take(&mut out.vals);
+    let mut vends = std::mem::take(&mut out.vends);
+    for i in 0..out.refs.len() {
+        vals.extend_from_slice(out.value(&*src, i)?);
+        vends.push(vals.len() as u32);
+    }
+    out.vals = vals;
+    out.vends = vends;
+    Ok(stats)
+}
+
+/// A range scan that lends its values: as [`scan`], but each value is a
+/// [`VRef`] into the resident page that holds it ([`ScanOut::value`]),
+/// valid until `src`'s next operation. Only a value that crosses a page
+/// boundary, or a large value, is copied (into `out.spill`).
 ///
 /// The scan seeks with the fence and [`KeyView::lower_bound`], then works
 /// in batches of key pages: it plans the key pages the remaining entries
 /// span from the index's entry counts, makes them resident, decides on the
 /// key pages alone which entries are returned, makes resident exactly the
-/// run pages under those values (selective) or the whole groups, and only
-/// then copies values. A batch that found fewer visible entries than
-/// planned (older versions, tombstones) is followed by another.
-pub fn scan<S: Src>(
+/// run pages under those values (selective; a reading source applies the
+/// whole-run rule) or the whole groups, and only then emits values. A batch
+/// that found fewer visible entries than planned (older versions,
+/// tombstones) is followed by another.
+pub fn scan_lent<S: Src>(
     src: &mut S,
     idx: &FastIndex,
     spec: &ScanSpec<'_>,
@@ -1279,8 +1659,7 @@ pub fn scan<S: Src>(
     // Seek.
     let mut ord = idx.locate(spec.start, k);
     src.want_key(idx, ord, whole)?;
-    let p0 = idx.page(ord).ok_or_else(|| corrupt("fence position"))?;
-    let mut from = KeyView::parse(src.page(p0)?)?.lower_bound(spec.start, k)?;
+    let mut from = src.view(idx, ord)?.lower_bound(spec.start, k)?;
     if from >= idx.count(ord) {
         ord += 1;
         from = 0;
@@ -1305,10 +1684,7 @@ pub fn scan<S: Src>(
         for o in ord..end {
             last = o;
             let p = idx.page(o).ok_or_else(|| corrupt("key page ordinal"))?;
-            let view = KeyView::parse(src.page(p)?)?;
-            if view.run_pages as u32 != idx.run(o) || view.n != idx.count(o) {
-                return Err(corrupt("key page disagrees with the index"));
-            }
+            let view = src.view(idx, o)?;
             let start = if o == ord { from } else { 0 };
             stats.key_pages += 1;
             let (mask, cnt) = visible(&view, start, remaining, spec.snapshot, &mut st, spec.simd)?;
@@ -1343,11 +1719,14 @@ pub fn scan<S: Src>(
             }
         }
 
-        // Fetch, then copy the values.
+        // Fetch, then emit the values.
         if whole {
-            stats.run_pages += copy_whole_runs(src, idx, ord..last + 1, sc)?;
+            // `want_keys(.., true)` made every run of the batch resident.
+            for o in ord..=last {
+                stats.run_pages += u64::from(idx.run(o));
+            }
         } else {
-            src.want_values(idx, &sc.spans)?;
+            src.want_values(idx, &sc.spans, true)?;
             stats.run_pages += span_pages(&sc.spans);
         }
         for s in &sc.sel {
@@ -1356,7 +1735,7 @@ pub fn scan<S: Src>(
                 src.want_pages(idx, first, count)?;
             }
         }
-        emit_values(src, idx, sc, whole, out)?;
+        stats.spilled += emit_values(&*src, idx, sc, out)?;
         stats.returned += sc.sel.len() as u64;
         ord = last + 1;
         from = 0;
@@ -1384,81 +1763,57 @@ fn span_pages(spans: &[(u32, u32, u32)]) -> u64 {
     total
 }
 
-/// Whole-group fetch: copies the run of every group in `ords` into
-/// `sc.whole`. Returns the run pages copied.
+/// Emits the selected entries' values as [`VRef`]s: a value inside one
+/// page is lent; a run value crossing a page boundary and a large value are
+/// copied into the spill. Returns the number copied.
 #[inline(never)]
-fn copy_whole_runs<S: Src>(
-    src: &S,
-    idx: &FastIndex,
-    ords: Range<usize>,
-    sc: &mut Scratch,
-) -> Result<u64> {
-    sc.whole.clear();
-    sc.whole_at.clear();
-    let mut pages = 0u64;
-    for o in ords {
-        let p = idx.page(o).ok_or_else(|| corrupt("key page ordinal"))?;
-        let run = idx.run(o);
-        if run == 0 {
-            continue;
-        }
-        let len = KeyView::parse(src.page(p)?)?.run_len()?;
-        sc.whole_at.push((o, sc.whole.len()));
-        copy_run(src, p, 0, len, &mut sc.whole)?;
-        pages += u64::from(run);
-    }
-    Ok(pages)
-}
-
-/// Copies the selected entries' values into `out`.
-#[inline(never)]
-fn emit_values<S: Src>(
-    src: &S,
-    idx: &FastIndex,
-    sc: &Scratch,
-    whole: bool,
-    out: &mut ScanOut,
-) -> Result<()> {
-    let mut cur: Option<(usize, KeyView<'_>)> = None;
+fn emit_values<S: Src>(src: &S, idx: &FastIndex, sc: &Scratch, out: &mut ScanOut) -> Result<u64> {
+    let mut spilled = 0u64;
     for s in &sc.sel {
         let p = idx.page(s.ord).ok_or_else(|| corrupt("key page ordinal"))?;
-        match s.loc {
-            Loc::Empty => {}
-            Loc::Inline(a, b) => {
-                let view = match cur {
-                    Some((o, v)) if o == s.ord => v,
-                    _ => {
-                        let v = KeyView::parse(src.page(p)?)?;
-                        cur = Some((s.ord, v));
-                        v
-                    }
-                };
-                out.vals.extend_from_slice(&view.bytes()[a..b]);
-            }
+        let r = match s.loc {
+            Loc::Empty => VRef::Spill {
+                at: out.spill.len() as u32,
+                len: 0,
+            },
+            // `loc` checked `a <= b <= PAYLOAD_END`, so both fit a u16.
+            Loc::Inline(a, b) => VRef::Page {
+                p,
+                at: a as u16,
+                len: (b - a) as u16,
+            },
             Loc::Run(a, b) => {
-                if whole {
-                    let at = sc
-                        .whole_at
-                        .iter()
-                        .find(|(o, _)| *o == s.ord)
-                        .map(|&(_, at)| at)
-                        .ok_or_else(|| corrupt("whole-group copy missing"))?;
-                    let bytes = sc
-                        .whole
-                        .get(at + a as usize..at + b as usize)
-                        .ok_or_else(|| corrupt("value past the whole-group copy"))?;
-                    out.vals.extend_from_slice(bytes);
+                let at = a as usize % PAGE_SIZE;
+                let len = (b - a) as usize;
+                if at + len <= PAGE_SIZE {
+                    VRef::Page {
+                        p: p + 1 + a / PAGE_SIZE as u32,
+                        at: at as u16,
+                        len: len as u16,
+                    }
                 } else {
-                    copy_run(src, p, a, b, &mut out.vals)?;
+                    spilled += 1;
+                    let start = out.spill.len();
+                    copy_run(src, p, a, b, &mut out.spill)?;
+                    VRef::Spill {
+                        at: start as u32,
+                        len: (out.spill.len() - start) as u32,
+                    }
                 }
             }
             Loc::Large { first_page, len } => {
-                // Large values are rare; they are fetched one by one.
+                // Large values are rare; they are copied one by one.
+                spilled += 1;
                 let (first, _) = large_extent(idx, first_page, len)?;
-                copy_pages(src, first, len as usize, &mut out.vals)?;
+                let start = out.spill.len();
+                copy_pages(src, first, len as usize, &mut out.spill)?;
+                VRef::Spill {
+                    at: start as u32,
+                    len: (out.spill.len() - start) as u32,
+                }
             }
-        }
-        out.vends.push(out.vals.len() as u32);
+        };
+        out.refs.push(r);
     }
-    Ok(())
+    Ok(spilled)
 }

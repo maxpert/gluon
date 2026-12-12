@@ -18,6 +18,14 @@
 //! one version per key at `seq = i + 1`, values of exactly `V` pseudo-random
 //! bytes. Gets are uniform random hits at the latest snapshot.
 //!
+//! **P4b** (`the design notes`): cached cells read through
+//! `ViewSrc` (headers decoded once, value prefetch), scans lend their
+//! values (`scan_lent`) and the op reads each returned value's length,
+//! first and last byte, and file scans apply the whole-run rule. Flags pick
+//! P4b's subset: `--scan-ns 10,1000`, `--bcd-levels simd`, `--gaps 1,4`.
+//! `p4 calib --dir DIR` times `pread` of 1 to 64 pages on `DIR` and prints
+//! the device's `g` (design 03 §4.5: pages moved in the time of one read).
+//!
 //! Every cell gets one timed run and one profiled run. The timed run is a
 //! warm-up pass (file cells only: the cache starts cold), a pass with no
 //! per-op timer (its elapsed time over its ops is the mean), and a pass
@@ -42,9 +50,10 @@ use std::time::{Duration, Instant};
 use gluon_bench::LatencyHistogram;
 use gluon_bench::profile::{demangle, fold_sample_output, parse_folded, top_self_frames};
 use gluon_lab::groups::fast::{
-    FastIndex, Fetch, MemSrc, ScanOut, ScanSpec, ScanStats, Scratch, get, scan,
+    FastIndex, Fetch, MemSrc, ScanOut, ScanSpec, ScanStats, Scratch, Src, ViewSrc, get, scan,
+    scan_lent,
 };
-use gluon_lab::groups::frames::FileSrc;
+use gluon_lab::groups::frames::{FileSrc, IoStats};
 use gluon_lab::groups::{
     Cutoffs, GroupBuilder, GroupTable, Kind, PAGE_SIZE, Reader, TieMinFill, ValueKind,
 };
@@ -226,6 +235,8 @@ struct Counters {
     key_pages: Cell<u64>,
     run_pages: Cell<u64>,
     value_bytes: Cell<u64>,
+    rule_whole: Cell<u64>,
+    rule_selective: Cell<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -237,6 +248,8 @@ struct Snap {
     key_pages: u64,
     run_pages: u64,
     value_bytes: u64,
+    rule_whole: u64,
+    rule_selective: u64,
 }
 
 impl Counters {
@@ -249,19 +262,22 @@ impl Counters {
             key_pages: self.key_pages.get(),
             run_pages: self.run_pages.get(),
             value_bytes: self.value_bytes.get(),
+            rule_whole: self.rule_whole.get(),
+            rule_selective: self.rule_selective.get(),
         }
     }
-    fn add_scan(&self, st: &ScanStats, out: &ScanOut) {
+    fn add_scan(&self, st: &ScanStats, value_bytes: u64) {
         self.visible.set(self.visible.get() + st.visible);
         self.returned.set(self.returned.get() + st.returned);
         self.key_pages.set(self.key_pages.get() + st.key_pages);
         self.run_pages.set(self.run_pages.get() + st.run_pages);
-        self.value_bytes
-            .set(self.value_bytes.get() + out.vals.len() as u64);
+        self.value_bytes.set(self.value_bytes.get() + value_bytes);
     }
-    fn set_io(&self, reads: u64, bytes: u64) {
-        self.reads.set(reads);
-        self.bytes.set(bytes);
+    fn set_io(&self, io: &IoStats) {
+        self.reads.set(io.reads);
+        self.bytes.set(io.bytes);
+        self.rule_whole.set(io.rule_whole);
+        self.rule_selective.set(io.rule_selective);
     }
 }
 
@@ -278,6 +294,8 @@ struct Harness {
     scratch: PathBuf,
     rows: Vec<String>,
     timer_p50: u64,
+    /// Untimed passes of each cell A; its mean is their median (P4b).
+    a_reps: usize,
 }
 
 /// Stage of one profile stack: the first rule whose marker a frame holds.
@@ -299,6 +317,7 @@ const STAGES: &[(&str, &[&str])] = &[
         "header parse",
         &[
             "KeyView::parse",
+            "PageHead::decode",
             "Sections::derive",
             "DataBlock::from_cached",
             "parse_layout",
@@ -315,6 +334,11 @@ const STAGES: &[(&str, &[&str])] = &[
         ],
     ),
     ("visibility", &["fast::visible"]),
+    ("key write (write_key)", &["write_key"]),
+    (
+        "lent value resolve + consumer",
+        &["ScanOut::value", "consume"],
+    ),
     (
         "value copy",
         &[
@@ -382,8 +406,26 @@ impl Harness {
             acc = acc.wrapping_add(op(black_box(i)));
             h.record(t.elapsed().as_nanos() as u64);
         }
+        // Cell A: more untimed passes over the same ops; the mean reported
+        // is the median of the passes' means (P4b, against machine noise).
+        let mut means = vec![el.as_nanos() as f64 / ops as f64];
+        if cell.starts_with("A ") {
+            for _ in 1..self.a_reps {
+                let t0 = Instant::now();
+                for i in warm..warm + ops {
+                    acc = acc.wrapping_add(op(i));
+                }
+                means.push(t0.elapsed().as_nanos() as f64 / ops as f64);
+            }
+        }
         black_box(acc);
-        let mean = el.as_nanos() as f64 / ops as f64;
+        let pass_means = means
+            .iter()
+            .map(|m| format!("{m:.1}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        means.sort_by(f64::total_cmp);
+        let mean = means[means.len() / 2];
         let n = ops as f64;
         let d = |a: u64, b: u64| (b - a) as f64 / n;
         let reads = d(s0.reads, s1.reads);
@@ -393,6 +435,8 @@ impl Harness {
         let kp = d(s0.key_pages, s1.key_pages);
         let rp = d(s0.run_pages, s1.run_pages);
         let vb = d(s0.value_bytes, s1.value_bytes);
+        let rw = d(s0.rule_whole, s1.rule_whole);
+        let rs = d(s0.rule_selective, s1.rule_selective);
         let entries = if visible > 0.0 {
             visible
         } else {
@@ -440,9 +484,10 @@ impl Harness {
         println!("prof {cell} {layout} {level}: top: {top}");
         let json = format!(
             "raw {{\"cell\":\"{cell}\",\"layout\":\"{layout}\",\"level\":\"{level}\",\"ops\":{ops},\"warm\":{warm},\
-\"mean_ns\":{mean:.1},\"p50_ns\":{p50},\"p99_ns\":{p99},\"timer_p50_ns\":{},\"ns_per_entry\":{:.2},\
+\"mean_ns\":{mean:.1},\"pass_means_ns\":\"{pass_means}\",\"p50_ns\":{p50},\"p99_ns\":{p99},\"timer_p50_ns\":{},\"ns_per_entry\":{:.2},\
 \"entries_per_op\":{entries:.2},\"returned_per_op\":{returned:.2},\"reads_per_op\":{reads:.4},\"bytes_read_per_op\":{bytes:.1},\
-\"key_pages_per_op\":{kp:.3},\"run_pages_per_op\":{rp:.3},\"value_bytes_per_op\":{vb:.1},\"load\":\"{load}\",\"waited_s\":{waited},\
+\"key_pages_per_op\":{kp:.3},\"run_pages_per_op\":{rp:.3},\"value_bytes_per_op\":{vb:.1},\
+\"rule_whole_per_op\":{rw:.3},\"rule_selective_per_op\":{rs:.3},\"load\":\"{load}\",\"waited_s\":{waited},\
 \"quiet\":{quiet},\"profile_samples\":{psamples},\"profile_ns_per_op\":{pns:.1},\"stages\":\"{stages}\",\"top\":\"{}\"}}",
             self.timer_p50,
             mean / entries.max(1.0),
@@ -603,6 +648,7 @@ fn build_gb2(n: u64, vlen: usize, c: usize) -> GroupTable {
 fn verify_gb2(t: &GroupTable, idx: &FastIndex, n: u64, vlen: usize, levels: &[&'static Kernels]) {
     let t0 = Instant::now();
     let r = Reader::open(&t.pages, t.meta).expect("Reader::open");
+    let mut vs = ViewSrc::new(&t.pages, idx).expect("views");
     let mut rng = Rng(0xD1FF);
     let mut out = Vec::new();
     let mut want = Vec::new();
@@ -619,6 +665,9 @@ fn verify_gb2(t: &GroupTable, idx: &FastIndex, n: u64, vlen: usize, levels: &[&'
         for kl in levels {
             let mut src = MemSrc { pages: &t.pages };
             let got = get(&mut src, idx, &probe, MAX_SEQ, kl, &mut out).expect("fast get");
+            let mut viewed = Vec::new();
+            let got_v = get(&mut vs, idx, &probe, MAX_SEQ, kl, &mut viewed).expect("view get");
+            assert_eq!((got, &out), (got_v, &viewed), "views and P4 path differ");
             match (&oracle, got) {
                 (None, None) => {}
                 (Some(e), Some(h)) => {
@@ -650,6 +699,8 @@ fn verify_gb2(t: &GroupTable, idx: &FastIndex, n: u64, vlen: usize, levels: &[&'
                     let mut src = MemSrc { pages: &t.pages };
                     scan(&mut src, idx, &spec, kl, &mut sc, &mut so).expect("scan");
                     check_scan(&so, s, n, limit, filter, vlen);
+                    scan_lent(&mut vs, idx, &spec, kl, &mut sc, &mut so).expect("lent scan");
+                    check_lent(&so, &vs, s, n, limit, filter, vlen);
                 }
             }
         }
@@ -684,6 +735,41 @@ fn check_scan(
     assert_eq!(got_i, so.len(), "scan returned too many");
 }
 
+/// [`check_scan`] for a lent scan: values resolved through `src`.
+fn check_lent<S: Src>(
+    so: &ScanOut,
+    src: &S,
+    s: u64,
+    n: u64,
+    limit: usize,
+    filter: Option<fn(&[u8]) -> bool>,
+    vlen: usize,
+) {
+    let mut copy = ScanOut::default();
+    for i in 0..so.len() {
+        copy.keys.extend_from_slice(so.key(i).expect("lent key"));
+        copy.kends.push(copy.keys.len() as u32);
+        copy.vals
+            .extend_from_slice(so.value(src, i).expect("lent value"));
+        copy.vends.push(copy.vals.len() as u32);
+    }
+    check_scan(&copy, s, n, limit, filter, vlen);
+}
+
+/// The scan's consumer: reads every returned value's length, first and
+/// last byte through its lent reference (P4 copied every value instead).
+/// Returns a fold and the value bytes returned.
+#[inline(never)]
+fn consume<S: Src>(so: &ScanOut, src: &S) -> (u64, u64) {
+    let (mut acc, mut bytes) = (so.keys.len() as u64, 0u64);
+    for i in 0..so.len() {
+        let v = so.value(src, i).expect("lent value");
+        acc = acc.rotate_left(5) ^ fold(i as u64, v);
+        bytes += v.len() as u64;
+    }
+    (acc, bytes)
+}
+
 fn write_table(t: &GroupTable, path: &Path) -> Arc<dyn ReadableFile> {
     let t0 = Instant::now();
     let fs = StdFs::uncached();
@@ -709,6 +795,7 @@ fn main() {
     let argv: Vec<String> = std::env::args().collect();
     match argv.get(1).map(String::as_str) {
         Some("run") => run(&Args::parse(argv.get(2..).unwrap_or_default())),
+        Some("calib") => calib(&Args::parse(argv.get(2..).unwrap_or_default())),
         _ => {
             eprintln!(
                 "usage: p4 run --keys N --value V --dir DIR [--cells ABCD] [--gb1 1] [--profile-secs S]"
@@ -716,6 +803,97 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// `p4 calib --dir DIR [--mib 512] [--reads 3000]`: the device's `g`
+/// (design 03 §4.5). Times `pread` of 1 to 64 pages at random page-aligned
+/// offsets of a file on `DIR` opened with `F_NOCACHE`, fits
+/// `t(k) = a + b × k` by least squares over the mean times, and prints
+/// `g = a / b`: the pages the device moves in the time one more read costs.
+fn calib(a: &Args) {
+    let dir = PathBuf::from(a.get("dir", "/tmp/p4"));
+    let mib = a.num("mib", 512) as usize;
+    let reads = a.num("reads", 3000) as usize;
+    std::fs::create_dir_all(&dir).expect("create --dir");
+    // `*.gtb`: StdFs::uncached bypasses the page cache for table files
+    // only. (A first P4b calibration used another name and timed the
+    // buffer cache: see P4b.md.)
+    let path = dir.join("p4-calib.gtb");
+    let fs = StdFs::uncached();
+    let _ = std::fs::remove_file(&path);
+    let pages = mib * 256;
+    {
+        let mut w = fs.create(&path).expect("create calib file");
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut x = 0x5EEDu64;
+        for _ in 0..mib {
+            for b in chunk.as_chunks_mut::<8>().0 {
+                x = mix(x);
+                *b = x.to_le_bytes();
+            }
+            w.append(&chunk).expect("write calib file");
+        }
+        w.sync().expect("sync calib file");
+    }
+    let file = fs.open(&path).expect("open calib file");
+    let mut rng = Rng(0xCA1B);
+    let mut spare = None;
+    let (_, quiet) = wait_quiet(&ancestors(), Duration::from_secs(600));
+    println!(
+        "p4 calib: {} MiB file on {}, F_NOCACHE, {reads} reads per size, quiet {quiet}, load {}",
+        mib,
+        dir.display(),
+        load_avg()
+    );
+    println!("| pages per read | mean µs | p50 µs |");
+    println!("|---:|---:|---:|");
+    let mut pts = Vec::new();
+    for k in [1usize, 2, 4, 8, 16, 32, 64] {
+        // Warm-up, then the timed reads.
+        let mut h = LatencyHistogram::new();
+        let mut total = Duration::ZERO;
+        for j in 0..reads + reads / 10 {
+            let first = rng.below((pages - k) as u64);
+            let t = Instant::now();
+            let buf = file
+                .read_block(first * PAGE_SIZE as u64, k * PAGE_SIZE, spare.take())
+                .expect("calib read");
+            let el = t.elapsed();
+            black_box(buf.first());
+            spare = Some(buf);
+            if j >= reads / 10 {
+                total += el;
+                h.record(el.as_nanos() as u64);
+            }
+        }
+        let mean = total.as_nanos() as f64 / reads as f64 / 1000.0;
+        let p50 = h.value_at_quantile(0.5) as f64 / 1000.0;
+        println!("| {k} | {mean:.2} | {p50:.2} |");
+        pts.push((k as f64, mean));
+    }
+    let n = pts.len() as f64;
+    let (sx, sy) = pts
+        .iter()
+        .fold((0.0, 0.0), |(sx, sy), &(x, y)| (sx + x, sy + y));
+    let (mx, my) = (sx / n, sy / n);
+    let sxy: f64 = pts.iter().map(|&(x, y)| (x - mx) * (y - my)).sum();
+    let sxx: f64 = pts.iter().map(|&(x, _)| (x - mx) * (x - mx)).sum();
+    let b = sxy / sxx;
+    let a0 = my - b * mx;
+    println!(
+        "p4 calib: t(k) = {a0:.2} µs + {b:.3} µs × k; g = a / b = {:.1} pages",
+        a0 / b
+    );
+    println!(
+        "raw {{\"calib\":true,\"a_us\":{a0:.3},\"b_us_per_page\":{b:.4},\"g\":{:.2},\"points\":\"{}\"}}",
+        a0 / b,
+        pts.iter()
+            .map(|(k, t)| format!("{k}:{t:.3}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    drop(file);
+    let _ = std::fs::remove_file(&path);
 }
 
 fn level_name(k: &Kernels) -> &'static str {
@@ -743,16 +921,38 @@ fn run(a: &Args) {
     let cells = a.get("cells", "ABCD");
     let gb1 = a.num("gb1", 1) != 0;
     let gets = a.num("gets", 1_000_000) as usize;
+    let list = |k: &str, d: &str| -> Vec<u64> {
+        a.get(k, d)
+            .split(',')
+            .filter(|x| !x.is_empty())
+            .map(|x| x.trim().parse().expect("number list"))
+            .collect()
+    };
+    let scan_ns: Vec<usize> = list("scan-ns", "10,100,1000")
+        .into_iter()
+        .map(|x| x as usize)
+        .collect();
+    let key_gaps: Vec<u32> = list("gaps", "1,4").into_iter().map(|x| x as u32).collect();
+    let bcd_both = a.get("bcd-levels", "both") == "both";
+    // Cell A's source: the decoded views (P4b), MemSrc's parse per get
+    // (an ablation of the header decode alone), or both.
+    let a_srcs: Vec<bool> = match a.get("a-src", "view").as_str() {
+        "mem" => vec![true],
+        "both" => vec![false, true],
+        _ => vec![false],
+    };
     std::fs::create_dir_all(&dir).expect("create --dir");
     let simd = Kernels::for_level(SimdLevel::detect()).expect("detected level");
     let scalar = Kernels::for_level(SimdLevel::Scalar).expect("scalar");
     let levels: [&'static Kernels; 2] = [simd, scalar];
+    let bcd_levels: &[&'static Kernels] = if bcd_both { &levels } else { &levels[..1] };
     let mut h = Harness {
         mine: ancestors(),
         profile_secs: a.num("profile-secs", 2),
         scratch: dir.clone(),
         rows: Vec::new(),
         timer_p50: timer_p50(),
+        a_reps: a.num("a-reps", 1).max(1) as usize,
     };
     println!(
         "p4: keys {n}, value {vlen} B, SIMD level {:?}, dir {}, cells {cells}, Instant p50 {} ns, load {}",
@@ -810,31 +1010,49 @@ fn run(a: &Args) {
             logical >> 20
         );
         verify_gb2(&t, &idx, n, vlen, &levels);
+        let mut views = ViewSrc::new(&t.pages, &idx).expect("views");
+        println!(
+            "p4: {label}: decoded views {} KiB (128 B per key page)",
+            views.memory_bytes() >> 10
+        );
 
         // ── A: cached point get ──
         if cells.contains('A') {
             for k in levels {
-                let ctr = Counters::default();
-                let mut src = MemSrc { pages: &t.pages };
-                let mut out = Vec::with_capacity(vlen);
-                let mut op = |i: usize| -> u64 {
-                    let key = &probes[i % probes.len()];
-                    match get(&mut src, &idx, key, MAX_SEQ, k, &mut out) {
-                        Ok(Some(hit)) => fold(hit.seq, &out),
-                        other => panic!("cached get: {other:?}"),
-                    }
-                };
-                let ops = gets / 2;
-                h.cell(
-                    &format!("A {tag}"),
-                    &label,
-                    level_name(k),
-                    ops,
-                    0,
-                    1.0,
-                    &ctr,
-                    &mut op,
-                );
+                for &mem in &a_srcs {
+                    let ctr = Counters::default();
+                    let mut out = Vec::with_capacity(vlen);
+                    let mut msrc = MemSrc { pages: &t.pages };
+                    let vsrc = &mut views;
+                    let mut op = |i: usize| -> u64 {
+                        let key = &probes[i % probes.len()];
+                        let r = if mem {
+                            get(&mut msrc, &idx, key, MAX_SEQ, k, &mut out)
+                        } else {
+                            get(vsrc, &idx, key, MAX_SEQ, k, &mut out)
+                        };
+                        match r {
+                            Ok(Some(hit)) => fold(hit.seq, &out),
+                            other => panic!("cached get: {other:?}"),
+                        }
+                    };
+                    let ops = gets / 2;
+                    let lay = if mem {
+                        format!("{label} parse-per-get")
+                    } else {
+                        label.clone()
+                    };
+                    h.cell(
+                        &format!("A {tag}"),
+                        &lay,
+                        level_name(k),
+                        ops,
+                        0,
+                        1.0,
+                        &ctr,
+                        &mut op,
+                    );
+                }
             }
         }
 
@@ -842,7 +1060,7 @@ fn run(a: &Args) {
         if cells.contains('C') || cells.contains('D') {
             let mut configs: Vec<ScanConfig> = Vec::new();
             if cells.contains('C') {
-                for nn in [10usize, 100, 1000] {
+                for &nn in &scan_ns {
                     configs.push((format!("C N={nn}"), nn, None, Fetch::Selective));
                 }
             }
@@ -863,9 +1081,9 @@ fn run(a: &Args) {
                 }
             }
             for (name, nn, filter, fetch) in &configs {
-                for (li, k) in levels.iter().enumerate() {
+                for (li, k) in bcd_levels.iter().enumerate() {
                     let ctr = Counters::default();
-                    let mut src = MemSrc { pages: &t.pages };
+                    let src = &mut views;
                     let mut sc = Scratch::default();
                     let mut so = ScanOut::default();
                     let mut op = |i: usize| -> u64 {
@@ -878,9 +1096,10 @@ fn run(a: &Args) {
                             fetch: *fetch,
                             simd: li == 0,
                         };
-                        let st = scan(&mut src, &idx, &spec, k, &mut sc, &mut so).expect("scan");
-                        ctr.add_scan(&st, &so);
-                        so.vals.len() as u64 ^ so.keys.len() as u64
+                        let st = scan_lent(src, &idx, &spec, k, &mut sc, &mut so).expect("scan");
+                        let (acc, vb) = consume(&so, &*src);
+                        ctr.add_scan(&st, vb);
+                        acc
                     };
                     let ops = scan_count(*nn, false);
                     let lay = format!("{label} {}", fetch_name(*fetch, c));
@@ -921,15 +1140,16 @@ fn run(a: &Args) {
                 assert!(hit.seq == i + 1 && hit.kind != ValueKind::Tombstone && out == want);
             }
         }
+        drop(views);
         drop(t);
 
         // g matters only where groups have runs.
-        let gaps: Vec<u32> = if c == 0 { vec![1, 4] } else { vec![1] };
+        let gaps: Vec<u32> = if c == 0 { key_gaps.clone() } else { vec![1] };
 
         // ── B: cold-ish point get ──
         if cells.contains('B') {
             for &g in &gaps {
-                for k in levels {
+                for k in bcd_levels {
                     let ctr = Counters::default();
                     let mut src =
                         FileSrc::new(Arc::clone(&file), &meta, total_pages, budget, budget, g);
@@ -940,7 +1160,7 @@ fn run(a: &Args) {
                             Ok(Some(hit)) => fold(hit.seq, &out),
                             other => panic!("file get: {other:?}"),
                         };
-                        ctr.set_io(src.io.reads, src.io.bytes);
+                        ctr.set_io(&src.io);
                         r
                     };
                     let ops = 250_000.min(gets / 4);
@@ -966,7 +1186,7 @@ fn run(a: &Args) {
         if cells.contains('C') || cells.contains('D') {
             let mut configs: Vec<ScanConfig> = Vec::new();
             if cells.contains('C') {
-                for nn in [10usize, 100, 1000] {
+                for &nn in &scan_ns {
                     configs.push((format!("C N={nn}"), nn, None, Fetch::Selective));
                 }
             }
@@ -988,7 +1208,7 @@ fn run(a: &Args) {
             }
             for (name, nn, filter, fetch) in &configs {
                 for &g in &gaps {
-                    for (li, k) in levels.iter().enumerate() {
+                    for (li, k) in bcd_levels.iter().enumerate() {
                         let ctr = Counters::default();
                         let mut src =
                             FileSrc::new(Arc::clone(&file), &meta, total_pages, budget, budget, g);
@@ -1004,11 +1224,12 @@ fn run(a: &Args) {
                                 fetch: *fetch,
                                 simd: li == 0,
                             };
-                            let st = scan(&mut src, &idx, &spec, k, &mut sc, &mut so)
+                            let st = scan_lent(&mut src, &idx, &spec, k, &mut sc, &mut so)
                                 .expect("file scan");
-                            ctr.add_scan(&st, &so);
-                            ctr.set_io(src.io.reads, src.io.bytes);
-                            so.vals.len() as u64 ^ so.keys.len() as u64
+                            let (acc, vb) = consume(&so, &src);
+                            ctr.add_scan(&st, vb);
+                            ctr.set_io(&src.io);
+                            acc
                         };
                         let ops = scan_count(*nn, true);
                         let lay = format!(

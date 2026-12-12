@@ -28,6 +28,19 @@
 //! in its key page (design 04 §1.2). Large-region pages are admitted
 //! unverified (no P4 cell has large values).
 //!
+//! **Decoded views (P4b).** A key page is decoded once, when it is
+//! admitted: its [`PageView`] (header and hint line, 128 bytes) is kept
+//! beside the frame, and [`Src::view`] builds lookups from it. A run page is
+//! verified against `rhash` through its key page's view, without
+//! re-parsing. Pages are verified once, at admission, never per access.
+//!
+//! **Whole-run rule (P4b, design 04 §3.4).** For a scan's values, per group
+//! with a run of `r` pages: the wanted run pages minus the resident ones are
+//! coalesced at gap `g` into `k` reads covering `p` pages; when
+//! `p + g × k >= r` every non-resident page of the run is read instead.
+//! [`IoStats::rule_whole`] and [`IoStats::rule_selective`] count the two
+//! outcomes. Gets never apply it.
+//!
 //! **Cache.** Frames are allocated up to the budget. Key pages are
 //! protected while they number at most `key_share` frames (P3's
 //! recommendation: 100% of the budget); other frames are evicted first, in
@@ -42,7 +55,7 @@ use gluon_storage::fs::{BlockBuf, ReadableFile};
 use gluon_storage::{Error, Result};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
-use super::fast::{FastIndex, KeyView, Src};
+use super::fast::{FastIndex, KeyView, PageView, Src};
 use super::layout::{T_CHECKSUM, T_OBJECT_ID, T_PAGE_NO, rd32, rd64};
 use super::{PAGE_SIZE, Page, SEED_FILE, TableMeta, object_seed};
 
@@ -59,6 +72,8 @@ pub struct FrameCache {
     budget: usize,
     share: usize,
     frames: Vec<Page>,
+    /// Per frame: the decoded view, for frames holding a key page.
+    views: Vec<PageView>,
     /// Per file page: frame + 1, or 0 when not cached.
     slot: Vec<u32>,
     /// Per frame: its page, flags and the operation that last used it.
@@ -80,6 +95,7 @@ impl FrameCache {
             budget,
             share: share.min(budget),
             frames: Vec::with_capacity(budget),
+            views: Vec::with_capacity(budget),
             slot: vec![0; pages],
             owner: Vec::with_capacity(budget),
             flags: Vec::with_capacity(budget),
@@ -133,8 +149,26 @@ impl FrameCache {
         self.frame_of(p).map(|f| self.frames[f].bytes())
     }
 
-    /// Admits page `p` with `bytes` (a page just read and verified).
-    fn admit(&mut self, p: u32, bytes: &[u8], key: bool) -> Result<()> {
+    /// Whether page `p` is resident (no pin, no reference bit).
+    fn resident(&self, p: u32) -> bool {
+        self.frame_of(p).is_some()
+    }
+
+    /// Key page `p`'s bytes and decoded view, when resident as a key page.
+    fn key_view(&self, p: u32) -> Option<(&[u8; PAGE_SIZE], &PageView)> {
+        let f = self.frame_of(p)?;
+        (self.flags[f] & KEY != 0).then(|| (self.frames[f].bytes(), &self.views[f]))
+    }
+
+    /// Bytes the decoded views hold (one per frame).
+    pub fn view_bytes(&self) -> usize {
+        self.views.len() * std::mem::size_of::<PageView>()
+    }
+
+    /// Admits page `p` with `bytes` (a page just read and verified) and,
+    /// for a key page, its decoded view.
+    fn admit(&mut self, p: u32, bytes: &[u8], view: Option<PageView>) -> Result<()> {
+        let key = view.is_some();
         if (p as usize) >= self.slot.len() || bytes.len() != PAGE_SIZE {
             return Err(corrupt(format!("admit of page {p} out of range")));
         }
@@ -143,6 +177,7 @@ impl FrameCache {
         }
         let f = if self.frames.len() < self.budget {
             self.frames.push(Page::zeroed());
+            self.views.push(PageView::default());
             self.owner.push(0);
             self.flags.push(0);
             self.pin.push(0);
@@ -151,6 +186,9 @@ impl FrameCache {
             self.evict()?
         };
         self.frames[f].bytes_mut().copy_from_slice(bytes);
+        if let Some(v) = view {
+            self.views[f] = v;
+        }
         self.slot[p as usize] = f as u32 + 1;
         self.owner[f] = p;
         self.flags[f] = REF | if key { KEY } else { 0 };
@@ -246,6 +284,11 @@ pub struct IoStats {
     pub bytes: u64,
     /// Pages admitted to the cache.
     pub admitted: u64,
+    /// Groups whose scan values the whole-run rule read whole.
+    pub rule_whole: u64,
+    /// Groups whose scan values were read selectively (the rule did not
+    /// fire, and some wanted page was not resident).
+    pub rule_selective: u64,
 }
 
 /// A table file read through a [`FrameCache`]; see the module notes.
@@ -359,11 +402,12 @@ impl FileSrc {
                     continue;
                 }
                 let at = (q - lo) as usize * PAGE_SIZE;
-                let bytes = buf
+                let page: &[u8; PAGE_SIZE] = buf
                     .get(at..at + PAGE_SIZE)
+                    .and_then(|b| b.try_into().ok())
                     .ok_or_else(|| corrupt(format!("short read at page {q}")))?;
-                self.verify(idx, q, bytes, pass)?;
-                self.cache.admit(q, bytes, pass)?;
+                let view = self.verify(idx, q, page, pass)?;
+                self.cache.admit(q, page, view)?;
                 self.io.admitted += 1;
             }
         }
@@ -371,12 +415,18 @@ impl FileSrc {
         Ok(())
     }
 
-    /// Verifies page `q` before it is admitted.
+    /// Verifies page `q` before it is admitted, once: a key page by its
+    /// checksum and trailer, then decoded into its view and checked against
+    /// the index; a run page against `rhash` through its resident key
+    /// page's view. Returns the key page's view.
     #[inline(never)]
-    fn verify(&self, idx: &FastIndex, q: u32, bytes: &[u8], key: bool) -> Result<()> {
-        let page: &[u8; PAGE_SIZE] = bytes
-            .try_into()
-            .map_err(|_| corrupt(format!("page {q} is not 4 KiB")))?;
+    fn verify(
+        &self,
+        idx: &FastIndex,
+        q: u32,
+        page: &[u8; PAGE_SIZE],
+        key: bool,
+    ) -> Result<Option<PageView>> {
         if key {
             if xxh3_64_with_seed(&page[..T_CHECKSUM], self.seed) != rd64(page, T_CHECKSUM)
                 || rd32(page, T_PAGE_NO) != q
@@ -384,28 +434,122 @@ impl FileSrc {
             {
                 return Err(corrupt(format!("key page {q}: checksum or trailer")));
             }
-            return Ok(());
+            let v = PageView::decode(page)?;
+            let ord = idx
+                .owner(q)
+                .ok_or_else(|| corrupt(format!("key page {q} not in the index")))?;
+            if idx.page(ord) != Some(q)
+                || v.head().run_pages() as u32 != idx.run(ord)
+                || v.head().len() != idx.count(ord)
+            {
+                return Err(corrupt(format!("key page {q} disagrees with the index")));
+            }
+            return Ok(Some(v));
         }
         if q >= idx.group_pages() {
             // Large region: not verified by the spike (see module notes).
-            return Ok(());
+            return Ok(None);
         }
         let ord = idx
             .owner(q)
             .ok_or_else(|| corrupt(format!("page {q} has no key page")))?;
         let p = idx.page(ord).unwrap_or(u32::MAX);
-        let kb = self
+        let (kb, kv) = self
             .cache
-            .get(p)
+            .key_view(p)
             .ok_or_else(|| corrupt(format!("run page {q}: its key page {p} is not resident")))?;
-        let want = KeyView::parse(kb)?
-            .rhash((q - p - 1) as usize)
+        let want = kv
+            .head()
+            .rhash(kb, (q - p - 1) as usize)
             .ok_or_else(|| corrupt(format!("run page {q} past its run")))?;
         if xxh3_64_with_seed(page, SEED_FILE) != want {
             return Err(corrupt(format!("run page {q} does not match rhash")));
         }
+        Ok(None)
+    }
+
+    /// Adds to `self.need` the run pages of the group at key page `p` that
+    /// `wanted` (a bitmap over its run pages) names, or, by the whole-run
+    /// rule when `rule`, every page of its run; resident pages are pinned
+    /// instead.
+    fn want_group(&mut self, idx: &FastIndex, p: u32, wanted: u64, rule: bool) -> Result<()> {
+        let ord = idx
+            .owner(p)
+            .filter(|&o| idx.page(o) == Some(p))
+            .ok_or_else(|| corrupt(format!("value span of page {p}, not a key page")))?;
+        let r = idx.run(ord);
+        let full = run_mask(r);
+        if wanted & !full != 0 {
+            return Err(corrupt(format!("value span passes the run of page {p}")));
+        }
+        let mut take = wanted;
+        if rule {
+            let mut need = 0u64;
+            let mut bits = wanted;
+            while bits != 0 {
+                let x = bits.trailing_zeros();
+                bits &= bits - 1;
+                if !self.cache.resident(p + 1 + x) {
+                    need |= 1 << x;
+                }
+            }
+            if need != 0 {
+                let (k, pages) = coalesce(need, self.gap);
+                if u64::from(pages) + u64::from(self.gap) * u64::from(k) >= u64::from(r) {
+                    take = full;
+                    self.io.rule_whole += 1;
+                } else {
+                    self.io.rule_selective += 1;
+                }
+            }
+        }
+        let mut bits = take;
+        while bits != 0 {
+            let q = p + 1 + bits.trailing_zeros();
+            bits &= bits - 1;
+            if !self.cache.touch(q) {
+                self.need.push(q);
+            }
+        }
         Ok(())
     }
+}
+
+/// Bits `0..r` set (`r <= 64`).
+fn run_mask(r: u32) -> u64 {
+    if r >= 64 { u64::MAX } else { (1u64 << r) - 1 }
+}
+
+/// Bits `a..=b` set (`a <= b < 64`).
+fn range_mask(a: u32, b: u32) -> u64 {
+    run_mask(b + 1) & !run_mask(a)
+}
+
+/// The plan for the pages in `need` (a bitmap over a run's pages) after
+/// coalescing through gaps of up to `g` pages: `(reads, pages covered)`,
+/// gap pages included.
+pub fn coalesce(need: u64, g: u32) -> (u32, u32) {
+    let (mut k, mut pages) = (0u32, 0u32);
+    let mut bits = need;
+    let mut cur: Option<(u32, u32)> = None;
+    while bits != 0 {
+        let x = bits.trailing_zeros();
+        bits &= bits - 1;
+        cur = match cur {
+            Some((lo, hi)) if x - hi - 1 <= g => Some((lo, x)),
+            Some((lo, hi)) => {
+                k += 1;
+                pages += hi - lo + 1;
+                Some((x, x))
+            }
+            None => Some((x, x)),
+        };
+    }
+    if let Some((lo, hi)) = cur {
+        k += 1;
+        pages += hi - lo + 1;
+    }
+    (k, pages)
 }
 
 impl Src for FileSrc {
@@ -425,17 +569,31 @@ impl Src for FileSrc {
         self.read_needed(idx)
     }
 
-    fn want_values(&mut self, idx: &FastIndex, spans: &[(u32, u32, u32)]) -> Result<()> {
-        for &(p, s, e) in spans {
-            if e <= s {
-                continue;
-            }
-            let a = p + 1 + s / PAGE_SIZE as u32;
-            let b = p + 1 + (e - 1) / PAGE_SIZE as u32;
-            for q in a..=b {
-                if !self.cache.touch(q) {
-                    self.need.push(q);
+    fn want_values(
+        &mut self,
+        idx: &FastIndex,
+        spans: &[(u32, u32, u32)],
+        rule: bool,
+    ) -> Result<()> {
+        // Spans come grouped by key page, in page order.
+        let mut i = 0;
+        while i < spans.len() {
+            let p = spans[i].0;
+            let mut wanted = 0u64;
+            while i < spans.len() && spans[i].0 == p {
+                let (_, s, e) = spans[i];
+                i += 1;
+                if e <= s {
+                    continue;
                 }
+                let (a, b) = (s / PAGE_SIZE as u32, (e - 1) / PAGE_SIZE as u32);
+                if b >= 64 {
+                    return Err(corrupt(format!("value span passes the run of page {p}")));
+                }
+                wanted |= range_mask(a, b);
+            }
+            if wanted != 0 {
+                self.want_group(idx, p, wanted, rule)?;
             }
         }
         self.read_needed(idx)
@@ -454,5 +612,16 @@ impl Src for FileSrc {
         self.cache
             .get(p)
             .ok_or_else(|| corrupt(format!("page {p} is not resident")))
+    }
+
+    fn view(&self, idx: &FastIndex, ord: usize) -> Result<KeyView<'_>> {
+        let p = idx
+            .page(ord)
+            .ok_or_else(|| corrupt(format!("key page ordinal {ord}")))?;
+        let (b, v) = self
+            .cache
+            .key_view(p)
+            .ok_or_else(|| corrupt(format!("key page {p} is not resident")))?;
+        Ok(KeyView::of(b, v, &[]))
     }
 }
