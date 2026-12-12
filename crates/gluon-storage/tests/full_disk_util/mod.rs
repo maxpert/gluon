@@ -193,8 +193,10 @@ pub fn reserve_is_full_size(fs: &SimFs, r: u64) -> Result<(), String> {
     }
 }
 
-/// After a successful open: `RESERVE` is either absent or exactly `r` zero
-/// bytes, never partial (test 7).
+/// `RESERVE` is either absent or exactly `r` zero bytes, never partial.
+/// Strict: it does not know the report. After an open, which may keep a
+/// partial `RESERVE` it reports missing (review round 2, L2), check with
+/// [`reserve_matches_report`] instead.
 pub fn reserve_absent_or_full(fs: &SimFs, r: u64) -> Result<(), String> {
     match reserve_bytes_on(fs) {
         None => Ok(()),
@@ -202,20 +204,48 @@ pub fn reserve_absent_or_full(fs: &SimFs, r: u64) -> Result<(), String> {
     }
 }
 
-/// The open's report agrees with the file: `RESERVE` is missing after a
-/// successful read-write open (with `reserve_bytes > 0`) exactly when the
-/// report says `reserve_missing`.
+/// The open's report agrees with the file (review round 2, L2): after a
+/// successful read-write open with `reserve_bytes = r > 0`, `RESERVE` is
+/// ([`reserve_agrees`]):
+///
+/// - exactly `r` zero bytes, and the report does not say `reserve_missing`;
+/// - absent, and the report says `reserve_missing`; or
+/// - partial (zeros, more than 0 and fewer than `r` bytes), and the report
+///   says `reserve_missing`: an open that could not grow it for lack of
+///   space keeps it (`RESERVE.tmp` is removed, the old file stays), for
+///   example the partial file an earlier open's in-place write left when
+///   it was cut after one or two 1 MiB chunks.
 pub fn reserve_matches_report(fs: &SimFs, db: &Db, r: u64) -> Result<(), String> {
-    reserve_absent_or_full(fs, r)?;
-    let present = reserve_bytes_on(fs).is_some();
-    let rep = db.recovery_report();
-    if present == rep.reserve_missing {
-        return Err(format!(
-            "RESERVE present = {present}, but the report says reserve_missing = {}",
-            rep.reserve_missing
-        ));
+    reserve_agrees(fs, r, db.recovery_report().reserve_missing)
+}
+
+/// [`reserve_matches_report`]'s check, given the report's
+/// `reserve_missing`.
+pub fn reserve_agrees(fs: &SimFs, r: u64, missing: bool) -> Result<(), String> {
+    let Some(b) = reserve_bytes_on(fs) else {
+        if missing {
+            return Ok(());
+        }
+        return Err("RESERVE is absent, but the report does not say reserve_missing".into());
+    };
+    let len = b.len() as u64;
+    if b.iter().any(|&x| x != 0) {
+        return Err(format!("RESERVE ({len} B) holds a non-zero byte"));
     }
-    Ok(())
+    match (len, missing) {
+        (l, false) if l == r => Ok(()),
+        (l, true) if l == r => Err(format!(
+            "RESERVE is full size ({r} B), but the report says reserve_missing"
+        )),
+        (l, true) if l > 0 && l < r => Ok(()),
+        (l, true) => Err(format!(
+            "RESERVE is {l} B with reserve_missing; want absent, or partial \
+             (more than 0 and fewer than {r} B)"
+        )),
+        (l, false) => Err(format!(
+            "RESERVE holds {l} B, want exactly {r} (the report does not say reserve_missing)"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------

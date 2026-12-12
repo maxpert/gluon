@@ -342,6 +342,8 @@ pub fn check_failed_open(
 ///   retried;
 /// - (b) on `Append`, `Flush`, `Create` or `Sync` (finding 5: an fsync of
 ///   a new or grown reserve that reports `StorageFull` leaves it missing),
+///   or `Rename` (review round 2, L1: the rename of `RESERVE.tmp` over a
+///   shorter `RESERVE` that fails with `StorageFull` leaves the old one),
 ///   fired on a reserve file ([`is_reserve_file`]), with `reserve_missing`
 ///   and not `reserve_released`.
 pub fn reserve_tolerance(
@@ -360,9 +362,11 @@ pub fn reserve_tolerance(
     if releases && report.reserve_released {
         return Some(ReserveTolerance::Released);
     }
+    // Review round 2, L1: a `Rename` only on a reserve file, as every
+    // fault of (b) (the check below).
     let misses = matches!(
         plan.op,
-        SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Sync
+        SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Sync | SimOp::Rename
     );
     if misses
         && report.reserve_missing
