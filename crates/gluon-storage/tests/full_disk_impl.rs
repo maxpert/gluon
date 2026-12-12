@@ -179,8 +179,10 @@ fn read_only_threads_mode_starts_no_background_work() {
 /// and `close` returns `NoSpace` (the caller that hit it is the worker).
 #[test]
 fn a_worker_flush_out_of_space_makes_close_return_no_space() {
+    // Set up with no worker (so that no file is deleted behind the
+    // fixture's back once the disk is filled), then reopen with workers.
     let mut o = opts(R);
-    o.background = Background::Threads;
+    o.background = Background::Manual;
     o.l0_compaction_trigger = 4;
     o.l0_stop_trigger = 12;
     let fs = SimFs::new();
@@ -190,7 +192,18 @@ fn a_worker_flush_out_of_space_makes_close_return_no_space() {
         put_acked(&db, &mut m, &format!("r{round}-"), 100, 200);
         db.flush().unwrap();
     }
+    db.close().unwrap();
+    o.background = Background::Threads;
+    let db = open(&fs, o.clone()).unwrap();
     put_acked(&db, &mut m, "r3-", 100, 200);
+    // Nothing runs in the background now; checked, not assumed.
+    let mut used = fs.used_bytes();
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let now = fs.used_bytes();
+        assert_eq!(now, used, "fixture: a worker is still writing");
+        used = now;
+    }
     // Room for the seal's WAL rollover, not for the table: the flush
     // worker runs out of space; the foreground flush waits for it and
     // sees the poison.
