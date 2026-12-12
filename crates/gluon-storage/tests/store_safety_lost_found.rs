@@ -968,8 +968,11 @@ impl Run {
                     let lf = lost_found_files(&*fs, dir());
                     let t = tables(&*fs, dir());
                     for (n, b) in must_keep {
+                        // Slice 030 (F6): or deleted, when lost+found holds
+                        // a copy of it under another name (`check_open`).
                         assert!(
-                            lf.get(n) == Some(b),
+                            lf.get(n) == Some(b)
+                                || lf.iter().any(|(m, x)| m != n && same_table_bytes(x, b)),
                             "{ctx}: table {n} must be in lost+found"
                         );
                     }

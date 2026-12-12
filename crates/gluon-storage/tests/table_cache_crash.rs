@@ -33,7 +33,10 @@
 //! - `faults`: a cycle, or an open, may arm one `fail_next` fault (G2,
 //!   G10). A failed write or step ends the cycle as a cut does (the store
 //!   poisons), then the store reopens in the same boot or after a crash; a
-//!   failed read is just an error; a failed open is retried;
+//!   failed read is just an error; a failed open is retried. After a fault
+//!   on a sync fires, the reopen or retry always follows a power loss
+//!   (`audit_util::power_loss`): never the same boot, never a process
+//!   crash (maintainer ruling, slice 030);
 //! - `rot`: a crash may flip one synced bit of a store file (G8). The
 //!   reopen or a read may then fail with `Corruption`, and a recovery may
 //!   differ from the model only if the flip hit a WAL segment's header or
@@ -44,7 +47,7 @@ mod table_cache_util;
 
 use std::sync::{Arc, Mutex};
 
-use audit_util::{FaultPlan, Knobs, open_ops, wal_records};
+use audit_util::{FaultPlan, Knobs, open_ops, power_loss, wal_records};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
 use gluon_storage::{Db, Error, Options, WriteBatch};
@@ -111,17 +114,26 @@ fn open_store(
         }
         let faulted = knobs.faults && tries < 3 && rng.chance(1, 4);
         let base = sim.faults_fired();
-        if faulted {
+        let plan = if faulted {
             let plan = FaultPlan::random(rng);
             plan.arm(sim, rng.next_u64());
-        }
+            Some(plan)
+        } else {
+            None
+        };
         let fs = CapFs::new(Arc::new(sim.clone()), u64::MAX);
         let r = open(fs.arc(), o.clone());
         let fired = sim.faults_fired() > base;
+        // A failed sync: no retry before a power loss (module docs).
+        let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
         sim.clear_faults();
         if sim.is_powered_off() {
             drop(r);
-            *sim = crash(sim, rng);
+            *sim = if sync_fired {
+                power_loss(sim, rng)
+            } else {
+                crash(sim, rng)
+            };
             continue;
         }
         if aimed {
@@ -133,7 +145,9 @@ fn open_store(
                 return Some(db);
             }
             Err(_) if fired => {
-                if rng.chance(1, 2) {
+                if sync_fired {
+                    *sim = power_loss(sim, rng);
+                } else if rng.chance(1, 2) {
                     *sim = crash(sim, rng);
                 }
             }
@@ -265,10 +279,13 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
         }
         // Slice 030 (`faults` knob): one fault this cycle.
         let base = sim.faults_fired();
-        if knobs.faults && rng.chance(1, 4) {
+        let plan = if knobs.faults && rng.chance(1, 4) {
             let plan = FaultPlan::random(&mut rng);
             plan.arm(&sim, seed ^ cycle);
-        }
+            Some(plan)
+        } else {
+            None
+        };
         let down = |sim: &SimFs| sim.is_powered_off() || sim.faults_fired() > base;
         'ops: for op in 0..250 {
             peak_tables = peak_tables.max(table_count(&db));
@@ -358,9 +375,16 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
         evicted += db.table_cache_stats().evicted;
         drop(db);
         let fired = sim.faults_fired() > base;
+        let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
         sim.clear_faults();
-        // Slice 030: after a fault, the same boot may reopen.
-        if !(fired && !sim.is_powered_off() && rng.chance(1, 2)) {
+        // Slice 030: after a fault, the same boot may reopen; after a
+        // failed sync, only a power loss may precede the reopen.
+        if sync_fired {
+            sim = power_loss(&sim, &mut rng);
+            if rot.is_none() && cycle + 1 < CYCLES {
+                rot = maybe_rot(&knobs, &sim, &mut rng);
+            }
+        } else if !(fired && !sim.is_powered_off() && rng.chance(1, 2)) {
             sim = crash(&sim, &mut rng);
             if rot.is_none() && cycle + 1 < CYCLES {
                 rot = maybe_rot(&knobs, &sim, &mut rng);

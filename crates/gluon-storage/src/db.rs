@@ -3683,6 +3683,20 @@ mod tests {
         drop(
             ManifestWriter::create(&(Arc::new(fs.clone()) as Arc<dyn Fs>), dir, 1, &state).unwrap(),
         );
+        // Slice 030 (F2): a manifest with `last_seq > 0` needs a WAL segment
+        // that covers the floor (or a table holding `last_seq`); an empty
+        // one continues the log at `last_seq + 1`.
+        drop(
+            WalWriter::create(
+                &(Arc::new(fs.clone()) as Arc<dyn Fs>),
+                dir,
+                2,
+                0,
+                0,
+                MAX_SEQ - 1,
+            )
+            .unwrap(),
+        );
 
         let db = open(&fs, small()).unwrap();
         let mut three = WriteBatch::new();

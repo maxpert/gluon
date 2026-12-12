@@ -55,6 +55,15 @@ fn tables(fs: &SimFs) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The file number of the table at `p` (`{number:016x}.gtb`).
+fn table_number(p: &Path) -> u64 {
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("a table name");
+    u64::from_str_radix(stem, 16).expect("a table number")
+}
+
 /// Writes one round of keys and flushes it to an L0 table.
 fn round(db: &Db, m: &mut Model, r: u32) {
     for i in (r * 20)..(r * 20 + 40) {
@@ -183,9 +192,23 @@ fn f9_compaction_wait_returns_on_shutdown() {
     let db = Db::open(Arc::new(sim.clone()), Path::new(DIR), opts(2)).unwrap();
     let mut m = Model::new();
     round(&db, &mut m, 0);
+    let first = tables(&sim);
+    assert_eq!(first.len(), 1, "fixture: one L0 table after round 0");
     let pin = db.pin_version();
     round(&db, &mut m, 1);
-    let inputs = tables(&sim);
+    // The inputs: round 0's table and round 1's flush output. The worker
+    // may already have created its compaction output, so the tables on
+    // disk are not the input set. Neither input is deleted yet (the pin
+    // holds round 0's table, and the compaction deletes none before all
+    // are unreferenced), and the flush output has the lowest new number:
+    // file numbers come from one counter, and the compaction takes its
+    // output's number only after the flush installed.
+    let flushed = tables(&sim)
+        .into_iter()
+        .filter(|p| !first.contains(p))
+        .min_by_key(|p| table_number(p))
+        .expect("fixture: round 1 flushed a table");
+    let inputs = vec![first[0].clone(), flushed];
     assert!(
         wait_until(HANG, || l0(&db.shape()) == 0),
         "fixture: the worker's compaction never installed"

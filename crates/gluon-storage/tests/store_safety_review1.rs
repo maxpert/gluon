@@ -5,9 +5,11 @@
 //!   by root with mode 0700) is never listed, read or changed: open succeeds
 //!   with it unreadable, with or without a stray table to move.
 //! - **F2.** The tables a `RemoveTable` edit of the recovered manifest names
-//!   are deleted (and the directory synced) before step 8 writes the new
-//!   manifest snapshot, so an open that dies deleting them leaves the proof
-//!   in place: the next open deletes them instead of moving them to `lost/`.
+//!   are deleted, and an open that dies deleting them leaves them in place
+//!   for the next open, which never loses them. Slice 030 (durability audit
+//!   F1) moved the deletes after step 8: they now follow the install of the
+//!   new manifest (`CURRENT` renamed, directory synced), and a directory
+//!   sync follows them.
 //! - **F3/F4.** The exact operation sequence of a move: create the
 //!   `lost/` directory, `sync_dir(dir)`, per table `sync_file` then
 //!   `rename`, `sync_dir(lost)`, `sync_dir(dir)`.
@@ -303,10 +305,12 @@ fn remove_table_proof_survives_an_open_that_dies_deleting() {
     assert_db_eq(&db, &m, &u, "after the normal reopen");
 }
 
-/// The deletes of provably dead tables, and their directory sync, come
-/// before the new manifest is created.
+/// The deletes of provably dead tables come only after the new manifest is
+/// installed: `CURRENT` renamed, then `sync_dir(dir)`, then the removes,
+/// then another `sync_dir(dir)`. Slice 030 (durability audit F1) reversed
+/// slice 026's order, which deleted them before the new manifest.
 #[test]
-fn dead_tables_are_deleted_before_the_new_manifest() {
+fn dead_tables_are_deleted_after_the_new_manifest() {
     let sim = SimFs::new();
     let rec = RecFs::new(&sim);
     let fs: Arc<dyn Fs> = rec.clone();
@@ -324,24 +328,28 @@ fn dead_tables_are_deleted_before_the_new_manifest() {
         .map(|(i, _)| i)
         .collect();
     assert!(!removes.is_empty(), "the compaction left inputs: {log:?}");
-    let manifest_create = log
+    let current = d.join("CURRENT");
+    let installed = log
         .iter()
-        .position(|(op, p, _)| {
-            *op == "create"
-                && p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("MANIFEST-"))
-        })
-        .expect("open creates a manifest");
+        .position(|(op, _, to)| *op == "rename" && to.as_deref() == Some(current.as_path()))
+        .expect("open installs CURRENT");
+    let first_remove = removes[0];
     let last_remove = *removes.last().unwrap();
     assert!(
-        last_remove < manifest_create,
-        "a dead table removed after the new manifest: {log:?}"
+        installed < first_remove,
+        "a dead table removed before CURRENT was renamed: {log:?}"
     );
     assert!(
-        log[last_remove..manifest_create]
+        log[installed..first_remove]
             .iter()
             .any(|(op, p, _)| *op == "sync_dir" && p == d),
-        "no directory sync between the deletes and the new manifest: {log:?}"
+        "no sync_dir(dir) between CURRENT's rename and the removes: {log:?}"
+    );
+    assert!(
+        log[last_remove..]
+            .iter()
+            .any(|(op, p, _)| *op == "sync_dir" && p == d),
+        "no sync_dir(dir) after the removes: {log:?}"
     );
     drop(db);
 }

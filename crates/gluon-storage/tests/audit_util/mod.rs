@@ -13,7 +13,18 @@
 //! - `open-cut`: a cut aimed at an open is drawn from the whole open, as
 //!   measured on a fork of the image (G1), not from its first few ops;
 //! - `faults`: a cycle may arm one `SimFs::fail_next` fault (EIO or ENOSPC,
-//!   short writes on) on a random op kind and file class (G2, G10);
+//!   short writes on) on a random op kind and file class (G2, G10). Once a
+//!   fault on a sync (a writer's `sync`, `sync_file` or `sync_dir`) fires,
+//!   the harness never retries in the same boot, nor after a process crash
+//!   (the page cache survives one): it takes a power loss first
+//!   ([`power_loss`]) and checks the store against what was durable. A
+//!   failed sync may drop pending state that a later, successful sync does
+//!   not write back (Linux errseq; `SimFs` drops a directory's pending
+//!   entries), which no engine can detect, so a store that went on in that
+//!   boot could ack writes that a power loss then loses. This is how
+//!   PostgreSQL treats a failed fsync: crash, then recover from what is
+//!   durable (maintainer ruling, slice 030). A fault on any other op may
+//!   still be retried in the same boot;
 //! - `rot`: a crash may flip one synced bit of a random store file (G8),
 //!   and the recovery check then accepts `Corruption`.
 //!
@@ -27,7 +38,7 @@ use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use gluon_storage::fs::{Fs, SimFs, SimOp, SimRng};
+use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 
 // ---------------------------------------------------------------------------
 // Knobs
@@ -181,6 +192,13 @@ impl FaultPlan {
         }
     }
 
+    /// Whether the plan fails a sync: a writer's `sync`, `sync_file` or
+    /// `sync_dir`. Once such a fault fires, the harness must take a power
+    /// loss ([`power_loss`]) before the store opens again (module docs).
+    pub fn fails_sync(&self) -> bool {
+        matches!(self.op, SimOp::Sync | SimOp::SyncFile | SimOp::SyncDir)
+    }
+
     /// Arms the plan on `fs` (short writes on, seeded from `seed`). The
     /// first `skip` matching ops pass.
     pub fn arm(&self, fs: &SimFs, seed: u64) {
@@ -204,6 +222,13 @@ impl FaultPlan {
             1,
         );
     }
+}
+
+/// The image a power loss leaves of `fs`: what the harness must reopen
+/// after a sync fault fired (module docs), instead of `fs` itself or a
+/// process crash image of it.
+pub fn power_loss(fs: &SimFs, rng: &mut SimRng) -> SimFs {
+    fs.crash(CrashKind::PowerLoss, rng)
 }
 
 // ---------------------------------------------------------------------------

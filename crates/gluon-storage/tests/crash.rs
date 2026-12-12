@@ -62,7 +62,11 @@
 //! - `faults`: a cycle may arm one `fail_next` fault (any op kind, EIO or
 //!   ENOSPC, short writes on), and so may a reopen (G2, G10). A fault that
 //!   fires is handled like a sync failure: a runtime step poisons, an open
-//!   fails; a failed read is just an error;
+//!   fails; a failed read is just an error. After a fault on a sync (a
+//!   writer's `sync`, `sync_file`, `sync_dir`) fires, the store is reopened
+//!   only after a power loss: never in the same boot, never after a
+//!   process crash alone (maintainer ruling, slice 030; see
+//!   `audit_util`);
 //! - `rot`: a crash may flip one synced bit of a store file (G8). The
 //!   reopen may then fail with `Corruption`, or a read may, which ends the
 //!   seed; a recovery may fall below `lo` only if the flip hit the newest
@@ -475,6 +479,8 @@ struct Run {
     /// Slice 030: `fs.faults_fired()` when it was armed (the count is
     /// cumulative over a boot).
     fault_base: u64,
+    /// Slice 030: the armed fault fails a sync (`FaultPlan::fails_sync`).
+    fault_sync: bool,
     /// Slice 030: the rot the last crash applied, if any, and whether a
     /// recovery below `lo` is then allowed.
     rot: Option<(Rot, bool)>,
@@ -508,6 +514,7 @@ impl Run {
             knobs,
             fault_armed: false,
             fault_base: 0,
+            fault_sync: false,
             rot: None,
             rot_ended: false,
         }
@@ -516,6 +523,12 @@ impl Run {
     /// Slice 030: whether an armed fault has fired on `fs`.
     fn fault_fired(&self) -> bool {
         self.fault_armed && self.fs.faults_fired() > self.fault_base
+    }
+
+    /// Slice 030: an armed fault on a sync has fired on `fs`: the store
+    /// must not reopen before a power loss (maintainer ruling).
+    fn sync_fault_fired(&self) -> bool {
+        self.fault_sync && self.fault_fired()
     }
 
     /// Slice 030: where an aimed open cut lands: within the first `fixed`
@@ -666,6 +679,7 @@ impl Run {
                 self.fault_base = self.fs.faults_fired();
                 plan.arm(&self.fs, self.seed ^ i);
                 self.fault_armed = true;
+                self.fault_sync = plan.fails_sync();
                 vec![self.random_op()]
             }
             Plan::SyncFail { at } if at == i => {
@@ -1041,19 +1055,27 @@ impl Run {
             // Slice 030 (`faults` knob): a fault in the open.
             let faulted = self.knobs.faults && tries < 3 && self.rng.chance(1, 4);
             let base = img.faults_fired();
+            let mut plan = None;
             if faulted {
-                let plan = FaultPlan::random(&mut self.rng);
-                self.note(format!("open fault armed: {plan:?}"));
-                plan.arm(&img, self.seed ^ u64::from(self.cycle));
+                let p = FaultPlan::random(&mut self.rng);
+                self.note(format!("open fault armed: {p:?}"));
+                p.arm(&img, self.seed ^ u64::from(self.cycle));
+                plan = Some(p);
             }
             let r = open_on(&img, self.opts());
             let fired = faulted && img.faults_fired() > base;
+            // Slice 030 (ruling): after a failed sync, only a power loss.
+            let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
             img.clear_faults();
             if img.is_powered_off() {
                 // Whatever open returned, it ran into the cut.
                 drop(r);
                 self.c.crash_in_open += 1;
-                let end = random_end(&mut self.rng);
+                let end = if sync_fired {
+                    End::PowerLoss
+                } else {
+                    random_end(&mut self.rng)
+                };
                 self.note(format!("crash in open, {end:?}"));
                 if end != End::Process {
                     self.process_floor = None;
@@ -1082,8 +1104,12 @@ impl Run {
                     if aimed {
                         img.cut_power_after(u64::MAX);
                     }
-                    if self.rng.chance(1, 2) {
-                        let end = random_end(&mut self.rng);
+                    if sync_fired || self.rng.chance(1, 2) {
+                        let end = if sync_fired {
+                            End::PowerLoss
+                        } else {
+                            random_end(&mut self.rng)
+                        };
                         self.note(format!("crash after the failed open, {end:?}"));
                         if end != End::Process {
                             self.process_floor = None;
@@ -1104,6 +1130,7 @@ impl Run {
         };
         self.fs = img;
         self.fault_armed = false;
+        self.fault_sync = false;
         self.db = Some(db);
         self.sync_failing = false;
         self.unsynced_since_fail = false;
@@ -1328,7 +1355,9 @@ fn crash_cycles(seed: u64) -> Counters {
                 r.c.fault_in_run += 1;
             }
             r.after_sync_failure(write);
-            if r.rng.chance(1, 2) {
+            // Slice 030 (ruling): no same-boot reopen after a failed sync
+            // fault; the power loss below comes first.
+            if !r.sync_fault_fired() && r.rng.chance(1, 2) {
                 // Same boot, no crash: reopen over the pages a failed sync
                 // left readable but not durable (the fsyncgate shape).
                 r.note("same-boot reopen");
@@ -1346,7 +1375,9 @@ fn crash_cycles(seed: u64) -> Counters {
         if flow == Flow::Go {
             r.c.crash_between_ops += 1;
         }
-        let end = if force_power_loss {
+        // Slice 030 (ruling): after a failed sync fault, a power loss; a
+        // process crash would keep the page cache, as the same boot does.
+        let end = if force_power_loss || r.sync_fault_fired() {
             End::PowerLoss
         } else {
             random_end(&mut r.rng)
@@ -1370,6 +1401,7 @@ fn crash_cycles(seed: u64) -> Counters {
             r.process_floor = Some(r.acked);
         }
         r.fault_armed = false;
+        r.fault_sync = false;
         r.maybe_rot(&img);
         r.reopen(img, true);
         if r.rot_ended {
