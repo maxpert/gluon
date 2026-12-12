@@ -14,8 +14,8 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-pub mod scalar;
 pub mod page;
+pub mod scalar;
 pub mod sort;
 
 // Vector backends load persisted little-endian lanes directly, so they are
