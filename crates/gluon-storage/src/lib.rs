@@ -25,6 +25,7 @@ pub mod manifest;
 #[doc(hidden)]
 pub mod memtable;
 mod table;
+pub mod table_cache;
 #[doc(hidden)]
 pub mod wal;
 

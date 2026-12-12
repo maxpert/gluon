@@ -875,6 +875,58 @@ struct MetaLine {
     io_align_offset: Option<u64>,
     #[serde(default)]
     io_align_memory: Option<u64>,
+    /// The process's `RLIMIT_NOFILE` soft limit before and after the
+    /// harness raised it at startup (`gluon_sys::raise_nofile_limit`,
+    /// slice 029), and the hard limit; `None` if unlimited or unknown, and
+    /// on older lines.
+    #[serde(default)]
+    nofile_soft_before: Option<u64>,
+    #[serde(default)]
+    nofile_soft_after: Option<u64>,
+    #[serde(default)]
+    nofile_hard: Option<u64>,
+}
+
+/// The `RLIMIT_NOFILE` limits around the startup raise (slice 029).
+#[derive(Debug, Clone, Copy, Default)]
+struct Nofile {
+    before: Option<u64>,
+    after: Option<u64>,
+    hard: Option<u64>,
+}
+
+static NOFILE: std::sync::OnceLock<Nofile> = std::sync::OnceLock::new();
+
+/// Raises the `RLIMIT_NOFILE` soft limit to the hard limit (capped on
+/// macOS by `kern.maxfilesperproc`) and prints the limits on one line,
+/// `nofile: soft A -> B (hard H)`, for the meta lines too (slice 029).
+/// The engine never changes the limit itself; a harness that opens
+/// thousands of tables does.
+fn raise_nofile() {
+    let show = |v: Option<u64>| v.map_or_else(|| "unlimited".to_string(), |n| n.to_string());
+    let before = gluon_sys::nofile_limits().ok();
+    let raised = gluon_sys::raise_nofile_limit();
+    let after = gluon_sys::nofile_limits().ok();
+    let n = Nofile {
+        before: before.and_then(|l| l.soft),
+        after: after.and_then(|l| l.soft),
+        hard: after.and_then(|l| l.hard),
+    };
+    match raised {
+        Ok(_) => eprintln!(
+            "nofile: soft {} -> {} (hard {})",
+            show(n.before),
+            show(n.after),
+            show(n.hard)
+        ),
+        Err(e) => eprintln!(
+            "nofile: soft {} -> {} (hard {}); raise failed: {e}",
+            show(n.before),
+            show(n.after),
+            show(n.hard)
+        ),
+    }
+    let _ = NOFILE.set(n);
 }
 
 impl MetaLine {
@@ -922,6 +974,9 @@ impl MetaLine {
             l0_stop_trigger: 0,
             io_align_offset: None,
             io_align_memory: None,
+            nofile_soft_before: NOFILE.get().and_then(|n| n.before),
+            nofile_soft_after: NOFILE.get().and_then(|n| n.after),
+            nofile_hard: NOFILE.get().and_then(|n| n.hard),
         }
     }
 
@@ -1423,6 +1478,9 @@ fn main() -> ExitCode {
             return Ok(());
         }
         let args = Args::parse(&argv[1..])?;
+        if matches!(cmd.as_str(), "load" | "run") {
+            raise_nofile();
+        }
         match cmd.as_str() {
             "load" => cmd_load(args),
             "run" => cmd_run(args),

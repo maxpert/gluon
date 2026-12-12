@@ -55,13 +55,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use crate::budget::{self, Ledger};
+use crate::budget;
 use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::Result;
 use crate::fs::Fs;
 use crate::iter::{MergingIter, Source};
 use crate::key::{Kind, Seq};
 use crate::table::{TableBuilder, TableMeta, TableOptions, table_path};
+use crate::table_cache::TableCache;
 
 /// Levels L0 to L(MAX_LEVELS - 1). Level numbers are a `u8` in the
 /// manifest; this bound also guarantees that triggered compaction ends
@@ -261,9 +262,10 @@ pub(crate) struct Job<'a> {
     /// No level below the output holds data, so tombstones at or below
     /// `oldest` hide nothing and are dropped.
     pub bottom: bool,
-    /// The store's memory ledger: each output's builder charges its
-    /// buffers to the background share (slice 028).
-    pub ledger: &'a Arc<Ledger>,
+    /// The store's table cache: each output's builder charges its buffers
+    /// to its ledger's background share (slice 028), and its index and
+    /// filter to the metadata share, making room there first (slice 029).
+    pub tables: &'a Arc<TableCache>,
 }
 
 /// Merges the inputs of `pick` and writes the outputs, each synced (the
@@ -284,11 +286,15 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     // which opens one table at a time: a whole-level pick (slice 023) then
     // holds one table iterator per level, as a triggered pick does, not
     // one per input table.
+    //
+    // Inputs are loaded through the table cache as they are reached
+    // (slice 029): every L0 table is loaded already.
     let mut sources: Vec<Source> = if pick.level == 0 {
-        pick.upper
-            .iter()
-            .map(|t| Source::Table(t.table.iter_with(false)))
-            .collect()
+        let mut v = Vec::with_capacity(pick.upper.len() + 1);
+        for t in &pick.upper {
+            v.push(Source::Table(t.table()?.iter_with(false)));
+        }
+        v
     } else {
         vec![Source::level(pick.upper.clone(), false)]
     };
@@ -324,7 +330,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
             None => {
                 let n = alloc_shared(next_file)?;
                 let b = TableBuilder::new(job.fs, &table_path(job.dir, n), n, job.table_opts)?
-                    .charged(job.ledger);
+                    .charged_in(job.tables);
                 out.insert((b, 0))
             }
         };

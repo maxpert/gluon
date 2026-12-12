@@ -1,0 +1,1034 @@
+//! The table cache (slice 029, `the design notes`,
+//! MEM-2): bounded open table files and paged table metadata.
+//!
+//! # Identity and contents
+//!
+//! A version holds one [`TableHandle`] per table: what the manifest
+//! records (number, key range, size, seqs, entries) and a slot for the
+//! table's contents, an open [`Table`] (filter, index, handles, fence),
+//! loaded on first use through [`Fs`] (footer, filter and index: 2–3
+//! reads) and dropped when the cache evicts it. A table has one handle for
+//! the life of the store session: versions share it by `Arc`.
+//!
+//! A loaded table reads its data blocks through the block cache, and only
+//! on a block-cache miss through its file, which sits in a slot of its own
+//! ([`FileSlot`]): opened on demand, closed when the cache evicts it.
+//!
+//! # Two bounds
+//!
+//! - **Descriptors (hard).** At most `max_open_files` table files are open
+//!   at any instant: the count [`TableCache::files`] covers every open
+//!   table file and every open in progress, and an open first reserves its
+//!   place. If the bound is reached, the least recently used idle,
+//!   unpinned file is closed *before* the new one opens; if every unpinned
+//!   open file is in use by a read, the opener waits until a read ends
+//!   (`TableCache::read_done` wakes it). A file is in use only while a
+//!   block read (or a table load) runs through it, never while the reader
+//!   waits for anything, and at most half the places are pinned, so a
+//!   waiter always gets a place: no read ever fails or exceeds the bound
+//!   for want of a descriptor.
+//! - **Metadata bytes (soft).** Every loaded table is charged to slice
+//!   028's metadata share (`Table::metadata_bytes`), and so is the index
+//!   and filter a table builder is writing. Every charge that grows goes
+//!   through [`MetaCharge::set`], which first evicts the least recently
+//!   used unpinned table until the growth fits the share, under the cache
+//!   lock, so `metadata.live` never passes the limit while something could
+//!   be evicted. Pinned tables (below) are never evicted. A table a read
+//!   or compaction holds by `Arc` is evicted only when no idle one is
+//!   left: it leaves its slot, and its bytes stay live (and `over` set)
+//!   until its last holder drops it, which frees them with no further
+//!   eviction (review fix 1). If pinned and held tables alone pass the
+//!   share, `memory_usage().over` says so and nothing fails.
+//!
+//! # Pinned tables
+//!
+//! A table is pinned when it loads if it is in L0 (its metadata is loaded
+//! at flush or open and kept until a compaction removes it), or if the
+//! metadata share's live bytes, the new table's included, are at most
+//! either
+//! - a quarter of the limit (`PIN_FRACTION`), or
+//! - the limit less a reserve: the metadata that L0, flushes and an L0
+//!   compaction may still load, estimated as the new table's metadata per
+//!   file byte times [`pin_reserve`] file bytes (review fix 2).
+//!
+//! A pinned table stays loaded until its handle drops (a compaction
+//! removed it) and is read through a `OnceLock` with no reference count
+//! and no reference bit. Pinned bytes are part of `live` at every pin, so
+//! non-L0 pinned tables never take the reserve or, when the reserve is
+//! larger, more than a quarter of the share: the rest stays for L0,
+//! builders and evictable tables. A store whose metadata fits the share
+//! less the reserve pins every table; a larger one pins what loaded first
+//! and pages the rest. Pins are never undone. (Slice 029: a get through an
+//! unpinned table's `ArcSwap` guard costs about 85 instructions more, and
+//! about 2% of a cached get's time, `tests/table_cache_pin_bench.rs`. A
+//! reserve without the compaction's outputs let `live` pass the share in
+//! `table_cache_metadata`'s `Threads` run.)
+//!
+//! Eviction is CLOCK (second chance): an access sets the table's (or the
+//! file's) reference bit with a relaxed store, only if clear; the hand
+//! clears a set bit and passes, and evicts the first entry whose bit is
+//! clear and that nobody holds. L0 files are evictable (their metadata is
+//! not).
+//!
+//! # Pinned files
+//!
+//! Likewise a table file is pinned open when it opens while fewer than
+//! half of `max_open_files` are pinned: it is never evicted, closes only
+//! when its table's metadata is evicted or the table removed, and a block
+//! read goes through it with no guard and no wake check. The other half of
+//! the places always rotates, so an opener waits only for reads in
+//! progress (`max_open_files` is at least 4). With the derived bound
+//! (64 to 65,536) a store of fewer than half that many tables keeps every
+//! file open, as RocksDB does with `max_open_files = -1`.
+//!
+//! # The hot path
+//!
+//! A point read pins the super version (one `ArcSwap` load, as before),
+//! then per probed table reads the handle's pin (one load). An unpinned
+//! table is read through the handle's slot instead (one `ArcSwap` load, no
+//! lock, no shared reference count while a per-thread debt slot is free),
+//! setting its reference bit if clear. A block-cache hit never touches
+//! the file; a miss reads through the file slot's `ArcSwap` guard, with no
+//! reference count either. Only a table or a file not open takes the
+//! cache lock.
+//!
+//! # Deleting tables
+//!
+//! A compaction deletes its inputs only after the manifest edit that drops
+//! them is synced (unchanged), and, since this slice, only once no reader
+//! holds them: it waits for the inputs' handles to drop
+//! ([`TableCache::wait_unreferenced`]). A reader of an older version (a
+//! long scan, a get that pinned the version before the install) holds the
+//! handles through that version, so the files it may still have to reopen
+//! stay on disk until it is done; the descriptor bound can close their
+//! files meanwhile. A table is closed when its handle and the last read
+//! holding it are gone, and only then deleted. Readers never wait for a
+//! compaction, so the wait ends.
+//!
+//! This relies on no public API holding a version across calls: `get`,
+//! `multi_get`, `scan` and `scan_at` pin a super version for the call
+//! only, and a [`Snapshot`](crate::db::Snapshot) holds a sequence number,
+//! not a version. A caller-driven holder would block the compaction's
+//! deletion step, and so the next compaction, for as long as it lives.
+//!
+//! TODO(streaming iterator): a public iterator that lives across calls
+//! must hold its version without blocking compaction forever. It should
+//! register as a reader that `wait_unreferenced` can skip: for example,
+//! compaction leaves such a reader's inputs to a deferred-deletion list
+//! (deleted when the iterator drops them, after the manifest edit that
+//! dropped them is synced), instead of waiting for it.
+//!
+//! # Locks
+//!
+//! The cache lock is a leaf of the engine's lock order: it is taken under
+//! the writer mutex or the state lock (a dropped version drops handles),
+//! and no engine lock is taken under it. No I/O runs under it. Drops that
+//! may run under it (an evicted table, file or handle) never take it again:
+//! a thread-local mark says which cache's lock the thread holds
+//! ([`TableCache::wake`]).
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+
+use arc_swap::ArcSwapOption;
+
+use crate::budget::{self, Charge, Ledger};
+use crate::error::{Error, Result};
+use crate::fs::{Fs, ReadableFile};
+use crate::key::{Kind, Seq};
+use crate::manifest::TableMeta;
+use crate::table::{SharedCache, Table, table_path};
+
+/// Tables loaded while the metadata share's live bytes are at most
+/// `limit / PIN_FRACTION` are pinned (see "Pinned tables" in the module
+/// docs).
+const PIN_FRACTION: u64 = 4;
+
+/// The file bytes whose metadata a store's table cache keeps out of its
+/// pins (see "Pinned tables" in the module docs): L0 at its stop trigger;
+/// an L0 compaction's inputs from the next level, as many bytes again; its
+/// outputs, held until they are installed, as many as all its inputs; the
+/// sealed memtables' flushes and one more; and two tables a compaction
+/// builds. Each L0 table is taken as a memtable's bytes. An estimate, not
+/// a bound: a store past it sets `memory_usage().over`, as with pinned
+/// tables alone.
+pub(crate) fn pin_reserve(
+    memtable_bytes: usize,
+    max_imms: usize,
+    l0_stop_trigger: usize,
+    table_bytes: u64,
+) -> u64 {
+    let m = u64::try_from(memtable_bytes).unwrap_or(u64::MAX);
+    let tables = u64::try_from(l0_stop_trigger)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(4)
+        .saturating_add(u64::try_from(max_imms).unwrap_or(u64::MAX))
+        .saturating_add(1);
+    tables
+        .saturating_mul(m)
+        .saturating_add(table_bytes.saturating_mul(2))
+}
+
+/// Counters of a store's table cache, for tests and measurement
+/// ([`Db::table_cache_stats`](crate::Db::table_cache_stats)).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct TableCacheStats {
+    /// The effective `max_open_files`: `Options::max_open_files` if set,
+    /// else the value derived from `RLIMIT_NOFILE` at open.
+    pub max_open_files: u64,
+    /// Tables the cache holds open now.
+    pub open: u64,
+    /// Tables opened since the store opened: each miss that read a
+    /// table's footer, index and filter, counted once.
+    pub opened: u64,
+    /// Tables the cache closed to stay within a bound since the store
+    /// opened.
+    pub evicted: u64,
+    /// Tables pinned now, L0's included (see "Pinned tables" in the
+    /// module docs).
+    pub pinned: u64,
+}
+
+// ---------------------------------------------------------------------------
+// max_open_files
+
+/// The smallest `Options::max_open_files` a store accepts (ruling 8): one
+/// file for a read to go through, with room for the flush, the compaction
+/// and a second reader.
+pub(crate) const MIN_MAX_OPEN_FILES: usize = 4;
+
+/// The derived bound's floor and ceiling.
+const DERIVED_MIN: u64 = 64;
+const DERIVED_MAX: u64 = 65_536;
+
+/// `max_open_files` derived from a soft `RLIMIT_NOFILE` (`None`:
+/// unlimited): half of it, at least 64, at most 65,536.
+pub(crate) fn derive_max_open_files(soft: Option<u64>) -> u64 {
+    soft.map_or(DERIVED_MAX, |s| (s / 2).clamp(DERIVED_MIN, DERIVED_MAX))
+}
+
+/// The effective `max_open_files`: the option if set, else derived from
+/// the process's soft limit as it is at open. The limit is only read,
+/// never changed. If it cannot be read (no Unix), the floor, 64.
+pub(crate) fn max_open_files(option: Option<usize>) -> u64 {
+    match option {
+        Some(n) => u64::try_from(n).unwrap_or(u64::MAX),
+        None => match gluon_sys::nofile_limits() {
+            Ok(l) => derive_max_open_files(l.soft),
+            Err(_) => DERIVED_MIN,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lock mark
+
+thread_local! {
+    /// The address of the table cache whose lock this thread holds, or 0.
+    static HOLDING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Marks the thread as holding a cache's lock until dropped.
+struct Mark {
+    prev: usize,
+}
+
+impl Mark {
+    fn set(id: usize) -> Mark {
+        Mark {
+            prev: HOLDING.with(|h| h.replace(id)),
+        }
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        HOLDING.with(|h| h.set(self.prev));
+    }
+}
+
+/// The cache lock, held. The guard unlocks first, then the mark clears;
+/// nothing runs in between.
+struct Held<'a> {
+    rings: MutexGuard<'a, Rings>,
+    _mark: Mark,
+}
+
+/// The eviction orders, under the cache lock.
+#[derive(Debug, Default)]
+struct Rings {
+    /// Tables whose metadata may be evicted (loaded, not L0), in CLOCK
+    /// order. Entries whose handle is gone or not loaded are dropped when
+    /// the hand reaches them.
+    meta: VecDeque<Weak<TableHandle>>,
+    /// Ring length after the last sweep of dead entries.
+    meta_swept: usize,
+    /// Table files open, in CLOCK order.
+    files: VecDeque<Weak<FileSlot>>,
+    files_swept: usize,
+}
+
+/// Appends `w`, sweeping out dead entries once the ring has grown well
+/// past its last swept length, so a store with no eviction pressure does
+/// not keep an entry for every table it ever loaded.
+fn push_ring<T>(ring: &mut VecDeque<Weak<T>>, swept: &mut usize, w: Weak<T>) {
+    ring.push_back(w);
+    if ring.len() > 2 * *swept + 64 {
+        ring.retain(|w| w.strong_count() > 0);
+        *swept = ring.len();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The cache
+
+/// One store's table cache: its descriptor bound, its metadata evictions,
+/// and the files and loads in flight. See the module docs.
+pub(crate) struct TableCache {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    /// The store's block cache, which every loaded table reads through.
+    block_cache: Option<SharedCache>,
+    ledger: Arc<Ledger>,
+    max_open: u64,
+    /// Table files open, or reserved by an open in progress. Raised only
+    /// under the lock, after the check against `max_open`; lowered when a
+    /// file closes ([`FileToken`]).
+    files: AtomicU64,
+    opened: AtomicU64,
+    evicted: AtomicU64,
+    /// Tables pinned now.
+    pinned_tables: AtomicU64,
+    /// File bytes whose metadata pins leave room for ([`pin_reserve`]);
+    /// `u64::MAX` until set: the quarter rule alone.
+    pin_reserve: AtomicU64,
+
+    /// Bytes of tables evicted while held, still charged until their last
+    /// holder drops them (see [`TableCache::evict_meta`]).
+    pending: AtomicU64,
+    /// Table files pinned open (see "Pinned files" in the module docs);
+    /// changed under the lock, or when a pinned file closes.
+    pinned_files: AtomicU64,
+    /// Openers waiting for a file to go idle (see [`TableCache::read_done`]).
+    waiters: AtomicU64,
+    rings: Mutex<Rings>,
+    /// Signalled when a file closes, a load or open ends, a handle drops,
+    /// or a read ends while an opener waits.
+    cv: Condvar,
+}
+
+impl fmt::Debug for TableCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableCache")
+            .field("dir", &self.dir)
+            .field("max_open", &self.max_open)
+            .field("files", &self.files.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl TableCache {
+    pub(crate) fn new(
+        fs: Arc<dyn Fs>,
+        dir: PathBuf,
+        block_cache: Option<SharedCache>,
+        ledger: Arc<Ledger>,
+        max_open: u64,
+    ) -> Arc<TableCache> {
+        Arc::new(TableCache {
+            fs,
+            dir,
+            block_cache,
+            ledger,
+            max_open,
+            files: AtomicU64::new(0),
+            opened: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            pinned_files: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            pinned_tables: AtomicU64::new(0),
+            pin_reserve: AtomicU64::new(u64::MAX),
+            waiters: AtomicU64::new(0),
+            rings: Mutex::new(Rings::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Sets the file bytes whose metadata pins leave room for
+    /// ([`pin_reserve`]).
+    pub(crate) fn set_pin_reserve(&self, file_bytes: u64) {
+        self.pin_reserve.store(file_bytes, Ordering::Relaxed);
+    }
+
+    /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
+    /// "Pinned tables" in the module docs).
+    fn pins(&self, h: &TableHandle, t: &Table) -> bool {
+        if h.l0 {
+            return true;
+        }
+        let limit = self.ledger.limits.metadata;
+        let live = self.ledger.live().2;
+        if live <= limit / PIN_FRACTION {
+            return true;
+        }
+        // The reserve's metadata, at `t`'s metadata per file byte.
+        let meta = u128::try_from(t.metadata_bytes()).unwrap_or(u128::MAX);
+        let reserve = u128::from(self.pin_reserve.load(Ordering::Relaxed)).saturating_mul(meta)
+            / u128::from(h.meta.size.max(1));
+        u128::from(live).saturating_add(reserve) <= u128::from(limit)
+    }
+
+    pub(crate) fn ledger(&self) -> &Arc<Ledger> {
+        &self.ledger
+    }
+
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    pub(crate) fn block_cache(&self) -> Option<SharedCache> {
+        self.block_cache.clone()
+    }
+
+    pub(crate) fn stats(&self) -> TableCacheStats {
+        TableCacheStats {
+            max_open_files: self.max_open,
+            open: self.files.load(Ordering::Acquire),
+            opened: self.opened.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
+            pinned: self.pinned_tables.load(Ordering::Relaxed),
+        }
+    }
+
+    fn id(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn lock(&self) -> Held<'_> {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        Held {
+            rings,
+            _mark: Mark::set(self.id()),
+        }
+    }
+
+    fn wait<'a>(&'a self, h: Held<'a>) -> Held<'a> {
+        let Held { rings, _mark } = h;
+        let rings = self.cv.wait(rings).unwrap_or_else(PoisonError::into_inner);
+        Held { rings, _mark }
+    }
+
+    /// Wakes every waiter. A waiter checks its condition under the lock,
+    /// so the lock is taken first, unless this thread holds it (a drop
+    /// under the lock): then no waiter can be between its check and its
+    /// wait.
+    fn wake(&self) {
+        if HOLDING.with(Cell::get) != self.id() {
+            drop(self.rings.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        self.cv.notify_all();
+    }
+
+    /// A handle for table `meta.number`, not loaded.
+    pub(crate) fn handle(self: &Arc<Self>, meta: TableMeta, l0: bool) -> Arc<TableHandle> {
+        Arc::new(TableHandle {
+            meta,
+            l0,
+            pin: OnceLock::new(),
+            slot: ArcSwapOption::empty(),
+            cache: Some(Arc::clone(self)),
+            loading: AtomicBool::new(false),
+            in_ring: AtomicBool::new(false),
+        })
+    }
+
+    /// A handle for a table just written (a flush's in L0, a compaction's
+    /// below), loaded: what `Table::open` verified before slice 029 is
+    /// verified here, and the table is in the cache for its first reads.
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        meta: TableMeta,
+        l0: bool,
+    ) -> Result<Arc<TableHandle>> {
+        let h = self.handle(meta, l0);
+        h.table()?;
+        Ok(h)
+    }
+
+    /// Loads `h`'s table, or waits for the thread loading it. On success
+    /// the table is in the handle's slot.
+    fn load(self: &Arc<Self>, h: &Arc<TableHandle>) -> Result<Arc<Table>> {
+        let mut held = self.lock();
+        loop {
+            if let Some(t) = h.slot.load_full() {
+                return Ok(t);
+            }
+            if !h.loading.load(Ordering::Relaxed) {
+                h.loading.store(true, Ordering::Relaxed);
+                break;
+            }
+            held = self.wait(held);
+        }
+        drop(held);
+        let r = Table::load(self, h.meta.number);
+        let mut held = self.lock();
+        h.loading.store(false, Ordering::Relaxed);
+        let r = r.map(|t| {
+            let t = Arc::new(t);
+            h.slot.store(Some(Arc::clone(&t)));
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            // Pinned: L0's, and any that leaves the metadata share roomy
+            // (see "Pinned tables" in the module docs). The charge for `t`
+            // is already in `live`.
+            if self.pins(h, &t) {
+                // Set once: a handle loads once while pinned.
+                if h.pin.set(Arc::clone(&t)).is_ok() {
+                    self.pinned_tables.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if !h.in_ring.swap(true, Ordering::Relaxed) {
+                let Rings {
+                    meta, meta_swept, ..
+                } = &mut *held.rings;
+                push_ring(meta, meta_swept, Arc::downgrade(h));
+            }
+            t
+        });
+        drop(held);
+        self.cv.notify_all();
+        r
+    }
+
+    /// The open file of `slot`, opening it if it is closed: within
+    /// `max_open_files`, closing an idle file first or waiting for one to
+    /// be released if the bound is reached (see the module docs).
+    pub(crate) fn open_file(self: &Arc<Self>, slot: &Arc<FileSlot>) -> Result<Arc<OpenFile>> {
+        let mut held = self.lock();
+        let token = loop {
+            if let Some(f) = slot.file.load_full() {
+                return Ok(f);
+            }
+            if slot.opening.load(Ordering::Relaxed) {
+                held = self.wait(held);
+                continue;
+            }
+            if self.files.load(Ordering::Acquire) < self.max_open {
+                self.files.fetch_add(1, Ordering::AcqRel);
+                slot.opening.store(true, Ordering::Relaxed);
+                // From here the reservation is released by the token's
+                // drop, on every path.
+                break FileToken {
+                    cache: Arc::clone(self),
+                    pinned: false,
+                };
+            }
+            if self.evict_file(&mut held) {
+                continue;
+            }
+            // Every open file is in use. Announce the wait, then look once
+            // more: a read that ended before the announcement is seen
+            // here, one that ends after it wakes us (`read_done`).
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            if !self.evict_file(&mut held) {
+                held = self.wait(held);
+            }
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+        };
+        drop(held);
+        let r = self.fs.open(&table_path(&self.dir, slot.number));
+        let mut held = self.lock();
+        slot.opening.store(false, Ordering::Relaxed);
+        let mut token = token;
+        let r = match r {
+            Ok(file) => {
+                // Pinned while fewer than half the places are (see
+                // "Pinned files" in the module docs).
+                let pin = 2 * self.pinned_files.load(Ordering::Relaxed) + 2 <= self.max_open;
+                if pin {
+                    self.pinned_files.fetch_add(1, Ordering::Relaxed);
+                    token.pinned = true;
+                }
+                let f = Arc::new(OpenFile {
+                    file,
+                    used: AtomicBool::new(false),
+                    _token: token,
+                });
+                slot.file.store(Some(Arc::clone(&f)));
+                if pin {
+                    // Set once: a pinned file is never closed while its
+                    // slot lives, so the slot never opens again.
+                    let _ = slot.pin.set(Arc::clone(&f));
+                } else if !slot.in_ring.swap(true, Ordering::Relaxed) {
+                    let Rings {
+                        files, files_swept, ..
+                    } = &mut *held.rings;
+                    push_ring(files, files_swept, Arc::downgrade(slot));
+                }
+                Ok(f)
+            }
+            Err(e) => {
+                // Releases the reservation (and wakes) under the lock.
+                drop(token);
+                Err(Error::from(e))
+            }
+        };
+        drop(held);
+        self.cv.notify_all();
+        r
+    }
+
+    /// Called after a read through a table file ends (its guard or
+    /// reference dropped): wakes openers waiting for an idle file. The
+    /// fence pairs with the one in `open_file`: either the opener's second
+    /// look sees this read's reference gone, or this sees the opener.
+    pub(crate) fn read_done(&self) {
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) > 0 {
+            self.wake();
+        }
+    }
+
+    /// Closes the least recently used idle table file, if there is one.
+    /// Lock held. A file is idle if no read holds it: the slot's is its
+    /// only reference. A read through a guard ([`FileSlot::read`]) does
+    /// not show in the count; the swap that would close the file hands
+    /// that read its own reference, so the file is put back instead.
+    fn evict_file(&self, held: &mut Held<'_>) -> bool {
+        let n = held.rings.files.len();
+        for _ in 0..2 * n + 1 {
+            let Some(w) = held.rings.files.pop_front() else {
+                return false;
+            };
+            let Some(slot) = w.upgrade() else {
+                continue;
+            };
+            let Some(f) = slot.file.load_full().filter(|_| slot.pin.get().is_none()) else {
+                slot.in_ring.store(false, Ordering::Relaxed);
+                continue;
+            };
+            // `f` and the slot: 2. A third is a read in progress.
+            if f.used.swap(false, Ordering::Relaxed) || Arc::strong_count(&f) > 2 {
+                held.rings.files.push_back(w);
+                continue;
+            }
+            drop(f);
+            match slot.file.swap(None) {
+                Some(f) if Arc::strong_count(&f) == 1 => {
+                    slot.in_ring.store(false, Ordering::Relaxed);
+                    // Closes the file, then lowers `files`.
+                    drop(f);
+                    self.evicted.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                Some(f) => {
+                    // A read took it meanwhile: put it back.
+                    slot.file.store(Some(f));
+                    held.rings.files.push_back(w);
+                }
+                None => slot.in_ring.store(false, Ordering::Relaxed),
+            }
+        }
+        false
+    }
+
+    /// Drops the least recently used unpinned table's metadata (and so its
+    /// file) from its slot, if there is one. Lock held. Pinned tables are
+    /// never in the ring. A table a read or compaction holds by `Arc` is
+    /// evicted only if `allow_held` (review fix 1): its slot empties, and
+    /// its bytes, still live until the last holder drops it, are counted
+    /// as pending so `make_room` does not evict more in their place.
+    fn evict_meta(&self, held: &mut Held<'_>, allow_held: bool) -> bool {
+        let n = held.rings.meta.len();
+        for _ in 0..2 * n + 1 {
+            let Some(w) = held.rings.meta.pop_front() else {
+                return false;
+            };
+            let Some(h) = w.upgrade() else {
+                continue;
+            };
+            // A pinned table (reloaded while the share was roomy) leaves
+            // the ring: it is never evicted.
+            let Some(t) = h.slot.load_full().filter(|_| h.pin.get().is_none()) else {
+                h.in_ring.store(false, Ordering::Relaxed);
+                continue;
+            };
+            // `t` and the slot: 2. A third is a holder.
+            let in_use = Arc::strong_count(&t) > 2;
+            if t.take_used() || (in_use && !allow_held) {
+                held.rings.meta.push_back(w);
+                continue;
+            }
+            if in_use {
+                t.mark_pending();
+            }
+            drop(t);
+            h.in_ring.store(false, Ordering::Relaxed);
+            // Dropped here if nothing else holds it: its charge is
+            // released, and its file closed.
+            drop(h.slot.swap(None));
+            self.evicted.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Evicts tables until `extra` more metadata bytes fit the share, or
+    /// nothing more can be evicted. Lock held. Idle tables go first; a held
+    /// one only when no idle one is left, and its bytes (pending) count as
+    /// freed: they are, when its last holder drops it, with no further
+    /// call here (review fix 1).
+    fn make_room(&self, held: &mut Held<'_>, extra: u64) {
+        let limit = self.ledger.limits.metadata;
+        while self
+            .ledger
+            .live()
+            .2
+            .saturating_sub(self.pending.load(Ordering::SeqCst))
+            .saturating_add(extra)
+            > limit
+        {
+            if !self.evict_meta(held, false) && !self.evict_meta(held, true) {
+                return;
+            }
+        }
+    }
+
+    /// Waits until every handle of `handles` is gone: no version and no
+    /// read holds the table any more (see "Deleting tables" in the module
+    /// docs). The caller holds none of them. Ends only because no public
+    /// API holds a version across calls.
+    // TODO(streaming iterator): skip readers registered as long-lived and
+    // defer their inputs' deletion instead of waiting (module docs).
+    pub(crate) fn wait_unreferenced(&self, handles: &[Weak<TableHandle>]) {
+        let mut held = self.lock();
+        while handles.iter().any(|w| w.strong_count() > 0) {
+            held = self.wait(held);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Charges
+
+/// A metadata charge whose growth goes through the cache (see the module
+/// docs): before it grows, the cache evicts until the growth fits the
+/// share. Without a cache it is a plain charge.
+#[derive(Debug)]
+pub(crate) struct MetaCharge {
+    charge: Charge,
+    bytes: u64,
+    room: Option<Arc<TableCache>>,
+    /// The bytes counted in `TableCache::pending` for this charge (see
+    /// `TableCache::evict_meta`); 0 if none.
+    pending: AtomicU64,
+}
+
+impl Drop for MetaCharge {
+    fn drop(&mut self) {
+        // The pending count goes first, then the charge (with the field's
+        // own drop): `make_room`, which reads `live` and then `pending`,
+        // may see the bytes as still live but never as freed twice, so it
+        // can evict too much for a moment, never too little.
+        let p = self.pending.load(Ordering::Relaxed);
+        if p > 0
+            && let Some(cache) = &self.room
+        {
+            cache.pending.fetch_sub(p, Ordering::SeqCst);
+        }
+    }
+}
+
+impl MetaCharge {
+    pub(crate) fn new(ledger: &Arc<Ledger>, room: Option<&Arc<TableCache>>) -> MetaCharge {
+        MetaCharge {
+            charge: Charge::new(ledger, budget::Kind::Metadata, 0),
+            bytes: 0,
+            room: room.cloned(),
+            pending: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts the charge as pending: its table was evicted while held
+    /// (see `TableCache::evict_meta`). Once; lock held.
+    pub(crate) fn mark_pending(&self) {
+        if self.bytes > 0
+            && let Some(cache) = &self.room
+            && self
+                .pending
+                .compare_exchange(0, self.bytes, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            cache.pending.fetch_add(self.bytes, Ordering::SeqCst);
+        }
+    }
+
+    /// A charge to `cache`'s ledger that makes room in it.
+    pub(crate) fn in_cache(cache: &Arc<TableCache>) -> MetaCharge {
+        MetaCharge::new(&cache.ledger, Some(cache))
+    }
+
+    /// Makes the charge `bytes`.
+    pub(crate) fn set(&mut self, bytes: u64) {
+        match &self.room {
+            Some(cache) if bytes > self.bytes => {
+                let mut held = cache.lock();
+                cache.make_room(&mut held, bytes - self.bytes);
+                self.charge.set(bytes);
+            }
+            _ => self.charge.set(bytes),
+        }
+        self.bytes = bytes;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+/// A table's file slot: the file while it is open. Owned by its table;
+/// the cache's ring holds it weakly.
+#[derive(Debug)]
+pub(crate) struct FileSlot {
+    number: u64,
+    /// The file, pinned open: set once, closed only when the slot drops
+    /// (its table was evicted or removed). Read with one load.
+    pin: OnceLock<Arc<OpenFile>>,
+    /// The file while it is open (a pinned one included).
+    file: ArcSwapOption<OpenFile>,
+    /// An open is in progress (cache lock).
+    opening: AtomicBool,
+    /// In the cache's file ring (cache lock).
+    in_ring: AtomicBool,
+}
+
+impl FileSlot {
+    pub(crate) fn new(number: u64) -> Arc<FileSlot> {
+        Arc::new(FileSlot {
+            number,
+            pin: OnceLock::new(),
+            file: ArcSwapOption::empty(),
+            opening: AtomicBool::new(false),
+            in_ring: AtomicBool::new(false),
+        })
+    }
+
+    /// Runs `read` on the open file, opening it through `cache` if it is
+    /// closed. The hot path (slice 029 fix round): the open file is pinned
+    /// by an `ArcSwap` guard for the read, with no shared reference count;
+    /// an eviction meanwhile cannot close it (see
+    /// [`TableCache::evict_file`]). Waiting openers are woken after.
+    #[inline]
+    pub(crate) fn read<R>(
+        self: &Arc<Self>,
+        cache: &Arc<TableCache>,
+        read: impl FnOnce(&dyn ReadableFile) -> io::Result<R>,
+    ) -> Result<R> {
+        // A pinned file is never evicted: no guard, and no opener can be
+        // waiting for it to go idle.
+        if let Some(f) = self.pin.get() {
+            return read(f.file()).map_err(Error::from);
+        }
+        self.read_unpinned(cache, read)
+    }
+
+    /// [`FileSlot::read`] for a file that is not pinned.
+    fn read_unpinned<R>(
+        self: &Arc<Self>,
+        cache: &Arc<TableCache>,
+        read: impl FnOnce(&dyn ReadableFile) -> io::Result<R>,
+    ) -> Result<R> {
+        let g = self.file.load();
+        let r = if let Some(f) = g.as_ref() {
+            f.touch();
+            let r = read(f.file());
+            drop(g);
+            r
+        } else {
+            drop(g);
+            let f = cache.open_file(self)?;
+            let r = read(f.file());
+            drop(f);
+            r
+        };
+        cache.read_done();
+        r.map_err(Error::from)
+    }
+}
+
+/// An open table file. The file is closed when the last reference drops,
+/// and only then does its place in `max_open_files` free up.
+#[derive(Debug)]
+pub(crate) struct OpenFile {
+    /// Declared first: dropped before the token.
+    file: Arc<dyn ReadableFile>,
+    used: AtomicBool,
+    _token: FileToken,
+}
+
+impl OpenFile {
+    pub(crate) fn file(&self) -> &(dyn ReadableFile + 'static) {
+        &*self.file
+    }
+
+    fn touch(&self) {
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One place in `max_open_files`, released on drop.
+#[derive(Debug)]
+struct FileToken {
+    cache: Arc<TableCache>,
+    /// The file is pinned: counted in `TableCache::pinned_files`.
+    pinned: bool,
+}
+
+impl Drop for FileToken {
+    fn drop(&mut self) {
+        if self.pinned {
+            self.cache.pinned_files.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.cache.files.fetch_sub(1, Ordering::AcqRel);
+        self.cache.wake();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handles
+
+/// A table of a version: what the manifest records, and the slot its
+/// contents load into (see the module docs).
+pub(crate) struct TableHandle {
+    pub meta: TableMeta,
+    /// An L0 table: pinned when it loads.
+    l0: bool,
+    /// The table, pinned: set once, never evicted while the handle lives
+    /// (L0's, and tables loaded while the metadata share was roomy). The
+    /// hot path reads it with one load.
+    pin: OnceLock<Arc<Table>>,
+    /// The table while it is loaded (pinned ones included).
+    slot: ArcSwapOption<Table>,
+    /// `None` for a handle made around a table opened outside a store
+    /// (tests), which stays loaded.
+    cache: Option<Arc<TableCache>>,
+    /// A load is in progress (cache lock).
+    loading: AtomicBool,
+    /// In the cache's metadata ring (cache lock).
+    in_ring: AtomicBool,
+}
+
+impl fmt::Debug for TableHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableHandle")
+            .field("meta", &self.meta)
+            .field("l0", &self.l0)
+            .field("pinned", &self.pin.get().is_some())
+            .field("loaded", &self.slot.load().is_some())
+            .finish()
+    }
+}
+
+impl Drop for TableHandle {
+    fn drop(&mut self) {
+        // `TableCache::wait_unreferenced` waits for this.
+        if let Some(c) = &self.cache {
+            if self.pin.get().is_some() {
+                c.pinned_tables.fetch_sub(1, Ordering::Relaxed);
+            }
+            c.wake();
+        }
+    }
+}
+
+impl TableHandle {
+    /// A handle around `table`, opened outside any table cache; it is
+    /// never evicted. For tests and test hooks.
+    pub(crate) fn fixed(meta: TableMeta, table: Arc<Table>) -> Arc<TableHandle> {
+        Arc::new(TableHandle {
+            meta,
+            l0: false,
+            pin: OnceLock::from(Arc::clone(&table)),
+            slot: ArcSwapOption::new(Some(table)),
+            cache: None,
+            loading: AtomicBool::new(false),
+            in_ring: AtomicBool::new(false),
+        })
+    }
+
+    /// The table, loaded if it is not: for a read that holds it for a
+    /// while (an iterator), or a check.
+    pub(crate) fn table(self: &Arc<Self>) -> Result<Arc<Table>> {
+        if let Some(t) = self.pin.get() {
+            return Ok(Arc::clone(t));
+        }
+        if let Some(t) = self.slot.load_full() {
+            t.touch();
+            return Ok(t);
+        }
+        match &self.cache {
+            Some(c) => c.load(self),
+            None => Err(Error::corruption(format!(
+                "table {} has no contents and no cache",
+                self.meta.number
+            ))),
+        }
+    }
+
+    /// Runs `f` on the table, loaded if it is not. The hot path: a pinned
+    /// table is one load of the pin (no reference count, no reference
+    /// bit); an unpinned loaded table is held by an `ArcSwap` guard, with
+    /// no lock and no shared count while a per-thread slot is free.
+    #[inline]
+    pub(crate) fn with<R>(self: &Arc<Self>, f: impl FnOnce(&Table) -> Result<R>) -> Result<R> {
+        if let Some(t) = self.pin.get() {
+            return f(t);
+        }
+        self.with_unpinned(f)
+    }
+
+    /// [`TableHandle::with`] for a table that is not pinned.
+    fn with_unpinned<R>(self: &Arc<Self>, f: impl FnOnce(&Table) -> Result<R>) -> Result<R> {
+        let g = self.slot.load();
+        if let Some(t) = g.as_ref() {
+            t.touch();
+            return f(t);
+        }
+        drop(g);
+        let t = self.table()?;
+        f(&t)
+    }
+
+    /// `Table::get_hashed` through [`TableHandle::with`].
+    #[inline]
+    pub(crate) fn get_hashed(
+        self: &Arc<Self>,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+    ) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
+        match self.pin.get() {
+            Some(t) => t.get_hashed(key, hash, snapshot),
+            None => self.get_hashed_unpinned(key, hash, snapshot),
+        }
+    }
+
+    /// [`TableHandle::get_hashed`] for a table that is not pinned: kept
+    /// out of line, off the pinned path.
+    #[inline(never)]
+    fn get_hashed_unpinned(
+        self: &Arc<Self>,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+    ) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
+        self.with_unpinned(|t| t.get_hashed(key, hash, snapshot))
+    }
+}

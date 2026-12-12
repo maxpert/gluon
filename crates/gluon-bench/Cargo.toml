@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 gluon-storage = { path = "../gluon-storage" }
+# `raise_nofile_limit` at startup (slice 029).
+gluon-sys = { path = "../gluon-sys" }
 # getrusage, and proc_pid_rusage on macOS (slice 007 requirement 3).
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

@@ -214,16 +214,20 @@ pub(crate) struct LevelIter {
 }
 
 impl LevelIter {
-    /// Points the iterator at table `i`, before its first entry.
-    fn open(&mut self, i: usize) -> Option<&mut TableIter> {
-        let t = self.tables.get(i)?;
+    /// Points the iterator at table `i`, before its first entry, loading
+    /// the table through the table cache if it is not (slice 029).
+    fn open(&mut self, i: usize) -> Result<Option<&mut TableIter>> {
+        let Some(t) = self.tables.get(i) else {
+            return Ok(None);
+        };
+        let table = t.table()?;
         match &mut self.it {
-            Some(it) => it.reset(&t.table),
-            None => self.it = Some(t.table.iter_with(self.fill)),
+            Some(it) => it.reset(&table),
+            None => self.it = Some(table.iter_with(self.fill)),
         }
         self.next = i + 1;
         self.live = true;
-        self.it.as_mut()
+        Ok(self.it.as_mut())
     }
 
     fn seek(&mut self, key: &[u8]) -> Result<()> {
@@ -234,7 +238,7 @@ impl LevelIter {
             .partition_point(|t| t.meta.largest.as_slice() < key);
         self.live = false;
         self.next = i;
-        if let Some(it) = self.open(i) {
+        if let Some(it) = self.open(i)? {
             it.seek(key)?;
         }
         Ok(())
@@ -250,7 +254,7 @@ impl LevelIter {
                 }
                 self.live = false;
             }
-            if self.open(self.next).is_none() {
+            if self.open(self.next)?.is_none() {
                 return Ok(false);
             }
         }
@@ -683,7 +687,7 @@ pub fn scan_sources(
                             max_seq: m.max_seq,
                             entries: m.entries,
                         };
-                        Arc::new(TableHandle { meta, table })
+                        TableHandle::fixed(meta, table)
                     })
                     .collect(),
                 true,
@@ -836,7 +840,7 @@ mod tests {
                     entries: m.entries,
                 };
                 let table = Table::open(&fs, &path, number).unwrap();
-                Arc::new(TableHandle { meta, table })
+                TableHandle::fixed(meta, table)
             })
             .collect();
 
