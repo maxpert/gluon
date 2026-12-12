@@ -49,6 +49,7 @@
 //!   leaves part of it in the image. On Linux a process killed during a
 //!   large `write(2)` can leave a short prefix of it in the page cache: a
 //!   torn record that recovery must treat as the end of the log.
+//!   [`SimFs::set_partial_process_writes`] (slice 030) models it on demand.
 //! - **After a failed sync the bytes stay readable in a `Process` image.**
 //!   The lost writes keep their bytes in `data` until a power loss zeroes
 //!   them. On Linux, after `EIO` the kernel may mark those pages clean and
@@ -61,8 +62,54 @@
 //! after its hand-over: the call fails, and its bytes are an unsynced write.
 //! [`SimFs::crash`] then returns the image a reboot would see, as a new file
 //! system.
+//!
+//! # Opt-in faults and harsher outcomes (slice 030)
+//!
+//! Every item below is off by default, and while off it changes nothing: no
+//! operation count, no draw from any [`SimRng`], no byte of any image. The
+//! three model knobs (zero extension, partial process writes, counted
+//! directory creation) carry over to crash images and [`SimFs::fork`]s;
+//! armed faults, short writes, a scheduled cut and `set_fail_syncs` do not.
+//!
+//! - **Targeted errors with continued operation**
+//!   ([`SimFs::fail_next`], gap G2 and G10). The next `count` operations of
+//!   one kind ([`SimOp`]) on a path the predicate accepts fail with the given
+//!   [`io::ErrorKind`]; everything else keeps working. A mutating operation
+//!   is counted (and a scheduled cut strikes) before the fault is checked.
+//!   What a failed operation leaves behind:
+//!   - `Append`: nothing is appended. With short writes on
+//!     ([`SimFs::set_short_writes`]), the bytes still in the process plus a
+//!     random strict prefix of the new data are handed to the OS as one
+//!     pending write (a `write(2)` that stopped short), and the process
+//!     buffer is emptied.
+//!   - `Flush`: the bytes in the process are dropped (as `StdFs`'s writer
+//!     drops its buffer on error, so no retry writes them twice); with short
+//!     writes, a random strict prefix of them is handed over first.
+//!   - `Sync` (a writer's) and `SyncFile`: the hand-over succeeds, then the
+//!     sync fails as `set_fail_syncs` makes it fail: the file's pending
+//!     writes are lost for good (fsyncgate).
+//!   - `SyncDir`: the directory's pending operations are dropped: still
+//!     visible until a crash, never made durable by a later `sync_dir`.
+//!   - `Create`, `CreateDir`, `Rename`, `Remove`: nothing changes.
+//!   - `Read`, `List`, `Open`: the call fails; nothing is counted.
+//! - **Zero extension on power loss** ([`SimFs::set_zero_extend`], G5). A
+//!   file with pending writes may come back as long as the end of one of
+//!   them, with zeros wherever no data survived: the size reached the disk,
+//!   the data did not.
+//! - **Partial process writes** ([`SimFs::set_partial_process_writes`],
+//!   G6). The hand-over a power cut struck (a `flush`, or the first half of
+//!   a `sync`) was a `write(2)` in flight; a [`CrashKind::Process`] image
+//!   keeps only a random prefix of it, as Linux may after `kill -9`.
+//! - **Rot** ([`SimFs::rot`], G8). Flips one bit inside the synced range of
+//!   a file, as a bad sector or a misdirected write would. Durable bytes are
+//!   changed in place, so every later image has the flip.
+//! - **Counted directory creation** ([`SimFs::set_count_create_dir`], G9).
+//!   Each directory [`Fs::create_dir_all`] creates is a mutating operation,
+//!   so a cut can land between two of them, or between one and the sync of
+//!   its parent.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -105,6 +152,76 @@ pub enum CrashKind {
     Process,
     /// The machine lost power; unsynced state is lost or torn at random.
     PowerLoss,
+}
+
+/// An operation kind that [`SimFs::fail_next`] can fail (slice 030).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimOp {
+    /// [`WritableFile::append`].
+    Append,
+    /// [`WritableFile::flush`] with bytes to hand over.
+    Flush,
+    /// [`WritableFile::sync`].
+    Sync,
+    /// [`Fs::sync_file`].
+    SyncFile,
+    /// [`Fs::sync_dir`]; the predicate sees the directory.
+    SyncDir,
+    /// [`Fs::create`].
+    Create,
+    /// [`Fs::create_dir_all`] (any call, whether or not it creates); the
+    /// predicate sees the path it was given.
+    CreateDir,
+    /// [`Fs::rename`]; the predicate sees both paths, and either matches.
+    Rename,
+    /// [`Fs::remove`].
+    Remove,
+    /// [`ReadableFile::read_exact_at`] (and so the default `read_block`).
+    Read,
+    /// [`Fs::list`]; the predicate sees the directory.
+    List,
+    /// [`Fs::open`].
+    Open,
+}
+
+/// What [`SimFs::rot`] changed: bit `mask` of the byte at `offset` of
+/// `path` was flipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rot {
+    /// The file.
+    pub path: PathBuf,
+    /// The byte's offset, inside the file's synced range.
+    pub offset: u64,
+    /// The flipped bit (one bit set).
+    pub mask: u8,
+}
+
+type PathPred = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// One armed fault of [`SimFs::fail_next`].
+struct Fault {
+    op: SimOp,
+    pred: PathPred,
+    kind: io::ErrorKind,
+    left: u64,
+}
+
+impl fmt::Debug for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fault")
+            .field("op", &self.op)
+            .field("kind", &self.kind)
+            .field("left", &self.left)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The model knobs of slice 030 that carry over to crash images.
+#[derive(Debug, Default, Clone, Copy)]
+struct Knobs {
+    zero_extend: bool,
+    partial_process_writes: bool,
+    count_create_dir: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -158,6 +275,17 @@ struct State {
     /// Paths locked by [`Fs::lock`] and not yet released. A crash image
     /// starts with none: a dead process holds no lock.
     locks: BTreeSet<PathBuf>,
+    /// Slice 030: faults armed by [`SimFs::fail_next`], checked in order.
+    faults: Vec<Fault>,
+    /// Slice 030: operations failed by an armed fault so far.
+    faults_fired: u64,
+    /// Slice 030: draws the length of a short write; `None` = off.
+    short_writes: Option<SimRng>,
+    /// Slice 030: the model knobs, carried over to crash images.
+    knobs: Knobs,
+    /// Slice 030: the hand-over a power cut struck (node, offset, length):
+    /// the `write(2)` in flight when the machine stopped.
+    in_flight: Option<(NodeRef, u64, u64)>,
 }
 
 /// In-memory [`Fs`] with crash simulation. Cloning shares the same state.
@@ -200,6 +328,11 @@ impl SimFs {
                 mutating_ops: 0,
                 nonces: 0,
                 locks: BTreeSet::new(),
+                faults: Vec::new(),
+                faults_fired: 0,
+                short_writes: None,
+                knobs: Knobs::default(),
+                in_flight: None,
             })),
         }
     }
@@ -239,11 +372,138 @@ impl SimFs {
         let mut st = lock(&self.state);
         st.powered_off = true;
         let image = match kind {
-            CrashKind::Process => process_image(&st),
+            CrashKind::Process => process_image(&st, Some(rng)),
             CrashKind::PowerLoss => power_loss_image(&st, rng),
         };
         SimFs {
             state: Arc::new(Mutex::new(image)),
+        }
+    }
+
+    /// Slice 030: a copy of the file system as it is now, as a new file
+    /// system, leaving `self` running: the image a process crash would leave
+    /// at this instant, with no write in flight. Model knobs carry over;
+    /// faults, locks and a scheduled cut do not. For dry runs, such as
+    /// measuring how many mutating operations an open takes.
+    pub fn fork(&self) -> SimFs {
+        let st = lock(&self.state);
+        SimFs {
+            state: Arc::new(Mutex::new(process_image(&st, None))),
+        }
+    }
+
+    /// Slice 030 (G2, G10): fails the next `count` operations of kind `op`
+    /// on a path `path` accepts with `kind`, and lets every other operation
+    /// through. See the module docs for what each failed operation leaves
+    /// behind. Faults armed earlier are checked first; each operation fires
+    /// at most one fault.
+    pub fn fail_next(
+        &self,
+        op: SimOp,
+        path: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        kind: io::ErrorKind,
+        count: u64,
+    ) {
+        if count == 0 {
+            return;
+        }
+        lock(&self.state).faults.push(Fault {
+            op,
+            pred: Arc::new(path),
+            kind,
+            left: count,
+        });
+    }
+
+    /// Disarms every fault [`SimFs::fail_next`] armed.
+    pub fn clear_faults(&self) {
+        lock(&self.state).faults.clear();
+    }
+
+    /// How many operations an armed fault has failed so far.
+    pub fn faults_fired(&self) -> u64 {
+        lock(&self.state).faults_fired
+    }
+
+    /// Slice 030 (G2): with `Some(seed)`, a failed `Append` or `Flush` hands
+    /// a random strict prefix of its bytes to the OS (a short `write(2)`),
+    /// lengths drawn from `SimRng::new(seed)`. `None`, the default, hands
+    /// nothing over.
+    pub fn set_short_writes(&self, seed: Option<u64>) {
+        lock(&self.state).short_writes = seed.map(SimRng::new);
+    }
+
+    /// Slice 030 (G5): whether a power loss may extend a file to the end of
+    /// one of its pending writes, filled with zeros where no data survived.
+    pub fn set_zero_extend(&self, on: bool) {
+        lock(&self.state).knobs.zero_extend = on;
+    }
+
+    /// Slice 030 (G6): whether a [`CrashKind::Process`] image keeps only a
+    /// random prefix of the hand-over a power cut struck.
+    pub fn set_partial_process_writes(&self, on: bool) {
+        lock(&self.state).knobs.partial_process_writes = on;
+    }
+
+    /// Slice 030 (G9): whether each directory [`Fs::create_dir_all`] creates
+    /// counts as a mutating operation (and can be cut).
+    pub fn set_count_create_dir(&self, on: bool) {
+        lock(&self.state).knobs.count_create_dir = on;
+    }
+
+    /// Slice 030 (G8): flips one random bit of one random byte inside the
+    /// synced range of a random file that `path` accepts, and returns what
+    /// it flipped; `None` if no such file has a synced byte. Rot is not an
+    /// operation: it is not counted and works with the power off.
+    pub fn rot(&self, rng: &mut SimRng, path: impl Fn(&Path) -> bool) -> Option<Rot> {
+        let st = lock(&self.state);
+        let files: Vec<(&PathBuf, &NodeRef)> = st
+            .names
+            .iter()
+            .filter(|(p, n)| path(p) && lock(n).durable_len > 0)
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        let (p, node) = files[rng.below(files.len() as u64) as usize];
+        let mut n = lock(node);
+        let offset = rng.below(n.durable_len as u64);
+        let mask = 1u8 << rng.below(8);
+        n.data[offset as usize] ^= mask;
+        Some(Rot {
+            path: p.clone(),
+            offset,
+            mask,
+        })
+    }
+
+    /// The first armed fault for `op` whose predicate accepts one of
+    /// `paths`, consumed: its error.
+    fn take_fault(st: &mut State, op: SimOp, paths: &[&Path]) -> Option<io::Error> {
+        let i = st
+            .faults
+            .iter()
+            .position(|f| f.op == op && f.left > 0 && paths.iter().any(|p| (f.pred)(p)))?;
+        let f = &mut st.faults[i];
+        f.left -= 1;
+        let kind = f.kind;
+        if f.left == 0 {
+            st.faults.remove(i);
+        }
+        st.faults_fired += 1;
+        let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        Some(io::Error::new(
+            kind,
+            format!("simulated {op:?} failure: {}", shown.join(" -> ")),
+        ))
+    }
+
+    /// The length of a short write of `len` bytes: below `len`, or 0 with
+    /// short writes off.
+    fn short_len(st: &mut State, len: usize) -> usize {
+        match st.short_writes.as_mut() {
+            Some(r) if len > 0 => r.below(len as u64) as usize,
+            _ => 0,
         }
     }
 
@@ -279,11 +539,25 @@ impl SimFs {
         (true, Self::tick(st))
     }
 
-    fn check_power(&self) -> io::Result<()> {
-        if lock(&self.state).powered_off {
-            Err(power_lost())
-        } else {
-            Ok(())
+    /// For an operation that is not counted: fails with the power off, or
+    /// with an armed fault (slice 030).
+    fn check_op(&self, op: SimOp, paths: &[&Path]) -> io::Result<()> {
+        let mut st = lock(&self.state);
+        if st.powered_off {
+            return Err(power_lost());
+        }
+        match SimFs::take_fault(&mut st, op, paths) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// [`SimFs::tick`], then an armed fault (slice 030).
+    fn tick_op(st: &mut State, op: SimOp, paths: &[&Path]) -> io::Result<()> {
+        SimFs::tick(st)?;
+        match SimFs::take_fault(st, op, paths) {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -323,6 +597,7 @@ fn image_state(
     dirs: BTreeSet<PathBuf>,
     durable_dirs: BTreeSet<PathBuf>,
     dir_log: BTreeMap<PathBuf, Vec<DirOp>>,
+    knobs: Knobs,
 ) -> State {
     State {
         names,
@@ -336,18 +611,56 @@ fn image_state(
         mutating_ops: 0,
         nonces: 0,
         locks: BTreeSet::new(),
+        faults: Vec::new(),
+        faults_fired: 0,
+        short_writes: None,
+        knobs,
+        in_flight: None,
+    }
+}
+
+/// Keeps a random prefix of the write `(off, len)` of `n`, the last one
+/// handed over (slice 030, G6).
+fn cut_in_flight(n: &mut Node, off: u64, len: u64, rng: &mut SimRng) {
+    let keep = rng.below(len + 1);
+    let end = (off + keep) as usize;
+    if n.data.len() as u64 != off + len || end < n.durable_len {
+        // Not the file's last write, or already synced: nothing in flight.
+        return;
+    }
+    n.data.truncate(end);
+    if let Some(i) = n.pending.iter().position(|&w| w == (off, len)) {
+        if keep == 0 {
+            n.pending.remove(i);
+        } else {
+            n.pending[i] = (off, keep);
+        }
     }
 }
 
 /// After a process crash: everything stays visible, and everything pending
 /// (appends, lost ranges, directory operations) stays pending. Nodes are
 /// copied so that the image is independent of the crashed file system.
-fn process_image(st: &State) -> State {
+///
+/// With partial process writes on (slice 030) and an `rng`, the write a
+/// power cut struck keeps only a random prefix.
+fn process_image(st: &State, rng: Option<&mut SimRng>) -> State {
+    let mut in_flight = None;
+    if st.knobs.partial_process_writes
+        && let (Some((node, off, len)), Some(rng)) = (&st.in_flight, rng)
+    {
+        let mut n = lock(node).clone();
+        cut_in_flight(&mut n, *off, *len, rng);
+        in_flight = Some((Arc::as_ptr(node), n));
+    }
     let mut copies: BTreeMap<*const Mutex<Node>, NodeRef> = BTreeMap::new();
     let mut copy = |n: &NodeRef| -> NodeRef {
         copies
             .entry(Arc::as_ptr(n))
-            .or_insert_with(|| Arc::new(Mutex::new(lock(n).clone())))
+            .or_insert_with(|| match &in_flight {
+                Some((p, cut)) if *p == Arc::as_ptr(n) => Arc::new(Mutex::new(cut.clone())),
+                _ => Arc::new(Mutex::new(lock(n).clone())),
+            })
             .clone()
     };
     let mut map_names = |m: &BTreeMap<PathBuf, NodeRef>| -> BTreeMap<PathBuf, NodeRef> {
@@ -377,6 +690,7 @@ fn process_image(st: &State) -> State {
         st.dirs.clone(),
         st.durable_dirs.clone(),
         dir_log,
+        st.knobs,
     )
 }
 
@@ -407,7 +721,7 @@ fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
         let image = images
             .entry(Arc::as_ptr(&node))
             .or_insert_with(|| {
-                let data = power_loss_data(&lock(&node), rng);
+                let data = power_loss_data(&lock(&node), rng, st.knobs.zero_extend);
                 let durable_len = data.len();
                 Arc::new(Mutex::new(Node {
                     data,
@@ -424,10 +738,14 @@ fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
         kept_dirs.clone(),
         kept_dirs,
         BTreeMap::new(),
+        st.knobs,
     )
 }
 
-fn power_loss_data(n: &Node, rng: &mut SimRng) -> Vec<u8> {
+/// The bytes of `n` after a power loss. With `zero_extend` (slice 030, G5)
+/// the size may also reach the end of one pending or lost write, the bytes
+/// that did not survive reading as zeros.
+fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Vec<u8> {
     let mut out = n.data[..n.durable_len].to_vec();
     for &(off, len) in &n.pending {
         match rng.below(3) {
@@ -443,6 +761,18 @@ fn power_loss_data(n: &Node, rng: &mut SimRng) -> Vec<u8> {
                         write_at(&mut out, &n.data, lo, hi);
                     }
                     s += SECTOR;
+                }
+            }
+        }
+    }
+    if zero_extend {
+        let writes: Vec<(u64, u64)> = n.pending.iter().chain(&n.lost).copied().collect();
+        if !writes.is_empty() {
+            let i = rng.below(writes.len() as u64 + 1) as usize;
+            if let Some(&(off, len)) = writes.get(i) {
+                let end = (off + len) as usize;
+                if out.len() < end {
+                    out.resize(end, 0);
                 }
             }
         }
@@ -471,26 +801,66 @@ struct SimWritable {
     fs: SimFs,
     node: NodeRef,
     buf: Vec<u8>,
+    /// The name it was created under (for [`SimFs::fail_next`]).
+    path: PathBuf,
 }
 
 /// Hands `buf` to the OS as one pending write of `node`. The caller holds
 /// the state lock and has ticked, so that the tick and the hand-over are one
 /// step.
-fn hand_over(node: &NodeRef, buf: &mut Vec<u8>) {
+fn hand_over(node: &NodeRef, buf: &mut Vec<u8>) -> Option<(u64, u64)> {
     if buf.is_empty() {
-        return;
+        return None;
     }
     let mut n = lock(node);
     let off = n.data.len() as u64;
+    let len = buf.len() as u64;
     n.data.extend_from_slice(buf);
-    n.pending.push((off, buf.len() as u64));
+    n.pending.push((off, len));
     buf.clear();
+    Some((off, len))
+}
+
+impl SimWritable {
+    /// The hand-over of a `flush` or `sync`, with its tick; a cut that
+    /// strikes it leaves it in flight (slice 030, G6).
+    fn hand_over_ticked(&mut self, st: &mut State) -> io::Result<()> {
+        let (handed, r) = SimFs::tick_hand_over(st);
+        if handed {
+            let w = hand_over(&self.node, &mut self.buf);
+            if r.is_err() {
+                st.in_flight = w.map(|(off, len)| (Arc::clone(&self.node), off, len));
+            }
+        }
+        r
+    }
+
+    /// A failed write of `self.buf`: a short prefix (or nothing) is handed
+    /// over, the rest dropped.
+    fn fail_write(&mut self, st: &mut State, e: io::Error) -> io::Result<()> {
+        let keep = SimFs::short_len(st, self.buf.len());
+        self.buf.truncate(keep);
+        hand_over(&self.node, &mut self.buf);
+        self.buf.clear();
+        Err(e)
+    }
 }
 
 impl WritableFile for SimWritable {
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
         let mut st = lock(&self.fs.state);
         SimFs::tick(&mut st)?;
+        let path = self.path.clone();
+        if let Some(e) = SimFs::take_fault(&mut st, SimOp::Append, &[&path]) {
+            if st.short_writes.is_none() {
+                return Err(e);
+            }
+            self.buf.extend_from_slice(data);
+            let keep = SimFs::short_len(&mut st, self.buf.len());
+            self.buf.truncate(keep);
+            hand_over(&self.node, &mut self.buf);
+            return Err(e);
+        }
         self.buf.extend_from_slice(data);
         Ok(())
     }
@@ -499,21 +869,27 @@ impl WritableFile for SimWritable {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let mut st = lock(&self.fs.state);
-        let (handed, r) = SimFs::tick_hand_over(&mut st);
-        if handed {
-            hand_over(&self.node, &mut self.buf);
+        let fs = self.fs.clone();
+        let mut st = lock(&fs.state);
+        if !st.powered_off && st.ops_left != Some(0) {
+            let path = self.path.clone();
+            if let Some(e) = SimFs::take_fault(&mut st, SimOp::Flush, &[&path]) {
+                SimFs::tick(&mut st)?;
+                return self.fail_write(&mut st, e);
+            }
         }
-        r
+        self.hand_over_ticked(&mut st)
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        let mut st = lock(&self.fs.state);
-        let (handed, r) = SimFs::tick_hand_over(&mut st);
-        if handed {
-            hand_over(&self.node, &mut self.buf);
+        let fs = self.fs.clone();
+        let mut st = lock(&fs.state);
+        self.hand_over_ticked(&mut st)?;
+        let path = self.path.clone();
+        if let Some(e) = SimFs::take_fault(&mut st, SimOp::Sync, &[&path]) {
+            let _ = lock(&self.node).sync(true);
+            return Err(e);
         }
-        r?;
         lock(&self.node).sync(st.fail_syncs)
     }
 
@@ -534,11 +910,13 @@ impl Drop for SimWritable {
 struct SimReadable {
     fs: SimFs,
     node: NodeRef,
+    /// The name it was opened under (for [`SimFs::fail_next`]).
+    path: PathBuf,
 }
 
 impl ReadableFile for SimReadable {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.fs.check_power()?;
+        self.fs.check_op(SimOp::Read, &[&self.path])?;
         let n = lock(&self.node);
         let lo = usize::try_from(offset).map_err(io::Error::other)?;
         let hi = lo
@@ -580,9 +958,14 @@ impl Fs for SimFs {
         if st.powered_off {
             return Err(power_lost());
         }
-        // Not counted as a mutating operation: the engine creates its
-        // directories once, before the work a power cut is aimed at. Each new
-        // directory is a pending entry in its parent; a root is durable.
+        if let Some(e) = SimFs::take_fault(&mut st, SimOp::CreateDir, &[path]) {
+            return Err(e);
+        }
+        // Not counted as a mutating operation by default: the engine creates
+        // its directories once, before the work a power cut is aimed at.
+        // With `set_count_create_dir` (slice 030, G9) each new directory is
+        // one, so a cut can land between two. Each new directory is a
+        // pending entry in its parent; a root is durable.
         let mut missing = Vec::new();
         let mut p = path.to_path_buf();
         loop {
@@ -594,6 +977,9 @@ impl Fs for SimFs {
             }
         }
         for d in missing.into_iter().rev() {
+            if st.knobs.count_create_dir {
+                SimFs::tick(&mut st)?;
+            }
             st.dirs.insert(d.clone());
             if is_root(&d) {
                 st.durable_dirs.insert(d);
@@ -606,7 +992,7 @@ impl Fs for SimFs {
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
         let mut st = lock(&self.state);
-        SimFs::tick(&mut st)?;
+        SimFs::tick_op(&mut st, SimOp::Create, &[path])?;
         if st.names.contains_key(path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -627,24 +1013,24 @@ impl Fs for SimFs {
             fs: self.clone(),
             node,
             buf: Vec::new(),
+            path: path.to_path_buf(),
         }))
     }
 
     fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        self.check_op(SimOp::Open, &[path])?;
         let st = lock(&self.state);
-        if st.powered_off {
-            return Err(power_lost());
-        }
         let node = st.names.get(path).cloned().ok_or_else(|| not_found(path))?;
         Ok(Arc::new(SimReadable {
             fs: self.clone(),
             node,
+            path: path.to_path_buf(),
         }))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
-        SimFs::tick(&mut st)?;
+        SimFs::tick_op(&mut st, SimOp::Rename, &[from, to])?;
         let node = st.names.remove(from).ok_or_else(|| not_found(from))?;
         st.names.insert(to.to_path_buf(), node);
         // Logged against the target directory, as one atomic operation. The
@@ -660,17 +1046,15 @@ impl Fs for SimFs {
 
     fn remove(&self, path: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
-        SimFs::tick(&mut st)?;
+        SimFs::tick_op(&mut st, SimOp::Remove, &[path])?;
         st.names.remove(path).ok_or_else(|| not_found(path))?;
         SimFs::log_dir_op(&mut st, parent(path), DirOp::Remove(path.to_path_buf()));
         Ok(())
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.check_op(SimOp::List, &[dir])?;
         let st = lock(&self.state);
-        if st.powered_off {
-            return Err(power_lost());
-        }
         if !st.dirs.contains(dir) {
             return Err(not_found(dir));
         }
@@ -693,6 +1077,11 @@ impl Fs for SimFs {
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
         SimFs::tick(&mut st)?;
+        if let Some(e) = SimFs::take_fault(&mut st, SimOp::SyncDir, &[dir]) {
+            // Slice 030: the pending operations are dropped, never durable.
+            st.dir_log.remove(dir);
+            return Err(e);
+        }
         if let Some(ops) = st.dir_log.remove(dir) {
             let State {
                 durable_names,
@@ -715,6 +1104,10 @@ impl Fs for SimFs {
         let mut st = lock(&self.state);
         SimFs::tick(&mut st)?;
         let node = st.names.get(path).cloned().ok_or_else(|| not_found(path))?;
+        if let Some(e) = SimFs::take_fault(&mut st, SimOp::SyncFile, &[path]) {
+            let _ = lock(&node).sync(true);
+            return Err(e);
+        }
         lock(&node).sync(st.fail_syncs)
     }
 
@@ -1000,6 +1393,346 @@ mod tests {
         f.flush().unwrap();
         f.append(b"d").unwrap_err();
         assert_eq!(f.len(), 3);
+    }
+
+    // -- slice 030 --------------------------------------------------------
+
+    fn any(_: &Path) -> bool {
+        true
+    }
+
+    /// A file `/db/x` whose entry is durable, holding `synced` (synced).
+    fn durable_file(synced: &[u8]) -> (SimFs, Box<dyn WritableFile>) {
+        let fs = durable_db();
+        let mut f = fs.create(Path::new("/db/x")).unwrap();
+        fs.sync_dir(Path::new("/db")).unwrap();
+        f.append(synced).unwrap();
+        f.sync().unwrap();
+        (fs, f)
+    }
+
+    /// G2: a targeted fault fails only matching operations, `count` times,
+    /// with the given kind, and the file system keeps running.
+    #[test]
+    fn fail_next_fails_matching_ops_only_then_disarms() {
+        let fs = durable_db();
+        let tbl = |p: &Path| p.extension().is_some_and(|e| e == "gtb");
+        fs.fail_next(SimOp::Create, tbl, io::ErrorKind::StorageFull, 2);
+        let e = fs.create(Path::new("/db/1.gtb")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert!(
+            !fs.exists(Path::new("/db/1.gtb")),
+            "a failed create created"
+        );
+        fs.create(Path::new("/db/1.log")).unwrap();
+        assert!(fs.create(Path::new("/db/2.gtb")).is_err());
+        fs.create(Path::new("/db/3.gtb")).unwrap();
+        assert_eq!(fs.faults_fired(), 2);
+        assert!(!fs.is_powered_off());
+
+        fs.fail_next(SimOp::Remove, any, io::ErrorKind::Other, 1);
+        assert!(fs.remove(Path::new("/db/3.gtb")).is_err());
+        assert!(fs.exists(Path::new("/db/3.gtb")));
+        fs.remove(Path::new("/db/3.gtb")).unwrap();
+
+        fs.fail_next(SimOp::Rename, |p| p.ends_with("y"), io::ErrorKind::Other, 1);
+        assert!(
+            fs.rename(Path::new("/db/1.log"), Path::new("/db/y"))
+                .is_err()
+        );
+        assert!(fs.exists(Path::new("/db/1.log")) && !fs.exists(Path::new("/db/y")));
+        fs.rename(Path::new("/db/1.log"), Path::new("/db/y"))
+            .unwrap();
+
+        fs.fail_next(SimOp::List, any, io::ErrorKind::Other, 1);
+        assert!(fs.list(Path::new("/db")).is_err());
+        assert_eq!(fs.list(Path::new("/db")).unwrap(), vec!["y".to_owned()]);
+
+        fs.fail_next(SimOp::Open, any, io::ErrorKind::Other, 1);
+        assert!(fs.open(Path::new("/db/y")).is_err());
+        let r = fs.open(Path::new("/db/y")).unwrap();
+        fs.fail_next(SimOp::Read, any, io::ErrorKind::Other, 1);
+        let mut b = [0u8; 0];
+        assert!(r.read_exact_at(0, &mut b).is_err());
+        r.read_exact_at(0, &mut b).unwrap();
+
+        fs.fail_next(SimOp::CreateDir, any, io::ErrorKind::Other, 1);
+        assert!(fs.create_dir_all(Path::new("/db/sub")).is_err());
+        assert!(!fs.exists(Path::new("/db/sub")));
+        fs.create_dir_all(Path::new("/db/sub")).unwrap();
+
+        fs.fail_next(SimOp::Create, any, io::ErrorKind::Other, 5);
+        fs.clear_faults();
+        fs.create(Path::new("/db/z")).unwrap();
+    }
+
+    /// G2: a failed writer or path sync loses the pending writes for good,
+    /// as `set_fail_syncs` does; the next sync of the same file succeeds.
+    #[test]
+    fn failed_sync_by_fault_loses_pending_writes() {
+        for by_path in [false, true] {
+            let (fs, mut f) = durable_file(b"hello");
+            f.append(b" world").unwrap();
+            let op = if by_path {
+                SimOp::SyncFile
+            } else {
+                SimOp::Sync
+            };
+            fs.fail_next(op, any, io::ErrorKind::Other, 1);
+            if by_path {
+                f.flush().unwrap();
+                assert!(fs.sync_file(Path::new("/db/x")).is_err());
+            } else {
+                assert!(f.sync().is_err());
+            }
+            f.append(b"!").unwrap();
+            f.sync().unwrap();
+            assert_eq!(fs.read_all(Path::new("/db/x")).unwrap(), b"hello world!");
+            for i in power_losses(&fs, 16, 20) {
+                assert_eq!(
+                    i.read_all(Path::new("/db/x")).unwrap(),
+                    b"hello\0\0\0\0\0\0!"
+                );
+            }
+        }
+    }
+
+    /// G2: a failed append or flush hands over nothing by default, and a
+    /// random strict prefix with short writes on; the process buffer is
+    /// dropped either way after a failed flush.
+    #[test]
+    fn failed_writes_hand_over_nothing_or_a_short_prefix() {
+        let p = Path::new("/db/x");
+        // Default: nothing handed over.
+        let (fs, mut f) = durable_file(b"ab");
+        fs.fail_next(SimOp::Append, any, io::ErrorKind::StorageFull, 1);
+        assert_eq!(
+            f.append(b"cdef").unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        f.flush().unwrap();
+        assert_eq!(fs.read_all(p).unwrap(), b"ab");
+        f.append(b"gh").unwrap();
+        fs.fail_next(SimOp::Flush, any, io::ErrorKind::Other, 1);
+        assert!(f.flush().is_err());
+        assert_eq!(fs.read_all(p).unwrap(), b"ab");
+        f.sync().unwrap();
+        assert_eq!(
+            fs.read_all(p).unwrap(),
+            b"ab",
+            "a failed flush's bytes came back"
+        );
+
+        // Short writes: a strict prefix, of every length over the seeds.
+        let mut seen = BTreeSet::new();
+        for seed in 0..64 {
+            let (fs, mut f) = durable_file(b"ab");
+            fs.set_short_writes(Some(seed));
+            f.append(b"cd").unwrap();
+            fs.fail_next(SimOp::Append, any, io::ErrorKind::Other, 1);
+            assert!(f.append(b"efgh").is_err());
+            f.flush().unwrap();
+            let got = fs.read_all(p).unwrap();
+            assert!(b"abcdefgh".starts_with(&got) && got.len() < 8, "{got:?}");
+            seen.insert(got.len());
+
+            let (fs, mut f) = durable_file(b"ab");
+            fs.set_short_writes(Some(seed));
+            f.append(b"cdef").unwrap();
+            fs.fail_next(SimOp::Flush, any, io::ErrorKind::Other, 1);
+            assert!(f.flush().is_err());
+            f.sync().unwrap();
+            let got = fs.read_all(p).unwrap();
+            assert!(b"abcdef".starts_with(&got) && got.len() < 6, "{got:?}");
+        }
+        assert_eq!(seen, (2..8).collect(), "short append lengths");
+    }
+
+    /// G2: a failed `sync_dir` drops the directory's pending operations: a
+    /// later successful sync does not make them durable.
+    #[test]
+    fn failed_sync_dir_drops_pending_entries() {
+        let fs = durable_db();
+        let mut f = fs.create(Path::new("/db/x")).unwrap();
+        f.append(b"x").unwrap();
+        f.sync().unwrap();
+        fs.fail_next(SimOp::SyncDir, any, io::ErrorKind::Other, 1);
+        assert!(fs.sync_dir(Path::new("/db")).is_err());
+        fs.sync_dir(Path::new("/db")).unwrap();
+        assert!(
+            fs.exists(Path::new("/db/x")),
+            "still visible before a crash"
+        );
+        for i in power_losses(&fs, 8, 21) {
+            assert!(!i.exists(Path::new("/db/x")));
+        }
+    }
+
+    /// A faulted mutating op is still counted, and a scheduled cut strikes
+    /// before any fault.
+    #[test]
+    fn faults_count_as_ops_and_cuts_win() {
+        let fs = durable_db();
+        let before = fs.mutating_ops();
+        fs.fail_next(SimOp::Create, any, io::ErrorKind::Other, 1);
+        assert!(fs.create(Path::new("/db/a")).is_err());
+        assert_eq!(fs.mutating_ops(), before + 1);
+        fs.fail_next(SimOp::Create, any, io::ErrorKind::Other, 1);
+        fs.cut_power_after(0);
+        assert!(fs.create(Path::new("/db/a")).is_err());
+        assert!(fs.is_powered_off());
+        assert_eq!(fs.faults_fired(), 1, "the cut struck first");
+    }
+
+    /// G5: with zero extension, a power loss may leave a file as long as a
+    /// pending write's end, zeros where no data survived; without it, a
+    /// file is never longer than its surviving data.
+    #[test]
+    fn zero_extension_is_opt_in_and_reads_zeros() {
+        let p = Path::new("/db/x");
+        let (fs, mut f) = durable_file(b"abc");
+        f.append(&[9u8; 1000]).unwrap();
+        f.flush().unwrap();
+        for i in power_losses(&fs, 64, 22) {
+            let b = i.read_all(p).unwrap();
+            assert!(b.starts_with(b"abc"));
+            // Off: the file ends in a survived (nonzero) sector.
+            assert!(b.len() == 3 || b.last() == Some(&9), "{}", b.len());
+        }
+        let (fs, mut f) = durable_file(b"abc");
+        fs.set_zero_extend(true);
+        f.append(&[9u8; 1000]).unwrap();
+        f.flush().unwrap();
+        // Carried over to a fork.
+        let img = fs.fork();
+        let mut extended_zeros = false;
+        for i in power_losses(&img, 64, 23) {
+            let b = i.read_all(p).unwrap();
+            assert!(b.starts_with(b"abc"));
+            assert!(b.len() <= 1003);
+            assert!(b[3..].iter().all(|&x| x == 0 || x == 9));
+            extended_zeros |= b.len() == 1003 && b[3..].iter().all(|&x| x == 0);
+        }
+        assert!(extended_zeros, "no image extended the file with zeros only");
+    }
+
+    /// G6: with partial process writes, a process image keeps a random
+    /// prefix of the hand-over a cut struck; without it, all of it.
+    #[test]
+    fn partial_process_writes_keep_a_prefix_of_the_struck_write() {
+        let p = Path::new("/db/x");
+        let run = |partial: bool, seed: u64| -> Vec<u8> {
+            let (fs, mut f) = durable_file(b"abc");
+            fs.set_partial_process_writes(partial);
+            f.append(b"defghijk").unwrap();
+            fs.cut_power_after(0);
+            assert!(f.flush().is_err());
+            let img = fs.crash(CrashKind::Process, &mut SimRng::new(seed));
+            let b = img.read_all(p).unwrap();
+            // A later power loss keeps the synced bytes, and the kept part
+            // is still pending.
+            for i in power_losses(&img, 4, seed) {
+                let c = i.read_all(p).unwrap();
+                assert!(c.starts_with(b"abc") && c.len() <= b.len());
+            }
+            b
+        };
+        for seed in 0..16 {
+            assert_eq!(run(false, seed), b"abcdefghijk");
+        }
+        let lens: BTreeSet<usize> = (0..64)
+            .map(|seed| {
+                let b = run(true, seed);
+                assert!(b"abcdefghijk".starts_with(&b) && b.len() >= 3);
+                b.len()
+            })
+            .collect();
+        assert!(lens.len() > 4, "prefix lengths seen: {lens:?}");
+        assert!(lens.iter().any(|&l| l < 11), "{lens:?}");
+    }
+
+    /// G6: a process crash with no write in flight keeps everything, even
+    /// with partial process writes on.
+    #[test]
+    fn partial_process_writes_need_a_struck_write() {
+        let (fs, mut f) = durable_file(b"abc");
+        fs.set_partial_process_writes(true);
+        f.append(b"def").unwrap();
+        f.flush().unwrap();
+        for seed in 0..16 {
+            let img = fs.fork().crash(CrashKind::Process, &mut SimRng::new(seed));
+            assert_eq!(img.read_all(Path::new("/db/x")).unwrap(), b"abcdef");
+        }
+    }
+
+    /// G8: rot flips one bit inside a synced range only, survives later
+    /// power losses, and changes no operation count.
+    #[test]
+    fn rot_flips_one_synced_bit() {
+        let (fs, mut f) = durable_file(&[0u8; 100]);
+        f.append(&[0u8; 50]).unwrap();
+        f.flush().unwrap();
+        let mut rng = SimRng::new(24);
+        assert!(fs.rot(&mut rng, |p| p.ends_with("none")).is_none());
+        let before = fs.mutating_ops();
+        let r = fs.rot(&mut rng, any).unwrap();
+        assert_eq!(fs.mutating_ops(), before);
+        assert_eq!(r.path, Path::new("/db/x"));
+        assert!(r.offset < 100 && r.mask.count_ones() == 1);
+        let b = fs.read_all(&r.path).unwrap();
+        assert_eq!(b[r.offset as usize], r.mask);
+        assert_eq!(b.iter().filter(|&&x| x != 0).count(), 1);
+        for i in power_losses(&fs, 8, 25) {
+            assert_eq!(i.read_all(&r.path).unwrap()[r.offset as usize], r.mask);
+        }
+    }
+
+    /// G9: with counting on, each new directory is a mutating op and a cut
+    /// can land between two; off, `create_dir_all` counts nothing.
+    #[test]
+    fn create_dir_all_counts_when_asked() {
+        let fs = SimFs::new();
+        fs.create_dir_all(Path::new("/a/b/c")).unwrap();
+        assert_eq!(fs.mutating_ops(), 0);
+
+        let fs = SimFs::new();
+        fs.set_count_create_dir(true);
+        fs.create_dir_all(Path::new("/a/b/c")).unwrap();
+        let n = fs.mutating_ops();
+        assert!(n >= 3, "{n}");
+        fs.create_dir_all(Path::new("/a/b/c")).unwrap();
+        assert_eq!(fs.mutating_ops(), n, "nothing new, nothing counted");
+
+        let fs = SimFs::new();
+        fs.set_count_create_dir(true);
+        fs.create_dir_all(Path::new("/a")).unwrap();
+        fs.cut_power_after(1);
+        assert!(fs.create_dir_all(Path::new("/a/b/c")).is_err());
+        assert!(fs.is_powered_off());
+        let img = fs.fork();
+        assert!(img.exists(Path::new("/a/b")) && !img.exists(Path::new("/a/b/c")));
+        // Carried over to images.
+        let before = img.mutating_ops();
+        img.create_dir_all(Path::new("/a/b/c")).unwrap();
+        assert_eq!(img.mutating_ops(), before + 1);
+    }
+
+    /// `fork` copies without powering off and without carrying faults.
+    #[test]
+    fn fork_leaves_the_original_running() {
+        let (fs, mut f) = durable_file(b"abc");
+        f.append(b"d").unwrap();
+        f.flush().unwrap();
+        fs.fail_next(SimOp::Open, any, io::ErrorKind::Other, 1);
+        let img = fs.fork();
+        assert!(!fs.is_powered_off());
+        assert_eq!(img.read_all(Path::new("/db/x")).unwrap(), b"abcd");
+        img.create(Path::new("/db/y")).unwrap();
+        assert!(!fs.exists(Path::new("/db/y")), "the fork is independent");
+        assert!(
+            fs.open(Path::new("/db/x")).is_err(),
+            "the fault stayed armed"
+        );
     }
 
     #[test]

@@ -25,7 +25,7 @@ use gluon_sys::AlignedBuf;
 mod sim;
 mod std_fs;
 
-pub use sim::{CrashKind, SimFs, SimRng};
+pub use sim::{CrashKind, Rot, SimFs, SimOp, SimRng};
 pub use std_fs::StdFs;
 
 /// A file being written sequentially.

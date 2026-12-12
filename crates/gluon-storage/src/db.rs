@@ -205,6 +205,13 @@ pub struct Options {
     /// process's `RLIMIT_NOFILE` soft limit: half of it, at least 64 and at
     /// most 65,536. `Some(n)` overrides it.
     pub max_open_files: Option<usize>,
+    /// Slice 030 (F3): when a WAL segment holds a damaged record followed by
+    /// a valid one, open fails with `Corruption` (true, the default) rather
+    /// than recover the prefix and keep the original segment in `lost/`.
+    ///
+    /// STUB (slice 030 red tests): declared so that the tests compile; open
+    /// does not read it yet.
+    pub paranoid_checks: bool,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -256,6 +263,7 @@ impl Default for Options {
             l0_stop_trigger: 12,
             memory_budget: budget::MIN_MEMORY_BUDGET,
             max_open_files: None,
+            paranoid_checks: true,
         }
     }
 }
@@ -731,6 +739,35 @@ impl fmt::Debug for Core {
             .field("dir", &self.dir)
             .field("opts", &self.opts)
             .finish_non_exhaustive()
+    }
+}
+
+/// What the open that returned a [`Db`] found and set aside (slice 030,
+/// F3). STUB (slice 030 red tests): the shape the tests need;
+/// [`Db::recovery_report`] is not implemented yet.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecoveryReport {
+    /// The names in `lost/` of every file the open moved there, tables and
+    /// WAL segments, ascending: what [`Db::lost_files`] returns.
+    pub lost_files: Vec<String>,
+    /// The names in `lost/` of the WAL segments whose recovery stopped at a
+    /// damaged record that a valid record follows (F3), ascending.
+    pub damaged_wal: Vec<String>,
+}
+
+/// Holds the version current when it was taken, as a long-lived reader
+/// would (slice 030, F9): its tables stay referenced until it drops.
+/// STUB (slice 030 red tests): [`Db::pin_version`] is not implemented yet.
+#[doc(hidden)]
+pub struct VersionPin {
+    _sv: Arc<SuperVersion>,
+}
+
+impl fmt::Debug for VersionPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VersionPin").finish_non_exhaustive()
     }
 }
 
@@ -1693,6 +1730,25 @@ impl Db {
     #[doc(hidden)]
     pub fn lost_files(&self) -> Vec<String> {
         self.lost_files.clone()
+    }
+
+    /// What the open that returned this `Db` found and set aside (slice
+    /// 030, F3).
+    ///
+    /// STUB (slice 030 red tests): `todo!()` until the F3 fix.
+    #[doc(hidden)]
+    pub fn recovery_report(&self) -> RecoveryReport {
+        todo!("slice 030 F3: recovery report")
+    }
+
+    /// Pins the current version, as a long-lived reader would, until the
+    /// returned guard drops; it does not borrow the `Db` (slice 030, F9: a
+    /// test seam for compaction's wait on readers).
+    ///
+    /// STUB (slice 030 red tests): `todo!()` until the F9 fix.
+    #[doc(hidden)]
+    pub fn pin_version(&self) -> VersionPin {
+        todo!("slice 030 F9: version pin")
     }
 
     /// The shape of the current version.
