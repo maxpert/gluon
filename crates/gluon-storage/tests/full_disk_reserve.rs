@@ -221,8 +221,11 @@ fn end_image(img: &SimFs, end: &str, rng: &mut SimRng) -> SimFs {
 /// Cuts power at every mutating op of an open of `base` (measured on a
 /// fork), ends each cut in each crash kind, and checks that the next open
 /// succeeds, every acked key is there, and `RESERVE` is absent or exactly
-/// `reserve_bytes` (and agrees with the report). `full` says whether the
-/// disk is full (so the reserve may stay missing).
+/// `reserve_bytes`, or (review round 2, L2) a partial one the open kept
+/// with `reserve_missing`, and agrees with the report
+/// ([`reserve_matches_report`]), after the open and after one more power
+/// loss and open. `full` says whether the disk is full (so the reserve may
+/// stay missing).
 fn sweep(base: &SimFs, o: &Options, m: &Model, full: bool, test: &str) {
     let r = reserve_of(o);
     let total = open_ops(base, |f| open(f, o.clone()).is_ok());
@@ -254,7 +257,7 @@ fn sweep(base: &SimFs, o: &Options, m: &Model, full: bool, test: &str) {
                 let db = open(&img, o.clone())
                     .unwrap_or_else(|e| panic!("{ctx}: open after a further power loss: {e:?}"));
                 check_acked(&db, m, None).unwrap_or_else(|e| panic!("{ctx}, then power loss: {e}"));
-                reserve_absent_or_full(&img, r)
+                reserve_matches_report(&img, &db, r)
                     .unwrap_or_else(|e| panic!("{ctx}, then power loss: {e}"));
             }
         }
@@ -301,6 +304,39 @@ fn reserve_crash_sweep_over_release_and_rerun() {
         &m,
         true,
         "reserve_crash_sweep_over_release_and_rerun",
+    );
+}
+
+/// Red test 7, release and rerun, with a reserve over several 1 MiB chunks
+/// (review round 2, L2): the open on the full disk releases `RESERVE`,
+/// reruns, then writes the reserve in place and runs out of space. A cut
+/// after one or two of its chunks were handed to the OS can leave a
+/// partial `RESERVE` that the next open, on the still full disk, cannot
+/// grow: it keeps it and reports `reserve_missing`, which the sweep's
+/// check accepts ([`reserve_matches_report`]: absent, full size, or partial
+/// with `reserve_missing`).
+#[test]
+fn reserve_crash_sweep_over_release_and_rerun_multi_chunk() {
+    let o = opts(BIG_R);
+    let fs = SimFs::new();
+    let db = open(&fs, o.clone()).unwrap();
+    let mut m = Model::new();
+    put_acked(&db, &mut m, "a", 100, 100);
+    db.close().unwrap();
+    reserve_is_full_size(&fs, BIG_R)
+        .unwrap_or_else(|e| panic!("the first open must create RESERVE: {e}"));
+    fill_disk(&fs, 1 << 20, 0);
+    let probe = fs.fork();
+    let db = open(&probe, o.clone())
+        .unwrap_or_else(|e| panic!("the open on the full disk must succeed by releasing: {e:?}"));
+    assert!(db.recovery_report().reserve_released);
+    drop(db);
+    sweep(
+        &fs,
+        &o,
+        &m,
+        true,
+        "reserve_crash_sweep_over_release_and_rerun_multi_chunk",
     );
 }
 
