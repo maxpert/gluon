@@ -9,14 +9,19 @@
 //!   (`paranoid_checks` off) keeps that copy, byte for byte, when the open
 //!   then fails before its manifest commit.
 //! - Finding 6: a read-only open through a forwarding `Fs` creates no
-//!   `LOCK` (`StdFs`).
+//!   `LOCK` (`StdFs`); through a wrapper that does not override
+//!   `lock_existing`, it fails with `Unsupported`, the default's error
+//!   (maintainer ruling 5), and changes nothing.
 //! - Finding 7: an open whose first attempt set a damaged tail aside in
 //!   `lost/` and then ran out of space reports that tail, after its rerun,
 //!   in `damaged_wal` and `lost_files`.
 //! - Finding 8: a `RESERVE` shorter than `reserve_bytes` is never removed
 //!   before the larger one is fully in place. If growing it runs out of
 //!   space, the old one's bytes are still held and the open succeeds with
-//!   `reserve_missing`.
+//!   `reserve_missing`. maintainer ruling 1: growing writes
+//!   `RESERVE.tmp`, syncs it, renames it over `RESERVE`, then syncs the
+//!   directory; a leftover `RESERVE.tmp` is removed by a read-write open
+//!   and left alone by a read-only one.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default as each test says),
 //! `GLUON_AUDIT_SEED=n` replays one. A failure names its seed.
@@ -396,23 +401,6 @@ fn store_with_short_reserve() -> (SimFs, Model) {
     (fs, m)
 }
 
-/// The assertion of finding 8: the old reserve's bytes are still held,
-/// that is, `RESERVE` exists, is at least `OLD` bytes long, and holds only
-/// zeros.
-fn old_reserve_held(fs: &SimFs) -> Result<(), String> {
-    match reserve_bytes_on(fs) {
-        None => Err(format!(
-            "RESERVE is gone; the old one ({OLD} B) must be held until the new one is in place"
-        )),
-        Some(b) if (b.len() as u64) < OLD => Err(format!(
-            "RESERVE is {} B, shorter than the old one ({OLD} B)",
-            b.len()
-        )),
-        Some(b) if b.iter().any(|&x| x != 0) => Err("RESERVE holds a non-zero byte".into()),
-        Some(_) => Ok(()),
-    }
-}
-
 /// No reserve file but `RESERVE` is left in the store directory.
 fn no_stray_reserve_files(fs: &SimFs) -> Result<(), String> {
     let extra: Vec<String> = reserve_files(fs)
@@ -450,7 +438,8 @@ fn growing_a_short_reserve_out_of_space_keeps_the_old_one() {
     drop(db);
 
     fs.set_capacity(Some(fs.used_bytes() + SLACK));
-    let db = open(&fs, opts(R)).unwrap_or_else(|e| {
+    let rec = RecFs::new(fs.clone());
+    let db = open_on(rec.arc(), opts(R)).unwrap_or_else(|e| {
         panic!("an open that cannot grow RESERVE for lack of space must still succeed: {e:?}")
     });
     assert!(
@@ -463,7 +452,27 @@ fn growing_a_short_reserve_out_of_space_keeps_the_old_one() {
         "want reserve_missing and not reserve_released: {rep:?}"
     );
     check_acked(&db, &m, None).unwrap();
-    old_reserve_held(&fs).unwrap_or_else(|e| panic!("after the open: {e}"));
+    old_reserve_held(&fs, OLD).unwrap_or_else(|e| panic!("after the open: {e}"));
+    // Ruling 1: it grew through RESERVE.tmp, which it removed, then synced
+    // the directory; RESERVE itself was never removed.
+    let log = rec.take();
+    let (tmp, res) = (reserve_tmp_path(), reserve_path());
+    assert!(
+        log.contains(&Rec::Create(tmp.clone())),
+        "growing must write RESERVE.tmp: {log:?}"
+    );
+    let removed = log
+        .iter()
+        .position(|r| *r == Rec::Remove(tmp.clone()))
+        .unwrap_or_else(|| panic!("the partial RESERVE.tmp was never removed: {log:?}"));
+    assert!(
+        log[removed..].contains(&Rec::SyncDir(dir().to_path_buf())),
+        "no sync_dir({DIR}) after removing RESERVE.tmp: {log:?}"
+    );
+    assert!(
+        !log.contains(&Rec::Remove(res.clone())),
+        "RESERVE was removed: {log:?}"
+    );
     no_stray_reserve_files(&fs).unwrap_or_else(|e| panic!("after the open: {e}"));
     drop(db);
     for_each_seed(
@@ -473,7 +482,7 @@ fn growing_a_short_reserve_out_of_space_keeps_the_old_one() {
             let img = fs
                 .fork()
                 .crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
-            old_reserve_held(&img).unwrap_or_else(|e| panic!("after a power loss: {e}"));
+            old_reserve_held(&img, OLD).unwrap_or_else(|e| panic!("after a power loss: {e}"));
         },
     );
 
@@ -512,7 +521,7 @@ fn growing_a_short_reserve_never_removes_it_first() {
                     assert!(img.is_powered_off(), "{ctx}: fixture: the cut did not land");
                     drop(res);
                     let img = end_image(&img, end, &mut rng);
-                    old_reserve_held(&img).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    old_reserve_held(&img, OLD).unwrap_or_else(|e| panic!("{ctx}: {e}"));
                     let db = open(&img, o.clone())
                         .unwrap_or_else(|e| panic!("{ctx}: the next open must succeed: {e:?}"));
                     check_acked(&db, &m, None).unwrap_or_else(|e| panic!("{ctx}: {e}"));
@@ -522,6 +531,121 @@ fn growing_a_short_reserve_never_removes_it_first() {
             }
         },
     );
+}
+
+/// Review round 1, maintainer ruling 1, the protocol: with space to
+/// spare, an open that grows a `RESERVE` of `OLD` bytes to `R` writes
+/// `RESERVE.tmp` (all `R` bytes, zeros), syncs it, renames it over
+/// `RESERVE`, then syncs the directory; it never removes `RESERVE`, and
+/// nothing is left beside it.
+#[test]
+fn growing_a_reserve_writes_reserve_tmp_then_renames_it_over() {
+    let (fs, m) = store_with_short_reserve();
+    let rec = RecFs::new(fs.clone());
+    let db = open_on(rec.arc(), opts(R)).unwrap_or_else(|e| panic!("open: {e:?}"));
+    let log = rec.take();
+    let (tmp, res) = (reserve_tmp_path(), reserve_path());
+    let at = |want: &Rec, from: usize| {
+        log[from..]
+            .iter()
+            .position(|r| r == want)
+            .map(|i| i + from)
+            .unwrap_or_else(|| panic!("no {want:?} after op {from}: {log:?}"))
+    };
+    let created = at(&Rec::Create(tmp.clone()), 0);
+    let synced = at(&Rec::Sync(tmp.clone()), created);
+    let renamed = at(&Rec::Rename(tmp.clone(), res.clone()), synced);
+    at(&Rec::SyncDir(dir().to_path_buf()), renamed);
+    let written: u64 = log[created..synced]
+        .iter()
+        .map(|r| match r {
+            Rec::Append(p, n, zero) if *p == tmp => {
+                assert!(*zero, "RESERVE.tmp holds non-zero bytes");
+                *n as u64
+            }
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(
+        written, R,
+        "RESERVE.tmp must be written in full before its sync"
+    );
+    assert!(
+        !log.contains(&Rec::Remove(res.clone())),
+        "RESERVE was removed: {log:?}"
+    );
+    reserve_is_full_size(&fs, R).unwrap();
+    no_stray_reserve_files(&fs).unwrap();
+    check_acked(&db, &m, None).unwrap();
+}
+
+/// Review round 1, maintainer ruling 1: a leftover `RESERVE.tmp` (a
+/// crash leftover, of any length) is removed by a read-write open, durably,
+/// whatever `RESERVE` is (whole, short, missing, or disabled with
+/// `reserve_bytes = 0`); and a read-only open leaves it, and everything
+/// else, alone.
+#[test]
+fn a_leftover_reserve_tmp_is_removed_by_a_read_write_open_and_left_by_a_read_only_one() {
+    let mut cases = Vec::new();
+    for tmp_len in [0, 100, R / 2, R, R + 5000] {
+        for (state, reserve) in [
+            ("RESERVE whole", Some(R)),
+            ("RESERVE short", Some(OLD)),
+            ("no RESERVE", None),
+            ("reserve disabled", Some(0)),
+        ] {
+            cases.push((tmp_len, state, reserve));
+        }
+    }
+    let test = "a_leftover_reserve_tmp_is_removed_by_a_read_write_open_and_left_by_a_read_only_one";
+    every_case(test, cases, |(tmp_len, state, reserve)| {
+        let ctx = format!("RESERVE.tmp of {tmp_len} B, {state}");
+        let want = if reserve == Some(0) { 0 } else { R };
+        let fs = SimFs::new();
+        let db = open(&fs, opts(0)).unwrap();
+        let mut m = Model::new();
+        put_acked(&db, &mut m, "a", 20, 100);
+        db.close().unwrap();
+        let plant = |path: PathBuf, len: u64| {
+            let mut f = fs.create(&path).unwrap();
+            f.append(&vec![0u8; len as usize]).unwrap();
+            f.sync().unwrap();
+        };
+        if let Some(len) = reserve.filter(|&l| l > 0) {
+            plant(reserve_path(), len);
+        }
+        if reserve == Some(0) {
+            plant(reserve_path(), R);
+        }
+        plant(reserve_tmp_path(), tmp_len);
+        fs.sync_dir(dir()).unwrap();
+
+        // Read-only: nothing changes.
+        let r = without_mutation(&fs, |fs| {
+            let db = open(fs, read_only(opts(want))).unwrap();
+            check_acked(&db, &m, None).unwrap();
+        });
+        if let Err((_, why)) = r {
+            panic!("{ctx}: the read-only open wrote: {why}");
+        }
+
+        // Read-write: RESERVE.tmp goes, durably.
+        let db = open(&fs, opts(want)).unwrap_or_else(|e| panic!("{ctx}: open: {e:?}"));
+        check_acked(&db, &m, None).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        assert!(
+            !fs.exists(&reserve_tmp_path()),
+            "{ctx}: the read-write open left RESERVE.tmp"
+        );
+        if want > 0 {
+            reserve_is_full_size(&fs, want).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        }
+        drop(db);
+        let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(tmp_len));
+        assert!(
+            !img.exists(&reserve_tmp_path()),
+            "{ctx}: RESERVE.tmp is back after a power loss"
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -574,4 +698,137 @@ fn a_read_only_open_through_a_forwarding_fs_creates_no_lock() {
         Ok(Ok(Some(v))) => assert_eq!(v, b"v"),
         other => panic!("a read-only open with LOCK there: {other:?}"),
     }
+}
+
+/// A forwarding `Fs` that does not override `lock_existing`, so that it
+/// gets the trait's default (maintainer ruling 5: the default returns
+/// `Unsupported` and never calls `lock`).
+#[derive(Debug)]
+struct NoLockExisting(Arc<dyn Fs>);
+
+impl Fs for NoLockExisting {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.0.create_dir_all(path)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.create_dir(path)
+    }
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_dir(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::WritableFile>> {
+        self.0.create(path)
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn gluon_storage::fs::ReadableFile>> {
+        self.0.open(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.0.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.0.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.0.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.0.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.0.sync_file(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.0.nonce()
+    }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
+        self.0.lock(path)
+    }
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.0.read_all(path)
+    }
+}
+
+/// Every entry under `root` with its bytes (directories empty), by
+/// `std::fs`.
+fn std_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.insert(p.clone(), Vec::new());
+                stack.push(p);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+/// Review round 1, maintainer ruling 5: `Fs::lock_existing` keeps a
+/// default, which returns `io::ErrorKind::Unsupported` and never calls
+/// `lock`. On `StdFs`, a read-only open through a wrapper that does not
+/// override it ([`NoLockExisting`]) fails with that error and changes
+/// nothing, whether `LOCK` is missing (it is not created) or there.
+#[test]
+fn a_read_only_open_through_a_wrapper_without_lock_existing_fails_and_creates_nothing() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "gluon-full_disk_review1-nolockexisting-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let store = base.join("db");
+    let std_fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let db = Db::open(Arc::clone(&std_fs), &store, opts(0)).unwrap();
+    db.write(&batch(b"k", b"v"), true).unwrap();
+    db.close().unwrap();
+    let lock = store.join("LOCK");
+    assert!(lock.exists(), "fixture: a read-write open leaves LOCK");
+    let wrapper: Arc<dyn Fs> = Arc::new(NoLockExisting(Arc::clone(&std_fs)));
+    let mut failures = Vec::new();
+    for (what, keep_lock) in [("LOCK missing", false), ("LOCK there", true)] {
+        if !keep_lock {
+            std::fs::remove_file(&lock).unwrap();
+        }
+        let before = std_tree(&base);
+        let r = Db::open(Arc::clone(&wrapper), &store, read_only(opts(0))).map(|_| ());
+        let after = std_tree(&base);
+        match &r {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+            other => failures.push(format!(
+                "{what}: want Io(Unsupported) from the default lock_existing, got {other:?}"
+            )),
+        }
+        if after != before {
+            let rel = |p: &PathBuf| p.strip_prefix(&base).unwrap_or(p).display().to_string();
+            let added: Vec<String> = after
+                .keys()
+                .filter(|p| !before.contains_key(*p))
+                .map(rel)
+                .collect();
+            let removed: Vec<String> = before
+                .keys()
+                .filter(|p| !after.contains_key(*p))
+                .map(rel)
+                .collect();
+            failures.push(format!(
+                "{what}: the read-only open changed files (added {added:?}, removed {removed:?})"
+            ));
+        }
+        if !keep_lock {
+            // Put LOCK back for the next case.
+            let _ = std::fs::remove_file(&lock);
+            drop(Db::open(Arc::clone(&std_fs), &store, opts(0)).unwrap());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

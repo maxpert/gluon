@@ -150,6 +150,47 @@ fn storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns() {
     });
 }
 
+/// Review round 1, maintainer ruling 3: a `StorageFull` from a
+/// `create_dir` in step 1 of the open (the store directory or `wal/`,
+/// before the store lock) is not retried. The open fails with `NoSpace`,
+/// and `RESERVE` is never touched: no call names it, and it is still whole.
+#[test]
+fn storage_full_from_a_create_dir_before_the_lock_is_not_retried() {
+    let o = opts(R);
+    let test = "storage_full_from_a_create_dir_before_the_lock_is_not_retried";
+    every_case(test, [dir().to_path_buf(), dir().join("wal")], |target| {
+        let (fs, m) = store_with_reserve(&o);
+        let rec = RecFs::new(fs.clone());
+        let t = target.clone();
+        fs.fail_next(
+            SimOp::CreateDir,
+            move |p: &Path| p == t,
+            io::ErrorKind::StorageFull,
+            1,
+        );
+        let r = open_on(rec.arc(), o.clone());
+        let what = target.display();
+        assert_eq!(fs.faults_fired(), 1, "{what}: fixture: never created");
+        fs.clear_faults();
+        assert!(
+            matches!(&r, Err(e) if is_no_space(e)),
+            "{what}: want NoSpace, got {:?}",
+            r.as_ref().map(|db| db.recovery_report())
+        );
+        drop(r);
+        let touched: Vec<Rec> = rec
+            .take()
+            .into_iter()
+            .filter(|r| r.touches(&reserve_path()) || r.touches(&reserve_tmp_path()))
+            .collect();
+        assert!(touched.is_empty(), "{what}: RESERVE touched: {touched:?}");
+        reserve_is_full_size(&fs, R).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let db = open(&fs, o.clone()).unwrap_or_else(|e| panic!("{what}: reopen: {e:?}"));
+        assert!(!db.recovery_report().reserve_released, "{what}");
+        check_acked(&db, &m, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+    });
+}
+
 /// A `StorageFull` injected on an append in open is out of space: the open
 /// releases the reserve and succeeds, and the next open with space puts
 /// the reserve back.
@@ -416,7 +457,7 @@ fn store_for_reserve_sync(planted: Option<u64>) -> (SimFs, Model) {
 type FiredOn = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
 
 /// Arms one fault of `op` and `kind` on the first reserve file
-/// ([`is_reserve_file`]: `RESERVE`, or a file the open grows it through)
+/// ([`is_reserve_file`]: `RESERVE` or `RESERVE.tmp`)
 /// the open calls `op` on; returns where it fired.
 fn fail_reserve_op(fs: &SimFs, op: SimOp, kind: io::ErrorKind) -> FiredOn {
     let fired = FiredOn::default();
@@ -468,11 +509,10 @@ fn power_loss_then_whole(fs: &SimFs, m: &Model, seed: u64, ctx: &str) {
 /// synced after the removal, and the report says `reserve_missing`, not
 /// `reserve_released`. For a new reserve, no reserve file is left at all.
 ///
-/// For a grown one (a shorter `RESERVE` was there), the test asserts only
-/// that the file whose fsync failed is gone, durably, and that whatever
-/// reserve file is left is a `RESERVE` shorter than `R`: whether the old,
-/// shorter `RESERVE` must survive (finding 8 keeps it when growing runs out
-/// of space) or must go (finding 5 says "RESERVE is removed") is left open.
+/// For a grown one (a shorter `RESERVE` was there; maintainer rulings 1
+/// and 2), the fsync that fails is `RESERVE.tmp`'s, which is removed, and
+/// the old, shorter `RESERVE` survives ([`old_reserve_held`]), after the
+/// open and after a power loss.
 #[test]
 fn a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing() {
     let test = "a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing";
@@ -521,22 +561,24 @@ fn a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing() {
             let left = reserve_files(&fs);
             match planted {
                 None => assert!(left.is_empty(), "{what}: reserve files left: {left:?}"),
-                Some(_) => {
-                    assert!(
-                        left.iter().all(|n| n == RESERVE_NAME),
-                        "{what}: files left beside RESERVE: {left:?}"
+                Some(old) => {
+                    assert_eq!(
+                        bad,
+                        reserve_tmp_path(),
+                        "{what}: growing must write and sync RESERVE.tmp (ruling 1)"
                     );
-                    if let Some(b) = reserve_bytes_on(&fs) {
-                        assert!(
-                            (b.len() as u64) < R,
-                            "{what}: RESERVE is whole ({} B) but the report says reserve_missing",
-                            b.len()
-                        );
-                    }
+                    assert_eq!(
+                        left,
+                        vec![RESERVE_NAME.to_string()],
+                        "{what}: only the old RESERVE may be left"
+                    );
+                    old_reserve_held(&fs, old)
+                        .unwrap_or_else(|e| panic!("{what}: after the open: {e}"));
                 }
             }
             drop(db);
-            // Durably: the removal survives a power loss.
+            // Durably: the removal survives a power loss, and the old
+            // reserve with it.
             let img = fs.fork().crash(
                 gluon_storage::fs::CrashKind::PowerLoss,
                 &mut gluon_storage::fs::SimRng::new(5),
@@ -546,6 +588,10 @@ fn a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing() {
                 "{what}: {} is back after a power loss",
                 bad.display()
             );
+            if let Some(old) = planted {
+                old_reserve_held(&img, old)
+                    .unwrap_or_else(|e| panic!("{what}: after a power loss: {e}"));
+            }
             power_loss_then_whole(&fs, &m, 3, what);
         },
     );

@@ -57,9 +57,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use audit_util::{
-    FaultPlan, Knobs, ReserveTolerance, disk_filled, fill_disk, free_disk, is_no_space, open_ops,
-    power_loss, reserve_absent_or_partial, reserve_full_size, reserve_size, reserve_tolerance,
-    wal_records,
+    FaultPlan, Knobs, ReserveTolerance, check_failed_open, disk_filled, fill_disk, free_disk,
+    is_no_space, open_ops, power_loss, reserve_absent_or_partial, reserve_full_size, reserve_len,
+    reserve_size, reserve_tolerance, wal_records,
 };
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
@@ -147,6 +147,9 @@ fn open_store(
             });
             sim.cut_power_after(rng.below(total + 1));
         }
+        // Slice 032 (ruling 3): `RESERVE` before the open, read before a
+        // fault is armed (a read could fire it).
+        let reserve_before = reserve_len(sim, Path::new(DIR));
         let faulted = knobs.faults && tries < 3 && rng.chance(1, 4);
         let base = sim.faults_fired();
         let plan = if faulted {
@@ -224,7 +227,16 @@ fn open_store(
                 }
                 return Some(db);
             }
-            Err(_) if fired => {
+            Err(e) if fired => {
+                // Slice 032 (ruling 3): a create_dir before the lock is not
+                // retried and leaves RESERVE alone.
+                if let Some((p, record)) = &plan {
+                    let dir = Path::new(DIR);
+                    let on = record.fired_on();
+                    let after = reserve_len(sim, dir);
+                    check_failed_open(p, on.as_deref(), dir, &e, reserve_before, after)
+                        .unwrap_or_else(|why| panic!("{ctx}: {why}"));
+                }
                 if sync_fired {
                     *sim = power_loss(sim, rng);
                 } else if rng.chance(1, 2) {

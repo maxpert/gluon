@@ -109,8 +109,9 @@ use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 mod audit_util;
 
 use audit_util::{
-    FaultPlan, Knobs, ReserveTolerance, disk_filled, fill_disk, free_disk, is_no_space, open_ops,
-    reserve_absent_or_partial, reserve_full_size, reserve_size, reserve_tolerance, wal_records,
+    FaultPlan, Knobs, ReserveTolerance, check_failed_open, disk_filled, fill_disk, free_disk,
+    is_no_space, open_ops, reserve_absent_or_partial, reserve_full_size, reserve_len, reserve_size,
+    reserve_tolerance, wal_records,
 };
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -1127,6 +1128,9 @@ impl Run {
                 img.cut_power_after(n);
             }
             // Slice 030 (`faults` knob): a fault in the open.
+            // Slice 032 (ruling 3): `RESERVE` before the open, read before a
+            // fault is armed (a read could fire it).
+            let reserve_before = reserve_len(&img, Path::new(DIR));
             let faulted = self.knobs.faults && tries < 3 && self.rng.chance(1, 4);
             let base = img.faults_fired();
             let mut plan = None;
@@ -1219,6 +1223,21 @@ impl Run {
                     // Slice 030: the open failed cleanly; retry in the same
                     // boot, or after a crash.
                     self.note(format!("open failed by the fault: {e}"));
+                    // Slice 032 (ruling 3): a create_dir before the lock is
+                    // not retried and leaves RESERVE alone.
+                    if let Some((p, record)) = &plan {
+                        let dir = Path::new(DIR);
+                        let on = record.fired_on();
+                        check_failed_open(
+                            p,
+                            on.as_deref(),
+                            dir,
+                            &e,
+                            reserve_before,
+                            reserve_len(&img, dir),
+                        )
+                        .unwrap_or_else(|why| panic!("{}: {why}", self.ctx()));
+                    }
                     self.c.fault_in_open += 1;
                     if aimed {
                         img.cut_power_after(u64::MAX);

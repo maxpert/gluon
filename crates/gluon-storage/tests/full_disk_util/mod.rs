@@ -21,8 +21,8 @@ use gluon_storage::{Db, Error, Options};
 
 #[allow(unused_imports)]
 pub use crate::audit_util::{
-    disk_filled, fill_disk, filler_len, free_disk, is_no_space, is_reserve_file, panic_text, seeds,
-    shrink_filler, tree, tree_diff,
+    RESERVE_TMP, disk_filled, fill_disk, filler_len, free_disk, is_no_space, is_reserve_file,
+    panic_text, seeds, shrink_filler, tree, tree_diff,
 };
 
 pub const DIR: &str = "/db";
@@ -587,8 +587,31 @@ impl Fs for Fwd {
     }
 }
 
+/// `dir/RESERVE.tmp`, the file an open grows `RESERVE` through (review
+/// round 1, maintainer ruling 1).
+pub fn reserve_tmp_path() -> PathBuf {
+    dir().join(RESERVE_TMP)
+}
+
+/// Review round 1, finding 8: the old reserve's bytes are still held, that
+/// is, `RESERVE` exists, is at least `old` bytes long, and holds only
+/// zeros.
+pub fn old_reserve_held(fs: &SimFs, old: u64) -> Result<(), String> {
+    match reserve_bytes_on(fs) {
+        None => Err(format!(
+            "RESERVE is gone; the old one ({old} B) must be held until the new one is in place"
+        )),
+        Some(b) if (b.len() as u64) < old => Err(format!(
+            "RESERVE is {} B, shorter than the old one ({old} B)",
+            b.len()
+        )),
+        Some(b) if b.iter().any(|&x| x != 0) => Err("RESERVE holds a non-zero byte".into()),
+        Some(_) => Ok(()),
+    }
+}
+
 /// The files directly in `dir` on `fs` that are reserve files
-/// ([`is_reserve_file`]): `RESERVE` and any file an open grows it through.
+/// ([`is_reserve_file`]): `RESERVE` and `RESERVE.tmp`.
 pub fn reserve_files(fs: &SimFs) -> Vec<String> {
     fs.list(dir())
         .unwrap_or_default()

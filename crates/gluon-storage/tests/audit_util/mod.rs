@@ -275,24 +275,58 @@ pub enum ReserveTolerance {
     Missing,
 }
 
-/// Slice 032: whether `p` is the store's reserve file, or a file an open
-/// writes it through: an entry directly in `dir` that is no store file or
-/// directory (not a table, a manifest, `CURRENT`, `CURRENT.tmp`, `LOCK`,
-/// `wal` or `lost`).
-///
-/// Name-agnostic on purpose (review round 1, finding 8): growing a short
-/// `RESERVE` without removing it first needs a second name (`Fs` has no
-/// way to extend a file), and the spec names none.
+/// The file an open grows `RESERVE` through (slice 032, review round 1,
+/// maintainer ruling 1): written at full size, synced, renamed over
+/// `RESERVE`, then the directory synced.
+pub const RESERVE_TMP: &str = "RESERVE.tmp";
+
+/// Slice 032: whether `p` is the store's reserve file, `dir/RESERVE`, or
+/// the file an open grows it through, `dir/RESERVE.tmp` (review round 1,
+/// maintainer ruling 1).
 pub fn is_reserve_file(dir: &Path, p: &Path) -> bool {
-    if p.parent() != Some(dir) {
-        return false;
+    p == dir.join(RESERVE) || p == dir.join(RESERVE_TMP)
+}
+
+/// Slice 032 (review round 1, maintainer ruling 3): whether a fault that
+/// fired on `fired_on` hit step 1 of a read-write open, its `create_dir`
+/// of the store directories, before the store lock: a `CreateDir` on `dir`,
+/// `dir/wal` or an ancestor of `dir`. The open's only other directory
+/// creation is `lost/`'s, after the lock.
+pub fn create_dir_before_lock(plan: &FaultPlan, fired_on: Option<&Path>, dir: &Path) -> bool {
+    plan.op == SimOp::CreateDir
+        && fired_on.is_some_and(|p| p == dir.join("wal") || dir.starts_with(p))
+}
+
+/// Slice 032 (review round 1, maintainer ruling 3): the check on a
+/// read-write open that failed with `err` over the fired fault `plan`. A
+/// `create_dir` that fails before the lock ([`create_dir_before_lock`]) is
+/// not retried: out of space, the open fails with `NoSpace`, and `RESERVE`
+/// is untouched (`reserve_before` and `reserve_after`, its length before
+/// and after the open, are equal). Any other fault: `Ok`.
+pub fn check_failed_open(
+    plan: &FaultPlan,
+    fired_on: Option<&Path>,
+    dir: &Path,
+    err: &gluon_storage::Error,
+    reserve_before: Option<u64>,
+    reserve_after: Option<u64>,
+) -> Result<(), String> {
+    if !create_dir_before_lock(plan, fired_on, dir) {
+        return Ok(());
     }
-    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    !(matches!(name, "CURRENT" | "CURRENT.tmp" | "LOCK" | "wal" | "lost")
-        || name.starts_with("MANIFEST-")
-        || name.ends_with(".gtb"))
+    if plan.kind == io::ErrorKind::StorageFull && !is_no_space(err) {
+        return Err(format!(
+            "a StorageFull create_dir before the lock (on {fired_on:?}) failed the open with \
+             {err:?}; want NoSpace"
+        ));
+    }
+    if reserve_before != reserve_after {
+        return Err(format!(
+            "a create_dir that failed before the lock (on {fired_on:?}) changed RESERVE: \
+             {reserve_before:?} -> {reserve_after:?} B"
+        ));
+    }
+    Ok(())
 }
 
 /// Slice 032 (maintainer ruling 4', review round 1 findings 4 and 5):
@@ -303,7 +337,9 @@ pub fn is_reserve_file(dir: &Path, p: &Path) -> bool {
 ///
 /// - (a) on `Append`, `Flush`, `Create`, `Rename` or `CreateDir` (finding
 ///   4: a rename or a directory creation that fails with `StorageFull` ran
-///   out of space too), with `reserve_released`;
+///   out of space too), with `reserve_released`; but never a `CreateDir`
+///   before the lock ([`create_dir_before_lock`], ruling 3), which is not
+///   retried;
 /// - (b) on `Append`, `Flush`, `Create` or `Sync` (finding 5: an fsync of
 ///   a new or grown reserve that reports `StorageFull` leaves it missing),
 ///   fired on a reserve file ([`is_reserve_file`]), with `reserve_missing`
@@ -320,7 +356,7 @@ pub fn reserve_tolerance(
     let releases = matches!(
         plan.op,
         SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Rename | SimOp::CreateDir
-    );
+    ) && !create_dir_before_lock(plan, fired_on, dir);
     if releases && report.reserve_released {
         return Some(ReserveTolerance::Released);
     }

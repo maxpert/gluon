@@ -28,7 +28,10 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use audit_util::{seeds, tree, tree_diff};
+use audit_util::{
+    FaultPlan, Target, check_failed_open, create_dir_before_lock, reserve_len, seeds, tree,
+    tree_diff,
+};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimOp, SimRng};
 use gluon_storage::{Db, Error, Options, WriteBatch};
@@ -203,12 +206,19 @@ fn fault_case(
         "{phase:?} {op:?} #{k} {kind:?} (reserve_bytes {:?})",
         o.reserve_bytes
     );
+    let dir = Path::new(DIR);
+    // Slice 032 (ruling 3): `RESERVE` before the step, read before the
+    // fault is armed (a read could fire it).
+    let reserve_before = reserve_len(&fs, dir);
     let skip = std::sync::Mutex::new(k);
+    let fired_on = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let record = Arc::clone(&fired_on);
     fs.fail_next(
         op,
-        move |_| {
+        move |p| {
             let mut left = skip.lock().unwrap();
             if *left == 0 {
+                *record.lock().unwrap() = Some(p.to_path_buf());
                 return true;
             }
             *left -= 1;
@@ -229,8 +239,17 @@ fn fault_case(
         return None;
     }
     fs.clear_faults();
+    let on = fired_on.lock().unwrap().clone();
+    // The fault as a plan, for the slice 032 checks (not armed).
+    let plan = FaultPlan {
+        op,
+        target: Target::Any,
+        kind,
+        skip: k,
+    };
     // Review round 1, finding 4: a `StorageFull` from a rename or a
-    // directory creation is out of space too.
+    // directory creation is out of space too; ruling 3: but not a
+    // `create_dir` before the lock.
     let reserve_rerun = |released: bool| {
         released
             && kind == io::ErrorKind::StorageFull
@@ -238,13 +257,26 @@ fn fault_case(
                 op,
                 SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Rename | SimOp::CreateDir
             )
+            && !create_dir_before_lock(&plan, on.as_deref(), dir)
     };
     match &result {
         Ok(released) if reserve_rerun(*released) => {}
         Ok(released) => failures.push(format!(
             "{ctx}: the injected failure was swallowed (Ok, reserve_released {released})"
         )),
-        Err(_) => {
+        Err(e) => {
+            if phase == Phase::Open
+                && let Err(why) = check_failed_open(
+                    &plan,
+                    on.as_deref(),
+                    dir,
+                    e,
+                    reserve_before,
+                    reserve_len(&fs, dir),
+                )
+            {
+                failures.push(format!("{ctx}: {why}"));
+            }
             if let Some(db) = &db
                 && !matches!(log.write(db, false), Err(Error::Poisoned))
             {
