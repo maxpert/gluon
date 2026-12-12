@@ -143,12 +143,124 @@ pub fn open_direct(path: &std::path::Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+/// The process's `RLIMIT_NOFILE` limits (slice 029). `None` is unlimited
+/// (`RLIM_INFINITY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NofileLimits {
+    /// The soft limit: what the kernel enforces now.
+    pub soft: Option<u64>,
+    /// The hard limit: the most the soft limit may be raised to.
+    pub hard: Option<u64>,
+}
+
+/// A limit as [`NofileLimits`] holds it. (`rlim_t` is `u64` on the
+/// targets Gluon builds for; the conversion keeps any other width right.)
+#[cfg(unix)]
+#[allow(clippy::useless_conversion)]
+fn limit_of(v: libc::rlim_t) -> Option<u64> {
+    if v == libc::RLIM_INFINITY {
+        None
+    } else {
+        Some(u64::from(v))
+    }
+}
+
+/// `getrlimit(RLIMIT_NOFILE)`.
+#[cfg(unix)]
+fn get_nofile() -> io::Result<libc::rlimit> {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `rl` is a live, writable `rlimit` for the call to fill; the
+    // kernel does not keep the pointer.
+    let r = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut rl) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rl)
+}
+
+/// Reads the process's `RLIMIT_NOFILE` soft and hard limits (slice 029).
+/// Changes nothing: the engine derives `max_open_files` from the soft
+/// limit with it. Unsupported off Unix.
+pub fn nofile_limits() -> io::Result<NofileLimits> {
+    #[cfg(unix)]
+    {
+        let rl = get_nofile()?;
+        Ok(NofileLimits {
+            soft: limit_of(rl.rlim_cur),
+            hard: limit_of(rl.rlim_max),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// `kern.maxfilesperproc`: the most descriptors macOS lets one process
+/// have open, which caps the soft limit whatever the hard limit says.
+#[cfg(target_os = "macos")]
+fn max_files_per_proc() -> io::Result<u64> {
+    let mut v: libc::c_int = 0;
+    let mut len: libc::size_t = size_of::<libc::c_int>();
+    // SAFETY: the name is a NUL-terminated C string; `v` is a live,
+    // writable `int` and `len` holds its size, which `sysctlbyname` never
+    // writes past; no new value is passed (null, 0). The kernel keeps no
+    // pointer after the call.
+    let r = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut v).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u64::try_from(v).map_err(|_| io::Error::other("kern.maxfilesperproc is negative"))
+}
+
 /// Raises the process's `RLIMIT_NOFILE` soft limit to its hard limit
 /// (slice 029), capped on macOS by `kern.maxfilesperproc`, and returns the
-/// soft limit in force after the call. Opt-in: the engine never calls it;
-/// applications and `gluon-bench` do.
+/// soft limit in force after the call (`u64::MAX` if it is unlimited).
+/// Opt-in: the engine never calls it; applications and `gluon-bench` do.
+///
+/// It never lowers the soft limit and never changes the hard limit; a
+/// second call changes nothing. Unsupported off Unix.
+#[allow(clippy::useless_conversion)]
 pub fn raise_nofile_limit() -> io::Result<u64> {
-    todo!("slice 029: raise_nofile_limit")
+    #[cfg(unix)]
+    {
+        let mut rl = get_nofile()?;
+        // The target, compared as `u64` (`None`, unlimited, is the most).
+        let as_u64 = |v: libc::rlim_t| limit_of(v).unwrap_or(u64::MAX);
+        #[allow(unused_mut)]
+        let mut target = rl.rlim_max;
+        #[cfg(target_os = "macos")]
+        {
+            let cap = max_files_per_proc()?;
+            if as_u64(target) > cap {
+                target = libc::rlim_t::try_from(cap).unwrap_or(libc::RLIM_INFINITY);
+            }
+        }
+        if as_u64(target) > as_u64(rl.rlim_cur) {
+            rl.rlim_cur = target;
+            // SAFETY: `rl` is a live `rlimit` the kernel only reads.
+            let r = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const rl) };
+            if r != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(as_u64(get_nofile()?.rlim_cur))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// The alignment that direct (uncached) I/O needs on one file system

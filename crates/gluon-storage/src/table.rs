@@ -23,7 +23,7 @@
 use std::cmp::Ordering;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock};
 
 use gluon_simd::Kernels;
@@ -40,6 +40,7 @@ use crate::fence::{FenceIndex, FenceKeys};
 use crate::filter::{DEFAULT_MILLIBITS_PER_KEY, FilterBuilder, FilterReader, HashChunks};
 use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, MAX_VALUE_LEN, Seq, cmp_internal, key_hash};
+use crate::table_cache::{FileSlot, MetaCharge, OpenFile, TableCache};
 
 const MAGIC: &[u8; 8] = b"GLUONTBL";
 const VERSION: u32 = 1;
@@ -162,8 +163,10 @@ pub struct TableBuilder {
     /// charged to the background share, and the table's metadata in
     /// construction (the index and the filter), charged to the metadata
     /// share (slice 028). Released when the builder is finished or
-    /// dropped, before the table is opened and charged as metadata.
-    charge: Option<(Charge, Charge)>,
+    /// dropped, before the table is opened and charged as metadata. In a
+    /// store, the metadata charge makes room in the table cache before it
+    /// grows (slice 029).
+    charge: Option<(Charge, MetaCharge)>,
 }
 
 /// Bytes of a block builder's per-entry columns when full: 256 entries of
@@ -209,7 +212,19 @@ impl TableBuilder {
     pub(crate) fn charged(mut self, ledger: &Arc<Ledger>) -> Self {
         self.charge = Some((
             Charge::new(ledger, budget::Kind::Background, 0),
-            Charge::new(ledger, budget::Kind::Metadata, 0),
+            MetaCharge::new(ledger, None),
+        ));
+        self.recharge(0);
+        self
+    }
+
+    /// As [`TableBuilder::charged`], to the ledger of a store's table
+    /// cache, whose metadata charge evicts loaded tables before it grows
+    /// past the share (slice 029).
+    pub(crate) fn charged_in(mut self, tables: &Arc<TableCache>) -> Self {
+        self.charge = Some((
+            Charge::new(tables.ledger(), budget::Kind::Background, 0),
+            MetaCharge::in_cache(tables),
         ));
         self.recharge(0);
         self
@@ -674,7 +689,8 @@ pub(crate) type SharedCache = Arc<BlockCache<DataBlock, CachedBlock>>;
 /// verified when used.
 #[derive(Debug)]
 pub struct Table {
-    file: Arc<dyn ReadableFile>,
+    /// Where data blocks are read from on a block-cache miss.
+    file: FileSrc,
     /// The file number: the first half of the block cache key.
     number: u64,
     /// The store's block cache, if it has one.
@@ -698,19 +714,55 @@ pub struct Table {
     /// table's own blocks as they are cached, so it follows the data, not
     /// the machine (slice 024, requirement 3).
     front: AtomicU32,
+    /// The table cache's reference bit (slice 029): set on access, cleared
+    /// by the CLOCK hand.
+    used: AtomicBool,
     /// The table's metadata ([`Table::metadata_bytes`]), charged to the
     /// store's metadata share while the table lives (slice 028), so a
     /// table a compaction removed counts until its last reader drops it.
-    charge: Option<Charge>,
+    charge: Option<MetaCharge>,
+}
+
+/// Where a table's data blocks are read from (slice 029).
+#[derive(Debug)]
+enum FileSrc {
+    /// Opened with the table and kept open while it lives: a table opened
+    /// outside a store's table cache.
+    Fixed(Arc<dyn ReadableFile>),
+    /// Through the table cache, which opens and closes it within
+    /// `max_open_files`.
+    Cached {
+        slot: Arc<FileSlot>,
+        cache: Arc<TableCache>,
+    },
+}
+
+/// The file a block read goes through, held for that read only.
+enum FileRef<'a> {
+    Fixed(&'a Arc<dyn ReadableFile>),
+    Open(Arc<OpenFile>),
+}
+
+impl Deref for FileRef<'_> {
+    type Target = dyn ReadableFile;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            FileRef::Fixed(f) => &***f,
+            FileRef::Open(f) => f.file(),
+        }
+    }
 }
 
 /// Bytes an open table holds besides its filter and index
-/// ([`Table::metadata_bytes`]): the `Table` and the engine's `TableHandle`
-/// with their `Arc` counts, the filter buffer's spare capacity (the trailer
-/// `open` cuts off), and the file handle, estimated at 64 bytes.
+/// ([`Table::metadata_bytes`]): the `Table`, the engine's `TableHandle`,
+/// the file slot and the open file (slice 029) with their `Arc` counts,
+/// the filter buffer's spare capacity (the trailer `open` cuts off), and
+/// the file handle, estimated at 64 bytes.
 pub(crate) const TABLE_OVERHEAD: usize = size_of::<Table>()
-    + size_of::<crate::db::TableHandle>()
-    + 2 * 2 * size_of::<usize>()
+    + size_of::<crate::table_cache::TableHandle>()
+    + size_of::<FileSlot>()
+    + size_of::<OpenFile>()
+    + 4 * 2 * size_of::<usize>()
     + TRAILER_LEN
     + 64;
 
@@ -748,6 +800,122 @@ fn read_at(file: &dyn ReadableFile, off: u64, len: u64) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     file.read_exact_at(off, &mut buf)?;
     Ok(buf)
+}
+
+/// What `open` reads of a table: its verified filter and index, and the
+/// fence built over the index.
+struct Parts {
+    filter: Vec<u8>,
+    filter_blocks: u32,
+    index: Vec<IndexKey>,
+    index_keys: Vec<u8>,
+    handles: Vec<Handle>,
+    fence: FenceIndex,
+}
+
+impl Parts {
+    /// Reads and verifies the footer (checksum, version, file number),
+    /// then the filter and index blocks. `reserve` is told, before the
+    /// filter and index are read, about how many bytes of memory the load
+    /// may take at most: the filter, the framed index, and the index again
+    /// as parsed, with room for its vectors' growth (slice 029: the table
+    /// cache makes room for it first; the charge is set exactly after).
+    fn read(
+        file: &dyn ReadableFile,
+        path: &Path,
+        number: u64,
+        mut reserve: impl FnMut(u64),
+    ) -> Result<Parts> {
+        let size = file.len();
+        let body = size
+            .checked_sub(FOOTER_LEN as u64)
+            .ok_or_else(|| Error::corruption("table shorter than its footer"))?;
+        let mut f = [0u8; FOOTER_LEN];
+        file.read_exact_at(body, &mut f)?;
+        if &f[0x00..0x08] != MAGIC {
+            return Err(Error::corruption("table footer: bad magic"));
+        }
+        if get_u64(&f, 0x38) != xxh3(&f[..0x38], SEED_FILE) {
+            return Err(Error::corruption("table footer checksum mismatch"));
+        }
+        if get_u32(&f, 0x08) != VERSION || get_u32(&f, 0x0C) != 0 {
+            return Err(Error::corruption("table footer: unknown version or flags"));
+        }
+        let found = get_u64(&f, 0x30);
+        if found != number {
+            return Err(Error::corruption(format!(
+                "table {}: footer names file {found}, expected {number}",
+                path.display()
+            )));
+        }
+        let filter_off = get_u64(&f, 0x10);
+        let filter_len = get_u64(&f, 0x18);
+        let index_off = get_u64(&f, 0x20);
+        let index_len = get_u64(&f, 0x28);
+        let framed_end = |off: u64, len: u64| {
+            off.checked_add(len)
+                .and_then(|e| e.checked_add(TRAILER_LEN as u64))
+        };
+        if framed_end(filter_off, filter_len) != Some(index_off)
+            || framed_end(index_off, index_len) != Some(body)
+        {
+            return Err(Error::corruption(
+                "table footer: filter and index do not tile the file",
+            ));
+        }
+        // The blocks tile the file, so their lengths are below its size.
+        reserve(
+            filter_len
+                .saturating_add(index_len.saturating_mul(4))
+                .saturating_add(TABLE_OVERHEAD as u64),
+        );
+
+        let mut filter = read_at(file, filter_off, filter_len + TRAILER_LEN as u64)?;
+        let plen = check_trailer(&filter, BLOCK_FILTER)?;
+        filter.truncate(plen);
+        let filter_blocks = FilterReader::parse(&filter)?.n_blocks();
+
+        let framed = read_at(file, index_off, index_len + TRAILER_LEN as u64)?;
+        let plen = check_trailer(&framed, BLOCK_INDEX)?;
+        let (index, index_keys, handles) = parse_index(&framed[..plen], filter_off)?;
+        drop(framed);
+        let fence = FenceIndex::build(&IndexKeys {
+            index: &index,
+            keys: &index_keys,
+        });
+        Ok(Parts {
+            filter,
+            filter_blocks,
+            index,
+            index_keys,
+            handles,
+            fence,
+        })
+    }
+
+    fn into_table(
+        self,
+        file: FileSrc,
+        number: u64,
+        kernels: &'static Kernels,
+        cache: Option<SharedCache>,
+    ) -> Table {
+        Table {
+            file,
+            number,
+            cache,
+            kernels,
+            filter: self.filter,
+            filter_blocks: self.filter_blocks,
+            index: self.index,
+            index_keys: self.index_keys,
+            handles: handles::Handles::new(self.handles),
+            fence: self.fence,
+            front: AtomicU32::new(0),
+            used: AtomicBool::new(false),
+            charge: None,
+        }
+    }
 }
 
 impl Table {
@@ -790,76 +958,63 @@ impl Table {
         ledger: Option<&Arc<Ledger>>,
     ) -> Result<Arc<Table>> {
         let file = fs.open(path)?;
-        let size = file.len();
-        let body = size
-            .checked_sub(FOOTER_LEN as u64)
-            .ok_or_else(|| Error::corruption("table shorter than its footer"))?;
-        let mut f = [0u8; FOOTER_LEN];
-        file.read_exact_at(body, &mut f)?;
-        if &f[0x00..0x08] != MAGIC {
-            return Err(Error::corruption("table footer: bad magic"));
-        }
-        if get_u64(&f, 0x38) != xxh3(&f[..0x38], SEED_FILE) {
-            return Err(Error::corruption("table footer checksum mismatch"));
-        }
-        if get_u32(&f, 0x08) != VERSION || get_u32(&f, 0x0C) != 0 {
-            return Err(Error::corruption("table footer: unknown version or flags"));
-        }
-        let found = get_u64(&f, 0x30);
-        if found != number {
-            return Err(Error::corruption(format!(
-                "table {}: footer names file {found}, expected {number}",
-                path.display()
-            )));
-        }
-        let filter_off = get_u64(&f, 0x10);
-        let filter_len = get_u64(&f, 0x18);
-        let index_off = get_u64(&f, 0x20);
-        let index_len = get_u64(&f, 0x28);
-        let framed_end = |off: u64, len: u64| {
-            off.checked_add(len)
-                .and_then(|e| e.checked_add(TRAILER_LEN as u64))
-        };
-        if framed_end(filter_off, filter_len) != Some(index_off)
-            || framed_end(index_off, index_len) != Some(body)
-        {
-            return Err(Error::corruption(
-                "table footer: filter and index do not tile the file",
-            ));
-        }
-
-        let mut filter = read_at(&*file, filter_off, filter_len + TRAILER_LEN as u64)?;
-        let plen = check_trailer(&filter, BLOCK_FILTER)?;
-        filter.truncate(plen);
-        let filter_blocks = FilterReader::parse(&filter)?.n_blocks();
-
-        let framed = read_at(&*file, index_off, index_len + TRAILER_LEN as u64)?;
-        let plen = check_trailer(&framed, BLOCK_INDEX)?;
-        let (index, index_keys, handles) = parse_index(&framed[..plen], filter_off)?;
-        let fence = FenceIndex::build(&IndexKeys {
-            index: &index,
-            keys: &index_keys,
-        });
-
-        let mut table = Table {
-            file,
-            number,
-            cache,
-            kernels,
-            filter,
-            filter_blocks,
-            index,
-            index_keys,
-            handles: handles::Handles::new(handles),
-            fence,
-            front: AtomicU32::new(0),
-            charge: None,
-        };
+        let parts = Parts::read(&*file, path, number, |_| {})?;
+        let mut table = parts.into_table(FileSrc::Fixed(file), number, kernels, cache);
         if let Some(l) = ledger {
-            let bytes = table.metadata_bytes() as u64;
-            table.charge = Some(Charge::new(l, budget::Kind::Metadata, bytes));
+            let mut charge = MetaCharge::new(l, None);
+            charge.set(table.metadata_bytes() as u64);
+            table.charge = Some(charge);
         }
         Ok(Arc::new(table))
+    }
+
+    /// Loads table `number` into `cache` (slice 029): opens its file within
+    /// `max_open_files`, reads and verifies the footer, the filter and the
+    /// index, and charges the metadata, making room in the share before
+    /// the filter and index are read (an estimate from the footer, then
+    /// the exact bytes). The file stays open in the table's slot until the
+    /// cache closes it.
+    pub(crate) fn load(cache: &Arc<TableCache>, number: u64) -> Result<Table> {
+        let path = table_path(cache.dir(), number);
+        let slot = FileSlot::new(number);
+        let file = cache.open_file(&slot)?;
+        let mut charge = MetaCharge::in_cache(cache);
+        let parts = Parts::read(file.file(), &path, number, |est| charge.set(est))?;
+        drop(file);
+        let mut table = parts.into_table(
+            FileSrc::Cached {
+                slot,
+                cache: Arc::clone(cache),
+            },
+            number,
+            gluon_simd::kernels(),
+            cache.block_cache(),
+        );
+        charge.set(table.metadata_bytes() as u64);
+        table.charge = Some(charge);
+        Ok(table)
+    }
+
+    /// The file a block read goes through (slice 029): opened by the
+    /// table cache if it is closed.
+    fn file(&self) -> Result<FileRef<'_>> {
+        match &self.file {
+            FileSrc::Fixed(f) => Ok(FileRef::Fixed(f)),
+            FileSrc::Cached { slot, cache } => slot.get(cache).map(FileRef::Open),
+        }
+    }
+
+    /// Sets the table cache's reference bit, if clear (slice 029).
+    #[inline]
+    pub(crate) fn touch(&self) {
+        if !self.used.load(AtomicOrdering::Relaxed) {
+            self.used.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Clears the reference bit; returns whether it was set.
+    pub(crate) fn take_used(&self) -> bool {
+        self.used.swap(false, AtomicOrdering::Relaxed)
     }
 
     fn handle_key(&self, h: &IndexKey) -> &[u8] {
@@ -914,7 +1069,7 @@ impl Table {
     /// cached block, when it enters the cache (slices 021 and 024).
     fn read_block_with(&self, h: BlockHandle, spare: Option<BlockBuf>) -> Result<DataBlock> {
         let framed = h.len as usize + TRAILER_LEN;
-        let mut buf = self.file.read_block(h.offset, framed, spare)?;
+        let mut buf = self.file()?.read_block(h.offset, framed, spare)?;
         let plen = check_trailer(&buf, BLOCK_DATA)?;
         buf.truncate(plen);
         let layout = BlockLayout::parse(&buf)?;

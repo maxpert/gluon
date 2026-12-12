@@ -121,6 +121,7 @@ use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
 use crate::table::{self, SharedCache, Table, TableBuilder, TableOptions, table_path};
+use crate::table_cache::{self, TableCache};
 use crate::wal::{self, WalWriter};
 
 const CURRENT: &str = "CURRENT";
@@ -331,6 +332,7 @@ impl Options {
     ///   deepest level.
     /// - `max_imms` and `l0_stop_trigger` at least 1: with 0, a write would
     ///   wait for a stall that can never clear.
+    /// - `max_open_files`, if set, at least 4 (slice 029, ruling 8).
     /// - `memory_budget` at least 256 MiB, and the shares within it (slice
     ///   028, [`Limits::of`]); returns the shares.
     ///
@@ -380,6 +382,14 @@ impl Options {
         if self.l0_stop_trigger == 0 {
             return bad("l0_stop_trigger must be at least 1".into());
         }
+        if let Some(n) = self.max_open_files
+            && n < table_cache::MIN_MAX_OPEN_FILES
+        {
+            return bad(format!(
+                "max_open_files {n} below {}",
+                table_cache::MIN_MAX_OPEN_FILES
+            ));
+        }
         Limits::of(self)
     }
 
@@ -394,12 +404,9 @@ impl Options {
 // ---------------------------------------------------------------------------
 // Versions
 
-/// An open table and what the manifest records about it.
-#[derive(Debug)]
-pub(crate) struct TableHandle {
-    pub meta: TableMeta,
-    pub table: Arc<Table>,
-}
+/// A table of a version: what the manifest records about it, and its
+/// contents as the table cache loads them (slice 029).
+pub(crate) use crate::table_cache::TableHandle;
 
 /// The tables of the store, per level: L0 newest first, L1+ sorted by key
 /// and non-overlapping.
@@ -706,6 +713,9 @@ struct Core {
     /// The block cache every table shares (slice 012); `None` when
     /// `block_cache_bytes` is 0.
     cache: Option<SharedCache>,
+    /// The table cache (slice 029): loads tables, bounds open files and
+    /// metadata.
+    tables: Arc<TableCache>,
     /// The memory budget's shares and live counters (slice 028).
     ledger: Arc<Ledger>,
     /// The store lock (slice 026), held until the last owner of the core
@@ -935,21 +945,22 @@ struct TableOut<'a> {
     fs: &'a Arc<dyn Fs>,
     dir: &'a Path,
     table_opts: TableOptions,
-    cache: &'a Option<SharedCache>,
-    ledger: &'a Arc<Ledger>,
+    /// The table cache: its ledger is charged, and the table registered.
+    tables: &'a Arc<TableCache>,
 }
 
 /// Writes `imm` as table `n` in L0 order, keeping per user key every
 /// version above `oldest` and the newest at or below it (see
-/// `Core::build_l0`), syncs it and the directory, and opens it. The
-/// builder's buffers count against the background share, the open table
-/// against the metadata share.
+/// `Core::build_l0`), syncs it and the directory, and registers it in the
+/// table cache, loaded (slice 029: an L0 table's metadata stays loaded
+/// until a compaction removes it). The builder's buffers count against the
+/// background share, the loaded table against the metadata share.
 fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
     let path = table_path(out.dir, n);
     // The filter's hashes come from the memtable at the end (slice 028),
     // not from a list kept while the table is written.
     let mut b = TableBuilder::new(out.fs, &path, n, out.table_opts)?
-        .charged(out.ledger)
+        .charged_in(out.tables)
         .without_hashes();
     // Internal order: user keys ascending, each key's versions newest
     // first, as the rule needs.
@@ -966,8 +977,7 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
     }
     let meta = manifest_meta(b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?);
     out.fs.sync_dir(out.dir)?;
-    let table = Table::open_cached(out.fs, &path, n, out.cache.clone(), Some(out.ledger))?;
-    Ok(Arc::new(TableHandle { meta, table }))
+    out.tables.register(meta, true)
 }
 
 /// WAL replay at open (slice 028, DUR-7): the records stream in one
@@ -1052,14 +1062,14 @@ impl Replay<'_> {
     /// if it puts the ledger past the budget. Returns whether it did; the
     /// caller moves the floor.
     fn flush_if_over(&mut self, last_seq: Seq) -> Result<bool> {
-        if self.cur.is_empty() || !self.out.ledger.replay_over() {
+        if self.cur.is_empty() || !self.out.tables.ledger().replay_over() {
             return Ok(false);
         }
         let n = alloc_number(self.next_file)?;
         self.flushed
             .push(write_l0(&self.out, &self.cur, n, last_seq)?);
         // Drops the flushed memtable, releasing its charge.
-        self.cur = Memtable::charged(Arc::clone(self.out.ledger));
+        self.cur = Memtable::charged(Arc::clone(self.out.tables.ledger()));
         Ok(true)
     }
 }
@@ -1080,7 +1090,10 @@ impl Db {
     ///    new: the leftovers of a first open that never completed
     ///    (`MANIFEST-*`, `CURRENT.tmp`, `wal/*.log`, `wal/*.seal`) are
     ///    deleted and the directories synced.
-    /// 3. Opens every table of the version, verifying its footer.
+    /// 3. Loads every table of the version through the table cache
+    ///    (slice 029), verifying its footer, filter and index: within
+    ///    `max_open_files` descriptors and the metadata share, evicting as
+    ///    it goes. L0's tables stay loaded.
     /// 4. Recovers the WAL from the manifest's `log_number` and replays it,
     ///    one segment at a time, into a new memtable at the records' seqs
     ///    (slice 028). When, at a segment end, the memtable passes the
@@ -1191,10 +1204,18 @@ impl Db {
         };
         check_version(&state.levels)?;
 
-        // 3. Every table of the version, sharing one block cache. Opening
-        //    reads no data block, so the cache starts empty.
+        // 3. Every table of the version, through one table cache sharing
+        //    one block cache. Loading reads no data block, so the block
+        //    cache starts empty.
         let cache: Option<SharedCache> =
             (opts.block_cache_bytes > 0).then(|| Arc::new(BlockCache::new(opts.block_cache_bytes)));
+        let tables = TableCache::new(
+            Arc::clone(&fs),
+            dir.clone(),
+            cache.clone(),
+            Arc::clone(&ledger),
+            table_cache::max_open_files(opts.max_open_files),
+        );
         let mut version = Version::default();
         for (l, metas) in state.levels.iter().enumerate() {
             if l >= MAX_LEVELS && !metas.is_empty() {
@@ -1206,12 +1227,9 @@ impl Db {
             let mut level = Vec::with_capacity(metas.len());
             for m in metas {
                 let path = table_path(&dir, m.number);
-                let table = Table::open_cached(&fs, &path, m.number, cache.clone(), Some(&ledger))
-                    .map_err(|e| missing_is_corruption(e, &path))?;
-                level.push(Arc::new(TableHandle {
-                    meta: m.clone(),
-                    table,
-                }));
+                let h = tables.handle(m.clone(), l == 0);
+                h.table().map_err(|e| missing_is_corruption(e, &path))?;
+                level.push(h);
             }
             version.levels.push(level);
         }
@@ -1253,8 +1271,7 @@ impl Db {
                     block_bytes: opts.block_bytes,
                     ..TableOptions::default()
                 },
-                cache: &cache,
-                ledger: &ledger,
+                tables: &tables,
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
             held: Held {
@@ -1454,6 +1471,7 @@ impl Db {
             poisoned: AtomicBool::new(false),
             snapshots: Arc::new(Snapshots::default()),
             cache,
+            tables,
             ledger,
             _lock: store_lock,
         });
@@ -1724,8 +1742,11 @@ impl Db {
     /// - background: the buffers of the table builders running now;
     /// - metadata: every open table's [`metadata
     ///   bytes`](crate::testing::Table::metadata_bytes), until the table is
-    ///   dropped (a removed one a reader still holds included). Over its
-    ///   share it sets `over` and nothing else (slice 029 adds paging).
+    ///   dropped (a removed one a reader still holds included), and the
+    ///   index and filter of the tables being written. The table cache
+    ///   keeps it within its share by evicting loaded tables (slice 029);
+    ///   `over` is set only while the tables it cannot evict (L0's, and
+    ///   those a read or compaction holds) pass the share.
     pub fn memory_usage(&self) -> MemoryUsage {
         let l = &self.core.ledger;
         let (memtables, background, metadata) = l.live();
@@ -1743,7 +1764,7 @@ impl Db {
     /// The table cache's counters (slice 029), for tests and measurement.
     #[doc(hidden)]
     pub fn table_cache_stats(&self) -> crate::table_cache::TableCacheStats {
-        todo!("slice 029: Db::table_cache_stats")
+        self.core.tables.stats()
     }
 
     /// Gets every table the current version names through the table cache
@@ -1752,7 +1773,13 @@ impl Db {
     /// neither opened nor found pinned is an error. For tests.
     #[doc(hidden)]
     pub fn check_table_cache(&self) -> Result<u64> {
-        todo!("slice 029: Db::check_table_cache")
+        let sv = self.core.current();
+        let mut n = 0u64;
+        for t in sv.version.levels.iter().flatten() {
+            t.table()?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// The newest visible value of `key`.
@@ -1823,7 +1850,7 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let (sv, seq) = self.pin();
-        iter::scan(sources(&sv), seq, start, end, limit)
+        iter::scan(sources(&sv)?, seq, start, end, limit)
     }
 
     /// [`Db::scan`] at `snap`.
@@ -1835,7 +1862,7 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let sv = self.pin().0;
-        iter::scan(sources(&sv), snap.seq, start, end, limit)
+        iter::scan(sources(&sv)?, snap.seq, start, end, limit)
     }
 }
 
@@ -2434,8 +2461,7 @@ impl Core {
             fs: &self.fs,
             dir: &self.dir,
             table_opts: self.table_opts,
-            cache: &self.cache,
-            ledger: &self.ledger,
+            tables: &self.tables,
         };
         write_l0(&out, imm, n, oldest)
     }
@@ -2674,7 +2700,7 @@ impl Core {
             core: self,
             kind: StepKind::Compaction,
         };
-        let r = self.compaction_body(&job);
+        let r = self.compaction_body(job);
         guard.release(r.is_err());
         r
     }
@@ -2721,10 +2747,13 @@ impl Core {
     ///    still in the version: only compactions remove tables, and one
     ///    runs at a time; flushes only add L0 tables, which are newer than
     ///    every input.
-    /// 3. With the edit durable, delete the inputs and sync the directory.
-    ///    No lock; the compaction claim keeps the next one from starting.
-    fn compaction_body(&self, job: &CompactionJob) -> Result<()> {
-        let pick = &job.pick;
+    /// 3. With the edit durable, wait until no reader holds an input (slice
+    ///    029: a reader of an older version may still have to reopen its
+    ///    file; see `TableCache::wait_unreferenced`), then delete the inputs
+    ///    and sync the directory. No lock; the compaction claim keeps the
+    ///    next one from starting.
+    fn compaction_body(&self, job: CompactionJob) -> Result<()> {
+        let CompactionJob { pick, bottom } = job;
         let out_level = pick.output_level();
         let out_level_u8 = u8::try_from(out_level)
             .ok()
@@ -2737,29 +2766,20 @@ impl Core {
             table_opts: self.table_opts,
             table_bytes: self.opts.table_bytes,
             oldest: self.compaction_oldest(),
-            bottom: job.bottom,
-            ledger: &self.ledger,
+            bottom,
+            tables: &self.tables,
         };
 
         // Outputs synced, then their directory entries.
-        let outputs = compaction::run(&cjob, pick, &self.next_file)?;
+        let outputs = compaction::run(&cjob, &pick, &self.next_file)?;
         if !outputs.is_empty() {
             self.fs.sync_dir(&self.dir)?;
         }
+        // Each output is registered in the table cache, loaded: verified
+        // as `Table::open` verified it before slice 029.
         let mut handles = Vec::with_capacity(outputs.len());
         for m in outputs {
-            let path = table_path(&self.dir, m.number);
-            let table = Table::open_cached(
-                &self.fs,
-                &path,
-                m.number,
-                self.cache.clone(),
-                Some(&self.ledger),
-            )?;
-            handles.push(Arc::new(TableHandle {
-                meta: manifest_meta(m),
-                table,
-            }));
+            handles.push(self.tables.register(manifest_meta(m), false)?);
         }
 
         // One edit removes the inputs and adds the outputs.
@@ -2815,8 +2835,17 @@ impl Core {
         // L0 may have shrunk: wake writers stalled on it now.
         self.progress.notify_all();
 
-        // Only now, with the edit durable, the inputs go. Readers pinning
-        // the old version keep them open.
+        // Only now, with the edit durable and no reader holding them, the
+        // inputs go (slice 029). This step held them through the pick:
+        // let go first.
+        let inputs: Vec<std::sync::Weak<TableHandle>> = pick
+            .upper
+            .iter()
+            .chain(&pick.lower)
+            .map(Arc::downgrade)
+            .collect();
+        drop(pick);
+        self.tables.wait_unreferenced(&inputs);
         for n in &gone {
             self.fs.remove(&table_path(&self.dir, *n))?;
         }
@@ -2844,8 +2873,9 @@ impl Core {
 }
 
 /// Every source of `sv`, newest first: the memtable, the sealed memtables,
-/// each L0 table, then one source per deeper level.
-fn sources(sv: &SuperVersion) -> Vec<Source> {
+/// each L0 table, then one source per deeper level. A level's tables are
+/// loaded as its source reaches them (slice 029).
+fn sources(sv: &SuperVersion) -> Result<Vec<Source>> {
     let levels = &sv.version.levels;
     let n = 1
         + sv.imms.len()
@@ -2858,14 +2888,16 @@ fn sources(sv: &SuperVersion) -> Vec<Source> {
     // User scans fill the block cache (slice 012 ruling, as RocksDB's
     // `ReadOptions::fill_cache` defaults to true for iterators).
     if let Some(l0) = levels.next() {
-        out.extend(l0.iter().map(|t| Source::Table(t.table.iter_with(true))));
+        for t in l0 {
+            out.push(Source::Table(t.table()?.iter_with(true)));
+        }
     }
     out.extend(
         levels
             .filter(|l| !l.is_empty())
             .map(|l| Source::level(l.clone(), true)),
     );
-    out
+    Ok(out)
 }
 
 /// The newest visible value of `key` at `snapshot`: the single-key path of
@@ -2887,7 +2919,7 @@ fn get_one(sv: &SuperVersion, snapshot: Seq, key: &[u8]) -> Result<Option<Vec<u8
     let mut levels = sv.version.levels.iter();
     if let Some(l0) = levels.next() {
         for t in l0.iter().filter(|t| in_range(t, key)) {
-            if let Some((_, kind, value)) = t.table.get_hashed(key, hash, snapshot)? {
+            if let Some((_, kind, value)) = t.get_hashed(key, hash, snapshot)? {
                 return Ok(visible(kind, value));
             }
         }
@@ -2896,7 +2928,7 @@ fn get_one(sv: &SuperVersion, snapshot: Seq, key: &[u8]) -> Result<Option<Vec<u8
         let Some(t) = level_table(level, key) else {
             continue;
         };
-        if let Some((_, kind, value)) = t.table.get_hashed(key, hash, snapshot)? {
+        if let Some((_, kind, value)) = t.get_hashed(key, hash, snapshot)? {
             return Ok(visible(kind, value));
         }
     }
@@ -2912,12 +2944,9 @@ fn visible(kind: Kind, value: Vec<u8>) -> Option<Vec<u8>> {
 /// The only table of a sorted, non-overlapping level that can hold `key`:
 /// the first whose largest key is `>= key`, if its smallest is `<= key`.
 #[inline]
-fn level_table<'a>(level: &'a [Arc<TableHandle>], key: &[u8]) -> Option<&'a TableHandle> {
+fn level_table<'a>(level: &'a [Arc<TableHandle>], key: &[u8]) -> Option<&'a Arc<TableHandle>> {
     let ti = level.partition_point(|t| t.meta.largest.as_slice() < key);
-    level
-        .get(ti)
-        .map(|t| &**t)
-        .filter(|t| t.meta.smallest.as_slice() <= key)
+    level.get(ti).filter(|t| t.meta.smallest.as_slice() <= key)
 }
 
 /// Point lookups of `keys` at `snapshot`, as one batch (`Db::multi_get`):
@@ -3020,8 +3049,16 @@ impl Batch<'_> {
     /// handle; slice 024); search it for every key that resolved to it. A
     /// key found (a value or a tombstone) is marked in `resolved`, and its
     /// value written to `out`.
-    fn probe_table(&mut self, t: &TableHandle, cand: impl Iterator<Item = usize>) -> Result<()> {
-        let table = &t.table;
+    fn probe_table(
+        &mut self,
+        t: &Arc<TableHandle>,
+        cand: impl Iterator<Item = usize>,
+    ) -> Result<()> {
+        t.with(|table| self.probe_loaded(table, cand))
+    }
+
+    /// [`Batch::probe_table`] on the loaded table.
+    fn probe_loaded(&mut self, table: &Table, cand: impl Iterator<Item = usize>) -> Result<()> {
         let (keys, hashes, snapshot) = (self.keys, self.hashes, self.snapshot);
         let blocks = table.block_count();
         self.probes.clear();
@@ -3290,6 +3327,40 @@ mod tests {
         }
     }
 
+    /// Slice 029, ruling 8: `max_open_files` below 4 is `InvalidArgument`
+    /// at open, writes nothing, and 4 opens.
+    #[test]
+    fn max_open_files_below_four_is_invalid_argument() {
+        let fs = SimFs::new();
+        for n in 0..4 {
+            let r = open(
+                &fs,
+                Options {
+                    max_open_files: Some(n),
+                    ..small()
+                },
+            );
+            assert!(
+                matches!(r, Err(Error::InvalidArgument(_))),
+                "max_open_files {n}: {:?}",
+                r.err()
+            );
+            assert!(
+                fs.list(Path::new(DIR)).unwrap_or_default().is_empty(),
+                "max_open_files {n} wrote files"
+            );
+        }
+        let db = open(
+            &fs,
+            Options {
+                max_open_files: Some(4),
+                ..small()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.table_cache_stats().max_open_files, 4);
+    }
+
     /// The payload length of table `number`'s index block, from its footer
     /// (`table.rs`: `index_len` at 0x28 of the last 64 bytes).
     fn index_len(fs: &SimFs, number: u64) -> u64 {
@@ -3384,7 +3455,7 @@ mod tests {
             .iter()
             .flatten()
             .map(|t| {
-                let mut it = t.table.iter();
+                let mut it = t.table().unwrap().iter();
                 let mut out = Vec::new();
                 while let Some(e) = it.next().unwrap() {
                     out.push((e.key, e.seq, e.kind));
@@ -3481,6 +3552,13 @@ mod tests {
             block_bytes: 512,
             ..TableOptions::default()
         };
+        let tables = TableCache::new(
+            Arc::clone(&fs),
+            PathBuf::from("/a"),
+            None,
+            Arc::clone(&ledger),
+            64,
+        );
         for oldest in [0, seq / 2, seq] {
             let (a, b) = (Path::new("/a"), Path::new("/b"));
             fs.create_dir_all(a).unwrap();
@@ -3489,8 +3567,7 @@ mod tests {
                 fs: &fs,
                 dir: a,
                 table_opts: opts,
-                cache: &None,
-                ledger: &ledger,
+                tables: &tables,
             };
             let n = 7 + oldest;
             let handle = write_l0(&out, &mem, n, oldest).unwrap();
@@ -3515,7 +3592,7 @@ mod tests {
             );
             // Charged while it lives, released when it goes.
             let charged = ledger.live().2;
-            assert_eq!(charged, handle.table.metadata_bytes() as u64);
+            assert_eq!(charged, handle.table().unwrap().metadata_bytes() as u64);
             drop(handle);
             assert_eq!(ledger.live(), (mem.approximate_bytes() as u64, 0, 0));
         }
@@ -3580,14 +3657,19 @@ mod tests {
         let mut chain = wal::find_chain(&fs, dir, floor).unwrap();
         assert!(chain.chain.len() >= 3, "fixture: {:?}", chain.chain);
         let mut next_file = 1 << 20;
-        let cache = None;
+        let tables = TableCache::new(
+            Arc::clone(&fs),
+            dir.to_path_buf(),
+            None,
+            Arc::clone(&ledger),
+            64,
+        );
         let mut replay = Replay {
             out: TableOut {
                 fs: &fs,
                 dir,
                 table_opts: TableOptions::default(),
-                cache: &cache,
-                ledger: &ledger,
+                tables: &tables,
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
             held: Held {

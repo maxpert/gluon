@@ -267,6 +267,7 @@ name = "gluon-bench"
 version = "0.1.0"
 dependencies = [
  "gluon-storage",
+ "gluon-sys",
  "libc",
  "rocksdb",
  "serde",
