@@ -73,6 +73,22 @@
 //!   record of a WAL segment, or a segment header (the second is a gap no
 //!   slice-030 fix closes: see `rot_loss_allowed`). The seed ends after
 //!   the first rot is verified.
+//! - `full` (slice 032; not part of `all`): a cycle may start by filling
+//!   the disk (`audit_util::fill_disk`: a filler file of 1 B to 64 KiB, and
+//!   the capacity set to what is held plus 0 to 16 KiB). A call that then
+//!   fails for lack of space, with no other fault, must fail with
+//!   `NoSpace` (or `Poisoned`, once the store is poisoned); it is handled
+//!   as a fault that is not a sync's (the store poisons; a same-boot reopen
+//!   is allowed). An open on the full disk may fail only with `NoSpace`;
+//!   the harness then removes the filler and lifts the capacity
+//!   (`audit_util::free_disk`), and the open must succeed. Every recovery
+//!   is checked against the model as always, so no acknowledged write may
+//!   be lost.
+//!
+//! Slice 032: every open passes `reserve_bytes = 2 × wal_segment_bytes + 2
+//! × memtable_bytes` for its options (the spec's default formula), set
+//! explicitly so that a fixed default does not write a 256 MiB `RESERVE`
+//! into every image. No random draw changes.
 //!
 //! Readings of the spec these tests rely on (see the slice report):
 //! - `compact()` runs a compaction now when L0 holds a table, whether or
@@ -97,7 +113,9 @@ use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 
 mod audit_util;
 
-use audit_util::{FaultPlan, Knobs, open_ops, wal_records};
+use audit_util::{
+    FaultPlan, Knobs, disk_filled, fill_disk, free_disk, is_no_space, open_ops, wal_records,
+};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -271,6 +289,8 @@ fn options(seed: u64) -> Options {
         o.level_base_bytes = 4096 + r.below(8192);
         o.level_multiplier = 2 + r.below(3);
         o.sync_writes = r.chance(1, 2);
+        // Slice 032: the spec's default formula, for these sizes.
+        o.reserve_bytes = 2 * o.wal_segment_bytes + 2 * o.memtable_bytes as u64;
         o
     }
 }
@@ -344,6 +364,12 @@ struct Counters {
     /// ... a rot was applied; and of those, the reopen or a read refused it.
     rot: u64,
     rot_refused: u64,
+    /// Slice 032 (`full` knob, not asserted): a cycle filled the disk; a
+    /// call failed for lack of space; an open found no space and the
+    /// filler was removed.
+    full_fill: u64,
+    full_hit: u64,
+    full_freed: u64,
 }
 
 impl Counters {
@@ -367,6 +393,9 @@ impl Counters {
         self.fault_in_open += o.fault_in_open;
         self.rot += o.rot;
         self.rot_refused += o.rot_refused;
+        self.full_fill += o.full_fill;
+        self.full_hit += o.full_hit;
+        self.full_freed += o.full_freed;
     }
 }
 
@@ -486,6 +515,8 @@ struct Run {
     rot: Option<(Rot, bool)>,
     /// Slice 030: the seed ended on a rot that was detected.
     rot_ended: bool,
+    /// Slice 032: `fs.full_rejections()` when the store last opened.
+    full_base: u64,
 }
 
 impl Run {
@@ -517,7 +548,26 @@ impl Run {
             fault_sync: false,
             rot: None,
             rot_ended: false,
+            full_base: 0,
         }
+    }
+
+    /// Slice 032 (`full` knob): the disk ran out of space since the store
+    /// opened.
+    fn full_fired(&self) -> bool {
+        self.knobs.full && self.fs.full_rejections() > self.full_base
+    }
+
+    /// Slice 032 (`full` knob): may fill the disk at the start of a cycle.
+    fn maybe_fill(&mut self) {
+        if !self.knobs.full || disk_filled(&self.fs) || !self.rng.chance(1, 3) {
+            return;
+        }
+        let len = 1 + self.rng.below(64 << 10);
+        let free = self.rng.below(16 << 10);
+        self.note(format!("disk filled: filler {len} B, {free} B free"));
+        fill_disk(&self.fs, len, free);
+        self.c.full_fill += 1;
     }
 
     /// Slice 030: whether an armed fault has fired on `fs`.
@@ -728,7 +778,16 @@ impl Run {
             }
             return Flow::Crashed;
         }
-        if (self.sync_failing || self.fault_fired()) && class != Class::Other {
+        if (self.sync_failing || self.fault_fired() || self.full_fired()) && class != Class::Other {
+            if self.full_fired() && !self.sync_failing && !self.fault_fired() {
+                // Slice 032: the full-disk oracle.
+                assert!(
+                    is_no_space(e) || matches!(e, Error::Poisoned),
+                    "{}: {class:?} failed on a full disk with {e:?}; want NoSpace (slice 032)",
+                    self.ctx()
+                );
+                self.c.full_hit += 1;
+            }
             return Flow::SyncFailed {
                 write: class == Class::Write,
             };
@@ -799,7 +858,7 @@ impl Run {
                     self.c.crash_in_write += 1;
                     return Flow::Crashed;
                 }
-                if self.sync_failing || self.fault_fired() {
+                if self.sync_failing || self.fault_fired() || self.full_fired() {
                     return Flow::SyncFailed { write: false };
                 }
                 panic!(
@@ -1125,10 +1184,28 @@ impl Run {
                     self.rot_ended = true;
                     return;
                 }
+                Err(e) if self.knobs.full && disk_filled(&img) => {
+                    // Slice 032: on a full disk an open may fail only with
+                    // NoSpace; once the filler is removed it must succeed.
+                    assert!(
+                        is_no_space(&e),
+                        "{}: an open on a full disk failed with {e:?}; want NoSpace (slice 032)",
+                        self.ctx()
+                    );
+                    self.note(format!("open found no space ({e}); filler removed"));
+                    self.c.full_freed += 1;
+                    if aimed {
+                        img.cut_power_after(u64::MAX);
+                    }
+                    free_disk(&img);
+                    tries += 1;
+                    continue;
+                }
                 Err(e) => panic!("{}: open failed with no fault injected: {e}", self.ctx()),
             }
         };
         self.fs = img;
+        self.full_base = self.fs.full_rejections();
         self.fault_armed = false;
         self.fault_sync = false;
         self.db = Some(db);
@@ -1190,6 +1267,7 @@ impl Run {
             }
         };
         self.fs = img;
+        self.full_base = self.fs.full_rejections();
         self.db = Some(db);
         let k = self
             .verify_recovered()
@@ -1341,6 +1419,7 @@ fn crash_cycles(seed: u64) -> Counters {
     while crashes < CRASHES_PER_SEED && r.cycle < MAX_CYCLES {
         r.cycle += 1;
         r.trail.clear();
+        r.maybe_fill();
         let n_ops = if force_power_loss && r.rng.chance(1, 2) {
             0
         } else {
