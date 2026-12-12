@@ -83,7 +83,23 @@
 //!   the harness then removes the filler and lifts the capacity
 //!   (`audit_util::free_disk`), and the open must succeed. Every recovery
 //!   is checked against the model as always, so no acknowledged write may
-//!   be lost.
+//!   be lost. Slice 031 (the 032 harness low): an open may also succeed
+//!   over a `Read` fault on `CURRENT` that the read-back after a rename
+//!   onto `CURRENT` ran out of space consumed, having released `RESERVE`
+//!   (`audit_util::read_back_tolerance`), and nothing wider.
+//!
+//! Slice 031 knobs (part of `all`, off by default), all honoured:
+//!
+//! - `reorder` (G3): a power loss keeps each pending directory operation
+//!   independently, as far as their names allow;
+//! - `stale` (G4): a power loss fills dropped regions with bytes of files
+//!   deleted earlier, or noise;
+//! - `evict` (G7): a process image, and a same-boot reopen after the
+//!   fsyncgate-shaped sync failure, may evict what a failed sync lost; the
+//!   process-crash floor ("every acknowledged write") then drops to the
+//!   sync-acknowledged writes (`audit_util::process_floor_holds`);
+//! - `torn-sector` (G14): a power loss may keep a prefix of a 512-byte
+//!   sector, or keep and drop whole 4 KiB pages.
 //!
 //! Readings of the spec these tests rely on (see the slice report):
 //! - `compact()` runs a compaction now when L0 holds a table, whether or
@@ -109,8 +125,9 @@ use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 mod audit_util;
 
 use audit_util::{
-    FaultPlan, Knobs, ReserveTolerance, check_failed_open, disk_filled, fill_disk, free_disk,
-    is_no_space, open_ops, reserve_absent_or_partial, reserve_full_size, reserve_len, reserve_size,
+    FaultPlan, Knobs, ReserveTolerance, check_failed_open, current_rename_rejections, disk_filled,
+    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, process_floor_holds,
+    read_back_tolerance, reserve_absent_or_partial, reserve_full_size, reserve_len, reserve_size,
     reserve_tolerance, wal_records,
 };
 
@@ -361,6 +378,9 @@ struct Counters {
     /// succeeded by releasing `RESERVE` and rerunning (slice 032,
     /// maintainer ruling 4' (a), review round 1 finding 4).
     fault_in_open_reserve_released: u64,
+    /// Slice 031: ... over a fault the `CURRENT` read-back consumed
+    /// (`audit_util::read_back_tolerance`).
+    fault_in_open_read_back: u64,
     /// ... an open fault (`StorageFull` on an append, a hand-over, a create
     /// or a sync) fired on a reserve file and the open succeeded without it
     /// (ruling 4' (b), review round 1 finding 5; see
@@ -400,6 +420,7 @@ impl Counters {
         self.fault_in_run += o.fault_in_run;
         self.fault_in_open += o.fault_in_open;
         self.fault_in_open_reserve_released += o.fault_in_open_reserve_released;
+        self.fault_in_open_read_back += o.fault_in_open_read_back;
         self.fault_in_open_reserve_missing += o.fault_in_open_reserve_missing;
         self.reserve_recreated += o.reserve_recreated;
         self.rot += o.rot;
@@ -1131,6 +1152,7 @@ impl Run {
             // Slice 032 (ruling 3): `RESERVE` before the open, read before a
             // fault is armed (a read could fire it).
             let reserve_before = reserve_len(&img, Path::new(DIR));
+            let rejections_before = current_rename_rejections(&img, Path::new(DIR));
             let faulted = self.knobs.faults && tries < 3 && self.rng.chance(1, 4);
             let base = img.faults_fired();
             let mut plan = None;
@@ -1173,12 +1195,24 @@ impl Run {
                     // when the fault was out of space on `RESERVE` itself.
                     let report = db.recovery_report();
                     let dir = Path::new(DIR);
+                    let mut read_back = false;
                     let tolerance = match &plan {
                         Some((p, record)) if fired => {
                             let on = record.fired_on();
                             let t = reserve_tolerance(p, on.as_deref(), dir, &report);
+                            // Slice 031 (the 032 harness low): the CURRENT
+                            // read-back after a rename onto CURRENT that ran
+                            // out of space consumed the fault.
+                            read_back = t.is_none()
+                                && read_back_tolerance(
+                                    p,
+                                    on.as_deref(),
+                                    dir,
+                                    &report,
+                                    current_rename_rejections(&img, dir) - rejections_before,
+                                );
                             assert!(
-                                t.is_some(),
+                                t.is_some() || read_back,
                                 "{}: open succeeded over an injected fault (swallowed; fired on \
                                  {on:?}, reserve_released {}, reserve_missing {})",
                                 self.ctx(),
@@ -1189,6 +1223,10 @@ impl Run {
                         }
                         _ => None,
                     };
+                    if read_back {
+                        self.note("the CURRENT read-back consumed the fault; RESERVE released");
+                        self.c.fault_in_open_read_back += 1;
+                    }
                     let size = reserve_size(&self.opts());
                     match tolerance {
                         Some(ReserveTolerance::Released) => {
@@ -1522,7 +1560,10 @@ fn crash_cycles(seed: u64) -> Counters {
                 r.drop_db();
                 r.fs.set_fail_syncs(false);
                 r.fs.clear_faults();
+                // Slice 031 (`evict`): the kernel may have evicted the
+                // pages the failed sync lost.
                 let fs = r.fs.clone();
+                evict_same_boot(&r.knobs, &fs, &mut r.rng);
                 r.reopen(fs, false);
                 r.c.sync_failure_same_boot += 1;
                 force_power_loss = true;
@@ -1555,7 +1596,9 @@ fn crash_cycles(seed: u64) -> Counters {
         let img = crash_image(&r.fs, end, &mut r.rng);
         r.drop_db();
         crashes += 1;
-        if end == End::Process {
+        // Slice 031 (`evict`): after a failed sync, a process image may
+        // have evicted what it lost; only sync-acknowledged writes are owed.
+        if end == End::Process && process_floor_holds(&r.knobs, r.sync_failing) {
             r.process_floor = Some(r.acked);
         }
         r.fault_armed = false;

@@ -51,11 +51,31 @@
 //! - Replaying edits starts from `VersionState::default()`. `RemoveTable`
 //!   removes `number` from `level`; a level is compared as a set of tables.
 //!
-//! Slice 030: with `GLUON_AUDIT_KNOBS` naming `tears` (or `all`; see
-//! `tests/audit_util/mod.rs`), the seeded harness's `SimFs` gets zero
-//! extension on power loss, partial process writes and counted
-//! `create_dir_all` (G5, G6, G9). Off by default; the other knobs
-//! (`open-cut`, `faults`, `rot`) are not wired into this suite.
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
+//! default, honoured by the seeded harness (`crash_cycles`):
+//!
+//! - `tears` (slice 030): zero extension on power loss, partial process
+//!   writes and counted `create_dir_all` (G5, G6, G9);
+//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on the
+//!   harness's `SimFs` (G3, G4, G14): the install's directory operations
+//!   may survive out of order, a dropped tail may hold an older manifest's
+//!   bytes, and an edit may tear inside a sector;
+//! - `evict` (slice 031): applied to process images, but inert here: no
+//!   sync fails in this harness, so nothing is lost to evict.
+//!
+//! Not honoured, each for a reason:
+//! - `open-cut`: recovery here is `manifest::recover`, which writes
+//!   nothing, so there is no open to cut; the harness already cuts the
+//!   install (`ManifestWriter::create`) and every append at random;
+//! - `faults`: the harness's oracle is "the state after the last
+//!   acknowledged call"; a failed call is modelled only as a power cut.
+//!   One-off faults on the manifest are covered at the engine level by
+//!   `crash.rs` and `table_cache_crash.rs` (`Target::Manifest`);
+//! - `rot`: criterion 5 below flips every byte of a manifest
+//!   deterministically, which subsumes a seeded flip;
+//! - `full`: the manifest writer has no reserve or `NoSpace` contract of
+//!   its own; a full disk is covered at the engine level (`full_disk_*`,
+//!   `crash.rs`).
 
 mod audit_util;
 

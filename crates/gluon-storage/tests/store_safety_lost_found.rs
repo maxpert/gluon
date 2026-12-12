@@ -48,7 +48,16 @@
 //! the whole open, measured on a fork (G1), instead of its first 60 ops.
 //! `faults` and `rot` are not wired into this harness (its `check_open`
 //! oracle has no notion of an injected error); `crash.rs` and
-//! `table_cache_crash.rs` carry them.
+//! `table_cache_crash.rs` carry them. Nor is `full` (slice 032), for the
+//! same reason: an open that runs out of space is an injected error to
+//! `check_open`; `full_disk_*` and `crash.rs` cover it, including the
+//! `lost/` copy on a full disk.
+//!
+//! Slice 031 knobs, honoured by the seeded harness through its `SimFs`:
+//! `reorder` (G3: the open's renames into `lost/` and its manifest install
+//! may survive a power loss out of order), `stale` (G4) and `torn-sector`
+//! (G14). `evict` (G7) is applied to process images but inert: no sync
+//! fails in this harness, so nothing is lost to evict.
 //!
 //! Readings these tests rely on (see the slice report):
 //! - The recovered manifest is the one `CURRENT` names, up to its torn tail.

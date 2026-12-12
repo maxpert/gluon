@@ -54,7 +54,8 @@
 //!   The lost writes keep their bytes in `data` until a power loss zeroes
 //!   them. On Linux, after `EIO` the kernel may mark those pages clean and
 //!   evict them, so a reader after a process crash may already see the old
-//!   (or zero) contents instead.
+//!   (or zero) contents instead. [`SimFs::set_evict`] (slice 031) models it
+//!   on demand.
 //!
 //! A power cut can be scheduled after a number of mutating operations
 //! ([`SimFs::cut_power_after`]); from then on every operation fails, as if the
@@ -140,7 +141,52 @@
 //!   image above its capacity; then every write fails until space is freed.
 //! - Directories hold no bytes.
 //!
-//! [`SimFs::full_rejections`] counts the operations the capacity failed.
+//! [`SimFs::full_rejections`] counts the operations the capacity failed,
+//! and [`SimFs::full_rejections_on`] (slice 031) those of one kind on one
+//! path.
+//!
+//! # More device behaviours (slice 031)
+//!
+//! Four more model knobs, each off by default and, while off, changing no
+//! draw, count or byte; each carries over to crash images and forks:
+//!
+//! - **Reordered directory operations** ([`SimFs::set_reorder_dir_ops`],
+//!   G3). At a power loss each pending directory operation survives
+//!   independently (a coin flip), not as a per-directory prefix. The kept
+//!   ones are applied in the order they were issued, subject to name
+//!   dependencies: a rename or a remove acts only on the very file it acted
+//!   on when it was issued, so a rename whose source's create (or earlier
+//!   rename) was lost moves nothing, and a remove only affects an entry that
+//!   exists. A successful `sync` of a file (a writer's, or
+//!   [`Fs::sync_file`]) also marks that file's own pending create as one
+//!   the file system may have persisted with it (btrfs log tree, ext4
+//!   fast_commit): it then survives with probability 3/4 instead of 1/2.
+//!   [`SimFs::pending_dir_ops`] and [`SimFs::crash_keeping_dir_ops`] let a
+//!   test choose the surviving subset itself, with or without the knob.
+//! - **Stale blocks** ([`SimFs::set_stale_reads`], G4). On a power loss, a
+//!   region inside a file's new size whose data did not survive (a gap
+//!   before a later write that did, a zero extension, a write a failed sync
+//!   lost) reads as stale bytes instead of zeros (ext4 `data=writeback`):
+//!   the bytes at the same offsets of a recently deleted file, when one is
+//!   long enough, or random bytes. Each dropped region draws its source.
+//!   To bound memory, only the first [`STALE_MAX`] bytes of a dropped region
+//!   are filled; the rest stays zero.
+//! - **Eviction after a failed sync** ([`SimFs::set_evict`], G7). A
+//!   [`CrashKind::Process`] image drops the pages a failed sync lost, each
+//!   lost write drawing one of: still cached (readable, as without the
+//!   knob), evicted to zeros, or evicted to its old contents. A write
+//!   appends, so its old contents are zeros too, except for a lost write at
+//!   the very end of the file: its old contents are no bytes at all (the
+//!   file reads back as long as it was before it, as after the inode itself
+//!   was evicted). [`SimFs::evict_lost`] does the same to a running file
+//!   system (a same-boot reopen).
+//! - **Torn sectors and atomic pages** ([`SimFs::set_torn_sectors`],
+//!   [`SimFs::set_page_tears`], G14). A torn pending write normally keeps or
+//!   drops each 512-byte sector it touches whole. With torn sectors, each
+//!   sector is kept, dropped, or cut: a non-empty strict prefix of the
+//!   write's bytes in it persists (a device without power-loss protection).
+//!   With page tears, 4 KiB pages are the unit instead. With both, each
+//!   torn write draws which of the two it uses.
 //!
 //! # Zero runs (slice 032)
 //!
@@ -159,6 +205,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::{FileLock, Fs, ReadableFile, WritableFile};
 
 const SECTOR: u64 = 512;
+/// Slice 031 (G14): the atomic unit of [`SimFs::set_page_tears`].
+const PAGE: u64 = 4096;
+/// Slice 031 (G4): the most bytes of one dropped region that
+/// [`SimFs::set_stale_reads`] fills with stale bytes.
+pub const STALE_MAX: u64 = 1 << 20;
+/// Slice 031 (G4): how many deleted files a file system remembers as
+/// sources of stale bytes.
+const GRAVEYARD: usize = 4;
 
 /// A small deterministic PRNG (SplitMix64) for simulation and tests.
 #[derive(Debug, Clone)]
@@ -266,6 +320,16 @@ struct Knobs {
     count_create_dir: bool,
     /// Slice 032: the most bytes all files may hold; `None` = unbounded.
     capacity: Option<u64>,
+    /// Slice 031 (G3): pending directory operations survive independently.
+    reorder: bool,
+    /// Slice 031 (G4): dropped regions read as stale bytes.
+    stale: bool,
+    /// Slice 031 (G7): a Process image evicts what a failed sync lost.
+    evict: bool,
+    /// Slice 031 (G14): a torn sector may keep a prefix of itself.
+    torn_sectors: bool,
+    /// Slice 031 (G14): 4 KiB pages are the unit a tear keeps or drops.
+    page_tears: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -298,11 +362,59 @@ type NodeRef = Arc<Mutex<Node>>;
 
 #[derive(Debug)]
 enum DirOp {
-    Create(PathBuf, NodeRef),
-    Rename(PathBuf, PathBuf),
-    Remove(PathBuf),
+    /// The file created. Slice 031 (G3): whether a successful sync of the
+    /// file may have persisted this create with it.
+    Create(PathBuf, NodeRef, bool),
+    /// Slice 031 (G3): with the file it moved.
+    Rename(PathBuf, PathBuf, NodeRef),
+    /// Slice 031 (G3): with the file it removed.
+    Remove(PathBuf, NodeRef),
     Mkdir(PathBuf),
     Rmdir(PathBuf),
+}
+
+impl DirOp {
+    /// A copy whose nodes `copy` maps.
+    fn map(&self, mut copy: impl FnMut(&NodeRef) -> NodeRef) -> DirOp {
+        match self {
+            DirOp::Create(p, n, s) => DirOp::Create(p.clone(), copy(n), *s),
+            DirOp::Rename(a, b, n) => DirOp::Rename(a.clone(), b.clone(), copy(n)),
+            DirOp::Remove(p, n) => DirOp::Remove(p.clone(), copy(n)),
+            DirOp::Mkdir(p) => DirOp::Mkdir(p.clone()),
+            DirOp::Rmdir(p) => DirOp::Rmdir(p.clone()),
+        }
+    }
+
+    /// What [`SimFs::pending_dir_ops`] shows.
+    fn describe(&self) -> String {
+        match self {
+            DirOp::Create(p, _, _) => format!("create {}", p.display()),
+            DirOp::Rename(a, b, _) => format!("rename {} -> {}", a.display(), b.display()),
+            DirOp::Remove(p, _) => format!("remove {}", p.display()),
+            DirOp::Mkdir(p) => format!("mkdir {}", p.display()),
+            DirOp::Rmdir(p) => format!("rmdir {}", p.display()),
+        }
+    }
+}
+
+/// A pending directory operation and (slice 031) its place in the order
+/// all of them were issued in.
+#[derive(Debug)]
+struct Logged {
+    seq: u64,
+    op: DirOp,
+}
+
+/// Slice 031 (G3): which pending directory operations a power loss keeps.
+#[derive(Clone, Copy)]
+enum DirKeep<'a> {
+    /// A random prefix of each directory's (the model without the knob).
+    Prefix,
+    /// Each one independently (`set_reorder_dir_ops`).
+    Independent,
+    /// Those the predicate accepts, by index in issue order
+    /// ([`SimFs::crash_keeping_dir_ops`]).
+    Given(&'a dyn Fn(usize) -> bool),
 }
 
 #[derive(Debug)]
@@ -311,7 +423,14 @@ struct State {
     durable_names: BTreeMap<PathBuf, NodeRef>,
     dirs: BTreeSet<PathBuf>,
     durable_dirs: BTreeSet<PathBuf>,
-    dir_log: BTreeMap<PathBuf, Vec<DirOp>>,
+    dir_log: BTreeMap<PathBuf, Vec<Logged>>,
+    /// Slice 031: directory operations logged so far (orders them).
+    dir_seq: u64,
+    /// Slice 031 (G4): the bytes of recently deleted files, newest last,
+    /// kept only with stale reads on; carried over to crash images.
+    graveyard: Vec<Data>,
+    /// Slice 031: what the capacity failed, by operation and path.
+    full_log: Vec<(SimOp, PathBuf)>,
     ops_left: Option<u64>,
     powered_off: bool,
     fail_syncs: bool,
@@ -364,25 +483,18 @@ impl SimFs {
     /// An empty file system.
     pub fn new() -> Self {
         SimFs {
-            state: Arc::new(Mutex::new(State {
-                names: BTreeMap::new(),
-                durable_names: BTreeMap::new(),
-                dirs: BTreeSet::new(),
-                durable_dirs: BTreeSet::new(),
-                dir_log: BTreeMap::new(),
-                ops_left: None,
-                powered_off: false,
-                fail_syncs: false,
-                mutating_ops: 0,
-                nonces: 0,
-                locks: BTreeSet::new(),
-                faults: Vec::new(),
-                faults_fired: 0,
-                short_writes: None,
-                knobs: Knobs::default(),
-                in_flight: None,
-                full_rejections: 0,
-            })),
+            state: Arc::new(Mutex::new(image_state(
+                Image {
+                    names: BTreeMap::new(),
+                    durable_names: BTreeMap::new(),
+                    dirs: BTreeSet::new(),
+                    durable_dirs: BTreeSet::new(),
+                    dir_log: BTreeMap::new(),
+                    dir_seq: 0,
+                    graveyard: Vec::new(),
+                },
+                Knobs::default(),
+            ))),
         }
     }
 
@@ -430,11 +542,108 @@ impl SimFs {
         st.powered_off = true;
         let image = match kind {
             CrashKind::Process => process_image(&st, Some(rng)),
-            CrashKind::PowerLoss => power_loss_image(&st, rng),
+            CrashKind::PowerLoss => {
+                let keep = if st.knobs.reorder {
+                    DirKeep::Independent
+                } else {
+                    DirKeep::Prefix
+                };
+                power_loss_image(&st, rng, keep)
+            }
         };
         SimFs {
             state: Arc::new(Mutex::new(image)),
         }
+    }
+
+    /// Slice 031 (G3): the directory operations pending now, in the order
+    /// they were issued, as `"create /db/x"`, `"rename /db/a -> /db/b"`,
+    /// `"remove /db/x"`, `"mkdir /db/d"` or `"rmdir /db/d"`. The indices of
+    /// [`SimFs::crash_keeping_dir_ops`] refer to this list.
+    pub fn pending_dir_ops(&self) -> Vec<String> {
+        let st = lock(&self.state);
+        let mut ops: Vec<&Logged> = st.dir_log.values().flatten().collect();
+        ops.sort_by_key(|l| l.seq);
+        ops.iter().map(|l| l.op.describe()).collect()
+    }
+
+    /// Slice 031 (G3): the image of a power loss that keeps exactly the
+    /// pending directory operations whose index in
+    /// [`SimFs::pending_dir_ops`] `keep` accepts, applied in issue order
+    /// under the name dependencies of [`SimFs::set_reorder_dir_ops`]
+    /// (a rename or remove acts only on the file it acted on). File data
+    /// meets its usual random fate, drawn from `rng`. `self` is left
+    /// powered off.
+    pub fn crash_keeping_dir_ops(&self, keep: impl Fn(usize) -> bool, rng: &mut SimRng) -> SimFs {
+        let mut st = lock(&self.state);
+        st.powered_off = true;
+        let image = power_loss_image(&st, rng, DirKeep::Given(&keep));
+        SimFs {
+            state: Arc::new(Mutex::new(image)),
+        }
+    }
+
+    /// Slice 031 (G3): whether a power loss keeps each pending directory
+    /// operation independently, under name dependencies, and whether a
+    /// file's sync may persist its own create (module docs).
+    pub fn set_reorder_dir_ops(&self, on: bool) {
+        lock(&self.state).knobs.reorder = on;
+    }
+
+    /// Slice 031 (G4): whether a power loss fills the dropped regions inside
+    /// a file's new size with stale bytes (a deleted file's, or random)
+    /// instead of zeros.
+    pub fn set_stale_reads(&self, on: bool) {
+        lock(&self.state).knobs.stale = on;
+    }
+
+    /// Slice 031 (G7): whether a [`CrashKind::Process`] image evicts the
+    /// pages a failed sync lost (module docs).
+    pub fn set_evict(&self, on: bool) {
+        lock(&self.state).knobs.evict = on;
+    }
+
+    /// Slice 031 (G7): evicts the pages a failed sync lost from this running
+    /// file system now, as a [`CrashKind::Process`] image with
+    /// [`SimFs::set_evict`] does, whether or not that knob is on: each lost
+    /// write stays cached, reads as zeros, or (at the end of its file)
+    /// is cut off, drawn from `rng`. For a same-boot reopen, once the store
+    /// that wrote the files is closed. Returns how many lost writes it
+    /// evicted. Not an operation: nothing is counted.
+    pub fn evict_lost(&self, rng: &mut SimRng) -> u64 {
+        let st = lock(&self.state);
+        let mut seen: BTreeSet<*const Mutex<Node>> = BTreeSet::new();
+        let mut evicted = 0;
+        for n in st.names.values() {
+            if seen.insert(Arc::as_ptr(n)) {
+                evicted += evict_node(&mut lock(n), rng);
+            }
+        }
+        evicted
+    }
+
+    /// Slice 031 (G14): whether a torn sector may keep a non-empty strict
+    /// prefix of a write's bytes in it.
+    pub fn set_torn_sectors(&self, on: bool) {
+        lock(&self.state).knobs.torn_sectors = on;
+    }
+
+    /// Slice 031 (G14): whether a tear keeps or drops whole 4 KiB pages
+    /// instead of 512-byte sectors (with torn sectors on too, each torn
+    /// write draws which).
+    pub fn set_page_tears(&self, on: bool) {
+        lock(&self.state).knobs.page_tears = on;
+    }
+
+    /// Slice 031: how many operations of kind `op` on `path` the capacity
+    /// has failed on this file system. A hand-over is counted as the
+    /// `Flush` or `Sync` it was part of; a rename by its target.
+    pub fn full_rejections_on(&self, op: SimOp, path: &Path) -> u64 {
+        lock(&self.state)
+            .full_log
+            .iter()
+            .filter(|(o, p)| *o == op && p == path)
+            .count() as u64
     }
 
     /// Slice 030: a copy of the file system as it is now, as a new file
@@ -544,8 +753,9 @@ impl SimFs {
     }
 
     /// Slice 032: counts a rejection and returns its error.
-    fn no_space(st: &mut State, what: &str, p: &Path) -> io::Error {
+    fn no_space(st: &mut State, op: SimOp, what: &str, p: &Path) -> io::Error {
         st.full_rejections += 1;
+        st.full_log.push((op, p.to_path_buf()));
         io::Error::new(
             io::ErrorKind::StorageFull,
             format!(
@@ -558,9 +768,9 @@ impl SimFs {
 
     /// Slice 032: a `create` or `rename` fails if the bytes held after it,
     /// `used(st) - freed`, would be past the capacity.
-    fn check_held(st: &mut State, freed: u64, what: &str, p: &Path) -> io::Result<()> {
+    fn check_held(st: &mut State, freed: u64, op: SimOp, what: &str, p: &Path) -> io::Result<()> {
         match st.knobs.capacity {
-            Some(c) if used(st).saturating_sub(freed) > c => Err(SimFs::no_space(st, what, p)),
+            Some(c) if used(st).saturating_sub(freed) > c => Err(SimFs::no_space(st, op, what, p)),
             _ => Ok(()),
         }
     }
@@ -676,7 +886,40 @@ impl SimFs {
     }
 
     fn log_dir_op(st: &mut State, dir: PathBuf, op: DirOp) {
-        st.dir_log.entry(dir).or_default().push(op);
+        let seq = st.dir_seq;
+        st.dir_seq += 1;
+        st.dir_log.entry(dir).or_default().push(Logged { seq, op });
+    }
+
+    /// Slice 031 (G3): after a successful sync of `node`, with reordering
+    /// on, its pending create may have been persisted with it.
+    fn note_file_sync(st: &mut State, node: &NodeRef) {
+        if !st.knobs.reorder {
+            return;
+        }
+        for l in st.dir_log.values_mut().flatten() {
+            if let DirOp::Create(_, n, synced) = &mut l.op
+                && Arc::ptr_eq(n, node)
+            {
+                *synced = true;
+            }
+        }
+    }
+
+    /// Slice 031 (G4): with stale reads on, remembers the bytes of a file
+    /// that loses its last name, as a source of stale blocks.
+    fn bury(st: &mut State, node: &NodeRef) {
+        if !st.knobs.stale || st.names.values().any(|n| Arc::ptr_eq(n, node)) {
+            return;
+        }
+        let data = lock(node).data.clone();
+        if data.is_empty() {
+            return;
+        }
+        if st.graveyard.len() == GRAVEYARD {
+            st.graveyard.remove(0);
+        }
+        st.graveyard.push(data);
     }
 
     /// Makes the directory `d`, whose parent exists: a pending entry in
@@ -708,17 +951,20 @@ fn used(st: &State) -> u64 {
     total
 }
 
+/// Applies `op` as a directory sync, or a power loss that keeps a prefix of
+/// the directory's operations, does: a rename or remove acts on whatever
+/// file has the name.
 fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<PathBuf>, op: &DirOp) {
     match op {
-        DirOp::Create(p, n) => {
+        DirOp::Create(p, n, _) => {
             names.insert(p.clone(), n.clone());
         }
-        DirOp::Rename(from, to) => {
+        DirOp::Rename(from, to, _) => {
             if let Some(n) = names.remove(from) {
                 names.insert(to.clone(), n);
             }
         }
-        DirOp::Remove(p) => {
+        DirOp::Remove(p, _) => {
             names.remove(p);
         }
         DirOp::Mkdir(p) => {
@@ -730,26 +976,50 @@ fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<Path
     }
 }
 
+/// Slice 031 (G3): applies `op` out of order, under name dependencies: a
+/// rename or remove acts only if its name still holds the file it acted on
+/// when it was issued.
+fn apply_dir_op_checked(
+    names: &mut BTreeMap<PathBuf, NodeRef>,
+    dirs: &mut BTreeSet<PathBuf>,
+    op: &DirOp,
+) {
+    let holds = |names: &BTreeMap<PathBuf, NodeRef>, p: &PathBuf, n: &NodeRef| {
+        names.get(p).is_some_and(|m| Arc::ptr_eq(m, n))
+    };
+    match op {
+        DirOp::Rename(from, _, n) | DirOp::Remove(from, n) if !holds(names, from, n) => {}
+        _ => apply_dir_op(names, dirs, op),
+    }
+}
+
 /// Whether `p` has no parent directory to hold its entry (a root).
 fn is_root(p: &Path) -> bool {
     p.parent().is_none_or(|q| q.as_os_str().is_empty())
 }
 
-/// A fresh, powered state.
-fn image_state(
+/// The disk state an image starts from.
+struct Image {
     names: BTreeMap<PathBuf, NodeRef>,
     durable_names: BTreeMap<PathBuf, NodeRef>,
     dirs: BTreeSet<PathBuf>,
     durable_dirs: BTreeSet<PathBuf>,
-    dir_log: BTreeMap<PathBuf, Vec<DirOp>>,
-    knobs: Knobs,
-) -> State {
+    dir_log: BTreeMap<PathBuf, Vec<Logged>>,
+    dir_seq: u64,
+    graveyard: Vec<Data>,
+}
+
+/// A fresh, powered state.
+fn image_state(img: Image, knobs: Knobs) -> State {
     State {
-        names,
-        durable_names,
-        dirs,
-        durable_dirs,
-        dir_log,
+        names: img.names,
+        durable_names: img.durable_names,
+        dirs: img.dirs,
+        durable_dirs: img.durable_dirs,
+        dir_log: img.dir_log,
+        dir_seq: img.dir_seq,
+        graveyard: img.graveyard,
+        full_log: Vec::new(),
         ops_left: None,
         powered_off: false,
         fail_syncs: false,
@@ -784,16 +1054,51 @@ fn cut_in_flight(n: &mut Node, off: u64, len: u64, rng: &mut SimRng) {
     }
 }
 
+/// Slice 031 (G7): evicts the writes a failed sync lost from `n` (module
+/// docs): each stays cached, reads as zeros, or reads as its old contents,
+/// which for a write at the end of the file means it is cut off. Returns
+/// how many it evicted.
+fn evict_node(n: &mut Node, rng: &mut SimRng) -> u64 {
+    let mut lost = n.lost.clone();
+    lost.sort_unstable();
+    let mut evicted = 0;
+    // From the end, so that a cut-off tail can expose the write before it.
+    for &(off, len) in lost.iter().rev() {
+        let end = off + len;
+        if off >= n.data.len() as u64 {
+            continue; // Cut off already, with a later write.
+        }
+        match rng.below(3) {
+            0 => continue,
+            1 => n.data.zero(off as usize, end as usize),
+            _ => {
+                let at_end = end >= n.data.len() as u64 && off >= n.durable_len as u64;
+                if at_end {
+                    n.data.truncate(off as usize);
+                    n.pending.retain(|&(o, _)| o < off);
+                } else {
+                    n.data.zero(off as usize, end as usize);
+                }
+            }
+        }
+        evicted += 1;
+    }
+    let len = n.data.len() as u64;
+    n.lost.retain(|&(o, _)| o < len);
+    evicted
+}
+
 /// After a process crash: everything stays visible, and everything pending
 /// (appends, lost ranges, directory operations) stays pending. Nodes are
 /// copied so that the image is independent of the crashed file system.
 ///
 /// With partial process writes on (slice 030) and an `rng`, the write a
-/// power cut struck keeps only a random prefix.
-fn process_image(st: &State, rng: Option<&mut SimRng>) -> State {
+/// power cut struck keeps only a random prefix. With eviction on (slice
+/// 031) and an `rng`, the writes a failed sync lost may be evicted.
+fn process_image(st: &State, mut rng: Option<&mut SimRng>) -> State {
     let mut in_flight = None;
     if st.knobs.partial_process_writes
-        && let (Some((node, off, len)), Some(rng)) = (&st.in_flight, rng)
+        && let (Some((node, off, len)), Some(rng)) = (&st.in_flight, rng.as_deref_mut())
     {
         let mut n = lock(node).clone();
         cut_in_flight(&mut n, *off, *len, rng);
@@ -820,36 +1125,86 @@ fn process_image(st: &State, rng: Option<&mut SimRng>) -> State {
         .map(|(d, ops)| {
             let ops = ops
                 .iter()
-                .map(|op| match op {
-                    DirOp::Create(p, n) => DirOp::Create(p.clone(), copy(n)),
-                    DirOp::Rename(a, b) => DirOp::Rename(a.clone(), b.clone()),
-                    DirOp::Remove(p) => DirOp::Remove(p.clone()),
-                    DirOp::Mkdir(p) => DirOp::Mkdir(p.clone()),
-                    DirOp::Rmdir(p) => DirOp::Rmdir(p.clone()),
+                .map(|l| Logged {
+                    seq: l.seq,
+                    op: l.op.map(&mut copy),
                 })
                 .collect();
             (d.clone(), ops)
         })
         .collect();
+    if st.knobs.evict
+        && let Some(rng) = rng
+    {
+        let mut seen: BTreeSet<*const Mutex<Node>> = BTreeSet::new();
+        for n in names.values() {
+            if seen.insert(Arc::as_ptr(n)) {
+                evict_node(&mut lock(n), rng);
+            }
+        }
+    }
     image_state(
-        names,
-        durable_names,
-        st.dirs.clone(),
-        st.durable_dirs.clone(),
-        dir_log,
+        Image {
+            names,
+            durable_names,
+            dirs: st.dirs.clone(),
+            durable_dirs: st.durable_dirs.clone(),
+            dir_log,
+            dir_seq: st.dir_seq,
+            graveyard: st.graveyard.clone(),
+        },
         st.knobs,
     )
 }
 
-/// After a power loss: durable state, plus a random prefix of each
-/// directory's pending operations, plus a random fate for each pending append.
-fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
+/// After a power loss: durable state, plus the pending directory operations
+/// `keep` keeps (by default a random prefix of each directory's), plus a
+/// random fate for each pending append.
+fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
     let mut names = st.durable_names.clone();
     let mut dirs = st.durable_dirs.clone();
-    for ops in st.dir_log.values() {
-        let keep = rng.below(ops.len() as u64 + 1) as usize;
-        for op in &ops[..keep] {
-            apply_dir_op(&mut names, &mut dirs, op);
+    match keep {
+        DirKeep::Prefix => {
+            for ops in st.dir_log.values() {
+                let keep = rng.below(ops.len() as u64 + 1) as usize;
+                for l in &ops[..keep] {
+                    apply_dir_op(&mut names, &mut dirs, &l.op);
+                }
+            }
+        }
+        DirKeep::Independent | DirKeep::Given(_) => {
+            // Slice 031 (G3): drawn per directory, applied in issue order.
+            let mut kept: Vec<&Logged> = Vec::new();
+            let mut all: Vec<&Logged> = st.dir_log.values().flatten().collect();
+            all.sort_by_key(|l| l.seq);
+            match keep {
+                DirKeep::Given(f) => {
+                    kept.extend(
+                        all.iter()
+                            .enumerate()
+                            .filter(|(i, _)| f(*i))
+                            .map(|(_, l)| *l),
+                    );
+                }
+                _ => {
+                    for ops in st.dir_log.values() {
+                        for l in ops {
+                            let p = if matches!(l.op, DirOp::Create(_, _, true)) {
+                                3
+                            } else {
+                                2
+                            };
+                            if rng.chance(p, 4) {
+                                kept.push(l);
+                            }
+                        }
+                    }
+                    kept.sort_by_key(|l| l.seq);
+                }
+            }
+            for l in kept {
+                apply_dir_op_checked(&mut names, &mut dirs, &l.op);
+            }
         }
     }
     // A directory whose own entry did not survive takes its content with it.
@@ -868,7 +1223,7 @@ fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
         let image = images
             .entry(Arc::as_ptr(&node))
             .or_insert_with(|| {
-                let data = power_loss_data(&lock(&node), rng, st.knobs.zero_extend);
+                let data = power_loss_data(&lock(&node), rng, &st.knobs, &st.graveyard);
                 let durable_len = data.len();
                 Arc::new(Mutex::new(Node {
                     data,
@@ -880,39 +1235,67 @@ fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
         new_names.insert(path, image);
     }
     image_state(
-        new_names.clone(),
-        new_names,
-        kept_dirs.clone(),
-        kept_dirs,
-        BTreeMap::new(),
+        Image {
+            names: new_names.clone(),
+            durable_names: new_names,
+            dirs: kept_dirs.clone(),
+            durable_dirs: kept_dirs,
+            dir_log: BTreeMap::new(),
+            dir_seq: 0,
+            graveyard: st.graveyard.clone(),
+        },
         st.knobs,
     )
 }
 
 /// The bytes of `n` after a power loss. With `zero_extend` (slice 030, G5)
 /// the size may also reach the end of one pending or lost write, the bytes
-/// that did not survive reading as zeros.
-fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Data {
+/// that did not survive reading as zeros. Slice 031: torn sectors and page
+/// tears (G14) change how a torn write persists, and stale reads (G4) fill
+/// what did not survive with stale bytes.
+fn power_loss_data(n: &Node, rng: &mut SimRng, knobs: &Knobs, graveyard: &[Data]) -> Data {
     let mut out = n.data.prefix(n.durable_len);
+    // Slice 031 (G4): the pending bytes that survived, with stale reads on.
+    let mut kept: Vec<(u64, u64)> = Vec::new();
+    let mut keep = |out: &mut Data, lo: u64, hi: u64| {
+        write_at(out, &n.data, lo, hi);
+        if knobs.stale {
+            kept.push((lo, hi));
+        }
+    };
     for &(off, len) in &n.pending {
         match rng.below(3) {
             0 => {}
-            1 => write_at(&mut out, &n.data, off, off + len),
+            1 => keep(&mut out, off, off + len),
             _ => {
-                // Torn: each sector the append touches persists or not.
-                let mut s = off - off % SECTOR;
+                // Torn: each sector (slice 031: or page) the append touches
+                // persists or not, or (torn sectors) keeps a prefix.
+                let page = knobs.page_tears && (!knobs.torn_sectors || rng.chance(1, 2));
+                let unit = if page { PAGE } else { SECTOR };
+                let intra = knobs.torn_sectors && !page;
+                let mut s = off - off % unit;
                 while s < off + len {
                     let lo = s.max(off);
-                    let hi = (s + SECTOR).min(off + len);
-                    if rng.chance(1, 2) {
-                        write_at(&mut out, &n.data, lo, hi);
+                    let hi = (s + unit).min(off + len);
+                    if intra {
+                        match rng.below(3) {
+                            0 => {}
+                            1 => keep(&mut out, lo, hi),
+                            _ if hi - lo >= 2 => {
+                                let k = 1 + rng.below(hi - lo - 1);
+                                keep(&mut out, lo, lo + k);
+                            }
+                            _ => keep(&mut out, lo, hi),
+                        }
+                    } else if rng.chance(1, 2) {
+                        keep(&mut out, lo, hi);
                     }
-                    s += SECTOR;
+                    s += unit;
                 }
             }
         }
     }
-    if zero_extend {
+    if knobs.zero_extend {
         let writes: Vec<(u64, u64)> = n.pending.iter().chain(&n.lost).copied().collect();
         if !writes.is_empty() {
             let i = rng.below(writes.len() as u64 + 1) as usize;
@@ -926,7 +1309,60 @@ fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Data {
     for &(off, len) in &n.lost {
         out.zero(off as usize, (off + len) as usize);
     }
+    if knobs.stale {
+        fill_stale(&mut out, n, &kept, rng, graveyard);
+    }
     out
+}
+
+/// Slice 031 (G4): fills each region of `out` that holds no surviving data,
+/// what a failed sync lost and the unsynced bytes past `n`'s durable length
+/// that `kept` does not cover, with stale bytes: those at the same offsets
+/// of one file of `graveyard` that reaches them, or random bytes; each
+/// region draws its source. At most [`STALE_MAX`] bytes of each.
+fn fill_stale(out: &mut Data, n: &Node, kept: &[(u64, u64)], rng: &mut SimRng, graveyard: &[Data]) {
+    let len = out.len() as u64;
+    // Every byte that did not survive: lost writes, and the gaps of `kept`
+    // past the durable length.
+    let mut dropped: Vec<(u64, u64)> = n
+        .lost
+        .iter()
+        .map(|&(o, l)| (o, (o + l).min(len)))
+        .filter(|&(lo, hi)| lo < hi)
+        .collect();
+    let mut cover: Vec<(u64, u64)> = kept.to_vec();
+    cover.extend(n.lost.iter().map(|&(o, l)| (o, o + l)));
+    cover.sort_unstable();
+    let mut at = (n.durable_len as u64).min(len);
+    for &(lo, hi) in &cover {
+        if lo > at && at < len {
+            dropped.push((at, lo.min(len)));
+        }
+        at = at.max(hi);
+    }
+    if at < len {
+        dropped.push((at, len));
+    }
+    dropped.sort_unstable();
+    for (lo, hi) in dropped {
+        let hi = hi.min(lo + STALE_MAX);
+        let fits: Vec<&Data> = graveyard.iter().filter(|d| d.len() as u64 >= hi).collect();
+        let pick = rng.below(fits.len() as u64 + 1) as usize;
+        let mut bytes = vec![0u8; (hi - lo) as usize];
+        match fits.get(pick) {
+            Some(d) => d.read(lo as usize, &mut bytes),
+            None => {
+                for c in bytes.chunks_mut(8) {
+                    let r = rng.next_u64().to_le_bytes();
+                    c.copy_from_slice(&r[..c.len()]);
+                }
+            }
+        }
+        let mut src = Data::default();
+        src.resize_zeros(lo as usize);
+        src.extend_from_slice(&bytes);
+        out.copy_from(&src, lo as usize, hi as usize);
+    }
 }
 
 fn write_at(out: &mut Data, src: &Data, lo: u64, hi: u64) {
@@ -989,12 +1425,12 @@ impl SimWritable {
 
     /// Slice 032: the error of a hand-over of `self.buf` that would go past
     /// the capacity, counted; `None` if it fits.
-    fn over_capacity(&self, st: &mut State) -> Option<io::Error> {
+    fn over_capacity(&self, st: &mut State, op: SimOp) -> Option<io::Error> {
         let room = SimFs::room(st)?;
         if self.buf.len() as u64 <= room {
             return None;
         }
-        Some(SimFs::no_space(st, "write to", &self.path))
+        Some(SimFs::no_space(st, op, "write to", &self.path))
     }
 
     /// Slice 032: a hand-over the capacity failed: with short writes on,
@@ -1033,7 +1469,7 @@ impl WritableFile for SimWritable {
         if let Some(room) = SimFs::room(&st)
             && (self.buf.len() + data.len()) as u64 > room
         {
-            let e = SimFs::no_space(&mut st, "append to", &path);
+            let e = SimFs::no_space(&mut st, SimOp::Append, "append to", &path);
             if st.short_writes.is_some() {
                 // A `write(2)` that filled the disk, then failed.
                 self.buf.extend_from_slice(data);
@@ -1060,7 +1496,7 @@ impl WritableFile for SimWritable {
                 return self.fail_write(&mut st, e);
             }
             // Slice 032: another writer may have filled the disk meanwhile.
-            if let Some(e) = self.over_capacity(&mut st) {
+            if let Some(e) = self.over_capacity(&mut st, SimOp::Flush) {
                 SimFs::tick(&mut st)?;
                 return self.fail_full(&mut st, e);
             }
@@ -1076,7 +1512,7 @@ impl WritableFile for SimWritable {
         if !self.buf.is_empty()
             && !st.powered_off
             && st.ops_left != Some(0)
-            && let Some(e) = self.over_capacity(&mut st)
+            && let Some(e) = self.over_capacity(&mut st, SimOp::Sync)
         {
             SimFs::tick(&mut st)?;
             return self.fail_full(&mut st, e);
@@ -1087,7 +1523,9 @@ impl WritableFile for SimWritable {
             let _ = lock(&self.node).sync(true);
             return Err(e);
         }
-        lock(&self.node).sync(st.fail_syncs)
+        lock(&self.node).sync(st.fail_syncs)?;
+        SimFs::note_file_sync(&mut st, &self.node);
+        Ok(())
     }
 
     fn len(&self) -> u64 {
@@ -1215,13 +1653,13 @@ impl Fs for SimFs {
         if !st.dirs.contains(&parent(path)) {
             return Err(not_found(&parent(path)));
         }
-        SimFs::check_held(&mut st, 0, "create", path)?;
+        SimFs::check_held(&mut st, 0, SimOp::Create, "create", path)?;
         let node: NodeRef = Arc::default();
         st.names.insert(path.to_path_buf(), node.clone());
         SimFs::log_dir_op(
             &mut st,
             parent(path),
-            DirOp::Create(path.to_path_buf(), node.clone()),
+            DirOp::Create(path.to_path_buf(), node.clone(), false),
         );
         Ok(Box::new(SimWritable {
             fs: self.clone(),
@@ -1252,26 +1690,35 @@ impl Fs for SimFs {
                 Some(t) if !Arc::ptr_eq(t, &src) => lock(t).data.len() as u64,
                 _ => 0,
             };
-            SimFs::check_held(&mut st, freed, "rename to", to)?;
+            SimFs::check_held(&mut st, freed, SimOp::Rename, "rename to", to)?;
         }
         let node = st.names.remove(from).ok_or_else(|| not_found(from))?;
-        st.names.insert(to.to_path_buf(), node);
+        let replaced = st.names.insert(to.to_path_buf(), node.clone());
         // Logged against the target directory, as one atomic operation. The
         // engine renames within one directory, except open's moves into
         // `lost/` (slice 026), which sync the target, then the source.
         SimFs::log_dir_op(
             &mut st,
             parent(to),
-            DirOp::Rename(from.to_path_buf(), to.to_path_buf()),
+            DirOp::Rename(from.to_path_buf(), to.to_path_buf(), node),
         );
+        // Slice 031 (G4): a file the rename replaced is deleted.
+        if let Some(r) = replaced {
+            SimFs::bury(&mut st, &r);
+        }
         Ok(())
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
         SimFs::tick_op(&mut st, SimOp::Remove, &[path])?;
-        st.names.remove(path).ok_or_else(|| not_found(path))?;
-        SimFs::log_dir_op(&mut st, parent(path), DirOp::Remove(path.to_path_buf()));
+        let node = st.names.remove(path).ok_or_else(|| not_found(path))?;
+        SimFs::log_dir_op(
+            &mut st,
+            parent(path),
+            DirOp::Remove(path.to_path_buf(), node.clone()),
+        );
+        SimFs::bury(&mut st, &node);
         Ok(())
     }
 
@@ -1333,8 +1780,8 @@ impl Fs for SimFs {
                 durable_dirs,
                 ..
             } = &mut *st;
-            for op in &ops {
-                apply_dir_op(durable_names, durable_dirs, op);
+            for l in &ops {
+                apply_dir_op(durable_names, durable_dirs, &l.op);
             }
         }
         Ok(())
@@ -1353,7 +1800,9 @@ impl Fs for SimFs {
             let _ = lock(&node).sync(true);
             return Err(e);
         }
-        lock(&node).sync(st.fail_syncs)
+        lock(&node).sync(st.fail_syncs)?;
+        SimFs::note_file_sync(&mut st, &node);
+        Ok(())
     }
 
     /// `SimRng::new(i).next_u64()` for the `i`-th draw on this file system
@@ -2741,5 +3190,546 @@ mod tests {
         assert_eq!(off.1, 0);
         assert_eq!(run(Some(u64::MAX)), off);
         assert_eq!(run(Some(3 + 50 * 37)), off, "exactly full is not over");
+    }
+
+    // -- Slice 031: more device behaviours ----------------------------------
+
+    /// Slice 031: a fingerprint of crash images of a fixed history that
+    /// exercises every slice 030 and 032 model path with the slice 031
+    /// knobs off: every image's names and bytes, and the next draw of the
+    /// generator after them (so an extra draw shows).
+    fn knobs_off_fingerprint() -> u64 {
+        fn mix(h: &mut u64, b: &[u8]) {
+            for &x in b {
+                *h ^= u64::from(x);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            *h ^= b.len() as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        fn image_into(h: &mut u64, fs: &SimFs) {
+            let mut stack = vec![PathBuf::from("/")];
+            while let Some(d) = stack.pop() {
+                let Ok(names) = fs.list(&d) else { continue };
+                for n in names {
+                    let p = d.join(&n);
+                    mix(h, p.to_string_lossy().as_bytes());
+                    match fs.read_all(&p) {
+                        Ok(b) => mix(h, &b),
+                        Err(_) => stack.push(p),
+                    }
+                }
+            }
+        }
+        let fs = SimFs::new();
+        fs.set_zero_extend(true);
+        fs.set_partial_process_writes(true);
+        let db = Path::new("/db");
+        fs.create_dir_all(&db.join("wal")).unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        fs.sync_dir(db).unwrap();
+        let mut a = fs.create(&db.join("a")).unwrap();
+        let mut b = fs.create(&db.join("wal/b")).unwrap();
+        fs.sync_dir(db).unwrap();
+        let fill = |n: usize, k: u8| -> Vec<u8> { (0..n).map(|i| (i as u8) ^ k).collect() };
+        a.append(&fill(700, 1)).unwrap();
+        a.sync().unwrap();
+        for (i, n) in [300usize, 1500, 40, 5000, 513].into_iter().enumerate() {
+            a.append(&fill(n, 2 + i as u8)).unwrap();
+            a.flush().unwrap();
+            b.append(&fill(n / 2 + 1, 9 + i as u8)).unwrap();
+            b.flush().unwrap();
+        }
+        fs.set_fail_syncs(true);
+        assert!(b.sync().is_err());
+        fs.set_fail_syncs(false);
+        b.append(&fill(900, 20)).unwrap();
+        b.flush().unwrap();
+        let mut c = fs.create(&db.join("c")).unwrap();
+        c.append(&fill(1200, 30)).unwrap();
+        c.sync().unwrap();
+        fs.rename(&db.join("c"), &db.join("d")).unwrap();
+        fs.remove(&db.join("a")).unwrap();
+        fs.create_dir_all(&db.join("sub")).unwrap();
+        let mut e = fs.create(&db.join("sub/e")).unwrap();
+        e.append(&fill(64, 40)).unwrap();
+        e.flush().unwrap();
+        let mut g = fs.create(&db.join("wal/g")).unwrap();
+        g.append(&fill(2000, 50)).unwrap();
+        fs.cut_power_after(0);
+        assert!(g.flush().is_err());
+
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut rng = SimRng::new(31);
+        for _ in 0..12 {
+            image_into(&mut h, &fs.crash(CrashKind::PowerLoss, &mut rng));
+        }
+        for _ in 0..6 {
+            let p = fs.crash(CrashKind::Process, &mut rng);
+            image_into(&mut h, &p);
+            image_into(&mut h, &p.crash(CrashKind::PowerLoss, &mut rng));
+        }
+        mix(&mut h, &rng.next_u64().to_le_bytes());
+        h
+    }
+
+    /// With the slice 031 knobs off, crash images and the generator's draws
+    /// are exactly those of the model before slice 031: the fingerprint was
+    /// taken from the slice 030/032 code (main at 000787d).
+    #[test]
+    fn slice_031_knobs_off_change_no_draw_and_no_byte() {
+        assert_eq!(knobs_off_fingerprint(), 0xc908_b117_866b_3b1a);
+    }
+
+    /// Every slice 031 knob set and cleared again is off.
+    #[test]
+    fn slice_031_knobs_cleared_are_off() {
+        let fs = SimFs::new();
+        fs.set_reorder_dir_ops(true);
+        fs.set_stale_reads(true);
+        fs.set_evict(true);
+        fs.set_torn_sectors(true);
+        fs.set_page_tears(true);
+        fs.set_reorder_dir_ops(false);
+        fs.set_stale_reads(false);
+        fs.set_evict(false);
+        fs.set_torn_sectors(false);
+        fs.set_page_tears(false);
+        let k = lock(&fs.state).knobs;
+        assert!(!(k.reorder || k.stale || k.evict || k.torn_sectors || k.page_tears));
+    }
+
+    /// A file `/db/<name>` created with `data` synced, whose entry is not
+    /// synced.
+    fn synced_unlinked(fs: &SimFs, name: &str, data: &[u8]) {
+        let mut f = fs.create(&Path::new("/db").join(name)).unwrap();
+        f.append(data).unwrap();
+        f.sync().unwrap();
+    }
+
+    /// G3: without the knob a power loss keeps a prefix of a directory's
+    /// operations; with it, each survives independently.
+    #[test]
+    fn reorder_keeps_directory_operations_independently() {
+        let setup = |on: bool| {
+            let fs = durable_db();
+            fs.set_reorder_dir_ops(on);
+            for n in ["a", "b", "c"] {
+                synced_unlinked(&fs, n, n.as_bytes());
+            }
+            fs
+        };
+        let shapes = |fs: &SimFs, seed: u64| -> BTreeSet<String> {
+            power_losses(fs, 512, seed)
+                .iter()
+                .map(|i| {
+                    ["a", "b", "c"]
+                        .iter()
+                        .filter(|n| i.exists(&Path::new("/db").join(n)))
+                        .copied()
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        let prefix = shapes(&setup(false), 40);
+        for s in &prefix {
+            assert!("abc".starts_with(s.as_str()), "not a prefix: {s:?}");
+        }
+        let any = shapes(&setup(true), 41);
+        assert!(
+            any.contains("c") && any.contains("b") && any.contains("ac"),
+            "{any:?}"
+        );
+        assert_eq!(any.len(), 8, "every subset of three creates: {any:?}");
+        // The data of a surviving entry is its synced data.
+        for i in power_losses(&setup(true), 32, 42) {
+            for n in ["a", "b", "c"] {
+                if let Ok(b) = i.read_all(&Path::new("/db").join(n)) {
+                    assert_eq!(b, n.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// G3: a rename moves only the file it moved when it was issued, so a
+    /// rename whose source's create was lost moves nothing; a remove only
+    /// affects the file it removed.
+    #[test]
+    fn reorder_respects_name_dependencies() {
+        let fs = durable_db();
+        synced_unlinked(&fs, "CURRENT", b"old");
+        fs.sync_dir(Path::new("/db")).unwrap();
+        fs.set_reorder_dir_ops(true);
+        synced_unlinked(&fs, "CURRENT.tmp", b"new");
+        fs.rename(Path::new("/db/CURRENT.tmp"), Path::new("/db/CURRENT"))
+            .unwrap();
+        synced_unlinked(&fs, "x", b"x1");
+        fs.remove(Path::new("/db/x")).unwrap();
+        synced_unlinked(&fs, "x", b"x2");
+        let mut seen = BTreeSet::new();
+        for i in power_losses(&fs, 256, 43) {
+            let cur = i.read_all(Path::new("/db/CURRENT")).unwrap();
+            let tmp = i.read_all(Path::new("/db/CURRENT.tmp")).ok();
+            let x = i.read_all(Path::new("/db/x")).ok();
+            // CURRENT is the old file or the new one, never gone; the new
+            // one is under one name at most.
+            assert!(cur == b"old" || cur == b"new", "{cur:?}");
+            assert!(
+                !(cur == b"new" && tmp.is_some()),
+                "one file under two names"
+            );
+            assert!(x.is_none() || x.as_deref() == Some(b"x1") || x.as_deref() == Some(b"x2"));
+            seen.insert((cur, tmp, x));
+        }
+        // The new CURRENT appears only with its create; the old survives a
+        // kept create of the tmp without the rename.
+        assert!(seen.iter().any(|(c, t, _)| c == b"new" && t.is_none()));
+        assert!(
+            seen.iter()
+                .any(|(c, t, _)| c == b"old" && t.as_deref() == Some(b"new"))
+        );
+        assert!(seen.iter().any(|(_, _, x)| x.as_deref() == Some(b"x1")));
+        assert!(seen.iter().any(|(_, _, x)| x.as_deref() == Some(b"x2")));
+        assert!(seen.iter().any(|(_, _, x)| x.is_none()));
+    }
+
+    /// G3: a successful sync of a file may persist its own create: with the
+    /// knob, a synced file's pending create survives more often than an
+    /// unsynced one's (3/4 against 1/2).
+    #[test]
+    fn reorder_sync_may_persist_the_file_create() {
+        let fs = durable_db();
+        fs.set_reorder_dir_ops(true);
+        synced_unlinked(&fs, "synced", b"s");
+        let mut f = fs.create(Path::new("/db/handed")).unwrap();
+        f.append(b"h").unwrap();
+        f.flush().unwrap();
+        let (mut s, mut h) = (0, 0);
+        for i in power_losses(&fs, 400, 44) {
+            s += u32::from(i.exists(Path::new("/db/synced")));
+            h += u32::from(i.exists(Path::new("/db/handed")));
+        }
+        assert!(
+            s > 260 && h < 240,
+            "synced creates kept {s}, unsynced {h} of 400"
+        );
+        // `sync_file` marks it too.
+        let fs = durable_db();
+        fs.set_reorder_dir_ops(true);
+        let mut f = fs.create(Path::new("/db/p")).unwrap();
+        f.append(b"p").unwrap();
+        f.flush().unwrap();
+        fs.sync_file(Path::new("/db/p")).unwrap();
+        let kept = power_losses(&fs, 400, 45)
+            .iter()
+            .filter(|i| i.exists(Path::new("/db/p")))
+            .count();
+        assert!(kept > 260, "{kept}");
+    }
+
+    /// G3: `pending_dir_ops` lists the pending operations in issue order,
+    /// and `crash_keeping_dir_ops` keeps exactly a chosen subset.
+    #[test]
+    fn crash_keeping_dir_ops_keeps_the_chosen_subset() {
+        let fs = durable_db();
+        fs.create_dir_all(Path::new("/db/wal")).unwrap();
+        synced_unlinked(&fs, "t", b"t");
+        fs.rename(Path::new("/db/t"), Path::new("/db/u")).unwrap();
+        let ops = fs.pending_dir_ops();
+        assert_eq!(
+            ops,
+            vec![
+                "mkdir /db/wal".to_owned(),
+                "create /db/t".to_owned(),
+                "rename /db/t -> /db/u".to_owned(),
+            ]
+        );
+        let mut rng = SimRng::new(46);
+        for mask in 0u32..8 {
+            let img = fs.crash_keeping_dir_ops(|i| mask & (1 << i) != 0, &mut rng);
+            assert_eq!(img.exists(Path::new("/db/wal")), mask & 1 != 0, "{mask:b}");
+            let (create, rename) = (mask & 2 != 0, mask & 4 != 0);
+            assert_eq!(
+                img.exists(Path::new("/db/t")),
+                create && !rename,
+                "{mask:b}"
+            );
+            // The rename needs the create: alone it moves nothing.
+            assert_eq!(img.exists(Path::new("/db/u")), create && rename, "{mask:b}");
+            assert!(img.pending_dir_ops().is_empty());
+        }
+        assert!(fs.is_powered_off());
+    }
+
+    /// G4: with stale reads, a dropped region inside the new size reads as
+    /// a deleted file's bytes at the same offsets, or random bytes; never
+    /// synced bytes changed. Without, zeros.
+    #[test]
+    fn stale_reads_fill_dropped_regions() {
+        let p = Path::new("/db/x");
+        let setup = |on: bool| {
+            let fs = durable_db();
+            fs.set_stale_reads(on);
+            synced_unlinked(&fs, "dead", &[0x77; 4096]);
+            fs.remove(Path::new("/db/dead")).unwrap();
+            let mut f = fs.create(p).unwrap();
+            fs.sync_dir(Path::new("/db")).unwrap();
+            f.append(b"synced").unwrap();
+            f.sync().unwrap();
+            f.append(&[1u8; 600]).unwrap();
+            f.flush().unwrap();
+            f.append(&[2u8; 600]).unwrap();
+            f.flush().unwrap();
+            fs
+        };
+        let gap = 6..606usize;
+        for i in power_losses(&setup(false), 64, 47) {
+            let b = i.read_all(p).unwrap();
+            assert!(b.starts_with(b"synced"));
+            if b.len() > 606 {
+                assert!(b[gap.clone()].iter().all(|&x| x == 0 || x == 1));
+            }
+        }
+        let (mut dead, mut random) = (false, false);
+        for i in power_losses(&setup(true), 128, 48) {
+            let b = i.read_all(p).unwrap();
+            assert!(b.starts_with(b"synced"), "synced bytes changed");
+            assert!(b.len() <= 1206);
+            if b.len() == 1206 && b[gap.clone()].iter().all(|&x| x != 1) {
+                let g = &b[gap.clone()];
+                dead |= g.iter().all(|&x| x == 0x77);
+                random |= g.iter().any(|&x| x != 0x77 && x != 0);
+                assert!(
+                    !g.iter().all(|&x| x == 0),
+                    "a whole dropped write read zeros"
+                );
+            }
+        }
+        assert!(dead, "no dropped region read a deleted file's bytes");
+        assert!(random, "no dropped region read random bytes");
+    }
+
+    /// G4: what a failed sync lost reads as stale bytes after a power loss,
+    /// and so does a zero extension.
+    #[test]
+    fn stale_reads_fill_lost_writes_and_extensions() {
+        let p = Path::new("/db/x");
+        let (fs, mut f) = durable_file(b"abc");
+        fs.set_stale_reads(true);
+        f.append(&[5u8; 100]).unwrap();
+        fs.fail_next(SimOp::Sync, any, io::ErrorKind::Other, 1);
+        assert!(f.sync().is_err());
+        f.append(b"!").unwrap();
+        f.sync().unwrap();
+        for i in power_losses(&fs, 16, 49) {
+            let b = i.read_all(p).unwrap();
+            assert_eq!(b.len(), 104);
+            assert_eq!(&b[..3], b"abc");
+            assert_eq!(b[103], b'!');
+            assert!(b[3..103].iter().any(|&x| x != 0), "lost bytes read zeros");
+            assert!(b[3..103].iter().any(|&x| x != 5), "lost bytes came back");
+        }
+        let (fs, mut f) = durable_file(b"abc");
+        fs.set_stale_reads(true);
+        fs.set_zero_extend(true);
+        f.append(&[9u8; 300]).unwrap();
+        f.flush().unwrap();
+        let mut stale = false;
+        for i in power_losses(&fs, 64, 50) {
+            let b = i.read_all(p).unwrap();
+            assert!(b.starts_with(b"abc"));
+            stale |= b[3..].iter().any(|&x| x != 0 && x != 9);
+        }
+        assert!(stale, "no extension read stale bytes");
+    }
+
+    /// G7: with eviction, a process image drops what a failed sync lost:
+    /// cached, zeros, or cut off at the end; without, always cached.
+    #[test]
+    fn evict_drops_lost_pages_in_a_process_image() {
+        let p = Path::new("/db/x");
+        let run = |on: bool, seed: u64| -> Vec<u8> {
+            let (fs, mut f) = durable_file(b"hello");
+            fs.set_evict(on);
+            f.append(b" world").unwrap();
+            fs.fail_next(SimOp::Sync, any, io::ErrorKind::Other, 1);
+            assert!(f.sync().is_err());
+            fs.crash(CrashKind::Process, &mut SimRng::new(seed))
+                .read_all(p)
+                .unwrap()
+        };
+        for seed in 0..16 {
+            assert_eq!(run(false, seed), b"hello world");
+        }
+        let seen: BTreeSet<Vec<u8>> = (0..64).map(|s| run(true, s)).collect();
+        let want: BTreeSet<Vec<u8>> = [&b"hello world"[..], b"hello\0\0\0\0\0\0", b"hello"]
+            .iter()
+            .map(|b| b.to_vec())
+            .collect();
+        assert_eq!(seen, want);
+        // A fork never evicts.
+        let (fs, mut f) = durable_file(b"hello");
+        fs.set_evict(true);
+        f.append(b" world").unwrap();
+        fs.set_fail_syncs(true);
+        assert!(f.sync().is_err());
+        assert_eq!(fs.fork().read_all(p).unwrap(), b"hello world");
+    }
+
+    /// G7: a lost write followed by a later one is never cut off, only
+    /// zeroed; `evict_lost` evicts a running file system, knob or not.
+    #[test]
+    fn evict_lost_on_a_running_file_system() {
+        let p = Path::new("/db/x");
+        let mut seen = BTreeSet::new();
+        for seed in 0..64 {
+            let (fs, mut f) = durable_file(b"ab");
+            f.append(b"cd").unwrap();
+            fs.fail_next(SimOp::Sync, any, io::ErrorKind::Other, 1);
+            assert!(f.sync().is_err());
+            f.append(b"ef").unwrap();
+            f.flush().unwrap();
+            let ops = fs.mutating_ops();
+            fs.evict_lost(&mut SimRng::new(seed));
+            assert_eq!(fs.mutating_ops(), ops, "eviction is not an operation");
+            let b = fs.read_all(p).unwrap();
+            assert!(b == b"abcdef" || b == b"ab\0\0ef", "{b:?}");
+            seen.insert(b);
+            // A power loss still zeroes the lost write.
+            for i in power_losses(&fs, 4, seed) {
+                let c = i.read_all(p).unwrap();
+                assert!(c.starts_with(b"ab\0\0") || c == b"ab", "{c:?}");
+            }
+        }
+        assert_eq!(seen.len(), 2);
+        // With nothing lost there is nothing to evict.
+        let (fs, mut f) = durable_file(b"ab");
+        f.append(b"cd").unwrap();
+        f.flush().unwrap();
+        assert_eq!(fs.evict_lost(&mut SimRng::new(1)), 0);
+        assert_eq!(fs.read_all(p).unwrap(), b"abcd");
+    }
+
+    /// The sectors a power loss kept of a write of `len` bytes of 0xAB at
+    /// offset 0: per `unit`, the count of 0xAB bytes at its head, and
+    /// whether the rest of it is zeros.
+    fn kept_heads(b: &[u8], len: usize, unit: usize) -> Vec<(usize, bool)> {
+        let mut b = b.to_vec();
+        b.resize(len, 0);
+        b.chunks(unit)
+            .map(|c| {
+                let head = c.iter().take_while(|&&x| x == 0xAB).count();
+                (head, c[head..].iter().all(|&x| x == 0))
+            })
+            .collect()
+    }
+
+    /// G14: with torn sectors a sector may keep a non-empty strict prefix;
+    /// without, each sector is kept or dropped whole.
+    #[test]
+    fn torn_sectors_keep_a_prefix_of_a_sector() {
+        let p = Path::new("/db/x");
+        let setup = |on: bool| {
+            let (fs, mut f) = durable_file(b"");
+            fs.set_torn_sectors(on);
+            f.append(&[0xAB; 2048]).unwrap();
+            f.flush().unwrap();
+            fs
+        };
+        for i in power_losses(&setup(false), 64, 51) {
+            let b = i.read_all(p).unwrap();
+            for (head, rest_zero) in kept_heads(&b, 2048, 512) {
+                assert!(rest_zero && (head == 0 || head == 512), "{head}");
+            }
+        }
+        let mut partial = false;
+        for i in power_losses(&setup(true), 64, 52) {
+            let b = i.read_all(p).unwrap();
+            for (head, rest_zero) in kept_heads(&b, 2048, 512) {
+                assert!(rest_zero, "only a prefix of a sector persists");
+                partial |= head > 0 && head < 512;
+            }
+        }
+        assert!(partial, "no sector tore inside itself");
+    }
+
+    /// G14: with page tears, 4 KiB pages are kept or dropped whole; with
+    /// both knobs, each torn write draws its unit.
+    #[test]
+    fn page_tears_keep_whole_pages() {
+        let p = Path::new("/db/x");
+        let setup = |sectors: bool| {
+            let (fs, mut f) = durable_file(b"");
+            fs.set_page_tears(true);
+            fs.set_torn_sectors(sectors);
+            f.append(&[0xAB; 16384]).unwrap();
+            f.flush().unwrap();
+            fs
+        };
+        let mut split = false;
+        for i in power_losses(&setup(false), 64, 53) {
+            let b = i.read_all(p).unwrap();
+            let pages = kept_heads(&b, 16384, 4096);
+            for &(head, rest_zero) in &pages {
+                assert!(rest_zero && (head == 0 || head == 4096), "{head}");
+            }
+            split |= pages.iter().any(|p| p.0 == 0) && pages.iter().any(|p| p.0 == 4096);
+        }
+        assert!(split, "no tear kept some pages and dropped others");
+        let (mut sub_page, mut sub_sector) = (false, false);
+        for i in power_losses(&setup(true), 128, 54) {
+            let b = i.read_all(p).unwrap();
+            for (head, _) in kept_heads(&b, 16384, 4096) {
+                sub_page |= head % 4096 != 0;
+            }
+            for (head, rest_zero) in kept_heads(&b, 16384, 512) {
+                assert!(rest_zero);
+                sub_sector |= head > 0 && head < 512;
+            }
+        }
+        assert!(
+            sub_page && sub_sector,
+            "both units drawn: {sub_page} {sub_sector}"
+        );
+    }
+
+    /// The four knobs carry over to crash images and forks.
+    #[test]
+    fn slice_031_knobs_carry_over() {
+        let fs = durable_db();
+        fs.set_reorder_dir_ops(true);
+        fs.set_stale_reads(true);
+        fs.set_evict(true);
+        fs.set_torn_sectors(true);
+        fs.set_page_tears(true);
+        for img in [
+            fs.fork(),
+            fs.fork().crash(CrashKind::Process, &mut SimRng::new(1)),
+            fs.fork().crash(CrashKind::PowerLoss, &mut SimRng::new(2)),
+        ] {
+            let k = lock(&img.state).knobs;
+            assert!(k.reorder && k.stale && k.evict && k.torn_sectors && k.page_tears);
+        }
+    }
+
+    /// `full_rejections_on` counts the capacity's rejections by operation
+    /// and path.
+    #[test]
+    fn full_rejections_are_counted_by_op_and_path() {
+        let (fs, mut f) = durable_file(b"abc");
+        fs.set_capacity(Some(4));
+        let x = Path::new("/db/x");
+        assert!(f.append(b"de").is_err());
+        assert_eq!(fs.full_rejections_on(SimOp::Append, x), 1);
+        assert_eq!(fs.full_rejections_on(SimOp::Append, Path::new("/db/y")), 0);
+        fs.set_capacity(Some(2));
+        let e = fs.rename(x, Path::new("/db/CURRENT")).unwrap_err();
+        assert!(full(&e));
+        assert_eq!(
+            fs.full_rejections_on(SimOp::Rename, Path::new("/db/CURRENT")),
+            1
+        );
+        assert_eq!(fs.full_rejections_on(SimOp::Rename, x), 0);
+        assert_eq!(fs.full_rejections(), 2);
     }
 }

@@ -59,11 +59,24 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
 //!
-//! Slice 030: with `GLUON_AUDIT_KNOBS` naming `tears` (or `all`; see
-//! `tests/audit_util/mod.rs`), the seeded harness's `SimFs` gets zero
-//! extension on power loss, partial process writes and counted
-//! `create_dir_all` (G5, G6, G9). Off by default; the other knobs
-//! (`open-cut`, `faults`, `rot`) are not wired into this suite.
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
+//! default, honoured by the seeded harness:
+//!
+//! - `tears` (slice 030): zero extension on power loss, partial process
+//!   writes and counted `create_dir_all` (G5, G6, G9);
+//! - `open-cut` (slice 031): a reopen may be cut anywhere in the open,
+//!   crashed and retried (`audit_util::cut_opens`); a reopen after a
+//!   cut open no longer counts as after process crashes only;
+//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on every
+//!   `SimFs` of the run (G3, G4, G14);
+//! - `evict` (slice 031): applied to process images, but inert here: no
+//!   sync fails in this suite, so no write is ever lost to evict.
+//!
+//! Not honoured: `faults`, `rot`, `full`. The suite's oracle checks the
+//! manifest of each crash image against the cut point of a compaction
+//! step; a one-off fault of any op kind, a flipped bit or a full disk
+//! would need the oracles `crash.rs` and `table_cache_crash.rs` carry for
+//! the same engine paths.
 
 mod audit_util;
 mod bg_util;
@@ -234,13 +247,17 @@ struct Run {
     cycle: u32,
     trail: Vec<String>,
     c: Counters,
+    /// Slice 030/031: the opt-in knobs.
+    knobs: audit_util::Knobs,
 }
 
 impl Run {
     fn new(seed: u64) -> Run {
-        let sim = audit_util::Knobs::from_env().sim();
+        let knobs = audit_util::Knobs::from_env();
+        let sim = knobs.sim();
         let fs = HookFs::over(&sim);
         Run {
+            knobs,
             seed,
             rng: SimRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0023),
             u: universe(),
@@ -295,9 +312,21 @@ impl Run {
     // -- open ---------------------------------------------------------------
 
     fn open_and_check(&mut self, only_process_crashes: bool) {
+        // Slice 031 (`open-cut`): the open may be cut anywhere and crashed
+        // (perhaps by a power loss) before it is retried.
+        let o = options(self.seed);
+        let mut img = self.sim.clone();
+        let cuts = audit_util::cut_opens(&self.knobs, &mut img, &mut self.rng, |f| {
+            Db::open(Arc::new(f.clone()), dir(), o.clone())
+        });
+        if cuts > 0 {
+            self.note(format!("{cuts} cut opens"));
+            self.sim = img;
+            self.fs = HookFs::over(&self.sim);
+        }
+        let only_process_crashes = only_process_crashes && cuts == 0;
         let fs: Arc<dyn Fs> = self.fs.clone();
-        let db = Db::open(fs, dir(), options(self.seed))
-            .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
+        let db = Db::open(fs, dir(), o).unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
         let got = db
             .scan(b"", None, usize::MAX)
             .unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", self.ctx()));

@@ -889,6 +889,11 @@ pub struct RecoveryReport {
     /// the chain or below its floor and stray seals (as `wal/{name}`).
     /// Ascending.
     pub unreferenced: Vec<String>,
+    /// Slice 031 (the 032 lows): the most the open charged to the
+    /// background share of the memory budget at once, among them the
+    /// buffers `lost/` copies and compares a file through and the
+    /// `CURRENT` read-back. Stub: always 0 until the slice is implemented.
+    pub background_peak: u64,
 }
 
 /// Holds the version current when it was taken, as a long-lived reader
@@ -2141,6 +2146,7 @@ impl Db {
             memtables_peak: rec.memtables_peak,
             reserve_released: released,
             reserve_missing,
+            background_peak: 0,
         };
         Db::assemble(fs, dir, opts, rec, store_lock, report)
     }
@@ -2203,6 +2209,7 @@ impl Db {
             memtables_peak: rec.memtables_peak,
             reserve_released: false,
             reserve_missing: false,
+            background_peak: 0,
         };
         Db::assemble(rfs, dir, opts, rec, store_lock, report)
     }

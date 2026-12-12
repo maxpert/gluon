@@ -45,11 +45,24 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 50), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
 //!
-//! Slice 030: with `GLUON_AUDIT_KNOBS` naming `tears` (or `all`; see
-//! `tests/audit_util/mod.rs`), the seeded harness's `SimFs` gets zero
-//! extension on power loss, partial process writes and counted
-//! `create_dir_all` (G5, G6, G9). Off by default; the other knobs
-//! (`open-cut`, `faults`, `rot`) are not wired into this suite.
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
+//! default, honoured by the seeded harness:
+//!
+//! - `tears` (slice 030): zero extension on power loss, partial process
+//!   writes and counted `create_dir_all` (G5, G6, G9);
+//! - `open-cut` (slice 031): a reopen may be cut anywhere in the open,
+//!   crashed and retried (`audit_util::cut_opens`);
+//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on every
+//!   `SimFs` of the run (G3, G4, G14);
+//! - `evict` (slice 031): process images, and the same-boot reopen after a
+//!   sync failure, may evict what the failed sync lost (G7). The model owes
+//!   only sync-acknowledged writes here already, so it is unchanged.
+//!
+//! Not honoured: `faults`, `rot`, `full`. This suite injects its faults at
+//! precise background steps through hooks, and its oracle models only a
+//! sync failure (every sync fails from a point on); a one-off fault of any
+//! op kind, a flipped bit, or a full disk needs the oracles `crash.rs` and
+//! `table_cache_crash.rs` carry, which run the same engine paths.
 
 mod audit_util;
 mod bg_util;
@@ -297,6 +310,8 @@ fn log_ev(log: &Log, ev: &Ev<'_>) {
 }
 
 struct Run {
+    /// Slice 030/031: the opt-in knobs.
+    knobs: audit_util::Knobs,
     rng: SimRng,
     seed: u64,
     u: Vec<Vec<u8>>,
@@ -319,9 +334,11 @@ struct Run {
 
 impl Run {
     fn new(seed: u64) -> Run {
-        let sim = audit_util::Knobs::from_env().sim();
+        let knobs = audit_util::Knobs::from_env();
+        let sim = knobs.sim();
         let fs = HookFs::over(&sim);
         Run {
+            knobs,
             rng: SimRng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x0180),
             seed,
             u: universe(),
@@ -1018,7 +1035,16 @@ impl Run {
 
     // -- reopen ---------------------------------------------------------------
 
-    fn reopen(&mut self, img: SimFs) {
+    fn reopen(&mut self, mut img: SimFs) {
+        // Slice 031 (`open-cut`): the open may be cut anywhere, crashed and
+        // retried.
+        let o = self.opts();
+        let cuts = audit_util::cut_opens(&self.knobs, &mut img, &mut self.rng, |f| {
+            open(Arc::new(f.clone()), o.clone())
+        });
+        if cuts > 0 {
+            self.note(format!("{cuts} cut opens"));
+        }
         self.sim = img;
         self.fs = HookFs::over(&self.sim);
         let db = open(self.fs.clone(), self.opts())
@@ -1096,6 +1122,9 @@ fn crash_cycles(seed: u64) -> Counters {
                 r.drop_db();
                 r.sim.set_fail_syncs(false);
                 let sim = r.sim.clone();
+                // Slice 031 (`evict`): what the failed sync lost may be
+                // evicted before the reopen.
+                audit_util::evict_same_boot(&r.knobs, &sim, &mut r.rng);
                 r.reopen(sim);
                 r.c.same_boot_reopen += 1;
                 continue;

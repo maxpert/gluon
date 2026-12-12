@@ -47,7 +47,19 @@
 //!   it ends the cycle as a fault that is not a sync's does. An open on the
 //!   full disk may fail only with `NoSpace`; then the filler goes and the
 //!   capacity is lifted (`audit_util::free_disk`), and the open must
-//!   succeed. Recovery is checked against the model as always.
+//!   succeed. Recovery is checked against the model as always. Slice 031
+//!   (the 032 harness low): an open may also succeed over a `Read` fault
+//!   on `CURRENT` that the read-back after a rename onto `CURRENT` ran out
+//!   of space consumed, having released `RESERVE`
+//!   (`audit_util::read_back_tolerance`), and nothing wider.
+//!
+//! Slice 031 knobs (part of `all`, off by default), all honoured:
+//!
+//! - `reorder` (G3), `stale` (G4) and `torn-sector` (G14): device models
+//!   on every `SimFs` of the run, applied at each power loss;
+//! - `evict` (G7): process images evict what a failed sync lost, and so
+//!   does the running file system before a same-boot reopen. Every write
+//!   here is synced, so the model (sync-acknowledged writes) is unchanged.
 
 mod audit_util;
 mod table_cache_util;
@@ -57,9 +69,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use audit_util::{
-    FaultPlan, Knobs, ReserveTolerance, check_failed_open, disk_filled, fill_disk, free_disk,
-    is_no_space, open_ops, power_loss, reserve_absent_or_partial, reserve_full_size, reserve_len,
-    reserve_size, reserve_tolerance, wal_records,
+    FaultPlan, Knobs, ReserveTolerance, check_failed_open, current_rename_rejections, disk_filled,
+    evict_same_boot, fill_disk, free_disk, is_no_space, open_ops, power_loss, read_back_tolerance,
+    reserve_absent_or_partial, reserve_full_size, reserve_len, reserve_size, reserve_tolerance,
+    wal_records,
 };
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
@@ -122,6 +135,9 @@ fn crash(fs: &SimFs, rng: &mut SimRng) -> SimFs {
 static RESERVE_RELEASED: AtomicU64 = AtomicU64::new(0);
 static RESERVE_MISSING: AtomicU64 = AtomicU64::new(0);
 static RESERVE_RECREATED: AtomicU64 = AtomicU64::new(0);
+/// Slice 031 (not asserted): opens that succeeded over a fault the
+/// `CURRENT` read-back consumed (`audit_util::read_back_tolerance`).
+static READ_BACK: AtomicU64 = AtomicU64::new(0);
 
 /// Slice 030: opens the store on `sim`, with an aimed cut (`open-cut`) or
 /// a fault (`faults`) in the open, crashing or retrying as needed. `None`
@@ -150,6 +166,7 @@ fn open_store(
         // Slice 032 (ruling 3): `RESERVE` before the open, read before a
         // fault is armed (a read could fire it).
         let reserve_before = reserve_len(sim, Path::new(DIR));
+        let rejections_before = current_rename_rejections(sim, Path::new(DIR));
         let faulted = knobs.faults && tries < 3 && rng.chance(1, 4);
         let base = sim.faults_fired();
         let plan = if faulted {
@@ -189,8 +206,22 @@ fn open_store(
                     Some((p, record)) if fired => {
                         let on = record.fired_on();
                         let t = reserve_tolerance(p, on.as_deref(), dir, &report);
+                        // Slice 031 (the 032 harness low): the CURRENT
+                        // read-back after a rename onto CURRENT that ran
+                        // out of space consumed the fault.
+                        let read_back = t.is_none()
+                            && read_back_tolerance(
+                                p,
+                                on.as_deref(),
+                                dir,
+                                &report,
+                                current_rename_rejections(sim, dir) - rejections_before,
+                            );
+                        if read_back {
+                            READ_BACK.fetch_add(1, Ordering::Relaxed);
+                        }
                         assert!(
-                            t.is_some(),
+                            t.is_some() || read_back,
                             "{ctx}: open succeeded over an injected fault (fired on {on:?}, \
                              reserve_released {}, reserve_missing {})",
                             report.reserve_released,
@@ -529,7 +560,11 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
             if rot.is_none() && cycle + 1 < CYCLES {
                 rot = maybe_rot(&knobs, &sim, &mut rng);
             }
-        } else if !(fired && !sim.is_powered_off() && rng.chance(1, 2)) {
+        } else if fired && !sim.is_powered_off() && rng.chance(1, 2) {
+            // Slice 031 (`evict`): the same boot, after the kernel may have
+            // evicted what a failed sync lost.
+            evict_same_boot(&knobs, &sim, &mut rng);
+        } else {
             sim = crash(&sim, &mut rng);
             if rot.is_none() && cycle + 1 < CYCLES {
                 rot = maybe_rot(&knobs, &sim, &mut rng);
@@ -590,11 +625,12 @@ fn crash_cycles_with_max_open_files_4() {
     eprintln!(
         "crash_cycles_with_max_open_files_4: {} seeds; opens over an injected StorageFull: \
          {} released RESERVE and reran (a), {} could not create RESERVE (b); \
-         {} later opens recreated it",
+         {} later opens recreated it; {} over a fault the CURRENT read-back consumed",
         runs.len(),
         RESERVE_RELEASED.load(Ordering::Relaxed),
         RESERVE_MISSING.load(Ordering::Relaxed),
-        RESERVE_RECREATED.load(Ordering::Relaxed)
+        RESERVE_RECREATED.load(Ordering::Relaxed),
+        READ_BACK.load(Ordering::Relaxed)
     );
     let total: u64 = runs.iter().map(|r| r.0).sum();
     let over = runs.iter().filter(|r| r.1 > MAX_OPEN).count();

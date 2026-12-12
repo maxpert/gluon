@@ -38,6 +38,26 @@
 //! open after the filler is removed ([`free_disk`]: the filler goes and the
 //! capacity is lifted) always succeeds.
 //!
+//! Slice 031 adds four model knobs
+//! (`the design notes`), all part of `all`;
+//! each sets a `SimFs` mode on every `SimFs` a harness creates
+//! ([`Knobs::apply`]), which carries over to its crash images:
+//!
+//! - `reorder` (G3): at a power loss each pending directory operation
+//!   survives independently, under name dependencies, and a file's sync
+//!   may persist its own create (`SimFs::set_reorder_dir_ops`);
+//! - `stale` (G4): a dropped region inside a file's new size reads as a
+//!   deleted file's bytes or random bytes, not zeros
+//!   (`SimFs::set_stale_reads`);
+//! - `evict` (G7): a process crash image evicts what a failed sync lost
+//!   (`SimFs::set_evict`); a harness that reopens in the same boot after a
+//!   failed sync calls [`evict_same_boot`] first, and drops its "every
+//!   acknowledged write survives a process crash" floor for a session in
+//!   which a sync failed ([`process_floor_holds`]);
+//! - `torn-sector` (G14): a torn sector may keep a prefix of itself, and a
+//!   torn write may instead keep or drop whole 4 KiB pages
+//!   (`SimFs::set_torn_sectors` and `SimFs::set_page_tears`).
+//!
 //! The draws a knob needs come from the harness's own `SimRng` only when
 //! the knob is on, so a seed replays the same way with the same knobs.
 
@@ -65,6 +85,14 @@ pub struct Knobs {
     pub rot: bool,
     /// Slice 032: fill the disk on some seeds (not part of `all`).
     pub full: bool,
+    /// Slice 031 (G3): reordered directory operations.
+    pub reorder: bool,
+    /// Slice 031 (G4): stale bytes in dropped regions.
+    pub stale: bool,
+    /// Slice 031 (G7): eviction of what a failed sync lost.
+    pub evict: bool,
+    /// Slice 031 (G14): torn sectors and atomic pages.
+    pub torn_sector: bool,
 }
 
 impl Knobs {
@@ -83,6 +111,10 @@ impl Knobs {
                         faults: true,
                         rot: true,
                         full: k.full,
+                        reorder: true,
+                        stale: true,
+                        evict: true,
+                        torn_sector: true,
                     }
                 }
                 "tears" => k.tears = true,
@@ -90,10 +122,14 @@ impl Knobs {
                 "faults" => k.faults = true,
                 "rot" => k.rot = true,
                 "full" => k.full = true,
+                "reorder" => k.reorder = true,
+                "stale" => k.stale = true,
+                "evict" => k.evict = true,
+                "torn-sector" => k.torn_sector = true,
                 "none" => {}
                 other => panic!(
-                    "GLUON_AUDIT_KNOBS: unknown knob {other:?} \
-                     (all, tears, open-cut, faults, rot, full, none)"
+                    "GLUON_AUDIT_KNOBS: unknown knob {other:?} (all, tears, open-cut, faults, \
+                     rot, full, reorder, stale, evict, torn-sector, none)"
                 ),
             }
         }
@@ -101,7 +137,15 @@ impl Knobs {
     }
 
     pub fn any(&self) -> bool {
-        self.tears || self.open_cut || self.faults || self.rot || self.full
+        self.tears
+            || self.open_cut
+            || self.faults
+            || self.rot
+            || self.full
+            || self.reorder
+            || self.stale
+            || self.evict
+            || self.torn_sector
     }
 
     /// A new `SimFs` with the model knobs this run asks for.
@@ -118,7 +162,63 @@ impl Knobs {
             fs.set_partial_process_writes(true);
             fs.set_count_create_dir(true);
         }
+        // Slice 031.
+        if self.reorder {
+            fs.set_reorder_dir_ops(true);
+        }
+        if self.stale {
+            fs.set_stale_reads(true);
+        }
+        if self.evict {
+            fs.set_evict(true);
+        }
+        if self.torn_sector {
+            fs.set_torn_sectors(true);
+            fs.set_page_tears(true);
+        }
     }
+
+    /// Slice 031: the knob names this run has on, for a suite's log.
+    pub fn names(&self) -> String {
+        let all = [
+            (self.tears, "tears"),
+            (self.open_cut, "open-cut"),
+            (self.faults, "faults"),
+            (self.rot, "rot"),
+            (self.full, "full"),
+            (self.reorder, "reorder"),
+            (self.stale, "stale"),
+            (self.evict, "evict"),
+            (self.torn_sector, "torn-sector"),
+        ];
+        let on: Vec<&str> = all.iter().filter(|(b, _)| *b).map(|(_, n)| *n).collect();
+        if on.is_empty() {
+            "none".to_owned()
+        } else {
+            on.join(",")
+        }
+    }
+}
+
+/// Slice 031 (G7, `evict` knob): before a same-boot reopen after a failed
+/// sync, evicts from `fs` what the failed sync lost, as Linux may once
+/// writeback failed (`SimFs::evict_lost`), with draws from `rng`. Does
+/// nothing (and draws nothing) with the knob off.
+pub fn evict_same_boot(knobs: &Knobs, fs: &SimFs, rng: &mut SimRng) {
+    if knobs.evict {
+        fs.evict_lost(rng);
+    }
+}
+
+/// Slice 031 (G7, `evict` knob): whether a harness's "every acknowledged
+/// write survives a process crash" floor still holds after a session in
+/// which a sync failed (`sync_failed_in_session`). With eviction on it does
+/// not: the failed sync lost the acknowledged unsynced writes before it,
+/// and a process image (or a same-boot reopen) may have evicted them, as
+/// Linux may (the `SimFs` "Known limits" this knob closes). Writes
+/// acknowledged by a successful sync are still owed.
+pub fn process_floor_holds(knobs: &Knobs, sync_failed_in_session: bool) -> bool {
+    !(knobs.evict && sync_failed_in_session)
 }
 
 /// How many mutating ops an open of `fs` takes, measured on a fork (G1):
@@ -129,6 +229,49 @@ pub fn open_ops(fs: &SimFs, open: impl FnOnce(&SimFs) -> bool) -> u64 {
     let before = probe.mutating_ops();
     let _ok = open(&probe);
     probe.mutating_ops() - before
+}
+
+/// A crash of `fs` drawn from `rng`: a power loss, a process crash, or a
+/// process crash and then a power loss of its image.
+pub fn crash_any(fs: &SimFs, rng: &mut SimRng) -> SimFs {
+    match rng.below(3) {
+        0 => fs.crash(CrashKind::PowerLoss, rng),
+        1 => fs.crash(CrashKind::Process, rng),
+        _ => fs
+            .crash(CrashKind::Process, rng)
+            .crash(CrashKind::PowerLoss, rng),
+    }
+}
+
+/// Slice 031 (`open-cut` in the suites slice 030 left unwired): before a
+/// harness opens a store on `*img`, cuts opens of it. With the knob on, up
+/// to 3 times (chance 1/3 each) an open (`open`) is cut at a point drawn
+/// from the whole open (measured on a fork, G1); if the cut reached it,
+/// `*img` becomes a crash image ([`crash_any`]) and the next try runs on
+/// that. An open the cut did not reach is closed, its cut disarmed, and
+/// the cutting stops. Returns how many cut opens crashed; the harness then
+/// opens `*img` its usual way. Draws nothing with the knob off.
+pub fn cut_opens<T>(
+    knobs: &Knobs,
+    img: &mut SimFs,
+    rng: &mut SimRng,
+    mut open: impl FnMut(&SimFs) -> gluon_storage::Result<T>,
+) -> u32 {
+    let mut cuts = 0;
+    while knobs.open_cut && cuts < 3 && rng.chance(1, 3) {
+        let total = open_ops(img, |f| open(f).is_ok());
+        img.cut_power_after(rng.below(total + 1));
+        let r = open(img);
+        let reached = img.is_powered_off();
+        drop(r);
+        if !reached {
+            img.cut_power_after(u64::MAX);
+            break;
+        }
+        *img = crash_any(img, rng);
+        cuts += 1;
+    }
+    cuts
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +519,36 @@ pub fn reserve_tolerance(
         return Some(ReserveTolerance::Missing);
     }
     None
+}
+
+/// Slice 031 (the 032 harness low): whether an open that returned `Ok`
+/// over the fired fault `plan` did so only through the `CURRENT` read-back
+/// (`src/db/open_fs.rs`): a rename onto `dir/CURRENT` failed for lack of
+/// space (real capacity: `rename_rejections`, what
+/// [`current_rename_rejections`] grew by during the open, is above 0), the
+/// read-back of `CURRENT` that follows consumed the armed `Read` fault on
+/// `CURRENT`, and the open then released `RESERVE` and reran. Exactly that
+/// case, and nothing wider.
+pub fn read_back_tolerance(
+    plan: &FaultPlan,
+    fired_on: Option<&Path>,
+    dir: &Path,
+    report: &RecoveryReport,
+    rename_rejections: u64,
+) -> bool {
+    plan.op == SimOp::Read
+        && fired_on == Some(dir.join(CURRENT).as_path())
+        && rename_rejections > 0
+        && report.reserve_released
+}
+
+/// The store's `CURRENT` file name.
+pub const CURRENT: &str = "CURRENT";
+
+/// Renames onto `dir/CURRENT` that the capacity of `fs` failed (see
+/// [`read_back_tolerance`]).
+pub fn current_rename_rejections(fs: &SimFs, dir: &Path) -> u64 {
+    fs.full_rejections_on(SimOp::Rename, &dir.join(CURRENT))
 }
 
 /// The image a power loss leaves of `fs`: what the harness must reopen

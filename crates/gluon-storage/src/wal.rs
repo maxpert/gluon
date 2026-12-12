@@ -469,7 +469,45 @@ fn last_seq(seq: Seq, count: u32) -> Option<Seq> {
 /// The record checksum over its first 16 bytes and its body, which are not
 /// contiguous in the record.
 fn record_checksum(header: &[u8], body: &[u8]) -> u64 {
+    #[cfg(test)]
+    scan_meter::add((header.len() + body.len()) as u64);
     xxh3_parts(&[header, body], SEED_WAL)
+}
+
+/// Slice 031 (red test 5), test builds only: the bytes [`record_checksum`]
+/// has hashed on this thread, and a cap past which it panics, so that a
+/// test can bound a scan's cost without waiting for a quadratic one to
+/// finish.
+#[cfg(test)]
+pub(crate) mod scan_meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<u64> = const { Cell::new(0) };
+        static CAP: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+
+    /// Counts `n` bytes hashed; panics once the count passes the cap.
+    pub(crate) fn add(n: u64) {
+        let b = BYTES.with(|c| {
+            let b = c.get().saturating_add(n);
+            c.set(b);
+            b
+        });
+        let cap = CAP.with(Cell::get);
+        assert!(b <= cap, "checksummed {b} B, past the cap of {cap} B");
+    }
+
+    /// Zeroes the count and sets the cap.
+    pub(crate) fn reset(cap: u64) {
+        BYTES.with(|c| c.set(0));
+        CAP.with(|c| c.set(cap));
+    }
+
+    /// The bytes counted since the last [`reset`].
+    pub(crate) fn bytes() -> u64 {
+        BYTES.with(Cell::get)
+    }
 }
 
 fn next_link(checksum: u64, prev_link: u64) -> u64 {
@@ -1610,5 +1648,72 @@ mod tests {
             Err(Error::Corruption(msg)) => assert!(msg.contains("header changed"), "{msg}"),
             other => panic!("a changed header was not corruption: {other:?}"),
         }
+    }
+
+    /// Slice 031, red test 5: a segment crafted so that a record header
+    /// with a valid version, kind and flags and a rising seq starts every
+    /// 16 bytes after a bad first record, each claiming a body that runs to
+    /// the end of the segment, `len` bytes in all.
+    fn crafted_segment(len: usize) -> (Vec<u8>, ReadEnd) {
+        let first_seq = 1;
+        let (header, checksum) = encode_header(1, 0, 0, first_seq);
+        let mut seg = vec![0u8; len];
+        seg[..HEADER_LEN].copy_from_slice(&header);
+        let mut p = HEADER_LEN;
+        let mut seq = first_seq;
+        while p + RECORD_HEADER_LEN + LINK_LEN <= len {
+            let body = u32::try_from(len - p - RECORD_HEADER_LEN - LINK_LEN).unwrap();
+            seg[p..p + 4].copy_from_slice(&body.to_le_bytes());
+            seg[p + 4] = RECORD_VERSION;
+            seg[p + 5] = KIND_BATCH;
+            seg[p + 6..p + 8].copy_from_slice(&[0, 0]);
+            seg[p + 8..p + 16].copy_from_slice(&seq.to_le_bytes());
+            seq += 1;
+            p += 16;
+        }
+        let end = ReadEnd {
+            at: HEADER_LEN,
+            next_seq: first_seq,
+            link: checksum,
+            why: Some("record checksum mismatch"),
+        };
+        (seg, end)
+    }
+
+    /// Slice 031, red test 5: `damaged_not_torn` is linear in the segment's
+    /// length. Over a crafted segment at the size a segment reaches at the
+    /// default options (`wal_segment_bytes`, 64 MiB), the bytes it
+    /// checksums are at most twice the segment's length (the meter panics
+    /// as soon as they pass that). No record in it verifies, so it is not
+    /// damage.
+    #[test]
+    fn damaged_not_torn_checksums_at_most_twice_the_segment() {
+        let len = usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap();
+        let (seg, end) = crafted_segment(len);
+        let bound = 2 * len as u64;
+        scan_meter::reset(bound);
+        let damaged = damaged_not_torn(&seg, &end);
+        let hashed = scan_meter::bytes();
+        scan_meter::reset(u64::MAX);
+        assert!(
+            hashed <= bound,
+            "checksummed {hashed} B of a {len} B segment"
+        );
+        assert!(!damaged, "no record of the crafted segment verifies");
+    }
+
+    /// The meter itself: it counts what `record_checksum` hashes, and one
+    /// candidate of the crafted segment costs about the whole segment.
+    #[test]
+    fn scan_meter_counts_checksummed_bytes() {
+        scan_meter::reset(u64::MAX);
+        let _ = record_checksum(&[0u8; RECORD_CHECKED], &[1u8; 100]);
+        assert_eq!(scan_meter::bytes(), (RECORD_CHECKED + 100) as u64);
+        let (seg, _) = crafted_segment(1 << 16);
+        scan_meter::reset(u64::MAX);
+        assert!(valid_record_at(&seg, HEADER_LEN + 16, 1).is_none());
+        let one = scan_meter::bytes();
+        assert!(one > (1 << 16) - 200, "{one}");
+        scan_meter::reset(u64::MAX);
     }
 }
