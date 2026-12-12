@@ -1488,6 +1488,24 @@ pub mod testing {
         )
     }
 
+    /// As [`open_with_cache`], using `kernels` for every search (lab spike
+    /// P4: the cached `GB1` get at a forced SIMD level).
+    pub fn open_with_cache_and_kernels(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        number: u64,
+        capacity: u64,
+        kernels: &'static gluon_simd::Kernels,
+    ) -> Result<Arc<Table>> {
+        Table::open_inner(
+            fs,
+            path,
+            number,
+            kernels,
+            Some(Arc::new(BlockCache::new(capacity))),
+        )
+    }
+
     /// An iterator that probes the table's cache and fills it only if
     /// `fill`: flush and compaction iterate with `fill = false`.
     pub fn iter_with(table: &Arc<Table>, fill: bool) -> TableIter {
