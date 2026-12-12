@@ -47,7 +47,10 @@ use std::collections::BTreeMap;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use gluon_storage::Options;
+use gluon_storage::db::RecoveryReport;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 
 // ---------------------------------------------------------------------------
@@ -214,11 +217,14 @@ impl FaultPlan {
     }
 
     /// Arms the plan on `fs` (short writes on, seeded from `seed`). The
-    /// first `skip` matching ops pass.
-    pub fn arm(&self, fs: &SimFs, seed: u64) {
+    /// first `skip` matching ops pass. The returned record holds the path
+    /// the fault fired on, once it has.
+    pub fn arm(&self, fs: &SimFs, seed: u64) -> FaultRecord {
         fs.set_short_writes(Some(seed));
         let target = self.target;
-        let skip = std::sync::Mutex::new(self.skip);
+        let skip = Mutex::new(self.skip);
+        let record = FaultRecord::default();
+        let fired_on = Arc::clone(&record.0);
         fs.fail_next(
             self.op,
             move |p| {
@@ -227,6 +233,12 @@ impl FaultPlan {
                 }
                 let mut left = skip.lock().unwrap_or_else(|e| e.into_inner());
                 if *left == 0 {
+                    // `SimFs` fires an armed fault exactly when its
+                    // predicate accepts a path of a matching op, and never
+                    // asks again once its count (1) is spent: this is the
+                    // path it fires on.
+                    let mut f = fired_on.lock().unwrap_or_else(|e| e.into_inner());
+                    *f = Some(p.to_path_buf());
                     return true;
                 }
                 *left -= 1;
@@ -235,7 +247,57 @@ impl FaultPlan {
             self.kind,
             1,
         );
+        record
     }
+}
+
+/// Slice 032: the path an armed [`FaultPlan`] fired on (`None` until it
+/// fires). Recorded by the harness's own predicate, not inferred from the
+/// plan's [`Target`] class.
+#[derive(Debug, Clone, Default)]
+pub struct FaultRecord(Arc<Mutex<Option<PathBuf>>>);
+
+impl FaultRecord {
+    pub fn fired_on(&self) -> Option<PathBuf> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Slice 032 (maintainer ruling 4'): why an open may return `Ok` over a
+/// fault that fired in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveTolerance {
+    /// (a) The open ran out of space, released `RESERVE` and reran.
+    Released,
+    /// (b) The fault was out of space on `RESERVE` itself, in the open's
+    /// last step (creating it), which succeeds without it.
+    Missing,
+}
+
+/// Slice 032 (maintainer ruling 4'): whether an open of the store at
+/// `dir` that returned `Ok` with `report` may have done so over the fired
+/// fault `plan` (`fired_on`: the path it fired on). `None`: the fault was
+/// swallowed. Both cases need `StorageFull` on `Append`, `Flush` or
+/// `Create`; (a) needs `reserve_released`, (b) the fault on `dir/RESERVE`
+/// and `reserve_missing` without `reserve_released`.
+pub fn reserve_tolerance(
+    plan: &FaultPlan,
+    fired_on: Option<&Path>,
+    dir: &Path,
+    report: &RecoveryReport,
+) -> Option<ReserveTolerance> {
+    if plan.kind != io::ErrorKind::StorageFull
+        || !matches!(plan.op, SimOp::Append | SimOp::Flush | SimOp::Create)
+    {
+        return None;
+    }
+    if report.reserve_released {
+        return Some(ReserveTolerance::Released);
+    }
+    if report.reserve_missing && fired_on == Some(dir.join(RESERVE).as_path()) {
+        return Some(ReserveTolerance::Missing);
+    }
+    None
 }
 
 /// The image a power loss leaves of `fs`: what the harness must reopen
@@ -332,6 +394,45 @@ pub fn free_disk(fs: &SimFs) {
                 .unwrap_or_else(|e| panic!("removing the filler: {e}"));
         }
     });
+}
+
+/// The store's reserve file, `dir/RESERVE` (slice 032).
+pub const RESERVE: &str = "RESERVE";
+
+/// The size of `RESERVE` an open with `o` keeps (slice 032, the
+/// `Options::reserve_bytes` docs): `reserve_bytes`, or by default
+/// `2 × wal_segment_bytes + 2 × memtable_bytes`.
+pub fn reserve_size(o: &Options) -> u64 {
+    o.reserve_bytes.unwrap_or_else(|| {
+        let mem = u64::try_from(o.memtable_bytes).unwrap_or(u64::MAX);
+        o.wal_segment_bytes
+            .saturating_mul(2)
+            .saturating_add(mem.saturating_mul(2))
+    })
+}
+
+/// The length of `dir/RESERVE` on `fs`, or `None` if there is none.
+pub fn reserve_len(fs: &SimFs, dir: &Path) -> Option<u64> {
+    fs.read_all(&dir.join(RESERVE)).ok().map(|b| b.len() as u64)
+}
+
+/// `Err` unless `dir/RESERVE` is absent or shorter than `size` (ruling 4'
+/// (b): after an open that could not create it).
+pub fn reserve_absent_or_partial(fs: &SimFs, dir: &Path, size: u64) -> Result<(), String> {
+    match reserve_len(fs, dir) {
+        Some(len) if len >= size => Err(format!(
+            "RESERVE is {len} bytes after an open that reported it missing (full size {size})"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `Err` unless `dir/RESERVE` is exactly `size` bytes.
+pub fn reserve_full_size(fs: &SimFs, dir: &Path, size: u64) -> Result<(), String> {
+    match reserve_len(fs, dir) {
+        Some(len) if len == size => Ok(()),
+        got => Err(format!("RESERVE is {got:?} bytes, want {size}")),
+    }
 }
 
 /// Whether `fs` has a full disk set up: a capacity and a filler.

@@ -1308,8 +1308,10 @@ fn cut_first_open_reopens_as_a_new_store() {
                     "{ctx}: CURRENT.tmp left: {top:?}"
                 );
                 assert!(
-                    top.iter()
-                        .all(|f| f == "CURRENT" || f == "wal" || f.starts_with("MANIFEST-")),
+                    top.iter().all(|f| f == "CURRENT"
+                        || f == "RESERVE"
+                        || f == "wal"
+                        || f.starts_with("MANIFEST-")),
                     "{ctx}: unexpected files after reopen: {top:?}"
                 );
                 let segs = names(&img, &wal);

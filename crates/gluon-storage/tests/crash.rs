@@ -109,7 +109,8 @@ use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 mod audit_util;
 
 use audit_util::{
-    FaultPlan, Knobs, disk_filled, fill_disk, free_disk, is_no_space, open_ops, wal_records,
+    FaultPlan, Knobs, ReserveTolerance, disk_filled, fill_disk, free_disk, is_no_space, open_ops,
+    reserve_absent_or_partial, reserve_full_size, reserve_size, reserve_tolerance, wal_records,
 };
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -354,6 +355,16 @@ struct Counters {
     fault_in_run: u64,
     /// ... an open fault fired and the open failed.
     fault_in_open: u64,
+    /// ... an open fault (`StorageFull` on an append, a hand-over or a
+    /// create) fired and the open succeeded by releasing `RESERVE` and
+    /// rerunning (slice 032, maintainer ruling 4' (a)).
+    fault_in_open_reserve_released: u64,
+    /// ... an open fault (the same kinds) fired on `RESERVE` itself and the
+    /// open succeeded without it (ruling 4' (b)).
+    fault_in_open_reserve_missing: u64,
+    /// ... and a later open with free space and no fault recreated it at
+    /// full size.
+    reserve_recreated: u64,
     /// ... a rot was applied; and of those, the reopen or a read refused it.
     rot: u64,
     rot_refused: u64,
@@ -384,6 +395,9 @@ impl Counters {
         self.process_crash_unsynced_acks += o.process_crash_unsynced_acks;
         self.fault_in_run += o.fault_in_run;
         self.fault_in_open += o.fault_in_open;
+        self.fault_in_open_reserve_released += o.fault_in_open_reserve_released;
+        self.fault_in_open_reserve_missing += o.fault_in_open_reserve_missing;
+        self.reserve_recreated += o.reserve_recreated;
         self.rot += o.rot;
         self.rot_refused += o.rot_refused;
         self.full_fill += o.full_fill;
@@ -510,6 +524,10 @@ struct Run {
     rot_ended: bool,
     /// Slice 032: `fs.full_rejections()` when the store last opened.
     full_base: u64,
+    /// Slice 032 (ruling 4' (b)): an open succeeded without `RESERVE`
+    /// after a fault on it; the next open with free space and no fault
+    /// must recreate it at full size.
+    reserve_due: bool,
 }
 
 impl Run {
@@ -542,6 +560,7 @@ impl Run {
             rot: None,
             rot_ended: false,
             full_base: 0,
+            reserve_due: false,
         }
     }
 
@@ -1111,13 +1130,13 @@ impl Run {
             if faulted {
                 let p = FaultPlan::random(&mut self.rng);
                 self.note(format!("open fault armed: {p:?}"));
-                p.arm(&img, self.seed ^ u64::from(self.cycle));
-                plan = Some(p);
+                let record = p.arm(&img, self.seed ^ u64::from(self.cycle));
+                plan = Some((p, record));
             }
             let r = open_on(&img, self.opts());
             let fired = faulted && img.faults_fired() > base;
             // Slice 030 (ruling): after a failed sync, only a power loss.
-            let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
+            let sync_fired = fired && plan.as_ref().is_some_and(|(p, _)| p.fails_sync());
             img.clear_faults();
             if img.is_powered_off() {
                 // Whatever open returned, it ran into the cut.
@@ -1141,11 +1160,56 @@ impl Run {
                     if aimed {
                         img.cut_power_after(u64::MAX);
                     }
-                    assert!(
-                        !fired,
-                        "{}: open succeeded over an injected fault (swallowed)",
-                        self.ctx()
-                    );
+                    // Slice 032 (maintainer ruling 4'): an open may
+                    // succeed over a fired fault only (a) by releasing
+                    // `RESERVE` and rerunning, or (b) without `RESERVE`,
+                    // when the fault was out of space on `RESERVE` itself.
+                    let report = db.recovery_report();
+                    let dir = Path::new(DIR);
+                    let tolerance = match &plan {
+                        Some((p, record)) if fired => {
+                            let on = record.fired_on();
+                            let t = reserve_tolerance(p, on.as_deref(), dir, &report);
+                            assert!(
+                                t.is_some(),
+                                "{}: open succeeded over an injected fault (swallowed; fired on \
+                                 {on:?}, reserve_released {}, reserve_missing {})",
+                                self.ctx(),
+                                report.reserve_released,
+                                report.reserve_missing
+                            );
+                            t
+                        }
+                        _ => None,
+                    };
+                    let size = reserve_size(&self.opts());
+                    match tolerance {
+                        Some(ReserveTolerance::Released) => {
+                            self.note("open ran out of space, released RESERVE and reran");
+                            self.c.fault_in_open_reserve_released += 1;
+                        }
+                        Some(ReserveTolerance::Missing) => {
+                            self.note("open could not create RESERVE");
+                            self.c.fault_in_open_reserve_missing += 1;
+                            reserve_absent_or_partial(&img, dir, size)
+                                .unwrap_or_else(|e| panic!("{}: {e}", self.ctx()));
+                            self.reserve_due = true;
+                        }
+                        None if self.reserve_due && !fired && !disk_filled(&img) => {
+                            // The next open with free space and no fault.
+                            assert!(
+                                !report.reserve_missing,
+                                "{}: an open with free space reported RESERVE missing",
+                                self.ctx()
+                            );
+                            reserve_full_size(&img, dir, size).unwrap_or_else(|e| {
+                                panic!("{}: the open after RESERVE went missing: {e}", self.ctx())
+                            });
+                            self.c.reserve_recreated += 1;
+                            self.reserve_due = false;
+                        }
+                        None => {}
+                    }
                     break db;
                 }
                 Err(e) if fired => {

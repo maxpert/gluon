@@ -52,10 +52,13 @@
 mod audit_util;
 mod table_cache_util;
 
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use audit_util::{
-    FaultPlan, Knobs, disk_filled, fill_disk, free_disk, is_no_space, open_ops, power_loss,
+    FaultPlan, Knobs, ReserveTolerance, disk_filled, fill_disk, free_disk, is_no_space, open_ops,
+    power_loss, reserve_absent_or_partial, reserve_full_size, reserve_size, reserve_tolerance,
     wal_records,
 };
 use gluon_storage::db::Background;
@@ -112,15 +115,28 @@ fn crash(fs: &SimFs, rng: &mut SimRng) -> SimFs {
     }
 }
 
+/// Slice 032 (not asserted), see [`open_store`]: opens that succeeded over
+/// an injected `StorageFull` by releasing `RESERVE` and rerunning (ruling
+/// 4' (a)); opens that succeeded without `RESERVE` after such a fault on
+/// it (4' (b)); and later opens that recreated it at full size.
+static RESERVE_RELEASED: AtomicU64 = AtomicU64::new(0);
+static RESERVE_MISSING: AtomicU64 = AtomicU64::new(0);
+static RESERVE_RECREATED: AtomicU64 = AtomicU64::new(0);
+
 /// Slice 030: opens the store on `sim`, with an aimed cut (`open-cut`) or
 /// a fault (`faults`) in the open, crashing or retrying as needed. `None`
 /// if the open refused a rot with `Corruption`.
+///
+/// Slice 032: `reserve_due` is set when an open succeeded without
+/// `RESERVE` after a fault on it (ruling 4' (b)); the next open with free
+/// space and no fault must recreate it at full size, and clears it.
 fn open_store(
     knobs: &Knobs,
     sim: &mut SimFs,
     rng: &mut SimRng,
     o: &Options,
     rotted: bool,
+    reserve_due: &mut bool,
     ctx: &str,
 ) -> Option<Db> {
     for tries in 0..64 {
@@ -135,8 +151,8 @@ fn open_store(
         let base = sim.faults_fired();
         let plan = if faulted {
             let plan = FaultPlan::random(rng);
-            plan.arm(sim, rng.next_u64());
-            Some(plan)
+            let record = plan.arm(sim, rng.next_u64());
+            Some((plan, record))
         } else {
             None
         };
@@ -144,7 +160,7 @@ fn open_store(
         let r = open(fs.arc(), o.clone());
         let fired = sim.faults_fired() > base;
         // A failed sync: no retry before a power loss (module docs).
-        let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
+        let sync_fired = fired && plan.as_ref().is_some_and(|(p, _)| p.fails_sync());
         sim.clear_faults();
         if sim.is_powered_off() {
             drop(r);
@@ -160,7 +176,52 @@ fn open_store(
         }
         match r {
             Ok(db) => {
-                assert!(!fired, "{ctx}: open succeeded over an injected fault");
+                // Slice 032 (maintainer ruling 4'): an open may succeed
+                // over a fired fault only (a) by releasing `RESERVE` and
+                // rerunning, or (b) without `RESERVE`, when the fault was
+                // out of space on `RESERVE` itself.
+                let report = db.recovery_report();
+                let dir = Path::new(DIR);
+                let tolerance = match &plan {
+                    Some((p, record)) if fired => {
+                        let on = record.fired_on();
+                        let t = reserve_tolerance(p, on.as_deref(), dir, &report);
+                        assert!(
+                            t.is_some(),
+                            "{ctx}: open succeeded over an injected fault (fired on {on:?}, \
+                             reserve_released {}, reserve_missing {})",
+                            report.reserve_released,
+                            report.reserve_missing
+                        );
+                        t
+                    }
+                    _ => None,
+                };
+                let size = reserve_size(o);
+                match tolerance {
+                    Some(ReserveTolerance::Released) => {
+                        RESERVE_RELEASED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(ReserveTolerance::Missing) => {
+                        RESERVE_MISSING.fetch_add(1, Ordering::Relaxed);
+                        reserve_absent_or_partial(sim, dir, size)
+                            .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                        *reserve_due = true;
+                    }
+                    None if *reserve_due && !fired && !disk_filled(sim) => {
+                        // The next open with free space and no fault.
+                        assert!(
+                            !report.reserve_missing,
+                            "{ctx}: an open with free space reported RESERVE missing"
+                        );
+                        reserve_full_size(sim, dir, size).unwrap_or_else(|e| {
+                            panic!("{ctx}: the open after RESERVE went missing: {e}")
+                        });
+                        RESERVE_RECREATED.fetch_add(1, Ordering::Relaxed);
+                        *reserve_due = false;
+                    }
+                    None => {}
+                }
                 return Some(db);
             }
             Err(_) if fired => {
@@ -250,6 +311,7 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
     let mut maybe: Option<Model> = None;
     let mut evicted = 0u64;
     let mut peak_tables = 0usize;
+    let mut reserve_due = false;
     for cycle in 0..CYCLES {
         let ctx = match &rot {
             None => format!("{mode:?}, cache {cache}, cycle {cycle}"),
@@ -261,6 +323,7 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
             &mut rng,
             &options(mode, cache),
             rot.is_some(),
+            &mut reserve_due,
             &ctx,
         ) else {
             return (evicted, peak_tables);
@@ -464,7 +527,15 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
 
     // A last recovery.
     let o = options(mode, cache);
-    let Some(db) = open_store(&knobs, &mut sim, &mut rng, &o, rot.is_some(), "final open") else {
+    let Some(db) = open_store(
+        &knobs,
+        &mut sim,
+        &mut rng,
+        &o,
+        rot.is_some(),
+        &mut reserve_due,
+        "final open",
+    ) else {
         return (evicted, peak_tables);
     };
     if rot.is_some() {
@@ -504,6 +575,15 @@ fn crash_cycles_with_max_open_files_4() {
         },
     );
     let runs = runs.into_inner().unwrap();
+    eprintln!(
+        "crash_cycles_with_max_open_files_4: {} seeds; opens over an injected StorageFull: \
+         {} released RESERVE and reran (a), {} could not create RESERVE (b); \
+         {} later opens recreated it",
+        runs.len(),
+        RESERVE_RELEASED.load(Ordering::Relaxed),
+        RESERVE_MISSING.load(Ordering::Relaxed),
+        RESERVE_RECREATED.load(Ordering::Relaxed)
+    );
     let total: u64 = runs.iter().map(|r| r.0).sum();
     let over = runs.iter().filter(|r| r.1 > MAX_OPEN).count();
     // A single replayed seed may legitimately stay within the bound.

@@ -142,7 +142,7 @@ fn compaction_enospc_loop() {
         Some(4),
         "fixture: 4 L0 tables"
     );
-    fill_disk(&fs, 4 << 20, 1 << 10);
+    fill_disk(&fs, 4 << 20, 0);
     let r = db.compact();
     assert!(
         fs.full_rejections() > 0,
