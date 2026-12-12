@@ -1216,6 +1216,12 @@ impl Db {
             Arc::clone(&ledger),
             table_cache::max_open_files(opts.max_open_files),
         );
+        tables.set_pin_reserve(table_cache::pin_reserve(
+            opts.memtable_bytes,
+            opts.max_imms,
+            opts.l0_stop_trigger,
+            opts.table_bytes,
+        ));
         let mut version = Version::default();
         for (l, metas) in state.levels.iter().enumerate() {
             if l >= MAX_LEVELS && !metas.is_empty() {

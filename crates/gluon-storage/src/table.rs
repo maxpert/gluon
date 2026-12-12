@@ -1003,6 +1003,14 @@ impl Table {
         }
     }
 
+    /// Counts the table's metadata charge as pending eviction (slice 029
+    /// review fix 1): it was evicted from its slot while held.
+    pub(crate) fn mark_pending(&self) {
+        if let Some(c) = &self.charge {
+            c.mark_pending();
+        }
+    }
+
     /// Clears the reference bit; returns whether it was set.
     pub(crate) fn take_used(&self) -> bool {
         self.used.swap(false, AtomicOrdering::Relaxed)

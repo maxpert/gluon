@@ -33,24 +33,36 @@
 //!   through [`MetaCharge::set`], which first evicts the least recently
 //!   used unpinned table until the growth fits the share, under the cache
 //!   lock, so `metadata.live` never passes the limit while something could
-//!   be evicted. Some tables are never evicted: pinned ones (below), and
-//!   tables a read or compaction holds by `Arc`. If those alone pass the
+//!   be evicted. Pinned tables (below) are never evicted. A table a read
+//!   or compaction holds by `Arc` is evicted only when no idle one is
+//!   left: it leaves its slot, and its bytes stay live (and `over` set)
+//!   until its last holder drops it, which frees them with no further
+//!   eviction (review fix 1). If pinned and held tables alone pass the
 //!   share, `memory_usage().over` says so and nothing fails.
 //!
 //! # Pinned tables
 //!
 //! A table is pinned when it loads if it is in L0 (its metadata is loaded
 //! at flush or open and kept until a compaction removes it), or if the
-//! metadata share's live bytes, the new table's included, are at most a
-//! quarter of the limit (`PIN_FRACTION`). A pinned table stays loaded
-//! until its handle drops (a compaction removed it) and is read through a
-//! `OnceLock` with no reference count and no reference bit. Pinned bytes
-//! are part of `live` at every pin, so non-L0 pinned tables never hold
-//! more than a quarter of the share: the rest stays for L0, builders and
-//! evictable tables. A store whose metadata fits a quarter of the share
-//! pins every table; a larger one pins what loaded first and pages the
-//! rest. (Slice 029 fix round: the per-table `ArcSwap` guard cost about 85
-//! instructions per get on the cached path.)
+//! metadata share's live bytes, the new table's included, are at most
+//! either
+//! - a quarter of the limit (`PIN_FRACTION`), or
+//! - the limit less a reserve: the metadata that L0, flushes and an L0
+//!   compaction may still load, estimated as the new table's metadata per
+//!   file byte times [`pin_reserve`] file bytes (review fix 2).
+//!
+//! A pinned table stays loaded until its handle drops (a compaction
+//! removed it) and is read through a `OnceLock` with no reference count
+//! and no reference bit. Pinned bytes are part of `live` at every pin, so
+//! non-L0 pinned tables never take the reserve or, when the reserve is
+//! larger, more than a quarter of the share: the rest stays for L0,
+//! builders and evictable tables. A store whose metadata fits the share
+//! less the reserve pins every table; a larger one pins what loaded first
+//! and pages the rest. Pins are never undone. (Slice 029: a get through an
+//! unpinned table's `ArcSwap` guard costs about 85 instructions more, and
+//! about 2% of a cached get's time, `tests/table_cache_pin_bench.rs`. A
+//! reserve without the compaction's outputs let `live` pass the share in
+//! `table_cache_metadata`'s `Threads` run.)
 //!
 //! Eviction is CLOCK (second chance): an access sets the table's (or the
 //! file's) reference bit with a relaxed store, only if clear; the hand
@@ -137,6 +149,31 @@ use crate::table::{SharedCache, Table, table_path};
 /// docs).
 const PIN_FRACTION: u64 = 4;
 
+/// The file bytes whose metadata a store's table cache keeps out of its
+/// pins (see "Pinned tables" in the module docs): L0 at its stop trigger;
+/// an L0 compaction's inputs from the next level, as many bytes again; its
+/// outputs, held until they are installed, as many as all its inputs; the
+/// sealed memtables' flushes and one more; and two tables a compaction
+/// builds. Each L0 table is taken as a memtable's bytes. An estimate, not
+/// a bound: a store past it sets `memory_usage().over`, as with pinned
+/// tables alone.
+pub(crate) fn pin_reserve(
+    memtable_bytes: usize,
+    max_imms: usize,
+    l0_stop_trigger: usize,
+    table_bytes: u64,
+) -> u64 {
+    let m = u64::try_from(memtable_bytes).unwrap_or(u64::MAX);
+    let tables = u64::try_from(l0_stop_trigger)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(4)
+        .saturating_add(u64::try_from(max_imms).unwrap_or(u64::MAX))
+        .saturating_add(1);
+    tables
+        .saturating_mul(m)
+        .saturating_add(table_bytes.saturating_mul(2))
+}
+
 /// Counters of a store's table cache, for tests and measurement
 /// ([`Db::table_cache_stats`](crate::Db::table_cache_stats)).
 #[doc(hidden)]
@@ -154,6 +191,9 @@ pub struct TableCacheStats {
     /// Tables the cache closed to stay within a bound since the store
     /// opened.
     pub evicted: u64,
+    /// Tables pinned now, L0's included (see "Pinned tables" in the
+    /// module docs).
+    pub pinned: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +304,15 @@ pub(crate) struct TableCache {
     files: AtomicU64,
     opened: AtomicU64,
     evicted: AtomicU64,
+    /// Tables pinned now.
+    pinned_tables: AtomicU64,
+    /// File bytes whose metadata pins leave room for ([`pin_reserve`]);
+    /// `u64::MAX` until set: the quarter rule alone.
+    pin_reserve: AtomicU64,
+
+    /// Bytes of tables evicted while held, still charged until their last
+    /// holder drops them (see [`TableCache::evict_meta`]).
+    pending: AtomicU64,
     /// Table files pinned open (see "Pinned files" in the module docs);
     /// changed under the lock, or when a pinned file closes.
     pinned_files: AtomicU64,
@@ -303,10 +352,37 @@ impl TableCache {
             opened: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             pinned_files: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            pinned_tables: AtomicU64::new(0),
+            pin_reserve: AtomicU64::new(u64::MAX),
             waiters: AtomicU64::new(0),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
+    }
+
+    /// Sets the file bytes whose metadata pins leave room for
+    /// ([`pin_reserve`]).
+    pub(crate) fn set_pin_reserve(&self, file_bytes: u64) {
+        self.pin_reserve.store(file_bytes, Ordering::Relaxed);
+    }
+
+    /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
+    /// "Pinned tables" in the module docs).
+    fn pins(&self, h: &TableHandle, t: &Table) -> bool {
+        if h.l0 {
+            return true;
+        }
+        let limit = self.ledger.limits.metadata;
+        let live = self.ledger.live().2;
+        if live <= limit / PIN_FRACTION {
+            return true;
+        }
+        // The reserve's metadata, at `t`'s metadata per file byte.
+        let meta = u128::try_from(t.metadata_bytes()).unwrap_or(u128::MAX);
+        let reserve = u128::from(self.pin_reserve.load(Ordering::Relaxed)).saturating_mul(meta)
+            / u128::from(h.meta.size.max(1));
+        u128::from(live).saturating_add(reserve) <= u128::from(limit)
     }
 
     pub(crate) fn ledger(&self) -> &Arc<Ledger> {
@@ -327,6 +403,7 @@ impl TableCache {
             open: self.files.load(Ordering::Acquire),
             opened: self.opened.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
+            pinned: self.pinned_tables.load(Ordering::Relaxed),
         }
     }
 
@@ -407,12 +484,14 @@ impl TableCache {
             let t = Arc::new(t);
             h.slot.store(Some(Arc::clone(&t)));
             self.opened.fetch_add(1, Ordering::Relaxed);
-            // Pinned: L0's, and any while the metadata share is roomy
+            // Pinned: L0's, and any that leaves the metadata share roomy
             // (see "Pinned tables" in the module docs). The charge for `t`
             // is already in `live`.
-            if h.l0 || self.ledger.live().2 <= self.ledger.limits.metadata / PIN_FRACTION {
+            if self.pins(h, &t) {
                 // Set once: a handle loads once while pinned.
-                let _ = h.pin.set(Arc::clone(&t));
+                if h.pin.set(Arc::clone(&t)).is_ok() {
+                    self.pinned_tables.fetch_add(1, Ordering::Relaxed);
+                }
             } else if !h.in_ring.swap(true, Ordering::Relaxed) {
                 let Rings {
                     meta, meta_swept, ..
@@ -560,9 +639,12 @@ impl TableCache {
     }
 
     /// Drops the least recently used unpinned table's metadata (and so its
-    /// file), if there is one. Lock held. Pinned: an L0 table (never in
-    /// the ring) or one a read or compaction holds by `Arc`.
-    fn evict_meta(&self, held: &mut Held<'_>) -> bool {
+    /// file) from its slot, if there is one. Lock held. Pinned tables are
+    /// never in the ring. A table a read or compaction holds by `Arc` is
+    /// evicted only if `allow_held` (review fix 1): its slot empties, and
+    /// its bytes, still live until the last holder drops it, are counted
+    /// as pending so `make_room` does not evict more in their place.
+    fn evict_meta(&self, held: &mut Held<'_>, allow_held: bool) -> bool {
         let n = held.rings.meta.len();
         for _ in 0..2 * n + 1 {
             let Some(w) = held.rings.meta.pop_front() else {
@@ -578,9 +660,13 @@ impl TableCache {
                 continue;
             };
             // `t` and the slot: 2. A third is a holder.
-            if t.take_used() || Arc::strong_count(&t) > 2 {
+            let in_use = Arc::strong_count(&t) > 2;
+            if t.take_used() || (in_use && !allow_held) {
                 held.rings.meta.push_back(w);
                 continue;
+            }
+            if in_use {
+                t.mark_pending();
             }
             drop(t);
             h.in_ring.store(false, Ordering::Relaxed);
@@ -594,11 +680,21 @@ impl TableCache {
     }
 
     /// Evicts tables until `extra` more metadata bytes fit the share, or
-    /// nothing more can be evicted. Lock held.
+    /// nothing more can be evicted. Lock held. Idle tables go first; a held
+    /// one only when no idle one is left, and its bytes (pending) count as
+    /// freed: they are, when its last holder drops it, with no further
+    /// call here (review fix 1).
     fn make_room(&self, held: &mut Held<'_>, extra: u64) {
         let limit = self.ledger.limits.metadata;
-        while self.ledger.live().2.saturating_add(extra) > limit {
-            if !self.evict_meta(held) {
+        while self
+            .ledger
+            .live()
+            .2
+            .saturating_sub(self.pending.load(Ordering::SeqCst))
+            .saturating_add(extra)
+            > limit
+        {
+            if !self.evict_meta(held, false) && !self.evict_meta(held, true) {
                 return;
             }
         }
@@ -629,6 +725,24 @@ pub(crate) struct MetaCharge {
     charge: Charge,
     bytes: u64,
     room: Option<Arc<TableCache>>,
+    /// The bytes counted in `TableCache::pending` for this charge (see
+    /// `TableCache::evict_meta`); 0 if none.
+    pending: AtomicU64,
+}
+
+impl Drop for MetaCharge {
+    fn drop(&mut self) {
+        // The pending count goes first, then the charge (with the field's
+        // own drop): `make_room`, which reads `live` and then `pending`,
+        // may see the bytes as still live but never as freed twice, so it
+        // can evict too much for a moment, never too little.
+        let p = self.pending.load(Ordering::Relaxed);
+        if p > 0
+            && let Some(cache) = &self.room
+        {
+            cache.pending.fetch_sub(p, Ordering::SeqCst);
+        }
+    }
 }
 
 impl MetaCharge {
@@ -637,6 +751,21 @@ impl MetaCharge {
             charge: Charge::new(ledger, budget::Kind::Metadata, 0),
             bytes: 0,
             room: room.cloned(),
+            pending: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts the charge as pending: its table was evicted while held
+    /// (see `TableCache::evict_meta`). Once; lock held.
+    pub(crate) fn mark_pending(&self) {
+        if self.bytes > 0
+            && let Some(cache) = &self.room
+            && self
+                .pending
+                .compare_exchange(0, self.bytes, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            cache.pending.fetch_add(self.bytes, Ordering::SeqCst);
         }
     }
 
@@ -811,6 +940,9 @@ impl Drop for TableHandle {
     fn drop(&mut self) {
         // `TableCache::wait_unreferenced` waits for this.
         if let Some(c) = &self.cache {
+            if self.pin.get().is_some() {
+                c.pinned_tables.fetch_sub(1, Ordering::Relaxed);
+            }
             c.wake();
         }
     }
