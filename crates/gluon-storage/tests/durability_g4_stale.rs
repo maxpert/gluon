@@ -34,8 +34,9 @@
 //!
 //! Only a block allocated after the last sync can hold stale bytes
 //! (`SimFs` review L1), so each workload pads its first write (a value for
-//! the WAL, a key for the manifest) until the synced length ends on a
-//! 4 KiB boundary: the dropped record or edit then starts a new block.
+//! the WAL; for the manifest, since slice 033's 1 KiB key limit, the keys
+//! its first edits name) until the synced length ends on a 4 KiB boundary:
+//! the dropped record or edit then starts a new block.
 
 mod audit_util;
 
@@ -288,20 +289,44 @@ fn current_manifest(fs: &SimFs) -> (PathBuf, Vec<u8>) {
     (p, b)
 }
 
-/// The manifest workload's key `i` of round `round`: the first key of
-/// round 0 (the smallest of edit 1) padded by `pad`.
+/// The longest key the engine accepts (slice 033: 1 KiB, engine-wide).
+const MAX_KEY: usize = 1024;
+
+/// Round 0 of the manifest workload is flushed in groups of this many
+/// keys (slice 033 ruling, see [`mkey`]).
+const ROUND0_GROUP: usize = 4;
+
+/// The keys of round 0 that the manifest names: each flush's table is named
+/// by its smallest and largest key, the first and last of its group.
+const PADDED: [usize; 4] = [0, ROUND0_GROUP - 1, ROUND0_GROUP, 2 * ROUND0_GROUP - 1];
+
+/// The manifest workload's key `i` of round `round`. Slice 033
+/// (maintainer ruling): keys are at most 1 KiB, so the pad that used to
+/// lengthen one key by up to 4 KiB is spread over the keys the manifest
+/// names in round 0 ([`PADDED`], in that order), each filled up to
+/// [`MAX_KEY`] bytes before the next takes the rest. A manifest edit names
+/// only a table's smallest and largest keys, so round 0 is flushed in two
+/// groups ([`ROUND0_GROUP`]) to give four such keys. Padding with `p` keeps
+/// each key in place in the round's order.
 fn mkey(tag: &str, round: usize, i: usize, pad: usize) -> Vec<u8> {
     let mut k = format!("{tag}-{round}-{i:03}").into_bytes();
-    if round == 0 && i == 0 {
-        k.resize(k.len() + pad, b'p');
+    if round == 0 {
+        let room = MAX_KEY - k.len();
+        if let Some(slot) = PADDED.iter().position(|&p| p == i) {
+            let before = slot * room;
+            let extra = pad.saturating_sub(before).min(room);
+            k.resize(k.len() + extra, b'p');
+        }
     }
     k
 }
 
-/// The manifest workload: synced writes of `tag`-keyed keys, a flush (edit
-/// 1), more synced writes, a second flush (edit 2). Keys of every tag have
-/// the same length. With `fail`, the second flush's manifest sync fails.
-/// With `only_first`, it stops after edit 1.
+/// The manifest workload: synced writes of `tag`-keyed keys, flushed (edit
+/// 1; slice 033: round 0 is flushed in two groups of [`ROUND0_GROUP`]
+/// keys, so edit 1 is two edits, both synced), more synced writes, a second
+/// flush (edit 2). Keys of every tag have the same length. With `fail`, the
+/// second flush's manifest sync fails. With `only_first`, it stops after
+/// edit 1.
 fn manifest_workload(fs: &SimFs, tag: &str, fail: bool, pad: usize, only_first: bool) -> Db {
     let db = open(fs, true).expect("open");
     for round in 0..2 {
@@ -310,7 +335,11 @@ fn manifest_workload(fs: &SimFs, tag: &str, fail: bool, pad: usize, only_first: 
         }
         for i in 0..8 {
             let k = mkey(tag, round, i, pad);
+            assert!(k.len() <= MAX_KEY, "fixture: a key within the 1 KiB limit");
             write(&db, &k, &value(tag, i), true);
+            if round == 0 && i == ROUND0_GROUP - 1 {
+                db.flush().expect("fixture: flush of round 0's first group");
+            }
         }
         if round == 1 && fail {
             fs.fail_next(SimOp::Sync, is_manifest, std::io::ErrorKind::Other, 1);
@@ -330,9 +359,29 @@ fn manifest_pad() -> usize {
         drop(manifest_workload(&fs, "real", false, pad, true));
         let end = current_manifest(&fs).1.len() % 4096;
         if end == 0 {
+            assert!(
+                (0..8).all(|i| mkey("real", 0, i, pad).len() <= MAX_KEY),
+                "fixture: every key within the 1 KiB limit"
+            );
+            assert_eq!(
+                (0..8).map(|i| mkey("real", 0, i, pad).len()).sum::<usize>(),
+                (0..8).map(|i| mkey("real", 0, i, 0).len()).sum::<usize>() + pad,
+                "fixture: the keys carry the whole pad of {pad}"
+            );
             return pad;
         }
-        pad += 4096 - end;
+        // Slice 033: the padded keys hold at most `room` bytes of pad each.
+        // A key whose length passes 127 takes a longer length varint, so a
+        // step can overshoot the boundary by a few bytes; past what the
+        // keys hold, step back by the overshoot instead.
+        let room = MAX_KEY - mkey("real", 0, 0, 0).len();
+        let up = pad + 4096 - end;
+        pad = if up <= PADDED.len() * room {
+            up
+        } else {
+            pad.checked_sub(end)
+                .expect("fixture: no pad within the keys aligns the manifest")
+        };
     }
     panic!("fixture: no pad aligns the manifest");
 }
@@ -345,6 +394,18 @@ fn manifest_pad() -> usize {
 fn g4_manifest_nonce_rejects_a_frame_from_an_older_manifest() {
     // History 2: an extra nonce draw first, so its manifest's nonce differs.
     let pad = manifest_pad();
+    // Slice 033 ruling: with the pad spread over keys of at most 1 KiB, the
+    // manifest after edit 1 still ends on a 4 KiB boundary.
+    {
+        let fs = SimFs::new();
+        drop(manifest_workload(&fs, "real", false, pad, true));
+        let len = current_manifest(&fs).1.len();
+        assert_eq!(
+            len % 4096,
+            0,
+            "fixture: the manifest after edit 1 ends at {len}, not on a 4 KiB boundary"
+        );
+    }
     let fs2 = SimFs::new();
     let _ = fs2.nonce();
     let db2 = manifest_workload(&fs2, "phan", false, pad, false);

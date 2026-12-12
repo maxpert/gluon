@@ -5357,16 +5357,30 @@ mod tests {
         let live = ledger.live().2;
         let fill =
             budget::Charge::new(&ledger, budget::Kind::Metadata, metadata - live - (1 << 20));
-        let per = memtable::entry_charge(0, 0) as u64;
-        let n = (memtables + (2 << 20)) / per;
+        // Slice 033 (maintainer ruling): a batch holds at most 2^20 ops
+        // (`wal::MAX_OPS`), so the deletes are of the shortest key, at most
+        // 1 KiB, that keeps their count within it; the body stays under
+        // `max_batch_bytes`, and the write still reaches the budget check.
+        let target = memtables + (2 << 20);
+        let key_len = (0..=crate::key::MAX_KEY_LEN)
+            .find(|&l| target / memtable::entry_charge(l, 0) as u64 <= u64::from(wal::MAX_OPS))
+            .expect("fixture: a key length that keeps the ops within the limit");
+        let per = memtable::entry_charge(key_len, 0) as u64;
+        let n = target / per;
         assert!(
             n * per < memtables + metadata / 2,
             "fixture: within the old limit"
         );
+        let key = vec![0u8; key_len];
         let mut b = WriteBatch::new();
         for _ in 0..n {
-            b.delete(b"");
+            b.delete(&key);
         }
+        assert!(
+            b.encoded_len() <= Options::default().max_batch_bytes,
+            "fixture: a body of {} B within max_batch_bytes",
+            b.encoded_len()
+        );
         let wal_bytes = || -> u64 {
             let wal = dir.join(WAL_DIR);
             fs.list(&wal)

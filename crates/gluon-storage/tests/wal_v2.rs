@@ -1196,7 +1196,7 @@ fn forged_synced_ends() -> Vec<u64> {
         at + 1,
         len,
         len + 4096,
-        u64::MAX,
+        u64::from(u32::MAX),
     ]
 }
 
