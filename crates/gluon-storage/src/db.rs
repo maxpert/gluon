@@ -219,8 +219,10 @@ pub struct Options {
     pub paranoid_checks: bool,
     /// Slice 032 (stub; behaviour not implemented yet): the size of
     /// `<dir>/RESERVE`, a file of zeros that a read-write open releases
-    /// when it runs out of space. 0 disables it.
-    pub reserve_bytes: u64,
+    /// when it runs out of space. `None`, the default, is `2 ×
+    /// wal_segment_bytes + 2 × memtable_bytes`, computed at open from the
+    /// options given; `Some(0)` disables it.
+    pub reserve_bytes: Option<u64>,
     /// Slice 032 (stub; behaviour not implemented yet): open the store
     /// for reading only, writing nothing.
     pub read_only: bool,
@@ -276,7 +278,7 @@ impl Default for Options {
             memory_budget: budget::MIN_MEMORY_BUDGET,
             max_open_files: None,
             paranoid_checks: true,
-            reserve_bytes: 0,
+            reserve_bytes: None,
             read_only: false,
         }
     }

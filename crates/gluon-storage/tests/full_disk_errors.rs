@@ -106,18 +106,35 @@ fn a_flush_on_a_full_disk_fails_with_no_space() {
     );
 }
 
-/// The spec's defaults: `reserve_bytes = 2 × wal_segment_bytes + 2 ×
-/// memtable_bytes` (256 MiB at the defaults) and `read_only = false`.
+/// The defaults (maintainer ruling 1): `reserve_bytes` is `None`, which
+/// open turns into `2 × wal_segment_bytes + 2 × memtable_bytes` of the
+/// options it is given; `read_only` is false.
 #[test]
 fn option_defaults() {
     let o = Options::default();
-    assert_eq!(
-        o.reserve_bytes,
-        2 * o.wal_segment_bytes + 2 * o.memtable_bytes as u64,
-        "reserve_bytes default: 2 × wal_segment_bytes + 2 × memtable_bytes"
-    );
-    assert_eq!(o.reserve_bytes, 256 << 20, "256 MiB at the defaults");
+    assert_eq!(o.reserve_bytes, None, "reserve_bytes defaults to None");
     assert!(!o.read_only);
+}
+
+/// Ruling 1: with `reserve_bytes = None`, open creates `RESERVE` of the
+/// formula for the options it was given (two sizes, so it is computed, not
+/// fixed).
+#[test]
+fn default_reserve_is_the_formula_of_the_options_at_open() {
+    for (mem, wal) in [(64u64 << 10, 64u64 << 10), (8 << 10, 100 << 10)] {
+        let mut o = opts(0);
+        o.reserve_bytes = None;
+        o.memtable_bytes = mem as usize;
+        o.wal_segment_bytes = wal;
+        let want = 2 * wal + 2 * mem;
+        assert_eq!(reserve_of(&o), want);
+        let fs = SimFs::new();
+        let db = open(&fs, o.clone()).unwrap();
+        reserve_is_full_size(&fs, want).unwrap_or_else(|e| {
+            panic!("memtable_bytes {mem}, wal_segment_bytes {wal}: default reserve: {e}")
+        });
+        db.close().unwrap();
+    }
 }
 
 /// `NoSpace` and `ReadOnly` display as themselves, and `NoSpace` keeps its

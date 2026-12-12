@@ -10,11 +10,12 @@
 mod audit_util;
 mod full_disk_util;
 
+use std::io;
 use std::path::Path;
 
 use audit_util::open_ops;
 use full_disk_util::*;
-use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
+use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::{Db, Error, Options};
 
 /// A store with acknowledged data and a reserve, whose disk then filled
@@ -44,7 +45,7 @@ fn reopen_full_then_free(
     failed: &(Vec<u8>, Vec<u8>),
     ctx: &str,
 ) {
-    let r = o.reserve_bytes;
+    let r = reserve_of(o);
     let db = open(fs, o.clone()).unwrap_or_else(|e| {
         panic!("{ctx}: a read-write open on a full disk with a reserve must succeed, got {e:?}")
     });
@@ -223,7 +224,7 @@ fn end_image(img: &SimFs, end: &str, rng: &mut SimRng) -> SimFs {
 /// `reserve_bytes` (and agrees with the report). `full` says whether the
 /// disk is full (so the reserve may stay missing).
 fn sweep(base: &SimFs, o: &Options, m: &Model, full: bool, test: &str) {
-    let r = o.reserve_bytes;
+    let r = reserve_of(o);
     let total = open_ops(base, |f| open(f, o.clone()).is_ok());
     assert!(total > 0, "{test}: fixture: the open writes");
     for_each_seed(test, 2, |seed| {
@@ -537,4 +538,114 @@ fn canary_partial_reserve_is_caught() {
         reserve_is_full_size(&fs, 1).is_err(),
         "a non-zero RESERVE passed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ruling 2: StorageFull from the fsync itself is not "out of space"
+
+/// Ruling 2: on the open path every `sync()` follows a `flush()`, so a
+/// `StorageFull` from the sync itself (delayed allocation, NFS) comes from
+/// the fsync. It is not retried in-process and does not release the
+/// reserve: the open fails with `NoSpace`, and `RESERVE` is still there,
+/// whole. (The disk is not full here: only the fsync reports it.)
+#[test]
+fn storage_full_from_an_fsync_in_open_fails_and_keeps_the_reserve() {
+    let o = opts(R);
+    let fs = SimFs::new();
+    let db = open(&fs, o.clone()).unwrap();
+    let mut m = Model::new();
+    put_acked(&db, &mut m, "a", 50, 100);
+    db.close().unwrap();
+    let res = reserve_path();
+    fs.fail_next(
+        SimOp::Sync,
+        move |p: &Path| p.starts_with(DIR) && p != res,
+        io::ErrorKind::StorageFull,
+        1,
+    );
+    let r = open(&fs, o.clone());
+    assert_eq!(fs.faults_fired(), 1, "fixture: the open synced no file");
+    assert!(
+        matches!(&r, Err(e) if is_no_space(e)),
+        "an open whose fsync reports StorageFull must fail with NoSpace, got {:?}",
+        r.as_ref().err()
+    );
+    drop(r);
+    reserve_is_full_size(&fs, R)
+        .unwrap_or_else(|e| panic!("a StorageFull fsync must not release the reserve: {e}"));
+    // After a power loss (the ruling's restart), the store opens and keeps
+    // every acknowledged write.
+    let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(2));
+    let db = open(&img, o).unwrap_or_else(|e| panic!("open after the restart: {e:?}"));
+    check_acked(&db, &m, None).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Ruling 6: reserve_bytes = Some(0) with an existing RESERVE
+
+/// A closed store with acknowledged data and a planted `RESERVE` of `R`
+/// zeros, durable (planted by hand, so the test does not depend on the
+/// open creating it).
+fn store_with_planted_reserve() -> (SimFs, Model) {
+    let fs = SimFs::new();
+    let db = open(&fs, opts(0)).unwrap();
+    let mut m = Model::new();
+    put_acked(&db, &mut m, "a", 30, 100);
+    db.close().unwrap();
+    let mut f = fs.create(&reserve_path()).unwrap();
+    f.append(&vec![0u8; R as usize]).unwrap();
+    f.sync().unwrap();
+    drop(f);
+    fs.sync_dir(dir()).unwrap();
+    (fs, m)
+}
+
+/// Ruling 6: a read-write open with `reserve_bytes = Some(0)` removes an
+/// existing `RESERVE`, then syncs `dir`, so the removal is durable.
+#[test]
+fn disabled_reserve_is_removed_by_a_read_write_open() {
+    let (fs, m) = store_with_planted_reserve();
+    let rec = RecFs::new(fs.clone());
+    let db = open_on(rec.arc(), opts(0)).unwrap();
+    let log = rec.take();
+    assert!(
+        reserve_bytes_on(&fs).is_none(),
+        "a read-write open with reserve_bytes = Some(0) must remove RESERVE"
+    );
+    let removed = log
+        .iter()
+        .position(|r| *r == Rec::Remove(reserve_path()))
+        .expect("RESERVE removed through Fs::remove");
+    assert!(
+        log[removed..].contains(&Rec::SyncDir(dir().to_path_buf())),
+        "the removal of RESERVE must be followed by sync_dir({DIR}): {:?}",
+        &log[removed..]
+    );
+    check_acked(&db, &m, None).unwrap();
+    let mut rng = SimRng::new(6);
+    for _ in 0..8 {
+        let img = fs.fork().crash(CrashKind::PowerLoss, &mut rng);
+        assert!(
+            reserve_bytes_on(&img).is_none(),
+            "the removal of RESERVE did not survive a power loss"
+        );
+    }
+}
+
+/// Ruling 6: a read-only open with `reserve_bytes = Some(0)` leaves an
+/// existing `RESERVE` alone (and writes nothing at all).
+#[test]
+fn disabled_reserve_is_left_alone_by_a_read_only_open() {
+    let (fs, m) = store_with_planted_reserve();
+    let r = without_mutation(&fs, |fs| {
+        let db = open(fs, read_only(opts(0)))?;
+        check_acked(&db, &m, None).unwrap();
+        db.close()
+    });
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("read-only open: {e:?}"),
+        Err((_, why)) => panic!("a read-only open must leave RESERVE and all else alone: {why}"),
+    }
+    reserve_is_full_size(&fs, R).unwrap();
 }

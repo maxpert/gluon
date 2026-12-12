@@ -60,8 +60,8 @@ fn rand_key(rng: &mut SimRng, u: &[Vec<u8>]) -> Vec<u8> {
     u[rng.below(n as u64) as usize].clone()
 }
 
-/// `crash.rs`'s options, plus a reserve of the spec's default size for
-/// them.
+/// `crash.rs`'s options; the reserve is the default (`None`: the formula
+/// for these sizes).
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0505_0505);
     let mut o = Options::default();
@@ -73,7 +73,6 @@ fn options(seed: u64) -> Options {
     o.level_base_bytes = 4096 + r.below(8192);
     o.level_multiplier = 2 + r.below(3);
     o.sync_writes = r.chance(1, 2);
-    o.reserve_bytes = default_reserve(&o);
     o
 }
 

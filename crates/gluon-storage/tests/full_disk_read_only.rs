@@ -9,10 +9,11 @@
 mod audit_util;
 mod full_disk_util;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use full_disk_util::*;
-use gluon_storage::fs::{Fs, SimFs};
+use gluon_storage::fs::{Fs, SimFs, StdFs};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 /// A closed store holding acknowledged data in tables and in the WAL.
@@ -74,7 +75,8 @@ fn full_disk_without_a_reserve() {
     let after = paths(&fs, Path::new("/"));
     assert_eq!(
         after, before,
-        "the failed open must delete, move and leave nothing (file list before and after)"
+        "the failed open must delete and move nothing, and remove the partial files it \
+         created itself, such as the .seal (ruling 4): file list before and after"
     );
 
     ro_session(&fs, &o, |db| {
@@ -225,39 +227,161 @@ fn read_only_open_of_a_missing_store_is_an_error() {
     }
 }
 
-/// Read-only lifetime: "The replay must fit the memtables share, or open
-/// fails with `InvalidArgument`, naming `memtable_bytes`" (it cannot flush
-/// what does not fit). A WAL holding about 1 MiB, opened read-only with a
-/// memtables share of 192 KiB (`64 KiB × (max_imms 2 + 1)`), is refused,
-/// and nothing is written.
-#[test]
-fn read_only_replay_over_the_memtables_share_is_invalid_argument() {
+/// Read-only options whose replay bound, the memtables share plus the
+/// metadata share's unused bytes (`memtables_headroom`, ruling 3), is at
+/// most `memtables share + 16 MiB`: the block cache takes every byte of the
+/// budget but the memtables share, the background reserve and the 16 MiB
+/// metadata floor. Returns the options and that upper bound.
+fn tight_read_only_opts() -> (Options, u64) {
+    use gluon_storage::budget::{MIN_MEMORY_BUDGET, MIN_METADATA_BYTES, background_reserve};
+    let mut o = read_only(opts(0));
+    o.memtable_bytes = 64 << 10;
+    o.max_imms = 2;
+    o.memory_budget = MIN_MEMORY_BUDGET;
+    let share = (64 << 10) * 3;
+    o.block_cache_bytes = MIN_MEMORY_BUDGET - share - background_reserve(&o) - MIN_METADATA_BYTES;
+    (o, share + MIN_METADATA_BYTES)
+}
+
+/// A closed store whose WAL alone holds `n` writes of 1000-byte values,
+/// none flushed; returns it and the WAL's size.
+fn wal_only_store(n: u64) -> (SimFs, u64) {
     let mut big = opts(0);
-    big.memtable_bytes = 8 << 20;
+    big.memtable_bytes = 64 << 20;
     big.wal_segment_bytes = 4 << 20;
     let fs = SimFs::new();
     let db = open(&fs, big).unwrap();
-    for i in 0..1024u64 {
+    for i in 0..n {
         db.write(&batch(&key("r", i), &value("r", i, 1000)), false)
             .unwrap();
     }
+    assert_eq!(
+        db.shape().tables.iter().sum::<usize>(),
+        0,
+        "fixture: nothing flushed"
+    );
     db.close().unwrap();
-    let mut small = opts(0);
-    small.max_imms = 2;
-    let r = without_mutation(&fs, |fs| open(fs, read_only(small)).map(|_| ()));
+    let wal: u64 = tree(&fs, &dir().join("wal"))
+        .values()
+        .map(|b| b.len() as u64)
+        .sum();
+    (fs, wal)
+}
+
+/// Read-only lifetime (ruling 3): the replay must fit what a read-write
+/// replay may hold before it flushes, the memtables share plus the
+/// metadata share's unused bytes, or open fails with `InvalidArgument`
+/// naming `memtable_bytes` (a read-only open cannot flush). A WAL of about
+/// 25 MiB against a bound of at most 16.2 MiB is refused, and nothing is
+/// written.
+#[test]
+fn read_only_replay_over_the_memtables_headroom_is_invalid_argument() {
+    let (o, bound) = tight_read_only_opts();
+    let (fs, wal) = wal_only_store(24_000);
+    assert!(
+        wal > bound + (4 << 20),
+        "fixture: WAL {wal} B, bound {bound} B"
+    );
+    let r = without_mutation(&fs, |fs| open(fs, o).map(|_| ()));
     match r {
         Ok(Err(Error::InvalidArgument(msg))) => assert!(
             msg.contains("memtable_bytes"),
             "the error must name memtable_bytes: {msg}"
         ),
         Ok(other) => panic!(
-            "a read-only replay over the memtables share must be InvalidArgument, got {other:?}"
+            "a read-only replay over the memtables headroom must be InvalidArgument, got \
+             {other:?}"
         ),
         Err((res, why)) => panic!(
-            "a read-only replay over the memtables share must be InvalidArgument and write \
+            "a read-only replay over the memtables headroom must be InvalidArgument and write \
              nothing; it returned {res:?} and wrote: {why}"
         ),
     }
+}
+
+/// Ruling 3, the other side: a replay well within the headroom (about
+/// 4.4 MiB of entries, a 4 MiB segment held at a time) opens read-only
+/// under the same options, writing nothing, although it is far over the
+/// memtables share alone (192 KiB).
+#[test]
+fn read_only_replay_within_the_memtables_headroom_opens() {
+    let (o, _bound) = tight_read_only_opts();
+    let (fs, _) = wal_only_store(4_000);
+    let r = without_mutation(&fs, |fs| {
+        let db = open(fs, o.clone())?;
+        let n = visible(&db)?.len();
+        db.close()?;
+        Ok::<usize, Error>(n)
+    });
+    match r {
+        Ok(Ok(n)) => assert_eq!(n, 4_000),
+        Ok(Err(e)) => panic!("a read-only replay within the headroom must open: {e:?}"),
+        Err((res, why)) => {
+            panic!("a read-only open must write nothing; it returned {res:?} and wrote: {why}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ruling 5: a read-only open never creates LOCK (StdFs)
+
+/// Every file under `root` with its bytes, by `std::fs`.
+fn std_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.insert(p.clone(), Vec::new());
+                stack.push(p);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+/// Ruling 5: on `StdFs`, a read-only open of a store whose `LOCK` file is
+/// missing fails with `InvalidArgument` (it opens `LOCK` without creating
+/// it) and creates nothing.
+#[test]
+fn read_only_open_without_a_lock_file_fails_and_creates_nothing() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "gluon-full_disk_read_only-lock-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let store = base.join("db");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let db = Db::open(Arc::clone(&fs), &store, opts(0)).unwrap();
+    db.write(&batch(b"k", b"v"), true).unwrap();
+    db.close().unwrap();
+    let lock = store.join("LOCK");
+    assert!(lock.exists(), "fixture: a read-write open leaves LOCK");
+    std::fs::remove_file(&lock).unwrap();
+    let before = std_tree(&base);
+    let r = Db::open(Arc::clone(&fs), &store, read_only(opts(0))).map(|_| ());
+    let after = std_tree(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    match &r {
+        Err(Error::InvalidArgument(msg)) => {
+            assert!(msg.contains("LOCK"), "the error must name LOCK: {msg}")
+        }
+        other => panic!(
+            "a read-only open with no LOCK file must fail with InvalidArgument, got {other:?}"
+        ),
+    }
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>(),
+        "the read-only open created or removed files"
+    );
+    assert!(after == before, "the read-only open changed a file");
 }
 
 // ---------------------------------------------------------------------------

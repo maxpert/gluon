@@ -85,11 +85,6 @@
 //!   is checked against the model as always, so no acknowledged write may
 //!   be lost.
 //!
-//! Slice 032: every open passes `reserve_bytes = 2 × wal_segment_bytes + 2
-//! × memtable_bytes` for its options (the spec's default formula), set
-//! explicitly so that a fixed default does not write a 256 MiB `RESERVE`
-//! into every image. No random draw changes.
-//!
 //! Readings of the spec these tests rely on (see the slice report):
 //! - `compact()` runs a compaction now when L0 holds a table, whether or
 //!   not a trigger is reached; otherwise no crash would land in one.
@@ -289,8 +284,6 @@ fn options(seed: u64) -> Options {
         o.level_base_bytes = 4096 + r.below(8192);
         o.level_multiplier = 2 + r.below(3);
         o.sync_writes = r.chance(1, 2);
-        // Slice 032: the spec's default formula, for these sizes.
-        o.reserve_bytes = 2 * o.wal_segment_bytes + 2 * o.memtable_bytes as u64;
         o
     }
 }

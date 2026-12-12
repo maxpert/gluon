@@ -48,10 +48,6 @@
 //!   full disk may fail only with `NoSpace`; then the filler goes and the
 //!   capacity is lifted (`audit_util::free_disk`), and the open must
 //!   succeed. Recovery is checked against the model as always.
-//!
-//! Slice 032: the options set `reserve_bytes` to the spec's default formula
-//! for their sizes (40 KiB), so that a fixed default does not write a
-//! 256 MiB `RESERVE` into every image. No random draw changes.
 
 mod audit_util;
 mod table_cache_util;
@@ -86,8 +82,6 @@ fn options(mode: Background, cache: bool) -> Options {
     o.background = mode;
     o.sync_writes = true;
     o.max_open_files = Some(MAX_OPEN);
-    // Slice 032: the spec's default formula, for these sizes.
-    o.reserve_bytes = 2 * o.wal_segment_bytes + 2 * o.memtable_bytes as u64;
     o
 }
 

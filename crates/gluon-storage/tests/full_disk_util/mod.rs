@@ -44,15 +44,21 @@ pub fn default_reserve(o: &Options) -> u64 {
     2 * o.wal_segment_bytes + 2 * o.memtable_bytes as u64
 }
 
+/// The reserve an open of `o` keeps: `reserve_bytes`, or the formula when
+/// it is `None` (the default).
+pub fn reserve_of(o: &Options) -> u64 {
+    o.reserve_bytes.unwrap_or_else(|| default_reserve(o))
+}
+
 /// Small options, synced writes, nothing flushes on its own in a short
-/// test; `reserve_bytes` as given.
+/// test; `reserve_bytes = Some(reserve)` (`Some(0)` disables it).
 pub fn opts(reserve: u64) -> Options {
     let mut o = Options::default();
     o.memtable_bytes = 64 << 10;
     o.wal_segment_bytes = 64 << 10;
     o.table_bytes = 64 << 10;
     o.sync_writes = true;
-    o.reserve_bytes = reserve;
+    o.reserve_bytes = Some(reserve);
     o
 }
 
