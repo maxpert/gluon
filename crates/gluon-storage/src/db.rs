@@ -764,6 +764,11 @@ pub struct RecoveryReport {
     /// The names in `lost/` of the WAL segments whose recovery stopped at a
     /// damaged record that a valid record follows (F3), ascending.
     pub damaged_wal: Vec<String>,
+    /// The most the open charged to the memtables share at once: its
+    /// memtables and the raw WAL bytes it held (slice 030 review round 2).
+    ///
+    /// STUB (review round 2 red tests): always 0 until the fix.
+    pub memtables_peak: u64,
 }
 
 /// Holds the version current when it was taken, as a long-lived reader
@@ -1847,6 +1852,7 @@ impl Db {
         let report = RecoveryReport {
             lost_files: lost_files.clone(),
             damaged_wal,
+            memtables_peak: 0,
         };
 
         let table_opts = TableOptions {

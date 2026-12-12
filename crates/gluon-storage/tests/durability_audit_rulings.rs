@@ -756,3 +756,306 @@ fn review6_duplicates_go_after_lost_is_synced_and_before_the_source_sync() {
         "no sync of the store directory after the duplicate's removal: {log:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Slice 030 review, round 2: regression tests for the accepted findings
+// (the reviewer's scratch tests, ported).
+// ---------------------------------------------------------------------------
+
+fn rr_put(db: &Db, k: &str, v: &[u8], sync: bool) {
+    let mut b = WriteBatch::new();
+    b.put(k.as_bytes(), v);
+    db.write(&b, sync).unwrap();
+}
+
+/// The WAL segments of `fs`, oldest first.
+fn rr_logs(fs: &SimFs) -> Vec<PathBuf> {
+    let mut l: Vec<String> = names(fs, &wal_dir())
+        .into_iter()
+        .filter(|n| n.ends_with(".log"))
+        .collect();
+    l.sort();
+    l.into_iter().map(|n| wal_dir().join(n)).collect()
+}
+
+/// The bytes of a valid WAL record with seq 2, from another store.
+fn record_image_seq2() -> Vec<u8> {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    rr_put(&db, "other1", b"x", true);
+    rr_put(&db, "other2", b"y", true);
+    db.close().unwrap();
+    let seg = rr_logs(&fs).pop().unwrap();
+    let b = fs.read_all(&seg).unwrap();
+    let r = wal_records(&b);
+    b[r[1].0..r[1].1].to_vec()
+}
+
+/// A value that embeds the image of a WAL record with seq 2.
+fn value_embedding_a_record() -> Vec<u8> {
+    let mut v = vec![b'a'; 100];
+    v.extend_from_slice(&record_image_seq2());
+    v.extend_from_slice(&[b'b'; 1500]);
+    v
+}
+
+/// A store with `k0` acked (seq 1), then D (seq 2), whose value embeds a
+/// WAL record image, written and acked too. Returns the file system, the
+/// segment, D's range and the offset of the image in the segment.
+fn store_with_embedded() -> (SimFs, PathBuf, (usize, usize), usize) {
+    let img = record_image_seq2();
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    rr_put(&db, "k0", b"v0", true);
+    rr_put(&db, "big", &value_embedding_a_record(), true);
+    db.close().unwrap();
+    let seg = rr_logs(&fs).pop().unwrap();
+    let b = fs.read_all(&seg).unwrap();
+    let r = wal_records(&b);
+    let d = r[1];
+    let at = b
+        .windows(img.len())
+        .position(|w| w == &img[..])
+        .expect("fixture: the image is in the segment");
+    assert!(
+        at > d.0 && at + img.len() < d.1,
+        "fixture: the image is inside D"
+    );
+    (fs, seg, d, at)
+}
+
+/// Review round 2, finding 1: a dropped sector inside D after the record
+/// image its value embeds is a crash during D's write, not damage: open
+/// recovers `k0`.
+#[test]
+fn round2_tear_after_an_embedded_record_is_not_corruption() {
+    let (fs, seg, d, at) = store_with_embedded();
+    let mut b = fs.read_all(&seg).unwrap();
+    let s = (at + 200).div_ceil(512) * 512;
+    assert!(
+        s + 512 <= d.1,
+        "fixture: a whole sector of D after the image"
+    );
+    b[s..s + 512].fill(0);
+    rewrite(&fs, &seg, &b);
+    let r = open(&fs, true).map(|db| db.get(b"k0").unwrap());
+    assert!(
+        matches!(r, Ok(Some(_))),
+        "a torn record D refused or lost k0: {r:?}"
+    );
+}
+
+/// Review round 2, finding 1: a process crash that keeps a prefix of D's
+/// write (G6), ending inside D after the embedded image, is a torn tail.
+#[test]
+fn round2_partial_write_after_an_embedded_record_is_not_corruption() {
+    let (fs, seg, d, at) = store_with_embedded();
+    let b = fs.read_all(&seg).unwrap();
+    let cut = at + 200;
+    assert!(cut < d.1, "fixture: the cut is inside D");
+    rewrite(&fs, &seg, &b[..cut]);
+    let r = open(&fs, true).map(|db| db.get(b"k0").unwrap());
+    assert!(
+        matches!(r, Ok(Some(_))),
+        "a short write of D refused or lost k0: {r:?}"
+    );
+}
+
+/// Review round 2, finding 1: D written unsynced, then a power loss with
+/// each of 300 seeds; no paranoid open refuses, and `k0` is kept.
+#[test]
+fn round2_power_loss_during_a_record_embedding_a_record_is_not_corruption() {
+    let v = value_embedding_a_record();
+    let mut refused = Vec::new();
+    for seed in 0..300u64 {
+        let fs = SimFs::new();
+        fs.set_zero_extend(true);
+        let db = open(&fs, true).unwrap();
+        rr_put(&db, "k0", b"v0", true);
+        rr_put(&db, "big", &v, false);
+        let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+        drop(db);
+        match open(&img, true) {
+            Ok(db) => assert!(db.get(b"k0").unwrap().is_some(), "seed {seed}: k0 lost"),
+            Err(Error::Corruption(m)) => refused.push((seed, m)),
+            Err(e) => panic!("seed {seed}: {e}"),
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "{} of 300 refused, first: {:?}",
+        refused.len(),
+        &refused[..refused.len().min(3)]
+    );
+}
+
+/// `n` sync-acked records, `k{i}` = `val(i)`, after a power loss (seed 3).
+fn rr_acked(n: usize, val: impl Fn(usize) -> Vec<u8>) -> (SimFs, PathBuf) {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    for i in 0..n {
+        rr_put(&db, &format!("k{i}"), &val(i), true);
+    }
+    drop(db);
+    let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(3));
+    let seg = rr_logs(&img).pop().unwrap();
+    (img, seg)
+}
+
+/// XORs `x` over `range` of `seg` and asserts a paranoid open refuses it.
+fn rr_damage_is_corruption(fs: &SimFs, seg: &Path, range: std::ops::Range<usize>, x: u8) {
+    let mut b = fs.read_all(seg).unwrap();
+    for byte in &mut b[range.clone()] {
+        *byte ^= x;
+    }
+    rewrite(fs, seg, &b);
+    let r = open(fs, true).map(|_| ());
+    assert!(
+        matches!(r, Err(Error::Corruption(_))),
+        "damage over {range:?}: {r:?}"
+    );
+}
+
+/// Review round 2 guard: damage across records 2 to 5 is still caught.
+#[test]
+fn round2_damage_across_records_2_to_5_is_corruption() {
+    let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
+    let r = wal_records(&fs.read_all(&seg).unwrap());
+    rr_damage_is_corruption(&fs, &seg, r[2].0 + 30..r[5].0 + 10, 0x5a);
+}
+
+/// Review round 2 guard: damage over a whole record but its length, ending
+/// exactly at the next record, is still caught.
+#[test]
+fn round2_damage_ending_at_a_record_boundary_is_corruption() {
+    let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
+    let r = wal_records(&fs.read_all(&seg).unwrap());
+    rr_damage_is_corruption(&fs, &seg, r[3].0 + 8..r[3].1, 0x11);
+}
+
+/// Review round 2 guard: damage to a record's link alone is still caught.
+#[test]
+fn round2_damage_to_a_link_alone_is_corruption() {
+    let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
+    let r = wal_records(&fs.read_all(&seg).unwrap());
+    rr_damage_is_corruption(&fs, &seg, r[3].1 - 8..r[3].1, 0x11);
+}
+
+/// Review round 2 guard: a bad header with the first 55 of 60 records
+/// damaged too is still caught by the records after them.
+#[test]
+fn round2_bad_header_and_55_of_60_records_damaged_is_corruption() {
+    let fs = SimFs::new();
+    let db = open(&fs, true).unwrap();
+    rr_put(&db, "k0", b"v0", true);
+    db.close().unwrap();
+    let db = open(&fs, true).unwrap();
+    for i in 1..=60 {
+        rr_put(
+            &db,
+            &format!("k{i}"),
+            format!("v{i}").repeat(10).as_bytes(),
+            true,
+        );
+    }
+    drop(db);
+    let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(5));
+    let seg = rr_logs(&img).pop().unwrap();
+    let r = wal_records(&img.read_all(&seg).unwrap());
+    rr_damage_is_corruption(&img, &seg, 0x10..r[55].1 - 3, 0xa5);
+}
+
+/// Opens a new store at `/a/b/db` with an `kind` error on the sync of
+/// `ancestor`: the open must fail. After a power loss, an open with no
+/// fault creates the store, and a synced put survives the next power loss.
+fn new_store_with_an_unsyncable_ancestor_fails_open(ancestor: &'static str, kind: io::ErrorKind) {
+    let store = Path::new("/a/b/db");
+    for seed in 0..50u64 {
+        let fs = SimFs::new();
+        fs.fail_next(SimOp::SyncDir, move |p| p == Path::new(ancestor), kind, 1);
+        let r = Db::open(Arc::new(fs.clone()), store, opts(true));
+        assert_eq!(fs.faults_fired(), 1, "fixture: the fault fired");
+        match r {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), kind, "{ancestor} {kind:?}: {e}"),
+            Err(e) => panic!("{ancestor} {kind:?}: not the sync's error: {e}"),
+            Ok(db) => {
+                rr_put(&db, "k", b"v", true);
+                let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+                drop(db);
+                let db = Db::open(Arc::new(img), store, opts(true)).unwrap();
+                panic!(
+                    "{ancestor} {kind:?}: a new store opened over an unsynced entry; its \
+                     acked put {} the power loss (seed {seed})",
+                    if db.get(b"k").unwrap().is_some() {
+                        "survived"
+                    } else {
+                        "was lost in"
+                    }
+                );
+            }
+        }
+        fs.clear_faults();
+        let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed));
+        let db = Db::open(Arc::new(img.clone()), store, opts(true)).unwrap();
+        rr_put(&db, "k", b"v", true);
+        let img2 = img.crash(CrashKind::PowerLoss, &mut SimRng::new(seed + 1000));
+        drop(db);
+        let db = Db::open(Arc::new(img2), store, opts(true)).unwrap();
+        assert_eq!(
+            db.get(b"k").unwrap().as_deref(),
+            Some(&b"v"[..]),
+            "{ancestor} {kind:?}, seed {seed}: the put after a clean open"
+        );
+    }
+}
+
+/// Review round 2, finding 2: a new store whose directory's own parent
+/// cannot be synced (EACCES or EINVAL) fails open, so it never acks a
+/// synced put that a power loss would lose.
+#[test]
+fn round2_new_store_under_an_unsyncable_parent_fails_open() {
+    new_store_with_an_unsyncable_ancestor_fails_open("/a/b", io::ErrorKind::PermissionDenied);
+    new_store_with_an_unsyncable_ancestor_fails_open("/a/b", io::ErrorKind::InvalidInput);
+}
+
+/// Review round 2, finding 2, the F7 scenario: a new nested store whose
+/// ancestor `/a` cannot be synced fails open.
+#[test]
+fn round2_new_nested_store_under_an_unsyncable_ancestor_fails_open() {
+    new_store_with_an_unsyncable_ancestor_fails_open("/a", io::ErrorKind::PermissionDenied);
+    new_store_with_an_unsyncable_ancestor_fails_open("/a", io::ErrorKind::InvalidInput);
+}
+
+/// Review round 2, finding 3 (kills the removal of `held(len)` in
+/// `wal::holds_record`): the whole read of a bad-header segment is charged
+/// to the memtables share while open holds it, so the open's peak charge
+/// is at least that segment's length, though everything it replays is far
+/// smaller.
+#[test]
+fn round2_the_read_of_a_bad_header_segment_is_charged() {
+    let fs = SimFs::new();
+    let db = open(&fs, false).unwrap();
+    sync_put(&db, "k0", "v0");
+    db.close().unwrap();
+    let db = open(&fs, false).unwrap();
+    for i in 0..500 {
+        rr_put(&db, &format!("big{i}"), &[b'x'; 1024], false);
+    }
+    db.close().unwrap();
+    let segs = rr_logs(&fs);
+    assert_eq!(segs.len(), 2, "fixture: two segments, {segs:?}");
+    let newest = &segs[1];
+    let len = damage_header_and_first_record(&fs, newest).len() as u64;
+    assert!(
+        len > 400 << 10,
+        "fixture: a large damaged segment, {len} bytes"
+    );
+    let db = open(&fs, false).unwrap_or_else(|e| panic!("non-paranoid open: {e}"));
+    let report = db.recovery_report();
+    assert_eq!(report.damaged_wal.len(), 1, "fixture: {report:?}");
+    assert!(
+        report.memtables_peak >= len,
+        "the open's peak memtables charge {} is below the {len} bytes it read whole",
+        report.memtables_peak
+    );
+}
