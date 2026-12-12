@@ -63,6 +63,19 @@
 //! holding it are gone, and only then deleted. Readers never wait for a
 //! compaction, so the wait ends.
 //!
+//! This relies on no public API holding a version across calls: `get`,
+//! `multi_get`, `scan` and `scan_at` pin a super version for the call
+//! only, and a [`Snapshot`](crate::db::Snapshot) holds a sequence number,
+//! not a version. A caller-driven holder would block the compaction's
+//! deletion step, and so the next compaction, for as long as it lives.
+//!
+//! TODO(streaming iterator): a public iterator that lives across calls
+//! must hold its version without blocking compaction forever. It should
+//! register as a reader that `wait_unreferenced` can skip: for example,
+//! compaction leaves such a reader's inputs to a deferred-deletion list
+//! (deleted when the iterator drops them, after the manifest edit that
+//! dropped them is synced), instead of waiting for it.
+//!
 //! # Locks
 //!
 //! The cache lock is a leaf of the engine's lock order: it is taken under
@@ -506,7 +519,10 @@ impl TableCache {
 
     /// Waits until every handle of `handles` is gone: no version and no
     /// read holds the table any more (see "Deleting tables" in the module
-    /// docs). The caller holds none of them.
+    /// docs). The caller holds none of them. Ends only because no public
+    /// API holds a version across calls.
+    // TODO(streaming iterator): skip readers registered as long-lived and
+    // defer their inputs' deletion instead of waiting (module docs).
     pub(crate) fn wait_unreferenced(&self, handles: &[Weak<TableHandle>]) {
         let mut held = self.lock();
         while handles.iter().any(|w| w.strong_count() > 0) {
