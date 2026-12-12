@@ -41,13 +41,23 @@
 //!   reopen or a read may then fail with `Corruption`, and a recovery may
 //!   differ from the model only if the flip hit a WAL segment's header or
 //!   newest record; either ends the seed, and so does a verified rot.
+//! - `full` (slice 032; not part of `all`): a cycle may start by filling
+//!   the disk (`audit_util::fill_disk`). A call that then fails for lack of
+//!   space, with no other fault, must fail with `NoSpace` (or `Poisoned`);
+//!   it ends the cycle as a fault that is not a sync's does. An open on the
+//!   full disk may fail only with `NoSpace`; then the filler goes and the
+//!   capacity is lifted (`audit_util::free_disk`), and the open must
+//!   succeed. Recovery is checked against the model as always.
 
 mod audit_util;
 mod table_cache_util;
 
 use std::sync::{Arc, Mutex};
 
-use audit_util::{FaultPlan, Knobs, open_ops, power_loss, wal_records};
+use audit_util::{
+    FaultPlan, Knobs, disk_filled, fill_disk, free_disk, is_no_space, open_ops, power_loss,
+    wal_records,
+};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
 use gluon_storage::{Db, Error, Options, WriteBatch};
@@ -73,6 +83,15 @@ fn options(mode: Background, cache: bool) -> Options {
     o.sync_writes = true;
     o.max_open_files = Some(MAX_OPEN);
     o
+}
+
+/// Slice 032 (`full` knob): a call failed on a full disk with no other
+/// fault; it must fail with `NoSpace`, or `Poisoned` once poisoned.
+fn check_full_err(e: &Error, ctx: &str) {
+    assert!(
+        is_no_space(e) || matches!(e, Error::Poisoned),
+        "{ctx}: a call failed on a full disk with {e:?}; want NoSpace (slice 032)"
+    );
 }
 
 fn key(i: u64) -> Vec<u8> {
@@ -152,6 +171,15 @@ fn open_store(
                 }
             }
             Err(Error::Corruption(_)) if rotted => return None,
+            Err(e) if knobs.full && disk_filled(sim) => {
+                // Slice 032: only NoSpace; once the filler goes, the open
+                // must succeed.
+                assert!(
+                    is_no_space(&e),
+                    "{ctx}: an open on a full disk failed with {e:?}; want NoSpace (slice 032)"
+                );
+                free_disk(sim);
+            }
             Err(e) => panic!("{ctx}: open after a crash: {e}"),
         }
     }
@@ -274,6 +302,13 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
             "{ctx}: check_table_cache visits every table"
         );
 
+        // Slice 032 (`full` knob): may fill the disk.
+        if knobs.full && !disk_filled(&sim) && rng.chance(1, 3) {
+            let len = 1 + rng.below(64 << 10);
+            let free = rng.below(16 << 10);
+            fill_disk(&sim, len, free);
+        }
+        let full_base = sim.full_rejections();
         if rng.chance(2, 3) {
             sim.cut_power_after(rng.below(400));
         }
@@ -286,7 +321,18 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
         } else {
             None
         };
-        let down = |sim: &SimFs| sim.is_powered_off() || sim.faults_fired() > base;
+        // Slice 032: the disk ran out of space, with no other fault.
+        let full_only = |sim: &SimFs| {
+            knobs.full
+                && sim.full_rejections() > full_base
+                && !sim.is_powered_off()
+                && sim.faults_fired() <= base
+        };
+        let down = |sim: &SimFs| {
+            sim.is_powered_off()
+                || sim.faults_fired() > base
+                || (knobs.full && sim.full_rejections() > full_base)
+        };
         'ops: for op in 0..250 {
             peak_tables = peak_tables.max(table_count(&db));
             match rng.below(12) {
@@ -317,7 +363,12 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                             match db.run_background_once() {
                                 Ok(true) => {}
                                 Ok(false) => break,
-                                Err(_) if down(&sim) => break 'ops,
+                                Err(e) if down(&sim) => {
+                                    if full_only(&sim) {
+                                        check_full_err(&e, &ctx);
+                                    }
+                                    break 'ops;
+                                }
                                 Err(e) => panic!("{ctx}: background step: {e}"),
                             }
                         }
@@ -326,6 +377,9 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                         Ok(_) => model = next,
                         Err(e) => {
                             assert!(down(&sim), "{ctx}: write failed with power on: {e}");
+                            if full_only(&sim) {
+                                check_full_err(&e, &ctx);
+                            }
                             maybe = Some(next);
                             break 'ops;
                         }
@@ -356,17 +410,32 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                 }
                 9 => match db.run_background_once() {
                     Ok(_) => {}
-                    Err(_) if down(&sim) => break 'ops,
+                    Err(e) if down(&sim) => {
+                        if full_only(&sim) {
+                            check_full_err(&e, &ctx);
+                        }
+                        break 'ops;
+                    }
                     Err(e) => panic!("{ctx}: background step: {e}"),
                 },
                 10 => match db.flush() {
                     Ok(()) => {}
-                    Err(_) if down(&sim) => break 'ops,
+                    Err(e) if down(&sim) => {
+                        if full_only(&sim) {
+                            check_full_err(&e, &ctx);
+                        }
+                        break 'ops;
+                    }
                     Err(e) => panic!("{ctx}: flush: {e}"),
                 },
                 _ => match db.compact() {
                     Ok(()) => {}
-                    Err(_) if down(&sim) => break 'ops,
+                    Err(e) if down(&sim) => {
+                        if full_only(&sim) {
+                            check_full_err(&e, &ctx);
+                        }
+                        break 'ops;
+                    }
                     Err(e) => panic!("{ctx}: compact: {e}"),
                 },
             }
@@ -374,8 +443,9 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
         peak_tables = peak_tables.max(table_count(&db));
         evicted += db.table_cache_stats().evicted;
         drop(db);
-        let fired = sim.faults_fired() > base;
-        let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
+        // Slice 032: running out of space is a fault that is not a sync's.
+        let fired = sim.faults_fired() > base || (knobs.full && sim.full_rejections() > full_base);
+        let sync_fired = sim.faults_fired() > base && plan.is_some_and(|p| p.fails_sync());
         sim.clear_faults();
         // Slice 030: after a fault, the same boot may reopen; after a
         // failed sync, only a power loss may precede the reopen.

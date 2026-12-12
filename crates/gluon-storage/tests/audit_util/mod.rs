@@ -28,6 +28,16 @@
 //! - `rot`: a crash may flip one synced bit of a random store file (G8),
 //!   and the recovery check then accepts `Corruption`.
 //!
+//! Slice 032 adds `full`, which `all` does not include (ask for it as
+//! `all,full`): on some seeds a cycle fills the disk ([`fill_disk`]: a
+//! durable filler file outside the store, and `SimFs::set_capacity` just
+//! above what is held), so a write, flush, compaction or open may run out of
+//! space. The full-disk oracle (slice 032, acceptance 2): a call that fails
+//! on the full disk, with no other fault, fails with `NoSpace` (or
+//! `Poisoned` after one did); an acknowledged write is never lost; and an
+//! open after the filler is removed ([`free_disk`]: the filler goes and the
+//! capacity is lifted) always succeeds.
+//!
 //! The draws a knob needs come from the harness's own `SimRng` only when
 //! the knob is on, so a seed replays the same way with the same knobs.
 
@@ -50,6 +60,8 @@ pub struct Knobs {
     pub open_cut: bool,
     pub faults: bool,
     pub rot: bool,
+    /// Slice 032: fill the disk on some seeds (not part of `all`).
+    pub full: bool,
 }
 
 impl Knobs {
@@ -67,16 +79,18 @@ impl Knobs {
                         open_cut: true,
                         faults: true,
                         rot: true,
+                        full: k.full,
                     }
                 }
                 "tears" => k.tears = true,
                 "open-cut" => k.open_cut = true,
                 "faults" => k.faults = true,
                 "rot" => k.rot = true,
+                "full" => k.full = true,
                 "none" => {}
                 other => panic!(
                     "GLUON_AUDIT_KNOBS: unknown knob {other:?} \
-                     (all, tears, open-cut, faults, rot, none)"
+                     (all, tears, open-cut, faults, rot, full, none)"
                 ),
             }
         }
@@ -84,7 +98,7 @@ impl Knobs {
     }
 
     pub fn any(&self) -> bool {
-        self.tears || self.open_cut || self.faults || self.rot
+        self.tears || self.open_cut || self.faults || self.rot || self.full
     }
 
     /// A new `SimFs` with the model knobs this run asks for.
@@ -229,6 +243,106 @@ impl FaultPlan {
 /// process crash image of it.
 pub fn power_loss(fs: &SimFs, rng: &mut SimRng) -> SimFs {
     fs.crash(CrashKind::PowerLoss, rng)
+}
+
+// ---------------------------------------------------------------------------
+// A full disk (slice 032)
+
+/// The filler file: outside every store directory the harnesses use.
+pub const FILLER: &str = "/filler";
+
+/// Chunk of the filler's writes.
+const FILLER_CHUNK: usize = 1 << 20;
+
+fn write_filler(fs: &SimFs, len: u64) -> io::Result<()> {
+    let root = Path::new("/");
+    fs.create_dir_all(root)?;
+    let path = Path::new(FILLER);
+    if fs.exists(path) {
+        fs.remove(path)?;
+    }
+    let mut f = fs.create(path)?;
+    let zeros = vec![0u8; FILLER_CHUNK];
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(FILLER_CHUNK as u64) as usize;
+        f.append(&zeros[..n])?;
+        left -= n as u64;
+    }
+    f.sync()?;
+    drop(f);
+    fs.sync_dir(root)
+}
+
+/// Runs the harness's own file work `f` on `fs` out of reach of a cut
+/// scheduled there (`SimFs::take_cut`), which is scheduled again after it
+/// with the ops it had left.
+fn uncut<T>(fs: &SimFs, f: impl FnOnce() -> T) -> T {
+    let cut = fs.take_cut();
+    let t = f();
+    if let Some(n) = cut {
+        fs.cut_power_after(n);
+    }
+    t
+}
+
+/// Fills `fs` so that exactly `free` bytes stay free: writes a durable
+/// filler of `len` bytes ([`FILLER`], replacing an older one), then sets
+/// the capacity to what is held plus `free`. The capacity carries over to
+/// crash images, and the filler survives them. Its ops are mutating ops of
+/// `fs`, but a scheduled cut does not strike them (it keeps its count).
+pub fn fill_disk(fs: &SimFs, len: u64, free: u64) {
+    uncut(fs, || {
+        fs.set_capacity(None);
+        write_filler(fs, len).unwrap_or_else(|e| panic!("writing the filler: {e}"));
+        fs.set_capacity(Some(fs.used_bytes() + free));
+    });
+}
+
+/// The filler's length, if there is one.
+pub fn filler_len(fs: &SimFs) -> Option<u64> {
+    fs.read_all(Path::new(FILLER)).ok().map(|b| b.len() as u64)
+}
+
+/// Frees `by` bytes by rewriting the filler `by` bytes shorter (removed if
+/// that is all of it), durably; the capacity stays.
+pub fn shrink_filler(fs: &SimFs, by: u64) {
+    let len = filler_len(fs).expect("no filler to shrink");
+    let cap = fs.capacity();
+    uncut(fs, || {
+        fs.set_capacity(None);
+        let r = if by >= len {
+            fs.remove(Path::new(FILLER))
+                .and_then(|()| fs.sync_dir(Path::new("/")))
+        } else {
+            write_filler(fs, len - by)
+        };
+        fs.set_capacity(cap);
+        r.unwrap_or_else(|e| panic!("shrinking the filler: {e}"));
+    });
+}
+
+/// Frees the disk: removes the filler (durably) and lifts the capacity.
+pub fn free_disk(fs: &SimFs) {
+    uncut(fs, || {
+        fs.set_capacity(None);
+        if fs.exists(Path::new(FILLER)) {
+            fs.remove(Path::new(FILLER))
+                .and_then(|()| fs.sync_dir(Path::new("/")))
+                .unwrap_or_else(|e| panic!("removing the filler: {e}"));
+        }
+    });
+}
+
+/// Whether `fs` has a full disk set up: a capacity and a filler.
+pub fn disk_filled(fs: &SimFs) -> bool {
+    fs.capacity().is_some() && fs.exists(Path::new(FILLER))
+}
+
+/// Whether `e` is the engine's full-disk error with an `io::Error` of kind
+/// `StorageFull` inside.
+pub fn is_no_space(e: &gluon_storage::Error) -> bool {
+    matches!(e, gluon_storage::Error::NoSpace(io) if io.kind() == io::ErrorKind::StorageFull)
 }
 
 // ---------------------------------------------------------------------------

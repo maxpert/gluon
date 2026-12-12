@@ -217,6 +217,15 @@ pub struct Options {
     /// be told from a torn write until WAL v2 records how far it was synced,
     /// so it ends recovery either way.
     pub paranoid_checks: bool,
+    /// Slice 032 (stub; behaviour not implemented yet): the size of
+    /// `<dir>/RESERVE`, a file of zeros that a read-write open releases
+    /// when it runs out of space. `None`, the default, is `2 ×
+    /// wal_segment_bytes + 2 × memtable_bytes`, computed at open from the
+    /// options given; `Some(0)` disables it.
+    pub reserve_bytes: Option<u64>,
+    /// Slice 032 (stub; behaviour not implemented yet): open the store
+    /// for reading only, writing nothing.
+    pub read_only: bool,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -269,6 +278,8 @@ impl Default for Options {
             memory_budget: budget::MIN_MEMORY_BUDGET,
             max_open_files: None,
             paranoid_checks: true,
+            reserve_bytes: None,
+            read_only: false,
         }
     }
 }
@@ -768,6 +779,12 @@ pub struct RecoveryReport {
     /// the raw WAL bytes it held, as seen each time it took hold of raw WAL
     /// bytes (slice 030 review round 2).
     pub memtables_peak: u64,
+    /// Slice 032 (stub; always false for now): the open removed `RESERVE`
+    /// after running out of space, and reran.
+    pub reserve_released: bool,
+    /// Slice 032 (stub; always false for now): the open could not create
+    /// `RESERVE` for lack of space.
+    pub reserve_missing: bool,
 }
 
 /// Holds the version current when it was taken, as a long-lived reader
@@ -1993,6 +2010,8 @@ impl Db {
             lost_files: lost_files.clone(),
             damaged_wal,
             memtables_peak: peak.load(Ordering::Relaxed),
+            reserve_released: false,
+            reserve_missing: false,
         };
 
         let table_opts = TableOptions {
