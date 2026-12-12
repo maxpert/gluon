@@ -189,7 +189,8 @@ const MAX_COMPACTIONS_PER_CALL: usize = 1024;
 pub struct Options {
     /// Flush the memtable once its approximate size reaches this.
     pub memtable_bytes: usize,
-    /// Target size of a WAL segment.
+    /// Target size of a WAL segment: at most `u32::MAX` (slice 033; a
+    /// larger value is `InvalidArgument` at open).
     pub wal_segment_bytes: u64,
     /// Target size of a table data block.
     pub block_bytes: usize,
@@ -426,10 +427,14 @@ impl Options {
     /// - `memory_budget` at least 256 MiB, and the shares within it (slice
     ///   028, [`Limits::of`]); returns the shares.
     ///
-    /// `wal_segment_bytes` has no limit: the WAL rolls before a write once
-    /// the segment is at least that long, so any value works (0 rolls
-    /// before every write). The size comparisons and the level targets
-    /// saturate, so no value overflows.
+    /// - `wal_segment_bytes` at most `u32::MAX` (slice 033): a WAL v2
+    ///   record header names segment offsets as a u32 (`synced_end`). The
+    ///   WAL rolls before a write once the segment is at least that long,
+    ///   so every record starts below `u32::MAX`; any smaller value works
+    ///   (0 rolls before every write).
+    ///
+    /// The size comparisons and the level targets saturate, so no value
+    /// overflows.
     fn check(&self) -> Result<Limits> {
         let bad = |m: String| Err(Error::InvalidArgument(m));
         if self.block_bytes > table::MAX_BLOCK_BYTES {
@@ -455,6 +460,14 @@ impl Options {
             return bad(format!(
                 "max_batch_bytes {} above {MAX_BATCH_BYTES}",
                 self.max_batch_bytes
+            ));
+        }
+        if self.wal_segment_bytes > u64::from(u32::MAX) {
+            return bad(format!(
+                "wal_segment_bytes {} above {} (WAL record headers name segment offsets \
+                 as a u32)",
+                self.wal_segment_bytes,
+                u32::MAX
             ));
         }
         if self.l0_compaction_trigger == 0 {

@@ -16,6 +16,7 @@
 use crate::coding::{Reader, put_varint};
 use crate::error::{Error, Result};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_VALUE_LEN};
+use crate::wal::{MAX_BODY_LEN, MAX_OPS};
 
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
@@ -99,10 +100,27 @@ impl WriteBatch {
 /// well-formed ops within the key and value limits, and nothing after them.
 /// Returns the op count (which may be 0).
 ///
+/// Slice 033 (WAL v2 limits): the body is at most [`MAX_BODY_LEN`] bytes
+/// and holds at most [`MAX_OPS`] ops, each key at most [`MAX_KEY_LEN`]
+/// (1 KiB) and each value at most [`MAX_VALUE_LEN`] (64 MiB). The body and
+/// op limits are checked first, so an oversized body is refused without
+/// decoding it.
+///
 /// Limits are `InvalidArgument`; malformed bytes are `Corruption`. The WAL
 /// treats either as a bad record.
 pub(crate) fn validate_body(body: &[u8]) -> Result<u32> {
+    if body.len() > MAX_BODY_LEN {
+        return Err(Error::InvalidArgument(format!(
+            "batch body of {} bytes exceeds {MAX_BODY_LEN}",
+            body.len()
+        )));
+    }
     let count = BatchIter::count(body)?;
+    if count > MAX_OPS {
+        return Err(Error::InvalidArgument(format!(
+            "batch of {count} ops exceeds {MAX_OPS}"
+        )));
+    }
     for op in BatchIter::new(body)? {
         let op = op?;
         if op.key.len() > MAX_KEY_LEN {

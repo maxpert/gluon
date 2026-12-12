@@ -11,8 +11,11 @@ pub type Seq = u64;
 /// Largest sequence number a write may use. Reads at `MAX_SEQ` see everything.
 pub const MAX_SEQ: Seq = (1 << 56) - 1;
 
-/// Largest key, in bytes.
-pub const MAX_KEY_LEN: usize = 64 << 10;
+/// Largest key, in bytes: 1 KiB, engine-wide (decision Q1, API-12; slice
+/// 033). `Db` writes, write batches, WAL records, the table builder and
+/// the table reader all enforce it: a longer key is `InvalidArgument` at a
+/// write and `Corruption` (or a bad WAL record) when read.
+pub const MAX_KEY_LEN: usize = 1 << 10;
 /// Largest value, in bytes.
 pub const MAX_VALUE_LEN: usize = 64 << 20;
 
