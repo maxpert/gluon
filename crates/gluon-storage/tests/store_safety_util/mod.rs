@@ -460,6 +460,29 @@ pub fn pre_open(fs: &Arc<dyn Fs>, dir: &Path) -> PreOpen {
     }
 }
 
+/// A table's footer length (`src/table.rs`), as `src/db.rs` has it.
+pub const TABLE_FOOTER_LEN: usize = 64;
+
+/// The footer bytes `src/db.rs` leaves out when it looks for a copy of a
+/// table in `lost/` (slice 030, F6): the footer's file number (`0x30`) and
+/// checksum (`0x38`), the last 16 bytes of a table.
+pub const TABLE_NUMBERED_TAIL: usize = 16;
+
+/// Whether `a` and `b` are the same table for F6: the same length, and
+/// equal but for the last [`TABLE_NUMBERED_TAIL`] bytes when at least
+/// [`TABLE_FOOTER_LEN`] long, or wholly equal when shorter.
+pub fn same_table_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let end = if a.len() >= TABLE_FOOTER_LEN {
+        a.len() - TABLE_NUMBERED_TAIL
+    } else {
+        a.len()
+    };
+    a[..end] == b[..end]
+}
+
 /// Checks the rule of slice 026 after a successful open of the image `pre`
 /// describes:
 ///
@@ -467,13 +490,20 @@ pub fn pre_open(fs: &Arc<dyn Fs>, dir: &Path) -> PreOpen {
 /// - an unreferenced table that a `RemoveTable` edit of the recovered
 ///   manifest names is deleted (not moved);
 /// - every other unreferenced table is moved to `lost+found/<name>`,
-///   byte-identical, and is no longer in the store directory;
+///   byte-identical, and is no longer in the store directory; except
+///   (slice 030, F6) one that `lost+found` already holds: a file there
+///   before the open, or one this open moved, of the same length and
+///   equal to it but for the footer's file number and checksum (the last
+///   [`TABLE_NUMBERED_TAIL`] bytes of a table at least
+///   [`TABLE_FOOTER_LEN`] long, as `src/db.rs` masks them), may be
+///   deleted instead, and is then not listed;
 /// - what `lost+found` held is untouched;
 /// - `Db::lost_found` lists exactly the tables this open moved.
 pub fn check_open(fs: &Arc<dyn Fs>, dir: &Path, db: &Db, pre: &PreOpen, ctx: &str) {
     let after = tables(&**fs, dir);
     let lf = lost_found_files(&**fs, dir);
     let mut moved = Vec::new();
+    let mut deduped = Vec::new();
     for (name, bytes) in &pre.tables {
         let n = table_number(name).unwrap();
         if pre.verdict.live.contains(&n) {
@@ -502,13 +532,26 @@ pub fn check_open(fs: &Arc<dyn Fs>, dir: &Path, db: &Db, pre: &PreOpen, ctx: &st
             );
             match lf.get(name) {
                 Some(b) if b == bytes => moved.push(name.clone()),
+                Some(b) if pre.lost_found.get(name) == Some(b) => deduped.push(name),
                 Some(_) => panic!("{ctx}: lost+found/{name} differs from the table it holds"),
-                None => panic!(
-                    "{ctx}: unreferenced table {name} was deleted; no RemoveTable edit names \
-                     it, so it must be in lost+found"
-                ),
+                None => deduped.push(name),
             }
         }
+    }
+    // F6: a deleted unreferenced table must have a copy in lost+found, one
+    // that was there before the open or one this open moved there.
+    for name in deduped {
+        let bytes = &pre.tables[name];
+        let held = pre
+            .lost_found
+            .values()
+            .chain(moved.iter().map(|m| &pre.tables[m]))
+            .any(|b| same_table_bytes(bytes, b));
+        assert!(
+            held,
+            "{ctx}: unreferenced table {name} was deleted; no RemoveTable edit names it and \
+             lost+found holds no copy of it, so it must be in lost+found"
+        );
     }
     for name in after.keys() {
         let n = table_number(name).unwrap();

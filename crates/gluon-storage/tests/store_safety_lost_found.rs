@@ -42,6 +42,14 @@
 //! cuts), `GLUON_CRASH_SEED=n` replays one.
 //! Every failure names its seed.
 //!
+//! Slice 030 knobs for the seeded harness (`GLUON_AUDIT_KNOBS`, see
+//! `tests/audit_util/mod.rs`), off by default: `tears` sets the model knobs
+//! on its `SimFs` (G5, G6, G9), and `open-cut` draws a reopen's cut from
+//! the whole open, measured on a fork (G1), instead of its first 60 ops.
+//! `faults` and `rot` are not wired into this harness (its `check_open`
+//! oracle has no notion of an injected error); `crash.rs` and
+//! `table_cache_crash.rs` carry them.
+//!
 //! Readings these tests rely on (see the slice report):
 //! - The recovered manifest is the one `CURRENT` names, up to its torn tail.
 //!   A table whose `RemoveTable` edit sits in an older manifest (an open
@@ -54,6 +62,7 @@
 //! - `Db::lost_found` lists the file names moved by the open that returned
 //!   the `Db`, ascending.
 
+mod audit_util;
 mod bg_util;
 mod store_safety_util;
 
@@ -940,7 +949,15 @@ impl Run {
             let pre = pre_open(&fs, dir());
             let cut = cuts < 3 && self.rng.chance(1, 2);
             if cut {
-                img.cut_power_after(self.rng.below(60));
+                let n = if audit_util::Knobs::from_env().open_cut {
+                    let o = opts(self.mode());
+                    let total =
+                        audit_util::open_ops(&img, |f| Db::open(sim_fs(f), dir(), o).is_ok());
+                    self.rng.below(total + 1)
+                } else {
+                    self.rng.below(60)
+                };
+                img.cut_power_after(n);
             }
             match Db::open(Arc::clone(&fs), dir(), opts(self.mode())) {
                 Ok(db) if !img.is_powered_off() => {
@@ -951,8 +968,11 @@ impl Run {
                     let lf = lost_found_files(&*fs, dir());
                     let t = tables(&*fs, dir());
                     for (n, b) in must_keep {
+                        // Slice 030 (F6): or deleted, when lost+found holds
+                        // a copy of it under another name (`check_open`).
                         assert!(
-                            lf.get(n) == Some(b),
+                            lf.get(n) == Some(b)
+                                || lf.iter().any(|(m, x)| m != n && same_table_bytes(x, b)),
                             "{ctx}: table {n} must be in lost+found"
                         );
                     }
@@ -1000,7 +1020,7 @@ fn lost_found_crash_cycles() {
             seed,
             rng: SimRng::new(seed ^ 0x26_5000),
             u: universe(),
-            sim: SimFs::new(),
+            sim: audit_util::Knobs::from_env().sim(),
             lf_all: BTreeMap::new(),
             power_lost: false,
             cut_opens: 0,

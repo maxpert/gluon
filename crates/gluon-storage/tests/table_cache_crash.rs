@@ -23,14 +23,34 @@
 //! one. A failure names its seed. The existing crash suites
 //! (`crash.rs`, `bg_crash.rs`, `compact_all_crash.rs`, ...) run at 200
 //! seeds in the gate, as acceptance 3 asks.
+//!
+//! Slice 030 knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`),
+//! all off by default:
+//!
+//! - `tears`: the model knobs on every `SimFs` (G5, G6, G9);
+//! - `open-cut`: an open may be cut anywhere (measured on a fork), then
+//!   crashed and retried (G1);
+//! - `faults`: a cycle, or an open, may arm one `fail_next` fault (G2,
+//!   G10). A failed write or step ends the cycle as a cut does (the store
+//!   poisons), then the store reopens in the same boot or after a crash; a
+//!   failed read is just an error; a failed open is retried. After a fault
+//!   on a sync fires, the reopen or retry always follows a power loss
+//!   (`audit_util::power_loss`): never the same boot, never a process
+//!   crash (maintainer ruling, slice 030);
+//! - `rot`: a crash may flip one synced bit of a store file (G8). The
+//!   reopen or a read may then fail with `Corruption`, and a recovery may
+//!   differ from the model only if the flip hit a WAL segment's header or
+//!   newest record; either ends the seed, and so does a verified rot.
 
+mod audit_util;
 mod table_cache_util;
 
 use std::sync::{Arc, Mutex};
 
+use audit_util::{FaultPlan, Knobs, open_ops, power_loss, wal_records};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
-use gluon_storage::{Db, Options, WriteBatch};
+use gluon_storage::{Db, Error, Options, WriteBatch};
 use table_cache_util::*;
 
 const MAX_OPEN: usize = 4;
@@ -73,6 +93,98 @@ fn crash(fs: &SimFs, rng: &mut SimRng) -> SimFs {
     }
 }
 
+/// Slice 030: opens the store on `sim`, with an aimed cut (`open-cut`) or
+/// a fault (`faults`) in the open, crashing or retrying as needed. `None`
+/// if the open refused a rot with `Corruption`.
+fn open_store(
+    knobs: &Knobs,
+    sim: &mut SimFs,
+    rng: &mut SimRng,
+    o: &Options,
+    rotted: bool,
+    ctx: &str,
+) -> Option<Db> {
+    for tries in 0..64 {
+        let aimed = knobs.open_cut && tries < 3 && rng.chance(1, 3);
+        if aimed {
+            let total = open_ops(sim, |f| {
+                open(CapFs::new(Arc::new(f.clone()), u64::MAX).arc(), o.clone()).is_ok()
+            });
+            sim.cut_power_after(rng.below(total + 1));
+        }
+        let faulted = knobs.faults && tries < 3 && rng.chance(1, 4);
+        let base = sim.faults_fired();
+        let plan = if faulted {
+            let plan = FaultPlan::random(rng);
+            plan.arm(sim, rng.next_u64());
+            Some(plan)
+        } else {
+            None
+        };
+        let fs = CapFs::new(Arc::new(sim.clone()), u64::MAX);
+        let r = open(fs.arc(), o.clone());
+        let fired = sim.faults_fired() > base;
+        // A failed sync: no retry before a power loss (module docs).
+        let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
+        sim.clear_faults();
+        if sim.is_powered_off() {
+            drop(r);
+            *sim = if sync_fired {
+                power_loss(sim, rng)
+            } else {
+                crash(sim, rng)
+            };
+            continue;
+        }
+        if aimed {
+            sim.cut_power_after(u64::MAX);
+        }
+        match r {
+            Ok(db) => {
+                assert!(!fired, "{ctx}: open succeeded over an injected fault");
+                return Some(db);
+            }
+            Err(_) if fired => {
+                if sync_fired {
+                    *sim = power_loss(sim, rng);
+                } else if rng.chance(1, 2) {
+                    *sim = crash(sim, rng);
+                }
+            }
+            Err(Error::Corruption(_)) if rotted => return None,
+            Err(e) => panic!("{ctx}: open after a crash: {e}"),
+        }
+    }
+    panic!("{ctx}: the open never succeeded");
+}
+
+/// Slice 030 (`rot` knob): flips one synced bit of a store file of `sim`;
+/// returns `Some((loss allowed, what))` if it did (see `crash.rs`,
+/// `rot_loss_allowed`).
+fn maybe_rot(knobs: &Knobs, sim: &SimFs, rng: &mut SimRng) -> Option<(bool, String)> {
+    if !knobs.rot || !rng.chance(1, 4) {
+        return None;
+    }
+    let dir = std::path::Path::new("/db");
+    let wal_dir = dir.join("wal");
+    let before = audit_util::tree(sim, &wal_dir);
+    let store = |p: &std::path::Path| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        (p.parent() == Some(dir)
+            && (name.ends_with(".gtb") || name.starts_with("MANIFEST-") || name == "CURRENT"))
+            || (p.parent() == Some(&*wal_dir) && name.ends_with(".log"))
+    };
+    let r = sim.rot(rng, store)?;
+    let off = r.offset as usize;
+    let allowed = before.get(&r.path).is_some_and(|seg| {
+        off < audit_util::WAL_HEADER_LEN
+            || wal_records(seg)
+                .last()
+                .is_none_or(|&(start, _)| off >= start)
+    });
+    Some((allowed, format!("{r:?} (loss allowed: {allowed})")))
+}
+
 /// Whether the store equals `m` (full scan and every key's `get`).
 fn equals(db: &Db, m: &Model) -> Result<(), String> {
     let got = db.scan(b"", None, usize::MAX).map_err(|e| e.to_string())?;
@@ -101,22 +213,44 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
         Background::Manual
     };
     let cache = rng.chance(1, 2);
-    let mut sim = SimFs::new();
+    let knobs = Knobs::from_env();
+    let mut sim = knobs.sim();
+    // Slice 030: `Some((loss allowed, what))` once a rot was applied.
+    let mut rot: Option<(bool, String)> = None;
     let mut model = Model::new();
     // The model with the failed write applied, if a write failed.
     let mut maybe: Option<Model> = None;
     let mut evicted = 0u64;
     let mut peak_tables = 0usize;
     for cycle in 0..CYCLES {
-        let ctx = format!("{mode:?}, cache {cache}, cycle {cycle}");
-        let fs = CapFs::new(Arc::new(sim.clone()), u64::MAX);
-        let db = open(fs.arc(), options(mode, cache))
-            .unwrap_or_else(|e| panic!("{ctx}: open after a crash: {e}"));
+        let ctx = match &rot {
+            None => format!("{mode:?}, cache {cache}, cycle {cycle}"),
+            Some((_, r)) => format!("{mode:?}, cache {cache}, cycle {cycle}, after rot {r}"),
+        };
+        let Some(db) = open_store(
+            &knobs,
+            &mut sim,
+            &mut rng,
+            &options(mode, cache),
+            rot.is_some(),
+            &ctx,
+        ) else {
+            return (evicted, peak_tables);
+        };
+        // Slice 030: after a rot, a read may refuse it, and an allowed loss
+        // may leave the store below the model; either ends the seed.
+        let excused = |e: &str| {
+            rot.as_ref()
+                .is_some_and(|(allowed, _)| *allowed || e.contains("corruption"))
+        };
         // Recovery: the acknowledged writes, plus or minus the failed one.
         match (equals(&db, &model), maybe.take()) {
             (Ok(()), _) => {}
             (Err(e), Some(m)) => {
                 if let Err(e2) = equals(&db, &m) {
+                    if excused(&e) && excused(&e2) {
+                        return (evicted, peak_tables);
+                    }
                     panic!(
                         "{ctx}: recovered store is neither state: without the failed write: {e}; \
                          with it: {e2}"
@@ -124,7 +258,12 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                 }
                 model = m;
             }
+            (Err(e), None) if excused(&e) => return (evicted, peak_tables),
             (Err(e), None) => panic!("{ctx}: recovered store differs from the model: {e}"),
+        }
+        if rot.is_some() {
+            // Slice 030: the rot is verified; the seed ends.
+            return (evicted, peak_tables);
         }
         let tables = table_count(&db) as u64;
         peak_tables = peak_tables.max(tables as usize);
@@ -138,6 +277,16 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
         if rng.chance(2, 3) {
             sim.cut_power_after(rng.below(400));
         }
+        // Slice 030 (`faults` knob): one fault this cycle.
+        let base = sim.faults_fired();
+        let plan = if knobs.faults && rng.chance(1, 4) {
+            let plan = FaultPlan::random(&mut rng);
+            plan.arm(&sim, seed ^ cycle);
+            Some(plan)
+        } else {
+            None
+        };
+        let down = |sim: &SimFs| sim.is_powered_off() || sim.faults_fired() > base;
         'ops: for op in 0..250 {
             peak_tables = peak_tables.max(table_count(&db));
             match rng.below(12) {
@@ -168,7 +317,7 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                             match db.run_background_once() {
                                 Ok(true) => {}
                                 Ok(false) => break,
-                                Err(_) if sim.is_powered_off() => break 'ops,
+                                Err(_) if down(&sim) => break 'ops,
                                 Err(e) => panic!("{ctx}: background step: {e}"),
                             }
                         }
@@ -176,10 +325,7 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                     match db.write(&b, true) {
                         Ok(_) => model = next,
                         Err(e) => {
-                            assert!(
-                                sim.is_powered_off(),
-                                "{ctx}: write failed with power on: {e}"
-                            );
+                            assert!(down(&sim), "{ctx}: write failed with power on: {e}");
                             maybe = Some(next);
                             break 'ops;
                         }
@@ -187,17 +333,22 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                 }
                 6..=7 => {
                     let k = key(rng.below(KEYS));
-                    let got = db
-                        .get(&k)
-                        .unwrap_or_else(|e| panic!("{ctx}: get {}: {e}", show(&k)));
+                    let got = match db.get(&k) {
+                        Ok(got) => got,
+                        // Slice 030: a read the fault failed.
+                        Err(_) if down(&sim) => continue,
+                        Err(e) => panic!("{ctx}: get {}: {e}", show(&k)),
+                    };
                     assert_eq!(got.as_ref(), model.get(&k), "{ctx}: get {}", show(&k));
                 }
                 8 => {
                     let start = key(rng.below(KEYS));
                     let limit = 1 + rng.below(300) as usize;
-                    let got = db
-                        .scan(&start, None, limit)
-                        .unwrap_or_else(|e| panic!("{ctx}: scan: {e}"));
+                    let got = match db.scan(&start, None, limit) {
+                        Ok(got) => got,
+                        Err(_) if down(&sim) => continue,
+                        Err(e) => panic!("{ctx}: scan: {e}"),
+                    };
                     let want = model_scan(&model, &start, None, limit);
                     if got != want {
                         panic!("{ctx}: scan: {}", diff(&got, &want));
@@ -205,17 +356,17 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
                 }
                 9 => match db.run_background_once() {
                     Ok(_) => {}
-                    Err(_) if sim.is_powered_off() => break 'ops,
+                    Err(_) if down(&sim) => break 'ops,
                     Err(e) => panic!("{ctx}: background step: {e}"),
                 },
                 10 => match db.flush() {
                     Ok(()) => {}
-                    Err(_) if sim.is_powered_off() => break 'ops,
+                    Err(_) if down(&sim) => break 'ops,
                     Err(e) => panic!("{ctx}: flush: {e}"),
                 },
                 _ => match db.compact() {
                     Ok(()) => {}
-                    Err(_) if sim.is_powered_off() => break 'ops,
+                    Err(_) if down(&sim) => break 'ops,
                     Err(e) => panic!("{ctx}: compact: {e}"),
                 },
             }
@@ -223,12 +374,32 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
         peak_tables = peak_tables.max(table_count(&db));
         evicted += db.table_cache_stats().evicted;
         drop(db);
-        sim = crash(&sim, &mut rng);
+        let fired = sim.faults_fired() > base;
+        let sync_fired = fired && plan.is_some_and(|p| p.fails_sync());
+        sim.clear_faults();
+        // Slice 030: after a fault, the same boot may reopen; after a
+        // failed sync, only a power loss may precede the reopen.
+        if sync_fired {
+            sim = power_loss(&sim, &mut rng);
+            if rot.is_none() && cycle + 1 < CYCLES {
+                rot = maybe_rot(&knobs, &sim, &mut rng);
+            }
+        } else if !(fired && !sim.is_powered_off() && rng.chance(1, 2)) {
+            sim = crash(&sim, &mut rng);
+            if rot.is_none() && cycle + 1 < CYCLES {
+                rot = maybe_rot(&knobs, &sim, &mut rng);
+            }
+        }
     }
 
     // A last recovery.
-    let fs = CapFs::new(Arc::new(sim.clone()), u64::MAX);
-    let db = open(fs.arc(), options(mode, cache)).unwrap_or_else(|e| panic!("final open: {e}"));
+    let o = options(mode, cache);
+    let Some(db) = open_store(&knobs, &mut sim, &mut rng, &o, rot.is_some(), "final open") else {
+        return (evicted, peak_tables);
+    };
+    if rot.is_some() {
+        return (evicted, peak_tables);
+    }
     if let Err(e) = equals(&db, &model) {
         let m = maybe.unwrap_or_else(|| panic!("final recovery differs from the model: {e}"));
         equals(&db, &m).unwrap_or_else(|e2| {

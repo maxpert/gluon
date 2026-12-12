@@ -103,7 +103,10 @@
 //! stay on disk until it is done; the descriptor bound can close their
 //! files meanwhile. A table is closed when its handle and the last read
 //! holding it are gone, and only then deleted. Readers never wait for a
-//! compaction, so the wait ends.
+//! compaction, so the wait ends. It also ends when the store is poisoned
+//! or shuts down (slice 030, F9): the compaction then leaves its inputs on
+//! disk, and the next open deletes them, since the synced edit names them
+//! in a `RemoveTable` (slice 026, rule (a)).
 //!
 //! This relies on no public API holding a version across calls: `get`,
 //! `multi_get`, `scan` and `scan_at` pin a super version for the call
@@ -702,15 +705,36 @@ impl TableCache {
 
     /// Waits until every handle of `handles` is gone: no version and no
     /// read holds the table any more (see "Deleting tables" in the module
-    /// docs). The caller holds none of them. Ends only because no public
-    /// API holds a version across calls.
+    /// docs), or until `stop` holds (slice 030, F9: the store was poisoned
+    /// or is shutting down). Returns whether every handle is gone. The
+    /// caller holds none of them.
+    ///
+    /// `stop` is checked under the cache lock, so it must take no engine
+    /// lock; whoever makes it true then calls [`TableCache::wake_waiters`],
+    /// which takes the cache lock before it notifies, so no wakeup is lost.
     // TODO(streaming iterator): skip readers registered as long-lived and
     // defer their inputs' deletion instead of waiting (module docs).
-    pub(crate) fn wait_unreferenced(&self, handles: &[Weak<TableHandle>]) {
+    pub(crate) fn wait_unreferenced(
+        &self,
+        handles: &[Weak<TableHandle>],
+        stop: impl Fn() -> bool,
+    ) -> bool {
         let mut held = self.lock();
-        while handles.iter().any(|w| w.strong_count() > 0) {
+        loop {
+            if !handles.iter().any(|w| w.strong_count() > 0) {
+                return true;
+            }
+            if stop() {
+                return false;
+            }
             held = self.wait(held);
         }
+    }
+
+    /// Wakes every thread waiting in the cache, so that a waiter whose
+    /// `stop` condition just became true sees it (slice 030, F9).
+    pub(crate) fn wake_waiters(&self) {
+        self.wake();
     }
 }
 

@@ -19,8 +19,16 @@
 //!   record appended before it, like `sync`.
 //! - Recovery reads a non-tail segment only up to its successor's
 //!   `prev_end`; bytes after that point are never read.
+//!
+//! Slice 030: with `GLUON_AUDIT_KNOBS` naming `tears` (or `all`; see
+//! `tests/audit_util/mod.rs`), the seeded harness's `SimFs` gets zero
+//! extension on power loss, partial process writes and counted
+//! `create_dir_all` (G5, G6, G9). Off by default; the other knobs
+//! (`open-cut`, `faults`, `rot`) are not wired into this suite.
 
 #![allow(clippy::needless_range_loop)]
+
+mod audit_util;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -530,6 +538,7 @@ fn drive(
 fn crash_cycles(seed: u64, cycles: usize, kind_of: impl Fn(&mut SimRng) -> CrashKind) {
     let mut rng = SimRng::new(seed);
     let mut fs = new_fs();
+    audit_util::Knobs::from_env().apply(&fs);
     // As at the engine's first open: segment 1 is durable before the
     // manifest names it as the floor.
     let mut first = Some(create(&fs, 1, 0, 0, 1));

@@ -55,6 +55,32 @@
 //! reads until its first bad record. Everything else at or above the floor is
 //! garbage.
 //!
+//! Slice 030 reports, without changing what is recovered, damage that the
+//! log itself proves was done to synced bytes, so that the engine can
+//! refuse it or keep the evidence: a tail whose first bad record a valid
+//! record follows, the bad bytes not torn by a crash
+//! ([`ChainEnd::damaged`]); and a segment newer than the tail whose header
+//! is bad although it holds a record ([`Chain::damaged`]).
+//!
+//! Known limits, left to the synced-length watermark of WAL v2, both of
+//! which recover the prefix as a torn tail would, never more:
+//!
+//! - damage to the last record of a segment is not told from a torn tail;
+//! - a crash drops whole sectors of an unsynced write, which read as zeros,
+//!   so bad bytes that hold an all-zero, sector-aligned piece read as torn,
+//!   even when the zeros are a record's own (a value of 512 aligned zero
+//!   bytes) and the damage is elsewhere in it. Nothing in the v1 framing
+//!   tells the two apart, and a tear after unsynced writes must keep
+//!   opening;
+//! - a damaged length field that claims more bytes than the record has,
+//!   but a length a writer could emit (at most 256 MiB), reads as torn when
+//!   no later record chains to the damaged one: a valid record inside the
+//!   claimed extent may be the image of a record in the damaged record's
+//!   own value, so only one past it proves damage. A length above that cap
+//!   is damage by itself, since a crash only cuts or zeroes bytes, so any
+//!   valid record after it proves damage. WAL v2 is to close the rest with
+//!   a checksum over the record header alone.
+//!
 //! A record is good only if, besides its checksum and link, its version,
 //! kind and flags are as above, its body is a well-formed batch of at least
 //! one op within the key and value limits, and its seq continues the
@@ -93,6 +119,12 @@ const RECORD_CHECKED: usize = 0x10;
 const LINK_LEN: usize = 8;
 const RECORD_VERSION: u8 = 1;
 const KIND_BATCH: u8 = 1;
+/// The largest record body a writer emits: [`WalWriter::append`] refuses
+/// longer ones, and the engine's batches are capped at it
+/// (`max_batch_bytes`, slice 005). A stored `body_len` above it was never
+/// written: a crash only cuts or zeroes bytes, so such a length is damage
+/// (slice 030 review round 3, M2).
+const MAX_BODY_LEN: usize = crate::db::MAX_BATCH_BYTES;
 
 /// The fields of a valid segment header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +411,13 @@ impl WalWriter {
         self.len
     }
 
+    /// Whether a failed write, flush or sync poisoned the writer (slice
+    /// 030, F5: `close` and `sync_wal` still sync a healthy WAL on a store
+    /// that a background step poisoned).
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     fn check_poisoned(&self) -> Result<()> {
         if self.poisoned {
             Err(Error::Poisoned)
@@ -391,6 +430,12 @@ impl WalWriter {
 /// Checks what `append` is given against what recovery accepts; returns
 /// `body_len` and the seq of the last op.
 fn check_record(seq: Seq, next_seq: Seq, body: &[u8]) -> Result<(u32, Seq)> {
+    if body.len() > MAX_BODY_LEN {
+        return Err(Error::InvalidArgument(format!(
+            "WAL record body of {} bytes above {MAX_BODY_LEN}",
+            body.len()
+        )));
+    }
     let body_len = u32::try_from(body.len())
         .map_err(|_| Error::InvalidArgument("WAL record body over 4 GiB".into()))?;
     let count =
@@ -531,6 +576,9 @@ struct ReadEnd {
     at: usize,
     /// The seq after the last valid record (`first_seq` if there is none).
     next_seq: Seq,
+    /// The link of the last valid record (the header checksum if there is
+    /// none): the link seed of the record at `at`.
+    link: u64,
     /// Why reading stopped before the limit, if it did.
     why: Option<&'static str>,
 }
@@ -559,6 +607,7 @@ fn read_records(
                 return Ok(ReadEnd {
                     at,
                     next_seq,
+                    link,
                     why: Some(why),
                 });
             }
@@ -567,8 +616,216 @@ fn read_records(
     Ok(ReadEnd {
         at,
         next_seq,
+        link,
         why: None,
     })
+}
+
+/// The unit a power loss persists or drops as a whole (slice 030, F3): a
+/// 512-byte sector, as `SimFs` tears pending writes. A 4 KiB page that a
+/// real file system drops is a run of such sectors.
+const TEAR_SECTOR: usize = 512;
+
+/// Slice 030 (F3): whether the tail `seg`, whose reading stopped at a bad
+/// record (`end`), holds proof that the bad record was damaged after it was
+/// written, rather than torn by a crash before it was synced.
+///
+/// The proof is a valid record V somewhere after the bad record D (its
+/// checksum, fields and body verify, and its seq is above the last good
+/// record's): the log went on past D. V's checksum and seq filter keep a
+/// torn write from forging it, and segments are never reused, so V was
+/// written to this segment after D. V need not chain to D (review round 1):
+/// the damage may span D's end and the records after it. But an unchained V
+/// counts only at or past the end D's stored length gives it (review round
+/// 2): inside that extent, V may be the image of a record in D's own value,
+/// and D itself torn by a crash. A V that chains to D counts anywhere. A
+/// stored length above [`MAX_BODY_LEN`] gives D no extent (review round 3,
+/// M2): no writer emits it and a tear only cuts or zeroes bytes, so it is
+/// damage, and an unchained V anywhere after D counts.
+///
+/// Unsynced records persist out of order, though (review 01, D-B2): V may
+/// have reached the disk while part of what lies before it did not. A
+/// crash drops whole sectors of a write, and a dropped sector reads as
+/// zeros, so D is torn, not damaged, if any sector-aligned piece of the
+/// bytes from D to V, cut at [`TEAR_SECTOR`] boundaries, is all zeros. Only
+/// D's own bytes are checked when they are known: when V chains to D (its
+/// link follows D's stored checksum, or D's stored link when D's stored
+/// length ends at V), D is `[d, V)`; when D's own framing is intact (its
+/// stored link, where its stored length ends it, is the link its stored
+/// checksum gives) and V lies past that end, D is `[d, end)`, so that a
+/// crash tearing the record after a damaged D does not hide the damage.
+/// Otherwise the whole span `[d, V)` is checked.
+///
+/// Known limits, both towards "torn" (the pre-030 behaviour) and left to
+/// the synced-length watermark of WAL v2: a damaged D that holds an
+/// all-zero piece of its own (a value with 512 aligned zero bytes) reads as
+/// torn; a damaged length field that claims more bytes than D has, but no
+/// more than [`MAX_BODY_LEN`] (and whose damage also breaks the chain to
+/// the next record), reads as torn;
+/// and the last record of a segment has no V, so damage to it reads as a
+/// torn tail. Real devices may also tear inside a sector or expose
+/// stale bytes (G4, G14, slice 031), which would read as damage here.
+///
+/// Cost: one pass over the bytes after D, plus a checksum of the claimed
+/// body at each offset whose record header has the right version, kind,
+/// flags and a seq above the last good one. Crafted bytes can make that
+/// quadratic in the segment's length (slice 031).
+fn damaged_not_torn(seg: &[u8], end: &ReadEnd) -> bool {
+    let d = end.at;
+    let Some(head) = seg.get(d..).and_then(|b| b.get(..RECORD_HEADER_LEN)) else {
+        return false;
+    };
+    // D's successor's link seed, from D's stored checksum.
+    let via_checksum = next_link(get_u64(head, 0x10), end.link);
+    // Where D ends by its stored length; unknown if that length is one no
+    // writer emits (review round 3, M2): then the length itself is damage,
+    // and no part of the segment may be D's own value.
+    let by_len = usize::try_from(get_u32(head, 0))
+        .ok()
+        .filter(|&l| l <= MAX_BODY_LEN)
+        .and_then(|l| (d + RECORD_HEADER_LEN).checked_add(l))
+        .and_then(|e| e.checked_add(LINK_LEN));
+    // D's framing is intact if, where its stored length ends it, its stored
+    // link is the one its stored checksum gives: then D is `[d, framed)`,
+    // whatever follows it.
+    let framed = by_len
+        .filter(|&e| e <= seg.len())
+        .filter(|&e| get_u64(seg, e - LINK_LEN) == via_checksum);
+    let mut p = d + 1;
+    while p
+        .checked_add(RECORD_HEADER_LEN + LINK_LEN)
+        .is_some_and(|e| e <= seg.len())
+    {
+        // An unchained V inside D's stored extent may be a record image in
+        // D's own value (review round 2): only one at or past that extent
+        // counts.
+        if let Some(chained) = chained_record_at(seg, p, end.next_seq, via_checksum, by_len)
+            && (chained || by_len.is_none_or(|e| p >= e))
+        {
+            let to = match framed {
+                _ if chained => p,
+                Some(e) if p >= e => e,
+                _ => p,
+            };
+            return !has_zero_piece(seg, d, to);
+        }
+        p += 1;
+    }
+    false
+}
+
+/// The record at `p`, if it is a valid record (see [`valid_record_at`])
+/// with a seq of at least `min_seq`: whether its link chains to the record
+/// before it as [`damaged_not_torn`] describes. `None` if it is no valid
+/// record.
+fn chained_record_at(
+    seg: &[u8],
+    p: usize,
+    min_seq: Seq,
+    via_checksum: u64,
+    by_len: Option<usize>,
+) -> Option<bool> {
+    let (checksum, body_end) = valid_record_at(seg, p, min_seq)?;
+    let link = get_u64(seg, body_end);
+    let via_stored = by_len == Some(p) && link == next_link(checksum, get_u64(seg, p - LINK_LEN));
+    Some(link == next_link(checksum, via_checksum) || via_stored)
+}
+
+/// The record at `p`, if its version, kind, flags, seq (at least
+/// `min_seq`, and its last op at most [`MAX_SEQ`]), checksum and body
+/// verify, whatever its link: its checksum and where its body ends. The
+/// header fields and seq are checked before the checksum, so most offsets
+/// cost no hashing.
+fn valid_record_at(seg: &[u8], p: usize, min_seq: Seq) -> Option<(u64, usize)> {
+    let h = seg.get(p..p.checked_add(RECORD_HEADER_LEN)?)?;
+    if h[4] != RECORD_VERSION || h[5] != KIND_BATCH || get_u16(h, 6) != 0 {
+        return None;
+    }
+    let seq = get_u64(h, 0x08);
+    if seq < min_seq.max(1) || seq > MAX_SEQ {
+        return None;
+    }
+    let body_start = p + RECORD_HEADER_LEN;
+    let body_end = body_start.checked_add(usize::try_from(get_u32(h, 0)).ok()?)?;
+    let rec_end = body_end.checked_add(LINK_LEN)?;
+    if rec_end > seg.len() {
+        return None;
+    }
+    let checksum = get_u64(h, 0x10);
+    let body = &seg[body_start..body_end];
+    if record_checksum(&h[..RECORD_CHECKED], body) != checksum {
+        return None;
+    }
+    match validate_body(body) {
+        Ok(n) if n > 0 => {
+            last_seq(seq, n)?;
+            Some((checksum, body_end))
+        }
+        _ => None,
+    }
+}
+
+/// Whether some piece of `seg[d..p)`, cut at [`TEAR_SECTOR`] boundaries of
+/// the file, is all zeros.
+fn has_zero_piece(seg: &[u8], d: usize, p: usize) -> bool {
+    let mut lo = d;
+    while lo < p {
+        let hi = ((lo / TEAR_SECTOR + 1) * TEAR_SECTOR).min(p);
+        if seg[lo..hi].iter().all(|&b| b == 0) {
+            return true;
+        }
+        lo = hi;
+    }
+    false
+}
+
+/// Slice 030 (ruling 7 and F2): whether the segment `seg` (a whole file,
+/// read from segment `number`) holds a record: a valid record (see
+/// [`valid_record_at`]) at any offset after the header, with a seq of at
+/// least the header's `first_seq` if the header is valid. Its link is not
+/// checked, and the first record need not be the one (review round 1): the
+/// damage that broke the header may reach into the records after it.
+///
+/// A segment's header is synced before any record is appended to it, and
+/// segments are never reused, so a crash leaves at most a header and never
+/// a record behind a bad one: a record there proves the header was damaged
+/// after it was synced. Likewise a first open that never completed wrote no
+/// record (F2). The scan costs what [`damaged_not_torn`]'s does.
+fn segment_holds_record(seg: &[u8], number: u64) -> bool {
+    let min_seq = decode_header(seg, number).map_or(1, |h| h.first_seq);
+    let mut p = HEADER_LEN;
+    while p
+        .checked_add(RECORD_HEADER_LEN + LINK_LEN)
+        .is_some_and(|e| e <= seg.len())
+    {
+        if valid_record_at(seg, p, min_seq).is_some() {
+            return true;
+        }
+        p += 1;
+    }
+    false
+}
+
+/// Slice 030 (F2, ruling 1): whether WAL segment `n` of the store in `dir`
+/// holds at least one record (see [`segment_holds_record`]). Reads the
+/// whole file, and tells `held` the bytes it holds while it does (then 0),
+/// so that the caller can charge them as it charges the replay's segment
+/// (review round 1); a read error is returned.
+pub fn holds_record(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    n: u64,
+    held: &mut dyn FnMut(u64),
+) -> Result<bool> {
+    let f = fs.open(&segment_path(dir, n))?;
+    let len = f.len();
+    if len <= HEADER_LEN as u64 {
+        return Ok(false);
+    }
+    held(len);
+    let r = read_whole(&*f).map(|bytes| segment_holds_record(&bytes, n));
+    held(0);
+    r
 }
 
 /// Reads segment `n`'s header: `None` if the file is shorter than a
@@ -635,6 +892,11 @@ pub struct Chain {
     /// Segments at or above the floor with an invalid header or off the
     /// chain, ascending.
     pub garbage: Vec<u64>,
+    /// Slice 030 (ruling 7): the segments of `garbage` newer than the tail
+    /// (all of them without a tail) whose header is invalid but which hold
+    /// a record (see `segment_holds_record`): damaged after their header
+    /// was synced, not torn by a crash. Ascending.
+    pub damaged: Vec<u64>,
 }
 
 /// What [`Chain::replay`] found at the end of the chain.
@@ -645,18 +907,39 @@ pub struct ChainEnd {
     /// Largest sequence number recovered: the last op seq of every record,
     /// and the tail header's `first_seq - 1`; 0 without a tail.
     pub max_seq: Seq,
+    /// Slice 030 (F3): the tail's reading stopped at a record that a valid
+    /// record chained to it follows, and the record is damaged rather than
+    /// torn (see `damaged_not_torn`). Recovery still stops there.
+    pub damaged: bool,
 }
 
 /// Finds the chain of the log in `dir` from segment `floor` (the
 /// manifest's `log_number`) onwards, reading headers only. See
 /// [`recover`].
 pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
-    find_chain_inner(fs, dir, floor, false)
+    find_chain_inner(fs, dir, floor, false, &mut |_| {})
+}
+
+/// [`find_chain`], telling `held` the bytes it holds while it reads a
+/// segment with a bad header whole (see [`holds_record`]).
+pub fn find_chain_charged(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    floor: u64,
+    held: &mut dyn FnMut(u64),
+) -> Result<Chain> {
+    find_chain_inner(fs, dir, floor, false, held)
 }
 
 /// [`find_chain`]; with `whole`, each segment read is read whole and its
 /// bytes kept, so that [`recover`] opens each file once.
-fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Result<Chain> {
+fn find_chain_inner(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    floor: u64,
+    whole: bool,
+    held: &mut dyn FnMut(u64),
+) -> Result<Chain> {
     let mut numbers: Vec<u64> = fs
         .list(&wal_dir(dir))?
         .iter()
@@ -668,7 +951,9 @@ fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Re
 
     // The tail: the newest segment with a valid header. Newer ones are
     // garbage, but the floor segment itself must be valid (decision 11).
+    // Slice 030 (ruling 7): a newer one that holds a record was damaged.
     let mut tail = None;
+    let mut damaged = Vec::new();
     for &n in numbers.iter().rev() {
         if let (Some(header), bytes) = read_header(fs, dir, n, whole)? {
             tail = Some((header, bytes));
@@ -679,7 +964,11 @@ fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Re
                 "WAL floor segment {n} has a bad header"
             )));
         }
+        if holds_record(fs, dir, n, held)? {
+            damaged.push(n);
+        }
     }
+    damaged.reverse();
     let Some(tail) = tail else {
         return Ok(Chain {
             fs: Arc::clone(fs),
@@ -687,6 +976,7 @@ fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Re
             headers: Vec::new(),
             chain: Vec::new(),
             garbage: numbers,
+            damaged,
         });
     };
 
@@ -738,6 +1028,7 @@ fn find_chain_inner(fs: &Arc<dyn Fs>, dir: &Path, floor: u64, whole: bool) -> Re
         headers,
         chain,
         garbage,
+        damaged,
     })
 }
 
@@ -746,6 +1037,7 @@ impl fmt::Debug for Chain {
         f.debug_struct("Chain")
             .field("chain", &self.chain)
             .field("garbage", &self.garbage)
+            .field("damaged", &self.damaged)
             .finish()
     }
 }
@@ -754,6 +1046,45 @@ impl Chain {
     /// The tail segment's number, if the chain has one.
     pub fn tail(&self) -> Option<u64> {
         self.headers.last().map(|h| h.0.number)
+    }
+
+    /// Slice 030 (F3): reads the tail, as [`Chain::replay`] will, and
+    /// returns whether its reading stops at a damaged record (see
+    /// [`ChainEnd::damaged`]). For a caller that must refuse a damaged
+    /// tail before the replay of the segments below it writes anything.
+    /// `held` is told the bytes it holds, as [`ReplayEvent::Held`] is, and
+    /// 0 when it lets them go.
+    pub fn tail_damaged(&self, mut held: impl FnMut(u64)) -> Result<bool> {
+        let Some((header, kept)) = self.headers.last() else {
+            return Ok(false);
+        };
+        let header = *header;
+        // Charged before the read, as the bytes come in (review round 2).
+        let r = match kept {
+            Some(b) => {
+                held(b.len() as u64);
+                Self::check_tail(header, b.clone())
+            }
+            None => {
+                let f = self.fs.open(&segment_path(&self.dir, header.number))?;
+                held(f.len());
+                read_whole(&*f).and_then(|bytes| Self::check_tail(header, bytes))
+            }
+        };
+        held(0);
+        r
+    }
+
+    fn check_tail(header: SegmentHeader, bytes: Vec<u8>) -> Result<bool> {
+        if decode_header(&bytes, header.number) != Some(header) {
+            return Err(Error::corruption(format!(
+                "WAL segment {}: its header changed during recovery",
+                header.number
+            )));
+        }
+        let seg = Segment { header, bytes };
+        let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?;
+        Ok(end.why.is_some() && damaged_not_torn(&seg.bytes, &end))
     }
 
     /// Reads the chain's records, oldest first, one segment at a time,
@@ -776,6 +1107,7 @@ impl Chain {
             return Ok(ChainEnd {
                 tail: None,
                 max_seq: 0,
+                damaged: false,
             });
         };
         // Seqs are continuous along the chain, so the largest one is the
@@ -783,6 +1115,7 @@ impl Chain {
         // no record).
         let tail = *tail;
         let mut tail_end = (HEADER_LEN, tail.first_seq);
+        let mut damaged = false;
         for i in 0..self.headers.len() {
             let header = self.headers[i].0;
             let number = header.number;
@@ -835,6 +1168,7 @@ impl Chain {
                     let len = seg.bytes.len();
                     let end = read_records(&seg, len, &mut record)?;
                     tail_end = (end.at, end.next_seq);
+                    damaged = end.why.is_some() && damaged_not_torn(&seg.bytes, &end);
                 }
             }
             drop(seg);
@@ -843,6 +1177,7 @@ impl Chain {
         Ok(ChainEnd {
             tail: Some((tail.number, tail_end.0 as u64)),
             max_seq: tail_end.1 - 1,
+            damaged,
         })
     }
 }
@@ -855,7 +1190,7 @@ impl Chain {
 /// bad record in the tail ends the log there. The engine streams instead
 /// ([`find_chain`], [`Chain::replay`]); this is their composition.
 pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
-    let mut chain = find_chain_inner(fs, dir, floor, true)?;
+    let mut chain = find_chain_inner(fs, dir, floor, true, &mut |_| {})?;
     let mut records = Vec::new();
     let end = chain.replay(|ev| {
         if let ReplayEvent::Record(seq, body) = ev {
@@ -945,12 +1280,34 @@ impl From<u64> for SealTarget {
 /// on the tail yet, so recovering it again is safe. The cost is one rewrite
 /// of one segment per open.
 pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>) -> Result<u64> {
+    seal_recovered_charged(fs, dir, tail, &mut |_| {})
+}
+
+/// [`seal_recovered`], telling `held` the bytes of the tail it reads whole
+/// before it reads them, and 0 once it lets them go (slice 030 review
+/// round 2), so that the caller can charge them as it charges the
+/// replay's segment.
+pub fn seal_recovered_charged(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    tail: impl Into<SealTarget>,
+    held: &mut dyn FnMut(u64),
+) -> Result<u64> {
+    let tail = tail.into();
+    let f = fs.open(&segment_path(dir, tail.number))?;
+    held(f.len());
+    let r = read_whole(&*f).and_then(|bytes| seal_bytes(fs, dir, tail, bytes));
+    held(0);
+    r
+}
+
+/// The rest of [`seal_recovered`], on the tail's `bytes` as read.
+fn seal_bytes(fs: &Arc<dyn Fs>, dir: &Path, tail: SealTarget, bytes: Vec<u8>) -> Result<u64> {
     let SealTarget {
         number: tail,
         end: expected,
-    } = tail.into();
+    } = tail;
     let log = segment_path(dir, tail);
-    let bytes = fs.read_all(&log)?;
     let header = decode_header(&bytes, tail)
         .ok_or_else(|| Error::corruption(format!("WAL tail segment {tail} has a bad header")))?;
     // Where recovery stops in a tail depends on its bytes alone.
@@ -1056,6 +1413,145 @@ mod tests {
         fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
             self.inner.lock(path)
         }
+    }
+
+    type EvLog = Arc<Mutex<Vec<String>>>;
+
+    /// A file whose reads are logged.
+    #[derive(Debug)]
+    struct LogFile {
+        inner: Arc<dyn ReadableFile>,
+        log: EvLog,
+    }
+
+    impl ReadableFile for LogFile {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.log.lock().unwrap().push("read".into());
+            self.inner.read_exact_at(offset, buf)
+        }
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+    }
+
+    /// A `SimFs` whose files log their reads.
+    #[derive(Debug)]
+    struct LogFs {
+        inner: SimFs,
+        log: EvLog,
+    }
+
+    impl Fs for LogFs {
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.inner.create_dir_all(path)
+        }
+        fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+            self.inner.create(path)
+        }
+        fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+            Ok(Arc::new(LogFile {
+                inner: self.inner.open(path)?,
+                log: Arc::clone(&self.log),
+            }))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+        fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn nonce(&self) -> u64 {
+            self.inner.nonce()
+        }
+        fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+            self.inner.lock(path)
+        }
+    }
+
+    /// Slice 030 review round 4, 3: `append` refuses a body over
+    /// `MAX_BODY_LEN`, the cap damage detection trusts, writing nothing and
+    /// staying usable. (The zeroed body is never touched: the length is
+    /// checked first.)
+    #[test]
+    fn append_refuses_a_body_over_the_cap() {
+        let sim = SimFs::new();
+        let dir = Path::new("/db");
+        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+        fs.create_dir_all(&wal_dir(dir)).unwrap();
+        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+        let len = w.len();
+        let big = vec![0u8; MAX_BODY_LEN + 1];
+        match w.append(1, &big) {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains(&format!("above {MAX_BODY_LEN}")), "{m}");
+            }
+            r => panic!("a body of {} bytes: {r:?}", big.len()),
+        }
+        drop(big);
+        assert_eq!(w.len(), len, "nothing written");
+        let mut b = WriteBatch::new();
+        b.put(b"k", b"v");
+        w.append(1, b.body()).unwrap();
+    }
+
+    /// Slice 030 review round 3, L3: the seal and `Chain::tail_damaged`
+    /// (its unkept branch) charge the tail's whole length before they read
+    /// it, and release it after.
+    #[test]
+    fn whole_tail_reads_are_charged_before_they_happen() {
+        let sim = SimFs::new();
+        let dir = Path::new("/db");
+        let log: EvLog = Arc::new(Mutex::new(Vec::new()));
+        let fs: Arc<dyn Fs> = Arc::new(LogFs {
+            inner: sim.clone(),
+            log: Arc::clone(&log),
+        });
+        fs.create_dir_all(&wal_dir(dir)).unwrap();
+        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+        for i in 0..20u64 {
+            let mut b = WriteBatch::new();
+            b.put(format!("k{i}").as_bytes(), &[b'v'; 100]);
+            w.append(i + 1, b.body()).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        let len = sim.read_all(&segment_path(dir, 1)).unwrap().len() as u64;
+        let held = |log: &EvLog| {
+            let log = Arc::clone(log);
+            move |n: u64| log.lock().unwrap().push(format!("held {n}"))
+        };
+        let check = |what: &str| {
+            let got = std::mem::take(&mut *log.lock().unwrap());
+            let first_read = got.iter().position(|e| e == "read");
+            let charge = got.iter().position(|e| *e == format!("held {len}"));
+            assert!(
+                charge.is_some() && first_read.is_some() && charge < first_read,
+                "{what}: the charge of {len} bytes must come before the read: {got:?}"
+            );
+            assert_eq!(
+                got.last().map(String::as_str),
+                Some("held 0"),
+                "{what}: {got:?}"
+            );
+        };
+
+        let chain = find_chain(&fs, dir, 0).unwrap();
+        log.lock().unwrap().clear();
+        assert!(!chain.tail_damaged(held(&log)).unwrap());
+        check("tail_damaged");
+
+        let mut h = held(&log);
+        seal_recovered_charged(&fs, dir, 1, &mut h).unwrap();
+        check("seal_recovered_charged");
     }
 
     /// Review round 2, L1: a segment whose header, when replay reopens it,
