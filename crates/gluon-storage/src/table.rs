@@ -1503,6 +1503,7 @@ pub mod testing {
             number,
             kernels,
             Some(Arc::new(BlockCache::new(capacity))),
+            None,
         )
     }
 
