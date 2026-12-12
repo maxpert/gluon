@@ -521,7 +521,11 @@ impl Fs for StdFs {
     /// child may still hold a copy of the descriptor, see `StdLock`) and
     /// closes it, and the OS releases it when the process dies.
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
-        Ok(Box::new(StdLock::acquire(path)?))
+        Ok(Box::new(StdLock::acquire(path, true)?))
+    }
+
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        Ok(Box::new(StdLock::acquire(path, false)?))
     }
 }
 
@@ -549,11 +553,14 @@ impl Drop for StdLock {
 }
 
 impl StdLock {
-    fn acquire(path: &Path) -> io::Result<StdLock> {
+    /// Locks the file at `path`, creating it if `create`; without
+    /// `create` (slice 032, a read-only open) it is opened for reading
+    /// only, and a missing file is `NotFound`.
+    fn acquire(path: &Path, create: bool) -> io::Result<StdLock> {
         let file = OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
+            .write(create)
+            .create(create)
             .truncate(false)
             .open(path)?;
         match file.try_lock() {
@@ -634,6 +641,10 @@ impl Fs for UncachedStdFs {
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         StdFs.lock(path)
     }
+
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        StdFs.lock_existing(path)
+    }
 }
 
 #[cfg(test)]
@@ -672,7 +683,7 @@ mod tests {
     fn dropping_the_guard_releases_the_lock_while_a_duplicate_descriptor_is_open() {
         let d = Scratch::new("lock-dup");
         let path = d.0.join("LOCK");
-        let held = StdLock::acquire(&path).unwrap();
+        let held = StdLock::acquire(&path, true).unwrap();
         let dup = held.file.try_clone().unwrap();
         let busy = StdFs.lock(&path).unwrap_err();
         assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);

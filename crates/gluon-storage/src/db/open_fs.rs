@@ -1,0 +1,322 @@
+//! The file system an open writes through (slice 032, a full disk).
+//!
+//! [`OpenFs`] wraps the store's [`Fs`] for the length of one open, in one
+//! of two modes:
+//!
+//! - **Tracking** (a read-write open). While the open runs:
+//!   - every file it creates is recorded, so that a failed open can remove
+//!     the partial files it created itself, and only those (ruling 4); a
+//!     created file renamed elsewhere leaves the record (the seal's
+//!     `.seal`, renamed over the tail, is the tail now), and a rename onto
+//!     `CURRENT` commits the open: the new manifest is current, every file
+//!     created before it is referenced, and nothing is removed after it.
+//!     The rename commits once it is attempted, whatever it returns
+//!     (review round 1, finding 2): a rename can complete and still fail
+//!     (a non-idempotent rename retried over NFS returns ENOENT);
+//!   - every [`WritableFile::sync`] first calls [`WritableFile::flush`]
+//!     (ruling 2), so that a `StorageFull` from the sync itself comes from
+//!     the fsync (delayed allocation, NFS), not from handing bytes to the
+//!     OS. A `StorageFull` from a `create`, an `append`, a hand-over, a
+//!     `rename`, a `create_dir` or a `create_dir_all` (review round 1,
+//!     finding 4) means out of space; one from the fsync, [`Fs::sync_file`]
+//!     or [`Fs::sync_dir`] does not, and the open is not rerun after it, as
+//!     no in-process retry of a failed fsync is safe (slice 030,
+//!     fsyncgate). [`OpenFs::out_of_space`] tells the two apart. A
+//!     `StorageFull` from any other call (a read, a file open, a list) is
+//!     not out of space either: the open fails with it. (A `create_dir` of
+//!     step 1, before the store lock, is not retried: `Db::open` returns
+//!     its error before any attempt.)
+//!
+//!   Once the open ends ([`OpenFs::finish`]) it passes every call straight
+//!   through and records nothing: the WAL and manifest writers the open
+//!   created keep their (wrapped) files for the life of the store.
+//! - **Deny** (a read-only open, rule 7). Every mutating call fails with
+//!   `PermissionDenied`, before it reaches the file system: the open writes
+//!   nothing by construction, and a code path that tried to would fail
+//!   rather than write. Reads and [`Fs::lock_existing`] pass through.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
+
+/// What an [`OpenFs`] recorded during one attempt of an open.
+#[derive(Debug, Default)]
+struct Track {
+    /// Files created and not since renamed away, in creation order.
+    created: Vec<PathBuf>,
+    /// A rename onto `CURRENT` was attempted: the attempt's manifest may be
+    /// installed (review round 1, finding 2: even if the rename failed).
+    committed: bool,
+    /// An fsync (`sync` after a successful `flush`, `sync_file`,
+    /// `sync_dir`) failed with `StorageFull`.
+    fsync_full: bool,
+    /// A `create`, an `append`, a hand-over to the OS (`flush`, or the
+    /// flush before a sync), a `rename` or a directory creation failed with
+    /// `StorageFull`: out of space (ruling 2; review round 1, finding 4).
+    out_of_space: bool,
+}
+
+#[derive(Debug)]
+struct Shared {
+    /// `<dir>/CURRENT`.
+    current: PathBuf,
+    /// Tracking: the open is running. Cleared by [`OpenFs::finish`].
+    active: AtomicBool,
+    deny: bool,
+    track: Mutex<Track>,
+}
+
+impl Shared {
+    fn track(&self) -> MutexGuard<'_, Track> {
+        self.track.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Records an fsync's `StorageFull`, while the open runs.
+    fn note_sync<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &r
+            && e.kind() == io::ErrorKind::StorageFull
+            && self.active()
+        {
+            self.track().fsync_full = true;
+        }
+        r
+    }
+
+    /// Records a `StorageFull` from a create, a write or a hand-over, while
+    /// the open runs.
+    fn note_write<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &r
+            && e.kind() == io::ErrorKind::StorageFull
+            && self.active()
+        {
+            self.track().out_of_space = true;
+        }
+        r
+    }
+
+    fn denied(&self, what: &str, path: &Path) -> io::Result<()> {
+        if self.deny {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{what} {}: the store was opened read-only, and writes nothing",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// See the module docs.
+#[derive(Clone)]
+pub(super) struct OpenFs {
+    inner: Arc<dyn Fs>,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for OpenFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenFs")
+            .field("inner", &self.inner)
+            .field("deny", &self.shared.deny)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenFs {
+    fn new(inner: Arc<dyn Fs>, dir: &Path, deny: bool) -> OpenFs {
+        OpenFs {
+            inner,
+            shared: Arc::new(Shared {
+                current: dir.join(super::CURRENT),
+                active: AtomicBool::new(!deny),
+                deny,
+                track: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Tracking mode, for a read-write open of the store in `dir`.
+    pub(super) fn tracking(inner: Arc<dyn Fs>, dir: &Path) -> OpenFs {
+        OpenFs::new(inner, dir, false)
+    }
+
+    /// Deny mode, for a read-only open.
+    pub(super) fn deny(inner: Arc<dyn Fs>, dir: &Path) -> OpenFs {
+        OpenFs::new(inner, dir, true)
+    }
+
+    /// Forgets what the last attempt recorded, before the next one.
+    pub(super) fn restart(&self) {
+        *self.shared.track() = Track::default();
+    }
+
+    /// The files the attempt created that a failed open removes: none once
+    /// it committed, else every file it created and did not rename away.
+    pub(super) fn take_partial(&self) -> Vec<PathBuf> {
+        let mut t = self.shared.track();
+        if t.committed {
+            return Vec::new();
+        }
+        std::mem::take(&mut t.created)
+    }
+
+    /// Whether the attempt ran out of space (ruling 2): a `create`, an
+    /// `append`, a hand-over to the OS, a `rename` or a directory creation
+    /// failed with `StorageFull`, and no fsync did. Only then may the open release the reserve and rerun.
+    pub(super) fn out_of_space(&self) -> bool {
+        let t = self.shared.track();
+        t.out_of_space && !t.fsync_full
+    }
+
+    /// The open is over: from now on every call passes straight through.
+    pub(super) fn finish(&self) {
+        self.shared.active.store(false, Ordering::Release);
+        *self.shared.track() = Track::default();
+    }
+}
+
+/// A file created through an [`OpenFs`].
+struct OpenWritable {
+    inner: Box<dyn WritableFile>,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for OpenWritable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl WritableFile for OpenWritable {
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        let r = self.inner.append(data);
+        self.shared.note_write(r)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let r = self.inner.flush();
+        self.shared.note_write(r)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        if !self.shared.active() {
+            return self.inner.sync();
+        }
+        // Ruling 2: hand the bytes over first, so that a `StorageFull`
+        // from the sync is the fsync's.
+        let r = self.inner.flush();
+        self.shared.note_write(r)?;
+        let r = self.inner.sync();
+        self.shared.note_sync(r)
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+impl Fs for OpenFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.shared.denied("create_dir_all", path)?;
+        let r = self.inner.create_dir_all(path);
+        self.shared.note_write(r)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.shared.denied("create_dir", path)?;
+        let r = self.inner.create_dir(path);
+        self.shared.note_write(r)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.shared.denied("remove_dir", path)?;
+        self.inner.remove_dir(path)
+    }
+
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        self.shared.denied("create", path)?;
+        let r = self.inner.create(path);
+        let f = self.shared.note_write(r)?;
+        if self.shared.active() {
+            self.shared.track().created.push(path.to_path_buf());
+        }
+        Ok(Box::new(OpenWritable {
+            inner: f,
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        self.inner.open(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.shared.denied("rename", from)?;
+        if self.shared.active() && to == self.shared.current {
+            // Finding 2: committed on the attempt, before its result.
+            self.shared.track().committed = true;
+        }
+        let r = self.inner.rename(from, to);
+        self.shared.note_write(r)?;
+        if self.shared.active() {
+            self.shared.track().created.retain(|p| p != from && p != to);
+        }
+        Ok(())
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.shared.denied("remove", path)?;
+        self.inner.remove(path)?;
+        if self.shared.active() {
+            self.shared.track().created.retain(|p| p != path);
+        }
+        Ok(())
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.shared.denied("sync_dir", dir)?;
+        let r = self.inner.sync_dir(dir);
+        self.shared.note_sync(r)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.shared.denied("sync_file", path)?;
+        let r = self.inner.sync_file(path);
+        self.shared.note_sync(r)
+    }
+
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
+
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.shared.denied("lock (creating the lock file)", path)?;
+        self.inner.lock(path)
+    }
+
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock_existing(path)
+    }
+
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.inner.read_all(path)
+    }
+}

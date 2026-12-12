@@ -21,6 +21,12 @@ pub enum Error {
     Poisoned,
     /// Another open `Db` (in this process or another) holds the store's lock.
     Busy(String),
+    /// Slice 032 (DUR-5): the file system is full (`io::ErrorKind::StorageFull`,
+    /// ENOSPC). Poisons the store as any write failure does.
+    NoSpace(io::Error),
+    /// Slice 032: the call would write, and the store was opened with
+    /// `Options::read_only`.
+    ReadOnly,
 }
 
 impl Error {
@@ -37,6 +43,8 @@ impl fmt::Display for Error {
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             Error::Poisoned => write!(f, "store poisoned by an earlier write failure; reopen it"),
             Error::Busy(m) => write!(f, "store busy: {m}"),
+            Error::NoSpace(e) => write!(f, "no space left on the device: {e}"),
+            Error::ReadOnly => write!(f, "the store was opened read-only"),
         }
     }
 }
@@ -44,14 +52,20 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(e) => Some(e),
+            Error::Io(e) | Error::NoSpace(e) => Some(e),
             _ => None,
         }
     }
 }
 
+/// Slice 032 (DUR-5, ruling 6): an `io::Error` of kind `StorageFull`
+/// (ENOSPC) becomes [`Error::NoSpace`]; every other one [`Error::Io`].
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
-        Error::Io(e)
+        if e.kind() == io::ErrorKind::StorageFull {
+            Error::NoSpace(e)
+        } else {
+            Error::Io(e)
+        }
     }
 }

@@ -68,7 +68,8 @@
 //! Every item below is off by default, and while off it changes nothing: no
 //! operation count, no draw from any [`SimRng`], no byte of any image. The
 //! three model knobs (zero extension, partial process writes, counted
-//! directory creation) carry over to crash images and [`SimFs::fork`]s;
+//! directory creation), and the capacity of slice 032, carry over to crash
+//! images and [`SimFs::fork`]s;
 //! armed faults, short writes, a scheduled cut and `set_fail_syncs` do not.
 //!
 //! - **Targeted errors with continued operation**
@@ -107,6 +108,47 @@
 //!   Each directory [`Fs::create_dir_all`] creates is a mutating operation,
 //!   so a cut can land between two of them, or between one and the sync of
 //!   its parent.
+//!
+//! # Capacity (slice 032)
+//!
+//! [`SimFs::set_capacity`] bounds the bytes held by all files of the
+//! running image ([`SimFs::used_bytes`]: every byte handed to the OS, durable
+//! or pending, of every file that has a name; bytes still in a writer are
+//! not held). Off (`None`) by default, and while off it changes nothing.
+//! The capacity is a model knob: it carries over to crash images and forks.
+//!
+//! - An `append` that would take the bytes held, plus the bytes its writer
+//!   still holds, past the capacity fails with
+//!   [`io::ErrorKind::StorageFull`] and appends nothing. With short writes on
+//!   ([`SimFs::set_short_writes`]), the bytes in the process plus a prefix
+//!   of the new data, exactly up to the capacity, are handed to the OS
+//!   first, and the process buffer is emptied (a `write(2)` that filled the
+//!   disk).
+//! - A hand-over (`flush`, or the first half of a `sync`) that would go
+//!   past it, because another writer handed bytes over meanwhile, fails the
+//!   same way: the process buffer is dropped (short writes on: what fits is
+//!   handed over first). A `sync` that fails so never reaches the disk
+//!   flush, so it loses no pending write. Each counts as a mutating
+//!   operation; an armed fault or a scheduled cut on it comes first.
+//! - A `create` or `rename` fails the same way, changing nothing, if the
+//!   bytes held after it would be past the capacity (only possible when the
+//!   capacity was set below what is already held; a rename over a file
+//!   frees that file's bytes).
+//! - `remove`, and anything that shortens a file (a power loss dropping
+//!   pending bytes), free space at once in the running image. A power loss
+//!   that brings back a file whose `remove` was not durable may leave an
+//!   image above its capacity; then every write fails until space is freed.
+//! - Directories hold no bytes.
+//!
+//! [`SimFs::full_rejections`] counts the operations the capacity failed.
+//!
+//! # Zero runs (slice 032)
+//!
+//! A file's bytes are kept as runs of literal bytes and runs of zeros: a
+//! hand-over of at least 4 KiB that is all zero holds no memory, so the
+//! engine's `RESERVE` file (256 MiB at the default options) and a test's
+//! filler cost nothing, in the running image or in any crash image. Every
+//! read, crash outcome and byte count is the same as with a flat buffer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -222,11 +264,14 @@ struct Knobs {
     zero_extend: bool,
     partial_process_writes: bool,
     count_create_dir: bool,
+    /// Slice 032: the most bytes all files may hold; `None` = unbounded.
+    capacity: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone)]
 struct Node {
-    data: Vec<u8>,
+    /// Slice 032: runs of bytes and of zeros (see [`Data`]).
+    data: Data,
     durable_len: usize,
     /// Unsynced appends: (offset, len).
     pending: Vec<(u64, u64)>,
@@ -287,6 +332,8 @@ struct State {
     /// Slice 030: the hand-over a power cut struck (node, offset, length):
     /// the `write(2)` in flight when the machine stopped.
     in_flight: Option<(NodeRef, u64, u64)>,
+    /// Slice 032: operations the capacity failed so far.
+    full_rejections: u64,
 }
 
 /// In-memory [`Fs`] with crash simulation. Cloning shares the same state.
@@ -334,6 +381,7 @@ impl SimFs {
                 short_writes: None,
                 knobs: Knobs::default(),
                 in_flight: None,
+                full_rejections: 0,
             })),
         }
     }
@@ -344,6 +392,14 @@ impl SimFs {
     /// sync that the cut fails still hands its bytes to the OS first.
     pub fn cut_power_after(&self, n: u64) {
         lock(&self.state).ops_left = Some(n);
+    }
+
+    /// Slice 032: removes a cut scheduled by [`SimFs::cut_power_after`] and
+    /// returns the mutating operations it had left, so that a harness can
+    /// do work of its own (such as filling the disk) that the cut must not
+    /// strike, then schedule it again with `cut_power_after`.
+    pub fn take_cut(&self) -> Option<u64> {
+        lock(&self.state).ops_left.take()
     }
 
     /// Cuts power now.
@@ -383,7 +439,8 @@ impl SimFs {
 
     /// Slice 030: a copy of the file system as it is now, as a new file
     /// system, leaving `self` running: the image a process crash would leave
-    /// at this instant, with no write in flight. Model knobs carry over;
+    /// at this instant, with no write in flight. Model knobs (and, slice
+    /// 032, the capacity) carry over;
     /// faults, locks and a scheduled cut do not. For dry runs, such as
     /// measuring how many mutating operations an open takes.
     pub fn fork(&self) -> SimFs {
@@ -429,7 +486,8 @@ impl SimFs {
     /// Slice 030 (G2): with `Some(seed)`, a failed `Append` or `Flush` hands
     /// a random strict prefix of its bytes to the OS (a short `write(2)`),
     /// lengths drawn from `SimRng::new(seed)`. `None`, the default, hands
-    /// nothing over.
+    /// nothing over. Slice 032: a write the capacity fails hands over
+    /// exactly what fits (no draw), and a short write never goes past it.
     pub fn set_short_writes(&self, seed: Option<u64>) {
         lock(&self.state).short_writes = seed.map(SimRng::new);
     }
@@ -452,6 +510,61 @@ impl SimFs {
         lock(&self.state).knobs.count_create_dir = on;
     }
 
+    /// Slice 032: bounds the bytes all files may hold
+    /// ([`SimFs::used_bytes`]) to `cap`; `None`, the default, removes the
+    /// bound. See the module docs ("Capacity") for what fails. Setting it
+    /// below what is held already is allowed: every write then fails until
+    /// space is freed. It carries over to crash images and forks.
+    pub fn set_capacity(&self, cap: Option<u64>) {
+        lock(&self.state).knobs.capacity = cap;
+    }
+
+    /// Slice 032: the capacity [`SimFs::set_capacity`] set.
+    pub fn capacity(&self) -> Option<u64> {
+        lock(&self.state).knobs.capacity
+    }
+
+    /// Slice 032: the bytes held by all files of the running image: every
+    /// byte handed to the OS, durable or pending, of every file that has a
+    /// name. Bytes still in a writer are not counted.
+    pub fn used_bytes(&self) -> u64 {
+        used(&lock(&self.state))
+    }
+
+    /// Slice 032: how many operations the capacity has failed on this file
+    /// system (not carried over by a crash or a fork).
+    pub fn full_rejections(&self) -> u64 {
+        lock(&self.state).full_rejections
+    }
+
+    /// Slice 032: the bytes that still fit under the capacity, or `None`
+    /// with no capacity set.
+    fn room(st: &State) -> Option<u64> {
+        st.knobs.capacity.map(|c| c.saturating_sub(used(st)))
+    }
+
+    /// Slice 032: counts a rejection and returns its error.
+    fn no_space(st: &mut State, what: &str, p: &Path) -> io::Error {
+        st.full_rejections += 1;
+        io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "simulated full disk ({what} {}; capacity {:?})",
+                p.display(),
+                st.knobs.capacity
+            ),
+        )
+    }
+
+    /// Slice 032: a `create` or `rename` fails if the bytes held after it,
+    /// `used(st) - freed`, would be past the capacity.
+    fn check_held(st: &mut State, freed: u64, what: &str, p: &Path) -> io::Result<()> {
+        match st.knobs.capacity {
+            Some(c) if used(st).saturating_sub(freed) > c => Err(SimFs::no_space(st, what, p)),
+            _ => Ok(()),
+        }
+    }
+
     /// Slice 030 (G8): flips one random bit of one random byte inside the
     /// synced range of a random file that `path` accepts, and returns what
     /// it flipped; `None` if no such file has a synced byte. Rot is not an
@@ -470,7 +583,7 @@ impl SimFs {
         let mut n = lock(node);
         let offset = rng.below(n.durable_len as u64);
         let mask = 1u8 << rng.below(8);
-        n.data[offset as usize] ^= mask;
+        n.data.xor(offset as usize, mask);
         Some(Rot {
             path: p.clone(),
             offset,
@@ -583,6 +696,18 @@ impl SimFs {
     }
 }
 
+/// Slice 032: the bytes held by every file that has a name, each node once.
+fn used(st: &State) -> u64 {
+    let mut seen: BTreeSet<*const Mutex<Node>> = BTreeSet::new();
+    let mut total = 0u64;
+    for n in st.names.values() {
+        if seen.insert(Arc::as_ptr(n)) {
+            total += lock(n).data.len() as u64;
+        }
+    }
+    total
+}
+
 fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<PathBuf>, op: &DirOp) {
     match op {
         DirOp::Create(p, n) => {
@@ -636,6 +761,7 @@ fn image_state(
         short_writes: None,
         knobs,
         in_flight: None,
+        full_rejections: 0,
     }
 }
 
@@ -766,8 +892,8 @@ fn power_loss_image(st: &State, rng: &mut SimRng) -> State {
 /// The bytes of `n` after a power loss. With `zero_extend` (slice 030, G5)
 /// the size may also reach the end of one pending or lost write, the bytes
 /// that did not survive reading as zeros.
-fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Vec<u8> {
-    let mut out = n.data[..n.durable_len].to_vec();
+fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Data {
+    let mut out = n.data.prefix(n.durable_len);
     for &(off, len) in &n.pending {
         match rng.below(3) {
             0 => {}
@@ -792,27 +918,19 @@ fn power_loss_data(n: &Node, rng: &mut SimRng, zero_extend: bool) -> Vec<u8> {
             let i = rng.below(writes.len() as u64 + 1) as usize;
             if let Some(&(off, len)) = writes.get(i) {
                 let end = (off + len) as usize;
-                if out.len() < end {
-                    out.resize(end, 0);
-                }
+                out.resize_zeros(end);
             }
         }
     }
     // What a failed sync dropped never reaches the disk.
     for &(off, len) in &n.lost {
-        let lo = (off as usize).min(out.len());
-        let hi = ((off + len) as usize).min(out.len());
-        out[lo..hi].fill(0);
+        out.zero(off as usize, (off + len) as usize);
     }
     out
 }
 
-fn write_at(out: &mut Vec<u8>, src: &[u8], lo: u64, hi: u64) {
-    let (lo, hi) = (lo as usize, hi as usize);
-    if out.len() < hi {
-        out.resize(hi, 0);
-    }
-    out[lo..hi].copy_from_slice(&src[lo..hi]);
+fn write_at(out: &mut Data, src: &Data, lo: u64, hi: u64) {
+    out.copy_from(src, lo as usize, hi as usize);
 }
 
 /// A writer. `buf` holds the bytes still in the process (state 1 of the
@@ -821,7 +939,9 @@ fn write_at(out: &mut Vec<u8>, src: &[u8], lo: u64, hi: u64) {
 struct SimWritable {
     fs: SimFs,
     node: NodeRef,
-    buf: Vec<u8>,
+    /// Slice 032: runs, as the node's bytes are (see [`Data`]), so that a
+    /// large append of zeros is never copied.
+    buf: Data,
     /// The name it was created under (for [`SimFs::fail_next`]).
     path: PathBuf,
 }
@@ -829,16 +949,15 @@ struct SimWritable {
 /// Hands `buf` to the OS as one pending write of `node`. The caller holds
 /// the state lock and has ticked, so that the tick and the hand-over are one
 /// step.
-fn hand_over(node: &NodeRef, buf: &mut Vec<u8>) -> Option<(u64, u64)> {
+fn hand_over(node: &NodeRef, buf: &mut Data) -> Option<(u64, u64)> {
     if buf.is_empty() {
         return None;
     }
     let mut n = lock(node);
     let off = n.data.len() as u64;
     let len = buf.len() as u64;
-    n.data.extend_from_slice(buf);
+    n.data.append(buf);
     n.pending.push((off, len));
-    buf.clear();
     Some((off, len))
 }
 
@@ -860,6 +979,32 @@ impl SimWritable {
     /// over, the rest dropped.
     fn fail_write(&mut self, st: &mut State, e: io::Error) -> io::Result<()> {
         let keep = SimFs::short_len(st, self.buf.len());
+        // Slice 032: a short write never goes past the capacity.
+        let keep = SimFs::room(st).map_or(keep, |r| keep.min(r as usize));
+        self.buf.truncate(keep);
+        hand_over(&self.node, &mut self.buf);
+        self.buf.clear();
+        Err(e)
+    }
+
+    /// Slice 032: the error of a hand-over of `self.buf` that would go past
+    /// the capacity, counted; `None` if it fits.
+    fn over_capacity(&self, st: &mut State) -> Option<io::Error> {
+        let room = SimFs::room(st)?;
+        if self.buf.len() as u64 <= room {
+            return None;
+        }
+        Some(SimFs::no_space(st, "write to", &self.path))
+    }
+
+    /// Slice 032: a hand-over the capacity failed: with short writes on,
+    /// what fits is handed over; the rest of the process buffer is dropped.
+    fn fail_full(&mut self, st: &mut State, e: io::Error) -> io::Result<()> {
+        let keep = if st.short_writes.is_some() {
+            SimFs::room(st).unwrap_or(0) as usize
+        } else {
+            0
+        };
         self.buf.truncate(keep);
         hand_over(&self.node, &mut self.buf);
         self.buf.clear();
@@ -878,8 +1023,24 @@ impl WritableFile for SimWritable {
             }
             self.buf.extend_from_slice(data);
             let keep = SimFs::short_len(&mut st, self.buf.len());
+            // Slice 032: a short write never goes past the capacity.
+            let keep = SimFs::room(&st).map_or(keep, |r| keep.min(r as usize));
             self.buf.truncate(keep);
             hand_over(&self.node, &mut self.buf);
+            return Err(e);
+        }
+        // Slice 032: the capacity, counting what this writer still holds.
+        if let Some(room) = SimFs::room(&st)
+            && (self.buf.len() + data.len()) as u64 > room
+        {
+            let e = SimFs::no_space(&mut st, "append to", &path);
+            if st.short_writes.is_some() {
+                // A `write(2)` that filled the disk, then failed.
+                self.buf.extend_from_slice(data);
+                self.buf.truncate(room as usize);
+                hand_over(&self.node, &mut self.buf);
+                self.buf.clear();
+            }
             return Err(e);
         }
         self.buf.extend_from_slice(data);
@@ -898,6 +1059,11 @@ impl WritableFile for SimWritable {
                 SimFs::tick(&mut st)?;
                 return self.fail_write(&mut st, e);
             }
+            // Slice 032: another writer may have filled the disk meanwhile.
+            if let Some(e) = self.over_capacity(&mut st) {
+                SimFs::tick(&mut st)?;
+                return self.fail_full(&mut st, e);
+            }
         }
         self.hand_over_ticked(&mut st)
     }
@@ -905,6 +1071,16 @@ impl WritableFile for SimWritable {
     fn sync(&mut self) -> io::Result<()> {
         let fs = self.fs.clone();
         let mut st = lock(&fs.state);
+        // Slice 032: a hand-over past the capacity fails before the disk
+        // flush, so no pending write is lost.
+        if !self.buf.is_empty()
+            && !st.powered_off
+            && st.ops_left != Some(0)
+            && let Some(e) = self.over_capacity(&mut st)
+        {
+            SimFs::tick(&mut st)?;
+            return self.fail_full(&mut st, e);
+        }
         self.hand_over_ticked(&mut st)?;
         let path = self.path.clone();
         if let Some(e) = SimFs::take_fault(&mut st, SimOp::Sync, &[&path]) {
@@ -940,11 +1116,10 @@ impl ReadableFile for SimReadable {
         self.fs.check_op(SimOp::Read, &[&self.path])?;
         let n = lock(&self.node);
         let lo = usize::try_from(offset).map_err(io::Error::other)?;
-        let hi = lo
-            .checked_add(buf.len())
+        lo.checked_add(buf.len())
             .filter(|&h| h <= n.data.len())
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        buf.copy_from_slice(&n.data[lo..hi]);
+        n.data.read(lo, buf);
         Ok(())
     }
 
@@ -1040,6 +1215,7 @@ impl Fs for SimFs {
         if !st.dirs.contains(&parent(path)) {
             return Err(not_found(&parent(path)));
         }
+        SimFs::check_held(&mut st, 0, "create", path)?;
         let node: NodeRef = Arc::default();
         st.names.insert(path.to_path_buf(), node.clone());
         SimFs::log_dir_op(
@@ -1050,7 +1226,7 @@ impl Fs for SimFs {
         Ok(Box::new(SimWritable {
             fs: self.clone(),
             node,
-            buf: Vec::new(),
+            buf: Data::default(),
             path: path.to_path_buf(),
         }))
     }
@@ -1069,6 +1245,15 @@ impl Fs for SimFs {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
         SimFs::tick_op(&mut st, SimOp::Rename, &[from, to])?;
+        if st.knobs.capacity.is_some() {
+            // Slice 032: a rename over a file frees that file's bytes.
+            let src = st.names.get(from).cloned().ok_or_else(|| not_found(from))?;
+            let freed = match st.names.get(to) {
+                Some(t) if !Arc::ptr_eq(t, &src) => lock(t).data.len() as u64,
+                _ => 0,
+            };
+            SimFs::check_held(&mut st, freed, "rename to", to)?;
+        }
         let node = st.names.remove(from).ok_or_else(|| not_found(from))?;
         st.names.insert(to.to_path_buf(), node);
         // Logged against the target directory, as one atomic operation. The
@@ -1206,7 +1391,462 @@ impl Fs for SimFs {
             path: path.to_path_buf(),
         }))
     }
+
+    /// Slice 032 (ruling 5): as [`Fs::lock`]; `SimFs` creates no lock
+    /// file, so there is none to require.
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        Fs::lock(self, path)
+    }
 }
+
+/// Slice 032 (maintainer ruling 1): a file's bytes, kept as runs of
+/// literal bytes and runs of zeros, so that the engine's `RESERVE` file (and
+/// a test's filler) holds no memory: a hand-over of at least [`ZERO_RUN`]
+/// bytes that are all zero becomes a run of zeros. Every operation sees the
+/// same bytes a flat buffer would hold; only the memory differs.
+mod data {
+    /// The shortest hand-over kept as a run of zeros. Shorter zero writes
+    /// stay literal, so a file of small records stays one run.
+    pub(super) const ZERO_RUN: usize = 4096;
+
+    #[derive(Debug, Clone)]
+    enum Run {
+        Bytes(Vec<u8>),
+        Zeros(usize),
+    }
+
+    impl Run {
+        fn len(&self) -> usize {
+            match self {
+                Run::Bytes(b) => b.len(),
+                Run::Zeros(n) => *n,
+            }
+        }
+    }
+
+    /// Whether `b` is all zero: compared a page at a time against a page of
+    /// zeros (`memcmp`, fast in an unoptimised build too).
+    fn all_zero(b: &[u8]) -> bool {
+        static ZEROS: [u8; ZERO_RUN] = [0; ZERO_RUN];
+        b.chunks(ZERO_RUN).all(|c| c == &ZEROS[..c.len()])
+    }
+
+    /// See the module docs.
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct Data {
+        runs: Vec<Run>,
+        len: usize,
+        /// An empty buffer kept for the next run of literal bytes, so that
+        /// a writer's buffer keeps its allocation across hand-overs.
+        spare: Vec<u8>,
+    }
+
+    impl Data {
+        pub(super) fn len(&self) -> usize {
+            self.len
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        pub(super) fn clear(&mut self) {
+            for run in self.runs.drain(..) {
+                if let Run::Bytes(mut v) = run
+                    && v.capacity() > self.spare.capacity()
+                {
+                    v.clear();
+                    self.spare = v;
+                }
+            }
+            self.len = 0;
+        }
+
+        /// Appends every byte of `other`, then clears it (keeping its
+        /// buffer for reuse).
+        pub(super) fn append(&mut self, other: &mut Data) {
+            for run in &other.runs {
+                match run {
+                    Run::Bytes(v) => self.extend_bytes(v),
+                    Run::Zeros(n) => self.push(Run::Zeros(*n)),
+                }
+            }
+            other.clear();
+        }
+
+        fn push(&mut self, run: Run) {
+            let n = run.len();
+            if n == 0 {
+                return;
+            }
+            match (self.runs.last_mut(), run) {
+                (Some(Run::Zeros(z)), Run::Zeros(m)) => *z += m,
+                (Some(Run::Bytes(b)), Run::Bytes(c)) => b.extend_from_slice(&c),
+                (_, run) => self.runs.push(run),
+            }
+            self.len += n;
+        }
+
+        /// Appends `b`.
+        pub(super) fn extend_from_slice(&mut self, b: &[u8]) {
+            if b.len() >= ZERO_RUN && all_zero(b) {
+                self.push(Run::Zeros(b.len()));
+                return;
+            }
+            self.extend_bytes(b);
+        }
+
+        /// Extends with zeros to `end` bytes; a longer file is unchanged.
+        pub(super) fn resize_zeros(&mut self, end: usize) {
+            if end > self.len {
+                self.push(Run::Zeros(end - self.len));
+            }
+        }
+
+        /// Cuts the file to `end` bytes; a shorter file is unchanged.
+        pub(super) fn truncate(&mut self, end: usize) {
+            if end >= self.len {
+                return;
+            }
+            let mut at = 0;
+            let mut keep = 0;
+            for run in &mut self.runs {
+                let n = run.len();
+                if at + n <= end {
+                    at += n;
+                    keep += 1;
+                    continue;
+                }
+                let cut = end - at;
+                if cut > 0 {
+                    match run {
+                        Run::Bytes(b) => b.truncate(cut),
+                        Run::Zeros(z) => *z = cut,
+                    }
+                    keep += 1;
+                }
+                break;
+            }
+            self.runs.truncate(keep);
+            self.len = end;
+        }
+
+        /// The first `end` bytes (at most the whole file), as a new file.
+        pub(super) fn prefix(&self, end: usize) -> Data {
+            self.range(0, end.min(self.len))
+        }
+
+        /// Bytes `[lo, hi)`, which must be within the file, as a new file.
+        fn range(&self, lo: usize, hi: usize) -> Data {
+            let mut out = Data::default();
+            let mut at = 0;
+            for run in &self.runs {
+                let n = run.len();
+                let (a, b) = (lo.max(at), hi.min(at + n));
+                if a < b {
+                    match run {
+                        Run::Bytes(v) => out.push(Run::Bytes(v[a - at..b - at].to_vec())),
+                        Run::Zeros(_) => out.push(Run::Zeros(b - a)),
+                    }
+                }
+                at += n;
+                if at >= hi {
+                    break;
+                }
+            }
+            out
+        }
+
+        /// Fills `out` from offset `lo`; `lo + out.len()` must be within the
+        /// file.
+        pub(super) fn read(&self, lo: usize, out: &mut [u8]) {
+            let hi = lo + out.len();
+            let mut at = 0;
+            for run in &self.runs {
+                let n = run.len();
+                let (a, b) = (lo.max(at), hi.min(at + n));
+                if a < b {
+                    let dst = &mut out[a - lo..b - lo];
+                    match run {
+                        Run::Bytes(v) => dst.copy_from_slice(&v[a - at..b - at]),
+                        Run::Zeros(_) => dst.fill(0),
+                    }
+                }
+                at += n;
+                if at >= hi {
+                    break;
+                }
+            }
+        }
+
+        /// Replaces bytes `[lo, lo + src.len)` with `src`, first extending
+        /// the file with zeros to `lo` if it is shorter.
+        fn overwrite(&mut self, lo: usize, src: Data) {
+            self.resize_zeros(lo);
+            let hi = lo + src.len;
+            // In place, when the range lies inside one run of literal bytes.
+            let mut at = 0;
+            for run in &mut self.runs {
+                let n = run.len();
+                if lo >= at && hi <= at + n {
+                    if let Run::Bytes(v) = run {
+                        src.read(0, &mut v[lo - at..hi - at]);
+                        return;
+                    }
+                    break;
+                }
+                if at + n > lo {
+                    break;
+                }
+                at += n;
+            }
+            let tail = if hi < self.len {
+                self.range(hi, self.len)
+            } else {
+                Data::default()
+            };
+            self.truncate(lo);
+            for run in src.runs.into_iter().chain(tail.runs) {
+                self.push(run);
+            }
+        }
+
+        /// Copies bytes `[lo, hi)` of `src` to the same offsets here,
+        /// extending with zeros as needed (a pending write that survived a
+        /// power loss).
+        pub(super) fn copy_from(&mut self, src: &Data, lo: usize, hi: usize) {
+            if lo < self.len {
+                self.overwrite(lo, src.range(lo, hi));
+                return;
+            }
+            // Past the end (a power loss keeping the pending writes after
+            // the durable prefix, a sector at a time): appended run by run,
+            // with no new allocation for a run of zeros.
+            self.resize_zeros(lo);
+            let mut at = 0;
+            for run in &src.runs {
+                let n = run.len();
+                let (a, b) = (lo.max(at), hi.min(at + n));
+                if a < b {
+                    match run {
+                        Run::Bytes(v) => self.extend_bytes(&v[a - at..b - at]),
+                        Run::Zeros(_) => self.push(Run::Zeros(b - a)),
+                    }
+                }
+                at += n;
+                if at >= hi {
+                    break;
+                }
+            }
+        }
+
+        /// Appends `b` as literal bytes.
+        fn extend_bytes(&mut self, b: &[u8]) {
+            if b.is_empty() {
+                return;
+            }
+            if let Some(Run::Bytes(v)) = self.runs.last_mut() {
+                v.extend_from_slice(b);
+            } else {
+                let mut v = std::mem::take(&mut self.spare);
+                v.extend_from_slice(b);
+                self.runs.push(Run::Bytes(v));
+            }
+            self.len += b.len();
+        }
+
+        /// Zeros bytes `[lo, hi)`, clamped to the file.
+        pub(super) fn zero(&mut self, lo: usize, hi: usize) {
+            let hi = hi.min(self.len);
+            if lo < hi {
+                self.overwrite(
+                    lo,
+                    Data {
+                        runs: vec![Run::Zeros(hi - lo)],
+                        len: hi - lo,
+                        spare: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        /// Flips the bits of `mask` in the byte at `off`, within the file.
+        pub(super) fn xor(&mut self, off: usize, mask: u8) {
+            let mut b = [0u8];
+            self.read(off, &mut b);
+            b[0] ^= mask;
+            self.overwrite(
+                off,
+                Data {
+                    runs: vec![Run::Bytes(b.to_vec())],
+                    len: 1,
+                    spare: Vec::new(),
+                },
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A flat model of `d`.
+        fn flat(d: &Data) -> Vec<u8> {
+            let mut v = vec![0xAA; d.len()];
+            d.read(0, &mut v);
+            v
+        }
+
+        #[test]
+        fn runs_read_as_the_flat_bytes() {
+            let mut d = Data::default();
+            let mut m = Vec::new();
+            let z = vec![0u8; ZERO_RUN + 3];
+            for (i, chunk) in [&b"abc"[..], &z, b"de", &z, &z, b"", &[0u8; 5]]
+                .iter()
+                .enumerate()
+            {
+                d.extend_from_slice(chunk);
+                m.extend_from_slice(chunk);
+                assert_eq!(flat(&d), m, "after append {i}");
+            }
+            assert_eq!(d.runs.len(), 5, "two zero runs merged");
+            for lo in [0, 1, 3, 4, ZERO_RUN, ZERO_RUN + 5, m.len() - 1] {
+                for len in [0, 1, 7, ZERO_RUN] {
+                    let len = len.min(m.len() - lo);
+                    let mut out = vec![0xFF; len];
+                    d.read(lo, &mut out);
+                    assert_eq!(out, m[lo..lo + len], "read {lo}+{len}");
+                }
+            }
+            let p = d.prefix(ZERO_RUN + 4);
+            assert_eq!(flat(&p), m[..ZERO_RUN + 4]);
+            let mut t = d.clone();
+            t.truncate(ZERO_RUN + 5);
+            assert_eq!(flat(&t), m[..ZERO_RUN + 5]);
+            t.resize_zeros(ZERO_RUN + 9);
+            let mut mm = m[..ZERO_RUN + 5].to_vec();
+            mm.resize(ZERO_RUN + 9, 0);
+            assert_eq!(flat(&t), mm);
+        }
+
+        #[test]
+        fn overwrites_match_the_flat_model() {
+            let mut d = Data::default();
+            let mut m = Vec::new();
+            d.extend_from_slice(b"0123456789");
+            m.extend_from_slice(b"0123456789");
+            d.extend_from_slice(&[0u8; ZERO_RUN]);
+            m.extend_from_slice(&[0u8; ZERO_RUN]);
+            d.extend_from_slice(b"tail");
+            m.extend_from_slice(b"tail");
+            let src = d.clone();
+            // Copy into a shorter prefix, past its end.
+            let mut p = d.prefix(4);
+            let mut pm = m[..4].to_vec();
+            p.copy_from(&src, 8, ZERO_RUN + 12);
+            pm.resize(ZERO_RUN + 12, 0);
+            pm[8..ZERO_RUN + 12].copy_from_slice(&m[8..ZERO_RUN + 12]);
+            assert_eq!(flat(&p), pm);
+            // Zero a range across runs, clamped.
+            d.zero(5, ZERO_RUN + 12);
+            m[5..ZERO_RUN + 12].fill(0);
+            assert_eq!(flat(&d), m);
+            d.zero(ZERO_RUN + 13, 1 << 30);
+            let n = m.len();
+            m[ZERO_RUN + 13..n].fill(0);
+            assert_eq!(flat(&d), m);
+            // A bit flip inside a zero run and inside literal bytes.
+            d.xor(100, 0x10);
+            m[100] ^= 0x10;
+            d.xor(1, 0x01);
+            m[1] ^= 0x01;
+            assert_eq!(flat(&d), m);
+            assert_eq!(d.len(), m.len());
+        }
+
+        /// Differential: random operations on `Data` and on a flat buffer
+        /// read the same bytes.
+        #[test]
+        fn random_operations_match_the_flat_model() {
+            use super::super::SimRng;
+            for seed in 0..200u64 {
+                let mut rng = SimRng::new(seed);
+                let mut d = Data::default();
+                let mut m: Vec<u8> = Vec::new();
+                for step in 0..60 {
+                    let len = m.len();
+                    match rng.below(8) {
+                        0 | 1 => {
+                            let n = match rng.below(3) {
+                                0 => rng.below(16) as usize,
+                                1 => ZERO_RUN + rng.below(100) as usize,
+                                _ => rng.below(3 * ZERO_RUN as u64) as usize,
+                            };
+                            let b: Vec<u8> = if rng.chance(1, 2) {
+                                vec![0; n]
+                            } else {
+                                (0..n).map(|_| rng.below(3) as u8).collect()
+                            };
+                            d.extend_from_slice(&b);
+                            m.extend_from_slice(&b);
+                        }
+                        2 => {
+                            let end = rng.below(len as u64 + 10) as usize;
+                            d.truncate(end);
+                            m.truncate(end.min(len));
+                        }
+                        3 => {
+                            let end = rng.below(len as u64 + 2 * ZERO_RUN as u64) as usize;
+                            d.resize_zeros(end);
+                            if end > len {
+                                m.resize(end, 0);
+                            }
+                        }
+                        4 if len > 0 => {
+                            let lo = rng.below(len as u64) as usize;
+                            let hi = lo + rng.below((len - lo) as u64 + 1) as usize;
+                            let src = d.clone();
+                            let srcm = m.clone();
+                            let at = rng.below(lo as u64 + 1) as usize;
+                            let mut p = src.prefix(at);
+                            let mut pm = srcm[..at].to_vec();
+                            p.copy_from(&src, lo, hi);
+                            if pm.len() < hi {
+                                pm.resize(hi, 0);
+                            }
+                            pm[lo..hi].copy_from_slice(&srcm[lo..hi]);
+                            assert_eq!(flat(&p), pm, "seed {seed} step {step}: copy_from");
+                            d = p;
+                            m = pm;
+                        }
+                        5 if len > 0 => {
+                            let lo = rng.below(len as u64) as usize;
+                            let hi = lo + rng.below(2 * (len - lo) as u64 + 1) as usize;
+                            d.zero(lo, hi);
+                            m[lo..hi.min(len)].fill(0);
+                        }
+                        6 if len > 0 => {
+                            let off = rng.below(len as u64) as usize;
+                            let mask = 1u8 << rng.below(8);
+                            d.xor(off, mask);
+                            m[off] ^= mask;
+                        }
+                        _ => {
+                            let end = rng.below(len as u64 + 1) as usize;
+                            let p = d.prefix(end);
+                            assert_eq!(flat(&p), m[..end], "seed {seed} step {step}: prefix");
+                        }
+                    }
+                    assert_eq!(d.len(), m.len(), "seed {seed} step {step}: len");
+                    assert_eq!(flat(&d), m, "seed {seed} step {step}");
+                }
+            }
+        }
+    }
+}
+
+use data::Data;
 
 #[cfg(test)]
 mod tests {
@@ -1865,6 +2505,25 @@ mod tests {
         );
     }
 
+    /// Slice 032: `take_cut` removes a scheduled cut and returns what it
+    /// had left; scheduling it again resumes the count.
+    #[test]
+    fn take_cut_pauses_a_scheduled_cut() {
+        let fs = durable_db();
+        assert_eq!(fs.take_cut(), None);
+        fs.cut_power_after(2);
+        let mut f = fs.create(Path::new("/db/x")).unwrap(); // 1 left
+        let left = fs.take_cut();
+        assert_eq!(left, Some(1));
+        for _ in 0..5 {
+            f.append(b"x").unwrap(); // not struck
+        }
+        fs.cut_power_after(left.unwrap());
+        f.append(b"y").unwrap();
+        assert!(f.append(b"z").is_err());
+        assert!(fs.is_powered_off());
+    }
+
     #[test]
     fn power_cut_fails_later_ops() {
         let fs = SimFs::new();
@@ -1873,5 +2532,214 @@ mod tests {
         let mut f = fs.create(Path::new("/d/x")).unwrap();
         assert!(f.append(b"x").is_err());
         assert!(fs.is_powered_off());
+    }
+
+    // -- Slice 032: capacity ------------------------------------------------
+
+    fn full(e: &io::Error) -> bool {
+        e.kind() == io::ErrorKind::StorageFull
+    }
+
+    /// `used_bytes` counts every byte handed to the OS, durable or pending,
+    /// of every named file, each file once; not bytes still in a writer.
+    #[test]
+    fn used_bytes_counts_handed_over_bytes_of_named_files() {
+        let fs = durable_db();
+        assert_eq!(fs.used_bytes(), 0);
+        let mut a = fs.create(Path::new("/db/a")).unwrap();
+        a.append(b"12345").unwrap();
+        assert_eq!(fs.used_bytes(), 0, "bytes in the process are not held");
+        a.flush().unwrap();
+        assert_eq!(fs.used_bytes(), 5, "pending bytes are held");
+        a.append(b"678").unwrap();
+        a.sync().unwrap();
+        assert_eq!(fs.used_bytes(), 8, "durable bytes are held");
+        let mut b = fs.create(Path::new("/db/b")).unwrap();
+        b.append(&[0u8; 100]).unwrap();
+        b.flush().unwrap();
+        assert_eq!(fs.used_bytes(), 108);
+        // A rename moves the bytes; a rename over a file frees the target's.
+        fs.rename(Path::new("/db/a"), Path::new("/db/c")).unwrap();
+        assert_eq!(fs.used_bytes(), 108);
+        fs.rename(Path::new("/db/c"), Path::new("/db/b")).unwrap();
+        assert_eq!(fs.used_bytes(), 8);
+        // A remove frees at once, durable or not.
+        fs.remove(Path::new("/db/b")).unwrap();
+        assert_eq!(fs.used_bytes(), 0);
+    }
+
+    /// An append past the capacity fails with `StorageFull` and appends
+    /// nothing; an append that fills it exactly succeeds; the writer's own
+    /// buffered bytes count.
+    #[test]
+    fn append_past_capacity_fails_and_writes_nothing() {
+        let (fs, mut f) = durable_file(b"abc");
+        fs.set_capacity(Some(10));
+        assert_eq!(fs.capacity(), Some(10));
+        f.append(b"defg").unwrap(); // 3 held + 4 buffered = 7
+        let ops = fs.mutating_ops();
+        let e = f.append(b"hijk").unwrap_err(); // 7 + 4 = 11 > 10
+        assert!(full(&e), "{e:?}");
+        assert_eq!(fs.mutating_ops(), ops + 1, "a rejected append is counted");
+        assert_eq!(fs.full_rejections(), 1);
+        assert_eq!(f.len(), 7, "nothing appended");
+        f.append(b"hij").unwrap(); // exactly 10
+        f.sync().unwrap();
+        assert_eq!(fs.read_all(Path::new("/db/x")).unwrap(), b"abcdefghij");
+        assert_eq!(fs.used_bytes(), 10);
+        let e = f.append(b"k").unwrap_err();
+        assert!(full(&e));
+        assert_eq!(fs.read_all(Path::new("/db/x")).unwrap(), b"abcdefghij");
+        // Lifting the capacity lets it through.
+        fs.set_capacity(None);
+        f.append(b"k").unwrap();
+        f.sync().unwrap();
+        assert_eq!(fs.used_bytes(), 11);
+        assert_eq!(fs.full_rejections(), 2);
+    }
+
+    /// With short writes on, a rejected append hands over exactly what fits
+    /// (the process buffer first) and empties the buffer.
+    #[test]
+    fn short_write_fills_the_disk_exactly() {
+        let (fs, mut f) = durable_file(b"abc");
+        fs.set_capacity(Some(8));
+        fs.set_short_writes(Some(1));
+        f.append(b"de").unwrap();
+        let e = f.append(b"fghij").unwrap_err();
+        assert!(full(&e));
+        assert_eq!(fs.read_all(Path::new("/db/x")).unwrap(), b"abcdefgh");
+        assert_eq!(fs.used_bytes(), 8);
+        assert_eq!(f.len(), 8, "the buffer was emptied");
+        // What was handed over is pending, not durable.
+        for i in power_losses(&fs, 32, 9) {
+            let b = i.read_all(Path::new("/db/x")).unwrap();
+            assert!(b.starts_with(b"abc") && b.len() <= 8, "{b:?}");
+        }
+    }
+
+    /// A hand-over past the capacity (another writer filled the disk after
+    /// this one buffered) fails, drops the buffer, and, in a sync, loses no
+    /// pending write.
+    #[test]
+    fn hand_over_past_capacity_fails_flush_and_sync() {
+        let (fs, mut f) = durable_file(b"abc");
+        f.append(b"de").unwrap();
+        f.flush().unwrap(); // "de" pending
+        f.append(b"fgh").unwrap(); // buffered
+        let mut g = fs.create(Path::new("/db/y")).unwrap();
+        fs.sync_dir(Path::new("/db")).unwrap();
+        fs.set_capacity(Some(8));
+        g.append(b"123").unwrap();
+        g.flush().unwrap(); // 5 + 3 = 8: full
+        assert_eq!(fs.used_bytes(), 8);
+        let ops = fs.mutating_ops();
+        let e = f.sync().unwrap_err();
+        assert!(full(&e), "{e:?}");
+        assert_eq!(fs.mutating_ops(), ops + 1);
+        assert_eq!(fs.read_all(Path::new("/db/x")).unwrap(), b"abcde");
+        assert_eq!(f.len(), 5, "the buffer was dropped");
+        // The pending "de" was not lost by the failed sync: a later sync
+        // makes it durable.
+        f.sync().unwrap();
+        for i in power_losses(&fs.fork(), 16, 10) {
+            assert_eq!(i.read_all(Path::new("/db/x")).unwrap(), b"abcde");
+        }
+        // A flush fails the same way.
+        g.append(b"4").unwrap_err();
+        fs.set_capacity(Some(9));
+        g.append(b"4").unwrap();
+        let mut h = fs.create(Path::new("/db/z")).unwrap();
+        h.append(b"!").unwrap();
+        h.flush().unwrap(); // 9: full
+        let e = g.flush().unwrap_err();
+        assert!(full(&e));
+        assert_eq!(fs.read_all(Path::new("/db/y")).unwrap(), b"123");
+    }
+
+    /// `create` and `rename` fail only when the bytes held after them would
+    /// be past the capacity (it was set below what is held); `remove`
+    /// always works and frees.
+    #[test]
+    fn create_and_rename_fail_only_over_capacity() {
+        let (fs, _f) = durable_file(b"abcdef");
+        fs.set_capacity(Some(6));
+        // Exactly full: a create holds no bytes, so it fits.
+        let _g = fs.create(Path::new("/db/y")).unwrap();
+        fs.set_capacity(Some(5));
+        let e = fs.create(Path::new("/db/z")).err().unwrap();
+        assert!(full(&e));
+        assert!(
+            !fs.exists(Path::new("/db/z")),
+            "a failed create changes nothing"
+        );
+        let e = fs
+            .rename(Path::new("/db/x"), Path::new("/db/w"))
+            .unwrap_err();
+        assert!(full(&e));
+        assert!(fs.exists(Path::new("/db/x")) && !fs.exists(Path::new("/db/w")));
+        // A rename over the 6-byte file frees it: 0 bytes held after.
+        fs.rename(Path::new("/db/y"), Path::new("/db/x")).unwrap();
+        assert_eq!(fs.used_bytes(), 0);
+        let (fs, _f) = durable_file(b"abcdef");
+        fs.set_capacity(Some(0));
+        fs.remove(Path::new("/db/x")).unwrap();
+        assert_eq!(fs.used_bytes(), 0);
+        fs.create(Path::new("/db/x")).unwrap();
+    }
+
+    /// The capacity survives both kinds of crash and a fork; a power loss
+    /// that drops pending bytes frees them; the rejection count does not
+    /// carry over.
+    #[test]
+    fn capacity_survives_crash_and_fork() {
+        let (fs, mut f) = durable_file(b"abc");
+        f.append(b"defgh").unwrap();
+        f.flush().unwrap();
+        fs.set_capacity(Some(8));
+        f.append(b"!").unwrap_err();
+        let fork = fs.fork();
+        assert_eq!(fork.capacity(), Some(8));
+        assert_eq!(fork.full_rejections(), 0);
+        let p = fs.crash(CrashKind::Process, &mut SimRng::new(3));
+        assert_eq!(p.capacity(), Some(8));
+        assert_eq!(p.used_bytes(), 8);
+        let mut g = p.create(Path::new("/db/y")).unwrap();
+        assert!(full(&g.append(b"!").unwrap_err()));
+        let mut freed = false;
+        for i in power_losses(&p, 32, 11) {
+            assert_eq!(i.capacity(), Some(8));
+            let n = i.read_all(Path::new("/db/x")).unwrap().len() as u64;
+            assert_eq!(i.used_bytes(), n);
+            freed |= n < 8;
+        }
+        assert!(freed, "a power loss that drops pending bytes frees them");
+    }
+
+    /// With the capacity off nothing changes: no rejection, no extra
+    /// operation, the same bytes.
+    #[test]
+    fn capacity_off_changes_nothing() {
+        let run = |cap: Option<u64>| {
+            let (fs, mut f) = durable_file(b"abc");
+            fs.set_capacity(cap);
+            for i in 0..50u8 {
+                f.append(&[i; 37]).unwrap();
+                if i % 3 == 0 {
+                    f.flush().unwrap();
+                }
+            }
+            f.sync().unwrap();
+            let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(4));
+            (
+                fs.mutating_ops(),
+                fs.full_rejections(),
+                img.read_all(Path::new("/db/x")).unwrap(),
+            )
+        };
+        let off = run(None);
+        assert_eq!(off.1, 0);
+        assert_eq!(run(Some(u64::MAX)), off);
+        assert_eq!(run(Some(3 + 50 * 37)), off, "exactly full is not over");
     }
 }

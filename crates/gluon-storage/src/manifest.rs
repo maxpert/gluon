@@ -709,7 +709,7 @@ fn read_referenced(fs: &Arc<dyn Fs>, path: &Path) -> Result<Vec<u8>> {
         if e.kind() == io::ErrorKind::NotFound {
             Error::corruption(format!("missing {}", path.display()))
         } else {
-            Error::Io(e)
+            e.into()
         }
     })
 }

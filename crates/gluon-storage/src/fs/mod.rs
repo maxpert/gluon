@@ -226,6 +226,26 @@ pub trait Fs: Send + Sync + Debug {
     /// process holds no lock). `Db::open` locks `<dir>/LOCK`.
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>>;
 
+    /// Slice 032 (ruling 5): [`Fs::lock`] for a read-only open, which
+    /// writes nothing: the file at `path` must exist already, and a missing
+    /// one is an error of kind `NotFound`; nothing is created.
+    ///
+    /// The default fails with `io::ErrorKind::Unsupported` and never calls
+    /// [`Fs::lock`], which may create the file (review round 1, finding 6,
+    /// ruling 5): a wrapper `Fs` must forward it explicitly. [`StdFs`] opens
+    /// the file without creating it; [`SimFs`] keeps a registry and makes
+    /// no file, so its version is its `lock`.
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{}: this file system does not implement Fs::lock_existing, which a \
+                 read-only open needs",
+                path.display()
+            ),
+        ))
+    }
+
     /// Reads a whole file.
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
         let f = self.open(path)?;

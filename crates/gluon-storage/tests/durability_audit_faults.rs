@@ -28,7 +28,10 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use audit_util::{seeds, tree, tree_diff};
+use audit_util::{
+    FaultPlan, Target, check_failed_open, create_dir_before_lock, reserve_len, seeds, tree,
+    tree_diff,
+};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, SimFs, SimOp, SimRng};
 use gluon_storage::{Db, Error, Options, WriteBatch};
@@ -66,7 +69,18 @@ fn opts() -> Options {
 }
 
 fn open(fs: &SimFs) -> gluon_storage::Result<Db> {
-    Db::open(Arc::new(fs.clone()), Path::new(DIR), opts())
+    open_with(fs, &opts())
+}
+
+fn open_with(fs: &SimFs, o: &Options) -> gluon_storage::Result<Db> {
+    Db::open(Arc::new(fs.clone()), Path::new(DIR), o.clone())
+}
+
+/// [`opts`] with no `RESERVE` (slice 032, `reserve_bytes = Some(0)`).
+fn no_reserve() -> Options {
+    let mut o = opts();
+    o.reserve_bytes = Some(0);
+    o
 }
 
 fn wkey(i: usize) -> Vec<u8> {
@@ -146,8 +160,13 @@ enum Phase {
 /// writes, and `sync = false` acked writes on top. For `Open`, closed
 /// cleanly.
 fn fixture(phase: Phase) -> (SimFs, Option<Db>, Log) {
+    fixture_with(phase, &opts())
+}
+
+/// [`fixture`] with the options `o`.
+fn fixture_with(phase: Phase, o: &Options) -> (SimFs, Option<Db>, Log) {
     let fs = SimFs::new();
-    let db = open(&fs).unwrap();
+    let db = open_with(&fs, o).unwrap();
     let mut log = Log::default();
     for _ in 0..2 {
         log.writes(&db, 30, 0);
@@ -164,18 +183,42 @@ fn fixture(phase: Phase) -> (SimFs, Option<Db>, Log) {
     (fs, Some(db), log)
 }
 
-/// One G2 case: the `k`-th `op` of the phase fails with `kind`. Returns
-/// `None` if the phase has fewer than `k + 1` such ops (the fault never
-/// fired), else the failures found.
-fn fault_case(phase: Phase, op: SimOp, kind: io::ErrorKind, k: u64) -> Option<Vec<String>> {
-    let (fs, db, mut log) = fixture(phase);
-    let ctx = format!("{phase:?} {op:?} #{k} {kind:?}");
+/// One G2 case: the `k`-th `op` of the phase fails with `kind`, every open
+/// with the options `o`. Returns `None` if the phase has fewer than `k + 1`
+/// such ops (the fault never fired), else the failures found.
+///
+/// Slice 032 (ruling 2, maintainer ruling 3, review round 1 finding 4):
+/// an open that runs out of space on a create, an append, a hand-over
+/// (`Flush`), a rename or a directory creation releases `RESERVE` and
+/// reruns once, so it may return `Ok` over a `StorageFull` on `Append`,
+/// `Flush`, `Create`, `Rename` or `CreateDir`, but only if its
+/// `RecoveryReport` says `reserve_released`. Every other swallowed fault
+/// fails the case.
+fn fault_case(
+    phase: Phase,
+    op: SimOp,
+    kind: io::ErrorKind,
+    k: u64,
+    o: &Options,
+) -> Option<Vec<String>> {
+    let (fs, db, mut log) = fixture_with(phase, o);
+    let ctx = format!(
+        "{phase:?} {op:?} #{k} {kind:?} (reserve_bytes {:?})",
+        o.reserve_bytes
+    );
+    let dir = Path::new(DIR);
+    // Slice 032 (ruling 3): `RESERVE` before the step, read before the
+    // fault is armed (a read could fire it).
+    let reserve_before = reserve_len(&fs, dir);
     let skip = std::sync::Mutex::new(k);
+    let fired_on = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let record = Arc::clone(&fired_on);
     fs.fail_next(
         op,
-        move |_| {
+        move |p| {
             let mut left = skip.lock().unwrap();
             if *left == 0 {
+                *record.lock().unwrap() = Some(p.to_path_buf());
                 return true;
             }
             *left -= 1;
@@ -185,19 +228,55 @@ fn fault_case(phase: Phase, op: SimOp, kind: io::ErrorKind, k: u64) -> Option<Ve
         1,
     );
     let mut failures = Vec::new();
+    // `Ok(true)`: an open that released `RESERVE` and reran.
     let result = match (phase, &db) {
-        (Phase::Flush, Some(db)) => db.flush(),
-        (Phase::Compaction, Some(db)) => db.compact(),
-        _ => open(&fs).map(drop),
+        (Phase::Flush, Some(db)) => db.flush().map(|()| false),
+        (Phase::Compaction, Some(db)) => db.compact().map(|()| false),
+        _ => open_with(&fs, o).map(|db| db.recovery_report().reserve_released),
     };
     if fs.faults_fired() == 0 {
         fs.clear_faults();
         return None;
     }
     fs.clear_faults();
+    let on = fired_on.lock().unwrap().clone();
+    // The fault as a plan, for the slice 032 checks (not armed).
+    let plan = FaultPlan {
+        op,
+        target: Target::Any,
+        kind,
+        skip: k,
+    };
+    // Review round 1, finding 4: a `StorageFull` from a rename or a
+    // directory creation is out of space too; ruling 3: but not a
+    // `create_dir` before the lock.
+    let reserve_rerun = |released: bool| {
+        released
+            && kind == io::ErrorKind::StorageFull
+            && matches!(
+                op,
+                SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Rename | SimOp::CreateDir
+            )
+            && !create_dir_before_lock(&plan, on.as_deref(), dir)
+    };
     match &result {
-        Ok(()) => failures.push(format!("{ctx}: the injected failure was swallowed (Ok)")),
-        Err(_) => {
+        Ok(released) if reserve_rerun(*released) => {}
+        Ok(released) => failures.push(format!(
+            "{ctx}: the injected failure was swallowed (Ok, reserve_released {released})"
+        )),
+        Err(e) => {
+            if phase == Phase::Open
+                && let Err(why) = check_failed_open(
+                    &plan,
+                    on.as_deref(),
+                    dir,
+                    e,
+                    reserve_before,
+                    reserve_len(&fs, dir),
+                )
+            {
+                failures.push(format!("{ctx}: {why}"));
+            }
             if let Some(db) = &db
                 && !matches!(log.write(db, false), Err(Error::Poisoned))
             {
@@ -205,7 +284,7 @@ fn fault_case(phase: Phase, op: SimOp, kind: io::ErrorKind, k: u64) -> Option<Ve
             }
         }
     }
-    if let (Ok(()), Phase::Flush | Phase::Compaction) = (&result, phase) {
+    if let (Ok(_), Phase::Flush | Phase::Compaction) = (&result, phase) {
         log.synced();
     }
     drop(db);
@@ -213,7 +292,7 @@ fn fault_case(phase: Phase, op: SimOp, kind: io::ErrorKind, k: u64) -> Option<Ve
     // A power loss right after the failure.
     for &s in &seeds(4) {
         let img = fs.fork().crash(CrashKind::PowerLoss, &mut SimRng::new(s));
-        match open(&img) {
+        match open_with(&img, o) {
             Ok(db) => {
                 if let Err(e) = holds_prefix(&db, &log, log.durable) {
                     failures.push(format!("{ctx}, power loss seed {s}: {e}"));
@@ -223,7 +302,7 @@ fn fault_case(phase: Phase, op: SimOp, kind: io::ErrorKind, k: u64) -> Option<Ve
         }
     }
     // A same-boot reopen (every acked write is readable), then a power loss.
-    match open(&fs) {
+    match open_with(&fs, o) {
         Ok(db) => {
             match holds_prefix(&db, &log, log.acked) {
                 Ok(_) => {}
@@ -232,7 +311,7 @@ fn fault_case(phase: Phase, op: SimOp, kind: io::ErrorKind, k: u64) -> Option<Ve
             drop(db);
             for &s in &seeds(4) {
                 let img = fs.fork().crash(CrashKind::PowerLoss, &mut SimRng::new(s));
-                match open(&img) {
+                match open_with(&img, o) {
                     Ok(db) => {
                         if let Err(e) = holds_prefix(&db, &log, log.acked) {
                             failures.push(format!(
@@ -252,6 +331,11 @@ fn fault_case(phase: Phase, op: SimOp, kind: io::ErrorKind, k: u64) -> Option<Ve
 }
 
 fn sweep(phase: Phase) {
+    sweep_with(phase, &opts());
+}
+
+/// [`sweep`] with every open of every case under the options `o`.
+fn sweep_with(phase: Phase, o: &Options) {
     let mut failures = Vec::new();
     let mut cases = 0;
     for op in OPS {
@@ -261,7 +345,7 @@ fn sweep(phase: Phase) {
             } else {
                 io::ErrorKind::StorageFull
             };
-            match fault_case(phase, op, kind, k) {
+            match fault_case(phase, op, kind, k, o) {
                 None => break,
                 Some(f) => {
                     cases += 1;
@@ -270,10 +354,14 @@ fn sweep(phase: Phase) {
             }
         }
     }
-    assert!(cases > 10, "{phase:?}: only {cases} fault cases fired");
+    let r = o.reserve_bytes;
+    assert!(
+        cases > 10,
+        "{phase:?} (reserve_bytes {r:?}): only {cases} fault cases fired"
+    );
     assert!(
         failures.is_empty(),
-        "{phase:?}: {} failures over {cases} cases, first: {:#?}",
+        "{phase:?} (reserve_bytes {r:?}): {} failures over {cases} cases, first: {:#?}",
         failures.len(),
         &failures[..failures.len().min(6)]
     );
@@ -294,9 +382,16 @@ fn g2_a_fault_anywhere_in_a_compaction_poisons_and_recovers() {
 
 /// G2: every fault in an open fails it cleanly, loses nothing, and the
 /// store reopens.
+///
+/// Slice 032 (maintainer ruling 3): with the default options (a
+/// `RESERVE`), an open may succeed over a `StorageFull` on an append, a
+/// hand-over or a create if it released the reserve and reran
+/// ([`fault_case`]). With no reserve (`reserve_bytes = Some(0)`, from the
+/// fixture's first open on) every injected fault must fail the open.
 #[test]
 fn g2_a_fault_anywhere_in_an_open_fails_it_cleanly() {
     sweep(Phase::Open);
+    sweep_with(Phase::Open, &no_reserve());
 }
 
 /// G10: a read error anywhere in open (the WAL's, the manifest's, a
