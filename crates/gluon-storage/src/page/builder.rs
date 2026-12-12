@@ -105,6 +105,18 @@ impl GroupBuilder {
         })
     }
 
+    /// As [`GroupBuilder::new`], building with `kernels` (slice 035: K1,
+    /// K10 to K13). Every level gives the same bytes. Tests use this to
+    /// force a SIMD level.
+    pub fn with_kernels(
+        config: BuilderConfig,
+        object: ObjectIdentity,
+        kernels: &'static gluon_simd::Kernels,
+    ) -> Result<GroupBuilder> {
+        let _ = (config, object, kernels);
+        unimplemented!("slice 035: GroupBuilder::with_kernels")
+    }
+
     /// Appends one entry. Entries arrive in internal order (user key
     /// ascending, seq descending). `InvalidArgument` for a key over 1,024
     /// bytes, a value over 67,108,864 bytes, a tombstone with a value, a seq

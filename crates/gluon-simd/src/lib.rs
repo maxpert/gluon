@@ -145,6 +145,17 @@ pub struct Kernels {
     rank16_i32: unsafe fn(&[u8; 64], i32) -> (u32, u32),
     match16_u8: unsafe fn(&[u8; 16], u8) -> u16,
     mismatch: unsafe fn(&[u8], &[u8]) -> usize,
+    // `GB2` page kernels (slice 035); semantics in [`page`].
+    xxh3_4088: unsafe fn(&[u8; page::CHECKSUM_LEN], u64) -> u64,
+    xxh3_4096: unsafe fn(&[u8; page::PAGE_LEN], u64) -> u64,
+    validate_groups: unsafe fn(&[u8; page::PAGE_LEN], &page::GroupCheck) -> bool,
+    heads16: unsafe fn(&[u8; 64], &[u8; 16], usize) -> [u8; 64],
+    prefix_sum_u16: unsafe fn(&[u16], u16, &mut [u16]),
+    prefix_sum_u32: unsafe fn(&[u32], u32, &mut [u32]),
+    leaf_position_sum: unsafe fn(&[u8; 16], usize) -> u32,
+    seq_column: unsafe fn(&[u64], u64, usize, &mut [u8]),
+    copy_slack: unsafe fn(&mut [u8], usize, &[u8]),
+    wanted_pages: unsafe fn(&[u64; 4], &[u8]) -> u64,
 }
 
 impl fmt::Debug for Kernels {
@@ -160,6 +171,16 @@ static SCALAR: Kernels = Kernels {
     rank16_i32: scalar::rank16_i32_unsafe,
     match16_u8: scalar::match16_u8_unsafe,
     mismatch: scalar::mismatch_unsafe,
+    xxh3_4088: page::xxh3_4088_unsafe,
+    xxh3_4096: page::xxh3_4096_unsafe,
+    validate_groups: page::validate_groups_unsafe,
+    heads16: page::heads16_unsafe,
+    prefix_sum_u16: page::prefix_sum_u16_unsafe,
+    prefix_sum_u32: page::prefix_sum_u32_unsafe,
+    leaf_position_sum: page::leaf_position_sum_unsafe,
+    seq_column: page::seq_column_unsafe,
+    copy_slack: page::copy_slack_unsafe,
+    wanted_pages: page::wanted_pages_unsafe,
 };
 
 impl Kernels {
@@ -225,6 +246,112 @@ impl Kernels {
     pub fn mismatch(&self, a: &[u8], b: &[u8]) -> usize {
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.mismatch)(a, b) }
+    }
+
+    /// K1: XXH3-64 of a page without its checksum field ([`page::xxh3_4088`]).
+    #[inline]
+    pub fn xxh3_4088(&self, data: &[u8; page::CHECKSUM_LEN], seed: u64) -> u64 {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.xxh3_4088)(data, seed) }
+    }
+
+    /// K1: XXH3-64 of one page ([`page::xxh3_4096`]).
+    #[inline]
+    pub fn xxh3_4096(&self, data: &[u8; page::PAGE_LEN], seed: u64) -> u64 {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.xxh3_4096)(data, seed) }
+    }
+
+    /// K4: the column rules of a key page ([`page::validate_groups`]).
+    #[inline]
+    pub fn validate_groups(&self, page: &[u8; page::PAGE_LEN], p: &page::GroupCheck) -> bool {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.validate_groups)(page, p) }
+    }
+
+    /// K10: 16 keys to stored heads ([`page::heads16`]).
+    #[inline]
+    pub fn heads16(&self, raw: &[u8; 64], valid: &[u8; 16], lanes: usize) -> [u8; 64] {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.heads16)(raw, valid, lanes) }
+    }
+
+    /// K11: inclusive `u16` prefix sum ([`page::prefix_sum_u16`]).
+    ///
+    /// # Panics
+    ///
+    /// When `out.len() != lens.len()`.
+    #[inline]
+    pub fn prefix_sum_u16(&self, lens: &[u16], start: u16, out: &mut [u16]) {
+        assert_eq!(out.len(), lens.len(), "prefix_sum_u16: out and lens differ");
+        // SAFETY: tables are only handed out for available levels (see type
+        // docs); the lengths were checked above.
+        unsafe { (self.prefix_sum_u16)(lens, start, out) }
+    }
+
+    /// K11: inclusive `u32` prefix sum, `rend` ([`page::prefix_sum_u32`]).
+    ///
+    /// # Panics
+    ///
+    /// When `out.len() != lens.len()`.
+    #[inline]
+    pub fn prefix_sum_u32(&self, lens: &[u32], start: u32, out: &mut [u32]) {
+        assert_eq!(out.len(), lens.len(), "prefix_sum_u32: out and lens differ");
+        // SAFETY: tables are only handed out for available levels (see type
+        // docs); the lengths were checked above.
+        unsafe { (self.prefix_sum_u32)(lens, start, out) }
+    }
+
+    /// K11: the fence-leaf position sum ([`page::leaf_position_sum`]).
+    #[inline]
+    pub fn leaf_position_sum(&self, run: &[u8; 16], k: usize) -> u32 {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.leaf_position_sum)(run, k) }
+    }
+
+    /// K12: the seq column ([`page::seq_column`]).
+    ///
+    /// # Panics
+    ///
+    /// When `width` is not 0, 1, 2, 4 or 8, or `out.len() != seqs.len() × width`.
+    #[inline]
+    pub fn seq_column(&self, seqs: &[u64], base: u64, width: usize, out: &mut [u8]) {
+        assert!(
+            matches!(width, 0 | 1 | 2 | 4 | 8),
+            "seq_column: width {width} is not 0, 1, 2, 4 or 8"
+        );
+        assert_eq!(
+            Some(out.len()),
+            seqs.len().checked_mul(width),
+            "seq_column: out is not seqs.len() × width bytes"
+        );
+        // SAFETY: tables are only handed out for available levels (see type
+        // docs); width and lengths were checked above.
+        unsafe { (self.seq_column)(seqs, base, width, out) }
+    }
+
+    /// K13: a copy that may write 32 bytes of slack ([`page::copy_slack`]).
+    ///
+    /// # Panics
+    ///
+    /// When `at + src.len() > dst.len()`.
+    #[inline]
+    pub fn copy_slack(&self, dst: &mut [u8], at: usize, src: &[u8]) {
+        assert!(
+            at.checked_add(src.len())
+                .is_some_and(|end| end <= dst.len()),
+            "copy_slack: the copy passes dst"
+        );
+        // SAFETY: tables are only handed out for available levels (see type
+        // docs); the bounds were checked above.
+        unsafe { (self.copy_slack)(dst, at, src) }
+    }
+
+    /// K15: the wanted-page bitmap ([`page::wanted_pages`]).
+    #[inline]
+    pub fn wanted_pages(&self, select: &[u64; 4], rend: &[u8]) -> u64 {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.wanted_pages)(select, rend) }
     }
 }
 
