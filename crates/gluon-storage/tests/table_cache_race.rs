@@ -375,53 +375,55 @@ fn parked_read_survives_eviction_churn() {
     );
 }
 
-/// All four places held by parked reads: an opener of a fifth table waits
-/// (no error, no fifth descriptor) until one read ends, then completes.
+/// Eight readers of eight tables, every read parked inside the read
+/// (pinned files included), against four places: at most four reads can
+/// be in their files, and the rest wait to open one (no error, no fifth
+/// descriptor). Once the parked reads end, every waiting opener must be
+/// woken, with nothing else happening in the store, and complete.
 #[test]
 fn parked_reads_fill_the_bound_and_the_next_opener_waits() {
     let (db, gate, cap) = store(Background::Manual);
     let db = Arc::new(db);
     cap.reset_peaks();
-    let ids = spread(8);
+    let ids = spread(2 * MAX_OPEN as u64);
 
     gate.arm();
+    let done = Arc::new(AtomicU64::new(0));
     let mut readers = Vec::new();
-    for &i in &ids[..MAX_OPEN] {
-        let db = Arc::clone(&db);
-        readers.push(thread::spawn(move || get_ok(&db, i)));
-    }
-    let parked = gate.wait_parked(MAX_OPEN);
-    gate.disarm();
-    let mut distinct = parked.clone();
-    distinct.sort();
-    distinct.dedup();
-    assert_eq!(distinct.len(), MAX_OPEN, "fixture: parked on {parked:?}");
-    for p in &parked {
-        assert!(
-            gate.open_count(p) >= 1,
-            "{} not open while parked",
-            p.display()
-        );
-    }
-    assert!(cap.snap().tables <= MAX_OPEN as u64, "{:?}", cap.snap());
-
-    // A fifth table: its file is not open, and every place is in use.
-    let done = Arc::new(AtomicBool::new(false));
-    let fifth = {
+    for &i in &ids {
         let (db, done) = (Arc::clone(&db), Arc::clone(&done));
-        let i = ids[MAX_OPEN + 1];
-        thread::spawn(move || {
+        readers.push(thread::spawn(move || {
             get_ok(&db, i);
-            done.store(true, Ordering::SeqCst);
-        })
-    };
+            done.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    let parked = gate.wait_parked(1);
     thread::sleep(Duration::from_millis(300));
+    let parked = {
+        let now = gate.wait_parked(parked.len());
+        let mut distinct = now.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            now.len(),
+            "two reads parked on one file: {now:?}"
+        );
+        now
+    };
     assert!(
-        !done.load(Ordering::SeqCst),
-        "a fifth table was read while {MAX_OPEN} reads held every place"
+        parked.len() <= MAX_OPEN,
+        "{} reads in their files at once: {parked:?}",
+        parked.len()
+    );
+    assert_eq!(
+        done.load(Ordering::SeqCst),
+        0,
+        "a read finished while every read parks"
     );
     let snap = cap.snap();
     assert!(snap.peak_tables <= MAX_OPEN as u64, "{snap:?}");
+    assert_eq!(snap.refused, 0, "{snap:?}");
     for p in &parked {
         assert!(
             gate.open_count(p) >= 1,
@@ -429,24 +431,29 @@ fn parked_reads_fill_the_bound_and_the_next_opener_waits() {
             p.display()
         );
     }
+    // Those not parked wait for a place.
+    assert!(
+        parked.len() < ids.len(),
+        "fixture: every reader parked, none waits"
+    );
 
-    // The reads end and their files go idle: the waiting opener must be
-    // woken to evict one, with nothing else happening in the store.
+    // The parked reads end and their files go idle: the waiting openers
+    // must be woken to evict them.
     gate.release_all();
-    for r in readers {
-        r.join().expect("parked reader");
-    }
     for _ in 0..2000 {
-        if done.load(Ordering::SeqCst) {
+        if done.load(Ordering::SeqCst) == ids.len() as u64 {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(
+    assert_eq!(
         done.load(Ordering::SeqCst),
-        "the waiting opener was never woken after the parked reads ended"
+        ids.len() as u64,
+        "a waiting opener was never woken after the parked reads ended"
     );
-    fifth.join().expect("fifth reader");
+    for r in readers {
+        r.join().expect("reader");
+    }
     let snap = cap.snap();
     assert_eq!(
         gate.closed_under_read(),

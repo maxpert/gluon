@@ -737,22 +737,6 @@ enum FileSrc {
     },
 }
 
-/// The file a block read goes through, held for that read only.
-enum FileRef<'a> {
-    Fixed(&'a Arc<dyn ReadableFile>),
-    Open(Arc<OpenFile>),
-}
-
-impl Deref for FileRef<'_> {
-    type Target = dyn ReadableFile;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            FileRef::Fixed(f) => &***f,
-            FileRef::Open(f) => f.file(),
-        }
-    }
-}
-
 /// Bytes an open table holds besides its filter and index
 /// ([`Table::metadata_bytes`]): the `Table`, the engine's `TableHandle`,
 /// the file slot and the open file (slice 029) with their `Arc` counts,
@@ -979,8 +963,11 @@ impl Table {
         let slot = FileSlot::new(number);
         let file = cache.open_file(&slot)?;
         let mut charge = MetaCharge::in_cache(cache);
-        let parts = Parts::read(file.file(), &path, number, |est| charge.set(est))?;
+        let parts = Parts::read(file.file(), &path, number, |est| charge.set(est));
         drop(file);
+        // The file goes idle: wake an opener waiting for one.
+        cache.read_done();
+        let parts = parts?;
         let mut table = parts.into_table(
             FileSrc::Cached {
                 slot,
@@ -995,12 +982,16 @@ impl Table {
         Ok(table)
     }
 
-    /// The file a block read goes through (slice 029): opened by the
-    /// table cache if it is closed.
-    fn file(&self) -> Result<FileRef<'_>> {
+    /// Runs `read` on the table's file (slice 029): opened by the table
+    /// cache if it is closed, and held only for the read.
+    #[inline]
+    fn read_file<R>(
+        &self,
+        read: impl FnOnce(&dyn ReadableFile) -> std::io::Result<R>,
+    ) -> Result<R> {
         match &self.file {
-            FileSrc::Fixed(f) => Ok(FileRef::Fixed(f)),
-            FileSrc::Cached { slot, cache } => slot.get(cache).map(FileRef::Open),
+            FileSrc::Fixed(f) => read(&**f).map_err(Error::from),
+            FileSrc::Cached { slot, cache } => slot.read(cache, read),
         }
     }
 
@@ -1069,7 +1060,7 @@ impl Table {
     /// cached block, when it enters the cache (slices 021 and 024).
     fn read_block_with(&self, h: BlockHandle, spare: Option<BlockBuf>) -> Result<DataBlock> {
         let framed = h.len as usize + TRAILER_LEN;
-        let mut buf = self.file()?.read_block(h.offset, framed, spare)?;
+        let mut buf = self.read_file(|f| f.read_block(h.offset, framed, spare))?;
         let plen = check_trailer(&buf, BLOCK_DATA)?;
         buf.truncate(plen);
         let layout = BlockLayout::parse(&buf)?;
