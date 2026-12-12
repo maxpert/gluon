@@ -51,6 +51,25 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
 //!
+//! Slice 030 knobs, all off by default (`GLUON_AUDIT_KNOBS`, see
+//! `tests/audit_util/mod.rs`); with them off the harness runs exactly as
+//! before:
+//!
+//! - `tears`: zero extension on power loss, partial process writes and
+//!   counted `create_dir_all` on every `SimFs` of the run (G5, G6, G9);
+//! - `open-cut`: an aimed open cut is drawn from the whole open, measured
+//!   on a fork (G1), instead of its first 12 (16 for a first open) ops;
+//! - `faults`: a cycle may arm one `fail_next` fault (any op kind, EIO or
+//!   ENOSPC, short writes on), and so may a reopen (G2, G10). A fault that
+//!   fires is handled like a sync failure: a runtime step poisons, an open
+//!   fails; a failed read is just an error;
+//! - `rot`: a crash may flip one synced bit of a store file (G8). The
+//!   reopen may then fail with `Corruption`, or a read may, which ends the
+//!   seed; a recovery may fall below `lo` only if the flip hit the newest
+//!   record of a WAL segment, or a segment header (the second is a gap no
+//!   slice-030 fix closes: see `rot_loss_allowed`). The seed ends after
+//!   the first rot is verified.
+//!
 //! Readings of the spec these tests rely on (see the slice report):
 //! - `compact()` runs a compaction now when L0 holds a table, whether or
 //!   not a trigger is reached; otherwise no crash would land in one.
@@ -68,9 +87,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 
-use gluon_storage::fs::{CrashKind, SimFs, SimRng};
+use gluon_storage::fs::{CrashKind, Rot, SimFs, SimRng};
 use gluon_storage::key::Seq;
 use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
+
+mod audit_util;
+
+use audit_util::{FaultPlan, Knobs, open_ops, wal_records};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -310,6 +333,13 @@ struct Counters {
     /// Slice 014: a recovery after process crashes only, with acknowledged
     /// unsynced writes (`acked > lo`) that therefore had to survive.
     process_crash_unsynced_acks: u64,
+    /// Slice 030 (knobs, not asserted): a runtime fault fired.
+    fault_in_run: u64,
+    /// ... an open fault fired and the open failed.
+    fault_in_open: u64,
+    /// ... a rot was applied; and of those, the reopen or a read refused it.
+    rot: u64,
+    rot_refused: u64,
 }
 
 impl Counters {
@@ -329,6 +359,10 @@ impl Counters {
         self.same_boot_then_power_loss += o.same_boot_then_power_loss;
         self.reopen_then_power_loss += o.reopen_then_power_loss;
         self.process_crash_unsynced_acks += o.process_crash_unsynced_acks;
+        self.fault_in_run += o.fault_in_run;
+        self.fault_in_open += o.fault_in_open;
+        self.rot += o.rot;
+        self.rot_refused += o.rot_refused;
     }
 }
 
@@ -359,11 +393,27 @@ enum Flow {
 #[derive(Debug, Clone, Copy)]
 enum Plan {
     None,
-    Cut { at: u64, n: u64 },
-    AimWrite { at: u64 },
-    AimFlush { at: u64 },
-    AimCompact { at: u64 },
-    SyncFail { at: u64 },
+    Cut {
+        at: u64,
+        n: u64,
+    },
+    AimWrite {
+        at: u64,
+    },
+    AimFlush {
+        at: u64,
+    },
+    AimCompact {
+        at: u64,
+    },
+    SyncFail {
+        at: u64,
+    },
+    /// Slice 030 (`faults` knob): arm one `fail_next` fault.
+    Fault {
+        at: u64,
+        plan: FaultPlan,
+    },
 }
 
 enum Op {
@@ -418,15 +468,28 @@ struct Run {
     op: u64,
     trail: Vec<String>,
     c: Counters,
+    /// Slice 030: the opt-in knobs.
+    knobs: Knobs,
+    /// Slice 030: a `fail_next` fault is armed on `fs` this cycle.
+    fault_armed: bool,
+    /// Slice 030: `fs.faults_fired()` when it was armed (the count is
+    /// cumulative over a boot).
+    fault_base: u64,
+    /// Slice 030: the rot the last crash applied, if any, and whether a
+    /// recovery below `lo` is then allowed.
+    rot: Option<(Rot, bool)>,
+    /// Slice 030: the seed ended on a rot that was detected.
+    rot_ended: bool,
 }
 
 impl Run {
     fn new(seed: u64) -> Run {
+        let knobs = Knobs::from_env();
         Run {
             rng: SimRng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0xC4A5),
             seed,
             u: universe(),
-            fs: SimFs::new(),
+            fs: knobs.sim(),
             db: None,
             states: vec![Model::new()],
             seqs: vec![0],
@@ -442,7 +505,28 @@ impl Run {
             op: 0,
             trail: Vec::new(),
             c: Counters::default(),
+            knobs,
+            fault_armed: false,
+            fault_base: 0,
+            rot: None,
+            rot_ended: false,
         }
+    }
+
+    /// Slice 030: whether an armed fault has fired on `fs`.
+    fn fault_fired(&self) -> bool {
+        self.fault_armed && self.fs.faults_fired() > self.fault_base
+    }
+
+    /// Slice 030: where an aimed open cut lands: within the first `fixed`
+    /// ops, or (`open-cut` knob) anywhere in the open, measured on a fork.
+    fn open_cut(&mut self, img: &SimFs, fixed: u64) -> u64 {
+        if !self.knobs.open_cut {
+            return self.rng.below(fixed);
+        }
+        let opts = self.opts();
+        let total = open_ops(img, |f| open_on(f, opts).is_ok());
+        self.rng.below(total + 1)
     }
 
     fn opts(&self) -> Options {
@@ -532,6 +616,13 @@ impl Run {
         if n_ops == 0 {
             return Plan::None;
         }
+        if self.knobs.faults && self.rng.chance(1, 4) {
+            let at = self.rng.below(n_ops);
+            return Plan::Fault {
+                at,
+                plan: FaultPlan::random(&mut self.rng),
+            };
+        }
         let at = self.rng.below(n_ops);
         match self.rng.below(6) {
             0 => Plan::None,
@@ -569,6 +660,13 @@ impl Run {
                 // A put and a flush first, so that L0 holds a table.
                 let w = self.write_op(false);
                 vec![w, Op::Flush, Op::Cut(self.rng.below(20)), Op::Compact]
+            }
+            Plan::Fault { at, plan } if at == i => {
+                self.note(format!("fault armed: {plan:?}"));
+                self.fault_base = self.fs.faults_fired();
+                plan.arm(&self.fs, self.seed ^ i);
+                self.fault_armed = true;
+                vec![self.random_op()]
             }
             Plan::SyncFail { at } if at == i => {
                 self.note("syncs fail from here");
@@ -616,7 +714,7 @@ impl Run {
             }
             return Flow::Crashed;
         }
-        if self.sync_failing && class != Class::Other {
+        if (self.sync_failing || self.fault_fired()) && class != Class::Other {
             return Flow::SyncFailed {
                 write: class == Class::Write,
             };
@@ -632,6 +730,14 @@ impl Run {
         if self.fs.is_powered_off() {
             self.c.crash_in_other += 1;
             return Flow::Crashed;
+        }
+        if self.fault_fired() {
+            // Slice 030: a read the fault failed. Reads do not poison; if
+            // the fault hit a background read, the next write says so.
+            self.note(format!("{what} failed by the fault: {e}"));
+            // Spent: a later error is not the fault's.
+            self.fault_armed = false;
+            return Flow::Go;
         }
         panic!("{}: {what} failed with power on: {e}", self.ctx());
     }
@@ -679,7 +785,7 @@ impl Run {
                     self.c.crash_in_write += 1;
                     return Flow::Crashed;
                 }
-                if self.sync_failing {
+                if self.sync_failing || self.fault_fired() {
                     return Flow::SyncFailed { write: false };
                 }
                 panic!(
@@ -928,11 +1034,21 @@ impl Run {
         let db = loop {
             let aimed = aim && tries < 3 && self.rng.chance(1, 3);
             if aimed {
-                let n = self.rng.below(12);
+                let n = self.open_cut(&img, 12);
                 self.note(format!("open cut after {n}"));
                 img.cut_power_after(n);
             }
+            // Slice 030 (`faults` knob): a fault in the open.
+            let faulted = self.knobs.faults && tries < 3 && self.rng.chance(1, 4);
+            let base = img.faults_fired();
+            if faulted {
+                let plan = FaultPlan::random(&mut self.rng);
+                self.note(format!("open fault armed: {plan:?}"));
+                plan.arm(&img, self.seed ^ u64::from(self.cycle));
+            }
             let r = open_on(&img, self.opts());
+            let fired = faulted && img.faults_fired() > base;
+            img.clear_faults();
             if img.is_powered_off() {
                 // Whatever open returned, it ran into the cut.
                 drop(r);
@@ -951,16 +1067,50 @@ impl Run {
                     if aimed {
                         img.cut_power_after(u64::MAX);
                     }
+                    assert!(
+                        !fired,
+                        "{}: open succeeded over an injected fault (swallowed)",
+                        self.ctx()
+                    );
                     break db;
+                }
+                Err(e) if fired => {
+                    // Slice 030: the open failed cleanly; retry in the same
+                    // boot, or after a crash.
+                    self.note(format!("open failed by the fault: {e}"));
+                    self.c.fault_in_open += 1;
+                    if aimed {
+                        img.cut_power_after(u64::MAX);
+                    }
+                    if self.rng.chance(1, 2) {
+                        let end = random_end(&mut self.rng);
+                        self.note(format!("crash after the failed open, {end:?}"));
+                        if end != End::Process {
+                            self.process_floor = None;
+                        }
+                        img = crash_image(&img, end, &mut self.rng);
+                    }
+                    tries += 1;
+                    continue;
+                }
+                Err(Error::Corruption(e)) if self.rot.is_some() => {
+                    // Slice 030: the rot was detected; the seed ends here.
+                    self.note(format!("open refused the rot: {e}"));
+                    self.rot_ended = true;
+                    return;
                 }
                 Err(e) => panic!("{}: open failed with no fault injected: {e}", self.ctx()),
             }
         };
         self.fs = img;
+        self.fault_armed = false;
         self.db = Some(db);
         self.sync_failing = false;
         self.unsynced_since_fail = false;
-        let k = self.verify_recovered();
+        let Some(k) = self.verify_recovered() else {
+            self.rot_ended = true;
+            return;
+        };
         let base = self.states[k].clone();
         self.floor = self.seqs[k];
         self.states = vec![base];
@@ -981,7 +1131,7 @@ impl Run {
         let db = loop {
             let aimed = cuts == 0 || (cuts < 3 && self.rng.chance(1, 3));
             if aimed {
-                let n = self.rng.below(16);
+                let n = self.open_cut(&img, 16);
                 self.note(format!("first open cut after {n}"));
                 img.cut_power_after(n);
             }
@@ -1014,7 +1164,9 @@ impl Run {
         };
         self.fs = img;
         self.db = Some(db);
-        let k = self.verify_recovered();
+        let k = self
+            .verify_recovered()
+            .expect("no rot before the first open");
         assert_eq!(k, 0, "{}: the store must be empty", self.ctx());
         let w = self.write_op(true);
         let f = self.step(w);
@@ -1026,12 +1178,16 @@ impl Run {
     }
 
     /// The recovered store equals `states[k]` for some `lo <= k <= hi`.
-    fn verify_recovered(&mut self) -> usize {
+    /// Slice 030: `None` if a read refused a rot (`Corruption`), which ends
+    /// the seed; after a rot that `rot_loss_allowed`, `k` may be below `lo`.
+    fn verify_recovered(&mut self) -> Option<usize> {
         let ctx = self.ctx();
         let db = self.db();
-        let got = db
-            .scan(b"", None, usize::MAX)
-            .unwrap_or_else(|e| panic!("{ctx}: scan after reopen: {e}"));
+        let got = match db.scan(b"", None, usize::MAX) {
+            Ok(got) => got,
+            Err(Error::Corruption(_)) if self.rot.is_some() => return None,
+            Err(e) => panic!("{ctx}: scan after reopen: {e}"),
+        };
         let hi = self.states.len() - 1;
         // Slice 014: after process crashes only, every acknowledged write.
         // This floor holds under `SimFs`'s model, which is milder than Linux
@@ -1046,6 +1202,11 @@ impl Run {
         let lo = match self.process_floor {
             Some(acked) => acked.max(self.lo),
             None => self.lo,
+        };
+        let lo = if self.rot.as_ref().is_some_and(|r| r.1) {
+            0
+        } else {
+            lo
         };
         let why = if self.process_floor.is_some() {
             "process crashes only, so every acknowledged write must survive"
@@ -1065,10 +1226,13 @@ impl Run {
         }
         let db = self.db();
         let m = &self.states[k];
+        let rotted = self.rot.is_some();
         for key in &self.u {
-            let g = db
-                .get(key)
-                .unwrap_or_else(|e| panic!("{ctx}: get after reopen: {e}"));
+            let g = match db.get(key) {
+                Ok(g) => g,
+                Err(Error::Corruption(_)) if rotted => return None,
+                Err(e) => panic!("{ctx}: get after reopen: {e}"),
+            };
             assert_eq!(
                 g.as_ref(),
                 m.get(key),
@@ -1078,11 +1242,58 @@ impl Run {
         }
         let refs: Vec<&[u8]> = self.u.iter().map(Vec::as_slice).collect();
         let want: Vec<_> = self.u.iter().map(|key| m.get(key).cloned()).collect();
-        let got = db
-            .multi_get(&refs)
-            .unwrap_or_else(|e| panic!("{ctx}: multi_get after reopen: {e}"));
+        let got = match db.multi_get(&refs) {
+            Ok(got) => got,
+            Err(Error::Corruption(_)) if rotted => return None,
+            Err(e) => panic!("{ctx}: multi_get after reopen: {e}"),
+        };
         assert_eq!(got, want, "{ctx}: multi_get after reopen (k = {k})");
-        k
+        Some(k)
+    }
+
+    /// Slice 030 (`rot` knob): flips one synced bit of a store file of
+    /// `img` (a table, a manifest, `CURRENT` or a WAL segment; not `lost/`).
+    fn maybe_rot(&mut self, img: &SimFs) {
+        if !self.knobs.rot || !self.rng.chance(1, 4) {
+            return;
+        }
+        let store = |p: &Path| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let top = p.parent() == Some(Path::new(DIR));
+            let wal = p.parent() == Some(&*Path::new(DIR).join("wal"));
+            (top && (name.ends_with(".gtb") || name.starts_with("MANIFEST-") || name == "CURRENT"))
+                || (wal && name.ends_with(".log"))
+        };
+        // The bytes before the flip, to place it among the WAL records.
+        let before: BTreeMap<std::path::PathBuf, Vec<u8>> =
+            audit_util::tree(img, &Path::new(DIR).join("wal"));
+        if let Some(r) = img.rot(&mut self.rng, store) {
+            let allowed = rot_loss_allowed(&r, before.get(&r.path).map(Vec::as_slice));
+            self.note(format!("rot {r:?} (loss allowed: {allowed})"));
+            self.rot = Some((r, allowed));
+            self.c.rot += 1;
+        }
+    }
+}
+
+/// Slice 030: whether a flip at `r` may lose sync-acked writes without an
+/// error. Only in a WAL segment (`seg`, its bytes before the flip): in its
+/// newest record (a torn tail cannot be told from it without a synced-length
+/// watermark, deferred to WAL v2), or in its header.
+///
+/// The header case is a gap no slice-030 fix closes: an invalid header in
+/// the newest segment makes it garbage, so its records are dropped silently
+/// (`src/wal.rs`: "the newest invalid header is garbage"). Recorded in the
+/// slice 030 test report.
+fn rot_loss_allowed(r: &Rot, seg: Option<&[u8]>) -> bool {
+    let Some(seg) = seg else { return false };
+    let off = r.offset as usize;
+    if off < audit_util::WAL_HEADER_LEN {
+        return true;
+    }
+    match wal_records(seg).last() {
+        Some(&(start, _)) => off >= start,
+        None => true,
     }
 }
 
@@ -1113,6 +1324,9 @@ fn crash_cycles(seed: u64) -> Counters {
         let flow = r.run_ops(n_ops, plan);
         if let Flow::SyncFailed { write } = flow {
             r.c.sync_failure += 1;
+            if r.fault_fired() {
+                r.c.fault_in_run += 1;
+            }
             r.after_sync_failure(write);
             if r.rng.chance(1, 2) {
                 // Same boot, no crash: reopen over the pages a failed sync
@@ -1120,6 +1334,7 @@ fn crash_cycles(seed: u64) -> Counters {
                 r.note("same-boot reopen");
                 r.drop_db();
                 r.fs.set_fail_syncs(false);
+                r.fs.clear_faults();
                 let fs = r.fs.clone();
                 r.reopen(fs, false);
                 r.c.sync_failure_same_boot += 1;
@@ -1154,11 +1369,24 @@ fn crash_cycles(seed: u64) -> Counters {
         if end == End::Process {
             r.process_floor = Some(r.acked);
         }
+        r.fault_armed = false;
+        r.maybe_rot(&img);
         r.reopen(img, true);
+        if r.rot_ended {
+            r.c.rot_refused += 1;
+        }
+        if r.rot.is_some() {
+            // Slice 030: a rot ends the seed once it is verified.
+            break;
+        }
         force_power_loss = end == End::Process && r.rng.chance(1, 2);
         same_boot = false;
     }
-    assert!(crashes >= 3, "only {crashes} crashes in {} cycles", r.cycle);
+    assert!(
+        crashes >= 3 || r.rot.is_some(),
+        "only {crashes} crashes in {} cycles",
+        r.cycle
+    );
     r.drop_db();
     r.c
 }

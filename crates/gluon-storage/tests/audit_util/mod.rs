@@ -1,0 +1,336 @@
+//! Shared helpers for slice 030 (`the design notes`):
+//! the durability audit's red tests (`tests/durability_audit_*.rs`) and the
+//! opt-in fault knobs of the randomized crash harnesses.
+//!
+//! # Knobs (`GLUON_AUDIT_KNOBS`)
+//!
+//! Off by default, so that every harness runs exactly as before slice 030.
+//! `GLUON_AUDIT_KNOBS=all`, or a comma-separated subset of:
+//!
+//! - `tears`: every `SimFs` a harness creates gets zero extension on power
+//!   loss (G5), partial process writes (G6) and counted `create_dir_all`
+//!   (G9);
+//! - `open-cut`: a cut aimed at an open is drawn from the whole open, as
+//!   measured on a fork of the image (G1), not from its first few ops;
+//! - `faults`: a cycle may arm one `SimFs::fail_next` fault (EIO or ENOSPC,
+//!   short writes on) on a random op kind and file class (G2, G10);
+//! - `rot`: a crash may flip one synced bit of a random store file (G8),
+//!   and the recovery check then accepts `Corruption`.
+//!
+//! The draws a knob needs come from the harness's own `SimRng` only when
+//! the knob is on, so a seed replays the same way with the same knobs.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::env;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use gluon_storage::fs::{Fs, SimFs, SimOp, SimRng};
+
+// ---------------------------------------------------------------------------
+// Knobs
+
+/// The opt-in knobs of the randomized harnesses (see the module docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Knobs {
+    pub tears: bool,
+    pub open_cut: bool,
+    pub faults: bool,
+    pub rot: bool,
+}
+
+impl Knobs {
+    /// From `GLUON_AUDIT_KNOBS`; all off when unset.
+    pub fn from_env() -> Knobs {
+        let Ok(v) = env::var("GLUON_AUDIT_KNOBS") else {
+            return Knobs::default();
+        };
+        let mut k = Knobs::default();
+        for w in v.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            match w {
+                "all" => {
+                    k = Knobs {
+                        tears: true,
+                        open_cut: true,
+                        faults: true,
+                        rot: true,
+                    }
+                }
+                "tears" => k.tears = true,
+                "open-cut" => k.open_cut = true,
+                "faults" => k.faults = true,
+                "rot" => k.rot = true,
+                "none" => {}
+                other => panic!(
+                    "GLUON_AUDIT_KNOBS: unknown knob {other:?} \
+                     (all, tears, open-cut, faults, rot, none)"
+                ),
+            }
+        }
+        k
+    }
+
+    pub fn any(&self) -> bool {
+        self.tears || self.open_cut || self.faults || self.rot
+    }
+
+    /// A new `SimFs` with the model knobs this run asks for.
+    pub fn sim(&self) -> SimFs {
+        let fs = SimFs::new();
+        self.apply(&fs);
+        fs
+    }
+
+    /// Sets the model knobs on `fs` (they carry over to its crash images).
+    pub fn apply(&self, fs: &SimFs) {
+        if self.tears {
+            fs.set_zero_extend(true);
+            fs.set_partial_process_writes(true);
+            fs.set_count_create_dir(true);
+        }
+    }
+}
+
+/// How many mutating ops an open of `fs` takes, measured on a fork (G1):
+/// `fs` itself is untouched. `open` opens a store on the file system it is
+/// given and returns whether it succeeded.
+pub fn open_ops(fs: &SimFs, open: impl FnOnce(&SimFs) -> bool) -> u64 {
+    let probe = fs.fork();
+    let before = probe.mutating_ops();
+    let _ok = open(&probe);
+    probe.mutating_ops() - before
+}
+
+// ---------------------------------------------------------------------------
+// Faults
+
+/// The class of file a random fault targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Any,
+    Table,
+    Manifest,
+    Current,
+    Wal,
+    Dir,
+}
+
+impl Target {
+    pub fn accepts(self, p: &Path) -> bool {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        match self {
+            Target::Any => true,
+            Target::Table => is_table(p),
+            Target::Manifest => name.starts_with("MANIFEST-"),
+            Target::Current => name.starts_with("CURRENT"),
+            Target::Wal => p.parent().is_some_and(|d| d.ends_with("wal")),
+            Target::Dir => p.extension().is_none() && !name.starts_with("MANIFEST-"),
+        }
+    }
+}
+
+/// One fault to arm with `SimFs::fail_next`.
+#[derive(Debug, Clone, Copy)]
+pub struct FaultPlan {
+    pub op: SimOp,
+    pub target: Target,
+    pub kind: io::ErrorKind,
+    /// Skip this many matching ops before the fault fires.
+    pub skip: u64,
+}
+
+impl FaultPlan {
+    /// A random plan: every op kind, every file class, EIO or ENOSPC.
+    pub fn random(rng: &mut SimRng) -> FaultPlan {
+        const OPS: [SimOp; 12] = [
+            SimOp::Append,
+            SimOp::Flush,
+            SimOp::Sync,
+            SimOp::SyncFile,
+            SimOp::SyncDir,
+            SimOp::Create,
+            SimOp::CreateDir,
+            SimOp::Rename,
+            SimOp::Remove,
+            SimOp::Read,
+            SimOp::List,
+            SimOp::Open,
+        ];
+        const TARGETS: [Target; 6] = [
+            Target::Any,
+            Target::Table,
+            Target::Manifest,
+            Target::Current,
+            Target::Wal,
+            Target::Dir,
+        ];
+        let op = OPS[rng.below(OPS.len() as u64) as usize];
+        let target = TARGETS[rng.below(TARGETS.len() as u64) as usize];
+        let kind = if rng.chance(1, 2) {
+            io::ErrorKind::Other
+        } else {
+            io::ErrorKind::StorageFull
+        };
+        FaultPlan {
+            op,
+            target,
+            kind,
+            skip: rng.below(4),
+        }
+    }
+
+    /// Arms the plan on `fs` (short writes on, seeded from `seed`). The
+    /// first `skip` matching ops pass.
+    pub fn arm(&self, fs: &SimFs, seed: u64) {
+        fs.set_short_writes(Some(seed));
+        let target = self.target;
+        let skip = std::sync::Mutex::new(self.skip);
+        fs.fail_next(
+            self.op,
+            move |p| {
+                if !target.accepts(p) {
+                    return false;
+                }
+                let mut left = skip.lock().unwrap_or_else(|e| e.into_inner());
+                if *left == 0 {
+                    return true;
+                }
+                *left -= 1;
+                false
+            },
+            self.kind,
+            1,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+pub fn is_table(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "gtb")
+}
+
+/// Every file under `root` (recursively) with its bytes.
+pub fn tree(fs: &dyn Fs, root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(names) = fs.list(&d) else { continue };
+        for n in names {
+            let p = d.join(&n);
+            match fs.read_all(&p) {
+                Ok(b) => {
+                    out.insert(p, b);
+                }
+                Err(_) => stack.push(p),
+            }
+        }
+    }
+    out
+}
+
+/// The names in `dir` (empty if it is missing).
+pub fn names(fs: &dyn Fs, dir: &Path) -> Vec<String> {
+    fs.list(dir).unwrap_or_default()
+}
+
+/// Describes how two trees differ, or `None` if equal.
+pub fn tree_diff(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Option<String> {
+    let mut d = Vec::new();
+    for (p, b) in before {
+        match after.get(p) {
+            None => d.push(format!("{} removed", p.display())),
+            Some(a) if a != b => d.push(format!(
+                "{} changed ({} B -> {} B)",
+                p.display(),
+                b.len(),
+                a.len()
+            )),
+            _ => {}
+        }
+    }
+    for p in after.keys() {
+        if !before.contains_key(p) {
+            d.push(format!("{} added", p.display()));
+        }
+    }
+    (!d.is_empty()).then(|| d.join(", "))
+}
+
+// ---------------------------------------------------------------------------
+// WAL layout (m0-plan §P1; `src/wal.rs` module docs)
+
+pub const WAL_HEADER_LEN: usize = 64;
+pub const WAL_RECORD_HEADER_LEN: usize = 24;
+pub const WAL_LINK_LEN: usize = 8;
+
+/// The byte ranges of the records of a segment, parsed by their length
+/// fields only (no checksum is checked), up to the first record that does
+/// not fit.
+pub fn wal_records(seg: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = WAL_HEADER_LEN;
+    while at + WAL_RECORD_HEADER_LEN <= seg.len() {
+        let body = u32::from_le_bytes(seg[at..at + 4].try_into().unwrap()) as usize;
+        let end = at + WAL_RECORD_HEADER_LEN + body + WAL_LINK_LEN;
+        if body == 0 || end > seg.len() {
+            break;
+        }
+        out.push((at, end));
+        at = end;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+
+/// Table footer length and the offset of its file number (`src/table.rs`
+/// module docs: `0x30 u64 file number`, `0x38 u64 checksum`).
+pub const TABLE_FOOTER_LEN: usize = 64;
+
+/// A table's bytes without the footer's file number and checksum: two
+/// tables built from the same entries under different numbers are equal
+/// here (F6).
+pub fn table_content(b: &[u8]) -> Vec<u8> {
+    if b.len() < TABLE_FOOTER_LEN {
+        return b.to_vec();
+    }
+    let f = b.len() - TABLE_FOOTER_LEN;
+    let mut v = b[..f + 0x30].to_vec();
+    v.extend_from_slice(&[0u8; 16]);
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Seeds
+
+/// `GLUON_AUDIT_SEED` (replay one) or `GLUON_AUDIT_SEEDS` (how many,
+/// default `default`).
+pub fn seeds(default: u64) -> Vec<u64> {
+    if let Ok(s) = env::var("GLUON_AUDIT_SEED") {
+        return vec![s.trim().parse().expect("GLUON_AUDIT_SEED must be a u64")];
+    }
+    let n = env::var("GLUON_AUDIT_SEEDS")
+        .ok()
+        .map(|s| {
+            s.trim()
+                .parse::<u64>()
+                .expect("GLUON_AUDIT_SEEDS must be a u64")
+        })
+        .unwrap_or(default);
+    (0..n).collect()
+}
+
+pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}

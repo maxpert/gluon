@@ -50,6 +50,14 @@
 //!   a wrapper `Fs` that fixes the nonce.
 //! - Replaying edits starts from `VersionState::default()`. `RemoveTable`
 //!   removes `number` from `level`; a level is compared as a set of tables.
+//!
+//! Slice 030: with `GLUON_AUDIT_KNOBS` naming `tears` (or `all`; see
+//! `tests/audit_util/mod.rs`), the seeded harness's `SimFs` gets zero
+//! extension on power loss, partial process writes and counted
+//! `create_dir_all` (G5, G6, G9). Off by default; the other knobs
+//! (`open-cut`, `faults`, `rot`) are not wired into this suite.
+
+mod audit_util;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -1739,6 +1747,7 @@ fn crash_cycles() {
         let mut rng = SimRng::new(seed);
         let mut counter = 1;
         let mut fs = new_fs();
+        audit_util::Knobs::from_env().apply(&fs);
         let mut s0 = rand_model(&mut rng, &mut counter);
         let n0 = alloc(&mut counter);
         s0.next_file = counter;

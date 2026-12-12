@@ -58,7 +58,14 @@
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
+//!
+//! Slice 030: with `GLUON_AUDIT_KNOBS` naming `tears` (or `all`; see
+//! `tests/audit_util/mod.rs`), the seeded harness's `SimFs` gets zero
+//! extension on power loss, partial process writes and counted
+//! `create_dir_all` (G5, G6, G9). Off by default; the other knobs
+//! (`open-cut`, `faults`, `rot`) are not wired into this suite.
 
+mod audit_util;
 mod bg_util;
 mod compact_all_util;
 mod flush_drop_util;
@@ -231,7 +238,7 @@ struct Run {
 
 impl Run {
     fn new(seed: u64) -> Run {
-        let sim = SimFs::new();
+        let sim = audit_util::Knobs::from_env().sim();
         let fs = HookFs::over(&sim);
         Run {
             seed,
