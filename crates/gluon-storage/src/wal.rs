@@ -828,6 +828,13 @@ pub fn holds_record(
     r
 }
 
+/// Slice 032 follow-up (ruling 7 below the tail): whether WAL segment `n`
+/// of the store in `dir` has a valid header. Reads the header only; a read
+/// error is returned.
+pub fn header_valid(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
+    Ok(read_header(fs, dir, n, false)?.0.is_some())
+}
+
 /// Reads segment `n`'s header: `None` if the file is shorter than a
 /// header or the header is invalid. With `whole`, reads the whole file
 /// and returns its bytes too. The file is closed on return: recovery

@@ -10,9 +10,13 @@
 //!     `.seal`, renamed over the tail, is the tail now), and a rename onto
 //!     `CURRENT` commits the open: the new manifest is current, every file
 //!     created before it is referenced, and nothing is removed after it.
-//!     The rename commits once it is attempted, whatever it returns
-//!     (review round 1, finding 2): a rename can complete and still fail
-//!     (a non-idempotent rename retried over NFS returns ENOENT);
+//!     A rename that returns an error commits only if `CURRENT` then names
+//!     the new manifest (review round 2, L3): a rename can complete and
+//!     still fail (review round 1, finding 2: a non-idempotent rename
+//!     retried over NFS returns ENOENT), or fail before taking effect.
+//!     After a failed one `CURRENT` is read back: it commits if its first
+//!     line names the newest manifest the attempt created, or if the read
+//!     fails (the conservative choice: nothing is removed);
 //!   - every [`WritableFile::sync`] first calls [`WritableFile::flush`]
 //!     (ruling 2), so that a `StorageFull` from the sync itself comes from
 //!     the fsync (delayed allocation, NFS), not from handing bytes to the
@@ -48,8 +52,8 @@ use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 struct Track {
     /// Files created and not since renamed away, in creation order.
     created: Vec<PathBuf>,
-    /// A rename onto `CURRENT` was attempted: the attempt's manifest may be
-    /// installed (review round 1, finding 2: even if the rename failed).
+    /// A rename onto `CURRENT` installed the attempt's manifest, or may have
+    /// (review round 1, finding 2; review round 2, L3).
     committed: bool,
     /// An fsync (`sync` after a successful `flush`, `sync_file`,
     /// `sync_dir`) failed with `StorageFull`.
@@ -178,6 +182,28 @@ impl OpenFs {
         t.out_of_space && !t.fsync_full
     }
 
+    /// After a rename onto `CURRENT` that returned an error (review round
+    /// 2, L3): whether `CURRENT`'s first line names the newest manifest the
+    /// attempt created (`MANIFEST-<16 hex>`, its file name). If `CURRENT`
+    /// cannot be read, or the attempt created no manifest, the attempt counts
+    /// as committed, the conservative choice: nothing is removed. The open
+    /// fails with the rename's error either way.
+    fn current_names_new_manifest(&self) -> bool {
+        let newest = self.shared.track().created.iter().rev().find_map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.starts_with("MANIFEST-"))
+                .map(str::to_owned)
+        });
+        let Some(name) = newest else {
+            return true;
+        };
+        match self.inner.read_all(&self.shared.current) {
+            Ok(b) => b.split(|&c| c == b'\n').next() == Some(name.as_bytes()),
+            Err(_) => true,
+        }
+    }
+
     /// The open is over: from now on every call passes straight through.
     pub(super) fn finish(&self) {
         self.shared.active.store(false, Ordering::Release);
@@ -262,11 +288,17 @@ impl Fs for OpenFs {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.shared.denied("rename", from)?;
-        if self.shared.active() && to == self.shared.current {
-            // Finding 2: committed on the attempt, before its result.
+        let commit = self.shared.active() && to == self.shared.current;
+        let r = self.inner.rename(from, to);
+        // Review round 2, L3: a rename that returned an error committed
+        // only if `CURRENT` now names the attempt's manifest (finding 2 of
+        // round 1: a rename can complete and still fail, as one retried over
+        // NFS returns ENOENT). One that failed before taking effect did not,
+        // and the attempt's files are removed. Nothing is read when the
+        // rename succeeds.
+        if commit && (r.is_ok() || self.current_names_new_manifest()) {
             self.shared.track().committed = true;
         }
-        let r = self.inner.rename(from, to);
         self.shared.note_write(r)?;
         if self.shared.active() {
             self.shared.track().created.retain(|p| p != from && p != to);

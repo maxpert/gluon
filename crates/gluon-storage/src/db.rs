@@ -11,6 +11,8 @@
 //! <dir>/LOCK                the store lock (slice 026); empty, never deleted
 //! <dir>/RESERVE             zeros kept free for a full disk (slice 032);
 //!                           not part of any format
+//! <dir>/LOST.tmp            a copy on its way into lost/ (slice 032
+//!                           follow-up); a leftover one is removed by open
 //! <dir>/lost/              lost files: unreferenced tables open could not
 //!                           prove dead (slice 026), kept as LevelDB's and
 //!                           RocksDB's `RepairDB` keep `<db>/lost/`, and WAL
@@ -152,6 +154,11 @@ const LOCK_FILE: &str = "LOCK";
 /// belongs to `fsck` (`root:root 0700`), and the engine never touches it
 /// (review 1, F1).
 const LOST_DIR: &str = "lost";
+/// The file a copy into `lost/` is written through (slice 032 follow-up):
+/// written in full and synced, its entry synced, then renamed into `lost/`,
+/// so that `lost/` never holds a partial copy. A leftover one is a crash's:
+/// the next read-write open removes it.
+const LOST_TMP: &str = "LOST.tmp";
 /// The reserve file (slice 032): zeros that a read-write open releases
 /// when it runs out of space. Not a store file: recovery never reads,
 /// moves or reports it.
@@ -1156,12 +1163,21 @@ impl<'a> LostDir<'a> {
     ///    deleted (F6); then `sync_dir(src)`, the source.
     ///
     /// With nothing to move it does nothing at all.
-    fn move_in(&mut self, src: &Path, names: &[String], tables: bool) -> Result<Vec<String>> {
+    ///
+    /// Each name in `lost/` is appended to `moved` as soon as its rename
+    /// returns (slice 032, review round 2, L4), so that a failure partway
+    /// still reports the earlier moves after a rerun.
+    fn move_in(
+        &mut self,
+        src: &Path,
+        names: &[String],
+        tables: bool,
+        moved: &mut Vec<String>,
+    ) -> Result<()> {
         if names.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         self.ready()?;
-        let mut moved = Vec::with_capacity(names.len());
         let mut dups = Vec::new();
         for name in names {
             let from = src.join(name);
@@ -1208,16 +1224,30 @@ impl<'a> LostDir<'a> {
             self.fs.remove(from)?;
         }
         self.fs.sync_dir(src)?;
-        moved.sort();
-        Ok(moved)
+        Ok(())
     }
 
     /// Copies the file `src` into it under `name` (a free variant of it)
-    /// and returns the name there: created, written, synced, and its entry
-    /// synced (`sync_dir(lost)`) before this returns. If a file there holds
-    /// exactly the bytes of `src` (an open that died after its copy), that
-    /// file is synced and its name returned instead (F6). Slice 030 (F3):
-    /// the original of a damaged WAL tail, kept before the seal rewrites it.
+    /// and returns the name there. If a file there holds exactly the bytes
+    /// of `src` (an open that died after its copy), that file is synced and
+    /// its name returned instead (F6): `lost/` holds one copy. Slice 030
+    /// (F3): the original of a damaged WAL tail, kept before the seal
+    /// rewrites it; slice 032 follow-up: a damaged WAL segment, kept before
+    /// the new segment is created.
+    ///
+    /// The copy (slice 032 follow-up) is written through `<dir>/LOST.tmp`,
+    /// so that `lost/` never holds a partial one:
+    ///
+    /// 1. a leftover `LOST.tmp` (a crash's) is removed;
+    /// 2. `LOST.tmp` is created, written a chunk at a time, synced;
+    /// 3. `sync_dir(dir)`, so that its entry is durable before it moves (a
+    ///    rename of a name that never reached the disk moves nothing);
+    /// 4. it is renamed to `lost/<to>`;
+    /// 5. `sync_dir(lost)`, the destination.
+    ///
+    /// A power loss leaves `lost/<to>` whole, or `LOST.tmp` (which the next
+    /// open removes), or both names of the one file. On an error the
+    /// partial `LOST.tmp` is removed (best effort; ruling 4: not evidence).
     fn copy_in(&mut self, src: &Path, name: &str) -> Result<String> {
         self.ready()?;
         let f = self.fs.open(src)?;
@@ -1227,16 +1257,24 @@ impl<'a> LostDir<'a> {
             self.fs.sync_dir(&self.path)?;
             return Ok(same);
         }
+        let tmp = self.dir.join(LOST_TMP);
+        if self.fs.exists(&tmp) {
+            match self.fs.remove(&tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let to = free_name(&self.taken, name);
         let dest = self.path.join(&to);
-        let mut out = self.fs.create(&dest)?;
+        let mut out = self.fs.create(&tmp)?;
         let copied = copy_file(&*f, &mut *out, len);
         drop(out);
-        if let Err(e) = copied {
-            // Slice 032 (ruling 4): a partial copy this open made is not
-            // evidence; it goes (best effort), so a full disk does not
-            // leave a new partial file in lost/ at every open.
-            let _ = self.fs.remove(&dest);
+        let placed = copied
+            .and_then(|()| self.fs.sync_dir(self.dir).map_err(Error::from))
+            .and_then(|()| self.fs.rename(&tmp, &dest).map_err(Error::from));
+        if let Err(e) = placed {
+            let _ = self.fs.remove(&tmp);
             return Err(e);
         }
         self.fs.sync_dir(&self.path)?;
@@ -1692,10 +1730,12 @@ struct SetAside {
 
 /// Slice 032 (ruling 4): after a failed attempt of an open, removes the
 /// files it created and left behind, `partial` ([`OpenFs::take_partial`]:
-/// none once its manifest is installed), newest first, then syncs their
-/// directories. Never a file in `lost/`: `LostDir::copy_in` removes its own
-/// partial copy, and a whole one may be the only record of a damaged tail
-/// the seal has rewritten. It stops at the first error and returns it (a
+/// none once its manifest is installed, that is once `CURRENT` names it;
+/// review round 2, L3), newest first, then syncs their directories. Never a
+/// file in `lost/`: a copy there is whole (`LostDir::copy_in` writes it
+/// through `LOST.tmp`, which is no file in `lost/` and goes here if left),
+/// and it may be the only record of a damaged tail the seal has rewritten.
+/// It stops at the first error and returns it (a
 /// file gone already is no error): the open then fails with the attempt's
 /// error and is not rerun (a fault anywhere in an open fails it, slice 030;
 /// after a failed `sync_dir`, no more writes in this process). A file left
@@ -1909,14 +1949,21 @@ impl Db {
     ///    - no WAL segment at all while the manifest's `last_seq` is above 0
     ///      and no table holds it (F2);
     ///    - with [`Options::paranoid_checks`], a WAL segment newer than the
-    ///      tail whose header is bad but which holds a record (ruling 7), or
-    ///      a tail whose reading stops at a damaged record that a valid one
-    ///      chained to it follows (F3; see `wal::Chain::tail_damaged`).
-    ///      Without it, recovery stops at the damage and step 6 and 9 keep
-    ///      the damaged segments in `lost/` (see [`Db::recovery_report`]).
+    ///      tail whose header is bad but which holds a record (ruling 7);
+    ///      since the slice 032 follow-up, likewise one below the tail and
+    ///      off the chain (at or above the floor, or below it); or a tail
+    ///      whose reading stops at a damaged record that a valid one chained
+    ///      to it follows (F3; see `wal::Chain::tail_damaged`). Without it,
+    ///      recovery stops at the damage and step 6 keeps the damaged
+    ///      segments in `lost/` (see [`Db::recovery_report`]).
     /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.
-    /// 6. Seals the WAL tail as recovery read it. A damaged tail (F3,
-    ///    `paranoid_checks` off) is first copied whole into `lost/`, synced.
+    /// 6. Copies each damaged segment (ruling 7, `paranoid_checks` off)
+    ///    into `lost/`, reusing a copy already there (F6), each written
+    ///    through `<dir>/LOST.tmp`, synced, its entry synced, renamed into
+    ///    `lost/` and `lost/` synced: before step 7, whose new segment would
+    ///    put them below the tail. Then seals the WAL tail as recovery read
+    ///    it. A damaged tail (F3, `paranoid_checks` off) is first copied
+    ///    whole into `lost/` the same way.
     /// 7. Creates WAL segment N continuing the tail.
     /// 8. Installs manifest M with a snapshot of the version, the recovered
     ///    `log_number` and `next_file` above every number in use or present,
@@ -1938,10 +1985,16 @@ impl Db {
     ///    table is moved to the lost-files directory `<dir>/lost/` (see
     ///    [`Db::lost_files`]), never overwriting a file there, unless a file
     ///    there holds the same table (F6), when it is deleted instead. WAL
-    ///    segments off the chain, stray seals, old manifests and
-    ///    `CURRENT.tmp` are deleted, except damaged segments (ruling 7),
-    ///    which are moved to `lost/`. Then the directories are synced:
-    ///    `lost/` before the source.
+    ///    segments off the chain, stray seals, old manifests, `CURRENT.tmp`
+    ///    and a leftover `LOST.tmp` are deleted; the damaged segments among
+    ///    them only now, after M is current, as their copies are in `lost/`
+    ///    since step 6. Then the directories are synced: `lost/` before the
+    ///    source.
+    ///
+    ///    So no WAL segment that holds a record is deleted without a durable
+    ///    copy in `lost/`, unless it is garbage the WAL chain decides: below
+    ///    the floor with a valid header, or off the chain with a valid
+    ///    header (`wal::find_chain`).
     ///
     /// 10. Slice 032: `<dir>/RESERVE` (see [`Options::reserve_bytes`]),
     ///     the last write of the open: created if missing or of another
@@ -1967,9 +2020,11 @@ impl Db {
     /// - A failed attempt removes the files it created and did not rename
     ///   away (the partial `.seal`, the new segment, manifest and
     ///   `CURRENT.tmp`, the replay's tables), then syncs their directories,
-    ///   unless its manifest was installed (`CURRENT` renamed onto it),
-    ///   after which every one of them is referenced. Never a file in
-    ///   `lost/`.
+    ///   unless its manifest was installed, after which every one of them
+    ///   is referenced. Installed means `CURRENT` names it: a rename onto
+    ///   `CURRENT` that returns an error is followed by a read of `CURRENT`
+    ///   (review round 2, L3; a rename can complete and still fail), and a
+    ///   failed read counts as installed. Never a file in `lost/`.
     /// - If the attempt ran out of space and `RESERVE` exists, the open
     ///   removes it, syncs `dir`, and runs steps 2 to 10 once more under
     ///   the same lock ([`RecoveryReport::reserve_released`]). Every other
@@ -2346,6 +2401,34 @@ impl Db {
         if chain.tail().is_none() && floor > 0 {
             return Err(Error::corruption(format!("WAL floor segment {floor} is missing")).into());
         }
+        // Slice 032 follow-up (ruling 7 below the tail): a segment below the
+        // tail and off the chain (at or above the floor, or below it) whose
+        // header is bad but which holds a record was damaged after its
+        // header was synced, as one newer than the tail is (ruling 7): it is
+        // evidence, never garbage. An open that installed its manifest, and
+        // so its new segment above a damaged one, then died before setting
+        // the damaged one aside leaves it here. A read-only open without
+        // `paranoid_checks` leaves every such file in place, so it skips the
+        // reads.
+        let below_damaged: Vec<u64> = match chain.tail() {
+            Some(tail) if opts.paranoid_checks || !read_only => {
+                let mut held = Held::new(&ledger, &peak);
+                let mut v = Vec::new();
+                for s in wal_names.iter().filter_map(|n| parse_log_name(n)) {
+                    if s >= tail || chain.chain.contains(&s) {
+                        continue;
+                    }
+                    if !wal::header_valid(fs, &dir, s)?
+                        && wal::holds_record(fs, &dir, s, &mut |b| held.set(b))?
+                    {
+                        v.push(s);
+                    }
+                }
+                v.sort_unstable();
+                v
+            }
+            _ => Vec::new(),
+        };
         // Slice 030 (F3, ruling 7): damage the WAL proves, refused before
         // the replay writes anything. A damaged tail of a one-segment chain
         // is found by the replay itself, before its first write.
@@ -2353,6 +2436,13 @@ impl Db {
             if let Some(n) = chain.damaged.first() {
                 return Err(Error::corruption(format!(
                     "WAL segment {n} has a bad header but holds records (paranoid_checks)"
+                ))
+                .into());
+            }
+            if let Some(n) = below_damaged.first() {
+                return Err(Error::corruption(format!(
+                    "WAL segment {n}, off the chain below the tail, has a bad header but holds \
+                     records (paranoid_checks)"
                 ))
                 .into());
             }
@@ -2513,6 +2603,28 @@ impl Db {
         //    lost/ first: the seal replaces it with the records before the
         //    damage, and the bytes after it are evidence.
         let mut lost = LostDir::new(&**wfs, &dir, &lost_names);
+        //    Slice 032 follow-up: the damaged segments (ruling 7, newer than
+        //    the tail or below it; `paranoid_checks` off) are copied into
+        //    lost/ here, each copy synced and its entry synced, before step 7
+        //    creates the new segment: once that segment exists, the next open
+        //    takes them for segments below its tail. A copy already there
+        //    (an earlier open's) is reused. The originals leave wal/ only in
+        //    step 9, after the manifest commit. Each name is recorded as soon
+        //    as its copy is in place (review round 2, L4).
+        let mut damaged_segs: Vec<u64> = chain
+            .damaged
+            .iter()
+            .copied()
+            .chain(below_damaged.iter().copied())
+            .collect();
+        damaged_segs.sort_unstable();
+        damaged_segs.dedup();
+        for &s in &damaged_segs {
+            let name = format!("{s:016x}.log");
+            aside
+                .damaged_wal
+                .push(lost.copy_in(&wal::segment_path(&dir, s), &name)?);
+        }
         let (prev, prev_end) = match end.tail {
             Some(tail) => {
                 if end.damaged {
@@ -2592,7 +2704,9 @@ impl Db {
             }
             let dead = match parse_manifest_name(&name) {
                 Some(x) => x != m,
-                None => name == CURRENT_TMP,
+                // A leftover `LOST.tmp` is a crash's: step 6 removed or
+                // renamed any it made.
+                None => name == CURRENT_TMP || name == LOST_TMP,
             };
             if dead {
                 wfs.remove(&dir.join(&name))?;
@@ -2600,21 +2714,15 @@ impl Db {
             }
         }
         // Syncs `dir` last when it has strays, which also makes the
-        // removals above durable.
-        aside.lost_files.extend(lost.move_in(&dir, &strays, true)?);
+        // removals above durable. Each stray moved is recorded at once
+        // (review round 2, L4).
+        lost.move_in(&dir, &strays, true, &mut aside.lost_files)?;
         if removed_top && strays.is_empty() {
             wfs.sync_dir(&dir)?;
         }
-        //    Damaged segments (ruling 7, `paranoid_checks` off) are kept.
-        let damaged_names: Vec<String> = chain
-            .damaged
-            .iter()
-            .map(|s| format!("{s:016x}.log"))
-            .collect();
-        aside
-            .damaged_wal
-            .extend(lost.move_in(&wal_dir, &damaged_names, false)?);
         drop(lost);
+        //    The damaged segments' originals (copied into lost/ in step 6)
+        //    are removed below with the other segments off the chain.
         let mut removed_wal = false;
         for name in fs.list(&wal_dir)? {
             let dead = if let Some(s) = parse_log_name(&name) {
@@ -4566,6 +4674,104 @@ mod tests {
         let r = open(&fs, small());
         assert!(matches!(r, Err(Error::Corruption(_))), "{:?}", r.err());
         assert_eq!(names(&fs, Path::new(DIR)), before);
+    }
+
+    /// Slice 032 follow-up (ruling 7 below the tail): a WAL segment below
+    /// the manifest's floor whose header is bad but which holds a record is
+    /// damaged, not garbage. With `paranoid_checks` a read-write and a
+    /// read-only open refuse it with `Corruption` and change nothing;
+    /// without, the open copies it into `lost/` byte for byte, reports it in
+    /// `damaged_wal` and `lost_files`, and removes it from `wal/`. The same
+    /// segment with its valid header is garbage, deleted with nothing kept.
+    #[test]
+    fn a_damaged_segment_below_the_floor_is_kept_not_deleted() {
+        let dir = Path::new(DIR);
+        let wal_dir = dir.join(WAL_DIR);
+        let base = SimFs::new();
+        let db = open(&base, small()).unwrap();
+        db.put(b"k", b"v").unwrap();
+        db.sync_wal().unwrap();
+        let src = names(&base, &wal_dir)
+            .iter()
+            .filter_map(|n| parse_log_name(n))
+            .max()
+            .unwrap();
+        let good = base.read_all(&wal::segment_path(dir, src)).unwrap();
+        db.flush().unwrap();
+        db.put(b"m", b"w").unwrap();
+        db.close().unwrap();
+        let shared: Arc<dyn Fs> = Arc::new(base.clone());
+        let floor = manifest::recover(&shared, dir).unwrap().log_number;
+        assert!(src < floor, "fixture: segment {src} below floor {floor}");
+        assert!(
+            !base.exists(&wal::segment_path(dir, src)),
+            "fixture: the flush deleted segment {src}"
+        );
+        let mut bad = good.clone();
+        bad[0x10] ^= 1;
+        let with = |bytes: &[u8]| {
+            let fs = base.fork();
+            put_file(&fs, &wal::segment_path(dir, src), bytes);
+            fs
+        };
+        let tree = |fs: &SimFs| {
+            let mut v = Vec::new();
+            for d in [dir.to_path_buf(), wal_dir.clone(), dir.join(LOST_DIR)] {
+                for n in fs.list(&d).unwrap_or_default() {
+                    let b = fs.read_all(&d.join(&n)).unwrap_or_default();
+                    v.push((d.join(n), b));
+                }
+            }
+            v.sort();
+            v
+        };
+
+        // Paranoid: refused, read-write and read-only, with nothing changed.
+        let fs = with(&bad);
+        let before = tree(&fs);
+        let r = open(&fs, small());
+        assert!(matches!(r, Err(Error::Corruption(_))), "{:?}", r.err());
+        let r = open(
+            &fs,
+            Options {
+                read_only: true,
+                ..small()
+            },
+        );
+        assert!(matches!(r, Err(Error::Corruption(_))), "{:?}", r.err());
+        assert!(tree(&fs) == before, "a refused open changed the store");
+
+        // Not paranoid: kept in lost/, reported, gone from wal/.
+        let fs = with(&bad);
+        let lax = Options {
+            paranoid_checks: false,
+            ..small()
+        };
+        let db = open(&fs, lax).unwrap();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(db.get(b"m").unwrap(), Some(b"w".to_vec()));
+        let lost = dir.join(LOST_DIR);
+        let kept: Vec<String> = names(&fs, &lost)
+            .into_iter()
+            .filter(|n| fs.read_all(&lost.join(n)).unwrap() == bad)
+            .collect();
+        assert_eq!(kept.len(), 1, "lost/ = {:?}", names(&fs, &lost));
+        let rep = db.recovery_report();
+        assert_eq!(rep.damaged_wal, kept, "{rep:?}");
+        assert!(rep.lost_files.contains(&kept[0]), "{rep:?}");
+        assert!(!fs.exists(&wal::segment_path(dir, src)));
+        assert!(!fs.exists(&dir.join(LOST_TMP)));
+        db.close().unwrap();
+        let db = open(&fs, small()).unwrap();
+        assert!(db.lost_files().is_empty(), "nothing set aside twice");
+        drop(db);
+
+        // A valid header below the floor: garbage.
+        let fs = with(&good);
+        let db = open(&fs, small()).unwrap();
+        assert!(db.recovery_report().damaged_wal.is_empty());
+        assert!(!fs.exists(&wal::segment_path(dir, src)));
+        assert!(fs.list(&lost).unwrap_or_default().is_empty());
     }
 
     /// Seq bounds (amendment): a write whose last op would pass `MAX_SEQ`
