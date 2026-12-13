@@ -156,6 +156,9 @@ pub struct Kernels {
     seq_column: unsafe fn(&[u64], u64, usize, &mut [u8]),
     copy_slack: unsafe fn(&mut [u8], usize, &[u8]),
     wanted_pages: unsafe fn(&[u64; 4], &[u8]) -> u64,
+    // Page verification kernels (slice 042); semantics in [`page`].
+    order_heads: unsafe fn(&[u8; page::PAGE_LEN], usize) -> page::HeadOrder,
+    value_rules: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
 }
 
 impl fmt::Debug for Kernels {
@@ -181,6 +184,8 @@ static SCALAR: Kernels = Kernels {
     seq_column: page::seq_column_unsafe,
     copy_slack: page::copy_slack_unsafe,
     wanted_pages: page::wanted_pages_unsafe,
+    order_heads: page::order_heads_unsafe,
+    value_rules: page::value_rules_unsafe,
 };
 
 impl Kernels {
@@ -366,6 +371,25 @@ impl Kernels {
         let select = planted.as_ref().unwrap_or(select);
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.wanted_pages)(select, rend) }
+    }
+
+    /// K16: the key order on the head column ([`page::order_heads`]).
+    #[inline]
+    pub fn order_heads(&self, page: &[u8; page::PAGE_LEN], n: usize) -> page::HeadOrder {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.order_heads)(page, n) }
+    }
+
+    /// K17: the value columns of a key or index page
+    /// ([`page::value_rules`]).
+    #[inline]
+    pub fn value_rules(
+        &self,
+        page: &[u8; page::PAGE_LEN],
+        p: &page::ValueCheck,
+    ) -> page::ValueSummary {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.value_rules)(page, p) }
     }
 }
 

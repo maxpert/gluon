@@ -13,9 +13,12 @@
 use core::arch::x86_64::*;
 
 use super::{
-    BLOCK, CHECKSUM_LEN, FULL_BLOCKS, G_KEND, G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, GroupCheck,
-    HINTS_OFF, INIT_ACC, LAST_STRIPE_KEY, PAGE_LEN, SCRAMBLE_KEY, SCRAMBLE_PRIME, STRIPE,
-    TAIL_STRIPES, check_params, hints_want, merge_accs, secret_for, seq_rules, wanted_pages_words,
+    BLOCK, CHECKSUM_LEN, FLAG_ALL_PLAIN, FLAG_HAS_LARGE, FLAG_HAS_RUN, FLAG_HAS_TOMBSTONE,
+    FLAG_UNIQUE_KEYS, FULL_BLOCKS, G_KEND, G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, GroupCheck,
+    HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, LARGE_REF_LEN, LAST_STRIPE_KEY, MAX_ENTRIES,
+    MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, STRIPE, TAIL_STRIPES,
+    ValueCheck, ValueRole, ValueSummary, check_params, hints_want, merge_accs, role_limits,
+    secret_for, seq_rules, value_params, wanted_pages_words,
 };
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -335,6 +338,279 @@ mod shared {
         seq_rules(page, usize::from(p.seq_off), n, w, p.seq_span, &same)
     }
 
+    /// `a ≥ b` per unsigned `u16` lane.
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    fn ge_u16(a: __m128i, b: __m128i) -> __m128i {
+        _mm_cmpeq_epi16(_mm_max_epu16(a, b), a)
+    }
+
+    /// `a ≥ b` per unsigned `u32` lane.
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    fn ge_u32(a: __m128i, b: __m128i) -> __m128i {
+        _mm_cmpeq_epi32(_mm_max_epu32(a, b), a)
+    }
+
+    /// Every bit flipped.
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    fn not(a: __m128i) -> __m128i {
+        _mm_xor_si128(a, _mm_cmpeq_epi8(a, a))
+    }
+
+    /// Four `i32` lane masks (each 0 or all ones) to 16 byte masks.
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    fn narrow_masks(m: [__m128i; 4]) -> __m128i {
+        _mm_packs_epi16(_mm_packs_epi32(m[0], m[1]), _mm_packs_epi32(m[2], m[3]))
+    }
+
+    /// K16.
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    pub(super) fn order_heads(page: &[u8; PAGE_LEN], n: usize) -> HeadOrder {
+        if n == 0 || n > MAX_ENTRIES {
+            return HeadOrder::FAIL;
+        }
+        let mut out = HeadOrder {
+            ok: true,
+            ties: [0; 4],
+        };
+        let zero = _mm_setzero_si128();
+        let iota = ld(&IOTA);
+        let mut bad = zero;
+        // Lane 3 holds the previous group's last head.
+        let mut prev = zero;
+        for gi in 0..n.div_ceil(16) {
+            let go = GROUPS_OFF + GROUP_SIZE * gi;
+            let h = [
+                ld(chunk(page, go)),
+                ld(chunk(page, go + 16)),
+                ld(chunk(page, go + 32)),
+                ld(chunk(page, go + 48)),
+            ];
+            let p = [
+                _mm_alignr_epi8::<12>(h[0], prev),
+                _mm_alignr_epi8::<12>(h[1], h[0]),
+                _mm_alignr_epi8::<12>(h[2], h[1]),
+                _mm_alignr_epi8::<12>(h[3], h[2]),
+            ];
+            prev = h[3];
+            let lt = narrow_masks([
+                _mm_cmpgt_epi32(p[0], h[0]),
+                _mm_cmpgt_epi32(p[1], h[1]),
+                _mm_cmpgt_epi32(p[2], h[2]),
+                _mm_cmpgt_epi32(p[3], h[3]),
+            ]);
+            let gt = narrow_masks([
+                _mm_cmpgt_epi32(h[0], p[0]),
+                _mm_cmpgt_epi32(h[1], p[1]),
+                _mm_cmpgt_epi32(h[2], p[2]),
+                _mm_cmpgt_epi32(h[3], p[3]),
+            ]);
+            let eq = narrow_masks([
+                _mm_cmpeq_epi32(h[0], p[0]),
+                _mm_cmpeq_epi32(h[1], p[1]),
+                _mm_cmpeq_epi32(h[2], p[2]),
+                _mm_cmpeq_epi32(h[3], p[3]),
+            ]);
+            // Bit 7 of a kinds byte: the byte is negative as an `i8`.
+            let same = _mm_cmplt_epi8(ld(chunk(page, go + G_KINDS)), zero);
+            // Entries 1..n of this group.
+            let lo = i8::from(gi == 0);
+            let hi = (n - 16 * gi).min(16) as i8;
+            let live = _mm_andnot_si128(
+                _mm_cmpgt_epi8(_mm_set1_epi8(lo), iota),
+                _mm_cmpgt_epi8(_mm_set1_epi8(hi), iota),
+            );
+            bad = _mm_or_si128(
+                bad,
+                _mm_and_si128(_mm_or_si128(lt, _mm_and_si128(gt, same)), live),
+            );
+            let m = _mm_movemask_epi8(_mm_and_si128(eq, live)) as u32 as u64 & 0xFFFF;
+            out.ties[gi / 4] |= m << (16 * (gi % 4));
+        }
+        out.ok = _mm_testz_si128(bad, bad) != 0;
+        out
+    }
+
+    /// K17.
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    pub(super) fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        let Some(n) = value_params(p) else {
+            return ValueSummary::FAIL;
+        };
+        let (c, o) = role_limits(p.role);
+        let (vend_off, rend_off) = (usize::from(p.vend_off), usize::from(p.rend_off));
+        let vheap_off = usize::from(p.vheap_off);
+        let zero = _mm_setzero_si128();
+        let (cv, ov) = (_mm_set1_epi16(c as i16), _mm_set1_epi16(o as i16));
+        let vheap = _mm_set1_epi16(p.vheap_len as i16);
+        let iota = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+        let one = _mm_set1_epi16(1);
+        // Any non-zero lane fails the page (after the live mask).
+        let mut bad = zero;
+        // Flag accumulators: any live lane with the property.
+        let (mut same_any, mut fancy_any) = (zero, zero);
+        let (mut tomb_any, mut large_any, mut run_any, mut not_run_any) = (zero, zero, zero, zero);
+        let mut large = [0u64; 4];
+        // Lane 7 holds the previous `vend`; lane 3 the previous `rend`.
+        let mut vprev = zero;
+        let mut rprev = zero;
+        for gi in 0..n.div_ceil(16) {
+            let go = GROUPS_OFF + GROUP_SIZE * gi;
+            let kinds = ld(chunk(page, go + G_KINDS));
+            for half in 0..2 {
+                let base = 16 * gi + 8 * half;
+                if base >= n {
+                    break;
+                }
+                let k = if half == 0 {
+                    _mm_cvtepu8_epi16(kinds)
+                } else {
+                    _mm_cvtepu8_epi16(_mm_srli_si128::<8>(kinds))
+                };
+                // Entry numbers are at most 263: signed `i16` compares are
+                // exact.
+                let idx = _mm_add_epi16(iota, _mm_set1_epi16(base as i16));
+                let live = _mm_cmpgt_epi16(_mm_set1_epi16(n as i16), idx);
+                let code = _mm_and_si128(k, _mm_set1_epi16(7));
+                let x80 = _mm_set1_epi16(0x80);
+                let same = _mm_cmpeq_epi16(_mm_and_si128(k, x80), x80);
+                let is0 = _mm_cmpeq_epi16(code, zero);
+                let is1 = _mm_cmpeq_epi16(code, one);
+                let is3 = _mm_cmpeq_epi16(code, _mm_set1_epi16(3));
+                let is4 = _mm_cmpeq_epi16(code, _mm_set1_epi16(4));
+                // Rule 1.
+                let v = ld(chunk(page, vend_off + 2 * base));
+                let vp = _mm_alignr_epi8::<14>(v, vprev);
+                vprev = v;
+                let vlen = _mm_sub_epi16(v, vp);
+                let mut b = _mm_or_si128(not(ge_u16(v, vp)), not(ge_u16(vheap, v)));
+                // Rule 2: the step, per `u32` lane, against the kind and limit.
+                let lim = _mm_blendv_epi8(cv, ov, same);
+                let step_bad = if rend_off != 0 {
+                    let at = rend_off + 4 * base;
+                    let r0 = ld(chunk(page, at));
+                    // Lanes 4-7 exist only when entry base + 4 does: past
+                    // the last entry they could pass the page.
+                    let r1 = if base + 4 < n {
+                        ld(chunk(page, at + 16))
+                    } else {
+                        zero
+                    };
+                    let rp0 = _mm_alignr_epi8::<12>(r0, rprev);
+                    let rp1 = _mm_alignr_epi8::<12>(r1, r0);
+                    rprev = r1;
+                    let run = [
+                        _mm_cvtepi16_epi32(is4),
+                        _mm_cvtepi16_epi32(_mm_srli_si128::<8>(is4)),
+                    ];
+                    let lim32 = [
+                        _mm_cvtepu16_epi32(lim),
+                        _mm_cvtepu16_epi32(_mm_srli_si128::<8>(lim)),
+                    ];
+                    let rr = [(r0, rp0), (r1, rp1)];
+                    let mut sb = [zero; 2];
+                    for j in 0..2 {
+                        let (r, rp) = rr[j];
+                        let step = _mm_sub_epi32(r, rp);
+                        let order = _mm_or_si128(
+                            not(ge_u32(r, rp)),
+                            not(ge_u32(_mm_set1_epi32(MAX_RUN_BYTES as i32), r)),
+                        );
+                        // A run: 1 ≤ step ≤ 65,536 and step > lim (lim ≥
+                        // 0, so the second also rules out 0).
+                        let run_bad = _mm_or_si128(
+                            not(ge_u32(_mm_set1_epi32(RUN_VALUE_MAX as i32), step)),
+                            ge_u32(lim32[j], step),
+                        );
+                        let other_bad = not(_mm_cmpeq_epi32(step, zero));
+                        sb[j] = _mm_or_si128(order, _mm_blendv_epi8(other_bad, run_bad, run[j]));
+                    }
+                    _mm_packs_epi32(sb[0], sb[1])
+                } else {
+                    // No run bytes: every step is 0, which no run allows.
+                    is4
+                };
+                b = _mm_or_si128(b, step_bad);
+                // Rule 3.
+                let rule3 = match p.role {
+                    ValueRole::Key { .. } => {
+                        let nz = not(_mm_cmpeq_epi16(vlen, zero));
+                        let mut x = _mm_and_si128(is0, not(ge_u16(lim, vlen)));
+                        x = _mm_or_si128(x, _mm_and_si128(_mm_or_si128(is1, is4), nz));
+                        let is16 = _mm_cmpeq_epi16(vlen, _mm_set1_epi16(LARGE_REF_LEN as i16));
+                        x = _mm_or_si128(x, _mm_andnot_si128(is16, is3));
+                        let known = _mm_or_si128(_mm_or_si128(is0, is1), _mm_or_si128(is3, is4));
+                        _mm_or_si128(x, not(known))
+                    }
+                    ValueRole::Index0 => {
+                        let want = _mm_slli_epi16::<1>(_mm_add_epi16(idx, one));
+                        let pairs = ld(chunk(page, vheap_off + 2 * base));
+                        let run = _mm_and_si128(pairs, _mm_set1_epi16(0xFF));
+                        let front = _mm_srli_epi16::<8>(pairs);
+                        let max = _mm_set1_epi16(i16::from(INDEX_RUN_MAX));
+                        let mut x = not(_mm_and_si128(is0, _mm_cmpeq_epi16(v, want)));
+                        x = _mm_or_si128(x, _mm_cmpgt_epi16(run, max));
+                        x = _mm_or_si128(x, _mm_cmpeq_epi16(front, zero));
+                        _mm_or_si128(x, _mm_cmpgt_epi16(front, max))
+                    }
+                    ValueRole::IndexUpper => not(_mm_and_si128(is0, _mm_cmpeq_epi16(v, zero))),
+                };
+                b = _mm_or_si128(b, rule3);
+                bad = _mm_or_si128(bad, _mm_and_si128(b, live));
+                // The flags.
+                let later = _mm_and_si128(live, _mm_cmpgt_epi16(idx, zero));
+                same_any = _mm_or_si128(same_any, _mm_and_si128(same, later));
+                let fancy = not(_mm_cmpeq_epi16(
+                    _mm_and_si128(k, _mm_set1_epi16(0x3F)),
+                    zero,
+                ));
+                fancy_any = _mm_or_si128(fancy_any, _mm_and_si128(fancy, live));
+                tomb_any = _mm_or_si128(tomb_any, _mm_and_si128(is1, live));
+                let big = _mm_and_si128(is3, live);
+                large_any = _mm_or_si128(large_any, big);
+                let bits = _mm_movemask_epi8(_mm_packs_epi16(big, zero)) as u32 as u64 & 0xFF;
+                large[base / 64] |= bits << (base % 64);
+                run_any = _mm_or_si128(run_any, _mm_and_si128(is4, live));
+                not_run_any = _mm_or_si128(not_run_any, _mm_andnot_si128(is4, live));
+            }
+        }
+        let any = |m: __m128i| _mm_movemask_epi8(m) != 0;
+        let mut flags = 0u16;
+        if !any(same_any) {
+            flags |= FLAG_UNIQUE_KEYS;
+        }
+        if !any(fancy_any) {
+            flags |= FLAG_ALL_PLAIN;
+        }
+        if any(tomb_any) {
+            flags |= FLAG_HAS_TOMBSTONE;
+        }
+        if any(large_any) {
+            flags |= FLAG_HAS_LARGE;
+        }
+        if any(run_any) {
+            flags |= FLAG_HAS_RUN;
+        }
+        let last_vend = u16::from_le_bytes(*chunk::<2>(page, vend_off + 2 * (n - 1)));
+        let run_len = if rend_off != 0 {
+            u32::from_le_bytes(*chunk::<4>(page, rend_off + 4 * (n - 1)))
+        } else {
+            0
+        };
+        ValueSummary {
+            ok: !any(bad) && last_vend == p.vheap_len,
+            flags,
+            all_run: !any(not_run_any),
+            run_len,
+            large,
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "sse4.2")]
     pub(super) fn leaf_sum(run: &[u8; 16], k: usize) -> u32 {
@@ -618,6 +894,18 @@ pub(crate) mod sse42 {
     #[target_feature(enable = "sse4.2,popcnt")]
     pub(crate) unsafe fn wanted_pages(select: &[u64; 4], rend: &[u8]) -> u64 {
         wanted_pages_words(select, rend)
+    }
+
+    // K16, K17.
+
+    #[target_feature(enable = "sse4.2,popcnt")]
+    pub(crate) unsafe fn order_heads(page: &[u8; PAGE_LEN], n: usize) -> HeadOrder {
+        shared::order_heads(page, n)
+    }
+
+    #[target_feature(enable = "sse4.2,popcnt")]
+    pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        shared::value_rules(page, p)
     }
 }
 
@@ -909,5 +1197,19 @@ pub(crate) mod avx2 {
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     pub(crate) unsafe fn wanted_pages(select: &[u64; 4], rend: &[u8]) -> u64 {
         wanted_pages_words(select, rend)
+    }
+
+    // K16, K17: the 128-bit bodies (a group's columns are 16 lanes of 4,
+    // 2 and 1 bytes; 256-bit lanes would need cross-lane shuffles for the
+    // previous-entry shifts).
+
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(crate) unsafe fn order_heads(page: &[u8; PAGE_LEN], n: usize) -> HeadOrder {
+        shared::order_heads(page, n)
+    }
+
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        shared::value_rules(page, p)
     }
 }

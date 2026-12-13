@@ -23,6 +23,8 @@ pub(crate) static KERNELS: Kernels = Kernels {
     seq_column: crate::page::neon::seq_column,
     copy_slack: crate::page::neon::copy_slack,
     wanted_pages: crate::page::neon::wanted_pages,
+    order_heads: crate::page::neon::order_heads,
+    value_rules: crate::page::neon::value_rules,
 };
 
 /// Bit weights 1, 2, 4, ... 128 for each half of a 16-byte mask.

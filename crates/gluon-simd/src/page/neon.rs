@@ -7,10 +7,12 @@
 use core::arch::aarch64::*;
 
 use super::{
-    BLOCK, CHECKSUM_LEN, FULL_BLOCKS, G_KEND, G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, GroupCheck,
-    HINTS_OFF, INIT_ACC, LAST_STRIPE_KEY, PAGE_LEN, SCRAMBLE_KEY, SCRAMBLE_PRIME, SECRET_LEN,
-    STRIPE, TAIL_STRIPES, check_params, hints_want, merge_accs, secret_for, seq_rules,
-    wanted_pages_words,
+    BLOCK, CHECKSUM_LEN, FLAG_ALL_PLAIN, FLAG_HAS_LARGE, FLAG_HAS_RUN, FLAG_HAS_TOMBSTONE,
+    FLAG_UNIQUE_KEYS, FULL_BLOCKS, G_KEND, G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, GroupCheck,
+    HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, LARGE_REF_LEN, LAST_STRIPE_KEY, MAX_ENTRIES,
+    MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, SECRET_LEN, STRIPE,
+    TAIL_STRIPES, ValueCheck, ValueRole, ValueSummary, check_params, hints_want, merge_accs,
+    role_limits, secret_for, seq_rules, value_params, wanted_pages_words,
 };
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -539,4 +541,267 @@ pub(crate) unsafe fn copy_slack(dst: &mut [u8], at: usize, src: &[u8]) {
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn wanted_pages(select: &[u64; 4], rend: &[u8]) -> u64 {
     wanted_pages_words(select, rend)
+}
+
+// ───────────────────────────── K16 ─────────────────────────────
+
+/// Four `u32` lane masks (each 0 or all ones) narrowed to 16 byte masks,
+/// in lane order.
+#[inline]
+#[target_feature(enable = "neon")]
+fn narrow_masks(m: [uint32x4_t; 4]) -> uint8x16_t {
+    let a = vuzp1q_u16(vreinterpretq_u16_u32(m[0]), vreinterpretq_u16_u32(m[1]));
+    let b = vuzp1q_u16(vreinterpretq_u16_u32(m[2]), vreinterpretq_u16_u32(m[3]));
+    vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b))
+}
+
+/// Byte masks of the lanes `lo..hi` of a group (`lo ≤ hi ≤ 16`).
+#[inline]
+#[target_feature(enable = "neon")]
+fn lanes_u8(lo: usize, hi: usize) -> uint8x16_t {
+    let iota = ld(&IOTA);
+    vandq_u8(
+        vcgeq_u8(iota, vdupq_n_u8(lo as u8)),
+        vcltq_u8(iota, vdupq_n_u8(hi as u8)),
+    )
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn order_heads(page: &[u8; PAGE_LEN], n: usize) -> HeadOrder {
+    if n == 0 || n > MAX_ENTRIES {
+        return HeadOrder::FAIL;
+    }
+    let mut out = HeadOrder {
+        ok: true,
+        ties: [0; 4],
+    };
+    let mut bad = vdupq_n_u8(0);
+    // Lane 3 holds the previous group's last head.
+    let mut prev = vdupq_n_s32(0);
+    for gi in 0..n.div_ceil(16) {
+        let go = GROUPS_OFF + GROUP_SIZE * gi;
+        let h = [
+            vreinterpretq_s32_u8(ld(chunk(page, go))),
+            vreinterpretq_s32_u8(ld(chunk(page, go + 16))),
+            vreinterpretq_s32_u8(ld(chunk(page, go + 32))),
+            vreinterpretq_s32_u8(ld(chunk(page, go + 48))),
+        ];
+        let p = [
+            vextq_s32::<3>(prev, h[0]),
+            vextq_s32::<3>(h[0], h[1]),
+            vextq_s32::<3>(h[1], h[2]),
+            vextq_s32::<3>(h[2], h[3]),
+        ];
+        prev = h[3];
+        let lt = narrow_masks([
+            vcltq_s32(h[0], p[0]),
+            vcltq_s32(h[1], p[1]),
+            vcltq_s32(h[2], p[2]),
+            vcltq_s32(h[3], p[3]),
+        ]);
+        let gt = narrow_masks([
+            vcgtq_s32(h[0], p[0]),
+            vcgtq_s32(h[1], p[1]),
+            vcgtq_s32(h[2], p[2]),
+            vcgtq_s32(h[3], p[3]),
+        ]);
+        let eq = narrow_masks([
+            vceqq_s32(h[0], p[0]),
+            vceqq_s32(h[1], p[1]),
+            vceqq_s32(h[2], p[2]),
+            vceqq_s32(h[3], p[3]),
+        ]);
+        let same = vtstq_u8(ld(chunk(page, go + G_KINDS)), vdupq_n_u8(0x80));
+        // Entries 1..n of this group.
+        let live = lanes_u8(usize::from(gi == 0), (n - 16 * gi).min(16));
+        bad = vorrq_u8(bad, vandq_u8(vorrq_u8(lt, vandq_u8(gt, same)), live));
+        out.ties[gi / 4] |= u64::from(movemask(vandq_u8(eq, live))) << (16 * (gi % 4));
+    }
+    out.ok = vmaxvq_u8(bad) == 0;
+    out
+}
+
+// ───────────────────────────── K17 ─────────────────────────────
+
+/// Bit weights 1 to 128 of 8 lanes, one per `u16` lane's low byte.
+const BIT_WEIGHTS16: [u8; 16] = [1, 0, 2, 0, 4, 0, 8, 0, 16, 0, 32, 0, 64, 0, 128, 0];
+/// Lane index of 8 `u16` lanes, as bytes.
+const IOTA16: [u8; 16] = [0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0];
+
+/// An 8-lane `u16` mask (each 0 or all ones) to 8 bits.
+#[inline]
+#[target_feature(enable = "neon")]
+fn movemask16(m: uint16x8_t) -> u8 {
+    let w = vreinterpretq_u16_u8(ld(&BIT_WEIGHTS16));
+    // At most 255: each weight is one bit of the low byte.
+    vaddvq_u16(vandq_u16(m, w)) as u8
+}
+
+/// A `u16` lane mask widened to two `u32` lane masks (lanes 0-3, 4-7).
+#[inline]
+#[target_feature(enable = "neon")]
+fn widen_mask(m: uint16x8_t) -> [uint32x4_t; 2] {
+    let s = vreinterpretq_s16_u16(m);
+    [
+        vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(s))),
+        vreinterpretq_u32_s32(vmovl_high_s16(s)),
+    ]
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+    let Some(n) = value_params(p) else {
+        return ValueSummary::FAIL;
+    };
+    let (c, o) = role_limits(p.role);
+    let (vend_off, rend_off) = (usize::from(p.vend_off), usize::from(p.rend_off));
+    let vheap_off = usize::from(p.vheap_off);
+    let z16 = vdupq_n_u16(0);
+    let (cv, ov) = (vdupq_n_u16(c), vdupq_n_u16(o));
+    let vheap = vdupq_n_u16(p.vheap_len);
+    let iota = vreinterpretq_u16_u8(ld(&IOTA16));
+    // Any non-zero lane fails the page (after the live mask).
+    let mut bad = z16;
+    // Flag accumulators: any live lane with the property.
+    let (mut same_any, mut fancy_any) = (z16, z16);
+    let (mut tomb_any, mut large_any, mut run_any, mut not_run_any) = (z16, z16, z16, z16);
+    let mut large = [0u64; 4];
+    // Lane 7 holds the previous `vend`; lane 3 the previous `rend`.
+    let mut vprev = z16;
+    let mut rprev = vdupq_n_u32(0);
+    for gi in 0..n.div_ceil(16) {
+        let go = GROUPS_OFF + GROUP_SIZE * gi;
+        let kinds = ld(chunk(page, go + G_KINDS));
+        for half in 0..2 {
+            let base = 16 * gi + 8 * half;
+            if base >= n {
+                break;
+            }
+            let k = vmovl_u8(if half == 0 {
+                vget_low_u8(kinds)
+            } else {
+                vget_high_u8(kinds)
+            });
+            let idx = vaddq_u16(iota, vdupq_n_u16(base as u16));
+            let live = vcltq_u16(idx, vdupq_n_u16(n as u16));
+            let code = vandq_u16(k, vdupq_n_u16(7));
+            let same = vtstq_u16(k, vdupq_n_u16(0x80));
+            let is0 = vceqq_u16(code, z16);
+            let is1 = vceqq_u16(code, vdupq_n_u16(1));
+            let is3 = vceqq_u16(code, vdupq_n_u16(3));
+            let is4 = vceqq_u16(code, vdupq_n_u16(4));
+            // Rule 1.
+            let v = vreinterpretq_u16_u8(ld(chunk(page, vend_off + 2 * base)));
+            let vp = vextq_u16::<7>(vprev, v);
+            vprev = v;
+            let vlen = vsubq_u16(v, vp);
+            let mut b = vorrq_u16(vcltq_u16(v, vp), vcgtq_u16(v, vheap));
+            // Rule 2: the step, per `u32` lane, against the kind and limit.
+            let lim = vbslq_u16(same, ov, cv);
+            let step_bad = if rend_off != 0 {
+                let at = rend_off + 4 * base;
+                let r0 = vreinterpretq_u32_u8(ld(chunk(page, at)));
+                // Lanes 4-7 exist only when entry base + 4 does: past the
+                // last entry they could pass the page.
+                let r1 = if base + 4 < n {
+                    vreinterpretq_u32_u8(ld(chunk(page, at + 16)))
+                } else {
+                    vdupq_n_u32(0)
+                };
+                let rp0 = vextq_u32::<3>(rprev, r0);
+                let rp1 = vextq_u32::<3>(r0, r1);
+                rprev = r1;
+                let run = widen_mask(is4);
+                let lim32 = [vmovl_u16(vget_low_u16(lim)), vmovl_high_u16(lim)];
+                let rr = [(r0, rp0), (r1, rp1)];
+                let mut sb = [vdupq_n_u32(0); 2];
+                for j in 0..2 {
+                    let (r, rp) = rr[j];
+                    let step = vsubq_u32(r, rp);
+                    let order =
+                        vorrq_u32(vcltq_u32(r, rp), vcgtq_u32(r, vdupq_n_u32(MAX_RUN_BYTES)));
+                    // A run: 1 ≤ step ≤ 65,536 and step > lim (lim ≥ 0, so
+                    // the second also rules out 0).
+                    let run_bad = vorrq_u32(
+                        vcgtq_u32(step, vdupq_n_u32(RUN_VALUE_MAX)),
+                        vcleq_u32(step, lim32[j]),
+                    );
+                    let other_bad = vtstq_u32(step, step);
+                    sb[j] = vorrq_u32(order, vbslq_u32(run[j], run_bad, other_bad));
+                }
+                vcombine_u16(vmovn_u32(sb[0]), vmovn_u32(sb[1]))
+            } else {
+                // No run bytes: every step is 0, which no run allows.
+                is4
+            };
+            b = vorrq_u16(b, step_bad);
+            // Rule 3.
+            let rule3 = match p.role {
+                ValueRole::Key { .. } => {
+                    let nz = vtstq_u16(vlen, vlen);
+                    let mut x = vandq_u16(is0, vcgtq_u16(vlen, lim));
+                    x = vorrq_u16(x, vandq_u16(vorrq_u16(is1, is4), nz));
+                    let not16 = vmvnq_u16(vceqq_u16(vlen, vdupq_n_u16(LARGE_REF_LEN)));
+                    x = vorrq_u16(x, vandq_u16(is3, not16));
+                    let known = vorrq_u16(vorrq_u16(is0, is1), vorrq_u16(is3, is4));
+                    vorrq_u16(x, vmvnq_u16(known))
+                }
+                ValueRole::Index0 => {
+                    let want = vshlq_n_u16::<1>(vaddq_u16(idx, vdupq_n_u16(1)));
+                    let pairs = vreinterpretq_u16_u8(ld(chunk(page, vheap_off + 2 * base)));
+                    let run = vandq_u16(pairs, vdupq_n_u16(0xFF));
+                    let front = vshrq_n_u16::<8>(pairs);
+                    let max = vdupq_n_u16(u16::from(INDEX_RUN_MAX));
+                    let mut x = vmvnq_u16(vandq_u16(is0, vceqq_u16(v, want)));
+                    x = vorrq_u16(x, vcgtq_u16(run, max));
+                    x = vorrq_u16(x, vceqq_u16(front, z16));
+                    vorrq_u16(x, vcgtq_u16(front, max))
+                }
+                ValueRole::IndexUpper => vmvnq_u16(vandq_u16(is0, vceqq_u16(v, z16))),
+            };
+            b = vorrq_u16(b, rule3);
+            bad = vorrq_u16(bad, vandq_u16(b, live));
+            // The flags.
+            let later = vandq_u16(live, vcgeq_u16(idx, vdupq_n_u16(1)));
+            same_any = vorrq_u16(same_any, vandq_u16(same, later));
+            let fancy = vtstq_u16(k, vdupq_n_u16(0x3F));
+            fancy_any = vorrq_u16(fancy_any, vandq_u16(fancy, live));
+            tomb_any = vorrq_u16(tomb_any, vandq_u16(is1, live));
+            let big = vandq_u16(is3, live);
+            large_any = vorrq_u16(large_any, big);
+            large[base / 64] |= u64::from(movemask16(big)) << (base % 64);
+            run_any = vorrq_u16(run_any, vandq_u16(is4, live));
+            not_run_any = vorrq_u16(not_run_any, vandq_u16(vmvnq_u16(is4), live));
+        }
+    }
+    let any = |m: uint16x8_t| vmaxvq_u16(m) != 0;
+    let mut flags = 0u16;
+    if !any(same_any) {
+        flags |= FLAG_UNIQUE_KEYS;
+    }
+    if !any(fancy_any) {
+        flags |= FLAG_ALL_PLAIN;
+    }
+    if any(tomb_any) {
+        flags |= FLAG_HAS_TOMBSTONE;
+    }
+    if any(large_any) {
+        flags |= FLAG_HAS_LARGE;
+    }
+    if any(run_any) {
+        flags |= FLAG_HAS_RUN;
+    }
+    let last_vend = u16::from_le_bytes(*chunk::<2>(page, vend_off + 2 * (n - 1)));
+    let run_len = if rend_off != 0 {
+        u32::from_le_bytes(*chunk::<4>(page, rend_off + 4 * (n - 1)))
+    } else {
+        0
+    };
+    ValueSummary {
+        ok: !any(bad) && last_vend == p.vheap_len,
+        flags,
+        all_run: !any(not_run_any),
+        run_len,
+        large,
+    }
 }
