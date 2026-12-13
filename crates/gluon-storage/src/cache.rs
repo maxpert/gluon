@@ -728,4 +728,91 @@ mod tests {
             assert!(s.usage.load(Ordering::Relaxed) > 0, "a shard got no key");
         }
     }
+
+    /// Slice 041 ruling R2 (ignored microbenchmark): ns per `get` hit with
+    /// each shard's map sized up front (`sized`, as `Pages::for_pages`)
+    /// against maps grown as the cache filled (`with_shards`), in the
+    /// 256 MiB cell's shape: about 31K resident 4 KiB pages, no eviction,
+    /// the shard count `BlockCache::new` picks. Interleaved, 5 rounds, each
+    /// side 4M uniform random hits per round on one thread; the verdict is
+    /// the per-round ratio. Run with `--release --ignored --nocapture
+    /// cache::tests::presized_get_hit_bench`.
+    #[test]
+    #[ignore]
+    fn presized_get_hit_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const CAP: u64 = 256 << 20;
+        const PAGES: u64 = 31_251;
+        const GETS: usize = 4_000_000;
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let shards = shard_count(cores, CAP);
+        let fill = |c: &BlockCache<[u8; 4096]>| {
+            for i in 0..PAGES {
+                // Two tables, key pages and run pages, as `page_key` makes.
+                c.insert(
+                    5 + i % 2,
+                    (i / 2) << 1 | u64::from(i.is_multiple_of(3)),
+                    Arc::new([i as u8; 4096]),
+                    PAGE_CHARGE,
+                );
+            }
+        };
+        let grown: BlockCache<[u8; 4096]> = BlockCache::with_shards(CAP, shards);
+        fill(&grown);
+        let sized: BlockCache<[u8; 4096]> = BlockCache::sized(CAP, shards, PAGE_CHARGE);
+        fill(&sized);
+        assert_eq!(grown.entries(), PAGES);
+        assert_eq!(sized.entries(), PAGES);
+        let buckets = |c: &BlockCache<[u8; 4096]>| c.shards[0].read().map.capacity();
+        println!(
+            "presized_get_hit_bench: {shards} shards, {PAGES} pages; shard 0 map capacity grown {} sized {}",
+            buckets(&grown),
+            buckets(&sized)
+        );
+        let keys: Vec<(u64, u64)> = {
+            let mut x = 0x0041_B3E1_u64;
+            (0..GETS)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let i = x % PAGES;
+                    (5 + i % 2, (i / 2) << 1 | u64::from(i.is_multiple_of(3)))
+                })
+                .collect()
+        };
+        let run = |c: &BlockCache<[u8; 4096]>| {
+            let t = Instant::now();
+            let mut sum = 0u64;
+            for &(f, k) in &keys {
+                let v = c.get(f, k).expect("a hit");
+                sum = sum.wrapping_add(u64::from(black_box(&v)[0]));
+            }
+            black_box(sum);
+            t.elapsed().as_nanos() as f64 / GETS as f64
+        };
+        run(&grown);
+        run(&sized);
+        let mut ratios = Vec::new();
+        for round in 1..=5 {
+            let (g, z) = if round % 2 == 1 {
+                let g = run(&grown);
+                (g, run(&sized))
+            } else {
+                let z = run(&sized);
+                (run(&grown), z)
+            };
+            ratios.push(z / g);
+            println!(
+                "presized_get_hit_bench round {round}: grown {g:.1} ns/get, sized {z:.1} ns/get, sized/grown {:.3}",
+                z / g
+            );
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "presized_get_hit_bench: median sized/grown {:.3}",
+            ratios[2]
+        );
+    }
 }
