@@ -9,7 +9,7 @@
 //!   descriptors lack `F_NOCACHE` (macOS).
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use gluon_storage::cache::ENTRY_OVERHEAD;
@@ -178,6 +178,7 @@ fn large_uncacheable_block_does_not_spoil_the_blocks_after_it() {
 mod l3 {
     use super::*;
     use gluon_storage::fs::StdFs;
+    use std::path::PathBuf;
 
     struct TempDir(PathBuf);
 
