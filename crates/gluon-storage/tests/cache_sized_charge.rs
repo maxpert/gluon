@@ -389,8 +389,18 @@ fn exact_reads_are_cached_as_is() {
 
 /// The same workload on two stores: a full scan, then seeded random gets.
 fn churn(db: &Db, m: &cache_sized_util::Model, seed: u64, gets: usize, ctx: &str) {
+    churn_scan(db, m, ctx);
+    churn_gets(db, m, seed, gets, ctx);
+}
+
+/// [`churn`]'s full scan.
+fn churn_scan(db: &Db, m: &cache_sized_util::Model, ctx: &str) {
     let got = db.scan(b"", None, usize::MAX).unwrap();
     assert_eq!(got.len(), m.len(), "{ctx}: scan");
+}
+
+/// [`churn`]'s seeded random gets.
+fn churn_gets(db: &Db, m: &cache_sized_util::Model, seed: u64, gets: usize, ctx: &str) {
     let keys: Vec<&Vec<u8>> = m.keys().collect();
     let mut rng = SimRng::new(seed ^ 0xC4A);
     for _ in 0..gets {
@@ -481,6 +491,18 @@ fn uncached_4k() -> Arc<dyn Fs> {
 /// pages at page offsets, so the uncached `StdFs` returns exact buffers;
 /// the premises that it returned oversized ones are gone (the alignment of
 /// the engine's reads is `aligned_blocks`'s).
+///
+/// Slice 041 re-baseline: an engine full scan (`limit usize::MAX`) now
+/// reads 64 pages from its first read (ruling R1), and a table's shorter
+/// last read reuses the iterator's 64-page spare (`SlotFile::read_block`
+/// reuses any spare at least as large as the read), which `SizedFs` counts
+/// as oversized. Before R1 reads only grew, so the premise that the cached
+/// `StdFs` reads exactly held by accident. As in
+/// `exact_reads_are_cached_as_is`, the premise is narrowed: the cached
+/// `StdFs` returns no fresh oversized buffer, every oversized buffer is the
+/// caller's reused spare (the same allocation and length, logged by
+/// [`SpareFs`]), and the point reads (`churn`'s gets) stay exact. The
+/// charge and capacity checks are unchanged.
 #[test]
 fn real_uncached_std_fs_charge_and_capacity() {
     let dir = TempDir::new("real");
@@ -503,7 +525,12 @@ fn real_uncached_std_fs_charge_and_capacity() {
     let cap = 256 * KIB;
     let ctx = format!("seed {seed}, uncached StdFs, capacity {cap}");
     let m = model(seed, 3500, 100, true, false);
-    let efs = SizedFs::new(Arc::new(StdFs), Mode::Forward);
+    let log = Arc::new(SpareLog::default());
+    let spare_fs = SpareFs {
+        inner: Arc::new(StdFs),
+        log: Arc::clone(&log),
+    };
+    let efs = SizedFs::new(Arc::new(spare_fs), Mode::Forward);
     let epath = dir.0.join("exact");
     let edb = load(efs.arc(), &epath, &m, cap);
     let ufs = SizedFs::new(uncached_4k(), Mode::Forward);
@@ -516,12 +543,27 @@ fn real_uncached_std_fs_charge_and_capacity() {
         "{ctx}: tables differ"
     );
     let gets = 2 * blocks.len();
-    churn(&edb, &m, seed, gets, &ctx);
+    churn_scan(&edb, &m, &ctx);
+    let scanned = efs.ctl.oversized();
+    churn_gets(&edb, &m, seed, gets, &ctx);
     churn(&udb, &m, seed, gets, &ctx);
+    let (fresh, reused) = (
+        log.fresh.load(Ordering::SeqCst),
+        log.reused.load(Ordering::SeqCst),
+    );
+    assert_eq!(
+        fresh, 0,
+        "{ctx}: premise: the cached StdFs returned {fresh} fresh oversized buffer(s)"
+    );
     assert_eq!(
         efs.ctl.oversized(),
-        0,
-        "{ctx}: premise: the cached StdFs reads exactly"
+        reused,
+        "{ctx}: premise: every oversized buffer is a reused spare"
+    );
+    assert_eq!(
+        efs.ctl.oversized(),
+        scanned,
+        "{ctx}: premise: the cached StdFs's point reads are exact"
     );
     assert_same_residency((&edb, &efs), (&udb, &ufs), &blocks, cap, &ctx);
 }
