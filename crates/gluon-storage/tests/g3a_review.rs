@@ -4,10 +4,11 @@
 //!   a `Run` lookup with a page cached under `Key` for the same page number
 //!   gives `Corruption`, on the point-read path (`get_value`, `get` +
 //!   `read_value`) and through the cached iterator.
-//! - **Ruling 6, the filter pages are charged:** during `finish`, the
-//!   builder's charge covers the filter pages it allocates: the peak charge
-//!   is at least the builder's peak live bytes (the counting allocator of
-//!   `g3a_alloc`).
+//! - **Ruling 6, the builder's memory is charged:** during `finish`, the
+//!   charge covers the filter pages it allocates (`finish` adds no
+//!   uncharged bytes); and over the whole build the builder's peak live
+//!   bytes are at most its peak charge plus 64 KiB (the counting allocator
+//!   of `g3a_alloc`).
 //! - **Ruling 7, `Table2::resident_bytes()`:** at least the filter pages,
 //!   the index pages and index level 0's key bytes; at most twice the bytes
 //!   `open` left allocated.
@@ -32,58 +33,199 @@ use gluon_storage::table2::{CachedPage, PageClass, READAHEAD_PAGES, Table2Cache}
 
 // ───────────────────────────── counting allocator ─────────────────────────────
 //
-// As `g3a_alloc`: thread-local live bytes and peak.
+// As `g3a_alloc`: thread-local live bytes and peak. While `watch` is on
+// (one build, on this thread), it also keeps a table of the live
+// allocations of at least `TRACK_MIN` bytes, and a copy of that table at
+// the moment the bytes held above the watch's base exceed the charge in
+// effect (`charge_now`) by the most: what the failure messages list.
 
 struct Counting;
+
+/// Allocations below this size are counted, not listed.
+const TRACK_MIN: usize = 512;
+/// Slots of the table of live allocations (open addressing).
+const TRACK_SLOTS: usize = 4096;
+/// A slot freed after use (keeps probe chains whole).
+const TOMB: usize = 1;
+
+type Slots = [(usize, usize); TRACK_SLOTS];
 
 thread_local! {
     static LIVE: Cell<i64> = const { Cell::new(0) };
     static PEAK: Cell<i64> = const { Cell::new(0) };
+    static WATCH: Cell<bool> = const { Cell::new(false) };
+    static WATCH_BASE: Cell<i64> = const { Cell::new(0) };
+    static CHARGE_NOW: Cell<i64> = const { Cell::new(0) };
+    /// The largest `held - charge` while watching, with `held` and the
+    /// charge at that moment.
+    static WORST: Cell<(i64, i64, i64)> = const { Cell::new((i64::MIN, 0, 0)) };
+    static TABLE: std::cell::RefCell<Slots> = const { std::cell::RefCell::new([(0, 0); TRACK_SLOTS]) };
+    static AT_WORST: std::cell::RefCell<Slots> = const { std::cell::RefCell::new([(0, 0); TRACK_SLOTS]) };
 }
 
-fn on_alloc(n: usize) {
+fn track(ptr: usize, size: usize, add: bool) {
+    if size < TRACK_MIN || ptr <= TOMB {
+        return;
+    }
+    let _ = TABLE.try_with(|t| {
+        let Ok(mut t) = t.try_borrow_mut() else {
+            return;
+        };
+        let mut i = (ptr >> 4) % TRACK_SLOTS;
+        for _ in 0..TRACK_SLOTS {
+            let p = t[i].0;
+            if add && (p == 0 || p == TOMB) {
+                t[i] = (ptr, size);
+                return;
+            }
+            if !add && p == ptr {
+                t[i] = (TOMB, 0);
+                return;
+            }
+            if !add && p == 0 {
+                return;
+            }
+            i = (i + 1) % TRACK_SLOTS;
+        }
+    });
+}
+
+fn watching() -> bool {
+    WATCH.try_with(Cell::get).unwrap_or(false)
+}
+
+fn on_alloc(ptr: usize, n: usize) {
+    let w = watching();
+    if w {
+        track(ptr, n, true);
+    }
     let _ = LIVE.try_with(|l| {
         let v = l.get() + n as i64;
         l.set(v);
         let _ = PEAK.try_with(|p| p.set(p.get().max(v)));
+        if w {
+            let held = v - WATCH_BASE.with(Cell::get);
+            let charge = CHARGE_NOW.with(Cell::get);
+            if held - charge > WORST.with(Cell::get).0 {
+                WORST.with(|c| c.set((held - charge, held, charge)));
+                let _ = TABLE.try_with(|t| {
+                    if let Ok(t) = t.try_borrow() {
+                        let _ = AT_WORST.try_with(|s| {
+                            if let Ok(mut s) = s.try_borrow_mut() {
+                                *s = *t;
+                            }
+                        });
+                    }
+                });
+            }
+        }
     });
 }
 
-fn on_free(n: usize) {
+fn on_free(ptr: usize, n: usize) {
+    if watching() {
+        track(ptr, n, false);
+    }
     let _ = LIVE.try_with(|l| l.set(l.get() - n as i64));
 }
 
 // SAFETY: every method forwards to `System` with the caller's arguments; the
-// counters are const-initialised thread-local `Cell`s that never allocate.
+// counters and tables are const-initialised thread-locals that never
+// allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        on_alloc(layout.size());
         // SAFETY: the caller's contract for `alloc` is passed on unchanged.
-        unsafe { System.alloc(layout) }
+        let p = unsafe { System.alloc(layout) };
+        on_alloc(p as usize, layout.size());
+        p
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        on_alloc(layout.size());
         // SAFETY: as `alloc`.
-        unsafe { System.alloc_zeroed(layout) }
+        let p = unsafe { System.alloc_zeroed(layout) };
+        on_alloc(p as usize, layout.size());
+        p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        on_free(layout.size());
+        on_free(ptr as usize, layout.size());
         // SAFETY: `ptr` came from `System` through this allocator.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        on_free(layout.size());
-        on_alloc(new_size);
+        on_free(ptr as usize, layout.size());
         // SAFETY: as `dealloc`, with the caller's `new_size` contract.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        on_alloc(p as usize, new_size);
+        p
     }
 }
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
+
+/// Starts watching this thread's allocations; the base is the live bytes
+/// now and the charge in effect 0.
+fn watch_start() {
+    TABLE.with(|t| *t.borrow_mut() = [(0, 0); TRACK_SLOTS]);
+    AT_WORST.with(|t| *t.borrow_mut() = [(0, 0); TRACK_SLOTS]);
+    CHARGE_NOW.with(|c| c.set(0));
+    WORST.with(|c| c.set((i64::MIN, 0, 0)));
+    WATCH_BASE.with(|b| b.set(live()));
+    WATCH.with(|w| w.set(true));
+}
+
+/// Stops watching; returns the worst moment: `(held, charge)` and the live
+/// allocations of at least `TRACK_MIN` bytes then, as `(size, count)`,
+/// largest first.
+fn watch_stop() -> (i64, i64, Vec<(usize, usize)>) {
+    WATCH.with(|w| w.set(false));
+    let (_, held, charge) = WORST.with(Cell::get);
+    let mut sizes: Vec<usize> = Vec::new();
+    AT_WORST.with(|t| {
+        for &(p, n) in t.borrow().iter() {
+            if p > TOMB {
+                sizes.push(n);
+            }
+        }
+    });
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for n in sizes {
+        match out.last_mut() {
+            Some((s, c)) if *s == n => *c += 1,
+            _ => out.push((n, 1)),
+        }
+    }
+    (held, charge, out)
+}
+
+/// Names the allocation sizes this file knows (found with `watch_*` when
+/// the test was written) and lists the rest by size.
+fn describe(allocs: &[(usize, usize)]) -> String {
+    let mut s = String::new();
+    for &(size, count) in allocs {
+        let what = if size == 65_536 {
+            " = a key-hash chunk (Hashes: 8,192 u64)".to_string()
+        } else if size == 130 * PAGE_SIZE {
+            " = 130 pages: GroupBuilder::pages after `reserve(1 + MAX_RUN_PAGES)`; \
+             `drain_closed` keeps the capacity, `buffered_bytes` counts only `len`"
+                .to_string()
+        } else if size == PAGE_SIZE {
+            " = 1 page".to_string()
+        } else if size % PAGE_SIZE == 0 {
+            format!(" = {} pages", size / PAGE_SIZE)
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "\n    {count} x {size} B ({} KiB){what}",
+            size * count / 1024
+        ));
+    }
+    s
+}
 
 fn live() -> i64 {
     LIVE.with(Cell::get)
@@ -370,6 +512,8 @@ impl BuildCharge for ChargeLog {
     fn set(&mut self, bytes: u64) {
         self.0.now.store(bytes, Ordering::SeqCst);
         self.0.max.fetch_max(bytes, Ordering::SeqCst);
+        // The builder charges on the thread that adds (no allocation).
+        CHARGE_NOW.with(|c| c.set(i64::try_from(bytes).unwrap_or(i64::MAX)));
     }
 }
 
@@ -387,10 +531,8 @@ const CHARGE_SLACK: i64 = 64 * 1024;
 /// charge then) plus [`CHARGE_SLACK`]. Today `finish` allocates the filter
 /// pages and charges nothing for them.
 ///
-/// Not asserted (the ruling's literal form, "peak charge ≥ peak bytes
-/// held", over the whole build): the add phase is under-charged by itself
-/// (about 470 KiB here at 100 bits per key, before any filter page); the
-/// message prints both numbers.
+/// The whole build against the peak charge is
+/// [`the_builder_charges_what_it_holds_over_the_whole_build`].
 #[test]
 fn the_builder_charges_the_filter_pages_it_allocates() {
     const KEYS: u64 = 60_000;
@@ -408,16 +550,7 @@ fn the_builder_charges_the_filter_pages_it_allocates() {
         .expect("Table2Builder::new")
         .charged(charge);
     for i in 0..KEYS {
-        key.clear();
-        // "f/" and ten decimal digits, written without allocating.
-        key.extend_from_slice(b"f/");
-        let mut d = [0u8; 10];
-        let mut x = i;
-        for slot in d.iter_mut().rev() {
-            *slot = b'0' + (x % 10) as u8;
-            x /= 10;
-        }
-        key.extend_from_slice(&d);
+        put_key(&mut key, i);
         b.add(&key, 1 + i, Kind::Value, &value).expect("add");
     }
     let adds_held = peak() - base;
@@ -453,6 +586,74 @@ fn the_builder_charges_the_filter_pages_it_allocates() {
         CHARGE_SLACK / 1024,
         filter_bytes / 1024
     );
+}
+
+/// `f/` and `i` in ten decimal digits into `key`, without allocating.
+fn put_key(key: &mut Vec<u8>, i: u64) {
+    key.clear();
+    key.extend_from_slice(b"f/");
+    let mut d = [0u8; 10];
+    let mut x = i;
+    for slot in d.iter_mut().rev() {
+        *slot = b'0' + (x % 10) as u8;
+        x /= 10;
+    }
+    key.extend_from_slice(&d);
+}
+
+/// Ruling 6, the whole build (maintainer follow-up; the guidelines rule 8:
+/// every in-memory structure is charged): from before `new` to after
+/// `finish`, the builder's peak live bytes are at most its peak charge plus
+/// [`CHARGE_SLACK`] (allocator and `Vec` growth). Measured as `g3a_alloc`
+/// does, at `C` = 512 and 10 bits per key, with values of 100 B (60,000
+/// keys, inline) and 1.5 KB (20,000 keys, run values).
+///
+/// On failure the message gives the moment the bytes held were furthest
+/// above the charge in effect, and the live allocations of 512 B or more
+/// then, naming the ones this test recognises. When written: one 520 KiB
+/// allocation, `GroupBuilder::pages` with capacity 130 pages (its
+/// `reserve(1 + MAX_RUN_PAGES)` on a new group; `drain_closed` keeps the
+/// capacity and `buffered_bytes` counts only `len`), and a new 64 KiB
+/// key-hash chunk allocated in `add` before the builder recharges.
+#[test]
+fn the_builder_charges_what_it_holds_over_the_whole_build() {
+    let mut fails = Vec::new();
+    for (keys, len) in [(60_000u64, 100usize), (20_000, 1500)] {
+        let charges = Arc::new(Charges::default());
+        let mut key = Vec::with_capacity(32);
+        let value = vec![7u8; len];
+        let charge = Box::new(ChargeLog(Arc::clone(&charges)));
+
+        let base = reset_peak();
+        watch_start();
+        let mut b = Table2Builder::new(NullSink::default(), topts(cfg_co(512, 0)), ID)
+            .expect("Table2Builder::new")
+            .charged(charge);
+        for i in 0..keys {
+            put_key(&mut key, i);
+            b.add(&key, 1 + i, Kind::Value, &value).expect("add");
+        }
+        let (sink, meta) = b.finish().expect("finish");
+        let held = peak() - base;
+        let (w_held, w_charge, allocs) = watch_stop();
+        let charged = charges.max.load(Ordering::SeqCst) as i64;
+        assert_eq!(sink.pages, u64::from(meta.pages), "pages through the sink");
+        if held > charged + CHARGE_SLACK {
+            fails.push(format!(
+                "{keys} keys of {len} B values: the builder held {} KiB at its peak, above \
+                 its peak charge of {} KiB plus {} KiB. Furthest above the charge: {} KiB held \
+                 against {} KiB charged then, with these live allocations of {TRACK_MIN} B \
+                 or more:{}",
+                held / 1024,
+                charged / 1024,
+                CHARGE_SLACK / 1024,
+                w_held / 1024,
+                w_charge / 1024,
+                describe(&allocs)
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
 // ───────────────────────────── ruling 7 ─────────────────────────────
