@@ -60,8 +60,11 @@
 //! and copies its value in one pass over the key page.
 //!
 //! The iterator reads through a cache ([`Table2::iter_cached`]) or the
-//! file ([`Table2::iter`]); on a miss it reads ahead up to
-//! [`READAHEAD_PAGES`] pages per read into one reused buffer.
+//! file ([`Table2::iter`]); on a miss it reads ahead into one reused
+//! buffer: through a cache, adaptively (one group, then doubling up to
+//! [`READAHEAD_PAGES`] pages, slice 041), verifying and caching only the
+//! groups the scan reaches; from the file, [`READAHEAD_PAGES`] pages per
+//! read from the first.
 //!
 //! # Choices the spec left open (slice 038)
 //!
@@ -2385,9 +2388,30 @@ fn load_index(f: &Footer, mp: &[PageBuf], seed: u64, k: &'static Kernels) -> Res
     Ok(l0)
 }
 
-/// Pages an iterator reads per `read_block` on a miss: 64 (256 KiB), or one
-/// whole group when a group is longer.
+/// The most pages an iterator reads per `read_block` on a miss: 64 (256
+/// KiB), or one whole group when a group is longer. A `Direct` iterator
+/// ([`Table2::iter`], compaction's inputs) reads this much from its first
+/// read; an adaptive one (a user scan) grows to it (slice 041).
 pub const READAHEAD_PAGES: u64 = 64;
+
+/// An iterator's read-ahead state that a scan hands from one table's
+/// iterator to the next (slice 041): the buffer, reused as the next read's
+/// spare so a scan across a level allocates its buffers once, and the next
+/// read's size in groups.
+#[derive(Debug)]
+pub(crate) struct ReadAhead {
+    buf: Option<BlockBuf>,
+    groups: u64,
+}
+
+impl Default for ReadAhead {
+    fn default() -> Self {
+        ReadAhead {
+            buf: None,
+            groups: 1,
+        }
+    }
+}
 
 /// A lending iterator over a table's entries, in internal order. Each
 /// entry is decoded with `KeyPageView::entry_into` into buffers the
@@ -2401,9 +2425,21 @@ pub const READAHEAD_PAGES: u64 = 64;
 ///   `rhash`).
 /// - **Through a cache** ([`Table2::iter_cached`]): each group's pages come
 ///   from the cache (no check on a hit, beyond the page's class); on a
-///   miss the iterator reads ahead as above, verifies the groups it read
-///   in order up to the first that fails, and inserts their pages. A
-///   failing group's error comes when the scan reaches it.
+///   miss the group is taken from the read-ahead buffer if it holds it,
+///   else read ahead as below; then it alone is verified and its pages
+///   inserted. Groups read ahead but not reached are neither verified nor
+///   cached (slice 041), and a failing group's error comes when the scan
+///   reaches it.
+/// - **Read sizes (slice 041).** Through a cache (and a user scan of a
+///   store with no cache, [`Table2Iter::adaptive`]) the reads are
+///   adaptive, as RocksDB's auto read-ahead: the first miss reads one
+///   group, the one needed; each later miss reads twice as many groups as
+///   the read before, up to [`READAHEAD_PAGES`] pages; a seek to a group
+///   outside the buffer's span starts again at one group, a seek inside
+///   it reads nothing and keeps the size. A read is whole groups, at
+///   least one (a group longer than the size is read whole). A `Direct`
+///   iterator ([`Table2::iter`], compaction's inputs) reads up to
+///   [`READAHEAD_PAGES`] pages from the first read.
 ///
 /// The iterator borrows its table and cache (`T = &Table2`, `M = &mut C`:
 /// [`Table2::iter`], [`Table2::iter_cached`]), or owns them
@@ -2432,10 +2468,15 @@ pub struct Table2Iter<
     /// sequence (not after a seek).
     prev_cont_next: Option<bool>,
     /// Read-ahead buffer: pages `span_first ..`, holding the whole groups
-    /// `span_ords.0 .. span_ords.1`.
+    /// `span_ords.0 .. span_ords.1` (an empty range: a spare only).
     span: Option<BlockBuf>,
     span_first: u32,
     span_ords: (u32, u32),
+    /// Whether reads grow from one group (slice 041), or are
+    /// [`READAHEAD_PAGES`] pages from the first (`Direct`).
+    adaptive: bool,
+    /// Adaptive: the next read's size in groups.
+    ra_groups: u64,
     /// Without a cache: the loaded group's byte offset in `span`.
     cur_at: usize,
     /// Through a cache: the loaded group's key page and run pages.
@@ -2510,6 +2551,7 @@ fn lent_cache<C: ?Sized, M: BorrowMut<C>>(m: &mut Option<M>) -> Option<&mut C> {
 
 impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter<'t, C, T, M> {
     fn new(table: T, cache: Option<M>) -> Self {
+        let adaptive = cache.is_some();
         Table2Iter {
             table,
             cache,
@@ -2521,6 +2563,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             span: None,
             span_first: 0,
             span_ords: (0, 0),
+            adaptive,
+            ra_groups: 1,
             cur_at: 0,
             key: None,
             // Pre-sized to their largest (slice 040 review, change 3): a
@@ -2540,6 +2584,42 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
+    /// Makes the reads adaptive (slice 041): one group first, then
+    /// doubling up to [`READAHEAD_PAGES`] pages. An iterator through a
+    /// cache is adaptive already; this is for a user scan of a store with
+    /// no cache, whose iterator reads the file.
+    pub(crate) fn adaptive(mut self) -> Self {
+        self.adaptive = true;
+        self
+    }
+
+    /// Starts from the read-ahead state another iterator of the same scan
+    /// handed over ([`Table2Iter::take_read_ahead`]): its buffer becomes
+    /// this iterator's spare, and its size the next read's.
+    pub(crate) fn with_read_ahead(mut self, ra: ReadAhead) -> Self {
+        self.span = ra.buf;
+        self.span_ords = (0, 0);
+        self.ra_groups = ra.groups.clamp(1, READAHEAD_PAGES);
+        self
+    }
+
+    /// Hands the read-ahead buffer and the next read's size to the scan's
+    /// next iterator, leaving none here. The groups the buffer held are
+    /// forgotten.
+    pub(crate) fn take_read_ahead(&mut self) -> ReadAhead {
+        self.span_ords = (0, 0);
+        ReadAhead {
+            buf: self.span.take(),
+            groups: self.ra_groups,
+        }
+    }
+
+    /// Whether the read-ahead buffer holds group `ord`.
+    #[inline]
+    fn in_span(&self, ord: u32) -> bool {
+        (self.span_ords.0..self.span_ords.1).contains(&ord)
+    }
+
     /// Positions before the first entry whose user key is `≥ key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
         let t = lent(&self.table);
@@ -2551,6 +2631,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         if ord >= key_pages {
             self.next_ord = key_pages;
             return Ok(());
+        }
+        // A seek outside the span starts the read size again (slice 041);
+        // inside it, the scan goes on with the size it had.
+        if !self.in_span(ord) {
+            self.ra_groups = 1;
         }
         self.load(ord)?;
         if let Some(meta) = self.meta {
@@ -2565,15 +2650,22 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         loaded_key_page(self.cache.is_some(), &self.key, &self.span, self.cur_at)
     }
 
-    /// Reads the groups from `ord` on, up to [`READAHEAD_PAGES`] pages
-    /// (at least group `ord` whole), into the reused buffer.
+    /// Reads the groups from `ord` on into the reused buffer: whole
+    /// groups, at least group `ord`, up to [`READAHEAD_PAGES`] pages, and
+    /// when adaptive at most `ra_groups` groups, which then doubles (slice
+    /// 041).
     fn read_span(&mut self, ord: u32) -> Result<()> {
         let t = lent(&self.table);
         let g = t.loc(ord)?;
+        let limit = if self.adaptive {
+            self.ra_groups
+        } else {
+            u64::MAX
+        };
         let start = u64::from(g.page);
         let mut end = start;
         let mut o = ord;
-        while o < t.footer.key_pages {
+        while o < t.footer.key_pages && u64::from(o - ord) < limit {
             let go = t.loc(o)?;
             // Level 0 tiles the group region (checked at open).
             let gend = u64::from(go.page) + 1 + u64::from(go.run);
@@ -2583,6 +2675,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             end = gend;
             o += 1;
         }
+        // The buffer is reused when it is large enough: a scan's reads
+        // allocate only while their size grows.
+        self.span_ords = (0, 0);
         let spare = self.span.take();
         let buf = t.file.read_block(
             start * PAGE_SIZE as u64,
@@ -2592,6 +2687,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         self.span = Some(buf);
         self.span_first = g.page;
         self.span_ords = (ord, o);
+        if self.adaptive {
+            // A group is at least one page, so more than `READAHEAD_PAGES`
+            // groups never fit one read.
+            self.ra_groups = (self.ra_groups * 2).min(READAHEAD_PAGES);
+        }
         Ok(())
     }
 
@@ -2642,40 +2742,37 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok((g, key))
     }
 
-    /// Through a cache, on a miss: reads ahead from `ord`, then verifies
-    /// the groups read in order and inserts their pages, and keeps group
-    /// `ord`'s. An error in group `ord` is returned; one in a later group
-    /// stops the fill there (nothing from it on is inserted), and is
-    /// returned when the scan reaches that group and reads it again
-    /// (ruling 8).
+    /// Through a cache, on a miss: group `ord` from the read-ahead buffer
+    /// (read ahead from `ord` first if the buffer does not hold it),
+    /// verified, its pages inserted and kept. Only this group is verified
+    /// and inserted: the groups after it in the buffer wait until the scan
+    /// reaches them (slice 041), so a scan that stops early leaves them
+    /// unverified and uncached, and a bad one is reported when reached
+    /// (ruling 8 of slice 038).
     fn fill(&mut self, ord: u32) -> Result<()> {
         let id = lent(&self.table).footer.object_id;
-        self.read_span(ord)?;
-        let (lo, hi) = self.span_ords;
-        let mut mine: Option<(Arc<CachedPage>, Vec<Arc<CachedPage>>)> = None;
-        let mut runs = std::mem::take(&mut self.runs);
-        for o in lo..hi {
-            runs.clear();
-            let (g, key) = match self.verified_group(o, &mut runs) {
-                Ok(r) => r,
-                Err(e) if o == ord => return Err(e),
-                Err(_) => break,
-            };
-            let Some(cache) = lent_cache(&mut self.cache) else {
-                return Err(corrupt("no cache"));
-            };
-            cache.insert(id, g.page, PageClass::Key, Arc::clone(&key));
-            for (j, r) in runs.iter().enumerate() {
-                cache.insert(id, g.page + 1 + j as u32, PageClass::Run, Arc::clone(r));
-            }
-            if o == ord {
-                mine = Some((key, runs.clone()));
-            }
+        if !self.in_span(ord) {
+            self.read_span(ord)?;
         }
-        let (key, group_runs) = mine.ok_or_else(|| corrupt("read-ahead missed its group"))?;
-        self.key = Some(key);
+        let mut runs = std::mem::take(&mut self.runs);
         runs.clear();
-        runs.extend(group_runs);
+        let verified = self.verified_group(ord, &mut runs);
+        let (g, key) = match verified {
+            Ok(r) => r,
+            Err(e) => {
+                runs.clear();
+                self.runs = runs;
+                return Err(e);
+            }
+        };
+        let Some(cache) = lent_cache(&mut self.cache) else {
+            return Err(corrupt("no cache"));
+        };
+        cache.insert(id, g.page, PageClass::Key, Arc::clone(&key));
+        for (j, r) in runs.iter().enumerate() {
+            cache.insert(id, g.page + 1 + j as u32, PageClass::Run, Arc::clone(r));
+        }
+        self.key = Some(key);
         self.runs = runs;
         Ok(())
     }
@@ -2730,7 +2827,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 .ok_or_else(|| corrupt("a run page cached as a key page"))?;
             v.detach_full()
         } else {
-            if !(self.span_ords.0..self.span_ords.1).contains(&ord) {
+            if !self.in_span(ord) {
                 self.read_span(ord)?;
             }
             let (v, at) = self.verify_from_span(&g)?;

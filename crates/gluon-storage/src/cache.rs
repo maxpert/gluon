@@ -318,14 +318,39 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// `capacity / shards` bytes, so the shares never add up to more than
     /// `capacity`.
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
+        Self::sized(capacity, shards, 0)
+    }
+
+    /// As [`BlockCache::with_shards`]; with `entry_len` > 0, each shard's
+    /// map, ring and free list are sized at creation for the most entries
+    /// of `entry_len` bytes its share holds, so that an insert of such an
+    /// entry never allocates (slice 041).
+    ///
+    /// The map gets room for twice that many: an evicted entry can leave a
+    /// tombstone, and a map that runs out of empty buckets rehashes in
+    /// place only while it is at most half full, else it grows. Without
+    /// this the maps grew while the cache churned, long after it filled,
+    /// under the shard's write lock (and a scan that inserts a few pages
+    /// paid for it). The memory is the map's size under churn anyway; it
+    /// is now taken at creation instead of while the cache runs.
+    fn sized(capacity: u64, shards: usize, entry_len: u64) -> Self {
         let shards = shards.max(1).next_power_of_two();
         let share = capacity / shards as u64;
+        let most = if entry_len == 0 {
+            0
+        } else {
+            let n = share / entry_len.saturating_add(ENTRY_OVERHEAD);
+            usize::try_from(n).unwrap_or(usize::MAX)
+        };
         let shards: Box<[Shard<H>]> = (0..shards)
             .map(|_| Shard {
                 inner: RwLock::new(ShardInner {
-                    map: Map::default(),
-                    ring: Vec::new(),
-                    free: Vec::new(),
+                    map: Map::with_capacity_and_hasher(
+                        most.saturating_add(1).saturating_mul(2),
+                        Default::default(),
+                    ),
+                    ring: Vec::with_capacity(most),
+                    free: Vec::with_capacity(most),
                     hand: 0,
                     usage: 0,
                 }),
@@ -468,6 +493,17 @@ pub type Pages = BlockCache<CachedPage, Arc<CachedPage>>;
 
 /// A store's [`Pages`], shared by its tables and readers.
 pub(crate) type SharedPages = Arc<Pages>;
+
+impl BlockCache<CachedPage, Arc<CachedPage>> {
+    /// The engine's page cache of `capacity` bytes, sharded as
+    /// [`BlockCache::new`], with each shard's map and ring sized at
+    /// creation for the most pages its share holds (slice 041): inserting
+    /// a page never allocates beyond the page itself.
+    pub fn for_pages(capacity: u64) -> Pages {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        BlockCache::sized(capacity, shard_count(cores, capacity), PAGE_CHARGE)
+    }
+}
 
 /// The bytes one cached page holds: its `CachedPage` (4,096 bytes and the
 /// derived layout) in one `Arc` allocation with its two counts. Every entry
@@ -637,6 +673,47 @@ mod tests {
         c.insert(1, 0, Arc::clone(&v), 300);
         assert!(Arc::ptr_eq(&c.get(1, 0).unwrap(), &v));
         assert_eq!(c.usage(), 300 + ENTRY_OVERHEAD);
+    }
+
+    /// Slice 041: a cache sized for its entries never grows its maps,
+    /// rings or free lists while it churns (an insert allocates nothing
+    /// under the shard lock), however long after it filled. Without the
+    /// sizing, eviction tombstones made the maps grow again long after.
+    #[test]
+    fn a_sized_cache_does_not_grow_while_it_churns() {
+        let len = PAGE_CHARGE;
+        for (cap, shards) in [(2u64 << 20, 4usize), (512 << 10, 1), (8 << 20, 16)] {
+            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len);
+            let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
+                c.shards
+                    .iter()
+                    .map(|s| {
+                        let g = s.read();
+                        (g.map.capacity(), g.ring.capacity(), g.free.capacity())
+                    })
+                    .collect()
+            };
+            let before = caps(&c);
+            let most = (cap / shards as u64 / (len + ENTRY_OVERHEAD)) as usize;
+            // Fill, then churn through 40 times the capacity in new keys.
+            for i in 0..(40 * most * shards) as u64 {
+                c.insert(i / 977, i % 977, Arc::new(i), len);
+                assert!(c.usage() <= c.capacity());
+            }
+            // `HashMap::capacity` is the entries it holds plus the inserts
+            // it takes before it must rehash, which tombstones lower; a
+            // map that grew would report more than it started with.
+            for (s, (now, was)) in caps(&c).iter().zip(&before).enumerate() {
+                assert!(
+                    now.0 <= was.0 && now.1 == was.1 && now.2 == was.2,
+                    "cap {cap}, {shards} shards: shard {s} grew: {now:?} from {was:?}"
+                );
+            }
+            assert!(
+                c.entries() as usize >= shards * most / 2,
+                "the cache filled"
+            );
+        }
     }
 
     #[test]
