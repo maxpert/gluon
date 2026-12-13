@@ -1085,8 +1085,9 @@ impl LoadedTable {
     /// `Table2::get_value` through the block cache view `cache` (a miss
     /// reads and verifies the page and caches it; a hit verifies nothing;
     /// a large value is read from the file, bypassing the cache). The value
-    /// goes to `out` (cleared first); its kind is returned, `None` if the
-    /// table holds no version of `key` visible at `snapshot`.
+    /// goes to `out` (cleared first); its kind and seq (slice 025: an
+    /// entry cache fill records it) are returned, `None` if the table holds
+    /// no version of `key` visible at `snapshot`.
     #[inline]
     pub(crate) fn get<C: Table2Cache>(
         &self,
@@ -1095,14 +1096,14 @@ impl LoadedTable {
         snapshot: Seq,
         cache: &mut C,
         out: &mut Vec<u8>,
-    ) -> Result<Option<ValueKind>> {
+    ) -> Result<Option<(ValueKind, Seq)>> {
         if !self.table.may_contain(hash) {
             return Ok(None);
         }
         Ok(self
             .table
             .get_value(key, snapshot, cache, out)?
-            .map(|f| f.kind))
+            .map(|f| (f.kind, f.seq)))
     }
 }
 
@@ -1324,7 +1325,7 @@ impl TableHandle {
         snapshot: Seq,
         cache: &mut C,
         out: &mut Vec<u8>,
-    ) -> Result<Option<ValueKind>> {
+    ) -> Result<Option<(ValueKind, Seq)>> {
         self.with(|t| t.get(key, hash, snapshot, cache, out))
     }
 }

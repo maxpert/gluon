@@ -54,6 +54,36 @@ pub struct CacheReport {
     pub index_filter_bytes: Option<u64>,
     /// Engine-specific detail (RocksDB's `block-cache-entry-stats`).
     pub detail: String,
+    /// Gluon's entry cache (slice 025), when it is on: its counters at this
+    /// moment. Its share is carved out of `capacity_bytes`, which is the
+    /// whole cache pool; `usage_bytes` is the page cache's alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_cache: Option<EntryCacheReport>,
+}
+
+/// Gluon's entry cache counters (slice 025, design 04 §4): `Db::entry_cache_stats`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EntryCacheReport {
+    /// The share, `block_cache_bytes × entry_cache_share / 100`.
+    pub share_bytes: u64,
+    /// Heap bytes it holds (its whole share, allocated at open).
+    pub allocated_bytes: u64,
+    /// Entries linked now.
+    pub entries: u64,
+    /// Fills that went live.
+    pub fills: u64,
+    /// Fills a stamp killed.
+    pub killed_fills: u64,
+    /// Fills dropped on a bucket of main-ring entries.
+    pub dropped_fills: u64,
+    /// Entries a write killed.
+    pub kills: u64,
+    /// Entries promoted from probation to main.
+    pub promotions: u64,
+    /// Fills that went straight to main on a ghost hit.
+    pub ghost_hits: u64,
+    /// Entries evicted from either ring.
+    pub evictions: u64,
 }
 
 /// Gluon's cache accounting for a store in `db_dir` opened with a cache of
@@ -78,6 +108,18 @@ pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport 
         ),
         index_filter_bytes: gluon_index_filter_bytes(db_dir).ok(),
         detail: String::new(),
+        entry_cache: db.entry_cache_stats().map(|s| EntryCacheReport {
+            share_bytes: s.share_bytes,
+            allocated_bytes: s.allocated_bytes,
+            entries: s.entries,
+            fills: s.fills,
+            killed_fills: s.killed_fills,
+            dropped_fills: s.dropped_fills,
+            kills: s.kills,
+            promotions: s.promotions,
+            ghost_hits: s.ghost_hits,
+            evictions: s.evictions,
+        }),
     }
 }
 

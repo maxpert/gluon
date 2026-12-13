@@ -137,6 +137,7 @@ use crate::batch::{BatchIter, WriteBatch};
 use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::{BatchCache, CacheRef, Pages, SharedPages};
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Output, Pick};
+use crate::entry_cache::{self, Canary, EntryCache, Point, planted};
 use crate::error::{Error, Result};
 use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 use crate::iter::{self, ReadSet};
@@ -328,6 +329,17 @@ pub struct Options {
     /// is for any page, and above the cap key pages compete as any other.
     /// Applied per cache shard. `0..=100`, default 100; 0 protects nothing.
     pub key_page_share: u8,
+    /// Slice 025 (design 04 §4.6): the entry cache's share of
+    /// `block_cache_bytes`, in percent, rounded down to the byte
+    /// (`block_cache_bytes × share / 100`). 0, the default, turns the cache
+    /// off. At most 50, and at least 4 MiB of bytes when on; the block
+    /// cache keeps the rest, so the total is unchanged.
+    pub entry_cache_share: u8,
+    /// Slice 025: the largest entry the entry cache keeps,
+    /// `align8(32 + key + value)` bytes (design 04 §4.2). Default 1,024.
+    /// No bound: an entry larger than the cache's probation ring is simply
+    /// not cached. Values over 65,536 bytes are never cached.
+    pub entry_cache_max_entry_bytes: u32,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -388,6 +400,8 @@ impl Default for Options {
             old_version_inline_max: crate::page::BuilderConfig::DEFAULT_OLD_INLINE_MAX as u32,
             tie_min_fill: crate::page::BuilderConfig::DEFAULT_TIE_MIN_FILL,
             key_page_share: 100,
+            entry_cache_share: 0,
+            entry_cache_max_entry_bytes: crate::entry_cache::DEFAULT_MAX_ENTRY_BYTES,
         }
     }
 }
@@ -575,8 +589,30 @@ impl Options {
                 self.key_page_share
             ));
         }
+        if self.entry_cache_share > entry_cache::MAX_SHARE_PERCENT {
+            return bad(format!(
+                "entry_cache_share {} above {} (percent)",
+                self.entry_cache_share,
+                entry_cache::MAX_SHARE_PERCENT
+            ));
+        }
+        if self.entry_cache_share > 0 {
+            entry_cache::check_share(self.entry_cache_bytes()).map_err(|e| {
+                Error::InvalidArgument(format!(
+                    "entry_cache_share {}% of block_cache_bytes {}: {e}",
+                    self.entry_cache_share, self.block_cache_bytes
+                ))
+            })?;
+        }
         self.builder_config().validate()?;
         Limits::of(self)
+    }
+
+    /// The entry cache's bytes (slice 025, design 04 §4.6):
+    /// `block_cache_bytes × entry_cache_share / 100`, rounded down; 0 when
+    /// the cache is off.
+    pub(crate) fn entry_cache_bytes(&self) -> u64 {
+        (u128::from(self.block_cache_bytes) * u128::from(self.entry_cache_share) / 100) as u64
     }
 
     /// L0 table count at which writes stall: `l0_stop_trigger` raised to
@@ -940,6 +976,10 @@ struct Core {
     /// The table cache (slice 029): loads tables, bounds open files and
     /// metadata.
     tables: Arc<TableCache>,
+    /// The entry cache (slice 025, design 04 §4); `None` when
+    /// `entry_cache_share` is 0. Created empty once open completes, so
+    /// replay never touches it (§4.1).
+    entry: Option<EntryCache>,
     /// The memory budget's shares and live counters (slice 028).
     ledger: Arc<Ledger>,
     /// The store lock (slice 026), held until the last owner of the core
@@ -2706,9 +2746,10 @@ impl Db {
         //    one block cache (slice 040: of 4 KiB pages). Loading reads
         //    the footer, filter and index pages only, so the block cache
         //    starts empty.
+        //    Slice 025: the entry cache's share is carved out of it.
         let cache: Option<SharedPages> = (opts.block_cache_bytes > 0).then(|| {
             Arc::new(Pages::for_pages_with_share(
-                opts.block_cache_bytes,
+                opts.block_cache_bytes - opts.entry_cache_bytes(),
                 opts.key_page_share,
             ))
         });
@@ -3150,6 +3191,16 @@ impl Db {
             ..
         } = rec;
         let table_opts = opts.table_options();
+        // Slice 025: the entry cache starts empty once recovery is done
+        // (design 04 §4.1); `Options::check` accepted its share.
+        let entry = if opts.entry_cache_share > 0 {
+            Some(EntryCache::new(
+                opts.entry_cache_bytes(),
+                opts.entry_cache_max_entry_bytes,
+            )?)
+        } else {
+            None
+        };
         let sv = SuperVersion {
             mem: Arc::new(mem),
             imms: Vec::new(),
@@ -3191,6 +3242,7 @@ impl Db {
             snapshots: Arc::new(Snapshots::default()),
             cache,
             tables,
+            entry,
             ledger,
             _lock: store_lock,
         });
@@ -3548,7 +3600,17 @@ impl Db {
         MemoryUsage {
             budget: l.limits.budget,
             memtables: share(l.limits.memtables, memtables),
-            block_cache: share(l.limits.block_cache, self.cache_usage()),
+            // Slice 025 (ruling 13): the entry cache is part of the cache
+            // pool, its whole share allocated at open.
+            block_cache: share(
+                l.limits.block_cache,
+                self.cache_usage()
+                    + self
+                        .core
+                        .entry
+                        .as_ref()
+                        .map_or(0, EntryCache::allocated_bytes),
+            ),
             background: share(l.limits.background, background),
             metadata: share(l.limits.metadata, metadata),
             over: metadata > l.limits.metadata,
@@ -3576,10 +3638,39 @@ impl Db {
         Ok(n)
     }
 
+    /// The entry cache's counters and charge (slice 025); `None` when the
+    /// cache is off.
+    #[doc(hidden)]
+    pub fn entry_cache_stats(&self) -> Option<entry_cache::Stats> {
+        self.core.entry.as_ref().map(EntryCache::stats)
+    }
+
+    /// The entry the entry cache holds for `key`, `PENDING` or `LIVE`,
+    /// without counting a hit (slice 025 tests); `None` when there is none
+    /// or the cache is off.
+    #[doc(hidden)]
+    pub fn entry_cache_peek(&self, key: &[u8]) -> Option<entry_cache::EntryView> {
+        self.core.entry.as_ref()?.peek(key_hash(key), key)
+    }
+
+    /// Installs (`Some`) or removes (`None`) the entry cache's test hook
+    /// (slice 025, design 04 §4.8). With the cache off it is never called.
+    #[doc(hidden)]
+    pub fn set_entry_cache_hook(&self, hook: Option<entry_cache::Hook>) {
+        if let Some(ec) = &self.core.entry {
+            ec.set_hook(hook);
+        }
+    }
+
     /// The newest visible value of `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let (sv, seq) = self.pin();
-        get_one(&sv, seq, key, self.core.cache.as_deref())
+        match &self.core.entry {
+            None => {
+                let (sv, seq) = self.pin();
+                get_one(&sv, seq, key, None, self.core.cache.as_deref()).map(|(v, _)| v)
+            }
+            Some(ec) => self.core.get_cached(ec, key),
+        }
     }
 
     /// [`Db::get`] for every key, as one batch.
@@ -3629,9 +3720,28 @@ impl Db {
     // with the `visible` store, which followed those inserts and the
     // install of their memtable. Compaction keeps what the registered
     // snapshot needs (see `Db::snapshot`). The same holds for `scan_at`.
+    //
+    // Slice 025: with the entry cache on, an entry usable at the snapshot's
+    // seq serves it (design 04 §4.3); a snapshot read never fills (§4.5).
     pub fn get_at(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let pages = self.core.cache.as_deref();
+        let Some(ec) = &self.core.entry else {
+            let sv = self.pin().0;
+            return get_one(&sv, snap.seq, key, None, pages).map(|(v, _)| v);
+        };
+        let hash = key_hash(key);
+        if let Some(hit) = ec.get(hash, key, snap.seq) {
+            return Ok(hit);
+        }
         let sv = self.pin().0;
-        get_one(&sv, snap.seq, key, self.core.cache.as_deref())
+        let (ans, vseq) = get_one(&sv, snap.seq, key, Some(hash), pages)?;
+        drop(sv);
+        if planted(Canary::FillFromSnapshot) {
+            // The canary: a fill that takes the latest seq for its own.
+            let latest = self.core.visible.load(Ordering::Acquire);
+            self.core.fill(ec, hash, key, ans.as_deref(), latest, vseq);
+        }
+        Ok(ans)
     }
 
     /// Live pairs with `start <= key < end` (no upper bound if `end` is
@@ -3849,6 +3959,70 @@ impl Core {
         (sv, self.visible.load(Ordering::Acquire))
     }
 
+    /// `Db::get` with the entry cache on (slice 025, design 04 §4.3-§4.5):
+    /// load `S` (the pin), probe; on a miss, the full `get` at `S`, then
+    /// the fill of what it found.
+    ///
+    /// The fill needs the answer at `S` itself, and a pin gives that unless
+    /// a memtable switch fell between its two loads (see [`Core::pin`]):
+    /// then the read sees the store as of an earlier commit point, and a
+    /// write to the key in the new memtable, at or below `S`, would be
+    /// missing from an entry that claims `as_of = S`. Such a switch
+    /// installed its memtable before `visible` reached `S`, so a version
+    /// loaded after `S` names it: the fill is skipped unless the memtable
+    /// loaded again after the read is the pinned one.
+    fn get_cached(&self, ec: &EntryCache, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let hash = key_hash(key);
+        let pages = self.cache.as_deref();
+        #[cfg(gluon_canary)]
+        if planted(Canary::ProbeBeforeLoad) {
+            // The canary: the probe's copy is checked against an `S`
+            // loaded after it.
+            let probed = ec.probe_unchecked(hash, key);
+            ec.hook(Point::CanaryProbed);
+            let (sv, seq) = self.pin();
+            if let Some((as_of, vseq, ans)) = probed
+                && (seq >= as_of || (vseq <= seq && seq < as_of))
+            {
+                return Ok(ans);
+            }
+            return get_one(&sv, seq, key, Some(hash), pages).map(|(v, _)| v);
+        }
+        let (sv, seq) = self.pin();
+        if let Some(hit) = ec.get(hash, key, seq) {
+            return Ok(hit);
+        }
+        let (ans, vseq) = get_one(&sv, seq, key, Some(hash), pages)?;
+        let whole = Arc::ptr_eq(&sv.mem, &self.current.load().mem);
+        drop(sv);
+        if whole {
+            self.fill(ec, hash, key, ans.as_deref(), seq, vseq);
+        }
+        Ok(ans)
+    }
+
+    /// The reader's fill (design 04 §4.4) of `answer`, the store's answer
+    /// for `key` at `as_of`, whose version is `vseq` (0 if none): unless it
+    /// cannot be cached (a value over 65,536 bytes, ruling 5, or over the
+    /// cache's entry limit), the `FillResolved` hook, then
+    /// [`EntryCache::fill`]. No lock of the store is held.
+    fn fill(
+        &self,
+        ec: &EntryCache,
+        hash: u64,
+        key: &[u8],
+        answer: Option<&[u8]>,
+        as_of: Seq,
+        vseq: Seq,
+    ) {
+        let vlen = answer.map_or(0, <[u8]>::len);
+        if vlen > crate::page::RUN_VALUE_MAX || !ec.admits(key.len(), vlen) {
+            return;
+        }
+        ec.hook(Point::FillResolved);
+        ec.fill(hash, key, answer, as_of, vseq);
+    }
+
     /// The current super version. Its memtable is stable under the writer
     /// mutex (only the writer switches it); its sealed list and version are
     /// stable under the state lock.
@@ -3997,6 +4171,14 @@ impl Core {
         // `Acquire` load returns `last` also sees these inserts. A reader
         // that loads an older `visible` filters these seqs out, so the batch
         // appears all at once.
+        //
+        // Slice 025 (design 04 §4.4): with the entry cache on, every key's
+        // stamp is stored, then every key's entry killed, before `last` is
+        // published.
+        let kill_late = planted(Canary::PublishBeforeKill);
+        if let Some(ec) = &self.entry {
+            self.stamp_and_kill(ec, batch, last, !kill_late);
+        }
         let mem = Arc::clone(&self.current().mem);
         // The same bytes decoded without error above; a failure here would
         // leave the WAL ahead of the memtable, so it poisons the store.
@@ -4008,7 +4190,34 @@ impl Core {
         }
         w.last_seq = last;
         self.visible.store(last, Ordering::Release);
+        if kill_late && let Some(ec) = &self.entry {
+            // The canary: the kill after the publish.
+            #[cfg(gluon_canary)]
+            ec.hook(Point::CanaryPublished);
+            kill_batch(ec, batch);
+            ec.hook(Point::WriteKilled);
+        }
         Ok(last)
+    }
+
+    /// The writer's steps 1 and 2 of design 04 §4.4 for a batch that will
+    /// publish `last`: the stamp of every key (one store per op, ruling
+    /// 10), the `WriteStamped` hook, then, with `kill`, the kill of every
+    /// key and the `WriteKilled` hook. Writer mutex held; allocates nothing.
+    fn stamp_and_kill(&self, ec: &EntryCache, batch: &WriteBatch, last: Seq, kill: bool) {
+        // The batch decoded without error above (`write`).
+        if !(planted(Canary::SkipStampWhenEmpty) && ec.is_empty())
+            && let Ok(ops) = BatchIter::new(batch.body())
+        {
+            for op in ops.flatten() {
+                ec.stamp(key_hash(op.key), last);
+            }
+        }
+        ec.hook(Point::WriteStamped);
+        if kill {
+            kill_batch(ec, batch);
+            ec.hook(Point::WriteKilled);
+        }
     }
 
     /// Waits while L0 holds the effective stop trigger's tables (RocksDB's
@@ -4831,25 +5040,30 @@ fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// nothing but the returned value; a read that misses the cache adds the
 /// page buffer and its `Arc`; a large value is read from the file, never
 /// cached.
+///
+/// Slice 025: also returns the seq of the version found (a tombstone's
+/// included), 0 if none, which an entry cache fill records; `hash` is
+/// `key_hash(key)` if the caller has it.
 fn get_one(
     sv: &SuperVersion,
     snapshot: Seq,
     key: &[u8],
+    hash: Option<u64>,
     pages: Option<&Pages>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<(Option<Vec<u8>>, Seq)> {
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
-        if let Some((_, kind, value)) = mem.get(key, snapshot) {
-            return Ok(visible(kind, value));
+        if let Some((seq, kind, value)) = mem.get(key, snapshot) {
+            return Ok((visible(kind, value), seq));
         }
     }
-    let hash = key_hash(key);
+    let hash = hash.unwrap_or_else(|| key_hash(key));
     let mut cache = CacheRef::new(pages);
     with_scratch(|buf| {
         let mut levels = sv.version.levels.iter();
         if let Some(l0) = levels.next() {
             for t in l0.iter().filter(|t| in_range(t, key)) {
-                if let Some(kind) = t.get(key, hash, snapshot, &mut cache, buf)? {
-                    return Ok(found(kind, buf));
+                if let Some((kind, seq)) = t.get(key, hash, snapshot, &mut cache, buf)? {
+                    return Ok((found(kind, buf), seq));
                 }
             }
         }
@@ -4857,12 +5071,21 @@ fn get_one(
             let Some(t) = level_table(level, key) else {
                 continue;
             };
-            if let Some(kind) = t.get(key, hash, snapshot, &mut cache, buf)? {
-                return Ok(found(kind, buf));
+            if let Some((kind, seq)) = t.get(key, hash, snapshot, &mut cache, buf)? {
+                return Ok((found(kind, buf), seq));
             }
         }
-        Ok(None)
+        Ok((None, 0))
     })
+}
+
+/// Kills the entry of every key `batch` writes (design 04 §4.4 step 2).
+fn kill_batch(ec: &EntryCache, batch: &WriteBatch) {
+    if let Ok(ops) = BatchIter::new(batch.body()) {
+        for op in ops.flatten() {
+            ec.kill(key_hash(op.key), op.key);
+        }
+    }
 }
 
 /// The value a found version reads as: `None` for a tombstone.
@@ -5016,7 +5239,7 @@ impl Batch<'_> {
         cand: impl Iterator<Item = usize>,
     ) -> Result<()> {
         for i in cand {
-            if let Some(kind) = table.get(
+            if let Some((kind, _)) = table.get(
                 self.keys[i],
                 self.hashes[i],
                 self.snapshot,
