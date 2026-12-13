@@ -322,6 +322,12 @@ pub struct Options {
     /// Slice 040: the tie rule's minimum fill in percent (design 04 §1.4),
     /// `0..=100`, default 75.
     pub tie_min_fill: u8,
+    /// Slice 043 (G4, design 04 §2.4): the most of the block cache, in
+    /// percent, that key pages with run pages may hold protected from
+    /// eviction by other pages. A cap, not a reservation: room they leave
+    /// is for any page, and above the cap key pages compete as any other.
+    /// Applied per cache shard. `0..=100`, default 100; 0 protects nothing.
+    pub key_page_share: u8,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -381,6 +387,7 @@ impl Default for Options {
             inline_value_max: crate::page::BuilderConfig::DEFAULT_INLINE_MAX as u32,
             old_version_inline_max: crate::page::BuilderConfig::DEFAULT_OLD_INLINE_MAX as u32,
             tie_min_fill: crate::page::BuilderConfig::DEFAULT_TIE_MIN_FILL,
+            key_page_share: 100,
         }
     }
 }
@@ -462,6 +469,7 @@ impl Options {
     ///   included.
     /// - `inline_value_max` at most 2,048, `old_version_inline_max` at most
     ///   it, `tie_min_fill` at most 100 (slice 040, [`BuilderConfig`]).
+    /// - `key_page_share` at most 100 (slice 043).
     ///
     /// [`BuilderConfig`]: crate::page::BuilderConfig
     /// - `memory_budget` at least 256 MiB, and the shares within it (slice
@@ -559,6 +567,12 @@ impl Options {
                 "max_manifest_bytes {} below {}",
                 self.max_manifest_bytes,
                 manifest::MIN_MAX_MANIFEST_BYTES
+            ));
+        }
+        if self.key_page_share > 100 {
+            return bad(format!(
+                "key_page_share {} above 100 (percent)",
+                self.key_page_share
             ));
         }
         self.builder_config().validate()?;
@@ -2692,8 +2706,12 @@ impl Db {
         //    one block cache (slice 040: of 4 KiB pages). Loading reads
         //    the footer, filter and index pages only, so the block cache
         //    starts empty.
-        let cache: Option<SharedPages> = (opts.block_cache_bytes > 0)
-            .then(|| Arc::new(Pages::for_pages(opts.block_cache_bytes)));
+        let cache: Option<SharedPages> = (opts.block_cache_bytes > 0).then(|| {
+            Arc::new(Pages::for_pages_with_share(
+                opts.block_cache_bytes,
+                opts.key_page_share,
+            ))
+        });
         let tables = TableCache::new(
             Arc::clone(fs),
             dir.clone(),
@@ -3486,6 +3504,23 @@ impl Db {
     /// Read-only; takes each cache shard's read lock in turn.
     pub fn cache_entries(&self) -> u64 {
         self.core.cache.as_ref().map_or(0, |c| c.entries())
+    }
+
+    /// Slice 043: the charge of the protected pages the block cache holds
+    /// (key pages with runs, within `key_page_share`). A diagnostic: takes
+    /// each cache shard's read lock in turn.
+    pub fn cache_protected_usage(&self) -> u64 {
+        self.core.cache.as_ref().map_or(0, |c| c.protected_usage())
+    }
+
+    /// Slice 043: the block cache's pages of table `number` (its file
+    /// number): `(entries, protected charge)`. A deleted table has none
+    /// once its deletion returns. A diagnostic: walks every cache slot.
+    pub fn cache_usage_of_table(&self, number: u64) -> (u64, u64) {
+        self.core
+            .cache
+            .as_ref()
+            .map_or((0, 0), |c| c.file_usage(number))
     }
 
     /// Live memory per share of the memory budget, and each share's limit
@@ -4653,6 +4688,15 @@ impl Core {
             } else {
                 Ok(())
             };
+        }
+        // Slice 043: the inputs' cached pages go with them, their charges
+        // released. The synced edit dropped the inputs and no reader holds
+        // one, so no later read can want or insert their pages; without
+        // this, their protected key pages would keep their protection
+        // until other key pages displaced them, and at a share of 100 they
+        // can fill the cache, so that every run page is bypassed.
+        if let Some(c) = &self.cache {
+            c.erase_files(&gone);
         }
         for n in &gone {
             self.fs.remove(&table_path(&self.dir, *n))?;

@@ -37,11 +37,11 @@
 //!
 //! # Algorithm: sharded CLOCK
 //!
-//! Each shard is a CLOCK ring (second chance, an approximation of LRU)
-//! under its own `RwLock`, with a hash map from key to the entry: its
-//! value and its ring slot. The value lives in the map, not the ring
-//! (slice 024), so a hit reads the map's bucket and then, independently,
-//! the slot's reference bit and the block: no load waits on the slot. RocksDB's
+//! Each shard is CLOCK (second chance, an approximation of LRU) under its
+//! own `RwLock`, with a hash map from key to the entry: its value and its
+//! ring slot. The value lives in the map, not the ring (slice 024), so a
+//! hit reads the map's bucket and then, independently, the slot's
+//! reference bit and the block: no load waits on the slot. RocksDB's
 //! default is sharded LRU under a per-shard mutex, and its newer
 //! `HyperClockCache` is CLOCK; CLOCK is chosen here because a hit only sets
 //! the slot's reference bit, an atomic store, so it needs no exclusive
@@ -53,18 +53,75 @@
 //!   cache through `get` only, so the writer never allocates while it holds
 //!   a shard lock (requirement 2; `tests/pin_nolock.rs` stalls the writer
 //!   at every allocation).
-//! - `insert` takes the write lock. It evicts first, sweeping the hand: a
-//!   slot whose bit is set has it cleared and is passed over, the first
-//!   slot whose bit is clear is evicted. Then the entry takes a freed slot
-//!   (or a new one), bit clear. Only readers insert (point reads and user
-//!   scans fill the cache; flush and compaction do not), so the map and
-//!   ring growth that `insert` may allocate under the lock never happens on
-//!   the writer's path.
+//! - `insert` takes the write lock. It evicts first, CLOCK's way: the
+//!   oldest entry whose bit is set has it cleared and goes behind the
+//!   newest (a second chance), the oldest whose bit is clear is evicted.
+//!   Then the entry takes a freed slot (or a new one), bit clear, as the
+//!   newest. Only readers insert (point reads and user scans fill the
+//!   cache; flush and compaction do not), so the map and ring growth that
+//!   `insert` may allocate under the lock never happens on the writer's
+//!   path.
+//!
+//! Slice 043 keeps CLOCK's order in lists linked through the ring's slots
+//! (`prev`, `next`: a FIFO with second chances is CLOCK, the hand being
+//! the list's head) instead of a hand over the ring, so that each priority
+//! below has its own order and a move between them is O(1) with no
+//! allocation.
 //!
 //! Eviction happens before the new entry is counted, so a shard's charge
 //! never exceeds its share of the capacity, even during an insert; that is
 //! tighter than the bound the slice allows. An entry whose charge exceeds
-//! the shard's share is not kept.
+//! the shard's share (or `u32::MAX`) is not kept.
+//!
+//! # Priorities (slice 043, design 04 §2.4)
+//!
+//! [`BlockCache::insert_with`] admits an entry as a [`Priority`]; `insert`
+//! is `Normal`. Each shard keeps one CLOCK list per priority, and its
+//! `protect` bound: `key_page_share` percent of the shard's capacity.
+//! The share is applied **per shard**, as the capacity is: a shard's
+//! protected charge never exceeds its `protect`, so the cache's never
+//! exceeds the share of its capacity.
+//!
+//! - **`Protected`** (a key page with runs): admitted while the shard's
+//!   protected charge plus the entry stays within `protect`. Past it, the
+//!   protected entry CLOCK picks (its own list, second chances) is demoted
+//!   to `Normal` until the new one fits, as the newest `Normal` entry with
+//!   its bit set (SLRU demotes to the most recent end of its probation
+//!   segment; with the bit clear, a demoted key page was the next victim
+//!   whenever the `Normal` entries ahead of it had been hit, and a run of
+//!   key-page misses evicted the key pages it demoted one by one): protected
+//!   entries evict each other from protection, and above the share key
+//!   pages compete as `Normal`. An entry larger than `protect` (a share of
+//!   0, or a shard smaller than a page at its share) is admitted `Normal`.
+//!   Protected entries are never evicted: room for any insert is made from
+//!   `Low` and `Normal` entries only, so a protected entry leaves the
+//!   cache only after it is demoted. Unused protection is ordinary room:
+//!   `Normal` and `Low` entries use whatever protected entries leave.
+//! - **`Normal`** (a run page a `get` needed, a key page with no run):
+//!   CLOCK as before.
+//! - **`Low`** (a run page a scan read): evicted before any `Normal` entry,
+//!   in CLOCK order among `Low` entries. A hit sets its bit (a second
+//!   chance within `Low`) but does not move it to `Normal`: ruling 3 of
+//!   slice 043, `Low` entries go before `Normal` entries read once.
+//! - **Bypass:** a `Normal` or `Low` entry that would fit only by evicting
+//!   protected entries (the shard's capacity less its protected charge is
+//!   below the entry's charge) is not kept; the caller still has its page.
+//!   So a shard full of protected entries serves every read, admitting
+//!   nothing but key pages, and no insert loops: every eviction loop takes
+//!   an entry off a list that the bounds above show is not empty, and is
+//!   also stopped (bypassing) if that list is empty.
+//!
+//! - **Deleted tables** ([`BlockCache::erase_files`]): once a compaction's
+//!   synced edit has dropped its inputs and no reader holds them, their
+//!   pages are erased and their charges released. Without it, protected
+//!   key pages of dead tables kept their protection until other key pages
+//!   displaced them; at a share of 100 they could fill the cache, and then
+//!   every run page was bypassed.
+//!
+//! The charge stays exact (`PAGE_CHARGE + ENTRY_OVERHEAD` per entry, the
+//! slot's size unchanged at 32 bytes), and an insert into a sized cache
+//! ([`BlockCache::for_pages`]) still allocates nothing beyond the page: the
+//! lists live in the preallocated ring.
 //!
 //! No crate: `quick_cache` and `moka` fit the interface, but neither states
 //! that a hit takes no lock in which it allocates, which requirement 2
@@ -94,8 +151,9 @@ use crate::table2::{CachedPage, PageClass, Table2Cache};
 /// cache's ring slot and map bucket only. On a 64-bit target it is
 /// 64 + 94 = 158 bytes:
 ///
-/// - **Ring slot**, `2 × size_of::<Slot>()` = 2 × 32: key, charge and
-///   reference bit; doubled because the ring `Vec` grows by doubling, so up
+/// - **Ring slot**, `2 × size_of::<Slot>()` = 2 × 32: key, charge (a
+///   `u32`), its list's two links, reference bit and list (slice 043);
+///   doubled because the ring `Vec` grows by doubling, so up
 ///   to half its slots can be spare at the high-water mark.
 /// - **Map bucket**, `ceil((b + 1) × 16/7)` = ceil(41 × 16/7) = 94, where
 ///   `b = size_of::<((u64, u64), MapEntry<CachedBlock>)>()` = 40: a key,
@@ -201,26 +259,80 @@ struct MapEntry<H> {
     slot: usize,
 }
 
+/// How an insert is admitted (slice 043, design 04 §2.4); see the module
+/// documentation, "Priorities".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Priority {
+    /// Kept against `Normal` and `Low` inserts while the protected entries
+    /// hold at most the cache's `key_page_share`: a key page with runs.
+    Protected,
+    /// CLOCK as before slice 043: a run page a `get` needed, a key page
+    /// with no run, and every entry of [`BlockCache::insert`].
+    Normal,
+    /// The first to go: a run page a scan read.
+    Low,
+}
+
+/// No slot: the end of a list.
+const NIL: u32 = u32::MAX;
+
+/// The list a slot is on: one per [`Priority`], and `FREE`.
+const PROTECTED: u8 = 0;
+const NORMAL: u8 = 1;
+const LOW: u8 = 2;
+const FREE: u8 = 3;
+
+impl Priority {
+    #[inline]
+    fn list(self) -> u8 {
+        match self {
+            Priority::Protected => PROTECTED,
+            Priority::Normal => NORMAL,
+            Priority::Low => LOW,
+        }
+    }
+}
+
 /// One ring slot. `charge` is 0, and the key not in the map, while the
 /// slot is free.
 struct Slot {
     key: (u64, u64),
-    charge: u64,
+    /// The entry's charge: an entry charged more than `u32::MAX` bytes is
+    /// not kept.
+    charge: u32,
+    /// The slot's neighbours on its list, `NIL` at the ends.
+    prev: u32,
+    next: u32,
     /// CLOCK's reference bit: set by a hit (under the read lock), cleared
-    /// by the hand.
+    /// when the slot reaches its list's head and is passed over.
     referenced: AtomicBool,
-    /// Whether the slot holds an entry.
-    used: bool,
+    /// The list the slot is on: `PROTECTED`, `NORMAL`, `LOW`, or `FREE`.
+    list: u8,
 }
+
+/// A FIFO of used slots, doubly linked through the ring, and the charge it
+/// holds.
+#[derive(Debug, Clone, Copy)]
+struct List {
+    head: u32,
+    tail: u32,
+    bytes: u64,
+}
+
+const EMPTY: List = List {
+    head: NIL,
+    tail: NIL,
+    bytes: 0,
+};
 
 struct ShardInner<H> {
     map: Map<H>,
+    /// Every slot, used or free; the lists link through it.
     ring: Vec<Slot>,
     /// Ring slots that are free.
     free: Vec<usize>,
-    /// The next slot the hand looks at; `< ring.len()` once the ring is not
-    /// empty.
-    hand: usize,
+    /// The `PROTECTED`, `NORMAL` and `LOW` lists, oldest first.
+    lists: [List; 3],
     /// The charge held; mirrored into `Shard::usage`.
     usage: u64,
 }
@@ -233,6 +345,9 @@ struct Shard<H> {
     usage: AtomicU64,
     /// This shard's share of the capacity.
     capacity: u64,
+    /// The most charge `Protected` entries hold: `key_page_share` percent
+    /// of `capacity`, rounded down.
+    protect: u64,
 }
 
 impl<H> Shard<H> {
@@ -248,12 +363,50 @@ impl<H> Shard<H> {
 }
 
 impl<H> ShardInner<H> {
+    /// Appends used slot `i`, on no list, to the tail of list `l`.
+    fn push_tail(&mut self, i: usize, l: u8) {
+        let tail = self.lists[l as usize].tail;
+        // The ring never holds `u32::MAX` slots (`insert` refuses to grow
+        // it that far), so `i` fits and is not `NIL`.
+        let iu = i as u32;
+        let slot = &mut self.ring[i];
+        slot.list = l;
+        slot.prev = tail;
+        slot.next = NIL;
+        let charge = u64::from(slot.charge);
+        match tail {
+            NIL => self.lists[l as usize].head = iu,
+            t => self.ring[t as usize].next = iu,
+        }
+        let list = &mut self.lists[l as usize];
+        list.tail = iu;
+        list.bytes += charge;
+    }
+
+    /// Takes used slot `i` off its list.
+    fn unlink(&mut self, i: usize) {
+        let (l, prev, next, charge) = {
+            let s = &self.ring[i];
+            (s.list as usize, s.prev, s.next, u64::from(s.charge))
+        };
+        match prev {
+            NIL => self.lists[l].head = next,
+            p => self.ring[p as usize].next = next,
+        }
+        match next {
+            NIL => self.lists[l].tail = prev,
+            n => self.ring[n as usize].prev = prev,
+        }
+        self.lists[l].bytes -= charge;
+    }
+
     /// Frees slot `i`, which holds an entry, and returns its value so the
     /// caller can drop it.
     fn remove_slot(&mut self, i: usize) -> Option<H> {
+        self.unlink(i);
         let slot = &mut self.ring[i];
-        slot.used = false;
-        self.usage -= slot.charge;
+        slot.list = FREE;
+        self.usage -= u64::from(slot.charge);
         slot.charge = 0;
         let key = slot.key;
         let value = self.map.remove(&key).map(|e| e.value);
@@ -261,25 +414,54 @@ impl<H> ShardInner<H> {
         value
     }
 
-    /// Sweeps the hand until `charge` fits in `capacity`. Requires
-    /// `charge <= capacity`, so it ends: while anything is held, one sweep
-    /// clears every reference bit (hits cannot set them meanwhile, the
-    /// write lock is held) and the next finds a slot to evict.
-    fn evict_for(&mut self, charge: u64, capacity: u64) {
-        while capacity - self.usage < charge {
-            let n = self.ring.len();
-            let i = self.hand;
-            self.hand = if i + 1 == n { 0 } else { i + 1 };
-            let slot = &mut self.ring[i];
-            if !slot.used {
-                continue;
+    /// The oldest slot of list `l` after CLOCK's second chances: a head
+    /// whose reference bit is set has it cleared and goes to the tail; the
+    /// first head whose bit is clear is returned, still on the list. `None`
+    /// when the list is empty. Ends: hits cannot set bits meanwhile (the
+    /// write lock is held), so one pass clears them all.
+    fn victim(&mut self, l: u8) -> Option<usize> {
+        loop {
+            let h = self.lists[l as usize].head;
+            if h == NIL {
+                return None;
             }
-            let referenced = slot.referenced.get_mut();
-            if *referenced {
-                *referenced = false;
-                continue;
+            let i = h as usize;
+            let referenced = self.ring[i].referenced.get_mut();
+            if !*referenced {
+                return Some(i);
             }
-            drop(self.remove_slot(i));
+            *referenced = false;
+            self.unlink(i);
+            self.push_tail(i, l);
+        }
+    }
+
+    /// Evicts one entry that is not protected, `LOW` before `NORMAL`.
+    /// `false` when neither list holds one.
+    fn evict_unprotected(&mut self) -> bool {
+        for l in [LOW, NORMAL] {
+            if let Some(i) = self.victim(l) {
+                drop(self.remove_slot(i));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Moves the protected entry CLOCK picks to the tail of `NORMAL` with
+    /// its bit set: from now on it competes as `Normal`, entering as the
+    /// most recent (SLRU's demotion to the MRU end of probation), so the
+    /// insert that demoted it does not evict it at once. `false` when none
+    /// is protected.
+    fn demote_protected(&mut self) -> bool {
+        match self.victim(PROTECTED) {
+            Some(i) => {
+                self.unlink(i);
+                self.push_tail(i, NORMAL);
+                *self.ring[i].referenced.get_mut() = true;
+                true
+            }
+            None => false,
         }
     }
 }
@@ -318,7 +500,14 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// `capacity / shards` bytes, so the shares never add up to more than
     /// `capacity`.
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
-        Self::sized(capacity, shards, 0)
+        Self::sized(capacity, shards, 0, 100)
+    }
+
+    /// As [`BlockCache::with_shards`], with `Protected` entries (see
+    /// [`BlockCache::insert_with`]) kept within `key_page_share` percent
+    /// (at most 100) of each shard's capacity.
+    pub fn with_key_page_share(capacity: u64, shards: usize, key_page_share: u8) -> Self {
+        Self::sized(capacity, shards, 0, key_page_share)
     }
 
     /// As [`BlockCache::with_shards`]; with `entry_len` > 0, each shard's
@@ -333,9 +522,13 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// under the shard's write lock (and a scan that inserts a few pages
     /// paid for it). The memory is the map's size under churn anyway; it
     /// is now taken at creation instead of while the cache runs.
-    fn sized(capacity: u64, shards: usize, entry_len: u64) -> Self {
+    ///
+    /// `key_page_share` (percent, above 100 read as 100) bounds each
+    /// shard's `Protected` charge (slice 043).
+    fn sized(capacity: u64, shards: usize, entry_len: u64, key_page_share: u8) -> Self {
         let shards = shards.max(1).next_power_of_two();
         let share = capacity / shards as u64;
+        let protect = (u128::from(share) * u128::from(key_page_share.min(100)) / 100) as u64;
         let most = if entry_len == 0 {
             0
         } else {
@@ -351,11 +544,12 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     ),
                     ring: Vec::with_capacity(most),
                     free: Vec::with_capacity(most),
-                    hand: 0,
+                    lists: [EMPTY; 3],
                     usage: 0,
                 }),
                 usage: AtomicU64::new(0),
                 capacity: share,
+                protect,
             })
             .collect();
         BlockCache {
@@ -415,50 +609,176 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// A key already held keeps its entry, which gets a hit: blocks never
     /// change under a key, as file numbers are never reused. If the charge
     /// differs, which the engine never does, the new entry replaces it.
+    ///
+    /// The entry is [`Priority::Normal`].
     pub fn insert(&self, file: u64, index: u64, value: H, len: u64) {
+        self.insert_with(file, index, value, len, Priority::Normal);
+    }
+
+    /// As [`BlockCache::insert`], admitted as `priority` (slice 043; the
+    /// module documentation, "Priorities"). A `Normal` or `Low` entry that
+    /// only evicting protected entries would make room for is not kept
+    /// (bypassed); a `Protected` one past the share is admitted after the
+    /// protected entry CLOCK picks is demoted to `Normal`, or as `Normal`
+    /// when it alone is larger than the share.
+    pub fn insert_with(&self, file: u64, index: u64, value: H, len: u64, priority: Priority) {
         let shard = self.shard(file, index);
         let charge = len.saturating_add(ENTRY_OVERHEAD);
-        if charge > shard.capacity {
+        if charge > shard.capacity || charge > u64::from(u32::MAX) {
             return;
         }
         let key = (file, index);
-        // A replaced value is dropped after the lock is released. Evicted
-        // ones are dropped under it: a free or a count decrement, never an
-        // allocation.
+        // A replaced or bypassed value is dropped after the lock is
+        // released. Evicted ones are dropped under it: a free or a count
+        // decrement, never an allocation.
         let mut old: Option<H> = None;
+        let mut bypassed: Option<H> = None;
         {
             let mut g = shard.write();
             let g = &mut *g;
             if let Some(i) = g.map.get(&key).map(|e| e.slot) {
                 let slot = &mut g.ring[i];
-                if slot.charge == charge {
+                if u64::from(slot.charge) == charge {
                     *slot.referenced.get_mut() = true;
                     return;
                 }
                 old = g.remove_slot(i);
             }
-            g.evict_for(charge, shard.capacity);
-            let slot = Slot {
-                key,
-                charge,
-                referenced: AtomicBool::new(false),
-                used: true,
-            };
-            let i = match g.free.pop() {
-                Some(i) => {
-                    g.ring[i] = slot;
-                    i
+            let mut list = priority.list();
+            if list == PROTECTED && charge > shard.protect {
+                list = NORMAL;
+            }
+            let mut admit = if list == PROTECTED {
+                // Room within the share: protected entries demoted, in
+                // CLOCK order. Ends: while the protected charge is above
+                // `protect - charge >= 0` the list is not empty.
+                while g.lists[PROTECTED as usize].bytes + charge > shard.protect {
+                    if !g.demote_protected() {
+                        break;
+                    }
                 }
-                None => {
-                    g.ring.push(slot);
-                    g.ring.len() - 1
-                }
+                true
+            } else {
+                // Bypass when only protected entries could make room.
+                shard.capacity - g.lists[PROTECTED as usize].bytes >= charge
             };
-            g.map.insert(key, MapEntry { value, slot: i });
-            g.usage += charge;
+            if admit {
+                // Room in the shard, from unprotected entries only: the
+                // protected charge plus `charge` fits the capacity (above),
+                // so evicting every unprotected entry makes room, and this
+                // ends.
+                while shard.capacity - g.usage < charge {
+                    if !g.evict_unprotected() {
+                        break;
+                    }
+                }
+                // Always true (see above); kept total, so that a broken
+                // invariant bypasses instead of overfilling or hanging.
+                admit = shard.capacity - g.usage >= charge
+                    && (!g.free.is_empty() || g.ring.len() < NIL as usize);
+            }
+            if admit {
+                let slot = Slot {
+                    key,
+                    // At most `u32::MAX` (checked above).
+                    charge: charge as u32,
+                    prev: NIL,
+                    next: NIL,
+                    referenced: AtomicBool::new(false),
+                    list: FREE,
+                };
+                let i = match g.free.pop() {
+                    Some(i) => {
+                        g.ring[i] = slot;
+                        i
+                    }
+                    None => {
+                        g.ring.push(slot);
+                        g.ring.len() - 1
+                    }
+                };
+                g.push_tail(i, list);
+                g.map.insert(key, MapEntry { value, slot: i });
+                g.usage += charge;
+            } else {
+                bypassed = Some(value);
+            }
             shard.usage.store(g.usage, Ordering::Relaxed);
         }
         drop(old);
+        drop(bypassed);
+    }
+
+    /// Removes every entry whose first key word is one of `files` (slice
+    /// 043: the pages of tables just deleted), releasing their charges, and
+    /// returns how many it removed.
+    ///
+    /// Takes each shard's write lock in turn and walks its slots: O(slots),
+    /// for a rare event (a compaction's deletion). Allocates nothing in a
+    /// sized cache ([`BlockCache::for_pages`]): the freed slots go to a free
+    /// list that already has room for every slot; the removed values are
+    /// dropped under the lock, as evicted ones are (a free, never an
+    /// allocation).
+    ///
+    /// An insert of such a key racing the erase (a reader that read the
+    /// page before the table was dropped) may leave that entry; it is an
+    /// ordinary entry, charged, that ages out. Nothing is lost but bytes.
+    pub fn erase_files(&self, files: &[u64]) -> u64 {
+        if files.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for shard in self.shards.iter() {
+            if shard.capacity == 0 {
+                continue;
+            }
+            let mut g = shard.write();
+            let g = &mut *g;
+            for i in 0..g.ring.len() {
+                let dead = {
+                    let s = &g.ring[i];
+                    s.list != FREE && files.contains(&s.key.0)
+                };
+                if dead {
+                    drop(g.remove_slot(i));
+                    n += 1;
+                }
+            }
+            shard.usage.store(g.usage, Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// The entries held whose first key word is `file`, and the charge of
+    /// those of them that are protected. A diagnostic: walks every slot
+    /// under each shard's read lock in turn.
+    pub fn file_usage(&self, file: u64) -> (u64, u64) {
+        let (mut entries, mut protected) = (0, 0);
+        for shard in self.shards.iter() {
+            if shard.capacity == 0 {
+                continue;
+            }
+            let g = shard.read();
+            for s in g.ring.iter() {
+                if s.list != FREE && s.key.0 == file {
+                    entries += 1;
+                    if s.list == PROTECTED {
+                        protected += u64::from(s.charge);
+                    }
+                }
+            }
+        }
+        (entries, protected)
+    }
+
+    /// The charge of the protected entries held. Takes each shard's read
+    /// lock in turn: a diagnostic.
+    pub fn protected_usage(&self) -> u64 {
+        self.shards
+            .iter()
+            .filter(|s| s.capacity > 0)
+            .map(|s| s.read().lists[PROTECTED as usize].bytes)
+            .sum()
     }
 
     /// The number of entries held. Takes each shard's read lock in turn,
@@ -500,8 +820,20 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
     /// creation for the most pages its share holds (slice 041): inserting
     /// a page never allocates beyond the page itself.
     pub fn for_pages(capacity: u64) -> Pages {
+        Self::for_pages_with_share(capacity, 100)
+    }
+
+    /// As [`BlockCache::for_pages`], with `Protected` pages (key pages with
+    /// runs) kept within `key_page_share` percent of each shard (slice
+    /// 043, `Options::key_page_share`).
+    pub fn for_pages_with_share(capacity: u64, key_page_share: u8) -> Pages {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        BlockCache::sized(capacity, shard_count(cores, capacity), PAGE_CHARGE)
+        BlockCache::sized(
+            capacity,
+            shard_count(cores, capacity),
+            PAGE_CHARGE,
+            key_page_share,
+        )
     }
 }
 
@@ -544,8 +876,26 @@ impl Table2Cache for CacheRef<'_> {
 
     #[inline]
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
+        self.insert_with(object_id, page, class, value, Priority::Normal);
+    }
+
+    #[inline]
+    fn insert_with(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) {
         if let Some(p) = self.pages {
-            p.insert(object_id, page_key(page, class), value, PAGE_CHARGE);
+            p.insert_with(
+                object_id,
+                page_key(page, class),
+                value,
+                PAGE_CHARGE,
+                priority,
+            );
         }
     }
 }
@@ -603,8 +953,21 @@ impl Table2Cache for BatchCache<'_> {
 
     #[inline]
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
+        self.insert_with(object_id, page, class, value, Priority::Normal);
+    }
+
+    #[inline]
+    fn insert_with(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) {
         self.keep(object_id, page_key(page, class), &value);
-        self.shared.insert(object_id, page, class, value);
+        self.shared
+            .insert_with(object_id, page, class, value, priority);
     }
 }
 
@@ -683,7 +1046,7 @@ mod tests {
     fn a_sized_cache_does_not_grow_while_it_churns() {
         let len = PAGE_CHARGE;
         for (cap, shards) in [(2u64 << 20, 4usize), (512 << 10, 1), (8 << 20, 16)] {
-            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len);
+            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 100);
             let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
                 c.shards
                     .iter()
@@ -713,6 +1076,309 @@ mod tests {
                 c.entries() as usize >= shards * most / 2,
                 "the cache filled"
             );
+        }
+    }
+
+    /// Walks every list of every shard and checks the structure: links
+    /// both ways, each used slot on exactly the list it names, list bytes
+    /// and `usage` the sums of their charges, the map and free list
+    /// matching the ring, and the protected charge within `protect`.
+    fn check_lists<V: ?Sized, H: Clone + Send + Sync>(c: &BlockCache<V, H>) {
+        for (s, shard) in c.shards.iter().enumerate() {
+            let g = shard.read();
+            let mut on = 0usize;
+            let mut total = 0u64;
+            for l in [PROTECTED, NORMAL, LOW] {
+                let list = g.lists[l as usize];
+                let (mut i, mut prev, mut bytes) = (list.head, NIL, 0u64);
+                while i != NIL {
+                    let slot = &g.ring[i as usize];
+                    assert_eq!(slot.list, l, "shard {s}: slot {i} on list {l}");
+                    assert_eq!(slot.prev, prev, "shard {s}: slot {i}'s prev");
+                    assert!(g.map.get(&slot.key).is_some_and(|e| e.slot == i as usize));
+                    bytes += u64::from(slot.charge);
+                    prev = i;
+                    i = slot.next;
+                    on += 1;
+                    assert!(on <= g.ring.len(), "shard {s}: a cycle");
+                }
+                assert_eq!(list.tail, prev, "shard {s}: list {l}'s tail");
+                assert_eq!(list.bytes, bytes, "shard {s}: list {l}'s bytes");
+                total += bytes;
+            }
+            assert_eq!(on, g.map.len(), "shard {s}: entries on lists");
+            assert_eq!(g.map.len() + g.free.len(), g.ring.len());
+            for &f in &g.free {
+                assert_eq!(g.ring[f].list, FREE);
+            }
+            assert_eq!(total, g.usage, "shard {s}: usage");
+            assert_eq!(g.usage, shard.usage.load(Ordering::Relaxed));
+            assert!(g.usage <= shard.capacity);
+            assert!(g.lists[PROTECTED as usize].bytes <= shard.protect);
+        }
+    }
+
+    /// The priority each held entry is on, by key.
+    fn list_of<V: ?Sized, H>(c: &BlockCache<V, H>, file: u64, index: u64) -> Option<u8>
+    where
+        H: Clone + Send + Sync,
+    {
+        let g = c.shard(file, index).read();
+        g.map.get(&(file, index)).map(|e| g.ring[e.slot].list)
+    }
+
+    const E: u64 = 100;
+    const C: u64 = E + ENTRY_OVERHEAD;
+
+    /// Slice 043: protected entries are never evicted by a stream of
+    /// `Normal` and `Low` entries while they fit the share; unused
+    /// protection is ordinary room.
+    #[test]
+    fn protected_entries_outlive_a_stream_of_other_entries() {
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * C, 1, 100);
+        for i in 0..3 {
+            c.insert_with(1, i, Arc::new(i), E, Priority::Protected);
+        }
+        for i in 0..1_000 {
+            let p = if i % 3 == 0 {
+                Priority::Low
+            } else {
+                Priority::Normal
+            };
+            c.insert_with(2, i, Arc::new(i), E, p);
+            check_lists(&c);
+            assert_eq!(c.entries(), (i + 4).min(10));
+        }
+        for i in 0..3 {
+            assert_eq!(list_of(&c, 1, i), Some(PROTECTED));
+        }
+    }
+
+    /// Slice 043: at a share of 0 a `Protected` insert is `Normal`.
+    #[test]
+    fn share_zero_protects_nothing() {
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(4 * C, 1, 0);
+        c.insert_with(1, 0, Arc::new(0), E, Priority::Protected);
+        assert_eq!(list_of(&c, 1, 0), Some(NORMAL));
+        for i in 0..4 {
+            c.insert_with(2, i, Arc::new(i), E, Priority::Normal);
+        }
+        assert!(c.get(1, 0).is_none(), "CLOCK as before: the oldest goes");
+        check_lists(&c);
+    }
+
+    /// Slice 043: past the share, the protected entry CLOCK picks is
+    /// demoted to `Normal`; a referenced one gets its second chance first.
+    #[test]
+    fn past_the_share_protected_entries_are_demoted_in_clock_order() {
+        // 10 entries, 4 of them protected at most (40%).
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * C, 1, 40);
+        for i in 0..4 {
+            c.insert_with(1, i, Arc::new(i), E, Priority::Protected);
+        }
+        assert!(c.get(1, 0).is_some());
+        c.insert_with(1, 4, Arc::new(4), E, Priority::Protected);
+        check_lists(&c);
+        assert_eq!(list_of(&c, 1, 0), Some(PROTECTED), "hit: a second chance");
+        assert_eq!(list_of(&c, 1, 1), Some(NORMAL), "the oldest not hit");
+        assert_eq!(list_of(&c, 1, 4), Some(PROTECTED));
+        // The demoted entry competes as `Normal`.
+        for i in 0..20 {
+            c.insert_with(2, i, Arc::new(i), E, Priority::Normal);
+        }
+        assert!(c.get(1, 1).is_none());
+        for i in [0, 2, 3, 4] {
+            assert_eq!(list_of(&c, 1, i), Some(PROTECTED));
+        }
+        check_lists(&c);
+    }
+
+    /// Slice 043, ruling 3: `Low` entries go before `Normal` entries read
+    /// once; a hit gives a `Low` entry a second chance within `Low`.
+    #[test]
+    fn low_entries_go_before_normal_ones() {
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(6 * C, 1, 100);
+        for i in 0..3 {
+            c.insert_with(1, i, Arc::new(i), E, Priority::Normal);
+        }
+        for i in 0..3 {
+            c.insert_with(2, i, Arc::new(i), E, Priority::Low);
+        }
+        assert!(c.get(2, 0).is_some());
+        c.insert_with(3, 0, Arc::new(0), E, Priority::Normal);
+        assert!(c.get(2, 1).is_none(), "the oldest Low entry not hit goes");
+        assert_eq!(list_of(&c, 2, 0), Some(LOW), "a hit Low entry stays Low");
+        c.insert_with(3, 1, Arc::new(1), E, Priority::Normal);
+        c.insert_with(3, 2, Arc::new(2), E, Priority::Normal);
+        assert!(c.get(2, 0).is_none() && c.get(2, 2).is_none());
+        for i in 0..3 {
+            assert_eq!(list_of(&c, 1, i), Some(NORMAL), "Normal entry {i} kept");
+        }
+        check_lists(&c);
+    }
+
+    /// Slice 043: a shard full of protected entries bypasses `Normal` and
+    /// `Low` inserts (no hang, nothing past the capacity), and a new
+    /// protected entry demotes one.
+    #[test]
+    fn a_shard_full_of_protected_entries_bypasses_others() {
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(3 * C + C / 2, 1, 100);
+        for i in 0..3 {
+            c.insert_with(1, i, Arc::new(i), E, Priority::Protected);
+        }
+        for p in [Priority::Normal, Priority::Low] {
+            c.insert_with(2, 0, Arc::new(0), E, p);
+            assert!(c.get(2, 0).is_none(), "{p:?} bypassed");
+            check_lists(&c);
+        }
+        c.insert_with(1, 3, Arc::new(3), E, Priority::Protected);
+        assert_eq!(c.entries(), 3);
+        assert_eq!(list_of(&c, 1, 3), Some(PROTECTED));
+        check_lists(&c);
+    }
+
+    /// Slice 043: random inserts and hits of every priority, several
+    /// shares, shard counts and entry sizes; the lists stay well formed
+    /// and the charge exact after every step.
+    #[test]
+    fn lists_stay_consistent_under_random_priorities() {
+        let mut x = 0x0043_0043_u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for (share, shards, cap) in [
+            (100u8, 1usize, 20 * C),
+            (50, 2, 40 * C),
+            (0, 1, 7 * C),
+            (1, 4, 64 * C),
+            (73, 1, 3 * C),
+        ] {
+            let c: BlockCache<u64> = BlockCache::with_key_page_share(cap, shards, share);
+            for _ in 0..5_000 {
+                let r = next();
+                let (f, i) = (r % 3, (r >> 8) % 60);
+                match (r >> 20) % 5 {
+                    0 => {
+                        let _ = c.get(f, i);
+                    }
+                    k => {
+                        let p = [Priority::Protected, Priority::Normal, Priority::Low]
+                            [(k - 1) as usize % 3];
+                        let len = if (r >> 30) % 8 == 0 { 3 * E } else { E };
+                        c.insert_with(f, i, Arc::new(i), len, p);
+                    }
+                }
+                check_lists(&c);
+            }
+        }
+    }
+
+    /// Slice 043 (ruling 2): `erase_files` removes exactly the entries of
+    /// the files named, of every priority, and releases their charges.
+    #[test]
+    fn erase_files_removes_only_those_files() {
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(40 * C, 1, 50);
+        let prios = [Priority::Protected, Priority::Normal, Priority::Low];
+        for f in 1..=3u64 {
+            for i in 0..10u64 {
+                c.insert_with(f, i, Arc::new(i), E, prios[(i % 3) as usize]);
+            }
+        }
+        check_lists(&c);
+        let (e2, _) = c.file_usage(2);
+        assert_eq!(c.erase_files(&[2, 9]), e2);
+        assert_eq!(c.file_usage(2), (0, 0));
+        assert_eq!(c.erase_files(&[2]), 0);
+        assert_eq!(c.erase_files(&[]), 0);
+        check_lists(&c);
+        let (e1, p1) = c.file_usage(1);
+        let (e3, p3) = c.file_usage(3);
+        assert_eq!(c.entries(), e1 + e3);
+        assert_eq!(c.usage(), c.entries() * C);
+        assert_eq!(c.protected_usage(), p1 + p3);
+        // The freed slots are reused.
+        let ring =
+            |c: &BlockCache<u64>| -> usize { c.shards.iter().map(|s| s.read().ring.len()).sum() };
+        let before = ring(&c);
+        for i in 0..e2 {
+            c.insert_with(4, i, Arc::new(i), E, Priority::Normal);
+        }
+        assert_eq!(ring(&c), before);
+        check_lists(&c);
+    }
+
+    /// Slice 043 (ruling 2): an erase racing inserts and hits of the same
+    /// file (a reader that read a page before its table was dropped) may
+    /// leave entries, but the lists and the charge stay exact.
+    #[test]
+    fn erase_racing_inserts_keeps_the_lists_and_the_charge() {
+        use std::sync::atomic::AtomicBool;
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(30 * C, 2, 60);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let (c, stop) = (&c, &stop);
+                s.spawn(move || {
+                    let mut x = 0x0043_E4A5 ^ t;
+                    while !stop.load(Ordering::Relaxed) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let (f, i) = (x % 4, (x >> 8) % 50);
+                        if (x >> 20) % 3 == 0 {
+                            let _ = c.get(f, i);
+                        } else {
+                            let p = [Priority::Protected, Priority::Normal, Priority::Low]
+                                [((x >> 24) % 3) as usize];
+                            c.insert_with(f, i, Arc::new(i), E, p);
+                        }
+                    }
+                });
+            }
+            for round in 0..2_000u64 {
+                c.erase_files(&[round % 4, (round + 1) % 4]);
+                if round % 100 == 0 {
+                    check_lists(&c);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        check_lists(&c);
+        assert_eq!(c.usage(), c.entries() * C);
+        c.erase_files(&[0, 1, 2, 3]);
+        assert_eq!((c.entries(), c.usage(), c.protected_usage()), (0, 0, 0));
+        check_lists(&c);
+    }
+
+    /// Slice 043: a sized cache does not grow while it churns with every
+    /// priority (an insert allocates nothing beyond the page).
+    #[test]
+    fn a_sized_cache_does_not_grow_under_priorities() {
+        let len = PAGE_CHARGE;
+        let c: BlockCache<u64> = BlockCache::sized(2 << 20, 4, len, 50);
+        let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
+            c.shards
+                .iter()
+                .map(|s| {
+                    let g = s.read();
+                    (g.map.capacity(), g.ring.capacity(), g.free.capacity())
+                })
+                .collect()
+        };
+        let before = caps(&c);
+        for i in 0..20_000u64 {
+            let p = [Priority::Protected, Priority::Normal, Priority::Low][(i % 3) as usize];
+            c.insert_with(i / 977, i % 977, Arc::new(i), len, p);
+            if i % 5 == 0 {
+                let _ = c.get(i / 977, (i * 7) % 977);
+            }
+        }
+        check_lists(&c);
+        for (now, was) in caps(&c).iter().zip(&before) {
+            assert!(now.0 <= was.0 && now.1 == was.1 && now.2 == was.2);
         }
     }
 
@@ -760,7 +1426,7 @@ mod tests {
         };
         let grown: BlockCache<[u8; 4096]> = BlockCache::with_shards(CAP, shards);
         fill(&grown);
-        let sized: BlockCache<[u8; 4096]> = BlockCache::sized(CAP, shards, PAGE_CHARGE);
+        let sized: BlockCache<[u8; 4096]> = BlockCache::sized(CAP, shards, PAGE_CHARGE, 100);
         fill(&sized);
         assert_eq!(grown.entries(), PAGES);
         assert_eq!(sized.entries(), PAGES);
