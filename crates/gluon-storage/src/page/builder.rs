@@ -6,14 +6,16 @@
 //! one more entry (close rule 1) costs O(1) unless the entry shortens the
 //! common prefix.
 //!
-//! The open group's key page slot and run pages are in the region already:
-//! a `RunValue` is copied once, by K13, straight into its run pages, which
-//! start zeroed, so the last one is zero past the run without a pass of
-//! its own. At close the key page is written in its slot with the kernels
-//! of slice 035: K10 builds each group's heads, K11 the `kend`, `vend` and
-//! `rend` columns as prefix sums, K12 the seq column, K13 the key heap and
-//! value heap, and K1 hashes the run pages (`rhash`, 4,096 bytes) and seals
-//! the page (4,088 bytes). Every level writes the same bytes.
+//! The open group's key page slot is in the region already, and so are its
+//! full run pages: a `RunValue` is copied by K13 into a one-page staging
+//! buffer; each time the buffer fills, K1 hashes it (`rhash`, 4,096 bytes,
+//! while it is in cache) and it is appended to the region with one copy.
+//! No run page is zeroed first; at close only the last page's tail past
+//! the run is zeroed. The key page is then written in its slot with the
+//! kernels of slice 035: K10 builds each group's heads, K11 the `kend`,
+//! `vend` and `rend` columns as prefix sums, K12 the seq column, K13 the
+//! key heap and value heap, and K1 seals it (4,088 bytes). Every level
+//! writes the same bytes.
 
 use std::cmp::Ordering;
 
@@ -67,13 +69,16 @@ pub struct GroupBuilder {
     refs: Vec<GroupRef>,
 
     /// The open key page: its entries, keys and value heap; the index of
-    /// its slot in `pages` and the bytes of its run so far (in the run
-    /// pages after the slot).
+    /// its slot in `pages` and the bytes of its run so far. The run's full
+    /// pages follow the slot in `pages`, hashed into `rhash`; its partial
+    /// last page is `run_tail[..run_len % 4096]`.
     open: Vec<Pending>,
     keys: Vec<u8>,
     vheap: Vec<u8>,
     slot: Option<usize>,
     run_len: usize,
+    run_tail: Box<PageBuf>,
+    rhash: [u64; super::MAX_RUN_PAGES],
     seq_min: Seq,
     seq_max: Seq,
     /// `cp_len` of the open page (common prefix of its first and last key)
@@ -124,6 +129,8 @@ impl GroupBuilder {
             vheap: Vec::new(),
             slot: None,
             run_len: 0,
+            run_tail: Box::new([0u8; PAGE_SIZE]),
+            rhash: [0; super::MAX_RUN_PAGES],
             seq_min: 0,
             seq_max: 0,
             cp: 0,
@@ -231,8 +238,10 @@ impl GroupBuilder {
             self.close_page(same_key);
         }
 
-        // Append to the open page; a new group takes its key page slot.
+        // Append to the open page; a new group takes its key page slot,
+        // with room for the most pages a group can have.
         if self.slot.is_none() {
+            self.pages.reserve(1 + super::MAX_RUN_PAGES);
             self.slot = Some(self.pages.len());
             self.pages.resize_with(self.pages.len() + 1, zero_page);
         }
@@ -240,7 +249,7 @@ impl GroupBuilder {
             ValueKind::Inline => self.vheap.extend_from_slice(value),
             ValueKind::Run => {
                 // With the `PadRunValues` canary, `run_add` reaches the next
-                // page boundary; the pages are zero there already.
+                // page boundary, with zeros.
                 self.append_run(value, run_add);
                 self.max_run_value = self.max_run_value.max(value.len());
             }
@@ -292,33 +301,45 @@ impl GroupBuilder {
         }
     }
 
-    /// Copies a `RunValue` into the open group's run pages (K13), adding
-    /// zeroed pages as the run reaches them, and advances the run by
-    /// `run_add` bytes (`value.len()`, or more with `PadRunValues`). The
-    /// open group's slot exists.
+    /// Copies a `RunValue` into the run (K13, into the staging page) and
+    /// advances the run by `run_add` bytes: `value.len()`, or with
+    /// `PadRunValues` up to the next page boundary, with zeros. Each page
+    /// the run fills is hashed and appended to the region.
     fn append_run(&mut self, value: &[u8], run_add: usize) {
-        let Some(slot) = self.slot else {
-            return;
-        };
-        let first = slot + 1;
-        let end = self.run_len + run_add;
-        let need = first + end.div_ceil(PAGE_SIZE);
-        if self.pages.len() < need {
-            self.pages.resize_with(need, zero_page);
-        }
-        let mut at = self.run_len;
         let mut src = value;
         while !src.is_empty() {
-            let off = at % PAGE_SIZE;
+            let off = self.run_len % PAGE_SIZE;
             let take = src.len().min(PAGE_SIZE - off);
-            let page = &mut self.pages[first + at / PAGE_SIZE];
-            // `dst` is exactly the copy: no slack past the run.
             self.kernels
-                .copy_slack(&mut page[off..off + take], 0, &src[..take]);
-            at += take;
+                .copy_slack(&mut self.run_tail[..], off, &src[..take]);
+            self.run_len += take;
             src = &src[take..];
+            if self.run_len.is_multiple_of(PAGE_SIZE) {
+                self.flush_run_page();
+            }
         }
-        self.run_len = end;
+        let mut pad = run_add.saturating_sub(value.len());
+        while pad > 0 {
+            let off = self.run_len % PAGE_SIZE;
+            let take = pad.min(PAGE_SIZE - off);
+            self.run_tail[off..off + take].fill(0);
+            self.run_len += take;
+            pad -= take;
+            if self.run_len.is_multiple_of(PAGE_SIZE) {
+                self.flush_run_page();
+            }
+        }
+    }
+
+    /// The staging page is run page `(run_len − 1) / 4096`, complete:
+    /// hashes it into `rhash` (K1) and appends it to the region.
+    fn flush_run_page(&mut self) {
+        let j = (self.run_len - 1) / PAGE_SIZE;
+        if let Some(h) = self.rhash.get_mut(j) {
+            *h = self.kernels.xxh3_4096(&self.run_tail, SEED_FILE);
+        }
+        self.pages
+            .extend_from_slice(std::slice::from_ref(&*self.run_tail));
     }
 
     fn key_of(&self, e: &Pending) -> &[u8] {
@@ -470,9 +491,9 @@ impl GroupBuilder {
     /// Writes the open key page into its slot, before its run pages, and
     /// starts a new page. `cont_next`: the next entry has `SAME_KEY`.
     ///
-    /// The run pages are in place already, zero past the run's end; their
-    /// `rhash` is computed, then the key page written with its checksum
-    /// (§1.4).
+    /// The run's partial last page is zeroed past the run, hashed and
+    /// appended; with every `rhash` known, the key page is written with its
+    /// checksum (§1.4).
     fn close_page(&mut self, cont_next: bool) {
         let k = self.kernels;
         let n = self.open.len();
@@ -492,15 +513,16 @@ impl GroupBuilder {
                 self.pages.len() - 1
             }
         };
+        // The run's last page: zero past the run, then hashed and appended.
+        let tail = self.run_len % PAGE_SIZE;
+        if tail != 0 {
+            self.run_tail[tail..].fill(0);
+            self.flush_run_page();
+        }
         debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
         // `add` keeps the group region below 2^32 pages.
         let page_no = slot as u32;
-
-        // rhash: K1 over each run page where it lies.
-        let mut rhash = [0u64; super::MAX_RUN_PAGES];
-        for (j, h) in rhash.iter_mut().enumerate().take(run_pages) {
-            *h = k.xxh3_4096(&self.pages[slot + 1 + j], SEED_FILE);
-        }
+        let rhash = self.rhash;
 
         let es = &self.open;
         let keys = &self.keys;

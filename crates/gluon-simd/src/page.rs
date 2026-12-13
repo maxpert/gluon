@@ -663,7 +663,8 @@ fn rend_at(cols: &[[u8; 4]], i: usize) -> u32 {
 }
 
 /// K15 as every vector level runs it: word operations over the selection
-/// mask. For each maximal stretch `a..=b` of selected entries, the wanted
+/// mask, or the per-entry form when the mask has many stretches. For each
+/// maximal stretch `a..=b` of selected entries, the wanted
 /// pages are `rend[a−1] / 4096 ..= (rend[b] − 1) / 4096` when
 /// `rend[b] > rend[a−1]` (design 04 §3.4); on a valid column that is the
 /// union of the stretch's entries' pages, because the run bytes of entries
@@ -680,6 +681,19 @@ pub(crate) fn wanted_pages_words(select: &[u64; 4], rend: &[u8]) -> u64 {
         } else if n - lo < 64 {
             *word &= (1u64 << (n - lo)) - 1;
         }
+    }
+    // The walk costs about one step per stretch, the per-entry form about
+    // a third of that per entry: with many stretches (an alternating
+    // mask), the per-entry form is the faster one, so no level is slower
+    // than scalar. Both give the same bits.
+    let mut stretches = 0usize;
+    let mut carry = 0u64;
+    for &w in &sel {
+        stretches += (w & !((w << 1) | carry)).count_ones() as usize;
+        carry = w >> 63;
+    }
+    if 3 * stretches >= n {
+        return wanted_pages_ref(&sel, rend);
     }
     let mut want = 0u64;
     // The stretch `a..e` (`e` exclusive) adds the pages of run bytes

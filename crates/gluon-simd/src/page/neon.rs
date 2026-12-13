@@ -92,76 +92,155 @@ fn movemask(m: uint8x16_t) -> u16 {
 }
 
 // ───────────────────────────── K1 ─────────────────────────────
+//
+// The reference XXH3 NEON layout (D03 §9.2: `umull` pairs per 16 B half):
+// lanes 0 to 5 in three NEON vectors, lanes 6 and 7 in general registers,
+// so the integer pipes take a quarter of the work while the vector pipes
+// take the rest. Per stripe, each lane's contribution `d[i ^ 1] + lo32(d ^
+// k) × hi32(d ^ k)` is formed off the accumulator chain (`umlal` into the
+// swapped data), then added to the accumulator: the chain is one add per
+// stripe, and two accumulator sets halve it again. Vectors 0 and 1 are unzipped together (`uzp1`/`uzp2`) so one
+// pair of instructions yields the low and high halves of four lanes.
+
+/// The eight XXH3 accumulators: lanes 0 to 5 as vectors, 6 and 7 scalar.
+#[derive(Clone, Copy)]
+struct Acc {
+    v: [uint64x2_t; 3],
+    s: [u64; 2],
+}
+
+/// Lane `i` of a stripe or key, as a little-endian `u64`.
+#[inline(always)]
+fn lane(b: &[u8; 64], i: usize) -> u64 {
+    u64::from_le_bytes(*chunk::<8>(b, 8 * i))
+}
 
 /// One stripe: `acc[i ^ 1] += d[i]`, `acc[i] += lo32(d ^ k) × hi32(d ^ k)`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn accumulate(acc: &mut [uint64x2_t; 4], input: &[u8; 64], key: &[u8; 64]) {
+fn accumulate(acc: &mut Acc, input: &[u8; 64], key: &[u8; 64]) {
     let (ic, _) = input.as_chunks::<16>();
     let (kc, _) = key.as_chunks::<16>();
-    for i in 0..4 {
-        let d = vreinterpretq_u64_u8(ld(&ic[i]));
-        let dk = veorq_u64(d, vreinterpretq_u64_u8(ld(&kc[i])));
-        let swap = vextq_u64::<1>(d, d);
-        let sum = vaddq_u64(acc[i], swap);
-        acc[i] = vmlal_u32(sum, vmovn_u64(dk), vshrn_n_u64::<32>(dk));
-    }
+    // Lanes 0 to 3: two vectors, unzipped together.
+    let d0 = vreinterpretq_u64_u8(ld(&ic[0]));
+    let d1 = vreinterpretq_u64_u8(ld(&ic[1]));
+    let dk0 = veorq_u64(d0, vreinterpretq_u64_u8(ld(&kc[0])));
+    let dk1 = veorq_u64(d1, vreinterpretq_u64_u8(ld(&kc[1])));
+    let uzp = vuzpq_u32(vreinterpretq_u32_u64(dk0), vreinterpretq_u32_u64(dk1));
+    let (lo, hi) = (uzp.0, uzp.1);
+    let s0 = vmlal_u32(vextq_u64::<1>(d0, d0), vget_low_u32(lo), vget_low_u32(hi));
+    let s1 = vmlal_high_u32(vextq_u64::<1>(d1, d1), lo, hi);
+    acc.v[0] = vaddq_u64(acc.v[0], s0);
+    acc.v[1] = vaddq_u64(acc.v[1], s1);
+    // Lanes 4 and 5: one vector.
+    let d2 = vreinterpretq_u64_u8(ld(&ic[2]));
+    let dk2 = veorq_u64(d2, vreinterpretq_u64_u8(ld(&kc[2])));
+    let s2 = vmlal_u32(
+        vextq_u64::<1>(d2, d2),
+        vmovn_u64(dk2),
+        vshrn_n_u64::<32>(dk2),
+    );
+    acc.v[2] = vaddq_u64(acc.v[2], s2);
+    // Lanes 6 and 7: general registers.
+    let (d6, d7) = (lane(input, 6), lane(input, 7));
+    let (dk6, dk7) = (d6 ^ lane(key, 6), d7 ^ lane(key, 7));
+    acc.s[0] = acc.s[0]
+        .wrapping_add(d7)
+        .wrapping_add((dk6 & 0xFFFF_FFFF) * (dk6 >> 32));
+    acc.s[1] = acc.s[1]
+        .wrapping_add(d6)
+        .wrapping_add((dk7 & 0xFFFF_FFFF) * (dk7 >> 32));
 }
 
-/// `acc = (acc ^ (acc >> 47) ^ key) × PRIME32_1`, the 64-bit product built
-/// from two 32 × 32 → 64 multiplies.
+/// `acc = (acc ^ (acc >> 47) ^ key) × PRIME32_1`, the vector lanes' 64-bit
+/// product built from two 32 × 32 → 64 multiplies.
 #[inline]
 #[target_feature(enable = "neon")]
-fn scramble(acc: &mut [uint64x2_t; 4], key: &[u8; 64]) {
+fn scramble(acc: &mut Acc, key: &[u8; 64]) {
     let (kc, _) = key.as_chunks::<16>();
     let prime = vdup_n_u32(SCRAMBLE_PRIME);
-    for i in 0..4 {
-        let a = acc[i];
-        let a = veorq_u64(a, vshrq_n_u64::<47>(a));
-        let a = veorq_u64(a, vreinterpretq_u64_u8(ld(&kc[i])));
-        let hi = vmull_u32(vshrn_n_u64::<32>(a), prime);
-        acc[i] = vmlal_u32(vshlq_n_u64::<32>(hi), vmovn_u64(a), prime);
+    for (a, k) in acc.v.iter_mut().zip(kc) {
+        let x = veorq_u64(*a, vshrq_n_u64::<47>(*a));
+        let x = veorq_u64(x, vreinterpretq_u64_u8(ld(k)));
+        let hi = vmull_u32(vshrn_n_u64::<32>(x), prime);
+        *a = vmlal_u32(vshlq_n_u64::<32>(hi), vmovn_u64(x), prime);
+    }
+    for (j, s) in acc.s.iter_mut().enumerate() {
+        let x = *s ^ (*s >> 47) ^ lane(key, 6 + j);
+        *s = x.wrapping_mul(u64::from(SCRAMBLE_PRIME));
     }
 }
 
+/// `a += b`, lane by lane; `b = 0`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn fold(a: &mut Acc, b: &mut Acc) {
+    for (x, y) in a.v.iter_mut().zip(b.v.iter_mut()) {
+        *x = vaddq_u64(*x, *y);
+        *y = vdupq_n_u64(0);
+    }
+    for (x, y) in a.s.iter_mut().zip(b.s.iter_mut()) {
+        *x = x.wrapping_add(*y);
+        *y = 0;
+    }
+}
+
+/// Two accumulator sets, even and odd stripes, halve the loop-carried
+/// chain; they are folded before each scramble and at the end (stripe
+/// contributions are plain sums mod 2⁶⁴, so the split changes no bit).
 #[inline]
 #[target_feature(enable = "neon")]
 fn xxh3_long(data: &[u8], seed: u64) -> u64 {
     let secret = secret_for(seed);
-    let mut acc = [vdupq_n_u64(0); 4];
-    for (i, a) in acc.iter_mut().enumerate() {
-        *a = vcombine_u64(
+    let mut a = Acc {
+        v: [vdupq_n_u64(0); 3],
+        s: [INIT_ACC[6], INIT_ACC[7]],
+    };
+    for (i, v) in a.v.iter_mut().enumerate() {
+        *v = vcombine_u64(
             vcreate_u64(INIT_ACC[2 * i]),
             vcreate_u64(INIT_ACC[2 * i + 1]),
         );
     }
-    for b in 0..FULL_BLOCKS {
-        for s in 0..BLOCK / STRIPE {
+    let mut b = Acc {
+        v: [vdupq_n_u64(0); 3],
+        s: [0; 2],
+    };
+    for blk in 0..FULL_BLOCKS {
+        let base = blk * BLOCK;
+        for s in (0..BLOCK / STRIPE).step_by(2) {
             accumulate(
-                &mut acc,
-                chunk(data, b * BLOCK + s * STRIPE),
+                &mut a,
+                chunk(data, base + s * STRIPE),
                 chunk(&secret, 8 * s),
             );
+            accumulate(
+                &mut b,
+                chunk(data, base + (s + 1) * STRIPE),
+                chunk(&secret, 8 * (s + 1)),
+            );
         }
-        scramble(&mut acc, chunk(&secret, SCRAMBLE_KEY));
+        fold(&mut a, &mut b);
+        scramble(&mut a, chunk(&secret, SCRAMBLE_KEY));
     }
+    let base = FULL_BLOCKS * BLOCK;
     for s in 0..TAIL_STRIPES {
-        accumulate(
-            &mut acc,
-            chunk(data, FULL_BLOCKS * BLOCK + s * STRIPE),
-            chunk(&secret, 8 * s),
-        );
+        let acc = if s % 2 == 0 { &mut a } else { &mut b };
+        accumulate(acc, chunk(data, base + s * STRIPE), chunk(&secret, 8 * s));
     }
     accumulate(
-        &mut acc,
+        &mut b,
         chunk(data, data.len() - STRIPE),
         chunk(&secret, LAST_STRIPE_KEY),
     );
+    fold(&mut a, &mut b);
     let mut out = [0u64; 8];
-    for (i, a) in acc.iter().enumerate() {
-        out[2 * i] = vgetq_lane_u64::<0>(*a);
-        out[2 * i + 1] = vgetq_lane_u64::<1>(*a);
+    for (i, v) in a.v.iter().enumerate() {
+        out[2 * i] = vgetq_lane_u64::<0>(*v);
+        out[2 * i + 1] = vgetq_lane_u64::<1>(*v);
     }
+    out[6] = a.s[0];
+    out[7] = a.s[1];
     merge_accs(&out, &secret, data.len())
 }
 

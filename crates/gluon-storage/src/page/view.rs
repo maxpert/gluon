@@ -655,6 +655,15 @@ impl<'a> KeyPageView<'a> {
     /// When `i ≥ len()`.
     pub fn value(&self, i: usize) -> ValueLoc {
         assert!(i < self.l.n, "entry {i} of a {}-entry page", self.l.n);
+        // Acceptance 8: on a page whose every kind is `RunValue` (derived
+        // at page-in, no format bit), the value is the `rend` step, with no
+        // kinds byte read.
+        if self.l.all_run {
+            return ValueLoc::Run {
+                start: if i == 0 { 0 } else { self.rend(i - 1) },
+                end: self.rend(i),
+            };
+        }
         match self.kind(i) {
             ValueKind::Tombstone => ValueLoc::None,
             ValueKind::Inline => {
