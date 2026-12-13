@@ -42,14 +42,15 @@ pub struct CacheReport {
     pub pinned_usage_bytes: Option<u64>,
     /// Shard count of the cache as built.
     pub shards: Option<u64>,
-    /// Data-block entries held, where the engine reports it.
+    /// Data-block entries held, where the engine reports it (Gluon: cached
+    /// table pages).
     pub data_block_entries: Option<u64>,
     /// How an entry is charged, in words.
     pub charge_policy: String,
     /// Index and filter memory held outside the cache: RocksDB
-    /// `rocksdb.estimate-table-readers-mem`; for Gluon, the index and
-    /// filter payload bytes of the live tables (the blocks each table keeps
-    /// in memory), read from the table footers.
+    /// `rocksdb.estimate-table-readers-mem`; for Gluon, the filter and
+    /// index pages of the live tables (the pages each table v2 keeps in
+    /// memory), read from the table footers.
     pub index_filter_bytes: Option<u64>,
     /// Engine-specific detail (RocksDB's `block-cache-entry-stats`).
     pub detail: String,
@@ -69,9 +70,10 @@ pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport 
         shards: (capacity > 0).then(|| gluon_storage::cache::shard_count(cores, capacity) as u64),
         data_block_entries: Some(db.cache_entries()),
         charge_policy: format!(
-            "the bytes the cached block holds (its payload, copied out of an aligned uncached read, \
-             or its framed block as read) + {} B per entry; an evicted entry a reader still holds \
-             is no longer charged",
+            "one 4 KiB table v2 page per entry (its payload: a key or run page, keyed by table, \
+             page and class), charged {} B (the page and its handle) + {} B per entry; an \
+             evicted entry a reader still holds is no longer charged",
+            gluon_storage::cache::PAGE_CHARGE,
             gluon_storage::cache::ENTRY_OVERHEAD
         ),
         index_filter_bytes: gluon_index_filter_bytes(db_dir).ok(),
@@ -79,16 +81,31 @@ pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport 
     }
 }
 
-/// Size of a Gluon table footer (`gluon-storage` `table.rs`).
-const GTB_FOOTER: u64 = 64;
+/// A Gluon table page (table v2, slice 040).
+const GTB_PAGE: u64 = gluon_storage::page::PAGE_SIZE as u64;
 
-/// The index and filter payload bytes of every `*.gtb` table in `db_dir`,
-/// read from each footer (`filter_len` at 0x18 and `index_len` at 0x28,
-/// little-endian `u64`): the blocks a Gluon table holds in memory outside
-/// the block cache. A file too short for a footer is an error; the lengths
-/// are not otherwise checked (the engine does that when it opens a table).
+/// The index and filter bytes of every `*.gtb` table in `db_dir`: what a
+/// Gluon table holds in memory outside the block cache. Slice 040: tables
+/// are table v2, and an open table keeps its pages `[filter_first, footer)`
+/// (the filter and index pages) resident, so this is that span in bytes,
+/// read from each footer, the file's last page.
+///
+/// The footer names its own identity (object id, nonce, store and shard),
+/// which seeds its checksum, so it is verified with
+/// `gluon_storage::table2::parse_footer` under that identity: a damaged
+/// footer is an error. So is a file that is not whole pages or too short
+/// for a footer. (The engine also checks the identity against its manifest
+/// when it opens a table; this harness has no manifest.)
 pub fn gluon_index_filter_bytes(db_dir: &Path) -> io::Result<u64> {
+    use gluon_storage::page::{ObjectIdentity, PAGE_SIZE, PageBuf};
+    use gluon_storage::table2::parse_footer;
     use std::io::{Read, Seek, SeekFrom};
+    let invalid = |path: &Path, what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {what}", path.display()),
+        )
+    };
     let mut total = 0u64;
     for entry in fs::read_dir(db_dir)? {
         let path = entry?.path();
@@ -97,21 +114,37 @@ pub fn gluon_index_filter_bytes(db_dir: &Path) -> io::Result<u64> {
         }
         let mut f = fs::File::open(&path)?;
         let len = f.metadata()?.len();
-        if len < GTB_FOOTER {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: shorter than a footer", path.display()),
-            ));
+        if len < GTB_PAGE || len % GTB_PAGE != 0 {
+            return Err(invalid(&path, "not whole 4 KiB pages ending in a footer"));
         }
-        f.seek(SeekFrom::Start(len - GTB_FOOTER))?;
-        let mut footer = [0u8; GTB_FOOTER as usize];
-        f.read_exact(&mut footer)?;
-        let word = |at: usize| {
+        let pages = u32::try_from(len / GTB_PAGE)
+            .map_err(|_| invalid(&path, "more pages than a table has"))?;
+        f.seek(SeekFrom::Start(len - GTB_PAGE))?;
+        let mut page: PageBuf = [0u8; PAGE_SIZE];
+        f.read_exact(&mut page)?;
+        let u64_at = |at: usize| {
             let mut b = [0u8; 8];
-            b.copy_from_slice(&footer[at..at + 8]);
+            b.copy_from_slice(&page[at..at + 8]);
             u64::from_le_bytes(b)
         };
-        total = total.saturating_add(word(0x18)).saturating_add(word(0x28));
+        let mut store_uuid = [0u8; 16];
+        store_uuid.copy_from_slice(&page[0x20..0x30]);
+        let mut shard = [0u8; 4];
+        shard.copy_from_slice(&page[0x30..0x34]);
+        // The footer's own identity: `object_id` at 0x10, `nonce` at 0x18,
+        // `store_uuid` at 0x20, `origin_shard` at 0x30 (`table2.rs`).
+        let identity = ObjectIdentity {
+            store_uuid,
+            origin_shard: u32::from_le_bytes(shard),
+            object_id: u64_at(0x10),
+            nonce: u64_at(0x18),
+        };
+        let footer = parse_footer(&page, pages, &identity)
+            .map_err(|e| invalid(&path, &format!("footer: {e}")))?;
+        let resident = u64::from(pages - 1)
+            .checked_sub(u64::from(footer.filter_first))
+            .ok_or_else(|| invalid(&path, "the filter starts past the footer"))?;
+        total = total.saturating_add(resident * GTB_PAGE);
     }
     Ok(total)
 }
