@@ -309,6 +309,16 @@ pub struct Options {
     /// is open. Bounds both the manifest's size on disk and the work an
     /// open does to replay it. Validation and the roll rule are slice 036's.
     pub max_manifest_bytes: u64,
+    /// Slice 040 (G3): `C`, the largest value a table v2 key page stores
+    /// inline; larger values go to run pages or the large region.
+    /// `0..=2,048`, default 512 (decision "Inline cutoff default 512 B").
+    pub inline_value_max: u32,
+    /// Slice 040: `O`, the inline cutoff for versions older than a key's
+    /// newest. `0..=inline_value_max`, default 0.
+    pub old_version_inline_max: u32,
+    /// Slice 040: the tie rule's minimum fill in percent (design 04 §1.4),
+    /// `0..=100`, default 75.
+    pub tie_min_fill: u8,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -365,6 +375,9 @@ impl Default for Options {
             reserve_bytes: None,
             read_only: false,
             max_manifest_bytes: 64 << 20,
+            inline_value_max: crate::page::BuilderConfig::DEFAULT_INLINE_MAX as u32,
+            old_version_inline_max: crate::page::BuilderConfig::DEFAULT_OLD_INLINE_MAX as u32,
+            tie_min_fill: crate::page::BuilderConfig::DEFAULT_TIE_MIN_FILL,
         }
     }
 }
@@ -444,6 +457,10 @@ impl Options {
     /// - `max_open_files`, if set, at least 4 (slice 029, ruling 8).
     /// - `max_manifest_bytes` at least 64 KiB (slice 036), read-only opens
     ///   included.
+    /// - `inline_value_max` at most 2,048, `old_version_inline_max` at most
+    ///   it, `tie_min_fill` at most 100 (slice 040, [`BuilderConfig`]).
+    ///
+    /// [`BuilderConfig`]: crate::page::BuilderConfig
     /// - `memory_budget` at least 256 MiB, and the shares within it (slice
     ///   028, [`Limits::of`]); returns the shares.
     ///
@@ -455,6 +472,17 @@ impl Options {
     ///
     /// The size comparisons and the level targets saturate, so no value
     /// overflows.
+    /// The table v2 writer numbers these options give (slice 040); `S` and
+    /// `R` keep their defaults.
+    pub(crate) fn builder_config(&self) -> crate::page::BuilderConfig {
+        crate::page::BuilderConfig {
+            inline_max: self.inline_value_max as usize,
+            old_inline_max: self.old_version_inline_max as usize,
+            tie_min_fill: self.tie_min_fill,
+            ..crate::page::BuilderConfig::default()
+        }
+    }
+
     fn check(&self) -> Result<Limits> {
         let bad = |m: String| Err(Error::InvalidArgument(m));
         if self.block_bytes > table::MAX_BLOCK_BYTES {
@@ -520,6 +548,7 @@ impl Options {
                 manifest::MIN_MAX_MANIFEST_BYTES
             ));
         }
+        self.builder_config().validate()?;
         Limits::of(self)
     }
 
