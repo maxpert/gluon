@@ -188,6 +188,30 @@ struct Layout {
     all_run: Option<bool>,
 }
 
+impl Layout {
+    /// The layout an early stop of [`check_until`] returns (benchmark only).
+    fn placeholder(page_no: u32) -> Layout {
+        Layout {
+            page_no,
+            flags: 0,
+            n: 0,
+            cp: 0,
+            seq_w: 0,
+            seq_off: 0,
+            vend_off: 0,
+            rend_off: 0,
+            rhash_off: 0,
+            kheap_off: 0,
+            kheap_len: 0,
+            vheap_off: 0,
+            run_pages: 0,
+            run_len: 0,
+            seq_base: 0,
+            all_run: Some(false),
+        }
+    }
+}
+
 thread_local! {
     /// Page verifications (K1 and K4) run on this thread (slice 038,
     /// acceptance 5): `table2::page_checks`.
@@ -240,6 +264,25 @@ fn check_collect(
     page_no: u32,
     role: Role<'_>,
     k: &'static Kernels,
+    collect: Option<&mut KeyCollect<'_>>,
+) -> Result<Layout> {
+    check_until::<STOP_NONE>(page, page_no, role, k, collect)
+}
+
+/// Steps of [`check_until`] (slice 042's step benchmark): `STOP_K1` returns
+/// after the trailer and K1, `STOP_HEADER` after the header and section
+/// rules, `STOP_GROUPS` after K4, `STOP_NONE` runs every rule. An early
+/// stop returns a placeholder layout; only the benchmark asks for one.
+const STOP_NONE: u8 = 0;
+const STOP_K1: u8 = 1;
+const STOP_HEADER: u8 = 2;
+const STOP_GROUPS: u8 = 3;
+
+fn check_until<const STOP: u8>(
+    page: &PageBuf,
+    page_no: u32,
+    role: Role<'_>,
+    k: &'static Kernels,
     mut collect: Option<&mut KeyCollect<'_>>,
 ) -> Result<Layout> {
     count_check();
@@ -274,6 +317,9 @@ fn check_collect(
     }
     if b[T_CODEC] != 0 || rd16(b, T_RESERVED) != 0 {
         return Err(at("codec or reserved non-zero"));
+    }
+    if STOP == STOP_K1 {
+        return Ok(Layout::placeholder(page_no));
     }
 
     // The header.
@@ -370,6 +416,9 @@ fn check_collect(
     {
         return Err(at("prefix16 is not the first min(cp_len, 16) prefix bytes"));
     }
+    if STOP == STOP_HEADER {
+        return Ok(Layout::placeholder(page_no));
+    }
 
     // K4: the column rules of every entry, the unused lanes and the hints.
     // Every value here was bounded above, so each fits its field.
@@ -385,6 +434,9 @@ fn check_collect(
         return Err(at(
             "the hint line, groups or seq column break a column rule",
         ));
+    }
+    if STOP == STOP_GROUPS {
+        return Ok(Layout::placeholder(page_no));
     }
 
     // The entries: what needs the key, the value columns, the classes.
@@ -1378,5 +1430,158 @@ impl<'a> KeyPageView<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Slice 042: the verifier's internals for tests and the step benchmark.
+/// Not an API: nothing outside `tests/` calls it.
+#[doc(hidden)]
+pub mod testing {
+    use gluon_simd::Kernels;
+
+    use super::{
+        KeyCollect, Layout, Role, STOP_GROUPS, STOP_HEADER, STOP_K1, STOP_NONE, check_until,
+    };
+    use crate::error::Result;
+    use crate::key::Seq;
+    use crate::page::{PageBuf, TableContext};
+
+    /// The verifier's `Layout` of an accepted page, field for field.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TestLayout {
+        pub page_no: u32,
+        pub flags: u16,
+        pub n: usize,
+        pub cp: usize,
+        pub seq_w: usize,
+        pub seq_off: usize,
+        pub vend_off: usize,
+        pub rend_off: usize,
+        pub rhash_off: usize,
+        pub kheap_off: usize,
+        pub kheap_len: usize,
+        pub vheap_off: usize,
+        pub run_pages: u32,
+        pub run_len: u32,
+        pub seq_base: Seq,
+        /// `None` only on a trusted view; the verifier always derives it.
+        pub all_run: Option<bool>,
+    }
+
+    impl From<Layout> for TestLayout {
+        fn from(l: Layout) -> TestLayout {
+            TestLayout {
+                page_no: l.page_no,
+                flags: l.flags,
+                n: l.n,
+                cp: l.cp,
+                seq_w: l.seq_w,
+                seq_off: l.seq_off,
+                vend_off: l.vend_off,
+                rend_off: l.rend_off,
+                rhash_off: l.rhash_off,
+                kheap_off: l.kheap_off,
+                kheap_len: l.kheap_len,
+                vheap_off: l.vheap_off,
+                run_pages: l.run_pages,
+                run_len: l.run_len,
+                seq_base: l.seq_base,
+                all_run: l.all_run,
+            }
+        }
+    }
+
+    /// Where [`test_check_until`] stops.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Step {
+        /// After the trailer and K1.
+        K1,
+        /// After the header and section rules.
+        Header,
+        /// After K4 (`validate_groups`).
+        Groups,
+        /// Every rule.
+        All,
+    }
+
+    fn role(ctx: &TableContext, index_level: Option<u8>) -> Role<'_> {
+        match index_level {
+            None => Role::Key(ctx),
+            Some(level) => Role::Index {
+                object_id: ctx.object_id,
+                seed: ctx.seed,
+                level,
+            },
+        }
+    }
+
+    /// The verifier on `page` at `page_no`: a key page of `ctx` when
+    /// `index_level` is `None`, else an index page at that level of the
+    /// object `(ctx.object_id, ctx.seed)`. With `collect`, also every
+    /// entry's full user key as the verifier hands it to `KeyCollect`
+    /// (collected after 3 bytes and 1 end already there, as a reader that
+    /// collects several pages has them).
+    pub fn test_check(
+        page: &PageBuf,
+        page_no: u32,
+        ctx: &TableContext,
+        index_level: Option<u8>,
+        kernels: &'static Kernels,
+        collect: bool,
+    ) -> Result<(TestLayout, Option<Vec<Vec<u8>>>)> {
+        let r = role(ctx, index_level);
+        if !collect {
+            let l = check_until::<STOP_NONE>(page, page_no, r, kernels, None)?;
+            return Ok((l.into(), None));
+        }
+        let (mut bytes, mut ends) = (vec![0xA5u8; 3], vec![3usize]);
+        let mut c = KeyCollect {
+            bytes: &mut bytes,
+            ends: &mut ends,
+        };
+        let l = check_until::<STOP_NONE>(page, page_no, r, kernels, Some(&mut c))?;
+        assert_eq!(
+            &bytes[..3],
+            &[0xA5; 3],
+            "the collection overwrote earlier keys"
+        );
+        assert_eq!(
+            bytes.len(),
+            *ends.last().unwrap_or(&0),
+            "collected bytes past the last end"
+        );
+        let keys = ends
+            .windows(2)
+            .map(|w| bytes.get(w[0]..w[1]).unwrap_or(&[]).to_vec())
+            .collect();
+        Ok((l.into(), Some(keys)))
+    }
+
+    /// The verifier stopped after `step` (the step benchmark): `Ok` when
+    /// every rule up to there holds. With `collect`, keys are collected
+    /// into its buffers (cleared first).
+    pub fn test_check_until(
+        step: Step,
+        page: &PageBuf,
+        page_no: u32,
+        ctx: &TableContext,
+        index_level: Option<u8>,
+        kernels: &'static Kernels,
+        collect: Option<(&mut Vec<u8>, &mut Vec<usize>)>,
+    ) -> Result<()> {
+        let r = role(ctx, index_level);
+        let mut c = collect.map(|(bytes, ends)| {
+            bytes.clear();
+            ends.clear();
+            KeyCollect { bytes, ends }
+        });
+        let c = c.as_mut();
+        match step {
+            Step::K1 => check_until::<STOP_K1>(page, page_no, r, kernels, c),
+            Step::Header => check_until::<STOP_HEADER>(page, page_no, r, kernels, c),
+            Step::Groups => check_until::<STOP_GROUPS>(page, page_no, r, kernels, c),
+            Step::All => check_until::<STOP_NONE>(page, page_no, r, kernels, c),
+        }
+        .map(|_| ())
     }
 }

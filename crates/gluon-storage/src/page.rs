@@ -37,6 +37,8 @@ mod view;
 pub use builder::GroupBuilder;
 pub(crate) use canary::Canary;
 pub use parse::{KeyPage, parse_key_page, read_large};
+#[doc(hidden)]
+pub use view::testing;
 pub(crate) use view::{FullMeta, KeyCollect, ViewMeta, checks, count_check};
 pub use view::{KeyPageView, validate_key_page};
 
