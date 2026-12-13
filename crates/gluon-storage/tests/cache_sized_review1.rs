@@ -20,6 +20,11 @@
 //!     off run is the baseline.
 //! - **`Db::cache_entries`** counts the blocks the cache holds.
 //!
+//! Slice 040 re-baseline: the engine writes table v2. The table-iterator
+//! test builds a v1 table with the v1 table API and is unchanged; the
+//! compaction test's copy shape is a 4 KiB page, and `cache_entries`
+//! counts cached pages (`cache_sized_util`).
+//!
 //! This binary installs a global allocator that forwards to `System` and
 //! counts, on the thread that armed it, allocations by shape.
 
@@ -31,7 +36,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cache_sized_util::{
-    Block, Mode, SizedFs, TRAILER, blocks, load, model, only_table_blocks, slack, tables,
+    Block, Mode, SizedFs, load, model, only_table_blocks, only_table_group_pages,
+    right_sized_pages, slack, v1_blocks,
 };
 use gluon_storage::cache::ENTRY_OVERHEAD;
 use gluon_storage::fs::SimFs;
@@ -181,7 +187,7 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
         b.add(k, 1 + i as u64, Kind::Value, v).unwrap();
     }
     b.finish().unwrap();
-    let bl = blocks(&*sized.inner, &path);
+    let bl = v1_blocks(&*sized.inner, &path);
     assert!(bl.len() > 20, "{} blocks", bl.len());
     let (lo, hi) = copy_range(&bl);
     let big_blocks = bl.iter().filter(|b| b.len as usize >= BUF_MIN).count() as u64;
@@ -254,9 +260,11 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
 // Compaction
 
 /// Four overlapping flushes of 100-byte values, then a measured
-/// `Db::compact`, with the cache `cache` bytes. Returns the shapes, the
-/// payload range used and whether the compaction read anything.
-fn compaction(cache: u64) -> (Shapes, u64, u64) {
+/// `Db::compact`, with the cache `cache` bytes. Returns the shapes and the
+/// reads the compaction made. Slice 040 re-baseline: the copy shape is a
+/// 4 KiB page (`[PAGE, PAGE + slack]`), the cache unit of table v2; v1
+/// parsed every input table's blocks for their payload range.
+fn compaction(cache: u64) -> (Shapes, u64) {
     let sized = SizedFs::new(Arc::new(SimFs::new()), Mode::Wide);
     let db = Db::open(sized.arc(), Path::new(DIR), {
         let mut o = Options::default();
@@ -278,13 +286,9 @@ fn compaction(cache: u64) -> (Shapes, u64, u64) {
         db.write(&b, false).unwrap();
         db.flush().unwrap();
     }
-    // Every input block, for the copy-shaped range.
-    let fs = &*sized.inner;
-    let mut bl = Vec::new();
-    for p in tables(fs, Path::new(DIR)) {
-        bl.extend(blocks(fs, &p));
-    }
-    let (lo, hi) = copy_range(&bl);
+    cache_sized_util::live_v2(&sized.inner, Path::new(DIR));
+    let page = cache_sized_util::PAGE;
+    let (lo, hi) = (page, page + slack(page as u64) as usize);
     let reads = sized.ctl.reads();
     let (s, ()) = measure(lo, hi, || db.compact().unwrap());
     assert_eq!(
@@ -293,20 +297,19 @@ fn compaction(cache: u64) -> (Shapes, u64, u64) {
         "cache {cache}: compaction filled the cache"
     );
     assert_eq!(db.shape().tables[0], 0, "cache {cache}: L0 is left");
-    (s, sized.ctl.reads() - reads, bl.len() as u64)
+    (s, sized.ctl.reads() - reads)
 }
 
 /// A compaction through a store with a cache makes no right-sized copy:
 /// it allocates blocks exactly as with the cache off.
 #[test]
 fn compaction_with_a_cache_copies_nothing() {
-    let (off, off_reads, blocks_in) = compaction(0);
-    let (on, on_reads, _) = compaction(64 << 20);
-    eprintln!("cache off {off:?}, cache on {on:?}, {blocks_in} input blocks");
+    let (off, off_reads) = compaction(0);
+    let (on, on_reads) = compaction(64 << 20);
+    eprintln!("cache off {off:?}, cache on {on:?}");
     assert!(
-        off_reads >= blocks_in && on_reads == off_reads,
-        "premise: the compaction reads its inputs ({off_reads} and {on_reads} reads, \
-         {blocks_in} blocks)"
+        off_reads > 0 && on_reads == off_reads,
+        "premise: the compaction reads its inputs ({off_reads} and {on_reads} reads)"
     );
     assert!(
         on.page > 0,
@@ -333,51 +336,36 @@ fn cache_entries_counts_the_cached_blocks() {
         let ctx = format!("{mode:?}");
         let sized = SizedFs::new(Arc::new(SimFs::new()), mode);
         let db = load(sized.arc(), Path::new(DIR), &m, 64 << 20);
-        let bl = only_table_blocks(&*sized.inner, Path::new(DIR));
+        let bl = only_table_blocks(&sized.inner, Path::new(DIR));
         assert_eq!(db.cache_entries(), 0, "{ctx}: empty after the load");
+        // Slice 040 re-baseline: an entry is a 4 KiB page, so a get adds
+        // the pages it reads (`Block::pages`), not one block.
+        let mut want_n = 0;
         for (i, b) in bl.iter().enumerate() {
             assert_eq!(db.get(&b.last_key).unwrap().as_ref(), m.get(&b.last_key));
-            assert_eq!(
-                db.cache_entries(),
-                i as u64 + 1,
-                "{ctx}: after {} fills",
-                i + 1
-            );
+            want_n += b.pages();
+            assert_eq!(db.cache_entries(), want_n, "{ctx}: after {} fills", i + 1);
         }
         for b in &bl {
             db.get(&b.last_key).unwrap();
         }
-        assert_eq!(db.cache_entries(), bl.len() as u64, "{ctx}: hits add none");
-        // Slice 024 (maintainer ruling, rule 8: honest charge): an exact
-        // read is charged its framed buffer, a copy its allocation (the
-        // payload rounded up to a word plus the word-sized count).
-        let w = std::mem::size_of::<usize>() as u64;
-        let want: u64 = bl
-            .iter()
-            .map(|b| {
-                let held = if mode == Mode::Forward {
-                    b.len + TRAILER
-                } else {
-                    b.len.next_multiple_of(w) + w
-                };
-                held + ENTRY_OVERHEAD
-            })
-            .sum();
-        assert_eq!(db.cache_usage(), want, "{ctx}: usage");
+        assert_eq!(db.cache_entries(), want_n, "{ctx}: hits add none");
+        // Slice 024 (rule 8: honest charge), slice 040: each page is charged
+        // its allocation, a page plus `ENTRY_OVERHEAD`, within its
+        // size-class slack (v1: the framed buffer or the copy's allocation).
+        let (lo, hi) = right_sized_pages(want_n);
+        let u = db.cache_usage();
+        assert!((lo..=hi).contains(&u), "{ctx}: usage {u}, not {lo}..={hi}");
     }
 
     // A small cache evicts: entries stay what the usage can hold.
     let sized = SizedFs::new(Arc::new(SimFs::new()), Mode::Wide);
     let db = load(sized.arc(), Path::new(DIR), &m, 128 << 10);
-    let bl = only_table_blocks(&*sized.inner, Path::new(DIR));
+    let group = only_table_group_pages(&sized.inner, Path::new(DIR));
     let got = db.scan(b"", None, usize::MAX).unwrap();
     assert_eq!(got.len(), m.len());
     let n = db.cache_entries();
-    assert!(
-        n > 0 && n < bl.len() as u64,
-        "{n} of {} blocks cached",
-        bl.len()
-    );
+    assert!(n > 0 && n < group, "{n} of {group} pages cached");
     assert!(
         db.cache_usage() >= n * ENTRY_OVERHEAD && db.cache_usage() <= 128 << 10,
         "{n} entries, usage {}",

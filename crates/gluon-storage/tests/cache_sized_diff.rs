@@ -10,6 +10,9 @@
 //! Also: the cache's charge stays within its capacity, and the same
 //! workload under an exact-size `Fs` gives the same transcript.
 //!
+//! Slice 040 re-baseline: table v2 reads whole pages at page offsets, so
+//! only `Wide` must oversize (the premise at the end of `run`).
+//!
 //! Seeds: `GLUON_CACHE_SIZED_DIFF_SEEDS` (default 6, every mode and size once);
 //! `GLUON_CACHE_SIZED_DIFF_SEED` replays one. The seed picks the mode,
 //! the block size and the cache size. Failure messages name the seed.
@@ -221,7 +224,10 @@ fn run(seed: u64, mode: Mode) -> Vec<u64> {
     assert!(all == want, "{}", ctx("final scan"));
     let mut crng = SimRng::new(seed ^ 0xF1A1);
     check(&db, &m, &mut crng, cap, &ctx("final"), &mut log);
-    if mode != Mode::Forward {
+    // Slice 040 re-baseline: table v2 reads whole pages at page offsets,
+    // so `Aligned` returns exact buffers and only `Wide` oversizes (v1's
+    // unaligned blocks made both oversize).
+    if mode == Mode::Wide {
         assert!(
             fs.ctl.oversized() > 0,
             "{}",

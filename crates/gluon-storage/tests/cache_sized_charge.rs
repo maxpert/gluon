@@ -32,6 +32,11 @@
 //!   refused, a `get` of a block's last key succeeds exactly when the
 //!   block is cached (`resident`).
 //!
+//! Slice 040 re-baseline: the engine writes table v2, whose cache unit is a
+//! 4 KiB page; a "block" here is a group (`cache_sized_util`), the charge
+//! is per cached page (`right_sized_pages`), and the v1 premises on
+//! unaligned reads are gone (see each test).
+//!
 //! Seeds: `GLUON_CACHE_SIZED_SEEDS` (default 2); `GLUON_CACHE_SIZED_SEED`
 //! replays one. Failure messages name the seed and mode.
 
@@ -41,10 +46,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cache_sized_util::{
-    Block, Mode, SizedFs, TRAILER, TempDir, held_whole, load, model, only_table_blocks, resident,
-    right_sized, seeds,
+    Block, Mode, SizedFs, TempDir, held_whole, load, model, only_table_blocks,
+    only_table_group_pages, pages, resident, right_sized_pages, seeds,
 };
-use gluon_storage::cache::{ENTRY_OVERHEAD, shard_count};
+use gluon_storage::cache::shard_count;
 use gluon_storage::fs::{Fs, SimFs, SimRng, StdFs};
 use gluon_storage::{Db, Error};
 use gluon_sys::Alignment;
@@ -104,39 +109,98 @@ fn fill_all(db: &Db, m: &cache_sized_util::Model, blocks: &[Block], fill: Fill, 
     }
 }
 
-/// Every key of every block hits: no `Fs` read, the right value, no change
-/// in the charge (requirement 4).
-fn assert_hits(db: &Db, fs: &SizedFs, m: &cache_sized_util::Model, ctx: &str) {
+/// The cached pages each fill path must leave (slice 040: the cache unit is
+/// a 4 KiB page): `get` and `multi_get` of the blocks' last keys cache
+/// exactly the pages those gets read ([`pages`]); a full scan caches every
+/// group page; seeks read ahead, so they cache at least one page per group
+/// and at most every group page.
+fn want_entries(blocks: &[Block], group: u64, fill: Fill) -> (u64, u64) {
+    match fill {
+        Fill::Get | Fill::MultiGet => (pages(blocks), pages(blocks)),
+        Fill::Scan => (group, group),
+        Fill::Seek => (blocks.len() as u64, group),
+    }
+}
+
+/// The blocks' last keys hit: no `Fs` read, the right value, no change in
+/// the charge (requirement 4). With `full` (every group page is cached),
+/// every third key and a full scan hit too. (v1 cached whole blocks, so
+/// every key hit after any fill; in v2 a run value of a key other than a
+/// group's last is on run pages a `get` of the last key does not read.)
+fn assert_hits(
+    db: &Db,
+    fs: &SizedFs,
+    m: &cache_sized_util::Model,
+    blocks: &[Block],
+    full: bool,
+    ctx: &str,
+) {
     let reads = fs.ctl.reads();
     let usage = db.cache_usage();
-    for (k, v) in m.iter().step_by(3) {
-        assert_eq!(db.get(k).unwrap().as_ref(), Some(v), "{ctx}: hit value");
+    for b in blocks {
+        assert_eq!(
+            db.get(&b.last_key).unwrap().as_ref(),
+            m.get(&b.last_key),
+            "{ctx}: hit value"
+        );
     }
-    let got = db.scan(b"", None, usize::MAX).unwrap();
-    assert_eq!(got.len(), m.len(), "{ctx}: warm scan");
+    if full {
+        for (k, v) in m.iter().step_by(3) {
+            assert_eq!(db.get(k).unwrap().as_ref(), Some(v), "{ctx}: hit value");
+        }
+        let got = db.scan(b"", None, usize::MAX).unwrap();
+        assert_eq!(got.len(), m.len(), "{ctx}: warm scan");
+    }
     assert_eq!(fs.ctl.reads(), reads, "{ctx}: a cache hit read the file");
     assert_eq!(db.cache_usage(), usage, "{ctx}: a hit changed the charge");
 }
 
-/// Asserts that `usage` is the right-sized charge of `blocks`.
-fn assert_right_sized(usage: u64, blocks: &[Block], mode: Mode, ctx: &str) {
-    let (lo, hi) = right_sized(blocks);
+/// Asserts that the cache holds the pages `fill` must leave and that
+/// `usage` is their right-sized charge.
+fn assert_right_sized(db: &Db, blocks: &[Block], group: u64, fill: Fill, mode: Mode, ctx: &str) {
+    let (usage, n) = (db.cache_usage(), db.cache_entries());
+    let (lo_n, hi_n) = want_entries(blocks, group, fill);
+    assert!(
+        (lo_n..=hi_n).contains(&n),
+        "{ctx}: {n} cached pages; filling by {fill:?} must cache {lo_n}..={hi_n}"
+    );
+    let (lo, hi) = right_sized_pages(n);
     let whole = held_whole(blocks, mode);
     assert!(
         usage >= lo,
-        "{ctx}: usage {usage} is below the payloads plus ENTRY_OVERHEAD ({lo}): \
+        "{ctx}: usage {usage} is below {n} pages plus ENTRY_OVERHEAD each ({lo}): \
          the charge must cover what is held"
     );
     assert!(
         usage <= hi,
-        "{ctx}: usage {usage} for {} blocks is above the payloads plus ENTRY_OVERHEAD \
-         plus size-class slack ({lo}..={hi}); holding the whole read buffers would \
-         charge {whole}",
-        blocks.len()
+        "{ctx}: usage {usage} for {n} pages is above the pages plus ENTRY_OVERHEAD \
+         plus size-class slack ({lo}..={hi}); holding whole read buffers would \
+         charge about {whole}"
     );
 }
 
+/// The reads a fill must make: one per page it caches for `get` and
+/// `multi_get` (plus the table's two open reads, if the table cache opens
+/// it on first use); at least one for a scan or seeks.
+fn assert_fill_reads(reads: u64, blocks: &[Block], fill: Fill, ctx: &str) {
+    match fill {
+        Fill::Get | Fill::MultiGet => {
+            let p = pages(blocks);
+            assert!(
+                (p..=p + 2).contains(&reads),
+                "{ctx}: {reads} reads; expected one per page read ({p}), plus at most the \
+                 table's 2 open reads (premise)"
+            );
+        }
+        Fill::Scan | Fill::Seek => assert!(reads > 0, "{ctx}: no read (premise)"),
+    }
+}
+
 /// Acceptance 1 under `SimFs` with oversized buffers, for every fill path.
+/// Slice 040 re-baseline: the unit is a 4 KiB page. Table v2 reads whole
+/// pages at page offsets, so `Aligned` returns exact buffers, and a point
+/// read uses `read_exact_at` into the engine's buffer; `Wide` oversizes
+/// the `read_block` of scans and seeks (read-ahead).
 #[test]
 fn charge_is_payload_plus_overhead_under_oversized_buffers() {
     for seed in seeds("CACHE_SIZED", 2) {
@@ -146,27 +210,24 @@ fn charge_is_payload_plus_overhead_under_oversized_buffers() {
                 let ctx = format!("seed {seed}, {mode:?}, fill by {fill:?}");
                 let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
                 let db = load(fs.arc(), Path::new(DIR), &m, 64 * MIB);
-                let blocks = only_table_blocks(&*fs.inner, Path::new(DIR));
+                let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
+                let group = only_table_group_pages(&fs.inner, Path::new(DIR));
                 assert!(blocks.len() > 30, "{ctx}: only {} blocks", blocks.len());
                 assert_eq!(db.cache_usage(), 0, "{ctx}: flush filled the cache");
 
                 let reads = fs.ctl.reads();
                 fill_all(&db, &m, &blocks, fill, &ctx);
-                assert_eq!(
-                    fs.ctl.reads() - reads,
-                    blocks.len() as u64,
-                    "{ctx}: expected one block read per block (premise)"
-                );
-                if mode == Mode::Wide {
-                    assert_eq!(fs.ctl.oversized(), blocks.len() as u64, "{ctx}: premise");
-                } else {
+                assert_fill_reads(fs.ctl.reads() - reads, &blocks, fill, &ctx);
+                if mode == Mode::Wide && matches!(fill, Fill::Scan | Fill::Seek) {
                     assert!(fs.ctl.oversized() > 0, "{ctx}: premise");
                 }
-                assert_right_sized(db.cache_usage(), &blocks, mode, &ctx);
-                assert_hits(&db, &fs, &m, &ctx);
+                assert_right_sized(&db, &blocks, group, fill, mode, &ctx);
+                assert_hits(&db, &fs, &m, &blocks, matches!(fill, Fill::Scan), &ctx);
                 assert_right_sized(
-                    db.cache_usage(),
+                    &db,
                     &blocks,
+                    group,
+                    fill,
                     mode,
                     &format!("{ctx}, after hits"),
                 );
@@ -176,8 +237,9 @@ fn charge_is_payload_plus_overhead_under_oversized_buffers() {
 }
 
 /// Requirement 3: an exact-sized read (`SimFs`'s default `read_block`) is
-/// cached as is, so the charge is the framed block plus `ENTRY_OVERHEAD`,
-/// exactly, for every fill path.
+/// cached as is. Slice 040 re-baseline: v1 charged the framed block plus
+/// `ENTRY_OVERHEAD` exactly; table v2 caches 4 KiB pages, each charged a
+/// page plus `ENTRY_OVERHEAD`, within its size-class slack.
 #[test]
 fn exact_reads_are_cached_as_is() {
     for seed in seeds("CACHE_SIZED", 2) {
@@ -186,19 +248,12 @@ fn exact_reads_are_cached_as_is() {
             let ctx = format!("seed {seed}, exact SimFs, fill by {fill:?}");
             let fs = SizedFs::new(Arc::new(SimFs::new()), Mode::Forward);
             let db = load(fs.arc(), Path::new(DIR), &m, 64 * MIB);
-            let blocks = only_table_blocks(&*fs.inner, Path::new(DIR));
+            let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
+            let group = only_table_group_pages(&fs.inner, Path::new(DIR));
             fill_all(&db, &m, &blocks, fill, &ctx);
             assert_eq!(fs.ctl.oversized(), 0, "{ctx}: premise: exact reads");
-            let want: u64 = blocks
-                .iter()
-                .map(|b| b.len + TRAILER + ENTRY_OVERHEAD)
-                .sum();
-            assert_eq!(
-                db.cache_usage(),
-                want,
-                "{ctx}: an exact-sized block is charged its framed length plus ENTRY_OVERHEAD"
-            );
-            assert_hits(&db, &fs, &m, &ctx);
+            assert_right_sized(&db, &blocks, group, fill, Mode::Forward, &ctx);
+            assert_hits(&db, &fs, &m, &blocks, matches!(fill, Fill::Scan), &ctx);
         }
     }
 }
@@ -261,7 +316,7 @@ fn resident_blocks_match_exact_reads_at_fixed_capacity() {
             let m = model(seed, n, 100, true, false);
             let efs = SizedFs::new(Arc::new(SimFs::new()), Mode::Forward);
             let edb = load(efs.arc(), Path::new(DIR), &m, cap);
-            let blocks = only_table_blocks(&*efs.inner, Path::new(DIR));
+            let blocks = only_table_blocks(&efs.inner, Path::new(DIR));
             let gets = 2 * blocks.len();
             churn(&edb, &m, seed, gets, &format!("seed {seed}, exact"));
             for mode in [Mode::Aligned, Mode::Wide] {
@@ -269,12 +324,15 @@ fn resident_blocks_match_exact_reads_at_fixed_capacity() {
                 let ofs = SizedFs::new(Arc::new(SimFs::new()), mode);
                 let odb = load(ofs.arc(), Path::new(DIR), &m, cap);
                 assert_eq!(
-                    only_table_blocks(&*ofs.inner, Path::new(DIR)),
+                    only_table_blocks(&ofs.inner, Path::new(DIR)),
                     blocks,
                     "{ctx}: the two stores' tables differ"
                 );
                 churn(&odb, &m, seed, gets, &ctx);
-                assert!(ofs.ctl.oversized() > 0, "{ctx}: premise");
+                // Slice 040: only `Wide` oversizes page-aligned reads.
+                if mode == Mode::Wide {
+                    assert!(ofs.ctl.oversized() > 0, "{ctx}: premise");
+                }
                 assert_same_residency((&edb, &efs), (&odb, &ofs), &blocks, cap, &ctx);
             }
         }
@@ -290,38 +348,29 @@ fn uncached_4k() -> Arc<dyn Fs> {
 }
 
 /// Acceptance 3: the charge and the residency on a real uncached `StdFs`
-/// with a 4096-byte alignment, which returns each block in the aligned
-/// buffer of its OS read.
+/// with a 4096-byte alignment. Slice 040 re-baseline: table v2 reads whole
+/// pages at page offsets, so the uncached `StdFs` returns exact buffers;
+/// the premises that it returned oversized ones are gone (the alignment of
+/// the engine's reads is `aligned_blocks`'s).
 #[test]
 fn real_uncached_std_fs_charge_and_capacity() {
     let dir = TempDir::new("real");
     let seed = seeds("CACHE_SIZED", 1)[0];
 
-    // Charge: every block cached by a full scan.
+    // Charge: every group page cached by a full scan.
     let ctx = format!("seed {seed}, uncached StdFs, charge");
     let m = model(seed, 1500, 200, false, true);
     let fs = SizedFs::new(uncached_4k(), Mode::Forward);
     let path = dir.0.join("charge");
     let db = load(fs.arc(), &path, &m, 64 * MIB);
-    let blocks = only_table_blocks(&*fs.inner, &path);
+    let blocks = only_table_blocks(&fs.inner, &path);
+    let group = only_table_group_pages(&fs.inner, &path);
     fill_all(&db, &m, &blocks, Fill::Scan, &ctx);
-    assert!(
-        fs.ctl.oversized() > 0 && fs.ctl.max_excess() >= 512,
-        "{ctx}: premise: the uncached StdFs returned no oversized buffer"
-    );
-    let (lo, hi) = right_sized(&blocks);
-    let usage = db.cache_usage();
-    assert!(
-        (lo..=hi).contains(&usage),
-        "{ctx}: usage {usage} for {} blocks is not the payloads plus ENTRY_OVERHEAD \
-         ({lo}..={hi}); holding the aligned buffers would charge {}",
-        blocks.len(),
-        held_whole(&blocks, Mode::Aligned)
-    );
-    assert_hits(&db, &fs, &m, &ctx);
+    assert_right_sized(&db, &blocks, group, Fill::Scan, Mode::Aligned, &ctx);
+    assert_hits(&db, &fs, &m, &blocks, true, &ctx);
     drop(db);
 
-    // Capacity: against the cached `StdFs`, whose reads are exact.
+    // Capacity: against the cached `StdFs`.
     let cap = 256 * KIB;
     let ctx = format!("seed {seed}, uncached StdFs, capacity {cap}");
     let m = model(seed, 3500, 100, true, false);
@@ -331,9 +380,9 @@ fn real_uncached_std_fs_charge_and_capacity() {
     let ufs = SizedFs::new(uncached_4k(), Mode::Forward);
     let upath = dir.0.join("uncached");
     let udb = load(ufs.arc(), &upath, &m, cap);
-    let blocks = only_table_blocks(&*efs.inner, &epath);
+    let blocks = only_table_blocks(&efs.inner, &epath);
     assert_eq!(
-        only_table_blocks(&*ufs.inner, &upath),
+        only_table_blocks(&ufs.inner, &upath),
         blocks,
         "{ctx}: tables differ"
     );
@@ -345,15 +394,17 @@ fn real_uncached_std_fs_charge_and_capacity() {
         0,
         "{ctx}: premise: the cached StdFs reads exactly"
     );
-    assert!(ufs.ctl.oversized() > 0, "{ctx}: premise");
     assert_same_residency((&edb, &efs), (&udb, &ufs), &blocks, cap, &ctx);
 }
 
-/// Requirement 4: a block that fails verification inside an oversized
-/// buffer is an error and is not cached, by a get or a scan; once reads
-/// are sound again the block is read and cached. The junk around the
-/// block never shows in a result (the differential tests compare every
-/// value).
+/// Requirement 4: a page that fails verification is an error and is not
+/// cached, by a get or a scan; once reads are sound again the page is read
+/// and cached. The junk around a `read_block` buffer's range never shows
+/// in a result (the differential tests compare every value). Slice 040
+/// re-baseline: the wrapper also flips a byte in the middle of every
+/// `read_exact_at` (a v2 point read). The charge is checked to be 0 after
+/// the failed gets and before the scan: a scan's read-ahead caches the
+/// sound groups it read before the corrupt one (`Table2::iter_cached`).
 #[test]
 fn corrupt_block_in_oversized_buffer_is_not_cached() {
     let m = model(7, 1500, 200, false, false);
@@ -361,7 +412,7 @@ fn corrupt_block_in_oversized_buffer_is_not_cached() {
         let ctx = format!("{mode:?}");
         let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
         let db = load(fs.arc(), Path::new(DIR), &m, 64 * MIB);
-        let blocks = only_table_blocks(&*fs.inner, Path::new(DIR));
+        let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
         let k = &blocks[blocks.len() / 2].last_key;
         fs.ctl.set_corrupt(true);
         for attempt in 0..3 {
@@ -371,13 +422,13 @@ fn corrupt_block_in_oversized_buffer_is_not_cached() {
                 "{ctx}, attempt {attempt}: get of a corrupt block: {r:?}"
             );
         }
+        assert_eq!(db.cache_usage(), 0, "{ctx}: a corrupt page was cached");
         let r = db.scan(b"", None, usize::MAX);
         assert!(
             matches!(r, Err(Error::Corruption(_))),
             "{ctx}: scan over corrupt blocks: {:?}",
             r.map(|v| v.len())
         );
-        assert_eq!(db.cache_usage(), 0, "{ctx}: a corrupt block was cached");
         fs.ctl.set_corrupt(false);
         assert_eq!(db.get(k).unwrap().as_ref(), m.get(k), "{ctx}: after repair");
         assert!(
