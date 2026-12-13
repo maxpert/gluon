@@ -362,7 +362,7 @@ fn a_snapshot_read_hit_is_served_by_the_entry_cache_and_reads_no_table() {
         .expect("a get at the latest seq fills");
     assert_eq!((e.as_of, e.vseq, e.freq), (q, p, 0));
     let a = db.entry_cache_peek(gone).expect("an absent entry");
-    assert_eq!((a.vseq, a.freq), (0, 0));
+    assert_eq!((a.vseq, a.freq), (a.as_of, 0));
     // The key's new version moves into tables written after the fills,
     // whose pages no read has brought into the page cache: L0's range
     // (`k0777` to `zz-last`) makes the compaction rewrite every table from

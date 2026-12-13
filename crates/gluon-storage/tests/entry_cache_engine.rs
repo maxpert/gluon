@@ -82,7 +82,9 @@ fn a_get_of_a_key_never_written_fills_an_absent_entry() {
         .entry_cache_peek(b"absent")
         .expect("negative entries are on by default");
     assert_eq!(e.value, None);
-    assert_eq!((e.as_of, e.vseq), (q, 0));
+    // An absent entry made by the engine is valid only from its `as_of`
+    // (review L1), so its `vseq` is `as_of`, not 0.
+    assert_eq!((e.as_of, e.vseq), (q, q));
     assert_eq!(db.get(b"absent").unwrap(), None);
     assert_eq!(db.entry_cache_peek(b"absent").unwrap().freq, 1);
 }
