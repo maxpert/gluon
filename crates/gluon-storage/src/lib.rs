@@ -13,6 +13,8 @@ pub mod cache;
 mod coding;
 mod compaction;
 pub mod db;
+#[doc(hidden)]
+pub mod entry_cache;
 pub mod error;
 #[doc(hidden)]
 pub mod fence;

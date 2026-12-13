@@ -516,6 +516,7 @@ impl Engine for RocksEngine {
             .to_string(),
             index_filter_bytes: self.int_property("rocksdb.estimate-table-readers-mem"),
             detail,
+            entry_cache: None,
         }
     }
 }

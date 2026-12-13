@@ -65,6 +65,9 @@ ENGINE (sizes take K/M/G suffixes):
   --max-imms N (2)  --l0-stop-trigger N (12)   Gluon write-stall limits
   --key-page-share P        Gluon: the percent of the block cache key pages with runs may
                             hold protected (default 100; slice 043)
+  --entry-cache-share P     Gluon: the entry cache's percent of --block-cache, carved out of
+                            it (default 0, off; at most 50, at least 4M; slice 025). The
+                            cache report adds the entry cache's counters
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
                             reserve + 16M of metadata, at least 256M); the meta line
@@ -325,6 +328,9 @@ struct EngineSel {
     /// `--key-page-share`: Gluon's `Options::key_page_share` (slice 043,
     /// experiment S1); `None` for its default.
     key_page_share: Option<u8>,
+    /// `--entry-cache-share`: Gluon's `Options::entry_cache_share` (slice
+    /// 025); `None` for its default, 0 (off).
+    entry_cache_share: Option<u8>,
 }
 
 /// Gluon's memory budget when `--memory-budget` is not given (slice 028):
@@ -393,6 +399,10 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             .num("key-page-share")?
             .map(|v| u8::try_from(v).map_err(|_| format!("--key-page-share: {v} above 255")))
             .transpose()?,
+        entry_cache_share: a
+            .num("entry-cache-share")?
+            .map(|v| u8::try_from(v).map_err(|_| format!("--entry-cache-share: {v} above 255")))
+            .transpose()?,
         settle: match a.take("settle").as_deref() {
             None | Some("none") => Settle::None,
             Some("levels") => Settle::Levels,
@@ -409,6 +419,11 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
     }
     if sel.rocksdb && sel.key_page_share.is_some() {
         return Err("--key-page-share is Gluon's".to_string());
+    }
+    if sel.rocksdb && sel.entry_cache_share.is_some() {
+        return Err(
+            "--entry-cache-share is Gluon's (RocksDB's row_cache is slice 028's)".to_string(),
+        );
     }
     Ok(sel)
 }
@@ -522,7 +537,11 @@ fn variant_name(sel: &EngineSel) -> String {
         };
         format!("rocksdb-{}-{mib}m-cache{ra}", sel.rocks_cache)
     } else {
-        format!("gluon-{mib}m-cache")
+        // Slice 025: the entry cache's share of that cache, when on.
+        match sel.entry_cache_share {
+            Some(p) if p > 0 => format!("gluon-{mib}m-cache-ec{p}"),
+            _ => format!("gluon-{mib}m-cache"),
+        }
     }
 }
 
@@ -543,6 +562,9 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     opts.memory_budget = sel.memory_budget.unwrap_or_else(|| default_budget(&opts));
     if let Some(s) = sel.key_page_share {
         opts.key_page_share = s;
+    }
+    if let Some(s) = sel.entry_cache_share {
+        opts.entry_cache_share = s;
     }
     let base = if sel.uncached {
         StdFs::uncached()
@@ -605,6 +627,11 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         ("sync_writes", o.sync_writes.to_string()),
         ("block_cache_bytes", o.block_cache_bytes.to_string()),
         ("key_page_share", o.key_page_share.to_string()),
+        ("entry_cache_share", o.entry_cache_share.to_string()),
+        (
+            "entry_cache_max_entry_bytes",
+            o.entry_cache_max_entry_bytes.to_string(),
+        ),
         (
             "fs",
             if sel.uncached {
