@@ -299,6 +299,11 @@ pub enum Point {
     /// `WriteKilled`).
     #[cfg(gluon_canary)]
     CanaryPublished,
+    /// Canary builds only: a `get` with the cache on loaded the current
+    /// version and is about to load `S` (between `Core::pin`'s two
+    /// loads). No knob is needed: the point is always reached there.
+    #[cfg(gluon_canary)]
+    CanaryPinned,
 }
 
 /// The test hook: called on the thread at each [`Point`] it reaches.

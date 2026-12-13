@@ -3988,7 +3988,16 @@ impl Core {
             }
             return get_one(&sv, seq, key, Some(hash), pages).map(|(v, _)| v);
         }
+        #[cfg(not(gluon_canary))]
         let (sv, seq) = self.pin();
+        // Canary builds: `Core::pin`'s two loads with the `CanaryPinned`
+        // hook between them, so a test can switch the memtable there.
+        #[cfg(gluon_canary)]
+        let (sv, seq) = {
+            let sv = self.current.load();
+            ec.hook(Point::CanaryPinned);
+            (sv, self.visible.load(Ordering::Acquire))
+        };
         if let Some(hit) = ec.get(hash, key, seq) {
             return Ok(hit);
         }
