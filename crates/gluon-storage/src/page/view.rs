@@ -645,6 +645,35 @@ const _: () = {
     assert!(gluon_simd::page::INDEX_RUN_MAX as usize == MAX_RUN_PAGES);
 };
 
+// K4, K16 and K17 (and the shared group helpers) hard-code the `kinds`
+// byte, the column positions and the page bounds; `gluon-simd` pins its
+// constants to those values, and these pin the layout to its constants.
+const _: () = {
+    use gluon_simd::page as simd;
+    assert!(simd::SAME_KEY == SAME_KEY);
+    assert!(simd::KINDS_CODE == KINDS_CODE);
+    assert!(simd::KINDS_BIT6 == KINDS_BIT6);
+    // The head-count field: this file and `parse.rs` read it as
+    // `(kinds >> 3) & 0x07`; `FLAG_ALL_PLAIN` masks it with the code.
+    assert!(simd::KINDS_HC_SHIFT == 3 && simd::KINDS_HC == 0x07 << 3);
+    assert!(simd::KINDS_PLAIN_MASK == KINDS_CODE | simd::KINDS_HC);
+    assert!(simd::KINDS_PLAIN_MASK & (SAME_KEY | KINDS_BIT6) == 0);
+    assert!(simd::KIND_INLINE == ValueKind::Inline as u8);
+    assert!(simd::KIND_TOMBSTONE == ValueKind::Tombstone as u8);
+    assert!(simd::KIND_LARGE == ValueKind::Large as u8);
+    assert!(simd::KIND_RUN == ValueKind::Run as u8);
+    assert!(simd::HINTS_OFF == HINTS_OFF);
+    assert!(simd::GROUPS_OFF == GROUPS_OFF);
+    assert!(simd::GROUP_SIZE == GROUP_SIZE);
+    assert!(simd::G_TAGS == G_TAGS);
+    assert!(simd::G_KEND == G_KEND);
+    assert!(simd::G_KINDS == G_KINDS);
+    assert!(simd::PAYLOAD_END == super::PAYLOAD_END);
+    assert!(simd::MAX_ENTRIES == MAX_ENTRIES);
+    assert!(simd::PAGE_LEN == PAGE_SIZE);
+    assert!(u32::from_le_bytes(simd::HEAD_PAD_BYTES) == u32::from_le_bytes(HEAD_PAD_BYTES));
+};
+
 /// The 4 stored head bytes at `at`.
 #[inline(always)]
 fn stored_at(b: &PageBuf, at: usize) -> [u8; 4] {

@@ -52,13 +52,60 @@ pub const MAX_ENTRIES: usize = 256;
 /// Bytes of slack K13 may write past the end of a copy.
 pub const COPY_SLACK: usize = 32;
 
-// Column positions of a key page (design 04 §1.3).
-pub(crate) const HINTS_OFF: usize = 0x40;
-pub(crate) const GROUPS_OFF: usize = 0x80;
-pub(crate) const GROUP_SIZE: usize = 128;
-pub(crate) const G_TAGS: usize = 0x40;
-pub(crate) const G_KEND: usize = 0x50;
-pub(crate) const G_KINDS: usize = 0x70;
+// Column positions of a key page (design 04 §1.3). Public so that the
+// storage crate can assert at compile time that they equal its layout.
+/// Offset of the 16 hints.
+pub const HINTS_OFF: usize = 0x40;
+/// Offset of group 0.
+pub const GROUPS_OFF: usize = 0x80;
+/// Bytes of one group of 16 entries.
+pub const GROUP_SIZE: usize = 128;
+/// Group-relative offset of the tag lanes.
+pub const G_TAGS: usize = 0x40;
+/// Group-relative offset of the key-end lanes.
+pub const G_KEND: usize = 0x50;
+/// Group-relative offset of the kinds lanes.
+pub const G_KINDS: usize = 0x70;
+
+// The `kinds` byte (design 04 §1.3): bits 0-2 the value kind, bits 3-5
+// `4 − valid head bytes`, bit 6 zero, bit 7 `SAME_KEY`. The kernels
+// (K4, K16, K17, at every level) hard-code these values as literals or bit
+// tricks (x86 reads `SAME_KEY` as the sign bit); the asserts below pin the
+// constants to those values, and the storage crate pins its layout to the
+// constants, so a layout change that the kernels miss does not compile.
+/// Bits 0-2: the value kind.
+pub const KINDS_CODE: u8 = 0x07;
+/// Shift of the head-count field (`4 − valid head bytes`).
+pub const KINDS_HC_SHIFT: u32 = 3;
+/// Bits 3-5: the head-count field.
+pub const KINDS_HC: u8 = 0x07 << KINDS_HC_SHIFT;
+/// Bit 6: always zero.
+pub const KINDS_BIT6: u8 = 0x40;
+/// Bit 7: the entry's key equals the previous entry's.
+pub const SAME_KEY: u8 = 0x80;
+/// The bits `FLAG_ALL_PLAIN` requires zero on every entry: an inline value
+/// and four valid head bytes.
+pub const KINDS_PLAIN_MASK: u8 = KINDS_CODE | KINDS_HC;
+/// Value kind 0: inline in the value heap.
+pub const KIND_INLINE: u8 = 0;
+/// Value kind 1: a tombstone.
+pub const KIND_TOMBSTONE: u8 = 1;
+/// Value kind 3: a large reference.
+pub const KIND_LARGE: u8 = 3;
+/// Value kind 4: in the group's run.
+pub const KIND_RUN: u8 = 4;
+
+const _: () = {
+    assert!(KINDS_CODE == 0x07);
+    assert!(KINDS_HC_SHIFT == 3 && KINDS_HC == 0x38);
+    assert!(KINDS_BIT6 == 0x40);
+    assert!(SAME_KEY == 0x80);
+    assert!(KINDS_PLAIN_MASK == 0x3F);
+    assert!(KIND_INLINE == 0 && KIND_TOMBSTONE == 1 && KIND_LARGE == 3 && KIND_RUN == 4);
+    assert!(HINTS_OFF == 0x40 && GROUPS_OFF == 0x80 && GROUP_SIZE == 128);
+    assert!(G_TAGS == 0x40 && G_KEND == 0x50 && G_KINDS == 0x70);
+    assert!(PAYLOAD_END == 0xFE8 && MAX_ENTRIES == 256 && PAGE_LEN == 4096);
+};
 
 #[inline(always)]
 fn rd16(b: &[u8], at: usize) -> u16 {
