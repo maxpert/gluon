@@ -25,7 +25,9 @@
 //! Rounds (`GLUON_G2_BENCH_ROUNDS`, default 9, the first a warm-up)
 //! interleave the levels, scalar first in each round; the report is the
 //! median ns per call over rounds and the median of the per-round ratios
-//! against scalar.
+//! against scalar. After each row a `rounds:` line prints every timed
+//! round's ns and ratio, in round order, so a run can be judged round by
+//! round.
 
 mod g2_util;
 
@@ -41,6 +43,12 @@ const ENTRIES: usize = 150;
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
+}
+
+/// `[a, b, ...]` with `prec` decimals, in the order given (round order).
+fn list(v: &[f64], prec: usize) -> String {
+    let items: Vec<String> = v.iter().map(|x| format!("{x:.prec$}")).collect();
+    format!("[{}]", items.join(", "))
 }
 
 /// ns per call of `f` over `iters` calls.
@@ -196,11 +204,17 @@ fn kernel_ns_per_call_per_level_against_scalar() {
             }
         }
         for (i, k) in lv.iter().enumerate() {
+            // Per-round values in round order, before `median` sorts them.
+            let (ns_rounds, ratio_rounds) = (list(&ns[i], 1), list(&ratios[i], 3));
             println!(
                 "| {name} | {} | {:.1} | {:.3} |",
                 k.level(),
                 median(&mut ns[i]),
                 median(&mut ratios[i])
+            );
+            println!(
+                "rounds: {name} | {} | ns {ns_rounds} | ratio {ratio_rounds}",
+                k.level()
             );
         }
     }
