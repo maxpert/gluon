@@ -1430,6 +1430,24 @@ pub struct CachedPage {
 }
 
 impl CachedPage {
+    /// A page of `bytes` with `meta`, copied once, straight into its
+    /// allocation (slice 044a): the frame is allocated zeroed first and
+    /// the bytes copied in place, rather than built on the stack and moved
+    /// (two copies of 4 KiB). Inlined: out of line, the zeroed frame is
+    /// built on the stack and moved, a second copy.
+    #[inline(always)]
+    fn copied(meta: Option<ViewMeta>, bytes: &PageBuf) -> Arc<CachedPage> {
+        let mut p = Arc::new(CachedPage {
+            meta,
+            bytes: [0; PAGE_SIZE],
+        });
+        // A fresh `Arc` is unique, so this always copies.
+        if let Some(m) = Arc::get_mut(&mut p) {
+            m.bytes.copy_from_slice(bytes);
+        }
+        p
+    }
+
     /// The page's 4,096 bytes.
     pub fn bytes(&self) -> &PageBuf {
         &self.bytes
@@ -1996,10 +2014,7 @@ impl Table2 {
             .ok_or_else(|| corrupt("a short key page read"))?;
         let v = KeyPageView::parse_with_kernels(b, g.page, &self.context(), self.kernels)?;
         self.check_against_level0(&v, g)?;
-        Ok(Arc::new(CachedPage {
-            meta: Some(v.detach()),
-            bytes: *b,
-        }))
+        Ok(CachedPage::copied(Some(v.detach()), b))
     }
 
     /// The level 0 entry of `ordinal`, or `Corruption`.
@@ -2114,7 +2129,12 @@ impl Table2 {
                     && g.run > 0
                     && whole_group(g.run, gap)
                 {
-                    return self.visit_group(g, cache, out, gap, sc, resolve);
+                    // Runs of up to 4 pages (the default gap's 2) hold 4.
+                    return if g.run <= 4 {
+                        self.visit_group::<C, R, 4>(g, cache, out, gap, sc, resolve)
+                    } else {
+                        self.visit_group::<C, R, MAX_RUN_PAGES>(g, cache, out, gap, sc, resolve)
+                    };
                 }
                 let p = self.load_key_page(g, sc)?;
                 cache.insert_with(id, g.page, PageClass::Key, Arc::clone(&p), key_priority(g));
@@ -2136,9 +2156,12 @@ impl Table2 {
     /// 2 and 12) of key page `g`, whose run is `1..=min(gap + 1, 63)`
     /// pages:
     ///
-    /// 1. The group's run pages are looked up as `Run` (at most 63).
-    /// 2. One read moves the key page and its run up to the last run page
-    ///    not cached (no read passes 64 pages).
+    /// 1. The group's run pages are looked up as `Run` from the last one
+    ///    down, until one is not cached (at most 63 lookups; usually one).
+    /// 2. One read moves the key page and its run up to that page, the
+    ///    last run page not cached (no read passes 64 pages). The pages
+    ///    below it are looked up only if the value needs them (after the
+    ///    key page resolves), so an inline `get` looks up one run page.
     /// 3. The key page is verified (K1, K4, its level 0 entry) and
     ///    `resolve`d. With `out` and a found run value, each page of the
     ///    value that the read moved and the cache did not hold is verified
@@ -2150,8 +2173,7 @@ impl Table2 {
     ///
     /// Every other page of the read is read-through: not verified, not
     /// admitted, not copied out of the read buffer (design 04 §2.4).
-    #[cold]
-    fn visit_group<C, R>(
+    fn visit_group<C, R, const N: usize>(
         &self,
         g: &GroupLoc,
         cache: &mut C,
@@ -2167,18 +2189,27 @@ impl Table2 {
         let id = self.footer.object_id;
         let p = g.page;
         let run = u32::from(g.run);
-        let mut held: [Option<Arc<CachedPage>>; MAX_RUN_PAGES] = [const { None }; MAX_RUN_PAGES];
-        // The read moves run pages `0..last`: up to the last one not cached.
+        // Held run pages, by run page: `N` is the run rounded up to a size
+        // class (`visit`), so a short run does not set up and drop 64.
+        if run as usize > N {
+            return Err(corrupt("a whole-group read past its held pages"));
+        }
+        let mut held: [Option<Arc<CachedPage>>; N] = [const { None }; N];
+        // The read moves run pages `0..last`: up to the last one not
+        // cached. Pages from `last - 1` up are looked up (held when cached);
+        // those below are looked up only if the value needs them.
         let mut last = 0u32;
         for j in (0..run).rev() {
             let Some(slot) = held.get_mut(j as usize) else {
                 return Err(corrupt("a whole-group read past 64 pages"));
             };
             *slot = cache.get(id, p + 1 + j, PageClass::Run);
-            if slot.is_none() && last == 0 {
+            if slot.is_none() {
                 last = j + 1;
+                break;
             }
         }
+        let looked_up = last.saturating_sub(1);
         let pages = sc.read(&*self.file, p, 1 + last as usize)?;
         let kp = pages.first().ok_or_else(|| corrupt("a short group read"))?;
         let v = KeyPageView::parse_with_kernels(kp, p, &self.context(), self.kernels)?;
@@ -2197,7 +2228,11 @@ impl Table2 {
                 return Err(corrupt("a run range past the group's run"));
             }
             for j in s.j0..=s.j1 {
-                if held[j as usize].is_none() {
+                let slot = &mut held[j as usize];
+                if j < looked_up {
+                    *slot = cache.get(id, p + 1 + j, PageClass::Run);
+                }
+                if slot.is_none() {
                     need |= 1 << j;
                 }
             }
@@ -2215,10 +2250,7 @@ impl Table2 {
             }
         }
         // Everything the operation needs from the read verified: admit.
-        let key = Arc::new(CachedPage {
-            meta: Some(v.detach()),
-            bytes: *kp,
-        });
+        let key = CachedPage::copied(Some(v.detach()), kp);
         cache.insert_with(id, p, PageClass::Key, Arc::clone(&key), key_priority(g));
         let admit_through = planted(Canary::AdmitReadThrough);
         for j in 0..last {
@@ -2227,10 +2259,7 @@ impl Table2 {
                 let rp = pages
                     .get(1 + j as usize)
                     .ok_or_else(|| corrupt("a short group read"))?;
-                let rp = Arc::new(CachedPage {
-                    meta: None,
-                    bytes: *rp,
-                });
+                let rp = CachedPage::copied(None, rp);
                 cache.insert_with(
                     id,
                     p + 1 + j,
@@ -2455,10 +2484,7 @@ impl Table2 {
                         rp.get(lo..hi)
                             .ok_or_else(|| corrupt("a run range past its page"))?,
                     );
-                    let rp = Arc::new(CachedPage {
-                        meta: None,
-                        bytes: *rp,
-                    });
+                    let rp = CachedPage::copied(None, rp);
                     // A run page a point read needed (slice 043).
                     cache.insert_with(id, first + c, PageClass::Run, rp, Priority::Normal);
                 } else {
