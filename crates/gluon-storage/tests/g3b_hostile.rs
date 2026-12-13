@@ -370,21 +370,31 @@ fn open_refuses_a_misplaced_identity() {
     );
 }
 
+/// The first table the manifest adds (tag 7), wherever it is, is rewritten
+/// as tag 4. A new store's record 0 is `Identity, LogNumber, NextFile,
+/// LastSeq` only, and its tables arrive in later records (flushes and the
+/// compaction), so the rewritten table is usually in a later record; it is
+/// after the `Identity` either way.
 #[test]
 fn open_refuses_tag_4_after_identity() {
     expect_open_refused(
         |e| {
             ident_of(e);
-            let i = e[0]
+            let (r, i) = e
                 .iter()
-                .position(|t| matches!(t, Tag::Add2(..)))
-                .expect("fixture: the engine's snapshot holds a table");
-            if let Tag::Add2(l, m) = e[0][i].clone() {
-                e[0][i] = Tag::Add4(l, m);
+                .enumerate()
+                .find_map(|(r, rec)| {
+                    rec.iter()
+                        .position(|t| matches!(t, Tag::Add2(..)))
+                        .map(|i| (r, i))
+                })
+                .expect("fixture: the engine's manifest adds a table (tag 7)");
+            if let Tag::Add2(l, m) = e[r][i].clone() {
+                e[r][i] = Tag::Add4(l, m);
             }
         },
         TAG4_WORDS,
-        "a snapshot table as tag 4",
+        "a table added as tag 4 after Identity",
     );
 }
 
