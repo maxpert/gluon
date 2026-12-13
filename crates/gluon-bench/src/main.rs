@@ -83,6 +83,9 @@ ENGINE SELECTION:
   --uncached                bypass the OS file cache: Gluon StdFs::uncached() (tables),
                             RocksDB use_direct_reads + use_direct_io_for_flush_and_compaction
   --rocks-cache lru|hyperclock  (hyperclock) RocksDB block cache implementation
+  --rocks-row-cache SIZE    (0, off) RocksDB row cache: an LRU cache of SIZE bytes beside the
+                            block cache (--block-cache stays the block cache alone); the
+                            meta line records row_cache_bytes
   --rocks-default-readahead keep RocksDB's default readahead (reference rows only);
                             otherwise max_auto_readahead_size = compaction_readahead_size = 0
   --rocks-jobs N            RocksDB background jobs (default: half the cores)
@@ -320,6 +323,8 @@ struct EngineSel {
     /// `lru` or `hyperclock`.
     rocks_cache: String,
     rocks_default_readahead: bool,
+    /// `--rocks-row-cache`: RocksDB's row cache bytes; 0 is off.
+    rocks_row_cache: u64,
     rocks_jobs: Option<u64>,
     /// `--settle`: what to do after the load flush or before the warm-up.
     settle: Settle,
@@ -393,6 +398,7 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         uncached: a.take("uncached").is_some(),
         rocks_cache,
         rocks_default_readahead: a.take("rocks-default-readahead").is_some(),
+        rocks_row_cache: a.num("rocks-row-cache")?.unwrap_or(0),
         rocks_jobs: a.num("rocks-jobs")?,
         memory_budget: a.num("memory-budget")?,
         key_page_share: a
@@ -414,7 +420,9 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             }
         },
     };
-    if !sel.rocksdb && (sel.rocks_default_readahead || sel.rocks_jobs.is_some()) {
+    if !sel.rocksdb
+        && (sel.rocks_default_readahead || sel.rocks_jobs.is_some() || sel.rocks_row_cache > 0)
+    {
         return Err("--rocks-* options need --engine rocksdb".to_string());
     }
     if sel.rocksdb && sel.key_page_share.is_some() {
@@ -535,7 +543,12 @@ fn variant_name(sel: &EngineSel) -> String {
         } else {
             ""
         };
-        format!("rocksdb-{}-{mib}m-cache{ra}", sel.rocks_cache)
+        let row = if sel.rocks_row_cache > 0 {
+            format!("-row{}m", sel.rocks_row_cache >> 20)
+        } else {
+            String::new()
+        };
+        format!("rocksdb-{}-{mib}m-cache{row}{ra}", sel.rocks_cache)
     } else {
         // Slice 025: the entry cache's share of that cache, when on.
         match sel.entry_cache_share {
@@ -665,6 +678,7 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
         sync_writes: opts.sync_writes,
         direct_io: sel.uncached,
         default_readahead: sel.rocks_default_readahead,
+        row_cache_bytes: to_usize(sel.rocks_row_cache, "--rocks-row-cache")?,
     };
     let e = Arc::new(
         RocksEngine::open(&dir.join("db"), &cfg)
@@ -686,6 +700,10 @@ fn open_rocks(dir: &Path, opts: Options, sel: &EngineSel) -> Result<Store, Failu
             settings.push(((*key).to_string(), v));
         }
     }
+    settings.push((
+        "row_cache_bytes".to_string(),
+        sel.rocks_row_cache.to_string(),
+    ));
     settings.push((
         "block_cache_name".to_string(),
         e.cache_name().unwrap_or_else(|| "?".to_string()),

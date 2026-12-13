@@ -100,6 +100,9 @@ pub struct RocksConfig {
     /// has no readahead. Only the reference rows of YCSB E and the load
     /// turn it on.
     pub default_readahead: bool,
+    /// RocksDB's row cache (`Options::set_row_cache`): an LRU cache of this
+    /// many bytes holding whole rows, beside the block cache. 0 is off.
+    pub row_cache_bytes: usize,
 }
 
 impl Default for RocksConfig {
@@ -112,6 +115,7 @@ impl Default for RocksConfig {
             sync_writes: false,
             direct_io: true,
             default_readahead: false,
+            row_cache_bytes: 0,
         }
     }
 }
@@ -134,6 +138,8 @@ pub struct RocksEngine {
     _base_opts: Options,
     write_opts: WriteOptions,
     cache: Cache,
+    /// Kept alive beside the options that share it.
+    _row_cache: Option<Cache>,
     cfg: RocksConfig,
     dir: PathBuf,
 }
@@ -149,7 +155,7 @@ impl std::fmt::Debug for RocksEngine {
 
 /// The options of `cfg`, the options they were derived from (kept alive
 /// with them), and the cache they share.
-fn build_options(cfg: &RocksConfig) -> Result<(Options, Options, Cache)> {
+fn build_options(cfg: &RocksConfig) -> Result<(Options, Options, Cache, Option<Cache>)> {
     let mut o = Options::default();
     o.create_if_missing(true);
     // No compression at any level: Gluon has none.
@@ -201,6 +207,10 @@ fn build_options(cfg: &RocksConfig) -> Result<(Options, Options, Cache)> {
     t.set_cache_index_and_filter_blocks(false);
     t.set_pin_l0_filter_and_index_blocks_in_cache(false);
     o.set_block_based_table_factory(&t);
+    let row_cache = (cfg.row_cache_bytes > 0).then(|| Cache::new_lru_cache(cfg.row_cache_bytes));
+    if let Some(rc) = &row_cache {
+        o.set_row_cache(rc);
+    }
 
     let derived = if cfg.default_readahead {
         o.get_options_from_string("")
@@ -208,13 +218,13 @@ fn build_options(cfg: &RocksConfig) -> Result<(Options, Options, Cache)> {
         o.get_options_from_string("block_based_table_factory={max_auto_readahead_size=0}")
     }
     .map_err(err)?;
-    Ok((derived, o, cache))
+    Ok((derived, o, cache, row_cache))
 }
 
 impl RocksEngine {
     /// Opens (creating it if need be) the store in `dir`.
     pub fn open(dir: &Path, cfg: &RocksConfig) -> Result<RocksEngine> {
-        let (opts, base, cache) = build_options(cfg)?;
+        let (opts, base, cache, row_cache) = build_options(cfg)?;
         let db = DB::open(&opts, dir).map_err(err)?;
         let mut write_opts = WriteOptions::default();
         write_opts.set_sync(cfg.sync_writes);
@@ -225,6 +235,7 @@ impl RocksEngine {
             _base_opts: base,
             write_opts,
             cache,
+            _row_cache: row_cache,
             cfg: cfg.clone(),
             dir: dir.to_path_buf(),
         })
@@ -497,7 +508,17 @@ impl Engine for RocksEngine {
     }
 
     fn cache_report(&self) -> CacheReport {
-        let (detail, entries) = self.fresh_entry_stats();
+        let (mut detail, entries) = self.fresh_entry_stats();
+        if let Some(rc) = &self._row_cache {
+            let t = |x| self.opts.get_ticker_count(x);
+            detail.push_str(&format!(
+                "\nrow_cache capacity={} usage={} hit={} miss={}",
+                self.cfg.row_cache_bytes,
+                rc.get_usage(),
+                t(Ticker::RowCacheHit),
+                t(Ticker::RowCacheMiss)
+            ));
+        }
         CacheReport {
             kind: format!("rocksdb-{}", self.cfg.cache_kind.name()),
             capacity_bytes: self.cfg.block_cache_bytes as u64,
