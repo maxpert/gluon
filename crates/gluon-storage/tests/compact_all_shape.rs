@@ -45,6 +45,16 @@ use gluon_storage::{Db, Error, Options};
 
 const MODES: [Background; 3] = [Background::Inline, Background::Manual, Background::Threads];
 
+/// L1's target. Slice 040: a table v2 is at least four 4 KiB pages, so
+/// the 1 KiB `table_bytes` outputs are 16 KiB files; the targets
+/// grew 16 times (v1: 16 KiB), so that the fixtures spread over the same
+/// levels.
+const BASE: u64 = 256 << 10;
+/// L1's target for the multiplier-3 fixtures (L2 192 KiB, L3 576 KiB):
+/// small enough that the first compaction reaches L3, large enough that L3
+/// holds the merged data.
+const DEEP_BASE: u64 = 64 << 10;
+
 fn options(mode: Background, base: u64, mult: u64) -> Options {
     {
         let mut o = Options::default();
@@ -265,13 +275,7 @@ fn three_levels(st: &mut Store) {
 #[test]
 fn l0_l1_l2_end_in_l2() {
     for mode in MODES {
-        full_compaction(
-            mode,
-            options(mode, 16 << 10, 16),
-            &[0, 1, 2],
-            2,
-            three_levels,
-        );
+        full_compaction(mode, options(mode, BASE, 16), &[0, 1, 2], 2, three_levels);
     }
 }
 
@@ -287,12 +291,13 @@ fn four_levels(st: &mut Store) {
 
 #[test]
 fn l0_to_l3_end_in_l3() {
-    // Not `Threads`: L3's target (16 KiB) is below the data, so a worker
-    // would move tables on once `compact_all` returns.
+    // Not `Threads`, as before slice 040, when L3's target was below the
+    // data and a worker would move tables on once `compact_all` returned
+    // (now L3's target, 576 KiB, holds it).
     for mode in [Background::Inline, Background::Manual] {
         full_compaction(
             mode,
-            options(mode, 16 << 10, 3),
+            options(mode, DEEP_BASE, 3),
             &[0, 1, 2, 3],
             3,
             four_levels,
@@ -369,7 +374,7 @@ fn assert_no_op(st: &Store, what: &str) {
 #[test]
 fn empty_store_is_a_no_op() {
     for mode in MODES {
-        let st = Store::new(options(mode, 16 << 10, 16), 1, &format!("{mode:?}, empty"));
+        let st = Store::new(options(mode, BASE, 16), 1, &format!("{mode:?}, empty"));
         assert_no_op(&st, "compact_all of an empty store");
         assert!(
             st.shape().tables.iter().all(|n| *n == 0),
@@ -421,7 +426,7 @@ fn store_already_in_l2_is_a_no_op() {
 fn a_second_compact_all_is_a_no_op() {
     for mode in [Background::Inline, Background::Manual] {
         let ctx = format!("{mode:?}, twice");
-        let mut st = Store::new(options(mode, 16 << 10, 3), 4, &ctx);
+        let mut st = Store::new(options(mode, DEEP_BASE, 3), 4, &ctx);
         four_levels(&mut st);
         st.compact_all();
         assert_levels(&st.shape(), &[3], &ctx);
@@ -433,7 +438,7 @@ fn a_second_compact_all_is_a_no_op() {
 fn every_key_deleted_leaves_no_table() {
     for mode in MODES {
         let ctx = format!("{mode:?}, all deleted");
-        let mut st = Store::new(options(mode, 16 << 10, 16), 5, &ctx);
+        let mut st = Store::new(options(mode, BASE, 16), 5, &ctx);
         st.round(0, 1, 0);
         st.flush();
         st.compact();
@@ -464,7 +469,7 @@ fn every_key_deleted_leaves_no_table() {
 fn a_live_snapshot_keeps_what_it_reads_in_the_bottom_level() {
     for mode in MODES {
         let ctx = format!("{mode:?}, snapshot");
-        let mut st = Store::new(options(mode, 16 << 10, 16), 6, &ctx);
+        let mut st = Store::new(options(mode, BASE, 16), 6, &ctx);
         st.round(0, 1, 0);
         st.flush();
         st.compact();
@@ -531,7 +536,7 @@ fn failed_step(mode: Background, edit: u64, point: Point) {
     let mut st = Store::over(
         sim,
         Some(Arc::clone(&hook)),
-        options(mode, 16 << 10, 16),
+        options(mode, BASE, 16),
         7,
         &ctx,
     );
@@ -618,7 +623,7 @@ fn compact_all_keeps_edge_keys() {
     // fixtures above hold them. This checks them by name.
     let mode = Background::Inline;
     let ctx = "edge keys";
-    let mut st = Store::new(options(mode, 16 << 10, 16), 8, ctx);
+    let mut st = Store::new(options(mode, BASE, 16), 8, ctx);
     three_levels(&mut st);
     st.compact_all();
     for k in [

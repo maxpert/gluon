@@ -10,10 +10,12 @@
 //! have merged everything into a level over its target, the next step
 //! moves it one level down.
 //!
-//! Each case runs with small level targets (L1 16 KiB, multiplier 4: L2
-//! 64 KiB, L3 256 KiB) on a store of about 90 to 220 KiB of tables before
-//! the merge, so that moving the data into the deepest non-empty level
-//! would overflow it:
+//! Each case runs with small level targets (L1 32 KiB, multiplier 4: L2
+//! 128 KiB, L3 512 KiB) on a store whose merged data is 128 to 512 KiB of
+//! tables (slice 040: a table v2 is at least four 4 KiB pages, so the
+//! 1 KiB `table_bytes` outputs are 16 KiB files, and the targets doubled
+//! from v1's 16 KiB base), so that moving the data into the deepest
+//! non-empty level would overflow it:
 //!
 //! - only L0 holds tables (the old rule said L1): the 10M case;
 //! - L0 and L1 hold tables, with L1 already over its target;
@@ -43,7 +45,7 @@ use gluon_storage::{Db, Options};
 /// The deepest level (`compaction::MAX_LEVELS - 1`).
 const LAST_LEVEL: usize = 31;
 
-const BASE: u64 = 16 << 10;
+const BASE: u64 = 32 << 10;
 const MULT: u64 = 4;
 
 const MODES: [Background; 3] = [Background::Inline, Background::Manual, Background::Threads];
@@ -256,8 +258,8 @@ fn compact_all_into(st: &mut Store, want: usize) {
 }
 
 /// Three L0 tables, the first a full round: no level below L0 holds a
-/// table, so the deepest non-empty level rule picks L1 (16 KiB), but the
-/// data needs L3 (64 to 256 KiB).
+/// table, so the deepest non-empty level rule picks L1 (32 KiB), but the
+/// data needs L3 (128 to 512 KiB).
 #[test]
 fn only_l0_over_l1_ends_where_it_fits() {
     for mode in MODES {

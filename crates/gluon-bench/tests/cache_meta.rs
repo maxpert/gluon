@@ -2,10 +2,12 @@
 //! (`io_align_offset`, `io_align_memory`) and the Gluon cache's entry
 //! count (`cache.data_block_entries`, from `Db::cache_entries`).
 //!
-//! With 100-byte values and 4 KiB blocks, every cached block holds at most
-//! 4,096 payload bytes, so a right-sized entry (slice 021) costs at most
-//! the framed block plus `ENTRY_OVERHEAD`, on the buffered `StdFs` and on
-//! the uncached one alike: `usage / entries` checks that end to end.
+//! Slice 040: the cache holds table v2 pages, so an entry costs one 4 KiB
+//! page plus `ENTRY_OVERHEAD` plus at most [`HANDLE_SLACK`] bytes for the
+//! page's shared handle (the bound `tests/g3c_cache.rs` checks in
+//! `gluon-storage`), on the buffered `StdFs` and on the uncached one alike:
+//! `usage / entries` checks that end to end. (v1: at most a framed 4 KiB
+//! block plus `ENTRY_OVERHEAD`.)
 
 use std::env;
 use std::fs;
@@ -14,6 +16,12 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gluon_storage::cache::ENTRY_OVERHEAD;
+use gluon_storage::table2::PAGE_SIZE;
+
+/// Bytes an entry may charge past one page and `ENTRY_OVERHEAD`: the
+/// page's handle (an `Arc`'s two counts and the derived layout), as in
+/// `gluon-storage`'s `tests/g3c_cache.rs`.
+const HANDLE_SLACK: u64 = 128;
 use serde_json::Value;
 
 #[derive(Debug)]
@@ -133,8 +141,9 @@ fn meta_records_alignment_and_cache_entries() {
             "usage below the per-entry overhead: {ctx}"
         );
         assert!(
-            usage <= entries * (4096 + 16 + ENTRY_OVERHEAD),
-            "{} B per entry is more than a framed 4 KiB block plus ENTRY_OVERHEAD: {ctx}",
+            usage <= entries * (PAGE_SIZE as u64 + ENTRY_OVERHEAD + HANDLE_SLACK),
+            "{} B per entry is more than a 4 KiB page plus ENTRY_OVERHEAD and \
+             HANDLE_SLACK: {ctx}",
             usage / entries
         );
         assert!(

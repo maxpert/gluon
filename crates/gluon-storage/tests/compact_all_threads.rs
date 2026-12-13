@@ -56,7 +56,9 @@ fn build_options(mode: Background) -> Options {
         o.table_bytes = 1024;
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
-        o.level_base_bytes = 16 << 10;
+        // Slice 040: 16 times v1's 16 KiB, as the 1 KiB `table_bytes`
+        // outputs are 16 KiB tables v2 (four pages at least).
+        o.level_base_bytes = 256 << 10;
         o.level_multiplier = 16;
         o.block_cache_bytes = 0;
         o.background = mode;
