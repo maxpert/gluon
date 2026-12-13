@@ -145,7 +145,7 @@ use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState
 use crate::memtable::{self, Memtable};
 use crate::table::{self, table_path};
 use crate::table_cache::{self, LoadedTable, TableCache};
-use crate::table2::{Table2Options, ValueKind};
+use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
 use crate::wal::{self, WalWriter};
 
 mod open_fs;
@@ -1095,40 +1095,156 @@ enum Mask {
     None,
     /// The bytes that bind a table v2 to one object (slice 040), which
     /// differ between two builds of the same entries under another file
-    /// number or nonce: in every 4 KiB page the trailer's `object_id`
-    /// ([`PAGE_OBJECT_ID`]) and checksum ([`PAGE_CHECKSUM`], seeded by the
-    /// object), and in the footer (the last page) `object_id` and `nonce`
-    /// ([`FOOTER_IDENTITY`]); design 03 §1.2 and §1.5. A file that is not
-    /// whole pages is compared whole.
+    /// number or nonce: in every page that carries a trailer the trailer's
+    /// `object_id` ([`PAGE_OBJECT_ID`]) and checksum ([`PAGE_CHECKSUM`],
+    /// seeded by the object), and in the footer `object_id` and `nonce`
+    /// ([`FOOTER_IDENTITY`]); design 03 §1.2 and §1.5. See [`TableMask`]
+    /// for which pages those are. A file that is not whole pages is
+    /// compared whole.
     Table,
 }
 
 /// A table v2 page's trailer `object_id` (`table2.rs`).
 const PAGE_OBJECT_ID: std::ops::Range<usize> = 0xFE8..0xFF0;
+/// A table v2 page's trailer `page_no` (`table2.rs`).
+const PAGE_NO: usize = 0xFF0;
+/// A table v2 page's trailer `page_type` (`table2.rs`).
+const PAGE_TYPE: usize = 0xFF4;
 /// A table v2 page's trailer checksum (`table2.rs`).
 const PAGE_CHECKSUM: std::ops::Range<usize> = 0xFF8..0x1000;
 /// A table v2 footer's `object_id` and `nonce` (`table2.rs`).
 const FOOTER_IDENTITY: std::ops::Range<usize> = 0x10..0x20;
+/// A table v2 footer's `store_uuid` and `origin_shard` (`table2.rs`).
+const FOOTER_UUID: usize = 0x20;
+const FOOTER_SHARD: usize = 0x30;
 /// A table v2 page.
 const TABLE_PAGE: u64 = crate::table2::PAGE_SIZE as u64;
+/// The `page_type`s of the pages that carry a trailer: key pages, index
+/// pages, filter pages, large directory pages and the footer. Run pages
+/// and large segment pages are value bytes, with no trailer.
+const SEALED_TYPES: [u8; 5] = [
+    crate::page::PAGE_TYPE_DATA,
+    crate::page::index::PAGE_TYPE_INDEX,
+    crate::table2::PAGE_TYPE_FILTER,
+    crate::page::PAGE_TYPE_LARGE_DIR,
+    crate::table2::PAGE_TYPE_FOOTER,
+];
 
-/// Zeroes [`Mask::Table`]'s bytes in `buf`, the bytes at `off` (a page
-/// boundary) of a file of `len` bytes (whole pages).
-fn mask_table(buf: &mut [u8], off: u64, len: u64) {
-    let mut at = off;
-    for page in buf.chunks_mut(TABLE_PAGE as usize) {
-        if let Some(b) = page.get_mut(PAGE_OBJECT_ID) {
-            b.fill(0);
-        }
-        if let Some(b) = page.get_mut(PAGE_CHECKSUM) {
-            b.fill(0);
-        }
-        if at + TABLE_PAGE == len
-            && let Some(b) = page.get_mut(FOOTER_IDENTITY)
+fn le64_at(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(*b.get(at..at + 8)?.first_chunk::<8>()?))
+}
+
+fn le32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*b.get(at..at + 4)?.first_chunk::<4>()?))
+}
+
+/// What [`Mask::Table`] leaves out of two files of `len` bytes (whole
+/// pages), decided page by page (slice 040 review, L2):
+///
+/// - the footer's `object_id` and `nonce`, only when the last page is a
+///   footer (`GLUONTB2` and `page_type` 6, both compared bytes);
+/// - a page's trailer `object_id` and checksum, only when the page carries
+///   a trailer: its `page_type` (a compared byte) is one of
+///   [`SEALED_TYPES`], and in at least one of the two files its trailer
+///   verifies (`object_id`, `page_no`, the checksum under the object's
+///   seed) under the identity that file's footer names. A run page or a
+///   large segment page holds value bytes where a trailer would be; they
+///   verify only by a 64-bit checksum collision under a seed drawn after
+///   the values were written, so their bytes there are compared, and two
+///   tables that differ there are different.
+///
+/// One verifying copy is enough so that two copies of one table whose
+/// identity bytes differ (one of them damaged there) still compare the
+/// same; the page's other bytes are compared either way.
+struct TableMask {
+    /// Each file's footer identity and seed, when its last page is a
+    /// footer.
+    a: Option<(ObjectIdentity, u64)>,
+    b: Option<(ObjectIdentity, u64)>,
+    /// The last page's offset.
+    footer_at: u64,
+    /// `a`'s last page is a footer.
+    footer: bool,
+}
+
+impl TableMask {
+    /// The identity a last page names, when it is a footer (not verified).
+    fn identity(page: &[u8]) -> Option<(ObjectIdentity, u64)> {
+        if page.get(..8)? != crate::table2::FOOTER_MAGIC.as_slice()
+            || *page.get(PAGE_TYPE)? != crate::table2::PAGE_TYPE_FOOTER
         {
-            b.fill(0);
+            return None;
         }
-        at += TABLE_PAGE;
+        let id = ObjectIdentity {
+            store_uuid: *page
+                .get(FOOTER_UUID..FOOTER_UUID + 16)?
+                .first_chunk::<16>()?,
+            origin_shard: le32_at(page, FOOTER_SHARD)?,
+            object_id: le64_at(page, FOOTER_IDENTITY.start)?,
+            nonce: le64_at(page, FOOTER_IDENTITY.start + 8)?,
+        };
+        Some((id, id.seed()))
+    }
+
+    fn new(last_a: &[u8], last_b: &[u8], len: u64) -> TableMask {
+        let a = TableMask::identity(last_a);
+        TableMask {
+            footer: a.is_some(),
+            a,
+            b: TableMask::identity(last_b),
+            footer_at: len - TABLE_PAGE,
+        }
+    }
+
+    /// Whether `page`, page `no` of a file whose footer names `id`, carries
+    /// a trailer that verifies.
+    fn sealed(page: &[u8], no: u64, id: Option<&(ObjectIdentity, u64)>) -> bool {
+        let Some((id, seed)) = id else {
+            return false;
+        };
+        let (Some(body), Some(sum), Some(obj), Some(page_no)) = (
+            page.first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>(),
+            le64_at(page, PAGE_CHECKSUM.start),
+            le64_at(page, PAGE_OBJECT_ID.start),
+            le32_at(page, PAGE_NO),
+        ) else {
+            return false;
+        };
+        obj == id.object_id
+            && u64::from(page_no) == no
+            && gluon_simd::kernels().xxh3_4088(body, *seed) == sum
+    }
+
+    /// Zeroes the left-out bytes of `x` and `y`, the bytes at `off` (a page
+    /// boundary) of the two files.
+    fn apply(&self, x: &mut [u8], y: &mut [u8], off: u64) {
+        let page = TABLE_PAGE as usize;
+        let mut at = off;
+        for (px, py) in x.chunks_mut(page).zip(y.chunks_mut(page)) {
+            let no = at / TABLE_PAGE;
+            let typed = px.get(PAGE_TYPE).is_some_and(|t| SEALED_TYPES.contains(t));
+            if typed
+                && (TableMask::sealed(px, no, self.a.as_ref())
+                    || TableMask::sealed(py, no, self.b.as_ref()))
+            {
+                for p in [&mut *px, &mut *py] {
+                    if let Some(b) = p.get_mut(PAGE_OBJECT_ID) {
+                        b.fill(0);
+                    }
+                    if let Some(b) = p.get_mut(PAGE_CHECKSUM) {
+                        b.fill(0);
+                    }
+                }
+            }
+            if self.footer && at == self.footer_at {
+                for p in [&mut *px, &mut *py] {
+                    if let Some(b) = p.get_mut(FOOTER_IDENTITY) {
+                        b.fill(0);
+                    }
+                }
+            }
+            at += TABLE_PAGE;
+        }
     }
 }
 
@@ -1165,6 +1281,18 @@ fn same_bytes(
     let _charge = budget::Charge::new(ledger, budget::Kind::Background, 2 * chunk as u64);
     let mut x = vec![0u8; chunk];
     let mut y = vec![0u8; chunk];
+    // Mask::Table: first the last pages, for each file's footer identity.
+    let table = if pages {
+        let page = TABLE_PAGE as usize;
+        let at = len - TABLE_PAGE;
+        a.read_exact_at(at, &mut x[..page])?;
+        if b.read_exact_at(at, &mut y[..page]).is_err() {
+            return Ok(false);
+        }
+        Some(TableMask::new(&x[..page], &y[..page], len))
+    } else {
+        None
+    };
     let mut off = 0u64;
     while off < len {
         let n = usize::try_from((len - off).min(LOST_CHUNK as u64))
@@ -1173,9 +1301,8 @@ fn same_bytes(
         if b.read_exact_at(off, &mut y[..n]).is_err() {
             return Ok(false);
         }
-        if pages {
-            mask_table(&mut x[..n], off, len);
-            mask_table(&mut y[..n], off, len);
+        if let Some(t) = &table {
+            t.apply(&mut x[..n], &mut y[..n], off);
         }
         if x[..n] != y[..n] {
             return Ok(false);
@@ -1664,7 +1791,10 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
         &out.identity,
         out.table_opts,
         out.tables.ledger(),
-    )?;
+    )?
+    // The filter's hashes come from the memtable at the end (slice 028;
+    // slice 040 review, change 2), not from a list kept while writing.
+    .without_hashes();
     // Internal order: user keys ascending, each key's versions newest
     // first, as the rule needs.
     let mut rule = DropRule::new(oldest, false);
@@ -1681,7 +1811,10 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
         }
         prev = Some(key);
     }
-    let meta = b.finish()?;
+    // Every user key of `imm` keeps a version (the rule keeps the newest
+    // at or below `oldest`, and every newer one), so these are the
+    // table's keys; the builder checks their count.
+    let meta = b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?;
     out.fs.sync_dir(out.dir)?;
     out.tables.register(meta, true)
 }
@@ -5377,6 +5510,95 @@ mod tests {
         let fd = open(13);
         assert!(!same_bytes(&*fa, &*fd, a.size, Mask::Table, &ledger).unwrap());
         assert_eq!(ledger.live().1, 0, "the compare buffers are released");
+    }
+
+    /// Slice 040 review (L2): run pages and large segment pages carry no
+    /// trailer; their bytes at `0xFE8..0x1000` are value bytes. A byte
+    /// flipped there is a difference (masking it could delete distinct
+    /// unreferenced data), while the same table under another identity
+    /// still compares the same.
+    #[test]
+    fn lost_compare_does_not_mask_value_pages_trailer_bytes() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = Path::new("/m");
+        fs.create_dir_all(dir).unwrap();
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let id = manifest::Identity {
+            store_uuid: [7; 16],
+            origin_shard: 1,
+            writer_epoch: 0,
+        };
+        // Pseudo-random value bytes, so no page is all one byte.
+        let bytes = |seed: u32, n: usize| -> Vec<u8> {
+            let mut x = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        };
+        let write = |n: u64| {
+            let mut b =
+                Output::create(&fs, dir, n, &id, Table2Options::default(), &ledger).unwrap();
+            for i in 0..200u32 {
+                let k = format!("key{i:06}").into_bytes();
+                // Run values, and one large value.
+                let len = if i == 100 { 70_000 } else { 5_000 };
+                b.add(&k, u64::from(i) + 1, Kind::Value, &bytes(i, len), true)
+                    .unwrap();
+            }
+            b.finish().unwrap()
+        };
+        let (a, b) = (write(10), write(11));
+        assert_eq!(a.size, b.size, "fixture: same layout");
+        let raw = fs.read_all(&table_path(dir, 11)).unwrap();
+        let page = TABLE_PAGE as usize;
+        let footer = &raw[raw.len() - page..];
+        let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let le16 = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap());
+        // A run page: the page after the first key page with a run
+        // (`run_pages` at 0x16 of a key page).
+        let (group_pages, large_first, large_pages) =
+            (le32(footer, 0x38), le32(footer, 0x3C), le32(footer, 0x40));
+        let mut kp = 0usize;
+        let run_page = loop {
+            assert!((kp as u32) < group_pages, "fixture: a key page with a run");
+            let run = usize::from(le16(&raw[kp * page..], 0x16));
+            if run > 0 {
+                break kp + 1;
+            }
+            kp += 1;
+        };
+        // A large segment page: the large region's last (its directory
+        // pages come first).
+        assert!(large_pages >= 2, "fixture: a large value");
+        let segment_page = (large_first + large_pages - 1) as usize;
+        let open = |n| fs.open(&table_path(dir, n)).unwrap();
+        let fa = open(10);
+        assert!(
+            same_bytes(&*fa, &*open(11), a.size, Mask::Table, &ledger).unwrap(),
+            "the same table under another identity"
+        );
+        let mut wrong = Vec::new();
+        for (what, p) in [("run page", run_page), ("large segment page", segment_page)] {
+            for off in 0xFE8..0x1000 {
+                let mut flipped = raw.clone();
+                flipped[p * page + off] ^= 0x5A;
+                let n = 13 + (p * page + off) as u64;
+                let mut w = fs.create(&table_path(dir, n)).unwrap();
+                w.append(&flipped).unwrap();
+                w.sync().unwrap();
+                drop(w);
+                if same_bytes(&*fa, &*open(n), a.size, Mask::Table, &ledger).unwrap() {
+                    wrong.push(format!("{what} {p}, byte {off:#x}: compared the same"));
+                }
+                fs.remove(&table_path(dir, n)).unwrap();
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The entries of every table, in order, as (key, seq, kind).

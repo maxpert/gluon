@@ -576,10 +576,16 @@ impl Table2Cache for BatchCache<'_> {
 mod tests {
     use super::*;
 
-    /// Slice 040: a cached page charges one page plus its handle, within
-    /// the 128 bytes the engine tests allow past 4,096.
+    /// Slice 040: a cached page charges exactly its one allocation (the
+    /// `Arc`'s two counts and the `CachedPage`), which is one page plus its
+    /// handle, within the 128 bytes the engine tests allow past 4,096
+    /// (review L4: the exact sum, not only the bounds).
     #[test]
     fn a_page_charges_one_page_and_its_handle() {
+        assert_eq!(
+            PAGE_CHARGE,
+            (size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64
+        );
         const { assert!(PAGE_CHARGE >= 4096) };
         const { assert!(PAGE_CHARGE <= 4096 + 128) };
     }

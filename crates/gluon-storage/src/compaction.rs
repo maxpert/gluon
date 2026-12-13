@@ -65,7 +65,7 @@ use crate::manifest::{Identity, TableMeta};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
 use crate::table2::{
-    BuildCharge, FileSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Options,
+    BuildCharge, FileSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Meta, Table2Options,
 };
 
 /// Levels L0 to L(MAX_LEVELS - 1). Level numbers are a `u8` in the
@@ -332,20 +332,43 @@ impl Output {
     /// Returns the table's manifest record: its size in whole pages, its
     /// key range, seqs and entries from the footer, its nonce and origin.
     pub(crate) fn finish(self) -> Result<TableMeta> {
-        let (sink, meta) = self.builder.finish()?;
+        let Output { builder, id, .. } = self;
+        Output::record(id, builder.finish()?)
+    }
+
+    /// The builder keeps no key hash (slice 040 review, change 2): the
+    /// output is finished by [`Output::finish_with_key_hashes`] (a flush,
+    /// from its memtable). Before the first `add`.
+    pub(crate) fn without_hashes(mut self) -> Output {
+        self.builder = self.builder.without_hashes();
+        self
+    }
+
+    /// As [`Output::finish`], building the filter from the distinct keys'
+    /// `key_hash`es `key_hashes` gives (`Memtable::for_each_key_hash`).
+    pub(crate) fn finish_with_key_hashes(
+        self,
+        key_hashes: impl FnOnce(&mut dyn FnMut(u64)),
+    ) -> Result<TableMeta> {
+        let Output { builder, id, .. } = self;
+        Output::record(id, builder.finish_with_key_hashes(key_hashes)?)
+    }
+
+    /// The manifest record of the finished table.
+    fn record(id: ObjectIdentity, (sink, meta): (FileSink, Table2Meta)) -> Result<TableMeta> {
         drop(sink);
         let f = meta.footer;
         Ok(TableMeta {
-            number: self.id.object_id,
+            number: id.object_id,
             size: u64::from(meta.pages) * PAGE_SIZE as u64,
             smallest: f.smallest,
             largest: f.largest,
             min_seq: f.min_seq,
             max_seq: f.max_seq,
             entries: f.entries,
-            nonce: self.id.nonce,
-            store_uuid: self.id.store_uuid,
-            origin_shard: self.id.origin_shard,
+            nonce: id.nonce,
+            store_uuid: id.store_uuid,
+            origin_shard: id.origin_shard,
         })
     }
 }

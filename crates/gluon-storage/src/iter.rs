@@ -29,7 +29,7 @@
 //!   heads instead. Both pick the least head under the same total order,
 //!   so they agree exactly.
 
-use std::cell::OnceCell;
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
@@ -39,12 +39,12 @@ use gluon_simd::Kernels;
 use crate::block::Entry;
 use crate::cache::{CacheRef, Pages};
 use crate::db::TableHandle;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{EntryRef, PageCache, Table2Iter};
+use crate::table2::{EntryRef, PageCache, Table2, Table2Iter};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -250,22 +250,35 @@ impl Current {
     }
 }
 
+/// A loaded table as its iterator's owner (slice 040 review, M1): the
+/// iterator holds the table, and so its metadata charge, for its own life
+/// and no longer, so a source that moves on from a table lets it go.
+pub(crate) struct Held(Arc<LoadedTable>);
+
+impl Borrow<Table2> for Held {
+    #[inline]
+    fn borrow(&self) -> &Table2 {
+        self.0.table()
+    }
+}
+
 /// A table v2 iterator (slice 040): through the block cache, which it
 /// fills (a user scan: hits verify nothing, a miss reads ahead, verifies
 /// and inserts), or straight from the file (compaction, which must not
 /// fill the cache; a store with no cache), reading ahead and verifying
-/// every group it reaches.
+/// every group it reaches. It owns its table ([`Held`]) and its view of
+/// the cache.
 pub(crate) enum TableIt<'a> {
-    Cached(Table2Iter<'a, CacheRef<'a>>),
-    Direct(Table2Iter<'a, PageCache>),
+    Cached(Table2Iter<'a, CacheRef<'a>, Held, CacheRef<'a>>),
+    Direct(Table2Iter<'a, PageCache, Held, PageCache>),
 }
 
 impl<'a> TableIt<'a> {
-    /// An iterator over `t`, through `cache` if given.
-    fn new(t: &'a LoadedTable, cache: Option<&'a mut CacheRef<'a>>) -> TableIt<'a> {
-        match cache {
-            Some(c) => TableIt::Cached(t.table().iter_cached(c)),
-            None => TableIt::Direct(t.table().iter()),
+    /// An iterator over `t`, through `pages` if given.
+    fn new(t: Arc<LoadedTable>, pages: Option<&'a Pages>) -> TableIt<'a> {
+        match pages {
+            Some(p) => TableIt::Cached(Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))))),
+            None => TableIt::Direct(Table2::owning_iter(Held(t), None)),
         }
     }
 
@@ -321,18 +334,16 @@ pub(crate) struct TableSource<'a> {
 
 /// The tables of one level (L1+), sorted and non-overlapping, read one
 /// after the other. Each table is loaded through the table cache when the
-/// level reaches it (slice 029), into a cell of its [`ReadSet`] that keeps
-/// it for the read; its entries go through one [`Current`], whose buffers
-/// carry over from table to table.
+/// level reaches it (slice 029) and held by its iterator only while the
+/// level reads it (slice 040 review, M1): moving on drops the table it
+/// passed, so a merge holds one table per level, not every table it
+/// passed. Its entries go through one [`Current`], whose buffers carry
+/// over from table to table.
 pub(crate) struct LevelIter<'a> {
     tables: &'a [Arc<TableHandle>],
-    /// One cell per table: the table once loaded.
-    loaded: &'a [OnceCell<Arc<LoadedTable>>],
-    /// Through the block cache: one view per table from `base` on, each
-    /// lent to that table's iterator; empty when reading files directly.
-    caches: &'a mut [CacheRef<'a>],
-    base: usize,
-    cached: bool,
+    /// The block cache the tables read through, or `None` to read their
+    /// files directly.
+    pages: Option<&'a Pages>,
     /// Next table to open when the current one is exhausted.
     next: usize,
     it: Option<TableIt<'a>>,
@@ -344,34 +355,15 @@ pub(crate) struct LevelIter<'a> {
 impl<'a> LevelIter<'a> {
     /// Points the iterator at table `i`, before its first entry, loading
     /// the table through the table cache if it is not (slice 029). Returns
-    /// whether there is a table `i`. Tables are opened in ascending order.
+    /// whether there is a table `i`. The table read before is let go
+    /// first, so the level never holds two.
     fn open(&mut self, i: usize) -> Result<bool> {
-        let (tables, loaded) = (self.tables, self.loaded);
-        let (Some(h), Some(cell)) = (tables.get(i), loaded.get(i)) else {
-            self.it = None;
+        self.it = None;
+        self.live = false;
+        let Some(h) = self.tables.get(i) else {
             return Ok(false);
         };
-        if cell.get().is_none() {
-            // Set once: the level opens each table at most once.
-            let _ = cell.set(h.table()?);
-        }
-        let t = cell
-            .get()
-            .ok_or_else(|| Error::corruption("level iterator: table not loaded"))?;
-        let cache = if self.cached {
-            let caches = std::mem::take(&mut self.caches);
-            let (c, rest) = i
-                .checked_sub(self.base)
-                .and_then(|k| caches.get_mut(k..))
-                .and_then(<[CacheRef<'a>]>::split_first_mut)
-                .ok_or_else(|| Error::corruption("level iterator: tables out of order"))?;
-            self.caches = rest;
-            self.base = i + 1;
-            Some(c)
-        } else {
-            None
-        };
-        self.it = Some(TableIt::new(t, cache));
+        self.it = Some(TableIt::new(h.table()?, self.pages));
         self.next = i + 1;
         self.live = true;
         Ok(true)
@@ -433,31 +425,22 @@ impl<'a> LevelIter<'a> {
     }
 }
 
-/// What one merge reads (slice 040): its tables, each held while the merge
-/// runs, and the block-cache views their iterators read through. A merge
-/// borrows its sources from here ([`ReadSet::sources`]), so it lives on the
-/// stack of the call that merges.
+/// What one merge reads (slice 040): its L0 tables, loaded when added,
+/// and its levels, whose tables load as the merge reaches them.
 ///
 /// - **L0 tables** ([`ReadSet::table`]) are loaded when added: each is its
-///   own source (L0 tables overlap).
-/// - **A level** ([`ReadSet::level`]) gets one cell per table, filled when
-///   the level's source reaches the table, so a short scan loads only the
-///   tables it reads.
-/// - **Through the cache** (a user scan with a block cache): one view per
-///   table, lent to its iterator; `Table2Iter` holds its cache for its own
-///   life. Without (compaction; no cache) the iterators read their files.
+///   own source (L0 tables overlap), which owns it.
+/// - **A level** ([`ReadSet::level`]) is one source that loads each table
+///   when it reaches it and lets it go when it moves on (review M1), so a
+///   short scan loads only the tables it reads and a long one holds one
+///   table of the level at a time.
+/// - **Through the cache** (a user scan with a block cache): each table's
+///   iterator reads through its own view of it. Without (compaction; no
+///   cache) the iterators read their files.
 pub(crate) struct ReadSet<'a> {
     pages: Option<&'a Pages>,
     tables: Vec<Arc<LoadedTable>>,
-    table_caches: Vec<CacheRef<'a>>,
-    levels: Vec<LevelSet<'a>>,
-}
-
-/// One level of a [`ReadSet`].
-struct LevelSet<'a> {
-    tables: &'a [Arc<TableHandle>],
-    loaded: Vec<OnceCell<Arc<LoadedTable>>>,
-    caches: Vec<CacheRef<'a>>,
+    levels: Vec<&'a [Arc<TableHandle>]>,
 }
 
 impl<'a> ReadSet<'a> {
@@ -467,7 +450,6 @@ impl<'a> ReadSet<'a> {
         ReadSet {
             pages,
             tables: Vec::new(),
-            table_caches: Vec::new(),
             levels: Vec::new(),
         }
     }
@@ -475,59 +457,38 @@ impl<'a> ReadSet<'a> {
     /// Adds one table as its own source, loading it now.
     pub(crate) fn table(&mut self, h: &Arc<TableHandle>) -> Result<()> {
         self.tables.push(h.table()?);
-        if self.pages.is_some() {
-            self.table_caches.push(CacheRef::new(self.pages));
-        }
         Ok(())
     }
 
     /// Adds a level (sorted, non-overlapping tables) as one source.
     pub(crate) fn level(&mut self, tables: &'a [Arc<TableHandle>]) {
-        let caches = if self.pages.is_some() {
-            vec![CacheRef::new(self.pages); tables.len()]
-        } else {
-            Vec::new()
-        };
-        self.levels.push(LevelSet {
-            tables,
-            loaded: (0..tables.len()).map(|_| OnceCell::new()).collect(),
-            caches,
-        });
+        self.levels.push(tables);
     }
 
     /// The sources, newest first: `mems`, then the tables in the order
-    /// added, then the levels in the order added.
+    /// added, then the levels in the order added. The sources own the
+    /// tables from here; the set keeps none.
     pub(crate) fn sources<'m>(
-        &'a mut self,
+        &mut self,
         mems: impl IntoIterator<Item = &'m Arc<Memtable>>,
     ) -> Vec<Source<'a>> {
-        let ReadSet {
-            pages,
-            tables,
-            table_caches,
-            levels,
-        } = self;
-        let cached = pages.is_some();
-        let tables: &'a Vec<Arc<LoadedTable>> = tables;
+        let pages = self.pages;
+        let tables = std::mem::take(&mut self.tables);
+        let levels = std::mem::take(&mut self.levels);
         let mems = mems.into_iter();
         let mut out: Vec<Source<'a>> =
             Vec::with_capacity(mems.size_hint().0 + tables.len() + levels.len());
         out.extend(mems.map(Source::mem));
-        let mut caches = table_caches.iter_mut();
         for t in tables {
-            let cache = if cached { caches.next() } else { None };
             out.push(Source::Table(TableSource {
-                it: TableIt::new(t, cache),
+                it: TableIt::new(t, pages),
                 cur: Current::new(),
             }));
         }
-        for l in levels.iter_mut() {
+        for tables in levels {
             out.push(Source::Level(LevelIter {
-                tables: l.tables,
-                loaded: &l.loaded,
-                caches: &mut l.caches,
-                base: 0,
-                cached,
+                tables,
+                pages,
                 next: 0,
                 it: None,
                 cur: Current::new(),

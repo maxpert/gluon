@@ -1011,13 +1011,24 @@ impl LoadedTable {
                 meta.number, meta.size
             ))
         })?;
-        let table = Table2::open(&fs, &path, pages, identity(meta))?;
+        // Slice 040 review (L3): what the footer implies is charged, making
+        // room in the share first, before the second read allocates the
+        // filter and index; once open, the charge is set to the exact
+        // bytes. A failed open drops the charge.
+        let mut charge = MetaCharge::in_cache(cache);
+        let table = Table2::open_charged(&fs, &path, pages, identity(meta), &mut |f| {
+            charge.set(
+                Table2::implied_bytes(f, pages)
+                    + (f.smallest.capacity() + f.largest.capacity()) as u64
+                    + TABLE_OVERHEAD as u64,
+            );
+            Ok(())
+        })?;
         let mut t = LoadedTable {
             table,
             used: AtomicBool::new(false),
             charge: None,
         };
-        let mut charge = MetaCharge::in_cache(cache);
         charge.set(t.metadata_bytes());
         t.charge = Some(charge);
         Ok(t)
