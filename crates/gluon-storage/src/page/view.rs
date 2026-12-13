@@ -80,10 +80,91 @@ fn lane_mask(lo: usize, hi: usize) -> u32 {
     ((1u32 << hi) - 1) & !((1u32 << lo) - 1)
 }
 
-/// A view's layout, kept apart from its bytes (slice 038: the table
-/// iterator keeps it beside the group it read).
+/// A view's layout, unpacked (the iterator's per-page copy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ViewMeta(Layout);
+pub(crate) struct FullMeta(Layout);
+
+/// A view's layout, kept apart from its bytes in 40 bytes (slice 038: a
+/// cached key page keeps it beside its bytes, so a hit derives nothing;
+/// the table iterator keeps it beside the group it read). Every offset and
+/// length of a page fits a `u16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ViewMeta {
+    seq_base: Seq,
+    page_no: u32,
+    run_len: u32,
+    flags: u16,
+    n: u16,
+    cp: u16,
+    seq_off: u16,
+    vend_off: u16,
+    rend_off: u16,
+    rhash_off: u16,
+    kheap_off: u16,
+    kheap_len: u16,
+    vheap_off: u16,
+    run_pages: u8,
+    seq_w: u8,
+    /// 0: unknown, 1: false, 2: true.
+    all_run: u8,
+}
+
+impl ViewMeta {
+    #[inline]
+    fn pack(l: &Layout) -> ViewMeta {
+        // Every field is bounded by the page (offsets < 4,096, n ≤ 256,
+        // run_pages ≤ 64, seq_w ≤ 8) on any view `check` or `trusted` made.
+        let w = |x: usize| x.min(usize::from(u16::MAX)) as u16;
+        ViewMeta {
+            seq_base: l.seq_base,
+            page_no: l.page_no,
+            run_len: l.run_len,
+            flags: l.flags,
+            n: w(l.n),
+            cp: w(l.cp),
+            seq_off: w(l.seq_off),
+            vend_off: w(l.vend_off),
+            rend_off: w(l.rend_off),
+            rhash_off: w(l.rhash_off),
+            kheap_off: w(l.kheap_off),
+            kheap_len: w(l.kheap_len),
+            vheap_off: w(l.vheap_off),
+            run_pages: l.run_pages.min(255) as u8,
+            seq_w: l.seq_w.min(8) as u8,
+            all_run: match l.all_run {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+        }
+    }
+
+    #[inline]
+    fn unpack(&self) -> Layout {
+        Layout {
+            page_no: self.page_no,
+            flags: self.flags,
+            n: usize::from(self.n),
+            cp: usize::from(self.cp),
+            seq_w: usize::from(self.seq_w),
+            seq_off: usize::from(self.seq_off),
+            vend_off: usize::from(self.vend_off),
+            rend_off: usize::from(self.rend_off),
+            rhash_off: usize::from(self.rhash_off),
+            kheap_off: usize::from(self.kheap_off),
+            kheap_len: usize::from(self.kheap_len),
+            vheap_off: usize::from(self.vheap_off),
+            run_pages: u32::from(self.run_pages),
+            run_len: self.run_len,
+            seq_base: self.seq_base,
+            all_run: match self.all_run {
+                0 => None,
+                1 => Some(false),
+                _ => Some(true),
+            },
+        }
+    }
+}
 
 /// The numbers of a verified key page that its readers use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +223,25 @@ pub(crate) enum Role<'c> {
 /// Every page-level rule of design 04 §1.8, as [`super::parse_key_page`]
 /// applies them; the layout of an accepted page.
 fn check(page: &PageBuf, page_no: u32, role: Role<'_>, k: &'static Kernels) -> Result<Layout> {
+    check_collect(page, page_no, role, k, None)
+}
+
+/// Where [`check`] appends each entry's full user key as it verifies it
+/// (slice 038: the reader builds the resident index level 0 from the
+/// verification pass, with no second decode): the keys end to end in
+/// `bytes`, each key's end offset pushed to `ends`.
+pub(crate) struct KeyCollect<'o> {
+    pub(crate) bytes: &'o mut Vec<u8>,
+    pub(crate) ends: &'o mut Vec<usize>,
+}
+
+fn check_collect(
+    page: &PageBuf,
+    page_no: u32,
+    role: Role<'_>,
+    k: &'static Kernels,
+    mut collect: Option<&mut KeyCollect<'_>>,
+) -> Result<Layout> {
     count_check();
     let b = page;
     let what = match role {
@@ -292,6 +392,15 @@ fn check(page: &PageBuf, page_no: u32, role: Role<'_>, k: &'static Kernels) -> R
     // bytes and suffix stitched after it, with K13's slack.
     let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
     key_buf[..cp].copy_from_slice(prefix);
+    // Collected keys: sized once for the page (each key is at most
+    // `cp + 4` bytes plus its suffix), stitched by K13, trimmed after.
+    let collect_base = collect.as_ref().map_or(0, |c| c.bytes.len());
+    let mut collect_at = collect_base;
+    if let Some(c) = collect.as_mut() {
+        c.bytes
+            .resize(collect_base + n * (cp + 4) + kheap_len + COPY_SLACK, 0);
+        c.ends.reserve(n);
+    }
     let mut kprev = cp;
     let mut vprev = 0usize;
     let mut rprev = 0u64;
@@ -337,6 +446,11 @@ fn check(page: &PageBuf, page_no: u32, role: Role<'_>, k: &'static Kernels) -> R
         k.copy_slack(&mut key_buf, cp + valid, suffix);
         if b[go + G_TAGS + li] != tag(key_hash(&key_buf[..key_len])) {
             return Err(ectx("tag does not match the key"));
+        }
+        if let Some(c) = collect.as_mut() {
+            k.copy_slack(c.bytes, collect_at, &key_buf[..key_len]);
+            collect_at += key_len;
+            c.ends.push(collect_at);
         }
         let rest0 = (valid > 0).then_some(hb[0]);
         if first_byte.is_none() {
@@ -492,6 +606,11 @@ fn check(page: &PageBuf, page_no: u32, role: Role<'_>, k: &'static Kernels) -> R
     }
     if rprev.div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
         return Err(at("run_pages is not ceil(rend[n-1] / 4096)"));
+    }
+    // On an error above, the collected bytes past the last good page are
+    // left as they are: the caller drops the whole collection.
+    if let Some(c) = collect {
+        c.bytes.truncate(collect_at);
     }
 
     Ok(Layout {
@@ -703,19 +822,80 @@ impl<'a> KeyPageView<'a> {
         Ok(KeyPageView { page, kernels, l })
     }
 
-    /// The layout this view reads by, to rebuild the view later over the
-    /// same bytes ([`KeyPageView::attach`]) without deriving it again.
-    pub(crate) fn detach(&self) -> ViewMeta {
-        ViewMeta(self.l)
+    /// As [`KeyPageView::parse_index`], appending each entry's full user
+    /// key to `collect` as the verification stitches it (slice 038: the
+    /// resident index level 0 is built from this pass).
+    pub(crate) fn parse_index_collect(
+        page: &'a PageBuf,
+        page_no: u32,
+        level: u8,
+        object_id: u64,
+        seed: u64,
+        kernels: &'static Kernels,
+        collect: &mut KeyCollect<'_>,
+    ) -> Result<Self> {
+        let role = Role::Index {
+            object_id,
+            seed,
+            level,
+        };
+        let l = check_collect(page, page_no, role, kernels, Some(collect))?;
+        Ok(KeyPageView { page, kernels, l })
     }
 
-    /// A view over `page` with the layout `meta` that a view of the same
-    /// bytes gave ([`KeyPageView::detach`]).
-    pub(crate) fn attach(page: &'a PageBuf, kernels: &'static Kernels, meta: ViewMeta) -> Self {
+    /// The page this view reads.
+    pub(crate) fn page_bytes(&self) -> &'a PageBuf {
+        self.page
+    }
+
+    /// The value heap's bytes: on index level 0, the `[run, front]` pairs
+    /// of every entry in order (each value is exactly 2 bytes).
+    pub(crate) fn vheap(&self) -> &'a [u8] {
+        let p: &'a PageBuf = self.page;
+        let end = if self.l.n == 0 {
+            self.l.vheap_off
+        } else {
+            self.l.vheap_off + self.vend(self.l.n - 1)
+        };
+        p.get(self.l.vheap_off..end).unwrap_or(&[])
+    }
+
+    /// The layout this view reads by, to rebuild the view later over the
+    /// same bytes ([`KeyPageView::attach`]) without deriving it again.
+    #[inline]
+    pub(crate) fn detach(&self) -> ViewMeta {
+        ViewMeta::pack(&self.l)
+    }
+
+    /// As [`KeyPageView::detach`], unpacked: the table iterator keeps it
+    /// per page and rebuilds its view on every entry.
+    #[inline]
+    pub(crate) fn detach_full(&self) -> FullMeta {
+        FullMeta(self.l)
+    }
+
+    /// As [`KeyPageView::attach`], from a [`FullMeta`]: a copy, no unpack.
+    #[inline]
+    pub(crate) fn attach_full(
+        page: &'a PageBuf,
+        kernels: &'static Kernels,
+        meta: &FullMeta,
+    ) -> Self {
         KeyPageView {
             page,
             kernels,
             l: meta.0,
+        }
+    }
+
+    /// A view over `page` with the layout `meta` that a view of the same
+    /// bytes gave ([`KeyPageView::detach`]): no header read, no derive.
+    #[inline]
+    pub(crate) fn attach(page: &'a PageBuf, kernels: &'static Kernels, meta: ViewMeta) -> Self {
+        KeyPageView {
+            page,
+            kernels,
+            l: meta.unpack(),
         }
     }
 
