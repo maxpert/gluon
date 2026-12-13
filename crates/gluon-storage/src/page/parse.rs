@@ -446,7 +446,10 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
 
 /// A large reference's own bounds (§1.5, §1.8 "Large reference"): `len` in
 /// `65,537..=67,108,864` and the extent inside `large_pages`.
-fn check_large_bounds(r: &LargeRef, large_pages: u64) -> std::result::Result<(), &'static str> {
+pub(super) fn check_large_bounds(
+    r: &LargeRef,
+    large_pages: u64,
+) -> std::result::Result<(), &'static str> {
     let len = r.len as usize;
     if len <= RUN_VALUE_MAX || len > LARGE_VALUE_MAX {
         return Err("large len outside 65,537..=67,108,864");

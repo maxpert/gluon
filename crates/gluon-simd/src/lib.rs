@@ -251,6 +251,8 @@ impl Kernels {
     /// K1: XXH3-64 of a page without its checksum field ([`page::xxh3_4088`]).
     #[inline]
     pub fn xxh3_4088(&self, data: &[u8; page::CHECKSUM_LEN], seed: u64) -> u64 {
+        let planted = page::hook_k1(self.level, data);
+        let data = planted.as_ref().unwrap_or(data);
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.xxh3_4088)(data, seed) }
     }
@@ -258,6 +260,8 @@ impl Kernels {
     /// K1: XXH3-64 of one page ([`page::xxh3_4096`]).
     #[inline]
     pub fn xxh3_4096(&self, data: &[u8; page::PAGE_LEN], seed: u64) -> u64 {
+        let planted = page::hook_k1(self.level, data);
+        let data = planted.as_ref().unwrap_or(data);
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.xxh3_4096)(data, seed) }
     }
@@ -265,6 +269,8 @@ impl Kernels {
     /// K4: the column rules of a key page ([`page::validate_groups`]).
     #[inline]
     pub fn validate_groups(&self, page: &[u8; page::PAGE_LEN], p: &page::GroupCheck) -> bool {
+        let planted = page::hook_k4(page, p);
+        let page = planted.as_ref().unwrap_or(page);
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.validate_groups)(page, p) }
     }
@@ -273,7 +279,9 @@ impl Kernels {
     #[inline]
     pub fn heads16(&self, raw: &[u8; 64], valid: &[u8; 16], lanes: usize) -> [u8; 64] {
         // SAFETY: tables are only handed out for available levels (see type docs).
-        unsafe { (self.heads16)(raw, valid, lanes) }
+        let mut out = unsafe { (self.heads16)(raw, valid, lanes) };
+        page::hook_k10(&mut out, lanes);
+        out
     }
 
     /// K11: inclusive `u16` prefix sum ([`page::prefix_sum_u16`]).
@@ -299,7 +307,8 @@ impl Kernels {
         assert_eq!(out.len(), lens.len(), "prefix_sum_u32: out and lens differ");
         // SAFETY: tables are only handed out for available levels (see type
         // docs); the lengths were checked above.
-        unsafe { (self.prefix_sum_u32)(lens, start, out) }
+        unsafe { (self.prefix_sum_u32)(lens, start, out) };
+        page::hook_k11_rend(lens, out);
     }
 
     /// K11: the fence-leaf position sum ([`page::leaf_position_sum`]).
@@ -327,7 +336,8 @@ impl Kernels {
         );
         // SAFETY: tables are only handed out for available levels (see type
         // docs); width and lengths were checked above.
-        unsafe { (self.seq_column)(seqs, base, width, out) }
+        unsafe { (self.seq_column)(seqs, base, width, out) };
+        page::hook_k12(seqs, width, out);
     }
 
     /// K13: a copy that may write 32 bytes of slack ([`page::copy_slack`]).
@@ -342,14 +352,18 @@ impl Kernels {
                 .is_some_and(|end| end <= dst.len()),
             "copy_slack: the copy passes dst"
         );
+        let saved = page::hook_k13_pre(dst, at, src);
         // SAFETY: tables are only handed out for available levels (see type
         // docs); the bounds were checked above.
-        unsafe { (self.copy_slack)(dst, at, src) }
+        unsafe { (self.copy_slack)(dst, at, src) };
+        page::hook_k13_post(dst, at, src, saved);
     }
 
     /// K15: the wanted-page bitmap ([`page::wanted_pages`]).
     #[inline]
     pub fn wanted_pages(&self, select: &[u64; 4], rend: &[u8]) -> u64 {
+        let planted = page::hook_k15(select, rend);
+        let select = planted.as_ref().unwrap_or(select);
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.wanted_pages)(select, rend) }
     }

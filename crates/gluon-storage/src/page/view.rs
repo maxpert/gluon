@@ -3,15 +3,443 @@
 //! with the kernels of one SIMD level. [`validate_key_page`] is K4 at page
 //! level.
 //!
-//! **Slice 035 red commit:** every body is `unimplemented!()`. The
-//! signatures and the documented semantics are what the red tests pin.
+//! Verification ([`check`]) accepts exactly the pages G1's
+//! [`super::parse_key_page`] accepts. It runs the same rules, in an order
+//! that lets the kernels carry the column work:
+//!
+//! 1. the trailer, with the checksum by K1 at 4,088 bytes;
+//! 2. the header, the derived section offsets and the zero gaps (each gap
+//!    checked with `mismatch` against a zero page), `cp_len`, `prefix16`;
+//! 3. **K4** (`validate_groups`): kinds codes, short heads, `kend` order and
+//!    bounds, seq deltas and their `SAME_KEY` descents, seq bounds, unused
+//!    lanes and hints, for every entry at once;
+//! 4. one pass over the entries for the rules that need the key: its length,
+//!    its tag (the key stitched by K13 into a stack buffer that already
+//!    holds the prefix), its order against the previous key (heads first,
+//!    then valid counts, then the suffixes by `mismatch`, all in place),
+//!    `vend`, `rend` and the class of each value, large bounds;
+//! 5. the page-wide rules: heaps fully claimed, `cp_len` maximal, flags,
+//!    `run_pages`.
+//!
+//! The order of the rules differs from G1's; the set does not, so the
+//! verdicts are equal. Every rejection is `Error::Corruption`; nothing is
+//! allocated, and every index is checked before use, so a kernel that
+//! accepted a bad page could not make this code panic.
+//!
+//! Search (K2, K3) follows `GB1`'s reader: `rank16` on the hint line and on
+//! the groups gives the head tie run of the needle; `seek` binary-searches
+//! it by full key, `find` filters it with `match16` on the tags and
+//! follows it across groups.
+
+use std::cmp::Ordering;
 
 use gluon_simd::Kernels;
+use gluon_simd::page::{COPY_SLACK, GroupCheck};
 
-use crate::error::Result;
-use crate::key::Seq;
+use crate::coding::SEED_FILE;
+use crate::error::{Error, Result};
+use crate::key::{MAX_KEY_LEN, MAX_SEQ, Seq, head, key_hash, tag};
 
-use super::{PageBuf, PageEntry, TableContext, ValueLoc};
+use super::canary::Canary;
+use super::layout::*;
+use super::parse::check_large_bounds;
+use super::{
+    INLINE_LIMIT, LargeRef, MAX_ENTRIES, MAX_RUN_BYTES, MAX_RUN_PAGES, PAGE_SIZE, PAGE_TYPE_DATA,
+    PageBuf, PageEntry, RUN_VALUE_MAX, TableContext, ValueKind, ValueLoc, planted,
+};
+
+fn corrupt(msg: impl Into<String>) -> Error {
+    Error::Corruption(format!("GB2: {}", msg.into()))
+}
+
+/// A page of zeros: the right-hand side of every zero check.
+static ZEROS: PageBuf = [0u8; PAGE_SIZE];
+
+/// Whether `b` is all zero (`b` is at most a page).
+fn zero(k: &Kernels, b: &[u8]) -> bool {
+    match ZEROS.get(..b.len()) {
+        Some(z) => k.mismatch(b, z) == b.len(),
+        None => b.iter().all(|&x| x == 0),
+    }
+}
+
+/// `Less`/`Equal`/`Greater` of `a` against `b`, bytewise, via `mismatch`.
+#[inline]
+fn cmp_bytes(k: &Kernels, a: &[u8], b: &[u8]) -> Ordering {
+    let m = k.mismatch(a, b);
+    match (a.get(m), b.get(m)) {
+        (Some(x), Some(y)) => x.cmp(y),
+        _ => a.len().cmp(&b.len()),
+    }
+}
+
+/// Bits `lo..hi` set, for `lo <= hi <= 16`.
+#[inline]
+fn lane_mask(lo: usize, hi: usize) -> u32 {
+    ((1u32 << hi) - 1) & !((1u32 << lo) - 1)
+}
+
+/// The numbers of a verified key page that its readers use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    page_no: u32,
+    flags: u16,
+    n: usize,
+    cp: usize,
+    seq_w: usize,
+    seq_off: usize,
+    vend_off: usize,
+    rend_off: usize,
+    rhash_off: usize,
+    kheap_off: usize,
+    kheap_len: usize,
+    vheap_off: usize,
+    run_pages: u32,
+    run_len: u32,
+    seq_base: Seq,
+    all_run: bool,
+}
+
+/// Every page-level rule of design 04 §1.8, as [`super::parse_key_page`]
+/// applies them; the layout of an accepted page.
+fn check(page: &PageBuf, page_no: u32, ctx: &TableContext, k: &'static Kernels) -> Result<Layout> {
+    let b = page;
+    let at = |msg: &str| corrupt(format!("key page at {page_no}: {msg}"));
+
+    // The trailer (design 03 §1.2), the checksum by K1.
+    let Some(sealed) = b.first_chunk::<T_CHECKSUM>() else {
+        return Err(at("short page"));
+    };
+    if k.xxh3_4088(sealed, ctx.seed) != rd64(b, T_CHECKSUM) {
+        return Err(at("checksum mismatch"));
+    }
+    if rd64(b, T_OBJECT_ID) != ctx.object_id {
+        return Err(at("wrong object_id"));
+    }
+    if rd32(b, T_PAGE_NO) != page_no {
+        return Err(at("wrong page_no"));
+    }
+    if b[T_PAGE_TYPE] != PAGE_TYPE_DATA {
+        return Err(at("page_type is not a key page"));
+    }
+    if b[T_CODEC] != 0 || rd16(b, T_RESERVED) != 0 {
+        return Err(at("codec or reserved non-zero"));
+    }
+
+    // The header.
+    if b[H_LAYOUT] != LAYOUT_GB2 || b[H_KIND] != KIND_KEY_PAGE {
+        return Err(at("layout is not 0x02 or kind is not 0"));
+    }
+    let flags = rd16(b, H_FLAGS);
+    if flags & !FLAGS_KNOWN != 0 {
+        return Err(at("unknown flag bits"));
+    }
+    let n = usize::from(rd16(b, H_N));
+    if n == 0 || n > MAX_ENTRIES {
+        return Err(at("n outside 1..=256"));
+    }
+    let cp = usize::from(rd16(b, H_CP_LEN));
+    let seq_w = usize::from(b[H_SEQ_W]);
+    if !matches!(seq_w, 0 | 1 | 2 | 4 | 8) {
+        return Err(at("seq_w not in {0, 1, 2, 4, 8}"));
+    }
+    if b[H_ILEVEL] != 0 || rd32(b, H_AUX) != 0 {
+        return Err(at("ilevel or aux non-zero on a key page"));
+    }
+    let kheap_len = usize::from(rd16(b, H_KHEAP_LEN));
+    let vheap_len = usize::from(rd16(b, H_VHEAP_LEN));
+    let run_pages = usize::from(rd16(b, H_RUN_PAGES));
+    if run_pages > MAX_RUN_PAGES {
+        return Err(at("run_pages above 64"));
+    }
+    if u64::from(page_no) + run_pages as u64 >= u64::from(ctx.group_pages) {
+        return Err(at("the group passes group_pages"));
+    }
+    let has_run = flags & FLAG_HAS_RUN != 0;
+    let rend_off = usize::from(rd16(b, H_REND_OFF));
+    let rhash_off = usize::from(rd16(b, H_RHASH_OFF));
+    if has_run != (run_pages >= 1) || has_run != (rend_off != 0) || has_run != (rhash_off != 0) {
+        return Err(at(
+            "HAS_RUN, run_pages >= 1, rend_off != 0 and rhash_off != 0 disagree",
+        ));
+    }
+    let seq_base = rd64(b, H_SEQ_BASE);
+    let seq_max = rd64(b, H_SEQ_MAX);
+    if seq_base > seq_max || seq_max > MAX_SEQ {
+        return Err(at("seq_base > seq_max or seq_max > MAX_SEQ"));
+    }
+    let span = seq_max - seq_base;
+    if seq_w != seq_width(span) {
+        return Err(at("seq_w is not the smallest width for seq_max - seq_base"));
+    }
+
+    // Section offsets: exactly the derived ones, inside the payload, with
+    // zeros between and after them.
+    let s = Sections::derive(n, seq_w, has_run, kheap_len, vheap_len, run_pages);
+    if !s.fits() {
+        return Err(at("sections pass 0xFE8"));
+    }
+    for (field, want) in [
+        (H_SEQ_OFF, s.seq_off),
+        (H_VEND_OFF, s.vend_off),
+        (H_KHEAP_OFF, s.kheap_off),
+        (H_VHEAP_OFF, s.vheap_off),
+        (H_REND_OFF, s.rend_off),
+        (H_RHASH_OFF, s.rhash_off),
+    ] {
+        if usize::from(rd16(b, field)) != want {
+            return Err(at("a section offset is not the derived one"));
+        }
+    }
+    for (from, to) in s.gaps() {
+        if from < to && !zero(k, &b[from..to]) {
+            return Err(at("non-zero byte between sections"));
+        }
+    }
+    if cp > kheap_len || cp > MAX_KEY_LEN {
+        return Err(at("cp_len above kheap_len or 1,024"));
+    }
+    let kheap = &b[s.kheap_off..s.kheap_end];
+    let vheap = &b[s.vheap_off..s.vheap_end];
+    let prefix = &kheap[..cp];
+    let p16 = cp.min(16);
+    if b[H_PREFIX16..H_PREFIX16 + p16] != prefix[..p16]
+        || !zero(k, &b[H_PREFIX16 + p16..H_PREFIX16 + 16])
+    {
+        return Err(at("prefix16 is not the first min(cp_len, 16) prefix bytes"));
+    }
+
+    // K4: the column rules of every entry, the unused lanes and the hints.
+    // Every value here was bounded above, so each fits its field.
+    let gc = GroupCheck {
+        n: n as u16,
+        cp_len: cp as u16,
+        kheap_len: kheap_len as u16,
+        seq_off: s.seq_off as u16,
+        seq_w: seq_w as u8,
+        seq_span: span,
+    };
+    if !k.validate_groups(b, &gc) {
+        return Err(at(
+            "the hint line, groups or seq column break a column rule",
+        ));
+    }
+
+    // The entries: what needs the key, the value columns, the classes.
+    let cutoffs = ctx.cutoffs;
+    // The key of the entry at hand: the prefix (written once), its head
+    // bytes and suffix stitched after it, with K13's slack.
+    let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
+    key_buf[..cp].copy_from_slice(prefix);
+    let mut kprev = cp;
+    let mut vprev = 0usize;
+    let mut rprev = 0u64;
+    // The previous entry's head, valid count and suffix, for the order.
+    let mut prev: Option<(i32, usize, &[u8])> = None;
+    // The first key byte past the prefix of the first and the last entry.
+    let mut first_byte: Option<Option<u8>> = None;
+    let mut last_byte: Option<u8> = None;
+    let (mut unique, mut plain, mut all_run) = (true, true, true);
+    let (mut any_tomb, mut any_large, mut any_run) = (false, false, false);
+    for i in 0..n {
+        let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
+        let li = i % 16;
+        let ectx = |msg: &str| at(&format!("entry {i}: {msg}"));
+        let kb = b[go + G_KINDS + li];
+        let kind = match kb & KINDS_CODE {
+            0 => ValueKind::Inline,
+            1 => ValueKind::Tombstone,
+            3 => ValueKind::Large,
+            4 => ValueKind::Run,
+            _ => return Err(ectx("kind code")),
+        };
+        let Some(valid) = 4usize.checked_sub(usize::from((kb >> 3) & 0x07)) else {
+            return Err(ectx("head-count field above 4"));
+        };
+        let same_key = kb & SAME_KEY != 0;
+        let stored = [
+            b[go + 4 * li],
+            b[go + 4 * li + 1],
+            b[go + 4 * li + 2],
+            b[go + 4 * li + 3],
+        ];
+        let hb = head_key_bytes(stored);
+        let kend = usize::from(rd16(b, go + G_KEND + 2 * li));
+        let Some(suffix) = kheap.get(kprev..kend) else {
+            return Err(ectx("kend decreases or passes the key heap"));
+        };
+        let key_len = cp + valid + suffix.len();
+        if key_len > MAX_KEY_LEN {
+            return Err(ectx("key above 1,024 bytes"));
+        }
+        key_buf[cp..cp + 4].copy_from_slice(&hb);
+        k.copy_slack(&mut key_buf, cp + valid, suffix);
+        if b[go + G_TAGS + li] != tag(key_hash(&key_buf[..key_len])) {
+            return Err(ectx("tag does not match the key"));
+        }
+        let rest0 = (valid > 0).then_some(hb[0]);
+        if first_byte.is_none() {
+            first_byte = Some(rest0);
+        }
+        last_byte = rest0;
+
+        // Order and SAME_KEY (the seq descent of a SAME_KEY entry is K4's).
+        let h = i32::from_le_bytes(stored);
+        match prev {
+            None => {
+                if same_key != (flags & FLAG_CONT_PREV != 0) {
+                    return Err(ectx("SAME_KEY on entry 0 disagrees with CONT_PREV"));
+                }
+            }
+            Some((ph, pv, ps)) => {
+                let ok = match h
+                    .cmp(&ph)
+                    .then(valid.cmp(&pv))
+                    .then_with(|| cmp_bytes(k, suffix, ps))
+                {
+                    Ordering::Greater => !same_key,
+                    Ordering::Equal => same_key,
+                    Ordering::Less => false,
+                };
+                if !ok {
+                    return Err(ectx("out of internal order, or SAME_KEY wrong"));
+                }
+            }
+        }
+        prev = Some((h, valid, suffix));
+        kprev = kend;
+
+        // Value-heap slot and run bytes.
+        let vend = usize::from(rd16(b, s.vend_off + 2 * i));
+        if vend < vprev || vend > vheap_len {
+            return Err(ectx("vend decreases or passes the value heap"));
+        }
+        let vlen = vend - vprev;
+        let run_step = if has_run {
+            let r = u64::from(rd32(b, s.rend_off + 4 * i));
+            let step = r.checked_sub(rprev).ok_or_else(|| ectx("rend decreases"))?;
+            let ok = match kind {
+                ValueKind::Run => (1..=RUN_VALUE_MAX as u64).contains(&step),
+                _ => step == 0,
+            };
+            if !ok {
+                return Err(ectx("rend step does not fit the kind"));
+            }
+            if r > MAX_RUN_BYTES as u64 {
+                return Err(ectx("rend passes 262,144"));
+            }
+            rprev = r;
+            step
+        } else {
+            0
+        };
+
+        // Kinds agree with lengths under (C, O).
+        let limit = if same_key {
+            cutoffs.old_inline_max()
+        } else {
+            cutoffs.inline_max()
+        };
+        match kind {
+            ValueKind::Inline => {
+                if vlen > INLINE_LIMIT || (vlen > 0 && vlen > limit) {
+                    return Err(ectx("inline value longer than the cutoff"));
+                }
+            }
+            ValueKind::Tombstone => {
+                if vlen != 0 {
+                    return Err(ectx("a tombstone with a value-heap slot"));
+                }
+                any_tomb = true;
+            }
+            ValueKind::Run => {
+                if vlen != 0 {
+                    return Err(ectx("a RunValue with a value-heap slot"));
+                }
+                if run_step as usize <= limit {
+                    return Err(ectx("a RunValue short enough to be inline"));
+                }
+                any_run = true;
+            }
+            ValueKind::Large => {
+                if vlen != LARGE_REF_LEN {
+                    return Err(ectx("a large slot that is not 16 bytes"));
+                }
+                let lr = large_ref(&vheap[vprev..vend]);
+                check_large_bounds(&lr, u64::from(ctx.large_pages)).map_err(ectx)?;
+                any_large = true;
+            }
+        }
+        vprev = vend;
+        unique &= i == 0 || !same_key;
+        plain &= kind == ValueKind::Inline && valid == 4;
+        all_run &= kind == ValueKind::Run;
+    }
+
+    // The page-wide rules.
+    if kprev != kheap_len {
+        return Err(at("key suffixes do not fill the key heap"));
+    }
+    if vprev != vheap_len {
+        return Err(at("value slots do not fill the value heap"));
+    }
+    // `cp_len` is the common prefix of the first and the last key: both
+    // start with the prefix, so their rests must differ at their first byte
+    // or one of them must be empty.
+    if let (Some(Some(f)), Some(l)) = (first_byte, last_byte)
+        && f == l
+    {
+        return Err(at(
+            "cp_len is not the common prefix of the first and last key",
+        ));
+    }
+    for (bit, want) in [
+        (FLAG_UNIQUE_KEYS, unique),
+        (FLAG_ALL_PLAIN, plain),
+        (FLAG_HAS_TOMBSTONE, any_tomb),
+        (FLAG_HAS_LARGE, any_large),
+        (FLAG_HAS_RUN, any_run),
+    ] {
+        if (flags & bit != 0) != want {
+            return Err(at("a flag disagrees with the entries"));
+        }
+    }
+    if rprev.div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
+        return Err(at("run_pages is not ceil(rend[n-1] / 4096)"));
+    }
+
+    Ok(Layout {
+        page_no,
+        flags,
+        n,
+        cp,
+        seq_w,
+        seq_off: s.seq_off,
+        vend_off: s.vend_off,
+        rend_off: s.rend_off,
+        rhash_off: s.rhash_off,
+        kheap_off: s.kheap_off,
+        kheap_len,
+        vheap_off: s.vheap_off,
+        // At most 64, and the run at most 262,144 bytes: both fit a u32.
+        run_pages: run_pages as u32,
+        run_len: rprev as u32,
+        seq_base,
+        all_run,
+    })
+}
+
+/// A large reference from its 16 bytes (a slot of exactly 16 bytes).
+fn large_ref(r: &[u8]) -> LargeRef {
+    let mut f = [0u8; 16];
+    f.copy_from_slice(&r[..16]);
+    let [a0, a1, a2, a3, l0, l1, l2, l3, c @ ..] = f;
+    LargeRef {
+        first_page: u32::from_le_bytes([a0, a1, a2, a3]),
+        len: u32::from_le_bytes([l0, l1, l2, l3]),
+        check: u64::from_le_bytes(c),
+    }
+}
 
 /// **K4 at page level**: checks the key page `page` at logical page
 /// `page_no` of the table `ctx` against every rule [`super::parse_key_page`]
@@ -27,8 +455,16 @@ pub fn validate_key_page(
     ctx: &TableContext,
     kernels: &'static Kernels,
 ) -> Result<()> {
-    let _ = (page, page_no, ctx, kernels);
-    unimplemented!("slice 035: validate_key_page (K4)")
+    check(page, page_no, ctx, kernels).map(|_| ())
+}
+
+/// The needle's view after the page prefix: its head, valid-byte count and
+/// the bytes past the head.
+#[derive(Clone, Copy)]
+struct Needle<'k> {
+    head: i32,
+    valid: usize,
+    suffix: &'k [u8],
 }
 
 /// A key page that passed every page-level rule of design 04 §1.8, read
@@ -42,6 +478,7 @@ pub fn validate_key_page(
 pub struct KeyPageView<'a> {
     page: &'a PageBuf,
     kernels: &'static Kernels,
+    l: Layout,
 }
 
 impl<'a> KeyPageView<'a> {
@@ -60,8 +497,8 @@ impl<'a> KeyPageView<'a> {
         ctx: &TableContext,
         kernels: &'static Kernels,
     ) -> Result<Self> {
-        let _ = (page, page_no, ctx, kernels);
-        unimplemented!("slice 035: KeyPageView::parse_with_kernels")
+        let l = check(page, page_no, ctx, kernels)?;
+        Ok(KeyPageView { page, kernels, l })
     }
 
     /// The SIMD level's kernels this view uses.
@@ -71,7 +508,7 @@ impl<'a> KeyPageView<'a> {
 
     /// Entries, `1..=256`.
     pub fn len(&self) -> usize {
-        unimplemented!("slice 035: KeyPageView::len")
+        self.l.n
     }
 
     /// Always false for a parsed page.
@@ -81,29 +518,111 @@ impl<'a> KeyPageView<'a> {
 
     /// Logical page of this key page.
     pub fn page_no(&self) -> u32 {
-        unimplemented!("slice 035: KeyPageView::page_no")
+        self.l.page_no
     }
 
     /// The header's flags.
     pub fn flags(&self) -> u16 {
-        let _ = self.page;
-        unimplemented!("slice 035: KeyPageView::flags")
+        self.l.flags
     }
 
     /// The header's `run_pages`.
     pub fn run_pages(&self) -> u32 {
-        unimplemented!("slice 035: KeyPageView::run_pages")
+        self.l.run_pages
     }
 
     /// `rend[n-1]`: the run's length (0 without a run).
     pub fn run_len(&self) -> u32 {
-        unimplemented!("slice 035: KeyPageView::run_len")
+        self.l.run_len
     }
 
     /// Whether every entry's kind is `RunValue` (design 04 §1.3): derived at
     /// page-in, no format bit. The fast-path question of acceptance 8.
     pub fn all_run(&self) -> bool {
-        unimplemented!("slice 035: KeyPageView::all_run")
+        self.l.all_run
+    }
+
+    // Column access. `check` verified every column of every entry `i < n`,
+    // so these reads are in bounds and their values consistent; each still
+    // goes through checked indexing.
+
+    fn group_off(i: usize) -> usize {
+        GROUPS_OFF + GROUP_SIZE * (i / 16)
+    }
+
+    fn kinds_byte(&self, i: usize) -> u8 {
+        self.page[Self::group_off(i) + G_KINDS + i % 16]
+    }
+
+    fn valid(&self, i: usize) -> usize {
+        4usize.saturating_sub(usize::from((self.kinds_byte(i) >> 3) & 0x07))
+    }
+
+    fn kend(&self, i: usize) -> usize {
+        usize::from(rd16(self.page, Self::group_off(i) + G_KEND + 2 * (i % 16)))
+    }
+
+    fn kheap(&self) -> &'a [u8] {
+        let p: &'a PageBuf = self.page;
+        p.get(self.l.kheap_off..self.l.kheap_off + self.l.kheap_len)
+            .unwrap_or(&[])
+    }
+
+    fn prefix(&self) -> &'a [u8] {
+        self.kheap().get(..self.l.cp).unwrap_or(&[])
+    }
+
+    /// Key bytes of entry `i` past its head.
+    fn suffix(&self, i: usize) -> &'a [u8] {
+        let start = if i == 0 { self.l.cp } else { self.kend(i - 1) };
+        self.kheap().get(start..self.kend(i)).unwrap_or(&[])
+    }
+
+    fn stored_head(&self, i: usize) -> [u8; 4] {
+        let at = Self::group_off(i) + 4 * (i % 16);
+        [
+            self.page[at],
+            self.page[at + 1],
+            self.page[at + 2],
+            self.page[at + 3],
+        ]
+    }
+
+    fn head_of(&self, i: usize) -> i32 {
+        i32::from_le_bytes(self.stored_head(i))
+    }
+
+    fn seq(&self, i: usize) -> Seq {
+        let w = self.l.seq_w;
+        if w == 0 {
+            return self.l.seq_base;
+        }
+        let at = self.l.seq_off + i * w;
+        let mut d = [0u8; 8];
+        d[..w].copy_from_slice(&self.page[at..at + w]);
+        // `check` bounded every delta by seq_max − seq_base.
+        self.l.seq_base.saturating_add(u64::from_le_bytes(d))
+    }
+
+    fn kind(&self, i: usize) -> ValueKind {
+        match self.kinds_byte(i) & KINDS_CODE {
+            1 => ValueKind::Tombstone,
+            3 => ValueKind::Large,
+            4 => ValueKind::Run,
+            _ => ValueKind::Inline,
+        }
+    }
+
+    fn vend(&self, i: usize) -> usize {
+        usize::from(rd16(self.page, self.l.vend_off + 2 * i))
+    }
+
+    fn rend(&self, i: usize) -> u32 {
+        if self.l.rend_off == 0 {
+            0
+        } else {
+            rd32(self.page, self.l.rend_off + 4 * i)
+        }
     }
 
     /// Entry `i`, decoded: equal to `parse_key_page(..).entries()[i]`.
@@ -112,8 +631,21 @@ impl<'a> KeyPageView<'a> {
     ///
     /// When `i ≥ len()`.
     pub fn entry(&self, i: usize) -> PageEntry {
-        let _ = i;
-        unimplemented!("slice 035: KeyPageView::entry")
+        assert!(i < self.l.n, "entry {i} of a {}-entry page", self.l.n);
+        let valid = self.valid(i);
+        let suffix = self.suffix(i);
+        let hb = head_key_bytes(self.stored_head(i));
+        let mut key = Vec::with_capacity(self.l.cp + valid + suffix.len());
+        key.extend_from_slice(self.prefix());
+        key.extend_from_slice(&hb[..valid]);
+        key.extend_from_slice(suffix);
+        PageEntry {
+            key,
+            seq: self.seq(i),
+            kind: self.kind(i),
+            same_key: self.kinds_byte(i) & SAME_KEY != 0,
+            value: self.value(i),
+        }
     }
 
     /// Where entry `i`'s value is: equal to `entry(i).value`.
@@ -122,8 +654,115 @@ impl<'a> KeyPageView<'a> {
     ///
     /// When `i ≥ len()`.
     pub fn value(&self, i: usize) -> ValueLoc {
-        let _ = i;
-        unimplemented!("slice 035: KeyPageView::value")
+        assert!(i < self.l.n, "entry {i} of a {}-entry page", self.l.n);
+        match self.kind(i) {
+            ValueKind::Tombstone => ValueLoc::None,
+            ValueKind::Inline => {
+                let start = if i == 0 { 0 } else { self.vend(i - 1) };
+                ValueLoc::Inline {
+                    start: self.l.vheap_off + start,
+                    end: self.l.vheap_off + self.vend(i),
+                }
+            }
+            ValueKind::Run => ValueLoc::Run {
+                start: if i == 0 { 0 } else { self.rend(i - 1) },
+                end: self.rend(i),
+            },
+            ValueKind::Large => {
+                let start = if i == 0 { 0 } else { self.vend(i - 1) };
+                let at = self.l.vheap_off + start;
+                ValueLoc::Large(large_ref(&self.page[at..at + LARGE_REF_LEN]))
+            }
+        }
+    }
+
+    /// Splits `key` against the page prefix. `Err(ord)` when `key` does not
+    /// start with the prefix: `Less` if it sorts before every entry,
+    /// `Greater` if after.
+    fn needle<'k>(&self, key: &'k [u8]) -> std::result::Result<Needle<'k>, Ordering> {
+        let p = self.prefix();
+        let m = self.kernels.mismatch(key, p);
+        if m < p.len() {
+            return Err(match key.get(m) {
+                Some(&c) if c > p[m] => Ordering::Greater,
+                _ => Ordering::Less,
+            });
+        }
+        let rest = &key[p.len()..];
+        let valid = rest.len().min(4);
+        Ok(Needle {
+            head: head(rest),
+            valid,
+            suffix: &rest[valid..],
+        })
+    }
+
+    /// Order of entry `i` against the needle, given that their heads are
+    /// equal: the valid-byte counts decide first (a shorter rest is a prefix
+    /// of the longer one), then the suffixes.
+    fn cmp_tied(&self, i: usize, nd: &Needle<'_>) -> Ordering {
+        self.valid(i)
+            .cmp(&nd.valid)
+            .then_with(|| cmp_bytes(self.kernels, self.suffix(i), nd.suffix))
+    }
+
+    fn key_equals(&self, i: usize, nd: &Needle<'_>) -> bool {
+        self.head_of(i) == nd.head && self.cmp_tied(i, nd) == Ordering::Equal
+    }
+
+    fn hints(&self) -> &'a [u8; 64] {
+        let p: &'a PageBuf = self.page;
+        match p[HINTS_OFF..].first_chunk::<64>() {
+            Some(h) => h,
+            None => &[0u8; 64],
+        }
+    }
+
+    fn heads(&self, grp: usize) -> &'a [u8; 64] {
+        let p: &'a PageBuf = self.page;
+        match p[GROUPS_OFF + GROUP_SIZE * grp..].first_chunk::<64>() {
+            Some(h) => h,
+            None => &[0u8; 64],
+        }
+    }
+
+    fn tags(&self, grp: usize) -> &'a [u8; 16] {
+        let p: &'a PageBuf = self.page;
+        match p[GROUPS_OFF + GROUP_SIZE * grp + G_TAGS..].first_chunk::<16>() {
+            Some(t) => t,
+            None => &[0u8; 16],
+        }
+    }
+
+    fn groups(&self) -> usize {
+        self.l.n.div_ceil(16)
+    }
+
+    /// First group whose hint is `>= h`, or `None` past the last group.
+    fn first_group(&self, h: i32) -> Option<usize> {
+        let (lt, _) = self.kernels.rank16_i32(self.hints(), h);
+        let grp = lt as usize;
+        (grp < self.groups()).then_some(grp)
+    }
+
+    /// Entries `lo..hi` whose head equals `h`; everything before `lo` has a
+    /// smaller head and everything from `hi` a larger one. The run may cross
+    /// group boundaries; positions are clamped to `n`, which removes padding
+    /// lanes when `h` equals the pad head.
+    fn tie_run(&self, h: i32) -> (usize, usize) {
+        let n = self.l.n;
+        let Some(mut grp) = self.first_group(h) else {
+            return (n, n);
+        };
+        let (lt, mut le) = self.kernels.rank16_i32(self.heads(grp), h);
+        let lo = (16 * grp + lt as usize).min(n);
+        let mut hi = (16 * grp + le as usize).min(n);
+        while le == 16 && grp + 1 < self.groups() {
+            grp += 1;
+            le = self.kernels.rank16_i32(self.heads(grp), h).1;
+            hi = (16 * grp + le as usize).min(n);
+        }
+        (lo, hi.max(lo))
     }
 
     /// **K2**, page seek: the index of the first entry whose user key is
@@ -132,24 +771,81 @@ impl<'a> KeyPageView<'a> {
     /// group, then a binary search by full key (`mismatch`) inside the head
     /// tie run.
     pub fn seek(&self, key: &[u8]) -> usize {
-        let _ = key;
-        unimplemented!("slice 035: KeyPageView::seek (K2)")
+        let nd = match self.needle(key) {
+            Ok(nd) => nd,
+            Err(Ordering::Less) => return 0,
+            Err(_) => return self.l.n,
+        };
+        let (mut lo, mut hi) = self.tie_run(nd.head);
+        if planted(Canary::K2NoTieSearch) {
+            return lo;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cmp_tied(mid, &nd) == Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The first entry equal to the needle: tags filter the tie run before
+    /// any key byte is read, and the run is followed into later groups
+    /// while it fills a group to its end.
+    fn find_needle(&self, nd: &Needle<'_>, t: u8) -> Option<usize> {
+        let mut grp = self.first_group(nd.head)?;
+        let n = self.l.n;
+        let (mut lt, mut le) = self.kernels.rank16_i32(self.heads(grp), nd.head);
+        loop {
+            let base = 16 * grp;
+            let end = (base + le as usize).min(n);
+            let start = (base + lt as usize).min(end);
+            if start < end {
+                let mut m = u32::from(self.kernels.match16_u8(self.tags(grp), t))
+                    & lane_mask(start - base, end - base);
+                while m != 0 {
+                    let i = base + m.trailing_zeros() as usize;
+                    if self.key_equals(i, nd) {
+                        return Some(i);
+                    }
+                    m &= m - 1;
+                }
+            }
+            if le < 16 || grp + 1 >= self.groups() || planted(Canary::K3StopAtGroupEnd) {
+                return None;
+            }
+            grp += 1;
+            lt = 0;
+            le = self.kernels.rank16_i32(self.heads(grp), nd.head).1;
+        }
     }
 
     /// **K3**, point search: the index of the first entry whose user key
     /// equals `key`, if any. K2's ranks, then `match16` on the tags of the
     /// tie run, following it into later groups.
     pub fn find(&self, key: &[u8]) -> Option<usize> {
-        let _ = key;
-        unimplemented!("slice 035: KeyPageView::find (K3)")
+        let nd = self.needle(key).ok()?;
+        self.find_needle(&nd, tag(key_hash(key)))
     }
 
     /// **K3** at a snapshot: the index of the first entry whose user key
     /// equals `key` and whose seq is `≤ snapshot` (entries of one key are
     /// newest first, so this is the visible version in this page), if any.
     pub fn get(&self, key: &[u8], snapshot: Seq) -> Option<usize> {
-        let _ = (key, snapshot);
-        unimplemented!("slice 035: KeyPageView::get (K3)")
+        let mut i = self.find(key)?;
+        // The versions of one key follow it, each with SAME_KEY (`check`
+        // verified that SAME_KEY marks exactly the repeats).
+        loop {
+            if self.seq(i) <= snapshot {
+                return Some(i);
+            }
+            i += 1;
+            if i >= self.l.n || self.kinds_byte(i) & SAME_KEY == 0 {
+                return None;
+            }
+        }
     }
 
     /// **K15** over this page's `rend` column: bit `j` is set exactly when
@@ -157,8 +853,14 @@ impl<'a> KeyPageView<'a> {
     /// 64)`) is a `RunValue` with a byte in run page `j`. Bits of `select`
     /// at `i ≥ len()` are ignored; a page without a run gives 0.
     pub fn wanted_pages(&self, select: &[u64; 4]) -> u64 {
-        let _ = select;
-        unimplemented!("slice 035: KeyPageView::wanted_pages (K15)")
+        if self.l.rend_off == 0 {
+            return 0;
+        }
+        let col = self
+            .page
+            .get(self.l.rend_off..self.l.rend_off + 4 * self.l.n)
+            .unwrap_or(&[]);
+        self.kernels.wanted_pages(select, col)
     }
 
     /// As [`super::KeyPage::verify_run_page`], with K1 at 4,096 bytes:
@@ -166,7 +868,28 @@ impl<'a> KeyPageView<'a> {
     /// last run page is zero past the run. `Corruption` otherwise, or when
     /// `j ≥ run_pages`.
     pub fn verify_run_page(&self, j: u32, run_page: &PageBuf) -> Result<()> {
-        let _ = (j, run_page);
-        unimplemented!("slice 035: KeyPageView::verify_run_page (K1)")
+        let p = self.l.page_no;
+        if j >= self.l.run_pages {
+            return Err(corrupt(format!(
+                "group at {p}: run page {j} of {}",
+                self.l.run_pages
+            )));
+        }
+        let want = rd64(self.page, self.l.rhash_off + 8 * j as usize);
+        if !planted(Canary::SkipRhash) && self.kernels.xxh3_4096(run_page, SEED_FILE) != want {
+            return Err(corrupt(format!(
+                "group at {p}: run page {j} does not match rhash"
+            )));
+        }
+        if j + 1 == self.l.run_pages {
+            // run_len is in (4,096 × (run_pages − 1), 4,096 × run_pages].
+            let tail = (self.l.run_len as usize).saturating_sub(PAGE_SIZE * j as usize);
+            if !zero(self.kernels, run_page.get(tail..).unwrap_or(&[])) {
+                return Err(corrupt(format!(
+                    "group at {p}: the last run page is not zero past the run"
+                )));
+            }
+        }
+        Ok(())
     }
 }

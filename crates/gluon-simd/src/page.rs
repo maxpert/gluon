@@ -2,12 +2,12 @@
 //! K10 to K13 and K15. See `the design notes`,
 //! design 04 §1.3, §2.2, §3.4 and §5.1, and design 03 §9.2 to §9.4.
 //!
-//! Every function in this module is the **scalar reference** of one kernel:
-//! it defines the kernel's result for every input, and the per-level entry
-//! points behind [`crate::Kernels`] must return exactly the same thing. K2
-//! and K3 (page seek and point search) are stages in `gluon-storage` built
-//! from the existing `rank16_i32`, `match16_u8` and `mismatch` primitives,
-//! so they have no entry here.
+//! Every public function in this module is the **scalar reference** of one
+//! kernel: it defines the kernel's result for every input, and the
+//! per-level entry points behind [`crate::Kernels`] must return exactly the
+//! same thing. K2 and K3 (page seek and point search) are stages in
+//! `gluon-storage` built from the existing `rank16_i32`, `match16_u8` and
+//! `mismatch` primitives, so they have no entry here.
 //!
 //! The page layout these kernels read is the `GB2` key page of design 04
 //! §1.3: the hint line at `0x40` (16 × 4 bytes), then groups of 16 entries
@@ -15,8 +15,28 @@
 //! little-endian), tags at `+0x40` (16 × `u8`), `kend` at `+0x50` (16 ×
 //! `u16` little-endian), `kinds` at `+0x70` (16 × `u8`).
 //!
-//! **Slice 035 red commit:** the bodies are `unimplemented!()` stubs. The
-//! signatures and the documented semantics are what the red tests pin.
+//! The vector kernels live in [`neon`] (AArch64) and `x86` (SSE4.2 and
+//! AVX2; the AVX-512 table reuses the AVX2 ones). Three pieces are shared
+//! by every vector level as `#[inline(always)]` code, compiled into each
+//! level's `#[target_feature]` frame:
+//!
+//! - K4's seq rules ([`seq_rules`]): one width-specialised pass over the
+//!   seq column, whose loads are the column's own width;
+//! - K15's stretch walk ([`wanted_pages_words`]): design 04 §7 defines
+//!   K15's vector path as word operations over the selection mask, so each
+//!   level runs the same word-at-a-time walk (two loads and one mask per
+//!   stretch, §3.4) under its own feature set (`tzcnt` and `popcnt` on
+//!   x86-64), against the per-entry scalar reference;
+//! - the XXH3 secret derivation and final merge of K1 ([`secret_for`],
+//!   [`merge_accs`]), which are scalar in every implementation of XXH3.
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) mod neon;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod x86;
+
+use crate::SimdLevel;
 
 /// Bytes K1 hashes for a page checksum: a page without its 8-byte
 /// checksum field (design 03 §1.2, §9.3).
@@ -32,7 +52,170 @@ pub const MAX_ENTRIES: usize = 256;
 /// Bytes of slack K13 may write past the end of a copy.
 pub const COPY_SLACK: usize = 32;
 
+// Column positions of a key page (design 04 §1.3).
+pub(crate) const HINTS_OFF: usize = 0x40;
+pub(crate) const GROUPS_OFF: usize = 0x80;
+pub(crate) const GROUP_SIZE: usize = 128;
+pub(crate) const G_TAGS: usize = 0x40;
+pub(crate) const G_KEND: usize = 0x50;
+pub(crate) const G_KINDS: usize = 0x70;
+
+#[inline(always)]
+fn rd16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+#[inline(always)]
+pub(crate) fn rd64(b: &[u8], at: usize) -> u64 {
+    let mut d = [0u8; 8];
+    d.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(d)
+}
+
 // ───────────────────────────── K1 ─────────────────────────────
+
+/// XXH3's default secret (the reference implementation's `kSecret`).
+pub(crate) const SECRET_LEN: usize = 192;
+const DEFAULT_SECRET: [u8; SECRET_LEN] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+];
+
+const PRIME32_1: u64 = 0x9E37_79B1;
+const PRIME32_2: u64 = 0x85EB_CA77;
+const PRIME32_3: u64 = 0xC2B2_AE3D;
+const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
+
+/// The multiplier of XXH3's scramble step (a 32-bit prime).
+pub(crate) const SCRAMBLE_PRIME: u32 = PRIME32_1 as u32;
+
+/// XXH3's initial accumulators.
+pub(crate) const INIT_ACC: [u64; 8] = [
+    PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1,
+];
+
+/// Bytes of one stripe, and of one block of 16 stripes.
+pub(crate) const STRIPE: usize = 64;
+pub(crate) const BLOCK: usize = 1024;
+/// Both fixed lengths take the same shape on XXH3's long path:
+/// `(len − 1) / 1,024 = 3` full blocks (each 16 stripes, then a scramble),
+/// then `((len − 1) − 3,072) / 64 = 15` stripes, then the last 64 bytes.
+pub(crate) const FULL_BLOCKS: usize = 3;
+pub(crate) const TAIL_STRIPES: usize = 15;
+/// Offsets into the secret: the scramble key, the last stripe's key and
+/// the merge keys.
+pub(crate) const SCRAMBLE_KEY: usize = SECRET_LEN - STRIPE;
+pub(crate) const LAST_STRIPE_KEY: usize = SECRET_LEN - STRIPE - 7;
+const MERGE_KEY: usize = 11;
+
+const _: () = {
+    assert!((CHECKSUM_LEN - 1) / BLOCK == FULL_BLOCKS);
+    assert!((PAGE_LEN - 1) / BLOCK == FULL_BLOCKS);
+    assert!(((CHECKSUM_LEN - 1) - FULL_BLOCKS * BLOCK) / STRIPE == TAIL_STRIPES);
+    assert!(((PAGE_LEN - 1) - FULL_BLOCKS * BLOCK) / STRIPE == TAIL_STRIPES);
+};
+
+/// XXH3's secret for `seed`: each 16-byte word pair of the default secret,
+/// the first plus `seed`, the second minus `seed` (0 gives the default).
+#[inline(always)]
+pub(crate) fn secret_for(seed: u64) -> [u8; SECRET_LEN] {
+    let mut s = [0u8; SECRET_LEN];
+    for i in 0..SECRET_LEN / 16 {
+        let lo = rd64(&DEFAULT_SECRET, 16 * i).wrapping_add(seed);
+        let hi = rd64(&DEFAULT_SECRET, 16 * i + 8).wrapping_sub(seed);
+        s[16 * i..16 * i + 8].copy_from_slice(&lo.to_le_bytes());
+        s[16 * i + 8..16 * i + 16].copy_from_slice(&hi.to_le_bytes());
+    }
+    s
+}
+
+#[inline(always)]
+fn mul128_fold64(a: u64, b: u64) -> u64 {
+    let p = u128::from(a) * u128::from(b);
+    (p as u64) ^ ((p >> 64) as u64)
+}
+
+#[inline(always)]
+fn avalanche(mut h: u64) -> u64 {
+    h ^= h >> 37;
+    h = h.wrapping_mul(0x1656_6791_9E37_79F9);
+    h ^ (h >> 32)
+}
+
+/// XXH3's final merge of the eight accumulators of an input of `len`
+/// bytes.
+#[inline(always)]
+pub(crate) fn merge_accs(acc: &[u64; 8], secret: &[u8; SECRET_LEN], len: usize) -> u64 {
+    let mut r = (len as u64).wrapping_mul(PRIME64_1);
+    for i in 0..4 {
+        let k = MERGE_KEY + 16 * i;
+        r = r.wrapping_add(mul128_fold64(
+            acc[2 * i] ^ rd64(secret, k),
+            acc[2 * i + 1] ^ rd64(secret, k + 8),
+        ));
+    }
+    avalanche(r)
+}
+
+/// One stripe: 64 input bytes against 64 secret bytes.
+#[inline(always)]
+fn accumulate(acc: &mut [u64; 8], input: &[u8], key: &[u8]) {
+    for i in 0..8 {
+        let d = rd64(input, 8 * i);
+        let dk = d ^ rd64(key, 8 * i);
+        acc[i ^ 1] = acc[i ^ 1].wrapping_add(d);
+        acc[i] = acc[i].wrapping_add((dk & 0xFFFF_FFFF).wrapping_mul(dk >> 32));
+    }
+}
+
+#[inline(always)]
+fn scramble(acc: &mut [u64; 8], secret: &[u8; SECRET_LEN]) {
+    for (i, a) in acc.iter_mut().enumerate() {
+        let mut v = *a;
+        v ^= v >> 47;
+        v ^= rd64(secret, SCRAMBLE_KEY + 8 * i);
+        *a = v.wrapping_mul(PRIME32_1);
+    }
+}
+
+/// XXH3-64's long path over `data` (4,088 or 4,096 bytes), scalar.
+fn xxh3_long(data: &[u8], seed: u64) -> u64 {
+    let secret = secret_for(seed);
+    let mut acc = INIT_ACC;
+    for b in 0..FULL_BLOCKS {
+        for s in 0..BLOCK / STRIPE {
+            accumulate(&mut acc, &data[b * BLOCK + s * STRIPE..], &secret[8 * s..]);
+        }
+        scramble(&mut acc, &secret);
+    }
+    for s in 0..TAIL_STRIPES {
+        accumulate(
+            &mut acc,
+            &data[FULL_BLOCKS * BLOCK + s * STRIPE..],
+            &secret[8 * s..],
+        );
+    }
+    accumulate(
+        &mut acc,
+        &data[data.len() - STRIPE..],
+        &secret[LAST_STRIPE_KEY..],
+    );
+    merge_accs(&acc, &secret, data.len())
+}
 
 /// **K1**, page checksum: XXH3-64 of exactly 4,088 bytes with `seed`.
 ///
@@ -41,15 +224,13 @@ pub const COPY_SLACK: usize = 32;
 /// 4,088 bytes always take XXH3's long path, so the kernel has no length
 /// branch. No alignment is required. SIMD never changes the value.
 pub fn xxh3_4088(data: &[u8; CHECKSUM_LEN], seed: u64) -> u64 {
-    let _ = (data, seed);
-    unimplemented!("slice 035: K1 xxh3_4088")
+    xxh3_long(data, seed)
 }
 
 /// **K1**, `rhash` and large segments: XXH3-64 of exactly 4,096 bytes with
 /// `seed`, as [`xxh3_4088`] (`xxh3_64_with_seed(data, seed)`).
 pub fn xxh3_4096(data: &[u8; PAGE_LEN], seed: u64) -> u64 {
-    let _ = (data, seed);
-    unimplemented!("slice 035: K1 xxh3_4096")
+    xxh3_long(data, seed)
 }
 
 // ───────────────────────────── K4 ─────────────────────────────
@@ -73,6 +254,122 @@ pub struct GroupCheck {
     /// `seq_max − seq_base`: every delta is at most this, the smallest
     /// delta is 0 and the largest is exactly this.
     pub seq_span: u64,
+}
+
+/// The parameter checks every level makes first: `Some((n, seq_w))` when
+/// the kernel may read the page.
+#[inline(always)]
+pub(crate) fn check_params(p: &GroupCheck) -> Option<(usize, usize)> {
+    let n = usize::from(p.n);
+    let w = usize::from(p.seq_w);
+    if n == 0 || n > MAX_ENTRIES || !matches!(w, 0 | 1 | 2 | 4 | 8) {
+        return None;
+    }
+    if w > 0 && usize::from(p.seq_off) + n * w > PAYLOAD_END {
+        return None;
+    }
+    Some((n, w))
+}
+
+fn head_at(i: usize) -> usize {
+    GROUPS_OFF + GROUP_SIZE * (i / 16) + 4 * (i % 16)
+}
+
+fn tag_at(i: usize) -> usize {
+    GROUPS_OFF + GROUP_SIZE * (i / 16) + G_TAGS + i % 16
+}
+
+fn kend_at(i: usize) -> usize {
+    GROUPS_OFF + GROUP_SIZE * (i / 16) + G_KEND + 2 * (i % 16)
+}
+
+fn kinds_at(i: usize) -> usize {
+    GROUPS_OFF + GROUP_SIZE * (i / 16) + G_KINDS + i % 16
+}
+
+/// The hint line rule 7 requires: hint `j < ceil(n / 16)` is the head of
+/// entry `min(16j + 15, n − 1)`, the others [`HEAD_PAD_BYTES`]. `n` is in
+/// `1..=256`.
+#[inline(always)]
+pub(crate) fn hints_want(page: &[u8; PAGE_LEN], n: usize) -> [u8; 64] {
+    let mut want = [0u8; 64];
+    let g = n.div_ceil(16);
+    for j in 0..16 {
+        let h: [u8; 4] = if j < g {
+            let at = head_at((16 * j + 15).min(n - 1));
+            [page[at], page[at + 1], page[at + 2], page[at + 3]]
+        } else {
+            HEAD_PAD_BYTES
+        };
+        want[4 * j..4 * j + 4].copy_from_slice(&h);
+    }
+    want
+}
+
+/// K4's rules 4 and 5 on the seq column, for every level: each delta at
+/// most `span`, a `SAME_KEY` entry (bit `i` of `same`) below the delta
+/// before it, the smallest delta 0 and the largest `span`. The parameters
+/// passed [`check_params`].
+#[inline(always)]
+pub(crate) fn seq_rules(
+    page: &[u8; PAGE_LEN],
+    seq_off: usize,
+    n: usize,
+    w: usize,
+    span: u64,
+    same: &[u64; 4],
+) -> bool {
+    match w {
+        0 => {
+            // Every delta is 0: the span must be 0, and no entry after the
+            // first may claim to descend.
+            let mut later = *same;
+            later[0] &= !1;
+            for (k, word) in later.iter_mut().enumerate() {
+                let lo = 64 * k;
+                if n <= lo {
+                    *word = 0;
+                } else if n - lo < 64 {
+                    *word &= (1u64 << (n - lo)) - 1;
+                }
+            }
+            span == 0 && later == [0; 4]
+        }
+        1 => seq_rules_w::<1>(page, seq_off, n, span, same),
+        2 => seq_rules_w::<2>(page, seq_off, n, span, same),
+        4 => seq_rules_w::<4>(page, seq_off, n, span, same),
+        _ => seq_rules_w::<8>(page, seq_off, n, span, same),
+    }
+}
+
+#[inline(always)]
+fn seq_rules_w<const W: usize>(
+    page: &[u8; PAGE_LEN],
+    seq_off: usize,
+    n: usize,
+    span: u64,
+    same: &[u64; 4],
+) -> bool {
+    let col = &page[seq_off..seq_off + n * W];
+    let (deltas, _) = col.as_chunks::<W>();
+    let mut ok = true;
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    let mut prev = u64::MAX;
+    for (i, d) in deltas.iter().enumerate() {
+        let mut b = [0u8; 8];
+        b[..W].copy_from_slice(d);
+        let d = u64::from_le_bytes(b);
+        let s = (same[i / 64] >> (i % 64)) & 1 == 1;
+        // Entry 0 has prev = MAX, so its SAME_KEY bit never fails here
+        // (the rule starts at i = 1); a delta of MAX at entry 0 is then
+        // judged by the span rule alone.
+        ok &= d <= span && !(s && i > 0 && d >= prev);
+        lo = lo.min(d);
+        hi = hi.max(d);
+        prev = d;
+    }
+    ok && lo == 0 && hi == span
 }
 
 /// **K4**, page validate: the column rules of design 04 §1.8 that G1's
@@ -110,8 +407,78 @@ pub struct GroupCheck {
 /// header are the caller's). The result is a pure function of the page and
 /// `p`.
 pub fn validate_groups(page: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
-    let _ = (page, p);
-    unimplemented!("slice 035: K4 validate_groups")
+    match hook_k4(page, p) {
+        Some(fixed) => validate_groups_ref(&fixed, p),
+        None => validate_groups_ref(page, p),
+    }
+}
+
+fn validate_groups_ref(page: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
+    let Some((n, w)) = check_params(p) else {
+        return false;
+    };
+    let kheap = usize::from(p.kheap_len);
+    let delta = |i: usize| -> u64 {
+        if w == 0 {
+            return 0;
+        }
+        let at = usize::from(p.seq_off) + i * w;
+        let mut d = [0u8; 8];
+        d[..w].copy_from_slice(&page[at..at + w]);
+        u64::from_le_bytes(d)
+    };
+    let mut kprev = usize::from(p.cp_len);
+    let (mut dmin, mut dmax) = (u64::MAX, 0u64);
+    for i in 0..n {
+        let k = page[kinds_at(i)];
+        let hc = usize::from((k >> 3) & 7);
+        // Rule 1.
+        if !matches!(k & 7, 0 | 1 | 3 | 4) || k & 0x40 != 0 || hc > 4 {
+            return false;
+        }
+        let valid = 4 - hc;
+        // Rule 2.
+        let h = [
+            page[head_at(i)],
+            page[head_at(i) + 1],
+            page[head_at(i) + 2],
+            page[head_at(i) + 3],
+        ];
+        let key_bytes = (u32::from_le_bytes(h) ^ 0x8000_0000).to_be_bytes();
+        if key_bytes[valid..].iter().any(|&b| b != 0) {
+            return false;
+        }
+        // Rule 3.
+        let ke = usize::from(rd16(page, kend_at(i)));
+        if ke < kprev || ke > kheap || (valid < 4 && ke != kprev) {
+            return false;
+        }
+        kprev = ke;
+        // Rule 4.
+        let d = delta(i);
+        if d > p.seq_span || (i >= 1 && k & 0x80 != 0 && d >= delta(i - 1)) {
+            return false;
+        }
+        dmin = dmin.min(d);
+        dmax = dmax.max(d);
+    }
+    // Rule 5.
+    if kprev != kheap || dmin != 0 || dmax != p.seq_span {
+        return false;
+    }
+    // Rule 6.
+    let g = n.div_ceil(16);
+    for lane in n..16 * g {
+        if page[head_at(lane)..head_at(lane) + 4] != HEAD_PAD_BYTES
+            || page[tag_at(lane)] != 0
+            || usize::from(rd16(page, kend_at(lane))) != kheap
+            || page[kinds_at(lane)] != 0
+        {
+            return false;
+        }
+    }
+    // Rule 7.
+    page[HINTS_OFF..HINTS_OFF + 64] == hints_want(page, n)
 }
 
 // ───────────────────────────── K10 ─────────────────────────────
@@ -130,8 +497,25 @@ pub fn validate_groups(page: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
 /// four (masked) bytes read big-endian, XOR `0x8000_0000`, written
 /// little-endian.
 pub fn heads16(raw: &[u8; 64], valid: &[u8; 16], lanes: usize) -> [u8; 64] {
-    let _ = (raw, valid, lanes);
-    unimplemented!("slice 035: K10 heads16")
+    let mut out = heads16_ref(raw, valid, lanes);
+    hook_k10(&mut out, lanes);
+    out
+}
+
+fn heads16_ref(raw: &[u8; 64], valid: &[u8; 16], lanes: usize) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let h = if i < lanes.min(16) {
+            let v = usize::from(valid[i]).min(4);
+            let mut b = [0u8; 4];
+            b[..v].copy_from_slice(&raw[4 * i..4 * i + v]);
+            (u32::from_be_bytes(b) ^ 0x8000_0000).to_le_bytes()
+        } else {
+            HEAD_PAD_BYTES
+        };
+        out[4 * i..4 * i + 4].copy_from_slice(&h);
+    }
+    out
 }
 
 // ───────────────────────────── K11 ─────────────────────────────
@@ -141,8 +525,11 @@ pub fn heads16(raw: &[u8; 64], valid: &[u8; 16], lanes: usize) -> [u8; 64] {
 ///
 /// The safe wrapper panics when `out.len() != lens.len()` (a caller bug).
 pub fn prefix_sum_u16(lens: &[u16], start: u16, out: &mut [u16]) {
-    let _ = (lens, start, out);
-    unimplemented!("slice 035: K11 prefix_sum_u16")
+    let mut acc = start;
+    for (o, &l) in out.iter_mut().zip(lens) {
+        acc = acc.wrapping_add(l);
+        *o = acc;
+    }
 }
 
 /// **K11**, `rend` (design 04 §5.1): an inclusive `u32` prefix sum,
@@ -150,16 +537,23 @@ pub fn prefix_sum_u16(lens: &[u16], start: u16, out: &mut [u16]) {
 ///
 /// The safe wrapper panics when `out.len() != lens.len()` (a caller bug).
 pub fn prefix_sum_u32(lens: &[u32], start: u32, out: &mut [u32]) {
-    let _ = (lens, start, out);
-    unimplemented!("slice 035: K11 prefix_sum_u32")
+    prefix_sum_u32_ref(lens, start, out);
+    hook_k11_rend(lens, out);
+}
+
+fn prefix_sum_u32_ref(lens: &[u32], start: u32, out: &mut [u32]) {
+    let mut acc = start;
+    for (o, &l) in out.iter_mut().zip(lens) {
+        acc = acc.wrapping_add(l);
+        *o = acc;
+    }
 }
 
 /// **K11**, the fence-leaf position sum (design 04 §2.2): the masked
 /// horizontal sum `run[0] + … + run[k−1]` over 16 bytes. `k` above 16
 /// counts as 16. The caller adds `base + k` to get the logical page.
 pub fn leaf_position_sum(run: &[u8; 16], k: usize) -> u32 {
-    let _ = (run, k);
-    unimplemented!("slice 035: K11 leaf_position_sum")
+    run[..k.min(16)].iter().map(|&b| u32::from(b)).sum()
 }
 
 // ───────────────────────────── K12 ─────────────────────────────
@@ -170,8 +564,17 @@ pub fn leaf_position_sum(run: &[u8; 16], k: usize) -> u32 {
 /// The safe wrapper panics when `width` is not 0, 1, 2, 4 or 8, or when
 /// `out.len() != seqs.len() × width` (caller bugs).
 pub fn seq_column(seqs: &[u64], base: u64, width: usize, out: &mut [u8]) {
-    let _ = (seqs, base, width, out);
-    unimplemented!("slice 035: K12 seq_column")
+    seq_column_ref(seqs, base, width, out);
+    hook_k12(seqs, width, out);
+}
+
+fn seq_column_ref(seqs: &[u64], base: u64, width: usize, out: &mut [u8]) {
+    if width == 0 {
+        return;
+    }
+    for (o, &s) in out.chunks_exact_mut(width).zip(seqs) {
+        o.copy_from_slice(&s.wrapping_sub(base).to_le_bytes()[..width]);
+    }
 }
 
 // ───────────────────────────── K13 ─────────────────────────────
@@ -190,8 +593,13 @@ pub fn seq_column(seqs: &[u64], base: u64, width: usize, out: &mut [u8]) {
 /// The safe wrapper panics when `at + src.len() > dst.len()`, as
 /// `copy_from_slice` would.
 pub fn copy_slack(dst: &mut [u8], at: usize, src: &[u8]) {
-    let _ = (dst, at, src);
-    unimplemented!("slice 035: K13 copy_slack")
+    let saved = hook_k13_pre(dst, at, src);
+    copy_slack_ref(dst, at, src);
+    hook_k13_post(dst, at, src, saved);
+}
+
+fn copy_slack_ref(dst: &mut [u8], at: usize, src: &[u8]) {
+    dst[at..at + src.len()].copy_from_slice(src);
 }
 
 // ───────────────────────────── K15 ─────────────────────────────
@@ -214,29 +622,130 @@ pub fn copy_slack(dst: &mut [u8], at: usize, src: &[u8]) {
 /// unspecified, but the kernel never panics and never reads outside
 /// `rend`. The parser rejects such pages before K15 runs.
 pub fn wanted_pages(select: &[u64; 4], rend: &[u8]) -> u64 {
-    let _ = (select, rend);
-    unimplemented!("slice 035: K15 wanted_pages")
+    match hook_k15(select, rend) {
+        Some(sel) => wanted_pages_ref(&sel, rend),
+        None => wanted_pages_ref(select, rend),
+    }
+}
+
+/// Bits `lo ..= hi` of a `u64`, the part below 64; nothing when `lo > hi`.
+#[inline(always)]
+pub(crate) fn page_bits(lo: u32, hi: u32) -> u64 {
+    if lo > hi || lo >= 64 {
+        return 0;
+    }
+    (u64::MAX >> (63 - hi.min(63))) & (u64::MAX << lo)
+}
+
+/// The reference: one selected entry at a time.
+fn wanted_pages_ref(select: &[u64; 4], rend: &[u8]) -> u64 {
+    let (cols, _) = rend.as_chunks::<4>();
+    let mut want = 0u64;
+    let mut prev = 0u32;
+    for (i, c) in cols.iter().enumerate().take(MAX_ENTRIES) {
+        let r = u32::from_le_bytes(*c);
+        if (select[i / 64] >> (i % 64)) & 1 == 1 && r > prev {
+            want |= page_bits(prev / 4096, (r - 1) / 4096);
+        }
+        prev = r;
+    }
+    want
+}
+
+/// `rend[i − 1]` of a column (`rend[−1] = 0`): the run bytes before
+/// entry `i`. `i` is at most the column's length.
+#[inline(always)]
+fn rend_at(cols: &[[u8; 4]], i: usize) -> u32 {
+    match i.checked_sub(1) {
+        None => 0,
+        Some(j) => u32::from_le_bytes(cols[j]),
+    }
+}
+
+/// K15 as every vector level runs it: word operations over the selection
+/// mask. For each maximal stretch `a..=b` of selected entries, the wanted
+/// pages are `rend[a−1] / 4096 ..= (rend[b] − 1) / 4096` when
+/// `rend[b] > rend[a−1]` (design 04 §3.4); on a valid column that is the
+/// union of the stretch's entries' pages, because the run bytes of entries
+/// `a..=b` are exactly `rend[a−1] .. rend[b]`.
+#[inline(always)]
+pub(crate) fn wanted_pages_words(select: &[u64; 4], rend: &[u8]) -> u64 {
+    let (cols, _) = rend.as_chunks::<4>();
+    let n = cols.len().min(MAX_ENTRIES);
+    let mut sel = *select;
+    for (k, word) in sel.iter_mut().enumerate() {
+        let lo = 64 * k;
+        if n <= lo {
+            *word = 0;
+        } else if n - lo < 64 {
+            *word &= (1u64 << (n - lo)) - 1;
+        }
+    }
+    let mut want = 0u64;
+    // The stretch `a..e` (`e` exclusive) adds the pages of run bytes
+    // `rend[a − 1] .. rend[e − 1]`.
+    let mut add = |a: usize, e: usize| {
+        let (s, t) = (rend_at(cols, a), rend_at(cols, e));
+        if t > s {
+            want |= page_bits(s / 4096, (t - 1) / 4096);
+        }
+    };
+    // The first entry of the open stretch, if one is open.
+    let mut open: Option<usize> = None;
+    for (k, &w) in sel.iter().enumerate() {
+        let base = 64 * k;
+        let mut pos = 0u32;
+        loop {
+            let a = match open {
+                Some(a) => a,
+                None => {
+                    // The next selected bit at or after `pos`.
+                    let rest = w.checked_shr(pos).unwrap_or(0);
+                    if rest == 0 {
+                        break;
+                    }
+                    pos += rest.trailing_zeros();
+                    base + pos as usize
+                }
+            };
+            // The next unselected bit at or after `pos` ends the stretch.
+            let gaps = (!w).checked_shr(pos).unwrap_or(0);
+            if gaps == 0 {
+                // It runs past this word.
+                open = Some(a);
+                break;
+            }
+            pos += gaps.trailing_zeros();
+            add(a, base + pos as usize);
+            open = None;
+        }
+    }
+    if let Some(a) = open {
+        add(a, n);
+    }
+    want
 }
 
 // ───────────────────────────── table shims ─────────────────────────────
 
 // `unsafe fn` shims so the scalar code fits the kernel table. They have no
-// safety requirements.
+// safety requirements. They call the references without the canary hooks:
+// the safe wrappers in `lib.rs` apply those, once, at every level.
 
 pub(crate) unsafe fn xxh3_4088_unsafe(data: &[u8; CHECKSUM_LEN], seed: u64) -> u64 {
-    xxh3_4088(data, seed)
+    xxh3_long(data, seed)
 }
 
 pub(crate) unsafe fn xxh3_4096_unsafe(data: &[u8; PAGE_LEN], seed: u64) -> u64 {
-    xxh3_4096(data, seed)
+    xxh3_long(data, seed)
 }
 
 pub(crate) unsafe fn validate_groups_unsafe(page: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
-    validate_groups(page, p)
+    validate_groups_ref(page, p)
 }
 
 pub(crate) unsafe fn heads16_unsafe(raw: &[u8; 64], valid: &[u8; 16], lanes: usize) -> [u8; 64] {
-    heads16(raw, valid, lanes)
+    heads16_ref(raw, valid, lanes)
 }
 
 pub(crate) unsafe fn prefix_sum_u16_unsafe(lens: &[u16], start: u16, out: &mut [u16]) {
@@ -244,7 +753,7 @@ pub(crate) unsafe fn prefix_sum_u16_unsafe(lens: &[u16], start: u16, out: &mut [
 }
 
 pub(crate) unsafe fn prefix_sum_u32_unsafe(lens: &[u32], start: u32, out: &mut [u32]) {
-    prefix_sum_u32(lens, start, out)
+    prefix_sum_u32_ref(lens, start, out)
 }
 
 pub(crate) unsafe fn leaf_position_sum_unsafe(run: &[u8; 16], k: usize) -> u32 {
@@ -252,15 +761,141 @@ pub(crate) unsafe fn leaf_position_sum_unsafe(run: &[u8; 16], k: usize) -> u32 {
 }
 
 pub(crate) unsafe fn seq_column_unsafe(seqs: &[u64], base: u64, width: usize, out: &mut [u8]) {
-    seq_column(seqs, base, width, out)
+    seq_column_ref(seqs, base, width, out)
 }
 
 pub(crate) unsafe fn copy_slack_unsafe(dst: &mut [u8], at: usize, src: &[u8]) {
-    copy_slack(dst, at, src)
+    copy_slack_ref(dst, at, src)
 }
 
 pub(crate) unsafe fn wanted_pages_unsafe(select: &[u64; 4], rend: &[u8]) -> u64 {
-    wanted_pages(select, rend)
+    wanted_pages_ref(select, rend)
+}
+
+// ───────────────────────────── canary hooks ─────────────────────────────
+
+// Each hook applies one planted bug (`canary`) to a kernel call. They run
+// in the scalar references above and in the safe wrappers of `Kernels`, so
+// a planted bug shows at every level (or, for K1, at the one it names).
+// Without `--cfg gluon_canary` every hook is an empty inline function.
+
+#[cfg(gluon_canary)]
+fn is_planted(c: canary::Canary) -> bool {
+    canary::planted() == Some(c)
+}
+
+/// K1: `Some(input with its last byte zeroed)` when `K1LastByteAt(level)`
+/// is planted.
+#[inline(always)]
+pub(crate) fn hook_k1<const L: usize>(level: SimdLevel, data: &[u8; L]) -> Option<[u8; L]> {
+    #[cfg(gluon_canary)]
+    if is_planted(canary::Canary::K1LastByteAt(level)) {
+        let mut d = *data;
+        if let Some(b) = d.last_mut() {
+            *b = 0;
+        }
+        return Some(d);
+    }
+    let _ = (level, data);
+    None
+}
+
+/// K4: `Some(page with the hint line it should have)` when `K4SkipHints`
+/// is planted, so rule 7 always holds.
+#[inline(always)]
+pub(crate) fn hook_k4(page: &[u8; PAGE_LEN], p: &GroupCheck) -> Option<[u8; PAGE_LEN]> {
+    #[cfg(gluon_canary)]
+    if is_planted(canary::Canary::K4SkipHints)
+        && let Some((n, _)) = check_params(p)
+    {
+        let mut fixed = *page;
+        fixed[HINTS_OFF..HINTS_OFF + 64].copy_from_slice(&hints_want(page, n));
+        return Some(fixed);
+    }
+    let _ = (page, p);
+    None
+}
+
+/// K10: lane 15 gets lane 14's head when `K10WrongLane` is planted.
+#[inline(always)]
+pub(crate) fn hook_k10(out: &mut [u8; 64], lanes: usize) {
+    #[cfg(gluon_canary)]
+    if is_planted(canary::Canary::K10WrongLane) && lanes >= 16 {
+        out.copy_within(56..60, 60);
+    }
+    let _ = (out, lanes);
+}
+
+/// K11: the `u32` prefix sum becomes exclusive when `K11RendOffByOne` is
+/// planted.
+#[inline(always)]
+pub(crate) fn hook_k11_rend(lens: &[u32], out: &mut [u32]) {
+    #[cfg(gluon_canary)]
+    if is_planted(canary::Canary::K11RendOffByOne) {
+        for (o, &l) in out.iter_mut().zip(lens) {
+            *o = o.wrapping_sub(l);
+        }
+    }
+    let _ = (lens, out);
+}
+
+/// K12: the last seq is written without subtracting `base` when
+/// `K12LastNotRebased` is planted.
+#[inline(always)]
+pub(crate) fn hook_k12(seqs: &[u64], width: usize, out: &mut [u8]) {
+    #[cfg(gluon_canary)]
+    if is_planted(canary::Canary::K12LastNotRebased)
+        && width > 0
+        && let Some(&last) = seqs.last()
+    {
+        let at = out.len() - width;
+        out[at..].copy_from_slice(&last.to_le_bytes()[..width]);
+    }
+    let _ = (seqs, width, out);
+}
+
+/// K13, before the copy: the byte the planted bug leaves uncopied.
+#[inline(always)]
+pub(crate) fn hook_k13_pre(dst: &[u8], at: usize, src: &[u8]) -> Option<u8> {
+    #[cfg(gluon_canary)]
+    if is_planted(canary::Canary::K13ShortLongCopy) && src.len() > 32 {
+        return Some(dst[at + src.len() - 1]);
+    }
+    let _ = (dst, at, src);
+    None
+}
+
+/// K13, after the copy: restores that byte (one byte copied less).
+#[inline(always)]
+pub(crate) fn hook_k13_post(dst: &mut [u8], at: usize, src: &[u8], saved: Option<u8>) {
+    if let Some(b) = saved {
+        dst[at + src.len() - 1] = b;
+    }
+}
+
+/// K15: `Some(selection without its last stretch)` when `K15DropStretch`
+/// is planted and the selection (below `n`) has two or more stretches.
+#[inline(always)]
+pub(crate) fn hook_k15(select: &[u64; 4], rend: &[u8]) -> Option<[u64; 4]> {
+    #[cfg(gluon_canary)]
+    if is_planted(canary::Canary::K15DropStretch) {
+        let n = (rend.len() / 4).min(MAX_ENTRIES);
+        let bit = |i: usize| (select[i / 64] >> (i % 64)) & 1 == 1;
+        let starts: Vec<usize> = (0..n)
+            .filter(|&i| bit(i) && (i == 0 || !bit(i - 1)))
+            .collect();
+        if starts.len() >= 2 {
+            let mut sel = *select;
+            let mut i = starts[starts.len() - 1];
+            while i < n && bit(i) {
+                sel[i / 64] &= !(1u64 << (i % 64));
+                i += 1;
+            }
+            return Some(sel);
+        }
+    }
+    let _ = (select, rend);
+    None
 }
 
 // ───────────────────────────── canaries ─────────────────────────────

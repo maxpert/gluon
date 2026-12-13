@@ -2,6 +2,8 @@
 //! shared by the builder and the parser so that both derive the section
 //! offsets the same way.
 
+use gluon_simd::Kernels;
+
 use crate::coding::xxh3;
 use crate::key::HEAD_PAD;
 
@@ -239,14 +241,24 @@ pub(super) fn wr64(b: &mut PageBuf, at: usize, v: u64) {
 }
 
 /// Writes the common trailer and the object-seeded checksum
-/// (design 03 §1.2).
-pub(super) fn seal(b: &mut PageBuf, object_id: u64, page_no: u32, page_type: u8, seed: u64) {
+/// (design 03 §1.2), the checksum by K1 at 4,088 bytes.
+pub(super) fn seal(
+    b: &mut PageBuf,
+    object_id: u64,
+    page_no: u32,
+    page_type: u8,
+    seed: u64,
+    kernels: &Kernels,
+) {
     wr64(b, T_OBJECT_ID, object_id);
     wr32(b, T_PAGE_NO, page_no);
     b[T_PAGE_TYPE] = page_type;
     b[T_CODEC] = 0;
     wr16(b, T_RESERVED, 0);
-    let sum = xxh3(&b[..T_CHECKSUM], seed);
+    let sum = match b.first_chunk::<T_CHECKSUM>() {
+        Some(sealed) => kernels.xxh3_4088(sealed, seed),
+        None => xxh3(&b[..T_CHECKSUM], seed),
+    };
     wr64(b, T_CHECKSUM, sum);
 }
 

@@ -429,6 +429,8 @@ mod canary {
         DropFillCount,
         RunCapOnMixed,
         RunCapIgnored,
+        K2NoTieSearch,
+        K3StopAtGroupEnd,
     }
 
     #[inline(always)]

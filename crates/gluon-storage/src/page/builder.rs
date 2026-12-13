@@ -1,12 +1,23 @@
-//! The group builder (design 04 §1.4, §1.5): scalar code.
+//! The group builder (design 04 §1.4, §1.5, §5.1).
 //!
 //! The open key page keeps its keys back to back in one buffer and one
-//! fixed-size record per entry, its value heap and its run buffer. Its
-//! `cp_len` and the sum of its key suffixes are kept up to date, so the
-//! derived layout with one more entry (close rule 1) costs O(1) unless the
-//! entry shortens the common prefix.
+//! fixed-size record per entry, and its value heap. Its `cp_len` and the
+//! sum of its key suffixes are kept up to date, so the derived layout with
+//! one more entry (close rule 1) costs O(1) unless the entry shortens the
+//! common prefix.
+//!
+//! The open group's key page slot and run pages are in the region already:
+//! a `RunValue` is copied once, by K13, straight into its run pages, which
+//! start zeroed, so the last one is zero past the run without a pass of
+//! its own. At close the key page is written in its slot with the kernels
+//! of slice 035: K10 builds each group's heads, K11 the `kend`, `vend` and
+//! `rend` columns as prefix sums, K12 the seq column, K13 the key heap and
+//! value heap, and K1 hashes the run pages (`rhash`, 4,096 bytes) and seals
+//! the page (4,088 bytes). Every level writes the same bytes.
 
 use std::cmp::Ordering;
+
+use gluon_simd::Kernels;
 
 use crate::coding::{SEED_FILE, xxh3};
 use crate::error::Result;
@@ -35,7 +46,7 @@ struct Pending {
     run_len: usize,
 }
 
-/// The `GB2` group builder (§1.4, §1.5): scalar code.
+/// The `GB2` group builder (§1.4, §1.5).
 ///
 /// Packs entries, added in internal order (user key ascending, then seq
 /// descending), into groups and a large region. Every byte is fixed by the
@@ -47,16 +58,22 @@ pub struct GroupBuilder {
     cutoffs: Cutoffs,
     object_id: u64,
     seed: u64,
+    kernels: &'static Kernels,
 
-    /// The group region so far, and one ref per key page.
+    /// The group region so far, and one ref per key page. While a group is
+    /// open, its key page slot (zeroed) and its run pages so far are the
+    /// last pages.
     pages: Vec<PageBuf>,
     refs: Vec<GroupRef>,
 
-    /// The open key page: its entries, keys, value heap and run buffer.
+    /// The open key page: its entries, keys and value heap; the index of
+    /// its slot in `pages` and the bytes of its run so far (in the run
+    /// pages after the slot).
     open: Vec<Pending>,
     keys: Vec<u8>,
     vheap: Vec<u8>,
-    run: Vec<u8>,
+    slot: Option<usize>,
+    run_len: usize,
     seq_min: Seq,
     seq_max: Seq,
     /// `cp_len` of the open page (common prefix of its first and last key)
@@ -78,8 +95,20 @@ pub struct GroupBuilder {
 }
 
 impl GroupBuilder {
-    /// `InvalidArgument` when `config` is out of range.
+    /// `InvalidArgument` when `config` is out of range. Builds with the
+    /// process-wide kernels (`gluon_simd::kernels()`).
     pub fn new(config: BuilderConfig, object: ObjectIdentity) -> Result<GroupBuilder> {
+        Self::with_kernels(config, object, gluon_simd::kernels())
+    }
+
+    /// As [`GroupBuilder::new`], building with `kernels` (slice 035: K1,
+    /// K10 to K13). Every level gives the same bytes. Tests use this to
+    /// force a SIMD level.
+    pub fn with_kernels(
+        config: BuilderConfig,
+        object: ObjectIdentity,
+        kernels: &'static Kernels,
+    ) -> Result<GroupBuilder> {
         config.validate()?;
         let cutoffs = config.cutoffs()?;
         Ok(GroupBuilder {
@@ -87,12 +116,14 @@ impl GroupBuilder {
             cutoffs,
             object_id: object.object_id,
             seed: object.seed(),
+            kernels,
             pages: Vec::new(),
             refs: Vec::new(),
             open: Vec::with_capacity(MAX_ENTRIES),
             keys: Vec::new(),
             vheap: Vec::new(),
-            run: Vec::new(),
+            slot: None,
+            run_len: 0,
             seq_min: 0,
             seq_max: 0,
             cp: 0,
@@ -103,18 +134,6 @@ impl GroupBuilder {
             large: Vec::new(),
             large_dirs: Vec::new(),
         })
-    }
-
-    /// As [`GroupBuilder::new`], building with `kernels` (slice 035: K1,
-    /// K10 to K13). Every level gives the same bytes. Tests use this to
-    /// force a SIMD level.
-    pub fn with_kernels(
-        config: BuilderConfig,
-        object: ObjectIdentity,
-        kernels: &'static gluon_simd::Kernels,
-    ) -> Result<GroupBuilder> {
-        let _ = (config, object, kernels);
-        unimplemented!("slice 035: GroupBuilder::with_kernels")
     }
 
     /// Appends one entry. Entries arrive in internal order (user key
@@ -183,7 +202,10 @@ impl GroupBuilder {
             0
         };
         let room = u32::MAX as usize - 2 * (1 + super::MAX_RUN_PAGES);
-        if self.pages.len() > room || self.large.len() + large_add > room - self.pages.len() {
+        // Pages of closed groups: the open group's slot and run pages are
+        // the room's `2 × (1 + 64)` margin.
+        let closed = self.slot.unwrap_or(self.pages.len());
+        if closed > room || self.large.len() + large_add > room - closed {
             return Err(invalid("group builder: the table passes 2^32 pages"));
         }
         // §1.4: any single entry fits a fresh group. Unreachable for
@@ -209,13 +231,17 @@ impl GroupBuilder {
             self.close_page(same_key);
         }
 
-        // Append to the open page.
+        // Append to the open page; a new group takes its key page slot.
+        if self.slot.is_none() {
+            self.slot = Some(self.pages.len());
+            self.pages.resize_with(self.pages.len() + 1, zero_page);
+        }
         match vk {
             ValueKind::Inline => self.vheap.extend_from_slice(value),
             ValueKind::Run => {
-                self.run.extend_from_slice(value);
-                // Canary: pad each run value to a page.
-                self.run.resize(self.run.len() + run_add - value.len(), 0);
+                // With the `PadRunValues` canary, `run_add` reaches the next
+                // page boundary; the pages are zero there already.
+                self.append_run(value, run_add);
                 self.max_run_value = self.max_run_value.max(value.len());
             }
             ValueKind::Large => {
@@ -260,10 +286,39 @@ impl GroupBuilder {
     /// `PadRunValues` canary, up to the next page boundary.
     fn run_bytes(&self, len: usize) -> usize {
         if planted(Canary::PadRunValues) {
-            (self.run.len() + len).div_ceil(PAGE_SIZE) * PAGE_SIZE - self.run.len()
+            (self.run_len + len).div_ceil(PAGE_SIZE) * PAGE_SIZE - self.run_len
         } else {
             len
         }
+    }
+
+    /// Copies a `RunValue` into the open group's run pages (K13), adding
+    /// zeroed pages as the run reaches them, and advances the run by
+    /// `run_add` bytes (`value.len()`, or more with `PadRunValues`). The
+    /// open group's slot exists.
+    fn append_run(&mut self, value: &[u8], run_add: usize) {
+        let Some(slot) = self.slot else {
+            return;
+        };
+        let first = slot + 1;
+        let end = self.run_len + run_add;
+        let need = first + end.div_ceil(PAGE_SIZE);
+        if self.pages.len() < need {
+            self.pages.resize_with(need, zero_page);
+        }
+        let mut at = self.run_len;
+        let mut src = value;
+        while !src.is_empty() {
+            let off = at % PAGE_SIZE;
+            let take = src.len().min(PAGE_SIZE - off);
+            let page = &mut self.pages[first + at / PAGE_SIZE];
+            // `dst` is exactly the copy: no slack past the run.
+            self.kernels
+                .copy_slack(&mut page[off..off + take], 0, &src[..take]);
+            at += take;
+            src = &src[take..];
+        }
+        self.run_len = end;
     }
 
     fn key_of(&self, e: &Pending) -> &[u8] {
@@ -305,7 +360,7 @@ impl GroupBuilder {
             return true;
         }
         // Rule 4: the run would pass 64 pages.
-        let run_len = self.run.len() + run_add;
+        let run_len = self.run_len + run_add;
         if run_len > MAX_RUN_BYTES {
             return true;
         }
@@ -353,21 +408,21 @@ impl GroupBuilder {
         let s = Sections::derive(
             n,
             seq_width(self.seq_max - self.seq_min),
-            !self.run.is_empty(),
+            self.run_len > 0,
             self.cp + self.suffix_sum,
             self.vheap.len(),
-            self.run.len().div_ceil(PAGE_SIZE),
+            self.run_len.div_ceil(PAGE_SIZE),
         );
         // While rule 5 can still apply to the group, the run share is over
         // R × 4,096 bytes.
         let sv = self.config.small_value_max;
-        let run_limit = if sv > 0 && !self.run.is_empty() && self.max_run_value <= sv {
+        let run_limit = if sv > 0 && self.run_len > 0 && self.max_run_value <= sv {
             self.config.run_cap_pages * PAGE_SIZE
         } else {
             MAX_RUN_BYTES
         };
         let payload = 100 * s.end >= p * PAYLOAD_END && !planted(Canary::DropFillPayload);
-        let run = 100 * self.run.len() >= p * run_limit && !planted(Canary::DropFillRun);
+        let run = 100 * self.run_len >= p * run_limit && !planted(Canary::DropFillRun);
         let count = 100 * n >= p * MAX_ENTRIES && !planted(Canary::DropFillCount);
         payload || run || count
     }
@@ -392,7 +447,12 @@ impl GroupBuilder {
                 p[..chunk.len()].copy_from_slice(chunk);
                 self.large.push(p);
             }
-            let h = xxh3(self.large[start..].as_flattened(), SEED_FILE);
+            // A segment of one page is K1's 4,096-byte shape; a longer one
+            // is one XXH3 over the padded segment.
+            let h = match &self.large[start..] {
+                [one] => self.kernels.xxh3_4096(one, SEED_FILE),
+                many => xxh3(many.as_flattened(), SEED_FILE),
+            };
             entries.extend_from_slice(&h.to_le_bytes());
             wr64(
                 &mut self.large[dir_start + j / DIR_ENTRIES],
@@ -407,28 +467,45 @@ impl GroupBuilder {
         r
     }
 
-    /// Writes the open key page and its run pages, and starts a new page.
-    /// `cont_next`: the next entry has `SAME_KEY`.
+    /// Writes the open key page into its slot, before its run pages, and
+    /// starts a new page. `cont_next`: the next entry has `SAME_KEY`.
     ///
-    /// The run's last page is zero-filled, `rhash` computed, the key page
-    /// written with its checksum, then the run pages (§1.4).
+    /// The run pages are in place already, zero past the run's end; their
+    /// `rhash` is computed, then the key page written with its checksum
+    /// (§1.4).
     fn close_page(&mut self, cont_next: bool) {
+        let k = self.kernels;
         let n = self.open.len();
         let cp = self.cp;
         let kheap_len = cp + self.suffix_sum;
-        let run_pages = self.run.len().div_ceil(PAGE_SIZE);
-        let has_run = !self.run.is_empty();
+        let run_pages = self.run_len.div_ceil(PAGE_SIZE);
+        let has_run = self.run_len > 0;
         let seq_base = self.seq_min;
         let seq_w = seq_width(self.seq_max - seq_base);
         let s = Sections::derive(n, seq_w, has_run, kheap_len, self.vheap.len(), run_pages);
         debug_assert!(s.fits(), "the open page always fits");
+        let slot = match self.slot.take() {
+            Some(slot) => slot,
+            None => {
+                // `add` opens the slot with the group's first entry.
+                self.pages.push(zero_page());
+                self.pages.len() - 1
+            }
+        };
+        debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
         // `add` keeps the group region below 2^32 pages.
-        let page_no = self.pages.len() as u32;
-        let es = &self.open;
-        let first = &self.keys[es[0].key_start..es[0].key_end];
+        let page_no = slot as u32;
 
-        let mut page = [0u8; PAGE_SIZE];
-        let b = &mut page;
+        // rhash: K1 over each run page where it lies.
+        let mut rhash = [0u64; super::MAX_RUN_PAGES];
+        for (j, h) in rhash.iter_mut().enumerate().take(run_pages) {
+            *h = k.xxh3_4096(&self.pages[slot + 1 + j], SEED_FILE);
+        }
+
+        let es = &self.open;
+        let keys = &self.keys;
+        let first = &keys[es[0].key_start..es[0].key_end];
+        let b = &mut self.pages[slot];
 
         // Flags.
         let mut flags = 0u16;
@@ -481,82 +558,114 @@ impl GroupBuilder {
         let p16 = cp.min(16);
         b[H_PREFIX16..H_PREFIX16 + p16].copy_from_slice(&first[..p16]);
 
-        // Hints, and the padding of unused lanes: heads FF FF FF 7F, tags 0,
-        // kend = kheap_len, kinds 0.
-        let g = n.div_ceil(16);
-        for j in 0..16 {
-            let at = HINTS_OFF + 4 * j;
-            let h = if j < g {
-                let last = &es[(16 * j + 15).min(n - 1)];
-                stored_head(&self.keys[last.key_start + cp..last.key_end])
-            } else {
-                HEAD_PAD_BYTES
-            };
-            b[at..at + 4].copy_from_slice(&h);
-        }
-        for lane in n..16 * g {
-            let go = GROUPS_OFF + GROUP_SIZE * (lane / 16);
-            let li = lane % 16;
-            b[go + 4 * li..go + 4 * li + 4].copy_from_slice(&HEAD_PAD_BYTES);
-            wr16(b, go + G_KEND + 2 * li, kheap_len as u16);
+        // The columns' inputs. Suffixes are at most 1,020 bytes, value
+        // slots at most 2,048 and run steps at most 65,536: each fits.
+        let mut klen = [0u16; MAX_ENTRIES];
+        let mut vlen = [0u16; MAX_ENTRIES];
+        let mut rlen = [0u32; MAX_ENTRIES];
+        let mut seqs = [0u64; MAX_ENTRIES];
+        for (i, e) in es.iter().enumerate() {
+            klen[i] = suffix_len(&keys[e.key_start..e.key_end], cp) as u16;
+            vlen[i] = e.vheap_len as u16;
+            rlen[i] = e.run_len as u32;
+            seqs[i] = e.seq;
         }
 
-        // Entries: lanes, seq column, vend, rend, key heap.
-        b[s.kheap_off..s.kheap_off + cp].copy_from_slice(&first[..cp]);
+        // Groups: heads by K10, kend by K11, tags and kinds per entry. The
+        // unused lanes of the last group get the padding head (K10), tag 0
+        // and kinds 0 (the slot is zeroed), and kend = kheap_len.
+        let mut kend = [0u16; MAX_ENTRIES];
+        k.prefix_sum_u16(&klen[..n], cp as u16, &mut kend[..n]);
+        let g = n.div_ceil(16);
+        for gi in 0..g {
+            let go = GROUPS_OFF + GROUP_SIZE * gi;
+            let lanes = (n - 16 * gi).min(16);
+            let mut raw = [0u8; 64];
+            let mut valid = [0u8; 16];
+            for li in 0..lanes {
+                let e = &es[16 * gi + li];
+                let key = &keys[e.key_start..e.key_end];
+                let rest_at = e.key_start + cp;
+                let v = (e.key_end - rest_at).min(4);
+                // Four bytes of the key buffer where it has them: K10
+                // ignores those past `valid`.
+                match keys.get(rest_at..rest_at + 4) {
+                    Some(four) => raw[4 * li..4 * li + 4].copy_from_slice(four),
+                    None => raw[4 * li..4 * li + v].copy_from_slice(&key[cp..cp + v]),
+                }
+                valid[li] = v as u8;
+                b[go + G_TAGS + li] = tag(key_hash(key));
+                b[go + G_KINDS + li] =
+                    e.vk as u8 | (((4 - v) as u8) << 3) | if e.same_key { SAME_KEY } else { 0 };
+            }
+            let heads = k.heads16(&raw, &valid, lanes);
+            b[go..go + 64].copy_from_slice(&heads);
+            // Hint gi: the head of the group's last entry.
+            b[HINTS_OFF + 4 * gi..HINTS_OFF + 4 * gi + 4]
+                .copy_from_slice(&heads[4 * (lanes - 1)..4 * lanes]);
+            for li in 0..16 {
+                let v = if li < lanes {
+                    kend[16 * gi + li]
+                } else {
+                    kheap_len as u16
+                };
+                wr16(b, go + G_KEND + 2 * li, v);
+            }
+        }
+        for j in g..16 {
+            b[HINTS_OFF + 4 * j..HINTS_OFF + 4 * j + 4].copy_from_slice(&HEAD_PAD_BYTES);
+        }
+
+        // The seq column (K12); vend and rend (K11).
+        if seq_w > 0 {
+            k.seq_column(
+                &seqs[..n],
+                seq_base,
+                seq_w,
+                &mut b[s.seq_off..s.seq_off + n * seq_w],
+            );
+        }
+        let mut vend = [0u16; MAX_ENTRIES];
+        k.prefix_sum_u16(&vlen[..n], 0, &mut vend[..n]);
+        for (i, v) in vend[..n].iter().enumerate() {
+            wr16(b, s.vend_off + 2 * i, *v);
+        }
+        if has_run {
+            let mut rend = [0u32; MAX_ENTRIES];
+            k.prefix_sum_u32(&rlen[..n], 0, &mut rend[..n]);
+            for (i, r) in rend[..n].iter().enumerate() {
+                wr32(b, s.rend_off + 4 * i, *r);
+            }
+            debug_assert_eq!(rend[n - 1] as usize, self.run_len);
+        }
+
+        // The key heap: the prefix, then each suffix by K13 (its slack stays
+        // inside the key heap, where the next suffix covers it); the value
+        // heap.
+        let kheap = &mut b[s.kheap_off..s.kheap_end];
+        kheap[..cp].copy_from_slice(&first[..cp]);
         let mut kpos = cp;
-        let mut vpos = 0usize;
-        let mut rpos = 0usize;
-        for (i, e) in es.iter().enumerate() {
-            let key = &self.keys[e.key_start..e.key_end];
-            let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
-            let li = i % 16;
-            let rest = &key[cp..];
-            let valid = rest.len().min(4);
-            b[go + 4 * li..go + 4 * li + 4].copy_from_slice(&stored_head(rest));
-            b[go + G_TAGS + li] = tag(key_hash(key));
-            let suffix = &rest[valid..];
-            b[s.kheap_off + kpos..s.kheap_off + kpos + suffix.len()].copy_from_slice(suffix);
+        for e in es.iter() {
+            let key = &keys[e.key_start..e.key_end];
+            let suffix = &key[(cp + 4).min(key.len())..];
+            k.copy_slack(kheap, kpos, suffix);
             kpos += suffix.len();
-            wr16(b, go + G_KEND + 2 * li, kpos as u16);
-            b[go + G_KINDS + li] =
-                e.vk as u8 | (((4 - valid) as u8) << 3) | if e.same_key { SAME_KEY } else { 0 };
-            if seq_w > 0 {
-                let d = (e.seq - seq_base).to_le_bytes();
-                let at = s.seq_off + i * seq_w;
-                b[at..at + seq_w].copy_from_slice(&d[..seq_w]);
-            }
-            vpos += e.vheap_len;
-            wr16(b, s.vend_off + 2 * i, vpos as u16);
-            rpos += e.run_len;
-            if has_run {
-                wr32(b, s.rend_off + 4 * i, rpos as u32);
-            }
         }
         debug_assert_eq!(kpos, kheap_len);
-        debug_assert_eq!(vpos, self.vheap.len());
-        debug_assert_eq!(rpos, self.run.len());
-        b[s.vheap_off..s.vheap_off + self.vheap.len()].copy_from_slice(&self.vheap);
+        k.copy_slack(&mut b[s.vheap_off..s.vheap_end], 0, &self.vheap);
 
-        // Run pages: zero-filled past the run's end, hashed into rhash.
-        let run_start = self.pages.len() + 1;
-        self.pages.reserve(1 + run_pages);
-        self.pages.push([0u8; PAGE_SIZE]);
-        for (j, chunk) in self.run.chunks(PAGE_SIZE).enumerate() {
-            let mut rp = [0u8; PAGE_SIZE];
-            rp[..chunk.len()].copy_from_slice(chunk);
-            wr64(b, s.rhash_off + 8 * j, xxh3(&rp, SEED_FILE));
-            self.pages.push(rp);
+        // rhash, then the trailer and checksum (K1).
+        for (j, h) in rhash.iter().enumerate().take(run_pages) {
+            wr64(b, s.rhash_off + 8 * j, *h);
         }
-        seal(b, self.object_id, page_no, PAGE_TYPE_DATA, self.seed);
-        debug_assert_eq!(self.pages.len(), run_start + run_pages);
-        self.pages[run_start - 1] = page;
+        seal(b, self.object_id, page_no, PAGE_TYPE_DATA, self.seed, k);
 
         let last = &es[n - 1];
         self.refs.push(GroupRef {
             page: page_no,
             run: run_pages as u8,
             front: s.vheap_off.div_ceil(64) as u8,
-            last_key: self.keys[last.key_start..last.key_end].to_vec(),
+            last_key: keys[last.key_start..last.key_end].to_vec(),
             last_seq: last.seq,
         });
 
@@ -564,7 +673,7 @@ impl GroupBuilder {
         self.open.clear();
         self.keys.clear();
         self.vheap.clear();
-        self.run.clear();
+        self.run_len = 0;
         self.cp = 0;
         self.suffix_sum = 0;
         self.max_run_value = 0;
@@ -588,6 +697,7 @@ impl GroupBuilder {
                 page_no,
                 PAGE_TYPE_LARGE_DIR,
                 self.seed,
+                self.kernels,
             );
         }
         let key_pages = self.refs.len() as u32;
@@ -601,4 +711,9 @@ impl GroupBuilder {
             refs: self.refs,
         })
     }
+}
+
+/// A zeroed page, built in place by `resize_with`.
+fn zero_page() -> PageBuf {
+    [0u8; PAGE_SIZE]
 }
