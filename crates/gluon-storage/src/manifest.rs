@@ -42,6 +42,21 @@
 //! the previous manifest removed: per table, `AddTable` then `RemoveTable`
 //! (see [`ManifestWriter::create_carrying`]). The format is unchanged.
 //!
+//! # Rolling while open (slice 036, DUR-3)
+//!
+//! A running store rolls to a new manifest ([`ManifestWriter::roll`]) once
+//! an append leaves the current one above `max_manifest_bytes` and above
+//! twice `S`, its length right after its creation (the header, the
+//! snapshot record and any carry record; see [`ManifestWriter::roll_due`]),
+//! so it never exceeds `max(max_manifest_bytes, 2 × S)` plus one edit. The new manifest is written by
+//! [`ManifestWriter::create_carrying`]'s install path (new file synced,
+//! directory synced, `CURRENT.tmp` synced and renamed, directory synced);
+//! only then is the old manifest removed. Its snapshot is the live version,
+//! and its carry record holds the tables an acknowledged edit removed whose
+//! files may still be on disk ([`ManifestWriter::awaiting_deletion`]), so
+//! the next open still knows them dead. Any failure in a roll poisons the
+//! writer.
+//!
 //! # Recovery rules (decision 7)
 //!
 //! - `CURRENT` and the header are exact: any damage is `Corruption`.
@@ -112,6 +127,9 @@ const TAG_NEXT_FILE: u8 = 2;
 const TAG_LAST_SEQ: u8 = 3;
 const TAG_ADD_TABLE: u8 = 4;
 const TAG_REMOVE_TABLE: u8 = 5;
+
+/// The smallest `max_manifest_bytes` an open accepts (slice 036).
+pub const MIN_MAX_MANIFEST_BYTES: u64 = 64 << 10;
 
 const CURRENT: &str = "CURRENT";
 const CURRENT_TMP: &str = "CURRENT.tmp";
@@ -557,6 +575,20 @@ pub struct ManifestWriter {
     /// makes a manifest that replay rejects.
     tables: BTreeMap<u64, u8>,
     last_seq: Seq,
+    /// The version's `log_number` so far (slice 036: a roll's snapshot).
+    log_number: u64,
+    /// Bytes written to this file: the header and every record.
+    len: u64,
+    /// The roll rule's `S`: this file's length right after its creation,
+    /// that is the header, record 0 (the snapshot) and the carry record if
+    /// any (slice 036, review round 1 ruling 1).
+    snapshot_len: u64,
+    /// Tables an acknowledged edit removed whose files may still be on
+    /// disk (slice 036): a roll carries their proof
+    /// ([`ManifestWriter::create_carrying`]). The engine adds a
+    /// compaction's inputs with its edit and drops them once their removal
+    /// is durable.
+    awaiting: BTreeMap<u64, (u8, TableMeta)>,
     poisoned: bool,
 }
 
@@ -625,6 +657,9 @@ impl ManifestWriter {
             encode_record(&mut bytes, 1, &encode_payload(&edit), nonce)?;
             next_index = 2;
         }
+        // The roll rule's `S` (slice 036, review round 1 ruling 1): the
+        // whole file as created, the carry record included.
+        let snapshot_len = bytes.len() as u64;
 
         // 1. A stale CURRENT.tmp would make the create below fail.
         let tmp = dir.join(CURRENT_TMP);
@@ -652,6 +687,10 @@ impl ManifestWriter {
             next_index,
             tables: snapshot_tables,
             last_seq: snapshot.last_seq,
+            log_number: snapshot.log_number,
+            len: bytes.len() as u64,
+            snapshot_len,
+            awaiting: BTreeMap::new(),
             poisoned: false,
         })
     }
@@ -677,9 +716,11 @@ impl ManifestWriter {
             return Err(e.into());
         }
         self.next_index += 1;
+        self.len += rec.len() as u64;
         for t in &edit.tags {
             match t {
-                Tag::LogNumber(_) | Tag::NextFile(_) => {}
+                Tag::NextFile(_) => {}
+                Tag::LogNumber(v) => self.log_number = *v,
                 Tag::LastSeq(v) => self.last_seq = *v,
                 Tag::AddTable(l, m) => {
                     self.tables.insert(m.number, *l);
@@ -695,6 +736,135 @@ impl ManifestWriter {
     /// This manifest's file number.
     pub fn number(&self) -> u64 {
         self.number
+    }
+
+    /// Bytes written to this manifest: its header and every record.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Always false: a manifest holds at least its header.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The roll rule (slice 036): this manifest is above `max_bytes` and
+    /// above twice `S`, its length right after its creation (the header,
+    /// the snapshot record and the carry record, if any). The second
+    /// condition keeps a store whose snapshot, or carry, is itself large
+    /// from rolling on every edit: a roll comes at most once per doubling
+    /// of the file. Every edit is appended only while this is false, so
+    /// the file never exceeds `max(max_bytes, 2 × S)` plus one edit.
+    pub fn roll_due(&self, max_bytes: u64) -> bool {
+        !self.poisoned && self.len > max_bytes && self.len > self.snapshot_len.saturating_mul(2)
+    }
+
+    /// Records tables that an edit this writer appended removed, and whose
+    /// files are not yet durably deleted (slice 036): until
+    /// [`ManifestWriter::tables_deleted`] names them, every roll carries
+    /// their proof, so that the next open deletes them rather than moving
+    /// them to `lost/`. A table still in the version is ignored: its proof
+    /// would be false.
+    pub fn awaiting_deletion(&mut self, tables: impl IntoIterator<Item = (u8, TableMeta)>) {
+        for (level, meta) in tables {
+            if !self.tables.contains_key(&meta.number) {
+                self.awaiting.insert(meta.number, (level, meta));
+            }
+        }
+    }
+
+    /// The removal of these tables is durable (their directory synced):
+    /// later rolls no longer carry them.
+    pub fn tables_deleted(&mut self, numbers: &[u64]) {
+        for n in numbers {
+            self.awaiting.remove(n);
+        }
+    }
+
+    /// Rolls to manifest `number` (slice 036, DUR-3): a snapshot of the
+    /// version this manifest describes, with `levels` its tables (the
+    /// caller's live copy, checked against this writer's) and `next_file`
+    /// the counter after `number` was taken from it, plus the carry record
+    /// of the tables [`ManifestWriter::awaiting_deletion`] holds. In order,
+    /// each step durable before the next:
+    ///
+    /// 1. `MANIFEST-{number}` written and synced, then the directory synced;
+    /// 2. `CURRENT.tmp` written and synced, renamed over `CURRENT`, then the
+    ///    directory synced (1 and 2 are [`ManifestWriter::create_carrying`]);
+    /// 3. only then the old manifest removed. Its removal is not synced: an
+    ///    old manifest a power loss brings back is not named by `CURRENT`,
+    ///    and the next open deletes it unread (the next roll's directory
+    ///    sync also makes the removal durable).
+    ///
+    /// On `Ok` this writer appends to the new manifest. Any failure, a
+    /// `levels` that is not this writer's version included, poisons it:
+    /// every later call returns `Error::Poisoned`. The caller holds the
+    /// lock its appends are made under, so no edit lands between the
+    /// snapshot and the switch.
+    pub fn roll(
+        &mut self,
+        fs: &Arc<dyn Fs>,
+        dir: &Path,
+        number: u64,
+        next_file: u64,
+        levels: Vec<Vec<TableMeta>>,
+    ) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let r = self.roll_inner(fs, dir, number, next_file, levels);
+        if r.is_err() {
+            self.poisoned = true;
+        }
+        r
+    }
+
+    fn roll_inner(
+        &mut self,
+        fs: &Arc<dyn Fs>,
+        dir: &Path,
+        number: u64,
+        next_file: u64,
+        levels: Vec<Vec<TableMeta>>,
+    ) -> Result<()> {
+        if number == self.number || next_file <= number {
+            return Err(Error::InvalidArgument(format!(
+                "manifest roll to {number} (next_file {next_file}) from manifest {}",
+                self.number
+            )));
+        }
+        let mut count = 0usize;
+        for (l, ts) in levels.iter().enumerate() {
+            for m in ts {
+                count += 1;
+                if self.tables.get(&m.number).map(|&x| usize::from(x)) != Some(l) {
+                    return Err(Error::InvalidArgument(format!(
+                        "manifest roll: table {} at L{l} is not in the manifest's version",
+                        m.number
+                    )));
+                }
+            }
+        }
+        if count != self.tables.len() {
+            return Err(Error::InvalidArgument(format!(
+                "manifest roll: {count} tables given, the manifest's version has {}",
+                self.tables.len()
+            )));
+        }
+        let snapshot = VersionState {
+            levels,
+            log_number: self.log_number,
+            next_file,
+            last_seq: self.last_seq,
+        };
+        let carry: Vec<(u8, TableMeta)> = self.awaiting.values().cloned().collect();
+        let mut new = Self::create_carrying(fs, dir, number, &snapshot, &carry)?;
+        new.awaiting = std::mem::take(&mut self.awaiting);
+        let old = std::mem::replace(self, new);
+        let old_path = manifest_path(dir, old.number);
+        drop(old);
+        fs.remove(&old_path)?;
+        Ok(())
     }
 }
 
@@ -874,4 +1044,177 @@ pub fn recover_with_dead(
 /// `dir/MANIFEST-{number:016x}`.
 pub fn manifest_path(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("MANIFEST-{number:016x}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::SimFs;
+
+    fn meta(number: u64, key_len: usize) -> TableMeta {
+        TableMeta {
+            number,
+            size: 4096,
+            smallest: vec![b'a'; key_len],
+            largest: vec![b'z'; key_len],
+            min_seq: 1,
+            max_seq: 1,
+            entries: 1,
+        }
+    }
+
+    fn setup(snapshot: &VersionState) -> (Arc<dyn Fs>, PathBuf, ManifestWriter) {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = PathBuf::from("/m");
+        fs.create_dir_all(&dir).unwrap();
+        let w = ManifestWriter::create(&fs, &dir, 1, snapshot).unwrap();
+        (fs, dir, w)
+    }
+
+    fn manifests(fs: &Arc<dyn Fs>, dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs
+            .list(dir)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.starts_with("MANIFEST-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The roll rule: due only above the bound and above twice the
+    /// manifest's length at creation (header and snapshot record).
+    #[test]
+    fn roll_due_needs_both_conditions() {
+        let (_, _, mut w) = setup(&VersionState::default());
+        let s = w.snapshot_len;
+        assert_eq!(w.len(), s);
+        let limit = 4 * s;
+        let mut n = 10;
+        while w.len() <= limit {
+            assert!(!w.roll_due(limit));
+            let mut e = VersionEdit::new();
+            e.log_number(n);
+            w.append(&e).unwrap();
+            n += 1;
+        }
+        assert!(w.roll_due(limit));
+        // A large snapshot: above the bound, but not above twice itself.
+        let big = VersionState {
+            levels: vec![(2..40).map(|n| meta(n, 900)).collect()],
+            ..VersionState::default()
+        };
+        let (_, _, w) = setup(&big);
+        assert!(w.snapshot_len > 1024);
+        assert!(
+            !w.roll_due(1024),
+            "{} B, snapshot {}",
+            w.len(),
+            w.snapshot_len
+        );
+    }
+
+    /// Review round 1, ruling 1: `S` counts the carry record, so a large
+    /// carry does not make every later edit roll again.
+    #[test]
+    fn carry_counts_in_the_roll_rule() {
+        let start = VersionState {
+            levels: vec![vec![meta(2, 4)]],
+            log_number: 1,
+            next_file: 100,
+            last_seq: 1,
+        };
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = PathBuf::from("/m");
+        fs.create_dir_all(&dir).unwrap();
+        let carry: Vec<(u8, TableMeta)> = (10..90).map(|n| (1, meta(n, 1000))).collect();
+        let mut w = ManifestWriter::create_carrying(&fs, &dir, 1, &start, &carry).unwrap();
+        let created = w.len();
+        assert_eq!(w.snapshot_len, created, "S is the file as created");
+        assert!(created > 2 * 1024 * 80, "fixture: a large carry");
+        // Above a small bound, but not above twice S: not due.
+        assert!(!w.roll_due(MIN_MAX_MANIFEST_BYTES));
+        let mut n = 2;
+        while w.len() <= 2 * created {
+            assert!(!w.roll_due(MIN_MAX_MANIFEST_BYTES), "due at {} B", w.len());
+            let mut e = VersionEdit::new();
+            e.log_number(n);
+            w.append(&e).unwrap();
+            n += 1;
+        }
+        assert!(w.roll_due(MIN_MAX_MANIFEST_BYTES));
+    }
+
+    /// A roll installs a snapshot of the writer's version with the carry of
+    /// the tables awaiting deletion, removes the old manifest, and later
+    /// edits go to the new one; recovery gives the same version and still
+    /// names the carried tables dead.
+    #[test]
+    fn roll_switches_with_snapshot_and_carry() {
+        let start = VersionState {
+            levels: vec![vec![meta(3, 4), meta(2, 4)]],
+            log_number: 5,
+            next_file: 6,
+            last_seq: 7,
+        };
+        let (fs, dir, mut w) = setup(&start);
+        let mut e = VersionEdit::new();
+        e.remove_table(0, 2)
+            .remove_table(0, 3)
+            .add_table(1, meta(6, 4))
+            .log_number(8)
+            .last_seq(9)
+            .next_file(7);
+        w.append(&e).unwrap();
+        // Table 3 awaits deletion, 2 does not (deleted already); 6 is live
+        // and must never be carried.
+        w.awaiting_deletion([(0, meta(2, 4)), (0, meta(3, 4)), (1, meta(6, 4))]);
+        w.tables_deleted(&[2]);
+        let before = recover(&fs, &dir).unwrap();
+        w.roll(&fs, &dir, 7, 8, before.levels.clone()).unwrap();
+        assert_eq!(w.number(), 7);
+        assert_eq!(manifests(&fs, &dir), vec![format!("MANIFEST-{:016x}", 7)]);
+        let (after, dead) = recover_with_dead(&fs, &dir).unwrap();
+        assert_eq!(after.levels, before.levels);
+        assert_eq!(after.log_number, 8);
+        assert_eq!(after.last_seq, 9);
+        assert_eq!(after.next_file, 8);
+        assert_eq!(dead.keys().copied().collect::<Vec<_>>(), vec![3]);
+        // The new writer appends to the new manifest, and keeps the carry.
+        let mut e = VersionEdit::new();
+        e.add_table(0, meta(9, 4));
+        w.append(&e).unwrap();
+        assert_eq!(recover(&fs, &dir).unwrap().levels[0][0].number, 9);
+        assert_eq!(w.awaiting.keys().copied().collect::<Vec<_>>(), vec![3]);
+        w.tables_deleted(&[3]);
+        assert!(w.awaiting.is_empty());
+    }
+
+    /// Levels that are not the writer's version, or a number that is not
+    /// below `next_file`, write nothing and poison the writer.
+    #[test]
+    fn roll_with_a_wrong_version_poisons_and_writes_nothing() {
+        let start = VersionState {
+            levels: vec![vec![meta(2, 4)]],
+            log_number: 1,
+            next_file: 3,
+            last_seq: 1,
+        };
+        for (number, next_file, levels) in [
+            (3, 4, vec![vec![meta(2, 4)], vec![meta(9, 4)]]),
+            (3, 4, vec![Vec::new(), vec![meta(2, 4)]]),
+            (3, 4, Vec::new()),
+            (3, 3, vec![vec![meta(2, 4)]]),
+        ] {
+            let (fs, dir, mut w) = setup(&start);
+            let r = w.roll(&fs, &dir, number, next_file, levels);
+            assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+            assert_eq!(manifests(&fs, &dir), vec![format!("MANIFEST-{:016x}", 1)]);
+            assert!(matches!(
+                w.append(&VersionEdit::new()),
+                Err(Error::Poisoned)
+            ));
+            assert!(!w.roll_due(0));
+        }
+    }
 }
