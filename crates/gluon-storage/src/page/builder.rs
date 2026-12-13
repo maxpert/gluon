@@ -26,6 +26,7 @@ use crate::error::Result;
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 
 use super::canary::Canary;
+use super::index::{KIND_INDEX_PAGE, PAGE_TYPE_INDEX};
 use super::layout::*;
 use super::{
     BuilderConfig, Cutoffs, DIR_ENTRIES, GroupRef, GroupRegion, LARGE_VALUE_MAX, MAX_ENTRIES,
@@ -46,6 +47,20 @@ struct Pending {
     /// large reference) and to the run.
     vheap_len: usize,
     run_len: usize,
+}
+
+/// What the builder writes: key pages (groups), or the index pages of one
+/// level (slice 038).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Key,
+    /// Index pages at `level`: every value is inline whatever `(C, O)`
+    /// (the index kind rule), the header has kind 1, `ilevel` and `aux`,
+    /// and the trailer `page_type` 2. Close rules 4 and 5 never apply (no
+    /// value is a `RunValue`).
+    Index {
+        level: u8,
+    },
 }
 
 /// The `GB2` group builder (§1.4, §1.5).
@@ -97,6 +112,21 @@ pub struct GroupBuilder {
     /// trailers name the final logical page, known at `finish`).
     large: Vec<PageBuf>,
     large_dirs: Vec<usize>,
+
+    /// Slice 038, streaming: pages already handed out by
+    /// [`GroupBuilder::drain_closed`]; `pages[0]` is logical page `base`.
+    base: u64,
+    /// Key pages (or index pages) closed so far, refs drained or not.
+    closed_total: u64,
+    /// Key pages or the index pages of one level.
+    mode: Mode,
+    /// Index mode: the open page's first child (its `aux`), and the child
+    /// of the entry being added.
+    aux: u32,
+    next_child: u32,
+    /// The class and `SAME_KEY` of the last entry added.
+    last_vk: ValueKind,
+    last_same_key: bool,
 }
 
 impl GroupBuilder {
@@ -157,7 +187,111 @@ impl GroupBuilder {
             last_seq: None,
             large: Vec::new(),
             large_dirs: Vec::new(),
+            base: 0,
+            closed_total: 0,
+            mode: Mode::Key,
+            aux: 0,
+            next_child: 0,
+            last_vk: ValueKind::Inline,
+            last_same_key: false,
         })
+    }
+
+    /// Slice 038: a builder of the index pages of one level (design 03
+    /// §1.3, design 04 §1.6), the first at logical page `first_page`. Pages
+    /// close by rules 1 to 3 of §1.4 under `config`'s `tie_min_fill`; add
+    /// entries with [`GroupBuilder::add_index`].
+    pub(crate) fn for_index(
+        config: BuilderConfig,
+        object: ObjectIdentity,
+        kernels: &'static Kernels,
+        level: u8,
+        first_page: u32,
+    ) -> Result<GroupBuilder> {
+        let mut b = Self::with_kernels(config, object, kernels)?;
+        b.mode = Mode::Index { level };
+        b.base = u64::from(first_page);
+        Ok(b)
+    }
+
+    /// Index mode: appends the separator `(key, seq)` of the child at
+    /// logical page `child`, with its index value (`[run, front]` at level
+    /// 0, empty above). The rules and errors of [`GroupBuilder::add`].
+    pub(crate) fn add_index(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        value: &[u8],
+        child: u32,
+    ) -> Result<()> {
+        self.next_child = child;
+        self.add(key, seq, Kind::Value, value)
+    }
+
+    /// Slice 038, streaming: the pages of every closed group (key page,
+    /// then run pages), in logical order, not yet handed out.
+    pub(crate) fn closed_pages(&self) -> usize {
+        self.slot.unwrap_or(self.pages.len())
+    }
+
+    /// Slice 038, streaming: hands the pages of every closed group to
+    /// `out` as one slice, in logical order, and drops them; the builder's memory then
+    /// holds only the open group. An error from `out` is returned; the
+    /// builder must not be used after it.
+    pub(crate) fn drain_closed(
+        &mut self,
+        out: &mut dyn FnMut(&[PageBuf]) -> Result<()>,
+    ) -> Result<()> {
+        let end = self.closed_pages();
+        if end == 0 {
+            return Ok(());
+        }
+        out(&self.pages[..end])?;
+        self.pages.drain(..end);
+        self.base += end as u64;
+        if let Some(slot) = self.slot.as_mut() {
+            *slot -= end;
+        }
+        Ok(())
+    }
+
+    /// Slice 038: the refs of the pages closed since the last call, in key
+    /// order.
+    pub(crate) fn drain_refs(&mut self) -> std::vec::Drain<'_, GroupRef> {
+        self.refs.drain(..)
+    }
+
+    /// The class of the last entry added.
+    pub(crate) fn last_class(&self) -> ValueKind {
+        self.last_vk
+    }
+
+    /// Whether the last entry added has `SAME_KEY` (an older version of
+    /// the key before it).
+    pub(crate) fn last_same_key(&self) -> bool {
+        self.last_same_key
+    }
+
+    /// The last user key added.
+    pub(crate) fn last_key(&self) -> &[u8] {
+        &self.last_key
+    }
+
+    /// Slice 038: the bytes the builder holds now (the open group's key
+    /// page slot, its run pages and staging page, its keys, values and
+    /// entries; the large region; pages closed and not drained), by
+    /// capacity: what the builder's buffers hold, used or not (ruling 6).
+    pub(crate) fn buffered_bytes(&self) -> u64 {
+        let pages = (self.pages.capacity() + self.large.capacity() + 1) as u64 * PAGE_SIZE as u64;
+        let ref_keys: usize = self.refs.iter().map(|r| r.last_key.capacity()).sum();
+        pages
+            + (self.keys.capacity()
+                + self.vheap.capacity()
+                + self.last_key.capacity()
+                + self.open.capacity() * size_of::<Pending>()
+                + self.refs.capacity() * size_of::<GroupRef>()
+                + ref_keys
+                + self.large_dirs.capacity() * size_of::<usize>()) as u64
     }
 
     /// Appends one entry. Entries arrive in internal order (user key
@@ -202,13 +336,20 @@ impl GroupBuilder {
                 }
             },
         };
-        let vk = match kind {
-            Kind::Tombstone => ValueKind::Tombstone,
+        let vk = match (self.mode, kind) {
+            (_, Kind::Tombstone) => ValueKind::Tombstone,
+            // The index kind rule: every index value is inline.
+            (Mode::Index { .. }, Kind::Value) => ValueKind::Inline,
             // Canary: an old version classed by `C`, not `O`.
-            Kind::Value => self
+            (Mode::Key, Kind::Value) => self
                 .cutoffs
                 .class(value.len(), same_key && !planted(Canary::OldVersionInline))?,
         };
+        if vk == ValueKind::Inline && value.len() > super::INLINE_LIMIT {
+            // Only an index entry can get here (a class is never inline
+            // past `C ≤ 2,048`); its value is 0 or 2 bytes.
+            return Err(invalid("group builder: an inline value above 2,048 bytes"));
+        }
         // Bytes this entry adds to the value heap and to the run.
         let (vheap_add, run_add) = match vk {
             ValueKind::Inline => (value.len(), 0),
@@ -225,11 +366,11 @@ impl GroupBuilder {
         } else {
             0
         };
-        let room = u32::MAX as usize - 2 * (1 + super::MAX_RUN_PAGES);
-        // Pages of closed groups: the open group's slot and run pages are
-        // the room's `2 × (1 + 64)` margin.
-        let closed = self.slot.unwrap_or(self.pages.len());
-        if closed > room || self.large.len() + large_add > room - closed {
+        let room = u64::from(u32::MAX) - 2 * (1 + super::MAX_RUN_PAGES as u64);
+        // Pages of closed groups, those handed out included: the open
+        // group's slot and run pages are the room's `2 × (1 + 64)` margin.
+        let closed = self.base + self.slot.unwrap_or(self.pages.len()) as u64;
+        if closed > room || (self.large.len() + large_add) as u64 > room - closed {
             return Err(invalid("group builder: the table passes 2^32 pages"));
         }
         // §1.4: any single entry fits a fresh group. Unreachable for
@@ -255,10 +396,11 @@ impl GroupBuilder {
             self.close_page(same_key);
         }
 
-        // Append to the open page; a new group takes its key page slot,
-        // with room for the most pages a group can have.
+        // Append to the open page; a new group takes its key page slot.
+        // `pages` grows as needed (slice 038: no reserve for the longest
+        // group, which a streaming builder would hold, and charge, for
+        // every table).
         if self.slot.is_none() {
-            self.pages.reserve(1 + super::MAX_RUN_PAGES);
             self.slot = Some(self.pages.len());
             self.pages.resize_with(self.pages.len() + 1, zero_page);
         }
@@ -281,6 +423,8 @@ impl GroupBuilder {
             self.seq_max = seq;
             self.cp = key.len();
             self.suffix_sum = 0;
+            // Index mode: the page's first child is its `aux`.
+            self.aux = self.next_child;
         } else {
             self.seq_min = self.seq_min.min(seq);
             self.seq_max = self.seq_max.max(seq);
@@ -305,6 +449,8 @@ impl GroupBuilder {
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
         self.last_seq = Some(seq);
+        self.last_vk = vk;
+        self.last_same_key = same_key;
         Ok(())
     }
 
@@ -538,8 +684,14 @@ impl GroupBuilder {
         }
         debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
         // `add` keeps the group region below 2^32 pages.
-        let page_no = slot as u32;
+        let page_no = (self.base + slot as u64) as u32;
         let rhash = self.rhash;
+        let (kind_byte, ilevel, aux, page_type) = match self.mode {
+            Mode::Key => (KIND_KEY_PAGE, 0, 0, PAGE_TYPE_DATA),
+            Mode::Index { level } => (KIND_INDEX_PAGE, level, self.aux, PAGE_TYPE_INDEX),
+        };
+        // Canary (slice 038): the table builder forgets `CONT_NEXT`.
+        let cont_next = cont_next && !(self.mode == Mode::Key && planted(Canary::MissingContNext));
 
         let es = &self.open;
         let keys = &self.keys;
@@ -576,12 +728,12 @@ impl GroupBuilder {
         // Header. Every value fits its field: n ≤ 256, offsets and lengths
         // below 4,072, run_pages ≤ 64.
         b[H_LAYOUT] = LAYOUT_GB2;
-        b[H_KIND] = KIND_KEY_PAGE;
+        b[H_KIND] = kind_byte;
         wr16(b, H_FLAGS, flags);
         wr16(b, H_N, n as u16);
         wr16(b, H_CP_LEN, cp as u16);
         b[H_SEQ_W] = seq_w as u8;
-        b[H_ILEVEL] = 0;
+        b[H_ILEVEL] = ilevel;
         wr16(b, H_SEQ_OFF, s.seq_off as u16);
         wr16(b, H_VEND_OFF, s.vend_off as u16);
         wr16(b, H_KHEAP_OFF, s.kheap_off as u16);
@@ -591,7 +743,7 @@ impl GroupBuilder {
         wr16(b, H_RUN_PAGES, run_pages as u16);
         wr64(b, H_SEQ_BASE, seq_base);
         wr64(b, H_SEQ_MAX, self.seq_max);
-        wr32(b, H_AUX, 0);
+        wr32(b, H_AUX, aux);
         wr16(b, H_REND_OFF, s.rend_off as u16);
         wr16(b, H_RHASH_OFF, s.rhash_off as u16);
         let p16 = cp.min(16);
@@ -697,9 +849,10 @@ impl GroupBuilder {
         for (j, h) in rhash.iter().enumerate().take(run_pages) {
             wr64(b, s.rhash_off + 8 * j, *h);
         }
-        seal(b, self.object_id, page_no, PAGE_TYPE_DATA, self.seed, k);
+        seal(b, self.object_id, page_no, page_type, self.seed, k);
 
         let last = &es[n - 1];
+        self.closed_total += 1;
         self.refs.push(GroupRef {
             page: page_no,
             run: run_pages as u8,
@@ -720,13 +873,28 @@ impl GroupBuilder {
 
     /// Closes the last group and appends the large region.
     /// `InvalidArgument` when no entry was added.
-    pub fn finish(mut self) -> Result<GroupRegion> {
+    ///
+    /// After [`GroupBuilder::drain_closed`] (slice 038, streaming), the
+    /// region's `pages` are only those not handed out yet (the last
+    /// groups, then the large region) and `refs` only those not drained;
+    /// the counts are the whole region's.
+    pub fn finish(self) -> Result<GroupRegion> {
+        let (mut region, mut large) = self.finish_split()?;
+        region.pages.append(&mut large);
+        Ok(region)
+    }
+
+    /// As [`GroupBuilder::finish`], with the large region returned apart:
+    /// the region's `pages` are the group region's only. A streaming caller
+    /// hands both to its sink without first copying them into one buffer
+    /// (slice 038, ruling 6: no uncharged copy of the large region).
+    pub(crate) fn finish_split(mut self) -> Result<(GroupRegion, Vec<PageBuf>)> {
         if self.open.is_empty() {
             return Err(invalid("group builder: finish with no entries"));
         }
         self.close_page(false);
         // `add` keeps both regions below 2^32 pages together.
-        let group_pages = self.pages.len() as u32;
+        let group_pages = (self.base + self.pages.len() as u64) as u32;
         let large_pages = self.large.len() as u32;
         for &d in &self.large_dirs {
             let page_no = group_pages + d as u32;
@@ -739,16 +907,17 @@ impl GroupBuilder {
                 self.kernels,
             );
         }
-        let key_pages = self.refs.len() as u32;
-        let mut pages = self.pages;
-        pages.append(&mut self.large);
-        Ok(GroupRegion {
-            pages,
-            key_pages,
-            group_pages,
-            large_pages,
-            refs: self.refs,
-        })
+        let key_pages = self.closed_total as u32;
+        Ok((
+            GroupRegion {
+                pages: self.pages,
+                key_pages,
+                group_pages,
+                large_pages,
+                refs: self.refs,
+            },
+            self.large,
+        ))
     }
 }
 

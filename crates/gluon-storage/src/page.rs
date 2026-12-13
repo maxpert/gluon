@@ -29,12 +29,15 @@
 //! (`layout::Sections`), so a page has exactly one valid layout.
 
 mod builder;
+pub mod index;
 mod layout;
 mod parse;
 mod view;
 
 pub use builder::GroupBuilder;
+pub(crate) use canary::Canary;
 pub use parse::{KeyPage, parse_key_page, read_large};
+pub(crate) use view::{FullMeta, KeyCollect, ViewMeta, checks, count_check};
 pub use view::{KeyPageView, validate_key_page};
 
 use crate::coding::{SEED_FILE, xxh3};
@@ -395,6 +398,18 @@ pub mod canary {
         /// Slice 035, K3: `KeyPageView::find` and `get` do not follow a
         /// tie run past the end of the group it starts in.
         K3StopAtGroupEnd,
+        /// Slice 038: the table builder never sets `CONT_NEXT` on a key
+        /// page (design 03 §1.8: "a builder that forgets `CONT_NEXT`").
+        MissingContNext,
+        /// Slice 038: tree descent does not check a child index page's
+        /// `ilevel` against its parent's level − 1; it takes the level from
+        /// the page, so nothing bounds its steps (design 03 §1.8: "a
+        /// reader without the child-level check").
+        DescentNoLevelCheck,
+        /// Slice 038: the table reader takes a group's `run_pages` from its
+        /// index level 0 entry (`run`), not from the key page's header, and
+        /// does not compare the two.
+        RunFromIndex,
     }
 
     thread_local! {
@@ -417,7 +432,7 @@ pub mod canary {
 #[cfg(not(gluon_canary))]
 mod canary {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Canary {
+    pub(crate) enum Canary {
         PadRunValues,
         SkipRhash,
         TrustRefRun,
@@ -431,16 +446,19 @@ mod canary {
         RunCapIgnored,
         K2NoTieSearch,
         K3StopAtGroupEnd,
+        MissingContNext,
+        DescentNoLevelCheck,
+        RunFromIndex,
     }
 
     #[inline(always)]
-    pub(super) fn planted() -> Option<Canary> {
+    pub(crate) fn planted() -> Option<Canary> {
         None
     }
 }
 
 /// Whether the canary bug `c` is planted on this thread.
 #[inline(always)]
-fn planted(c: canary::Canary) -> bool {
+pub(crate) fn planted(c: canary::Canary) -> bool {
     canary::planted() == Some(c)
 }

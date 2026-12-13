@@ -52,9 +52,18 @@ pub fn cmp_internal(ak: &[u8], aseq: Seq, bk: &[u8], bseq: Seq) -> Ordering {
 /// little-endian bytes are what blocks store.
 #[inline]
 pub fn head(rest: &[u8]) -> i32 {
-    let mut b = [0u8; 4];
-    let n = rest.len().min(4);
-    b[..n].copy_from_slice(&rest[..n]);
+    // Slice 038: a fixed-size load when 4 bytes are there (a variable
+    // `copy_from_slice` compiled to a libc `memmove`), a byte loop below.
+    let b = match rest.first_chunk::<4>() {
+        Some(b) => *b,
+        None => {
+            let mut b = [0u8; 4];
+            for (d, s) in b.iter_mut().zip(rest) {
+                *d = *s;
+            }
+            b
+        }
+    };
     (u32::from_be_bytes(b) ^ 0x8000_0000) as i32
 }
 
@@ -94,5 +103,31 @@ mod tests {
             assert!(head(w[0]) <= head(w[1]), "{:?} {:?}", w[0], w[1]);
         }
         assert_eq!(head(b"\xFF\xFF\xFF\xFF"), HEAD_PAD);
+    }
+
+    /// Slice 038: the fixed-size `head` equals the original copy-based one
+    /// for every length 0..=6 and many byte patterns.
+    #[test]
+    fn head_fast_path_equals_the_copy() {
+        fn oracle(rest: &[u8]) -> i32 {
+            let mut b = [0u8; 4];
+            let n = rest.len().min(4);
+            b[..n].copy_from_slice(&rest[..n]);
+            (u32::from_be_bytes(b) ^ 0x8000_0000) as i32
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            for len in 0..=6 {
+                let k = &bytes[..len];
+                assert_eq!(head(k), oracle(k), "{k:?}");
+            }
+        }
+        for k in [&b""[..], b"\0", b"\xFF", b"\xFF\xFF\xFF", b"\x80\0\0\0"] {
+            assert_eq!(head(k), oracle(k), "{k:?}");
+        }
     }
 }
