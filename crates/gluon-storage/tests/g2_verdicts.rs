@@ -23,6 +23,14 @@
 //!   257 entries, a 1,025-byte key, a seq above `MAX_SEQ`, large references
 //!   with a 65,536-byte `len` or past the region, a 65,537-byte or empty
 //!   `RunValue`.
+//! - **The canonical-form constructions of `g1_hostile.rs`** that re-encode
+//!   a page around one wrong field (`canonical_constructions_same_verdict`,
+//!   through `g1_hostile.rs`'s `Spec` encoder, ported): `cp_len` 1 and 0
+//!   where the keys share 2, `seq_w` wider than the span needs, a short
+//!   head with a suffix, an unclaimed key- or value-heap byte, `seq_base`
+//!   below every seq, and a consistent group of 65 run pages: no single
+//!   byte or field change of a built page reaches them. Also `kinds` bit 6,
+//!   one byte that only the random values above set.
 //! - **The wrong context:** another object seed or id, another `page_no`,
 //!   a `group_pages` the run passes, other `(C, O)`, no large region.
 //! - **Seeded random mutations** of 2 to 6 bytes, resealed, and unresealed
@@ -789,6 +797,306 @@ fn constructed_hostile_pages_same_verdict() {
         rejected >= 20,
         "test bug: only {rejected} constructed pages rejected"
     );
+}
+
+// ─────────────────── canonical form (from g1_hostile.rs) ───────────────────
+
+/// `g1_hostile.rs`'s `Spec`, ported: distinct keys in ascending order with
+/// inline values, and overrides for the fields a case breaks. The encoder
+/// keeps every other field consistent with the overrides, so no single
+/// byte or field change of a built page reaches these pages.
+#[derive(Clone)]
+struct Spec {
+    entries: Vec<(Vec<u8>, Seq, Vec<u8>)>,
+    cp: Option<usize>,
+    seq_w: Option<usize>,
+    seq_base: Option<u64>,
+    kheap_extra: usize,
+    vheap_extra: usize,
+}
+
+impl Spec {
+    fn three(keys: [&[u8]; 3], seqs: [Seq; 3]) -> Spec {
+        Spec {
+            entries: (0..3)
+                .map(|i| (keys[i].to_vec(), seqs[i], format!("value-{i}").into_bytes()))
+                .collect(),
+            cp: None,
+            seq_w: None,
+            seq_base: None,
+            kheap_extra: 0,
+            vheap_extra: 0,
+        }
+    }
+
+    /// The same entries for G1's page encoder.
+    fn oentries(&self) -> Vec<OEntry> {
+        self.entries
+            .iter()
+            .map(|(k, s, v)| oe(k, *s, ValueKind::Inline, false, v.clone()))
+            .collect()
+    }
+}
+
+/// `g1_hostile.rs`'s `encode_at` at page 0, ported: an inline-only key
+/// page from `spec` (§1.3) with the overrides, sealed for `ID`.
+fn encode_spec(spec: &Spec) -> PageBuf {
+    let es = &spec.entries;
+    let n = es.len();
+    let cp = spec
+        .cp
+        .unwrap_or_else(|| common_prefix(&es[0].0, &es[n - 1].0));
+    let lo = es.iter().map(|e| e.1).min().unwrap();
+    let hi = es.iter().map(|e| e.1).max().unwrap();
+    let seq_base = spec.seq_base.unwrap_or(lo);
+    let seq_max = hi;
+    let seq_w = spec.seq_w.unwrap_or(seq_width(seq_max - seq_base));
+    let kheap_len = cp
+        + es.iter()
+            .map(|e| (e.0.len() - cp).saturating_sub(4))
+            .sum::<usize>()
+        + spec.kheap_extra;
+    let vheap_len = es.iter().map(|e| e.2.len()).sum::<usize>() + spec.vheap_extra;
+    let g = n.div_ceil(16);
+    let groups_end = 0x80 + 128 * g;
+    let (seq_off, seq_end) = if seq_w == 0 {
+        (0, groups_end)
+    } else {
+        (groups_end, groups_end + n * seq_w)
+    };
+    let vend_off = align8(seq_end);
+    let kheap_off = align8(vend_off + 2 * n);
+    let vheap_off = align8(kheap_off + kheap_len);
+    assert!(
+        vheap_off + vheap_len <= PAYLOAD_END,
+        "test bug: page too full"
+    );
+    let mut b = [0u8; PAGE_SIZE];
+    let mut flags = UNIQUE_KEYS;
+    if es.iter().all(|e| e.0.len() - cp >= 4) {
+        flags |= ALL_PLAIN;
+    }
+    b[0] = 0x02;
+    put16(&mut b, 0x02, flags);
+    put16(&mut b, 0x04, n as u16);
+    put16(&mut b, 0x06, cp as u16);
+    b[0x08] = seq_w as u8;
+    put16(&mut b, 0x0A, seq_off as u16);
+    put16(&mut b, 0x0C, vend_off as u16);
+    put16(&mut b, 0x0E, kheap_off as u16);
+    put16(&mut b, 0x10, kheap_len as u16);
+    put16(&mut b, 0x12, vheap_off as u16);
+    put16(&mut b, 0x14, vheap_len as u16);
+    put64(&mut b, 0x18, seq_base);
+    put64(&mut b, 0x20, seq_max);
+    let p16 = cp.min(16);
+    b[0x30..0x30 + p16].copy_from_slice(&es[0].0[..p16]);
+    for j in 0..16 {
+        let h = if j < g {
+            stored_head(&es[(16 * j + 15).min(n - 1)].0[cp..])
+        } else {
+            PAD_HEAD
+        };
+        b[0x40 + 4 * j..0x44 + 4 * j].copy_from_slice(&h);
+    }
+    for lane in n..16 * g {
+        let go = 0x80 + 128 * (lane / 16);
+        let li = lane % 16;
+        b[go + 4 * li..go + 4 * li + 4].copy_from_slice(&PAD_HEAD);
+        put16(&mut b, go + 0x50 + 2 * li, kheap_len as u16);
+    }
+    b[kheap_off..kheap_off + cp].copy_from_slice(&es[0].0[..cp]);
+    let (mut kpos, mut vpos) = (cp, 0usize);
+    for (i, (k, s, v)) in es.iter().enumerate() {
+        let go = 0x80 + 128 * (i / 16);
+        let li = i % 16;
+        let rest = &k[cp..];
+        let valid = rest.len().min(4);
+        b[go + 4 * li..go + 4 * li + 4].copy_from_slice(&stored_head(rest));
+        b[go + 0x40 + li] = tag(key_hash(k));
+        let suffix = &rest[valid..];
+        b[kheap_off + kpos..kheap_off + kpos + suffix.len()].copy_from_slice(suffix);
+        kpos += suffix.len();
+        put16(&mut b, go + 0x50 + 2 * li, kpos as u16);
+        b[go + 0x70 + li] = ((4 - valid) as u8) << 3;
+        if seq_w > 0 {
+            let d = (s - seq_base).to_le_bytes();
+            b[seq_off + i * seq_w..seq_off + (i + 1) * seq_w].copy_from_slice(&d[..seq_w]);
+        }
+        b[vheap_off + vpos..vheap_off + vpos + v.len()].copy_from_slice(v);
+        vpos += v.len();
+        put16(&mut b, vend_off + 2 * i, vpos as u16);
+    }
+    put64(&mut b, 0xFE8, ID.object_id);
+    put32(&mut b, 0xFF0, 0);
+    b[0xFF4] = PAGE_TYPE_DATA;
+    reseal_id(&mut b);
+    b
+}
+
+/// The natural encoding of `base`, checked against G1's page encoder (so the
+/// port above writes G1's bytes when nothing is overridden).
+fn natural(base: &Spec, name: &str) -> PageBuf {
+    let b = encode_spec(base);
+    let (g1, _) = encode_key_page(&base.oentries(), false, 0, ID.object_id, seed_of(&ID));
+    if let Some(d) = diff_page(&b, &g1, true) {
+        panic!("{name}: test bug: the ported encoder differs from G1's: {d}");
+    }
+    b
+}
+
+/// Page 0 of a one-page table, each with G1's expected verdict: `(name,
+/// page, (C, O), accepted)`. The rejected pages break one rule of §1.8 and
+/// keep every other rule true, except where a case says otherwise.
+fn canonical_constructed() -> Vec<(String, PageBuf, (usize, usize), bool)> {
+    let mut out: Vec<(String, PageBuf, (usize, usize), bool)> = Vec::new();
+    let mut add = |name: String, page: PageBuf, accepted: bool| {
+        out.push((name, page, (1024, 0), accepted));
+    };
+
+    // `cp_len` is the exact common prefix of the first and last key
+    // (g1_hostile.rs `canonical_cp_len_is_exact`): "pa1", "pa2", "pa3"
+    // share 2 bytes, re-encoded around 1 and 0.
+    let pa = Spec::three([b"pa1", b"pa2", b"pa3"], [10, 12, 14]);
+    let b = natural(&pa, "pa");
+    assert_eq!(hdr(&b).cp, 2, "test bug: pa cp_len");
+    add("control: cp_len 2 where the keys share 2".into(), b, true);
+    for cp in [1usize, 0] {
+        let mut s = pa.clone();
+        s.cp = Some(cp);
+        let b = encode_spec(&s);
+        assert_eq!(hdr(&b).cp, cp, "test bug: cp_len {cp}");
+        add(format!("cp_len {cp} where the keys share 2"), b, false);
+    }
+
+    // `seq_w` is the smallest width for the span
+    // (`canonical_seq_w_is_the_minimal_width`).
+    let abc = Spec::three([b"alpha", b"bravo", b"charlie"], [10, 12, 14]);
+    let b = natural(&abc, "abc");
+    assert_eq!(hdr(&b).seq_w, 1, "test bug: abc seq_w");
+    add("control: abc".into(), b, true);
+    for w in [2usize, 4, 8] {
+        let mut s = abc.clone();
+        s.seq_w = Some(w);
+        add(
+            format!("seq_w {w} where 1 holds the span"),
+            encode_spec(&s),
+            false,
+        );
+    }
+
+    // `seq_base` is an entry's seq (`canonical_seq_base_and_max_are_entry_
+    // seqs`): 9 below seqs 10, 12, 14, the deltas re-encoded from it.
+    let mut s = abc.clone();
+    s.seq_base = Some(9);
+    let b = encode_spec(&s);
+    assert_eq!(
+        (hdr(&b).seq_base, hdr(&b).seq_w),
+        (9, 1),
+        "test bug: seq_base"
+    );
+    add("seq_base below every seq".into(), b, false);
+
+    // `kinds` bit 6 is zero (`canonical_head_count_field_and_kinds_bit_6`).
+    let mut b = natural(&abc, "abc");
+    b[kinds_at(1)] |= 0x40;
+    reseal_id(&mut b);
+    add("kinds bit 6 on entry 1".into(), b, false);
+
+    // Both heaps are fully claimed (`canonical_heaps_fully_claimed`).
+    let long = Spec::three([b"alpha-key", b"bravo-key", b"charlie-key"], [10, 12, 14]);
+    add("control: alpha-key".into(), natural(&long, "long"), true);
+    let mut s = long.clone();
+    s.kheap_extra = 1;
+    add("one unclaimed key-heap byte".into(), encode_spec(&s), false);
+    let mut s = abc.clone();
+    s.vheap_extra = 1;
+    add(
+        "one unclaimed value-heap byte".into(),
+        encode_spec(&s),
+        false,
+    );
+
+    // A short head has no suffix (`canonical_short_head_has_no_suffix`):
+    // entry 1 re-encoded with 3 valid head bytes ("222") and its suffix
+    // ("222") kept, its tag that of the key this spells, "k222222". The
+    // keys stay in order. As in g1_hostile.rs the page keeps ALL_PLAIN,
+    // which entry 1 no longer is (a second broken rule); the second page
+    // clears it, so only the short-head rule is broken.
+    let k = Spec::three([b"k1111111", b"k2222222", b"k3333333"], [10, 12, 14]);
+    let mut b = natural(&k, "k");
+    assert_eq!(hdr(&b).cp, 1, "test bug: k cp_len");
+    let go = 0x80;
+    let stored = ((u32::from_be_bytes([b'2', b'2', b'2', 0]) ^ 0x8000_0000) as i32).to_le_bytes();
+    b[go + 4..go + 8].copy_from_slice(&stored);
+    b[go + 0x70 + 1] = 1 << 3;
+    b[go + 0x40 + 1] = tag(key_hash(b"k222222"));
+    reseal_id(&mut b);
+    add(
+        "3 valid head bytes and a suffix (ALL_PLAIN kept)".into(),
+        b,
+        false,
+    );
+    assert_ne!(hdr(&b).flags & ALL_PLAIN, 0, "test bug: ALL_PLAIN");
+    let flags = hdr(&b).flags;
+    put16(&mut b, 0x02, flags & !ALL_PLAIN);
+    reseal_id(&mut b);
+    add(
+        "3 valid head bytes and a suffix (ALL_PLAIN cleared)".into(),
+        b,
+        false,
+    );
+
+    // A consistent group of 65 run pages
+    // (`a_consistent_group_of_65_run_pages_is_rejected_by_the_cap_only`):
+    // 4 RunValues of 65,536 bytes fill 64 run pages exactly; one more of
+    // 2,000 makes 65, every step, rend and rhash consistent.
+    for (lens, accepted) in [
+        (&[65_536usize; 4][..], true),
+        (&[65_536, 65_536, 65_536, 65_536, 2000][..], false),
+    ] {
+        let es: Vec<OEntry> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                oe(
+                    &[b'a' + i as u8],
+                    100 + i as u64,
+                    ValueKind::Run,
+                    false,
+                    vec![0x5A; len],
+                )
+            })
+            .collect();
+        let (b, run) = encode_key_page(&es, false, 0, ID.object_id, seed_of(&ID));
+        let pages = run.len().div_ceil(PAGE_SIZE);
+        assert_eq!(hdr(&b).run_pages, pages, "test bug: run_pages");
+        add(
+            format!("a consistent group of {pages} run pages"),
+            b,
+            accepted,
+        );
+    }
+    out
+}
+
+#[test]
+fn canonical_constructions_same_verdict() {
+    // Each page is judged at every level (`judge`: the view's and K4's
+    // verdicts equal G1's), and G1's verdict is the one the case expects,
+    // so a rejected case is rejected by every level.
+    for (name, page, (c, o), want) in canonical_constructed() {
+        let ctx = wide_ctx(c, o);
+        let what = || format!("canonical \"{name}\"");
+        let got = judge(&page, 0, &ctx, &what);
+        assert_eq!(
+            got,
+            want,
+            "{}: G1 {} the page",
+            what(),
+            if got { "accepts" } else { "rejects" }
+        );
+    }
 }
 
 #[test]
