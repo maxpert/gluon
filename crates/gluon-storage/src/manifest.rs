@@ -28,7 +28,17 @@
 //!      4 AddTable u8 level, u64 number, u64 size, bytes smallest,
 //!        bytes largest, u64 min_seq, u64 max_seq, u64 entries
 //!      5 RemoveTable u8 level, u64 number
+//!      6 Identity (slice 039, design 03 §11.1; 32 bytes) 16 B store_uuid,
+//!        u32 origin_shard, u32 0, u64 writer_epoch
+//!      7 AddTable2 (slice 039) u8 level, u64 number, u32 pages, u64 nonce,
+//!        16 B store_uuid, u32 origin_shard, bytes smallest, bytes largest,
+//!        u64 min_seq, u64 max_seq, u64 entries
 //!      (u64 little-endian; bytes = canonical LEB128 length, then the bytes)
+//!
+//! Slice 039 (to be implemented): `Identity` is the first tag of record 0
+//! and appears nowhere else; a manifest without one (an M0 store) is
+//! refused; tag 4 in a manifest with an `Identity` is `Corruption`; tables
+//! are added with tag 7; `NextFile` never decreases.
 //!
 //! CURRENT
 //! "MANIFEST-{n:016x}\n{h:016x}\n", h = XXH3-64("MANIFEST-{n:016x}\n", SEED_FILE)
@@ -138,10 +148,38 @@ const CURRENT_LINE_LEN: usize = 9 + 16 + 1;
 /// The line, then 16 hex digits and `"\n"`.
 const CURRENT_LEN: usize = CURRENT_LINE_LEN + 16 + 1;
 
+/// Slice 039 (design 03 §11.1, tag 6 `Identity`): who the store is. Written
+/// as the first tag of record 0 of every manifest, and nowhere else; open
+/// and a roll copy it into each new manifest unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Identity {
+    /// Two `Fs::nonce` draws at store creation (see [`Identity::generate`]).
+    pub store_uuid: [u8; 16],
+    /// The shard this store is; 0 until shards exist.
+    pub origin_shard: u32,
+    /// Never decreases; always 0 until writer epochs are specified.
+    pub writer_epoch: u64,
+}
+
+impl Identity {
+    /// A new store's identity (slice 039): `store_uuid` is two `fs.nonce()`
+    /// draws, the first in bytes 0..8 and the second in bytes 8..16, each
+    /// little-endian; `origin_shard` and `writer_epoch` are 0.
+    pub fn generate(fs: &dyn Fs) -> Identity {
+        let _ = fs;
+        unimplemented!("slice 039: Identity::generate")
+    }
+}
+
 /// What the manifest records about one table file.
 ///
 /// Placeholder until slice 002's `table::TableMeta` merges; the maintainer
 /// unifies the two. `smallest` and `largest` are user keys.
+///
+/// Slice 039 (tag 7 `AddTable2`): `size` is recorded as whole 4 KiB pages
+/// (`u32`), and the table carries its `nonce` (from `Fs::nonce` when the
+/// table was created) and the `store_uuid` and `origin_shard` of the store
+/// that wrote it, which seed its pages (design 03 §1.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableMeta {
     pub number: u64,
@@ -151,6 +189,12 @@ pub struct TableMeta {
     pub min_seq: Seq,
     pub max_seq: Seq,
     pub entries: u64,
+    /// Slice 039: the table's nonce.
+    pub nonce: u64,
+    /// Slice 039: the uuid of the store that wrote the table.
+    pub store_uuid: [u8; 16],
+    /// Slice 039: the shard of the store that wrote the table.
+    pub origin_shard: u32,
 }
 
 /// The state a manifest records: tables per level (index = level), plus the
@@ -165,6 +209,17 @@ pub struct VersionState {
     pub log_number: u64,
     pub next_file: u64,
     pub last_seq: Seq,
+    /// Slice 039: the store's identity (tag 6).
+    pub identity: Identity,
+}
+
+impl VersionState {
+    /// Slice 039: the nonce of table `number`, if this version holds it
+    /// (for 040's object seeds).
+    pub fn table_nonce(&self, number: u64) -> Option<u64> {
+        let _ = number;
+        unimplemented!("slice 039: VersionState::table_nonce")
+    }
 }
 
 /// One entry of an edit's tagged list.
@@ -289,6 +344,10 @@ fn decode_payload(p: &[u8]) -> Result<Vec<Tag>> {
                         min_seq,
                         max_seq,
                         entries,
+                        // Slice 039 stub: tag 7 is not read yet.
+                        nonce: 0,
+                        store_uuid: [0; 16],
+                        origin_shard: 0,
                     },
                 )
             }
@@ -529,6 +588,8 @@ impl Replay {
             log_number: self.log_number,
             next_file: self.next_file,
             last_seq: self.last_seq,
+            // Slice 039 stub: tag 6 is not read yet.
+            identity: Identity::default(),
         }
     }
 }
@@ -738,6 +799,12 @@ impl ManifestWriter {
         self.number
     }
 
+    /// Slice 039: the store identity this manifest records (tag 6), which
+    /// every roll copies unchanged.
+    pub fn identity(&self) -> Identity {
+        unimplemented!("slice 039: ManifestWriter::identity")
+    }
+
     /// Bytes written to this manifest: its header and every record.
     pub fn len(&self) -> u64 {
         self.len
@@ -856,6 +923,8 @@ impl ManifestWriter {
             log_number: self.log_number,
             next_file,
             last_seq: self.last_seq,
+            // Slice 039 stub: the writer does not keep the identity yet.
+            identity: Identity::default(),
         };
         let carry: Vec<(u8, TableMeta)> = self.awaiting.values().cloned().collect();
         let mut new = Self::create_carrying(fs, dir, number, &snapshot, &carry)?;
@@ -1060,6 +1129,9 @@ mod tests {
             min_seq: 1,
             max_seq: 1,
             entries: 1,
+            nonce: number,
+            store_uuid: [0; 16],
+            origin_shard: 0,
         }
     }
 
@@ -1123,6 +1195,7 @@ mod tests {
             log_number: 1,
             next_file: 100,
             last_seq: 1,
+            identity: Identity::default(),
         };
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         let dir = PathBuf::from("/m");
@@ -1156,6 +1229,7 @@ mod tests {
             log_number: 5,
             next_file: 6,
             last_seq: 7,
+            identity: Identity::default(),
         };
         let (fs, dir, mut w) = setup(&start);
         let mut e = VersionEdit::new();
@@ -1199,6 +1273,7 @@ mod tests {
             log_number: 1,
             next_file: 3,
             last_seq: 1,
+            identity: Identity::default(),
         };
         for (number, next_file, levels) in [
             (3, 4, vec![vec![meta(2, 4)], vec![meta(9, 4)]]),
