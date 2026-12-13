@@ -95,7 +95,8 @@
 //!   inputs deleted.
 //! - Manifest roll (slice 036): after a flush's or compaction's edit and
 //!   its install, still under the state lock, a manifest past
-//!   `max_manifest_bytes` (and past twice its own snapshot) is replaced:
+//!   `max_manifest_bytes` (and past twice its length at creation, carry
+//!   record included) is replaced:
 //!   the new manifest (a snapshot of the installed version, plus the proof
 //!   of compaction inputs not yet durably deleted) synced, directory
 //!   synced, `CURRENT` switched and the directory synced, and only then

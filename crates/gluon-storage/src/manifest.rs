@@ -46,8 +46,9 @@
 //!
 //! A running store rolls to a new manifest ([`ManifestWriter::roll`]) once
 //! an append leaves the current one above `max_manifest_bytes` and above
-//! twice its own snapshot (`S`: the header plus record 0, see
-//! [`ManifestWriter::roll_due`]). The new manifest is written by
+//! twice `S`, its length right after its creation (the header, the
+//! snapshot record and any carry record; see [`ManifestWriter::roll_due`]),
+//! so it never exceeds `max(max_manifest_bytes, 2 × S)` plus one edit. The new manifest is written by
 //! [`ManifestWriter::create_carrying`]'s install path (new file synced,
 //! directory synced, `CURRENT.tmp` synced and renamed, directory synced);
 //! only then is the old manifest removed. Its snapshot is the live version,
@@ -578,7 +579,9 @@ pub struct ManifestWriter {
     log_number: u64,
     /// Bytes written to this file: the header and every record.
     len: u64,
-    /// The header plus record 0, the snapshot (the roll rule's `S`).
+    /// The roll rule's `S`: this file's length right after its creation,
+    /// that is the header, record 0 (the snapshot) and the carry record if
+    /// any (slice 036, review round 1 ruling 1).
     snapshot_len: u64,
     /// Tables an acknowledged edit removed whose files may still be on
     /// disk (slice 036): a roll carries their proof
@@ -631,7 +634,6 @@ impl ManifestWriter {
         let nonce = fs.nonce();
         let mut bytes = header_bytes(number, nonce);
         encode_record(&mut bytes, 0, &payload, nonce)?;
-        let snapshot_len = bytes.len() as u64;
         let snapshot_tables: BTreeMap<u64, u8> = tags
             .iter()
             .filter_map(|t| match t {
@@ -655,6 +657,9 @@ impl ManifestWriter {
             encode_record(&mut bytes, 1, &encode_payload(&edit), nonce)?;
             next_index = 2;
         }
+        // The roll rule's `S` (slice 036, review round 1 ruling 1): the
+        // whole file as created, the carry record included.
+        let snapshot_len = bytes.len() as u64;
 
         // 1. A stale CURRENT.tmp would make the create below fail.
         let tmp = dir.join(CURRENT_TMP);
@@ -744,12 +749,12 @@ impl ManifestWriter {
     }
 
     /// The roll rule (slice 036): this manifest is above `max_bytes` and
-    /// above twice its own snapshot (`S`, the header plus record 0, as
-    /// written when the file was created). The second condition keeps a
-    /// store whose snapshot is itself large from rolling on every edit.
-    /// Every edit is appended only while this is false, so the file never
-    /// exceeds `max(max_bytes, 2 * S)` plus one edit (plus, right after a
-    /// roll, its carry record).
+    /// above twice `S`, its length right after its creation (the header,
+    /// the snapshot record and the carry record, if any). The second
+    /// condition keeps a store whose snapshot, or carry, is itself large
+    /// from rolling on every edit: a roll comes at most once per doubling
+    /// of the file. Every edit is appended only while this is false, so
+    /// the file never exceeds `max(max_bytes, 2 × S)` plus one edit.
     pub fn roll_due(&self, max_bytes: u64) -> bool {
         !self.poisoned && self.len > max_bytes && self.len > self.snapshot_len.saturating_mul(2)
     }
@@ -1078,7 +1083,7 @@ mod tests {
     }
 
     /// The roll rule: due only above the bound and above twice the
-    /// manifest's own snapshot (header included).
+    /// manifest's length at creation (header and snapshot record).
     #[test]
     fn roll_due_needs_both_conditions() {
         let (_, _, mut w) = setup(&VersionState::default());
@@ -1107,6 +1112,37 @@ mod tests {
             w.len(),
             w.snapshot_len
         );
+    }
+
+    /// Review round 1, ruling 1: `S` counts the carry record, so a large
+    /// carry does not make every later edit roll again.
+    #[test]
+    fn carry_counts_in_the_roll_rule() {
+        let start = VersionState {
+            levels: vec![vec![meta(2, 4)]],
+            log_number: 1,
+            next_file: 100,
+            last_seq: 1,
+        };
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = PathBuf::from("/m");
+        fs.create_dir_all(&dir).unwrap();
+        let carry: Vec<(u8, TableMeta)> = (10..90).map(|n| (1, meta(n, 1000))).collect();
+        let mut w = ManifestWriter::create_carrying(&fs, &dir, 1, &start, &carry).unwrap();
+        let created = w.len();
+        assert_eq!(w.snapshot_len, created, "S is the file as created");
+        assert!(created > 2 * 1024 * 80, "fixture: a large carry");
+        // Above a small bound, but not above twice S: not due.
+        assert!(!w.roll_due(MIN_MAX_MANIFEST_BYTES));
+        let mut n = 2;
+        while w.len() <= 2 * created {
+            assert!(!w.roll_due(MIN_MAX_MANIFEST_BYTES), "due at {} B", w.len());
+            let mut e = VersionEdit::new();
+            e.log_number(n);
+            w.append(&e).unwrap();
+            n += 1;
+        }
+        assert!(w.roll_due(MIN_MAX_MANIFEST_BYTES));
     }
 
     /// A roll installs a snapshot of the writer's version with the carry of
