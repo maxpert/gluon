@@ -23,6 +23,24 @@
 //!   it takes groups in order while it holds fewer than the size and the
 //!   next group still fits in 64 pages (the first is always taken). This
 //!   is today's `read_span` with the 64-page cap, plus the size in groups.
+//!
+//!   **Ruling R1 (the scan's limit as a read-size hint).** An engine
+//!   `Db::scan(start, end, limit)` starts each table iterator it seeks at
+//!   [`hint_groups`] groups instead of 1 (`ReadAhead::hinted`):
+//!
+//!   ```text
+//!   hint = ceil(limit * key_pages / entries) + 1      (groups)
+//!   ```
+//!
+//!   with `entries` and `key_pages` the table's footer counts (so
+//!   `entries / key_pages` is the table's entries per group, and the
+//!   first term is `ceil(limit / entries_per_group)` computed exactly in
+//!   integers), saturating, and `u64::MAX` (no estimate: 64 pages) for a
+//!   table whose footer says 0 entries. The first read then takes groups
+//!   as above, at most `hint` of them and at most 64 pages (one group
+//!   longer than 64 pages whole); later reads double from `hint` as
+//!   before. For `limit = usize::MAX` the first read is 64 pages. Table
+//!   level iterators (`iter_cached`, `Table2::iter`) take no hint.
 //! - [`CountCache`]: a `Table2Cache` (an unbounded `PageCache`, or a
 //!   FIFO of `cap` pages) that logs every `insert`, and counts hits and
 //!   misses.
@@ -83,6 +101,8 @@ pub struct Geometry {
     pub last: Vec<(Vec<u8>, Seq)>,
     /// The group region's length in pages.
     pub group_pages: u32,
+    /// The footer's entry count.
+    pub entries: u64,
 }
 
 impl Geometry {
@@ -93,6 +113,7 @@ impl Geometry {
             len: Vec::new(),
             last: Vec::new(),
             group_pages: f.group_pages,
+            entries: f.entries,
         };
         for o in 0..f.key_pages {
             let loc = t.group(o).expect("group below key_pages");
@@ -179,6 +200,18 @@ impl From<PageClass> for PageClass2 {
 // ---------------------------------------------------------------------------
 // The read-ahead rule
 
+/// Ruling R1: the first read's size in groups for an engine scan of at
+/// most `limit` entries, from the table's footer counts:
+/// `ceil(limit * key_pages / entries) + 1`, saturating; `u64::MAX` when
+/// `entries` is 0.
+pub fn hint_groups(entries: u64, key_pages: u32, limit: usize) -> u64 {
+    if entries == 0 {
+        return u64::MAX;
+    }
+    let need = (limit as u128 * u128::from(key_pages)).div_ceil(u128::from(entries));
+    u64::try_from(need + 1).unwrap_or(u64::MAX)
+}
+
 /// The reads slice 041's read-ahead rule implies for a sequence of group
 /// loads and seeks (see the module docs), as `(first page, pages)`.
 #[derive(Debug, Clone)]
@@ -188,6 +221,9 @@ pub struct ReadAhead<'g> {
     span: Option<(u32, u32)>,
     /// The next read's size in groups.
     size: u64,
+    /// The size a seek outside the span starts again at: 1, or the
+    /// scan's hint (ruling R1).
+    initial: u64,
     direct: bool,
     pub reads: Vec<(u32, u64)>,
 }
@@ -199,6 +235,7 @@ impl<'g> ReadAhead<'g> {
             geo,
             span: None,
             size: 1,
+            initial: 1,
             direct: false,
             reads: Vec::new(),
         }
@@ -214,6 +251,33 @@ impl<'g> ReadAhead<'g> {
         }
     }
 
+    /// An engine scan with `limit` (ruling R1): the first read holds at
+    /// most [`hint_groups`] groups (and 64 pages), then doubling.
+    pub fn hinted(geo: &'g Geometry, limit: usize) -> ReadAhead<'g> {
+        let h = hint_groups(geo.entries, geo.groups(), limit).max(1);
+        ReadAhead {
+            size: h,
+            initial: h,
+            ..ReadAhead::cached(geo)
+        }
+    }
+
+    /// The adaptive rule starting at `size` groups (a level's next table
+    /// takes the size the table before it reached).
+    pub fn with_size(geo: &'g Geometry, size: u64) -> ReadAhead<'g> {
+        let size = size.max(1);
+        ReadAhead {
+            size,
+            initial: size,
+            ..ReadAhead::cached(geo)
+        }
+    }
+
+    /// The next read's size in groups.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     fn in_span(&self, o: u32) -> bool {
         self.span.is_some_and(|(lo, hi)| (lo..hi).contains(&o))
     }
@@ -221,10 +285,17 @@ impl<'g> ReadAhead<'g> {
     /// The iterator loads group `o` (a cold cache: every group not in the
     /// span is a miss).
     pub fn load(&mut self, o: u32) {
+        self.load_at_most(o, u64::MAX);
+    }
+
+    /// [`ReadAhead::load`], the read holding at most `cap` groups (a
+    /// diagnostic for rules that bound later reads too; the size still
+    /// doubles as before).
+    pub fn load_at_most(&mut self, o: u32, cap: u64) {
         if self.in_span(o) {
             return;
         }
-        let limit = if self.direct { u64::MAX } else { self.size };
+        let limit = if self.direct { u64::MAX } else { self.size }.min(cap.max(1));
         let n = self.geo.groups();
         let (mut count, mut pages, mut e) = (0u64, 0u64, o);
         while e < n && count < limit {
@@ -239,14 +310,14 @@ impl<'g> ReadAhead<'g> {
         self.reads.push((self.geo.page[o as usize], pages));
         self.span = Some((o, e));
         if !self.direct {
-            self.size = (self.size * 2).min(1 << 20);
+            self.size = self.size.saturating_mul(2);
         }
     }
 
     /// The iterator seeks to a key in group `o`.
     pub fn seek(&mut self, o: u32) {
         if !self.in_span(o) {
-            self.size = 1;
+            self.size = self.initial;
         }
         self.load(o);
     }

@@ -47,8 +47,18 @@
 //! (`block_cache_bytes = 0`, maintainer ruling 6) read by the same rule
 //! and cache nothing: only compaction keeps 64-page reads.
 //!
+//! **Ruling R1:** an engine scan's first read per table is sized from its
+//! limit ([`g3d_util::hint_groups`]: `ceil(100 * key_pages / entries) + 1`
+//! groups, at most 64 pages), then doubles; the engine expectations use
+//! [`g3d_util::ReadAhead::hinted`]. In the engine's tables (written by a
+//! flush) `e-inline` and `e-runs` both get a first read of 4 groups (4
+//! pages and 12 pages), which holds every scan here: each makes one read.
+//! The table-level expectations (no hint: 1, 2, 4, ...) are unchanged.
+//!
 //! On `main` every short scan reads 64 pages (or to the end of the
-//! table), verifies and inserts every group read: these fail.
+//! table), verifies and inserts every group read: these fail. On the
+//! unhinted adaptive read-ahead (`0b4045e`) the table-level tests pass and
+//! the engine tests fail: their first read is one group.
 
 mod g1_util;
 mod g2_util;
@@ -380,26 +390,30 @@ fn engine_store(m: &Model) -> SimFs {
 }
 
 /// Acceptance 1, engine level: `Db::scan(key, None, 100)` on a cold cache
-/// reads by the rule, and verifies and caches only the groups it reaches
-/// (with or without the merge's one peek past the 100th entry).
+/// reads by the rule with the limit's hint (ruling R1: the first read is
+/// `hint_groups(entries, key_pages, 100)` groups, then doubling), and
+/// verifies and caches only the groups it reaches (with or without the
+/// merge's one peek past the 100th entry).
 #[test]
 fn a_short_cold_engine_scan_reads_verifies_and_caches_what_it_reaches() {
     engine_short_scans(8 << 20);
 }
 
 /// maintainer ruling 6: a store with no block cache
-/// (`block_cache_bytes = 0`) also reads user scans adaptively (1 group,
-/// then 2, 4, ...), not 64 pages; only compaction keeps 64-page reads
+/// (`block_cache_bytes = 0`) also reads user scans adaptively (the
+/// limit's hint, ruling R1, then doubling), not 64 pages from the start;
+/// only compaction keeps 64-page reads
 /// (`g3d_growth::compaction_reads_its_inputs_in_64_page_spans_from_the_first_read`).
 /// The same scans as above: the reads are the rule's, and nothing is
 /// cached. (Verifications are not asserted here: what the uncached path
 /// counts per run page is not settled.)
 #[test]
-fn a_short_engine_scan_without_a_block_cache_reads_1_then_2_groups() {
+fn a_short_engine_scan_without_a_block_cache_reads_by_the_limit_hint() {
     engine_short_scans(0);
 }
 
 fn engine_short_scans(cache: u64) {
+    let mut failures = Vec::new();
     for (name, m) in [("e-inline", e_inline()), ("e-runs", e_runs())] {
         let sim = engine_store(&m);
         let fs: Arc<dyn Fs> = Arc::new(sim.clone());
@@ -413,6 +427,12 @@ fn engine_short_scans(cache: u64) {
             .map(|k| geo.seek_group(k).expect("a key's group"))
             .collect();
         let n = keys.len();
+        let hint = hint_groups(geo.entries, geo.groups(), 100);
+        let epg = geo.entries as f64 / f64::from(geo.groups());
+        assert!(
+            (3..=6).contains(&hint),
+            "test bug: {name}: {epg:.1} entries per group, a hint of {hint} groups for 100"
+        );
         for p in [0usize, 1234, n / 2 + 3, n - 101, n - 30] {
             let ctx = format!("{name}: engine scan from entry {p}, limit 100, cache {cache} B");
             let log = LogFs::over(Arc::new(sim.clone()));
@@ -447,7 +467,7 @@ fn engine_short_scans(cache: u64) {
             let mut ok = false;
             let mut wants = Vec::new();
             for &last in &lasts {
-                let mut ra = ReadAhead::cached(&geo);
+                let mut ra = ReadAhead::hinted(&geo, 100);
                 ra.seek(first);
                 ra.run(first + 1, last);
                 let pages = geo.page_count(first..=last);
@@ -459,13 +479,15 @@ fn engine_short_scans(cache: u64) {
                         entries == pages && verifications == pages
                     };
             }
-            assert!(
-                ok,
-                "{ctx}: reads {reads:?}, cache entries {entries}, verifications \
-                 {verifications}; the rule, without and with the peek (reads, pages): \
-                 {wants:?}"
-            );
+            if !ok {
+                failures.push(format!(
+                    "{ctx}: reads (first page, pages) {reads:?}, cache entries {entries}, \
+                     verifications {verifications}; the rule (a first read of {hint} groups, \
+                     ruling R1), without and with the peek (reads, pages reached): {wants:?}"
+                ));
+            }
             db.close().unwrap();
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

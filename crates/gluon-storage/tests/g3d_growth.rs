@@ -22,7 +22,9 @@
 //! Through `Table2::iter_cached` on a cold cache, through `Table2::iter`
 //! (`Direct`: 64 pages from the first read), and through the engine: a
 //! full `Db::scan` on a cold cache, and a compaction's reads of its inputs
-//! (`Direct`). User scans of a store with no block cache follow the
+//! (`Direct`). Ruling R1: an engine scan sizes its first read from its
+//! limit ([`g3d_util::hint_groups`]); a full scan (`limit = usize::MAX`)
+//! reads 64 pages from the first read, then 64-page spans. User scans of a store with no block cache follow the
 //! adaptive rule too (maintainer ruling 6; tested in
 //! `g3d_short_scan.rs`); only compaction keeps 64-page reads.
 //!
@@ -275,7 +277,7 @@ fn a_seek_outside_the_span_resets_the_read_size() {
 /// `Direct` (the table-level uncached `Table2::iter`): 64-page reads from
 /// the first, on a full scan and after a seek. Holds on `main`. (User
 /// scans of a store with no block cache are adaptive, ruling 6:
-/// `g3d_short_scan::a_short_engine_scan_without_a_block_cache_reads_1_then_2_groups`.)
+/// `g3d_short_scan::a_short_engine_scan_without_a_block_cache_reads_by_the_limit_hint`.)
 #[test]
 fn direct_reads_are_64_pages_from_the_first_read() {
     for (name, m) in fixtures() {
@@ -334,9 +336,12 @@ fn put_all(db: &Db, m: &Model, keep: impl Fn(usize) -> bool) {
     }
 }
 
-/// A full `Db::scan` on a cold cache reads its table by the rule.
+/// A full `Db::scan(b"", None, usize::MAX)` on a cold cache reads its
+/// table by the rule with the limit's hint (ruling R1): an unbounded limit
+/// asks for every group, so the first read is already 64 pages (63 for
+/// `e-runs`' three-page groups), and every read after it too.
 #[test]
-fn a_full_engine_scan_grows_1_2_4_groups_up_to_64_pages() {
+fn a_full_engine_scan_reads_64_pages_from_the_first_read() {
     let mut failures = Vec::new();
     for (name, m) in [("e-inline", e_inline()), ("e-runs", e_runs())] {
         let sim = SimFs::new();
@@ -365,12 +370,18 @@ fn a_full_engine_scan_grows_1_2_4_groups_up_to_64_pages() {
             .map(|r| (r.offset, r.len))
             .collect();
         let reads = group_reads(&raw, &geo, name);
-        let mut ra = ReadAhead::cached(&geo);
+        let mut ra = ReadAhead::hinted(&geo, usize::MAX);
         ra.seek(0);
         ra.run(1, geo.groups() - 1);
+        let s = ra.sizes();
+        assert!(
+            s.len() > 4 && s[..s.len() - 1].iter().all(|&x| x + 3 > READAHEAD_PAGES),
+            "test bug: {name}: the rule's sizes {s:?}"
+        );
         if reads != ra.reads {
             failures.push(format!(
-                "{name}: a full cold engine scan: read sizes {:?}\n    the rule {:?}",
+                "{name}: a full cold engine scan (limit usize::MAX, ruling R1): read sizes \
+                 {:?}\n    the rule {:?}",
                 reads.iter().map(|r| r.1).collect::<Vec<_>>(),
                 ra.sizes()
             ));
