@@ -3506,6 +3506,23 @@ impl Db {
         self.core.cache.as_ref().map_or(0, |c| c.entries())
     }
 
+    /// Slice 043: the charge of the protected pages the block cache holds
+    /// (key pages with runs, within `key_page_share`). A diagnostic: takes
+    /// each cache shard's read lock in turn.
+    pub fn cache_protected_usage(&self) -> u64 {
+        self.core.cache.as_ref().map_or(0, |c| c.protected_usage())
+    }
+
+    /// Slice 043: the block cache's pages of table `number` (its file
+    /// number): `(entries, protected charge)`. A deleted table has none
+    /// once its deletion returns. A diagnostic: walks every cache slot.
+    pub fn cache_usage_of_table(&self, number: u64) -> (u64, u64) {
+        self.core
+            .cache
+            .as_ref()
+            .map_or((0, 0), |c| c.file_usage(number))
+    }
+
     /// Live memory per share of the memory budget, and each share's limit
     /// (slice 028). Reads atomics only; takes no lock but the block
     /// cache's (none: its usage is an atomic per shard).
@@ -4671,6 +4688,15 @@ impl Core {
             } else {
                 Ok(())
             };
+        }
+        // Slice 043: the inputs' cached pages go with them, their charges
+        // released. The synced edit dropped the inputs and no reader holds
+        // one, so no later read can want or insert their pages; without
+        // this, their protected key pages would keep their protection
+        // until other key pages displaced them, and at a share of 100 they
+        // can fill the cache, so that every run page is bypassed.
+        if let Some(c) = &self.cache {
+            c.erase_files(&gone);
         }
         for n in &gone {
             self.fs.remove(&table_path(&self.dir, *n))?;

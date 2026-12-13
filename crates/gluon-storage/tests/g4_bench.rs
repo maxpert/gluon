@@ -14,6 +14,10 @@
 //!   pass (another seed): misses read and verify pages and insert them,
 //!   evicting (B: by priority). On the RAM disk this measures the read and
 //!   insert path, not a device; reads per op is the cache's effect.
+//! - `scan100_cold` (not in the default cells): `Db::scan` of 100 entries
+//!   from a uniform random key, through the same uncached store and cache
+//!   as `uncached_get`, warmed by as many scans; ops are a fiftieth of
+//!   `GLUON_G4_BENCH_OPS` per reader. Reads per op are per scan.
 //!
 //! Uses only the `Db` API and options that exist at `main` `434e670`, so
 //! the same file builds A. One store per value size, shared by A and B (the
@@ -314,6 +318,26 @@ fn gets(db: &Db, cfg: &Cfg, readers: usize, ops: u64, seed: u64) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
+/// `readers` threads, each running `ops` scans of 100 entries from uniform
+/// random keys.
+fn scans(db: &Db, cfg: &Cfg, readers: usize, ops: u64, seed: u64) -> f64 {
+    let keys = cfg.keys;
+    let t = Instant::now();
+    std::thread::scope(|s| {
+        for r in 0..readers {
+            s.spawn(move || {
+                let mut rng = SimRng::new(seed ^ (r as u64).wrapping_mul(0x9E37_79B9));
+                for _ in 0..ops {
+                    let got = db.scan(&key(rng.below(keys)), None, 100).unwrap();
+                    assert!(!got.is_empty());
+                    black_box(got);
+                }
+            });
+        }
+    });
+    t.elapsed().as_secs_f64()
+}
+
 fn warm_scan(db: &Db) {
     let mut start = Vec::new();
     loop {
@@ -361,6 +385,27 @@ fn read_cells(cfg: &Cfg) {
                     gets(&db, cfg, r, ops, 7);
                     reads.store(0, Ordering::Relaxed);
                     let secs = gets(&db, cfg, r, ops, 3);
+                    cfg.row(cell, r, cache, ops, secs, reads.load(Ordering::Relaxed));
+                    db.close().unwrap();
+                }
+            }
+            "scan100_cold" => {
+                // maintainer ruling 3: a seek to a random key plus 100
+                // entries through the same uncached store and 5% cache as
+                // `uncached_get` (scans admit run pages `Low` on B).
+                let cache = table_bytes(&dir) * cfg.cache_pct / 100;
+                let ops = cfg.ops / 50;
+                for &r in &cfg.readers {
+                    let fs = CountFs {
+                        inner: StdFs::uncached(),
+                        reads: Arc::clone(&reads),
+                    };
+                    let db =
+                        Db::open(Arc::new(fs), &dir, options(cache, Background::Inline)).unwrap();
+                    db.check_table_cache().unwrap();
+                    scans(&db, cfg, r, ops, 11);
+                    reads.store(0, Ordering::Relaxed);
+                    let secs = scans(&db, cfg, r, ops, 13);
                     cfg.row(cell, r, cache, ops, secs, reads.load(Ordering::Relaxed));
                     db.close().unwrap();
                 }

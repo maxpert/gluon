@@ -111,6 +111,13 @@
 //!   an entry off a list that the bounds above show is not empty, and is
 //!   also stopped (bypassing) if that list is empty.
 //!
+//! - **Deleted tables** ([`BlockCache::erase_files`]): once a compaction's
+//!   synced edit has dropped its inputs and no reader holds them, their
+//!   pages are erased and their charges released. Without it, protected
+//!   key pages of dead tables kept their protection until other key pages
+//!   displaced them; at a share of 100 they could fill the cache, and then
+//!   every run page was bypassed.
+//!
 //! The charge stays exact (`PAGE_CHARGE + ENTRY_OVERHEAD` per entry, the
 //! slot's size unchanged at 32 bytes), and an insert into a sized cache
 //! ([`BlockCache::for_pages`]) still allocates nothing beyond the page: the
@@ -702,6 +709,78 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         drop(bypassed);
     }
 
+    /// Removes every entry whose first key word is one of `files` (slice
+    /// 043: the pages of tables just deleted), releasing their charges, and
+    /// returns how many it removed.
+    ///
+    /// Takes each shard's write lock in turn and walks its slots: O(slots),
+    /// for a rare event (a compaction's deletion). Allocates nothing in a
+    /// sized cache ([`BlockCache::for_pages`]): the freed slots go to a free
+    /// list that already has room for every slot; the removed values are
+    /// dropped under the lock, as evicted ones are (a free, never an
+    /// allocation).
+    ///
+    /// An insert of such a key racing the erase (a reader that read the
+    /// page before the table was dropped) may leave that entry; it is an
+    /// ordinary entry, charged, that ages out. Nothing is lost but bytes.
+    pub fn erase_files(&self, files: &[u64]) -> u64 {
+        if files.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for shard in self.shards.iter() {
+            if shard.capacity == 0 {
+                continue;
+            }
+            let mut g = shard.write();
+            let g = &mut *g;
+            for i in 0..g.ring.len() {
+                let dead = {
+                    let s = &g.ring[i];
+                    s.list != FREE && files.contains(&s.key.0)
+                };
+                if dead {
+                    drop(g.remove_slot(i));
+                    n += 1;
+                }
+            }
+            shard.usage.store(g.usage, Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// The entries held whose first key word is `file`, and the charge of
+    /// those of them that are protected. A diagnostic: walks every slot
+    /// under each shard's read lock in turn.
+    pub fn file_usage(&self, file: u64) -> (u64, u64) {
+        let (mut entries, mut protected) = (0, 0);
+        for shard in self.shards.iter() {
+            if shard.capacity == 0 {
+                continue;
+            }
+            let g = shard.read();
+            for s in g.ring.iter() {
+                if s.list != FREE && s.key.0 == file {
+                    entries += 1;
+                    if s.list == PROTECTED {
+                        protected += u64::from(s.charge);
+                    }
+                }
+            }
+        }
+        (entries, protected)
+    }
+
+    /// The charge of the protected entries held. Takes each shard's read
+    /// lock in turn: a diagnostic.
+    pub fn protected_usage(&self) -> u64 {
+        self.shards
+            .iter()
+            .filter(|s| s.capacity > 0)
+            .map(|s| s.read().lists[PROTECTED as usize].bytes)
+            .sum()
+    }
+
     /// The number of entries held. Takes each shard's read lock in turn,
     /// so it is a diagnostic (for a benchmark's report), not for a hot
     /// path; under concurrent inserts it is a sum of per-shard snapshots.
@@ -1195,6 +1274,83 @@ mod tests {
                 check_lists(&c);
             }
         }
+    }
+
+    /// Slice 043 (ruling 2): `erase_files` removes exactly the entries of
+    /// the files named, of every priority, and releases their charges.
+    #[test]
+    fn erase_files_removes_only_those_files() {
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(40 * C, 1, 50);
+        let prios = [Priority::Protected, Priority::Normal, Priority::Low];
+        for f in 1..=3u64 {
+            for i in 0..10u64 {
+                c.insert_with(f, i, Arc::new(i), E, prios[(i % 3) as usize]);
+            }
+        }
+        check_lists(&c);
+        let (e2, _) = c.file_usage(2);
+        assert_eq!(c.erase_files(&[2, 9]), e2);
+        assert_eq!(c.file_usage(2), (0, 0));
+        assert_eq!(c.erase_files(&[2]), 0);
+        assert_eq!(c.erase_files(&[]), 0);
+        check_lists(&c);
+        let (e1, p1) = c.file_usage(1);
+        let (e3, p3) = c.file_usage(3);
+        assert_eq!(c.entries(), e1 + e3);
+        assert_eq!(c.usage(), c.entries() * C);
+        assert_eq!(c.protected_usage(), p1 + p3);
+        // The freed slots are reused.
+        let ring =
+            |c: &BlockCache<u64>| -> usize { c.shards.iter().map(|s| s.read().ring.len()).sum() };
+        let before = ring(&c);
+        for i in 0..e2 {
+            c.insert_with(4, i, Arc::new(i), E, Priority::Normal);
+        }
+        assert_eq!(ring(&c), before);
+        check_lists(&c);
+    }
+
+    /// Slice 043 (ruling 2): an erase racing inserts and hits of the same
+    /// file (a reader that read a page before its table was dropped) may
+    /// leave entries, but the lists and the charge stay exact.
+    #[test]
+    fn erase_racing_inserts_keeps_the_lists_and_the_charge() {
+        use std::sync::atomic::AtomicBool;
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(30 * C, 2, 60);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let (c, stop) = (&c, &stop);
+                s.spawn(move || {
+                    let mut x = 0x0043_E4A5 ^ t;
+                    while !stop.load(Ordering::Relaxed) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let (f, i) = (x % 4, (x >> 8) % 50);
+                        if (x >> 20) % 3 == 0 {
+                            let _ = c.get(f, i);
+                        } else {
+                            let p = [Priority::Protected, Priority::Normal, Priority::Low]
+                                [((x >> 24) % 3) as usize];
+                            c.insert_with(f, i, Arc::new(i), E, p);
+                        }
+                    }
+                });
+            }
+            for round in 0..2_000u64 {
+                c.erase_files(&[round % 4, (round + 1) % 4]);
+                if round % 100 == 0 {
+                    check_lists(&c);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        check_lists(&c);
+        assert_eq!(c.usage(), c.entries() * C);
+        c.erase_files(&[0, 1, 2, 3]);
+        assert_eq!((c.entries(), c.usage(), c.protected_usage()), (0, 0, 0));
+        check_lists(&c);
     }
 
     /// Slice 043: a sized cache does not grow while it churns with every
