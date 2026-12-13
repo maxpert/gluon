@@ -296,6 +296,11 @@ pub struct Options {
     /// [`Db::run_background_once`] return [`Error::ReadOnly`], and no
     /// background work starts. For a full disk with no reserve left.
     pub read_only: bool,
+    /// Slice 036 (DUR-3): roll to a new manifest, a snapshot of the live
+    /// version, once the current manifest passes this size while the store
+    /// is open. Bounds both the manifest's size on disk and the work an
+    /// open does to replay it. Validation and the roll rule are slice 036's.
+    pub max_manifest_bytes: u64,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -350,6 +355,7 @@ impl Default for Options {
             paranoid_checks: true,
             reserve_bytes: None,
             read_only: false,
+            max_manifest_bytes: 64 << 20,
         }
     }
 }
