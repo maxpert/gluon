@@ -9,6 +9,10 @@
 //!   group is `Corruption` (so nothing of it was cached). At the engine
 //!   level, the corrupt group lies past the group of entry `p + 100` too,
 //!   which a user scan's merge may peek (see `g3d_short_scan.rs`).
+//! - **A corrupt group at the peek**
+//!   ([`an_engine_scan_whose_peek_group_is_corrupt_returns_no_wrong_data_and_caches_nothing_bad`],
+//!   maintainer ruling 2): the scan may succeed or report `Corruption`,
+//!   but never returns a wrong pair, and the bad page is never cached.
 //! - **Hostile groups at every read-ahead size**
 //!   ([`hostile_groups_through_a_cache_are_corruption_at_every_read_ahead_size`]):
 //!   038's group-region cases (a flipped byte in a key page or a run page
@@ -640,6 +644,107 @@ fn an_engine_scan_that_stops_before_a_corrupt_group_succeeds() {
             );
             drop(db);
         }
+    }
+}
+
+/// maintainer ruling 2: the corrupt group is the one the merge peeks,
+/// the group of entry `p + 100`, holding no entry the scan returns (entry
+/// `p + 100` is its first). `scan(key p, None, 100)` may succeed or fail
+/// with `Corruption`; if it succeeds its pairs are the model's. Either
+/// way the bad page is never cached: afterwards a scan from the group's
+/// first key is `Corruption` (twice, so a warm cache cannot hide it), a
+/// `get` of that key is `Corruption` when the key page is the bad one, and
+/// a full scan is `Corruption`. With an 8 MiB cache and with none; a
+/// flipped byte (0x47) of the key page, and of the first run page for
+/// `e-runs`.
+#[test]
+fn an_engine_scan_whose_peek_group_is_corrupt_returns_no_wrong_data_and_caches_nothing_bad() {
+    let mut outcomes = Vec::new();
+    for (name, m) in [("e-inline", e_inline()), ("e-runs", e_runs())] {
+        let base = SimFs::new();
+        {
+            let db = Db::open(Arc::new(base.clone()), g3c_util::dir(), opts(8 << 20)).unwrap();
+            for (k, vs) in &m.0 {
+                db.put(k, &vs.iter().next().unwrap().1.1).unwrap();
+            }
+            db.flush().unwrap();
+            db.close().unwrap();
+        }
+        let fs: Arc<dyn Fs> = Arc::new(base.clone());
+        let ts = g3c_util::assert_store_v2(&fs, name);
+        let geo = Geometry::of(&ts[0].table);
+        let path = g3c_util::table_path(ts[0].meta.number);
+        let keys: Vec<Vec<u8>> = m.0.keys().cloned().collect();
+        let gof: Vec<u32> = keys.iter().map(|k| geo.seek_group(k).unwrap()).collect();
+        let latest: g3c_util::Model =
+            m.0.iter()
+                .map(|(k, vs)| (k.clone(), vs.iter().next().unwrap().1.1.clone()))
+                .collect();
+        let n = keys.len();
+        for q in [150usize, 2000, n - 200] {
+            let c = gof[q];
+            let first = gof.iter().position(|&g| g == c).unwrap();
+            let p = first - 100;
+            assert_ne!(
+                gof[p + 99],
+                c,
+                "{name}: fixture: entry {p} + 99 is before group {c}"
+            );
+            let mut bad = vec![("key page", u64::from(geo.page[c as usize]))];
+            if geo.len[c as usize] > 1 {
+                bad.push(("run page", u64::from(geo.page[c as usize]) + 1));
+            }
+            for (what, page) in bad {
+                for cache in [8u64 << 20, 0] {
+                    let ctx = format!(
+                        "{name}: scan of 100 from entry {p}; the peek group {c} (entry {first}) \
+                         has its {what} {page} corrupt; cache {cache} B"
+                    );
+                    let sim = flipped(&base, &path, page * PS + 0x47);
+                    let db = Db::open(Arc::new(sim), g3c_util::dir(), opts(cache)).unwrap();
+                    let want = g3c_util::model_scan(&latest, &keys[p], None, 100);
+                    match db.scan(&keys[p], None, 100) {
+                        Ok(got) => {
+                            assert!(got == want, "{ctx}: the scan succeeded with wrong pairs");
+                            outcomes.push((ctx.clone(), "ok"));
+                        }
+                        Err(gluon_storage::Error::Corruption(_)) => {
+                            outcomes.push((ctx.clone(), "corruption"));
+                        }
+                        Err(e) => panic!("{ctx}: the scan failed, but not with Corruption: {e}"),
+                    }
+                    for round in 0..2 {
+                        assert!(
+                            matches!(
+                                db.scan(&keys[first], None, 100),
+                                Err(gluon_storage::Error::Corruption(_))
+                            ),
+                            "{ctx}: scan {round} from the corrupt group's first key"
+                        );
+                        if what == "key page" {
+                            assert!(
+                                matches!(
+                                    db.get(&keys[first]),
+                                    Err(gluon_storage::Error::Corruption(_))
+                                ),
+                                "{ctx}: get {round} of the corrupt group's first key"
+                            );
+                        }
+                    }
+                    assert!(
+                        matches!(
+                            db.scan(b"", None, usize::MAX),
+                            Err(gluon_storage::Error::Corruption(_))
+                        ),
+                        "{ctx}: a full scan"
+                    );
+                    drop(db);
+                }
+            }
+        }
+    }
+    for (ctx, o) in &outcomes {
+        println!("g3d_safety peek: {ctx}: {o}");
     }
 }
 

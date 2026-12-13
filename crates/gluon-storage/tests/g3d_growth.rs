@@ -22,7 +22,9 @@
 //! Through `Table2::iter_cached` on a cold cache, through `Table2::iter`
 //! (`Direct`: 64 pages from the first read), and through the engine: a
 //! full `Db::scan` on a cold cache, and a compaction's reads of its inputs
-//! (`Direct`).
+//! (`Direct`). User scans of a store with no block cache follow the
+//! adaptive rule too (maintainer ruling 6; tested in
+//! `g3d_short_scan.rs`); only compaction keeps 64-page reads.
 //!
 //! On `main`, every cached read is 64 pages from the first: the cached and
 //! user-scan tests fail. The `Direct` tests pass on `main` (the rule keeps
@@ -270,8 +272,10 @@ fn a_seek_outside_the_span_resets_the_read_size() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// `Direct` (no cache, `Table2::iter`): 64-page reads from the first, on a
-/// full scan and after a seek. Holds on `main`.
+/// `Direct` (the table-level uncached `Table2::iter`): 64-page reads from
+/// the first, on a full scan and after a seek. Holds on `main`. (User
+/// scans of a store with no block cache are adaptive, ruling 6:
+/// `g3d_short_scan::a_short_engine_scan_without_a_block_cache_reads_1_then_2_groups`.)
 #[test]
 fn direct_reads_are_64_pages_from_the_first_read() {
     for (name, m) in fixtures() {

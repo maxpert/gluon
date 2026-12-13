@@ -43,7 +43,9 @@
 //! 99`, plus the group of entry `p + 100` when the merge peeks it. The
 //! test accepts either: reads equal the rule's for one of the two, and
 //! the cache holds (and the scan verified) exactly the pages of one of the
-//! two.
+//! two. The same scans on a store with no block cache
+//! (`block_cache_bytes = 0`, maintainer ruling 6) read by the same rule
+//! and cache nothing: only compaction keeps 64-page reads.
 //!
 //! On `main` every short scan reads 64 pages (or to the end of the
 //! table), verifies and inserts every group read: these fail.
@@ -349,11 +351,15 @@ fn a_dense_short_scan_reads_at_most_one_group_beyond_its_entries() {
 // ───────────────────────────── engine level ─────────────────────────────
 
 fn opts() -> Options {
+    opts_cache(8 << 20)
+}
+
+fn opts_cache(cache: u64) -> Options {
     let mut o = Options::default();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
-    o.block_cache_bytes = 8 << 20;
+    o.block_cache_bytes = cache;
     o.background = Background::Inline;
     o
 }
@@ -378,6 +384,22 @@ fn engine_store(m: &Model) -> SimFs {
 /// (with or without the merge's one peek past the 100th entry).
 #[test]
 fn a_short_cold_engine_scan_reads_verifies_and_caches_what_it_reaches() {
+    engine_short_scans(8 << 20);
+}
+
+/// maintainer ruling 6: a store with no block cache
+/// (`block_cache_bytes = 0`) also reads user scans adaptively (1 group,
+/// then 2, 4, ...), not 64 pages; only compaction keeps 64-page reads
+/// (`g3d_growth::compaction_reads_its_inputs_in_64_page_spans_from_the_first_read`).
+/// The same scans as above: the reads are the rule's, and nothing is
+/// cached. (Verifications are not asserted here: what the uncached path
+/// counts per run page is not settled.)
+#[test]
+fn a_short_engine_scan_without_a_block_cache_reads_1_then_2_groups() {
+    engine_short_scans(0);
+}
+
+fn engine_short_scans(cache: u64) {
     for (name, m) in [("e-inline", e_inline()), ("e-runs", e_runs())] {
         let sim = engine_store(&m);
         let fs: Arc<dyn Fs> = Arc::new(sim.clone());
@@ -392,9 +414,9 @@ fn a_short_cold_engine_scan_reads_verifies_and_caches_what_it_reaches() {
             .collect();
         let n = keys.len();
         for p in [0usize, 1234, n / 2 + 3, n - 101, n - 30] {
-            let ctx = format!("{name}: engine scan from entry {p}, limit 100");
+            let ctx = format!("{name}: engine scan from entry {p}, limit 100, cache {cache} B");
             let log = LogFs::over(Arc::new(sim.clone()));
-            let db = Db::open(log.arc(), g3c_util::dir(), opts()).expect("reopen");
+            let db = Db::open(log.arc(), g3c_util::dir(), opts_cache(cache)).expect("reopen");
             db.check_table_cache().unwrap();
             log.take();
             let c0 = page_checks();
@@ -430,7 +452,12 @@ fn a_short_cold_engine_scan_reads_verifies_and_caches_what_it_reaches() {
                 ra.run(first + 1, last);
                 let pages = geo.page_count(first..=last);
                 wants.push((ra.reads.clone(), pages));
-                ok |= reads == ra.reads && entries == pages && verifications == pages;
+                ok |= reads == ra.reads
+                    && if cache == 0 {
+                        entries == 0
+                    } else {
+                        entries == pages && verifications == pages
+                    };
             }
             assert!(
                 ok,
