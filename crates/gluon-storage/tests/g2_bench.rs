@@ -79,12 +79,15 @@ fn entries(len: usize, n: usize) -> Vec<(Vec<u8>, Seq, Vec<u8>)> {
         .collect()
 }
 
+/// Builds into `pages` (cleared, capacity kept): the bound test passes the
+/// previous round's `region.pages` back in.
 fn gb2_build(
     es: &[(Vec<u8>, Seq, Vec<u8>)],
     c: &BuilderConfig,
     k: &'static Kernels,
+    pages: Vec<PageBuf>,
 ) -> GroupRegion {
-    let mut b = GroupBuilder::with_kernels(*c, ID, k).expect("with_kernels");
+    let mut b = GroupBuilder::with_buffer(*c, ID, k, pages).expect("with_buffer");
     for (key, s, v) in es {
         b.add(key, *s, Kind::Value, v).expect("add");
     }
@@ -168,9 +171,14 @@ fn gb2_against_gb1_build_and_parse_bound() {
                 Vec::new(),
                 Vec::new(),
             );
+            // Allocator reuse on both sides: GB1's blocks come off the
+            // allocator's free lists from the previous round, so GB2 builds
+            // into the previous round's pages instead of faulting in a fresh
+            // region each round (the warm-up round starts empty).
+            let mut recycled: Vec<PageBuf> = Vec::new();
             for round in 0..rounds {
                 let t = Instant::now();
-                let r = black_box(gb2_build(&es, &c, k));
+                let r = black_box(gb2_build(&es, &c, k, std::mem::take(&mut recycled)));
                 let d2 = t.elapsed().as_nanos() as f64 / ne;
                 let t = Instant::now();
                 let bl = black_box(gb1_build(&es));
@@ -179,6 +187,7 @@ fn gb2_against_gb1_build_and_parse_bound() {
                 let t = Instant::now();
                 assert_eq!(gb2_parse(&r, &ctx, k), es.len(), "GB2 entries");
                 let q2 = t.elapsed().as_nanos() as f64 / ne;
+                recycled = r.pages;
                 let t = Instant::now();
                 assert_eq!(gb1_parse(&bl), es.len(), "GB1 entries");
                 let q1 = t.elapsed().as_nanos() as f64 / ne;
