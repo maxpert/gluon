@@ -35,8 +35,10 @@ mod parse;
 mod view;
 
 pub use builder::GroupBuilder;
+pub(crate) use canary::Canary;
 pub use parse::{KeyPage, parse_key_page, read_large};
 pub use view::{KeyPageView, validate_key_page};
+pub(crate) use view::{ViewMeta, checks, count_check};
 
 use crate::coding::{SEED_FILE, xxh3};
 use crate::error::{Error, Result};
@@ -430,7 +432,7 @@ pub mod canary {
 #[cfg(not(gluon_canary))]
 mod canary {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Canary {
+    pub(crate) enum Canary {
         PadRunValues,
         SkipRhash,
         TrustRefRun,
@@ -450,13 +452,13 @@ mod canary {
     }
 
     #[inline(always)]
-    pub(super) fn planted() -> Option<Canary> {
+    pub(crate) fn planted() -> Option<Canary> {
         None
     }
 }
 
 /// Whether the canary bug `c` is planted on this thread.
 #[inline(always)]
-fn planted(c: canary::Canary) -> bool {
+pub(crate) fn planted(c: canary::Canary) -> bool {
     canary::planted() == Some(c)
 }

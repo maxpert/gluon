@@ -45,13 +45,66 @@
 
 use gluon_simd::Kernels;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::key::Seq;
 
-use super::{GroupRef, PageBuf};
+use super::canary::Canary;
+use super::layout::{H_AUX, H_ILEVEL, rd32};
+use super::{GroupRef, KeyPageView, PageBuf, planted};
 
 /// `page_type` of an index page in the trailer (design 03 §1.2).
 pub const PAGE_TYPE_INDEX: u8 = 2;
+
+/// The header's kind byte of an index page (design 03 §1.3).
+pub(crate) const KIND_INDEX_PAGE: u8 = 1;
+
+fn corrupt(msg: impl Into<String>) -> Error {
+    Error::Corruption(format!("GB2 index: {}", msg.into()))
+}
+
+/// The logical page of an index page's root: `index_first + index_pages −
+/// 1`, with `index_levels ≥ 1` and `index_pages ≥ 1`.
+fn root(ctx: &IndexContext) -> Result<u32> {
+    if ctx.index_levels == 0 || ctx.index_pages == 0 {
+        return Err(corrupt("no index levels or no index pages"));
+    }
+    u32::try_from(u64::from(ctx.index_first) + u64::from(ctx.index_pages) - 1)
+        .map_err(|_| corrupt("the index root passes 2^32 pages"))
+}
+
+/// The children of a verified index page at `level`, bounded (design 03
+/// §1.6, design 04 §1.8 "Index level 0"): level 0: `aux + n + Σ run ≤
+/// group_pages`; above: `[aux, aux + n)` inside the index region. Returns
+/// `aux`.
+fn check_children(
+    v: &KeyPageView<'_>,
+    page: &PageBuf,
+    level: u8,
+    ctx: &IndexContext,
+) -> Result<u32> {
+    let aux = rd32(page, H_AUX);
+    let n = v.len() as u64;
+    let at = v.page_no();
+    if level == 0 {
+        let runs: u64 = (0..v.len())
+            .map(|i| u64::from(v.slot(i).first().copied().unwrap_or(0)))
+            .sum();
+        if u64::from(aux) + n + runs > u64::from(ctx.group_pages) {
+            return Err(corrupt(format!(
+                "level 0 page {at}: its children pass group_pages"
+            )));
+        }
+    } else {
+        let lo = u64::from(ctx.index_first);
+        let hi = lo + u64::from(ctx.index_pages);
+        if u64::from(aux) < lo || u64::from(aux) + n > hi {
+            return Err(corrupt(format!(
+                "level {level} page {at}: its children leave the index region"
+            )));
+        }
+    }
+    Ok(aux)
+}
 
 /// What parsing an index page and descending the tree need from the
 /// footer.
@@ -129,8 +182,43 @@ pub fn parse_index_page(
     level: u8,
     ctx: &IndexContext,
 ) -> Result<IndexPage> {
-    let _ = (page, page_no, level, ctx);
-    unimplemented!("slice 038: parse_index_page")
+    if level >= ctx.index_levels {
+        return Err(corrupt(format!(
+            "page {page_no}: level {level} is not below index_levels {}",
+            ctx.index_levels
+        )));
+    }
+    let v = KeyPageView::parse_index(
+        page,
+        page_no,
+        level,
+        ctx.object_id,
+        ctx.seed,
+        gluon_simd::kernels(),
+    )?;
+    let aux = check_children(&v, page, level, ctx)?;
+    let entries = (0..v.len())
+        .map(|i| {
+            let e = v.entry(i);
+            let group = match (level, v.slot(i)) {
+                (0, &[run, front]) => Some((run, front)),
+                _ => None,
+            };
+            IndexEntry {
+                key: e.key,
+                seq: e.seq,
+                same_key: e.same_key,
+                group,
+            }
+        })
+        .collect();
+    Ok(IndexPage {
+        page_no,
+        level,
+        aux,
+        flags: v.flags(),
+        entries,
+    })
 }
 
 /// **Tree descent** (tests until G4): from the root (`index_first +
@@ -153,6 +241,58 @@ pub fn descend<'p>(
     snapshot: Seq,
     kernels: &'static Kernels,
 ) -> Result<Option<GroupRef>> {
-    let _ = (ctx, fetch, key, snapshot, kernels);
-    unimplemented!("slice 038: descend")
+    let mut no = root(ctx)?;
+    let mut level = ctx.index_levels - 1;
+    let mut at_root = true;
+    loop {
+        let page = fetch(no)?;
+        // Canary: the level is taken from the page, so nothing bounds the
+        // steps of a descent through a page that names itself.
+        if planted(Canary::DescentNoLevelCheck) {
+            level = page[H_ILEVEL];
+        }
+        if level >= ctx.index_levels {
+            return Err(corrupt(format!(
+                "page {no}: level {level} is not below index_levels"
+            )));
+        }
+        let v = KeyPageView::parse_index(page, no, level, ctx.object_id, ctx.seed, kernels)?;
+        let aux = check_children(&v, page, level, ctx)?;
+        let i = v.seek_internal(key, snapshot);
+        if i == v.len() {
+            if at_root {
+                return Ok(None);
+            }
+            // The parent's separator is at or after the needle, and it is
+            // this child's last entry: a tree that disagrees is corrupt.
+            return Err(corrupt(format!(
+                "page {no}: every separator is before one its parent routed here"
+            )));
+        }
+        if level == 0 {
+            // Child i is the key page at aux + i + Σ run[t] for t < i;
+            // `check_children` bounded the sum by group_pages.
+            let runs: u64 = (0..i)
+                .map(|t| u64::from(v.slot(t).first().copied().unwrap_or(0)))
+                .sum();
+            let &[run, front] = v.slot(i) else {
+                return Err(corrupt(format!(
+                    "page {no}: a level 0 value of the wrong size"
+                )));
+            };
+            let page_no = u64::from(aux) + i as u64 + runs;
+            let e = v.entry(i);
+            return Ok(Some(GroupRef {
+                page: u32::try_from(page_no).map_err(|_| corrupt("a key page past 2^32 pages"))?,
+                run,
+                front,
+                last_key: e.key,
+                last_seq: e.seq,
+            }));
+        }
+        // `check_children` kept [aux, aux + n) inside the index region.
+        no = aux + i as u32;
+        level -= 1;
+        at_root = false;
+    }
 }

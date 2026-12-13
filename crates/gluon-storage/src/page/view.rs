@@ -41,6 +41,7 @@ use crate::error::{Error, Result};
 use crate::key::{MAX_KEY_LEN, MAX_SEQ, Seq, head, key_hash, tag};
 
 use super::canary::Canary;
+use super::index::{KIND_INDEX_PAGE, PAGE_TYPE_INDEX};
 use super::layout::*;
 use super::parse::check_large_bounds;
 use super::{
@@ -79,6 +80,11 @@ fn lane_mask(lo: usize, hi: usize) -> u32 {
     ((1u32 << hi) - 1) & !((1u32 << lo) - 1)
 }
 
+/// A view's layout, kept apart from its bytes (slice 038: the table
+/// iterator keeps it beside the group it read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ViewMeta(Layout);
+
 /// The numbers of a verified key page that its readers use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
@@ -97,38 +103,82 @@ struct Layout {
     run_pages: u32,
     run_len: u32,
     seq_base: Seq,
-    all_run: bool,
+    /// `None` on a trusted view: derived on demand.
+    all_run: Option<bool>,
+}
+
+thread_local! {
+    /// Page verifications (K1 and K4) run on this thread (slice 038,
+    /// acceptance 5): `table2::page_checks`.
+    static CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one page verification on this thread.
+#[inline]
+pub(crate) fn count_check() {
+    CHECKS.with(|c| c.set(c.get() + 1));
+}
+
+/// Page verifications run on this thread so far.
+pub(crate) fn checks() -> u64 {
+    CHECKS.with(std::cell::Cell::get)
+}
+
+/// What a `GB2` page is checked as: a key page of a table, or an index page
+/// at an expected level (slice 038). Both share every layout rule; they
+/// differ in the trailer's `page_type`, the kind byte, `ilevel` and `aux`,
+/// the group position (key pages only) and the value rule (key pages: the
+/// classes under `(C, O)`; index pages: kind 0 and the index value rule).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Role<'c> {
+    Key(&'c TableContext),
+    Index {
+        object_id: u64,
+        seed: u64,
+        level: u8,
+    },
 }
 
 /// Every page-level rule of design 04 §1.8, as [`super::parse_key_page`]
 /// applies them; the layout of an accepted page.
-fn check(page: &PageBuf, page_no: u32, ctx: &TableContext, k: &'static Kernels) -> Result<Layout> {
+fn check(page: &PageBuf, page_no: u32, role: Role<'_>, k: &'static Kernels) -> Result<Layout> {
+    count_check();
     let b = page;
-    let at = |msg: &str| corrupt(format!("key page at {page_no}: {msg}"));
+    let what = match role {
+        Role::Key(_) => "key page",
+        Role::Index { .. } => "index page",
+    };
+    let at = |msg: &str| corrupt(format!("{what} at {page_no}: {msg}"));
+    let (seed, object_id, page_type, kind_byte) = match role {
+        Role::Key(ctx) => (ctx.seed, ctx.object_id, PAGE_TYPE_DATA, KIND_KEY_PAGE),
+        Role::Index {
+            object_id, seed, ..
+        } => (seed, object_id, PAGE_TYPE_INDEX, KIND_INDEX_PAGE),
+    };
 
     // The trailer (design 03 §1.2), the checksum by K1.
     let Some(sealed) = b.first_chunk::<T_CHECKSUM>() else {
         return Err(at("short page"));
     };
-    if k.xxh3_4088(sealed, ctx.seed) != rd64(b, T_CHECKSUM) {
+    if k.xxh3_4088(sealed, seed) != rd64(b, T_CHECKSUM) {
         return Err(at("checksum mismatch"));
     }
-    if rd64(b, T_OBJECT_ID) != ctx.object_id {
+    if rd64(b, T_OBJECT_ID) != object_id {
         return Err(at("wrong object_id"));
     }
     if rd32(b, T_PAGE_NO) != page_no {
         return Err(at("wrong page_no"));
     }
-    if b[T_PAGE_TYPE] != PAGE_TYPE_DATA {
-        return Err(at("page_type is not a key page"));
+    if b[T_PAGE_TYPE] != page_type {
+        return Err(at("wrong page_type"));
     }
     if b[T_CODEC] != 0 || rd16(b, T_RESERVED) != 0 {
         return Err(at("codec or reserved non-zero"));
     }
 
     // The header.
-    if b[H_LAYOUT] != LAYOUT_GB2 || b[H_KIND] != KIND_KEY_PAGE {
-        return Err(at("layout is not 0x02 or kind is not 0"));
+    if b[H_LAYOUT] != LAYOUT_GB2 || b[H_KIND] != kind_byte {
+        return Err(at("layout is not 0x02 or the kind byte is wrong"));
     }
     let flags = rd16(b, H_FLAGS);
     if flags & !FLAGS_KNOWN != 0 {
@@ -143,8 +193,18 @@ fn check(page: &PageBuf, page_no: u32, ctx: &TableContext, k: &'static Kernels) 
     if !matches!(seq_w, 0 | 1 | 2 | 4 | 8) {
         return Err(at("seq_w not in {0, 1, 2, 4, 8}"));
     }
-    if b[H_ILEVEL] != 0 || rd32(b, H_AUX) != 0 {
-        return Err(at("ilevel or aux non-zero on a key page"));
+    match role {
+        Role::Key(_) => {
+            if b[H_ILEVEL] != 0 || rd32(b, H_AUX) != 0 {
+                return Err(at("ilevel or aux non-zero on a key page"));
+            }
+        }
+        Role::Index { level, .. } => {
+            // `aux` names the children: the caller bounds it.
+            if b[H_ILEVEL] != level {
+                return Err(at("ilevel is not the expected level"));
+            }
+        }
     }
     let kheap_len = usize::from(rd16(b, H_KHEAP_LEN));
     let vheap_len = usize::from(rd16(b, H_VHEAP_LEN));
@@ -152,7 +212,9 @@ fn check(page: &PageBuf, page_no: u32, ctx: &TableContext, k: &'static Kernels) 
     if run_pages > MAX_RUN_PAGES {
         return Err(at("run_pages above 64"));
     }
-    if u64::from(page_no) + run_pages as u64 >= u64::from(ctx.group_pages) {
+    if let Role::Key(ctx) = role
+        && u64::from(page_no) + run_pages as u64 >= u64::from(ctx.group_pages)
+    {
         return Err(at("the group passes group_pages"));
     }
     let has_run = flags & FLAG_HAS_RUN != 0;
@@ -226,7 +288,6 @@ fn check(page: &PageBuf, page_no: u32, ctx: &TableContext, k: &'static Kernels) 
     }
 
     // The entries: what needs the key, the value columns, the classes.
-    let cutoffs = ctx.cutoffs;
     // The key of the entry at hand: the prefix (written once), its head
     // bytes and suffix stitched after it, with K13's slack.
     let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
@@ -334,7 +395,32 @@ fn check(page: &PageBuf, page_no: u32, ctx: &TableContext, k: &'static Kernels) 
             0
         };
 
-        // Kinds agree with lengths under (C, O).
+        // Kinds agree with lengths under (C, O); an index page has its own
+        // kind rule instead (slice 038, `page::index`).
+        let ctx = match role {
+            Role::Key(ctx) => ctx,
+            Role::Index { level, .. } => {
+                if kind != ValueKind::Inline {
+                    return Err(ectx("an index entry whose kind is not 0"));
+                }
+                if level == 0 {
+                    let Some(&[run, front]) = vheap.get(vprev..vend) else {
+                        return Err(ectx("a level 0 index value that is not 2 bytes"));
+                    };
+                    if usize::from(run) > MAX_RUN_PAGES || !(1..=64).contains(&front) {
+                        return Err(ectx("a level 0 run above 64 or front outside 1..=64"));
+                    }
+                } else if vlen != 0 {
+                    return Err(ectx("a non-empty index value above level 0"));
+                }
+                vprev = vend;
+                unique &= i == 0 || !same_key;
+                plain &= valid == 4;
+                all_run = false;
+                continue;
+            }
+        };
+        let cutoffs = ctx.cutoffs;
         let limit = if same_key {
             cutoffs.old_inline_max()
         } else {
@@ -425,7 +511,7 @@ fn check(page: &PageBuf, page_no: u32, ctx: &TableContext, k: &'static Kernels) 
         run_pages: run_pages as u32,
         run_len: rprev as u32,
         seq_base,
-        all_run,
+        all_run: Some(all_run),
     })
 }
 
@@ -455,7 +541,7 @@ pub fn validate_key_page(
     ctx: &TableContext,
     kernels: &'static Kernels,
 ) -> Result<()> {
-    check(page, page_no, ctx, kernels).map(|_| ())
+    check(page, page_no, Role::Key(ctx), kernels).map(|_| ())
 }
 
 /// The needle's view after the page prefix: its head, valid-byte count and
@@ -497,7 +583,7 @@ impl<'a> KeyPageView<'a> {
         ctx: &TableContext,
         kernels: &'static Kernels,
     ) -> Result<Self> {
-        let l = check(page, page_no, ctx, kernels)?;
+        let l = check(page, page_no, Role::Key(ctx), kernels)?;
         Ok(KeyPageView { page, kernels, l })
     }
 
@@ -511,8 +597,61 @@ impl<'a> KeyPageView<'a> {
     /// that were never verified are a caller bug: the answers are then
     /// unspecified.
     pub fn trusted(page: &'a PageBuf, page_no: u32, kernels: &'static Kernels) -> Self {
-        let _ = (page, page_no, kernels);
-        unimplemented!("slice 038: KeyPageView::trusted")
+        let b = page;
+        let flags = rd16(b, H_FLAGS);
+        let n = usize::from(rd16(b, H_N));
+        let cp = usize::from(rd16(b, H_CP_LEN));
+        let seq_w = usize::from(b[H_SEQ_W]);
+        let kheap_len = usize::from(rd16(b, H_KHEAP_LEN));
+        let vheap_len = usize::from(rd16(b, H_VHEAP_LEN));
+        let run_pages = usize::from(rd16(b, H_RUN_PAGES));
+        let has_run = flags & FLAG_HAS_RUN != 0;
+        // The offsets are derived, not read: on a verified page they equal
+        // the header's, and derived ones that fit keep every column read in
+        // the page whatever the bytes. A header no verified page has gives
+        // an empty view rather than a panic.
+        let s = Sections::derive(
+            n.min(MAX_ENTRIES),
+            seq_w.min(8),
+            has_run,
+            kheap_len,
+            vheap_len,
+            run_pages,
+        );
+        let sane = (1..=MAX_ENTRIES).contains(&n)
+            && matches!(seq_w, 0 | 1 | 2 | 4 | 8)
+            && run_pages <= MAX_RUN_PAGES
+            && cp <= kheap_len
+            && s.fits();
+        let n = if sane { n } else { 0 };
+        let run_len = if has_run && n > 0 {
+            rd32(b, s.rend_off + 4 * (n - 1))
+        } else {
+            0
+        };
+        KeyPageView {
+            page,
+            kernels,
+            l: Layout {
+                page_no,
+                flags,
+                n,
+                cp,
+                seq_w,
+                seq_off: s.seq_off,
+                vend_off: s.vend_off,
+                rend_off: s.rend_off,
+                rhash_off: s.rhash_off,
+                kheap_off: s.kheap_off,
+                kheap_len,
+                vheap_off: s.vheap_off,
+                // At most 64 on a sane header.
+                run_pages: if sane { run_pages as u32 } else { 0 },
+                run_len,
+                seq_base: rd64(b, H_SEQ_BASE),
+                all_run: None,
+            },
+        }
     }
 
     /// Slice 038: entry `i` decoded into `out`, reusing its buffers: equal
@@ -524,8 +663,133 @@ impl<'a> KeyPageView<'a> {
     ///
     /// When `i ≥ len()`.
     pub fn entry_into(&self, i: usize, out: &mut PageEntry) {
-        let _ = (i, out);
-        unimplemented!("slice 038: KeyPageView::entry_into")
+        assert!(i < self.l.n, "entry {i} of a {}-entry page", self.l.n);
+        self.key_into(i, &mut out.key);
+        out.seq = self.seq(i);
+        out.kind = self.kind(i);
+        out.same_key = self.kinds_byte(i) & SAME_KEY != 0;
+        out.value = self.value(i);
+    }
+
+    /// Entry `i`'s user key into `key` (cleared first), keeping its
+    /// allocation. `i < len()`.
+    fn key_into(&self, i: usize, key: &mut Vec<u8>) {
+        let valid = self.valid(i);
+        let hb = head_key_bytes(self.stored_head(i));
+        key.clear();
+        key.extend_from_slice(self.prefix());
+        key.extend_from_slice(&hb[..valid]);
+        key.extend_from_slice(self.suffix(i));
+    }
+
+    /// Slice 038: verifies `page` as an index page at `level` of the object
+    /// `(object_id, seed)` (the layout rules of a key page and the index
+    /// kind rule of [`super::index`]), and returns a view of it. `aux` is
+    /// not bounded here.
+    pub(crate) fn parse_index(
+        page: &'a PageBuf,
+        page_no: u32,
+        level: u8,
+        object_id: u64,
+        seed: u64,
+        kernels: &'static Kernels,
+    ) -> Result<Self> {
+        let role = Role::Index {
+            object_id,
+            seed,
+            level,
+        };
+        let l = check(page, page_no, role, kernels)?;
+        Ok(KeyPageView { page, kernels, l })
+    }
+
+    /// The layout this view reads by, to rebuild the view later over the
+    /// same bytes ([`KeyPageView::attach`]) without deriving it again.
+    pub(crate) fn detach(&self) -> ViewMeta {
+        ViewMeta(self.l)
+    }
+
+    /// A view over `page` with the layout `meta` that a view of the same
+    /// bytes gave ([`KeyPageView::detach`]).
+    pub(crate) fn attach(page: &'a PageBuf, kernels: &'static Kernels, meta: ViewMeta) -> Self {
+        KeyPageView {
+            page,
+            kernels,
+            l: meta.0,
+        }
+    }
+
+    /// `CONT_PREV`: entry 0 continues the previous page's last user key.
+    pub fn cont_prev(&self) -> bool {
+        self.l.flags & FLAG_CONT_PREV != 0
+    }
+
+    /// `CONT_NEXT`: the last user key continues on the next page.
+    pub fn cont_next(&self) -> bool {
+        self.l.flags & FLAG_CONT_NEXT != 0
+    }
+
+    /// `ceil(vheap_off / 64)`: the front region in 64-byte lines.
+    pub fn front(&self) -> u8 {
+        // vheap_off ≤ 4,072 on a verified page, so at most 64.
+        self.l.vheap_off.div_ceil(64).min(255) as u8
+    }
+
+    /// The header's `aux`: an index page's first child (0 on a key page).
+    pub(crate) fn aux(&self) -> u32 {
+        rd32(self.page, H_AUX)
+    }
+
+    /// Entry `i`'s sequence number. `i < len()`.
+    pub(crate) fn seq_at(&self, i: usize) -> Seq {
+        self.seq(i)
+    }
+
+    /// Entry `i`'s value class. `i < len()`.
+    pub(crate) fn kind_at(&self, i: usize) -> ValueKind {
+        self.kind(i)
+    }
+
+    /// The inline bytes of entry `i`'s value-heap slot (the value of an
+    /// inline entry; `[run, front]` on index level 0). `i < len()`.
+    pub(crate) fn slot(&self, i: usize) -> &'a [u8] {
+        let start = if i == 0 { 0 } else { self.vend(i - 1) };
+        let p: &'a PageBuf = self.page;
+        p.get(self.l.vheap_off + start..self.l.vheap_off + self.vend(i))
+            .unwrap_or(&[])
+    }
+
+    /// Order of entry `i`'s user key against `key`, by the kernels, in
+    /// place. `i < len()`.
+    pub(crate) fn cmp_key(&self, i: usize, key: &[u8]) -> Ordering {
+        match self.needle(key) {
+            // `key` sorts before every entry: entry i is greater.
+            Err(Ordering::Less) => Ordering::Greater,
+            Err(_) => Ordering::Less,
+            Ok(nd) => self
+                .head_of(i)
+                .cmp(&nd.head)
+                .then_with(|| self.cmp_tied(i, &nd)),
+        }
+    }
+
+    /// Whether entry `i` is `(key, seq)`. `i < len()`.
+    pub(crate) fn entry_is(&self, i: usize, key: &[u8], seq: Seq) -> bool {
+        self.seq(i) == seq && self.cmp_key(i, key) == Ordering::Equal
+    }
+
+    /// **K2 in internal order**: the index of the first entry whose `(user
+    /// key, seq)` is at or after `(key, snapshot)` (key ascending, seq
+    /// descending), or `len()`. Index separators are searched this way.
+    pub(crate) fn seek_internal(&self, key: &[u8], snapshot: Seq) -> usize {
+        let mut i = self.seek(key);
+        let Ok(nd) = self.needle(key) else {
+            return i;
+        };
+        while i < self.l.n && self.seq(i) > snapshot && self.key_equals(i, &nd) {
+            i += 1;
+        }
+        i
     }
 
     /// The SIMD level's kernels this view uses.
@@ -566,7 +830,11 @@ impl<'a> KeyPageView<'a> {
     /// Whether every entry's kind is `RunValue` (design 04 §1.3): derived at
     /// page-in, no format bit. The fast-path question of acceptance 8.
     pub fn all_run(&self) -> bool {
-        self.l.all_run
+        match self.l.all_run {
+            Some(a) => a,
+            // A trusted view derives it here, not when it is made.
+            None => (0..self.l.n).all(|i| self.kind(i) == ValueKind::Run),
+        }
     }
 
     // Column access. `check` verified every column of every entry `i < n`,
@@ -685,7 +953,7 @@ impl<'a> KeyPageView<'a> {
         // Acceptance 8: on a page whose every kind is `RunValue` (derived
         // at page-in, no format bit), the value is the `rend` step, with no
         // kinds byte read.
-        if self.l.all_run {
+        if self.l.all_run == Some(true) {
             return ValueLoc::Run {
                 start: if i == 0 { 0 } else { self.rend(i - 1) },
                 end: self.rend(i),
@@ -707,7 +975,10 @@ impl<'a> KeyPageView<'a> {
             ValueKind::Large => {
                 let start = if i == 0 { 0 } else { self.vend(i - 1) };
                 let at = self.l.vheap_off + start;
-                ValueLoc::Large(large_ref(&self.page[at..at + LARGE_REF_LEN]))
+                // `check` bounded the slot; a trusted view of bytes that
+                // were never checked reads zeros rather than panic.
+                let r = self.page.get(at..at + LARGE_REF_LEN).unwrap_or(&[0; 16]);
+                ValueLoc::Large(large_ref(r))
             }
         }
     }
