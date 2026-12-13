@@ -68,6 +68,10 @@ ENGINE (sizes take K/M/G suffixes):
   --entry-cache-share P     Gluon: the entry cache's percent of --block-cache, carved out of
                             it (default 0, off; at most 50, at least 4M; slice 025). The
                             cache report adds the entry cache's counters
+  --read-gap G              Gluon: the reader gap in pages, 0..=63 (default 1; slice 044a);
+                            the writer's run cap is min(G + 1, 64)
+  --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 512)
+  --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0)
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
                             reserve + 16M of metadata, at least 256M); the meta line
@@ -331,6 +335,12 @@ struct EngineSel {
     /// `--entry-cache-share`: Gluon's `Options::entry_cache_share` (slice
     /// 025); `None` for its default, 0 (off).
     entry_cache_share: Option<u8>,
+    /// `--read-gap`: Gluon's `Options::read_gap_pages` (slice 044a).
+    read_gap: Option<u8>,
+    /// `--inline-value-max`: Gluon's `Options::inline_value_max` (`C`).
+    inline_value_max: Option<u32>,
+    /// `--old-inline-max`: Gluon's `Options::old_version_inline_max` (`O`).
+    old_inline_max: Option<u32>,
 }
 
 /// Gluon's memory budget when `--memory-budget` is not given (slice 028):
@@ -403,6 +413,18 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             .num("entry-cache-share")?
             .map(|v| u8::try_from(v).map_err(|_| format!("--entry-cache-share: {v} above 255")))
             .transpose()?,
+        read_gap: a
+            .num("read-gap")?
+            .map(|v| u8::try_from(v).map_err(|_| format!("--read-gap: {v} above 255")))
+            .transpose()?,
+        inline_value_max: a
+            .num("inline-value-max")?
+            .map(|v| u32::try_from(v).map_err(|_| format!("--inline-value-max: {v} too large")))
+            .transpose()?,
+        old_inline_max: a
+            .num("old-inline-max")?
+            .map(|v| u32::try_from(v).map_err(|_| format!("--old-inline-max: {v} too large")))
+            .transpose()?,
         settle: match a.take("settle").as_deref() {
             None | Some("none") => Settle::None,
             Some("levels") => Settle::Levels,
@@ -424,6 +446,13 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         return Err(
             "--entry-cache-share is Gluon's (RocksDB's row_cache is slice 028's)".to_string(),
         );
+    }
+    if sel.rocksdb
+        && (sel.read_gap.is_some()
+            || sel.inline_value_max.is_some()
+            || sel.old_inline_max.is_some())
+    {
+        return Err("--read-gap, --inline-value-max and --old-inline-max are Gluon's".to_string());
     }
     Ok(sel)
 }
@@ -566,6 +595,15 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     if let Some(s) = sel.entry_cache_share {
         opts.entry_cache_share = s;
     }
+    if let Some(g) = sel.read_gap {
+        opts.read_gap_pages = g;
+    }
+    if let Some(c) = sel.inline_value_max {
+        opts.inline_value_max = c;
+    }
+    if let Some(o) = sel.old_inline_max {
+        opts.old_version_inline_max = o;
+    }
     let base = if sel.uncached {
         StdFs::uncached()
     } else {
@@ -631,6 +669,12 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         (
             "entry_cache_max_entry_bytes",
             o.entry_cache_max_entry_bytes.to_string(),
+        ),
+        ("read_gap_pages", o.read_gap_pages.to_string()),
+        ("inline_value_max", o.inline_value_max.to_string()),
+        (
+            "old_version_inline_max",
+            o.old_version_inline_max.to_string(),
         ),
         (
             "fs",

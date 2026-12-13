@@ -412,6 +412,11 @@ pub mod canary {
         /// index level 0 entry (`run`), not from the key page's header, and
         /// does not compare the two.
         RunFromIndex,
+        /// Slice 044a: a whole-group read verifies its read-through pages
+        /// (`rhash`, counted in `page_checks`).
+        VerifyReadThrough,
+        /// Slice 044a: a whole-group read admits its read-through pages.
+        AdmitReadThrough,
     }
 
     thread_local! {
@@ -451,6 +456,8 @@ mod canary {
         MissingContNext,
         DescentNoLevelCheck,
         RunFromIndex,
+        VerifyReadThrough,
+        AdmitReadThrough,
     }
 
     #[inline(always)]
