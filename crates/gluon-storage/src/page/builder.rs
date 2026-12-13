@@ -235,20 +235,18 @@ impl GroupBuilder {
     }
 
     /// Slice 038, streaming: hands the pages of every closed group to
-    /// `out`, in logical order, and drops them; the builder's memory then
+    /// `out` as one slice, in logical order, and drops them; the builder's memory then
     /// holds only the open group. An error from `out` is returned; the
     /// builder must not be used after it.
     pub(crate) fn drain_closed(
         &mut self,
-        out: &mut dyn FnMut(&PageBuf) -> Result<()>,
+        out: &mut dyn FnMut(&[PageBuf]) -> Result<()>,
     ) -> Result<()> {
         let end = self.closed_pages();
         if end == 0 {
             return Ok(());
         }
-        for p in &self.pages[..end] {
-            out(p)?;
-        }
+        out(&self.pages[..end])?;
         self.pages.drain(..end);
         self.base += end as u64;
         if let Some(slot) = self.slot.as_mut() {

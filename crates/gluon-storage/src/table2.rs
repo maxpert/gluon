@@ -35,8 +35,9 @@
 //!
 //! # Writing
 //!
-//! [`Table2Builder`] streams the group region to a [`PageSink`], one group
-//! at a time (its memory does not grow with the group region). The large
+//! [`Table2Builder`] streams the group region to a [`PageSink`] in runs of
+//! at least [`DRAIN_PAGES`] closed pages, one `append_pages` call per run
+//! (its memory does not grow with the group region). The large
 //! region, the filter hashes and the index entries are buffered and charged
 //! to the caller's [`BuildCharge`]; `finish` appends the large region,
 //! filter, index and footer, then calls [`PageSink::finish`].
@@ -590,9 +591,24 @@ fn parse_footer_with(
 pub trait PageSink {
     /// Appends one page as the next logical page.
     fn append(&mut self, page: &PageBuf) -> Result<()>;
+
+    /// Appends `pages` as the next logical pages, in order. The builder
+    /// hands over closed groups in runs of at least [`DRAIN_PAGES`] pages,
+    /// and the large region, filter and each index level whole, so a file
+    /// sink makes one write per run. By default, `append` per page.
+    fn append_pages(&mut self, pages: &[PageBuf]) -> Result<()> {
+        pages.iter().try_for_each(|p| self.append(p))
+    }
+
     /// Called once, after the footer: a file sink syncs here.
     fn finish(&mut self) -> Result<()>;
 }
+
+/// The builder hands closed groups to its sink once they hold this many
+/// pages (64 KiB), so a sink sees runs of pages rather than single pages
+/// even when every group is one key page. Bounded, so the builder's memory
+/// stays flat.
+pub const DRAIN_PAGES: usize = 16;
 
 /// A sink that keeps the pages in memory (a frozen run's frames, tests).
 #[derive(Debug, Default)]
@@ -603,6 +619,11 @@ pub struct MemSink {
 impl PageSink for MemSink {
     fn append(&mut self, page: &PageBuf) -> Result<()> {
         self.pages.push(*page);
+        Ok(())
+    }
+
+    fn append_pages(&mut self, pages: &[PageBuf]) -> Result<()> {
+        self.pages.extend_from_slice(pages);
         Ok(())
     }
 
@@ -630,6 +651,14 @@ impl FileSink {
 impl PageSink for FileSink {
     fn append(&mut self, page: &PageBuf) -> Result<()> {
         self.file.append(page)?;
+        Ok(())
+    }
+
+    /// One `append` for the whole run (no copy: the pages are contiguous).
+    fn append_pages(&mut self, pages: &[PageBuf]) -> Result<()> {
+        if !pages.is_empty() {
+            self.file.append(pages.as_flattened())?;
+        }
         Ok(())
     }
 
@@ -866,13 +895,15 @@ impl<S: PageSink> Table2Builder<S> {
         Ok(())
     }
 
-    /// Hands the closed groups to the sink and keeps their level 0 entries.
+    /// Hands the closed groups to the sink once they hold at least
+    /// [`DRAIN_PAGES`] pages (one `append_pages` call for them all), and
+    /// keeps their level 0 entries.
     fn drain(&mut self) -> Result<()> {
         let (Some(groups), Some(sink)) = (self.groups.as_mut(), self.sink.as_mut()) else {
             return Err(Error::Poisoned);
         };
-        if groups.closed_pages() > 0
-            && let Err(e) = groups.drain_closed(&mut |p| sink.append(p))
+        if groups.closed_pages() >= DRAIN_PAGES
+            && let Err(e) = groups.drain_closed(&mut |p| sink.append_pages(p))
         {
             self.poisoned = true;
             return Err(e);
@@ -926,9 +957,7 @@ impl<S: PageSink> Table2Builder<S> {
 
         // The last groups, then the large region.
         let region = groups.finish()?;
-        for p in &region.pages {
-            sink.append(p)?;
-        }
+        sink.append_pages(&region.pages)?;
         for r in &region.refs {
             self.level0
                 .push(&r.last_key, r.last_seq, r.page, r.run, r.front);
@@ -946,14 +975,15 @@ impl<S: PageSink> Table2Builder<S> {
         let n_blocks = u32::try_from(blocks.div_ceil(256_000).max(1))
             .map_err(|_| invalid("the filter passes 2^32 blocks"))?;
         let filter_first = u64::from(group_pages) + u64::from(large_pages);
-        let filter = filter_pages(&self.hashes, n_blocks);
+        let mut filter = filter_pages(&self.hashes, n_blocks);
         let ppp = filter.len() as u64;
         let fits = |p: u64| u32::try_from(p).map_err(|_| invalid("the table passes 2^32 pages"));
-        for (q, mut page) in filter.into_iter().enumerate() {
+        for (q, page) in filter.iter_mut().enumerate() {
             let no = fits(filter_first + q as u64)?;
-            seal(&mut page, id.object_id, no, PAGE_TYPE_FILTER, seed, k);
-            sink.append(&page)?;
+            seal(page, id.object_id, no, PAGE_TYPE_FILTER, seed, k);
         }
+        sink.append_pages(&filter)?;
+        drop(filter);
         self.hashes = Hashes::default();
 
         // The index, level 0 to the root.
@@ -1106,17 +1136,15 @@ fn write_index<S: PageSink>(
     let mut ib = GroupBuilder::for_index(config, id, k, 0, next)?;
     for (i, e) in level0.ents.iter().enumerate() {
         ib.add_index(level0.key(i), e.seq, &[e.run, e.front], e.page)?;
-        if ib.closed_pages() > 0 {
-            ib.drain_closed(&mut |p| sink.append(p))?;
+        if ib.closed_pages() >= DRAIN_PAGES {
+            ib.drain_closed(&mut |p| sink.append_pages(p))?;
         }
         up.extend(ib.drain_refs());
     }
     let mut levels: u8 = 1;
     loop {
         let r = ib.finish()?;
-        for p in &r.pages {
-            sink.append(p)?;
-        }
+        sink.append_pages(&r.pages)?;
         up.extend(r.refs);
         let n = u32::try_from(up.len()).map_err(|_| invalid("the index passes 2^32 pages"))?;
         next = next
@@ -1132,8 +1160,8 @@ fn write_index<S: PageSink>(
             .ok_or_else(|| invalid("the index passes 255 levels"))?;
         for e in &entries {
             ib.add_index(&e.last_key, e.last_seq, &[], e.page)?;
-            if ib.closed_pages() > 0 {
-                ib.drain_closed(&mut |p| sink.append(p))?;
+            if ib.closed_pages() >= DRAIN_PAGES {
+                ib.drain_closed(&mut |p| sink.append_pages(p))?;
             }
             up.extend(ib.drain_refs());
         }
@@ -2097,4 +2125,80 @@ impl<'t> Table2Iter<'t> {
 fn first_page(buf: &[u8]) -> Result<&PageBuf> {
     buf.first_chunk::<PAGE_SIZE>()
         .ok_or_else(|| corrupt("a group read shorter than a page"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records each call's page count; `append` is `1`.
+    #[derive(Debug, Default)]
+    struct Calls {
+        runs: Vec<usize>,
+        pages: Vec<PageBuf>,
+    }
+
+    impl PageSink for Calls {
+        fn append(&mut self, page: &PageBuf) -> Result<()> {
+            self.runs.push(1);
+            self.pages.push(*page);
+            Ok(())
+        }
+
+        fn append_pages(&mut self, pages: &[PageBuf]) -> Result<()> {
+            self.runs.push(pages.len());
+            self.pages.extend_from_slice(pages);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Slice 038 follow-up: the group region reaches the sink in runs of
+    /// at least `DRAIN_PAGES` pages, even when every group is one key page,
+    /// and the bytes equal a page-at-a-time `MemSink` build's.
+    #[test]
+    fn the_group_region_reaches_the_sink_in_runs() {
+        let id = ObjectIdentity {
+            store_uuid: [7; 16],
+            origin_shard: 0,
+            object_id: 9,
+            nonce: 3,
+        };
+        fn build<S: PageSink>(sink: S, id: ObjectIdentity) -> (S, Table2Meta) {
+            let mut b = Table2Builder::new(sink, Table2Options::default(), id).unwrap();
+            for i in 0..20_000u32 {
+                let key = format!("key{i:08}");
+                b.add(
+                    key.as_bytes(),
+                    1 + u64::from(i),
+                    Kind::Value,
+                    &[i as u8; 100],
+                )
+                .unwrap();
+            }
+            b.finish().unwrap()
+        }
+        let (calls, meta) = build(Calls::default(), id);
+        let (mem, _) = build(MemSink::default(), id);
+        assert!(calls.pages == mem.pages, "batched bytes differ");
+        let group_pages = meta.footer.group_pages as usize;
+        assert!(group_pages > 4 * DRAIN_PAGES, "{group_pages} group pages");
+        // Every call before the one holding the group region's tail carries
+        // at least DRAIN_PAGES pages.
+        let mut seen = 0;
+        for &r in &calls.runs {
+            if seen + r >= group_pages {
+                break;
+            }
+            assert!(r >= DRAIN_PAGES, "a run of {r} pages at page {seen}");
+            seen += r;
+        }
+        // Plus the group tail and large region, the filter, the index
+        // levels and the footer: a handful of calls.
+        let calls_n = calls.runs.len();
+        assert!(calls_n <= group_pages / DRAIN_PAGES + 8, "{calls_n} calls");
+    }
 }
