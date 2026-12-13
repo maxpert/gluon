@@ -27,6 +27,7 @@ pub mod memtable;
 #[doc(hidden)]
 pub mod page;
 mod table;
+pub mod table2;
 pub mod table_cache;
 #[doc(hidden)]
 pub mod wal;
