@@ -2398,13 +2398,15 @@ pub const READAHEAD_PAGES: u64 = 64;
 /// iterator to the next (slice 041): the buffer, reused as the next read's
 /// spare so a scan across a level allocates its buffers once, the next
 /// read's size in groups (`None`: the iterator's own start, one group or
-/// its hint), and how many entries the source has yielded so far (for a
-/// hinted scan's cap, ruling R1).
+/// its hint), how many entries the source has yielded so far (for a
+/// hinted scan's cap, ruling R1), and whether its hint is spent (ruling
+/// L4).
 #[derive(Debug, Default)]
 pub(crate) struct ReadAhead {
     buf: Option<BlockBuf>,
     groups: Option<u64>,
     yielded: u64,
+    spent: bool,
 }
 
 /// Ruling R1 of slice 041: the groups a hinted scan's read holds at most
@@ -2497,6 +2499,10 @@ pub struct Table2Iter<
     /// Entries this iterator's source has yielded (counted across a
     /// level's tables): a hinted scan's reads are bounded by what is left.
     yielded: u64,
+    /// Ruling L4: the source read with nothing left of its limit, so its
+    /// hint is spent: that read was one group, and reads double from it
+    /// with no hint cap. Once per source (handed from table to table).
+    spent: bool,
     /// Without a cache: the loaded group's byte offset in `span`.
     cur_at: usize,
     /// Through a cache: the loaded group's key page and run pages.
@@ -2587,6 +2593,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             ra_groups: 1,
             limit: None,
             yielded: 0,
+            spent: false,
             cur_at: 0,
             key: None,
             // Pre-sized to their largest (slice 040 review, change 3): a
@@ -2620,8 +2627,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// most [`hint_groups`] groups of `limit`, and every read at most
     /// `hint_groups` of the entries the source still asks for (`limit`
     /// less those it yielded); the size doubles from the hint as before,
-    /// within those caps and [`READAHEAD_PAGES`] pages. For an adaptive
-    /// iterator (an engine scan's).
+    /// within those caps and [`READAHEAD_PAGES`] pages. Once nothing is
+    /// left of `limit` the hint is spent (ruling L4): the next read is one
+    /// group, and reads double from it uncapped. For an adaptive iterator
+    /// (an engine scan's).
     pub(crate) fn hinted(mut self, limit: usize) -> Self {
         self.limit = Some(u64::try_from(limit).unwrap_or(u64::MAX));
         self.ra_groups = self.initial_groups();
@@ -2642,7 +2651,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// Starts from the read-ahead state another iterator of the same scan
     /// handed over ([`Table2Iter::take_read_ahead`]): its buffer becomes
     /// this iterator's spare, its size (if any) the next read's, and its
-    /// count of entries yielded this one's.
+    /// count of entries yielded and its spent hint this one's.
     pub(crate) fn with_read_ahead(mut self, ra: ReadAhead) -> Self {
         self.span = ra.buf;
         self.span_ords = (0, 0);
@@ -2650,11 +2659,13 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             self.ra_groups = g.clamp(1, READAHEAD_PAGES);
         }
         self.yielded = ra.yielded;
+        self.spent = ra.spent;
         self
     }
 
-    /// Hands the read-ahead buffer, the next read's size and the count of
-    /// entries yielded to the scan's next iterator, leaving no buffer
+    /// Hands the read-ahead buffer, the next read's size, the count of
+    /// entries yielded and the spent hint to the scan's next iterator,
+    /// leaving no buffer
     /// here. The groups the buffer held are forgotten.
     pub(crate) fn take_read_ahead(&mut self) -> ReadAhead {
         self.span_ords = (0, 0);
@@ -2662,6 +2673,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             buf: self.span.take(),
             groups: Some(self.ra_groups),
             yielded: self.yielded,
+            spent: self.spent,
         }
     }
 
@@ -2706,15 +2718,27 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// groups, at least group `ord`, up to [`READAHEAD_PAGES`] pages, and
     /// when adaptive at most `ra_groups` groups, which then doubles (slice
     /// 041); a hinted scan's read also at most [`hint_groups`] of the
-    /// entries it still asks for (ruling R1).
+    /// entries it still asks for (ruling R1), while it asks for some. The
+    /// first read with none left (the merge's peek, or a scan whose
+    /// entries were shadowed) spends the hint (ruling L4): it is one group,
+    /// and the reads after it double from there with no hint cap.
     fn read_span(&mut self, ord: u32) -> Result<()> {
         let t = lent(&self.table);
         let g = t.loc(ord)?;
         let limit = if self.adaptive {
-            let cap = self.limit.map_or(u64::MAX, |l| {
-                let left = l.saturating_sub(self.yielded);
-                hint_groups(t.footer.entries, t.footer.key_pages, left)
-            });
+            let cap = match self.limit {
+                None => u64::MAX,
+                Some(l) => match l.saturating_sub(self.yielded) {
+                    0 => {
+                        if !self.spent {
+                            self.spent = true;
+                            self.ra_groups = 1;
+                        }
+                        u64::MAX
+                    }
+                    left => hint_groups(t.footer.entries, t.footer.key_pages, left),
+                },
+            };
             self.ra_groups.min(cap)
         } else {
             u64::MAX
