@@ -66,6 +66,16 @@
 //! groups the scan reaches; from the file, [`READAHEAD_PAGES`] pages per
 //! read from the first.
 //!
+//! **Admission (slice 043, design 04 §2.4).** Every insert states a
+//! [`Priority`] ([`Table2Cache::insert_with`]): a key page whose group has
+//! run pages is `Protected` (a key page with none `Normal`), a run page a
+//! point read needed `Normal`, and a run page a scan read `Low` (a scan
+//! admits every run page of each group it reaches). A point miss reads
+//! and verifies only the key page and the run pages holding the value, so
+//! no page is read that is not admitted ("read-through" pages arise only
+//! with whole-group reads, slice G5). Compaction and `fill_cache = false`
+//! read with no cache (`Bypass`).
+//!
 //! # Choices the spec left open (slice 038)
 //!
 //! - `open` verifies the whole index tree once, top down: each level's
@@ -93,6 +103,7 @@ use std::sync::Arc;
 
 use gluon_simd::Kernels;
 
+use crate::cache::Priority;
 use crate::error::{Error, Result};
 use crate::fence::{FenceIndex, FenceKeys};
 use crate::filter::SALT;
@@ -1443,6 +1454,36 @@ impl std::fmt::Debug for CachedPage {
 pub trait Table2Cache {
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>>;
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>);
+
+    /// [`Table2Cache::insert`], admitted as `priority` (slice 043, design
+    /// 04 §2.4): the table calls this, never `insert`. A key page with
+    /// runs is `Protected` (a key page with no run `Normal`), a run page a
+    /// point read needed `Normal`, a run page a scan read `Low`. The
+    /// default ignores the priority.
+    fn insert_with(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) {
+        let _ = priority;
+        self.insert(object_id, page, class, value);
+    }
+}
+
+/// How a key page is admitted (slice 043, design 04 §2.4): `Protected`
+/// when its group has run pages (§2.3's `Key` class), `Normal` when it has
+/// none (the `Data` class). `run` is level 0's `run`, which a verified key
+/// page's `run_pages` equals.
+#[inline]
+fn key_priority(g: &GroupLoc) -> Priority {
+    if g.run > 0 {
+        Priority::Protected
+    } else {
+        Priority::Normal
+    }
 }
 
 /// An unbounded [`Table2Cache`]: a stand-in for the engine's page cache in
@@ -1850,7 +1891,7 @@ impl Table2 {
             return Ok(p);
         }
         let p = self.load_key_page(g)?;
-        cache.insert(id, g.page, PageClass::Key, Arc::clone(&p));
+        cache.insert_with(id, g.page, PageClass::Key, Arc::clone(&p), key_priority(g));
         Ok(p)
     }
 
@@ -1896,7 +1937,8 @@ impl Table2 {
             meta: None,
             bytes: b,
         });
-        cache.insert(id, no, PageClass::Run, Arc::clone(&p));
+        // A run page a point read needed (slice 043).
+        cache.insert_with(id, no, PageClass::Run, Arc::clone(&p), Priority::Normal);
         Ok(p)
     }
 
@@ -2849,9 +2891,24 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let Some(cache) = lent_cache(&mut self.cache) else {
             return Err(corrupt("no cache"));
         };
-        cache.insert(id, g.page, PageClass::Key, Arc::clone(&key));
+        // Slice 043: the key page by its class; the run pages a scan read
+        // are `Low`, the first to go (every run page of a group the scan
+        // reaches; only the needed ones is G6's).
+        cache.insert_with(
+            id,
+            g.page,
+            PageClass::Key,
+            Arc::clone(&key),
+            key_priority(&g),
+        );
         for (j, r) in runs.iter().enumerate() {
-            cache.insert(id, g.page + 1 + j as u32, PageClass::Run, Arc::clone(r));
+            cache.insert_with(
+                id,
+                g.page + 1 + j as u32,
+                PageClass::Run,
+                Arc::clone(r),
+                Priority::Low,
+            );
         }
         self.key = Some(key);
         self.runs = runs;

@@ -63,6 +63,8 @@ ENGINE (sizes take K/M/G suffixes):
   --gluon-background inline|threads  (threads) where Gluon flushes and compacts; RocksDB
                             always uses background threads
   --max-imms N (2)  --l0-stop-trigger N (12)   Gluon write-stall limits
+  --key-page-share P        Gluon: the percent of the block cache key pages with runs may
+                            hold protected (default 100; slice 043)
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
                             reserve + 16M of metadata, at least 256M); the meta line
@@ -320,6 +322,9 @@ struct EngineSel {
     settle: Settle,
     /// `--memory-budget`: Gluon's budget; `None` for [`default_budget`].
     memory_budget: Option<u64>,
+    /// `--key-page-share`: Gluon's `Options::key_page_share` (slice 043,
+    /// experiment S1); `None` for its default.
+    key_page_share: Option<u8>,
 }
 
 /// Gluon's memory budget when `--memory-budget` is not given (slice 028):
@@ -384,6 +389,10 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         rocks_default_readahead: a.take("rocks-default-readahead").is_some(),
         rocks_jobs: a.num("rocks-jobs")?,
         memory_budget: a.num("memory-budget")?,
+        key_page_share: a
+            .num("key-page-share")?
+            .map(|v| u8::try_from(v).map_err(|_| format!("--key-page-share: {v} above 255")))
+            .transpose()?,
         settle: match a.take("settle").as_deref() {
             None | Some("none") => Settle::None,
             Some("levels") => Settle::Levels,
@@ -397,6 +406,9 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
     };
     if !sel.rocksdb && (sel.rocks_default_readahead || sel.rocks_jobs.is_some()) {
         return Err("--rocks-* options need --engine rocksdb".to_string());
+    }
+    if sel.rocksdb && sel.key_page_share.is_some() {
+        return Err("--key-page-share is Gluon's".to_string());
     }
     Ok(sel)
 }
@@ -529,6 +541,9 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     }
     opts.block_cache_bytes = sel.block_cache;
     opts.memory_budget = sel.memory_budget.unwrap_or_else(|| default_budget(&opts));
+    if let Some(s) = sel.key_page_share {
+        opts.key_page_share = s;
+    }
     let base = if sel.uncached {
         StdFs::uncached()
     } else {
@@ -589,6 +604,7 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         ("level_multiplier", o.level_multiplier.to_string()),
         ("sync_writes", o.sync_writes.to_string()),
         ("block_cache_bytes", o.block_cache_bytes.to_string()),
+        ("key_page_share", o.key_page_share.to_string()),
         (
             "fs",
             if sel.uncached {
