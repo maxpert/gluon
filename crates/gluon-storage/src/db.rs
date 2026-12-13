@@ -4710,8 +4710,10 @@ impl Core {
 /// `ReadOptions::fill_cache` defaults to true for iterators): a hit
 /// verifies nothing, a miss reads ahead, verifies and inserts the group it
 /// reaches. With no cache they read their files directly. Either way the
-/// read-ahead is adaptive (slice 041: one group, then doubling up to 64
-/// pages), so a short scan reads about what it uses.
+/// read-ahead is adaptive and sized from `limit` (slice 041, ruling R1:
+/// the groups `limit` entries span, then doubling up to 64 pages, every
+/// read bounded by what the limit still asks for), so a scan reads about
+/// what it uses.
 fn scan_sv(
     sv: &SuperVersion,
     snapshot: Seq,
@@ -4720,7 +4722,7 @@ fn scan_sv(
     end: Option<&[u8]>,
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut set = ReadSet::scan(pages);
+    let mut set = ReadSet::scan(pages, limit);
     let mut levels = sv.version.levels.iter();
     if let Some(l0) = levels.next() {
         for t in l0 {

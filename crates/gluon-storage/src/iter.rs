@@ -279,6 +279,9 @@ enum Reads {
     /// A user scan: adaptive read-ahead (one group, then doubling up to
     /// `READAHEAD_PAGES`), through the cache if there is one.
     Scan,
+    /// An engine scan of at most this many entries (ruling R1): adaptive,
+    /// each source's reads sized from what the limit still asks for.
+    Hinted(usize),
     /// Compaction: `READAHEAD_PAGES`-page reads from the first, from the
     /// file (its inputs are read in order, whole).
     Direct,
@@ -286,8 +289,8 @@ enum Reads {
 
 impl<'a> TableIt<'a> {
     /// An iterator over `t`, through `pages` if given, starting from the
-    /// read-ahead state `ra` (a buffer to reuse and a read size) a
-    /// previous table of the same source handed over.
+    /// read-ahead state `ra` (a buffer to reuse, a read size, the entries
+    /// yielded) a previous table of the same source handed over.
     fn new(
         t: Arc<LoadedTable>,
         pages: Option<&'a Pages>,
@@ -295,15 +298,26 @@ impl<'a> TableIt<'a> {
         ra: ReadAhead,
     ) -> TableIt<'a> {
         match pages {
-            Some(p) => TableIt::Cached(
-                Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p)))).with_read_ahead(ra),
-            ),
+            Some(p) => {
+                let it = Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))));
+                TableIt::Cached(
+                    match reads {
+                        Reads::Hinted(limit) => it.hinted(limit),
+                        Reads::Scan | Reads::Direct => it,
+                    }
+                    .with_read_ahead(ra),
+                )
+            }
             None => {
-                let it = Table2::owning_iter(Held(t), None).with_read_ahead(ra);
-                TableIt::Direct(match reads {
-                    Reads::Scan => it.adaptive(),
-                    Reads::Direct => it,
-                })
+                let it = Table2::owning_iter(Held(t), None);
+                TableIt::Direct(
+                    match reads {
+                        Reads::Hinted(limit) => it.adaptive().hinted(limit),
+                        Reads::Scan => it.adaptive(),
+                        Reads::Direct => it,
+                    }
+                    .with_read_ahead(ra),
+                )
             }
         }
     }
@@ -482,7 +496,9 @@ impl<'a> LevelIter<'a> {
 ///   cache) the iterators read their files.
 /// - **Read sizes** (slice 041): a user scan's iterators read adaptively
 ///   (one group, then doubling up to `READAHEAD_PAGES` pages), with a
-///   cache or without ([`ReadSet::scan`]); compaction's read
+///   cache or without; an engine scan's ([`ReadSet::scan`]) start at the
+///   hint its limit gives, and every read of a source holds at most the
+///   hint of what the limit still asks for (ruling R1); compaction's read
 ///   `READAHEAD_PAGES` pages from the first ([`ReadSet::new`] with
 ///   `None`).
 pub(crate) struct ReadSet<'a> {
@@ -509,11 +525,12 @@ impl<'a> ReadSet<'a> {
         }
     }
 
-    /// A user scan's set (slice 041): through `pages` if the store has a
-    /// cache, else from the files; adaptive reads either way.
-    pub(crate) fn scan(pages: Option<&'a Pages>) -> ReadSet<'a> {
+    /// A user scan's set of at most `limit` entries (slice 041): through
+    /// `pages` if the store has a cache, else from the files; adaptive
+    /// reads either way, sized from `limit` (ruling R1).
+    pub(crate) fn scan(pages: Option<&'a Pages>, limit: usize) -> ReadSet<'a> {
         ReadSet {
-            reads: Reads::Scan,
+            reads: Reads::Hinted(limit),
             ..ReadSet::new(pages)
         }
     }
