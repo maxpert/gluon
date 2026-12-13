@@ -306,6 +306,17 @@ pub enum Point {
     /// not see it.
     #[cfg(gluon_canary)]
     CanaryPinned,
+    /// Canary builds only: a `get` with the cache on loaded `S` and is
+    /// about to probe. Reached only on a thread that opted in with
+    /// [`canary::stop_at_pin`], as [`Point::CanaryPinned`] is.
+    #[cfg(gluon_canary)]
+    CanarySeqLoaded,
+    /// Canary builds only: a fill loaded the stamp and is about to decide
+    /// `LIVE` or `DEAD`, its entry `PENDING` and the stripe's write lock
+    /// held. Reached only on a thread that opted in with
+    /// [`canary::stop_at_stamp`].
+    #[cfg(gluon_canary)]
+    CanaryStampLoaded,
 }
 
 /// The test hook: called on the thread at each [`Point`] it reaches.
@@ -341,11 +352,29 @@ pub mod canary {
         /// as `as_of`, as a shared fill path that does not know the read
         /// was a snapshot's would.
         FillFromSnapshot,
+        /// A fill raises its stripe's linked count after its stamp load
+        /// (after `Point::CanaryStampLoaded`), not before it: a writer
+        /// that stores the stamp in between can find the stripe empty and
+        /// skip the kill (§4.4).
+        LinkAfterStamp,
     }
 
     thread_local! {
         static PLANTED: Cell<Option<Canary>> = const { Cell::new(None) };
         static STOP_AT_PIN: Cell<bool> = const { Cell::new(false) };
+        static STOP_AT_STAMP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Makes this thread's fills run the hook at
+    /// `Point::CanaryStampLoaded`. Not a planted bug: the engine is
+    /// unchanged.
+    pub fn stop_at_stamp(on: bool) {
+        STOP_AT_STAMP.with(|p| p.set(on));
+    }
+
+    /// Whether this thread opted in with [`stop_at_stamp`].
+    pub fn stops_at_stamp() -> bool {
+        STOP_AT_STAMP.with(|p| p.get())
     }
 
     /// Makes this thread's cached `get`s run the hook at
@@ -382,6 +411,7 @@ mod canary {
         PublishBeforeKill,
         ProbeBeforeLoad,
         FillFromSnapshot,
+        LinkAfterStamp,
     }
 
     #[inline(always)]
@@ -1246,7 +1276,13 @@ impl EntryCache {
             b.slot[way] = (at / 8) as u32;
             *b.meta[way].get_mut() = if to_m { META_M } else { 0 };
         }
-        linked.fetch_add(1, Ordering::SeqCst);
+        // The linked count rises before the stamp load (§4.4): a writer
+        // stores its stamp, then loads this count, so either it sees the
+        // entry and kills it, or this fill sees its stamp.
+        let link_late = planted(Canary::LinkAfterStamp);
+        if !link_late {
+            linked.fetch_add(1, Ordering::SeqCst);
+        }
         let me = Way { bucket: bi, way };
 
         if live_insert {
@@ -1256,7 +1292,15 @@ impl EntryCache {
         self.hook(Point::FillInserted);
 
         // 2-3. The stamp: above `as_of`, a write the fill did not see.
-        if self.stamps[stamp_slot(hash)].load(Ordering::SeqCst) > as_of {
+        let stamp = self.stamps[stamp_slot(hash)].load(Ordering::SeqCst);
+        #[cfg(gluon_canary)]
+        if canary::stops_at_stamp() {
+            self.hook(Point::CanaryStampLoaded);
+        }
+        if link_late {
+            linked.fetch_add(1, Ordering::SeqCst);
+        }
+        if stamp > as_of {
             st.unlink(me, linked);
             st.c.killed_fills += 1;
             return Fill::Killed;

@@ -3998,7 +3998,11 @@ impl Core {
             if entry_cache::canary::stops_at_pin() {
                 ec.hook(Point::CanaryPinned);
             }
-            (sv, self.visible.load(Ordering::Acquire))
+            let seq = self.visible.load(Ordering::Acquire);
+            if entry_cache::canary::stops_at_pin() {
+                ec.hook(Point::CanarySeqLoaded);
+            }
+            (sv, seq)
         };
         if let Some(hit) = ec.get(hash, key, seq) {
             return Ok(hit);
@@ -4017,6 +4021,13 @@ impl Core {
     /// cannot be cached (a value over 65,536 bytes, ruling 5, or over the
     /// cache's entry limit), the `FillResolved` hook, then
     /// [`EntryCache::fill`]. No lock of the store is held.
+    ///
+    /// "No version found" is filled with `vseq = as_of`, not §4.3's 0
+    /// (review finding L1): the entry then serves only readers at
+    /// `S >= as_of`. A reader that loaded an older `S` may pin a version
+    /// that still holds a value a later bottom compaction dropped, with
+    /// its tombstone, from the newest version; such a reader falls through
+    /// to its own version.
     fn fill(
         &self,
         ec: &EntryCache,
@@ -4030,6 +4041,11 @@ impl Core {
         if vlen > crate::page::RUN_VALUE_MAX || !ec.admits(key.len(), vlen) {
             return;
         }
+        let vseq = if answer.is_none() && vseq == 0 {
+            as_of
+        } else {
+            vseq
+        };
         ec.hook(Point::FillResolved);
         ec.fill(hash, key, answer, as_of, vseq);
     }
