@@ -80,9 +80,11 @@
 //! - The cache-hit path and the iterator count no page check; open counts
 //!   one per page it verifies (footer, filter, index).
 
+use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -96,8 +98,8 @@ use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash};
 use crate::page::index::IndexContext;
 use crate::page::{
     Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView,
-    LARGE_VALUE_MAX, MAX_ENTRIES, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta, count_check,
-    planted, read_large,
+    LARGE_VALUE_MAX, MAX_ENTRIES, MAX_RUN_PAGES, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta,
+    count_check, planted, read_large,
 };
 
 pub use crate::page::{
@@ -695,6 +697,10 @@ pub struct Table2Meta {
     pub footer: Footer,
 }
 
+/// Calls its argument with each distinct key's `key_hash`: the filter's
+/// input (slice 040 review, change 2).
+type KeyHashes<'f> = dyn FnMut(&mut dyn FnMut(u64)) + 'f;
+
 /// Hashes per chunk of [`Hashes`]: 64 KiB.
 const HASH_CHUNK: usize = 8192;
 
@@ -842,6 +848,9 @@ pub struct Table2Builder<S: PageSink> {
     /// `None` only once `finish` took it.
     groups: Option<GroupBuilder>,
     hashes: Hashes,
+    /// Whether `add` keeps each distinct key's hash in `hashes`; not when
+    /// the caller gives them at the end ([`Table2Builder::without_hashes`]).
+    keep_hashes: bool,
     level0: Level0,
     stats: Stats,
     smallest: Vec<u8>,
@@ -875,6 +884,7 @@ impl<S: PageSink> Table2Builder<S> {
             kernels,
             groups: Some(groups),
             hashes: Hashes::default(),
+            keep_hashes: true,
             level0: Level0::default(),
             stats: Stats::default(),
             smallest: Vec::new(),
@@ -882,6 +892,17 @@ impl<S: PageSink> Table2Builder<S> {
             charged: 0,
             poisoned: false,
         })
+    }
+
+    /// Keeps no key hash while adding (slice 040 review, change 2): the
+    /// caller gives the distinct keys' `key_hash`es at the end, through
+    /// [`Table2Builder::finish_with_key_hashes`], as a flush does from its
+    /// memtable (slice 028), so the builder holds no 8 bytes per key.
+    /// Before the first `add`.
+    pub fn without_hashes(mut self) -> Self {
+        self.keep_hashes = false;
+        self.recharge();
+        self
     }
 
     /// Charges the builder's buffered bytes to `charge` from now on.
@@ -924,7 +945,9 @@ impl<S: PageSink> Table2Builder<S> {
         }
         if !groups.last_same_key() {
             st.distinct_keys += 1;
-            self.hashes.push(key_hash(key));
+            if self.keep_hashes {
+                self.hashes.push(key_hash(key));
+            }
         }
         self.drain()?;
         self.recharge();
@@ -963,8 +986,13 @@ impl<S: PageSink> Table2Builder<S> {
     /// Bytes the builder buffers now (the open group, the large region,
     /// filter hashes, index entries): what the charge holds.
     pub fn buffered_bytes(&self) -> u64 {
+        let hashes = if self.keep_hashes {
+            self.hashes.memory_bytes()
+        } else {
+            0
+        };
         self.groups.as_ref().map_or(0, GroupBuilder::buffered_bytes)
-            + self.hashes.memory_bytes()
+            + hashes
             + self.level0.memory_bytes()
             + self.smallest.capacity() as u64
     }
@@ -972,12 +1000,41 @@ impl<S: PageSink> Table2Builder<S> {
     /// Closes the last group and appends the large region, the filter
     /// pages, the index pages and the footer, then calls
     /// [`PageSink::finish`]. `InvalidArgument` when no entry was added.
-    pub fn finish(mut self) -> Result<(S, Table2Meta)> {
+    pub fn finish(self) -> Result<(S, Table2Meta)> {
+        self.finish_inner(None)
+    }
+
+    /// As [`Table2Builder::finish`] for a builder made
+    /// [`without_hashes`](Table2Builder::without_hashes): `key_hashes` calls
+    /// its argument with the `key_hash` of each distinct user key added,
+    /// once each (any order), and the filter is built from those, so the
+    /// table's bytes are those of a builder that kept them.
+    /// `InvalidArgument` when it gives another count than the keys added.
+    pub fn finish_with_key_hashes(
+        self,
+        key_hashes: impl FnOnce(&mut dyn FnMut(u64)),
+    ) -> Result<(S, Table2Meta)> {
+        let mut once = Some(key_hashes);
+        self.finish_inner(Some(&mut |each: &mut dyn FnMut(u64)| {
+            if let Some(f) = once.take() {
+                f(each);
+            }
+        }))
+    }
+
+    /// `key_hashes`: the caller's hashes (see `finish_with_key_hashes`),
+    /// or `None` for those `add` kept.
+    fn finish_inner(mut self, key_hashes: Option<&mut KeyHashes<'_>>) -> Result<(S, Table2Meta)> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
         if self.stats.entries == 0 {
             return Err(invalid("finish with no entries"));
+        }
+        if !self.keep_hashes && key_hashes.is_none() {
+            return Err(invalid(
+                "a builder without hashes finishes with the key hashes",
+            ));
         }
         let (Some(groups), Some(mut sink)) = (self.groups.take(), self.sink.take()) else {
             return Err(Error::Poisoned);
@@ -1014,7 +1071,25 @@ impl<S: PageSink> Table2Builder<S> {
         let filter_bytes = u64::from(n_blocks.div_ceil(FILTER_SLOTS_PER_PLANE)) * PAGE_SIZE as u64;
         let now = held + self.hashes.held_bytes() + filter_bytes;
         set_charge(&mut self.charge, &mut self.charged, now);
-        let mut filter = filter_pages(&self.hashes, n_blocks);
+        let mut filter = match key_hashes {
+            None => filter_pages(n_blocks, &mut |each| self.hashes.iter().for_each(each)),
+            Some(given) => {
+                let mut count = 0u64;
+                let filter = filter_pages(n_blocks, &mut |each| {
+                    given(&mut |h| {
+                        count += 1;
+                        each(h);
+                    })
+                });
+                if count != self.stats.distinct_keys {
+                    return Err(invalid(format!(
+                        "{count} key hashes given for {} distinct keys",
+                        self.stats.distinct_keys
+                    )));
+                }
+                filter
+            }
+        };
         let ppp = filter.len() as u64;
         let fits = |p: u64| u32::try_from(p).map_err(|_| invalid("the table passes 2^32 pages"));
         for (q, page) in filter.iter_mut().enumerate() {
@@ -1118,10 +1193,10 @@ fn masks(h: u64) -> [u32; 8] {
     m
 }
 
-/// The `GF2` pages of one plane over `hashes` (not sealed): block `b` is
-/// slot `b mod 126` of page `b / 126`, its 8 words little-endian, so each
-/// slot's 32 bytes are `GF1`'s block bytes.
-fn filter_pages(hashes: &Hashes, n_blocks: u32) -> Vec<PageBuf> {
+/// The `GF2` pages of one plane over the hashes `hashes` gives (not
+/// sealed): block `b` is slot `b mod 126` of page `b / 126`, its 8 words
+/// little-endian, so each slot's 32 bytes are `GF1`'s block bytes.
+fn filter_pages(n_blocks: u32, hashes: &mut KeyHashes<'_>) -> Vec<PageBuf> {
     let per = FILTER_SLOTS_PER_PLANE;
     let ppp = n_blocks.div_ceil(per);
     let mut pages = vec![[0u8; PAGE_SIZE]; ppp as usize];
@@ -1136,7 +1211,7 @@ fn filter_pages(hashes: &Hashes, n_blocks: u32) -> Vec<PageBuf> {
         // At most 126.
         put16(b, G_SLOTS, per.min(n_blocks - first) as u16);
     }
-    for h in hashes.iter() {
+    hashes(&mut |h| {
         let blk = block_of(h, n_blocks);
         let page = &mut pages[(blk / per) as usize];
         let at = G_SLOTS_AT + 32 * (blk % per) as usize;
@@ -1145,7 +1220,7 @@ fn filter_pages(hashes: &Hashes, n_blocks: u32) -> Vec<PageBuf> {
             let v = le32(page, o) | m;
             put32(page, o, v);
         }
-    }
+    });
     pages
 }
 
@@ -1503,6 +1578,51 @@ impl Table2 {
         identity: ObjectIdentity,
         kernels: &'static Kernels,
     ) -> Result<Table2> {
+        Self::open_inner(fs, path, pages, identity, kernels, &mut |_| Ok(()))
+    }
+
+    /// As [`Table2::open`], calling `before_meta` with the verified footer
+    /// between the two reads, before the filter and index are read: the
+    /// owner charges what the footer implies ([`Table2::implied_bytes`])
+    /// before the second read allocates it (slice 040 review, L3). An
+    /// error from `before_meta` fails the open.
+    pub fn open_charged(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        pages: u32,
+        identity: ObjectIdentity,
+        before_meta: &mut dyn FnMut(&Footer) -> Result<()>,
+    ) -> Result<Table2> {
+        Self::open_inner(
+            fs,
+            path,
+            pages,
+            identity,
+            gluon_simd::kernels(),
+            before_meta,
+        )
+    }
+
+    /// What the footer `f` of an object of `pages` pages implies the open
+    /// table keeps resident, before the second read: the filter and index
+    /// pages it reads (`[filter_first, footer)`), and index level 0's
+    /// per-entry columns (one entry per key page; its keys, whose lengths
+    /// only the index pages give, are not counted). At most
+    /// [`Table2::resident_bytes`] once open.
+    pub fn implied_bytes(f: &Footer, pages: u32) -> u64 {
+        let meta = u64::from(pages.saturating_sub(1).saturating_sub(f.filter_first));
+        let per_entry = (size_of::<usize>() + size_of::<Seq>() + size_of::<u32>() + 2) as u64;
+        meta * PAGE_SIZE as u64 + u64::from(f.key_pages) * per_entry
+    }
+
+    fn open_inner(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
+        pages: u32,
+        identity: ObjectIdentity,
+        kernels: &'static Kernels,
+        before_meta: &mut dyn FnMut(&Footer) -> Result<()>,
+    ) -> Result<Table2> {
         let k = kernels;
         let file = fs.open(path)?;
         let len = u64::from(pages) * PAGE_SIZE as u64;
@@ -1523,6 +1643,7 @@ impl Table2 {
             usize::from(footer.old_inline_max),
         )
         .map_err(|_| corrupt("footer: (C, O) out of range"))?;
+        before_meta(&footer)?;
 
         // Read 2: the filter and the index, `[filter_first, footer)`. The
         // footer tiled them inside the file's length.
@@ -1992,6 +2113,18 @@ impl Table2 {
     ) -> Table2Iter<'t, C> {
         Table2Iter::new(self, Some(cache))
     }
+
+    /// As [`Table2::iter`] (`cache` `None`) or [`Table2::iter_cached`],
+    /// owning what it reads: `table` lends the table (an `Arc<Table2>`, or
+    /// an owner's handle that keeps it open) and `cache` the cache, both
+    /// held for the iterator's life and dropped with it (slice 040 review
+    /// M1).
+    pub fn owning_iter<'t, T: Borrow<Table2>, C: Table2Cache>(
+        table: T,
+        cache: Option<C>,
+    ) -> Table2Iter<'t, C, T, C> {
+        Table2Iter::new(table, cache)
+    }
 }
 
 /// Verifies every `GF2` page of the footer's planes (design 03 §1.6 "`GF2`
@@ -2271,9 +2404,24 @@ pub const READAHEAD_PAGES: u64 = 64;
 ///   miss the iterator reads ahead as above, verifies the groups it read
 ///   in order up to the first that fails, and inserts their pages. A
 ///   failing group's error comes when the scan reaches it.
-pub struct Table2Iter<'t, C: Table2Cache + ?Sized = PageCache> {
-    table: &'t Table2,
-    cache: Option<&'t mut C>,
+///
+/// The iterator borrows its table and cache (`T = &Table2`, `M = &mut C`:
+/// [`Table2::iter`], [`Table2::iter_cached`]), or owns them
+/// ([`Table2::owning_iter`], slice 040 review M1): a merge that reads a
+/// level one table at a time then holds only the table it reads, not
+/// every table it passed. `T` is anything that lends the table (an
+/// `Arc<Table2>`, or an owner's handle); `M` anything that lends the
+/// cache.
+pub struct Table2Iter<
+    't,
+    C: Table2Cache + ?Sized = PageCache,
+    T: Borrow<Table2> = &'t Table2,
+    M: BorrowMut<C> = &'t mut C,
+> {
+    table: T,
+    cache: Option<M>,
+    /// `C` and `'t` appear only in the defaults and bounds.
+    _marker: PhantomData<&'t mut C>,
     /// The ordinal of the next group to load.
     next_ord: u32,
     /// The loaded key page's layout; `None` when no group is loaded.
@@ -2299,7 +2447,9 @@ pub struct Table2Iter<'t, C: Table2Cache + ?Sized = PageCache> {
     value: Vec<u8>,
 }
 
-impl<C: Table2Cache + ?Sized> std::fmt::Debug for Table2Iter<'_, C> {
+impl<C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> std::fmt::Debug
+    for Table2Iter<'_, C, T, M>
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Table2Iter")
             .field("next_ord", &self.next_ord)
@@ -2344,11 +2494,26 @@ fn page_at(buf: &[u8], at: usize) -> Option<&PageBuf> {
         .and_then(|s| s.try_into().ok())
 }
 
-impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
-    fn new(table: &'t Table2, cache: Option<&'t mut C>) -> Self {
+/// The table `t` lends (by `Borrow<Table2>` alone, so that `&Table2`'s
+/// other `Borrow` impls do not make the call ambiguous). Takes the field,
+/// so the caller may borrow the iterator's other fields.
+#[inline]
+fn lent<T: Borrow<Table2>>(t: &T) -> &Table2 {
+    <T as Borrow<Table2>>::borrow(t)
+}
+
+/// The cache `m` lends, as [`lent`].
+#[inline]
+fn lent_cache<C: ?Sized, M: BorrowMut<C>>(m: &mut Option<M>) -> Option<&mut C> {
+    m.as_mut().map(<M as BorrowMut<C>>::borrow_mut)
+}
+
+impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter<'t, C, T, M> {
+    fn new(table: T, cache: Option<M>) -> Self {
         Table2Iter {
             table,
             cache,
+            _marker: PhantomData,
             next_ord: 0,
             meta: None,
             pos: 0,
@@ -2358,32 +2523,38 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
             span_ords: (0, 0),
             cur_at: 0,
             key: None,
-            runs: Vec::new(),
+            // Pre-sized to their largest (slice 040 review, change 3): a
+            // group's run pages, the longest key and a page of value, so
+            // that passing entries allocates nothing as they vary (slice
+            // 019's scan bound). A value across run pages longer than a
+            // page, or a large one, grows `value`.
+            runs: Vec::with_capacity(MAX_RUN_PAGES),
             entry: PageEntry {
-                key: Vec::new(),
+                key: Vec::with_capacity(MAX_KEY_LEN),
                 seq: 0,
                 kind: ValueKind::Inline,
                 same_key: false,
                 value: ValueLoc::None,
             },
-            value: Vec::new(),
+            value: Vec::with_capacity(PAGE_SIZE),
         }
     }
 
     /// Positions before the first entry whose user key is `≥ key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
-        let t = self.table;
+        let t = lent(&self.table);
+        let (k, key_pages) = (t.kernels, t.footer.key_pages);
         self.meta = None;
         self.prev_cont_next = None;
-        let i = t.fence.search_seek(&t.level0, key, t.kernels);
+        let i = t.fence.search_seek(&t.level0, key, k);
         let ord = u32::try_from(i).unwrap_or(u32::MAX);
-        if ord >= t.footer.key_pages {
-            self.next_ord = t.footer.key_pages;
+        if ord >= key_pages {
+            self.next_ord = key_pages;
             return Ok(());
         }
         self.load(ord)?;
         if let Some(meta) = self.meta {
-            let pos = KeyPageView::attach_full(self.key_bytes()?, t.kernels, &meta).seek(key);
+            let pos = KeyPageView::attach_full(self.key_bytes()?, k, &meta).seek(key);
             self.pos = pos;
         }
         Ok(())
@@ -2397,7 +2568,7 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
     /// Reads the groups from `ord` on, up to [`READAHEAD_PAGES`] pages
     /// (at least group `ord` whole), into the reused buffer.
     fn read_span(&mut self, ord: u32) -> Result<()> {
-        let t = self.table;
+        let t = lent(&self.table);
         let g = t.loc(ord)?;
         let start = u64::from(g.page);
         let mut end = start;
@@ -2427,7 +2598,7 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
     /// Group `g`'s key page and run pages from the read-ahead buffer,
     /// verified; the key page as a view.
     fn verify_from_span(&self, g: &GroupLoc) -> Result<(KeyPageView<'_>, usize)> {
-        let t = self.table;
+        let t = lent(&self.table);
         let buf = self
             .span
             .as_deref()
@@ -2452,7 +2623,7 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
         o: u32,
         runs: &mut Vec<Arc<CachedPage>>,
     ) -> Result<(GroupLoc, Arc<CachedPage>)> {
-        let g = self.table.loc(o)?;
+        let g = lent(&self.table).loc(o)?;
         let (v, at) = self.verify_from_span(&g)?;
         let buf = self.span.as_deref().unwrap_or_default();
         for j in 0..v.run_pages() {
@@ -2478,8 +2649,7 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
     /// returned when the scan reaches that group and reads it again
     /// (ruling 8).
     fn fill(&mut self, ord: u32) -> Result<()> {
-        let t = self.table;
-        let id = t.footer.object_id;
+        let id = lent(&self.table).footer.object_id;
         self.read_span(ord)?;
         let (lo, hi) = self.span_ords;
         let mut mine: Option<(Arc<CachedPage>, Vec<Arc<CachedPage>>)> = None;
@@ -2491,7 +2661,7 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
                 Err(e) if o == ord => return Err(e),
                 Err(_) => break,
             };
-            let Some(cache) = self.cache.as_deref_mut() else {
+            let Some(cache) = lent_cache(&mut self.cache) else {
                 return Err(corrupt("no cache"));
             };
             cache.insert(id, g.page, PageClass::Key, Arc::clone(&key));
@@ -2512,10 +2682,10 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
 
     /// Group `ord` through the cache: every page a hit, or a fill.
     fn load_cached(&mut self, g: &GroupLoc) -> Result<()> {
-        let t = self.table;
+        let t = lent(&self.table);
         let id = t.footer.object_id;
         self.runs.clear();
-        let Some(cache) = self.cache.as_deref_mut() else {
+        let Some(cache) = lent_cache(&mut self.cache) else {
             return Err(corrupt("no cache"));
         };
         let mut hit = false;
@@ -2545,7 +2715,8 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
     /// Loads group `ord` (from the cache, or read ahead and verified) and
     /// checks its key page against the page before.
     fn load(&mut self, ord: u32) -> Result<()> {
-        let t = self.table;
+        let t = lent(&self.table);
+        let k = t.kernels;
         self.meta = None;
         // Ends the iteration on an error.
         self.next_ord = t.footer.key_pages;
@@ -2555,7 +2726,7 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
             self.load_cached(&g)?;
             let kp = self.key.as_ref().ok_or_else(|| corrupt("no key page"))?;
             let v = kp
-                .view(t.kernels)
+                .view(k)
                 .ok_or_else(|| corrupt("a run page cached as a key page"))?;
             v.detach_full()
         } else {
@@ -2567,7 +2738,8 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
             self.cur_at = at;
             m
         };
-        let v = KeyPageView::attach_full(self.key_bytes()?, t.kernels, &meta);
+        let t = lent(&self.table);
+        let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
         if let Some(prev_next) = self.prev_cont_next {
             if prev_next != v.cont_prev() {
                 return Err(corrupt(format!(
@@ -2595,22 +2767,26 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
     /// The next entry, or `None` at the end.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<EntryRef<'_>>> {
-        let t = self.table;
+        let (k, key_pages) = {
+            let t = lent(&self.table);
+            (t.kernels, t.footer.key_pages)
+        };
         // A loaded group with an entry left, loading the next group when
         // the loaded one is done.
         let meta = loop {
             if let Some(meta) = self.meta {
-                let n = KeyPageView::attach_full(self.key_bytes()?, t.kernels, &meta).len();
+                let n = KeyPageView::attach_full(self.key_bytes()?, k, &meta).len();
                 if self.pos < n {
                     break meta;
                 }
                 self.meta = None;
             }
-            if self.next_ord >= t.footer.key_pages {
+            if self.next_ord >= key_pages {
                 return Ok(None);
             }
             self.load(self.next_ord)?;
         };
+        let t = lent(&self.table);
         let cached = self.cache.is_some();
         let i = self.pos;
         self.pos += 1;

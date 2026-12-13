@@ -474,27 +474,35 @@ pub fn pre_open(fs: &Arc<dyn Fs>, dir: &Path) -> PreOpen {
     }
 }
 
-/// A table's footer length (`src/table.rs`), as `src/db.rs` has it.
-pub const TABLE_FOOTER_LEN: usize = 64;
+/// A table v2's page size.
+pub const TABLE_PAGE: usize = 4096;
 
-/// The footer bytes `src/db.rs` leaves out when it looks for a copy of a
-/// table in `lost/` (slice 030, F6): the footer's file number (`0x30`) and
-/// checksum (`0x38`), the last 16 bytes of a table.
-pub const TABLE_NUMBERED_TAIL: usize = 16;
-
-/// Whether `a` and `b` are the same table for F6: the same length, and
-/// equal but for the last [`TABLE_NUMBERED_TAIL`] bytes when at least
-/// [`TABLE_FOOTER_LEN`] long, or wholly equal when shorter.
+/// Whether `a` and `b` are the same table for F6: the same length, and,
+/// when they are whole 4 KiB pages, equal but for what binds a table v2 to
+/// one object (slice 040 re-baseline; v1 left out the footer's file number
+/// and checksum, its last 16 bytes): in every page the trailer's
+/// `object_id` (`0xFE8..0xFF0`) and checksum (`0xFF8..0x1000`), and in the
+/// footer (the last page) `object_id` and `nonce` (`0x10..0x20`); otherwise
+/// wholly equal.
 pub fn same_table_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let end = if a.len() >= TABLE_FOOTER_LEN {
-        a.len() - TABLE_NUMBERED_TAIL
-    } else {
-        a.len()
-    };
-    a[..end] == b[..end]
+    if a.is_empty() || !a.len().is_multiple_of(TABLE_PAGE) {
+        return a == b;
+    }
+    let last = a.len() / TABLE_PAGE - 1;
+    a.chunks(TABLE_PAGE)
+        .zip(b.chunks(TABLE_PAGE))
+        .enumerate()
+        .all(|(i, (x, y))| {
+            let masked = |o: usize| {
+                (0xFE8..0xFF0).contains(&o)
+                    || (0xFF8..0x1000).contains(&o)
+                    || (i == last && (0x10..0x20).contains(&o))
+            };
+            (0..TABLE_PAGE).all(|o| masked(o) || x[o] == y[o])
+        })
 }
 
 /// Checks the rule of slice 026 after a successful open of the image `pre`
@@ -507,9 +515,8 @@ pub fn same_table_bytes(a: &[u8], b: &[u8]) -> bool {
 ///   byte-identical, and is no longer in the store directory; except
 ///   (slice 030, F6) one that `lost+found` already holds: a file there
 ///   before the open, or one this open moved, of the same length and
-///   equal to it but for the footer's file number and checksum (the last
-///   [`TABLE_NUMBERED_TAIL`] bytes of a table at least
-///   [`TABLE_FOOTER_LEN`] long, as `src/db.rs` masks them), may be
+///   equal to it but for what binds it to one object
+///   ([`same_table_bytes`]), may be
 ///   deleted instead, and is then not listed;
 /// - what `lost+found` held is untouched;
 /// - `Db::lost_found` lists exactly the tables this open moved.

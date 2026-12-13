@@ -31,13 +31,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gluon_storage::fs::{Fs, SimRng};
 use gluon_storage::key::{Kind, Seq};
 use gluon_storage::manifest::{TableMeta, VersionState, recover};
-use gluon_storage::testing::{Entry, Table, table_path};
+use gluon_storage::table2::{EntryRef, ObjectIdentity, PAGE_SIZE, Table2, ValueKind};
 use gluon_storage::{Db, WriteBatch};
 
 pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -63,11 +63,11 @@ impl V {
         }
     }
 
-    fn from_entry(e: &Entry) -> V {
+    fn from_entry(e: &EntryRef<'_>) -> V {
         V {
-            key: e.key.clone(),
+            key: e.key.to_vec(),
             seq: e.seq,
-            value: (e.kind == Kind::Value).then(|| e.value.clone()),
+            value: (e.kind != ValueKind::Tombstone).then(|| e.value.to_vec()),
         }
     }
 }
@@ -282,10 +282,30 @@ pub fn l0_metas(fs: &Arc<dyn Fs>, dir: &Path) -> Vec<TableMeta> {
         .unwrap_or_default()
 }
 
+/// The path of table `number` in `dir`.
+pub fn table_path(dir: &Path, number: u64) -> PathBuf {
+    dir.join(format!("{number:016x}.gtb"))
+}
+
 /// Every entry of table `number`, in order, read through `fs` directly.
+/// Slice 040 re-baseline: the table is opened as a table v2, under the
+/// identity the manifest records for it.
 pub fn table_entries(fs: &Arc<dyn Fs>, dir: &Path, number: u64) -> Vec<V> {
     let path = table_path(dir, number);
-    let t = Table::open(fs, &path, number)
+    let m = manifest(fs, dir)
+        .levels
+        .into_iter()
+        .flatten()
+        .find(|m| m.number == number)
+        .unwrap_or_else(|| panic!("table {number} is not in the manifest"));
+    let pages = u32::try_from(m.size / PAGE_SIZE as u64).unwrap();
+    let id = ObjectIdentity {
+        store_uuid: m.store_uuid,
+        origin_shard: m.origin_shard,
+        object_id: m.number,
+        nonce: m.nonce,
+    };
+    let t = Table2::open(fs, &path, pages, id)
         .unwrap_or_else(|e| panic!("open table {}: {e}", path.display()));
     let mut it = t.iter();
     let mut out = Vec::new();

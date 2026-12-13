@@ -29,7 +29,9 @@
 //! - power cut after a random number of operations inside a flush step or
 //!   a compaction step;
 //! - a write cut while sealed memtables wait for their flush;
-//! - a random cut anywhere;
+//! - a random cut anywhere: at one of the mutating operations the rest of
+//!   the cycle makes, as counted on a dry run of the cycle (slice 040
+//!   review, L1; `Run::scale_cut`);
 //! - every sync failing from just before a flush step;
 //! - nothing.
 //!
@@ -951,10 +953,9 @@ impl Run {
         let at = self.rng.below(n_ops);
         match self.rng.below(10) {
             0 => Plan::None,
-            1 => Plan::Cut {
-                at,
-                n: self.rng.below(300),
-            },
+            // `n` is drawn by `scale_cut`, once the dry run has counted
+            // what the cycle does from `at` on.
+            1 => Plan::Cut { at, n: 0 },
             2 => Plan::FlushBeforeEdit { at },
             3 => Plan::FlushRandom { at },
             4 => Plan::CompactBeforeEdit { at },
@@ -964,6 +965,75 @@ impl Run {
             8 => Plan::WriteWithSealed { at },
             _ => Plan::SyncFail { at },
         }
+    }
+
+    /// Slice 040 review (L1): a random cut lands on one of the mutating
+    /// operations the cycle makes from op `at` on, counted on a dry run
+    /// ([`Run::rehearse`]), not after a fixed `below(300)`: a table v2
+    /// step makes far fewer operations than a v1 one (whole 4 KiB pages,
+    /// one append each), so a fixed range mostly ran past the cycle's end
+    /// and no cut ever landed inside a step. The offset is drawn from its
+    /// own generator, so the cycle's ops draw what the dry run drew.
+    fn scale_cut(&mut self, n_ops: u64, plan: Plan) -> Plan {
+        let Plan::Cut { at, .. } = plan else {
+            return plan;
+        };
+        let mut pick = SimRng::new(self.rng.next_u64());
+        let ops = self.rehearse(n_ops, at);
+        self.note(format!("dry run: {ops} mutating ops from op {at}"));
+        Plan::Cut {
+            at,
+            n: if ops == 0 { 0 } else { pick.below(ops) },
+        }
+    }
+
+    /// The mutating operations (`SimFs::mutating_ops`) that ops `at..n_ops`
+    /// of this cycle make, on a dry run: a copy of the file system as it
+    /// is now ([`SimFs::fork`]), a store opened on it, and a copy of the
+    /// run's generator and model, running the cycle's ops with no fault.
+    /// Called at the start of a cycle, right after an open (and maybe a
+    /// drain), when no snapshot is live and nothing is only in the
+    /// process, so the copy holds the same data and draws the same ops;
+    /// its file numbers and WAL segments may differ, so the count is an
+    /// estimate of the real cycle's, which is all the cut needs.
+    fn rehearse(&self, n_ops: u64, at: u64) -> u64 {
+        assert!(
+            self.snaps.is_empty() && self.states.len() == 1,
+            "{}: a dry run starts a cycle",
+            self.ctx()
+        );
+        let sim = self.sim.fork();
+        let fs = HookFs::over(&sim);
+        let db = open(fs.clone(), audit_util::paranoid(self.opts(), true))
+            .unwrap_or_else(|e| panic!("{}: dry run: open: {e}", self.ctx()));
+        let mut dry = Run {
+            knobs: self.knobs,
+            rng: self.rng.clone(),
+            seed: self.seed,
+            u: self.u.clone(),
+            sim: sim.clone(),
+            fs,
+            db: Some(db),
+            states: self.states.clone(),
+            seqs: self.seqs.clone(),
+            lo: self.lo,
+            session_seq: None,
+            floor: self.floor,
+            snaps: Vec::new(),
+            sync_failing: false,
+            cycle: self.cycle,
+            op: 0,
+            trail: vec![format!("dry run of cycle {}", self.cycle)],
+            c: Counters::default(),
+        };
+        let f = dry.run_ops(at, Plan::None);
+        assert_eq!(f, Flow::Go, "{}: dry run", dry.ctx());
+        let from = sim.mutating_ops();
+        let f = dry.run_ops(n_ops - at, Plan::None);
+        assert_eq!(f, Flow::Go, "{}: dry run", dry.ctx());
+        let ops = sim.mutating_ops() - from;
+        dry.drop_db();
+        ops
     }
 
     fn run_ops(&mut self, n_ops: u64, plan: Plan) -> Flow {
@@ -1119,6 +1189,7 @@ fn crash_cycles(seed: u64) -> Counters {
         r.trail.clear();
         let n_ops = 1 + r.rng.below(MAX_OPS_PER_CYCLE);
         let plan = r.pick_plan(n_ops);
+        let plan = r.scale_cut(n_ops, plan);
         r.note(format!("{n_ops} ops, {plan:?}"));
         let flow = r.run_ops(n_ops, plan);
         if let Flow::SyncFailed { write } = flow {

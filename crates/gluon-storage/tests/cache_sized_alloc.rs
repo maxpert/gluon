@@ -30,9 +30,16 @@
 //!   cache, every block-sized allocation is the `Fs`'s own read buffer
 //!   (requirement 2).
 //!
+//! Slice 040 re-baseline: the engine reads table v2, whose point reads use
+//! `read_exact_at` into the engine's own page buffer; `SizedFs` can only
+//! oversize `read_block` buffers (scans), so the `Wide` check for a
+//! right-sized copy of a point read is deleted, and "exact fill" is "one
+//! page-sized allocation, the page" (v1: the framed read buffer). The
+//! bounds on allocation counts are kept.
+//!
 //! The steady-eviction fixture is the one of `tests/get_alloc_counts.rs`
-//! (see its "Warm-up" notes): 8,000 keys of 1,001-byte values, 3 per
-//! block, a 1 MiB cache, warmed by three passes, and about 1,200 blocks
+//! (see its "Warm-up" notes): 8,000 keys of 501-byte values (1,001 before
+//! slice 040), a 1 MiB cache, warmed by three passes, and about 1,200 blocks
 //! read before each measured miss so that its block was evicted.
 
 mod cache_sized_util;
@@ -43,11 +50,9 @@ use std::hint::black_box;
 use std::path::Path;
 use std::sync::Arc;
 
-use cache_sized_util::{Mode, SizedFs, TRAILER, load, model, only_table_blocks, slack};
+use cache_sized_util::{Mode, SizedFs, load, model, only_table_blocks, pages, slack};
 use gluon_storage::cache::ENTRY_OVERHEAD;
-use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::key::MAX_SEQ;
-use gluon_storage::testing::Table;
+use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Options, WriteBatch};
 
 // ---------------------------------------------------------------------------
@@ -172,8 +177,10 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 // ---------------------------------------------------------------------------
 // Fixtures
 
-/// Value length of the steady-eviction fixture: 3 entries per 4 KiB block.
-const VLEN_BIG: usize = 1001;
+/// Value length of the steady-eviction fixture: about 7 entries per 4 KiB
+/// page. Slice 040 re-baseline: 501 (was 1,001, 3 per v1 block), inline at
+/// the default `C` = 512, so a miss reads one page.
+const VLEN_BIG: usize = 501;
 /// Allocations this large are block buffers or block copies: a block of
 /// the fixture holds at least 3 KiB. Nothing else on a `get` is near it.
 const BUF_MIN: usize = 2048;
@@ -260,7 +267,7 @@ impl Steady {
             "{ctx}: the value; sizes {:?}",
             a.sizes
         );
-        (a, self.fs.ctl.last_len() - TRAILER)
+        (a, self.fs.ctl.last_len())
     }
 }
 
@@ -268,14 +275,15 @@ impl Steady {
 // Acceptance 4
 
 /// A filling miss under oversized buffers: at most the slice-020 bound plus
-/// the copy, and under `Wide` the copy is right-sized.
+/// the copy. (The v1 check that under `Wide` the copy is right-sized is
+/// deleted: a v2 point read gets no `read_block` buffer to copy.)
 #[test]
 fn oversized_filling_miss_adds_at_most_the_copy() {
     for mode in [Mode::Aligned, Mode::Wide] {
         let s = Steady::new(mode, 1 << 20);
         for i in [8, 400, 1000, 1600] {
             let ctx = format!("{mode:?}, filling miss of key {i}");
-            let (a, plen) = s.miss(i, &ctx);
+            let (a, _) = s.miss(i, &ctx);
             let beyond = a.total - 1;
             assert!(
                 beyond <= BLOCK_ALLOCS + COPY_ALLOCS,
@@ -284,36 +292,19 @@ fn oversized_filling_miss_adds_at_most_the_copy() {
                 BLOCK_ALLOCS + COPY_ALLOCS,
                 a.sizes
             );
-            if mode == Mode::Wide {
-                let framed = (plen + TRAILER) as usize;
-                let copies: Vec<usize> = a
-                    .big()
-                    .into_iter()
-                    .filter(|&s| (s as u64) >= plen && (s as u64) <= plen + slack(plen))
-                    .collect();
-                assert_eq!(
-                    copies.len(),
-                    1,
-                    "{ctx}: expected one right-sized copy of the {plen}-byte payload \
-                     ({plen}..={} B) besides the {}+ B read buffer; block-sized \
-                     allocations {:?}",
-                    plen + slack(plen),
-                    3 * framed,
-                    a.big()
-                );
-            }
         }
     }
 }
 
 /// A filling miss under an exact-size `Fs` adds nothing: the slice-020
-/// bound, and the read buffer is the only block-sized allocation.
+/// bound, and one page-sized allocation, the page read (v1: the framed
+/// read buffer, by size).
 #[test]
 fn exact_filling_miss_adds_nothing() {
     let s = Steady::new(Mode::Forward, 1 << 20);
     for i in [8, 400, 1000, 1600] {
         let ctx = format!("exact SimFs, filling miss of key {i}");
-        let (a, plen) = s.miss(i, &ctx);
+        let (a, _) = s.miss(i, &ctx);
         let beyond = a.total - 1;
         assert!(
             beyond <= BLOCK_ALLOCS,
@@ -322,9 +313,10 @@ fn exact_filling_miss_adds_nothing() {
             a.sizes
         );
         assert_eq!(
-            a.big(),
-            vec![(plen + TRAILER) as usize],
-            "{ctx}: the one block-sized allocation is the framed read buffer; no copy"
+            a.big().len(),
+            1,
+            "{ctx}: block-sized allocations {:?}: the one expected is the page read; no copy",
+            a.big()
         );
     }
 }
@@ -365,7 +357,7 @@ fn cache_does_not_retain_the_read_buffers() {
         let ctx = format!("{mode:?}");
         let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
         let db = load(fs.arc(), Path::new(DIR), &m, 64 << 20);
-        let blocks = only_table_blocks(&*fs.inner, Path::new(DIR));
+        let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
         assert!(blocks.len() > 60, "{ctx}: {} blocks", blocks.len());
         // Warm the thread (epoch and version pins) and the cache's first
         // entry, unmeasured.
@@ -381,8 +373,8 @@ fn cache_does_not_retain_the_read_buffers() {
         });
         assert_eq!(
             fs.ctl.reads() - reads,
-            rest.len() as u64,
-            "{ctx}: premise: each get read its block"
+            pages(rest),
+            "{ctx}: premise: each get read its pages"
         );
         let charged = db.cache_usage() - usage0;
         let payload: u64 = rest.iter().map(|b| b.len).sum();
@@ -413,9 +405,12 @@ fn cache_does_not_retain_the_read_buffers() {
     }
 }
 
-/// Requirement 2: with the cache off, and through a table with no cache,
-/// nothing is copied: every block-sized allocation is the `Fs`'s own read
-/// buffer.
+/// Requirement 2: with the cache off, nothing is copied: a point read
+/// makes at most one page-sized allocation, the page it reads. Slice 040
+/// re-baseline: a v2 point read uses `read_exact_at` into the engine's own
+/// buffer, so the premise that the `Fs` handed out a fresh `read_block`
+/// buffer is gone, and the half that opened the engine's table with v1
+/// `Table::open` is deleted (an engine table is table v2).
 #[test]
 fn reads_that_do_not_fill_copy_nothing() {
     let m = model(22, 1500, 200, false, false);
@@ -424,62 +419,24 @@ fn reads_that_do_not_fill_copy_nothing() {
         let ctx = format!("{mode:?}, cache off");
         let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
         let db = load(fs.arc(), Path::new(DIR), &m, 0);
-        let blocks = only_table_blocks(&*fs.inner, Path::new(DIR));
+        let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
         for b in blocks.iter().step_by(9) {
             // Twice unmeasured (thread registration), then measured.
             for _ in 0..2 {
                 black_box(db.get(&b.last_key).unwrap());
             }
-            let fresh = fs.ctl.fresh();
+            let reads = fs.ctl.reads();
             let (a, got) = measure(|| db.get(&b.last_key).unwrap());
             assert_eq!(got.as_ref(), m.get(&b.last_key), "{ctx}");
-            assert_eq!(
-                fs.ctl.fresh() - fresh,
-                1,
-                "{ctx}: premise: a point read with the cache off reads a fresh buffer"
+            assert!(
+                fs.ctl.reads() > reads,
+                "{ctx}: premise: a point read with the cache off reads"
             );
-            assert_eq!(
-                a.big().len(),
-                1,
-                "{ctx}: block-sized allocations {:?}; only the read buffer is expected",
+            assert!(
+                a.big().len() <= 1,
+                "{ctx}: block-sized allocations {:?}; at most the page read is expected",
                 a.big()
             );
         }
-
-        // A table with no cache: gets and a full iteration.
-        let ctx = format!("{mode:?}, table with no cache");
-        let path = cache_sized_util::tables(&*fs.inner, Path::new(DIR))
-            .pop()
-            .unwrap();
-        let number = u64::from_str_radix(path.file_stem().unwrap().to_str().unwrap(), 16).unwrap();
-        let sfs: Arc<dyn Fs> = fs.arc();
-        let t = Table::open(&sfs, &path, number).unwrap();
-        for b in blocks.iter().step_by(9) {
-            let fresh = fs.ctl.fresh();
-            let (a, got) = measure(|| t.get(&b.last_key, MAX_SEQ).unwrap());
-            assert_eq!(got.map(|(_, _, v)| v).as_ref(), m.get(&b.last_key), "{ctx}");
-            assert_eq!(
-                a.big().len() as u64,
-                fs.ctl.fresh() - fresh,
-                "{ctx}: get: block-sized allocations {:?}; only the read buffer is expected",
-                a.big()
-            );
-        }
-        let mut it = t.iter();
-        let fresh = fs.ctl.fresh();
-        let (a, n) = measure(|| {
-            let mut n = 0usize;
-            while it.next().unwrap().is_some() {
-                n += 1;
-            }
-            n
-        });
-        assert_eq!(n, m.len(), "{ctx}: iteration");
-        assert_eq!(
-            a.big().len() as u64,
-            fs.ctl.fresh() - fresh,
-            "{ctx}: iteration: block-sized allocations {:?}; only read buffers are expected",
-            a.big()
-        );
     }
 }

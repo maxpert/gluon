@@ -2,6 +2,19 @@
 //! of a `Db`, keyed by (table file number, block index) and charged by
 //! bytes.
 //!
+//! **Slice 040 (table v2).** The engine's unit is one verified 4 KiB page of
+//! a table v2, a `table2::CachedPage`, keyed by (table file number,
+//! logical page, class): the second key word is `page << 1 | class`, class
+//! 0 a key page and 1 a run page ([`Pages`], [`CacheRef`]). Each entry is
+//! charged [`PAGE_CHARGE`] (the page's one allocation: its bytes, the
+//! layout its verification derived and the `Arc` counts) plus
+//! [`ENTRY_OVERHEAD`]; charging, CLOCK and sharding are as below. A hit
+//! verifies nothing (the table verified the page before inserting it), and
+//! the cache's locks are never held across I/O: `Table2` takes a page with
+//! `get` (read lock), reads and verifies on a miss with no lock, then
+//! `insert`s (write lock). The v1 `CachedBlock` handle below stays for v1
+//! tables, test oracles opened outside a store.
+//!
 //! - **Key.** `(file, index)`: the table's file number and the block's
 //!   position in the table's index (slice 024, requirement 1), so a point
 //!   read probes the cache with the position the fence search returns and
@@ -71,6 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::table::CachedBlock;
+use crate::table2::{CachedPage, PageClass, Table2Cache};
 
 /// Bytes charged per entry on top of the block's length (slice 012,
 /// requirement 1): the cache's own per-entry memory, so that `usage()` is
@@ -447,9 +461,134 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     }
 }
 
+/// The engine's block cache (slice 040): verified table v2 pages, each a
+/// shared `CachedPage`, keyed by (table file number, `page << 1 |
+/// class`).
+pub type Pages = BlockCache<CachedPage, Arc<CachedPage>>;
+
+/// A store's [`Pages`], shared by its tables and readers.
+pub(crate) type SharedPages = Arc<Pages>;
+
+/// The bytes one cached page holds: its `CachedPage` (4,096 bytes and the
+/// derived layout) in one `Arc` allocation with its two counts. Every entry
+/// is charged this plus [`ENTRY_OVERHEAD`]: key and run pages alike.
+pub const PAGE_CHARGE: u64 = (size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64;
+
+/// The second key word of page `page` of class `class`.
+#[inline]
+fn page_key(page: u32, class: PageClass) -> u64 {
+    let c = match class {
+        PageClass::Key => 0,
+        PageClass::Run => 1,
+    };
+    u64::from(page) << 1 | c
+}
+
+/// A table v2's view of the store's block cache for one read (slice 040):
+/// `get` and `insert` go straight to [`Pages`] (each takes a shard lock for
+/// the call only); with no cache, nothing is found and nothing kept. Made
+/// per call on the stack.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CacheRef<'a> {
+    pages: Option<&'a Pages>,
+}
+
+impl<'a> CacheRef<'a> {
+    #[inline]
+    pub(crate) fn new(pages: Option<&'a Pages>) -> CacheRef<'a> {
+        CacheRef { pages }
+    }
+}
+
+impl Table2Cache for CacheRef<'_> {
+    #[inline]
+    fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
+        self.pages?.get(object_id, page_key(page, class))
+    }
+
+    #[inline]
+    fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
+        if let Some(p) = self.pages {
+            p.insert(object_id, page_key(page, class), value, PAGE_CHARGE);
+        }
+    }
+}
+
+/// Pages a [`BatchCache`] keeps for its call.
+const BATCH_PAGES: usize = 4;
+
+/// A `multi_get`'s view of the block cache (slice 040, guardrail G3: the
+/// keys of one page are read with one page read). It is [`CacheRef`] plus
+/// the last [`BATCH_PAGES`] pages the call got or read, so a batch whose
+/// keys are visited in key order reads each page once even with the cache
+/// off, and takes no shard lock for a page it already holds. The pages are
+/// held (by `Arc`) only for the call, in a fixed array: no allocation.
+/// With no cache they are not charged: at most four pages, for one call,
+/// like the page a single `get` reads.
+#[derive(Debug)]
+pub(crate) struct BatchCache<'a> {
+    shared: CacheRef<'a>,
+    memo: [Option<(u64, u64, Arc<CachedPage>)>; BATCH_PAGES],
+    next: usize,
+}
+
+impl<'a> BatchCache<'a> {
+    pub(crate) fn new(pages: Option<&'a Pages>) -> BatchCache<'a> {
+        BatchCache {
+            shared: CacheRef::new(pages),
+            memo: Default::default(),
+            next: 0,
+        }
+    }
+
+    fn keep(&mut self, object_id: u64, key: u64, value: &Arc<CachedPage>) {
+        self.memo[self.next] = Some((object_id, key, Arc::clone(value)));
+        self.next = (self.next + 1) % BATCH_PAGES;
+    }
+}
+
+impl Table2Cache for BatchCache<'_> {
+    #[inline]
+    fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
+        let key = page_key(page, class);
+        let held = self
+            .memo
+            .iter()
+            .flatten()
+            .find(|(o, k, _)| *o == object_id && *k == key)
+            .map(|(_, _, v)| Arc::clone(v));
+        if held.is_some() {
+            return held;
+        }
+        let v = self.shared.get(object_id, page, class)?;
+        self.keep(object_id, key, &v);
+        Some(v)
+    }
+
+    #[inline]
+    fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
+        self.keep(object_id, page_key(page, class), &value);
+        self.shared.insert(object_id, page, class, value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Slice 040: a cached page charges exactly its one allocation (the
+    /// `Arc`'s two counts and the `CachedPage`), which is one page plus its
+    /// handle, within the 128 bytes the engine tests allow past 4,096
+    /// (review L4: the exact sum, not only the bounds).
+    #[test]
+    fn a_page_charges_one_page_and_its_handle() {
+        assert_eq!(
+            PAGE_CHARGE,
+            (size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64
+        );
+        const { assert!(PAGE_CHARGE >= 4096) };
+        const { assert!(PAGE_CHARGE <= 4096 + 128) };
+    }
 
     #[test]
     fn entry_overhead_matches_its_derivation_on_64_bit() {

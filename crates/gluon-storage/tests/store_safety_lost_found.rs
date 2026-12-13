@@ -529,13 +529,16 @@ fn arm(hook: &HookFs, sim: &SimFs, cut: Cut) -> Arc<AtomicBool> {
     fired
 }
 
-fn pick_cut(rng: &mut SimRng, after_edit: bool) -> Cut {
-    let cut = pick_cut_of(rng, after_edit);
+/// A cut before or after the edit. `appends` is the number of table
+/// appends the compaction makes (see [`output_appends`]): an
+/// `OutputAppend` cut draws its k below it. Unused after the edit.
+fn pick_cut(rng: &mut SimRng, after_edit: bool, appends: u64) -> Cut {
+    let cut = pick_cut_of(rng, after_edit, appends);
     assert_eq!(cut.after_edit(), after_edit, "{cut:?}");
     cut
 }
 
-fn pick_cut_of(rng: &mut SimRng, after_edit: bool) -> Cut {
+fn pick_cut_of(rng: &mut SimRng, after_edit: bool, appends: u64) -> Cut {
     if after_edit {
         match rng.below(3) {
             0 => Cut::InputRemove(0),
@@ -544,7 +547,7 @@ fn pick_cut_of(rng: &mut SimRng, after_edit: bool) -> Cut {
         }
     } else {
         match rng.below(5) {
-            0 => Cut::OutputAppend(rng.below(6) as usize),
+            0 => Cut::OutputAppend(rng.below(appends) as usize),
             1 => Cut::OutputSync,
             2 => Cut::DirSyncBeforeEdit,
             3 => Cut::EditAppend,
@@ -576,7 +579,7 @@ fn compaction_cut_after_its_edit_deletes_the_inputs() {
                 .map(|t| t.number)
                 .collect();
             let existing: BTreeSet<String> = tables(&sim, dir()).into_keys().collect();
-            let cut = pick_cut(&mut rng, true);
+            let cut = pick_cut(&mut rng, true, 0);
             let fired = arm(&hook, &sim, cut);
             assert!(db.compact().is_err(), "{cut:?}: the cut compaction fails");
             assert!(fired.load(Ordering::SeqCst), "{cut:?}: the cut never fired");
@@ -617,6 +620,33 @@ fn compaction_cut_after_its_edit_deletes_the_inputs() {
     );
 }
 
+/// The table appends of the compaction that `compact()` runs over the
+/// store `build_l0(_, rng, 3, with_l1)` builds, counted on a dry run over a
+/// fresh `SimFs` (the build and the compaction are deterministic in
+/// `Manual` mode). Slice 040: a table v2 output is whole 4 KiB pages, one
+/// append each, so a small output makes as few as four appends; a fixed
+/// range of k (v1: 0..6, many small blocks) could miss the output.
+fn output_appends(rng: &SimRng, with_l1: bool) -> u64 {
+    let sim = SimFs::new();
+    let hook = HookFs::over(&sim);
+    let db = Db::open(hook.clone(), dir(), quiet()).unwrap();
+    build_l0(&db, &mut rng.clone(), 3, with_l1);
+    let n = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&n);
+    hook.set_hook(move |ev| {
+        if matches!(ev, Ev::Append { path, .. } if is_table(path)) {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    });
+    db.compact().expect("dry run: compact");
+    hook.clear_hook();
+    db.close().expect("dry run: close");
+    let n = n.load(Ordering::SeqCst) as u64;
+    assert!(n > 0, "dry run: the compaction appended to no table");
+    n
+}
+
 /// A compaction cut before its manifest edit (mid-merge, at an output sync,
 /// at the directory sync, at the edit's append or its sync): the outputs
 /// present in the image go to `lost+found` byte-identical (the inputs stay
@@ -634,9 +664,10 @@ fn compaction_cut_before_its_edit_moves_the_outputs() {
             let hook = HookFs::over(&sim);
             let db = Db::open(hook.clone(), dir(), quiet()).unwrap();
             let with_l1 = rng.chance(1, 2);
+            let appends = output_appends(&rng, with_l1);
             let m = build_l0(&db, &mut rng, 3, with_l1);
             let inputs: BTreeSet<String> = tables(&sim, dir()).into_keys().collect();
-            let cut = pick_cut(&mut rng, false);
+            let cut = pick_cut(&mut rng, false, appends);
             let fired = arm(&hook, &sim, cut);
             assert!(db.compact().is_err(), "{cut:?}: the cut compaction fails");
             assert!(fired.load(Ordering::SeqCst), "{cut:?}: the cut never fired");

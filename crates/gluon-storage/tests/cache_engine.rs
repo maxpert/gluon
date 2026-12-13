@@ -467,14 +467,18 @@ fn scan_over_cached_blocks_reads_nothing() {
 // ---------------------------------------------------------------------------
 // Usage
 
-/// The charge counts the block's bytes: one block holding a 50 000-byte
-/// value charges at least that, plus `ENTRY_OVERHEAD`.
+/// The charge counts the bytes the cache holds: a cached 3,000-byte value
+/// charges at least that, plus `ENTRY_OVERHEAD`, and at most three 4 KiB
+/// units with their overhead. Slice 040 re-baseline (format-neutral): v1
+/// caches one block holding the value; v2 caches the key page and the run
+/// page holding it. (The 50,000-byte value this test used is 13 run pages
+/// in v2, past the old one-block upper bound.)
 #[test]
 fn usage_charges_the_block_bytes() {
     let sim = SimFs::new();
     let s = Store::open(&sim, roomy(64 * MIB)).unwrap();
     assert_eq!(s.db.cache_usage(), 0, "a new store's cache is empty");
-    let big = 50_000u64;
+    let big = 3_000u64;
     s.db.put(b"big1", &vec![1u8; big as usize]).unwrap();
     s.db.flush().unwrap();
     s.db.get(b"big1").unwrap().unwrap();
@@ -484,8 +488,8 @@ fn usage_charges_the_block_bytes() {
         "one cached block of a {big} B value charges {u1}"
     );
     assert!(
-        u1 <= big + 4096 + ENTRY_OVERHEAD,
-        "one cached block of a {big} B value charges {u1}"
+        u1 <= 3 * (4096 + ENTRY_OVERHEAD + 128),
+        "the cached units of a {big} B value charge {u1}"
     );
     // A hit charges nothing more.
     s.db.get(b"big1").unwrap().unwrap();

@@ -135,16 +135,17 @@ use arc_swap::{ArcSwap, Guard};
 
 use crate::batch::{BatchIter, WriteBatch};
 use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
-use crate::cache::BlockCache;
-use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Pick};
+use crate::cache::{BatchCache, CacheRef, Pages, SharedPages};
+use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Output, Pick};
 use crate::error::{Error, Result};
 use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
-use crate::iter::{self, Source};
+use crate::iter::{self, ReadSet};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
-use crate::table::{self, SharedCache, Table, TableBuilder, TableOptions, table_path};
-use crate::table_cache::{self, TableCache};
+use crate::table::{self, table_path};
+use crate::table_cache::{self, LoadedTable, TableCache};
+use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
 use crate::wal::{self, WalWriter};
 
 mod open_fs;
@@ -480,6 +481,16 @@ impl Options {
             old_inline_max: self.old_version_inline_max as usize,
             tie_min_fill: self.tie_min_fill,
             ..crate::page::BuilderConfig::default()
+        }
+    }
+
+    /// What a flush or compaction builds its tables with (slice 040): the
+    /// writer numbers of [`Options::builder_config`] and the default filter
+    /// density (10 bits per key, as v1). `block_bytes` no longer applies.
+    pub(crate) fn table_options(&self) -> Table2Options {
+        Table2Options {
+            groups: self.builder_config(),
+            ..Table2Options::default()
         }
     }
 
@@ -871,7 +882,8 @@ struct Core {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
     opts: Options,
-    table_opts: TableOptions,
+    /// The table v2 writer numbers, from `opts` (slice 040).
+    table_opts: Table2Options,
     writer: Mutex<Writer>,
     /// Serialises `Db::compact_all` calls: one at a time owns
     /// `BgState::manual_floor`. Taken before the writer mutex.
@@ -906,9 +918,9 @@ struct Core {
     /// not be taken (slice 030, F9).
     stopping: AtomicBool,
     snapshots: Arc<Snapshots>,
-    /// The block cache every table shares (slice 012); `None` when
-    /// `block_cache_bytes` is 0.
-    cache: Option<SharedCache>,
+    /// The block cache every table shares (slice 012; slice 040: 4 KiB
+    /// table v2 pages); `None` when `block_cache_bytes` is 0.
+    cache: Option<SharedPages>,
     /// The table cache (slice 029): loads tables, bounds open files and
     /// metadata.
     tables: Arc<TableCache>,
@@ -1076,13 +1088,165 @@ fn free_name(taken: &BTreeSet<String>, name: &str) -> String {
     }
 }
 
-/// Table footer bytes that differ between two builds of the same entries
-/// under different file numbers: the footer's file number (`0x30`) and its
-/// checksum (`0x38`), the last 16 bytes of the file (`src/table.rs`).
-const TABLE_NUMBERED_TAIL: u64 = 16;
+/// What `lost/`'s comparison of two files leaves out (slice 030, F6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mask {
+    /// Nothing: the files must be equal.
+    None,
+    /// The bytes that bind a table v2 to one object (slice 040), which
+    /// differ between two builds of the same entries under another file
+    /// number or nonce: in every page that carries a trailer the trailer's
+    /// `object_id` ([`PAGE_OBJECT_ID`]) and checksum ([`PAGE_CHECKSUM`],
+    /// seeded by the object), and in the footer `object_id` and `nonce`
+    /// ([`FOOTER_IDENTITY`]); design 03 §1.2 and §1.5. See [`TableMask`]
+    /// for which pages those are. A file that is not whole pages is
+    /// compared whole.
+    Table,
+}
 
-/// A table's footer length (`src/table.rs`).
-const TABLE_FOOTER_LEN: u64 = 64;
+/// A table v2 page's trailer `object_id` (`table2.rs`).
+const PAGE_OBJECT_ID: std::ops::Range<usize> = 0xFE8..0xFF0;
+/// A table v2 page's trailer `page_no` (`table2.rs`).
+const PAGE_NO: usize = 0xFF0;
+/// A table v2 page's trailer `page_type` (`table2.rs`).
+const PAGE_TYPE: usize = 0xFF4;
+/// A table v2 page's trailer checksum (`table2.rs`).
+const PAGE_CHECKSUM: std::ops::Range<usize> = 0xFF8..0x1000;
+/// A table v2 footer's `object_id` and `nonce` (`table2.rs`).
+const FOOTER_IDENTITY: std::ops::Range<usize> = 0x10..0x20;
+/// A table v2 footer's `store_uuid` and `origin_shard` (`table2.rs`).
+const FOOTER_UUID: usize = 0x20;
+const FOOTER_SHARD: usize = 0x30;
+/// A table v2 page.
+const TABLE_PAGE: u64 = crate::table2::PAGE_SIZE as u64;
+/// The `page_type`s of the pages that carry a trailer: key pages, index
+/// pages, filter pages, large directory pages and the footer. Run pages
+/// and large segment pages are value bytes, with no trailer.
+const SEALED_TYPES: [u8; 5] = [
+    crate::page::PAGE_TYPE_DATA,
+    crate::page::index::PAGE_TYPE_INDEX,
+    crate::table2::PAGE_TYPE_FILTER,
+    crate::page::PAGE_TYPE_LARGE_DIR,
+    crate::table2::PAGE_TYPE_FOOTER,
+];
+
+fn le64_at(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(*b.get(at..at + 8)?.first_chunk::<8>()?))
+}
+
+fn le32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*b.get(at..at + 4)?.first_chunk::<4>()?))
+}
+
+/// What [`Mask::Table`] leaves out of two files of `len` bytes (whole
+/// pages), decided page by page (slice 040 review, L2):
+///
+/// - the footer's `object_id` and `nonce`, only when the last page is a
+///   footer (`GLUONTB2` and `page_type` 6, both compared bytes);
+/// - a page's trailer `object_id` and checksum, only when the page carries
+///   a trailer: its `page_type` (a compared byte) is one of
+///   [`SEALED_TYPES`], and in at least one of the two files its trailer
+///   verifies (`object_id`, `page_no`, the checksum under the object's
+///   seed) under the identity that file's footer names. A run page or a
+///   large segment page holds value bytes where a trailer would be; they
+///   verify only by a 64-bit checksum collision under a seed drawn after
+///   the values were written, so their bytes there are compared, and two
+///   tables that differ there are different.
+///
+/// One verifying copy is enough so that two copies of one table whose
+/// identity bytes differ (one of them damaged there) still compare the
+/// same; the page's other bytes are compared either way.
+struct TableMask {
+    /// Each file's footer identity and seed, when its last page is a
+    /// footer.
+    a: Option<(ObjectIdentity, u64)>,
+    b: Option<(ObjectIdentity, u64)>,
+    /// The last page's offset.
+    footer_at: u64,
+    /// `a`'s last page is a footer.
+    footer: bool,
+}
+
+impl TableMask {
+    /// The identity a last page names, when it is a footer (not verified).
+    fn identity(page: &[u8]) -> Option<(ObjectIdentity, u64)> {
+        if page.get(..8)? != crate::table2::FOOTER_MAGIC.as_slice()
+            || *page.get(PAGE_TYPE)? != crate::table2::PAGE_TYPE_FOOTER
+        {
+            return None;
+        }
+        let id = ObjectIdentity {
+            store_uuid: *page
+                .get(FOOTER_UUID..FOOTER_UUID + 16)?
+                .first_chunk::<16>()?,
+            origin_shard: le32_at(page, FOOTER_SHARD)?,
+            object_id: le64_at(page, FOOTER_IDENTITY.start)?,
+            nonce: le64_at(page, FOOTER_IDENTITY.start + 8)?,
+        };
+        Some((id, id.seed()))
+    }
+
+    fn new(last_a: &[u8], last_b: &[u8], len: u64) -> TableMask {
+        let a = TableMask::identity(last_a);
+        TableMask {
+            footer: a.is_some(),
+            a,
+            b: TableMask::identity(last_b),
+            footer_at: len - TABLE_PAGE,
+        }
+    }
+
+    /// Whether `page`, page `no` of a file whose footer names `id`, carries
+    /// a trailer that verifies.
+    fn sealed(page: &[u8], no: u64, id: Option<&(ObjectIdentity, u64)>) -> bool {
+        let Some((id, seed)) = id else {
+            return false;
+        };
+        let (Some(body), Some(sum), Some(obj), Some(page_no)) = (
+            page.first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>(),
+            le64_at(page, PAGE_CHECKSUM.start),
+            le64_at(page, PAGE_OBJECT_ID.start),
+            le32_at(page, PAGE_NO),
+        ) else {
+            return false;
+        };
+        obj == id.object_id
+            && u64::from(page_no) == no
+            && gluon_simd::kernels().xxh3_4088(body, *seed) == sum
+    }
+
+    /// Zeroes the left-out bytes of `x` and `y`, the bytes at `off` (a page
+    /// boundary) of the two files.
+    fn apply(&self, x: &mut [u8], y: &mut [u8], off: u64) {
+        let page = TABLE_PAGE as usize;
+        let mut at = off;
+        for (px, py) in x.chunks_mut(page).zip(y.chunks_mut(page)) {
+            let no = at / TABLE_PAGE;
+            let typed = px.get(PAGE_TYPE).is_some_and(|t| SEALED_TYPES.contains(t));
+            if typed
+                && (TableMask::sealed(px, no, self.a.as_ref())
+                    || TableMask::sealed(py, no, self.b.as_ref()))
+            {
+                for p in [&mut *px, &mut *py] {
+                    if let Some(b) = p.get_mut(PAGE_OBJECT_ID) {
+                        b.fill(0);
+                    }
+                    if let Some(b) = p.get_mut(PAGE_CHECKSUM) {
+                        b.fill(0);
+                    }
+                }
+            }
+            if self.footer && at == self.footer_at {
+                for p in [&mut *px, &mut *py] {
+                    if let Some(b) = p.get_mut(FOOTER_IDENTITY) {
+                        b.fill(0);
+                    }
+                }
+            }
+            at += TABLE_PAGE;
+        }
+    }
+}
 
 /// Bytes read at a time when `lost/` compares or copies a file.
 const LOST_CHUNK: usize = 64 << 10;
@@ -1094,33 +1258,53 @@ fn lost_chunk(len: u64) -> Result<usize> {
         .map_err(|_| Error::corruption("chunk larger than memory"))
 }
 
-/// Whether `a` and `b`, both `len` bytes, hold the same bytes, the last
-/// `masked` bytes left out (slice 030, F6). A read error of `a` (the file
-/// open is about to act on) is returned; one of `b` (a file in `lost/`)
-/// only means "not the same". Its two buffers, of at most [`LOST_CHUNK`]
-/// bytes each, are charged to the background share of `ledger` while they
-/// live (slice 031).
+/// Whether `a` and `b`, both `len` bytes, hold the same bytes, the bytes
+/// of `mask` left out (slice 030, F6; slice 040: table v2). A read error of
+/// `a` (the file open is about to act on) is returned; one of `b` (a file
+/// in `lost/`) only means "not the same". Its two buffers, of at most
+/// [`LOST_CHUNK`] bytes each, are charged to the background share of
+/// `ledger` while they live (slice 031). Reads are whole chunks from
+/// offset 0, so a table's are whole pages (ruling: every engine read of a
+/// table file is page-aligned).
 fn same_bytes(
     a: &dyn ReadableFile,
     b: &dyn ReadableFile,
     len: u64,
-    masked: u64,
+    mask: Mask,
     ledger: &Arc<Ledger>,
 ) -> Result<bool> {
     if b.len() != len {
         return Ok(false);
     }
-    let end = len.saturating_sub(masked);
-    let chunk = lost_chunk(end)?;
+    let pages = mask == Mask::Table && len > 0 && len.is_multiple_of(TABLE_PAGE);
+    let chunk = lost_chunk(len)?;
     let _charge = budget::Charge::new(ledger, budget::Kind::Background, 2 * chunk as u64);
     let mut x = vec![0u8; chunk];
     let mut y = vec![0u8; chunk];
+    // Mask::Table: first the last pages, for each file's footer identity.
+    let table = if pages {
+        let page = TABLE_PAGE as usize;
+        let at = len - TABLE_PAGE;
+        a.read_exact_at(at, &mut x[..page])?;
+        if b.read_exact_at(at, &mut y[..page]).is_err() {
+            return Ok(false);
+        }
+        Some(TableMask::new(&x[..page], &y[..page], len))
+    } else {
+        None
+    };
     let mut off = 0u64;
-    while off < end {
-        let n = usize::try_from((end - off).min(LOST_CHUNK as u64))
+    while off < len {
+        let n = usize::try_from((len - off).min(LOST_CHUNK as u64))
             .map_err(|_| Error::corruption("chunk larger than memory"))?;
         a.read_exact_at(off, &mut x[..n])?;
-        if b.read_exact_at(off, &mut y[..n]).is_err() || x[..n] != y[..n] {
+        if b.read_exact_at(off, &mut y[..n]).is_err() {
+            return Ok(false);
+        }
+        if let Some(t) = &table {
+            t.apply(&mut x[..n], &mut y[..n], off);
+        }
+        if x[..n] != y[..n] {
             return Ok(false);
         }
         off += n as u64;
@@ -1136,8 +1320,10 @@ fn same_bytes(
 fn stat_readable(fs: &dyn Fs, path: &Path) -> Result<()> {
     let f = fs.open(path)?;
     let len = f.len();
-    let n = len.min(64);
-    let mut buf = [0u8; 64];
+    // Slice 040: a table v2's last page (its footer), so the read is a
+    // whole page at a page offset; a shorter file is read whole.
+    let n = len.min(TABLE_PAGE);
+    let mut buf = [0u8; TABLE_PAGE as usize];
     let n_us = usize::try_from(n).map_err(|_| Error::corruption("footer larger than memory"))?;
     f.read_exact_at(len - n, &mut buf[..n_us])?;
     Ok(())
@@ -1214,13 +1400,13 @@ impl<'a> LostDir<'a> {
         Ok(self.lens.get_or_insert_with(Vec::new))
     }
 
-    /// A file in it with the bytes of `src` (`len` bytes), the last
-    /// `masked` left out (F6).
+    /// A file in it with the bytes of `src` (`len` bytes), the bytes of
+    /// `mask` left out (F6).
     fn find_same(
         &mut self,
         src: &dyn ReadableFile,
         len: u64,
-        masked: u64,
+        mask: Mask,
     ) -> Result<Option<String>> {
         let cands: Vec<String> = self
             .lens()?
@@ -1234,7 +1420,7 @@ impl<'a> LostDir<'a> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            if same_bytes(src, &*f, len, masked, self.ledger)? {
+            if same_bytes(src, &*f, len, mask, self.ledger)? {
                 return Ok(Some(name));
             }
         }
@@ -1250,8 +1436,8 @@ impl<'a> LostDir<'a> {
 
     /// Moves the files `names` of `src` (the store directory for tables,
     /// `wal/` for segments) into it and returns their names there,
-    /// ascending. With `tables` (F6), a table whose bytes, all but the
-    /// footer's file number and checksum, match a file already in `lost/`
+    /// ascending. With `tables` (F6), a table whose bytes, all but what binds
+    /// it to one object ([`Mask::Table`]), match a file already in `lost/`
     /// (or one moved before it here) is not moved but deleted, once that
     /// file's entry is synced: `lost/` holds each distinct table once.
     ///
@@ -1289,12 +1475,7 @@ impl<'a> LostDir<'a> {
             let len = if tables {
                 let f = self.fs.open(&from)?;
                 let len = f.len();
-                let masked = if len >= TABLE_FOOTER_LEN {
-                    TABLE_NUMBERED_TAIL
-                } else {
-                    0
-                };
-                if self.find_same(&*f, len, masked)?.is_some() {
+                if self.find_same(&*f, len, Mask::Table)?.is_some() {
                     dups.push(from);
                     continue;
                 }
@@ -1357,7 +1538,7 @@ impl<'a> LostDir<'a> {
         self.ready()?;
         let f = self.fs.open(src)?;
         let len = f.len();
-        if let Some(same) = self.find_same(&*f, len, 0)? {
+        if let Some(same) = self.find_same(&*f, len, Mask::None)? {
             self.fs.sync_file(&self.path.join(&same))?;
             self.fs.sync_dir(&self.path)?;
             return Ok(same);
@@ -1552,26 +1733,6 @@ fn missing_is_corruption(e: Error, what: &Path) -> Error {
     }
 }
 
-/// The manifest's record of a table the builder just finished: `nonce` is
-/// the table's own `Fs::nonce` draw, taken when the table was created, and
-/// its origin is the store `id` names (slice 039). Its `size` is the file's
-/// length rounded up to whole 4 KiB pages, the size recovery reads from tag
-/// 7, so it does not change across a reopen.
-fn manifest_meta(m: table::TableMeta, nonce: u64, id: &manifest::Identity) -> TableMeta {
-    TableMeta {
-        number: m.number,
-        size: manifest::page_rounded(m.size),
-        smallest: m.smallest,
-        largest: m.largest,
-        min_seq: m.min_seq,
-        max_seq: m.max_seq,
-        entries: m.entries,
-        nonce,
-        store_uuid: id.store_uuid,
-        origin_shard: id.origin_shard,
-    }
-}
-
 /// Checks the shape of a recovered version: key ranges are ordered within
 /// each table, and L1+ tables are sorted and do not overlap.
 fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
@@ -1605,46 +1766,55 @@ fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
 struct TableOut<'a> {
     fs: &'a Arc<dyn Fs>,
     dir: &'a Path,
-    table_opts: TableOptions,
+    /// The table v2 writer numbers (slice 040).
+    table_opts: Table2Options,
     /// The table cache: its ledger is charged, and the table registered.
     tables: &'a Arc<TableCache>,
     /// The store's identity, each table's origin (slice 039).
     identity: manifest::Identity,
 }
 
-/// Writes `imm` as table `n` in L0 order, keeping per user key every
-/// version above `oldest` and the newest at or below it (see
-/// `Core::build_l0`), syncs it and the directory, and registers it in the
-/// table cache, loaded (slice 029: an L0 table's metadata stays loaded
-/// until a compaction removes it). The builder's buffers count against the
-/// background share, the loaded table against the metadata share.
+/// Writes `imm` as table `n` (table v2, slice 040) in L0 order, keeping
+/// per user key every version above `oldest` and the newest at or below it
+/// (see `Core::build_l0`), syncs it and the directory, and registers it in
+/// the table cache, loaded (slice 029: an L0 table's metadata stays loaded
+/// until a compaction removes it). The table's identity is its number, the
+/// store's uuid and shard and its own `Fs::nonce` draw (slice 039). What
+/// the builder buffers (the open group, the large region, the filter
+/// hashes, the index entries) counts against the background share while
+/// it runs; the loaded table against the metadata share.
 fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
-    let path = table_path(out.dir, n);
-    // Slice 039: one nonce per table, drawn when it is created.
-    let nonce = out.fs.nonce();
-    // The filter's hashes come from the memtable at the end (slice 028),
-    // not from a list kept while the table is written.
-    let mut b = TableBuilder::new(out.fs, &path, n, out.table_opts)?
-        .charged_in(out.tables)
-        .without_hashes();
+    let mut b = Output::create(
+        out.fs,
+        out.dir,
+        n,
+        &out.identity,
+        out.table_opts,
+        out.tables.ledger(),
+    )?
+    // The filter's hashes come from the memtable at the end (slice 028;
+    // slice 040 review, change 2), not from a list kept while writing.
+    .without_hashes();
     // Internal order: user keys ascending, each key's versions newest
     // first, as the rule needs.
     let mut rule = DropRule::new(oldest, false);
     let mut prev: Option<Vec<u8>> = None;
+    let mut new_key = true;
     for (key, seq, kind, value) in imm.iter() {
         if prev.as_deref() != Some(key.as_slice()) {
             rule.next_key();
+            new_key = true;
         }
         if rule.keep(seq, kind) {
-            b.add(&key, seq, kind, &value)?;
+            b.add(&key, seq, kind, &value, new_key)?;
+            new_key = false;
         }
         prev = Some(key);
     }
-    let meta = manifest_meta(
-        b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?,
-        nonce,
-        &out.identity,
-    );
+    // Every user key of `imm` keeps a version (the rule keeps the newest
+    // at or below `oldest`, and every newer one), so these are the
+    // table's keys; the builder checks their count.
+    let meta = b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?;
     out.fs.sync_dir(out.dir)?;
     out.tables.register(meta, true)
 }
@@ -1818,7 +1988,7 @@ impl From<io::Error> for Failed {
 /// What [`Db::recover`] built, for [`Db::assemble`].
 struct Recovered {
     ledger: Arc<Ledger>,
-    cache: Option<SharedCache>,
+    cache: Option<SharedPages>,
     tables: Arc<TableCache>,
     version: Version,
     mem: Memtable,
@@ -2517,10 +2687,11 @@ impl Db {
         check_version(&state.levels)?;
 
         // 3. Every table of the version, through one table cache sharing
-        //    one block cache. Loading reads no data block, so the block
-        //    cache starts empty.
-        let cache: Option<SharedCache> =
-            (opts.block_cache_bytes > 0).then(|| Arc::new(BlockCache::new(opts.block_cache_bytes)));
+        //    one block cache (slice 040: of 4 KiB pages). Loading reads
+        //    the footer, filter and index pages only, so the block cache
+        //    starts empty.
+        let cache: Option<SharedPages> =
+            (opts.block_cache_bytes > 0).then(|| Arc::new(Pages::new(opts.block_cache_bytes)));
         let tables = TableCache::new(
             Arc::clone(fs),
             dir.clone(),
@@ -2661,10 +2832,7 @@ impl Db {
             out: TableOut {
                 fs: wfs,
                 dir: &dir,
-                table_opts: TableOptions {
-                    block_bytes: opts.block_bytes,
-                    ..TableOptions::default()
-                },
+                table_opts: opts.table_options(),
                 tables: &tables,
                 identity,
             },
@@ -2961,10 +3129,7 @@ impl Db {
             lost_files,
             ..
         } = rec;
-        let table_opts = TableOptions {
-            block_bytes: opts.block_bytes,
-            ..TableOptions::default()
-        };
+        let table_opts = opts.table_options();
         let sv = SuperVersion {
             mem: Arc::new(mem),
             imms: Vec::new(),
@@ -3251,8 +3416,10 @@ impl Db {
     /// segment found damaged, slice 030, `{n:016x}.log`) unless `lost/`
     /// already held a file of that name, in which case it is the name with
     /// `.{k}` added, the smallest free `k >= 1`. An unreferenced table that
-    /// `lost/` already holds (all but its footer's file number and checksum
-    /// equal) is deleted instead and not listed (slice 030, F6). Empty if it
+    /// `lost/` already holds (equal but for what binds a table v2 to one
+    /// object: each page's `object_id` and checksum, the footer's
+    /// `object_id` and nonce) is deleted instead and not listed (slice 030,
+    /// F6; slice 040). Empty if it
     /// moved none.
     #[doc(hidden)]
     pub fn lost_files(&self) -> Vec<String> {
@@ -3326,11 +3493,14 @@ impl Db {
     /// - memtables: every memtable's charge, from its first insert until
     ///   it is dropped (a flushed one a reader still holds included);
     /// - block cache: [`Db::cache_usage`];
-    /// - background: the buffers of the table builders running now;
-    /// - metadata: every open table's [`metadata
-    ///   bytes`](crate::testing::Table::metadata_bytes), until the table is
-    ///   dropped (a removed one a reader still holds included), and the
-    ///   index and filter of the tables being written. The table cache
+    /// - background: the buffers of the table builders running now (slice
+    ///   040: all a table v2 builder buffers: its open group, the large
+    ///   region, the filter hashes and the index entries), and `lost/`'s
+    ///   compare buffers at open;
+    /// - metadata: every open table's metadata (slice 040: what `Table2`
+    ///   keeps resident, its footer keys and a fixed handle overhead),
+    ///   until the table is dropped (a removed one a reader still holds
+    ///   included). The table cache
     ///   keeps it within its share by evicting loaded tables (slice 029);
     ///   `over` is set only while the tables it cannot evict (L0's, and
     ///   those a read or compaction holds) pass the share.
@@ -3372,13 +3542,13 @@ impl Db {
     /// The newest visible value of `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let (sv, seq) = self.pin();
-        get_one(&sv, seq, key)
+        get_one(&sv, seq, key, self.core.cache.as_deref())
     }
 
     /// [`Db::get`] for every key, as one batch.
     pub fn multi_get(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         let (sv, seq) = self.pin();
-        lookup(&sv, seq, keys)
+        lookup(&sv, seq, keys, self.core.cache.as_deref())
     }
 
     /// A snapshot at the current visible seq.
@@ -3424,7 +3594,7 @@ impl Db {
     // snapshot needs (see `Db::snapshot`). The same holds for `scan_at`.
     pub fn get_at(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let sv = self.pin().0;
-        get_one(&sv, snap.seq, key)
+        get_one(&sv, snap.seq, key, self.core.cache.as_deref())
     }
 
     /// Live pairs with `start <= key < end` (no upper bound if `end` is
@@ -3437,7 +3607,7 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let (sv, seq) = self.pin();
-        iter::scan(sources(&sv)?, seq, start, end, limit)
+        scan_sv(&sv, seq, self.core.cache.as_deref(), start, end, limit)
     }
 
     /// [`Db::scan`] at `snap`.
@@ -3449,7 +3619,7 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let sv = self.pin().0;
-        iter::scan(sources(&sv)?, snap.seq, start, end, limit)
+        scan_sv(&sv, snap.seq, self.core.cache.as_deref(), start, end, limit)
     }
 }
 
@@ -4377,6 +4547,7 @@ impl Core {
             fs: &self.fs,
             dir: &self.dir,
             table_opts: self.table_opts,
+            identity: self.identity,
             table_bytes: self.opts.table_bytes,
             oldest: self.compaction_oldest(),
             bottom,
@@ -4389,13 +4560,10 @@ impl Core {
             self.fs.sync_dir(&self.dir)?;
         }
         // Each output is registered in the table cache, loaded: verified
-        // as `Table::open` verified it before slice 029.
+        // as `Table2::open` verifies it (footer, filter and index pages).
         let mut handles = Vec::with_capacity(outputs.len());
-        for (m, nonce) in outputs {
-            handles.push(
-                self.tables
-                    .register(manifest_meta(m, nonce, &self.identity), false)?,
-            );
+        for m in outputs {
+            handles.push(self.tables.register(m, false)?);
         }
 
         // One edit removes the inputs and adds the outputs.
@@ -4532,32 +4700,75 @@ impl Core {
     }
 }
 
-/// Every source of `sv`, newest first: the memtable, the sealed memtables,
-/// each L0 table, then one source per deeper level. A level's tables are
-/// loaded as its source reaches them (slice 029).
-fn sources(sv: &SuperVersion) -> Result<Vec<Source>> {
-    let levels = &sv.version.levels;
-    let n = 1
-        + sv.imms.len()
-        + levels.first().map_or(0, Vec::len)
-        + levels.iter().skip(1).filter(|l| !l.is_empty()).count();
-    // One allocation for the list, however many sources (slice 019).
-    let mut out: Vec<Source> = Vec::with_capacity(n);
-    out.extend(std::iter::once(&sv.mem).chain(&sv.imms).map(Source::mem));
-    let mut levels = levels.iter();
-    // User scans fill the block cache (slice 012 ruling, as RocksDB's
-    // `ReadOptions::fill_cache` defaults to true for iterators).
+/// A user scan of `sv` at `snapshot` (slice 040): every source of `sv`,
+/// newest first (the memtable, the sealed memtables, each L0 table, then
+/// one source per deeper level, whose tables are loaded as the source
+/// reaches them, slice 029), merged. The tables read through the block
+/// cache `pages` and fill it (slice 012 ruling, as RocksDB's
+/// `ReadOptions::fill_cache` defaults to true for iterators): a hit
+/// verifies nothing, a miss reads ahead, verifies and inserts. With no
+/// cache they read their files directly.
+fn scan_sv(
+    sv: &SuperVersion,
+    snapshot: Seq,
+    pages: Option<&Pages>,
+    start: &[u8],
+    end: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut set = ReadSet::new(pages);
+    let mut levels = sv.version.levels.iter();
     if let Some(l0) = levels.next() {
         for t in l0 {
-            out.push(Source::Table(t.table()?.iter_with(true)));
+            set.table(t)?;
         }
     }
-    out.extend(
-        levels
-            .filter(|l| !l.is_empty())
-            .map(|l| Source::level(l.clone(), true)),
-    );
-    Ok(out)
+    for l in levels.filter(|l| !l.is_empty()) {
+        set.level(l);
+    }
+    let sources = set.sources(std::iter::once(&sv.mem).chain(&sv.imms));
+    iter::scan(sources, snapshot, start, end, limit)
+}
+
+/// The most a point read's scratch keeps between reads (slice 040).
+const SCRATCH_KEEP: usize = 128 << 10;
+
+thread_local! {
+    /// A point read's value scratch (slice 040): `Table2::get_value`
+    /// writes the value here, and the read returns a copy of exactly its
+    /// length, so a cached hit allocates one buffer, the returned value,
+    /// whatever the value's span. Kept per thread, up to [`SCRATCH_KEEP`]
+    /// bytes, and not charged to the budget (a per-thread constant, like
+    /// a stack).
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with the thread's point-read scratch, or a fresh buffer if the
+/// scratch is in use.
+#[inline]
+fn with_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    SCRATCH.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => {
+            let r = f(&mut s);
+            if s.capacity() > SCRATCH_KEEP {
+                *s = Vec::new();
+            }
+            r
+        }
+        Err(_) => f(&mut Vec::new()),
+    })
+}
+
+/// The value a found table version reads as, taken from the scratch `buf`
+/// it was read into: `None` for a tombstone; a large value, read into a
+/// buffer of its own, is moved out; any other is copied out at its length.
+#[inline]
+fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    match kind {
+        ValueKind::Tombstone => None,
+        ValueKind::Large => Some(std::mem::take(buf)),
+        ValueKind::Inline | ValueKind::Run => Some(buf.as_slice().to_vec()),
+    }
 }
 
 /// The newest visible value of `key` at `snapshot`: the single-key path of
@@ -4565,34 +4776,43 @@ fn sources(sv: &SuperVersion) -> Result<Vec<Source>> {
 /// sealed memtables, L0 newest first, then the one table per deeper level
 /// whose bounds hold `key` (a binary search over the level's table
 /// bounds), and stops at the first version found. Each table is probed in
-/// the G3 steps (`Table::get_hashed`): filter, fence search, block through
-/// the cache, block search. It holds only stack state, so a cached read
-/// allocates nothing but the returned value; a read that misses the cache
-/// adds the block buffer and its `Arc`.
-fn get_one(sv: &SuperVersion, snapshot: Seq, key: &[u8]) -> Result<Option<Vec<u8>>> {
+/// the G3 steps (slice 040, `LoadedTable::get`): filter, fence, then
+/// `get_value` through the block cache `pages`. A cached read allocates
+/// nothing but the returned value; a read that misses the cache adds the
+/// page buffer and its `Arc`; a large value is read from the file, never
+/// cached.
+fn get_one(
+    sv: &SuperVersion,
+    snapshot: Seq,
+    key: &[u8],
+    pages: Option<&Pages>,
+) -> Result<Option<Vec<u8>>> {
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
         if let Some((_, kind, value)) = mem.get(key, snapshot) {
             return Ok(visible(kind, value));
         }
     }
     let hash = key_hash(key);
-    let mut levels = sv.version.levels.iter();
-    if let Some(l0) = levels.next() {
-        for t in l0.iter().filter(|t| in_range(t, key)) {
-            if let Some((_, kind, value)) = t.get_hashed(key, hash, snapshot)? {
-                return Ok(visible(kind, value));
+    let mut cache = CacheRef::new(pages);
+    with_scratch(|buf| {
+        let mut levels = sv.version.levels.iter();
+        if let Some(l0) = levels.next() {
+            for t in l0.iter().filter(|t| in_range(t, key)) {
+                if let Some(kind) = t.get(key, hash, snapshot, &mut cache, buf)? {
+                    return Ok(found(kind, buf));
+                }
             }
         }
-    }
-    for level in levels {
-        let Some(t) = level_table(level, key) else {
-            continue;
-        };
-        if let Some((_, kind, value)) = t.get_hashed(key, hash, snapshot)? {
-            return Ok(visible(kind, value));
+        for level in levels {
+            let Some(t) = level_table(level, key) else {
+                continue;
+            };
+            if let Some(kind) = t.get(key, hash, snapshot, &mut cache, buf)? {
+                return Ok(found(kind, buf));
+            }
         }
-    }
-    Ok(None)
+        Ok(None)
+    })
 }
 
 /// The value a found version reads as: `None` for a tombstone.
@@ -4614,10 +4834,20 @@ fn level_table<'a>(level: &'a [Arc<TableHandle>], key: &[u8]) -> Option<&'a Arc<
 /// unresolved. A tombstone resolves its key to `None`.
 ///
 /// Scratch is O(1) allocations per call (slice 020, requirement 3): besides
-/// the result, five buffers sized by `keys.len()` (`pending`, `hashes`,
-/// `resolved`, `by_table`, `probes`), allocated once and reused with
-/// `clear()` for every table and level, so none grows.
-fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+/// the result, four buffers sized by `keys.len()` (`pending`, `hashes`,
+/// `resolved`, `by_table`), allocated once and reused with `clear()` for
+/// every table and level, so none grows, and the thread's value scratch.
+/// Slice 040: each table resolves its candidate keys in key order through
+/// `LoadedTable::get` (filter, fence, `get_value`) and a [`BatchCache`],
+/// which holds the call's last pages: the keys of one page read it once
+/// (guardrail G3), with the cache on or off. Candidates go through
+/// `by_table`, sorted by table then key, for L0 as for deeper levels.
+fn lookup(
+    sv: &SuperVersion,
+    snapshot: Seq,
+    keys: &[&[u8]],
+    pages: Option<&Pages>,
+) -> Result<Vec<Option<Vec<u8>>>> {
     let n = keys.len();
     let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
     let mut pending: Vec<usize> = (0..n).collect();
@@ -4640,48 +4870,62 @@ fn lookup(sv: &SuperVersion, snapshot: Seq, keys: &[&[u8]]) -> Result<Vec<Option
 
     let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
     let mut resolved = vec![false; n];
-    let mut probes: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
     let mut by_table: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
-    let mut batch = Batch {
-        keys,
-        hashes: &hashes,
-        snapshot,
-        out: &mut out,
-        resolved: &mut resolved,
-        probes: &mut probes,
-    };
+    with_scratch(|buf| -> Result<()> {
+        let mut batch = Batch {
+            keys,
+            hashes: &hashes,
+            snapshot,
+            cache: BatchCache::new(pages),
+            out: &mut out,
+            resolved: &mut resolved,
+            buf,
+        };
+        // Table, then key: each table's keys in key order.
+        let by_key = |a: &(usize, usize), b: &(usize, usize)| {
+            a.0.cmp(&b.0).then_with(|| keys[a.1].cmp(keys[b.1]))
+        };
 
-    let mut levels = sv.version.levels.iter();
-    if let Some(l0) = levels.next() {
-        for t in l0 {
-            if pending.is_empty() {
-                return Ok(out);
+        let mut levels = sv.version.levels.iter();
+        if let Some(l0) = levels.next() {
+            for t in l0 {
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                by_table.clear();
+                by_table.extend(
+                    pending
+                        .iter()
+                        .filter(|&&i| in_range(t, keys[i]))
+                        .map(|&i| (0, i)),
+                );
+                by_table.sort_unstable_by(by_key);
+                batch.probe_table(t, by_table.iter().map(|&(_, i)| i))?;
+                pending.retain(|&i| !batch.resolved[i]);
             }
-            let cand = pending.iter().copied().filter(|&i| in_range(t, keys[i]));
-            batch.probe_table(t, cand)?;
+        }
+        for level in levels {
+            if pending.is_empty() {
+                break;
+            }
+            // Fence search over table bounds: each key's only candidate table.
+            by_table.clear();
+            by_table.extend(pending.iter().filter_map(|&i| {
+                let ti = level.partition_point(|t| t.meta.largest.as_slice() < keys[i]);
+                level
+                    .get(ti)
+                    .filter(|t| t.meta.smallest.as_slice() <= keys[i])
+                    .map(|_| (ti, i))
+            }));
+            by_table.sort_unstable_by(by_key);
+            for group in by_table.chunk_by(|a, b| a.0 == b.0) {
+                let t = &level[group[0].0];
+                batch.probe_table(t, group.iter().map(|&(_, i)| i))?;
+            }
             pending.retain(|&i| !batch.resolved[i]);
         }
-    }
-    for level in levels {
-        if pending.is_empty() {
-            break;
-        }
-        // Fence search over table bounds: each key's only candidate table.
-        by_table.clear();
-        by_table.extend(pending.iter().filter_map(|&i| {
-            let ti = level.partition_point(|t| t.meta.largest.as_slice() < keys[i]);
-            level
-                .get(ti)
-                .filter(|t| t.meta.smallest.as_slice() <= keys[i])
-                .map(|_| (ti, i))
-        }));
-        by_table.sort_unstable();
-        for group in by_table.chunk_by(|a, b| a.0 == b.0) {
-            let t = &level[group[0].0];
-            batch.probe_table(t, group.iter().map(|&(_, i)| i))?;
-        }
-        pending.retain(|&i| !batch.resolved[i]);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -4690,25 +4934,23 @@ fn in_range(t: &TableHandle, key: &[u8]) -> bool {
 }
 
 /// The state of one `multi_get` batch that `probe_table` works on: the
-/// keys and their hashes, the results, and the reused `probes` buffer of
-/// `(block position, key)` pairs.
+/// keys and their hashes, the results, the block cache view, and the
+/// value scratch.
 struct Batch<'a> {
     keys: &'a [&'a [u8]],
     hashes: &'a [u64],
     snapshot: Seq,
+    cache: BatchCache<'a>,
     out: &'a mut [Option<Vec<u8>>],
     resolved: &'a mut [bool],
-    probes: &'a mut Vec<(usize, usize)>,
+    buf: &'a mut Vec<u8>,
 }
 
 impl Batch<'_> {
-    /// Looks up the keys `cand` (indexes into `keys`) in one table, in the
-    /// three steps of guardrail G3: probe the filter with each key's hash
-    /// and resolve the key to a block position (no I/O); get each block
-    /// once, by position (the cache is keyed by it, so a hit reads no
-    /// handle; slice 024); search it for every key that resolved to it. A
-    /// key found (a value or a tombstone) is marked in `resolved`, and its
-    /// value written to `out`.
+    /// Looks up the keys `cand` (indexes into `keys`) in one table, loaded
+    /// once for all of them: per key the filter, the fence, then
+    /// `get_value` through the cache (slice 040). A key found (a value or a
+    /// tombstone) is marked in `resolved`, and its value written to `out`.
     fn probe_table(
         &mut self,
         t: &Arc<TableHandle>,
@@ -4718,28 +4960,21 @@ impl Batch<'_> {
     }
 
     /// [`Batch::probe_table`] on the loaded table.
-    fn probe_loaded(&mut self, table: &Table, cand: impl Iterator<Item = usize>) -> Result<()> {
-        let (keys, hashes, snapshot) = (self.keys, self.hashes, self.snapshot);
-        let blocks = table.block_count();
-        self.probes.clear();
-        self.probes.extend(
-            cand.filter(|&i| table.may_contain(hashes[i]))
-                .map(|i| (table.resolve_get_position(keys[i], snapshot), i))
-                .filter(|&(b, _)| b < blocks),
-        );
-        // Unstable sort: `(position, i)` is unique, and the stable sort
-        // would allocate a merge buffer for more than 20 keys.
-        self.probes.sort_unstable();
-        for group in self.probes.chunk_by(|a, b| a.0 == b.0) {
-            // Through the block cache; a point read fills it.
-            let block = table.block_at(group[0].0, true)?;
-            for &(_, i) in group {
-                if let Some((_, kind, value)) =
-                    table.search_block(&block, keys[i], hashes[i], snapshot)?
-                {
-                    self.out[i] = visible(kind, value);
-                    self.resolved[i] = true;
-                }
+    fn probe_loaded(
+        &mut self,
+        table: &LoadedTable,
+        cand: impl Iterator<Item = usize>,
+    ) -> Result<()> {
+        for i in cand {
+            if let Some(kind) = table.get(
+                self.keys[i],
+                self.hashes[i],
+                self.snapshot,
+                &mut self.cache,
+                self.buf,
+            )? {
+                self.out[i] = found(kind, self.buf);
+                self.resolved[i] = true;
             }
         }
         Ok(())
@@ -5136,20 +5371,21 @@ mod tests {
 
     /// The payload length of table `number`'s index block, from its footer
     /// (`table.rs`: `index_len` at 0x28 of the last 64 bytes).
-    fn index_len(fs: &SimFs, number: u64) -> u64 {
-        let bytes = fs.read_all(&table_path(Path::new(DIR), number)).unwrap();
-        let footer = &bytes[bytes.len() - 64..];
-        u64::from_le_bytes(footer[0x28..0x30].try_into().unwrap())
-    }
-
-    /// The bound `MAX_BATCH_BYTES` relies on, measured: with
-    /// `block_bytes = 0` (one entry per block, the most index per entry),
-    /// one batch flushed alone gives at most `INDEX_BYTES_PER_BATCH_BYTE`
-    /// index bytes per encoded batch byte, and no more index bytes than
-    /// the memtable's `approximate_bytes`. The empty-key delete shape is
-    /// the worst case and above 6×, so the claimed factor is tight.
+    /// The bound `MAX_BATCH_BYTES` relies on, measured: one batch flushed
+    /// alone gives at most `INDEX_BYTES_PER_BATCH_BYTE` index bytes per
+    /// encoded batch byte, and no more index bytes than the memtable's
+    /// `approximate_bytes`.
+    ///
+    /// Slice 040: the table is v2, and what it keeps resident (filter and
+    /// index pages, index level 0, the fence: `Table2::resident_bytes`)
+    /// stands for v1's index. Its index has one entry per group, not per
+    /// entry, so the v1 worst case (one entry per block, above 6x) no
+    /// longer exists and the factor is loose: the tightness check is gone.
+    /// A batch of 4096 ops amortizes the page rounding of the resident
+    /// pages (a batch of a few hundred bytes still takes whole pages).
     #[test]
     fn index_bytes_per_batch_byte_is_at_most_the_claimed_factor() {
+        const OPS: usize = 4096;
         type Shape = (&'static str, fn(&mut WriteBatch, usize));
         let shapes: [Shape; 7] = [
             ("delete of the empty key", |b, _| {
@@ -5188,11 +5424,11 @@ mod tests {
             };
             let db = open(&fs, opts).unwrap();
             // Since slice 022 a flush drops versions shadowed for every
-            // reader; a snapshot taken before the batch keeps all 200, the
+            // reader; a snapshot taken before the batch keeps all `OPS`, the
             // worst case the bound must cover.
             let snap = db.snapshot();
             let mut batch = WriteBatch::new();
-            for i in 0..200 {
+            for i in 0..OPS {
                 add(&mut batch, i);
             }
             db.write(&batch, false).unwrap();
@@ -5202,8 +5438,8 @@ mod tests {
             let sv = db.pin().0;
             assert_eq!(sv.version.levels[0].len(), 1, "{name}");
             let t = &sv.version.levels[0][0];
-            assert_eq!(t.meta.entries, 200, "{name}");
-            let index = index_len(&fs, t.meta.number);
+            assert_eq!(t.meta.entries, OPS as u64, "{name}");
+            let index = t.table().unwrap().table().resident_bytes();
             let batch_bytes = batch.encoded_len() as u64;
             assert!(
                 index <= INDEX_BYTES_PER_BATCH_BYTE * batch_bytes,
@@ -5216,10 +5452,153 @@ mod tests {
             );
             worst = worst.max(index as f64 / batch_bytes as f64);
         }
+        eprintln!("worst measured ratio {worst}");
+    }
+
+    /// Slice 040, ruling 2: two builds of the same entries under another
+    /// file number and nonce differ only in the bytes `Mask::Table` leaves
+    /// out (each page's object id and checksum, the footer's object id and
+    /// nonce), so `lost/` finds them equal; a changed entry, or the
+    /// unmasked compare, does not. Tables of several pages, one value large.
+    #[test]
+    fn lost_compare_masks_exactly_the_v2_identity_bytes() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = Path::new("/m");
+        fs.create_dir_all(dir).unwrap();
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let id = manifest::Identity {
+            store_uuid: [7; 16],
+            origin_shard: 1,
+            writer_epoch: 0,
+        };
+        let write = |n: u64, odd: &[u8]| {
+            let mut b =
+                Output::create(&fs, dir, n, &id, Table2Options::default(), &ledger).unwrap();
+            for i in 0..3000u32 {
+                let k = format!("key{i:06}").into_bytes();
+                let v: Vec<u8> = if i == 1500 {
+                    odd.to_vec()
+                } else {
+                    format!("value{i}").into_bytes()
+                };
+                b.add(&k, u64::from(i) + 1, Kind::Value, &v, true).unwrap();
+            }
+            b.finish().unwrap()
+        };
+        let big = vec![0xAB; 70_000];
+        let (a, b) = (write(10, &big), write(11, &big));
+        let mut other = big.clone();
+        other[100] ^= 1;
+        let c = write(12, &other);
+        assert_ne!(a.nonce, b.nonce, "fixture: one nonce per table");
+        assert_eq!((b.size, c.size), (a.size, a.size), "fixture: same layout");
+        assert!(a.size >= 4 * TABLE_PAGE, "fixture: {} bytes", a.size);
+        let open = |n| fs.open(&table_path(dir, n)).unwrap();
+        let (fa, fb, fc) = (open(10), open(11), open(12));
+        assert!(same_bytes(&*fa, &*fb, a.size, Mask::Table, &ledger).unwrap());
+        assert!(!same_bytes(&*fa, &*fb, a.size, Mask::None, &ledger).unwrap());
+        assert!(!same_bytes(&*fa, &*fc, a.size, Mask::Table, &ledger).unwrap());
+        // The masked bytes are exactly the identity: a byte flipped just
+        // outside them in every page (here the page's byte before the
+        // object id) is a difference.
+        let mut bytes = fs.read_all(&table_path(dir, 11)).unwrap();
+        bytes[PAGE_OBJECT_ID.start - 1] ^= 1;
+        let mut w = fs.create(&table_path(dir, 13)).unwrap();
+        w.append(&bytes).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let fd = open(13);
+        assert!(!same_bytes(&*fa, &*fd, a.size, Mask::Table, &ledger).unwrap());
+        assert_eq!(ledger.live().1, 0, "the compare buffers are released");
+    }
+
+    /// Slice 040 review (L2): run pages and large segment pages carry no
+    /// trailer; their bytes at `0xFE8..0x1000` are value bytes. A byte
+    /// flipped there is a difference (masking it could delete distinct
+    /// unreferenced data), while the same table under another identity
+    /// still compares the same.
+    #[test]
+    fn lost_compare_does_not_mask_value_pages_trailer_bytes() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = Path::new("/m");
+        fs.create_dir_all(dir).unwrap();
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let id = manifest::Identity {
+            store_uuid: [7; 16],
+            origin_shard: 1,
+            writer_epoch: 0,
+        };
+        // Pseudo-random value bytes, so no page is all one byte.
+        let bytes = |seed: u32, n: usize| -> Vec<u8> {
+            let mut x = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        };
+        let write = |n: u64| {
+            let mut b =
+                Output::create(&fs, dir, n, &id, Table2Options::default(), &ledger).unwrap();
+            for i in 0..200u32 {
+                let k = format!("key{i:06}").into_bytes();
+                // Run values, and one large value.
+                let len = if i == 100 { 70_000 } else { 5_000 };
+                b.add(&k, u64::from(i) + 1, Kind::Value, &bytes(i, len), true)
+                    .unwrap();
+            }
+            b.finish().unwrap()
+        };
+        let (a, b) = (write(10), write(11));
+        assert_eq!(a.size, b.size, "fixture: same layout");
+        let raw = fs.read_all(&table_path(dir, 11)).unwrap();
+        let page = TABLE_PAGE as usize;
+        let footer = &raw[raw.len() - page..];
+        let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let le16 = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap());
+        // A run page: the page after the first key page with a run
+        // (`run_pages` at 0x16 of a key page).
+        let (group_pages, large_first, large_pages) =
+            (le32(footer, 0x38), le32(footer, 0x3C), le32(footer, 0x40));
+        let mut kp = 0usize;
+        let run_page = loop {
+            assert!((kp as u32) < group_pages, "fixture: a key page with a run");
+            let run = usize::from(le16(&raw[kp * page..], 0x16));
+            if run > 0 {
+                break kp + 1;
+            }
+            kp += 1;
+        };
+        // A large segment page: the large region's last (its directory
+        // pages come first).
+        assert!(large_pages >= 2, "fixture: a large value");
+        let segment_page = (large_first + large_pages - 1) as usize;
+        let open = |n| fs.open(&table_path(dir, n)).unwrap();
+        let fa = open(10);
         assert!(
-            worst > 6.0,
-            "worst measured ratio {worst}: the factor is loose"
+            same_bytes(&*fa, &*open(11), a.size, Mask::Table, &ledger).unwrap(),
+            "the same table under another identity"
         );
+        let mut wrong = Vec::new();
+        for (what, p) in [("run page", run_page), ("large segment page", segment_page)] {
+            for off in 0xFE8..0x1000 {
+                let mut flipped = raw.clone();
+                flipped[p * page + off] ^= 0x5A;
+                let n = 13 + (p * page + off) as u64;
+                let mut w = fs.create(&table_path(dir, n)).unwrap();
+                w.append(&flipped).unwrap();
+                w.sync().unwrap();
+                drop(w);
+                if same_bytes(&*fa, &*open(n), a.size, Mask::Table, &ledger).unwrap() {
+                    wrong.push(format!("{what} {p}, byte {off:#x}: compared the same"));
+                }
+                fs.remove(&table_path(dir, n)).unwrap();
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The entries of every table, in order, as (key, seq, kind).
@@ -5230,10 +5609,11 @@ mod tests {
             .iter()
             .flatten()
             .map(|t| {
-                let mut it = t.table().unwrap().iter();
+                let t = t.table().unwrap();
+                let mut it = t.table().iter();
                 let mut out = Vec::new();
                 while let Some(e) = it.next().unwrap() {
-                    out.push((e.key, e.seq, e.kind));
+                    out.push((e.key.to_vec(), e.seq, table_cache::kind_of(e.kind)));
                 }
                 out
             })
@@ -5303,6 +5683,8 @@ mod tests {
     /// list kept while writing. The table's bytes must be exactly those of
     /// a builder that keeps the list: same entries, same filter. Several
     /// versions per key, tombstones, and a drop rule that drops some.
+    /// Slice 040: the builder is `Table2Builder`, under the identity the
+    /// flush gave its table, and the manifest record is the footer's.
     #[test]
     fn a_flush_writes_the_bytes_of_a_builder_that_keeps_its_hashes() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
@@ -5323,10 +5705,7 @@ mod tests {
                 }
             }
         }
-        let opts = TableOptions {
-            block_bytes: 512,
-            ..TableOptions::default()
-        };
+        let opts = Options::default().table_options();
         let tables = TableCache::new(
             Arc::clone(&fs),
             PathBuf::from("/a"),
@@ -5351,7 +5730,9 @@ mod tests {
             };
             let n = 7 + oldest;
             let handle = write_l0(&out, &mem, n, oldest).unwrap();
-            let mut builder = TableBuilder::new(&fs, &table_path(b, n), n, opts).unwrap();
+            let id = table_cache::identity(&handle.meta);
+            let sink = crate::table2::FileSink::create(&fs, &table_path(b, n)).unwrap();
+            let mut builder = crate::table2::Table2Builder::new(sink, opts, id).unwrap();
             let mut rule = DropRule::new(oldest, false);
             let mut prev: Option<Vec<u8>> = None;
             for (key, seq, kind, value) in mem.iter() {
@@ -5363,11 +5744,23 @@ mod tests {
                 }
                 prev = Some(key);
             }
-            let meta = builder.finish().unwrap();
+            let (_, meta) = builder.finish().unwrap();
             // Slice 039: the table's origin is the store's; its nonce is
             // its own `Fs::nonce` draw (checked in `tests/g3b_roll.rs`).
+            let f = meta.footer;
             assert_eq!(
-                manifest_meta(meta, handle.meta.nonce, &out.identity),
+                TableMeta {
+                    number: n,
+                    size: u64::from(meta.pages) * 4096,
+                    smallest: f.smallest,
+                    largest: f.largest,
+                    min_seq: f.min_seq,
+                    max_seq: f.max_seq,
+                    entries: f.entries,
+                    nonce: handle.meta.nonce,
+                    store_uuid: out.identity.store_uuid,
+                    origin_shard: out.identity.origin_shard,
+                },
                 handle.meta,
                 "oldest {oldest}"
             );
@@ -5454,7 +5847,7 @@ mod tests {
             out: TableOut {
                 fs: &fs,
                 dir,
-                table_opts: TableOptions::default(),
+                table_opts: Table2Options::default(),
                 tables: &tables,
                 identity: manifest::Identity::default(),
             },

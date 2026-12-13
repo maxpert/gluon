@@ -45,6 +45,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use gluon_storage::cache::ENTRY_OVERHEAD;
 use gluon_storage::fs::{BlockBuf, Fs, ReadableFile, SimRng, WritableFile};
+use gluon_storage::key::MAX_SEQ;
+use gluon_storage::manifest::recover;
+use gluon_storage::table2::{ObjectIdentity, PageCache, Table2};
 use gluon_storage::{Db, Options, WriteBatch};
 use gluon_sys::AlignedBuf;
 
@@ -169,8 +172,23 @@ struct SizedReader {
 }
 
 impl ReadableFile for SizedReader {
+    /// Slice 040: table v2 reads its key and run pages on a point read with
+    /// `read_exact_at` into the engine's own buffer, so these are counted,
+    /// refused and corrupted like `read_block` (there is no buffer to
+    /// oversize).
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.inner.read_exact_at(offset, buf)
+        let ctl = &self.ctl;
+        ctl.reads.fetch_add(1, Ordering::SeqCst);
+        ctl.last_len.store(buf.len() as u64, Ordering::SeqCst);
+        if ctl.fail.load(Ordering::SeqCst) {
+            return Err(io::Error::other("cache_sized: read refused"));
+        }
+        self.inner.read_exact_at(offset, buf)?;
+        if !buf.is_empty() && ctl.corrupt.load(Ordering::SeqCst) {
+            let mid = buf.len() / 2;
+            buf[mid] ^= 0x01;
+        }
+        Ok(())
     }
 
     fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
@@ -253,17 +271,41 @@ impl Fs for SizedFs {
 }
 
 // ---------------------------------------------------------------------------
-// Table index, parsed independently of the engine
+// Table layout, read independently of the engine
+//
+// Slice 040 re-baseline: the engine writes table v2, whose cache unit is a
+// 4 KiB page. A [`Block`] of an engine table is one group (key page): its
+// last key, and the pages a `get` of that key pages in (the key page, and
+// the run pages holding the value if it is a run value; a large value
+// bypasses the cache), found by `Table2::get_value` on the table opened
+// on its own under its manifest identity, through a fresh `PageCache`.
+// [`v1_blocks`] still parses a v1 table that a test builds with the v1
+// table API (not through the engine).
 
-/// One data block as the table's index names it.
+/// One data block (v1), or one group and the pages a `get` of its last
+/// key caches (table v2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// The block's last user key (keys are unique in these tests, so a
     /// `get` of it resolves to this block).
     pub last_key: Vec<u8>,
+    /// The block's (v1) or key page's (v2) offset in the file.
     pub offset: u64,
-    /// Payload length; the trailer follows.
+    /// v1: the payload length; the trailer follows. v2: the bytes of the
+    /// pages a `get` of `last_key` caches, a multiple of [`PAGE`].
     pub len: u64,
+}
+
+impl Block {
+    /// The 4 KiB pages a `get` of the last key caches (table v2).
+    pub fn pages(&self) -> u64 {
+        self.len / PAGE as u64
+    }
+}
+
+/// The pages a `get` of each block's last key caches, summed (table v2).
+pub fn pages(blocks: &[Block]) -> u64 {
+    blocks.iter().map(Block::pages).sum()
 }
 
 fn varint(b: &[u8], at: &mut usize) -> u64 {
@@ -289,10 +331,10 @@ fn le(b: &[u8], at: &mut usize, n: usize) -> u64 {
     v
 }
 
-/// The data blocks of the table at `path`, from its footer and index
+/// The data blocks of the v1 table at `path`, from its footer and index
 /// (m0-plan §P3): footer `0x20 index_off`, `0x28 index_len`; index entries
 /// `{ varint key_len, key, u64 seq, u64 offset, u32 len }`.
-pub fn blocks(fs: &dyn Fs, path: &Path) -> Vec<Block> {
+pub fn v1_blocks(fs: &dyn Fs, path: &Path) -> Vec<Block> {
     let f = fs.read_all(path).unwrap();
     let footer = &f[f.len() - 64..];
     assert_eq!(&footer[..8], b"GLUONTBL");
@@ -331,11 +373,74 @@ pub fn tables(fs: &dyn Fs, dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The blocks of the one table in `dir`.
-pub fn only_table_blocks(fs: &dyn Fs, dir: &Path) -> Vec<Block> {
-    let t = tables(fs, dir);
-    assert_eq!(t.len(), 1, "expected one table: {t:?}");
-    blocks(fs, &t[0])
+/// The live tables of the store at `dir`, opened as table v2 under the
+/// identities the manifest records; panics if one is not a table v2.
+pub fn live_v2(fs: &Arc<dyn Fs>, dir: &Path) -> Vec<Table2> {
+    let v = recover(fs, dir).unwrap_or_else(|e| panic!("recover the manifest: {e}"));
+    v.levels
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let path = dir.join(format!("{:016x}.gtb", m.number));
+            let len = fs.open(&path).map(|f| f.len()).unwrap_or(0);
+            assert!(
+                len == m.size && len.is_multiple_of(PAGE as u64),
+                "table {} ({len} B, manifest {} B) is not table v2: not whole 4 KiB pages",
+                m.number,
+                m.size
+            );
+            let id = ObjectIdentity {
+                store_uuid: m.store_uuid,
+                origin_shard: m.origin_shard,
+                object_id: m.number,
+                nonce: m.nonce,
+            };
+            Table2::open(fs, &path, (len / PAGE as u64) as u32, id)
+                .unwrap_or_else(|e| panic!("table {} is not table v2: {e}", m.number))
+        })
+        .collect()
+}
+
+/// The groups of table v2 `t` as [`Block`]s (see the section notes).
+pub fn v2_blocks(t: &Table2) -> Vec<Block> {
+    let mut out = Vec::new();
+    for ord in 0..t.footer().key_pages {
+        let (key, _) = t.group_last(ord).unwrap();
+        let key = key.to_vec();
+        let mut pc = PageCache::new();
+        let mut v = Vec::new();
+        t.get_value(&key, MAX_SEQ, &mut pc, &mut v)
+            .unwrap_or_else(|e| panic!("Table2::get_value: {e}"))
+            .unwrap_or_else(|| panic!("group {ord}: its last key is missing"));
+        out.push(Block {
+            last_key: key,
+            offset: u64::from(t.group(ord).unwrap().page) * PAGE as u64,
+            len: pc.len() as u64 * PAGE as u64,
+        });
+    }
+    out
+}
+
+/// Every page of `t`'s groups (key pages and run pages): what a full scan
+/// through the cache may cache.
+pub fn group_pages(t: &Table2) -> u64 {
+    (0..t.footer().key_pages)
+        .map(|o| 1 + u64::from(t.group(o).unwrap().run))
+        .sum()
+}
+
+/// The blocks of the one table of the store at `dir` (table v2).
+pub fn only_table_blocks(fs: &Arc<dyn Fs>, dir: &Path) -> Vec<Block> {
+    let t = live_v2(fs, dir);
+    assert_eq!(t.len(), 1, "expected one table, found {}", t.len());
+    v2_blocks(&t[0])
+}
+
+/// [`group_pages`] of the one table of the store at `dir`.
+pub fn only_table_group_pages(fs: &Arc<dyn Fs>, dir: &Path) -> u64 {
+    let t = live_v2(fs, dir);
+    assert_eq!(t.len(), 1, "expected one table, found {}", t.len());
+    group_pages(&t[0])
 }
 
 // ---------------------------------------------------------------------------
@@ -350,12 +455,19 @@ pub fn slack(len: u64) -> u64 {
     TRAILER + (len.max(1).next_power_of_two() / 8).max(16)
 }
 
-/// `(low, high)` of a right-sized charge for `blocks`: the sum of
-/// `payload_len + ENTRY_OVERHEAD`, and that plus each block's [`slack`].
+/// `(low, high)` of a right-sized charge for `n` cached 4 KiB pages (slice
+/// 040 re-baseline: the cache unit is a page; v1 summed each block's
+/// `payload_len + ENTRY_OVERHEAD`): `n × (4096 + ENTRY_OVERHEAD)`, and
+/// that plus each page's [`slack`].
+pub fn right_sized_pages(n: u64) -> (u64, u64) {
+    let lo = n * (PAGE as u64 + ENTRY_OVERHEAD);
+    (lo, lo + n * slack(PAGE as u64))
+}
+
+/// [`right_sized_pages`] of the pages a `get` of each block's last key
+/// caches.
 pub fn right_sized(blocks: &[Block]) -> (u64, u64) {
-    let lo: u64 = blocks.iter().map(|b| b.len + ENTRY_OVERHEAD).sum();
-    let hi = lo + blocks.iter().map(|b| slack(b.len)).sum::<u64>();
-    (lo, hi)
+    right_sized_pages(pages(blocks))
 }
 
 /// What the charge for `blocks` is if the cache holds `mode`'s whole read

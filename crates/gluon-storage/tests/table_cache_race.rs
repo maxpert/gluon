@@ -10,7 +10,7 @@
 //! only avoids evicting a file that will be read again at once.
 //!
 //! - `parked_*`: deterministic. [`GateFs`] parks table reads (all of them,
-//!   or data-block reads only) inside the read, with the descriptor in
+//!   or data-page reads only) inside the read, with the descriptor in
 //!   use, and parks `Fs::open` of one chosen table. The tests then drive
 //!   other openers and loads and check that descriptors stay open under
 //!   reads, the bound holds, waiting openers and loaders are woken, and
@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use gluon_storage::db::Background;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, SimRng, WritableFile};
+use gluon_storage::table2::PAGE_SIZE;
 use gluon_storage::{Db, Options, WriteBatch};
 use table_cache_util::*;
 
@@ -48,8 +49,8 @@ const MAX_OPEN: usize = 4;
 struct GateState {
     /// Park every table read that starts while set.
     armed: bool,
-    /// While armed, park data-block reads (`read_block`) only, not the
-    /// footer, filter and index reads of a table load.
+    /// While armed, park data-page reads only, not the footer, filter and
+    /// index reads of a table load (see [`is_load_read`]).
     blocks_only: bool,
     /// Park `Fs::open` of this path while set.
     open_gate: Option<PathBuf>,
@@ -104,7 +105,7 @@ impl GateFs {
         s.blocks_only = false;
     }
 
-    /// Data-block reads that start from now on park.
+    /// Data-page reads that start from now on park.
     fn arm_blocks(&self) {
         let mut s = self.g.lock();
         s.armed = true;
@@ -198,12 +199,26 @@ impl fmt::Debug for GateReadable {
     }
 }
 
+/// Whether a read of `len` bytes at `offset` of a table file of `file_len`
+/// bytes is one of a table load's reads: it reaches the footer page (the
+/// last page) or the page right before it.
+///
+/// Slice 040: a table v2 load reads the footer page (`read_exact_at`), then
+/// the filter and index pages, which end at the footer (`read_block`). A
+/// point read reads a key page (`read_exact_at`) and a scan reads ahead
+/// over key pages (`read_block`), all before the filter and index pages,
+/// which take at least one page each. (v1 told them apart by the call:
+/// only data blocks came through `read_block`.)
+fn is_load_read(offset: u64, len: u64, file_len: u64) -> bool {
+    offset.saturating_add(len) >= file_len.saturating_sub(PAGE_SIZE as u64)
+}
+
 impl GateReadable {
-    fn read<R>(&self, block: bool, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+    fn read<R>(&self, data: bool, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
         {
             let mut s = self.g.lock();
             *s.reading.entry(self.path.clone()).or_insert(0) += 1;
-            if s.armed && (block || !s.blocks_only) {
+            if s.armed && (data || !s.blocks_only) {
                 let t = s.next_token;
                 s.next_token += 1;
                 s.held.insert(t);
@@ -227,10 +242,12 @@ impl GateReadable {
 
 impl ReadableFile for GateReadable {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.read(false, || self.inner.read_exact_at(offset, buf))
+        let data = !is_load_read(offset, buf.len() as u64, self.inner.len());
+        self.read(data, || self.inner.read_exact_at(offset, buf))
     }
     fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
-        self.read(true, || self.inner.read_block(offset, len, spare))
+        let data = !is_load_read(offset, len as u64, self.inner.len());
+        self.read(data, || self.inner.read_block(offset, len, spare))
     }
     fn len(&self) -> u64 {
         self.inner.len()
@@ -528,7 +545,7 @@ fn big_get_ok(db: &Db, i: u64) {
 }
 
 /// The table file `read` goes through: the path of the first table read
-/// (data-block read, if `blocks`) it parks on.
+/// (data-page read, if `blocks`) it parks on.
 fn table_of(gate: &GateFs, blocks: bool, read: impl FnOnce() + Send + 'static) -> PathBuf {
     if blocks {
         gate.arm_blocks();
@@ -788,7 +805,7 @@ fn stress_threads_max_open_files_4_body() {
 }
 
 /// Review fix 1: tables a read holds while a load pushes `live` over the
-/// share must not stay loaded once released. Data-block reads of scans
+/// share must not stay loaded once released. Data-page reads of scans
 /// park inside the read (each scan holds its table) until loading the
 /// next scan's table passes the share; after the scans end, with no
 /// further load, `live` must be within the share again.
