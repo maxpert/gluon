@@ -3,6 +3,11 @@
 //! evicts; `get_value` equals `get` + `read_value`; the read-ahead
 //! iterator makes fewer reads than groups; and corruption read through a
 //! cache is `Corruption`, never a panic.
+//!
+//! Review rulings (slice 038): every read an iterator makes is at most
+//! [`READAHEAD_PAGES`] pages of whole groups, or exactly one group when a
+//! group is longer (ruling 3); after an error the iterator is fused: the
+//! next `next()` is `Ok(None)` (ruling 4).
 
 mod g1_util;
 mod g2_util;
@@ -12,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use g3a_util::*;
-use gluon_storage::table2::{CachedPage, PageClass, Table2Cache};
+use gluon_storage::table2::{CachedPage, PageClass, READAHEAD_PAGES, Table2Cache};
 
 /// A cache holding at most `cap` pages, evicting the oldest insert.
 #[derive(Default)]
@@ -236,6 +241,210 @@ fn corruption_read_through_a_cache_is_corruption() {
                     Ok(Err(Error::Corruption(_))) => {}
                     Ok(other) => panic!("page {p}: get_value gave {other:?}"),
                     Err(panic) => panic!("page {p}: get_value panicked: {panic}"),
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────────────── review rulings 3 and 4 ─────────────────────────────
+
+/// One-page groups (12,000 keys, inline values of 20 to 59 bytes): more
+/// than two read-ahead windows.
+fn one_page_groups() -> (Model, Table2Options) {
+    let mut rng = SimRng::new(0x0038_1E1E);
+    let mut m = Model::default();
+    for i in 0..12_000u64 {
+        let len = 20 + rng.below(40) as usize;
+        m.put(
+            format!("one/{i:08}").as_bytes(),
+            1 + i,
+            Kind::Value,
+            &value_bytes(&mut rng, len),
+        );
+    }
+    (m, topts_co(512, 0))
+}
+
+/// Groups up to 65 pages long: in each of eight rounds, four 65,536-byte
+/// values (64 run pages together) and 40 inline values of 100 bytes, at
+/// `C` = 512.
+fn long_groups() -> (Model, Table2Options) {
+    let mut rng = SimRng::new(0x0038_7EAD);
+    let mut m = Model::default();
+    let mut seq = 1;
+    for r in 0..8u32 {
+        for i in 0..44u32 {
+            let len = if i < 4 { 65_536 } else { 100 };
+            m.put(
+                format!("long/{r:02}/{i:03}").as_bytes(),
+                seq,
+                Kind::Value,
+                &value_bytes(&mut rng, len),
+            );
+            seq += 1;
+        }
+    }
+    (m, topts_co(512, 0))
+}
+
+/// Checks the reads an iterator made (`log`, after open) against ruling
+/// 3: each read in the group region starts at a key page and ends at a
+/// group's end, and is at most `READAHEAD_PAGES` pages, or exactly one
+/// group when that group is longer. Reads past the group region (large
+/// extents) are not read-ahead. Returns the number of group-region reads.
+fn check_read_ahead(t: &Table2, log: &[(u64, u64)], ctx: &str) -> usize {
+    let f = t.footer();
+    let ps = PAGE_SIZE as u64;
+    let group_end = u64::from(f.group_pages) * ps;
+    // Key page -> (ordinal, group length in pages).
+    let mut starts = HashMap::new();
+    for o in 0..f.key_pages {
+        let g = t.group(o).unwrap();
+        starts.insert(u64::from(g.page), (o, 1 + u64::from(g.run)));
+    }
+    let mut n = 0;
+    for &(off, len) in log {
+        if off >= group_end {
+            continue;
+        }
+        n += 1;
+        assert!(
+            off % ps == 0 && len % ps == 0 && len > 0,
+            "{ctx}: a read of {len} B at {off}: not whole pages"
+        );
+        let (start, pages) = (off / ps, len / ps);
+        let Some(&(ord, glen)) = starts.get(&start) else {
+            panic!("{ctx}: a read of {pages} pages at page {start}: not at a key page");
+        };
+        let end = start + pages;
+        assert!(
+            end == u64::from(f.group_pages) || starts.contains_key(&end),
+            "{ctx}: a read of pages {start}..{end} (from group {ord}): not whole groups"
+        );
+        assert!(
+            pages <= READAHEAD_PAGES || pages == glen,
+            "{ctx}: a read of {pages} pages from group {ord} ({glen} pages): more than \
+             {READAHEAD_PAGES} pages and not exactly one group"
+        );
+    }
+    n
+}
+
+/// Ruling 3: the read-ahead is bounded, direct and through a cache (cold,
+/// and through a 3-page cache that evicts), at every level.
+#[test]
+fn iterator_reads_are_at_most_64_pages_or_one_group() {
+    for (name, (m, o)) in [
+        ("one-page groups", one_page_groups()),
+        ("long groups", long_groups()),
+    ] {
+        let (pages, meta) = build_pages(&m, &o, ID, scalar(), name);
+        let f = &meta.footer;
+        let runs: Vec<u8> = {
+            let t = open_ok(&pages, ID, scalar(), name);
+            (0..f.key_pages).map(|i| t.group(i).unwrap().run).collect()
+        };
+        if name == "one-page groups" {
+            assert!(
+                f.group_pages == f.key_pages && f.key_pages > 2 * READAHEAD_PAGES as u32 + 1,
+                "test bug: {name}: {} key pages, {} group pages",
+                f.key_pages,
+                f.group_pages
+            );
+        } else {
+            assert!(
+                runs.contains(&64),
+                "test bug: {name}: no group of 65 pages: runs {runs:?}"
+            );
+        }
+        for k in levels() {
+            let ctx = format!("{name}: level {}", k.level());
+            let (fs, path) = fs_with(&pages, &ID);
+            let cfs = CountFs::new(fs);
+            let t = Table2::open_with_kernels(&cfs.arc(), &path, meta.pages, ID, k).unwrap();
+
+            cfs.reads.clear_log();
+            let got = scan_all(&t).unwrap();
+            assert_eq!(got.len(), m.entries().len(), "{ctx}: direct scan");
+            let n = check_read_ahead(&t, &cfs.reads.log(), &format!("{ctx}: direct"));
+            assert!(n > 0, "{ctx}: the direct scan read nothing");
+
+            cfs.reads.clear_log();
+            let mut cache = PageCache::new();
+            let got = scan_with(&t, &mut cache).unwrap();
+            assert_eq!(got.len(), m.entries().len(), "{ctx}: cached scan");
+            check_read_ahead(&t, &cfs.reads.log(), &format!("{ctx}: cold cache"));
+
+            cfs.reads.clear_log();
+            let mut small = Fifo {
+                cap: 3,
+                ..Fifo::default()
+            };
+            let got = scan_with(&t, &mut small).unwrap();
+            assert_eq!(got.len(), m.entries().len(), "{ctx}: 3-page cache scan");
+            check_read_ahead(&t, &cfs.reads.log(), &format!("{ctx}: 3-page cache"));
+        }
+    }
+}
+
+/// Drains `it` up to its first error; returns the entries it yielded
+/// before it (keys and seqs) and the error. Panics if it ends first.
+fn until_error<C: Table2Cache + ?Sized>(
+    it: &mut Table2Iter<'_, C>,
+    ctx: &str,
+) -> (Vec<(Vec<u8>, Seq)>, Error) {
+    let mut out = Vec::new();
+    loop {
+        match it.next() {
+            Ok(Some(e)) => out.push((e.key.to_vec(), e.seq)),
+            Ok(None) => panic!("{ctx}: the iterator ran past a corrupt group to the end"),
+            Err(e) => return (out, e),
+        }
+    }
+}
+
+/// Ruling 4: after the iterator yields an error loading a group, it is
+/// fused: every later `next()` is `Ok(None)` (the iteration ended), direct
+/// and through a cache. (`Table2Iter`'s doc does not name the fused value;
+/// `load`'s comment says an error ends the iteration, which is `Ok(None)`.)
+#[test]
+fn the_iterator_is_fused_after_an_error() {
+    let (m, o) = one_page_groups();
+    let (pages, meta) = build_pages(&m, &o, ID, scalar(), "fused");
+    let kp = meta.footer.key_pages;
+    assert_eq!(meta.footer.group_pages, kp, "test bug: runs");
+    for bad in [0u32, 5, 70, kp - 1] {
+        let mut hostile = pages.clone();
+        // Key page `bad` (one-page groups: ordinal = page), a payload byte
+        // flipped: its checksum fails.
+        hostile[bad as usize][0x100] ^= 0x10;
+        for k in levels() {
+            let t = open_ok(&hostile, ID, k, "fused");
+            for cached in [false, true] {
+                let ctx = format!(
+                    "key page {bad} corrupt, level {}, {}",
+                    k.level(),
+                    if cached { "through a cache" } else { "direct" }
+                );
+                let mut cache = PageCache::new();
+                let mut it = if cached {
+                    t.iter_cached(&mut cache)
+                } else {
+                    t.iter()
+                };
+                let (_, e) = until_error(&mut it, &ctx);
+                assert!(
+                    matches!(e, Error::Corruption(_)),
+                    "{ctx}: not Corruption: {e}"
+                );
+                for i in 0..3 {
+                    let r = it.next().map(|o| o.map(|e| (e.key.to_vec(), e.seq)));
+                    assert!(
+                        matches!(r, Ok(None)),
+                        "{ctx}: next() {} after the error must be Ok(None), got {r:?}",
+                        i + 1
+                    );
                 }
             }
         }

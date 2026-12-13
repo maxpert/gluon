@@ -384,18 +384,115 @@ pub fn check_table(t: &Table2, model: &Model, c: &BuilderConfig, ctx: &str, rng:
     }
 }
 
-/// Opens the table `pages` and reads everything it holds: the iterator
-/// over every entry and value, `get` + `read_value` of every key page's
-/// last entry, and descent to every key page. The first error, if any. A
+/// Point reads on their own (slice 038 review, ruling 1), on a table no
+/// scan has touched: for every model key at the latest snapshot, at its
+/// second newest and its oldest version's seq (when it has more than one)
+/// and just below its oldest, `get` + `read_value` through one cache and
+/// `get_value` through another; then absent keys near the model's. Each
+/// answer must be `Corruption` or exactly the model's. A wrong answer
+/// returns at once as `InvalidArgument("wrong answer: ..")`, which
+/// `assert_hostile` reports; otherwise the first `Corruption` (after every
+/// read was checked), or `Ok`.
+pub fn point_reads_against_model(t: &Table2, model: &Model) -> Result<(), Error> {
+    use std::cmp::Reverse;
+    type Ans<'a> = Option<(Seq, Kind, &'a [u8])>;
+    let mut first: Option<Error> = None;
+    let mut cache = PageCache::new();
+    let mut cache_v = PageCache::new();
+    let mut out = Vec::new();
+    let mut probe = |key: &[u8], s: Seq, first: &mut Option<Error>| -> Result<(), Error> {
+        let want: Ans = model
+            .0
+            .get(key)
+            .and_then(|vs| vs.range(Reverse(s)..).next())
+            .map(|(Reverse(q), (k, v))| (*q, *k, v.as_slice()));
+        let wrong = |path: &str, got: Ans| {
+            let shape = |w: Ans| w.map(|(q, k, v)| (q, k, v.len(), xxh3(v, 0)));
+            Err(Error::InvalidArgument(format!(
+                "wrong answer: {path}({:02x?}, {s}) gave {:?}, the model says {:?} \
+                 (seq, kind, value length, value hash)",
+                &key[..key.len().min(24)],
+                shape(got),
+                shape(want)
+            )))
+        };
+        let mut note = |r: Result<(), Error>| match r {
+            Ok(()) => Ok(()),
+            Err(Error::Corruption(m)) => {
+                first.get_or_insert(Error::Corruption(m));
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        // `get`, then `read_value`.
+        let r = t.get(key, s, &mut cache).and_then(|f| match f {
+            None => Ok(None),
+            Some(f) => t
+                .read_value(&f, &mut cache, &mut out)
+                .map(|()| Some((f.seq, kind_of(f.kind)))),
+        });
+        match r {
+            Ok(f) => {
+                let got = f.map(|(q, k)| (q, k, out.as_slice()));
+                if got != want {
+                    return wrong("get + read_value", got);
+                }
+            }
+            Err(e) => note(Err(e))?,
+        }
+        // `get_value`.
+        match t.get_value(key, s, &mut cache_v, &mut out) {
+            Ok(f) => {
+                let got = f.map(|f| (f.seq, kind_of(f.kind), out.as_slice()));
+                if got != want {
+                    return wrong("get_value", got);
+                }
+            }
+            Err(e) => note(Err(e))?,
+        }
+        Ok(())
+    };
+    for (k, vs) in &model.0 {
+        let mut snaps = vec![MAX_SEQ];
+        if vs.len() > 1 {
+            snaps.extend(vs.keys().nth(1).map(|Reverse(s)| *s));
+            snaps.extend(vs.keys().last().map(|Reverse(s)| *s));
+        }
+        if let Some(Reverse(lo)) = vs.keys().last()
+            && *lo > 1
+        {
+            snaps.push(lo - 1);
+        }
+        for s in snaps {
+            probe(k, s, &mut first)?;
+        }
+    }
+    let mut rng = SimRng::new(0x0038_6E75);
+    for k in miss_keys(model, &mut rng, 16) {
+        probe(&k, MAX_SEQ, &mut first)?;
+    }
+    match first {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Opens the table `pages` and reads everything it holds, against `model`
+/// (the model the table was made from before it was made hostile): first
+/// point reads on their own ([`point_reads_against_model`], before any
+/// scan), then the iterator over every entry and value, `get` +
+/// `read_value` of every key page's last entry, and descent to every key
+/// page. The first error, if any; a wrong answer is `InvalidArgument`. A
 /// panic is reported as a panic (the caller asserts there is none).
 pub fn read_everything(
     pages: &[PageBuf],
     n_pages: u32,
     id: ObjectIdentity,
     k: &'static Kernels,
+    model: &Model,
 ) -> Result<(), Error> {
     let (fs, path) = fs_with(pages, &id);
-    read_everything_at(&fs, &path, n_pages, id, k)
+    read_everything_at(&fs, &path, n_pages, id, k, model)
 }
 
 pub fn read_everything_at(
@@ -404,8 +501,17 @@ pub fn read_everything_at(
     n_pages: u32,
     id: ObjectIdentity,
     k: &'static Kernels,
+    model: &Model,
 ) -> Result<(), Error> {
     let t = Table2::open_with_kernels(fs, path, n_pages, id, k)?;
+    // Point reads first, on their own: the scan's checks across key pages
+    // must not be what stands between a hostile table and a wrong `get`.
+    let gets = point_reads_against_model(&t, model);
+    if let Err(e) = &gets
+        && !matches!(e, Error::Corruption(_))
+    {
+        return gets;
+    }
     scan_all(&t)?;
     let mut cache = PageCache::new();
     for i in 0..t.footer().key_pages {
@@ -430,15 +536,22 @@ pub fn read_everything_at(
             return wrong("descent disagrees with index level 0");
         }
     }
-    Ok(())
+    gets
 }
 
-/// Asserts that reading the hostile table `pages` is `Corruption`, never a
-/// panic and never a success.
+/// Asserts that reading the hostile table `pages`, made from `model`'s
+/// table, is `Corruption`: never a panic, never a wrong answer (point reads
+/// on their own included) and never a success.
 #[track_caller]
-pub fn assert_hostile(pages: &[PageBuf], n_pages: u32, id: ObjectIdentity, what: &str) {
+pub fn assert_hostile(
+    pages: &[PageBuf],
+    n_pages: u32,
+    id: ObjectIdentity,
+    model: &Model,
+    what: &str,
+) {
     for k in levels() {
-        let r = no_panic(|| read_everything(pages, n_pages, id, k))
+        let r = no_panic(|| read_everything(pages, n_pages, id, k, model))
             .unwrap_or_else(|p| panic!("{what}: level {}: panicked: {p}", k.level()));
         match r {
             Err(Error::Corruption(_)) => {}
@@ -454,13 +567,31 @@ pub fn assert_hostile(pages: &[PageBuf], n_pages: u32, id: ObjectIdentity, what:
 // ───────────────────────────── a counting Fs ─────────────────────────────
 
 /// Read calls (`read_exact_at` and `read_block`) through files a
-/// [`CountFs`] opened.
+/// [`CountFs`] opened, and each read's `(offset, len)` in bytes.
 #[derive(Debug, Default)]
-pub struct Reads(AtomicU64);
+pub struct Reads {
+    n: AtomicU64,
+    log: std::sync::Mutex<Vec<(u64, u64)>>,
+}
 
 impl Reads {
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.n.load(Ordering::SeqCst)
+    }
+
+    fn record(&self, offset: u64, len: usize) {
+        self.n.fetch_add(1, Ordering::SeqCst);
+        self.log.lock().unwrap().push((offset, len as u64));
+    }
+
+    /// Every read logged so far, in order: `(offset, len)` in bytes.
+    pub fn log(&self) -> Vec<(u64, u64)> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// Forgets the logged reads (the count stays).
+    pub fn clear_log(&self) {
+        self.log.lock().unwrap().clear();
     }
 }
 
@@ -492,12 +623,12 @@ struct CountReader {
 
 impl ReadableFile for CountReader {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.reads.0.fetch_add(1, Ordering::SeqCst);
+        self.reads.record(offset, buf.len());
         self.inner.read_exact_at(offset, buf)
     }
 
     fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
-        self.reads.0.fetch_add(1, Ordering::SeqCst);
+        self.reads.record(offset, len);
         self.inner.read_block(offset, len, spare)
     }
 

@@ -17,6 +17,14 @@
 //!   `n_blocks`, `slots`, unused slots, layout, hash, reserved bytes, a
 //!   footer whose planes disagree with the pages); a flipped byte in every
 //!   page, a truncated file.
+//! - **One broken rule per case** (review rulings 2(a) to 2(e)): key pages
+//!   swapped within a level 0 page; groups and their separators swapped
+//!   across a level 0 page boundary; a middle `CONT_NEXT` cleared; an
+//!   upper separator lowered; a footer `largest` that disagrees with level
+//!   0.
+//! - Every whole-table case is read against its model, point reads first
+//!   and on their own (review ruling 1): each answer `Corruption` or the
+//!   model's, then the scan.
 //! - The named tests of two canaries (`named::*`).
 
 mod g1_util;
@@ -359,23 +367,29 @@ fn the_reference_tables_read_back() {
     for (name, (m, t)) in [("mixed", base_mixed()), ("inline", base_inline())] {
         let tb = open_ok(&t.pages, ID, scalar(), name);
         check_table(&tb, &m, &t.config, name, &mut SimRng::new(1));
-        read_everything(&t.pages, t.n_pages(), ID, scalar())
+        read_everything(&t.pages, t.n_pages(), ID, scalar(), &m)
             .unwrap_or_else(|e| panic!("{name}: read_everything: {e}"));
     }
 }
 
 #[test]
 fn hostile_object_length_and_identity() {
-    let (_, t) = base_mixed();
+    let (m, t) = base_mixed();
     let n = t.n_pages();
-    assert_hostile(&t.pages[..n as usize - 1], n, ID, "a table one page short");
-    assert_hostile(&t.pages, n - 1, ID, "a manifest one page short");
-    assert_hostile(&t.pages, n + 1, ID, "a manifest one page long");
+    assert_hostile(
+        &t.pages[..n as usize - 1],
+        n,
+        ID,
+        &m,
+        "a table one page short",
+    );
+    assert_hostile(&t.pages, n - 1, ID, &m, "a manifest one page short");
+    assert_hostile(&t.pages, n + 1, ID, &m, "a manifest one page long");
     let mut bytes = t.pages.as_flattened().to_vec();
     bytes.pop();
     for k in levels() {
         let (fs, path) = fs_with_bytes(&bytes, &ID);
-        let r = no_panic(|| read_everything_at(&fs, &path, n, ID, k)).unwrap();
+        let r = no_panic(|| read_everything_at(&fs, &path, n, ID, k, &m)).unwrap();
         assert!(is_corruption(&r), "a table one byte short: {r:?}");
     }
     for other in [
@@ -396,7 +410,7 @@ fn hostile_object_length_and_identity() {
             ..ID
         },
     ] {
-        assert_hostile(&t.pages, n, other, &format!("opened as {other:?}"));
+        assert_hostile(&t.pages, n, other, &m, &format!("opened as {other:?}"));
     }
 }
 
@@ -409,7 +423,7 @@ fn growable(t: &RefTable) -> usize {
 
 #[test]
 fn hostile_index_level0() {
-    let (_, base) = base_mixed();
+    let (m, base) = base_mixed();
     let i = growable(&base);
     let (pj, e) = level0_slot(&base, i);
     type L0 = fn(&mut Vec<u8>);
@@ -432,7 +446,13 @@ fn hostile_index_level0() {
         let mut t = ref_table_like(&base);
         f(&mut t.levels[0][pj].entries[e].value);
         t.reencode_index_and_footer();
-        assert_hostile(&t.pages, t.n_pages(), ID, &format!("index level 0: {name}"));
+        assert_hostile(
+            &t.pages,
+            t.n_pages(),
+            ID,
+            &m,
+            &format!("index level 0: {name}"),
+        );
     }
 
     // The last child ends short of group_pages: the last level 0 entry is
@@ -458,6 +478,7 @@ fn hostile_index_level0() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "index: the last child short of group_pages",
     );
 }
@@ -487,6 +508,7 @@ fn ref_table_like(t: &RefTable) -> RefTable {
 #[test]
 fn hostile_index_upper_levels() {
     let (base, j) = named::deep_index_table();
+    let m = named::deep_model();
 
     // Self-naming aux at level 1 (whole table: open or descent).
     let mut t = ref_table_like(&base);
@@ -496,6 +518,7 @@ fn hostile_index_upper_levels() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "index: a level 1 page whose aux names itself",
     );
 
@@ -508,6 +531,7 @@ fn hostile_index_upper_levels() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "index: the root's aux names level 0",
     );
 
@@ -522,6 +546,7 @@ fn hostile_index_upper_levels() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "index: a level naming the same children",
     );
 
@@ -533,6 +558,7 @@ fn hostile_index_upper_levels() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "index: a 1-byte value at level 1",
     );
 
@@ -540,20 +566,26 @@ fn hostile_index_upper_levels() {
     let mut t = ref_table_like(&base);
     t.levels[1][0].entries[0].vk = ValueKind::Tombstone;
     t.reencode_index_and_footer();
-    assert_hostile(&t.pages, t.n_pages(), ID, "index: a tombstone entry");
+    assert_hostile(&t.pages, t.n_pages(), ID, &m, "index: a tombstone entry");
 
     // A level 1 page's ilevel says 0.
     let mut t = ref_table_like(&base);
     t.levels[1][0].level = 0;
     t.reencode_index_and_footer();
-    assert_hostile(&t.pages, t.n_pages(), ID, "index: ilevel 0 at level 1");
+    assert_hostile(&t.pages, t.n_pages(), ID, &m, "index: ilevel 0 at level 1");
 
     // Index index_levels in the footer one more and one less.
     for d in [1i32, -1] {
         let mut t = ref_table_like(&base);
         t.footer.index_levels = (i32::from(t.footer.index_levels) + d) as u8;
         t.reencode_index_and_footer();
-        assert_hostile(&t.pages, t.n_pages(), ID, &format!("index_levels {d:+}"));
+        assert_hostile(
+            &t.pages,
+            t.n_pages(),
+            ID,
+            &m,
+            &format!("index_levels {d:+}"),
+        );
     }
 
     // Raw bytes of an index page, resealed: kind 0, page_type 1, aux of a
@@ -580,6 +612,7 @@ fn hostile_index_upper_levels() {
             &t.pages,
             t.n_pages(),
             ID,
+            &m,
             &format!("index page {p}: {name}"),
         );
     }
@@ -587,7 +620,7 @@ fn hostile_index_upper_levels() {
 
 #[test]
 fn hostile_group_position() {
-    let (_, base) = base_inline();
+    let (m, base) = base_inline();
     // Two adjacent key pages (no runs) swapped, each restamped for its new
     // position and resealed: each disagrees with the level 0 entry that
     // names its position.
@@ -601,6 +634,7 @@ fn hostile_group_position() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "two key pages swapped and restamped",
     );
 
@@ -611,7 +645,13 @@ fn hostile_group_position() {
     let p = t.region.refs[k].page;
     let (page, _) = encode_key_page(&t.region.entries[part], true, p, ID.object_id, seed_of(&ID));
     t.pages[p as usize] = page;
-    assert_hostile(&t.pages, t.n_pages(), ID, "CONT_NEXT on the last key page");
+    assert_hostile(
+        &t.pages,
+        t.n_pages(),
+        ID,
+        &m,
+        "CONT_NEXT on the last key page",
+    );
 
     // CONT_PREV (and SAME_KEY on entry 0) on key page 0.
     let mut t = ref_table_like(&base);
@@ -621,18 +661,24 @@ fn hostile_group_position() {
     let next_same = t.region.entries[t.region.partition[1].start].same_key;
     let (page, _) = encode_key_page(&es, next_same, 0, ID.object_id, seed_of(&ID));
     t.pages[0] = page;
-    assert_hostile(&t.pages, t.n_pages(), ID, "CONT_PREV on key page 0");
+    assert_hostile(&t.pages, t.n_pages(), ID, &m, "CONT_PREV on key page 0");
 
     // A key page restamped as another object's (its own seed).
     let mut t = ref_table_like(&base);
     put64(&mut t.pages[1], 0xFE8, ID.object_id ^ 1);
     t.reseal(1);
-    assert_hostile(&t.pages, t.n_pages(), ID, "a key page of another object_id");
+    assert_hostile(
+        &t.pages,
+        t.n_pages(),
+        ID,
+        &m,
+        "a key page of another object_id",
+    );
 }
 
 #[test]
 fn hostile_large_directory() {
-    let (_, base) = base_mixed();
+    let (m, base) = base_mixed();
     let e = base
         .region
         .entries
@@ -652,6 +698,7 @@ fn hostile_large_directory() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "a large directory with a non-zero unused entry",
     );
 
@@ -662,6 +709,7 @@ fn hostile_large_directory() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "a large directory with the wrong page_no",
     );
 
@@ -672,6 +720,7 @@ fn hostile_large_directory() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "a large directory with page_type 1",
     );
 
@@ -686,6 +735,7 @@ fn hostile_large_directory() {
             &t.pages,
             t.n_pages(),
             ID,
+            &m,
             "a large segment with non-zero padding",
         );
     }
@@ -693,7 +743,7 @@ fn hostile_large_directory() {
 
 #[test]
 fn hostile_filter_pages() {
-    let (_, base) = base_mixed();
+    let (m, base) = base_mixed();
     let f0 = base.footer.filter_first;
     let f1 = f0 + 1;
     let last_slots = base.filter.len() as u32 - 126;
@@ -726,13 +776,19 @@ fn hostile_filter_pages() {
         let mut t = ref_table_like(&base);
         f(&mut t.pages[p as usize]);
         t.reseal(p);
-        assert_hostile(&t.pages, t.n_pages(), ID, &format!("GF2 page {p}: {name}"));
+        assert_hostile(
+            &t.pages,
+            t.n_pages(),
+            ID,
+            &m,
+            &format!("GF2 page {p}: {name}"),
+        );
     }
     // An unused slot of the last page non-zero.
     let mut t = ref_table_like(&base);
     t.pages[f1 as usize][0x20 + 32 * last_slots as usize] = 1;
     t.reseal(f1);
-    assert_hostile(&t.pages, t.n_pages(), ID, "GF2: a non-zero unused slot");
+    assert_hostile(&t.pages, t.n_pages(), ID, &m, "GF2: a non-zero unused slot");
 
     // Pages written in 2 planes, the footer saying 1 (the same page count).
     let mut t = ref_table(
@@ -756,13 +812,19 @@ fn hostile_filter_pages() {
         &t.pages,
         t.n_pages(),
         ID,
+        &m,
         "GF2: footer 1 plane, pages 2 planes",
     );
 }
 
-#[test]
-fn a_flipped_byte_anywhere_is_corruption() {
-    let (_, base) = base_mixed();
+/// The flipped-byte sweep runs as this many tests (spot `i` in shard `i %
+/// FLIP_SHARDS`), so the test threads share it.
+const FLIP_SHARDS: usize = 4;
+
+/// A byte flipped at five fixed offsets of every page and at random spots
+/// (`GLUON_G3A_SEEDS`, default 2, 64 spots each): spots of shard `shard`.
+fn a_flipped_byte_anywhere_is_corruption(shard: usize) {
+    let (m, base) = base_mixed();
     let n = base.n_pages();
     let mut spots: Vec<(u32, usize)> = Vec::new();
     for p in 0..n {
@@ -779,16 +841,294 @@ fn a_flipped_byte_anywhere_is_corruption() {
             ));
         }
     }
-    for (p, at) in spots {
-        let mut pages = base.pages.clone();
-        pages[p as usize][at] ^= 1 << (at % 8);
+    let mut pages = base.pages.clone();
+    for (p, at) in spots.into_iter().skip(shard).step_by(FLIP_SHARDS) {
+        let bit = 1u8 << (at % 8);
+        pages[p as usize][at] ^= bit;
         let what = format!("{} byte {at:#05x} flipped", section_of(&base, p));
+        let (fs, path) = fs_with(&pages, &ID);
         for k in levels() {
-            let r = no_panic(|| read_everything(&pages, n, ID, k))
+            let r = no_panic(|| read_everything_at(&fs, &path, n, ID, k, &m))
                 .unwrap_or_else(|e| panic!("{what}: level {}: panicked: {e}", k.level()));
             assert!(is_corruption(&r), "{what}: level {}: {r:?}", k.level());
         }
+        pages[p as usize][at] ^= bit;
     }
+}
+
+#[test]
+fn a_flipped_byte_anywhere_is_corruption_0() {
+    a_flipped_byte_anywhere_is_corruption(0);
+}
+
+#[test]
+fn a_flipped_byte_anywhere_is_corruption_1() {
+    a_flipped_byte_anywhere_is_corruption(1);
+}
+
+#[test]
+fn a_flipped_byte_anywhere_is_corruption_2() {
+    a_flipped_byte_anywhere_is_corruption(2);
+}
+
+#[test]
+fn a_flipped_byte_anywhere_is_corruption_3() {
+    a_flipped_byte_anywhere_is_corruption(3);
+}
+
+// ─────────────── review rulings: one broken rule per case ───────────────
+//
+// Each case below breaks exactly one rule and keeps every other check
+// satisfied, so only the check for that rule stands between the table and
+// a wrong answer. `assert_hostile` runs point reads on their own before any
+// scan (`point_reads_against_model`), so a rule the scan happens to catch
+// first must still be caught (or answered correctly) on the `get` path.
+
+/// Recomputes, after a test moved index entries: `SAME_KEY` level-wide on
+/// every level, each index page's `CONT_NEXT`, and every separator above
+/// level 0 (its child's last entry), so that only the moved entries break
+/// a rule.
+fn relink(t: &mut RefTable) {
+    for l in 0..t.levels.len() {
+        if l > 0 {
+            let lasts: Vec<(Vec<u8>, Seq)> = t.levels[l - 1]
+                .iter()
+                .map(|p| {
+                    let e = p.entries.last().expect("an index page has entries");
+                    (e.key.clone(), e.seq)
+                })
+                .collect();
+            let mut g = 0;
+            for p in t.levels[l].iter_mut() {
+                for e in p.entries.iter_mut() {
+                    e.key = lasts[g].0.clone();
+                    e.seq = lasts[g].1;
+                    g += 1;
+                }
+            }
+            assert_eq!(g, lasts.len(), "test bug: level {l} entries and children");
+        }
+        let mut prev: Option<Vec<u8>> = None;
+        for p in t.levels[l].iter_mut() {
+            for e in p.entries.iter_mut() {
+                e.same_key = prev.as_deref() == Some(e.key.as_slice());
+                prev = Some(e.key.clone());
+            }
+        }
+        let n = t.levels[l].len();
+        for j in 0..n {
+            let next_same = j + 1 < n && t.levels[l][j + 1].entries[0].same_key;
+            t.levels[l][j].cont_next = next_same;
+        }
+    }
+}
+
+/// Restamps page `to` of `t` with its own position and reseals it.
+fn restamp(t: &mut RefTable, to: u32) {
+    put32(&mut t.pages[to as usize], 0xFF0, to);
+    t.reseal(to);
+}
+
+/// `deep_model`'s long keys with inline values (`C` = 2,048): one-page
+/// groups, three or so separators per index page, several levels.
+fn deep_inline() -> (Model, RefTable) {
+    let m = named::deep_model();
+    let t = ref_table(&m, &topts_co(2048, 0), ID, 1);
+    assert_eq!(
+        t.footer.group_pages, t.footer.key_pages,
+        "test bug: deep_inline has runs"
+    );
+    assert!(t.levels.len() >= 3, "test bug: {} levels", t.levels.len());
+    (m, t)
+}
+
+/// Ruling 2(a): two key pages named by one level 0 page swapped, each
+/// restamped and resealed. Their `run` and `front` agree with the level 0
+/// entries that now name them, so only the rule "a key page's last entry
+/// is its level 0 separator" (`table2.rs`, `check_against_level0`) stops a
+/// `get` from searching the wrong page (mutant M12).
+#[test]
+fn hostile_key_pages_swapped_within_a_level0_page() {
+    let (m, base) = base_inline();
+    let refs = &base.region.refs;
+    let i = (0..refs.len() - 1)
+        .find(|&i| {
+            refs[i].run == refs[i + 1].run
+                && refs[i].front == refs[i + 1].front
+                && level0_slot(&base, i).0 == level0_slot(&base, i + 1).0
+        })
+        .expect(
+            "test bug: no two adjacent key pages with the same run and front on one level 0 page",
+        );
+    let (a, b) = (refs[i].page, refs[i + 1].page);
+    let mut t = ref_table_like(&base);
+    t.pages.swap(a as usize, b as usize);
+    restamp(&mut t, a);
+    restamp(&mut t, b);
+    assert_hostile(
+        &t.pages,
+        t.n_pages(),
+        ID,
+        &m,
+        &format!(
+            "key pages {a} and {b} swapped within level 0 page {}",
+            level0_slot(&base, i).0
+        ),
+    );
+}
+
+/// Ruling 2(b): the last key page named by level 0 page `j` and the first
+/// named by page `j + 1` swapped, together with their level 0 entries, so
+/// that every key page matches its own separator and every index page is
+/// in order by itself (separators above level 0 follow). Only the order
+/// across level 0's pages (`check_level_links` on level 0, mutant M14)
+/// catches it; without it the fence routes a `get` to the wrong page.
+#[test]
+fn hostile_groups_swapped_across_a_level0_page_boundary() {
+    let (m, base) = deep_inline();
+    let l0 = &base.levels[0];
+    let j = (0..l0.len() - 1)
+        .find(|&j| l0[j].entries.len() >= 2 && l0[j + 1].entries.len() >= 2)
+        .expect("test bug: no two adjacent level 0 pages with two entries each");
+    let i = l0[..=j].iter().map(|p| p.entries.len()).sum::<usize>() - 1;
+    let mut t = ref_table_like(&base);
+    let (a, b) = (t.region.refs[i].page, t.region.refs[i + 1].page);
+    assert_eq!(b, a + 1, "test bug: a run between key pages {a} and {b}");
+    t.pages.swap(a as usize, b as usize);
+    restamp(&mut t, a);
+    restamp(&mut t, b);
+    let last = t.levels[0][j].entries.pop().unwrap();
+    let first = std::mem::replace(&mut t.levels[0][j + 1].entries[0], last);
+    t.levels[0][j].entries.push(first);
+    relink(&mut t);
+    t.reencode_index_and_footer();
+    assert_hostile(
+        &t.pages,
+        t.n_pages(),
+        ID,
+        &m,
+        &format!(
+            "groups {i} and {} swapped across level 0 pages {j} and {}",
+            i + 1,
+            j + 1
+        ),
+    );
+}
+
+/// Many versions of one key across key pages (`CONT_NEXT`/`CONT_PREV`
+/// pairs) between short keys, inline (`C` = `O` = 2,048).
+fn base_versions() -> (Model, RefTable) {
+    let mut rng = SimRng::new(0x0038_0C0C);
+    let mut m = Model::default();
+    for k in 0..200u64 {
+        let len = rng.below(40) as usize;
+        m.put(
+            format!("a/{k:05}").as_bytes(),
+            10 + k,
+            Kind::Value,
+            &value_bytes(&mut rng, len),
+        );
+    }
+    for s in 0..400u64 {
+        let len = 20 + rng.below(20) as usize;
+        m.put(b"hot", 1000 + s, Kind::Value, &value_bytes(&mut rng, len));
+    }
+    for k in 0..200u64 {
+        let len = rng.below(40) as usize;
+        m.put(
+            format!("z/{k:05}").as_bytes(),
+            10 + k,
+            Kind::Value,
+            &value_bytes(&mut rng, len),
+        );
+    }
+    let t = ref_table(&m, &topts_co(2048, 2048), ID, 1);
+    (m, t)
+}
+
+/// Ruling 2(c): a middle key page's `CONT_NEXT` cleared and the page
+/// resealed; the next page keeps `CONT_PREV`. Every page is valid by
+/// itself; only the iterator's check that `CONT_PREV` equals the previous
+/// page's `CONT_NEXT` (mutant M5) catches it.
+#[test]
+fn hostile_cont_next_cleared_on_a_middle_key_page() {
+    let (m, base) = base_versions();
+    let refs = &base.region.refs;
+    let i = (1..refs.len() - 1)
+        .find(|&i| le16(&base.pages[refs[i].page as usize], 0x02) & CONT_NEXT != 0)
+        .expect("test bug: no middle key page with CONT_NEXT");
+    let p = refs[i].page;
+    let mut t = ref_table_like(&base);
+    let flags = le16(&t.pages[p as usize], 0x02) & !CONT_NEXT;
+    put16(&mut t.pages[p as usize], 0x02, flags);
+    t.reseal(p);
+    assert_hostile(
+        &t.pages,
+        t.n_pages(),
+        ID,
+        &m,
+        &format!("CONT_NEXT cleared on key page {p} (ordinal {i})"),
+    );
+}
+
+/// Ruling 2(d): a separator of a level 1 page lowered to its child's
+/// next-to-last entry and the page resealed: still in order on its page
+/// and across pages, but not its child's last entry (mutant M10: the
+/// separator check of `load_index`). Descent then routes that child's last
+/// entry to the next child.
+#[test]
+fn hostile_upper_separator_changed() {
+    let (base, _) = named::deep_index_table();
+    let m = named::deep_model();
+    let mut found = None;
+    let mut g = 0usize;
+    'pages: for (pj, p) in base.levels[1].iter().enumerate() {
+        for e in 0..p.entries.len() {
+            if e + 1 < p.entries.len() && base.levels[0][g].entries.len() >= 2 {
+                found = Some((pj, e, g));
+                break 'pages;
+            }
+            g += 1;
+        }
+    }
+    let (pj, e, c) = found.expect("test bug: no level 1 separator to lower");
+    let mut t = ref_table_like(&base);
+    let child = &t.levels[0][c].entries;
+    let lower = child[child.len() - 2].clone();
+    let sep = &mut t.levels[1][pj].entries[e];
+    sep.key = lower.key;
+    sep.seq = lower.seq;
+    t.reencode_index_and_footer();
+    assert_hostile(
+        &t.pages,
+        t.n_pages(),
+        ID,
+        &m,
+        &format!("level 1 page {pj}: separator {e} lowered below its child's last entry"),
+    );
+}
+
+/// Ruling 2(e): the footer's `largest` is the second largest key, with
+/// `tcp_len` its common prefix with `smallest`: a valid footer by itself
+/// that disagrees with index level 0's last key (mutant M11).
+#[test]
+fn hostile_footer_largest_disagrees_with_level0() {
+    let (m, base) = base_mixed();
+    let second = m.0.keys().rev().nth(1).expect("test bug: one key").clone();
+    let mut t = ref_table_like(&base);
+    assert!(second > t.footer.smallest, "test bug: largest at smallest");
+    t.footer.tcp_len = common_prefix(&t.footer.smallest, &second) as u16;
+    t.footer.largest = second;
+    t.reencode_index_and_footer();
+    parse_footer(&t.pages[t.footer_page() as usize], t.n_pages(), &ID)
+        .unwrap_or_else(|e| panic!("test bug: the edited footer is not valid by itself: {e}"));
+    assert_hostile(
+        &t.pages,
+        t.n_pages(),
+        ID,
+        &m,
+        "footer largest is the second largest key",
+    );
 }
 
 #[test]
