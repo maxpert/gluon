@@ -157,6 +157,15 @@ fn size_pages(size: u64) -> Option<u32> {
     u32::try_from(size.div_ceil(PAGE_BYTES)).ok()
 }
 
+/// A table's recorded size: its byte length `len` rounded up to whole
+/// 4 KiB pages (saturating), as tag 7 records it. The engine sets
+/// `TableMeta::size` with this when it creates a table (flush, compaction
+/// outputs) as well as on recovery, so a table's size, and the level bytes
+/// compaction scores, do not change across a reopen (slice 039 follow-up).
+pub(crate) fn page_rounded(len: u64) -> u64 {
+    len.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES)
+}
+
 /// The smallest `max_manifest_bytes` an open accepts (slice 036).
 pub const MIN_MAX_MANIFEST_BYTES: u64 = 64 << 10;
 
@@ -202,7 +211,9 @@ impl Identity {
 /// unifies the two. `smallest` and `largest` are user keys.
 ///
 /// Slice 039 (tag 7 `AddTable2`): `size` is recorded as whole 4 KiB pages
-/// (`u32`), and the table carries its `nonce` (from `Fs::nonce` when the
+/// (`u32`); the engine's `size` is always the file's length rounded up to
+/// whole pages ([`page_rounded`]), for a new table as for a recovered one.
+/// The table carries its `nonce` (from `Fs::nonce` when the
 /// table was created) and the `store_uuid` and `origin_shard` of the store
 /// that wrote it, which seed its pages (design 03 §1.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1374,6 +1385,31 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// A table's size rounds up to whole pages, and the rounded size is
+    /// what tag 7 records and decodes back (slice 039 follow-up).
+    #[test]
+    fn page_rounded_matches_tag_7() {
+        for (len, want) in [
+            (0, 0),
+            (1, 4096),
+            (4095, 4096),
+            (4096, 4096),
+            (4097, 8192),
+            (91_786, 94_208),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(page_rounded(len), want, "len {len}");
+        }
+        for len in [0u64, 1, 4096, 91_786, 1 << 40] {
+            let pages = size_pages(len).unwrap();
+            assert_eq!(
+                u64::from(pages) * PAGE_BYTES,
+                page_rounded(len),
+                "len {len}"
+            );
+        }
     }
 
     /// The roll rule: due only above the bound and above twice the

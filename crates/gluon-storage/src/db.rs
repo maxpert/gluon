@@ -335,7 +335,8 @@ pub struct LsmShape {
     /// Tables per level, L0 first. Levels past the last non-empty one may
     /// be absent.
     pub tables: Vec<usize>,
-    /// Table file bytes per level, as `tables`.
+    /// Table file bytes per level, as `tables`: each table's length rounded
+    /// up to whole 4 KiB pages.
     pub bytes: Vec<u64>,
     /// Entries (versions) per level, as `tables`: the sum of the tables'
     /// recorded entry counts (slice 022 tests).
@@ -1524,11 +1525,13 @@ fn missing_is_corruption(e: Error, what: &Path) -> Error {
 
 /// The manifest's record of a table the builder just finished: `nonce` is
 /// the table's own `Fs::nonce` draw, taken when the table was created, and
-/// its origin is the store `id` names (slice 039).
+/// its origin is the store `id` names (slice 039). Its `size` is the file's
+/// length rounded up to whole 4 KiB pages, the size recovery reads from tag
+/// 7, so it does not change across a reopen.
 fn manifest_meta(m: table::TableMeta, nonce: u64, id: &manifest::Identity) -> TableMeta {
     TableMeta {
         number: m.number,
-        size: m.size,
+        size: manifest::page_rounded(m.size),
         smallest: m.smallest,
         largest: m.largest,
         min_seq: m.min_seq,
