@@ -4,14 +4,17 @@
 //! # Identity and contents
 //!
 //! A version holds one [`TableHandle`] per table: what the manifest
-//! records (number, key range, size, seqs, entries) and a slot for the
-//! table's contents, an open [`Table`] (filter, index, handles, fence),
-//! loaded on first use through [`Fs`] (footer, filter and index: 2–3
-//! reads) and dropped when the cache evicts it. A table has one handle for
-//! the life of the store session: versions share it by `Arc`.
+//! records (number, key range, size, seqs, entries, nonce and origin) and
+//! a slot for the table's contents, a [`LoadedTable`] (slice 040: an open
+//! table v2, `Table2`: its filter and index pages, index level 0 and the
+//! fence), loaded on first use through [`Fs`] (the footer page, then the
+//! filter and index pages: 2 reads) and dropped when the cache evicts it.
+//! A table has one handle for the life of the store session: versions
+//! share it by `Arc`.
 //!
-//! A loaded table reads its data blocks through the block cache, and only
-//! on a block-cache miss through its file, which sits in a slot of its own
+//! A loaded table reads its pages through the block cache (4 KiB pages
+//! keyed by table, logical page and class; `cache.rs`), and only on a
+//! block-cache miss through its file, which sits in a slot of its own
 //! ([`FileSlot`]): opened on demand, closed when the cache evicts it.
 //!
 //! # Two bounds
@@ -28,8 +31,10 @@
 //!   waiter always gets a place: no read ever fails or exceeds the bound
 //!   for want of a descriptor.
 //! - **Metadata bytes (soft).** Every loaded table is charged to slice
-//!   028's metadata share (`Table::metadata_bytes`), and so is the index
-//!   and filter a table builder is writing. Every charge that grows goes
+//!   028's metadata share (`LoadedTable::metadata_bytes`). (Slice 040: a
+//!   table v2 builder charges everything it buffers, the index entries
+//!   and filter hashes included, to the background share.) Every charge
+//!   that grows goes
 //!   through [`MetaCharge::set`], which first evicts the least recently
 //!   used unpinned table until the growth fits the share, under the cache
 //!   lock, so `metadata.live` never passes the limit while something could
@@ -134,18 +139,20 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use arc_swap::ArcSwapOption;
 
 use crate::budget::{self, Charge, Ledger};
+use crate::cache::{Pages, SharedPages};
 use crate::error::{Error, Result};
-use crate::fs::{Fs, ReadableFile};
+use crate::fs::{BlockBuf, FileLock, Fs, ReadableFile, WritableFile};
 use crate::key::{Kind, Seq};
 use crate::manifest::TableMeta;
-use crate::table::{SharedCache, Table, table_path};
+use crate::table::{SharedCache, table_path};
+use crate::table2::{ObjectIdentity, PAGE_SIZE, Table2, Table2Cache, ValueKind};
 
 /// Tables loaded while the metadata share's live bytes are at most
 /// `limit / PIN_FRACTION` are pinned (see "Pinned tables" in the module
@@ -189,7 +196,7 @@ pub struct TableCacheStats {
     /// Tables the cache holds open now.
     pub open: u64,
     /// Tables opened since the store opened: each miss that read a
-    /// table's footer, index and filter, counted once.
+    /// table's footer, filter and index pages, counted once.
     pub opened: u64,
     /// Tables the cache closed to stay within a bound since the store
     /// opened.
@@ -297,8 +304,9 @@ fn push_ring<T>(ring: &mut VecDeque<Weak<T>>, swept: &mut usize, w: Weak<T>) {
 pub(crate) struct TableCache {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
-    /// The store's block cache, which every loaded table reads through.
-    block_cache: Option<SharedCache>,
+    /// The store's block cache of table v2 pages (slice 040), which every
+    /// loaded table reads through.
+    block_cache: Option<SharedPages>,
     ledger: Arc<Ledger>,
     max_open: u64,
     /// Table files open, or reserved by an open in progress. Raised only
@@ -341,7 +349,7 @@ impl TableCache {
     pub(crate) fn new(
         fs: Arc<dyn Fs>,
         dir: PathBuf,
-        block_cache: Option<SharedCache>,
+        block_cache: Option<SharedPages>,
         ledger: Arc<Ledger>,
         max_open: u64,
     ) -> Arc<TableCache> {
@@ -372,7 +380,7 @@ impl TableCache {
 
     /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
     /// "Pinned tables" in the module docs).
-    fn pins(&self, h: &TableHandle, t: &Table) -> bool {
+    fn pins(&self, h: &TableHandle, t: &LoadedTable) -> bool {
         if h.l0 {
             return true;
         }
@@ -382,7 +390,7 @@ impl TableCache {
             return true;
         }
         // The reserve's metadata, at `t`'s metadata per file byte.
-        let meta = u128::try_from(t.metadata_bytes()).unwrap_or(u128::MAX);
+        let meta = u128::from(t.metadata_bytes());
         let reserve = u128::from(self.pin_reserve.load(Ordering::Relaxed)).saturating_mul(meta)
             / u128::from(h.meta.size.max(1));
         u128::from(live).saturating_add(reserve) <= u128::from(limit)
@@ -396,8 +404,17 @@ impl TableCache {
         &self.dir
     }
 
+    /// The block cache of a v1 table (`table::Table::load`): none. Slice
+    /// 040: the engine loads only table v2, and its block cache holds v2
+    /// pages ([`TableCache::pages`]); v1 tables are test oracles, opened
+    /// outside a store.
     pub(crate) fn block_cache(&self) -> Option<SharedCache> {
-        self.block_cache.clone()
+        None
+    }
+
+    /// The store's block cache of table v2 pages, if it has one.
+    pub(crate) fn pages(&self) -> Option<&Pages> {
+        self.block_cache.as_deref()
     }
 
     pub(crate) fn stats(&self) -> TableCacheStats {
@@ -453,8 +470,9 @@ impl TableCache {
     }
 
     /// A handle for a table just written (a flush's in L0, a compaction's
-    /// below), loaded: what `Table::open` verified before slice 029 is
-    /// verified here, and the table is in the cache for its first reads.
+    /// below), loaded: what `Table2::open` verifies (the footer, filter
+    /// and index pages) is verified here, and the table is in the cache
+    /// for its first reads.
     pub(crate) fn register(
         self: &Arc<Self>,
         meta: TableMeta,
@@ -467,7 +485,7 @@ impl TableCache {
 
     /// Loads `h`'s table, or waits for the thread loading it. On success
     /// the table is in the handle's slot.
-    fn load(self: &Arc<Self>, h: &Arc<TableHandle>) -> Result<Arc<Table>> {
+    fn load(self: &Arc<Self>, h: &Arc<TableHandle>) -> Result<Arc<LoadedTable>> {
         let mut held = self.lock();
         loop {
             if let Some(t) = h.slot.load_full() {
@@ -480,7 +498,7 @@ impl TableCache {
             held = self.wait(held);
         }
         drop(held);
-        let r = Table::load(self, h.meta.number);
+        let r = LoadedTable::load(self, &h.meta);
         let mut held = self.lock();
         h.loading.store(false, Ordering::Relaxed);
         let r = r.map(|t| {
@@ -926,6 +944,255 @@ impl Drop for FileToken {
 }
 
 // ---------------------------------------------------------------------------
+// Loaded tables (slice 040: table v2)
+
+/// Bytes a loaded table holds besides [`Table2::resident_bytes`] and its
+/// footer's two keys ([`LoadedTable::metadata_bytes`]): the table and its
+/// engine wrapper, the engine's `TableHandle`, the file slot, the open
+/// file and the slot reader with their `Arc` counts, and the file handle,
+/// estimated at 64 bytes.
+pub(crate) const TABLE_OVERHEAD: usize = size_of::<LoadedTable>()
+    + size_of::<TableHandle>()
+    + size_of::<FileSlot>()
+    + size_of::<OpenFile>()
+    + size_of::<SlotFile>()
+    + 4 * 2 * size_of::<usize>()
+    + 64;
+
+/// The kind of entry a [`ValueKind`] is, as the engine's merge and drop
+/// rules see it.
+#[inline]
+pub(crate) fn kind_of(k: ValueKind) -> Kind {
+    match k {
+        ValueKind::Tombstone => Kind::Tombstone,
+        _ => Kind::Value,
+    }
+}
+
+/// An open table v2 as the table cache holds it (slice 040): the table,
+/// read through its file slot (opened and closed by the cache within
+/// `max_open_files`), its CLOCK reference bit and its metadata charge.
+#[derive(Debug)]
+pub(crate) struct LoadedTable {
+    table: Table2,
+    /// The table cache's reference bit (slice 029): set on access, cleared
+    /// by the CLOCK hand.
+    used: AtomicBool,
+    /// [`LoadedTable::metadata_bytes`], charged to the store's metadata
+    /// share while the table lives (slice 028), so a table a compaction
+    /// removed counts until its last reader drops it.
+    charge: Option<MetaCharge>,
+}
+
+impl LoadedTable {
+    /// Opens table `meta` through `cache` (slice 040): its file within
+    /// `max_open_files` (the slot opens it to learn its length), then
+    /// `Table2::open` (the footer, then the filter and index: two reads,
+    /// every page verified) under the identity the manifest records (the
+    /// file number, the origin store and shard, the table's nonce; slice
+    /// 039), with the page count the manifest records. The metadata is
+    /// charged once the table is open, making room in the share first.
+    pub(crate) fn load(cache: &Arc<TableCache>, meta: &TableMeta) -> Result<LoadedTable> {
+        let path = table_path(cache.dir(), meta.number);
+        let slot = FileSlot::new(meta.number);
+        let len = slot.read(cache, |f| Ok(f.len()))?;
+        let file = Arc::new(SlotFile {
+            slot,
+            cache: Arc::clone(cache),
+            len,
+        });
+        let fs: Arc<dyn Fs> = Arc::new(SlotFs {
+            inner: Arc::clone(&cache.fs),
+            file,
+        });
+        let pages = u32::try_from(meta.size.div_ceil(PAGE_SIZE as u64)).map_err(|_| {
+            Error::corruption(format!(
+                "table {}: {} bytes is more than 2^32 pages",
+                meta.number, meta.size
+            ))
+        })?;
+        let table = Table2::open(&fs, &path, pages, identity(meta))?;
+        let mut t = LoadedTable {
+            table,
+            used: AtomicBool::new(false),
+            charge: None,
+        };
+        let mut charge = MetaCharge::in_cache(cache);
+        charge.set(t.metadata_bytes());
+        t.charge = Some(charge);
+        Ok(t)
+    }
+
+    /// `table` around a table opened outside a store (tests): not charged.
+    pub(crate) fn fixed(table: Table2) -> LoadedTable {
+        LoadedTable {
+            table,
+            used: AtomicBool::new(false),
+            charge: None,
+        }
+    }
+
+    /// The open table v2.
+    #[inline]
+    pub(crate) fn table(&self) -> &Table2 {
+        &self.table
+    }
+
+    /// The bytes the table holds in memory, charged to the metadata share:
+    /// [`Table2::resident_bytes`] (filter and index pages, index level 0,
+    /// the fence), the footer's two keys and [`TABLE_OVERHEAD`].
+    pub(crate) fn metadata_bytes(&self) -> u64 {
+        let f = self.table.footer();
+        self.table.resident_bytes()
+            + (f.smallest.capacity() + f.largest.capacity()) as u64
+            + TABLE_OVERHEAD as u64
+    }
+
+    /// Sets the table cache's reference bit, if clear (slice 029).
+    #[inline]
+    pub(crate) fn touch(&self) {
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts the table's metadata charge as pending eviction (slice 029
+    /// review fix 1): it was evicted from its slot while held.
+    pub(crate) fn mark_pending(&self) {
+        if let Some(c) = &self.charge {
+            c.mark_pending();
+        }
+    }
+
+    /// Clears the reference bit; returns whether it was set.
+    pub(crate) fn take_used(&self) -> bool {
+        self.used.swap(false, Ordering::Relaxed)
+    }
+
+    /// The newest version of `key` at `snapshot` in this table (slice
+    /// 040): the filter (`hash` is `key_hash(key)`), the fence, then
+    /// `Table2::get_value` through the block cache view `cache` (a miss
+    /// reads and verifies the page and caches it; a hit verifies nothing;
+    /// a large value is read from the file, bypassing the cache). The value
+    /// goes to `out` (cleared first); its kind is returned, `None` if the
+    /// table holds no version of `key` visible at `snapshot`.
+    #[inline]
+    pub(crate) fn get<C: Table2Cache>(
+        &self,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+        cache: &mut C,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<ValueKind>> {
+        if !self.table.may_contain(hash) {
+            return Ok(None);
+        }
+        Ok(self
+            .table
+            .get_value(key, snapshot, cache, out)?
+            .map(|f| f.kind))
+    }
+}
+
+/// The identity table `meta` is bound to (slice 039): the file number, the
+/// origin store and shard, and the table's nonce.
+pub(crate) fn identity(meta: &TableMeta) -> ObjectIdentity {
+    ObjectIdentity {
+        store_uuid: meta.store_uuid,
+        origin_shard: meta.origin_shard,
+        object_id: meta.number,
+        nonce: meta.nonce,
+    }
+}
+
+/// A table file as `Table2` reads it (slice 040): every read goes through
+/// the table's [`FileSlot`], so the file is open only within
+/// `max_open_files` (slice 029).
+#[derive(Debug)]
+struct SlotFile {
+    slot: Arc<FileSlot>,
+    cache: Arc<TableCache>,
+    /// The file's length, read when the table was loaded.
+    len: u64,
+}
+
+/// An engine error as the `io::Error` a `ReadableFile` returns; `Table2`
+/// turns it back with `Error::from`, so an I/O error keeps its kind.
+fn to_io(e: Error) -> io::Error {
+    match e {
+        Error::Io(e) | Error::NoSpace(e) => e,
+        other => io::Error::other(other),
+    }
+}
+
+impl ReadableFile for SlotFile {
+    #[inline]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.slot
+            .read(&self.cache, |f| f.read_exact_at(offset, buf))
+            .map_err(to_io)
+    }
+
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        // A spare is reused only when it is exactly `len` long, so every
+        // buffer a table read returns is exactly its pages (a read-ahead
+        // span shorter than the last one gets a fresh buffer; spans are
+        // mostly the full 64 pages, so the reuse stays).
+        let spare = spare.filter(|b| b.alloc_len() == len);
+        self.slot
+            .read(&self.cache, |f| f.read_block(offset, len, spare))
+            .map_err(to_io)
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+/// The `Fs` a table is opened through (slice 040): `open` returns the
+/// table's [`SlotFile`]; everything else is the store's `Fs`. Lives only
+/// for `Table2::open`.
+#[derive(Debug)]
+struct SlotFs {
+    inner: Arc<dyn Fs>,
+    file: Arc<SlotFile>,
+}
+
+impl Fs for SlotFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        self.inner.create(path)
+    }
+    fn open(&self, _path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        Ok(Arc::clone(&self.file) as Arc<dyn ReadableFile>)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Handles
 
 /// A table of a version: what the manifest records, and the slot its
@@ -937,9 +1204,9 @@ pub(crate) struct TableHandle {
     /// The table, pinned: set once, never evicted while the handle lives
     /// (L0's, and tables loaded while the metadata share was roomy). The
     /// hot path reads it with one load.
-    pin: OnceLock<Arc<Table>>,
+    pin: OnceLock<Arc<LoadedTable>>,
     /// The table while it is loaded (pinned ones included).
-    slot: ArcSwapOption<Table>,
+    slot: ArcSwapOption<LoadedTable>,
     /// `None` for a handle made around a table opened outside a store
     /// (tests), which stays loaded.
     cache: Option<Arc<TableCache>>,
@@ -975,7 +1242,7 @@ impl Drop for TableHandle {
 impl TableHandle {
     /// A handle around `table`, opened outside any table cache; it is
     /// never evicted. For tests and test hooks.
-    pub(crate) fn fixed(meta: TableMeta, table: Arc<Table>) -> Arc<TableHandle> {
+    pub(crate) fn fixed(meta: TableMeta, table: Arc<LoadedTable>) -> Arc<TableHandle> {
         Arc::new(TableHandle {
             meta,
             l0: false,
@@ -989,7 +1256,7 @@ impl TableHandle {
 
     /// The table, loaded if it is not: for a read that holds it for a
     /// while (an iterator), or a check.
-    pub(crate) fn table(self: &Arc<Self>) -> Result<Arc<Table>> {
+    pub(crate) fn table(self: &Arc<Self>) -> Result<Arc<LoadedTable>> {
         if let Some(t) = self.pin.get() {
             return Ok(Arc::clone(t));
         }
@@ -1009,17 +1276,22 @@ impl TableHandle {
     /// Runs `f` on the table, loaded if it is not. The hot path: a pinned
     /// table is one load of the pin (no reference count, no reference
     /// bit); an unpinned loaded table is held by an `ArcSwap` guard, with
-    /// no lock and no shared count while a per-thread slot is free.
+    /// no lock and no shared count while a per-thread debt slot is free.
     #[inline]
-    pub(crate) fn with<R>(self: &Arc<Self>, f: impl FnOnce(&Table) -> Result<R>) -> Result<R> {
+    pub(crate) fn with<R>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&LoadedTable) -> Result<R>,
+    ) -> Result<R> {
         if let Some(t) = self.pin.get() {
             return f(t);
         }
         self.with_unpinned(f)
     }
 
-    /// [`TableHandle::with`] for a table that is not pinned.
-    fn with_unpinned<R>(self: &Arc<Self>, f: impl FnOnce(&Table) -> Result<R>) -> Result<R> {
+    /// [`TableHandle::with`] for a table that is not pinned: kept out of
+    /// line, off the pinned path.
+    #[inline(never)]
+    fn with_unpinned<R>(self: &Arc<Self>, f: impl FnOnce(&LoadedTable) -> Result<R>) -> Result<R> {
         let g = self.slot.load();
         if let Some(t) = g.as_ref() {
             t.touch();
@@ -1030,29 +1302,16 @@ impl TableHandle {
         f(&t)
     }
 
-    /// `Table::get_hashed` through [`TableHandle::with`].
+    /// [`LoadedTable::get`] through [`TableHandle::with`].
     #[inline]
-    pub(crate) fn get_hashed(
+    pub(crate) fn get<C: Table2Cache>(
         self: &Arc<Self>,
         key: &[u8],
         hash: u64,
         snapshot: Seq,
-    ) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
-        match self.pin.get() {
-            Some(t) => t.get_hashed(key, hash, snapshot),
-            None => self.get_hashed_unpinned(key, hash, snapshot),
-        }
-    }
-
-    /// [`TableHandle::get_hashed`] for a table that is not pinned: kept
-    /// out of line, off the pinned path.
-    #[inline(never)]
-    fn get_hashed_unpinned(
-        self: &Arc<Self>,
-        key: &[u8],
-        hash: u64,
-        snapshot: Seq,
-    ) -> Result<Option<(Seq, Kind, Vec<u8>)>> {
-        self.with_unpinned(|t| t.get_hashed(key, hash, snapshot))
+        cache: &mut C,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<ValueKind>> {
+        self.with(|t| t.get(key, hash, snapshot, cache, out))
     }
 }

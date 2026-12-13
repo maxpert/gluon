@@ -29,6 +29,7 @@
 //!   heads instead. Both pick the least head under the same total order,
 //!   so they agree exactly.
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
@@ -36,11 +37,14 @@ use std::sync::Arc;
 use gluon_simd::Kernels;
 
 use crate::block::Entry;
+use crate::cache::{CacheRef, Pages};
 use crate::db::TableHandle;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
 use crate::table::TableIter;
+use crate::table_cache::{LoadedTable, kind_of};
+use crate::table2::{EntryRef, PageCache, Table2Iter};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -72,44 +76,35 @@ const PREFIX_LEN: usize = 8;
 pub(crate) const LINEAR_MAX_SOURCES: usize = 1;
 
 /// One run of entries in internal order.
-pub(crate) enum Source {
+pub(crate) enum Source<'a> {
     /// A memtable, streamed from its range cursor.
     Mem(MemRange),
-    /// One table.
-    Table(TableIter),
+    /// One table v2 (slice 040).
+    Table(TableSource<'a>),
     /// A level of non-overlapping tables sorted by key, read one at a time.
-    Level(LevelIter),
+    Level(LevelIter<'a>),
+    /// One v1 table: only through the [`scan_sources`] test hook, whose
+    /// tests build v1 tables (`table.rs` stays as a test oracle).
+    V1(TableIter),
 }
 
-impl fmt::Debug for Source {
+impl fmt::Debug for Source<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Mem(_) => f.write_str("Source::Mem"),
             Source::Table(_) => f.write_str("Source::Table"),
             Source::Level(l) => write!(f, "Source::Level({} tables)", l.tables.len()),
+            Source::V1(_) => f.write_str("Source::V1"),
         }
     }
 }
 
-impl Source {
+impl<'a> Source<'a> {
     /// A memtable source, positioned before the memtable's first entry. It
     /// reads nothing until the first step, so a seek right after costs
     /// only the seek.
-    pub(crate) fn mem(mem: &Arc<Memtable>) -> Source {
+    pub(crate) fn mem(mem: &Arc<Memtable>) -> Source<'a> {
         Source::Mem(mem.range(b""))
-    }
-
-    /// A source over one level of non-overlapping tables sorted by key.
-    /// Its table iterators fill the block cache if `fill` (user scans) and
-    /// only probe it otherwise (compaction).
-    pub(crate) fn level(tables: Vec<Arc<TableHandle>>, fill: bool) -> Source {
-        Source::Level(LevelIter {
-            tables,
-            fill,
-            next: 0,
-            it: None,
-            live: false,
-        })
     }
 
     /// Positions the source so that the next step reaches its first entry
@@ -122,8 +117,9 @@ impl Source {
                 m.seek(key);
                 Ok(())
             }
-            Source::Table(t) => t.seek(key),
+            Source::Table(t) => t.it.seek(key),
             Source::Level(l) => l.seek(key),
+            Source::V1(t) => t.seek(key),
         }
     }
 
@@ -132,8 +128,9 @@ impl Source {
     fn advance(&mut self) -> Result<bool> {
         match self {
             Source::Mem(m) => Ok(m.advance()),
-            Source::Table(t) => t.advance(),
+            Source::Table(t) => t.it.step(&mut t.cur),
             Source::Level(l) => l.advance(),
+            Source::V1(t) => t.advance(),
         }
     }
 
@@ -142,18 +139,26 @@ impl Source {
     fn skip_user_key(&mut self) -> Result<bool> {
         match self {
             Source::Mem(m) => Ok(m.skip_user_key()),
-            Source::Table(t) => t.skip_user_key(),
+            Source::Table(t) => t.it.skip(&mut t.cur),
             Source::Level(l) => l.skip_user_key(),
+            Source::V1(t) => t.skip_user_key(),
         }
     }
 
     /// The current entry's user key, valid until the next step.
     #[inline]
-    fn key(&self) -> &[u8] {
+    pub(crate) fn key(&self) -> &[u8] {
         match self {
             Source::Mem(m) => m.key(),
-            Source::Table(t) => t.key(),
-            Source::Level(l) => l.it.as_ref().filter(|_| l.live).map_or(&[], |t| t.key()),
+            Source::Table(t) => &t.cur.key,
+            Source::Level(l) => {
+                if l.live {
+                    &l.cur.key
+                } else {
+                    &[]
+                }
+            }
+            Source::V1(t) => t.key(),
         }
     }
 
@@ -169,65 +174,207 @@ impl Source {
 
     /// The current entry's seq.
     #[inline]
-    fn seq(&self) -> Seq {
+    pub(crate) fn seq(&self) -> Seq {
         match self {
             Source::Mem(m) => m.seq(),
-            Source::Table(t) => t.seq(),
-            Source::Level(l) => l.it.as_ref().map_or(0, |t| t.seq()),
+            Source::Table(t) => t.cur.seq,
+            Source::Level(l) => l.cur.seq,
+            Source::V1(t) => t.seq(),
         }
     }
 
     /// The current entry's kind.
     #[inline]
-    fn kind(&self) -> Kind {
+    pub(crate) fn kind(&self) -> Kind {
         match self {
             Source::Mem(m) => m.kind(),
-            Source::Table(t) => t.kind(),
-            Source::Level(l) => l.it.as_ref().map_or(Kind::Value, |t| t.kind()),
+            Source::Table(t) => t.cur.kind,
+            Source::Level(l) => l.cur.kind,
+            Source::V1(t) => t.kind(),
         }
     }
 
     /// The current entry's value, valid until the next step.
     #[inline]
-    fn value(&self) -> &[u8] {
+    pub(crate) fn value(&self) -> &[u8] {
         match self {
             Source::Mem(m) => m.value(),
-            Source::Table(t) => t.value(),
-            Source::Level(l) => l.it.as_ref().filter(|_| l.live).map_or(&[], |t| t.value()),
+            Source::Table(t) => &t.cur.value,
+            Source::Level(l) => {
+                if l.live {
+                    &l.cur.value
+                } else {
+                    &[]
+                }
+            }
+            Source::V1(t) => t.value(),
         }
     }
 }
 
+/// A table source's current entry (slice 040). `Table2Iter` lends each
+/// entry only until its next step, while the merge reads a source's entry
+/// after other sources step, so the entry is copied into these buffers,
+/// which the source owns and reuses: no allocation per entry once they
+/// have grown to the largest key and value.
+#[derive(Debug)]
+struct Current {
+    key: Vec<u8>,
+    seq: Seq,
+    kind: Kind,
+    value: Vec<u8>,
+}
+
+impl Current {
+    /// The key buffer starts at the longest key (`MAX_KEY_LEN`, 1 KiB), so
+    /// it never grows: hidden entries with longer keys than the visible
+    /// ones cost no allocation (slice 019's scan bound). The value buffer
+    /// grows to the largest value the source passes.
+    fn new() -> Current {
+        Current {
+            key: Vec::with_capacity(crate::key::MAX_KEY_LEN),
+            seq: 0,
+            kind: Kind::Value,
+            value: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, e: &EntryRef<'_>) {
+        self.key.clear();
+        self.key.extend_from_slice(e.key);
+        self.seq = e.seq;
+        self.kind = kind_of(e.kind);
+        self.value.clear();
+        self.value.extend_from_slice(e.value);
+    }
+}
+
+/// A table v2 iterator (slice 040): through the block cache, which it
+/// fills (a user scan: hits verify nothing, a miss reads ahead, verifies
+/// and inserts), or straight from the file (compaction, which must not
+/// fill the cache; a store with no cache), reading ahead and verifying
+/// every group it reaches.
+pub(crate) enum TableIt<'a> {
+    Cached(Table2Iter<'a, CacheRef<'a>>),
+    Direct(Table2Iter<'a, PageCache>),
+}
+
+impl<'a> TableIt<'a> {
+    /// An iterator over `t`, through `cache` if given.
+    fn new(t: &'a LoadedTable, cache: Option<&'a mut CacheRef<'a>>) -> TableIt<'a> {
+        match cache {
+            Some(c) => TableIt::Cached(t.table().iter_cached(c)),
+            None => TableIt::Direct(t.table().iter()),
+        }
+    }
+
+    fn seek(&mut self, key: &[u8]) -> Result<()> {
+        match self {
+            TableIt::Cached(i) => i.seek(key),
+            TableIt::Direct(i) => i.seek(key),
+        }
+    }
+
+    /// Steps to the next entry, copied into `cur`; `Ok(false)` at the end.
+    #[inline]
+    fn step(&mut self, cur: &mut Current) -> Result<bool> {
+        let e = match self {
+            TableIt::Cached(i) => i.next()?,
+            TableIt::Direct(i) => i.next()?,
+        };
+        match e {
+            Some(e) => {
+                cur.set(&e);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Steps past every entry whose user key is `cur`'s, to the first
+    /// with another, copied into `cur`; `Ok(false)` at the end. Passed
+    /// entries are compared in place, not copied.
+    fn skip(&mut self, cur: &mut Current) -> Result<bool> {
+        loop {
+            let e = match self {
+                TableIt::Cached(i) => i.next()?,
+                TableIt::Direct(i) => i.next()?,
+            };
+            match e {
+                Some(e) if e.key == cur.key.as_slice() => {}
+                Some(e) => {
+                    cur.set(&e);
+                    return Ok(true);
+                }
+                None => return Ok(false),
+            }
+        }
+    }
+}
+
+/// One table v2 as a source.
+pub(crate) struct TableSource<'a> {
+    it: TableIt<'a>,
+    cur: Current,
+}
+
 /// The tables of one level (L1+), sorted and non-overlapping, read one
-/// after the other through one table iterator, whose buffers carry over
-/// from table to table.
-pub(crate) struct LevelIter {
-    tables: Vec<Arc<TableHandle>>,
-    /// Whether the table iterator fills the block cache.
-    fill: bool,
+/// after the other. Each table is loaded through the table cache when the
+/// level reaches it (slice 029), into a cell of its [`ReadSet`] that keeps
+/// it for the read; its entries go through one [`Current`], whose buffers
+/// carry over from table to table.
+pub(crate) struct LevelIter<'a> {
+    tables: &'a [Arc<TableHandle>],
+    /// One cell per table: the table once loaded.
+    loaded: &'a [OnceCell<Arc<LoadedTable>>],
+    /// Through the block cache: one view per table from `base` on, each
+    /// lent to that table's iterator; empty when reading files directly.
+    caches: &'a mut [CacheRef<'a>],
+    base: usize,
+    cached: bool,
     /// Next table to open when the current one is exhausted.
     next: usize,
-    /// The table iterator; kept once made, for its buffers.
-    it: Option<TableIter>,
+    it: Option<TableIt<'a>>,
+    cur: Current,
     /// Whether `it` is positioned in table `next - 1` and may have more.
     live: bool,
 }
 
-impl LevelIter {
+impl<'a> LevelIter<'a> {
     /// Points the iterator at table `i`, before its first entry, loading
-    /// the table through the table cache if it is not (slice 029).
-    fn open(&mut self, i: usize) -> Result<Option<&mut TableIter>> {
-        let Some(t) = self.tables.get(i) else {
-            return Ok(None);
+    /// the table through the table cache if it is not (slice 029). Returns
+    /// whether there is a table `i`. Tables are opened in ascending order.
+    fn open(&mut self, i: usize) -> Result<bool> {
+        let (tables, loaded) = (self.tables, self.loaded);
+        let (Some(h), Some(cell)) = (tables.get(i), loaded.get(i)) else {
+            self.it = None;
+            return Ok(false);
         };
-        let table = t.table()?;
-        match &mut self.it {
-            Some(it) => it.reset(&table),
-            None => self.it = Some(table.iter_with(self.fill)),
+        if cell.get().is_none() {
+            // Set once: the level opens each table at most once.
+            let _ = cell.set(h.table()?);
         }
+        let t = cell
+            .get()
+            .ok_or_else(|| Error::corruption("level iterator: table not loaded"))?;
+        let cache = if self.cached {
+            let caches = std::mem::take(&mut self.caches);
+            let (c, rest) = i
+                .checked_sub(self.base)
+                .and_then(|k| caches.get_mut(k..))
+                .and_then(<[CacheRef<'a>]>::split_first_mut)
+                .ok_or_else(|| Error::corruption("level iterator: tables out of order"))?;
+            self.caches = rest;
+            self.base = i + 1;
+            Some(c)
+        } else {
+            None
+        };
+        self.it = Some(TableIt::new(t, cache));
         self.next = i + 1;
         self.live = true;
-        Ok(self.it.as_mut())
+        Ok(true)
     }
 
     fn seek(&mut self, key: &[u8]) -> Result<()> {
@@ -238,7 +385,9 @@ impl LevelIter {
             .partition_point(|t| t.meta.largest.as_slice() < key);
         self.live = false;
         self.next = i;
-        if let Some(it) = self.open(i)? {
+        if self.open(i)?
+            && let Some(it) = self.it.as_mut()
+        {
             it.seek(key)?;
         }
         Ok(())
@@ -249,34 +398,143 @@ impl LevelIter {
             if self.live
                 && let Some(it) = self.it.as_mut()
             {
-                if it.advance()? {
+                if it.step(&mut self.cur)? {
                     return Ok(true);
                 }
                 self.live = false;
             }
-            if self.open(self.next)?.is_none() {
+            if !self.open(self.next)? {
                 return Ok(false);
             }
         }
     }
 
-    /// As [`TableIter::skip_user_key`], across the level's tables. The
-    /// table iterator compares each key with the one before it, which
-    /// carries over when it moves to the next table, so this holds even if
-    /// a user key were split between two tables (compaction never splits
-    /// one).
+    /// Steps past every version of the current user key, across the
+    /// level's tables: the key stays in the current entry's buffer from
+    /// table to table, so this holds even if a user key were split between
+    /// two tables (compaction never splits one).
     fn skip_user_key(&mut self) -> Result<bool> {
         if !self.live {
             return self.advance();
         }
         loop {
-            if !self.advance()? {
+            if self.live
+                && let Some(it) = self.it.as_mut()
+            {
+                if it.skip(&mut self.cur)? {
+                    return Ok(true);
+                }
+                self.live = false;
+            }
+            if !self.open(self.next)? {
                 return Ok(false);
             }
-            if !self.it.as_ref().is_some_and(TableIter::same_key_as_prev) {
-                return Ok(true);
-            }
         }
+    }
+}
+
+/// What one merge reads (slice 040): its tables, each held while the merge
+/// runs, and the block-cache views their iterators read through. A merge
+/// borrows its sources from here ([`ReadSet::sources`]), so it lives on the
+/// stack of the call that merges.
+///
+/// - **L0 tables** ([`ReadSet::table`]) are loaded when added: each is its
+///   own source (L0 tables overlap).
+/// - **A level** ([`ReadSet::level`]) gets one cell per table, filled when
+///   the level's source reaches the table, so a short scan loads only the
+///   tables it reads.
+/// - **Through the cache** (a user scan with a block cache): one view per
+///   table, lent to its iterator; `Table2Iter` holds its cache for its own
+///   life. Without (compaction; no cache) the iterators read their files.
+pub(crate) struct ReadSet<'a> {
+    pages: Option<&'a Pages>,
+    tables: Vec<Arc<LoadedTable>>,
+    table_caches: Vec<CacheRef<'a>>,
+    levels: Vec<LevelSet<'a>>,
+}
+
+/// One level of a [`ReadSet`].
+struct LevelSet<'a> {
+    tables: &'a [Arc<TableHandle>],
+    loaded: Vec<OnceCell<Arc<LoadedTable>>>,
+    caches: Vec<CacheRef<'a>>,
+}
+
+impl<'a> ReadSet<'a> {
+    /// A set whose tables read through `pages` and fill it (a user scan),
+    /// or, with `None`, read their files directly (compaction).
+    pub(crate) fn new(pages: Option<&'a Pages>) -> ReadSet<'a> {
+        ReadSet {
+            pages,
+            tables: Vec::new(),
+            table_caches: Vec::new(),
+            levels: Vec::new(),
+        }
+    }
+
+    /// Adds one table as its own source, loading it now.
+    pub(crate) fn table(&mut self, h: &Arc<TableHandle>) -> Result<()> {
+        self.tables.push(h.table()?);
+        if self.pages.is_some() {
+            self.table_caches.push(CacheRef::new(self.pages));
+        }
+        Ok(())
+    }
+
+    /// Adds a level (sorted, non-overlapping tables) as one source.
+    pub(crate) fn level(&mut self, tables: &'a [Arc<TableHandle>]) {
+        let caches = if self.pages.is_some() {
+            vec![CacheRef::new(self.pages); tables.len()]
+        } else {
+            Vec::new()
+        };
+        self.levels.push(LevelSet {
+            tables,
+            loaded: (0..tables.len()).map(|_| OnceCell::new()).collect(),
+            caches,
+        });
+    }
+
+    /// The sources, newest first: `mems`, then the tables in the order
+    /// added, then the levels in the order added.
+    pub(crate) fn sources<'m>(
+        &'a mut self,
+        mems: impl IntoIterator<Item = &'m Arc<Memtable>>,
+    ) -> Vec<Source<'a>> {
+        let ReadSet {
+            pages,
+            tables,
+            table_caches,
+            levels,
+        } = self;
+        let cached = pages.is_some();
+        let tables: &'a Vec<Arc<LoadedTable>> = tables;
+        let mems = mems.into_iter();
+        let mut out: Vec<Source<'a>> =
+            Vec::with_capacity(mems.size_hint().0 + tables.len() + levels.len());
+        out.extend(mems.map(Source::mem));
+        let mut caches = table_caches.iter_mut();
+        for t in tables {
+            let cache = if cached { caches.next() } else { None };
+            out.push(Source::Table(TableSource {
+                it: TableIt::new(t, cache),
+                cur: Current::new(),
+            }));
+        }
+        for l in levels.iter_mut() {
+            out.push(Source::Level(LevelIter {
+                tables: l.tables,
+                loaded: &l.loaded,
+                caches: &mut l.caches,
+                base: 0,
+                cached,
+                next: 0,
+                it: None,
+                cur: Current::new(),
+                live: false,
+            }));
+        }
+        out
     }
 }
 
@@ -301,7 +559,7 @@ impl Head {
         live: false,
     };
 
-    fn of(s: &Source, live: bool) -> Head {
+    fn of(s: &Source<'_>, live: bool) -> Head {
         if !live {
             return Head::DONE;
         }
@@ -315,8 +573,8 @@ impl Head {
 }
 
 /// Merges sources into one stream in internal order.
-pub(crate) struct MergingIter {
-    sources: Vec<Source>,
+pub(crate) struct MergingIter<'a> {
+    sources: Vec<Source<'a>>,
     /// One per source.
     heads: Vec<Head>,
     kernels: &'static Kernels,
@@ -332,7 +590,7 @@ pub(crate) struct MergingIter {
     winner: Option<usize>,
 }
 
-impl fmt::Debug for MergingIter {
+impl fmt::Debug for MergingIter<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MergingIter")
             .field("sources", &self.sources)
@@ -342,16 +600,16 @@ impl fmt::Debug for MergingIter {
     }
 }
 
-impl MergingIter {
+impl<'a> MergingIter<'a> {
     /// Merges `sources`, listed newest first, from the first entry whose
     /// user key is `>= start` (from the beginning if `start` is `None`).
-    pub(crate) fn new(sources: Vec<Source>, start: Option<&[u8]>) -> Result<Self> {
+    pub(crate) fn new(sources: Vec<Source<'a>>, start: Option<&[u8]>) -> Result<Self> {
         Self::with_kernels(sources, start, gluon_simd::kernels())
     }
 
     /// As [`MergingIter::new`], comparing keys through `kernels`.
     pub(crate) fn with_kernels(
-        sources: Vec<Source>,
+        sources: Vec<Source<'a>>,
         start: Option<&[u8]>,
         kernels: &'static Kernels,
     ) -> Result<Self> {
@@ -362,7 +620,7 @@ impl MergingIter {
     /// As [`MergingIter::with_kernels`], with the selection structure
     /// forced: the loser tree if `tree`, else the linear pass.
     fn with_selection(
-        mut sources: Vec<Source>,
+        mut sources: Vec<Source<'a>>,
         start: Option<&[u8]>,
         kernels: &'static Kernels,
         tree: bool,
@@ -509,7 +767,7 @@ impl MergingIter {
 
     /// Source `i`, to read its current entry.
     #[inline]
-    fn source(&self, i: usize) -> &Source {
+    pub(crate) fn source(&self, i: usize) -> &Source<'a> {
         &self.sources[i]
     }
 
@@ -575,7 +833,7 @@ impl MergingIter {
 /// as of `snapshot`, in key order, at most `limit` of them: for each user
 /// key the newest version with `seq <= snapshot`, skipped if a tombstone.
 pub(crate) fn scan(
-    sources: Vec<Source>,
+    sources: Vec<Source<'_>>,
     snapshot: Seq,
     start: &[u8],
     end: Option<&[u8]>,
@@ -602,7 +860,7 @@ enum Step {
 /// makes the merge skip its key in every source in place
 /// ([`MergingIter::skip_user_key`]), so no key is kept aside.
 fn scan_with(
-    sources: Vec<Source>,
+    sources: Vec<Source<'_>>,
     snapshot: Seq,
     start: &[u8],
     end: Option<&[u8]>,
@@ -667,38 +925,23 @@ pub fn scan_sources(
     limit: usize,
     kernels: &'static gluon_simd::Kernels,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let sources = sources
-        .into_iter()
-        .map(|s| match s {
-            ScanSource::Mem(m) => Source::mem(&m),
+    // Slice 040: the hook's tables are v1 (its tests build them with the
+    // v1 table API, kept as a test oracle), read by the v1 table iterator.
+    // A level's tables are sorted and disjoint, so each is merged as its
+    // own source: no two of them hold the same user key, so the merged
+    // stream is the one a level source gives.
+    let mut out: Vec<Source<'_>> = Vec::with_capacity(sources.len());
+    for s in sources {
+        match s {
+            ScanSource::Mem(m) => out.push(Source::mem(&m)),
             // User scans fill the block cache, as `Db::scan`'s sources do.
-            ScanSource::Table(t) => Source::Table(t.iter_with(true)),
-            ScanSource::Level(ts) => Source::level(
-                ts.into_iter()
-                    .map(|(m, table)| {
-                        // The level reads only `largest`; the rest is
-                        // carried over as the engine records it.
-                        let meta = crate::manifest::TableMeta {
-                            number: m.number,
-                            size: m.size,
-                            smallest: m.smallest,
-                            largest: m.largest,
-                            min_seq: m.min_seq,
-                            max_seq: m.max_seq,
-                            entries: m.entries,
-                            // Slice 039: a scan over bare tables has no
-                            // manifest record, so no nonce or origin.
-                            nonce: 0,
-                            store_uuid: [0; 16],
-                            origin_shard: 0,
-                        };
-                        TableHandle::fixed(meta, table)
-                    })
-                    .collect(),
-                true,
-            ),
-        })
-        .collect();
+            ScanSource::Table(t) => out.push(Source::V1(t.iter_with(true))),
+            ScanSource::Level(ts) => {
+                out.extend(ts.into_iter().map(|(_, t)| Source::V1(t.iter_with(true))));
+            }
+        }
+    }
+    let sources = out;
     scan_with(sources, snapshot, start, end, limit, kernels)
 }
 
@@ -807,7 +1050,9 @@ mod tests {
     #[test]
     fn level_skip_crosses_tables() {
         use crate::fs::{Fs, SimFs};
-        use crate::table::{Table, TableBuilder, TableOptions, table_path};
+        use crate::table::table_path;
+        use crate::table_cache::identity;
+        use crate::table2::{FileSink, ObjectIdentity, Table2, Table2Builder, Table2Options};
         use std::path::Path;
 
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
@@ -824,43 +1069,61 @@ mod tests {
                 (b"z", 4, Kind::Value),
             ],
         ];
+        // Slice 040: the level's tables are table v2.
         let handles: Vec<Arc<TableHandle>> = tables
             .iter()
             .enumerate()
             .map(|(n, entries)| {
                 let number = n as u64 + 1;
                 let path = table_path(Path::new("db"), number);
-                let mut b = TableBuilder::new(&fs, &path, number, TableOptions::default()).unwrap();
+                let id = ObjectIdentity {
+                    store_uuid: [4; 16],
+                    origin_shard: 0,
+                    object_id: number,
+                    nonce: 7,
+                };
+                let sink = FileSink::create(&fs, &path).unwrap();
+                let mut b = Table2Builder::new(sink, Table2Options::default(), id).unwrap();
                 for (k, seq, kind) in entries.iter() {
-                    b.add(k, *seq, *kind, &seq.to_le_bytes()).unwrap();
+                    let v = seq.to_le_bytes();
+                    let v: &[u8] = if *kind == Kind::Value { &v } else { b"" };
+                    b.add(k, *seq, *kind, v).unwrap();
                 }
-                let m = b.finish().unwrap();
+                let (_, m) = b.finish().unwrap();
                 let meta = crate::manifest::TableMeta {
-                    number: m.number,
-                    size: m.size,
-                    smallest: m.smallest,
-                    largest: m.largest,
-                    min_seq: m.min_seq,
-                    max_seq: m.max_seq,
-                    entries: m.entries,
-                    nonce: 0,
-                    store_uuid: [0; 16],
+                    number,
+                    size: u64::from(m.pages) * 4096,
+                    smallest: m.footer.smallest.clone(),
+                    largest: m.footer.largest.clone(),
+                    min_seq: m.footer.min_seq,
+                    max_seq: m.footer.max_seq,
+                    entries: m.footer.entries,
+                    nonce: 7,
+                    store_uuid: [4; 16],
                     origin_shard: 0,
                 };
-                let table = Table::open(&fs, &path, number).unwrap();
-                TableHandle::fixed(meta, table)
+                let table = Table2::open(&fs, &path, m.pages, identity(&meta)).unwrap();
+                TableHandle::fixed(meta, Arc::new(LoadedTable::fixed(table)))
             })
             .collect();
 
-        let mut s = Source::level(handles.clone(), false);
+        let mut set = ReadSet::new(None);
+        set.level(&handles);
+        let mut sources = set.sources(std::iter::empty());
+        let s = &mut sources[0];
         assert!(s.advance().unwrap());
         assert!(s.advance().unwrap());
         assert_eq!((s.key(), s.seq()), (&b"k"[..], 8));
         assert!(s.skip_user_key().unwrap());
         assert_eq!((s.key(), s.seq()), (&b"z"[..], 4));
         assert!(!s.skip_user_key().unwrap());
+        drop(sources);
 
-        let got = scan(vec![Source::level(handles, true)], 100, b"", None, 10).unwrap();
+        // Through a cache, which the scan fills.
+        let pages = crate::cache::Pages::with_shards(1 << 20, 1);
+        let mut set = ReadSet::new(Some(&pages));
+        set.level(&handles);
+        let got = scan(set.sources(std::iter::empty()), 100, b"", None, 10).unwrap();
         assert_eq!(
             got,
             vec![
@@ -868,6 +1131,7 @@ mod tests {
                 (b"z".to_vec(), 4u64.to_le_bytes().to_vec())
             ]
         );
+        assert!(pages.entries() > 0, "a scan through the cache fills it");
     }
 
     /// The measurement behind [`LINEAR_MAX_SOURCES`]: ns per merged entry
