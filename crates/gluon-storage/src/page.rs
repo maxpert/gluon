@@ -29,6 +29,7 @@
 //! (`layout::Sections`), so a page has exactly one valid layout.
 
 mod builder;
+pub mod index;
 mod layout;
 mod parse;
 mod view;
@@ -395,6 +396,18 @@ pub mod canary {
         /// Slice 035, K3: `KeyPageView::find` and `get` do not follow a
         /// tie run past the end of the group it starts in.
         K3StopAtGroupEnd,
+        /// Slice 038: the table builder never sets `CONT_NEXT` on a key
+        /// page (design 03 §1.8: "a builder that forgets `CONT_NEXT`").
+        MissingContNext,
+        /// Slice 038: tree descent does not check a child index page's
+        /// `ilevel` against its parent's level − 1; it takes the level from
+        /// the page, so nothing bounds its steps (design 03 §1.8: "a
+        /// reader without the child-level check").
+        DescentNoLevelCheck,
+        /// Slice 038: the table reader takes a group's `run_pages` from its
+        /// index level 0 entry (`run`), not from the key page's header, and
+        /// does not compare the two.
+        RunFromIndex,
     }
 
     thread_local! {
@@ -431,6 +444,9 @@ mod canary {
         RunCapIgnored,
         K2NoTieSearch,
         K3StopAtGroupEnd,
+        MissingContNext,
+        DescentNoLevelCheck,
+        RunFromIndex,
     }
 
     #[inline(always)]

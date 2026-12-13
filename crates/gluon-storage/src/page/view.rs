@@ -501,6 +501,33 @@ impl<'a> KeyPageView<'a> {
         Ok(KeyPageView { page, kernels, l })
     }
 
+    /// Slice 038: a view of a key page **already verified** by
+    /// [`KeyPageView::parse_with_kernels`] (or by the table reader) for the
+    /// same `(object, page_no)`: a cache hit. It runs no checksum and no K4:
+    /// it reads the header and derives the layout only, so it costs a few
+    /// loads, and it does not count in `table2::page_checks`.
+    ///
+    /// Every accessor then answers exactly as the verified view did. Bytes
+    /// that were never verified are a caller bug: the answers are then
+    /// unspecified.
+    pub fn trusted(page: &'a PageBuf, page_no: u32, kernels: &'static Kernels) -> Self {
+        let _ = (page, page_no, kernels);
+        unimplemented!("slice 038: KeyPageView::trusted")
+    }
+
+    /// Slice 038: entry `i` decoded into `out`, reusing its buffers: equal
+    /// to `*out = self.entry(i)`, but `out.key` keeps its allocation, so a
+    /// caller that reuses one [`PageEntry`] allocates nothing once its key
+    /// buffer has grown to the longest key (at most 1,024 bytes).
+    ///
+    /// # Panics
+    ///
+    /// When `i ≥ len()`.
+    pub fn entry_into(&self, i: usize, out: &mut PageEntry) {
+        let _ = (i, out);
+        unimplemented!("slice 038: KeyPageView::entry_into")
+    }
+
     /// The SIMD level's kernels this view uses.
     pub fn kernels(&self) -> &'static Kernels {
         self.kernels
