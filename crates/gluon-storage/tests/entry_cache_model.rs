@@ -20,13 +20,47 @@
 //! stripe's write lock there (§4.4), and the main thread's next write to
 //! that stripe would wait for it. `entry_cache_race.rs` covers that gap.
 //!
+//! # Churn
+//!
+//! A reopen empties the cache, and the random ops reopen about every 100
+//! ops, too few fills between reopens to wrap ring S (about 312 KB at the
+//! 4 MiB share). So once per seed, halfway, a phase with no reopen
+//! (`Run::churn`) writes values near `entry_cache_max_entry_bytes` to 800
+//! cold keys and reads each once, with a hot subset of them read again
+//! between those reads: S wraps, the cold entries are evicted and the hot
+//! ones promoted to M. The phase asserts both counters rose, and checks
+//! every read like any other.
+//!
 //! All three background modes run. In `Manual` the main thread runs the
 //! background steps; in `Threads` the workers do, and the checks still
 //! hold because every check reads at a seq the main thread knows.
 //!
 //! Seeds: `GLUON_EC_MODEL_SEEDS` (default 3 per mode),
 //! `GLUON_EC_MODEL_SEED=n` replays one; `GLUON_EC_MODEL_OPS` (default
-//! 2,500) ops per seed. A failure names its seed and mode.
+//! 2,500) ops per seed. A failure names its seed and mode; a wrong answer
+//! says "stale read".
+//!
+//! # Canaries
+//!
+//! Built with `RUSTFLAGS='--cfg gluon_canary'` (in a target directory of
+//! its own), `canaries_are_caught_by_the_model` plants two of §4.8's
+//! canaries in the engine (`entry_cache::canary`), runs the same seeds,
+//! and requires a stale read in every mode:
+//!
+//! - `FillFromSnapshot`, planted on the main thread: its `get_at`s fill
+//!   with the latest seq as `as_of`, and a later `get` of the key reads
+//!   the snapshot's answer;
+//! - `ProbeBeforeLoad`, planted on the delayed readers: such a reader
+//!   parks first at `CanaryProbed`, which the hook documents as after the
+//!   probe and before the load of `S`, so its `S` is the last seq when it
+//!   is let go, not when it started; the probe's copy of an entry a write
+//!   killed meanwhile is then stale at that `S`.
+//!
+//! The plain tests in the same build run the same seeds with nothing
+//! planted. `LiveInsert`, `SkipStampWhenEmpty` and `PublishBeforeKill`
+//! need a reader at a point this workload does not reach (at
+//! `FillInserted`, on an empty cache, or inside a write);
+//! `entry_cache_race.rs` catches them.
 
 mod entry_cache_util;
 
@@ -39,6 +73,8 @@ use entry_cache_util::{
     seeds, show, show_v,
 };
 use gluon_storage::db::Background;
+#[cfg(gluon_canary)]
+use gluon_storage::entry_cache::canary::{Canary, plant};
 use gluon_storage::entry_cache::{Point, Stats};
 use gluon_storage::fs::{SimFs, SimRng};
 use gluon_storage::key::Seq;
@@ -46,6 +82,47 @@ use gluon_storage::{Db, Options, Snapshot};
 
 const MAX_SNAPS: usize = 4;
 const MAX_DELAYED: usize = 3;
+
+/// The churn phase's cold keys, and how many of them are read again
+/// between the others (see the module docs).
+const CHURN_KEYS: usize = 800;
+const CHURN_HOT: usize = 32;
+
+/// Without `--cfg gluon_canary` no bug can be planted: an empty type.
+#[cfg(not(gluon_canary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Canary {}
+
+#[cfg(not(gluon_canary))]
+fn plant(_: Option<Canary>) {}
+
+/// The bugs planted on the main thread and on the delayed readers (none
+/// outside the canary runs).
+#[derive(Debug, Clone, Copy, Default)]
+struct Plant {
+    main: Option<Canary>,
+    readers: Option<Canary>,
+}
+
+/// Clears the main thread's bug when a run ends, panicking or not.
+struct Unplant;
+
+impl Drop for Unplant {
+    fn drop(&mut self) {
+        plant(None);
+    }
+}
+
+/// Whether a reader parked at `p` has not loaded its `S` yet: only at
+/// `CanaryProbed` (canary builds), documented as before the load.
+fn before_s(p: Point) -> bool {
+    #[cfg(gluon_canary)]
+    if p == Point::CanaryProbed {
+        return true;
+    }
+    let _ = p;
+    false
+}
 
 fn universe() -> Vec<Vec<u8>> {
     let mut u: Vec<Vec<u8>> = vec![
@@ -99,7 +176,8 @@ fn options(mode: Background, rng: &mut SimRng) -> Options {
 struct Delayed {
     name: String,
     key: Vec<u8>,
-    s: Seq,
+    /// Its `S`: `None` while it is parked before loading it.
+    s: Option<Seq>,
     /// Ops left before it is let go.
     left: u64,
     handle: JoinHandle<Option<Vec<u8>>>,
@@ -121,11 +199,17 @@ struct Run {
     op: u64,
     totals: Stats,
     parked_total: u64,
+    plant: Plant,
 }
 
 impl Run {
     fn ctx(&self) -> String {
         format!("{:?} seed {} op {}", self.mode, self.seed, self.op)
+    }
+
+    /// The context of a wrong answer.
+    fn stale(&self) -> String {
+        format!("stale read: {}", self.ctx())
     }
 
     fn db(&self) -> &Arc<Db> {
@@ -186,7 +270,7 @@ impl Run {
                 got,
                 want,
                 "{}: get {} (#{i}): got {} want {}",
-                self.ctx(),
+                self.stale(),
                 show(&k),
                 show_v(&got),
                 show_v(&want)
@@ -204,7 +288,7 @@ impl Run {
             let k = rand_key(&mut self.rng, &self.u);
             let got = self.db().get_at(&self.snaps[i], &k).unwrap();
             let want = self.h.get_at(&k, s).cloned();
-            assert_eq!(got, want, "{}: get_at {s} {}", self.ctx(), show(&k));
+            assert_eq!(got, want, "{}: get_at {s} {}", self.stale(), show(&k));
         }
     }
 
@@ -219,7 +303,7 @@ impl Run {
                 g.as_ref(),
                 self.h.get_at(k, self.h.last),
                 "{}: multi_get {}",
-                self.ctx(),
+                self.stale(),
                 show(k)
             );
         }
@@ -235,7 +319,7 @@ impl Run {
             .take(20)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        assert!(got == want, "{}: scan from {}", self.ctx(), show(&start));
+        assert!(got == want, "{}: scan from {}", self.stale(), show(&start));
     }
 
     fn start_delayed(&mut self) {
@@ -250,17 +334,22 @@ impl Run {
         let db = Arc::clone(self.db());
         let sched = Arc::clone(&self.sched);
         let (k2, n2) = (key.clone(), name.clone());
+        let bug = self.plant.readers;
         let handle = thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
+                plant(bug);
                 let r = db.get(&k2).expect("delayed get");
                 sched.done(&n2);
                 r
             })
             .unwrap();
-        // It parks at FillResolved, or finishes on a hit.
-        match self.sched.wait_pos(&name, |p| p != Pos::Running) {
-            Pos::At(Point::FillResolved) => {}
+        // It parks at FillResolved, or finishes on a hit; with
+        // `ProbeBeforeLoad` planted it parks first at CanaryProbed, before
+        // it loads S.
+        let s = match self.sched.wait_pos(&name, |p| p != Pos::Running) {
+            Pos::At(Point::FillResolved) => Some(s),
+            Pos::At(p) if before_s(p) => None,
             Pos::Done => {
                 let got = handle.join().unwrap();
                 let want = self.h.get_at(&key, s).cloned();
@@ -268,14 +357,14 @@ impl Run {
                     got,
                     want,
                     "{}: {name} (a hit) on {}",
-                    self.ctx(),
+                    self.stale(),
                     show(&key)
                 );
                 return;
             }
             Pos::At(p) => panic!("{}: {name} parked at {p:?} first", self.ctx()),
             Pos::Running => unreachable!(),
-        }
+        };
         self.parked_total += 1;
         let left = 1 + self.rng.below(30);
         self.delayed.push(Delayed {
@@ -289,24 +378,30 @@ impl Run {
 
     /// Lets `d` run to its end, then checks its answer.
     fn finish(&mut self, d: Delayed) {
+        let mut s = d.s;
         loop {
             match self.sched.wait_pos(&d.name, |p| p != Pos::Running) {
                 Pos::Done => break,
-                Pos::At(_) => {
+                Pos::At(p) => {
+                    if before_s(p) {
+                        // It loads S now, with the main thread idle.
+                        s = Some(self.h.last);
+                    }
                     self.sched.step(&d.name);
                 }
                 Pos::Running => unreachable!(),
             }
         }
+        let s = s.expect("the reader loaded S before it finished");
         let got = d.handle.join().unwrap();
-        let want = self.h.get_at(&d.key, d.s).cloned();
+        let want = self.h.get_at(&d.key, s).cloned();
         assert_eq!(
             got,
             want,
             "{}: {} at {} on {}: got {} want {}",
-            self.ctx(),
+            self.stale(),
             d.name,
-            d.s,
+            s,
             show(&d.key),
             show_v(&got),
             show_v(&want)
@@ -318,7 +413,7 @@ impl Run {
             now,
             newest,
             "{}: get {} after {}'s late fill",
-            self.ctx(),
+            self.stale(),
             show(&d.key),
             d.name
         );
@@ -378,6 +473,54 @@ impl Run {
         self.db = Some(Arc::new(db));
     }
 
+    /// Reads `k` and checks it against the model at the last seq.
+    fn read_check(&self, k: &[u8], what: &str) {
+        let got = self.db().get(k).unwrap();
+        assert_eq!(
+            got.as_ref(),
+            self.h.get_at(k, self.h.last),
+            "{}: {what} {}",
+            self.stale(),
+            show(k)
+        );
+    }
+
+    /// The churn phase (module docs): no reopen; [`CHURN_KEYS`] cold keys
+    /// get values near the entry limit, the first [`CHURN_HOT`] are read
+    /// twice (a fill, then a hit), and every other is read once with one
+    /// of the hot ones read again after it. Ring S wraps: cold entries are
+    /// evicted, hot ones promoted.
+    fn churn(&mut self) {
+        let max = self.opts.entry_cache_max_entry_bytes as u64;
+        let off = self.rng.below((self.u.len() - 16 - CHURN_KEYS) as u64) as usize;
+        let keys: Vec<Vec<u8>> = self.u[16 + off..16 + off + CHURN_KEYS].to_vec();
+        for k in &keys {
+            self.relieve();
+            // An entry of 32 + key + value bytes stays within the limit.
+            let n = max - 32 - k.len() as u64 - self.rng.below(300);
+            let v = rand_bytes(&mut self.rng, n);
+            let s = self.db().put(k, &v).unwrap();
+            self.h.record(k, s, Some(&v));
+        }
+        let before = self.db().entry_cache_stats().unwrap();
+        for k in &keys[..CHURN_HOT] {
+            self.read_check(k, "churn hot");
+            self.read_check(k, "churn hot again");
+        }
+        for (i, k) in keys.iter().enumerate().skip(CHURN_HOT) {
+            self.read_check(k, "churn cold");
+            self.read_check(&keys[i % CHURN_HOT], "churn hot");
+        }
+        let after = self.db().entry_cache_stats().unwrap();
+        assert!(
+            after.evictions > before.evictions && after.promotions > before.promotions,
+            "{}: the churn phase evicted {} and promoted {}: {after:?}",
+            self.ctx(),
+            after.evictions - before.evictions,
+            after.promotions - before.promotions
+        );
+    }
+
     fn step(&mut self) {
         match self.rng.below(100) {
             0..=34 => self.write(),
@@ -418,7 +561,7 @@ impl Run {
                         got.as_ref(),
                         self.h.get_at(&k, self.h.last),
                         "{}: cold {}",
-                        self.ctx(),
+                        self.stale(),
                         show(&k)
                     );
                 }
@@ -427,7 +570,9 @@ impl Run {
     }
 }
 
-fn run(mode: Background, seed: u64) -> Stats {
+fn run(mode: Background, seed: u64, bugs: Plant) -> Stats {
+    plant(bugs.main);
+    let _unplant = Unplant;
     let mut rng = SimRng::new(seed ^ 0x0025_3D11);
     let fs = SimFs::new();
     let opts = options(mode, &mut rng);
@@ -451,10 +596,14 @@ fn run(mode: Background, seed: u64) -> Stats {
         op: 0,
         totals: Stats::default(),
         parked_total: 0,
+        plant: bugs,
     };
     let ops = env_u64("GLUON_EC_MODEL_OPS", 2_500);
     for op in 0..ops {
         r.op = op;
+        if op == ops / 2 {
+            r.churn();
+        }
         r.step();
         r.tick_delayed();
     }
@@ -468,7 +617,7 @@ fn run(mode: Background, seed: u64) -> Stats {
                 got.as_ref(),
                 r.h.get_at(&k, r.h.last),
                 "{}: final {}",
-                r.ctx(),
+                r.stale(),
                 show(&k)
             );
         }
@@ -481,7 +630,7 @@ fn run(mode: Background, seed: u64) -> Stats {
 fn run_mode(mode: Background) {
     let mut t = Stats::default();
     for seed in seeds("GLUON_EC_MODEL_SEEDS", "GLUON_EC_MODEL_SEED", 3) {
-        match catch_unwind(AssertUnwindSafe(|| run(mode, seed))) {
+        match catch_unwind(AssertUnwindSafe(|| run(mode, seed, Plant::default()))) {
             Ok(s) => {
                 t.fills += s.fills;
                 t.killed_fills += s.killed_fills;
@@ -526,4 +675,42 @@ fn model_with_delayed_fills_manual() {
 #[test]
 fn model_with_delayed_fills_threads() {
     run_mode(Background::Threads);
+}
+
+/// Ruling 1, §4.8 "Canaries": `FillFromSnapshot` and `ProbeBeforeLoad`,
+/// planted in the engine (module docs), each fail this model with a stale
+/// read in every mode, within the seeds the plain tests pass with. The
+/// first failure of each is printed.
+#[cfg(gluon_canary)]
+#[test]
+fn canaries_are_caught_by_the_model() {
+    let cases = [
+        Plant {
+            main: Some(Canary::FillFromSnapshot),
+            readers: None,
+        },
+        Plant {
+            main: None,
+            readers: Some(Canary::ProbeBeforeLoad),
+        },
+    ];
+    for bugs in cases {
+        let c = bugs.main.or(bugs.readers).unwrap();
+        for mode in [Background::Inline, Background::Manual, Background::Threads] {
+            let seeds = seeds("GLUON_EC_MODEL_SEEDS", "GLUON_EC_MODEL_SEED", 3);
+            let caught = seeds.iter().find_map(|&seed| {
+                let p = catch_unwind(AssertUnwindSafe(|| run(mode, seed, bugs))).err()?;
+                let text = panic_text(&*p);
+                assert!(
+                    text.contains("stale read"),
+                    "canary {c:?}: {mode:?} seed {seed} failed, not with a stale read: {text}"
+                );
+                Some(text)
+            });
+            let Some(text) = caught else {
+                panic!("canary {c:?}: {mode:?}: no stale read in seeds {seeds:?}");
+            };
+            eprintln!("canary {c:?} caught: {text}");
+        }
+    }
 }

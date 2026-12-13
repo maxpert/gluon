@@ -13,7 +13,8 @@
 //! - **W**, a write of `k`, in three segments: `t` (WAL append, stamp;
 //!   parks at `WriteStamped`), `k` (kill; parks at `WriteKilled`), `p`
 //!   (publish, return).
-//! - **B**, a new `get(k)`, started only once W has returned.
+//! - **B**, a new `get(k)`, started only once W's write is visible (in the
+//!   engine, W publishes as it returns).
 //!
 //! Every interleaving of A's and W's segments is run, with B at every
 //! position after W's last (`Sched`, in `entry_cache_util`). The M0 design
@@ -26,27 +27,76 @@
 //! (no stale read, ever); later `get`s see it, a snapshot from before the
 //! write does not, and any linked entry is right at its own `as_of`.
 //!
+//! When B runs before A's first step (only `W.t W.k W.p B A.r A.i A.f`), B
+//! fills a `LIVE` entry at the latest seq (§4.5) and A may hit it instead
+//! of filling: then A reaches no hook point and its steps are no-ops, and
+//! only A's answer is checked (it must be W's write).
+//!
 //! Variants: `k` held a value (in the memtable, or in a table) or never
 //! existed, and W is a put or a delete.
 //!
 //! # The canaries
 //!
 //! §4.8's five canaries are planted in a protocol model in
-//! `entry_cache_canary.rs`, which builds on `main`. The engine-level
-//! schedules here cannot plant them; they show that the engine survives
-//! every order its locks allow, including the canary orders.
+//! `entry_cache_canary.rs`. Built with `RUSTFLAGS='--cfg gluon_canary'`
+//! (in a target directory of its own), this file also plants three of them
+//! in the engine (`entry_cache::canary`) and requires these schedules to
+//! catch each with a stale read (`canaries_are_caught_by_the_race`):
+//!
+//! - `LiveInsert`, planted on A: A's entry goes in `LIVE` and A holds no
+//!   lock at `FillInserted`, so B can run there (HC §3.3's variant, §4.4);
+//! - `SkipStampWhenEmpty`, planted on W: the cache is empty when W writes;
+//! - `PublishBeforeKill`, planted on W: W then has four segments, `t`
+//!   (stamp), `p` (publish; parks at `CanaryPublished`), `k` (kill) and
+//!   `r` (return), and B may run once W's write is visible, between `p`
+//!   and `k`.
+//!
+//! In the canary runs B is placed at every position, not only after W's
+//! last segment; a B whose turn comes before W's write is visible waits
+//! for it, as in the plain runs. `ProbeBeforeLoad` and `FillFromSnapshot`
+//! need a reader these schedules do not have (one parked before it loads
+//! `S`, and a snapshot read); `entry_cache_model.rs` catches them.
+//! Without the cfg, nothing is planted and the canary test is not built.
 
 mod entry_cache_util;
 
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
-use entry_cache_util::{History, OpenOnDrop, Pos, Sched, on, open, show_v, step_wait};
-use gluon_storage::Snapshot;
+use entry_cache_util::{History, OpenOnDrop, Pos, Sched, on, open, show_v, step_wait, visible};
 use gluon_storage::db::Background;
+#[cfg(gluon_canary)]
+use gluon_storage::entry_cache::canary::{Canary, plant};
 use gluon_storage::entry_cache::{Point, State};
 use gluon_storage::fs::SimFs;
 use gluon_storage::key::Seq;
+use gluon_storage::{Db, Snapshot};
+
+/// Without `--cfg gluon_canary` no bug can be planted: an empty type.
+#[cfg(not(gluon_canary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Canary {}
+
+#[cfg(not(gluon_canary))]
+fn plant(_: Option<Canary>) {}
+
+/// The bugs planted on A's and W's threads (none outside the canary runs).
+#[derive(Debug, Clone, Copy, Default)]
+struct Plant {
+    a: Option<Canary>,
+    w: Option<Canary>,
+}
+
+/// W's segments: three, or four with `PublishBeforeKill` planted (it
+/// parks at `CanaryPublished` between its publish and its kill).
+fn w_names(p: Plant) -> &'static [&'static str] {
+    #[cfg(gluon_canary)]
+    if p.w == Some(Canary::PublishBeforeKill) {
+        return &["W.t", "W.p", "W.k", "W.r"];
+    }
+    let _ = p;
+    &["W.t", "W.k", "W.p"]
+}
 
 // ---------------------------------------------------------------------------
 // Schedules
@@ -93,7 +143,7 @@ fn engine_schedules() -> Vec<Vec<Actor>> {
     out
 }
 
-fn show_schedule(s: &[Actor]) -> String {
+fn show_schedule(s: &[Actor], p: Plant) -> String {
     let (mut a, mut w) = (0, 0);
     let mut out = Vec::new();
     for x in s {
@@ -104,12 +154,29 @@ fn show_schedule(s: &[Actor]) -> String {
             }
             Actor::W => {
                 w += 1;
-                ["W.t", "W.k", "W.p"][w - 1]
+                // A canary schedule rerun with nothing planted may step W
+                // once more than W has segments: a no-op.
+                w_names(p).get(w - 1).copied().unwrap_or("W.none")
             }
             Actor::B => "B",
         });
     }
     out.join(" ")
+}
+
+/// The canary runs' schedules: every interleaving of A's three segments
+/// and W's `w` segments, with B at every position.
+#[cfg(gluon_canary)]
+fn canary_schedules(w: usize) -> Vec<Vec<Actor>> {
+    let mut out = Vec::new();
+    for m in merges(3, w) {
+        for at in 0..=m.len() {
+            let mut s = m.clone();
+            s.insert(at, Actor::B);
+            out.push(s);
+        }
+    }
+    out
 }
 
 /// Whether the plan steps W or B while A is parked at `FillInserted`
@@ -161,8 +228,10 @@ fn spawn<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) 
         .expect("spawn")
 }
 
-fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
-    let ctx = format!("{init:?}/{wop:?}: {}", show_schedule(plan));
+/// Runs one schedule with `p`'s bugs planted. `Err` is a stale read (its
+/// text names the schedule); any other failure panics.
+fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, String> {
+    let ctx = format!("{init:?}/{wop:?}: {}", show_schedule(plan, p));
     let fs = SimFs::new();
     let db = Arc::new(open(Arc::new(fs), on(Background::Inline)).unwrap());
     let mut h = History::default();
@@ -185,6 +254,9 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
         db.entry_cache_peek(K).is_none(),
         "{ctx}: the cache starts without k"
     );
+    // W is the only writer from here: its write is visible once the
+    // visible seq passes `s0`.
+    let published = |db: &Db| visible(db) > s0;
 
     let sched = Sched::new();
     sched.track("A");
@@ -201,20 +273,27 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
     // What W had done when A loaded its S: `Some(true)` published,
     // `Some(false)` not, `None` unknown (W was running).
     let mut a_saw_w: Option<bool> = None;
+    // A hit B's entry instead of filling: it reached no hook point.
+    let mut a_hit = false;
     let mut a_blocked_w = false;
 
     for &x in plan {
         match x {
             Actor::A if a.is_none() => {
-                a_saw_w = match (w.is_some(), sched.pos("W")) {
-                    (false, _) => Some(false),
-                    (true, Pos::Done) => Some(true),
-                    (true, Pos::At(_)) => Some(false),
-                    (true, Pos::Running) => None,
+                a_saw_w = if published(&db) {
+                    Some(true)
+                } else {
+                    match (w.is_some(), sched.pos("W")) {
+                        (false, _) => Some(false),
+                        (true, Pos::Running) => None,
+                        (true, _) => Some(false),
+                    }
                 };
                 let d = Arc::clone(&db);
                 let s = Arc::clone(&sched);
+                let pa = p.a;
                 a = Some(spawn("A", move || {
+                    plant(pa);
                     let r = d.get(K).expect("A's get");
                     s.done("A");
                     r
@@ -227,8 +306,13 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
                     b_ran || sched.pos("A") != Pos::Done,
                     "{ctx}: A's get did not fill (the cache had no entry for k)"
                 );
+                a_hit = sched.pos("A") == Pos::Done;
             }
             Actor::A => {
+                // A hit and returned: it has no segment left.
+                if a_hit {
+                    continue;
+                }
                 if !sched.step("A") {
                     planned = false;
                 }
@@ -236,7 +320,9 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
             Actor::W if w.is_none() => {
                 let d = Arc::clone(&db);
                 let s = Arc::clone(&sched);
+                let pw = p.w;
                 w = Some(spawn("W", move || {
+                    plant(pw);
                     let seq = match wop {
                         WOp::Put => d.put(K, V1),
                         WOp::Delete => d.delete(K),
@@ -261,8 +347,9 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
                 }
             }
             Actor::B => {
-                if sched.pos("W") != Pos::Done {
-                    // W is blocked behind A: B starts once W returns.
+                if !published(&db) {
+                    // W is blocked behind A, or (canary runs) not yet at
+                    // its publish: B starts once W's write is visible.
                     planned = false;
                     b_deferred = true;
                     continue;
@@ -305,37 +392,48 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
         Some(true) => vec![h.get_at(K, s1).cloned()],
         None => vec![h.get_at(K, s0).cloned(), h.get_at(K, s1).cloned()],
     };
-    assert!(
-        want_a.contains(&a_ans),
-        "{ctx}: A answered {}, want one of {:?}",
-        show_v(&a_ans),
-        want_a.iter().map(show_v).collect::<Vec<_>>()
-    );
-    // B started after W returned: it must see W's write.
-    let want = h.get_at(K, s1).cloned();
-    assert_eq!(
-        b_ans,
-        want,
-        "{ctx}: B read stale: {} want {}",
-        show_v(&b_ans),
-        show_v(&want)
-    );
-    for i in 0..3 {
-        assert_eq!(db.get(K).unwrap(), want, "{ctx}: get {i} after everything");
+    if !want_a.contains(&a_ans) {
+        return Err(format!(
+            "{ctx}: A answered {}, want one of {:?}",
+            show_v(&a_ans),
+            want_a.iter().map(show_v).collect::<Vec<_>>()
+        ));
     }
-    assert_eq!(
-        db.get_at(&snap0, K).unwrap(),
-        h.get_at(K, s0).cloned(),
-        "{ctx}: snapshot"
-    );
+    // B started after W's write was visible: it must see it.
+    let want = h.get_at(K, s1).cloned();
+    if b_ans != want {
+        return Err(format!(
+            "{ctx}: B read stale: {} want {}",
+            show_v(&b_ans),
+            show_v(&want)
+        ));
+    }
+    for i in 0..3 {
+        let got = db.get(K).unwrap();
+        if got != want {
+            return Err(format!(
+                "{ctx}: get {i} after everything: {} want {}",
+                show_v(&got),
+                show_v(&want)
+            ));
+        }
+    }
+    let got = db.get_at(&snap0, K).unwrap();
+    if got != h.get_at(K, s0).cloned() {
+        return Err(format!("{ctx}: snapshot read {}", show_v(&got)));
+    }
     if let Some(e) = db.entry_cache_peek(K) {
         assert_eq!(e.state, State::Live, "{ctx}");
-        assert_eq!(
-            e.value,
-            h.get_at(K, e.as_of).cloned(),
-            "{ctx}: entry wrong at its as_of"
-        );
-        assert_eq!(e.vseq, h.vseq_at(K, e.as_of), "{ctx}: entry's vseq");
+        if e.value != h.get_at(K, e.as_of).cloned() {
+            return Err(format!(
+                "{ctx}: entry wrong at its as_of {}: {}",
+                e.as_of,
+                show_v(&e.value)
+            ));
+        }
+        if e.vseq != h.vseq_at(K, e.as_of) {
+            return Err(format!("{ctx}: entry's vseq {} at {}", e.vseq, e.as_of));
+        }
     }
     let log: Vec<String> = sched
         .log()
@@ -343,13 +441,14 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor]) -> Run {
         .map(|(n, p)| format!("{n}@{p:?}"))
         .collect();
     assert!(
-        log.iter().any(|l| l == "A@FillResolved") && log.iter().any(|l| l == "W@WriteStamped"),
+        (a_hit || log.iter().any(|l| l == "A@FillResolved"))
+            && log.iter().any(|l| l == "W@WriteStamped"),
         "{ctx}: hooks reached: {log:?}"
     );
-    Run {
+    Ok(Run {
         planned,
         a_blocked_w,
-    }
+    })
 }
 
 fn run_variant(init: Init, wop: WOp) {
@@ -362,7 +461,7 @@ fn run_variant(init: Init, wop: WOp) {
     let mut planned = 0;
     let mut blocked = 0;
     for s in &schedules {
-        let r = run_schedule(init, wop, s);
+        let r = run_schedule(init, wop, s, Plant::default()).unwrap_or_else(|why| panic!("{why}"));
         if r.planned {
             planned += 1;
         } else {
@@ -370,7 +469,7 @@ fn run_variant(init: Init, wop: WOp) {
                 may_block(s),
                 "{init:?}/{wop:?}: {}: did not run as planned, but nothing was stepped \
                  while A was at FillInserted (the only point that may hold a lock)",
-                show_schedule(s)
+                show_schedule(s, Plant::default())
             );
         }
         if r.a_blocked_w {
@@ -445,4 +544,51 @@ fn a_write_in_the_gap_before_the_insert_kills_the_late_fill() {
         after.killed_fills > before.killed_fills,
         "A's fill was killed: {after:?}"
     );
+}
+
+/// Ruling 1, §4.8 "Canaries": each bug these schedules can reach, planted
+/// in the engine, serves a stale read under some schedule of every variant,
+/// and the same schedule with nothing planted does not. The first stale
+/// schedule of each variant is printed.
+#[cfg(gluon_canary)]
+#[test]
+fn canaries_are_caught_by_the_race() {
+    let on_a = |c| Plant {
+        a: Some(c),
+        w: None,
+    };
+    let on_w = |c| Plant {
+        a: None,
+        w: Some(c),
+    };
+    let cases = [
+        on_a(Canary::LiveInsert),
+        on_w(Canary::SkipStampWhenEmpty),
+        on_w(Canary::PublishBeforeKill),
+    ];
+    let variants = [
+        (Init::Value, WOp::Put),
+        (Init::ValueInTable, WOp::Put),
+        (Init::Absent, WOp::Put),
+        (Init::Value, WOp::Delete),
+    ];
+    for p in cases {
+        let c = p.a.or(p.w).unwrap();
+        let schedules = canary_schedules(w_names(p).len());
+        for (init, wop) in variants {
+            let caught = schedules
+                .iter()
+                .find_map(|s| run_schedule(init, wop, s, p).err().map(|why| (s, why)));
+            let Some((s, why)) = caught else {
+                panic!(
+                    "canary {c:?}: {init:?}/{wop:?}: no stale read in {} schedules",
+                    schedules.len()
+                );
+            };
+            if let Err(e) = run_schedule(init, wop, s, Plant::default()) {
+                panic!("canary {c:?}: stale with nothing planted: {e}");
+            }
+            eprintln!("canary {c:?} caught: {why}");
+        }
+    }
 }
