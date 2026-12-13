@@ -23,10 +23,11 @@
 //!   is as large as the reads (at least [`SCRATCH_MIN_PAGES`], at most
 //!   [`MAX_READ_PAGES`] pages; not charged to the budget, ruling 7). Pages
 //!   the read admits are copied out of it into their own cache frames;
-//!   read-through pages are never copied. (`read_exact_at`, as `main`'s
-//!   point reads: an uncached `StdFs` reads through an aligned buffer of
-//!   its own and copies, which `read_block` with this buffer as its spare
-//!   would save; `cache_sized_charge` pins point reads as exact.)
+//!   read-through pages are never copied. The buffer is aligned to 4 KiB,
+//!   so the uncached `StdFs` reads straight into it (`read_exact_at` of an
+//!   aligned range into an aligned buffer: no bounce buffer, no copy);
+//!   `read_exact_at` rather than `read_block`, as `cache_sized_charge` pins
+//!   point reads as exact.
 //!
 //! # Prefetch (§3.1, under `GLUON_PREFETCH`)
 //!
@@ -69,6 +70,7 @@ use std::sync::LazyLock;
 use crate::error::{Error, Result};
 use crate::fs::ReadableFile;
 use crate::page::{PAGE_SIZE, PageBuf};
+use gluon_sys::AlignedBuf;
 
 /// `Options::read_gap_pages` by default: 1, so `R` = 2, the writer's run
 /// cap before the gap existed (bytes unchanged at the default).
@@ -141,7 +143,7 @@ pub(crate) fn next_cluster(missing: u32, from: u32, gap: u8) -> Option<(u32, u32
 
 thread_local! {
     /// The thread's point-read buffer between reads.
-    static SCRATCH: Cell<Vec<PageBuf>> = const { Cell::new(Vec::new()) };
+    static SCRATCH: Cell<Option<AlignedBuf>> = const { Cell::new(None) };
 }
 
 fn corrupt(msg: impl Into<String>) -> Error {
@@ -151,9 +153,14 @@ fn corrupt(msg: impl Into<String>) -> Error {
 /// One point read's view of the thread's read buffer: taken on the first
 /// read (a `get` that reads nothing never touches it), handed back on
 /// drop. A nested user (none today) finds none and allocates its own.
+///
+/// The buffer is aligned to [`PAGE_SIZE`], and every read is whole pages at
+/// page offsets, so the uncached `StdFs` reads straight into it (one OS
+/// read, no buffer of its own, no copy) wherever its alignment is at most
+/// 4 KiB.
 #[derive(Debug, Default)]
 pub(crate) struct ReadScratch {
-    buf: Vec<PageBuf>,
+    buf: Option<AlignedBuf>,
     taken: bool,
 }
 
@@ -176,28 +183,29 @@ impl ReadScratch {
         }
         if !self.taken {
             self.taken = true;
-            if self.buf.is_empty() {
+            if self.buf.is_none() {
                 self.buf = SCRATCH.with(Cell::take);
             }
         }
-        if self.buf.len() < pages {
-            // One allocation, zeroed; the old buffer is dropped.
-            self.buf = vec![[0u8; PAGE_SIZE]; pages.max(SCRATCH_MIN_PAGES)];
-        }
-        let b = self
-            .buf
-            .get_mut(..pages)
-            .ok_or_else(|| corrupt("the read scratch is short"))?;
-        file.read_exact_at(u64::from(first) * PAGE_SIZE as u64, b.as_flattened_mut())?;
+        let len = pages * PAGE_SIZE;
+        let buf = match self.buf.take() {
+            Some(b) if b.len() >= len => b,
+            // One allocation, not zeroed by the allocator: `finish(0)` sets
+            // its bytes to 0 once. The old buffer is dropped.
+            _ => AlignedBuf::for_read(len.max(SCRATCH_MIN_PAGES * PAGE_SIZE), PAGE_SIZE)?
+                .finish(0)?,
+        };
+        let b = &mut self.buf.insert(buf)[..len];
+        file.read_exact_at(u64::from(first) * PAGE_SIZE as u64, b)?;
+        let (b, _) = b.as_chunks::<PAGE_SIZE>();
         Ok(b)
     }
 }
 
 impl Drop for ReadScratch {
     fn drop(&mut self) {
-        if !self.buf.is_empty() {
-            let b = std::mem::take(&mut self.buf);
-            let _ = SCRATCH.try_with(|s| s.set(b));
+        if let Some(b) = self.buf.take() {
+            let _ = SCRATCH.try_with(|s| s.set(Some(b)));
         }
     }
 }
