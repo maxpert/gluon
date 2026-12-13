@@ -6,16 +6,19 @@
 //! Every store here runs over `TapFs` (`tests/manifest_roll_util`), which
 //! checks on every manifest operation that:
 //! - each edit leaves the manifest within `max(max_manifest_bytes, 2 × S) +
-//!   E` (S: the manifest's own snapshot, header included; E: the edit);
+//!   E` (S: the manifest file's length right after its creation, that is
+//!   its header, snapshot and carry record if any, per the slice's "Rulings
+//!   on review round 1", 1; E: the edit), and a roll starts only from a
+//!   manifest at least `max(max_manifest_bytes, 2 × S)` long;
 //! - at most two `MANIFEST-*` files exist when a roll creates one;
 //! - an edit goes only to the manifest `CURRENT` names, and each rolled
 //!   snapshot equals the version the acknowledged records build (no edit
 //!   lost between the snapshot and the switch), in the pinned order.
 //!
 //! The roll rule as read here: roll after an append leaves the manifest
-//! above `max_manifest_bytes` and above twice its **own** snapshot record
-//! (record 0 of that file, written when it was created), not twice a
-//! snapshot of the live version.
+//! above `max_manifest_bytes` and above twice its **own** `S` (the bytes
+//! written when that file was created: header, record 0 and the carry
+//! record), not twice a snapshot of the live version.
 //!
 //! Before slice 036 nothing rolls: the bound fails at the first edit past
 //! 64 KiB, and every test that waits for a roll reports that none came.
@@ -170,7 +173,7 @@ fn read_only_open_over_the_bound_does_not_roll() {
     check_data(&db, &work.model).unwrap();
     let (_, img) = current_manifest(&sim).unwrap();
     assert!(
-        img.len as u64 <= o.max_manifest_bytes.max(2 * img.snapshot_bytes() as u64),
+        img.len as u64 <= o.max_manifest_bytes.max(2 * img.created_bytes() as u64),
         "the open's manifest is {} B",
         img.len
     );
@@ -237,7 +240,8 @@ fn assert_rolled(tap: &TapFs, min: usize, ctx: &str) {
 }
 
 /// Acceptance 1, `Inline`: thousands of flushes and compactions keep the
-/// manifest within `max(64 KiB, 2 × snapshot) + one edit`, at most two
+/// manifest within `max(64 KiB, 2 × S) + one edit` (S: header, snapshot and
+/// carry), at most two
 /// manifests exist and only during a roll (one after every call), every
 /// roll runs the slice's steps in order, and the store reopens to its
 /// model.
@@ -271,7 +275,8 @@ fn bounded_manifest_threads() {
 // Acceptance 2: open cost
 
 /// Acceptance 2: after a run that rolled, a reopen reads at most
-/// `max(64 KiB, 2 × snapshot) + one edit` bytes of manifest (counted by
+/// `max(64 KiB, 2 × S) + one edit` bytes of manifest (S: header, snapshot
+/// and carry) (counted by
 /// `TapFs` on every `MANIFEST-*` read).
 #[test]
 fn reopen_reads_at_most_the_bound() {
@@ -279,7 +284,7 @@ fn reopen_reads_at_most_the_bound() {
     assert_rolled(&tap, 1, "the run");
     let (_, img) = current_manifest(&sim).unwrap();
     let edit = tap.max_edit().max(img.largest_edit()) as u64;
-    let bound = MIN_MAX_MANIFEST_BYTES.max(2 * img.snapshot_bytes() as u64) + edit;
+    let bound = MIN_MAX_MANIFEST_BYTES.max(2 * img.created_bytes() as u64) + edit;
 
     let o = roll_opts(Background::Inline);
     let reader = TapFs::over(&sim, Path::new(DIR), o.max_manifest_bytes);
@@ -421,6 +426,150 @@ fn roll_keeps_no_unreferenced_table_when_inputs_await_deletion() {
         );
     }
     db.close().unwrap();
+}
+
+/// Polls `cond`, yielding between tries (no sleep), until it holds. The
+/// deadline is a hang guard only.
+fn spin_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + HANG;
+    while !cond() {
+        assert!(Instant::now() < deadline, "{what}: not within {HANG:?}");
+        thread::yield_now();
+    }
+}
+
+/// A 1,000-byte key that ends in `i`: a table of one such key makes a
+/// large `AddTable` (its smallest and largest keys are 1,000 bytes each).
+fn big_key(i: u32) -> Vec<u8> {
+    let mut k = vec![b'k'; 1000];
+    k[996..].copy_from_slice(&i.to_be_bytes());
+    k
+}
+
+/// Review round 1, ruling 1 (the reviewer's case, ported from their
+/// scratch test): a carry record much larger than the snapshot must not
+/// make every later edit roll.
+///
+/// `Threads`, `max_manifest_bytes` = 64 KiB. 80 puts of 1,000-byte keys,
+/// each flushed; all 80 deleted and flushed; a pinned version, and a
+/// compaction on a second thread whose 81 inputs then wait on the pin
+/// (slice 029). Small flushes follow until the manifest rolls: the new
+/// manifest carries the 81 inputs' proof (about 167 KB), with a snapshot
+/// of one small table. `S` counts the carry (ruling 1), so the next roll
+/// is due only past `2 × S`: the next 10 small flushes make at most one
+/// roll, every roll starts from a due manifest, and every edit leaves its
+/// manifest within `max(64 KiB, 2 × S) + one edit` (both checked by
+/// `TapFs`). With `S` the snapshot alone, each of the 10 flushes rolls to
+/// a new manifest of about 167 KB.
+#[test]
+fn large_carry_rolls_at_most_once_per_doubling() {
+    let mut o = Options::default();
+    o.memtable_bytes = 1 << 20;
+    o.wal_segment_bytes = 1 << 20;
+    o.block_bytes = 512;
+    o.table_bytes = 4096;
+    // Only the test's `compact` compacts, and no write stalls.
+    o.l0_compaction_trigger = 500;
+    o.l0_stop_trigger = 1000;
+    o.block_cache_bytes = 0;
+    o.background = Background::Threads;
+    o.reserve_bytes = Some(0);
+    o.max_manifest_bytes = MIN_MAX_MANIFEST_BYTES;
+    let sim = SimFs::new();
+    let (tap, db) = open_tap(&sim, &o).unwrap();
+    let db = Arc::new(db);
+    let mut model = Model::new();
+    let n = 80u32;
+    for i in 0..n {
+        db.put(&big_key(i), b"v").unwrap();
+        db.flush().unwrap();
+    }
+    for i in 0..n {
+        db.delete(&big_key(i)).unwrap();
+    }
+    db.flush().unwrap();
+    let inputs = table_numbers(&sim);
+    assert_eq!(inputs.len(), n as usize + 1, "fixture: one table per flush");
+    let pin = db.pin_version();
+    let compactor = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || db.compact())
+    };
+    spin_until("fixture: the compaction installs its edit", || {
+        l0(&db.shape()) == 0
+    });
+
+    // Small flushes until the manifest rolls.
+    let rolls_before = tap.rolls().len();
+    let mut i = 0u32;
+    while tap.rolls().len() == rolls_before {
+        let k = format!("s{i:08}").into_bytes();
+        db.put(&k, b"v").unwrap();
+        model.insert(k, b"v".to_vec());
+        db.flush().unwrap();
+        i += 1;
+        assert!(
+            i < 20_000,
+            "no roll within 20000 small flushes (the manifest is {:?} B); violations: {:?}",
+            tap.current_len(),
+            tap.violations()
+        );
+    }
+    // The fixture: the rolled manifest carries the inputs' proof, and the
+    // carry is larger than the snapshot.
+    let (_, img) = current_manifest(&sim).unwrap();
+    assert!(
+        img.created_bytes() > 2 * img.snapshot_bytes(),
+        "fixture: the rolled manifest's carry is not larger than its snapshot \
+         ({} B created, {} B header and snapshot)",
+        img.created_bytes(),
+        img.snapshot_bytes()
+    );
+    let first_roll = tap.rolls().len();
+    eprintln!(
+        "first roll after {i} small flushes: S = {} B ({} B header and snapshot)",
+        img.created_bytes(),
+        img.snapshot_bytes()
+    );
+
+    // Ten more small flushes: far from doubling S, so at most one roll.
+    let mut names = std::collections::BTreeSet::new();
+    let mut max_len = 0;
+    for j in 0..10u32 {
+        let k = format!("t{j:08}").into_bytes();
+        db.put(&k, b"v").unwrap();
+        model.insert(k, b"v".to_vec());
+        db.flush().unwrap();
+        for name in manifest_roll_util::manifest_names(&sim) {
+            let len = sim.read_all(&Path::new(DIR).join(&name)).unwrap().len();
+            max_len = max_len.max(len);
+            names.insert(name);
+        }
+    }
+    let later = &tap.rolls()[first_roll..];
+    assert!(
+        later.len() <= 1,
+        "{} rolls in 10 small flushes after a roll whose S is {} B: the carry must count in \
+         S (rolls from (length, S): {:?}; {} manifests seen, the largest {max_len} B)",
+        later.len(),
+        img.created_bytes(),
+        later
+            .iter()
+            .map(|r| (r.old_len, r.old_s))
+            .collect::<Vec<_>>(),
+        names.len()
+    );
+    tap.assert_clean("after the small flushes");
+
+    drop(pin);
+    compactor
+        .join()
+        .expect("the compactor panicked")
+        .expect("the compaction");
+    let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("one handle left"));
+    db.close().unwrap();
+    tap.assert_clean("after the close");
+    reopen_matches(&sim, &tap, &model, &o, "large carry");
 }
 
 // ---------------------------------------------------------------------------

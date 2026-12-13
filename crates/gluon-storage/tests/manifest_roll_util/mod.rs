@@ -42,10 +42,17 @@
 //!
 //! - **Bound** (acceptance 1): each edit appended while the store runs
 //!   leaves its manifest at most `max(max_manifest_bytes, 2 × S) + E`
-//!   bytes, where `E` is the edit's record and `S` is the manifest's own
-//!   snapshot: its 64-byte header plus record 0 (the roll rule's "twice the
-//!   size of its own snapshot record"; counting the header with the snapshot
-//!   is the lenient reading, by at most 128 bytes).
+//!   bytes, where `E` is the edit's record and `S` is the manifest file's
+//!   length right after its creation: its 64-byte header, record 0 (the
+//!   snapshot) and the carry record of slice 030 (F1), if any (the slice's
+//!   "Rulings on review round 1", 1). `TapFs` takes it as the file's length
+//!   at its first sync, which `create_carrying` makes after writing all
+//!   three.
+//! - **Roll rule** (the same ruling): a roll starts only from a manifest
+//!   that is due, at least `max(max_manifest_bytes, 2 × S)` bytes long with
+//!   the same `S`. So a large carry cannot make every later edit roll: at
+//!   most one roll per doubling. Equality is not flagged (ruling 3 of review
+//!   round 1 leaves `>` against `>=` at the edge untested).
 //! - **Count**: when the running store creates a `MANIFEST-*`, at most two
 //!   exist (the old and the new).
 //! - **No lost edit** (acceptance 3): `TapFs` replays every record the
@@ -237,6 +244,18 @@ impl ManImage {
     /// The bytes of the header and the snapshot record (record 0).
     pub fn snapshot_bytes(&self) -> usize {
         self.records.first().map_or(self.len, |r| r.end)
+    }
+    /// `S` of the bound and the roll rule (review round 1, ruling 1): the
+    /// file's length right after its creation, that is the header, record 0
+    /// and, when record 1 is a carried proof ([`is_carry`]), record 1.
+    pub fn created_bytes(&self) -> usize {
+        let Some(first) = self.records.first() else {
+            return self.len;
+        };
+        match (self.records.get(1), Ver::from_tags(&first.tags)) {
+            (Some(r1), Ok(snap)) if is_carry(&r1.tags, &snap) => r1.end,
+            _ => first.end,
+        }
     }
     /// The largest record after the snapshot, frame included (0 if none).
     pub fn largest_edit(&self) -> usize {
@@ -684,6 +703,11 @@ pub struct RollRec {
     pub class: Class,
     pub old: PathBuf,
     pub new: PathBuf,
+    /// The old manifest's length when the roll began, and its `S` (its
+    /// length right after its creation), as this `TapFs` saw them (0 if it
+    /// did not see the old manifest created).
+    pub old_len: usize,
+    pub old_s: usize,
     /// The first occurrence of each step, in the order they ran.
     pub steps: Vec<Step>,
     /// Tables in the acknowledged version when the roll began.
@@ -722,6 +746,9 @@ impl RollRec {
 struct File {
     bytes: Vec<u8>,
     synced: usize,
+    /// The length at the first sync: header, snapshot and carry record, as
+    /// `create_carrying` writes them before syncing (0 before that sync).
+    created: usize,
     acked_records: usize,
     /// Created by a roll (not by an open).
     rolled: bool,
@@ -987,10 +1014,26 @@ impl TapFs {
                 let tables = st.acked.as_ref().map_or(0, |v| v.tables.len());
                 let t0 = st.last_edit_synced;
                 let class = st.last_edit_class;
+                let (old_len, old_s) = st
+                    .files
+                    .get(&old)
+                    .map_or((0, 0), |f| (f.bytes.len(), f.created));
+                let due = st.limit.max(2 * old_s as u64);
+                if old_s > 0 && (old_len as u64) < due {
+                    let v = format!(
+                        "a roll from {} at {old_len} B, below max({}, 2 x S = 2 x {old_s}) = \
+                         {due}: the manifest was not due",
+                        old.display(),
+                        st.limit
+                    );
+                    st.violate(v);
+                }
                 st.rolls.push(RollRec {
                     class,
                     old,
                     new: path.to_path_buf(),
+                    old_len,
+                    old_s,
                     steps: Vec::new(),
                     tables,
                     duration: None,
@@ -1122,7 +1165,13 @@ impl TapFs {
             return;
         }
         let len = f.bytes.len();
-        let snap = if len >= HDR + 4 {
+        // S: the length right after creation (module docs). The fallback,
+        // header and record 0, is for a file whose first sync this `TapFs`
+        // did not see; an edit is only counted after a sync, so it is not
+        // used.
+        let snap = if f.created > 0 {
+            f.created
+        } else if len >= HDR + 4 {
             HDR + FRAME + get_u32(&f.bytes, HDR) as usize
         } else {
             len
@@ -1163,6 +1212,9 @@ impl TapFs {
         let Some(f) = st.files.get_mut(path) else {
             return;
         };
+        if f.synced == 0 {
+            f.created = f.bytes.len();
+        }
         f.synced = f.bytes.len();
         let rolled = f.rolled;
         let first = f.acked_records;

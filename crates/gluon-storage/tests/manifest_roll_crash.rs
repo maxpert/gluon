@@ -54,6 +54,7 @@
 //! roll's own; a full disk poisons it as any failed write does).
 
 mod audit_util;
+mod bg_util;
 mod manifest_roll_util;
 
 use std::env;
@@ -61,6 +62,8 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
@@ -68,6 +71,7 @@ use gluon_storage::manifest;
 use gluon_storage::{Db, Error, Options};
 
 use audit_util::{Knobs, cut_opens, knob_firings, panic_text};
+use bg_util::{Ev, Gate, HookFs, OpenOnDrop, is_table};
 use manifest_roll_util::{
     ALL_STEPS, Action, CURRENT_TMP, Class, DIR, ENDS, End, Fired, Step, TapFs, Target, Until, Ver,
     When, Work, big_universe, check_data, check_rolled_records, crash_image, current_manifest,
@@ -587,4 +591,185 @@ fn stale_old_manifest_is_neither_read_nor_fatal() {
     one_manifest(&img).unwrap();
     db.close().unwrap();
     assert!(!img.exists(&Path::new(DIR).join(CURRENT_TMP)));
+}
+
+// ---------------------------------------------------------------------------
+// Review round 1, ruling 2: the `tables_deleted` window
+
+/// A hang guard only: the passing case waits on a gate, never on time.
+const HANG: Duration = Duration::from_secs(30);
+
+/// One trial of [`roll_while_inputs_are_removed_keeps_their_proof`].
+fn tables_deleted_window_trial(seed: u64, knobs: &Knobs, end: End) {
+    let ctx = format!("seed {seed}, knobs {}, {end:?}", knobs.names());
+    let mut rng = SimRng::new(seed ^ 0x0036_de1e);
+    let mut o = roll_opts(Background::Threads);
+    // Only the test's `compact` compacts, and no write stalls.
+    o.l0_compaction_trigger = 500;
+    o.l0_stop_trigger = 1000;
+    let sim = knobs.sim();
+    let tap = TapFs::over(&sim, Path::new(DIR), o.max_manifest_bytes);
+    let hook = HookFs::new(tap.fs());
+    let db = Arc::new(
+        Db::open(hook.clone(), Path::new(DIR), o.clone())
+            .unwrap_or_else(|e| panic!("{ctx}: open: {e}")),
+    );
+    tap.set_runtime(true);
+    let gate = Gate::new();
+    // Declared after the `Db`: a failing assertion opens the gate first.
+    let _open = OpenOnDrop(Arc::clone(&gate));
+    let mut model = manifest_roll_util::Model::new();
+    let mut put_flush = |db: &Db, k: Vec<u8>, rng: &mut SimRng| {
+        let v: Vec<u8> = (0..1 + rng.below(32))
+            .map(|_| rng.next_u64() as u8)
+            .collect();
+        db.put(&k, &v).unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
+        db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
+        model.insert(k, v);
+    };
+
+    // Two L0 tables: the compaction's inputs.
+    for i in 0..2u32 {
+        put_flush(&db, format!("input{i}").into_bytes(), &mut rng);
+    }
+    let inputs = table_numbers(&sim);
+    assert_eq!(inputs.len(), 2, "{ctx}: fixture: two L0 tables");
+
+    // Hold the compaction at the removal of its first input: its edit is
+    // synced and installed, no input is removed yet, and the removals'
+    // directory sync has not run.
+    let g = Arc::clone(&gate);
+    hook.set_hook(move |ev| {
+        if let Ev::Remove(p) = ev
+            && is_table(p)
+        {
+            g.pass();
+        }
+        Ok(())
+    });
+    let compactor = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || db.compact())
+    };
+    assert!(
+        gate.wait_waiters(1, HANG),
+        "{ctx}: fixture: the compaction never reached the removal of an input"
+    );
+    let removed = tap.acked().map(|v| v.removed).unwrap_or_default();
+    assert!(
+        inputs.iter().all(|n| removed.contains(n)),
+        "{ctx}: fixture: the held compaction's edit does not remove {inputs:?} \
+         (acknowledged removals {removed:?})"
+    );
+
+    // In that window, flushes until one rolls the manifest. Large keys make
+    // large edits, so the 64 KiB manifest rolls within a few dozen.
+    let rolls_before = tap.rolls().len();
+    let mut i = 0u32;
+    while tap.rolls().len() == rolls_before {
+        let mut k = format!("window{i:04}-").into_bytes();
+        k.resize(1000, b'w');
+        put_flush(&db, k, &mut rng);
+        i += 1;
+        assert!(
+            i < 300,
+            "{ctx}: fixture: no roll within 300 flushes in the window (the manifest is {:?} B)",
+            tap.current_len()
+        );
+    }
+    let roll = tap.rolls().last().cloned().unwrap();
+    assert!(
+        roll.done(),
+        "{ctx}: fixture: the roll did not finish: {roll:?}"
+    );
+    assert_eq!(
+        gate.waiting(),
+        1,
+        "{ctx}: fixture: the compaction left the window"
+    );
+    for n in &inputs {
+        assert!(
+            sim.exists(&Path::new(DIR).join(format!("{n:016x}.gtb"))),
+            "{ctx}: fixture: input {n} is gone before its removal"
+        );
+    }
+    tap.assert_clean(&format!("{ctx}: before the crash"));
+    let acked = tap
+        .acked()
+        .unwrap_or_else(|| panic!("{ctx}: no acknowledged version"));
+
+    // Power is cut before the removals and their directory sync; the held
+    // compaction then fails.
+    sim.cut_power();
+    gate.open();
+    let _ = compactor.join().expect("the compactor panicked");
+    drop(db);
+    let img = crash_image(&sim, end, &mut rng);
+
+    let fs: Arc<dyn Fs> = Arc::new(img.clone());
+    let state = manifest::recover(&fs, Path::new(DIR))
+        .unwrap_or_else(|e| panic!("{ctx}: recover of the crash image: {e}"));
+    Ver::from_state(&state)
+        .same_as(&acked)
+        .unwrap_or_else(|e| panic!("{ctx}: the image is not the acknowledged version: {e}"));
+    let (n, _) = current_manifest(&img).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+    assert_eq!(
+        Path::new(DIR).join(manifest_name(n)),
+        roll.new,
+        "{ctx}: fixture: CURRENT does not name the manifest the window's roll installed"
+    );
+
+    let db = open_plain(&img, &o).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+    assert!(
+        db.lost_files().is_empty(),
+        "{ctx}: the reopen moved {:?} to lost/ (the compaction's inputs are {inputs:?}): the \
+         roll in the window between the compaction's edit and its inputs' durable removal \
+         dropped their proof",
+        db.lost_files()
+    );
+    check_data(&db, &model).unwrap_or_else(|e| panic!("{ctx}: reopened data: {e}"));
+    let v = Ver::from_state(
+        &manifest::recover(&fs, Path::new(DIR))
+            .unwrap_or_else(|e| panic!("{ctx}: recover after the reopen: {e}")),
+    );
+    assert_eq!(
+        v.tables, acked.tables,
+        "{ctx}: the reopened version's tables are not the acknowledged ones"
+    );
+    assert_eq!(
+        table_numbers(&img),
+        v.numbers(),
+        "{ctx}: the table files are not the version's"
+    );
+    one_manifest(&img).unwrap_or_else(|e| panic!("{ctx}: after the reopen: {e}"));
+    db.close()
+        .unwrap_or_else(|e| panic!("{ctx}: close after the reopen: {e}"));
+}
+
+/// Review round 1, ruling 2: a roll that lands after a compaction's edit
+/// but before its inputs' removal is durable keeps their proof, so
+/// `tables_deleted` must come only after the removals and their
+/// `sync_dir`.
+///
+/// `Threads`. A `HookFs` gate holds the compaction at the removal of its
+/// first input (no sleep); in that window flushes run until one rolls the
+/// manifest, and power is cut before any input is removed. The reopen then
+/// finds the inputs on disk and must know them dead from the rolled
+/// manifest's carry: it deletes them, moves nothing to `lost/`, and its
+/// version is the acknowledged one. If the proof were dropped before the
+/// removals (the reviewer's mutant M9), the roll would carry nothing and
+/// the inputs would go to `lost/`.
+///
+/// Ends rotate with the seed (power loss, process crash, process crash then
+/// power loss). Default 6 seeds.
+#[test]
+fn roll_while_inputs_are_removed_keeps_their_proof() {
+    let knobs = Knobs::from_env();
+    for_each_seed(
+        "roll_while_inputs_are_removed_keeps_their_proof",
+        6,
+        |seed| {
+            tables_deleted_window_trial(seed, &knobs, ENDS[seed as usize % ENDS.len()]);
+        },
+    );
 }
