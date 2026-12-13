@@ -27,6 +27,15 @@
 //!   with and without the "every kind is `RunValue`" test; and K7's mask
 //!   step alone, modelled (K7 arrives with G6).
 //!
+//! - [`k1_against_xxhash_rust_ns`] (report only, no bound, never fails):
+//!   K1 at 4,096 and 4,088 bytes at each level against
+//!   `xxhash_rust::xxh3::xxh3_64_with_seed` on the same pages, interleaved
+//!   per round.
+//!
+//! Every harness prints, besides its tables of medians, one `rounds:` line
+//! per cell with every timed round's values in round order (the A and B ns
+//! and the ratio), so a run can be judged round by round.
+//!
 //! Env: `GLUON_G2_BENCH_ENTRIES` (default 200,000), `GLUON_G2_BENCH_ROUNDS`
 //! (default 7, the first a warm-up), `GLUON_G2_BENCH_PROBES` (default
 //! 200,000).
@@ -39,6 +48,7 @@ use std::time::Instant;
 
 use g1_util::*;
 use g2_util::*;
+use gluon_simd::page::{CHECKSUM_LEN, PAGE_LEN};
 use gluon_storage::testing::{BLOCK_MAX_ENTRIES, BlockBuilder, BlockReader};
 
 const GB1_BLOCK_BYTES: usize = 4096;
@@ -46,6 +56,12 @@ const GB1_BLOCK_BYTES: usize = 4096;
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
+}
+
+/// `[a, b, ...]` with `prec` decimals, in the order given (round order).
+fn list(v: &[f64], prec: usize) -> String {
+    let items: Vec<String> = v.iter().map(|x| format!("{x:.prec$}")).collect();
+    format!("[{}]", items.join(", "))
 }
 
 fn rounds() -> usize {
@@ -175,6 +191,17 @@ fn gb2_against_gb1_build_and_parse_bound() {
                     rp.push(q2 / q1);
                 }
             }
+            // Per-round values in round order, before `median` sorts them.
+            let rounds_line = format!(
+                "rounds: {len} B | {} | build GB2 ns {} | GB1 ns {} | ratio {} | parse GB2 ns {} | GB1 ns {} | ratio {}",
+                k.level(),
+                list(&b2, 1),
+                list(&b1, 1),
+                list(&rb, 3),
+                list(&p2, 1),
+                list(&p1, 1),
+                list(&rp, 3)
+            );
             let (mb, mp) = (median(&mut rb), median(&mut rp));
             println!(
                 "| {len} | {} | {:.1} | {:.1} | {mb:.3} | {:.1} | {:.1} | {mp:.3} |",
@@ -184,6 +211,7 @@ fn gb2_against_gb1_build_and_parse_bound() {
                 median(&mut p2),
                 median(&mut p1)
             );
+            println!("{rounds_line}");
             if std::ptr::eq(k, best) {
                 if mb > 1.0 {
                     misses.push(format!("build at {len} B: {mb:.3}"));
@@ -224,8 +252,11 @@ fn pages_with_keys(
 }
 
 /// ns per call of `f` over the `(page, key)` probes, for each level,
-/// interleaved; returns per level `(median ns, median ratio to scalar)`.
+/// interleaved; returns per level `(median ns, median ratio to scalar)`, and
+/// prints each level's per-round ns and ratio as a `rounds:` line labelled
+/// `label`.
 fn time_probes(
+    label: &str,
     pages: &[(KeyPageCase, Vec<Vec<u8>>)],
     probes: &[(usize, usize)],
     f: &dyn Fn(&KeyPageView<'_>, &[u8]) -> usize,
@@ -256,7 +287,15 @@ fn time_probes(
         }
     }
     (0..lv.len())
-        .map(|i| (median(&mut ns[i]), median(&mut ratio[i])))
+        .map(|i| {
+            println!(
+                "rounds: {label} | {} | ns {} | ratio {}",
+                lv[i].level(),
+                list(&ns[i], 1),
+                list(&ratio[i], 3)
+            );
+            (median(&mut ns[i]), median(&mut ratio[i]))
+        })
         .collect()
 }
 
@@ -325,6 +364,12 @@ fn page_stage_ns_per_level() {
             }
             for (i, k) in lv.iter().enumerate() {
                 println!(
+                    "rounds: {stage} | {name} | {} | ns {} | ratio {}",
+                    k.level(),
+                    list(&ns[i], 1),
+                    list(&ratio[i], 3)
+                );
+                println!(
                     "| {stage} | {name} | {} | {:.1} | {:.3} |",
                     k.level(),
                     median(&mut ns[i]),
@@ -336,11 +381,15 @@ fn page_stage_ns_per_level() {
         for (stage, res) in [
             (
                 "K2 seek (per search)",
-                time_probes(&pages, &probes, &|v, k| v.seek(k)),
+                time_probes(&format!("K2 seek | {name}"), &pages, &probes, &|v, k| {
+                    v.seek(k)
+                }),
             ),
             (
                 "K3 get (per search)",
-                time_probes(&pages, &probes, &|v, k| v.get(k, MAX_SEQ).unwrap_or(0)),
+                time_probes(&format!("K3 get | {name}"), &pages, &probes, &|v, k| {
+                    v.get(k, MAX_SEQ).unwrap_or(0)
+                }),
             ),
         ] {
             for (i, k) in lv.iter().enumerate() {
@@ -379,8 +428,18 @@ fn t1_tie_min_fill_search_cost() {
                 .max()
                 .unwrap_or(0);
             let probes = probe_list(&pages, nprobes, 0x71 + per);
-            let gets = time_probes(&pages, &probes, &|v, k| v.get(k, MAX_SEQ).unwrap_or(0));
-            let seeks = time_probes(&pages, &probes, &|v, k| v.seek(k));
+            let gets = time_probes(
+                &format!("T1 get | {per} per entity | tie {tie}"),
+                &pages,
+                &probes,
+                &|v, k| v.get(k, MAX_SEQ).unwrap_or(0),
+            );
+            let seeks = time_probes(
+                &format!("T1 seek | {per} per entity | tie {tie}"),
+                &pages,
+                &probes,
+                &|v, k| v.seek(k),
+            );
             for (i, k) in lv.iter().enumerate() {
                 seek_at[i][ti] = seeks[i].0;
                 println!(
@@ -444,6 +503,7 @@ fn runvalue_fast_path_question() {
     let probes = probe_list(&pages, nprobes, 0x8);
     // The engine path: K3 then the value's location.
     let res = time_probes(
+        "K3 get + value | all RunValue",
         &pages,
         &probes,
         &|v, k| match v.get(k, MAX_SEQ).map(|i| v.value(i)) {
@@ -469,6 +529,7 @@ fn runvalue_fast_path_question() {
     let picks: Vec<(usize, usize)> = probes.iter().map(|&(p, i)| (p, i % raw[p].1.n)).collect();
     let mut with_test = Vec::new();
     let mut without = Vec::new();
+    let mut step_ratio = Vec::new();
     for round in 0..rounds() {
         let t = Instant::now();
         let mut acc = 0u64;
@@ -504,8 +565,15 @@ fn runvalue_fast_path_question() {
         if round > 0 {
             with_test.push(a);
             without.push(z);
+            step_ratio.push(z / a);
         }
     }
+    println!(
+        "rounds: K3 value step (model) | with the kind test ns {} | fast path ns {} | ratio fast/with {}",
+        list(&with_test, 2),
+        list(&without, 2),
+        list(&step_ratio, 3)
+    );
     println!(
         "K3 value step (model): with the kind test {:.2} ns, all-RunValue fast path {:.2} ns",
         median(&mut with_test),
@@ -537,9 +605,133 @@ fn runvalue_fast_path_question() {
             }
         }
         println!(
+            "rounds: K7 mask step (model) | {} | ns per page {}",
+            k.level(),
+            list(&with_mask, 1)
+        );
+        println!(
             "K7 mask step (model), level {}: {:.1} ns per page with the kinds mask; 0 with the all-RunValue fast path",
             k.level(),
             median(&mut with_mask)
         );
     }
+}
+
+/// A random array of `N` bytes from `rng`.
+fn random_array<const N: usize>(rng: &mut SimRng) -> [u8; N] {
+    let mut a = [0u8; N];
+    for b in &mut a {
+        *b = rng.next_u64() as u8;
+    }
+    a
+}
+
+/// One K1 cell: for each level, `kernel` against the `xxhash-rust` crate on
+/// the same pages and seed, interleaved per round (the crate, then the level,
+/// for each level, so drift hits both alike). Each timed pass hashes `iters`
+/// pages, cycling through `pages`. Prints the median ns for both, the median
+/// of the per-round ratios (kernel over crate) and every round's values.
+fn k1_cell<const N: usize>(
+    label: &str,
+    pages: &[[u8; N]],
+    seed: u64,
+    rounds: usize,
+    iters: usize,
+    kernel: impl Fn(&Kernels, &[u8; N], u64) -> u64,
+) {
+    let lv = levels();
+    // The arithmetic check: the kernel must return the crate's digest on
+    // every page. Reported, not asserted: this harness never fails.
+    for k in &lv {
+        let bad = pages
+            .iter()
+            .filter(|p| kernel(k, p, seed) != xxhash_rust::xxh3::xxh3_64_with_seed(&p[..], seed))
+            .count();
+        if bad != 0 {
+            println!(
+                "WARNING: {label} level {}: {bad} of {} pages hash differently from xxhash-rust; the timings below compare unlike work",
+                k.level(),
+                pages.len()
+            );
+        }
+    }
+    let mut crate_ns: Vec<Vec<f64>> = vec![Vec::new(); lv.len()];
+    let mut kern_ns: Vec<Vec<f64>> = vec![Vec::new(); lv.len()];
+    let mut ratio: Vec<Vec<f64>> = vec![Vec::new(); lv.len()];
+    for round in 0..rounds {
+        for (i, k) in lv.iter().enumerate() {
+            let seed = black_box(seed);
+            let t = Instant::now();
+            let mut acc = 0u64;
+            for j in 0..iters {
+                let p = black_box(&pages[j % pages.len()]);
+                acc ^= black_box(xxhash_rust::xxh3::xxh3_64_with_seed(&p[..], seed));
+            }
+            black_box(acc);
+            let c = t.elapsed().as_nanos() as f64 / iters as f64;
+            let t = Instant::now();
+            let mut acc = 0u64;
+            for j in 0..iters {
+                let p = black_box(&pages[j % pages.len()]);
+                acc ^= black_box(kernel(k, p, seed));
+            }
+            black_box(acc);
+            let n = t.elapsed().as_nanos() as f64 / iters as f64;
+            if round > 0 {
+                crate_ns[i].push(c);
+                kern_ns[i].push(n);
+                ratio[i].push(n / c);
+            }
+        }
+    }
+    for (i, k) in lv.iter().enumerate() {
+        // Per-round values in round order, before `median` sorts them.
+        println!(
+            "rounds: {label} | {} | crate ns {} | K1 ns {} | ratio {}",
+            k.level(),
+            list(&crate_ns[i], 1),
+            list(&kern_ns[i], 1),
+            list(&ratio[i], 3)
+        );
+        println!(
+            "| {label} | {} | {:.1} | {:.1} | {:.3} |",
+            k.level(),
+            median(&mut crate_ns[i]),
+            median(&mut kern_ns[i]),
+            median(&mut ratio[i])
+        );
+    }
+}
+
+/// K1 (`xxh3_4096` and `xxh3_4088`) at each level against
+/// `xxhash_rust::xxh3::xxh3_64_with_seed` on the same random pages, with a
+/// non-zero seed. A report: no bound, and it does not fail (a digest
+/// mismatch is printed as a WARNING).
+#[test]
+#[ignore = "benchmark: run with approval, release, on a RAM disk"]
+fn k1_against_xxhash_rust_ns() {
+    let rounds = rounds();
+    let iters = env_count("GLUON_G2_BENCH_ITERS", 20_000) as usize;
+    let seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rng = SimRng::new(0xBE7C_0001);
+    let pages: Vec<[u8; PAGE_LEN]> = (0..16).map(|_| random_array(&mut rng)).collect();
+    // The same bytes, cut to the checksummed 4,088.
+    let pages88: Vec<[u8; CHECKSUM_LEN]> = pages
+        .iter()
+        .map(|p| p[..CHECKSUM_LEN].try_into().expect("4,088 bytes"))
+        .collect();
+    println!(
+        "K1 against xxhash-rust: {} random pages, seed {seed:#x}, {iters} hashes per timed pass, ns per hash",
+        pages.len()
+    );
+    println!(
+        "| size | level | crate ns (median) | K1 ns (median) | K1 / crate (median of rounds) |"
+    );
+    println!("|---|---|---:|---:|---:|");
+    k1_cell("4096 B", &pages, seed, rounds, iters, |k, p, s| {
+        k.xxh3_4096(p, s)
+    });
+    k1_cell("4088 B", &pages88, seed, rounds, iters, |k, p, s| {
+        k.xxh3_4088(p, s)
+    });
 }
