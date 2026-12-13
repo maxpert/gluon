@@ -180,10 +180,12 @@ fn paged_opts(cache: u64) -> Options {
 /// printed beside the measure (not asserted).
 ///
 /// `yielded(t, g)` is how many of the page's entries lie before group `g`
-/// of table `t`. With `remaining_cap`, every read (not only the first)
-/// also holds at most `hint_groups(entries, key_pages, limit - yielded)`
-/// groups: a diagnostic for a rule that bounds later reads by what the
-/// limit still asks for, which ruling R1 does not state.
+/// of table `t`. With `remaining_cap`, the rule in force
+/// ([`ReadAhead::load_yielded`]: ruling R1 amended, every read holds at
+/// most `hint_groups(entries, key_pages, limit - yielded)` groups, and
+/// ruling L4, a read with none of the limit left restarts at one group
+/// and doubles uncapped); without, ruling R1 as first written (only the
+/// first read is bounded by the hint).
 fn model_page_reads(
     level: &[(&String, &TableInfo)],
     start: (usize, u32),
@@ -193,28 +195,26 @@ fn model_page_reads(
     remaining_cap: bool,
 ) -> u64 {
     let mut pages = 0;
-    let mut size = None;
+    let mut prev: Option<ReadAhead<'_>> = None;
     for (t, (_, info)) in level.iter().enumerate().take(end.0 + 1).skip(start.0) {
         let geo = &info.geo;
-        let mut ra = match size {
+        let mut ra = match &prev {
             None => ReadAhead::hinted(geo, SCAN_PAGE),
-            Some(s) => ReadAhead::with_size(geo, s),
+            Some(p) => p.next_table(geo, Handoff::ENGINE),
         };
         let lo = if t == start.0 { start.1 } else { 0 };
         let hi = if t == end.0 { end.1 } else { geo.groups() - 1 };
         for g in lo..=hi {
             if !cached.contains(&(t, g)) {
-                let cap = if remaining_cap {
-                    let left = SCAN_PAGE.saturating_sub(yielded(t, g));
-                    hint_groups(geo.entries, geo.groups(), left)
+                if remaining_cap {
+                    ra.load_yielded(g, yielded(t, g) as u64);
                 } else {
-                    u64::MAX
-                };
-                ra.load_at_most(g, cap);
+                    ra.load(g);
+                }
             }
         }
         pages += ra.pages();
-        size = Some(ra.size());
+        prev = Some(ra);
     }
     pages
 }
@@ -327,8 +327,8 @@ fn a_paginated_full_scan_reads_each_table_byte_about_once() {
             "{ctx}: {pages_n} pages over {} tables: {} reads, {read_bytes} B read of {total} B of \
              table files ({group_bytes} B of groups): {ratio:.3}x (at most {PAGED_READ_RATIO}x); \
              the model of ruling R1 as written (doubling after the first read): \
-             {model_ratio:.3}x; with every read also bounded by the limit left: \
-             {capped_ratio:.3}x (value {} B)",
+             {model_ratio:.3}x; the rule in force (every read bounded by the limit left, \
+             ruling L4 once none is left): {capped_ratio:.3}x (value {} B)",
             level.len(),
             reads.len(),
             value_len()

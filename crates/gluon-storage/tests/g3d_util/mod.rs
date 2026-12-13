@@ -41,6 +41,26 @@
 //!   longer than 64 pages whole); later reads double from `hint` as
 //!   before. For `limit = usize::MAX` the first read is 64 pages. Table
 //!   level iterators (`iter_cached`, `Table2::iter`) take no hint.
+//!
+//!   **Ruling R1, amended, and ruling L4** ([`ReadAhead::load_yielded`],
+//!   [`source_reads`]). Each engine scan source counts `yielded`: every
+//!   entry its table iterators returned, shadowed versions and tombstones
+//!   included, counted across a level's tables. A read made when the
+//!   source has yielded `yielded` entries holds at most
+//!   `hint_groups(entries, key_pages, limit - yielded)` groups while
+//!   `limit - yielded > 0`. Once `left = limit - yielded` is 0 and the
+//!   source still reads (L4), the hint is spent: the first such read is 1
+//!   group, and each read after it doubles (1, 2, 4, ...) up to 64 pages,
+//!   with no hint cap. The restart happens once per source: a level
+//!   hands its size, its `yielded` and the spent hint from table to table
+//!   (ruling L1), so a level whose hint was spent in one table goes on
+//!   doubling in the next.
+//!
+//!   [`ReadAhead::load`], [`ReadAhead::seek`] and [`ReadAhead::run`]
+//!   know no `yielded`: on a hinted model they apply neither cap. That is
+//!   the rule's read whenever the cap does not bind (every scan of
+//!   `g3d_short_scan` and `g3d_scan_hint`'s E-shaped scans makes one read;
+//!   `g3d_growth` scans with an unbounded limit).
 //! - [`CountCache`]: a `Table2Cache` (an unbounded `PageCache`, or a
 //!   FIFO of `cap` pages) that logs every `insert`, and counts hits and
 //!   misses.
@@ -225,7 +245,40 @@ pub struct ReadAhead<'g> {
     /// scan's hint (ruling R1).
     initial: u64,
     direct: bool,
+    /// A hinted scan's limit (ruling R1): bounds the reads made through
+    /// [`ReadAhead::load_yielded`].
+    limit: Option<u64>,
+    /// Ruling L4: the source read with nothing left of its limit, so the
+    /// hint is spent: reads restarted at one group and double uncapped.
+    exhausted: bool,
     pub reads: Vec<(u32, u64)>,
+}
+
+/// What a level hands from one table's iterator to the next (ruling L1).
+/// [`Handoff::ENGINE`] is the rule; the others model a level that drops
+/// one of them (a mutant), for the tests' own checks that their fixtures
+/// tell them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handoff {
+    /// The count of entries yielded (else the next table counts from 0).
+    pub yielded: bool,
+    /// The next read's size (else the next table starts at its hint).
+    pub size: bool,
+}
+
+impl Handoff {
+    pub const ENGINE: Handoff = Handoff {
+        yielded: true,
+        size: true,
+    };
+    pub const NO_YIELDED: Handoff = Handoff {
+        yielded: false,
+        size: true,
+    };
+    pub const NO_SIZE: Handoff = Handoff {
+        yielded: true,
+        size: false,
+    };
 }
 
 impl<'g> ReadAhead<'g> {
@@ -237,6 +290,8 @@ impl<'g> ReadAhead<'g> {
             size: 1,
             initial: 1,
             direct: false,
+            limit: None,
+            exhausted: false,
             reads: Vec::new(),
         }
     }
@@ -258,8 +313,71 @@ impl<'g> ReadAhead<'g> {
         ReadAhead {
             size: h,
             initial: h,
+            limit: Some(limit as u64),
             ..ReadAhead::cached(geo)
         }
+    }
+
+    /// The model of the next table of the same level source (ruling L1):
+    /// a hinted iterator over `geo`, given the size, the spent hint (L4)
+    /// and the limit this one reached, as `h` hands them.
+    pub fn next_table<'h>(&self, geo: &'h Geometry, h: Handoff) -> ReadAhead<'h> {
+        let mut ra = match self.limit {
+            Some(l) => ReadAhead::hinted(geo, usize::try_from(l).unwrap_or(usize::MAX)),
+            None => ReadAhead::cached(geo),
+        };
+        if h.size {
+            ra.size = self.size;
+        }
+        ra.exhausted = self.exhausted;
+        ra
+    }
+
+    /// Whether the hint is spent (ruling L4).
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// The iterator loads group `o` after its source yielded `yielded`
+    /// entries (ruling R1 amended, and L4): a hinted read holds at most
+    /// `hint_groups(entries, key_pages, limit - yielded)` groups while
+    /// some of the limit is left; the first read with none left restarts
+    /// the size at one group, and that read and every later one double
+    /// with no cap. Unhinted: [`ReadAhead::load`].
+    pub fn load_yielded(&mut self, o: u32, yielded: u64) {
+        if self.in_span(o) {
+            return;
+        }
+        let cap = match self.limit {
+            None => u64::MAX,
+            Some(l) => {
+                let left = l.saturating_sub(yielded);
+                if left > 0 {
+                    hint_groups(
+                        self.geo.entries,
+                        self.geo.groups(),
+                        usize::try_from(left).unwrap_or(usize::MAX),
+                    )
+                } else {
+                    if !self.exhausted {
+                        self.exhausted = true;
+                        self.size = 1;
+                    }
+                    u64::MAX
+                }
+            }
+        };
+        self.load_at_most(o, cap);
+    }
+
+    /// The iterator seeks to a key in group `o`, its source having yielded
+    /// `yielded` entries: [`ReadAhead::seek`] with
+    /// [`ReadAhead::load_yielded`]'s caps.
+    pub fn seek_yielded(&mut self, o: u32, yielded: u64) {
+        if !self.in_span(o) {
+            self.size = self.initial;
+        }
+        self.load_yielded(o, yielded);
     }
 
     /// The adaptive rule starting at `size` groups (a level's next table
@@ -337,6 +455,97 @@ impl<'g> ReadAhead<'g> {
     pub fn sizes(&self) -> Vec<u64> {
         self.reads.iter().map(|r| r.1).collect()
     }
+}
+
+/// The reads one engine scan source makes on a cold cache (rulings R1,
+/// L1 and L4), per table it touches, as `(first page, pages)`:
+/// `geos[t]` is the geometry of the `t`-th table it touches (in the
+/// order it reads them), and `loads[t]` the groups it loads there, in
+/// order, each with the count of entries the source yielded before it
+/// ([`source_loads`]). The first load is the source's seek; each later
+/// table starts from what the table before hands over (`h`).
+pub fn source_reads<'g>(
+    geos: &[&'g Geometry],
+    loads: &[Vec<(u32, u64)>],
+    limit: usize,
+    h: Handoff,
+) -> Vec<Vec<(u32, u64)>> {
+    assert_eq!(geos.len(), loads.len(), "test bug: a geometry per table");
+    let mut out = Vec::new();
+    let mut prev: Option<ReadAhead<'g>> = None;
+    for (t, (&geo, ls)) in geos.iter().zip(loads).enumerate() {
+        let mut ra = match &prev {
+            None => ReadAhead::hinted(geo, limit),
+            Some(p) => p.next_table(geo, h),
+        };
+        // Without the hand-over of `yielded`, a table counts from 0.
+        let base = if h.yielded || t == 0 {
+            0
+        } else {
+            ls.first().map_or(0, |l| l.1)
+        };
+        for (i, &(o, y)) in ls.iter().enumerate() {
+            if t == 0 && i == 0 {
+                ra.seek_yielded(o, y - base);
+            } else {
+                ra.load_yielded(o, y - base);
+            }
+        }
+        out.push(ra.reads.clone());
+        prev = Some(ra);
+    }
+    out
+}
+
+/// The groups one scan source loads, in order, with the entries it
+/// yielded before each (for [`source_reads`]). `counts[t][g]` is the
+/// entry count of group `g` of the `t`-th table of the source, from the
+/// table the seek lands in on. The seek lands in group `g0` of table 0,
+/// `skip` of whose entries lie before the seek key; the source then
+/// yields `pull` entries in all, or all it has. A group is loaded when the
+/// source needs an entry past the loaded one (lazily), and a level opens
+/// its next table only then. Returns one list per table touched.
+pub fn source_loads(counts: &[Vec<u64>], g0: u32, skip: u64, pull: u64) -> Vec<Vec<(u32, u64)>> {
+    let mut out: Vec<Vec<(u32, u64)>> = Vec::new();
+    let (mut t, mut g, mut y) = (0usize, g0, 0u64);
+    let mut first = true;
+    while t < counts.len() {
+        if g as usize >= counts[t].len() {
+            t += 1;
+            g = 0;
+            continue;
+        }
+        while out.len() <= t {
+            out.push(Vec::new());
+        }
+        out[t].push((g, y));
+        let have = counts[t][g as usize];
+        let avail = if first { have - skip.min(have) } else { have };
+        first = false;
+        y += avail;
+        if y >= pull {
+            break;
+        }
+        g += 1;
+    }
+    out
+}
+
+/// Each group's entry count in `t` (every version and tombstone), read
+/// with [`Table2::iter`].
+pub fn entry_counts(t: &Table2, geo: &Geometry) -> Vec<u64> {
+    let mut c = vec![0u64; geo.groups() as usize];
+    let mut it = t.iter();
+    let mut o = 0usize;
+    while let Some(e) = it.next().expect("test bug: iterate a table") {
+        while cmp_internal(&geo.last[o].0, geo.last[o].1, e.key, e.seq) == std::cmp::Ordering::Less
+        {
+            o += 1;
+        }
+        c[o] += 1;
+    }
+    assert_eq!(c.iter().sum::<u64>(), geo.entries, "test bug: entry counts");
+    c
 }
 
 /// The reads in `log` (`(offset, len)` in bytes) that fall in the group
