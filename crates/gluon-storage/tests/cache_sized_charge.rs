@@ -42,15 +42,17 @@
 
 mod cache_sized_util;
 
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cache_sized_util::{
     Block, Mode, SizedFs, TempDir, held_whole, load, model, only_table_blocks,
     only_table_group_pages, pages, resident, right_sized_pages, seeds,
 };
 use gluon_storage::cache::shard_count;
-use gluon_storage::fs::{Fs, SimFs, SimRng, StdFs};
+use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, SimRng, StdFs, WritableFile};
 use gluon_storage::{Db, Error};
 use gluon_sys::Alignment;
 
@@ -236,22 +238,149 @@ fn charge_is_payload_plus_overhead_under_oversized_buffers() {
     }
 }
 
+/// Counts, under an exact `Fs`, where each oversized `read_block` buffer
+/// came from (slice 041): `reused` is the caller's spare (the same
+/// allocation, the same length), `fresh` is any other buffer, which an
+/// exact `Fs` must never return oversized.
+#[derive(Debug, Default)]
+struct SpareLog {
+    reused: AtomicU64,
+    fresh: AtomicU64,
+}
+
+/// An `Fs` between `SizedFs` (in `Mode::Forward`) and the exact `SimFs`
+/// that logs, per `read_block`, whether an oversized result is the spare
+/// the caller passed in ([`SpareLog`]). Everything else is forwarded.
+#[derive(Debug)]
+struct SpareFs {
+    inner: Arc<dyn Fs>,
+    log: Arc<SpareLog>,
+}
+
+#[derive(Debug)]
+struct SpareReader {
+    inner: Arc<dyn ReadableFile>,
+    log: Arc<SpareLog>,
+}
+
+impl ReadableFile for SpareReader {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact_at(offset, buf)
+    }
+
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        let had = spare.as_ref().map(|b| (b.as_ptr() as usize, b.alloc_len()));
+        let b = self.inner.read_block(offset, len, spare)?;
+        if b.alloc_len() > len {
+            let counter = if had == Some((b.as_ptr() as usize, b.alloc_len())) {
+                &self.log.reused
+            } else {
+                &self.log.fresh
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(b)
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+impl Fs for SpareFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir(path)
+    }
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_dir(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        self.inner.create(path)
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        let inner = self.inner.open(path)?;
+        Ok(Arc::new(SpareReader {
+            inner,
+            log: Arc::clone(&self.log),
+        }))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_file(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock(path)
+    }
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock_existing(path)
+    }
+}
+
 /// Requirement 3: an exact-sized read (`SimFs`'s default `read_block`) is
 /// cached as is. Slice 040 re-baseline: v1 charged the framed block plus
 /// `ENTRY_OVERHEAD` exactly; table v2 caches 4 KiB pages, each charged a
 /// page plus `ENTRY_OVERHEAD`, within its size-class slack.
+///
+/// Slice 041 re-baseline: a scan's read-ahead now reuses any spare buffer
+/// at least as large as the read (`SlotFile::read_block`), so its shorter
+/// last read at a table's end lands in the larger spare, which `SizedFs`
+/// counts as oversized. The premise is narrowed: point-read fills (`get`,
+/// `multi_get`) still see only exact reads; for scan and seek fills, every
+/// oversized buffer is the caller's reused spare (the same allocation and
+/// length, logged by [`SpareFs`]), never a fresh larger buffer from the
+/// `Fs`. The cached pages are still right-sized (`assert_right_sized`).
 #[test]
 fn exact_reads_are_cached_as_is() {
     for seed in seeds("CACHE_SIZED", 2) {
         let m = model(seed, 1500, 200, false, true);
         for fill in FILLS {
             let ctx = format!("seed {seed}, exact SimFs, fill by {fill:?}");
-            let fs = SizedFs::new(Arc::new(SimFs::new()), Mode::Forward);
+            let log = Arc::new(SpareLog::default());
+            let spare_fs = SpareFs {
+                inner: Arc::new(SimFs::new()),
+                log: Arc::clone(&log),
+            };
+            let fs = SizedFs::new(Arc::new(spare_fs), Mode::Forward);
             let db = load(fs.arc(), Path::new(DIR), &m, 64 * MIB);
             let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
             let group = only_table_group_pages(&fs.inner, Path::new(DIR));
             fill_all(&db, &m, &blocks, fill, &ctx);
-            assert_eq!(fs.ctl.oversized(), 0, "{ctx}: premise: exact reads");
+            let (fresh, reused) = (
+                log.fresh.load(Ordering::SeqCst),
+                log.reused.load(Ordering::SeqCst),
+            );
+            assert_eq!(
+                fresh, 0,
+                "{ctx}: premise: the exact Fs returned {fresh} fresh oversized buffer(s)"
+            );
+            assert_eq!(
+                fs.ctl.oversized(),
+                reused,
+                "{ctx}: premise: every oversized buffer is a reused spare"
+            );
+            if matches!(fill, Fill::Get | Fill::MultiGet) {
+                assert_eq!(fs.ctl.oversized(), 0, "{ctx}: premise: exact reads");
+            }
             assert_right_sized(&db, &blocks, group, fill, Mode::Forward, &ctx);
             assert_hits(&db, &fs, &m, &blocks, matches!(fill, Fill::Scan), &ctx);
         }
