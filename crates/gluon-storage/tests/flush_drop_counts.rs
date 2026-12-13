@@ -529,7 +529,7 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
 
 /// The table v2 golden `(number, length, xxh3)`: blessed by the maintainer
 /// once slice 040's flush writes table v2.
-const GOLDEN_V2: Option<(u64, usize, u64)> = None;
+const GOLDEN_V2: Option<(u64, usize, u64)> = Some((4, 28672, 13850219813105750639));
 
 /// Tables only hold fewer entries: a flush that drops versions writes
 /// exactly the bytes a `Table2Builder` writes for the kept versions, with

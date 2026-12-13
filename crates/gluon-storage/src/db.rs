@@ -201,7 +201,9 @@ pub struct Options {
     /// Target size of a WAL segment: at most `u32::MAX` (slice 033; a
     /// larger value is `InvalidArgument` at open).
     pub wal_segment_bytes: u64,
-    /// Target size of a table data block.
+    /// Accepted and validated, but unused since slice 040: table v2 lays
+    /// data out in 4 KiB pages ([`Options::inline_value_max`] and the
+    /// close rules decide what a page holds).
     pub block_bytes: usize,
     /// Cut compaction outputs at this size.
     pub table_bytes: u64,
