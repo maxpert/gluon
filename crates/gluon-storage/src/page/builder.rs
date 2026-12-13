@@ -114,15 +114,32 @@ impl GroupBuilder {
         object: ObjectIdentity,
         kernels: &'static Kernels,
     ) -> Result<GroupBuilder> {
+        Self::with_buffer(config, object, kernels, Vec::new())
+    }
+
+    /// As [`GroupBuilder::with_kernels`], building the region into `pages`:
+    /// it is cleared and its capacity kept, so a caller can pass a previous
+    /// [`GroupRegion::pages`] back in, and the build writes memory that is
+    /// already mapped instead of faulting in a fresh region. The bytes do
+    /// not depend on what `pages` held: every page of the region is written
+    /// in full (a key page starts zeroed, a run page is copied whole from
+    /// the staging page, a large page is pushed whole at `finish`).
+    pub fn with_buffer(
+        config: BuilderConfig,
+        object: ObjectIdentity,
+        kernels: &'static Kernels,
+        mut pages: Vec<PageBuf>,
+    ) -> Result<GroupBuilder> {
         config.validate()?;
         let cutoffs = config.cutoffs()?;
+        pages.clear();
         Ok(GroupBuilder {
             config,
             cutoffs,
             object_id: object.object_id,
             seed: object.seed(),
             kernels,
-            pages: Vec::new(),
+            pages,
             refs: Vec::new(),
             open: Vec::with_capacity(MAX_ENTRIES),
             keys: Vec::new(),
@@ -738,4 +755,106 @@ impl GroupBuilder {
 /// A zeroed page, built in place by `resize_with`.
 fn zero_page() -> PageBuf {
     [0u8; PAGE_SIZE]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: ObjectIdentity = ObjectIdentity {
+        store_uuid: [7; 16],
+        origin_shard: 3,
+        object_id: 42,
+        nonce: 9,
+    };
+
+    type Entry = (Vec<u8>, Seq, Kind, Vec<u8>);
+
+    /// Inline values, `RunValue`s (some crossing pages, some groups ending
+    /// mid-page), tombstones, older versions and a large value, under the
+    /// default writer numbers.
+    fn entries(salt: u8, n: usize) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for i in 0..n {
+            let key = format!("key-{salt:02x}-{i:06}").into_bytes();
+            let len = match i % 7 {
+                0 => 0,
+                1 => 40,
+                2 => 700,
+                3 => 1_536,
+                4 => 5_000,
+                5 => 3_000,
+                _ => 100,
+            };
+            let (kind, value) = if i % 13 == 12 {
+                (Kind::Tombstone, Vec::new())
+            } else {
+                let v = (0..len)
+                    .map(|j: usize| (j as u8).wrapping_mul(31) ^ salt ^ i as u8)
+                    .collect();
+                (Kind::Value, v)
+            };
+            out.push((key.clone(), 1_000 + i as Seq, kind, value));
+            if i % 11 == 0 {
+                out.push((key, 500 + i as Seq, Kind::Value, vec![salt; 900]));
+            }
+        }
+        let big = vec![salt ^ 0x5A; 200_000];
+        out.push((format!("zz-{salt:02x}").into_bytes(), 1, Kind::Value, big));
+        out
+    }
+
+    fn build(es: &[Entry], buffer: Option<Vec<PageBuf>>) -> GroupRegion {
+        let k = gluon_simd::kernels();
+        let c = BuilderConfig::default();
+        let mut b = match buffer {
+            Some(pages) => GroupBuilder::with_buffer(c, ID, k, pages),
+            None => GroupBuilder::with_kernels(c, ID, k),
+        }
+        .expect("builder");
+        for (key, seq, kind, value) in es {
+            b.add(key, *seq, *kind, value).expect("add");
+        }
+        b.finish().expect("finish")
+    }
+
+    fn assert_same(got: &GroupRegion, want: &GroupRegion, what: &str) {
+        assert_eq!(got.pages.len(), want.pages.len(), "{what}: page count");
+        for (p, (g, w)) in got.pages.iter().zip(&want.pages).enumerate() {
+            assert!(g == w, "{what}: page {p} differs");
+        }
+        assert_eq!(
+            (got.key_pages, got.group_pages, got.large_pages),
+            (want.key_pages, want.group_pages, want.large_pages),
+            "{what}: counts"
+        );
+        assert_eq!(got.refs.len(), want.refs.len(), "{what}: refs");
+    }
+
+    #[test]
+    fn with_buffer_bytes_equal_with_kernels_for_any_reused_buffer() {
+        let small = entries(0x11, 300);
+        let big = entries(0x22, 900);
+        let want_small = build(&small, None);
+        let want_big = build(&big, None);
+        assert!(want_big.pages.len() > want_small.pages.len());
+
+        // Garbage pages, more of them than either region has.
+        let garbage = vec![[0xA5u8; PAGE_SIZE]; want_big.pages.len() + 7];
+        assert_same(&build(&small, Some(garbage)), &want_small, "garbage");
+
+        // The buffer of a larger, different region; its capacity is kept.
+        let prev = build(&big, None).pages;
+        let cap = prev.capacity();
+        let got = build(&small, Some(prev));
+        assert_same(&got, &want_small, "larger region's buffer");
+        assert!(got.pages.capacity() >= cap, "capacity kept");
+
+        // The larger region again, in the smaller region's buffer.
+        assert_same(&build(&big, Some(got.pages)), &want_big, "regrow");
+
+        // An empty buffer with some capacity.
+        let empty = Vec::with_capacity(3);
+        assert_same(&build(&big, Some(empty)), &want_big, "empty");
+    }
 }
