@@ -44,11 +44,11 @@
 //!   on a condition variable with the writer mutex held, so writes stay in
 //!   seq order and later writers queue behind it.
 //! - **The state lock** (`Core::state`, the manifest/version lock) covers
-//!   the manifest edit and its sync, every install of a new super version,
-//!   and the bookkeeping of background work (sealed memtables awaiting
-//!   flush, live WAL segments, compaction pointers, which step runs). Table
-//!   builds, compaction merges, table and directory syncs and file
-//!   deletions run outside it.
+//!   the manifest edit and its sync (and a manifest roll, slice 036),
+//!   every install of a new super version, and the bookkeeping of
+//!   background work (sealed memtables awaiting flush, live WAL segments,
+//!   compaction pointers, which step runs). Table builds, compaction
+//!   merges, table and directory syncs and file deletions run outside it.
 //!
 //! **Lock order:** `Core::manual` (held only by `Db::compact_all`, across
 //! the whole call), then the writer mutex, then the state lock, then the
@@ -93,6 +93,13 @@
 //! - Compaction: outputs synced, directory synced, one manifest edit that
 //!   adds the outputs and removes the inputs synced, and only then the
 //!   inputs deleted.
+//! - Manifest roll (slice 036): after a flush's or compaction's edit and
+//!   its install, still under the state lock, a manifest past
+//!   `max_manifest_bytes` (and past twice its own snapshot) is replaced:
+//!   the new manifest (a snapshot of the installed version, plus the proof
+//!   of compaction inputs not yet durably deleted) synced, directory
+//!   synced, `CURRENT` switched and the directory synced, and only then
+//!   the old manifest removed (`ManifestWriter::roll`). A failure poisons.
 //! - Open: see [`Db::open`]. The store lock is held from before open reads
 //!   anything until the `Db` and its workers are gone.
 //! - Close: the workers are joined, then the WAL is synced if it holds
@@ -433,6 +440,8 @@ impl Options {
     /// - `max_imms` and `l0_stop_trigger` at least 1: with 0, a write would
     ///   wait for a stall that can never clear.
     /// - `max_open_files`, if set, at least 4 (slice 029, ruling 8).
+    /// - `max_manifest_bytes` at least 64 KiB (slice 036), read-only opens
+    ///   included.
     /// - `memory_budget` at least 256 MiB, and the shares within it (slice
     ///   028, [`Limits::of`]); returns the shares.
     ///
@@ -500,6 +509,13 @@ impl Options {
             return bad(format!(
                 "max_open_files {n} below {}",
                 table_cache::MIN_MAX_OPEN_FILES
+            ));
+        }
+        if self.max_manifest_bytes < manifest::MIN_MAX_MANIFEST_BYTES {
+            return bad(format!(
+                "max_manifest_bytes {} below {}",
+                self.max_manifest_bytes,
+                manifest::MIN_MAX_MANIFEST_BYTES
             ));
         }
         Limits::of(self)
@@ -3922,6 +3938,7 @@ impl Core {
             let r = job.log_number;
             let old = st.wal_segments.iter().copied().filter(|&s| s < r).collect();
             st.wal_segments.retain(|&s| s >= r);
+            self.roll_manifest_if_due(&mut st)?;
             old
         };
         // A sealed slot is free and L0 grew: wake stalled writers and the
@@ -4329,7 +4346,16 @@ impl Core {
         {
             let mut st = self.state();
             edit.next_file(self.next_file.load(Ordering::Relaxed));
-            st.manifest_mut()?.append(&edit)?;
+            let manifest = st.manifest_mut()?;
+            manifest.append(&edit)?;
+            // Slice 036: until their removal is durable, every manifest
+            // roll carries the inputs' proof.
+            manifest.awaiting_deletion(
+                pick.upper
+                    .iter()
+                    .map(|t| (level_u8, t.meta.clone()))
+                    .chain(pick.lower.iter().map(|t| (out_level_u8, t.meta.clone()))),
+            );
             self.install(&mut st, |cur| {
                 let mut version = (*cur.version).clone();
                 while version.levels.len() <= out_level {
@@ -4358,6 +4384,7 @@ impl Core {
                 }
                 st.compact_pointers[pick.level] = t.meta.largest.clone();
             }
+            self.roll_manifest_if_due(&mut st)?;
         }
         // L0 may have shrunk: wake writers stalled on it now.
         self.progress.notify_all();
@@ -4389,7 +4416,29 @@ impl Core {
             self.fs.remove(&table_path(&self.dir, *n))?;
         }
         self.fs.sync_dir(&self.dir)?;
+        // Slice 036: durably gone, so later rolls no longer carry them.
+        if let Some(m) = self.state().manifest.as_mut() {
+            m.tables_deleted(&gone);
+        }
         Ok(())
+    }
+
+    /// Slice 036 (DUR-3): rolls the manifest if the edit just appended left
+    /// it due ([`ManifestWriter::roll_due`]): a snapshot of the version just
+    /// installed (the one the acknowledged edits build), in a manifest
+    /// numbered from `next_file`, which the snapshot records as used. Called
+    /// right after each append and its install, with the state lock still
+    /// held, so no edit lands between the snapshot and the switch. A
+    /// failure poisons the writer, and the step's error poisons the store.
+    fn roll_manifest_if_due(&self, st: &mut BgState) -> Result<()> {
+        if !st.manifest_mut()?.roll_due(self.opts.max_manifest_bytes) {
+            return Ok(());
+        }
+        let number = alloc_shared(&self.next_file)?;
+        let next_file = self.next_file.load(Ordering::Relaxed);
+        let levels = self.current.load().version.metas();
+        st.manifest_mut()?
+            .roll(&self.fs, &self.dir, number, next_file, levels)
     }
 
     // -----------------------------------------------------------------------
