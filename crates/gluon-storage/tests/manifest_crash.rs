@@ -51,6 +51,16 @@
 //! - Replaying edits starts from `VersionState::default()`. `RemoveTable`
 //!   removes `number` from `level`; a level is compared as a set of tables.
 //!
+//! Slice 039 re-baseline (G3b, design 03 §11.1): every manifest now starts
+//! with tag 6 `Identity` (the first tag of record 0, nowhere else), and
+//! tables are added with tag 7 `AddTable2` (`u32 pages`, a nonce, the
+//! writer's uuid and shard) instead of tag 4. The spec encoder, decoder and
+//! model below follow: `Model` carries the identity, `snapshot_tags` starts
+//! with it, `Add` is tag 7, table sizes are whole 4 KiB pages, random
+//! `NextFile` values never fall (a falling one is now `Corruption`), the
+//! unknown-tag test no longer counts 6 and 7, the malformed-payload cases
+//! use tag 7, and the golden fingerprints are re-pinned.
+//!
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness (`crash_cycles`):
 //!
@@ -90,7 +100,7 @@ use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::key::{MAX_SEQ, Seq};
 use gluon_storage::manifest::{
-    ManifestWriter, TableMeta, VersionEdit, VersionState, manifest_path, recover,
+    Identity, ManifestWriter, TableMeta, VersionEdit, VersionState, manifest_path, recover,
 };
 
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
@@ -145,20 +155,40 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
+    /// Tag 7 `AddTable2` (slice 039).
     Add(u8, TableMeta),
     Remove(u8, u64),
+    /// Tag 6 `Identity` (slice 039).
+    Ident(Identity),
 }
 
-use Tag::{Add, LastSeq, LogNumber, NextFile, Remove};
+use Tag::{Add, Ident, LastSeq, LogNumber, NextFile, Remove};
 
 /// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
 /// Written out rather than taken from `key::MAX_KEY_LEN` so that the
 /// maximum-size scenarios pin the limit.
 const MAX_KEY_LEN: usize = 1024;
 
+/// Tag 7 records sizes in 4 KiB pages.
+const PAGE: u64 = 4096;
+
+/// The identity of the fixed manifests (slice 039).
+const IDENT: Identity = Identity {
+    store_uuid: *b"manifest-crash-1",
+    origin_shard: 0,
+    writer_epoch: 0,
+};
+
+/// A per-number nonce for fixed tables.
+fn nonce_of(number: u64) -> u64 {
+    number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x6d61_6e69_6665_7374
+}
+
+/// A table of `pages` 4 KiB pages, with a nonce from its number, written
+/// by the store [`IDENT`] names.
 fn meta(
     number: u64,
-    size: u64,
+    pages: u32,
     smallest: &[u8],
     largest: &[u8],
     min_seq: Seq,
@@ -167,12 +197,15 @@ fn meta(
 ) -> TableMeta {
     TableMeta {
         number,
-        size,
+        size: u64::from(pages) * PAGE,
         smallest: smallest.to_vec(),
         largest: largest.to_vec(),
         min_seq,
         max_seq,
         entries,
+        nonce: nonce_of(number),
+        store_uuid: IDENT.store_uuid,
+        origin_shard: IDENT.origin_shard,
     }
 }
 
@@ -194,10 +227,14 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 put_u64(&mut p, *v);
             }
             Add(level, m) => {
-                p.push(4);
+                assert_eq!(m.size % PAGE, 0, "fixture: size in whole pages");
+                p.push(7);
                 p.push(*level);
                 put_u64(&mut p, m.number);
-                put_u64(&mut p, m.size);
+                p.extend_from_slice(&u32::try_from(m.size / PAGE).unwrap().to_le_bytes());
+                put_u64(&mut p, m.nonce);
+                p.extend_from_slice(&m.store_uuid);
+                p.extend_from_slice(&m.origin_shard.to_le_bytes());
                 put_bytes(&mut p, &m.smallest);
                 put_bytes(&mut p, &m.largest);
                 put_u64(&mut p, m.min_seq);
@@ -208,6 +245,13 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 p.push(5);
                 p.push(*level);
                 put_u64(&mut p, *n);
+            }
+            Ident(id) => {
+                p.push(6);
+                p.extend_from_slice(&id.store_uuid);
+                p.extend_from_slice(&id.origin_shard.to_le_bytes());
+                p.extend_from_slice(&[0; 4]);
+                put_u64(&mut p, id.writer_epoch);
             }
         }
     }
@@ -325,6 +369,12 @@ impl Cur<'_> {
     fn u64(&mut self) -> u64 {
         get_u64(self.take(8), 0)
     }
+    fn u32(&mut self) -> u32 {
+        get_u32(self.take(4), 0)
+    }
+    fn uuid(&mut self) -> [u8; 16] {
+        self.take(16).try_into().unwrap()
+    }
     fn bytes(&mut self) -> Vec<u8> {
         let start = self.pos;
         let mut v: u64 = 0;
@@ -355,10 +405,13 @@ fn decode_payload(p: &[u8], ctx: &str) -> Vec<Tag> {
             1 => LogNumber(c.u64()),
             2 => NextFile(c.u64()),
             3 => LastSeq(c.u64()),
-            4 => {
+            7 => {
                 let level = c.u8();
                 let number = c.u64();
-                let size = c.u64();
+                let pages = c.u32();
+                let nonce = c.u64();
+                let store_uuid = c.uuid();
+                let origin_shard = c.u32();
                 let smallest = c.bytes();
                 let largest = c.bytes();
                 let min_seq = c.u64();
@@ -368,18 +421,32 @@ fn decode_payload(p: &[u8], ctx: &str) -> Vec<Tag> {
                     level,
                     TableMeta {
                         number,
-                        size,
+                        size: u64::from(pages) * PAGE,
                         smallest,
                         largest,
                         min_seq,
                         max_seq,
                         entries,
+                        nonce,
+                        store_uuid,
+                        origin_shard,
                     },
                 )
             }
             5 => {
                 let level = c.u8();
                 Remove(level, c.u64())
+            }
+            6 => {
+                let store_uuid = c.uuid();
+                let origin_shard = c.u32();
+                assert_eq!(c.u32(), 0, "{ctx}: Identity reserved field");
+                let writer_epoch = c.u64();
+                Ident(Identity {
+                    store_uuid,
+                    origin_shard,
+                    writer_epoch,
+                })
             }
             other => panic!("{ctx}: unknown tag {other}"),
         };
@@ -464,12 +531,15 @@ struct Model {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
+    /// Slice 039: the store's identity.
+    identity: Identity,
 }
 
 impl Model {
     fn apply(&mut self, tags: &[Tag]) {
         for t in tags {
             match t {
+                Ident(id) => self.identity = *id,
                 LogNumber(v) => self.log_number = *v,
                 NextFile(v) => self.next_file = *v,
                 LastSeq(v) => self.last_seq = *v,
@@ -512,6 +582,7 @@ impl Model {
             log_number: v.log_number,
             next_file: v.next_file,
             last_seq: v.last_seq,
+            identity: v.identity,
         };
         for (l, tables) in v.levels.iter().enumerate() {
             if tables.is_empty() {
@@ -551,12 +622,15 @@ impl Model {
             log_number: self.log_number,
             next_file: self.next_file,
             last_seq: self.last_seq,
+            identity: self.identity,
         }
     }
 
-    /// One full-snapshot edit, as the spec encoder writes it.
+    /// One full-snapshot edit, as the spec encoder writes it: `Identity`
+    /// first (slice 039), then the pinned order.
     fn snapshot_tags(&self) -> Vec<Tag> {
         let mut t = vec![
+            Ident(self.identity),
             LogNumber(self.log_number),
             NextFile(self.next_file),
             LastSeq(self.last_seq),
@@ -579,7 +653,8 @@ impl Model {
     /// A short description for failure messages (keys can be 1 KiB).
     fn summary(&self) -> String {
         format!(
-            "log_number {} next_file {} last_seq {} tables {:?}",
+            "identity {:02x?} log_number {} next_file {} last_seq {} tables {:?}",
+            self.identity.store_uuid,
             self.log_number,
             self.next_file,
             self.last_seq,
@@ -597,6 +672,7 @@ fn edit_of(tags: &[Tag]) -> VersionEdit {
             LastSeq(v) => e.last_seq(*v),
             Add(l, m) => e.add_table(*l, m.clone()),
             Remove(l, n) => e.remove_table(*l, *n),
+            Ident(_) => panic!("fixture: the writer writes the Identity itself"),
         };
     }
     e
@@ -883,14 +959,33 @@ fn rand_meta(rng: &mut SimRng, number: u64, level: u8, last_seq: Seq) -> TableMe
         (s, l)
     };
     let (min_seq, max_seq) = rand_seq_range(rng, last_seq);
+    // Slice 039: whole pages, a random nonce, usually this store's uuid
+    // (sometimes another store's: an inherited table).
+    let pages = match rng.below(4) {
+        0 => 0,
+        1 => u32::MAX,
+        2 => rng.below(1 << 20) as u32,
+        _ => rng.next_u64() as u32,
+    };
+    let (store_uuid, origin_shard) = if rng.chance(1, 8) {
+        (
+            rand_bytes(rng, 16).try_into().unwrap(),
+            rng.next_u64() as u32,
+        )
+    } else {
+        (IDENT.store_uuid, IDENT.origin_shard)
+    };
     TableMeta {
         number,
-        size: rand_u64(rng),
+        size: u64::from(pages) * PAGE,
         smallest,
         largest,
         min_seq,
         max_seq,
         entries: rand_u64(rng),
+        nonce: rand_u64(rng),
+        store_uuid,
+        origin_shard,
     }
 }
 
@@ -904,8 +999,23 @@ fn alloc(counter: &mut u64) -> u64 {
 /// A random version. Every table number is below `next_file`, and every
 /// table's sequence range is within `1..=last_seq`.
 fn rand_model(rng: &mut SimRng, counter: &mut u64) -> Model {
+    // Slice 039: a random identity, sometimes all zero or all `FF`.
+    let identity = match rng.below(4) {
+        0 => Identity::default(),
+        1 => Identity {
+            store_uuid: [0xFF; 16],
+            origin_shard: u32::MAX,
+            writer_epoch: u64::MAX,
+        },
+        _ => Identity {
+            store_uuid: rand_bytes(rng, 16).try_into().unwrap(),
+            origin_shard: 0,
+            writer_epoch: 0,
+        },
+    };
     let mut m = Model {
         last_seq: 1 + rng.below(MAX_SEQ),
+        identity,
         ..Model::default()
     };
     for _ in 0..rng.below(13) {
@@ -925,11 +1035,16 @@ fn rand_edit(rng: &mut SimRng, cur: &Model, counter: &mut u64) -> Vec<Tag> {
     let existing = cur.tables();
     let mut touched = BTreeSet::new();
     let mut last_seq = cur.last_seq;
+    // Slice 039: `NextFile` never falls (a falling one is `Corruption`).
+    let mut next_file = cur.next_file;
     let mut tags = Vec::new();
     for _ in 0..1 + rng.below(5) {
         match rng.below(6) {
             0 => tags.push(LogNumber(rng.below(*counter + 1))),
-            1 => tags.push(NextFile(*counter + rng.below(3))),
+            1 => {
+                next_file = next_file.max(*counter + rng.below(3));
+                tags.push(NextFile(next_file));
+            }
             2 => {
                 last_seq = (last_seq + rng.below(1000)).min(MAX_SEQ);
                 tags.push(LastSeq(last_seq));
@@ -975,6 +1090,7 @@ const GOLDEN_NONCE: u64 = 0x0123_4567_89ab_cdef;
 
 fn golden_snapshot() -> Model {
     Model::default().applied(&[
+        Ident(IDENT),
         LogNumber(3),
         NextFile(0x20),
         LastSeq(100),
@@ -990,7 +1106,7 @@ fn golden_edits() -> Vec<Vec<Tag>> {
             Add(0, meta(0x21, 4096, b"a", b"zz", 101, 999, 50)),
             Add(
                 6,
-                meta(0x22, u64::MAX, b"", &[0xFF; 16], 1, MAX_SEQ, u64::MAX),
+                meta(0x22, u32::MAX, b"", &[0xFF; 16], 1, MAX_SEQ, u64::MAX),
             ),
         ],
         vec![
@@ -1013,8 +1129,8 @@ fn golden_final() -> Model {
 /// with nonce [`GOLDEN_NONCE`] (frame v1, decision 7).
 const GOLDEN_HEADER_XXH3: u64 = 0xfbb6_4f40_4016_0f14;
 const GOLDEN_CURRENT_XXH3: u64 = 0x6b5e_07e7_3886_9f21;
-const GOLDEN_PAYLOADS_XXH3: u64 = 0x57ae_506a_06db_398d;
-const GOLDEN_FILE_XXH3: u64 = 0xf07f_4283_7d41_2705;
+const GOLDEN_PAYLOADS_XXH3: u64 = 0x85e6_1d31_30ea_a796;
+const GOLDEN_FILE_XXH3: u64 = 0x17fc_b815_070c_3bd4;
 
 /// The golden manifest as the spec encoder writes it: one snapshot edit in
 /// the pinned tag order (decision 3), then the golden edits.
@@ -1094,13 +1210,32 @@ fn spec_encoder_golden() {
     let mut want = vec![1, 9, 0, 0, 0, 0, 0, 0, 0, 2, 0x24, 0, 0, 0, 0, 0, 0, 0, 3];
     want.extend_from_slice(&1000u64.to_le_bytes());
     assert_eq!(p, want);
+    // Slice 039: tag 7 `AddTable2` (level, number, u32 pages, nonce, uuid,
+    // shard, keys, seqs, entries) and tag 6 `Identity` (uuid, shard, u32 0,
+    // epoch).
     let p = payload(&[Remove(6, 0x0102), Add(2, meta(7, 8, b"k", b"", 9, 10, 11))]);
     let want: Vec<u8> = [
         &[5u8, 6, 2, 1, 0, 0, 0, 0, 0, 0][..],
-        &[4, 2, 7, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0],
+        &[7, 2, 7, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0],
+        &nonce_of(7).to_le_bytes(),
+        b"manifest-crash-1",
+        &[0, 0, 0, 0],
         &[1, b'k', 0],
         &[9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0],
         &[11, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    assert_eq!(p, want);
+    let p = payload(&[Ident(Identity {
+        store_uuid: *b"0123456789abcdef",
+        origin_shard: 0x0403_0201,
+        writer_epoch: 0x0c0b_0a09_0807_0605,
+    })]);
+    let want: Vec<u8> = [
+        &[6u8][..],
+        b"0123456789abcdef",
+        &[1, 2, 3, 4, 0, 0, 0, 0],
+        &[5, 6, 7, 8, 9, 10, 11, 12],
     ]
     .concat();
     assert_eq!(p, want);
@@ -1357,6 +1492,11 @@ fn appended_edits_recover_in_order() {
 fn edge_tables_round_trip() {
     let big = vec![0xFF; MAX_KEY_LEN];
     let snap = Model::default().applied(&[
+        Ident(Identity {
+            store_uuid: [0xFF; 16],
+            origin_shard: u32::MAX,
+            writer_epoch: u64::MAX,
+        }),
         LogNumber(u64::MAX - 1),
         NextFile(u64::MAX),
         LastSeq(MAX_SEQ),
@@ -1365,7 +1505,7 @@ fn edge_tables_round_trip() {
             0,
             meta(
                 u64::MAX - 1,
-                u64::MAX,
+                u32::MAX,
                 &big,
                 &big,
                 MAX_SEQ,
@@ -1963,7 +2103,8 @@ fn with_bad_record(bad: Vec<u8>, last: bool) -> SimFs {
 
 #[test]
 fn unknown_edit_tag_is_corruption() {
-    for tag in [0u8, 6, 7, 0x80, 0xFF] {
+    // Slice 039: tags 6 and 7 are now known (`Identity`, `AddTable2`).
+    for tag in [0u8, 8, 0x80, 0xFF] {
         let mut alone = vec![tag];
         alone.extend_from_slice(&[0; 8]);
         let mut after_valid = payload(&[LogNumber(10), LastSeq(5)]);
@@ -1983,10 +2124,15 @@ fn unknown_edit_tag_is_corruption() {
 
 #[test]
 fn malformed_payload_is_corruption() {
+    // Slice 039: tables are added with tag 7 (tag 4 after an `Identity` is
+    // refused whatever follows it), so the cases use its fixed fields.
     let add_prefix = |level: u8| {
-        let mut p = vec![4, level];
+        let mut p = vec![7, level];
         put_u64(&mut p, 0x30);
-        put_u64(&mut p, 100);
+        p.extend_from_slice(&100u32.to_le_bytes());
+        put_u64(&mut p, nonce_of(0x30));
+        p.extend_from_slice(&IDENT.store_uuid);
+        p.extend_from_slice(&IDENT.origin_shard.to_le_bytes());
         p
     };
     let mut cases: Vec<(&str, Vec<u8>)> = vec![
@@ -1995,8 +2141,13 @@ fn malformed_payload_is_corruption() {
         ("LastSeq truncated", vec![3, 0, 0, 0]),
         ("RemoveTable without level", vec![5]),
         ("RemoveTable truncated number", vec![5, 0, 1, 2, 3, 4]),
-        ("AddTable without level", vec![4]),
-        ("AddTable truncated number", vec![4, 0, 1, 2]),
+        ("AddTable without level", vec![7]),
+        ("AddTable truncated number", vec![7, 0, 1, 2]),
+        (
+            "AddTable truncated pages",
+            vec![7, 0, 0x30, 0, 0, 0, 0, 0, 0, 0, 1],
+        ),
+        ("Identity truncated", vec![6, 1, 2, 3]),
     ];
     let mut p = add_prefix(0);
     p.extend_from_slice(&[5, b'a', b'b']);

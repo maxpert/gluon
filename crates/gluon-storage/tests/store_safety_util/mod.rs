@@ -374,7 +374,7 @@ pub fn accepted_records(b: &[u8]) -> Vec<Rec> {
     out
 }
 
-/// The table numbers a payload adds and removes (tags 4 and 5).
+/// The table numbers a payload adds and removes (tags 4 and 7, and 5).
 pub fn payload_tables(p: &[u8]) -> (Vec<u64>, Vec<u64>) {
     fn leb(p: &[u8], at: &mut usize) -> u64 {
         let mut v = 0u64;
@@ -410,6 +410,20 @@ pub fn payload_tables(p: &[u8]) -> (Vec<u64>, Vec<u64>) {
                 at += 1;
                 removes.push(u64_at(p, at));
                 at += 8;
+            }
+            // Slice 039: `Identity` (32 bytes) and `AddTable2` (level,
+            // number, u32 pages, nonce, 16 B uuid, u32 shard, two keys,
+            // three u64s).
+            6 => at += 32,
+            7 => {
+                at += 1;
+                adds.push(u64_at(p, at));
+                at += 8 + 4 + 8 + 16 + 4;
+                for _ in 0..2 {
+                    let n = leb(p, &mut at) as usize;
+                    at += n;
+                }
+                at += 24;
             }
             t => panic!("manifest payload: unknown tag {t}"),
         }
