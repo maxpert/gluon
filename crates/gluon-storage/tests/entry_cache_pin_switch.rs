@@ -11,7 +11,8 @@
 //! after the read is the pinned one.
 //!
 //! The schedule needs the `CanaryPinned` hook between the two loads, which
-//! exists only in canary builds:
+//! exists only in canary builds and runs only on a thread that opted in
+//! with `canary::stop_at_pin`:
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -28,7 +29,7 @@ use std::thread;
 
 use entry_cache_util::{on, open};
 use gluon_storage::db::Background;
-use gluon_storage::entry_cache::{Hook, Point};
+use gluon_storage::entry_cache::{Hook, Point, canary};
 use gluon_storage::fs::SimFs;
 
 const K: &[u8] = b"switch-key";
@@ -61,7 +62,10 @@ fn a_memtable_switch_between_the_pin_loads_fills_nothing_stale() {
         let d = Arc::clone(&db);
         let a = thread::Builder::new()
             .name("A".into())
-            .spawn(move || d.get(K).unwrap())
+            .spawn(move || {
+                canary::stop_at_pin(true);
+                d.get(K).unwrap()
+            })
             .unwrap();
         arrived.recv().unwrap();
 

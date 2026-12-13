@@ -301,7 +301,9 @@ pub enum Point {
     CanaryPublished,
     /// Canary builds only: a `get` with the cache on loaded the current
     /// version and is about to load `S` (between `Core::pin`'s two
-    /// loads). No knob is needed: the point is always reached there.
+    /// loads). Reached only on a thread that opted in with
+    /// [`canary::stop_at_pin`], so the hook schedules of other tests do
+    /// not see it.
     #[cfg(gluon_canary)]
     CanaryPinned,
 }
@@ -343,6 +345,19 @@ pub mod canary {
 
     thread_local! {
         static PLANTED: Cell<Option<Canary>> = const { Cell::new(None) };
+        static STOP_AT_PIN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Makes this thread's cached `get`s run the hook at
+    /// `Point::CanaryPinned`, between the version load and the `S` load.
+    /// Not a planted bug: the engine is unchanged.
+    pub fn stop_at_pin(on: bool) {
+        STOP_AT_PIN.with(|p| p.set(on));
+    }
+
+    /// Whether this thread opted in with [`stop_at_pin`].
+    pub fn stops_at_pin() -> bool {
+        STOP_AT_PIN.with(|p| p.get())
     }
 
     /// Plants `c` on this thread (`None` clears it).

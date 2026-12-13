@@ -3995,7 +3995,9 @@ impl Core {
         #[cfg(gluon_canary)]
         let (sv, seq) = {
             let sv = self.current.load();
-            ec.hook(Point::CanaryPinned);
+            if entry_cache::canary::stops_at_pin() {
+                ec.hook(Point::CanaryPinned);
+            }
             (sv, self.visible.load(Ordering::Acquire))
         };
         if let Some(hit) = ec.get(hash, key, seq) {
