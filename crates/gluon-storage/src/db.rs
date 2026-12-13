@@ -863,6 +863,9 @@ struct Core {
     visible: AtomicU64,
     /// The next file number (`alloc_shared`).
     next_file: AtomicU64,
+    /// The store's identity, the origin of every table it writes (slice
+    /// 039).
+    identity: manifest::Identity,
     /// Set by any failed write, flush or compaction step; never cleared.
     /// Set under the state lock or followed by taking it, then both
     /// condition variables are notified, so no waiter misses it.
@@ -1519,8 +1522,10 @@ fn missing_is_corruption(e: Error, what: &Path) -> Error {
     }
 }
 
-/// The manifest's record of a table the builder just finished.
-fn manifest_meta(m: table::TableMeta) -> TableMeta {
+/// The manifest's record of a table the builder just finished: `nonce` is
+/// the table's own `Fs::nonce` draw, taken when the table was created, and
+/// its origin is the store `id` names (slice 039).
+fn manifest_meta(m: table::TableMeta, nonce: u64, id: &manifest::Identity) -> TableMeta {
     TableMeta {
         number: m.number,
         size: m.size,
@@ -1529,10 +1534,9 @@ fn manifest_meta(m: table::TableMeta) -> TableMeta {
         min_seq: m.min_seq,
         max_seq: m.max_seq,
         entries: m.entries,
-        // Slice 039 stub: no nonce or origin is drawn yet.
-        nonce: 0,
-        store_uuid: [0; 16],
-        origin_shard: 0,
+        nonce,
+        store_uuid: id.store_uuid,
+        origin_shard: id.origin_shard,
     }
 }
 
@@ -1572,6 +1576,8 @@ struct TableOut<'a> {
     table_opts: TableOptions,
     /// The table cache: its ledger is charged, and the table registered.
     tables: &'a Arc<TableCache>,
+    /// The store's identity, each table's origin (slice 039).
+    identity: manifest::Identity,
 }
 
 /// Writes `imm` as table `n` in L0 order, keeping per user key every
@@ -1582,6 +1588,8 @@ struct TableOut<'a> {
 /// background share, the loaded table against the metadata share.
 fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
     let path = table_path(out.dir, n);
+    // Slice 039: one nonce per table, drawn when it is created.
+    let nonce = out.fs.nonce();
     // The filter's hashes come from the memtable at the end (slice 028),
     // not from a list kept while the table is written.
     let mut b = TableBuilder::new(out.fs, &path, n, out.table_opts)?
@@ -1600,7 +1608,11 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
         }
         prev = Some(key);
     }
-    let meta = manifest_meta(b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?);
+    let meta = manifest_meta(
+        b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?,
+        nonce,
+        &out.identity,
+    );
     out.fs.sync_dir(out.dir)?;
     out.tables.register(meta, true)
 }
@@ -1780,6 +1792,8 @@ struct Recovered {
     mem: Memtable,
     last_seq: Seq,
     next_file: u64,
+    /// The store's identity (slice 039).
+    identity: manifest::Identity,
     /// `None` for a read-only open.
     wal: Option<WalWriter>,
     /// `None` for a read-only open.
@@ -2456,8 +2470,18 @@ impl Db {
             if removed_wal {
                 wfs.sync_dir(&wal_dir)?;
             }
-            (VersionState::default(), BTreeMap::new())
+            // Slice 039: a new store's identity, two `Fs::nonce` draws,
+            // written once by the manifest of step 8 and never replaced.
+            let state = VersionState {
+                identity: manifest::Identity::generate(&**wfs),
+                ..VersionState::default()
+            };
+            (state, BTreeMap::new())
         };
+        // Slice 039: the identity of an existing store is what its manifest
+        // records (recovery refused one without); every manifest this
+        // store writes copies it.
+        let identity = state.identity;
         check_version(&state.levels)?;
 
         // 3. Every table of the version, through one table cache sharing
@@ -2610,6 +2634,7 @@ impl Db {
                     ..TableOptions::default()
                 },
                 tables: &tables,
+                identity,
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
             held: Held::new(&ledger, &peak),
@@ -2697,6 +2722,7 @@ impl Db {
                 mem,
                 last_seq,
                 next_file,
+                identity,
                 wal: None,
                 manifest: None,
                 wal_segments: Vec::new(),
@@ -2781,8 +2807,8 @@ impl Db {
             log_number: floor,
             next_file,
             last_seq,
-            // Slice 039 stub: the store's identity is not written yet.
-            identity: manifest::Identity::default(),
+            // Slice 039: the store's identity, copied unchanged.
+            identity,
         };
         let manifest = ManifestWriter::create_carrying(wfs, &dir, m, &snapshot, &carry)?;
 
@@ -2866,6 +2892,7 @@ impl Db {
             mem,
             last_seq,
             next_file,
+            identity,
             wal: Some(wal),
             manifest: Some(manifest),
             wal_segments,
@@ -2895,6 +2922,7 @@ impl Db {
             mem,
             last_seq,
             next_file,
+            identity,
             wal,
             manifest,
             wal_segments,
@@ -2940,6 +2968,7 @@ impl Db {
             current: ArcSwap::from_pointee(sv),
             visible: AtomicU64::new(last_seq),
             next_file: AtomicU64::new(next_file),
+            identity,
             poisoned: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             snapshots: Arc::new(Snapshots::default()),
@@ -4011,6 +4040,7 @@ impl Core {
             dir: &self.dir,
             table_opts: self.table_opts,
             tables: &self.tables,
+            identity: self.identity,
         };
         write_l0(&out, imm, n, oldest)
     }
@@ -4329,8 +4359,11 @@ impl Core {
         // Each output is registered in the table cache, loaded: verified
         // as `Table::open` verified it before slice 029.
         let mut handles = Vec::with_capacity(outputs.len());
-        for m in outputs {
-            handles.push(self.tables.register(manifest_meta(m), false)?);
+        for (m, nonce) in outputs {
+            handles.push(
+                self.tables
+                    .register(manifest_meta(m, nonce, &self.identity), false)?,
+            );
         }
 
         // One edit removes the inputs and adds the outputs.
@@ -5278,6 +5311,11 @@ mod tests {
                 dir: a,
                 table_opts: opts,
                 tables: &tables,
+                identity: manifest::Identity {
+                    store_uuid: [0x39; 16],
+                    origin_shard: 3,
+                    writer_epoch: 0,
+                },
             };
             let n = 7 + oldest;
             let handle = write_l0(&out, &mem, n, oldest).unwrap();
@@ -5294,7 +5332,13 @@ mod tests {
                 prev = Some(key);
             }
             let meta = builder.finish().unwrap();
-            assert_eq!(manifest_meta(meta), handle.meta, "oldest {oldest}");
+            // Slice 039: the table's origin is the store's; its nonce is
+            // its own `Fs::nonce` draw (checked in `tests/g3b_roll.rs`).
+            assert_eq!(
+                manifest_meta(meta, handle.meta.nonce, &out.identity),
+                handle.meta,
+                "oldest {oldest}"
+            );
             assert_eq!(
                 fs.read_all(&table_path(a, n)).unwrap(),
                 fs.read_all(&table_path(b, n)).unwrap(),
@@ -5380,6 +5424,7 @@ mod tests {
                 dir,
                 table_opts: TableOptions::default(),
                 tables: &tables,
+                identity: manifest::Identity::default(),
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
             held: Held::new(&ledger, &Arc::new(AtomicU64::new(0))),

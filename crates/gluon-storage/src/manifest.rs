@@ -35,21 +35,26 @@
 //!        u64 min_seq, u64 max_seq, u64 entries
 //!      (u64 little-endian; bytes = canonical LEB128 length, then the bytes)
 //!
-//! Slice 039 (to be implemented): `Identity` is the first tag of record 0
-//! and appears nowhere else; a manifest without one (an M0 store) is
-//! refused; tag 4 in a manifest with an `Identity` is `Corruption`; tables
-//! are added with tag 7; `NextFile` never decreases.
+//! Slice 039 (G3b, design 03 §11.1): `Identity` is the first tag of
+//! record 0 and appears nowhere else; a manifest without one (an M0 store)
+//! is refused; tag 4 in a manifest with an `Identity` is `Corruption`, so
+//! tag 4 is read only to name it in that error and is never written; tables
+//! are added with tag 7; `NextFile` never decreases. `pages` is
+//! `ceil(size / 4096)`, so a recovered `size` is the written one rounded up
+//! to whole pages; a size above `u32::MAX` pages is `InvalidArgument` and
+//! nothing is written. Tag 6's `u32` at 0x14 must be zero.
 //!
 //! CURRENT
 //! "MANIFEST-{n:016x}\n{h:016x}\n", h = XXH3-64("MANIFEST-{n:016x}\n", SEED_FILE)
 //! ```
 //!
-//! A new manifest holds one record, the snapshot: `LogNumber`, `NextFile`,
-//! `LastSeq`, then one `AddTable` per table sorted by (level, number).
+//! A new manifest holds one record, the snapshot: `Identity`, `LogNumber`,
+//! `NextFile`, `LastSeq`, then one `AddTable2` per table sorted by (level,
+//! number).
 //! Later records are the edits, in append order. Slice 030 (F1): the
 //! manifest an open installs may hold one more record, written with the
 //! snapshot, that carries the proof of tables still on disk that an edit of
-//! the previous manifest removed: per table, `AddTable` then `RemoveTable`
+//! the previous manifest removed: per table, `AddTable2` then `RemoveTable`
 //! (see [`ManifestWriter::create_carrying`]). The format is unchanged.
 //!
 //! # Rolling while open (slice 036, DUR-3)
@@ -94,6 +99,9 @@
 //!   `Corruption` (`create` never installs one).
 //! - Replay starts from `VersionState::default()`; each edit is validated
 //!   against the current state, then applied in place (see [`validate`]).
+//!   Slice 039: record 0 must start with `Identity`; a second `Identity`
+//!   (the same, or with another uuid or shard), tag 4, and a `NextFile`
+//!   below the one before it are `Corruption` naming the rule.
 //!
 //! Recovery reads only; it never deletes, renames or writes anything.
 
@@ -137,6 +145,17 @@ const TAG_NEXT_FILE: u8 = 2;
 const TAG_LAST_SEQ: u8 = 3;
 const TAG_ADD_TABLE: u8 = 4;
 const TAG_REMOVE_TABLE: u8 = 5;
+const TAG_IDENTITY: u8 = 6;
+const TAG_ADD_TABLE2: u8 = 7;
+
+/// Tag 7 records a table's size in pages of this many bytes (slice 039).
+pub const PAGE_BYTES: u64 = 4096;
+
+/// The pages tag 7 records for a table of `size` bytes: `ceil(size /
+/// 4096)`, or `None` above `u32::MAX` pages.
+fn size_pages(size: u64) -> Option<u32> {
+    u32::try_from(size.div_ceil(PAGE_BYTES)).ok()
+}
 
 /// The smallest `max_manifest_bytes` an open accepts (slice 036).
 pub const MIN_MAX_MANIFEST_BYTES: u64 = 64 << 10;
@@ -166,8 +185,14 @@ impl Identity {
     /// draws, the first in bytes 0..8 and the second in bytes 8..16, each
     /// little-endian; `origin_shard` and `writer_epoch` are 0.
     pub fn generate(fs: &dyn Fs) -> Identity {
-        let _ = fs;
-        unimplemented!("slice 039: Identity::generate")
+        let mut store_uuid = [0u8; 16];
+        store_uuid[..8].copy_from_slice(&fs.nonce().to_le_bytes());
+        store_uuid[8..].copy_from_slice(&fs.nonce().to_le_bytes());
+        Identity {
+            store_uuid,
+            origin_shard: 0,
+            writer_epoch: 0,
+        }
     }
 }
 
@@ -217,8 +242,11 @@ impl VersionState {
     /// Slice 039: the nonce of table `number`, if this version holds it
     /// (for 040's object seeds).
     pub fn table_nonce(&self, number: u64) -> Option<u64> {
-        let _ = number;
-        unimplemented!("slice 039: VersionState::table_nonce")
+        self.levels
+            .iter()
+            .flatten()
+            .find(|m| m.number == number)
+            .map(|m| m.nonce)
     }
 }
 
@@ -228,8 +256,14 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
+    /// Written as tag 7 `AddTable2` (slice 039).
     AddTable(u8, TableMeta),
     RemoveTable(u8, u64),
+    /// Tag 6 (slice 039).
+    Identity(Identity),
+    /// Tag 4, M0's `AddTable`, as read: its level and table number. Always
+    /// refused (slice 039) and never written.
+    AddTableM0(u8, u64),
 }
 
 /// One manifest edit: a tagged list, encoded in the order the builder
@@ -263,7 +297,8 @@ impl VersionEdit {
         self
     }
 
-    /// Tag 4: `AddTable`.
+    /// Adds a table: tag 7 `AddTable2` (slice 039), with its size in whole
+    /// pages and its nonce, uuid and shard.
     pub fn add_table(&mut self, level: u8, meta: TableMeta) -> &mut Self {
         self.tags.push(Tag::AddTable(level, meta));
         self
@@ -280,7 +315,10 @@ impl VersionEdit {
 // Encoding.
 // ---------------------------------------------------------------------------
 
-fn encode_payload(tags: &[Tag]) -> Vec<u8> {
+/// Encodes `tags`. A table whose size does not fit `u32` pages is
+/// `InvalidArgument` ([`validate`] refuses it first), and so is tag 4,
+/// which is never written.
+fn encode_payload(tags: &[Tag]) -> Result<Vec<u8>> {
     let mut p = Vec::new();
     for t in tags {
         match t {
@@ -297,10 +335,19 @@ fn encode_payload(tags: &[Tag]) -> Vec<u8> {
                 put_u64(&mut p, *v);
             }
             Tag::AddTable(level, m) => {
-                p.push(TAG_ADD_TABLE);
+                let pages = size_pages(m.size).ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "AddTable2 of table {}: size {} is above u32::MAX pages",
+                        m.number, m.size
+                    ))
+                })?;
+                p.push(TAG_ADD_TABLE2);
                 p.push(*level);
                 put_u64(&mut p, m.number);
-                put_u64(&mut p, m.size);
+                put_u32(&mut p, pages);
+                put_u64(&mut p, m.nonce);
+                p.extend_from_slice(&m.store_uuid);
+                put_u32(&mut p, m.origin_shard);
                 put_bytes(&mut p, &m.smallest);
                 put_bytes(&mut p, &m.largest);
                 put_u64(&mut p, m.min_seq);
@@ -312,55 +359,125 @@ fn encode_payload(tags: &[Tag]) -> Vec<u8> {
                 p.push(*level);
                 put_u64(&mut p, *n);
             }
+            Tag::Identity(id) => {
+                p.push(TAG_IDENTITY);
+                p.extend_from_slice(&id.store_uuid);
+                put_u32(&mut p, id.origin_shard);
+                put_u32(&mut p, 0);
+                put_u64(&mut p, id.writer_epoch);
+            }
+            Tag::AddTableM0(_, n) => {
+                return Err(Error::InvalidArgument(format!(
+                    "tag 4 (AddTable) of table {n}: never written since slice 039"
+                )));
+            }
         }
     }
-    p
+    Ok(p)
+}
+
+/// A 16-byte uuid, bounds-checked.
+fn read_uuid(r: &mut Reader<'_>) -> Result<[u8; 16]> {
+    let mut u = [0u8; 16];
+    u.copy_from_slice(r.take(16)?);
+    Ok(u)
+}
+
+/// Decodes the fields of one tag, after its tag byte.
+fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
+    Ok(match tag {
+        TAG_LOG_NUMBER => Tag::LogNumber(r.u64()?),
+        TAG_NEXT_FILE => Tag::NextFile(r.u64()?),
+        TAG_LAST_SEQ => Tag::LastSeq(r.u64()?),
+        TAG_ADD_TABLE => {
+            // Read whole, bounds-checked, only to be refused by name.
+            let level = r.u8()?;
+            let number = r.u64()?;
+            r.u64()?; // size
+            r.bytes()?; // smallest
+            r.bytes()?; // largest
+            r.take(24)?; // min_seq, max_seq, entries
+            Tag::AddTableM0(level, number)
+        }
+        TAG_REMOVE_TABLE => {
+            let level = r.u8()?;
+            Tag::RemoveTable(level, r.u64()?)
+        }
+        TAG_IDENTITY => {
+            let store_uuid = read_uuid(r)?;
+            let origin_shard = r.u32()?;
+            let reserved = r.u32()?;
+            if reserved != 0 {
+                return Err(Error::corruption(format!(
+                    "the reserved u32 at 0x14 is {reserved:#x}, not 0"
+                )));
+            }
+            let writer_epoch = r.u64()?;
+            Tag::Identity(Identity {
+                store_uuid,
+                origin_shard,
+                writer_epoch,
+            })
+        }
+        TAG_ADD_TABLE2 => {
+            let level = r.u8()?;
+            let number = r.u64()?;
+            let pages = r.u32()?;
+            let nonce = r.u64()?;
+            let store_uuid = read_uuid(r)?;
+            let origin_shard = r.u32()?;
+            let smallest = r.bytes()?.to_vec();
+            let largest = r.bytes()?.to_vec();
+            let min_seq = r.u64()?;
+            let max_seq = r.u64()?;
+            let entries = r.u64()?;
+            Tag::AddTable(
+                level,
+                TableMeta {
+                    number,
+                    size: u64::from(pages) * PAGE_BYTES,
+                    smallest,
+                    largest,
+                    min_seq,
+                    max_seq,
+                    entries,
+                    nonce,
+                    store_uuid,
+                    origin_shard,
+                },
+            )
+        }
+        other => {
+            return Err(Error::corruption(format!(
+                "manifest: unknown edit tag {other}"
+            )));
+        }
+    })
+}
+
+/// The name of a known tag, for errors.
+fn tag_name(tag: u8) -> Option<&'static str> {
+    Some(match tag {
+        TAG_LOG_NUMBER => "LogNumber (tag 1)",
+        TAG_NEXT_FILE => "NextFile (tag 2)",
+        TAG_LAST_SEQ => "LastSeq (tag 3)",
+        TAG_ADD_TABLE => "AddTable (tag 4)",
+        TAG_REMOVE_TABLE => "RemoveTable (tag 5)",
+        TAG_IDENTITY => "Identity (tag 6)",
+        TAG_ADD_TABLE2 => "AddTable2 (tag 7)",
+        _ => return None,
+    })
 }
 
 fn decode_payload(p: &[u8]) -> Result<Vec<Tag>> {
     let mut r = Reader::new(p);
     let mut tags = Vec::new();
     while !r.is_empty() {
-        let t = match r.u8()? {
-            TAG_LOG_NUMBER => Tag::LogNumber(r.u64()?),
-            TAG_NEXT_FILE => Tag::NextFile(r.u64()?),
-            TAG_LAST_SEQ => Tag::LastSeq(r.u64()?),
-            TAG_ADD_TABLE => {
-                let level = r.u8()?;
-                let number = r.u64()?;
-                let size = r.u64()?;
-                let smallest = r.bytes()?.to_vec();
-                let largest = r.bytes()?.to_vec();
-                let min_seq = r.u64()?;
-                let max_seq = r.u64()?;
-                let entries = r.u64()?;
-                Tag::AddTable(
-                    level,
-                    TableMeta {
-                        number,
-                        size,
-                        smallest,
-                        largest,
-                        min_seq,
-                        max_seq,
-                        entries,
-                        // Slice 039 stub: tag 7 is not read yet.
-                        nonce: 0,
-                        store_uuid: [0; 16],
-                        origin_shard: 0,
-                    },
-                )
-            }
-            TAG_REMOVE_TABLE => {
-                let level = r.u8()?;
-                Tag::RemoveTable(level, r.u64()?)
-            }
-            other => {
-                return Err(Error::corruption(format!(
-                    "manifest: unknown edit tag {other}"
-                )));
-            }
-        };
+        let tag = r.u8()?;
+        let t = decode_tag(&mut r, tag).map_err(|e| match (e, tag_name(tag)) {
+            (Error::Corruption(m), Some(name)) => Error::corruption(format!("{name}: {m}")),
+            (e, _) => e,
+        })?;
         tags.push(t);
     }
     Ok(tags)
@@ -454,20 +571,73 @@ fn parse_current(b: &[u8]) -> Result<u64> {
 ///   unit, so only its net value is compared: `LastSeq(150), LastSeq(300)`
 ///   after 200 is valid.
 ///
+/// Slice 039 (design 03 §11.1), against `marks`:
+/// - the first record (`marks.identity` is `None`) starts with `Identity`,
+///   and `Identity` appears nowhere else: a second one, the same or with
+///   another uuid or shard, is refused;
+/// - tag 4 is refused (a manifest with an `Identity` has no tag 4);
+/// - each `NextFile` is at least the one before it, across records and
+///   within an edit (equal is valid);
+/// - each table's size fits `u32` pages.
+///
 /// Not checked (ruling on decision 5; the engine protects itself at open):
-/// `next_file` or `log_number` going backwards, and a table number at or
-/// above `next_file`.
+/// `log_number` going backwards, and a table number at or above
+/// `next_file`.
 fn validate(
     tags: &[Tag],
     level_of: impl Fn(u64) -> Option<u8>,
-    last_seq: Seq,
+    marks: &Marks,
 ) -> std::result::Result<(), String> {
+    let last_seq = marks.last_seq;
+    if marks.identity.is_none() && !matches!(tags.first(), Some(Tag::Identity(_))) {
+        return Err(
+            "no Identity as the first tag of the snapshot record: an M0 manifest (no \
+             Identity) or a misplaced Identity, refused"
+                .to_owned(),
+        );
+    }
+    let mut identity = marks.identity;
+    let mut next_file = marks.next_file;
     // Level of each table this edit has touched so far; `None` = removed.
     let mut touched: BTreeMap<u64, Option<u8>> = BTreeMap::new();
     let mut net_last_seq = last_seq;
     for t in tags {
         match t {
-            Tag::LogNumber(_) | Tag::NextFile(_) => {}
+            Tag::LogNumber(_) => {}
+            Tag::NextFile(v) => {
+                if *v < next_file {
+                    return Err(format!(
+                        "NextFile falls from {next_file} to {v}: it never decreases"
+                    ));
+                }
+                next_file = *v;
+            }
+            Tag::Identity(id) => match identity {
+                // Only at `i == 0`: the check above put an `Identity` first.
+                None => identity = Some(*id),
+                Some(cur)
+                    if cur.store_uuid != id.store_uuid || cur.origin_shard != id.origin_shard =>
+                {
+                    return Err(format!(
+                        "a second Identity changes the store uuid or shard (uuid {:02x?} shard \
+                         {} after uuid {:02x?} shard {}): Identity appears once",
+                        id.store_uuid, id.origin_shard, cur.store_uuid, cur.origin_shard
+                    ));
+                }
+                Some(_) => {
+                    return Err(
+                        "a second Identity: Identity appears once, as the first tag of the \
+                         snapshot record"
+                            .to_owned(),
+                    );
+                }
+            },
+            Tag::AddTableM0(level, n) => {
+                return Err(format!(
+                    "tag 4 (AddTable) of table {n} to L{level} in a manifest with an Identity: \
+                     tables are added with tag 7 (AddTable2)"
+                ));
+            }
             Tag::LastSeq(v) => {
                 if *v > MAX_SEQ {
                     return Err(format!("LastSeq {v} is above MAX_SEQ"));
@@ -475,6 +645,13 @@ fn validate(
                 net_last_seq = *v;
             }
             Tag::AddTable(level, m) => {
+                if size_pages(m.size).is_none() {
+                    return Err(format!(
+                        "AddTable2 of table {}: size {} is above u32::MAX pages of {PAGE_BYTES} \
+                         bytes",
+                        m.number, m.size
+                    ));
+                }
                 if m.max_seq > MAX_SEQ {
                     return Err(format!(
                         "AddTable of table {}: max_seq {} is above MAX_SEQ",
@@ -525,6 +702,16 @@ fn validate(
     Ok(())
 }
 
+/// What [`validate`] checks an edit against besides the table levels: the
+/// version's `last_seq`, its `next_file`, and its identity (`None` before
+/// the snapshot record).
+#[derive(Debug, Clone, Copy, Default)]
+struct Marks {
+    last_seq: Seq,
+    next_file: u64,
+    identity: Option<Identity>,
+}
+
 /// A version being replayed, indexed by table number.
 #[derive(Debug, Default)]
 struct Replay {
@@ -532,6 +719,8 @@ struct Replay {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
+    /// Set by the snapshot record's `Identity` (slice 039).
+    identity: Option<Identity>,
     /// Every table a replayed `RemoveTable` named (slice 026), with the
     /// level and metadata it had (slice 030, F1).
     removed: BTreeMap<u64, (u8, TableMeta)>,
@@ -541,11 +730,12 @@ impl Replay {
     /// Validates one edit (see [`validate`]), then applies it in place. On
     /// `Err` nothing was applied.
     fn apply(&mut self, tags: Vec<Tag>) -> std::result::Result<(), String> {
-        validate(
-            &tags,
-            |n| self.tables.get(&n).map(|(l, _)| *l),
-            self.last_seq,
-        )?;
+        let marks = Marks {
+            last_seq: self.last_seq,
+            next_file: self.next_file,
+            identity: self.identity,
+        };
+        validate(&tags, |n| self.tables.get(&n).map(|(l, _)| *l), &marks)?;
         for t in tags {
             match t {
                 Tag::LogNumber(v) => self.log_number = v,
@@ -559,6 +749,9 @@ impl Replay {
                         self.removed.insert(n, t);
                     }
                 }
+                Tag::Identity(id) => self.identity = Some(id),
+                // `validate` refused it.
+                Tag::AddTableM0(..) => {}
             }
         }
         Ok(())
@@ -588,15 +781,15 @@ impl Replay {
             log_number: self.log_number,
             next_file: self.next_file,
             last_seq: self.last_seq,
-            // Slice 039 stub: tag 6 is not read yet.
-            identity: Identity::default(),
+            // Replay refuses a manifest whose first record has none.
+            identity: self.identity.unwrap_or_default(),
         }
     }
 }
 
 /// The snapshot tags of a [`VersionState`], in the pinned order (decision
-/// 3): `LogNumber`, `NextFile`, `LastSeq`, then `AddTable` by (level,
-/// number). Empty levels are skipped, however deep.
+/// 3, slice 039): `Identity`, `LogNumber`, `NextFile`, `LastSeq`, then
+/// `AddTable2` by (level, number). Empty levels are skipped, however deep.
 fn snapshot_tags(v: &VersionState) -> Result<Vec<Tag>> {
     let mut tables = Vec::new();
     for (l, ts) in v.levels.iter().enumerate() {
@@ -610,6 +803,7 @@ fn snapshot_tags(v: &VersionState) -> Result<Vec<Tag>> {
     }
     tables.sort_by_key(|&(level, m)| (level, m.number));
     let mut tags = vec![
+        Tag::Identity(v.identity),
         Tag::LogNumber(v.log_number),
         Tag::NextFile(v.next_file),
         Tag::LastSeq(v.last_seq),
@@ -638,6 +832,11 @@ pub struct ManifestWriter {
     last_seq: Seq,
     /// The version's `log_number` so far (slice 036: a roll's snapshot).
     log_number: u64,
+    /// The version's `next_file` so far: an edit or roll below it is
+    /// refused (slice 039, `NextFile` never decreases).
+    next_file: u64,
+    /// The identity record 0 holds; a roll copies it (slice 039).
+    identity: Identity,
     /// Bytes written to this file: the header and every record.
     len: u64,
     /// The roll rule's `S`: this file's length right after its creation,
@@ -689,9 +888,9 @@ impl ManifestWriter {
         carry: &[(u8, TableMeta)],
     ) -> Result<Self> {
         let tags = snapshot_tags(snapshot)?;
-        validate(&tags, |_| None, 0)
+        validate(&tags, |_| None, &Marks::default())
             .map_err(|e| Error::InvalidArgument(format!("manifest snapshot: {e}")))?;
-        let payload = encode_payload(&tags);
+        let payload = encode_payload(&tags)?;
         let nonce = fs.nonce();
         let mut bytes = header_bytes(number, nonce);
         encode_record(&mut bytes, 0, &payload, nonce)?;
@@ -709,13 +908,14 @@ impl ManifestWriter {
                 edit.push(Tag::AddTable(*level, meta.clone()));
                 edit.push(Tag::RemoveTable(*level, meta.number));
             }
-            validate(
-                &edit,
-                |n| snapshot_tables.get(&n).copied(),
-                snapshot.last_seq,
-            )
-            .map_err(|e| Error::InvalidArgument(format!("manifest carried proof: {e}")))?;
-            encode_record(&mut bytes, 1, &encode_payload(&edit), nonce)?;
+            let marks = Marks {
+                last_seq: snapshot.last_seq,
+                next_file: snapshot.next_file,
+                identity: Some(snapshot.identity),
+            };
+            validate(&edit, |n| snapshot_tables.get(&n).copied(), &marks)
+                .map_err(|e| Error::InvalidArgument(format!("manifest carried proof: {e}")))?;
+            encode_record(&mut bytes, 1, &encode_payload(&edit)?, nonce)?;
             next_index = 2;
         }
         // The roll rule's `S` (slice 036, review round 1 ruling 1): the
@@ -749,6 +949,8 @@ impl ManifestWriter {
             tables: snapshot_tables,
             last_seq: snapshot.last_seq,
             log_number: snapshot.log_number,
+            next_file: snapshot.next_file,
+            identity: snapshot.identity,
             len: bytes.len() as u64,
             snapshot_len,
             awaiting: BTreeMap::new(),
@@ -765,9 +967,14 @@ impl ManifestWriter {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        validate(&edit.tags, |n| self.tables.get(&n).copied(), self.last_seq)
+        let marks = Marks {
+            last_seq: self.last_seq,
+            next_file: self.next_file,
+            identity: Some(self.identity),
+        };
+        validate(&edit.tags, |n| self.tables.get(&n).copied(), &marks)
             .map_err(|e| Error::InvalidArgument(format!("manifest edit: {e}")))?;
-        let payload = encode_payload(&edit.tags);
+        let payload = encode_payload(&edit.tags)?;
         let mut rec = Vec::with_capacity(FRAME + payload.len());
         encode_record(&mut rec, self.next_index, &payload, self.nonce)?;
         // One append per record: a power loss can tear only this record.
@@ -780,7 +987,7 @@ impl ManifestWriter {
         self.len += rec.len() as u64;
         for t in &edit.tags {
             match t {
-                Tag::NextFile(_) => {}
+                Tag::NextFile(v) => self.next_file = *v,
                 Tag::LogNumber(v) => self.log_number = *v,
                 Tag::LastSeq(v) => self.last_seq = *v,
                 Tag::AddTable(l, m) => {
@@ -789,6 +996,9 @@ impl ManifestWriter {
                 Tag::RemoveTable(_, n) => {
                     self.tables.remove(n);
                 }
+                // A `VersionEdit` cannot hold them, and `validate` refuses
+                // both after the snapshot.
+                Tag::Identity(_) | Tag::AddTableM0(..) => {}
             }
         }
         Ok(())
@@ -802,7 +1012,7 @@ impl ManifestWriter {
     /// Slice 039: the store identity this manifest records (tag 6), which
     /// every roll copies unchanged.
     pub fn identity(&self) -> Identity {
-        unimplemented!("slice 039: ManifestWriter::identity")
+        self.identity
     }
 
     /// Bytes written to this manifest: its header and every record.
@@ -863,6 +1073,11 @@ impl ManifestWriter {
     ///    and the next open deletes it unread (the next roll's directory
     ///    sync also makes the removal durable).
     ///
+    /// Slice 039: the snapshot starts with this writer's `Identity`,
+    /// unchanged, and every table keeps its nonce, uuid and shard (the
+    /// carry record too, as tag 7). A `next_file` below the version's is
+    /// refused (`NextFile` never decreases, across manifests too).
+    ///
     /// On `Ok` this writer appends to the new manifest. Any failure, a
     /// `levels` that is not this writer's version included, poisons it:
     /// every later call returns `Error::Poisoned`. The caller holds the
@@ -900,6 +1115,13 @@ impl ManifestWriter {
                 self.number
             )));
         }
+        // Slice 039: `NextFile` never decreases, across manifests too.
+        if next_file < self.next_file {
+            return Err(Error::InvalidArgument(format!(
+                "manifest roll to {number}: NextFile {next_file} is below the version's {}",
+                self.next_file
+            )));
+        }
         let mut count = 0usize;
         for (l, ts) in levels.iter().enumerate() {
             for m in ts {
@@ -923,8 +1145,8 @@ impl ManifestWriter {
             log_number: self.log_number,
             next_file,
             last_seq: self.last_seq,
-            // Slice 039 stub: the writer does not keep the identity yet.
-            identity: Identity::default(),
+            // Slice 039: the identity is copied unchanged.
+            identity: self.identity,
         };
         let carry: Vec<(u8, TableMeta)> = self.awaiting.values().cloned().collect();
         let mut new = Self::create_carrying(fs, dir, number, &snapshot, &carry)?;
@@ -1291,5 +1513,41 @@ mod tests {
             ));
             assert!(!w.roll_due(0));
         }
+    }
+
+    /// Slice 039: a roll whose `next_file` is below the version's would
+    /// make `NextFile` fall across manifests: refused, nothing written, the
+    /// writer poisoned. An equal one is valid.
+    #[test]
+    fn roll_refuses_a_falling_next_file() {
+        let start = VersionState {
+            levels: vec![vec![meta(2, 4)]],
+            log_number: 1,
+            next_file: 3,
+            last_seq: 1,
+            identity: Identity {
+                store_uuid: [9; 16],
+                origin_shard: 0,
+                writer_epoch: 0,
+            },
+        };
+        let (fs, dir, mut w) = setup(&start);
+        let mut e = VersionEdit::new();
+        e.next_file(20);
+        w.append(&e).unwrap();
+        let levels = recover(&fs, &dir).unwrap().levels;
+        let r = w.roll(&fs, &dir, 5, 19, levels.clone());
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+        assert_eq!(manifests(&fs, &dir), vec![format!("MANIFEST-{:016x}", 1)]);
+        assert!(matches!(
+            w.append(&VersionEdit::new()),
+            Err(Error::Poisoned)
+        ));
+
+        let (fs, dir, mut w) = setup(&start);
+        w.append(&e).unwrap();
+        w.roll(&fs, &dir, 5, 20, levels).unwrap();
+        let v = recover(&fs, &dir).unwrap();
+        assert_eq!((v.next_file, v.identity), (20, start.identity));
     }
 }
