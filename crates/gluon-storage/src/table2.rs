@@ -721,8 +721,31 @@ impl Hashes {
         self.chunks.iter().flatten().copied()
     }
 
+    /// The bytes the chunks hold.
+    fn held_bytes(&self) -> u64 {
+        (self.chunks.len() * HASH_CHUNK * size_of::<u64>()
+            + self.chunks.capacity() * size_of::<Vec<u64>>()) as u64
+    }
+
+    /// What the charge holds while adding: [`Hashes::held_bytes`], plus
+    /// the next chunk when the next `push` allocates it, so that the charge
+    /// covers a chunk before it exists (ruling 6).
     fn memory_bytes(&self) -> u64 {
-        (self.chunks.len() * (HASH_CHUNK * size_of::<u64>() + size_of::<Vec<u64>>())) as u64
+        let ahead = match self.chunks.last() {
+            Some(c) if c.len() < HASH_CHUNK => 0,
+            _ => HASH_CHUNK * size_of::<u64>(),
+        };
+        self.held_bytes() + ahead as u64
+    }
+}
+
+/// Gives `charge` `now`, when it is not what it holds.
+fn set_charge(charge: &mut Option<Box<dyn BuildCharge>>, charged: &mut u64, now: u64) {
+    if now != *charged
+        && let Some(c) = charge.as_mut()
+    {
+        c.set(now);
+        *charged = now;
     }
 }
 
@@ -765,8 +788,14 @@ impl Level0 {
         self.keys.get(start..end).unwrap_or_default()
     }
 
+    /// The bytes the columns hold, by capacity.
     fn memory_bytes(&self) -> u64 {
-        (self.keys.len() + self.len() * (size_of::<usize>() + size_of::<Seq>() + 4 + 2)) as u64
+        (self.keys.capacity()
+            + self.ends.capacity() * size_of::<usize>()
+            + self.seqs.capacity() * size_of::<Seq>()
+            + self.pages.capacity() * size_of::<u32>()
+            + self.runs.capacity()
+            + self.fronts.capacity()) as u64
     }
 }
 
@@ -928,12 +957,7 @@ impl<S: PageSink> Table2Builder<S> {
             return;
         }
         let now = self.buffered_bytes();
-        if now != self.charged
-            && let Some(c) = self.charge.as_mut()
-        {
-            c.set(now);
-            self.charged = now;
-        }
+        set_charge(&mut self.charge, &mut self.charged, now);
     }
 
     /// Bytes the builder buffers now (the open group, the large region,
@@ -942,7 +966,7 @@ impl<S: PageSink> Table2Builder<S> {
         self.groups.as_ref().map_or(0, GroupBuilder::buffered_bytes)
             + self.hashes.memory_bytes()
             + self.level0.memory_bytes()
-            + self.smallest.len() as u64
+            + self.smallest.capacity() as u64
     }
 
     /// Closes the last group and appends the large region, the filter
@@ -962,9 +986,12 @@ impl<S: PageSink> Table2Builder<S> {
         let k = self.kernels;
         let (id, seed) = (self.identity, self.seed);
 
-        // The last groups, then the large region.
-        let region = groups.finish()?;
+        // The last groups, then the large region: each handed to the sink
+        // from its own buffer (the charge still holds both).
+        let (region, large) = groups.finish_split()?;
         sink.append_pages(&region.pages)?;
+        sink.append_pages(&large)?;
+        drop(large);
         for r in &region.refs {
             self.level0
                 .push(&r.last_key, r.last_seq, r.page, r.run, r.front);
@@ -975,13 +1002,18 @@ impl<S: PageSink> Table2Builder<S> {
         if self.level0.len() as u64 != u64::from(key_pages) {
             return Err(invalid("the key pages and their index entries disagree"));
         }
+        // What `finish` holds from here besides what it allocates next.
+        let held = self.level0.memory_bytes() + self.smallest.capacity() as u64;
 
-        // The filter: one plane.
+        // The filter: one plane, charged before its pages exist.
         let mb = self.options.filter_millibits_per_key;
         let blocks = u128::from(self.stats.distinct_keys) * u128::from(mb);
         let n_blocks = u32::try_from(blocks.div_ceil(256_000).max(1))
             .map_err(|_| invalid("the filter passes 2^32 blocks"))?;
         let filter_first = u64::from(group_pages) + u64::from(large_pages);
+        let filter_bytes = u64::from(n_blocks.div_ceil(FILTER_SLOTS_PER_PLANE)) * PAGE_SIZE as u64;
+        let now = held + self.hashes.held_bytes() + filter_bytes;
+        set_charge(&mut self.charge, &mut self.charged, now);
         let mut filter = filter_pages(&self.hashes, n_blocks);
         let ppp = filter.len() as u64;
         let fits = |p: u64| u32::try_from(p).map_err(|_| invalid("the table passes 2^32 pages"));
@@ -992,9 +1024,11 @@ impl<S: PageSink> Table2Builder<S> {
         sink.append_pages(&filter)?;
         drop(filter);
         self.hashes = Hashes::default();
+        set_charge(&mut self.charge, &mut self.charged, held);
 
-        // The index, level 0 to the root.
+        // The index, level 0 to the root; the charge follows its builders.
         let index_first = fits(filter_first + ppp)?;
+        let (charge, charged) = (&mut self.charge, &mut self.charged);
         let (index_pages, index_levels) = write_index(
             &mut sink,
             &self.level0,
@@ -1002,6 +1036,7 @@ impl<S: PageSink> Table2Builder<S> {
             id,
             k,
             index_first,
+            &mut |b| set_charge(charge, charged, held + b),
         )?;
         let index_end = u64::from(index_first) + u64::from(index_pages);
         let pages = fits(index_end + 1)?;
@@ -1129,7 +1164,9 @@ const G_SLOTS_AT: usize = 0x20;
 /// then one entry per page of the level below, until a level has one page,
 /// the root) through `GroupBuilder`'s index mode, which lays each page out
 /// with the page kernels and cuts it by rules 1 to 3 of design 04 §1.4.
-/// Returns the index's page count and levels.
+/// Returns the index's page count and levels. `on_held` gets the bytes the
+/// index builders and their refs hold, as they change (the caller charges
+/// them).
 fn write_index<S: PageSink>(
     sink: &mut S,
     level0: &Level0,
@@ -1137,9 +1174,29 @@ fn write_index<S: PageSink>(
     id: ObjectIdentity,
     k: &'static Kernels,
     index_first: u32,
+    on_held: &mut dyn FnMut(u64),
 ) -> Result<(u32, u8)> {
+    /// The level being built's refs, and their keys' bytes.
+    struct Up {
+        refs: Vec<GroupRef>,
+        key_bytes: usize,
+    }
+    impl Up {
+        fn extend(&mut self, refs: impl Iterator<Item = GroupRef>) {
+            for r in refs {
+                self.key_bytes += r.last_key.capacity();
+                self.refs.push(r);
+            }
+        }
+        fn bytes(&self) -> u64 {
+            (self.refs.capacity() * size_of::<GroupRef>() + self.key_bytes) as u64
+        }
+    }
     let mut next = index_first;
-    let mut up: Vec<GroupRef> = Vec::new();
+    let mut up = Up {
+        refs: Vec::new(),
+        key_bytes: 0,
+    };
     let mut ib = GroupBuilder::for_index(config, id, k, 0, next)?;
     for i in 0..level0.len() {
         let (seq, page) = (level0.seqs[i], level0.pages[i]);
@@ -1153,20 +1210,25 @@ fn write_index<S: PageSink>(
             ib.drain_closed(&mut |p| sink.append_pages(p))?;
         }
         up.extend(ib.drain_refs());
+        on_held(ib.buffered_bytes() + up.bytes());
     }
     let mut levels: u8 = 1;
     loop {
         let r = ib.finish()?;
         sink.append_pages(&r.pages)?;
-        up.extend(r.refs);
-        let n = u32::try_from(up.len()).map_err(|_| invalid("the index passes 2^32 pages"))?;
+        up.extend(r.refs.into_iter());
+        let n = u32::try_from(up.refs.len()).map_err(|_| invalid("the index passes 2^32 pages"))?;
         next = next
             .checked_add(n)
             .ok_or_else(|| invalid("the index passes 2^32 pages"))?;
-        if up.len() == 1 {
+        if up.refs.len() == 1 {
             return Ok((next - index_first, levels));
         }
-        let entries = std::mem::take(&mut up);
+        // The level below's refs, held while the next level is built over
+        // them.
+        let entries = std::mem::take(&mut up.refs);
+        let below =
+            (entries.capacity() * size_of::<GroupRef>() + std::mem::take(&mut up.key_bytes)) as u64;
         ib = GroupBuilder::for_index(config, id, k, levels, next)?;
         levels = levels
             .checked_add(1)
@@ -1177,6 +1239,7 @@ fn write_index<S: PageSink>(
                 ib.drain_closed(&mut |p| sink.append_pages(p))?;
             }
             up.extend(ib.drain_refs());
+            on_held(below + ib.buffered_bytes() + up.bytes());
         }
     }
 }
@@ -1407,6 +1470,17 @@ fn large_extent_pages(r: &LargeRef, large_pages: u32) -> Result<u64> {
     Ok(pages)
 }
 
+/// A cache hit for a `Run` lookup: `Corruption` unless the cache returned
+/// a run page (ruling 5: a key page's bytes are never read as run bytes).
+#[inline]
+fn run_hit(p: Arc<CachedPage>) -> Result<Arc<CachedPage>> {
+    if p.class() == PageClass::Run {
+        Ok(p)
+    } else {
+        Err(corrupt("the cache returned a key page for a run page"))
+    }
+}
+
 impl Table2 {
     /// Opens the table at `path`, whose manifest entry gives its page count
     /// and identity, with the process-wide kernels. Exactly two reads: the
@@ -1502,6 +1576,13 @@ impl Table2 {
             index_pages: self.footer.index_pages,
             index_levels: self.footer.index_levels,
         }
+    }
+
+    /// The bytes the open table keeps resident, for its owner to charge:
+    /// the filter and index pages, index level 0 (by capacity) and the
+    /// fence built over it.
+    pub fn resident_bytes(&self) -> u64 {
+        self.meta.len() as u64 + self.level0.memory_bytes() + self.fence.memory_bytes() as u64
     }
 
     /// Pages `[filter_first, footer)`.
@@ -1680,7 +1761,7 @@ impl Table2 {
         let no = key.page_no() + 1 + j;
         let id = self.footer.object_id;
         if let Some(p) = cache.get(id, no, PageClass::Run) {
-            return Ok(p);
+            return run_hit(p);
         }
         let mut b = [0u8; PAGE_SIZE];
         self.file
@@ -2186,8 +2267,10 @@ pub const READAHEAD_PAGES: u64 = 64;
 ///   K1 and K4 and against its level 0 entry, every run page against
 ///   `rhash`).
 /// - **Through a cache** ([`Table2::iter_cached`]): each group's pages come
-///   from the cache (no check on a hit); on a miss the iterator reads ahead
-///   as above, verifies every group it read, and inserts their pages.
+///   from the cache (no check on a hit, beyond the page's class); on a
+///   miss the iterator reads ahead as above, verifies the groups it read
+///   in order up to the first that fails, and inserts their pages. A
+///   failing group's error comes when the scan reaches it.
 pub struct Table2Iter<'t, C: Table2Cache + ?Sized = PageCache> {
     table: &'t Table2,
     cache: Option<&'t mut C>,
@@ -2362,8 +2445,38 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
         Ok((v, at))
     }
 
-    /// Through a cache, on a miss: reads ahead from `ord`, verifies every
-    /// group read and inserts its pages, and keeps group `ord`'s.
+    /// Group `o` of the read-ahead buffer, verified, as the pages a cache
+    /// holds: its key page, returned, and its run pages, into `runs`.
+    fn verified_group(
+        &self,
+        o: u32,
+        runs: &mut Vec<Arc<CachedPage>>,
+    ) -> Result<(GroupLoc, Arc<CachedPage>)> {
+        let g = self.table.loc(o)?;
+        let (v, at) = self.verify_from_span(&g)?;
+        let buf = self.span.as_deref().unwrap_or_default();
+        for j in 0..v.run_pages() {
+            let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
+                .ok_or_else(|| corrupt("a run page not read"))?;
+            count_check();
+            runs.push(Arc::new(CachedPage {
+                meta: None,
+                bytes: *rp,
+            }));
+        }
+        let key = Arc::new(CachedPage {
+            meta: Some(v.detach()),
+            bytes: *v.page_bytes(),
+        });
+        Ok((g, key))
+    }
+
+    /// Through a cache, on a miss: reads ahead from `ord`, then verifies
+    /// the groups read in order and inserts their pages, and keeps group
+    /// `ord`'s. An error in group `ord` is returned; one in a later group
+    /// stops the fill there (nothing from it on is inserted), and is
+    /// returned when the scan reaches that group and reads it again
+    /// (ruling 8).
     fn fill(&mut self, ord: u32) -> Result<()> {
         let t = self.table;
         let id = t.footer.object_id;
@@ -2372,24 +2485,11 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
         let mut mine: Option<(Arc<CachedPage>, Vec<Arc<CachedPage>>)> = None;
         let mut runs = std::mem::take(&mut self.runs);
         for o in lo..hi {
-            let g = t.loc(o)?;
             runs.clear();
-            let key = {
-                let (v, at) = self.verify_from_span(&g)?;
-                let buf = self.span.as_deref().unwrap_or_default();
-                for j in 0..v.run_pages() {
-                    let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
-                        .ok_or_else(|| corrupt("a run page not read"))?;
-                    count_check();
-                    runs.push(Arc::new(CachedPage {
-                        meta: None,
-                        bytes: *rp,
-                    }));
-                }
-                Arc::new(CachedPage {
-                    meta: Some(v.detach()),
-                    bytes: *v.page_bytes(),
-                })
+            let (g, key) = match self.verified_group(o, &mut runs) {
+                Ok(r) => r,
+                Err(e) if o == ord => return Err(e),
+                Err(_) => break,
             };
             let Some(cache) = self.cache.as_deref_mut() else {
                 return Err(corrupt("no cache"));
@@ -2420,13 +2520,14 @@ impl<'t, C: Table2Cache + ?Sized> Table2Iter<'t, C> {
         };
         let mut hit = false;
         if let Some(kp) = cache.get(id, g.page, PageClass::Key) {
+            let Some(m) = kp.meta else {
+                return Err(corrupt("the cache returned a run page for a key page"));
+            };
             hit = true;
-            let run_pages = kp.meta.map_or(0, |m| {
-                KeyPageView::attach(&kp.bytes, t.kernels, m).run_pages()
-            });
+            let run_pages = KeyPageView::attach(&kp.bytes, t.kernels, m).run_pages();
             for j in 0..run_pages {
                 match cache.get(id, g.page + 1 + j, PageClass::Run) {
-                    Some(r) => self.runs.push(r),
+                    Some(r) => self.runs.push(run_hit(r)?),
                     None => {
                         hit = false;
                         break;

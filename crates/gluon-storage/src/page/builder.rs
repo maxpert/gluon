@@ -279,15 +279,19 @@ impl GroupBuilder {
 
     /// Slice 038: the bytes the builder holds now (the open group's key
     /// page slot, its run pages and staging page, its keys, values and
-    /// entries; the large region; pages closed and not drained), by length.
+    /// entries; the large region; pages closed and not drained), by
+    /// capacity: what the builder's buffers hold, used or not (ruling 6).
     pub(crate) fn buffered_bytes(&self) -> u64 {
-        let pages = (self.pages.len() + self.large.len() + 1) as u64 * PAGE_SIZE as u64;
+        let pages = (self.pages.capacity() + self.large.capacity() + 1) as u64 * PAGE_SIZE as u64;
+        let ref_keys: usize = self.refs.iter().map(|r| r.last_key.capacity()).sum();
         pages
-            + (self.keys.len()
-                + self.vheap.len()
-                + self.last_key.len()
-                + self.open.len() * size_of::<Pending>()
-                + self.refs.len() * size_of::<GroupRef>()) as u64
+            + (self.keys.capacity()
+                + self.vheap.capacity()
+                + self.last_key.capacity()
+                + self.open.capacity() * size_of::<Pending>()
+                + self.refs.capacity() * size_of::<GroupRef>()
+                + ref_keys
+                + self.large_dirs.capacity() * size_of::<usize>()) as u64
     }
 
     /// Appends one entry. Entries arrive in internal order (user key
@@ -392,10 +396,11 @@ impl GroupBuilder {
             self.close_page(same_key);
         }
 
-        // Append to the open page; a new group takes its key page slot,
-        // with room for the most pages a group can have.
+        // Append to the open page; a new group takes its key page slot.
+        // `pages` grows as needed (slice 038: no reserve for the longest
+        // group, which a streaming builder would hold, and charge, for
+        // every table).
         if self.slot.is_none() {
-            self.pages.reserve(1 + super::MAX_RUN_PAGES);
             self.slot = Some(self.pages.len());
             self.pages.resize_with(self.pages.len() + 1, zero_page);
         }
@@ -873,7 +878,17 @@ impl GroupBuilder {
     /// region's `pages` are only those not handed out yet (the last
     /// groups, then the large region) and `refs` only those not drained;
     /// the counts are the whole region's.
-    pub fn finish(mut self) -> Result<GroupRegion> {
+    pub fn finish(self) -> Result<GroupRegion> {
+        let (mut region, mut large) = self.finish_split()?;
+        region.pages.append(&mut large);
+        Ok(region)
+    }
+
+    /// As [`GroupBuilder::finish`], with the large region returned apart:
+    /// the region's `pages` are the group region's only. A streaming caller
+    /// hands both to its sink without first copying them into one buffer
+    /// (slice 038, ruling 6: no uncharged copy of the large region).
+    pub(crate) fn finish_split(mut self) -> Result<(GroupRegion, Vec<PageBuf>)> {
         if self.open.is_empty() {
             return Err(invalid("group builder: finish with no entries"));
         }
@@ -893,15 +908,16 @@ impl GroupBuilder {
             );
         }
         let key_pages = self.closed_total as u32;
-        let mut pages = self.pages;
-        pages.append(&mut self.large);
-        Ok(GroupRegion {
-            pages,
-            key_pages,
-            group_pages,
-            large_pages,
-            refs: self.refs,
-        })
+        Ok((
+            GroupRegion {
+                pages: self.pages,
+                key_pages,
+                group_pages,
+                large_pages,
+                refs: self.refs,
+            },
+            self.large,
+        ))
     }
 }
 
