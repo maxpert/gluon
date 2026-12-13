@@ -2692,8 +2692,8 @@ impl Db {
         //    one block cache (slice 040: of 4 KiB pages). Loading reads
         //    the footer, filter and index pages only, so the block cache
         //    starts empty.
-        let cache: Option<SharedPages> =
-            (opts.block_cache_bytes > 0).then(|| Arc::new(Pages::new(opts.block_cache_bytes)));
+        let cache: Option<SharedPages> = (opts.block_cache_bytes > 0)
+            .then(|| Arc::new(Pages::for_pages(opts.block_cache_bytes)));
         let tables = TableCache::new(
             Arc::clone(fs),
             dir.clone(),
@@ -4708,8 +4708,12 @@ impl Core {
 /// reaches them, slice 029), merged. The tables read through the block
 /// cache `pages` and fill it (slice 012 ruling, as RocksDB's
 /// `ReadOptions::fill_cache` defaults to true for iterators): a hit
-/// verifies nothing, a miss reads ahead, verifies and inserts. With no
-/// cache they read their files directly.
+/// verifies nothing, a miss reads ahead, verifies and inserts the group it
+/// reaches. With no cache they read their files directly. Either way the
+/// read-ahead is adaptive and sized from `limit` (slice 041, ruling R1:
+/// the groups `limit` entries span, then doubling up to 64 pages, every
+/// read bounded by what the limit still asks for), so a scan reads about
+/// what it uses.
 fn scan_sv(
     sv: &SuperVersion,
     snapshot: Seq,
@@ -4718,7 +4722,7 @@ fn scan_sv(
     end: Option<&[u8]>,
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut set = ReadSet::new(pages);
+    let mut set = ReadSet::scan(pages, limit);
     let mut levels = sv.version.levels.iter();
     if let Some(l0) = levels.next() {
         for t in l0 {

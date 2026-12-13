@@ -60,8 +60,11 @@
 //! and copies its value in one pass over the key page.
 //!
 //! The iterator reads through a cache ([`Table2::iter_cached`]) or the
-//! file ([`Table2::iter`]); on a miss it reads ahead up to
-//! [`READAHEAD_PAGES`] pages per read into one reused buffer.
+//! file ([`Table2::iter`]); on a miss it reads ahead into one reused
+//! buffer: through a cache, adaptively (one group, then doubling up to
+//! [`READAHEAD_PAGES`] pages, slice 041), verifying and caching only the
+//! groups the scan reaches; from the file, [`READAHEAD_PAGES`] pages per
+//! read from the first.
 //!
 //! # Choices the spec left open (slice 038)
 //!
@@ -2385,9 +2388,40 @@ fn load_index(f: &Footer, mp: &[PageBuf], seed: u64, k: &'static Kernels) -> Res
     Ok(l0)
 }
 
-/// Pages an iterator reads per `read_block` on a miss: 64 (256 KiB), or one
-/// whole group when a group is longer.
+/// The most pages an iterator reads per `read_block` on a miss: 64 (256
+/// KiB), or one whole group when a group is longer. A `Direct` iterator
+/// ([`Table2::iter`], compaction's inputs) reads this much from its first
+/// read; an adaptive one (a user scan) grows to it (slice 041).
 pub const READAHEAD_PAGES: u64 = 64;
+
+/// An iterator's read-ahead state that a scan hands from one table's
+/// iterator to the next (slice 041): the buffer, reused as the next read's
+/// spare so a scan across a level allocates its buffers once, the next
+/// read's size in groups (`None`: the iterator's own start, one group or
+/// its hint), how many entries the source has yielded so far (for a
+/// hinted scan's cap, ruling R1), and whether its hint is spent (ruling
+/// L4).
+#[derive(Debug, Default)]
+pub(crate) struct ReadAhead {
+    buf: Option<BlockBuf>,
+    groups: Option<u64>,
+    yielded: u64,
+    spent: bool,
+}
+
+/// Ruling R1 of slice 041: the groups a hinted scan's read holds at most
+/// when it still asks for `left` entries of a table of `entries` entries
+/// in `key_pages` groups: `ceil(left * key_pages / entries) + 1` (the
+/// groups `left` entries span at the table's mean, plus one for where the
+/// scan starts in its first group), exact in `u128` and saturating;
+/// `u64::MAX` (no estimate) for a footer that counts no entries.
+pub(crate) fn hint_groups(entries: u64, key_pages: u32, left: u64) -> u64 {
+    if entries == 0 {
+        return u64::MAX;
+    }
+    let need = (u128::from(left) * u128::from(key_pages)).div_ceil(u128::from(entries));
+    u64::try_from(need + 1).unwrap_or(u64::MAX)
+}
 
 /// A lending iterator over a table's entries, in internal order. Each
 /// entry is decoded with `KeyPageView::entry_into` into buffers the
@@ -2401,9 +2435,25 @@ pub const READAHEAD_PAGES: u64 = 64;
 ///   `rhash`).
 /// - **Through a cache** ([`Table2::iter_cached`]): each group's pages come
 ///   from the cache (no check on a hit, beyond the page's class); on a
-///   miss the iterator reads ahead as above, verifies the groups it read
-///   in order up to the first that fails, and inserts their pages. A
-///   failing group's error comes when the scan reaches it.
+///   miss the group is taken from the read-ahead buffer if it holds it,
+///   else read ahead as below; then it alone is verified and its pages
+///   inserted. Groups read ahead but not reached are neither verified nor
+///   cached (slice 041), and a failing group's error comes when the scan
+///   reaches it.
+/// - **Read sizes (slice 041).** Through a cache (and a user scan of a
+///   store with no cache, [`Table2Iter::adaptive`]) the reads are
+///   adaptive, as RocksDB's auto read-ahead: the first miss reads one
+///   group, the one needed; each later miss reads twice as many groups as
+///   the read before, up to [`READAHEAD_PAGES`] pages; a seek to a group
+///   outside the buffer's span starts again at one group, a seek inside
+///   it reads nothing and keeps the size. A read is whole groups, at
+///   least one (a group longer than the size is read whole). An engine
+///   scan's iterator ([`Table2Iter::hinted`], ruling R1) starts (and
+///   starts again after a seek) at the groups its limit spans instead of
+///   one, and every read holds at most the groups the entries it still
+///   asks for span ([`hint_groups`]). A `Direct`
+///   iterator ([`Table2::iter`], compaction's inputs) reads up to
+///   [`READAHEAD_PAGES`] pages from the first read.
 ///
 /// The iterator borrows its table and cache (`T = &Table2`, `M = &mut C`:
 /// [`Table2::iter`], [`Table2::iter_cached`]), or owns them
@@ -2432,10 +2482,27 @@ pub struct Table2Iter<
     /// sequence (not after a seek).
     prev_cont_next: Option<bool>,
     /// Read-ahead buffer: pages `span_first ..`, holding the whole groups
-    /// `span_ords.0 .. span_ords.1`.
+    /// `span_ords.0 .. span_ords.1` (an empty range: a spare only).
     span: Option<BlockBuf>,
     span_first: u32,
     span_ords: (u32, u32),
+    /// Whether reads grow from one group (slice 041), or are
+    /// [`READAHEAD_PAGES`] pages from the first (`Direct`).
+    adaptive: bool,
+    /// Adaptive: the next read's size in groups.
+    ra_groups: u64,
+    /// A hinted scan's limit (ruling R1): the size starts (and a seek
+    /// outside the span starts again) at its [`hint_groups`], and every
+    /// read holds at most `hint_groups` of the entries it still asks for.
+    /// `None`: no hint (table-level iterators, compaction).
+    limit: Option<u64>,
+    /// Entries this iterator's source has yielded (counted across a
+    /// level's tables): a hinted scan's reads are bounded by what is left.
+    yielded: u64,
+    /// Ruling L4: the source read with nothing left of its limit, so its
+    /// hint is spent: that read was one group, and reads double from it
+    /// with no hint cap. Once per source (handed from table to table).
+    spent: bool,
     /// Without a cache: the loaded group's byte offset in `span`.
     cur_at: usize,
     /// Through a cache: the loaded group's key page and run pages.
@@ -2510,6 +2577,7 @@ fn lent_cache<C: ?Sized, M: BorrowMut<C>>(m: &mut Option<M>) -> Option<&mut C> {
 
 impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter<'t, C, T, M> {
     fn new(table: T, cache: Option<M>) -> Self {
+        let adaptive = cache.is_some();
         Table2Iter {
             table,
             cache,
@@ -2521,6 +2589,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             span: None,
             span_first: 0,
             span_ords: (0, 0),
+            adaptive,
+            ra_groups: 1,
+            limit: None,
+            yielded: 0,
+            spent: false,
             cur_at: 0,
             key: None,
             // Pre-sized to their largest (slice 040 review, change 3): a
@@ -2540,6 +2613,76 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
+    /// Makes the reads adaptive (slice 041): one group first, then
+    /// doubling up to [`READAHEAD_PAGES`] pages. An iterator through a
+    /// cache is adaptive already; this is for a user scan of a store with
+    /// no cache, whose iterator reads the file.
+    pub(crate) fn adaptive(mut self) -> Self {
+        self.adaptive = true;
+        self
+    }
+
+    /// Sizes the reads from a scan's `limit` (slice 041, ruling R1): the
+    /// first read (and the first after a seek outside the span) holds at
+    /// most [`hint_groups`] groups of `limit`, and every read at most
+    /// `hint_groups` of the entries the source still asks for (`limit`
+    /// less those it yielded); the size doubles from the hint as before,
+    /// within those caps and [`READAHEAD_PAGES`] pages. Once nothing is
+    /// left of `limit` the hint is spent (ruling L4): the next read is one
+    /// group, and reads double from it uncapped. For an adaptive iterator
+    /// (an engine scan's).
+    pub(crate) fn hinted(mut self, limit: usize) -> Self {
+        self.limit = Some(u64::try_from(limit).unwrap_or(u64::MAX));
+        self.ra_groups = self.initial_groups();
+        self
+    }
+
+    /// The size a read starts at: one group, or a hinted scan's hint.
+    fn initial_groups(&self) -> u64 {
+        match self.limit {
+            Some(l) => {
+                let f = &lent(&self.table).footer;
+                hint_groups(f.entries, f.key_pages, l).clamp(1, READAHEAD_PAGES)
+            }
+            None => 1,
+        }
+    }
+
+    /// Starts from the read-ahead state another iterator of the same scan
+    /// handed over ([`Table2Iter::take_read_ahead`]): its buffer becomes
+    /// this iterator's spare, its size (if any) the next read's, and its
+    /// count of entries yielded and its spent hint this one's.
+    pub(crate) fn with_read_ahead(mut self, ra: ReadAhead) -> Self {
+        self.span = ra.buf;
+        self.span_ords = (0, 0);
+        if let Some(g) = ra.groups {
+            self.ra_groups = g.clamp(1, READAHEAD_PAGES);
+        }
+        self.yielded = ra.yielded;
+        self.spent = ra.spent;
+        self
+    }
+
+    /// Hands the read-ahead buffer, the next read's size, the count of
+    /// entries yielded and the spent hint to the scan's next iterator,
+    /// leaving no buffer
+    /// here. The groups the buffer held are forgotten.
+    pub(crate) fn take_read_ahead(&mut self) -> ReadAhead {
+        self.span_ords = (0, 0);
+        ReadAhead {
+            buf: self.span.take(),
+            groups: Some(self.ra_groups),
+            yielded: self.yielded,
+            spent: self.spent,
+        }
+    }
+
+    /// Whether the read-ahead buffer holds group `ord`.
+    #[inline]
+    fn in_span(&self, ord: u32) -> bool {
+        (self.span_ords.0..self.span_ords.1).contains(&ord)
+    }
+
     /// Positions before the first entry whose user key is `≥ key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
         let t = lent(&self.table);
@@ -2551,6 +2694,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         if ord >= key_pages {
             self.next_ord = key_pages;
             return Ok(());
+        }
+        // A seek outside the span starts the read size again (slice 041:
+        // one group, or the scan's hint, ruling R1); inside it, the scan
+        // goes on with the size it had.
+        if !self.in_span(ord) {
+            self.ra_groups = self.initial_groups();
         }
         self.load(ord)?;
         if let Some(meta) = self.meta {
@@ -2565,15 +2714,39 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         loaded_key_page(self.cache.is_some(), &self.key, &self.span, self.cur_at)
     }
 
-    /// Reads the groups from `ord` on, up to [`READAHEAD_PAGES`] pages
-    /// (at least group `ord` whole), into the reused buffer.
+    /// Reads the groups from `ord` on into the reused buffer: whole
+    /// groups, at least group `ord`, up to [`READAHEAD_PAGES`] pages, and
+    /// when adaptive at most `ra_groups` groups, which then doubles (slice
+    /// 041); a hinted scan's read also at most [`hint_groups`] of the
+    /// entries it still asks for (ruling R1), while it asks for some. The
+    /// first read with none left (the merge's peek, or a scan whose
+    /// entries were shadowed) spends the hint (ruling L4): it is one group,
+    /// and the reads after it double from there with no hint cap.
     fn read_span(&mut self, ord: u32) -> Result<()> {
         let t = lent(&self.table);
         let g = t.loc(ord)?;
+        let limit = if self.adaptive {
+            let cap = match self.limit {
+                None => u64::MAX,
+                Some(l) => match l.saturating_sub(self.yielded) {
+                    0 => {
+                        if !self.spent {
+                            self.spent = true;
+                            self.ra_groups = 1;
+                        }
+                        u64::MAX
+                    }
+                    left => hint_groups(t.footer.entries, t.footer.key_pages, left),
+                },
+            };
+            self.ra_groups.min(cap)
+        } else {
+            u64::MAX
+        };
         let start = u64::from(g.page);
         let mut end = start;
         let mut o = ord;
-        while o < t.footer.key_pages {
+        while o < t.footer.key_pages && u64::from(o - ord) < limit {
             let go = t.loc(o)?;
             // Level 0 tiles the group region (checked at open).
             let gend = u64::from(go.page) + 1 + u64::from(go.run);
@@ -2583,6 +2756,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             end = gend;
             o += 1;
         }
+        // The buffer is reused when it is large enough: a scan's reads
+        // allocate only while their size grows.
+        self.span_ords = (0, 0);
         let spare = self.span.take();
         let buf = t.file.read_block(
             start * PAGE_SIZE as u64,
@@ -2592,6 +2768,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         self.span = Some(buf);
         self.span_first = g.page;
         self.span_ords = (ord, o);
+        if self.adaptive {
+            // A group is at least one page, so more than `READAHEAD_PAGES`
+            // groups never fit one read.
+            self.ra_groups = (self.ra_groups * 2).min(READAHEAD_PAGES);
+        }
         Ok(())
     }
 
@@ -2642,40 +2823,37 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok((g, key))
     }
 
-    /// Through a cache, on a miss: reads ahead from `ord`, then verifies
-    /// the groups read in order and inserts their pages, and keeps group
-    /// `ord`'s. An error in group `ord` is returned; one in a later group
-    /// stops the fill there (nothing from it on is inserted), and is
-    /// returned when the scan reaches that group and reads it again
-    /// (ruling 8).
+    /// Through a cache, on a miss: group `ord` from the read-ahead buffer
+    /// (read ahead from `ord` first if the buffer does not hold it),
+    /// verified, its pages inserted and kept. Only this group is verified
+    /// and inserted: the groups after it in the buffer wait until the scan
+    /// reaches them (slice 041), so a scan that stops early leaves them
+    /// unverified and uncached, and a bad one is reported when reached
+    /// (ruling 8 of slice 038).
     fn fill(&mut self, ord: u32) -> Result<()> {
         let id = lent(&self.table).footer.object_id;
-        self.read_span(ord)?;
-        let (lo, hi) = self.span_ords;
-        let mut mine: Option<(Arc<CachedPage>, Vec<Arc<CachedPage>>)> = None;
-        let mut runs = std::mem::take(&mut self.runs);
-        for o in lo..hi {
-            runs.clear();
-            let (g, key) = match self.verified_group(o, &mut runs) {
-                Ok(r) => r,
-                Err(e) if o == ord => return Err(e),
-                Err(_) => break,
-            };
-            let Some(cache) = lent_cache(&mut self.cache) else {
-                return Err(corrupt("no cache"));
-            };
-            cache.insert(id, g.page, PageClass::Key, Arc::clone(&key));
-            for (j, r) in runs.iter().enumerate() {
-                cache.insert(id, g.page + 1 + j as u32, PageClass::Run, Arc::clone(r));
-            }
-            if o == ord {
-                mine = Some((key, runs.clone()));
-            }
+        if !self.in_span(ord) {
+            self.read_span(ord)?;
         }
-        let (key, group_runs) = mine.ok_or_else(|| corrupt("read-ahead missed its group"))?;
-        self.key = Some(key);
+        let mut runs = std::mem::take(&mut self.runs);
         runs.clear();
-        runs.extend(group_runs);
+        let verified = self.verified_group(ord, &mut runs);
+        let (g, key) = match verified {
+            Ok(r) => r,
+            Err(e) => {
+                runs.clear();
+                self.runs = runs;
+                return Err(e);
+            }
+        };
+        let Some(cache) = lent_cache(&mut self.cache) else {
+            return Err(corrupt("no cache"));
+        };
+        cache.insert(id, g.page, PageClass::Key, Arc::clone(&key));
+        for (j, r) in runs.iter().enumerate() {
+            cache.insert(id, g.page + 1 + j as u32, PageClass::Run, Arc::clone(r));
+        }
+        self.key = Some(key);
         self.runs = runs;
         Ok(())
     }
@@ -2730,7 +2908,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 .ok_or_else(|| corrupt("a run page cached as a key page"))?;
             v.detach_full()
         } else {
-            if !(self.span_ords.0..self.span_ords.1).contains(&ord) {
+            if !self.in_span(ord) {
                 self.read_span(ord)?;
             }
             let (v, at) = self.verify_from_span(&g)?;
@@ -2790,6 +2968,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let cached = self.cache.is_some();
         let i = self.pos;
         self.pos += 1;
+        self.yielded = self.yielded.saturating_add(1);
         let src = {
             let page = loaded_key_page(cached, &self.key, &self.span, self.cur_at)?;
             KeyPageView::attach_full(page, t.kernels, &meta).entry_into(i, &mut self.entry);
@@ -2936,5 +3115,19 @@ mod tests {
         // levels and the footer: a handful of calls.
         let calls_n = calls.runs.len();
         assert!(calls_n <= group_pages / DRAIN_PAGES + 8, "{calls_n} calls");
+    }
+
+    /// Ruling R1's hint: exact, saturating, and no estimate for a footer
+    /// of no entries.
+    #[test]
+    fn hint_groups_is_exact_and_saturates() {
+        // 32 entries per group: 4,096 entries span 128 groups, plus one.
+        assert_eq!(hint_groups(32 * 1000, 1000, 4096), 129);
+        assert_eq!(hint_groups(32 * 1000, 1000, 4097), 130);
+        // Nothing left: the group the scan stands in.
+        assert_eq!(hint_groups(10, 3, 0), 1);
+        assert_eq!(hint_groups(0, 3, 100), u64::MAX);
+        assert_eq!(hint_groups(1, u32::MAX, u64::MAX), u64::MAX);
+        assert_eq!(hint_groups(u64::MAX, 1, u64::MAX), 2);
     }
 }

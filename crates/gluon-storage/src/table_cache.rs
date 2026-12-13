@@ -1146,11 +1146,13 @@ impl ReadableFile for SlotFile {
     }
 
     fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
-        // A spare is reused only when it is exactly `len` long, so every
-        // buffer a table read returns is exactly its pages (a read-ahead
-        // span shorter than the last one gets a fresh buffer; spans are
-        // mostly the full 64 pages, so the reuse stays).
-        let spare = spare.filter(|b| b.alloc_len() == len);
+        // The only caller that passes a spare is a table iterator's
+        // read-ahead, whose buffer is never cached: it is reused whenever
+        // it is large enough (the file decides), so a scan allocates its
+        // buffer only while its read size grows, and not again for a
+        // shorter read at a table's end or in the next table of a level
+        // (slice 041). The buffer is at most `READAHEAD_PAGES` pages, or
+        // one longer group.
         self.slot
             .read(&self.cache, |f| f.read_block(offset, len, spare))
             .map_err(to_io)

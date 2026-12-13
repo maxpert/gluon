@@ -318,14 +318,39 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// `capacity / shards` bytes, so the shares never add up to more than
     /// `capacity`.
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
+        Self::sized(capacity, shards, 0)
+    }
+
+    /// As [`BlockCache::with_shards`]; with `entry_len` > 0, each shard's
+    /// map, ring and free list are sized at creation for the most entries
+    /// of `entry_len` bytes its share holds, so that an insert of such an
+    /// entry never allocates (slice 041).
+    ///
+    /// The map gets room for twice that many: an evicted entry can leave a
+    /// tombstone, and a map that runs out of empty buckets rehashes in
+    /// place only while it is at most half full, else it grows. Without
+    /// this the maps grew while the cache churned, long after it filled,
+    /// under the shard's write lock (and a scan that inserts a few pages
+    /// paid for it). The memory is the map's size under churn anyway; it
+    /// is now taken at creation instead of while the cache runs.
+    fn sized(capacity: u64, shards: usize, entry_len: u64) -> Self {
         let shards = shards.max(1).next_power_of_two();
         let share = capacity / shards as u64;
+        let most = if entry_len == 0 {
+            0
+        } else {
+            let n = share / entry_len.saturating_add(ENTRY_OVERHEAD);
+            usize::try_from(n).unwrap_or(usize::MAX)
+        };
         let shards: Box<[Shard<H>]> = (0..shards)
             .map(|_| Shard {
                 inner: RwLock::new(ShardInner {
-                    map: Map::default(),
-                    ring: Vec::new(),
-                    free: Vec::new(),
+                    map: Map::with_capacity_and_hasher(
+                        most.saturating_add(1).saturating_mul(2),
+                        Default::default(),
+                    ),
+                    ring: Vec::with_capacity(most),
+                    free: Vec::with_capacity(most),
                     hand: 0,
                     usage: 0,
                 }),
@@ -468,6 +493,17 @@ pub type Pages = BlockCache<CachedPage, Arc<CachedPage>>;
 
 /// A store's [`Pages`], shared by its tables and readers.
 pub(crate) type SharedPages = Arc<Pages>;
+
+impl BlockCache<CachedPage, Arc<CachedPage>> {
+    /// The engine's page cache of `capacity` bytes, sharded as
+    /// [`BlockCache::new`], with each shard's map and ring sized at
+    /// creation for the most pages its share holds (slice 041): inserting
+    /// a page never allocates beyond the page itself.
+    pub fn for_pages(capacity: u64) -> Pages {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        BlockCache::sized(capacity, shard_count(cores, capacity), PAGE_CHARGE)
+    }
+}
 
 /// The bytes one cached page holds: its `CachedPage` (4,096 bytes and the
 /// derived layout) in one `Arc` allocation with its two counts. Every entry
@@ -639,6 +675,47 @@ mod tests {
         assert_eq!(c.usage(), 300 + ENTRY_OVERHEAD);
     }
 
+    /// Slice 041: a cache sized for its entries never grows its maps,
+    /// rings or free lists while it churns (an insert allocates nothing
+    /// under the shard lock), however long after it filled. Without the
+    /// sizing, eviction tombstones made the maps grow again long after.
+    #[test]
+    fn a_sized_cache_does_not_grow_while_it_churns() {
+        let len = PAGE_CHARGE;
+        for (cap, shards) in [(2u64 << 20, 4usize), (512 << 10, 1), (8 << 20, 16)] {
+            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len);
+            let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
+                c.shards
+                    .iter()
+                    .map(|s| {
+                        let g = s.read();
+                        (g.map.capacity(), g.ring.capacity(), g.free.capacity())
+                    })
+                    .collect()
+            };
+            let before = caps(&c);
+            let most = (cap / shards as u64 / (len + ENTRY_OVERHEAD)) as usize;
+            // Fill, then churn through 40 times the capacity in new keys.
+            for i in 0..(40 * most * shards) as u64 {
+                c.insert(i / 977, i % 977, Arc::new(i), len);
+                assert!(c.usage() <= c.capacity());
+            }
+            // `HashMap::capacity` is the entries it holds plus the inserts
+            // it takes before it must rehash, which tombstones lower; a
+            // map that grew would report more than it started with.
+            for (s, (now, was)) in caps(&c).iter().zip(&before).enumerate() {
+                assert!(
+                    now.0 <= was.0 && now.1 == was.1 && now.2 == was.2,
+                    "cap {cap}, {shards} shards: shard {s} grew: {now:?} from {was:?}"
+                );
+            }
+            assert!(
+                c.entries() as usize >= shards * most / 2,
+                "the cache filled"
+            );
+        }
+    }
+
     #[test]
     fn shards_spread_keys() {
         let c: BlockCache<u64> = BlockCache::with_shards(64 << 20, 16);
@@ -650,5 +727,92 @@ mod tests {
         for s in c.shards.iter() {
             assert!(s.usage.load(Ordering::Relaxed) > 0, "a shard got no key");
         }
+    }
+
+    /// Slice 041 ruling R2 (ignored microbenchmark): ns per `get` hit with
+    /// each shard's map sized up front (`sized`, as `Pages::for_pages`)
+    /// against maps grown as the cache filled (`with_shards`), in the
+    /// 256 MiB cell's shape: about 31K resident 4 KiB pages, no eviction,
+    /// the shard count `BlockCache::new` picks. Interleaved, 5 rounds, each
+    /// side 4M uniform random hits per round on one thread; the verdict is
+    /// the per-round ratio. Run with `--release --ignored --nocapture
+    /// cache::tests::presized_get_hit_bench`.
+    #[test]
+    #[ignore]
+    fn presized_get_hit_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const CAP: u64 = 256 << 20;
+        const PAGES: u64 = 31_251;
+        const GETS: usize = 4_000_000;
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let shards = shard_count(cores, CAP);
+        let fill = |c: &BlockCache<[u8; 4096]>| {
+            for i in 0..PAGES {
+                // Two tables, key pages and run pages, as `page_key` makes.
+                c.insert(
+                    5 + i % 2,
+                    (i / 2) << 1 | u64::from(i.is_multiple_of(3)),
+                    Arc::new([i as u8; 4096]),
+                    PAGE_CHARGE,
+                );
+            }
+        };
+        let grown: BlockCache<[u8; 4096]> = BlockCache::with_shards(CAP, shards);
+        fill(&grown);
+        let sized: BlockCache<[u8; 4096]> = BlockCache::sized(CAP, shards, PAGE_CHARGE);
+        fill(&sized);
+        assert_eq!(grown.entries(), PAGES);
+        assert_eq!(sized.entries(), PAGES);
+        let buckets = |c: &BlockCache<[u8; 4096]>| c.shards[0].read().map.capacity();
+        println!(
+            "presized_get_hit_bench: {shards} shards, {PAGES} pages; shard 0 map capacity grown {} sized {}",
+            buckets(&grown),
+            buckets(&sized)
+        );
+        let keys: Vec<(u64, u64)> = {
+            let mut x = 0x0041_B3E1_u64;
+            (0..GETS)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let i = x % PAGES;
+                    (5 + i % 2, (i / 2) << 1 | u64::from(i.is_multiple_of(3)))
+                })
+                .collect()
+        };
+        let run = |c: &BlockCache<[u8; 4096]>| {
+            let t = Instant::now();
+            let mut sum = 0u64;
+            for &(f, k) in &keys {
+                let v = c.get(f, k).expect("a hit");
+                sum = sum.wrapping_add(u64::from(black_box(&v)[0]));
+            }
+            black_box(sum);
+            t.elapsed().as_nanos() as f64 / GETS as f64
+        };
+        run(&grown);
+        run(&sized);
+        let mut ratios = Vec::new();
+        for round in 1..=5 {
+            let (g, z) = if round % 2 == 1 {
+                let g = run(&grown);
+                (g, run(&sized))
+            } else {
+                let z = run(&sized);
+                (run(&grown), z)
+            };
+            ratios.push(z / g);
+            println!(
+                "presized_get_hit_bench round {round}: grown {g:.1} ns/get, sized {z:.1} ns/get, sized/grown {:.3}",
+                z / g
+            );
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "presized_get_hit_bench: median sized/grown {:.3}",
+            ratios[2]
+        );
     }
 }

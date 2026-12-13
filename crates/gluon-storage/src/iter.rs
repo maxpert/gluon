@@ -44,7 +44,7 @@ use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{EntryRef, PageCache, Table2, Table2Iter};
+use crate::table2::{EntryRef, PageCache, ReadAhead, Table2, Table2Iter};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -264,21 +264,69 @@ impl Borrow<Table2> for Held {
 
 /// A table v2 iterator (slice 040): through the block cache, which it
 /// fills (a user scan: hits verify nothing, a miss reads ahead, verifies
-/// and inserts), or straight from the file (compaction, which must not
-/// fill the cache; a store with no cache), reading ahead and verifying
-/// every group it reaches. It owns its table ([`Held`]) and its view of
-/// the cache.
+/// and inserts the group it reaches), or straight from the file
+/// (compaction, which must not fill the cache; a user scan of a store
+/// with no cache), reading ahead and verifying every group it reaches. It
+/// owns its table ([`Held`]) and its view of the cache.
 pub(crate) enum TableIt<'a> {
     Cached(Table2Iter<'a, CacheRef<'a>, Held, CacheRef<'a>>),
     Direct(Table2Iter<'a, PageCache, Held, PageCache>),
 }
 
+/// How a merge's table iterators read (slice 041).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// A user scan: adaptive read-ahead (one group, then doubling up to
+    /// `READAHEAD_PAGES`), through the cache if there is one.
+    Scan,
+    /// An engine scan of at most this many entries (ruling R1): adaptive,
+    /// each source's reads sized from what the limit still asks for.
+    Hinted(usize),
+    /// Compaction: `READAHEAD_PAGES`-page reads from the first, from the
+    /// file (its inputs are read in order, whole).
+    Direct,
+}
+
 impl<'a> TableIt<'a> {
-    /// An iterator over `t`, through `pages` if given.
-    fn new(t: Arc<LoadedTable>, pages: Option<&'a Pages>) -> TableIt<'a> {
+    /// An iterator over `t`, through `pages` if given, starting from the
+    /// read-ahead state `ra` (a buffer to reuse, a read size, the entries
+    /// yielded) a previous table of the same source handed over.
+    fn new(
+        t: Arc<LoadedTable>,
+        pages: Option<&'a Pages>,
+        reads: Reads,
+        ra: ReadAhead,
+    ) -> TableIt<'a> {
         match pages {
-            Some(p) => TableIt::Cached(Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))))),
-            None => TableIt::Direct(Table2::owning_iter(Held(t), None)),
+            Some(p) => {
+                let it = Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))));
+                TableIt::Cached(
+                    match reads {
+                        Reads::Hinted(limit) => it.hinted(limit),
+                        Reads::Scan | Reads::Direct => it,
+                    }
+                    .with_read_ahead(ra),
+                )
+            }
+            None => {
+                let it = Table2::owning_iter(Held(t), None);
+                TableIt::Direct(
+                    match reads {
+                        Reads::Hinted(limit) => it.adaptive().hinted(limit),
+                        Reads::Scan => it.adaptive(),
+                        Reads::Direct => it,
+                    }
+                    .with_read_ahead(ra),
+                )
+            }
+        }
+    }
+
+    /// The read-ahead buffer and size, for the source's next table.
+    fn take_read_ahead(&mut self) -> ReadAhead {
+        match self {
+            TableIt::Cached(i) => i.take_read_ahead(),
+            TableIt::Direct(i) => i.take_read_ahead(),
         }
     }
 
@@ -344,6 +392,8 @@ pub(crate) struct LevelIter<'a> {
     /// The block cache the tables read through, or `None` to read their
     /// files directly.
     pages: Option<&'a Pages>,
+    /// How the tables' iterators read.
+    reads: Reads,
     /// Next table to open when the current one is exhausted.
     next: usize,
     it: Option<TableIt<'a>>,
@@ -356,14 +406,21 @@ impl<'a> LevelIter<'a> {
     /// Points the iterator at table `i`, before its first entry, loading
     /// the table through the table cache if it is not (slice 029). Returns
     /// whether there is a table `i`. The table read before is let go
-    /// first, so the level never holds two.
+    /// first, so the level never holds two. Its read-ahead buffer and read
+    /// size go to the next table's iterator (slice 041): a scan across the
+    /// level reuses one buffer, and a sequential scan keeps its read size
+    /// from table to table (a seek starts it again).
     fn open(&mut self, i: usize) -> Result<bool> {
-        self.it = None;
+        let ra = self
+            .it
+            .take()
+            .map(|mut it| it.take_read_ahead())
+            .unwrap_or_default();
         self.live = false;
         let Some(h) = self.tables.get(i) else {
             return Ok(false);
         };
-        self.it = Some(TableIt::new(h.table()?, self.pages));
+        self.it = Some(TableIt::new(h.table()?, self.pages, self.reads, ra));
         self.next = i + 1;
         self.live = true;
         Ok(true)
@@ -437,20 +494,44 @@ impl<'a> LevelIter<'a> {
 /// - **Through the cache** (a user scan with a block cache): each table's
 ///   iterator reads through its own view of it. Without (compaction; no
 ///   cache) the iterators read their files.
+/// - **Read sizes** (slice 041): a user scan's iterators read adaptively
+///   (one group, then doubling up to `READAHEAD_PAGES` pages), with a
+///   cache or without; an engine scan's ([`ReadSet::scan`]) start at the
+///   hint its limit gives, and every read of a source holds at most the
+///   hint of what the limit still asks for (ruling R1); compaction's read
+///   `READAHEAD_PAGES` pages from the first ([`ReadSet::new`] with
+///   `None`).
 pub(crate) struct ReadSet<'a> {
     pages: Option<&'a Pages>,
+    reads: Reads,
     tables: Vec<Arc<LoadedTable>>,
     levels: Vec<&'a [Arc<TableHandle>]>,
 }
 
 impl<'a> ReadSet<'a> {
-    /// A set whose tables read through `pages` and fill it (a user scan),
-    /// or, with `None`, read their files directly (compaction).
+    /// A set whose tables read through `pages` and fill it (a user scan,
+    /// adaptive reads), or, with `None`, read their files directly in
+    /// `READAHEAD_PAGES`-page reads (compaction).
     pub(crate) fn new(pages: Option<&'a Pages>) -> ReadSet<'a> {
         ReadSet {
             pages,
+            reads: if pages.is_some() {
+                Reads::Scan
+            } else {
+                Reads::Direct
+            },
             tables: Vec::new(),
             levels: Vec::new(),
+        }
+    }
+
+    /// A user scan's set of at most `limit` entries (slice 041): through
+    /// `pages` if the store has a cache, else from the files; adaptive
+    /// reads either way, sized from `limit` (ruling R1).
+    pub(crate) fn scan(pages: Option<&'a Pages>, limit: usize) -> ReadSet<'a> {
+        ReadSet {
+            reads: Reads::Hinted(limit),
+            ..ReadSet::new(pages)
         }
     }
 
@@ -472,7 +553,7 @@ impl<'a> ReadSet<'a> {
         &mut self,
         mems: impl IntoIterator<Item = &'m Arc<Memtable>>,
     ) -> Vec<Source<'a>> {
-        let pages = self.pages;
+        let (pages, reads) = (self.pages, self.reads);
         let tables = std::mem::take(&mut self.tables);
         let levels = std::mem::take(&mut self.levels);
         let mems = mems.into_iter();
@@ -481,7 +562,7 @@ impl<'a> ReadSet<'a> {
         out.extend(mems.map(Source::mem));
         for t in tables {
             out.push(Source::Table(TableSource {
-                it: TableIt::new(t, pages),
+                it: TableIt::new(t, pages, reads, ReadAhead::default()),
                 cur: Current::new(),
             }));
         }
@@ -489,6 +570,7 @@ impl<'a> ReadSet<'a> {
             out.push(Source::Level(LevelIter {
                 tables,
                 pages,
+                reads,
                 next: 0,
                 it: None,
                 cur: Current::new(),
