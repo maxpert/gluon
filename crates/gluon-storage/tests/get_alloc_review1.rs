@@ -9,9 +9,16 @@
 //!   skipped table's filter (a false positive), so a read that ignored the
 //!   bounds would read one of its blocks.
 //!
-//! Every store runs with the block cache off, so each block read allocates
-//! a block buffer (at least [`BUF_MIN`] bytes; the values are
-//! [`VLEN`] = 1,001 bytes). Same counting allocator as `get_alloc_counts`.
+//! Every store runs with the block cache off, so each block read is a file
+//! read. Same counting allocator as `get_alloc_counts`.
+//!
+//! Slice 040 re-baseline: block reads are counted as `Fs` reads (they were
+//! counted as allocations of block size, which depend on how a format reads
+//! its pages); the tables are opened as table v2 and a "block" is a key
+//! page (index level 0); the values are [`VLEN`] = 501 bytes (was 1,001), so
+//! they are inline at the default `C` = 512 and a key's read is one page.
+
+mod g3c_util;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -20,7 +27,7 @@ use std::sync::Arc;
 
 use gluon_storage::fs::{Fs, SimFs};
 use gluon_storage::key::key_hash;
-use gluon_storage::testing::Table;
+use gluon_storage::table2::Table2;
 use gluon_storage::{Db, Options, WriteBatch};
 
 // ---------------------------------------------------------------------------
@@ -86,13 +93,6 @@ struct Allocs {
     sizes: Vec<usize>,
 }
 
-impl Allocs {
-    /// Allocations of at least [`BUF_MIN`] bytes: block buffers.
-    fn buffers(&self) -> usize {
-        self.sizes.iter().filter(|&&s| s >= BUF_MIN).count()
-    }
-}
-
 fn measure<R>(f: impl FnOnce() -> R) -> (Allocs, R) {
     ALLOCS.with(|c| c.set(0));
     ARMED.with(|a| a.set(true));
@@ -114,10 +114,8 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 // ---------------------------------------------------------------------------
 // Fixtures
 
-/// Value length: 3 entries per 4 KiB block.
-const VLEN: usize = 1001;
-/// Allocations this large are block buffers (a block holds about 3.3 KiB).
-const BUF_MIN: usize = 2048;
+/// Value length: about 7 entries per 4 KiB block or key page.
+const VLEN: usize = 501;
 const DIR: &str = "/db";
 const N: u32 = 2000;
 
@@ -133,13 +131,15 @@ fn value(i: u32) -> Vec<u8> {
 
 struct Store {
     fs: Arc<dyn Fs>,
+    io: g3c_util::IoFs,
     db: Db,
 }
 
 impl Store {
     /// A store with the block cache off.
     fn open(table_bytes: u64) -> Store {
-        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let io = g3c_util::IoFs::over(Arc::new(SimFs::new()));
+        let fs: Arc<dyn Fs> = io.arc();
         let opts = {
             let mut o = Options::default();
             o.block_cache_bytes = 0;
@@ -148,7 +148,7 @@ impl Store {
             o
         };
         let db = Db::open(Arc::clone(&fs), Path::new(DIR), opts).unwrap();
-        Store { fs, db }
+        Store { fs, io, db }
     }
 
     fn put_range(&self, keys: impl Iterator<Item = u32>) {
@@ -159,21 +159,17 @@ impl Store {
         self.db.write(&b, false).unwrap();
     }
 
-    /// Every table file, opened on its own, with its key bounds, in key
-    /// order.
-    fn tables(&self) -> Vec<(Arc<Table>, Vec<u8>, Vec<u8>)> {
-        let mut v: Vec<_> = self
-            .fs
-            .list(Path::new(DIR))
-            .unwrap()
-            .iter()
-            .filter_map(|n| {
-                let hex = n.strip_suffix(".gtb")?;
-                let number = u64::from_str_radix(hex, 16).ok()?;
-                let t = Table::open(&self.fs, &Path::new(DIR).join(n), number).unwrap();
-                let first = t.iter().next().unwrap().unwrap().key;
-                let last = t.index_entry(t.block_count() - 1).unwrap().0.to_vec();
-                Some((t, first, last))
+    /// Every live table, opened on its own as a table v2, with its key
+    /// bounds, in key order.
+    fn tables(&self) -> Vec<(Arc<Table2>, Vec<u8>, Vec<u8>)> {
+        let mut v: Vec<_> = g3c_util::assert_store_v2(&self.fs, "tables")
+            .into_iter()
+            .map(|t| {
+                let (first, last) = (
+                    t.table.footer().smallest.clone(),
+                    t.table.footer().largest.clone(),
+                );
+                (Arc::new(t.table), first, last)
             })
             .collect();
         v.sort_by(|a, b| a.1.cmp(&b.1));
@@ -182,7 +178,7 @@ impl Store {
 }
 
 /// `base ‖ "g" ‖ j` for the first `j` whose hash `t`'s filter passes.
-fn false_positive_after(t: &Table, base: &[u8]) -> Option<Vec<u8>> {
+fn false_positive_after(t: &Table2, base: &[u8]) -> Option<Vec<u8>> {
     (0..20_000u32).find_map(|j| {
         let mut k = base.to_vec();
         k.extend_from_slice(format!("g{j}").as_bytes());
@@ -203,8 +199,8 @@ fn multi_get_interleaved_blocks_reads_each_block_once() {
     assert_eq!(tables.len(), 1);
     let t = &tables[0].0;
     let block = |b: usize| -> Vec<Vec<u8>> {
-        let lo = t.index_entry(b - 1).unwrap().0.to_vec();
-        let hi = t.index_entry(b).unwrap().0.to_vec();
+        let lo = t.group_last(b as u32 - 1).unwrap().0.to_vec();
+        let hi = t.group_last(b as u32).unwrap().0.to_vec();
         (0..N).map(key).filter(|k| *k > lo && *k <= hi).collect()
     };
     let (b4, b5, b6) = (block(4), block(5), block(6));
@@ -214,16 +210,19 @@ fn multi_get_interleaved_blocks_reads_each_block_once() {
     for j in 0..3 {
         keys.extend([b4[j].as_slice(), b5[j].as_slice(), b6[j].as_slice()]);
     }
+    let r0 = s.io.reads();
     let (a, got) = steady(|| s.db.multi_get(&keys).unwrap());
+    // Three calls (two to warm up), the same reads each.
+    let reads = s.io.reads() - r0;
     assert!(got.iter().all(Option::is_some));
     eprintln!(
         "multi_get of 3 interleaved blocks, cache off: sizes {:?}",
         a.sizes
     );
     assert_eq!(
-        a.buffers(),
-        3,
-        "{} keys interleaving 3 blocks must read each block once; sizes {:?}",
+        reads,
+        9,
+        "{} keys interleaving 3 blocks must read each block once per call (3 calls); sizes {:?}",
         keys.len(),
         a.sizes
     );
@@ -262,12 +261,14 @@ fn gap_between_l1_tables_reads_no_block() {
     );
 
     let keys: Vec<&[u8]> = vec![gap.as_slice()];
+    let r0 = s.io.reads();
     let (a, got) = steady(|| s.db.multi_get(&keys).unwrap());
+    // Three calls (two to warm up), the same reads each.
+    let reads = s.io.reads() - r0;
     assert_eq!(got, vec![None]);
     eprintln!("multi_get of an L1 gap key: sizes {:?}", a.sizes);
     assert_eq!(
-        a.buffers(),
-        0,
+        reads, 0,
         "multi_get of an L1 gap key read a block; sizes {:?}",
         a.sizes
     );
@@ -296,12 +297,14 @@ fn key_below_l0_table_reads_no_block() {
     );
 
     let keys: Vec<&[u8]> = vec![below.as_slice()];
+    let r0 = s.io.reads();
     let (a, got) = steady(|| s.db.multi_get(&keys).unwrap());
+    // Three calls (two to warm up), the same reads each.
+    let reads = s.io.reads() - r0;
     assert_eq!(got, vec![None]);
     eprintln!("multi_get below an L0 table: sizes {:?}", a.sizes);
     assert_eq!(
-        a.buffers(),
-        0,
+        reads, 0,
         "multi_get of a key below the L0 table read a block; sizes {:?}",
         a.sizes
     );

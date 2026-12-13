@@ -93,29 +93,13 @@ impl RecordingFs {
     }
 }
 
-/// Where the data blocks of table `path` end (the footer's `filter_off`):
-/// the framed size (payload + 16-byte trailer) of all its data blocks.
-fn data_bytes(sim: &SimFs, path: &Path) -> u64 {
-    let bytes = sim.read_all(path).unwrap();
-    let footer = &bytes[bytes.len() - 64..];
-    u64::from_le_bytes(footer[0x10..0x18].try_into().unwrap())
-}
-
-fn only_table(sim: &SimFs) -> PathBuf {
-    let tables: Vec<String> = sim
-        .list(Path::new(DIR))
-        .unwrap()
-        .into_iter()
-        .filter(|n| n.ends_with(".gtb"))
-        .collect();
-    assert_eq!(tables.len(), 1, "{tables:?}");
-    PathBuf::from(DIR).join(&tables[0])
-}
-
 /// L2: a value larger than the cache's one shard sits between small
 /// blocks. After a scan, every small block is cached (a second scan reads
-/// only the large block) and the usage is exactly the small blocks' framed
-/// bytes plus `ENTRY_OVERHEAD` each.
+/// only the large value) and no entry charges more than one 4 KiB unit
+/// plus its overhead. Slice 040 re-baseline (format-neutral): the usage
+/// was checked against v1's framed block bytes, from the v1 footer; table
+/// v2 caches 4 KiB pages and reads ahead several per read, so the premise
+/// counts cache entries rather than reads.
 #[test]
 fn large_uncacheable_block_does_not_spoil_the_blocks_after_it() {
     const CAP: u64 = 256 << 10; // One shard by `shard_count`.
@@ -158,15 +142,12 @@ fn large_uncacheable_block_does_not_spoil_the_blocks_after_it() {
         db.put(k, v).unwrap();
     }
     db.flush().unwrap();
-    let table = only_table(&sim);
     assert_eq!(db.cache_usage(), 0);
 
     let (cold, got) = fs.during(|| db.scan(b"", None, usize::MAX).unwrap());
     assert!(got == want, "first scan differs");
     let big = cold.iter().copied().max().unwrap();
     assert!(big > 300 << 10, "the large block was read: {cold:?}");
-    let blocks = cold.len() as u64;
-    assert!(blocks > 4, "the small values span several blocks");
 
     let (warm, got) = fs.during(|| db.scan(b"", None, usize::MAX).unwrap());
     assert!(got == want, "second scan differs");
@@ -177,11 +158,16 @@ fn large_uncacheable_block_does_not_spoil_the_blocks_after_it() {
          the small blocks after it were not cached"
     );
 
-    let small_framed = data_bytes(&sim, &table) - big as u64;
-    assert_eq!(
-        db.cache_usage(),
-        small_framed + (blocks - 1) * ENTRY_OVERHEAD,
-        "usage is not the small blocks' framed bytes plus the overhead"
+    let (usage, entries) = (db.cache_usage(), db.cache_entries());
+    assert!(
+        entries > 4,
+        "the small values span several cached units: {entries}"
+    );
+    assert!(usage <= CAP, "usage {usage} above the capacity");
+    assert!(
+        usage <= entries * (4096 + 16 + ENTRY_OVERHEAD + 128),
+        "{entries} entries charge {usage}: some entry holds more than one 4 KiB unit \
+         (the large read's buffer was carried into the units after it)"
     );
 }
 

@@ -30,7 +30,9 @@ use flush_drop_util::*;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::{Kind, Seq};
-use gluon_storage::testing::{TableBuilder, TableOptions, table_path};
+use gluon_storage::manifest::TableMeta;
+use gluon_storage::page::BuilderConfig;
+use gluon_storage::table2::{MemSink, ObjectIdentity, Table2Builder, Table2Options};
 use gluon_storage::{Db, Options, Snapshot, WriteBatch};
 
 const DIR: &str = "/db";
@@ -457,9 +459,42 @@ fn a_flushed_tombstone_still_hides_data_below_l0() {
 // ---------------------------------------------------------------------------
 // Requirement 4: no format change
 
+/// The bytes `Table2Builder` writes for `entries` under the identity the
+/// manifest records for `m`, with the writer numbers of `o` (slice 040: a
+/// flush builds its table with `Table2Builder`; `S` and `R` at G1's
+/// defaults).
+fn builder_bytes(entries: &[V], m: &TableMeta, o: &Options) -> Vec<u8> {
+    let options = Table2Options {
+        groups: BuilderConfig {
+            inline_max: o.inline_value_max as usize,
+            old_inline_max: o.old_version_inline_max as usize,
+            tie_min_fill: o.tie_min_fill,
+            ..BuilderConfig::default()
+        },
+        ..Table2Options::default()
+    };
+    let id = ObjectIdentity {
+        store_uuid: m.store_uuid,
+        origin_shard: m.origin_shard,
+        object_id: m.number,
+        nonce: m.nonce,
+    };
+    let mut b = Table2Builder::new(MemSink::default(), options, id).unwrap();
+    for v in entries {
+        b.add(&v.key, v.seq, v.kind(), v.value.as_deref().unwrap_or(b""))
+            .unwrap();
+    }
+    let (sink, _) = b.finish().unwrap();
+    sink.pages.as_flattened().to_vec()
+}
+
 /// A memtable with nothing to drop flushes to the same bytes as before the
-/// slice. Golden: fixed input under `SimFs`, XXH3-64 (seed 0) of the table
-/// file as main wrote it at `fff09f2`.
+/// slice. Slice 040 re-baseline: the v1 golden (main `fff09f2`: number 4,
+/// 23,257 bytes, XXH3 15627983061120365713) no longer applies. The flushed
+/// table must be the bytes `Table2Builder` writes for its entries (whose
+/// bytes `tests/g3a_golden.rs` pins), and, once blessed, the golden
+/// [`GOLDEN_V2`]; until then the test prints `(number, length, xxh3)`.
+/// (`SimFs` nonces are deterministic, so the identity is too.)
 #[test]
 fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
     for mode in MODES {
@@ -476,22 +511,30 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
         let (m, entries) = s.flush_one(&ctx);
         assert_eq!(entries.len(), 303, "{ctx}");
         let bytes = file_bytes(&s.fs, &table_path(dir(), m.number));
-        let hash = xxhash_rust::xxh3::xxh3_64(&bytes);
-        assert_eq!(
-            (m.number, bytes.len(), hash),
-            (GOLDEN_NUMBER, GOLDEN_LEN, GOLDEN_XXH3),
-            "{ctx}: the flushed table's (number, length, xxh3) changed"
+        assert!(
+            bytes == builder_bytes(&entries, &m, &opts(mode)),
+            "{ctx}: the flushed table ({} B) is not the builder's bytes for its entries",
+            bytes.len()
         );
+        let got = (m.number, bytes.len(), xxhash_rust::xxh3::xxh3_64(&bytes));
+        eprintln!("{ctx}: flushed table (number, length, xxh3) = {got:?}");
+        if let Some(want) = GOLDEN_V2 {
+            assert_eq!(
+                got, want,
+                "{ctx}: the flushed table's (number, length, xxh3) changed"
+            );
+        }
     }
 }
 
-const GOLDEN_NUMBER: u64 = 4;
-const GOLDEN_LEN: usize = 23257;
-const GOLDEN_XXH3: u64 = 15627983061120365713;
+/// The table v2 golden `(number, length, xxh3)`: blessed by the maintainer
+/// once slice 040's flush writes table v2.
+const GOLDEN_V2: Option<(u64, usize, u64)> = None;
 
 /// Tables only hold fewer entries: a flush that drops versions writes
-/// exactly the bytes a `TableBuilder` writes for the kept versions, with
-/// the same number and options.
+/// exactly the bytes a `Table2Builder` writes for the kept versions, with
+/// the same identity and options (slice 040 re-baseline: was v1's
+/// `TableBuilder`).
 #[test]
 fn a_flush_that_drops_writes_the_table_of_the_kept_versions() {
     for mode in MODES {
@@ -511,25 +554,8 @@ fn a_flush_that_drops_writes_the_table_of_the_kept_versions() {
         let (m, entries) = s.flush_one(&ctx);
         let dropped = check_table(&entries, &s.h.versions_in(0, s.h.last), snap.seq(), &ctx);
         assert!(dropped > 0, "{ctx}: nothing was dropped");
-        // The same entries through a builder, under another name.
-        let other = Path::new("/other");
-        s.fs.create_dir_all(other).unwrap();
-        let mut b = TableBuilder::new(
-            &s.fs,
-            &table_path(other, m.number),
-            m.number,
-            TableOptions {
-                block_bytes: opts(mode).block_bytes,
-                ..TableOptions::default()
-            },
-        )
-        .unwrap();
-        for v in &entries {
-            b.add(&v.key, v.seq, v.kind(), v.value.as_deref().unwrap_or(b""))
-                .unwrap();
-        }
-        b.finish().unwrap();
-        let built = file_bytes(&s.fs, &table_path(other, m.number));
+        // The same entries through the builder.
+        let built = builder_bytes(&entries, &m, &opts(mode));
         let flushed = file_bytes(&s.fs, &table_path(dir(), m.number));
         assert!(
             built == flushed,

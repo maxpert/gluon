@@ -14,9 +14,9 @@
 //! - A miss or a tombstone allocates 0 when its blocks are cached.
 //! - A read that misses the block cache may also allocate, per block it
 //!   reads, the block buffer and the cache entry: at most
-//!   [`BLOCK_ALLOCS`] = 2. The uncached tests count these separately: the
-//!   buffer is the one allocation of at least [`BUF_MIN`] bytes, the rest
-//!   is the entry.
+//!   [`BLOCK_ALLOCS`] = 2. The uncached tests check that the read missed by
+//!   counting `Fs` reads (slice 040 re-baseline; it was the one allocation
+//!   of block size).
 //! - `multi_get` of k keys allocates its result `Vec`, one value per hit,
 //!   and at most [`MULTI_GET_SCRATCH`] more, for every k and any number of
 //!   tables (requirement 3, "O(1) per call").
@@ -60,6 +60,8 @@
 //! uses only the `Db` API, so the same test gives the "before" figure on
 //! the parent commit.
 
+mod g3c_util;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -70,7 +72,7 @@ use std::time::Instant;
 
 use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::key::key_hash;
-use gluon_storage::testing::Table;
+use gluon_storage::table2::Table2;
 use gluon_storage::{Db, Options, WriteBatch};
 
 // ---------------------------------------------------------------------------
@@ -146,11 +148,6 @@ impl Allocs {
     fn of_len(&self, len: usize) -> usize {
         self.sizes.iter().filter(|&&s| s == len).count()
     }
-
-    /// Allocations of at least [`BUF_MIN`] bytes: block buffers.
-    fn buffers(&self) -> usize {
-        self.sizes.iter().filter(|&&s| s >= BUF_MIN).count()
-    }
 }
 
 /// The allocations `f` makes on this thread.
@@ -177,14 +174,12 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 /// Value length of the cached fixtures; odd, so no buffer of `u64`s or
 /// pointers, nor any block buffer, has it.
 const VLEN: usize = 99;
-/// Value length of the uncached fixture: 3 entries per 4 KiB block.
-const VLEN_BIG: usize = 1001;
-/// Allocations this large are block buffers. A block of the uncached
-/// fixture is cut once one more entry would pass 4 KiB, so it holds at
-/// least 3 KiB (about 3.3 KiB today). Nothing else a `get` allocates is
-/// near this size (the largest `multi_get` result here is 24 KiB, but
-/// buffers are counted only around `get` and an 8-key `multi_get`).
-const BUF_MIN: usize = 2048;
+/// Value length of the uncached fixture: about 7 entries per 4 KiB block or
+/// key page. Slice 040 re-baseline: 501 (was 1,001), so the value is inline
+/// at the default `C` = 512 and an uncached `get` reads one page (a run
+/// value would read its run pages too); still odd, so no other allocation
+/// has its length.
+const VLEN_BIG: usize = 501;
 /// Allocations a read that misses the block cache may add per block: the
 /// block buffer and the cache entry.
 const BLOCK_ALLOCS: usize = 2;
@@ -221,14 +216,18 @@ fn opts() -> Options {
 
 struct Store {
     fs: Arc<dyn Fs>,
+    /// Counts every table read (slice 040 re-baseline: a read, not a
+    /// buffer size, tells a cache miss).
+    io: g3c_util::IoFs,
     db: Db,
 }
 
 impl Store {
     fn open(opts: Options) -> Store {
-        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let io = g3c_util::IoFs::over(Arc::new(SimFs::new()));
+        let fs: Arc<dyn Fs> = io.arc();
         let db = Db::open(Arc::clone(&fs), Path::new(DIR), opts).unwrap();
-        Store { fs, db }
+        Store { fs, io, db }
     }
 
     fn put_range(&self, keys: impl Iterator<Item = u32>, tag: u8, len: usize) {
@@ -245,39 +244,32 @@ impl Store {
         }
     }
 
-    /// Every table file of the store, opened on its own (no cache).
-    fn tables(&self) -> Vec<Arc<Table>> {
-        self.fs
-            .list(Path::new(DIR))
-            .unwrap()
-            .iter()
-            .filter_map(|n| {
-                let hex = n.strip_suffix(".gtb")?;
-                let number = u64::from_str_radix(hex, 16).ok()?;
-                Some(Table::open(&self.fs, &Path::new(DIR).join(n), number).unwrap())
-            })
+    /// Every live table of the store, opened on its own (no cache). Slice 040
+    /// re-baseline: as a table v2, under its manifest identity.
+    fn tables(&self) -> Vec<Arc<Table2>> {
+        g3c_util::assert_store_v2(&self.fs, "tables")
+            .into_iter()
+            .map(|t| Arc::new(t.table))
             .collect()
     }
 }
 
 /// Whether some table of `tables` covering `k` passes its filter.
-fn filter_positive(tables: &[Arc<Table>], k: &[u8]) -> bool {
+fn filter_positive(tables: &[Arc<Table2>], k: &[u8]) -> bool {
     let h = key_hash(k);
     tables.iter().any(|t| covers(t, k) && t.may_contain(h))
 }
 
 /// Whether `k` lies inside `t`'s key range: from its first key to the
-/// last key of its last block (that block's index key).
-fn covers(t: &Arc<Table>, k: &[u8]) -> bool {
-    let mut it = t.iter();
-    let first = it.next().unwrap().map(|e| e.key);
-    let last = t.index_entry(t.block_count() - 1).map(|(k, _)| k.to_vec());
-    first.is_some_and(|f| f.as_slice() <= k) && last.is_some_and(|l| k <= l.as_slice())
+/// last key (the footer's `smallest` and `largest`).
+fn covers(t: &Arc<Table2>, k: &[u8]) -> bool {
+    let f = t.footer();
+    f.smallest.as_slice() <= k && k <= f.largest.as_slice()
 }
 
 /// An absent key in `0..n` that some table's filter passes (a false
 /// positive), so the read reaches a block and searches it.
-fn false_positive(tables: &[Arc<Table>], n: u32) -> Vec<u8> {
+fn false_positive(tables: &[Arc<Table2>], n: u32) -> Vec<u8> {
     for j in 0..200 {
         for i in 0..n - 1 {
             let k = absent(i, j);
@@ -293,7 +285,7 @@ fn false_positive(tables: &[Arc<Table>], n: u32) -> Vec<u8> {
 }
 
 /// An absent key in `0..n` that every table's filter rejects.
-fn filter_negative(tables: &[Arc<Table>], n: u32) -> Vec<u8> {
+fn filter_negative(tables: &[Arc<Table2>], n: u32) -> Vec<u8> {
     let h = |k: &[u8]| key_hash(k);
     for i in 0..n - 1 {
         let k = absent(i, 0);
@@ -620,14 +612,18 @@ impl Uncached {
 }
 
 /// The block part of an uncached read: everything but `values` value
-/// allocations of `vlen` bytes. Checks that exactly one block buffer was
-/// allocated, i.e. that the read did miss the cache.
-fn block_part(case: &str, a: &Allocs, vlen: usize, values: usize) -> usize {
-    eprintln!("{case}: {} allocations, sizes {:?}", a.total, a.sizes);
+/// allocations of `vlen` bytes. Checks that the read made exactly one table
+/// read (`reads`), i.e. that it did miss the cache. Slice 040 re-baseline:
+/// the premise counts `Fs` reads, not allocations of block size, which
+/// depend on how a format reads its pages.
+fn block_part(case: &str, a: &Allocs, reads: u64, vlen: usize, values: usize) -> usize {
+    eprintln!(
+        "{case}: {} allocations, sizes {:?}, {reads} reads",
+        a.total, a.sizes
+    );
     assert_eq!(
-        a.buffers(),
-        1,
-        "{case}: expected one block read (the test's premise); sizes {:?}",
+        reads, 1,
+        "{case}: expected one block or page read (the test's premise); sizes {:?}",
         a.sizes
     );
     assert_eq!(
@@ -639,8 +635,22 @@ fn block_part(case: &str, a: &Allocs, vlen: usize, values: usize) -> usize {
     a.total - values
 }
 
-fn assert_uncached(case: &str, a: &Allocs, vlen: usize, values: usize) {
-    let block = block_part(case, a, vlen, values);
+/// [`measure`], and the table reads `f` made.
+fn measure_io<R>(io: &g3c_util::IoFs, f: impl FnOnce() -> R) -> (Allocs, u64, R) {
+    let r0 = io.reads();
+    let (a, r) = measure(f);
+    (a, io.reads() - r0, r)
+}
+
+/// [`steady`], and the table reads the measured call made.
+fn steady_io<R>(io: &g3c_util::IoFs, mut f: impl FnMut() -> R) -> (Allocs, u64, R) {
+    drop(f());
+    drop(f());
+    measure_io(io, f)
+}
+
+fn assert_uncached(case: &str, a: &Allocs, reads: u64, vlen: usize, values: usize) {
+    let block = block_part(case, a, reads, vlen, values);
     assert!(
         block <= BLOCK_ALLOCS,
         "{case}: {values} value allocation(s) plus {block} more (block buffer and cache \
@@ -655,9 +665,9 @@ fn uncached_l1_hit_allocates_value_buffer_and_entry() {
     for i in [8, 400, 1000, 1600] {
         u.evict();
         let k = key(i);
-        let (a, got) = measure(|| u.s.db.get(&k).unwrap());
+        let (a, reads, got) = measure_io(&u.s.io, || u.s.db.get(&k).unwrap());
         assert_eq!(got, Some(value(i, 0, VLEN_BIG)), "key {i}");
-        assert_uncached(&format!("uncached L1 hit, key {i}"), &a, VLEN_BIG, 1);
+        assert_uncached(&format!("uncached L1 hit, key {i}"), &a, reads, VLEN_BIG, 1);
     }
 }
 
@@ -667,9 +677,9 @@ fn uncached_l0_hit_allocates_value_buffer_and_entry() {
     for i in [UN / 2 + 5, UN / 2 + 101] {
         u.evict();
         let k = key(i);
-        let (a, got) = measure(|| u.s.db.get(&k).unwrap());
+        let (a, reads, got) = measure_io(&u.s.io, || u.s.db.get(&k).unwrap());
         assert_eq!(got, Some(value(i, 1, VLEN_BIG)), "key {i}");
-        assert_uncached(&format!("uncached L0 hit, key {i}"), &a, VLEN_BIG, 1);
+        assert_uncached(&format!("uncached L0 hit, key {i}"), &a, reads, VLEN_BIG, 1);
     }
 }
 
@@ -679,9 +689,15 @@ fn uncached_tombstone_allocates_buffer_and_entry_only() {
     for i in [UN / 2 + 3, UN / 2 + 99] {
         u.evict();
         let k = key(i);
-        let (a, got) = measure(|| u.s.db.get(&k).unwrap());
+        let (a, reads, got) = measure_io(&u.s.io, || u.s.db.get(&k).unwrap());
         assert_eq!(got, None, "key {i}");
-        assert_uncached(&format!("uncached L0 tombstone, key {i}"), &a, VLEN_BIG, 0);
+        assert_uncached(
+            &format!("uncached L0 tombstone, key {i}"),
+            &a,
+            reads,
+            VLEN_BIG,
+            0,
+        );
     }
 }
 
@@ -698,9 +714,9 @@ fn no_cache_hit_allocates_value_and_buffer() {
     s.db.flush().unwrap();
     s.db.compact().unwrap();
     let k = key(700);
-    let (a, got) = steady(|| s.db.get(&k).unwrap());
+    let (a, reads, got) = steady_io(&s.io, || s.db.get(&k).unwrap());
     assert_eq!(got, Some(value(700, 0, VLEN_BIG)));
-    assert_uncached("cache off, L1 hit", &a, VLEN_BIG, 1);
+    assert_uncached("cache off, L1 hit", &a, reads, VLEN_BIG, 1);
     let k = key(UN);
     let (a, got) = steady(|| s.db.get(&k).unwrap());
     assert_eq!(got, None);
@@ -795,8 +811,9 @@ fn multi_get_scratch_is_constant() {
 }
 
 /// Guardrail G3 stays: keys of one block are read with one block read.
-/// With the cache off every block read allocates a buffer, so buffers
-/// count block reads.
+/// With the cache off every block (v2: key page) is read from the file, so
+/// `Fs` reads count block reads (slice 040 re-baseline: v2 key pages, from
+/// index level 0, and `Fs` reads rather than buffers).
 #[test]
 fn multi_get_reads_each_block_once() {
     let s = Store::open({
@@ -808,9 +825,9 @@ fn multi_get_reads_each_block_once() {
     s.db.flush().unwrap();
     s.db.compact().unwrap();
     let t = &s.tables()[0];
-    // Every key of block 5: those after block 4's last key, up to block 5's.
-    let lo = t.index_entry(4).unwrap().0.to_vec();
-    let hi = t.index_entry(5).unwrap().0.to_vec();
+    // Every key of key page 5: those after page 4's last key, up to page 5's.
+    let lo = t.group_last(4).unwrap().0.to_vec();
+    let hi = t.group_last(5).unwrap().0.to_vec();
     let keys: Vec<Vec<u8>> = (0..UN / 4)
         .map(key)
         .filter(|k| *k > lo && *k <= hi)
@@ -819,15 +836,14 @@ fn multi_get_reads_each_block_once() {
     // Twice each, out of order.
     let mut refs: Vec<&[u8]> = keys.iter().chain(&keys).map(Vec::as_slice).collect();
     refs.reverse();
-    let (a, got) = steady(|| s.db.multi_get(&refs).unwrap());
+    let (a, reads, got) = steady_io(&s.io, || s.db.multi_get(&refs).unwrap());
     assert!(got.iter().all(Option::is_some));
     eprintln!("multi_get of one block, cache off: sizes {:?}", a.sizes);
     assert_eq!(
-        a.buffers(),
+        reads,
         1,
-        "{} keys of one block read it {} times; sizes {:?}",
+        "{} keys of one block read it {reads} times; sizes {:?}",
         refs.len(),
-        a.buffers(),
         a.sizes
     );
 }

@@ -3,19 +3,24 @@
 //! snapshots over keys that stress the fence (shape 3, `FF` runs, zero
 //! tails, a long shared prefix, hot keys with many versions) is checked
 //! against a `BTreeMap` model per snapshot: `get`, `multi_get`, `scan`,
-//! `get_at` and `scan_at`. Tables use tiny blocks, so every index has many
-//! entries and a hot key's versions span blocks.
+//! `get_at` and `scan_at`.
 //!
-//! The same run also opens every table file the engine wrote and checks
-//! that the positions resolved through the fence equal `partition_point`
-//! over the table's index (the slice 017 `Table` hooks), so the engine's
-//! own tables (flush and compaction outputs) are covered.
+//! The same run also opens every table the engine wrote and checks that
+//! the positions resolved through the fence equal `partition_point` over
+//! the table's index, so the engine's own tables (flush and compaction
+//! outputs) are covered. Slice 040 re-baseline: the tables are v2, opened
+//! as `Table2` under their manifest identity; the index is level 0 (one
+//! entry per key page) and the fence is `Table2::fence_get` and
+//! `fence_seek`. `block_bytes` no longer applies, so the two `block_bytes`
+//! runs write the same tables.
 //!
 //! Run with `GLUON_SIMD=scalar` too (gate): `Db` uses the process-wide
 //! kernels.
 //!
 //! Seeds: `GLUON_FENCE_SEEDS` (default 4 here), `GLUON_FENCE_SEED=n`
 //! replays one. Every failure prints its seed.
+
+mod g3c_util;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -25,7 +30,6 @@ use std::sync::Arc;
 
 use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::key::{MAX_SEQ, Seq, cmp_internal};
-use gluon_storage::testing::Table;
 use gluon_storage::{Db, Options, Snapshot};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -183,29 +187,37 @@ fn check_snapshot(db: &Db, snap: &Snapshot, m: &Model, probes: &[Vec<u8>], ctx: 
     assert!(all == want, "{ctx}: scan_at differs from the model");
 }
 
-/// Opens every table file in the store and checks the fence positions
-/// against `partition_point` over its index, for every probe key at
-/// several snapshots, including each index entry's own seq. Returns the
-/// number of tables, and of those whose index holds one user key at
-/// several seqs.
+/// Opens every live table of the store (slice 040: table v2, under the
+/// identity its manifest entry records) and checks the fence positions
+/// against `partition_point` over its index level 0 (each key page's last
+/// `(key, seq)`), for every probe key at several snapshots, including each
+/// entry's own seq. Returns the number of tables, and of those whose index
+/// holds one user key at several seqs.
 fn check_tables(sim: &SimFs, probes: &[Vec<u8>], ctx: &str) -> (usize, usize) {
     let fs: Arc<dyn Fs> = Arc::new(sim.clone());
     let mut n_tables = 0;
     let mut n_spanning = 0;
-    for name in sim.list(Path::new(DIR)).unwrap() {
-        let Some(hex) = name.strip_suffix(".gtb") else {
-            continue;
-        };
-        let number = u64::from_str_radix(hex, 16).unwrap();
-        let t = Table::open(&fs, &Path::new(DIR).join(&name), number)
-            .unwrap_or_else(|e| panic!("{ctx}: open table {name}: {e}"));
+    for live in g3c_util::assert_store_v2(&fs, ctx) {
+        let t = &live.table;
+        let name = format!("{:016x}.gtb", live.meta.number);
         n_tables += 1;
-        let idx: Vec<(Vec<u8>, Seq)> = (0..t.block_count())
+        let pages = t.footer().key_pages;
+        let idx: Vec<(Vec<u8>, Seq)> = (0..pages)
             .map(|i| {
-                let (k, s) = t.index_entry(i).unwrap();
+                let (k, s) = t.group_last(i).unwrap();
                 (k.to_vec(), s)
             })
             .collect();
+        // The fence's answer as a position: the key page's ordinal, or
+        // `key_pages` past the last.
+        let resolve_get = |k: &[u8], snap: Seq| {
+            t.fence_get(k, snap)
+                .map_or(pages as usize, |g| g.ordinal as usize)
+        };
+        let resolve_seek = |k: &[u8]| {
+            t.fence_seek(k)
+                .map_or(pages as usize, |g| g.ordinal as usize)
+        };
         if idx.windows(2).any(|w| w[0].0 == w[1].0) {
             n_spanning += 1;
         }
@@ -223,20 +235,20 @@ fn check_tables(sim: &SimFs, probes: &[Vec<u8>], ctx: &str) -> (usize, usize) {
             for &snap in &snaps {
                 let want = idx
                     .partition_point(|(ik, is)| cmp_internal(ik, *is, k, snap) == Ordering::Less);
-                let got = t.resolve_get_position(k, snap);
+                let got = resolve_get(k, snap);
                 assert_eq!(
                     got,
                     want,
-                    "{ctx}: table {name} ({} blocks): resolve_get_position({}, {snap})",
+                    "{ctx}: table {name} ({} key pages): fence_get({}, {snap})",
                     idx.len(),
                     show(k)
                 );
             }
             let want = idx.partition_point(|(ik, _)| ik.as_slice() < k.as_slice());
             assert_eq!(
-                t.resolve_seek_position(k),
+                resolve_seek(k),
                 want,
-                "{ctx}: table {name}: resolve_seek_position({})",
+                "{ctx}: table {name}: fence_seek({})",
                 show(k)
             );
         }
@@ -338,11 +350,11 @@ fn run(seed: u64, block_bytes: usize) {
             assert!(n > 0, "{ctx}: the workload wrote no table");
         }
     }
-    if block_bytes == 0 {
-        assert!(
-            spanning > 0,
-            "{ctx0}: no table indexed one user key at several seqs; the workload \
-             does not reach the boundary case"
-        );
+    // Slice 040: `block_bytes` no longer applies (key pages are 4 KiB), so
+    // a hot key's versions span key pages only if they pass a page; the
+    // boundary case is covered at the table level by slice 038's T-F1
+    // (`tests/g3a_versions.rs`). Reported, not required.
+    if spanning == 0 {
+        eprintln!("{ctx0}: no table indexed one user key at several seqs");
     }
 }

@@ -369,23 +369,22 @@ fn tables_never_collide_in_the_shared_cache() {
             ROUNDS as usize,
             "{ctx0}: premise: one table per round"
         );
-        let layout: Vec<Vec<(u64, u64)>> = paths
+        // Slice 040 re-baseline (format-neutral): the tables hold entries
+        // of the same sizes in the same order, so equal file lengths mean
+        // the same layout (v1 blocks or v2 pages), and several 4 KiB pages
+        // mean several cache keys per table.
+        let layout: Vec<u64> = paths
             .iter()
-            .map(|p| {
-                blocks(&*cfs.inner, p)
-                    .iter()
-                    .map(|b| (b.offset, b.len))
-                    .collect()
-            })
+            .map(|p| cfs.inner.open(p).unwrap().len())
             .collect();
         assert!(
-            layout[0].len() > 10,
-            "{ctx0}: premise: {} blocks",
-            layout[0].len()
+            layout[0] >= 4 * 4096,
+            "{ctx0}: premise: a table of {} bytes",
+            layout[0]
         );
         assert!(
             layout.iter().all(|l| l == &layout[0]),
-            "{ctx0}: premise: tables differ in block layout"
+            "{ctx0}: premise: tables differ in length: {layout:?}"
         );
 
         for level in ["L0", "L1"] {

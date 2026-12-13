@@ -910,20 +910,28 @@ pub fn wal_records(seg: &[u8]) -> Vec<(usize, usize)> {
 // ---------------------------------------------------------------------------
 // Tables
 
-/// Table footer length and the offset of its file number (`src/table.rs`
-/// module docs: `0x30 u64 file number`, `0x38 u64 checksum`).
-pub const TABLE_FOOTER_LEN: usize = 64;
+/// A table v2's page size.
+pub const TABLE_PAGE: usize = 4096;
 
-/// A table's bytes without the footer's file number and checksum: two
-/// tables built from the same entries under different numbers are equal
-/// here (F6).
+/// A table's bytes without what binds them to one object, so two tables
+/// built from the same entries under different numbers (and nonces) are
+/// equal here (F6). Slice 040 re-baseline, table v2 (design 03 §1.2, §1.5):
+/// in every 4 KiB page the trailer's `object_id` (`0xFE8..0xFF0`) and
+/// checksum (`0xFF8..0x1000`, seeded by the object), and in the footer
+/// (the last page) `object_id` and `nonce` (`0x10..0x20`), are zeroed. (v1
+/// masked the footer's file number and checksum, its last 16 bytes.) A
+/// file that is not whole pages is kept as it is.
 pub fn table_content(b: &[u8]) -> Vec<u8> {
-    if b.len() < TABLE_FOOTER_LEN {
-        return b.to_vec();
+    let mut v = b.to_vec();
+    if v.is_empty() || !v.len().is_multiple_of(TABLE_PAGE) {
+        return v;
     }
-    let f = b.len() - TABLE_FOOTER_LEN;
-    let mut v = b[..f + 0x30].to_vec();
-    v.extend_from_slice(&[0u8; 16]);
+    for p in v.chunks_mut(TABLE_PAGE) {
+        p[0xFE8..0xFF0].fill(0);
+        p[0xFF8..0x1000].fill(0);
+    }
+    let f = v.len() - TABLE_PAGE;
+    v[f + 0x10..f + 0x20].fill(0);
     v
 }
 

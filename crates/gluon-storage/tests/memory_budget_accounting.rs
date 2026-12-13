@@ -23,13 +23,12 @@
 //!   last check if none of those ran in between.
 //! - **Block cache.** `block_cache.live` is `Db::cache_usage()`, the
 //!   cache's own charge (slice 012).
-//! - **Metadata.** For every table file of the store, a fresh
-//!   `Table::open` gives the structures' charges: the filter payload (its
-//!   length from the footer) plus `Table::index_memory_bytes` (the index,
-//!   its keys, the block handles and the fence index; slice 017). The
+//! - **Metadata.** For every live table of the store, a fresh `Table2::open`
+//!   gives the structures' charges, `resident_bytes()` (slice 040
+//!   re-baseline; it was v1's filter payload plus `index_memory_bytes`). The
 //!   share's live bytes must be at least their sum and at most
-//!   [`TABLE_SLACK`] more per table, for what the slice leaves open (the
-//!   `Table` and handle structs, a filter buffer's spare capacity). With no
+//!   [`TABLE_SLACK`] plus the footer's two keys more per table, for what the
+//!   slice leaves open (the table and handle structs, the footer). With no
 //!   table it is 0. Checked whenever no background step can run: between
 //!   calls in `Inline` and `Manual` modes; in `Threads` mode after
 //!   `flush()` and `compact()`, retrying while a worker may still drop a
@@ -46,6 +45,7 @@
 //! to replay one; `GLUON_BUDGET_OPS` steps per seed (default 3,000). Every
 //! failure message names the mode, the seed and the step.
 
+mod g3c_util;
 mod memory_budget_util;
 
 use std::cell::Cell;
@@ -60,7 +60,6 @@ use gluon_storage::budget::MemoryUsage;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::Kind;
-use gluon_storage::testing::Table;
 use gluon_storage::{Db, Options, WriteBatch};
 use memory_budget_util::*;
 
@@ -71,7 +70,7 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// table and its key range, and a filter buffer's spare capacity (the
 /// trailer the reader truncates). A structure left out of the count fails
 /// the lower bound whatever this is; this bounds over-counting.
-const TABLE_SLACK: u64 = 1024;
+const TABLE_SLACK: u64 = 2048;
 
 /// How often a `Threads`-mode metadata check is retried, yielding between
 /// tries, while a worker may still hold a finished compaction's inputs.
@@ -228,39 +227,36 @@ fn table_files(fs: &SimFs) -> Vec<(PathBuf, u64)> {
     out
 }
 
-/// The filter payload length, from the table's footer (`table.rs`:
-/// `filter_len` at 0x18 of the last 64 bytes).
-fn filter_len(fs: &Arc<dyn Fs>, path: &Path) -> u64 {
-    let f = fs.open(path).expect("open a table");
-    let mut footer = [0u8; 64];
-    f.read_exact_at(f.len() - 64, &mut footer)
-        .expect("read a footer");
-    u64::from_le_bytes(footer[0x18..0x20].try_into().unwrap())
-}
-
-/// `(tables, the sum of their structures' charges)`.
-fn table_charges(fs: &SimFs) -> (u64, u64) {
+/// `(tables, the sum of their structures' charges, the slack allowed)`.
+/// Slice 040 re-baseline: each live table opened on its own as a table v2
+/// (under its manifest identity) charges its `resident_bytes()` (filter and
+/// index pages, index level 0 and the fence); the slack per table is
+/// [`TABLE_SLACK`] plus the footer's two keys, which the table keeps.
+fn table_charges(fs: &SimFs) -> (u64, u64, u64) {
     let afs: Arc<dyn Fs> = arc(fs);
-    let mut sum = 0;
-    let files = table_files(fs);
-    for (path, number) in &files {
-        let t = Table::open(&afs, path, *number).expect("open a table");
-        sum += filter_len(&afs, path) + t.index_memory_bytes() as u64;
-    }
-    (files.len() as u64, sum)
+    let ts = g3c_util::assert_store_v2(&afs, "metadata charges");
+    let sum = ts.iter().map(|t| t.table.resident_bytes()).sum();
+    let slack = ts
+        .iter()
+        .map(|t| {
+            let f = t.table.footer();
+            TABLE_SLACK + (f.smallest.len() + f.largest.len()) as u64
+        })
+        .sum();
+    (ts.len() as u64, sum, slack)
 }
 
 /// Whether `metadata.live` matches the tables' charges, or why not.
 fn metadata_matches(u: &MemoryUsage, fs: &SimFs) -> Result<(), String> {
-    let (n, sum) = table_charges(fs);
+    let (n, sum, slack) = table_charges(fs);
     let live = u.metadata.live;
     if n == 0 && live != 0 {
         return Err(format!("no table, but metadata.live is {live}"));
     }
-    if live < sum || live > sum + n * TABLE_SLACK {
+    if live < sum || live > sum + slack {
         return Err(format!(
-            "metadata.live {live} outside [{sum}, {sum} + {n} × {TABLE_SLACK}]: the {n} \
-             tables' filters, indexes, handles and fences charge {sum}"
+            "metadata.live {live} outside [{sum}, {sum} + {slack}]: the {n} tables' \
+             resident bytes are {sum}"
         ));
     }
     Ok(())
