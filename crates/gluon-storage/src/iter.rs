@@ -686,6 +686,11 @@ pub fn scan_sources(
                             min_seq: m.min_seq,
                             max_seq: m.max_seq,
                             entries: m.entries,
+                            // Slice 039: a scan over bare tables has no
+                            // manifest record, so no nonce or origin.
+                            nonce: 0,
+                            store_uuid: [0; 16],
+                            origin_shard: 0,
                         };
                         TableHandle::fixed(meta, table)
                     })
@@ -838,6 +843,9 @@ mod tests {
                     min_seq: m.min_seq,
                     max_seq: m.max_seq,
                     entries: m.entries,
+                    nonce: 0,
+                    store_uuid: [0; 16],
+                    origin_shard: 0,
                 };
                 let table = Table::open(&fs, &path, number).unwrap();
                 TableHandle::fixed(meta, table)

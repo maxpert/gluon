@@ -59,8 +59,9 @@
 //!   engine acknowledged (appended, then synced) with an independent decoder
 //!   ([`Ver`]). An edit is appended only to the manifest `CURRENT` names.
 //!   A rolled manifest, when first synced, holds a valid header with its
-//!   own number and a snapshot in the pinned order (`LogNumber`,
-//!   `NextFile`, `LastSeq`, then `AddTable` by `(level, number)`), and at
+//!   own number and a snapshot in the pinned order (slice 039: `Identity`
+//!   first, then `LogNumber`, `NextFile`, `LastSeq`, then `AddTable2` by
+//!   `(level, number)`), and at
 //!   most a carried proof after it ([`check_rolled_records`]). The snapshot
 //!   equals the acknowledged version: same tables (level and metadata),
 //!   `log_number` and `last_seq`, and a `next_file` at least the
@@ -83,7 +84,7 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{
     CrashKind, FileLock, Fs, ReadableFile, SimFs, SimOp, SimRng, WritableFile,
 };
-use gluon_storage::manifest::VersionState;
+use gluon_storage::manifest::{Identity, VersionState};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 pub const DIR: &str = "/db";
@@ -129,6 +130,11 @@ pub struct Meta {
     pub min_seq: u64,
     pub max_seq: u64,
     pub entries: u64,
+    /// Slice 039 (tag 7): the table's nonce, uuid and shard (zero for a
+    /// tag 4 table).
+    pub nonce: u64,
+    pub store_uuid: [u8; 16],
+    pub origin_shard: u32,
 }
 
 /// One entry of an edit's tagged list.
@@ -137,8 +143,14 @@ pub enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(u64),
+    /// Tag 7 `AddTable2` (slice 039); `size` is `pages * 4096`.
     Add(u8, Meta),
     Remove(u8, u64),
+    /// Tag 6 `Identity` (slice 039).
+    Ident(Identity),
+    /// Tag 4, M0's `AddTable`: replayed as an add, but no snapshot or carry
+    /// may hold it (slice 039).
+    Add4(u8, Meta),
 }
 
 struct Rd<'a> {
@@ -162,6 +174,12 @@ impl Rd<'_> {
     }
     fn u64(&mut self) -> Result<u64, String> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn uuid(&mut self) -> Result<[u8; 16], String> {
+        Ok(self.take(16)?.try_into().unwrap())
     }
     fn varint(&mut self) -> Result<u64, String> {
         let mut v = 0u64;
@@ -198,7 +216,7 @@ pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
                 let min_seq = r.u64()?;
                 let max_seq = r.u64()?;
                 let entries = r.u64()?;
-                Tag::Add(
+                Tag::Add4(
                     level,
                     Meta {
                         number,
@@ -208,12 +226,56 @@ pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
                         min_seq,
                         max_seq,
                         entries,
+                        nonce: 0,
+                        store_uuid: [0; 16],
+                        origin_shard: 0,
                     },
                 )
             }
             5 => {
                 let level = r.u8()?;
                 Tag::Remove(level, r.u64()?)
+            }
+            6 => {
+                let store_uuid = r.uuid()?;
+                let origin_shard = r.u32()?;
+                if r.u32()? != 0 {
+                    return Err("Identity reserved field".into());
+                }
+                let writer_epoch = r.u64()?;
+                Tag::Ident(Identity {
+                    store_uuid,
+                    origin_shard,
+                    writer_epoch,
+                })
+            }
+            7 => {
+                let level = r.u8()?;
+                let number = r.u64()?;
+                let pages = r.u32()?;
+                let nonce = r.u64()?;
+                let store_uuid = r.uuid()?;
+                let origin_shard = r.u32()?;
+                let smallest = r.bytes()?;
+                let largest = r.bytes()?;
+                let min_seq = r.u64()?;
+                let max_seq = r.u64()?;
+                let entries = r.u64()?;
+                Tag::Add(
+                    level,
+                    Meta {
+                        number,
+                        size: u64::from(pages) * 4096,
+                        smallest,
+                        largest,
+                        min_seq,
+                        max_seq,
+                        entries,
+                        nonce,
+                        store_uuid,
+                        origin_shard,
+                    },
+                )
             }
             other => return Err(format!("unknown tag {other}")),
         };
@@ -370,11 +432,13 @@ pub fn is_manifest(p: &Path) -> bool {
         .is_some_and(|n| n.starts_with("MANIFEST-"))
 }
 
-/// The pinned order of a snapshot (decision 3): `LogNumber`, `NextFile`,
-/// `LastSeq`, then `AddTable` by strictly rising `(level, number)`.
+/// The pinned order of a snapshot (decision 3, and slice 039): `Identity`,
+/// `LogNumber`, `NextFile`, `LastSeq`, then `AddTable2` by strictly rising
+/// `(level, number)`.
 pub fn check_snapshot_order(tags: &[Tag]) -> Result<(), String> {
     match tags {
         [
+            Tag::Ident(_),
             Tag::LogNumber(_),
             Tag::NextFile(_),
             Tag::LastSeq(_),
@@ -396,8 +460,8 @@ pub fn check_snapshot_order(tags: &[Tag]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(format!(
-            "snapshot does not start LogNumber, NextFile, LastSeq: {:?}",
-            tags.iter().take(3).collect::<Vec<_>>()
+            "snapshot does not start Identity, LogNumber, NextFile, LastSeq: {:?}",
+            tags.iter().take(4).collect::<Vec<_>>()
         )),
     }
 }
@@ -453,6 +517,8 @@ pub struct Ver {
     pub last_seq: u64,
     /// Every table an acknowledged record removed (proven dead).
     pub removed: BTreeSet<u64>,
+    /// Slice 039: the store's identity (zero until an `Identity` tag).
+    pub identity: Identity,
 }
 
 impl Ver {
@@ -468,7 +534,8 @@ impl Ver {
                     }
                     self.last_seq = *v;
                 }
-                Tag::Add(l, m) => {
+                Tag::Ident(id) => self.identity = *id,
+                Tag::Add(l, m) | Tag::Add4(l, m) => {
                     if self.tables.contains_key(&m.number) {
                         return Err(format!("AddTable of existing table {}", m.number));
                     }
@@ -513,6 +580,9 @@ impl Ver {
                             min_seq: m.min_seq,
                             max_seq: m.max_seq,
                             entries: m.entries,
+                            nonce: m.nonce,
+                            store_uuid: m.store_uuid,
+                            origin_shard: m.origin_shard,
                         },
                     ),
                 );
@@ -524,6 +594,7 @@ impl Ver {
             next_file: s.next_file,
             last_seq: s.last_seq,
             removed: BTreeSet::new(),
+            identity: s.identity,
         }
     }
 
@@ -560,6 +631,12 @@ impl Ver {
         }
         if self.last_seq != want.last_seq {
             d.push(format!("last_seq {} != {}", self.last_seq, want.last_seq));
+        }
+        if self.identity != want.identity {
+            d.push(format!(
+                "identity {:?} != {:?}",
+                self.identity, want.identity
+            ));
         }
         if self.next_file < want.next_file {
             d.push(format!(

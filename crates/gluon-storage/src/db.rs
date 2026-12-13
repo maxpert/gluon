@@ -1529,6 +1529,10 @@ fn manifest_meta(m: table::TableMeta) -> TableMeta {
         min_seq: m.min_seq,
         max_seq: m.max_seq,
         entries: m.entries,
+        // Slice 039 stub: no nonce or origin is drawn yet.
+        nonce: 0,
+        store_uuid: [0; 16],
+        origin_shard: 0,
     }
 }
 
@@ -2777,6 +2781,8 @@ impl Db {
             log_number: floor,
             next_file,
             last_seq,
+            // Slice 039 stub: the store's identity is not written yet.
+            identity: manifest::Identity::default(),
         };
         let manifest = ManifestWriter::create_carrying(wfs, &dir, m, &snapshot, &carry)?;
 
@@ -4930,6 +4936,7 @@ mod tests {
             log_number: 0,
             next_file: 2,
             last_seq: MAX_SEQ - 2,
+            identity: manifest::Identity::default(),
         };
         drop(
             ManifestWriter::create(&(Arc::new(fs.clone()) as Arc<dyn Fs>), dir, 1, &state).unwrap(),

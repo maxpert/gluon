@@ -21,6 +21,11 @@
 //!
 //! The file-format helpers below are written from P4 and frame v1 (review
 //! round 1, decision 7), independent of `manifest.rs`.
+//!
+//! Slice 039 re-baseline (design 03 §11.1): every snapshot starts with tag
+//! 6 `Identity`, tables are tag 7 `AddTable2` (whole 4 KiB pages, a nonce,
+//! the writer's uuid and shard), and the pinned snapshot bytes and
+//! fingerprint follow.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -33,7 +38,9 @@ use std::time::{Duration, Instant};
 use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::key::Seq;
-use gluon_storage::manifest::{ManifestWriter, TableMeta, VersionEdit, VersionState, recover};
+use gluon_storage::manifest::{
+    Identity, ManifestWriter, TableMeta, VersionEdit, VersionState, recover,
+};
 
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 const HDR: usize = 64;
@@ -74,21 +81,40 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
+    /// Tag 7 `AddTable2` (slice 039).
     Add(u8, TableMeta),
     Remove(u8, u64),
+    /// Tag 6 `Identity` (slice 039).
+    Ident(Identity),
 }
 
-use Tag::{Add, LastSeq, LogNumber, NextFile, Remove};
+use Tag::{Add, Ident, LastSeq, LogNumber, NextFile, Remove};
 
+/// The identity of the fixed manifests (slice 039).
+const IDENT: Identity = Identity {
+    store_uuid: *b"manifest-decide!",
+    origin_shard: 0,
+    writer_epoch: 0,
+};
+
+fn nonce_of(number: u64) -> u64 {
+    number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x6465_6369_6465_2d31
+}
+
+/// A table of `1000 + number` pages (slice 039: sizes are whole 4 KiB
+/// pages), with a nonce from its number.
 fn meta(number: u64, smallest: &[u8], largest: &[u8]) -> TableMeta {
     TableMeta {
         number,
-        size: 1000 + number,
+        size: (1000 + number) * 4096,
         smallest: smallest.to_vec(),
         largest: largest.to_vec(),
         min_seq: 1,
         max_seq: 2,
         entries: 3,
+        nonce: nonce_of(number),
+        store_uuid: IDENT.store_uuid,
+        origin_shard: IDENT.origin_shard,
     }
 }
 
@@ -109,10 +135,14 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 put_u64(&mut p, *v);
             }
             Add(level, m) => {
-                p.push(4);
+                assert_eq!(m.size % 4096, 0, "fixture: size in whole pages");
+                p.push(7);
                 p.push(*level);
                 put_u64(&mut p, m.number);
-                put_u64(&mut p, m.size);
+                p.extend_from_slice(&u32::try_from(m.size / 4096).unwrap().to_le_bytes());
+                put_u64(&mut p, m.nonce);
+                p.extend_from_slice(&m.store_uuid);
+                p.extend_from_slice(&m.origin_shard.to_le_bytes());
                 put_bytes(&mut p, &m.smallest);
                 put_bytes(&mut p, &m.largest);
                 put_u64(&mut p, m.min_seq);
@@ -123,6 +153,13 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 p.push(5);
                 p.push(*level);
                 put_u64(&mut p, *n);
+            }
+            Ident(id) => {
+                p.push(6);
+                p.extend_from_slice(&id.store_uuid);
+                p.extend_from_slice(&id.origin_shard.to_le_bytes());
+                p.extend_from_slice(&[0; 4]);
+                put_u64(&mut p, id.writer_epoch);
             }
         }
     }
@@ -276,6 +313,7 @@ fn edit_of(tags: &[Tag]) -> VersionEdit {
             LastSeq(v) => e.last_seq(*v),
             Add(l, m) => e.add_table(*l, m.clone()),
             Remove(l, n) => e.remove_table(*l, *n),
+            Ident(_) => panic!("fixture: the writer writes the Identity itself"),
         };
     }
     e
@@ -296,6 +334,7 @@ fn summary(v: &VersionState) -> (Vec<(usize, u64)>, u64, u64, Seq) {
 /// A small valid snapshot: tables 5 (L0) and 6 (L1), next_file 0x20.
 fn base_snapshot() -> Vec<Tag> {
     vec![
+        Ident(IDENT),
         LogNumber(3),
         NextFile(0x20),
         LastSeq(100),
@@ -369,12 +408,15 @@ fn unsorted_snapshot() -> VersionState {
         log_number: 7,
         next_file: 0x30,
         last_seq: 500,
+        identity: IDENT,
     }
 }
 
-/// The pinned tag order for `unsorted_snapshot`.
+/// The pinned tag order for `unsorted_snapshot` (slice 039: `Identity`
+/// first).
 fn pinned_tags() -> Vec<Tag> {
     vec![
+        Ident(IDENT),
         LogNumber(7),
         NextFile(0x30),
         LastSeq(500),
@@ -390,7 +432,7 @@ const PINNED_NONCE: u64 = 0x0011_2233_4455_6677;
 
 /// XXH3-64 (seed 0) of the whole manifest `create` writes for
 /// `unsorted_snapshot` as number 0x31 under `PINNED_NONCE`.
-const PINNED_SNAPSHOT_FILE_XXH3: u64 = 0xba94_f2db_6b07_1430;
+const PINNED_SNAPSHOT_FILE_XXH3: u64 = 0xb83a_4a78_09c5_7c2a;
 
 #[test]
 fn snapshot_encoding_is_pinned() {
@@ -404,8 +446,16 @@ fn snapshot_encoding_is_pinned() {
     let file = fs.read_all(&path(&manifest_name(0x31))).unwrap();
 
     // Exactly one record, holding exactly the pinned tags, under the nonce.
-    assert_eq!(get_u64(&file, 0x18), PINNED_NONCE, "header nonce");
+    // The spec encoding is pinned first (slice 039 re-baseline: it holds
+    // before the writer does).
     let (want, _) = manifest_nonce(0x31, PINNED_NONCE, &[pinned_tags()]);
+    assert_eq!(
+        xxh3(&want, 0),
+        PINNED_SNAPSHOT_FILE_XXH3,
+        "pinned spec fingerprint changed: {:#018x}",
+        xxh3(&want, 0)
+    );
+    assert_eq!(get_u64(&file, 0x18), PINNED_NONCE, "header nonce");
     assert_eq!(file, want, "snapshot manifest bytes");
     // The frame, spelled out: index 0, then the two checksums.
     assert_eq!(
@@ -422,8 +472,12 @@ fn snapshot_encoding_is_pinned() {
     );
 
     // The payload, spelled out, so the pin does not rest on the encoder.
+    // Slice 039: `Identity` first (tag 6), tables as `AddTable2` (tag 7).
     let p = &file[HDR + FRAME..];
-    let mut expect = vec![1, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0x30, 0, 0, 0, 0, 0, 0, 0, 3];
+    let mut expect = vec![6];
+    expect.extend_from_slice(&IDENT.store_uuid);
+    expect.extend_from_slice(&[0; 16]);
+    expect.extend_from_slice(&[1, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0x30, 0, 0, 0, 0, 0, 0, 0, 3]);
     expect.extend_from_slice(&500u64.to_le_bytes());
     for (level, n, s, l) in [
         (0u8, 0x10u64, b"a", b"z"),
@@ -431,9 +485,12 @@ fn snapshot_encoding_is_pinned() {
         (2, 0x11, b"m", b"p"),
         (2, 0x15, b"a", b"c"),
     ] {
-        expect.extend_from_slice(&[4, level]);
+        expect.extend_from_slice(&[7, level]);
         expect.extend_from_slice(&n.to_le_bytes());
-        expect.extend_from_slice(&(1000 + n).to_le_bytes());
+        expect.extend_from_slice(&(1000 + n as u32).to_le_bytes());
+        expect.extend_from_slice(&nonce_of(n).to_le_bytes());
+        expect.extend_from_slice(&IDENT.store_uuid);
+        expect.extend_from_slice(&0u32.to_le_bytes());
         expect.extend_from_slice(&[1, s[0], 1, l[0]]);
         expect.extend_from_slice(&1u64.to_le_bytes());
         expect.extend_from_slice(&2u64.to_le_bytes());
@@ -677,6 +734,7 @@ fn writer_refuses_invalid_edits() {
             log_number: 3,
             next_file: 0x20,
             last_seq: 100,
+            identity: IDENT,
         };
         let mut w = ManifestWriter::create(&dynfs(&fs), dir(), 9, &snap).unwrap();
         w.append(&edit_of(&[LogNumber(4)])).unwrap();
@@ -1146,6 +1204,7 @@ fn writer_and_replay_agree_across_separate_appends() {
         log_number: 3,
         next_file: 0x20,
         last_seq: 100,
+        identity: IDENT,
     };
     let mut w = ManifestWriter::create(&dynfs(&fs), dir(), 9, &snap).unwrap();
     let file = path(&manifest_name(9));
