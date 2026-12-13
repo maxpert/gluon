@@ -11,6 +11,10 @@
 //! (default 128, never fewer than 64), and `GLUON_CRASH_SEED=n` replays one
 //! image seed. A failure names its seed.
 //!
+//! Slice 039 re-baseline (design 03 §11.1): every snapshot starts with tag
+//! 6 `Identity`, and tables are tag 7 `AddTable2` (whole 4 KiB pages, a
+//! nonce, the writer's uuid and shard); the model carries the identity.
+//!
 //! Timing: two tests bound wall-clock time (decision 7's linear scan and
 //! decision 8's linear replay). They run the work on a helper thread and
 //! fail as soon as the bound passes, so a quadratic implementation fails
@@ -29,7 +33,9 @@ use std::time::{Duration, Instant};
 use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, StdFs, WritableFile};
 use gluon_storage::key::{MAX_SEQ, Seq};
-use gluon_storage::manifest::{ManifestWriter, TableMeta, VersionEdit, VersionState, recover};
+use gluon_storage::manifest::{
+    Identity, ManifestWriter, TableMeta, VersionEdit, VersionState, recover,
+};
 
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 /// Manifest header length.
@@ -95,21 +101,36 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
+    /// Tag 7 `AddTable2` (slice 039).
     Add(u8, TableMeta),
     Remove(u8, u64),
+    /// Tag 6 `Identity` (slice 039).
+    Ident(Identity),
 }
 
-use Tag::{Add, LastSeq, LogNumber, NextFile, Remove};
+use Tag::{Add, Ident, LastSeq, LogNumber, NextFile, Remove};
 
+/// The identity of the fixed manifests (slice 039).
+const IDENT: Identity = Identity {
+    store_uuid: *b"manifest-review1",
+    origin_shard: 0,
+    writer_epoch: 0,
+};
+
+/// A table of `1 + number` pages (slice 039: whole 4 KiB pages), with a
+/// nonce from its number.
 fn meta(number: u64, smallest: &[u8], largest: &[u8], min_seq: Seq, max_seq: Seq) -> TableMeta {
     TableMeta {
         number,
-        size: 4096 + number,
+        size: (1 + number) * 4096,
         smallest: smallest.to_vec(),
         largest: largest.to_vec(),
         min_seq,
         max_seq,
         entries: 7,
+        nonce: number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x7265_7669_6577_2d31,
+        store_uuid: IDENT.store_uuid,
+        origin_shard: IDENT.origin_shard,
     }
 }
 
@@ -138,10 +159,14 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 put_u64(&mut p, *v);
             }
             Add(level, m) => {
-                p.push(4);
+                assert_eq!(m.size % 4096, 0, "fixture: size in whole pages");
+                p.push(7);
                 p.push(*level);
                 put_u64(&mut p, m.number);
-                put_u64(&mut p, m.size);
+                p.extend_from_slice(&u32::try_from(m.size / 4096).unwrap().to_le_bytes());
+                put_u64(&mut p, m.nonce);
+                p.extend_from_slice(&m.store_uuid);
+                p.extend_from_slice(&m.origin_shard.to_le_bytes());
                 put_bytes(&mut p, &m.smallest);
                 put_bytes(&mut p, &m.largest);
                 put_u64(&mut p, m.min_seq);
@@ -152,6 +177,13 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 p.push(5);
                 p.push(*level);
                 put_u64(&mut p, *n);
+            }
+            Ident(id) => {
+                p.push(6);
+                p.extend_from_slice(&id.store_uuid);
+                p.extend_from_slice(&id.origin_shard.to_le_bytes());
+                p.extend_from_slice(&[0; 4]);
+                put_u64(&mut p, id.writer_epoch);
             }
         }
     }
@@ -290,12 +322,15 @@ struct Model {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
+    /// Slice 039: the store's identity.
+    identity: Identity,
 }
 
 impl Model {
     fn apply(&mut self, tags: &[Tag]) {
         for t in tags {
             match t {
+                Ident(id) => self.identity = *id,
                 LogNumber(v) => self.log_number = *v,
                 NextFile(v) => self.next_file = *v,
                 LastSeq(v) => self.last_seq = *v,
@@ -328,6 +363,7 @@ impl Model {
             log_number: v.log_number,
             next_file: v.next_file,
             last_seq: v.last_seq,
+            identity: v.identity,
             ..Model::default()
         };
         for (l, ts) in v.levels.iter().enumerate() {
@@ -365,16 +401,19 @@ impl Model {
             log_number: self.log_number,
             next_file: self.next_file,
             last_seq: self.last_seq,
+            identity: self.identity,
         }
     }
 
     fn summary(&self) -> String {
         format!(
-            "log_number {} next_file {} last_seq {} tables {:?}",
+            "identity {:02x?} log_number {} next_file {} last_seq {} tables {:?} nonces {:x?}",
+            self.identity.store_uuid,
             self.log_number,
             self.next_file,
             self.last_seq,
-            self.tables.keys().collect::<Vec<_>>()
+            self.tables.keys().collect::<Vec<_>>(),
+            self.tables.values().map(|t| t.nonce).collect::<Vec<_>>()
         )
     }
 }
@@ -388,6 +427,7 @@ fn edit_of(tags: &[Tag]) -> VersionEdit {
             LastSeq(v) => e.last_seq(*v),
             Add(l, m) => e.add_table(*l, m.clone()),
             Remove(l, n) => e.remove_table(*l, *n),
+            Ident(_) => panic!("fixture: the writer writes the Identity itself"),
         };
     }
     e
@@ -396,6 +436,7 @@ fn edit_of(tags: &[Tag]) -> VersionEdit {
 /// A small snapshot: tables 5 (L0) and 6 (L1), `next_file` 0x20.
 fn base_snapshot() -> Vec<Tag> {
     vec![
+        Ident(IDENT),
         LogNumber(3),
         NextFile(0x20),
         LastSeq(100),
@@ -680,7 +721,13 @@ fn small_edits_file(
     let fs = new_fs();
     let mut t = table(5);
     t.smallest = vec![0x61; pad];
-    let snap = Model::after(&[vec![LogNumber(1), NextFile(0x20), LastSeq(10), Add(0, t)]]);
+    let snap = Model::after(&[vec![
+        Ident(IDENT),
+        LogNumber(1),
+        NextFile(0x20),
+        LastSeq(10),
+        Add(0, t),
+    ]]);
     let mut w = ManifestWriter::create(&dynfs(&fs), dir(), 7, &snap.state()).unwrap();
     let mut k = 2;
     while manifest_len(&fs, 7) <= boundary {
@@ -980,7 +1027,12 @@ fn hostile_tail_scan_is_linear() {
 #[test]
 fn replay_of_100k_one_table_edits_is_linear() {
     const N: u64 = 100_000;
-    let mut payloads = vec![payload(&[LogNumber(1), NextFile(N + 0x100), LastSeq(5)])];
+    let mut payloads = vec![payload(&[
+        Ident(IDENT),
+        LogNumber(1),
+        NextFile(N + 0x100),
+        LastSeq(5),
+    ])];
     for i in 0..N {
         let level = (i % 7) as u8;
         payloads.push(payload(&[Add(level, table(0x10 + i))]));
@@ -1344,9 +1396,11 @@ fn empty_high_levels_are_skipped_in_the_snapshot() {
             log_number: 2,
             next_file: 0x13,
             last_seq: 50,
+            identity: IDENT,
         }
     };
     let tags = vec![
+        Ident(IDENT),
         LogNumber(2),
         NextFile(0x13),
         LastSeq(50),

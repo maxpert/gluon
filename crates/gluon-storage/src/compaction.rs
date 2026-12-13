@@ -271,11 +271,17 @@ pub(crate) struct Job<'a> {
 /// Merges the inputs of `pick` and writes the outputs, each synced (the
 /// directory is not). Output numbers come from the store's shared counter
 /// `next_file`; this runs under no engine lock (slice 018). Returns the
-/// outputs' metadata in key order; empty if every entry was dropped.
+/// outputs' metadata in key order, each with its nonce (slice 039: one
+/// `Fs::nonce` draw per output, taken when the output is created); empty
+/// if every entry was dropped.
 ///
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
-pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Vec<TableMeta>> {
+pub(crate) fn run(
+    job: &Job<'_>,
+    pick: &Pick,
+    next_file: &AtomicU64,
+) -> Result<Vec<(TableMeta, u64)>> {
     // The inputs probe the block cache but do not fill it (slice 012): a
     // compaction reads each block once, and its inputs are about to be
     // deleted. A probe only takes a shard's read lock and allocates
@@ -304,8 +310,8 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     let mut it = MergingIter::new(sources, None)?;
 
     let mut outputs = Vec::new();
-    // The output being written and its estimated size.
-    let mut out: Option<(TableBuilder, u64)> = None;
+    // The output being written, its estimated size and its nonce.
+    let mut out: Option<(TableBuilder, u64, u64)> = None;
     let mut cur_key: Option<Vec<u8>> = None;
     let mut rule = DropRule::new(job.oldest, job.bottom);
     let key_limit = budget::output_key_limit(job.table_bytes);
@@ -314,10 +320,10 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
             // A user-key boundary: the only place an output may be cut.
             if out
                 .as_ref()
-                .is_some_and(|(b, size)| *size >= job.table_bytes || b.keys() >= key_limit)
-                && let Some((b, _)) = out.take()
+                .is_some_and(|(b, size, _)| *size >= job.table_bytes || b.keys() >= key_limit)
+                && let Some((b, _, nonce)) = out.take()
             {
-                outputs.push(b.finish()?);
+                outputs.push((b.finish()?, nonce));
             }
             cur_key = Some(e.key.clone());
             rule.next_key();
@@ -325,13 +331,14 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
         if !rule.keep(e.seq, e.kind) {
             continue;
         }
-        let (b, size) = match out.as_mut() {
+        let (b, size, _) = match out.as_mut() {
             Some(o) => o,
             None => {
                 let n = alloc_shared(next_file)?;
+                let nonce = job.fs.nonce();
                 let b = TableBuilder::new(job.fs, &table_path(job.dir, n), n, job.table_opts)?
                     .charged_in(job.tables);
-                out.insert((b, 0))
+                out.insert((b, 0, nonce))
             }
         };
         b.add(&e.key, e.seq, e.kind, &e.value)?;
@@ -340,8 +347,8 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
             .saturating_add(e.value.len() as u64)
             .saturating_add(ENTRY_OVERHEAD);
     }
-    if let Some((b, _)) = out {
-        outputs.push(b.finish()?);
+    if let Some((b, _, nonce)) = out {
+        outputs.push((b.finish()?, nonce));
     }
     Ok(outputs)
 }
