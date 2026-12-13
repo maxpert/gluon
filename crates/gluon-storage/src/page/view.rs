@@ -13,13 +13,18 @@
 //! 3. **K4** (`validate_groups`): kinds codes, short heads, `kend` order and
 //!    bounds, seq deltas and their `SAME_KEY` descents, seq bounds, unused
 //!    lanes and hints, for every entry at once;
-//! 4. one pass over the entries for the rules that need the key: its length,
-//!    its tag (the key stitched by K13 into a stack buffer that already
-//!    holds the prefix), its order against the previous key (heads first,
-//!    then valid counts, then the suffixes by `mismatch`, all in place),
-//!    `vend`, `rend` and the class of each value, large bounds;
-//! 5. the page-wide rules: heaps fully claimed, `cp_len` maximal, flags,
-//!    `run_pages`.
+//! 4. **K16** (`order_heads`, slice 042): the key order on the head column,
+//!    16 entries at a time, `SAME_KEY` on every strict rise, and the mask of
+//!    entries whose head ties the previous one;
+//! 5. **K17** (`value_rules`, slice 042): `vend`, `rend` and the class of
+//!    every value as column compares, and the flags the entries imply;
+//!    then the large bounds of the entries K17 marks, the flags, `run_pages`,
+//!    `SAME_KEY` on entry 0 and `cp_len` maximal;
+//! 6. one pass over the entries for the rules that need the key: its length,
+//!    its tag (the key stitched into a stack buffer that already holds the
+//!    prefix, by 16-byte moves) and, only where K16 found a head tie, its
+//!    order against the previous key (valid counts, then the suffixes by
+//!    `mismatch`, in place).
 //!
 //! The order of the rules differs from G1's; the set does not, so the
 //! verdicts are equal. Every rejection is `Error::Corruption`; nothing is
@@ -34,7 +39,7 @@
 use std::cmp::Ordering;
 
 use gluon_simd::Kernels;
-use gluon_simd::page::{COPY_SLACK, GroupCheck};
+use gluon_simd::page::{COPY_SLACK, GroupCheck, ValueCheck, ValueRole};
 
 use crate::coding::SEED_FILE;
 use crate::error::{Error, Result};
@@ -271,12 +276,15 @@ fn check_collect(
 
 /// Steps of [`check_until`] (slice 042's step benchmark): `STOP_K1` returns
 /// after the trailer and K1, `STOP_HEADER` after the header and section
-/// rules, `STOP_GROUPS` after K4, `STOP_NONE` runs every rule. An early
-/// stop returns a placeholder layout; only the benchmark asks for one.
+/// rules, `STOP_GROUPS` after K4, `STOP_COLUMNS` after K16, K17 and the
+/// page-wide rules (before the pass over the keys), `STOP_NONE` runs every
+/// rule. An early stop returns a placeholder layout; only the benchmark
+/// asks for one.
 const STOP_NONE: u8 = 0;
 const STOP_K1: u8 = 1;
 const STOP_HEADER: u8 = 2;
 const STOP_GROUPS: u8 = 3;
+const STOP_COLUMNS: u8 = 4;
 
 fn check_until<const STOP: u8>(
     page: &PageBuf,
@@ -439,13 +447,94 @@ fn check_until<const STOP: u8>(
         return Ok(Layout::placeholder(page_no));
     }
 
-    // The entries: what needs the key, the value columns, the classes.
-    // The key of the entry at hand: the prefix (written once), its head
-    // bytes and suffix stitched after it, with K13's slack.
+    // K16: the key order on the head column, 16 entries at a time; the
+    // entries whose head ties the previous one are ordered below.
+    let order = k.order_heads(b, n);
+    if !order.ok {
+        return Err(at("out of internal order, or SAME_KEY wrong"));
+    }
+    // K17: `vend`, `rend` and the value class of every entry, and the flags
+    // the entries imply. `C` and `O` are at most 2,048 (`Cutoffs::new`).
+    let value_role = match role {
+        Role::Key(ctx) => ValueRole::Key {
+            inline_max: ctx.cutoffs.inline_max().min(INLINE_LIMIT) as u16,
+            old_inline_max: ctx.cutoffs.old_inline_max().min(INLINE_LIMIT) as u16,
+        },
+        Role::Index { level: 0, .. } => ValueRole::Index0,
+        Role::Index { .. } => ValueRole::IndexUpper,
+    };
+    // Every offset and length here was bounded by the page above.
+    let values = k.value_rules(
+        b,
+        &ValueCheck {
+            n: n as u16,
+            vend_off: s.vend_off as u16,
+            vheap_off: s.vheap_off as u16,
+            vheap_len: vheap_len as u16,
+            rend_off: s.rend_off as u16,
+            role: value_role,
+        },
+    );
+    if !values.ok {
+        return Err(at("a vend, rend or value class rule is broken"));
+    }
+    if let Role::Key(ctx) = role {
+        for (w, &bits) in values.large.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let i = 64 * w + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let start = match i.checked_sub(1) {
+                    None => 0,
+                    Some(j) => usize::from(rd16(b, s.vend_off + 2 * j)),
+                };
+                let Some(r) = vheap.get(start..start + LARGE_REF_LEN) else {
+                    return Err(at(&format!("entry {i}: a large slot past the value heap")));
+                };
+                check_large_bounds(&large_ref(r), u64::from(ctx.large_pages))
+                    .map_err(|e| at(&format!("entry {i}: {e}")))?;
+            }
+        }
+    }
+    if flags & DERIVED_FLAGS != values.flags & DERIVED_FLAGS {
+        return Err(at("a flag disagrees with the entries"));
+    }
+    if u64::from(values.run_len).div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
+        return Err(at("run_pages is not ceil(rend[n-1] / 4096)"));
+    }
+    // SAME_KEY on entry 0 is CONT_PREV (the seq descent of a SAME_KEY
+    // entry is K4's).
+    if (b[GROUPS_OFF + G_KINDS] & SAME_KEY != 0) != (flags & FLAG_CONT_PREV != 0) {
+        return Err(at("entry 0: SAME_KEY disagrees with CONT_PREV"));
+    }
+    // `cp_len` is the common prefix of the first and the last key: both
+    // start with the prefix, so their rests must differ at their first byte
+    // or one of them must be empty.
+    let rest0 = |i: usize| {
+        let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
+        let li = i % 16;
+        let valid = 4usize.saturating_sub(usize::from((b[go + G_KINDS + li] >> 3) & 0x07));
+        (valid > 0).then(|| head_key_bytes(stored_at(b, go + 4 * li))[0])
+    };
+    if let (Some(f), Some(l)) = (rest0(0), rest0(n - 1))
+        && f == l
+    {
+        return Err(at(
+            "cp_len is not the common prefix of the first and last key",
+        ));
+    }
+    if STOP == STOP_COLUMNS {
+        return Ok(Layout::placeholder(page_no));
+    }
+
+    // The keys: each one's length, its tag, and the order of the tied
+    // entries. The key at hand is stitched into a stack buffer that holds
+    // the prefix (written once): its head bytes, then its suffix by
+    // 16-byte moves whose slack the buffer and the page both have room for.
     let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
     key_buf[..cp].copy_from_slice(prefix);
-    // Collected keys: sized once for the page (each key is at most
-    // `cp + 4` bytes plus its suffix), stitched by K13, trimmed after.
+    // Collected keys: sized once for the page (each key is at most `cp +
+    // 4` bytes plus its suffix), with slack, trimmed after.
     let collect_base = collect.as_ref().map_or(0, |c| c.bytes.len());
     let mut collect_at = collect_base;
     if let Some(c) = collect.as_mut() {
@@ -454,210 +543,62 @@ fn check_until<const STOP: u8>(
         c.ends.reserve(n);
     }
     let mut kprev = cp;
-    let mut vprev = 0usize;
-    let mut rprev = 0u64;
-    // The previous entry's head, valid count and suffix, for the order.
-    let mut prev: Option<(i32, usize, &[u8])> = None;
-    // The first key byte past the prefix of the first and the last entry.
-    let mut first_byte: Option<Option<u8>> = None;
-    let mut last_byte: Option<u8> = None;
-    let (mut unique, mut plain, mut all_run) = (true, true, true);
-    let (mut any_tomb, mut any_large, mut any_run) = (false, false, false);
+    // The previous entry's valid head bytes and the start of its suffix.
+    let (mut pvalid, mut pstart) = (0usize, cp);
     for i in 0..n {
         let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
         let li = i % 16;
-        let ectx = |msg: &str| at(&format!("entry {i}: {msg}"));
         let kb = b[go + G_KINDS + li];
-        let kind = match kb & KINDS_CODE {
-            0 => ValueKind::Inline,
-            1 => ValueKind::Tombstone,
-            3 => ValueKind::Large,
-            4 => ValueKind::Run,
-            _ => return Err(ectx("kind code")),
-        };
-        let Some(valid) = 4usize.checked_sub(usize::from((kb >> 3) & 0x07)) else {
-            return Err(ectx("head-count field above 4"));
-        };
-        let same_key = kb & SAME_KEY != 0;
-        let stored = [
-            b[go + 4 * li],
-            b[go + 4 * li + 1],
-            b[go + 4 * li + 2],
-            b[go + 4 * li + 3],
-        ];
-        let hb = head_key_bytes(stored);
+        // K4 bounded the head-count field by 4.
+        let valid = 4usize.saturating_sub(usize::from((kb >> 3) & 0x07));
         let kend = usize::from(rd16(b, go + G_KEND + 2 * li));
         let Some(suffix) = kheap.get(kprev..kend) else {
-            return Err(ectx("kend decreases or passes the key heap"));
+            return Err(at(&format!(
+                "entry {i}: kend decreases or passes the key heap"
+            )));
         };
         let key_len = cp + valid + suffix.len();
         if key_len > MAX_KEY_LEN {
-            return Err(ectx("key above 1,024 bytes"));
+            return Err(at(&format!("entry {i}: key above 1,024 bytes")));
         }
-        key_buf[cp..cp + 4].copy_from_slice(&hb);
-        k.copy_slack(&mut key_buf, cp + valid, suffix);
+        key_buf[cp..cp + 4].copy_from_slice(&head_key_bytes(stored_at(b, go + 4 * li)));
+        move16(
+            &mut key_buf,
+            cp + valid,
+            b,
+            s.kheap_off + kprev,
+            suffix.len(),
+        );
         if b[go + G_TAGS + li] != tag(key_hash(&key_buf[..key_len])) {
-            return Err(ectx("tag does not match the key"));
+            return Err(at(&format!("entry {i}: tag does not match the key")));
+        }
+        if (order.ties[i / 64] >> (i % 64)) & 1 == 1 {
+            // Heads equal: the valid counts decide, then the suffixes.
+            let ord = valid
+                .cmp(&pvalid)
+                .then_with(|| cmp_bytes(k, suffix, kheap.get(pstart..kprev).unwrap_or(&[])));
+            let ok = match ord {
+                Ordering::Greater => kb & SAME_KEY == 0,
+                Ordering::Equal => kb & SAME_KEY != 0,
+                Ordering::Less => false,
+            };
+            if !ok {
+                return Err(at(&format!(
+                    "entry {i}: out of internal order, or SAME_KEY wrong"
+                )));
+            }
         }
         if let Some(c) = collect.as_mut() {
-            k.copy_slack(c.bytes, collect_at, &key_buf[..key_len]);
+            move16(c.bytes, collect_at, &key_buf, 0, key_len);
             collect_at += key_len;
             c.ends.push(collect_at);
         }
-        let rest0 = (valid > 0).then_some(hb[0]);
-        if first_byte.is_none() {
-            first_byte = Some(rest0);
-        }
-        last_byte = rest0;
-
-        // Order and SAME_KEY (the seq descent of a SAME_KEY entry is K4's).
-        let h = i32::from_le_bytes(stored);
-        match prev {
-            None => {
-                if same_key != (flags & FLAG_CONT_PREV != 0) {
-                    return Err(ectx("SAME_KEY on entry 0 disagrees with CONT_PREV"));
-                }
-            }
-            Some((ph, pv, ps)) => {
-                let ok = match h
-                    .cmp(&ph)
-                    .then(valid.cmp(&pv))
-                    .then_with(|| cmp_bytes(k, suffix, ps))
-                {
-                    Ordering::Greater => !same_key,
-                    Ordering::Equal => same_key,
-                    Ordering::Less => false,
-                };
-                if !ok {
-                    return Err(ectx("out of internal order, or SAME_KEY wrong"));
-                }
-            }
-        }
-        prev = Some((h, valid, suffix));
+        pvalid = valid;
+        pstart = kprev;
         kprev = kend;
-
-        // Value-heap slot and run bytes.
-        let vend = usize::from(rd16(b, s.vend_off + 2 * i));
-        if vend < vprev || vend > vheap_len {
-            return Err(ectx("vend decreases or passes the value heap"));
-        }
-        let vlen = vend - vprev;
-        let run_step = if has_run {
-            let r = u64::from(rd32(b, s.rend_off + 4 * i));
-            let step = r.checked_sub(rprev).ok_or_else(|| ectx("rend decreases"))?;
-            let ok = match kind {
-                ValueKind::Run => (1..=RUN_VALUE_MAX as u64).contains(&step),
-                _ => step == 0,
-            };
-            if !ok {
-                return Err(ectx("rend step does not fit the kind"));
-            }
-            if r > MAX_RUN_BYTES as u64 {
-                return Err(ectx("rend passes 262,144"));
-            }
-            rprev = r;
-            step
-        } else {
-            0
-        };
-
-        // Kinds agree with lengths under (C, O); an index page has its own
-        // kind rule instead (slice 038, `page::index`).
-        let ctx = match role {
-            Role::Key(ctx) => ctx,
-            Role::Index { level, .. } => {
-                if kind != ValueKind::Inline {
-                    return Err(ectx("an index entry whose kind is not 0"));
-                }
-                if level == 0 {
-                    let Some(&[run, front]) = vheap.get(vprev..vend) else {
-                        return Err(ectx("a level 0 index value that is not 2 bytes"));
-                    };
-                    if usize::from(run) > MAX_RUN_PAGES || !(1..=64).contains(&front) {
-                        return Err(ectx("a level 0 run above 64 or front outside 1..=64"));
-                    }
-                } else if vlen != 0 {
-                    return Err(ectx("a non-empty index value above level 0"));
-                }
-                vprev = vend;
-                unique &= i == 0 || !same_key;
-                plain &= valid == 4;
-                all_run = false;
-                continue;
-            }
-        };
-        let cutoffs = ctx.cutoffs;
-        let limit = if same_key {
-            cutoffs.old_inline_max()
-        } else {
-            cutoffs.inline_max()
-        };
-        match kind {
-            ValueKind::Inline => {
-                if vlen > INLINE_LIMIT || (vlen > 0 && vlen > limit) {
-                    return Err(ectx("inline value longer than the cutoff"));
-                }
-            }
-            ValueKind::Tombstone => {
-                if vlen != 0 {
-                    return Err(ectx("a tombstone with a value-heap slot"));
-                }
-                any_tomb = true;
-            }
-            ValueKind::Run => {
-                if vlen != 0 {
-                    return Err(ectx("a RunValue with a value-heap slot"));
-                }
-                if run_step as usize <= limit {
-                    return Err(ectx("a RunValue short enough to be inline"));
-                }
-                any_run = true;
-            }
-            ValueKind::Large => {
-                if vlen != LARGE_REF_LEN {
-                    return Err(ectx("a large slot that is not 16 bytes"));
-                }
-                let lr = large_ref(&vheap[vprev..vend]);
-                check_large_bounds(&lr, u64::from(ctx.large_pages)).map_err(ectx)?;
-                any_large = true;
-            }
-        }
-        vprev = vend;
-        unique &= i == 0 || !same_key;
-        plain &= kind == ValueKind::Inline && valid == 4;
-        all_run &= kind == ValueKind::Run;
     }
-
-    // The page-wide rules.
     if kprev != kheap_len {
         return Err(at("key suffixes do not fill the key heap"));
-    }
-    if vprev != vheap_len {
-        return Err(at("value slots do not fill the value heap"));
-    }
-    // `cp_len` is the common prefix of the first and the last key: both
-    // start with the prefix, so their rests must differ at their first byte
-    // or one of them must be empty.
-    if let (Some(Some(f)), Some(l)) = (first_byte, last_byte)
-        && f == l
-    {
-        return Err(at(
-            "cp_len is not the common prefix of the first and last key",
-        ));
-    }
-    for (bit, want) in [
-        (FLAG_UNIQUE_KEYS, unique),
-        (FLAG_ALL_PLAIN, plain),
-        (FLAG_HAS_TOMBSTONE, any_tomb),
-        (FLAG_HAS_LARGE, any_large),
-        (FLAG_HAS_RUN, any_run),
-    ] {
-        if (flags & bit != 0) != want {
-            return Err(at("a flag disagrees with the entries"));
-        }
-    }
-    if rprev.div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
-        return Err(at("run_pages is not ceil(rend[n-1] / 4096)"));
     }
     // On an error above, the collected bytes past the last good page are
     // left as they are: the caller drops the whole collection.
@@ -678,12 +619,66 @@ fn check_until<const STOP: u8>(
         kheap_off: s.kheap_off,
         kheap_len,
         vheap_off: s.vheap_off,
-        // At most 64, and the run at most 262,144 bytes: both fit a u32.
+        // At most 64, and the run at most 262,144 bytes (K17): both fit.
         run_pages: run_pages as u32,
-        run_len: rprev as u32,
+        run_len: values.run_len,
         seq_base,
-        all_run: Some(all_run),
+        all_run: Some(values.all_run),
     })
+}
+
+/// The header flags K17 derives from the entries.
+const DERIVED_FLAGS: u16 =
+    FLAG_UNIQUE_KEYS | FLAG_ALL_PLAIN | FLAG_HAS_TOMBSTONE | FLAG_HAS_LARGE | FLAG_HAS_RUN;
+
+// K17 reports the flags at the header's bit positions.
+const _: () = {
+    assert!(gluon_simd::page::FLAG_UNIQUE_KEYS == FLAG_UNIQUE_KEYS);
+    assert!(gluon_simd::page::FLAG_ALL_PLAIN == FLAG_ALL_PLAIN);
+    assert!(gluon_simd::page::FLAG_HAS_TOMBSTONE == FLAG_HAS_TOMBSTONE);
+    assert!(gluon_simd::page::FLAG_HAS_LARGE == FLAG_HAS_LARGE);
+    assert!(gluon_simd::page::FLAG_HAS_RUN == FLAG_HAS_RUN);
+    assert!(gluon_simd::page::LARGE_REF_LEN as usize == LARGE_REF_LEN);
+    assert!(gluon_simd::page::RUN_VALUE_MAX as usize == RUN_VALUE_MAX);
+    assert!(gluon_simd::page::MAX_RUN_BYTES as usize == MAX_RUN_BYTES);
+    assert!(gluon_simd::page::INLINE_LIMIT as usize == INLINE_LIMIT);
+    assert!(gluon_simd::page::INDEX_RUN_MAX as usize == MAX_RUN_PAGES);
+};
+
+/// The 4 stored head bytes at `at`.
+#[inline(always)]
+fn stored_at(b: &PageBuf, at: usize) -> [u8; 4] {
+    match b.get(at..).and_then(|s| s.first_chunk::<4>()) {
+        Some(h) => *h,
+        None => [0; 4],
+    }
+}
+
+/// Copies `src[from..from + len]` to `dst[at..at + len]` by 16-byte moves:
+/// it may also write up to 15 bytes past `at + len` (and read past `from +
+/// len`) where both have room; the callers' buffers and the page do, and
+/// otherwise it copies exactly. Never panics.
+#[inline(always)]
+fn move16(dst: &mut [u8], at: usize, src: &[u8], from: usize, len: usize) {
+    let mut d = 0;
+    while d < len {
+        let s = src.get(from + d..).and_then(|s| s.first_chunk::<16>());
+        let o = dst
+            .get_mut(at + d..)
+            .and_then(|o| o.first_chunk_mut::<16>());
+        match (s, o) {
+            (Some(s), Some(o)) => *o = *s,
+            _ => {
+                if let (Some(o), Some(s)) =
+                    (dst.get_mut(at + d..at + len), src.get(from + d..from + len))
+                {
+                    o.copy_from_slice(s);
+                }
+                return;
+            }
+        }
+        d += 16;
+    }
 }
 
 /// A large reference from its 16 bytes (a slot of exactly 16 bytes).
@@ -1440,7 +1435,8 @@ pub mod testing {
     use gluon_simd::Kernels;
 
     use super::{
-        KeyCollect, Layout, Role, STOP_GROUPS, STOP_HEADER, STOP_K1, STOP_NONE, check_until,
+        KeyCollect, Layout, Role, STOP_COLUMNS, STOP_GROUPS, STOP_HEADER, STOP_K1, STOP_NONE,
+        check_until,
     };
     use crate::error::Result;
     use crate::key::Seq;
@@ -1500,6 +1496,9 @@ pub mod testing {
         Header,
         /// After K4 (`validate_groups`).
         Groups,
+        /// After K16, K17 and the page-wide rules, before the pass over the
+        /// keys (slice 042's verifier; added after the first benchmark).
+        Columns,
         /// Every rule.
         All,
     }
@@ -1580,6 +1579,7 @@ pub mod testing {
             Step::K1 => check_until::<STOP_K1>(page, page_no, r, kernels, c),
             Step::Header => check_until::<STOP_HEADER>(page, page_no, r, kernels, c),
             Step::Groups => check_until::<STOP_GROUPS>(page, page_no, r, kernels, c),
+            Step::Columns => check_until::<STOP_COLUMNS>(page, page_no, r, kernels, c),
             Step::All => check_until::<STOP_NONE>(page, page_no, r, kernels, c),
         }
         .map(|_| ())

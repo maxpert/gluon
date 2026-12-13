@@ -15,8 +15,15 @@
 //! - `K1`: the trailer, with the checksum by K1 at 4,088 bytes;
 //! - `header`: the header, section offsets, zero gaps, `prefix16`;
 //! - `K4`: `validate_groups`;
-//! - `entries`: the per-entry loop and the page-wide rules;
+//! - `columns`: K16 (`order_heads`), K17 (`value_rules`) and the page-wide
+//!   rules;
+//! - `keys`: the pass over the keys (length, tag, tied order);
 //! - `collect`: index level 0 only, the key collection (`KeyCollect`).
+//!
+//! (At the first slice 042 commit, `1721acc`, the verifier of `434e670`
+//! has no `Columns` stop: its table has one `entries` column, the
+//! per-entry loop and the page-wide rules, in place of `columns` and
+//! `keys`.)
 //!
 //! Also, per level: K1 alone (`xxh3_4088`) and a 4,088-byte `memcpy`, the
 //! bandwidth bound to judge K1 by (P2 measured 47.4 GB/s for `memcpy`).
@@ -80,24 +87,31 @@ fn rounds() -> usize {
     env_count("GLUON_G42_STEPS_ROUNDS", 7).max(2) as usize
 }
 
+/// The stops, in order; the last one runs every rule.
+const STEPS: [Step; 5] = [
+    Step::K1,
+    Step::Header,
+    Step::Groups,
+    Step::Columns,
+    Step::All,
+];
+
 fn steps_of(s: &Set<'_>, k: &'static Kernels) {
     let reps = (200_000 / s.pages.len()).max(1);
     let l0 = s.index_level == Some(0);
     let (mut bytes, mut ends) = (Vec::new(), Vec::new());
-    let mut cols: [Vec<f64>; 5] = Default::default();
+    // One column per stop, then the full run with collection.
+    let mut cols: [Vec<f64>; 6] = Default::default();
     for round in 0..rounds() {
-        let mut t = [0f64; 5];
-        for (i, step) in [Step::K1, Step::Header, Step::Groups, Step::All]
-            .into_iter()
-            .enumerate()
-        {
+        let mut t = [0f64; 6];
+        for (i, step) in STEPS.into_iter().enumerate() {
             t[i] = time_step(s, k, step, false, reps, &mut bytes, &mut ends);
         }
         if l0 {
-            t[4] = time_step(s, k, Step::All, true, reps, &mut bytes, &mut ends);
+            t[5] = time_step(s, k, Step::All, true, reps, &mut bytes, &mut ends);
         }
         if round > 0 {
-            for i in 0..5 {
+            for i in 0..6 {
                 cols[i].push(t[i]);
             }
         }
@@ -107,13 +121,13 @@ fn steps_of(s: &Set<'_>, k: &'static Kernels) {
         .map(|c| if c.is_empty() { 0.0 } else { median(c) })
         .collect();
     let collect = if l0 {
-        format!("{:.0}", m[4] - m[3])
+        format!("{:.0}", m[5] - m[4])
     } else {
         "-".into()
     };
-    let total = if l0 { m[4] } else { m[3] };
+    let total = if l0 { m[5] } else { m[4] };
     println!(
-        "| {} | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {collect} | {total:.0} |",
+        "| {} | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {collect} | {total:.0} |",
         s.name,
         k.level(),
         s.pages.len(),
@@ -121,6 +135,7 @@ fn steps_of(s: &Set<'_>, k: &'static Kernels) {
         m[1] - m[0],
         m[2] - m[1],
         m[3] - m[2],
+        m[4] - m[3],
     );
 }
 
@@ -233,7 +248,7 @@ fn corpus_shapes_and_every_step_accepts() {
     let (mut bytes, mut ends) = (Vec::new(), Vec::new());
     for k in levels() {
         for s in &all {
-            for step in [Step::K1, Step::Header, Step::Groups, Step::All] {
+            for step in STEPS {
                 time_step(s, k, step, false, 1, &mut bytes, &mut ends);
             }
             if s.index_level == Some(0) {
@@ -259,8 +274,8 @@ fn verification_steps_ns_per_page() {
         );
     }
     let sets = sets(&a, &r, &p);
-    println!("| pages | level | count | K1 | header | K4 | entries | collect | total |");
-    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+    println!("| pages | level | count | K1 | header | K4 | columns | keys | collect | total |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
     for k in levels() {
         for s in &sets {
             steps_of(s, k);
