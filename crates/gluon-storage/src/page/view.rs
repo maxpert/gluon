@@ -300,7 +300,20 @@ fn check_until<const STOP: u8>(
     page_no: u32,
     role: Role<'_>,
     k: &'static Kernels,
+    collect: Option<&mut KeyCollect<'_>>,
+) -> Result<Layout> {
+    check_summed::<STOP>(page, page_no, role, k, collect, None)
+}
+
+/// [`check_until`] with `sum`, when given, standing for the K1 checksum of
+/// the page's first 4,088 bytes (slice 047, V: the caller computed it).
+fn check_summed<const STOP: u8>(
+    page: &PageBuf,
+    page_no: u32,
+    role: Role<'_>,
+    k: &'static Kernels,
     mut collect: Option<&mut KeyCollect<'_>>,
+    sum: Option<u64>,
 ) -> Result<Layout> {
     count_check();
     let b = page;
@@ -320,7 +333,11 @@ fn check_until<const STOP: u8>(
     let Some(sealed) = b.first_chunk::<T_CHECKSUM>() else {
         return Err(at("short page"));
     };
-    if k.xxh3_4088(sealed, seed) != rd64(b, T_CHECKSUM) {
+    let computed = match sum {
+        Some(c) => c,
+        None => k.xxh3_4088(sealed, seed),
+    };
+    if computed != rd64(b, T_CHECKSUM) {
         return Err(at("checksum mismatch"));
     }
     if rd64(b, T_OBJECT_ID) != object_id {
@@ -582,7 +599,15 @@ fn check_until<const STOP: u8>(
             s.kheap_off + kprev,
             suffix.len(),
         );
-        if b[go + G_TAGS + li] != tag(key_hash(&key_buf[..key_len])) && !tag_unchecked(i) {
+        // Slice 047's canary `StitchDropsLastByte16` (S itself was dropped):
+        // the stitched 16-byte key loses its last byte.
+        let key_len = if key_len == 16 && planted(Canary::StitchDropsLastByte16) {
+            15
+        } else {
+            key_len
+        };
+        let stored_tag = b[go + G_TAGS + li];
+        if stored_tag != tag(key_hash(&key_buf[..key_len])) && !tag_unchecked(i) {
             return Err(at(&format!("entry {i}: tag does not match the key")));
         }
         if (order.ties[i / 64] >> (i % 64)) & 1 == 1 {
@@ -801,6 +826,21 @@ impl<'a> KeyPageView<'a> {
         kernels: &'static Kernels,
     ) -> Result<Self> {
         let l = check(page, page_no, Role::Key(ctx), kernels)?;
+        Ok(KeyPageView { page, kernels, l })
+    }
+
+    /// Slice 047 (V): [`KeyPageView::parse_with_kernels`] with `sum`, the K1
+    /// checksum of the page's first 4,088 bytes, already computed by the
+    /// caller.
+    #[inline]
+    pub(crate) fn parse_summed(
+        page: &'a PageBuf,
+        page_no: u32,
+        ctx: &TableContext,
+        kernels: &'static Kernels,
+        sum: Option<u64>,
+    ) -> Result<Self> {
+        let l = check_summed::<STOP_NONE>(page, page_no, Role::Key(ctx), kernels, None, sum)?;
         Ok(KeyPageView { page, kernels, l })
     }
 

@@ -683,7 +683,14 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         {
             let mut g = shard.write();
             let g = &mut *g;
-            if let Some(i) = g.map.get(&key).map(|e| e.slot as usize) {
+            // Slice 047's canary `CacheInsertSkipsExisting` skips this
+            // existing-key check (C itself was dropped; the check is main's).
+            let held = if crate::page::planted(crate::page::Canary::CacheInsertSkipsExisting) {
+                None
+            } else {
+                g.map.get(&key).map(|e| e.slot as usize)
+            };
+            if let Some(i) = held {
                 let slot = &mut g.ring[i];
                 if u64::from(slot.charge) == charge {
                     *slot.referenced.get_mut() = true;

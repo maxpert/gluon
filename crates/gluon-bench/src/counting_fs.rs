@@ -18,18 +18,56 @@
 //!   `open`, `rename`, `remove`, `list`, `exists`, `create_dir_all`) count
 //!   nothing.
 //! - Clones share one set of counters.
+//! - Slice 047 (H): read and write ops and bytes go to per-thread stripes
+//!   (one cache line each, a thread's slot fixed at its first count), and
+//!   `counts` sums them: no read shares a counter's line with another
+//!   thread's, and the counts stay exact.
 
 use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use gluon_storage::fs::{BlockBuf, Fs, IoClock, ReadableFile, WritableFile};
 
 thread_local! {
     /// Read ops and bytes done by this thread through any [`CountingFs`].
     static THREAD_READS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// This thread's stripe, `STRIPES` when not yet given one.
+    static STRIPE: Cell<usize> = const { Cell::new(STRIPES) };
+}
+
+/// Stripes per counter set: threads past 16 share them, round robin.
+const STRIPES: usize = 16;
+
+/// The next stripe to hand a thread.
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+/// This thread's stripe number, below [`STRIPES`].
+#[inline]
+fn stripe() -> usize {
+    STRIPE
+        .try_with(|c| {
+            let i = c.get();
+            if i < STRIPES {
+                return i;
+            }
+            let i = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % STRIPES;
+            c.set(i);
+            i
+        })
+        .unwrap_or(0)
+}
+
+/// One thread slot's read and write counts, alone on its cache lines.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct Stripe {
+    read_ops: AtomicU64,
+    read_bytes: AtomicU64,
+    write_ops: AtomicU64,
+    write_bytes: AtomicU64,
 }
 
 /// Read ops and read bytes this thread has done through any [`CountingFs`].
@@ -61,12 +99,17 @@ pub struct IoCounts {
 
 #[derive(Debug, Default)]
 struct Counters {
-    read_ops: AtomicU64,
-    read_bytes: AtomicU64,
-    write_ops: AtomicU64,
-    write_bytes: AtomicU64,
+    stripes: [Stripe; STRIPES],
     syncs: AtomicU64,
     dir_syncs: AtomicU64,
+}
+
+impl Counters {
+    /// The calling thread's stripe.
+    #[inline]
+    fn mine(&self) -> &Stripe {
+        &self.stripes[stripe()]
+    }
 }
 
 /// Counts read and write ops and bytes of every file opened through it.
@@ -88,11 +131,17 @@ impl CountingFs {
     /// The counters now.
     pub fn counts(&self) -> IoCounts {
         let c = &self.counters;
+        let sum = |f: fn(&Stripe) -> &AtomicU64| {
+            c.stripes
+                .iter()
+                .map(|s| f(s).load(Ordering::Relaxed))
+                .fold(0u64, u64::wrapping_add)
+        };
         IoCounts {
-            read_ops: c.read_ops.load(Ordering::Relaxed),
-            read_bytes: c.read_bytes.load(Ordering::Relaxed),
-            write_ops: c.write_ops.load(Ordering::Relaxed),
-            write_bytes: c.write_bytes.load(Ordering::Relaxed),
+            read_ops: sum(|s| &s.read_ops),
+            read_bytes: sum(|s| &s.read_bytes),
+            write_ops: sum(|s| &s.write_ops),
+            write_bytes: sum(|s| &s.write_bytes),
             syncs: c.syncs.load(Ordering::Relaxed),
             dir_syncs: c.dir_syncs.load(Ordering::Relaxed),
         }
@@ -108,9 +157,9 @@ struct CountingWriter {
 impl WritableFile for CountingWriter {
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
         self.inner.append(data)?;
-        self.counters.write_ops.fetch_add(1, Ordering::Relaxed);
-        self.counters
-            .write_bytes
+        let s = self.counters.mine();
+        s.write_ops.fetch_add(1, Ordering::Relaxed);
+        s.write_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
@@ -140,10 +189,9 @@ impl CountingReader {
             let (o, b) = c.get();
             c.set((o + 1, b + len as u64));
         });
-        self.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-        self.counters
-            .read_bytes
-            .fetch_add(len as u64, Ordering::Relaxed);
+        let s = self.counters.mine();
+        s.read_ops.fetch_add(1, Ordering::Relaxed);
+        s.read_bytes.fetch_add(len as u64, Ordering::Relaxed);
     }
 }
 

@@ -154,6 +154,18 @@ pub struct ClassStats {
     pub in_flight_avg: f64,
     /// Ops waiting for a permit now (§8.4, quiescence).
     pub waiting: u64,
+    /// Slice 047 (G): the sampled ops among `ops`, those whose clock was
+    /// read, whose latency is in `latency_mean_ns` and `latency_p99_ns`, and
+    /// that fed the controller. Every op before G; with G a foreground read
+    /// is sampled 1 in `FG_SAMPLE` in Steady with no background op in
+    /// flight, and always otherwise.
+    pub samples: u64,
+    /// Slice 047 review 1 (R1-R3): the sum of the samples' weights, the ops
+    /// the samples stand for. For the foreground, over any run, it equals
+    /// the foreground reads completed (ruling R1/R2's invariant), counting
+    /// a read once its countdown's sample has carried it. Every sample
+    /// weighs 1 before G, so this is `samples` there.
+    pub weight: u64,
 }
 
 /// `Db::io_stats` (§6).
@@ -191,6 +203,10 @@ pub struct IoStats {
     pub rounds: u64,
     /// Background ops run at foreground rank.
     pub promotions: u64,
+    /// Slice 047 review 1 (R3): the foreground user ops handed to the
+    /// controller so far (`GatedFs::op_done`, after any batching; counted
+    /// outside Static mode, as `Controller::on_ops` counts them).
+    pub user_ops: u64,
     /// Foreground ops.
     pub fg: ClassStats,
     /// Background ops.
@@ -573,6 +589,8 @@ pub struct Controller {
     /// The last fit's proposal: +1 up, -1 down, 0 none.
     gap_vote: i8,
     gap_changes: u64,
+    /// The user ops [`Controller::on_ops`] has counted (`IoStats::user_ops`).
+    user_ops: u64,
     compaction_pages: u32,
     rounds: u64,
     steady_rounds: u64,
@@ -623,6 +641,7 @@ impl Controller {
             climb: [None; 3],
             gap_vote: 0,
             gap_changes: 0,
+            user_ops: 0,
             compaction_pages: PC_MAX,
             rounds: 0,
             steady_rounds: 0,
@@ -731,49 +750,12 @@ impl Controller {
     }
 
     /// Feeds one completed op; ends a round after 256 (Startup, ProbeMin)
-    /// or 4,096 (Steady) completions.
+    /// or 4,096 (Steady) completions. `on_complete_weighted(s, 1)`.
     ///
     /// Only reads drive the estimators and count toward a round; a write
     /// holds a background permit and shows in the gate's stats only.
     pub fn on_complete(&mut self, s: &Sample) {
-        if self.mode == IoMode::Static || s.kind == IoKind::Write {
-            return;
-        }
-        if !self.started {
-            self.started = true;
-            self.round_start_ns = s.done_ns.saturating_sub(s.latency_ns);
-        }
-        let k = bucket(s.pages);
-        let l = s.latency_ns.max(1);
-        self.update_lmin(k, l);
-        let base = self.lmin_base().max(1);
-        let lk = self.lmin[k].max(1);
-        let a = &mut self.acc;
-        a.reads += 1;
-        a.max_latency_ns = a.max_latency_ns.max(l);
-        a.work += lk as f64 / base as f64;
-        if s.waited {
-            a.waited = true;
-            let i = a.handoff_n as usize % HANDOFF_SAMPLES;
-            a.handoff[i] = s.handoff_ns.min(u64::from(u32::MAX)) as u32;
-            a.handoff_n = a.handoff_n.saturating_add(1);
-        }
-        match s.class {
-            IoClass::Background => a.any_bg = true,
-            IoClass::Foreground => {
-                a.fg_n += 1;
-                a.fg_ratio += l as f64 / lk as f64;
-            }
-        }
-        // `occ`: the op's share of device time.
-        let depth = f64::from(s.in_flight_issue.max(1) + s.in_flight_done.max(1)) / 2.0;
-        let f = &mut a.fit[k];
-        f.n += 1;
-        f.sum_p += f64::from(s.pages.max(1));
-        f.sum_occ += l as f64 / depth;
-        if a.reads >= self.round_len() {
-            self.end_round(s.done_ns);
-        }
+        self.on_complete_weighted(s, 1);
     }
 
     fn end_round(&mut self, now: u64) {
@@ -1001,6 +983,60 @@ impl Controller {
         }
     }
 
+    /// Slice 047 (G): [`Controller::on_complete`] for a sample that stands
+    /// for `weight` ops of its class (a foreground read sampled 1 in
+    /// `FG_SAMPLE` stands for that many reads): it counts `weight` times in
+    /// the round's work and in the fit's sums, so `W`, `Xmax` and `T_bdp`
+    /// stay in true units, and once toward the round's length (rounds count
+    /// samples). `on_complete(s)` is `on_complete_weighted(s, 1)`.
+    ///
+    /// Decision: the foreground latency ratio's count and sum, and each fit
+    /// bucket's count, are weighted too, so their means are those of the
+    /// reads the samples stand for and a bucket enters the fit at 64 reads
+    /// (`FIT_MIN_SAMPLES`), as before sampling. A weight of 0 counts as 1.
+    pub fn on_complete_weighted(&mut self, s: &Sample, weight: u32) {
+        if self.mode == IoMode::Static || s.kind == IoKind::Write {
+            return;
+        }
+        let wn = weight.max(1);
+        let w = f64::from(wn);
+        if !self.started {
+            self.started = true;
+            self.round_start_ns = s.done_ns.saturating_sub(s.latency_ns);
+        }
+        let k = bucket(s.pages);
+        let l = s.latency_ns.max(1);
+        self.update_lmin(k, l);
+        let base = self.lmin_base().max(1);
+        let lk = self.lmin[k].max(1);
+        let a = &mut self.acc;
+        a.reads += 1;
+        a.max_latency_ns = a.max_latency_ns.max(l);
+        a.work += w * (lk as f64 / base as f64);
+        if s.waited {
+            a.waited = true;
+            let i = a.handoff_n as usize % HANDOFF_SAMPLES;
+            a.handoff[i] = s.handoff_ns.min(u64::from(u32::MAX)) as u32;
+            a.handoff_n = a.handoff_n.saturating_add(1);
+        }
+        match s.class {
+            IoClass::Background => a.any_bg = true,
+            IoClass::Foreground => {
+                a.fg_n = a.fg_n.saturating_add(wn);
+                a.fg_ratio += w * (l as f64 / lk as f64);
+            }
+        }
+        // `occ`: the op's share of device time.
+        let depth = f64::from(s.in_flight_issue.max(1) + s.in_flight_done.max(1)) / 2.0;
+        let f = &mut a.fit[k];
+        f.n = f.n.saturating_add(wn);
+        f.sum_p += w * f64::from(s.pages.max(1));
+        f.sum_occ += w * (l as f64 / depth);
+        if a.reads >= self.round_len() {
+            self.end_round(s.done_ns);
+        }
+    }
+
     /// One user op of `class` finished (a `get`, one key of a `multi_get`,
     /// a scan step...): the signal of the `g` hill climb (§15), which
     /// measures foreground ops completed per clock ns over a round. Called
@@ -1015,6 +1051,7 @@ impl Controller {
     pub(crate) fn on_ops(&mut self, class: IoClass, n: u64) {
         if self.mode != IoMode::Static && class == IoClass::Foreground {
             self.acc.ops = self.acc.ops.saturating_add(n);
+            self.user_ops = self.user_ops.saturating_add(n);
         }
     }
 
@@ -1150,6 +1187,7 @@ impl Controller {
             xmax_per_s: self.xmax,
             handoff_ns: self.handoff,
             rounds: self.rounds,
+            user_ops: self.user_ops,
             ..IoStats::default()
         }
     }
@@ -1250,6 +1288,12 @@ pub mod canary {
         RFollowsGap,
         /// The `g` hill climb moves on any win: no 2% margin (§15).
         GNoMargin,
+        /// Slice 047 (G): the gate never takes a sample, so the controller
+        /// is never fed (the engine never leaves Startup).
+        GNeverSamples,
+        /// Slice 047 (G): the gate counts an op in `ops` and `bytes` only
+        /// when it samples it.
+        GCountsSampledOnly,
     }
 
     thread_local! {

@@ -426,6 +426,27 @@ pub mod canary {
         /// Slice 045: the batched tag pass (four keys at a time) skips its
         /// last lane.
         TagPassSkipsLastLane,
+        /// Slice 047: the full check's key stitch drops the last byte of a
+        /// 16-byte key (the key it hashes is 15 bytes), so a good page's tag
+        /// check fails. (Planted on the existing stitch; slice 047's S was
+        /// dropped.)
+        StitchDropsLastByte16,
+        /// Slice 047 (C): the cache's insert skips its existing-key check,
+        /// so a key inserted twice is charged and linked twice.
+        CacheInsertSkipsExisting,
+        /// Slice 047 (V): a key page's checksum is recorded as verified when
+        /// K1 passes, before the rest of the full check runs.
+        VerifiedRecordedAtK1,
+        /// Slice 047 (V): a later read compares the page's trailer with the
+        /// recorded checksum without computing K1 over the page.
+        VerifiedTrustsTrailer,
+        /// Slice 047 review 1 (R4), a test hook rather than a bug: on this
+        /// thread, the K1 checksum V computes for a key page on the get
+        /// path stands as 0 (no real page can be built with a K1 of 0). A
+        /// page whose trailer is 0 then passes K1, and V's `recorded != 0`
+        /// sentinel alone keeps it from the identity check on a fresh
+        /// table.
+        KeyPageK1Zero,
     }
 
     thread_local! {
@@ -474,6 +495,17 @@ mod canary {
         SpareSkipsUniqueness,
         #[allow(dead_code)]
         TagPassSkipsLastLane,
+        // Slice 047 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        StitchDropsLastByte16,
+        #[allow(dead_code)]
+        CacheInsertSkipsExisting,
+        #[allow(dead_code)]
+        VerifiedRecordedAtK1,
+        #[allow(dead_code)]
+        VerifiedTrustsTrailer,
+        #[allow(dead_code)]
+        KeyPageK1Zero,
     }
 
     #[inline(always)]
