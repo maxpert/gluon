@@ -1,0 +1,816 @@
+//! Slice 048a (`the design notes`), acceptance
+//! §6.1: **Part 1, long-lived read pins**, with `Db::pin_version` and with
+//! a `DbIter`, in each of `Inline`, `Threads` and `Manual`.
+//!
+//! - **Self-deadlock gone** ([`self_deadlock_gone`]): a thread takes a
+//!   holder, then writes until three memtable switches, two flushes and a
+//!   compaction have run, then deletes every key the holder sees.
+//! - **Deferral** ([`deferral`]): a compaction whose inputs a holder pins
+//!   returns, its inputs stay; `Db::compact` returns while it lives; the
+//!   drop and one background step, or `close`, delete them.
+//! - **Order** ([`purge_order`]): each deferred input's `remove` after the
+//!   synced manifest edit that drops it; one `sync_dir` right after the
+//!   purge's removes.
+//! - **No pin, no change** ([`no_pin_trace_is_unchanged`]): the `Fs` op
+//!   sequence of a fixed flush-and-compaction script equals the trace
+//!   recorded on `main` (`iter_util/nopin_trace_*.txt`; re-record with
+//!   `GLUON_ITER_RECORD_TRACE=1`, only on `main`).
+//! - **Recovery**: deferred inputs at `Drop` without `close`, on a store
+//!   poisoned while they are deferred, and across a manifest roll; the next
+//!   open deletes them, the model holds.
+//! - **Purge failure**: a failed `remove` or `sync_dir` in the purge
+//!   poisons the store; the next open deletes the tables.
+//! - **Memtables** (P2): the flushed memtable's charge moves to the
+//!   reader-held charge; the ledger returns to the twin store's without
+//!   holders; a writer never waits on a held memtable.
+//! - **Cap** (P4) and **charge** (P3): `Db::iter` is `OverBudget` once
+//!   reader-held bytes reach the memtables share, changes nothing, and live
+//!   iterators keep working; an iterator's buffers appear in
+//!   `memory_usage()` and go on drop.
+//!
+//! Before the slice: a `VersionPin` case hangs (the compaction waits for
+//! the pin; the hang guard fails it after 10 s), and every `DbIter` case
+//! fails at `Db::iter` (the red stub returns an error).
+//!
+//! Not observable, so not tested here: "`tables_deleted` runs only after
+//! that `sync_dir`" (in-memory; the crash sweep in `iter_crash` catches a
+//! lost proof), and the spec's "`Stall` count of 0" (no public counter; a
+//! wait on a held memtable shows as the hang in
+//! `writer_never_waits_on_a_held_memtable`).
+//!
+//! Run: `scripts/heavy cargo test -p gluon-storage --release --test iter_pins`.
+
+mod bg_util;
+mod iter_util;
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gluon_storage::db::Background;
+use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
+use gluon_storage::{DbIter, Error, IterOptions, WriteBatch};
+
+use bg_util::wait_until;
+use iter_util::named;
+use iter_util::*;
+
+/// One test per mode and holder kind.
+macro_rules! per_mode_kind {
+    ($name:ident, $f:expr) => {
+        mod $name {
+            use super::*;
+            #[test]
+            fn inline_version() {
+                ($f)(Background::Inline, PinKind::Version)
+            }
+            #[test]
+            fn inline_iter() {
+                ($f)(Background::Inline, PinKind::Iter)
+            }
+            #[test]
+            fn threads_version() {
+                ($f)(Background::Threads, PinKind::Version)
+            }
+            #[test]
+            fn threads_iter() {
+                ($f)(Background::Threads, PinKind::Iter)
+            }
+            #[test]
+            fn manual_version() {
+                ($f)(Background::Manual, PinKind::Version)
+            }
+            #[test]
+            fn manual_iter() {
+                ($f)(Background::Manual, PinKind::Iter)
+            }
+        }
+    };
+}
+
+/// One test per mode.
+macro_rules! per_mode {
+    ($name:ident, $f:expr) => {
+        mod $name {
+            use super::*;
+            #[test]
+            fn inline() {
+                ($f)(Background::Inline)
+            }
+            #[test]
+            fn threads() {
+                ($f)(Background::Threads)
+            }
+            #[test]
+            fn manual() {
+                ($f)(Background::Manual)
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Self-deadlock
+
+/// Memtable switches the self-deadlock script runs at least.
+const SWITCHES: u64 = 16;
+
+fn self_deadlock_gone(mode: Background, kind: PinKind) {
+    let ctx = format!("self-deadlock ({mode:?}, {kind:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let logs = Arc::new(AtomicU64::new(0));
+        let tables = Arc::new(AtomicU64::new(0));
+        let (l, t) = (Arc::clone(&logs), Arc::clone(&tables));
+        let hook = bg_util::HookFs::over(&sim);
+        hook.set_hook(move |ev| {
+            if let bg_util::Ev::Create(p) = ev {
+                if is_wal(p) {
+                    l.fetch_add(1, Ordering::SeqCst);
+                } else if number_of(p).is_some() {
+                    t.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        });
+        let mut o = pin_opts(mode);
+        o.memtable_bytes = 64 << 10;
+        let db = open_on(hook.clone(), &o, &ctx);
+        let mut m0 = Model::new();
+        for i in 0..100 {
+            let k = format!("pre{i:04}").into_bytes();
+            let v = value(&format!("pre{i}"), 200);
+            db.put(&k, &v).unwrap();
+            m0.insert(k, v);
+        }
+        db.flush().unwrap();
+        assert_eq!(
+            db.shape().tables.first(),
+            Some(&1),
+            "{ctx}: fixture: one L0 table"
+        );
+        let (logs0, tables0) = (logs.load(Ordering::SeqCst), tables.load(Ordering::SeqCst));
+        let mut holder = hold(&db, kind, &ctx);
+        let mut later = Model::new();
+        let mut i = 0u32;
+        loop {
+            relieve(&db, mode, &ctx);
+            let k = format!("w{i:06}").into_bytes();
+            let v = value(&format!("w{i}"), 200);
+            db.put(&k, &v)
+                .unwrap_or_else(|e| panic!("{ctx}: put {i}: {e}"));
+            later.insert(k, v);
+            i += 1;
+            let s = db.shape();
+            let switches = logs.load(Ordering::SeqCst) - logs0;
+            let built = tables.load(Ordering::SeqCst) - tables0;
+            // At least three switches, two flushes and a compaction (the
+            // spec's minimum); and more switches than `l0_stop_trigger`, so
+            // that in `Threads` a compaction worker blocked by the holder
+            // would stall this writer on L0.
+            if switches >= SWITCHES && built >= 3 && s.tables.get(1).is_some_and(|&n| n > 0) {
+                break;
+            }
+            assert!(
+                i < 20_000,
+                "{ctx}: no three switches, two flushes and a compaction after {i} puts \
+                 ({switches} switches, {built} tables built, shape {s:?})"
+            );
+        }
+        // Delete every key the holder sees, while it lives.
+        match holder.iter() {
+            Some(it) => {
+                let mut seen = Pairs::new();
+                it.seek_to_first().unwrap();
+                while it.valid() {
+                    let (k, v) = (it.key().unwrap().to_vec(), it.value().unwrap().to_vec());
+                    relieve(&db, mode, &ctx);
+                    db.delete(&k)
+                        .unwrap_or_else(|e| panic!("{ctx}: delete {}: {e}", show(&k)));
+                    seen.push((k, v));
+                    it.next().unwrap();
+                }
+                assert_pairs(
+                    &seen,
+                    &pairs(&m0),
+                    &format!("{ctx}: the iterator's results"),
+                );
+            }
+            None => {
+                for k in m0.keys() {
+                    relieve(&db, mode, &ctx);
+                    db.delete(k).unwrap();
+                }
+            }
+        }
+        drop(holder);
+        relieve(&db, mode, &ctx);
+        let u = db.memory_usage();
+        assert!(u.memtables.live <= u.memtables.limit, "{ctx}: {u:?}");
+        let got = db.scan(b"", None, usize::MAX).unwrap();
+        assert_pairs(
+            &got,
+            &pairs(&later),
+            &format!("{ctx}: data after the deletes"),
+        );
+        db.close().unwrap();
+    })
+}
+
+per_mode_kind!(self_deadlock, self_deadlock_gone);
+
+// ---------------------------------------------------------------------------
+// Deferral
+
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Step,
+    Close,
+}
+
+fn deferral(mode: Background, kind: PinKind, end: End) {
+    let ctx = format!("deferral ({mode:?}, {kind:?}, {end:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let o = pin_opts(mode);
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        let mut m = Model::new();
+        let (holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
+        assert_on_disk(
+            &sim,
+            &inputs,
+            &format!("{ctx}: after the compaction returned"),
+        );
+        db.compact()
+            .unwrap_or_else(|e| panic!("{ctx}: Db::compact while pinned: {e}"));
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: after Db::compact"));
+        // Later compactions, of tables no holder pins, still run.
+        round(&db, &mut m, 2, &ctx);
+        round(&db, &mut m, 3, &ctx);
+        db.compact().unwrap();
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: after later compactions"));
+        let got = db.scan(b"", None, usize::MAX).unwrap();
+        assert_pairs(&got, &pairs(&m), &format!("{ctx}: data while pinned"));
+        drop(holder);
+        match end {
+            End::Step => {
+                db.run_background_once()
+                    .unwrap_or_else(|e| panic!("{ctx}: step after the drop: {e}"));
+                let set: BTreeSet<u64> = inputs.iter().copied().collect();
+                assert!(
+                    wait_until(HANG, || table_numbers(&sim).is_disjoint(&set)),
+                    "{ctx}: the inputs are still on disk after the drop and a step"
+                );
+                assert_gone(&sim, &inputs, &ctx);
+                db.close().unwrap();
+            }
+            End::Close => {
+                db.close()
+                    .unwrap_or_else(|e| panic!("{ctx}: close after the drop: {e}"));
+                assert_gone(&sim, &inputs, &format!("{ctx}: after close"));
+            }
+        }
+        reopen_holds(Arc::new(sim.clone()), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+per_mode_kind!(deferral_then_step, |m, k| deferral(m, k, End::Step));
+per_mode_kind!(deferral_then_close, |m, k| deferral(m, k, End::Close));
+per_mode_kind!(
+    purge_keeps_held_inputs,
+    named::purge_keeps_inputs_a_live_holder_pins
+);
+
+// ---------------------------------------------------------------------------
+// Order
+
+fn purge_order(mode: Background, kind: PinKind) {
+    let ctx = format!("purge order ({mode:?}, {kind:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let (hook, log) = logged(&sim, |_| Ok(()));
+        let o = pin_opts(mode);
+        let db = open_on(hook.clone(), &o, &ctx);
+        let mut m = Model::new();
+        let (holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
+        drop(holder);
+        db.run_background_once().unwrap();
+        let set: BTreeSet<u64> = inputs.iter().copied().collect();
+        assert!(
+            wait_until(HANG, || table_numbers(&sim).is_disjoint(&set)),
+            "{ctx}: inputs never deleted"
+        );
+        db.close().unwrap();
+        let ops = snapshot_log(&log);
+        let top = *inputs.iter().max().unwrap();
+        let out = ops
+            .iter()
+            .position(|op| matches!(op, Op::Create(p) if number_of(p).is_some_and(|n| n > top)))
+            .unwrap_or_else(|| panic!("{ctx}: no compaction output created"));
+        let mut removes = Vec::new();
+        for &n in &inputs {
+            let at: Vec<usize> = ops
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| matches!(op, Op::Remove(p) if number_of(p) == Some(n)))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                at.len(),
+                1,
+                "{ctx}: input {n:016x} removed {} times",
+                at.len()
+            );
+            let rm = at[0];
+            // The edit that drops it: a manifest append after the output
+            // exists, then a manifest sync, both before the remove.
+            let append = (out..rm)
+                .find(|&i| matches!(&ops[i], Op::Append(p, _) if is_manifest(p)))
+                .unwrap_or_else(|| {
+                    panic!("{ctx}: input {n:016x} removed before any manifest edit")
+                });
+            assert!(
+                (append..rm).any(|i| matches!(&ops[i], Op::Sync(p) if is_manifest(p))),
+                "{ctx}: input {n:016x} removed before the manifest edit that drops it was \
+                 synced"
+            );
+            removes.push(rm);
+        }
+        removes.sort_unstable();
+        let (first, last) = (removes[0], *removes.last().unwrap());
+        for op in &ops[first..=last] {
+            assert!(
+                matches!(op, Op::Remove(p) if number_of(p).is_some_and(|n| set.contains(&n))),
+                "{ctx}: the purge's removes are interleaved with {op:?}"
+            );
+        }
+        let dir = Path::new(DIR);
+        assert!(
+            matches!(ops.get(last + 1), Some(Op::SyncDir(p)) if p == dir),
+            "{ctx}: the purge's removes are not followed by one sync_dir: next {:?}",
+            ops.get(last + 1)
+        );
+        assert!(
+            !matches!(ops.get(last + 2), Some(Op::SyncDir(p)) if p == dir),
+            "{ctx}: more than one sync_dir after the purge's removes"
+        );
+    })
+}
+
+per_mode_kind!(order, purge_order);
+
+// ---------------------------------------------------------------------------
+// No pin, no change
+
+fn trace_path(mode: Background) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/iter_util")
+        .join(format!(
+            "nopin_trace_{}.txt",
+            format!("{mode:?}").to_lowercase()
+        ))
+}
+
+fn no_pin_trace_is_unchanged(mode: Background) {
+    let sim = SimFs::new();
+    let (hook, log) = logged(&sim, |_| Ok(()));
+    let o = pin_opts(mode);
+    let db = open_on(hook.clone(), &o, "trace");
+    log.lock().unwrap().clear();
+    let mut m = Model::new();
+    for r in 0..4 {
+        round(&db, &mut m, r, "trace");
+        if mode == Background::Manual {
+            drain(&db, "trace");
+        }
+    }
+    db.compact_all().unwrap();
+    db.close().unwrap();
+    let got: Vec<String> = snapshot_log(&log).iter().map(Op::line).collect();
+    let path = trace_path(mode);
+    if std::env::var("GLUON_ITER_RECORD_TRACE").is_ok_and(|v| v == "1") {
+        std::fs::write(&path, got.join("\n") + "\n").expect("write the trace");
+        eprintln!("recorded {} ops to {}", got.len(), path.display());
+        return;
+    }
+    let want =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let want: Vec<&str> = want.lines().collect();
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(
+            g, w,
+            "{mode:?}: with no pin ever live, Fs op {i} differs from the trace recorded on main"
+        );
+    }
+    assert_eq!(
+        got.len(),
+        want.len(),
+        "{mode:?}: with no pin ever live, the op count differs from the trace recorded on main"
+    );
+}
+
+#[test]
+fn no_pin_trace_is_unchanged_inline() {
+    no_pin_trace_is_unchanged(Background::Inline);
+}
+
+#[test]
+fn no_pin_trace_is_unchanged_manual() {
+    no_pin_trace_is_unchanged(Background::Manual);
+}
+
+// ---------------------------------------------------------------------------
+// Recovery
+
+fn drop_without_close(mode: Background, kind: PinKind) {
+    let ctx = format!("drop without close ({mode:?}, {kind:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let o = pin_opts(mode);
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        let mut m = Model::new();
+        let (holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
+        match holder {
+            Holder::Version(pin) => {
+                drop(db);
+                assert_on_disk(&sim, &inputs, &format!("{ctx}: after Drop"));
+                drop(pin);
+            }
+            Holder::Iter(it) => {
+                drop(it);
+                drop(db);
+                if mode != Background::Threads {
+                    // Decision 4: dropping the iterator does no I/O, and
+                    // Drop of the `Db` runs no purge.
+                    assert_on_disk(&sim, &inputs, &format!("{ctx}: after Drop"));
+                }
+            }
+        }
+        let img = sim.crash(CrashKind::PowerLoss, &mut SimRng::new(7));
+        reopen_holds(Arc::new(img), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+per_mode_kind!(recovery_drop_without_close, drop_without_close);
+
+fn poisoned_while_deferred(mode: Background, kind: PinKind) {
+    let ctx = format!("poisoned while deferred ({mode:?}, {kind:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let o = pin_opts(mode);
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        let mut m = Model::new();
+        let (holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
+        sim.fail_next(SimOp::Sync, is_wal, io::ErrorKind::Other, 1);
+        let mut b = WriteBatch::new();
+        b.put(b"zz", b"poison");
+        assert!(
+            db.write(&b, true).is_err(),
+            "{ctx}: fixture: the WAL sync failed"
+        );
+        assert!(
+            matches!(db.put(b"zz", b"x"), Err(Error::Poisoned)),
+            "{ctx}: poisoned"
+        );
+        drop(holder);
+        assert!(
+            db.run_background_once().is_err(),
+            "{ctx}: a step on a poisoned store"
+        );
+        assert!(db.close().is_err(), "{ctx}: close of a poisoned store");
+        assert_on_disk(
+            &sim,
+            &inputs,
+            &format!("{ctx}: a poisoned store's purge deletes nothing"),
+        );
+        reopen_holds(Arc::new(sim.clone()), &o, &m, &inputs, &[b"zz"], &ctx);
+    })
+}
+
+per_mode_kind!(recovery_poisoned, poisoned_while_deferred);
+
+fn roll_while_deferred(mode: Background, kind: PinKind) {
+    let ctx = format!("manifest roll while deferred ({mode:?}, {kind:?})");
+    within_for(&ctx.clone(), 3 * HANG, move || {
+        let sim = SimFs::new();
+        let mut o = pin_opts(mode);
+        o.max_manifest_bytes = 64 << 10;
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        let mut m = Model::new();
+        let (holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
+        let before = manifests(&sim);
+        let mut r = 0u32;
+        while manifests(&sim) == before {
+            // A 1,000-byte key: each flush's edit is about 2 KB.
+            let mut k = vec![b'k'; 1000];
+            k[996..].copy_from_slice(&r.to_be_bytes());
+            let v = value(&format!("big{r}"), 50);
+            db.put(&k, &v).unwrap();
+            m.insert(k, v);
+            db.flush()
+                .unwrap_or_else(|e| panic!("{ctx}: flush {r}: {e}"));
+            relieve(&db, mode, &ctx);
+            r += 1;
+            assert!(r < 400, "{ctx}: no manifest roll in 400 flushes");
+        }
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: after the roll"));
+        match holder {
+            Holder::Version(pin) => {
+                drop(db);
+                drop(pin);
+                assert_on_disk(&sim, &inputs, &format!("{ctx}: after Drop"));
+            }
+            Holder::Iter(it) => {
+                drop(it);
+                drop(db);
+                if mode != Background::Threads {
+                    assert_on_disk(&sim, &inputs, &format!("{ctx}: after Drop"));
+                }
+            }
+        }
+        let img = sim.crash(CrashKind::PowerLoss, &mut SimRng::new(11));
+        reopen_holds(Arc::new(img), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+per_mode_kind!(recovery_manifest_roll, roll_while_deferred);
+
+// ---------------------------------------------------------------------------
+// Purge failure
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fail {
+    Remove,
+    SyncDir,
+}
+
+fn purge_failure(mode: Background, kind: PinKind, fail: Fail) {
+    let ctx = format!("purge failure ({mode:?}, {kind:?}, {fail:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        let fired: Arc<Mutex<Vec<Op>>> = Arc::default();
+        let (a, f) = (Arc::clone(&armed), Arc::clone(&fired));
+        let (hook, _log) = logged(&sim, move |op| {
+            if !a.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let hit = match (fail, op) {
+                (Fail::Remove, Op::Remove(p)) => number_of(p).is_some(),
+                (Fail::SyncDir, Op::SyncDir(p)) => p == Path::new(DIR),
+                _ => false,
+            };
+            if hit {
+                a.store(false, Ordering::SeqCst);
+                f.lock().unwrap().push(op.clone());
+                return Err(io::Error::other("injected purge failure"));
+            }
+            Ok(())
+        });
+        let o = pin_opts(mode);
+        let db = open_on(hook.clone(), &o, &ctx);
+        let mut m = Model::new();
+        let (holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
+        armed.store(true, Ordering::SeqCst);
+        drop(holder);
+        // `Inline` and `Manual`: this step runs the purge, which fails.
+        // `Threads`: the worker purges when the holder drops; a step then
+        // fails once the store is poisoned.
+        assert!(
+            wait_until(HANG, || db.run_background_once().is_err()),
+            "{ctx}: no step fails after a failed purge (the store is not poisoned)"
+        );
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            1,
+            "{ctx}: the fault never fired: no purge ran"
+        );
+        assert!(
+            matches!(db.put(b"after", b"x"), Err(Error::Poisoned)),
+            "{ctx}: a failed purge must poison the store"
+        );
+        if let Some(Op::Remove(p)) = fired.lock().unwrap().first() {
+            assert!(
+                sim.exists(p),
+                "{ctx}: the table whose remove failed is gone"
+            );
+        }
+        assert!(db.close().is_err(), "{ctx}: close of a poisoned store");
+        let img = sim.crash(CrashKind::PowerLoss, &mut SimRng::new(13));
+        reopen_holds(Arc::new(img), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+per_mode_kind!(purge_remove_failure, |m, k| purge_failure(
+    m,
+    k,
+    Fail::Remove
+));
+per_mode_kind!(purge_sync_dir_failure, |m, k| purge_failure(
+    m,
+    k,
+    Fail::SyncDir
+));
+
+// ---------------------------------------------------------------------------
+// Memtables (P2)
+
+per_mode_kind!(
+    memtable_charge_moves,
+    named::flush_moves_the_held_memtable_charge
+);
+per_mode_kind!(
+    writer_never_waits,
+    named::writer_never_waits_on_a_held_memtable
+);
+
+/// The ledger after three memtable generations, each pinned by an
+/// iterator that then drops, equals the twin store's that took none
+/// (`Inline` and `Manual`: deterministic; `Threads` is covered by
+/// `memtable_charge_moves`).
+fn ledger_returns_to_baseline(mode: Background) {
+    let run = |iters: bool| {
+        let ctx = format!("ledger twin ({mode:?}, iterators {iters})");
+        within(&ctx.clone(), move || {
+            let sim = SimFs::new();
+            let mut o = pin_opts(mode);
+            o.l0_compaction_trigger = 64;
+            o.l0_stop_trigger = 64;
+            let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+            let mut held: Vec<DbIter<'_>> = Vec::new();
+            for g in 0..3 {
+                if iters {
+                    let mut it = db.iter(IterOptions::default()).unwrap();
+                    it.seek_to_first().unwrap();
+                    held.push(it);
+                }
+                for i in 0..100 {
+                    let k = format!("g{g}-{i:04}").into_bytes();
+                    db.put(&k, &value(&k.escape_ascii().to_string(), 300))
+                        .unwrap();
+                }
+                db.flush().unwrap();
+            }
+            let mid = db.memory_usage();
+            drop(held);
+            let u = db.memory_usage();
+            db.close().unwrap();
+            (mid, u)
+        })
+    };
+    let (_, plain) = run(false);
+    let (mid, after) = run(true);
+    assert_eq!(
+        after.memtables.live, plain.memtables.live,
+        "{mode:?}: memtables"
+    );
+    assert_eq!(
+        after.metadata.live, plain.metadata.live,
+        "{mode:?}: the ledger did not return to the twin's once every iterator dropped \
+         (while held: {mid:?}; twin: {plain:?})"
+    );
+    assert!(
+        mid.memtables.live <= plain.memtables.live,
+        "{mode:?}: held memtables still count in the memtables share: {mid:?}"
+    );
+}
+
+#[test]
+fn ledger_returns_to_baseline_inline() {
+    ledger_returns_to_baseline(Background::Inline);
+}
+
+#[test]
+fn ledger_returns_to_baseline_manual() {
+    ledger_returns_to_baseline(Background::Manual);
+}
+
+// ---------------------------------------------------------------------------
+// Cap (P4)
+
+fn cap(mode: Background) {
+    let ctx = format!("cap ({mode:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let mut o = pin_opts(mode);
+        o.l0_compaction_trigger = 64;
+        o.l0_stop_trigger = 64;
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        let mut m = Model::new();
+        for i in 0..10 {
+            let k = format!("pre{i}").into_bytes();
+            db.put(&k, b"p").unwrap();
+            m.insert(k, b"p".to_vec());
+        }
+        db.flush().unwrap();
+        let mut iters: Vec<(DbIter<'_>, Model)> = Vec::new();
+        let mut refused = None;
+        for g in 0..12u32 {
+            let before = db.memory_usage();
+            match db.iter(IterOptions::default()) {
+                Ok(it) => iters.push((it, m.clone())),
+                Err(Error::OverBudget(msg)) => {
+                    assert_eq!(
+                        db.memory_usage(),
+                        before,
+                        "{ctx}: a refused Db::iter changed memory_usage ({msg})"
+                    );
+                    refused = Some(g);
+                    break;
+                }
+                Err(e) => panic!("{ctx}: generation {g}: Db::iter: {e}"),
+            }
+            // About 840 KB of memtable, which the iterator just taken pins.
+            for i in 0..200 {
+                let k = format!("g{g:02}-{i:04}").into_bytes();
+                let v = value(&format!("g{g}-{i}"), 4096);
+                db.put(&k, &v).unwrap();
+                m.insert(k, v);
+            }
+            db.flush().unwrap();
+        }
+        let g = refused.unwrap_or_else(|| {
+            panic!(
+                "{ctx}: Db::iter never refused, with 12 iterators each pinning a flushed \
+                 memtable ({:?})",
+                db.memory_usage()
+            )
+        });
+        assert!(
+            g >= 3,
+            "{ctx}: refused at generation {g}, below the memtables share ({:?})",
+            db.memory_usage()
+        );
+        for (n, (it, want)) in iters.iter_mut().enumerate() {
+            let got = walk_all(it)
+                .unwrap_or_else(|e| panic!("{ctx}: live iterator {n} while over the cap: {e}"));
+            assert_pairs(&got, &pairs(want), &format!("{ctx}: live iterator {n}"));
+        }
+        let (newest, _) = iters.pop().unwrap();
+        drop(newest);
+        let mut it = db
+            .iter(IterOptions::default())
+            .unwrap_or_else(|e| panic!("{ctx}: Db::iter after dropping one iterator: {e}"));
+        let got = walk_all(&mut it).unwrap();
+        assert_pairs(&got, &pairs(&m), &format!("{ctx}: the new iterator"));
+        drop(it);
+        drop(iters);
+        db.close().unwrap();
+    })
+}
+
+per_mode!(cap_at_the_memtables_share, cap);
+
+// ---------------------------------------------------------------------------
+// Charge (P3)
+
+fn charge(mode: Background) {
+    let ctx = format!("iterator charge ({mode:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let mut o = pin_opts(mode);
+        o.l0_compaction_trigger = 64;
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        for i in 0..20 {
+            db.put(format!("a{i:02}").as_bytes(), b"small").unwrap();
+        }
+        db.put(b"m-big", &value("big", 64 << 10)).unwrap();
+        for i in 0..20 {
+            db.put(format!("z{i:02}").as_bytes(), b"small").unwrap();
+        }
+        db.flush().unwrap();
+        db.check_table_cache().unwrap();
+        let md0 = db.memory_usage().metadata.live;
+        let mut it = db.iter(IterOptions::default()).unwrap();
+        it.seek_to_first().unwrap();
+        while it.key().is_some_and(|k| k <= &b"m-big"[..]) {
+            it.next().unwrap();
+        }
+        assert_eq!(
+            it.key(),
+            Some(&b"z00"[..]),
+            "{ctx}: walked past the big value"
+        );
+        let md1 = db.memory_usage().metadata.live;
+        eprintln!(
+            "{ctx}: charge after passing a 64 KiB value: {} B",
+            md1.saturating_sub(md0)
+        );
+        assert!(
+            md1 >= md0 + (64 << 10),
+            "{ctx}: an iterator that passed a 64 KiB value charges {} B",
+            md1.saturating_sub(md0)
+        );
+        drop(it);
+        assert_eq!(
+            db.memory_usage().metadata.live,
+            md0,
+            "{ctx}: the iterator's charge outlives it"
+        );
+        db.close().unwrap();
+    })
+}
+
+per_mode!(charge_of_an_iterator, charge);

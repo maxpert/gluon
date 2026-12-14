@@ -151,8 +151,12 @@ use crate::table_cache::{self, LoadedTable, TableCache};
 use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
 use crate::wal::{self, WalWriter};
 
+// `db/iter.rs` (slice 048a), named apart from `crate::iter`.
+#[path = "db/iter.rs"]
+mod db_iter;
 mod open_fs;
 
+pub use db_iter::DbIter;
 use open_fs::OpenFs;
 
 const CURRENT: &str = "CURRENT";
@@ -733,6 +737,40 @@ impl Snapshot {
 impl Drop for Snapshot {
     fn drop(&mut self) {
         self.list.release(self.seq);
+    }
+}
+
+/// What [`Db::iter`] reads (slice 048a): a snapshot and bounds on user
+/// keys. `#[non_exhaustive]`: start from `IterOptions::default()` and use
+/// the builder methods.
+#[derive(Debug, Default, Clone, Copy)]
+#[non_exhaustive]
+pub struct IterOptions<'a> {
+    /// Read at this snapshot; `None`: the latest visible seq when `Db::iter` runs.
+    pub snapshot: Option<&'a Snapshot>,
+    /// Inclusive lower bound on user keys. Copied by `Db::iter`.
+    pub lower_bound: Option<&'a [u8]>,
+    /// Exclusive upper bound on user keys. Copied by `Db::iter`.
+    pub upper_bound: Option<&'a [u8]>,
+}
+
+impl<'a> IterOptions<'a> {
+    /// Reads at `s`.
+    pub fn snapshot(mut self, s: &'a Snapshot) -> Self {
+        self.snapshot = Some(s);
+        self
+    }
+
+    /// Sets the inclusive lower bound.
+    pub fn lower_bound(mut self, k: &'a [u8]) -> Self {
+        self.lower_bound = Some(k);
+        self
+    }
+
+    /// Sets the exclusive upper bound.
+    pub fn upper_bound(mut self, k: &'a [u8]) -> Self {
+        self.upper_bound = Some(k);
+        self
     }
 }
 
@@ -3849,6 +3887,16 @@ impl Db {
         let r = scan_sv(&sv, snap.seq, self.core.cache.as_deref(), start, end, limit);
         self.core.gate.op_done(1);
         r
+    }
+
+    /// A forward iterator over live pairs, unpositioned (slice 048a).
+    /// `OverBudget` when reader-held memory is at its cap; `InvalidArgument`
+    /// when `lower_bound >= upper_bound` both set.
+    //
+    // Red-commit stub: the implementation replaces it.
+    pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
+        let _ = opts;
+        Err(db_iter::not_implemented())
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.

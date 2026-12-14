@@ -37,7 +37,7 @@ pub mod table_cache;
 pub mod wal;
 
 pub use batch::WriteBatch;
-pub use db::{Db, Options, Snapshot};
+pub use db::{Db, DbIter, IterOptions, Options, Snapshot};
 pub use error::{Error, Result};
 #[doc(hidden)]
 pub use table::testing;
