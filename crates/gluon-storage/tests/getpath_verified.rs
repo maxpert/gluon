@@ -16,7 +16,9 @@
 //! - **Charge** ([`the_column_costs_8_bytes_per_key_page`]): the table's
 //!   `resident_bytes()` and the store's `metadata.live` are exactly their
 //!   values on `main` (`8ccb98f`, measured by this red commit) plus 8 B per
-//!   key page. A table reloaded after eviction starts unrecorded
+//!   key page; `metadata.live` also gains 16 B per table, the column's
+//!   handle in `Level0`, charged through `TABLE_OVERHEAD` (ruling Q2). A
+//!   table reloaded after eviction starts unrecorded
 //!   ([`a_table_reloaded_after_eviction_starts_unrecorded`], at table
 //!   level: a second `Table2::open` of the file).
 //! - **Canaries** (`getpath_canary.rs`): recording at K1, before the full
@@ -191,6 +193,10 @@ const MAIN_RESIDENT_BYTES: u64 = 12_153;
 /// `memory_usage().metadata.live` of [`v_store`] opened with the cache
 /// off, its table loaded, on `main` (`8ccb98f`).
 const MAIN_METADATA_LIVE: u64 = 17_308;
+/// The column's handle in `Level0` (a `Box<[AtomicU64]>`, 16 B), charged
+/// once per table through `TABLE_OVERHEAD` (ruling Q2): in
+/// `metadata.live`, not in `resident_bytes()`.
+const COLUMN_HANDLE: u64 = 16;
 
 #[test]
 fn the_column_costs_8_bytes_per_key_page() {
@@ -209,9 +215,9 @@ fn the_column_costs_8_bytes_per_key_page() {
     let m = db.memory_usage().metadata.live;
     assert_eq!(
         m,
-        MAIN_METADATA_LIVE + 8 * kp,
+        MAIN_METADATA_LIVE + 8 * kp + COLUMN_HANDLE,
         "metadata.live: main's {MAIN_METADATA_LIVE} B plus 8 B for each of {kp} key pages \
-         (got {m}, {} B more than main)",
+         plus {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than main)",
         m as i64 - MAIN_METADATA_LIVE as i64
     );
     db.close().unwrap();

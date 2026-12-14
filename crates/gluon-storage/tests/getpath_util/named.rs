@@ -397,7 +397,7 @@ fn db_keys(rng: &mut SimRng) -> Vec<Vec<u8>> {
                 k.push(if x % 5 == 4 {
                     0xFF
                 } else {
-                    b'a' + (x as u8 * 3 + d as u8) % 26
+                    b'a' + ((x as u64 * 3 + d as u64) % 26) as u8
                 });
             }
             keys.push(k);
@@ -455,8 +455,34 @@ fn absent_keys(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// Every read of `db` against `m` at the latest seq and at each of
 /// `snaps`: `get` of every key and the absent keys, `get_at` of every
 /// key at every snapshot, `multi_get` in batches, and scans.
+/// `get_at` of `k` at `snap` (seq `seq`) against the model.
+fn check_at(db: &Db, m: &Versions, snap: &Snapshot, seq: Seq, k: &[u8], ctx: &str) {
+    let got = db
+        .get_at(snap, k)
+        .unwrap_or_else(|e| panic!("{ctx}: get_at {seq} {}: {e}", show(k)));
+    let want = m.at(k, seq);
+    assert!(
+        got == want,
+        "{ctx}: get_at seq {seq} {}: got {:?} B, want {:?} B",
+        show(k),
+        got.map(|v| v.len()),
+        want.map(|v| v.len())
+    );
+}
+
 fn check_db(db: &Db, m: &Versions, snaps: &[(Snapshot, Seq)], absent: &[Vec<u8>], ctx: &str) {
     let latest = m.latest();
+    // First the keys with several versions at every snapshot, oldest
+    // first (ruling Q3): the first read of their key pages is a snapshot
+    // read, which the full check's fused find serves (later reads of the
+    // same bytes take V's identity path, or the cache).
+    for (snap, seq) in snaps {
+        for (k, vs) in m.0.iter() {
+            if vs.len() >= 2 {
+                check_at(db, m, snap, *seq, k, ctx);
+            }
+        }
+    }
     for k in m.0.keys() {
         let got = db
             .get(k)
@@ -482,22 +508,11 @@ fn check_db(db: &Db, m: &Versions, snaps: &[(Snapshot, Seq)], absent: &[Vec<u8>]
         );
     }
     for (snap, seq) in snaps {
-        // Every key with several versions, and every fifth key.
+        // Every fifth key with one version.
         for (j, (k, vs)) in m.0.iter().enumerate() {
-            if vs.len() < 2 && j % 5 != 0 {
-                continue;
+            if vs.len() < 2 && j % 5 == 0 {
+                check_at(db, m, snap, *seq, k, ctx);
             }
-            let got = db
-                .get_at(snap, k)
-                .unwrap_or_else(|e| panic!("{ctx}: get_at {seq} {}: {e}", show(k)));
-            let want = m.at(k, *seq);
-            assert!(
-                got == want,
-                "{ctx}: get_at seq {seq} {}: got {:?} B, want {:?} B",
-                show(k),
-                got.map(|v| v.len()),
-                want.map(|v| v.len())
-            );
         }
     }
     let keys: Vec<Vec<u8>> = m.0.keys().cloned().chain(absent.iter().cloned()).collect();
@@ -819,33 +834,66 @@ pub fn a_key_inserted_twice_is_charged_once() {
 }
 
 /// **C (engine).** Eight threads `get` keys of 24 key pages of an
-/// inline store through a cache of 8 pages, so that pages are missed,
-/// read and admitted by several threads at once and evicted all the time:
-/// every answer is right, and the charge is exactly the resident pages'
-/// (`g4_util::assert_charge`).
+/// inline store through a cache of 8 pages, in lockstep rounds: in even
+/// rounds all eight `get` the same key at once (so they miss, read and
+/// admit the same page together), in odd rounds each its own. After each
+/// round, with every thread waiting at a barrier (the cache quiescent),
+/// the charge is exactly the resident pages' (`g4_util::assert_charge`):
+/// a duplicate admitted by a racing miss is caught before eviction heals
+/// it (ruling Q4). Every answer is right. Failures are recorded and
+/// reported after the threads finish, so none waits on a barrier forever.
 pub fn concurrent_cold_gets_keep_the_charge_exact() {
+    const ROUNDS: u64 = 600;
     let s = Store::build("getpath concurrent", &[Region::new("c", 3_000, all_inline)]);
     let cache = 8 * PAGE_COST;
     let (db, _log) = s.open(g4_util::read_opts(cache), "getpath concurrent");
     let groups: Vec<u32> = (0..s.geo.groups()).step_by(3).take(24).collect();
     let keys: Vec<Vec<u8>> = groups.iter().map(|&o| s.keys_of(o)[0].clone()).collect();
     let planted = Planted::here();
+    let barrier = std::sync::Barrier::new(8);
+    let failure: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let fail = |m: String| {
+        let mut f = failure.lock().unwrap_or_else(|e| e.into_inner());
+        if f.is_none() {
+            *f = Some(m);
+        }
+    };
     std::thread::scope(|sc| {
         for t in 0..8u64 {
-            let (db, keys, model) = (&db, &keys, &s.model);
+            let (db, keys, model, barrier, fail) = (&db, &keys, &s.model, &barrier, &fail);
             sc.spawn(move || {
                 planted.plant();
-                let mut rng = Rng::new(0x0047_C000 + t);
-                for op in 0..3_000 {
-                    let k = &keys[rng.below(keys.len() as u64) as usize];
-                    let got = db
-                        .get(k)
-                        .unwrap_or_else(|e| panic!("thread {t}, op {op}: {e}"));
-                    assert!(got.as_ref() == model.get(k), "thread {t}, op {op}: wrong");
+                // The same sequence on every thread: the shared keys.
+                let mut common = Rng::new(0x0047_C0FF);
+                let mut own = Rng::new(0x0047_C000 + t);
+                for round in 0..ROUNDS {
+                    let n = keys.len() as u64;
+                    let c = common.below(n);
+                    let i = if round % 2 == 0 { c } else { own.below(n) };
+                    let k = &keys[i as usize];
+                    barrier.wait();
+                    match db.get(k) {
+                        Ok(got) if got.as_ref() == model.get(k) => {}
+                        Ok(_) => fail(format!("thread {t}, round {round}: a wrong answer")),
+                        Err(e) => fail(format!("thread {t}, round {round}: {e}")),
+                    }
+                    if barrier.wait().is_leader() {
+                        let ctx = format!("after round {round} of 8 threads' cold gets");
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            g4_util::assert_charge(db, cache, &ctx);
+                        }));
+                        if let Err(p) = r {
+                            fail(panic_text(p.as_ref()));
+                        }
+                    }
+                    barrier.wait();
                 }
             });
         }
     });
+    if let Some(f) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        panic!("{f}");
+    }
     g4_util::assert_charge(&db, cache, "after 8 threads of cold gets");
     db.close().unwrap();
 }
