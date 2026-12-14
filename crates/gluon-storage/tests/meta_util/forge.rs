@@ -218,6 +218,21 @@ pub fn edit_index(t: &TableInfo, bytes: &mut [u8], no: u32, f: impl FnOnce(&mut 
     put_page(bytes, no, &encode(t, &r));
 }
 
+/// As [`edit_index`], for a forgery only a path check may catch (B3
+/// rules 1 and 2, B4): the forged page must still pass the page parser on
+/// its own, or the case would test the parser instead.
+pub fn edit_path(t: &TableInfo, bytes: &mut [u8], no: u32, f: impl FnOnce(&mut RefIndexPage)) {
+    edit_index(t, bytes, no, f);
+    let p = page_of(bytes, no);
+    if let Err(e) = parse_index_page(&p, no, p[H_ILEVEL], &index_ctx(t)) {
+        panic!(
+            "table {} page {no}: test bug: the forgery fails the page parser ({e}), so it \
+             does not reach the path check",
+            t.number
+        );
+    }
+}
+
 /// Edits page `no`'s raw bytes, then reseals it.
 pub fn edit_raw(t: &TableInfo, bytes: &mut [u8], no: u32, f: impl FnOnce(&mut PageBuf)) {
     let mut p = page_of(bytes, no);
@@ -568,7 +583,7 @@ pub fn forged_separators() -> Vec<Case> {
             Some(victim.clone()),
             None,
             |b| {
-                edit_index(t, b, root_no, |r| r.entries[0].key.push(0));
+                edit_path(t, b, root_no, |r| r.entries[0].key.push(0));
                 vec![root_no]
             },
         ),
@@ -579,7 +594,7 @@ pub fn forged_separators() -> Vec<Case> {
             Some(victim),
             None,
             |b| {
-                edit_index(t, b, root_no, |r| {
+                edit_path(t, b, root_no, |r| {
                     let e = &mut r.entries[0];
                     e.seq = if e.seq > 0 { e.seq - 1 } else { e.seq + 1 };
                 });
@@ -613,7 +628,7 @@ pub fn forged_lower_bounds() -> Vec<Case> {
             Some(victim.clone()),
             None,
             |b| {
-                edit_index(t, b, p, |r| r.entries[0].key = just_before(&prev.key));
+                edit_path(t, b, p, |r| r.entries[0].key = just_before(&prev.key));
                 vec![p]
             },
         ),
@@ -624,7 +639,7 @@ pub fn forged_lower_bounds() -> Vec<Case> {
             Some(victim.clone()),
             None,
             |b| {
-                edit_index(t, b, p, |r| {
+                edit_path(t, b, p, |r| {
                     r.entries[0].key = prev.key.clone();
                     r.entries[0].seq = prev.seq;
                     r.entries[0].same_key = true;
@@ -639,10 +654,9 @@ pub fn forged_lower_bounds() -> Vec<Case> {
             Some(victim),
             None,
             |b| {
-                edit_raw(t, b, p, |pg| {
-                    let f = le16(pg, H_FLAGS) | CONT_PREV;
-                    put16(pg, H_FLAGS, f);
-                });
+                // Re-encoded with entry 0's `SAME_KEY`, which the parser
+                // requires to agree with `CONT_PREV`: only B3 rule 2 sees it.
+                edit_path(t, b, p, |r| r.entries[0].same_key = true);
                 vec![p]
             },
         ),
@@ -653,10 +667,9 @@ pub fn forged_lower_bounds() -> Vec<Case> {
             Some(first_victim),
             None,
             |b| {
-                edit_raw(t, b, first, |pg| {
-                    let f = le16(pg, H_FLAGS) | CONT_PREV;
-                    put16(pg, H_FLAGS, f);
-                });
+                // Re-encoded with entry 0's `SAME_KEY`, which the parser
+                // requires to agree with `CONT_PREV`: only B3 rule 2 sees it.
+                edit_path(t, b, first, |r| r.entries[0].same_key = true);
                 vec![first]
             },
         ),
@@ -755,26 +768,52 @@ pub fn forged_pages() -> Vec<Case> {
 }
 
 /// B4: the successor level 0 page out of order. The chain fixture's hot
-/// key continues from level 0 page `j` into page `j + 1`; page `j + 1`'s
-/// first entry gets a seq above page `j`'s last (same key: seqs must fall).
-/// A scan of the hot key walks the chain across the two pages.
+/// key continues from level 0 page `j` into page `j + 1`. A scan of the
+/// hot key walks the chain across the two pages.
+///
+/// - Page `j + 1`'s first entry gets a seq above page `j`'s last (same
+///   key: seqs must fall). That entry is also its key page's level 0
+///   separator, so B3 rule 4 may catch it first.
+/// - Page `j + 1`'s `CONT_PREV` and entry 0's `SAME_KEY` cleared
+///   (re-encoded, so the page parses on its own): the first entry
+///   equals page `j`'s last key, so `CONT_PREV` must be set. Only
+///   `order_across` on the successor sees it: rule 4 compares a key page
+///   with its level 0 entry (run, front, last entry), never the index
+///   page's flags, and the walk steps to `j + 1` without a descent (rule 2).
+///   This is the case the `SuccessorSkipsOrder` canary needs.
 pub fn forged_successor() -> Vec<Case> {
     let s = chain();
     let (t, lv, j) = chain_link(s);
     let t: &'static TableInfo = s.tables.iter().find(|x| x.number == t.number).unwrap();
     let p = lv[0][j + 1].0;
     let last_seq = lv[0][j].1.entries().last().unwrap().seq;
-    vec![case(
-        "successor level 0 page out of order",
-        s,
-        t,
-        None,
-        Some((hot_key(), 2)),
-        |b| {
-            edit_index(t, b, p, |r| r.entries[0].seq = last_seq + 1);
-            vec![p]
-        },
-    )]
+    vec![
+        case(
+            "successor level 0 page out of order",
+            s,
+            t,
+            None,
+            Some((hot_key(), 2)),
+            |b| {
+                edit_path(t, b, p, |r| r.entries[0].seq = last_seq + 1);
+                vec![p]
+            },
+        ),
+        case(
+            "successor level 0 page with CONT_PREV cleared",
+            s,
+            t,
+            None,
+            Some((hot_key(), 2)),
+            |b| {
+                // Re-encoded: entry 0's `SAME_KEY` follows `CONT_PREV`, so the
+                // page stays consistent on its own (the parser checks the two
+                // agree).
+                edit_path(t, b, p, |r| r.entries[0].same_key = false);
+                vec![p]
+            },
+        ),
+    ]
 }
 
 /// Filter page forgeries (resealed): the wrong `planes`, `plane`,

@@ -397,9 +397,10 @@ fn bounded(mode: Background, test: &str) {
     random_reads(&db, n, v_of, &mut rng, &c, sample);
     scan_all(&db, n, v_of, &c, sample);
     let st = db.table_cache_stats();
+    // Slice 050 (ruling 3): the share forces metadata out, by demotion first.
     assert!(
-        st.evicted > 0,
-        "{c}: the cache never evicted a table under the metadata share; {st:?}"
+        st.evicted + st.demotions > 0,
+        "{c}: the cache never evicted or demoted a table under the metadata share; {st:?}"
     );
     db.close().unwrap_or_else(|e| panic!("{c}: close: {e}"));
     check_peak(&meter, &c);

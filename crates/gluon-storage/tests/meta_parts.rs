@@ -1,5 +1,6 @@
 //! Slice 050: the per-part metadata breakdown of one table at the 10M
-//! shape, and item T's keep rule (ruling 8).
+//! shape (the record behind ruling 8: item T, dropping the index pages
+//! from the Full form, would save 14.6% < the 15% keep rule, so T is out).
 //!
 //! **The shape:** one table of 500K keys of 16 + 100 B (the 10M cell's
 //! 20 tables of about 500K keys each; 50K in debug builds), built by the
@@ -11,11 +12,6 @@
 //!   level 0's columns and keys, and the fence), with each share of the
 //!   Full charge. It asserts only the identity the parts come from (it
 //!   passes on `main`; the numbers go in the report).
-//! - `item_t_trims_the_full_form` is T's keep rule: the Full form drops
-//!   the raw index pages, so `resident_bytes` falls by exactly the index
-//!   pages from `main`'s (measured below), and by at least 15%. Red on
-//!   `main`. If T is dropped under ruling 8, this test goes with it (the
-//!   maintainer rules).
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_parts -- --nocapture`.
 
@@ -27,12 +23,6 @@ use gluon_storage::fs::Fs;
 use gluon_storage::table2::Table2;
 
 use meta_util::*;
-
-/// `Table2::resident_bytes()` of the release shape's table on `main`
-/// (`a072cfa`), measured by `per_part_breakdown`: 638,976 B of filter
-/// pages (38.6%), 241,664 B of index pages (14.6%), 776,452 B decoded
-/// (46.9%).
-const MAIN_RESIDENT_BYTES: u64 = 1_657_092;
 
 struct Parts {
     t: TableInfo,
@@ -101,26 +91,5 @@ fn per_part_breakdown() {
         "resident_bytes {} below the region {}",
         p.resident,
         p.region
-    );
-}
-
-#[test]
-fn item_t_trims_the_full_form() {
-    let p = parts();
-    if !RELEASE {
-        eprintln!("item T: the keep rule is checked on the release shape only");
-        return;
-    }
-    assert_eq!(
-        p.resident,
-        MAIN_RESIDENT_BYTES - p.index,
-        "item T: resident_bytes should be main's {MAIN_RESIDENT_BYTES} B less the {} B of \
-         index pages",
-        p.index
-    );
-    assert!(
-        p.resident * 100 <= MAIN_RESIDENT_BYTES * 85,
-        "item T: the Full charge fell by {:.1}%, below the 15% keep rule",
-        100.0 - 100.0 * p.resident as f64 / MAIN_RESIDENT_BYTES as f64
     );
 }

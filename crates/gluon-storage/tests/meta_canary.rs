@@ -28,10 +28,10 @@
 //! and the reads test may pass with the bug. The named test observes the
 //! admission itself: the `Meta` charge is the pages read.
 //!
-//! `SuccessorSkipsOrder` may be masked: the key pages of the successor
-//! page's group are checked against their level 0 entries (B3 rule 4),
-//! which may catch the forged seq first. If the canary passes, the
-//! maintainer rules (the forgery, not the check, would need to change).
+//! `SuccessorSkipsOrder`: the forged seq on the successor's first entry
+//! may be caught first by B3 rule 4 (that entry is its key page's level 0
+//! separator), so the named test also clears the successor's `CONT_PREV`,
+//! which only `order_across` on the B4 step checks (ruling 5).
 
 #![cfg(gluon_canary)]
 
