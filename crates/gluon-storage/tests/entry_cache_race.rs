@@ -33,10 +33,27 @@
 //! only A's answer is checked (it must be W's write).
 //!
 //! Variants: `k` held a value (in the memtable, or in a table) or never
-//! existed, and W is a put or a delete. Since slice 051 (§4.5 amendment,
-//! B2) an absent key's first miss records only its ghost fingerprint and
-//! fills nothing, so the "never existed" variant misses `k` once before
-//! the schedule: A's miss is then the second, and fills.
+//! existed, and W is a put or a delete.
+//!
+//! # Absent fills since slice 051 (§4.5 amendment, B2)
+//!
+//! An absent answer's first miss records only the key's ghost fingerprint
+//! and fills nothing (`Fill::Ghosted`); a later absent miss that finds the
+//! fingerprint fills (into M) and consumes it. So that A's absent answers
+//! are fills, the "never existed" variant and the delete variant miss `k`
+//! once before the schedule (the delete variant before `k` is written).
+//!
+//! One fingerprint serves one fill. When B runs between A's `r` and `i`
+//! (after W's write) and fills, B's fill takes it: B's absent answer is a
+//! ghost hit, and B's value fill (W's put) a ghost hit into M. A's absent
+//! fill then finds no fingerprint and is `Ghosted`: it reaches no
+//! `FillInserted` and has no segment left, like a hit. B2 leaves it no
+//! other outcome, so these schedules accept it, and only these: A's answer
+//! must be absent and B must have run between A's `r` and `i`. Every other
+//! schedule must see A at `FillInserted` (or hit B's entry), and
+//! `race_absent_fill_pending_while_a_put_lands` runs the ghosted schedule
+//! of the absent/put variant with B moved after A's fill, which reaches
+//! `FillInserted`.
 //!
 //! # The canaries
 //!
@@ -206,7 +223,7 @@ enum Init {
     /// `k` holds `v0` in a table.
     ValueInTable,
     /// `k` was never written, and was read once (its first miss, which
-    /// fills nothing since slice 051), so A's miss fills.
+    /// fills nothing since slice 051), so an absent miss of A fills.
     Absent,
 }
 
@@ -223,6 +240,11 @@ const V1: &[u8] = b"v1-new";
 struct Run {
     planned: bool,
     a_blocked_w: bool,
+    /// A's fill reached `FillInserted` (inserted `PENDING`).
+    a_inserted: bool,
+    /// A's absent fill was `Ghosted` because B's fill took the key's
+    /// ghost fingerprint first (module docs).
+    a_ghosted: bool,
 }
 
 fn spawn<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
@@ -239,6 +261,11 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, S
     let fs = SimFs::new();
     let db = Arc::new(open(Arc::new(fs), on(Background::Inline)).unwrap());
     let mut h = History::default();
+    if wop == WOp::Delete {
+        // A's answer may be W's tombstone, an absent miss: the key's ghost
+        // fingerprint makes it a fill (slice 051, B2; module docs).
+        assert_eq!(db.get(K).unwrap(), None, "{ctx}: k is not written yet");
+    }
     match init {
         Init::Value | Init::ValueInTable => {
             let s = db.put(K, V0).unwrap();
@@ -280,6 +307,11 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, S
     let mut a_saw_w: Option<bool> = None;
     // A hit B's entry instead of filling: it reached no hook point.
     let mut a_hit = false;
+    // A's steps taken, its first included.
+    let mut a_steps = 0;
+    // A's absent fill was ghosted at its `i` step; whether B had run then.
+    let mut a_ghosted = false;
+    let mut b_before_ai = false;
     let mut a_blocked_w = false;
 
     for &x in plan {
@@ -312,14 +344,21 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, S
                     "{ctx}: A's get did not fill (the cache had no entry for k)"
                 );
                 a_hit = sched.pos("A") == Pos::Done;
+                a_steps = 1;
             }
             Actor::A => {
-                // A hit and returned: it has no segment left.
-                if a_hit {
+                // A hit, or its fill was ghosted, and it returned: it has
+                // no segment left.
+                if a_hit || a_ghosted {
                     continue;
                 }
+                a_steps += 1;
                 if !sched.step("A") {
                     planned = false;
+                } else if a_steps == 2 && sched.pos("A") == Pos::Done {
+                    // From `FillResolved` straight to its end: no insert.
+                    a_ghosted = true;
+                    b_before_ai = b_ran;
                 }
             }
             Actor::W if w.is_none() => {
@@ -450,9 +489,27 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, S
             && log.iter().any(|l| l == "W@WriteStamped"),
         "{ctx}: hooks reached: {log:?}"
     );
+    let a_inserted = log.iter().any(|l| l == "A@FillInserted");
+    if a_ghosted {
+        // Only where B2 leaves no other outcome (module docs).
+        assert!(
+            a_ans.is_none() && b_before_ai && !a_inserted,
+            "{ctx}: A's fill went from FillResolved to its end without an insert, but its \
+             answer was {} and B {} between A's r and i: hooks {log:?}",
+            show_v(&a_ans),
+            if b_before_ai { "ran" } else { "did not run" }
+        );
+    } else if !a_hit && plan.iter().filter(|&&x| x == Actor::A).count() >= 2 {
+        assert!(
+            a_inserted || !planned,
+            "{ctx}: A's fill never reached FillInserted: hooks {log:?}"
+        );
+    }
     Ok(Run {
         planned,
         a_blocked_w,
+        a_inserted,
+        a_ghosted,
     })
 }
 
@@ -465,6 +522,7 @@ fn run_variant(init: Init, wop: WOp) {
     );
     let mut planned = 0;
     let mut blocked = 0;
+    let mut ghosted = 0;
     for s in &schedules {
         let r = run_schedule(init, wop, s, Plant::default()).unwrap_or_else(|why| panic!("{why}"));
         if r.planned {
@@ -480,9 +538,13 @@ fn run_variant(init: Init, wop: WOp) {
         if r.a_blocked_w {
             blocked += 1;
         }
+        if r.a_ghosted {
+            ghosted += 1;
+        }
     }
     eprintln!(
-        "{init:?}/{wop:?}: {} schedules, {planned} as planned, {blocked} with W blocked behind A",
+        "{init:?}/{wop:?}: {} schedules, {planned} as planned, {blocked} with W blocked behind A, \
+         {ghosted} with A's absent fill ghosted after B's fill",
         schedules.len()
     );
 }
@@ -505,6 +567,27 @@ fn race_absent_then_put() {
 #[test]
 fn race_value_then_delete() {
     run_variant(Init::Value, WOp::Delete);
+}
+
+/// The sibling of the absent/put schedule `A.r W.t W.k W.p B A.i A.f`, in
+/// which B's value fill takes the key's ghost fingerprint and A's absent
+/// fill is ghosted (module docs): with B after A's fill, A's absent fill
+/// inserts `PENDING` after W's whole write and must die by its stamp.
+#[test]
+fn race_absent_fill_pending_while_a_put_lands() {
+    use Actor::{A, B, W};
+    let plan = [A, W, W, W, A, A, B];
+    let r = run_schedule(Init::Absent, WOp::Put, &plan, Plant::default())
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(
+        r.planned && r.a_inserted && !r.a_ghosted,
+        "{}: A's absent fill must reach FillInserted and run as planned (planned {}, \
+         inserted {}, ghosted {})",
+        show_schedule(&plan, Plant::default()),
+        r.planned,
+        r.a_inserted,
+        r.a_ghosted
+    );
 }
 
 /// The two gaps of §4.8 named directly: a write run to completion while A
