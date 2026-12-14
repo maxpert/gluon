@@ -679,7 +679,10 @@ fn close_wakes_waiters_of_both_classes() {
             } else {
                 IoClass::Background
             };
-            spawn_read(&g, class, 3 + i, &Arc::new(AtomicBool::new(false)))
+            // Pages 9 to 14: the blocker holds pages 0 and 8 until the
+            // release below, so a read of an armed page would hang whatever
+            // the gate does.
+            spawn_read(&g, class, 9 + i, &Arc::new(AtomicBool::new(false)))
         })
         .collect();
     within("reads after close, holders still inside", move || {
