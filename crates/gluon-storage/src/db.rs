@@ -533,7 +533,8 @@ impl Options {
 
     /// What a flush or compaction builds its tables with (slice 040): the
     /// writer numbers of [`Options::builder_config`] and the default filter
-    /// density (10 bits per key, as v1). `block_bytes` no longer applies.
+    /// density (11 bits per key since slice 051). `block_bytes` no longer
+    /// applies.
     pub(crate) fn table_options(&self) -> Table2Options {
         Table2Options {
             groups: self.builder_config(),

@@ -13,8 +13,8 @@
 use crate::coding::{get_u16, get_u32};
 use crate::error::{Error, Result};
 
-/// Default filter density: 10 bits per key.
-pub const DEFAULT_MILLIBITS_PER_KEY: u32 = 10_000;
+/// Default filter density: 11 bits per key (slice 051, B1).
+pub const DEFAULT_MILLIBITS_PER_KEY: u32 = 11_000;
 
 /// Probe salts, as in the Parquet split-block Bloom filter (design §6.5).
 pub const SALT: [u32; 8] = [

@@ -46,8 +46,24 @@
 //! - The stripe of a hash is its low bits; the bucket its multiply-high;
 //!   the ghost line the multiply-high too, and its fingerprint bits 16-31
 //!   (0 maps to 1, as 0 marks an empty lane).
-//! - A ghost hit removes the fingerprint. Only probation evictions enter
-//!   the ghost set.
+//! - A ghost hit removes the fingerprint. Probation evictions and absent
+//!   first misses (B2) enter the ghost set; an entry evicted from ring M,
+//!   borrowed or not, does not.
+//! - Slice 051 (§4.5 amendments of 2026-12-14):
+//!   - **Borrow (A).** A fill goes to M when it is a ghost hit, or when S
+//!     cannot place it without evicting and M can place it without
+//!     evicting (`ByteRing::place`: contiguous free bytes, so a wrap gap
+//!     can send a fill to S while M still has scattered room). A borrowed
+//!     entry enters M at frequency 0 and is not counted in `ghost_hits`.
+//!     The borrow is checked after the ghost set (a ghost hit consumes its
+//!     fingerprint either way).
+//!   - **Absent on ghost (B2).** Every `None` answer (no version or a
+//!     tombstone) whose fingerprint is not in the ghost set records the
+//!     fingerprint and returns [`Fill::Ghosted`], under the stripe's write
+//!     lock, before any way is chosen: it links, evicts and counts nothing
+//!     (no [`Stats`] field moves). The key's next miss is a ghost hit and
+//!     fills into M. A ghost-hit absent fill that finds its bucket full of
+//!     M entries is dropped and leaves its fingerprint in place.
 //! - An entry promoted from S to M restarts at frequency 0 (ruling 9).
 //! - A fill whose entry is larger than ring S (it cannot pass probation)
 //!   is [`Fill::TooLarge`] (ruling 6).
@@ -217,6 +233,11 @@ pub enum Fill {
     /// key is longer than a `u16` can say, or the entry is larger than
     /// ring S, so it could never pass probation (ruling 6).
     TooLarge,
+    /// An absent answer's first miss (§4.5 amendment of 2026-12-14, B2):
+    /// only the key's ghost fingerprint was recorded; nothing was linked
+    /// and nothing evicted. The key's next miss, a ghost hit, fills it
+    /// into ring M.
+    Ghosted,
 }
 
 /// How the share is split (§4.6). Totals over every stripe.
@@ -425,6 +446,9 @@ mod canary {
         ProbeBeforeLoad,
         FillFromSnapshot,
         LinkAfterStamp,
+        NoBorrow,
+        FillAbsentOnFirstMiss,
+        Density10Bits,
     }
 
     #[inline(always)]
@@ -805,6 +829,11 @@ impl Stripe {
 
     fn ghost_line(&self, hash: u64) -> usize {
         bucket_of(hash, self.ghost.len() as u64) as usize
+    }
+
+    /// Whether `hash`'s fingerprint is in the ghost set, leaving it there.
+    fn ghost_has(&self, k: &Kernels, hash: u64) -> bool {
+        ghost_mask(k, &self.ghost[self.ghost_line(hash)], ghost_fp(hash)) != 0
     }
 
     /// Whether `hash`'s fingerprint is in the ghost set; a hit removes it.
@@ -1227,6 +1256,15 @@ impl EntryCache {
         let linked = &slot.linked;
         let mut st = write(slot);
 
+        // B2 (§4.5 amendment): an absent answer's first miss records only
+        // its ghost fingerprint. Checked before the way is chosen, so it
+        // evicts nothing; a ghost hit leaves the fingerprint for the
+        // `ghost_take` below, which sends the entry to M.
+        if answer.is_none() && !planted(Canary::FillAbsentOnFirstMiss) && !st.ghost_has(k, hash) {
+            st.ghost_put(hash);
+            return Fill::Ghosted;
+        }
+
         // A way: an empty one, else the key's own older entry, else the
         // probation entry of lowest frequency (§4.5).
         let bi = st.bucket_index(hash);
@@ -1246,8 +1284,13 @@ impl EntryCache {
             st.c.evictions += 1;
         }
 
-        // Its bytes: in M on a ghost hit, else in S.
-        let to_m = st.ghost_take(k, hash);
+        // Its bytes: in M on a ghost hit; in M too, at frequency 0, when S
+        // cannot place them without evicting and M can (the borrow, §4.5
+        // amendment A: nothing is evicted while M has free bytes); else in
+        // S. A borrow is not a ghost hit and is not counted as one.
+        let ghost = st.ghost_take(k, hash);
+        let to_m = ghost
+            || (!planted(Canary::NoBorrow) && st.s.place(n).is_none() && st.m.place(n).is_some());
         let at = if to_m {
             st.alloc_m(n, linked)
         } else {
@@ -1256,7 +1299,7 @@ impl EntryCache {
         let Some(at) = at else {
             return Fill::TooLarge;
         };
-        if to_m {
+        if ghost {
             st.c.ghost_hits += 1;
         }
 
@@ -1502,6 +1545,35 @@ mod tests {
             assert!(st.ghost_take(k, h), "{h:#x}");
             assert!(!st.ghost_take(k, h), "a ghost hit removes it");
         }
+    }
+
+    /// Slice 051, B2: an absent first miss is `Ghosted` and moves no
+    /// counter; a ghost-hit absent fill that finds its bucket full of M
+    /// entries is dropped and keeps its fingerprint for the next miss.
+    #[test]
+    fn a_dropped_absent_ghost_hit_keeps_its_fingerprint() {
+        let k = gluon_simd::kernels();
+        let c = EntryCache::with_stripes(MIN_SHARE_BYTES, 1024, 1).unwrap();
+        // 17 hashes in bucket 0 (top bits 0), distinct fingerprints.
+        let hs: Vec<u64> = (1..=17u64).map(|i| i << 16).collect();
+        let key = |i: usize| format!("key-{i:02}").into_bytes();
+        // 16 value fills that are ghost hits: a bucket full of M entries.
+        for (i, &h) in hs[..16].iter().enumerate() {
+            write(&c.stripes[0]).ghost_put(h);
+            assert_eq!(c.fill(h, &key(i), Some(b"v"), 5, 5), Fill::Live);
+            assert_eq!(c.peek(h, &key(i)).unwrap().ring, Ring::M);
+        }
+        let before = c.stats();
+        let (h, kk) = (hs[16], key(16));
+        assert_eq!(c.fill(h, &kk, None, 5, 5), Fill::Ghosted);
+        assert_eq!(c.stats(), before, "a first absent miss counts nothing");
+        assert!(read(&c.stripes[0]).ghost_has(k, h));
+        assert_eq!(c.fill(h, &kk, None, 5, 5), Fill::Dropped);
+        assert!(
+            read(&c.stripes[0]).ghost_has(k, h),
+            "a dropped fill leaves the fingerprint"
+        );
+        assert_eq!(c.peek(h, &kk), None);
     }
 
     #[test]

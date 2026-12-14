@@ -149,8 +149,10 @@ pub const FOOTER_MAGIC: [u8; 8] = *b"GLUONTB2";
 pub const TABLE_VERSION: u32 = 2;
 /// `GF2` slots per page per plane: a page holds `126 × planes` slots.
 pub const FILTER_SLOTS_PER_PLANE: u32 = 126;
-/// Filter density by default: 10 bits per key, as `GF1`.
-pub const DEFAULT_FILTER_MILLIBITS_PER_KEY: u32 = 10_000;
+/// Filter density by default: 11 bits per key, as `GF1` (slice 051, B1:
+/// 10 bits gave 1.27% false positives). Stored per table
+/// (`F_FILTER_MILLIBITS`), so tables written before keep their density.
+pub const DEFAULT_FILTER_MILLIBITS_PER_KEY: u32 = 11_000;
 
 /// Writer options that change a table's bytes: the five writer numbers of
 /// design 04 §1.4 and the filter density.
@@ -163,9 +165,16 @@ pub struct Table2Options {
 
 impl Default for Table2Options {
     fn default() -> Self {
+        // The `Density10Bits` canary (slice 051): the default before B1.
+        let filter_millibits_per_key =
+            if crate::entry_cache::planted(crate::entry_cache::Canary::Density10Bits) {
+                10_000
+            } else {
+                DEFAULT_FILTER_MILLIBITS_PER_KEY
+            };
         Table2Options {
             groups: BuilderConfig::default(),
-            filter_millibits_per_key: DEFAULT_FILTER_MILLIBITS_PER_KEY,
+            filter_millibits_per_key,
         }
     }
 }
