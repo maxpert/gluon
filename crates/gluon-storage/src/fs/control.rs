@@ -933,6 +933,11 @@ impl Controller {
         self.forced = limits;
     }
 
+    /// Whether `T` and `B` are forced ([`Controller::force_limits`]).
+    pub(crate) fn is_forced(&self) -> bool {
+        self.forced.is_some()
+    }
+
     /// The phase.
     pub fn mode(&self) -> IoMode {
         self.mode

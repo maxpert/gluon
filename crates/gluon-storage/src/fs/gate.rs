@@ -21,6 +21,15 @@
 //!   struct, so the pure state machine of the discrete-event tests is the
 //!   one the gate runs). Static mode never takes the mutex but to wake a
 //!   waiter, and never makes one (it admits everything).
+//! - **Foreground is counted, not limited** (§12 ruling 4, applied after
+//!   the §9 bench: limiting it to `T` cost 6 to 25% at 4 and 8 readers on
+//!   the RAM disk). In adaptive mode a foreground op always takes its
+//!   permit at once and is measured as before; `T` and `B` bound
+//!   background only (background still yields to the foreground in
+//!   flight, and keeps its floor of one). Forced limits
+//!   ([`GatedFs::force_limits`]) still limit the foreground, as the gate
+//!   tests need. A promoted (stalled) background op then goes at once
+//!   too.
 //! - **Permits are RAII guards,** released on `Err` and on unwind. A permit
 //!   is held only across one call into the inner file, which takes no
 //!   engine lock, and a thread waits only while holding none: the wait
@@ -64,6 +73,20 @@ pub fn current_class() -> IoClass {
 /// The write buffer a hand-over drains: `StdFs`'s, 1 MiB.
 const HANDOVER_BYTES: u64 = 1 << 20;
 const PAGE: u64 = 4096;
+/// The foreground limit the gate publishes in adaptive mode (ruling 4):
+/// above any in-flight count the 16-bit word can hold, so never reached.
+const FG_COUNTED: u32 = 0xFFFF;
+
+/// The limits the gate admits by: the controller's, but in adaptive mode
+/// with no forced limits the foreground is counted, not limited (ruling 4).
+fn gate_limits(adaptive: bool, ctrl: &Controller) -> Limits {
+    let mut l = ctrl.limits();
+    if adaptive && !ctrl.is_forced() {
+        l.fg = FG_COUNTED;
+    }
+    l
+}
+
 /// No forced gap.
 const NO_GAP: u16 = u16::MAX;
 
@@ -414,7 +437,7 @@ impl Shared {
                     IoClass::Background
                 }
             } else {
-                match wake_class(&inner.ctrl.limits(), &o) {
+                match wake_class(&gate_limits(self.adaptive, &inner.ctrl), &o) {
                     Some(c) => c,
                     None => return,
                 }
@@ -437,8 +460,10 @@ impl Shared {
     /// After the controller may have changed: publishes its limits, `P_c`
     /// and `g`. Mutex held.
     fn publish(&self, inner: &Inner) {
-        self.limits
-            .store(inner.ctrl.limits().pack(), Ordering::Release);
+        self.limits.store(
+            gate_limits(self.adaptive, &inner.ctrl).pack(),
+            Ordering::Release,
+        );
         self.compaction_pages
             .store(inner.ctrl.compaction_read_pages(), Ordering::Relaxed);
         let g = inner.forced_gap.unwrap_or(inner.ctrl.gap());
@@ -538,7 +563,7 @@ impl GatedFs {
             clock,
             adaptive,
             word: AtomicU64::new(0),
-            limits: AtomicU64::new(ctrl.limits().pack()),
+            limits: AtomicU64::new(gate_limits(adaptive, &ctrl).pack()),
             stall: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             compaction_pages: AtomicU32::new(ctrl.compaction_read_pages()),
