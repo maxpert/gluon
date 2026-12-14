@@ -357,6 +357,19 @@ pub mod canary {
         /// that stores the stamp in between can find the stripe empty and
         /// skip the kill (§4.4).
         LinkAfterStamp,
+        /// Slice 051 (§4.5 amendment, A): a fill never borrows ring M's
+        /// free bytes; only a ghost hit goes to M (the rule before slice
+        /// 051). Must fail `entry_cache_policy`'s tests 1 and 4.
+        NoBorrow,
+        /// Slice 051 (§4.5 amendment, B2): an absent key's first miss
+        /// fills an `Absent` entry in ring S (the rule before slice 051).
+        /// Must fail `entry_cache_policy`'s test 6.
+        FillAbsentOnFirstMiss,
+        /// Slice 051 (B1): the default filter density, the one
+        /// `Table2Options::default()` gives and so every table a flush or
+        /// compaction writes, is 10,000 millibits per key (the value
+        /// before slice 051). Must fail `filter_density`'s test 5.
+        Density10Bits,
     }
 
     thread_local! {

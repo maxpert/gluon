@@ -33,7 +33,10 @@
 //! only A's answer is checked (it must be W's write).
 //!
 //! Variants: `k` held a value (in the memtable, or in a table) or never
-//! existed, and W is a put or a delete.
+//! existed, and W is a put or a delete. Since slice 051 (§4.5 amendment,
+//! B2) an absent key's first miss records only its ghost fingerprint and
+//! fills nothing, so the "never existed" variant misses `k` once before
+//! the schedule: A's miss is then the second, and fills.
 //!
 //! # The canaries
 //!
@@ -202,7 +205,8 @@ enum Init {
     Value,
     /// `k` holds `v0` in a table.
     ValueInTable,
-    /// `k` was never written.
+    /// `k` was never written, and was read once (its first miss, which
+    /// fills nothing since slice 051), so A's miss fills.
     Absent,
 }
 
@@ -246,6 +250,7 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, S
         }
         Init::Absent => {
             db.put(b"other", b"x").unwrap();
+            assert_eq!(db.get(K).unwrap(), None, "{ctx}: k was never written");
         }
     }
     let snap0: Snapshot = db.snapshot();

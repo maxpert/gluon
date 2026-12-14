@@ -23,13 +23,17 @@
 //! # Churn
 //!
 //! A reopen empties the cache, and the random ops reopen about every 100
-//! ops, too few fills between reopens to wrap ring S (about 312 KB at the
-//! 4 MiB share). So once per seed, halfway, a phase with no reopen
-//! (`Run::churn`) writes values near `entry_cache_max_entry_bytes` to 800
-//! cold keys and reads each once, with a hot subset of them read again
-//! between those reads: S wraps, the cold entries are evicted and the hot
-//! ones promoted to M. The phase asserts both counters rose, and checks
-//! every read like any other.
+//! ops, too few fills between reopens to fill the rings. Since slice 051
+//! (§4.5 amendment) ring S evicts nothing while ring M has free bytes (a
+//! fill S cannot place borrows M), so the rings must fill whole, about
+//! 3.1 MB at the 4 MiB share, before S wraps. So once per seed, halfway, a
+//! phase with no reopen (`Run::churn`) writes values near
+//! `entry_cache_max_entry_bytes` to [`CHURN_KEYS`] keys of its own
+//! (`churn…`, about 1.4 times the ring bytes) and reads each once, with a
+//! hot subset of them read again between those reads: both rings fill, S
+//! wraps, the cold entries are evicted and the hot ones promoted to M. The
+//! phase asserts both counters rose, and checks every read like any
+//! other.
 //!
 //! All three background modes run. In `Manual` the main thread runs the
 //! background steps; in `Threads` the workers do, and the checks still
@@ -84,8 +88,10 @@ const MAX_SNAPS: usize = 4;
 const MAX_DELAYED: usize = 3;
 
 /// The churn phase's cold keys, and how many of them are read again
-/// between the others (see the module docs).
-const CHURN_KEYS: usize = 800;
+/// between the others (see the module docs). 5,000 entries of about 870
+/// bytes are about 1.4 times the ring bytes of the 4 MiB share, so every
+/// stripe's rings fill and S wraps (slice 051).
+const CHURN_KEYS: usize = 5_000;
 const CHURN_HOT: usize = 32;
 
 /// Without `--cfg gluon_canary` no bug can be planted: an empty type.
@@ -485,15 +491,17 @@ impl Run {
         );
     }
 
-    /// The churn phase (module docs): no reopen; [`CHURN_KEYS`] cold keys
-    /// get values near the entry limit, the first [`CHURN_HOT`] are read
-    /// twice (a fill, then a hit), and every other is read once with one
-    /// of the hot ones read again after it. Ring S wraps: cold entries are
-    /// evicted, hot ones promoted.
+    /// The churn phase (module docs): no reopen; [`CHURN_KEYS`] keys of
+    /// the phase's own get values near the entry limit, the first
+    /// [`CHURN_HOT`] are read twice (a fill, then a hit), and every other
+    /// is read once with one of the hot ones read again after it. Both
+    /// rings fill and ring S wraps: cold entries are evicted, hot ones
+    /// promoted.
     fn churn(&mut self) {
         let max = self.opts.entry_cache_max_entry_bytes as u64;
-        let off = self.rng.below((self.u.len() - 16 - CHURN_KEYS) as u64) as usize;
-        let keys: Vec<Vec<u8>> = self.u[16 + off..16 + off + CHURN_KEYS].to_vec();
+        let keys: Vec<Vec<u8>> = (0..CHURN_KEYS)
+            .map(|i| format!("churn{i:05}").into_bytes())
+            .collect();
         for k in &keys {
             self.relieve();
             // An entry of 32 + key + value bytes stays within the limit.
