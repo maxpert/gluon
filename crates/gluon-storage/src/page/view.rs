@@ -541,13 +541,11 @@ fn check_until<const STOP: u8>(
     // the prefix (written once): its head bytes, then its suffix by
     // 16-byte moves whose slack the buffer and the page both have room for.
     //
-    // Tags go four entries at a time (slice 045, item 3): a key of at most
-    // 16 bytes is copied into its lane, a longer one hashed where it is
-    // stitched, and the four lanes' hashes are computed together, so their
-    // multiplies overlap. Each tag is still exactly `tag(key_hash(key))`.
+    // Each entry's tag is checked as its key is stitched (slice 045 measured
+    // a four-lane batch of the tags at +41 ns per 100 B key page on neon,
+    // `g42_steps`, and dropped it: see [`tag_unchecked`]).
     let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
     key_buf[..cp].copy_from_slice(prefix);
-    let mut lanes = TagLanes::new();
     // Collected keys: sized once for the page (each key is at most `cp +
     // 4` bytes plus its suffix), with slack, trimmed after.
     let collect_base = collect.as_ref().map_or(0, |c| c.bytes.len());
@@ -584,12 +582,8 @@ fn check_until<const STOP: u8>(
             s.kheap_off + kprev,
             suffix.len(),
         );
-        lanes.push(&key_buf, key_len, b[go + G_TAGS + li]);
-        if lanes.full() && !lanes.check() {
-            return Err(at(&format!(
-                "entries {} to {i}: a tag does not match its key",
-                i - 3
-            )));
+        if b[go + G_TAGS + li] != tag(key_hash(&key_buf[..key_len])) && !tag_unchecked(i) {
+            return Err(at(&format!("entry {i}: tag does not match the key")));
         }
         if (order.ties[i / 64] >> (i % 64)) & 1 == 1 {
             // Heads equal: the valid counts decide, then the suffixes.
@@ -615,9 +609,6 @@ fn check_until<const STOP: u8>(
         pvalid = valid;
         pstart = kprev;
         kprev = kend;
-    }
-    if !lanes.check() {
-        return Err(at("a tag of the last entries does not match its key"));
     }
     if kprev != kheap_len {
         return Err(at("key suffixes do not fill the key heap"));
@@ -732,105 +723,13 @@ fn move16(dst: &mut [u8], at: usize, src: &[u8], from: usize, len: usize) {
     }
 }
 
-/// Keys of at most this many bytes wait in a [`TagLanes`] lane; longer
-/// ones are hashed when pushed.
-const LANE_KEY: usize = 16;
-
-/// The per-key pass's tags, four entries at a time (slice 045, item 3):
-/// up to four keys and their stored tags. A key of at most [`LANE_KEY`]
-/// bytes is kept in its lane until the four lanes' hashes are computed
-/// together (independent, so the 64×64→128 multiplies of XXH3's short
-/// path overlap); a longer key is hashed at once. Each tag is exactly
-/// `tag(key_hash(key))`. Scalar: NEON has no 64×64→128 multiply (the
-/// maintainer's ruling on rule 8).
-struct TagLanes {
-    keys: [[u8; LANE_KEY]; 4],
-    lens: [usize; 4],
-    /// The tags of the keys hashed when pushed (the longer ones).
-    got: [u8; 4],
-    /// Bit `l`: lane `l`'s key waits in `keys`.
-    short: u8,
-    want: [u8; 4],
-    n: usize,
-}
-
-impl TagLanes {
-    #[inline(always)]
-    fn new() -> TagLanes {
-        TagLanes {
-            keys: [[0; LANE_KEY]; 4],
-            lens: [0; 4],
-            got: [0; 4],
-            short: 0,
-            want: [0; 4],
-            n: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn full(&self) -> bool {
-        self.n == 4
-    }
-
-    /// Adds the key `buf[..len]`, whose stored tag is `want`. `buf` has at
-    /// least [`LANE_KEY`] bytes (the stitch buffer: a short key is copied
-    /// as one 16-byte move, its stale tail never hashed). Not full.
-    #[inline(always)]
-    fn push(&mut self, buf: &[u8], len: usize, want: u8) {
-        let l = self.n & 3;
-        match buf.first_chunk::<LANE_KEY>() {
-            Some(head) if len <= LANE_KEY => {
-                self.keys[l] = *head;
-                self.lens[l] = len;
-                self.short |= 1 << l;
-            }
-            _ => self.got[l] = tag(key_hash(buf.get(..len).unwrap_or(buf))),
-        }
-        self.want[l] = want;
-        self.n = l + 1;
-    }
-
-    /// The tags of the lanes pushed, computed together, and the mask of the
-    /// lanes computed (every lane pushed; the `TagPassSkipsLastLane` canary
-    /// leaves out lane 3). Empties the lanes.
-    #[inline(always)]
-    fn tags(&mut self) -> ([u8; 4], u8) {
-        let mut t = self.got;
-        let lane = |l: usize| -> u8 {
-            let k = &self.keys[l];
-            tag(key_hash(k.get(..self.lens[l]).unwrap_or(k)))
-        };
-        let short = self.short;
-        if self.n == 4 && short == 0xF {
-            // The common case: four short keys, hashed side by side.
-            t = [lane(0), lane(1), lane(2), lane(3)];
-        } else {
-            for (l, slot) in t.iter_mut().enumerate().take(self.n) {
-                if short >> l & 1 == 1 {
-                    *slot = lane(l);
-                }
-            }
-        }
-        let mut mask = ((1u16 << self.n) - 1) as u8;
-        if planted(Canary::TagPassSkipsLastLane) {
-            mask &= !0b1000;
-        }
-        self.n = 0;
-        self.short = 0;
-        (t, mask)
-    }
-
-    /// Whether every lane pushed has its stored tag. Empties the lanes.
-    #[inline(always)]
-    fn check(&mut self) -> bool {
-        let want = self.want;
-        let (t, mask) = self.tags();
-        let mut bad = 0u8;
-        for l in 0..4 {
-            bad |= u8::from(t[l] != want[l]) << l;
-        }
-        bad & mask == 0
-    }
+/// Whether the tag of entry `i` goes unchecked: only with the
+/// `TagPassSkipsLastLane` canary planted, for the last of every four entries
+/// (lane 3 of the four-entry groups the dropped batched pass used; slice
+/// 045, item 3). Without the canary this folds to `false`.
+#[inline(always)]
+fn tag_unchecked(i: usize) -> bool {
+    i % 4 == 3 && planted(Canary::TagPassSkipsLastLane)
 }
 
 /// A large reference from its 16 bytes (a slot of exactly 16 bytes).
@@ -1604,11 +1503,11 @@ pub mod testing {
     use gluon_simd::Kernels;
 
     use super::{
-        KeyCollect, LANE_KEY, Layout, Role, STOP_COLUMNS, STOP_GROUPS, STOP_HEADER, STOP_K1,
-        STOP_NONE, TagLanes, check_until,
+        KeyCollect, Layout, Role, STOP_COLUMNS, STOP_GROUPS, STOP_HEADER, STOP_K1, STOP_NONE,
+        check_until, tag_unchecked,
     };
     use crate::error::Result;
-    use crate::key::Seq;
+    use crate::key::{Seq, key_hash, tag};
     use crate::page::{PageBuf, TableContext};
 
     /// The verifier's `Layout` of an accepted page, field for field.
@@ -1725,29 +1624,15 @@ pub mod testing {
         Ok((l.into(), Some(keys)))
     }
 
-    /// Slice 045, item 3: the per-key pass's batched tag computation (four
-    /// keys at a time, interleaved), as the verifier runs it: `out[i]` is
-    /// set to the tag of `keys[i]`, which must be exactly
-    /// `tag(key_hash(keys[i]))`. `out` is as long as `keys`.
+    /// Slice 045, item 3: the per-key pass's tag computation, as the
+    /// verifier runs it: `out[i]` is set to `tag(key_hash(keys[i]))`. The
+    /// batched (four-lane) version was measured slower and dropped; the
+    /// `TagPassSkipsLastLane` canary still leaves out every fourth key.
+    /// `out` is as long as `keys`.
     pub fn tag_pass(keys: &[&[u8]], out: &mut [u8]) {
-        let mut lanes = TagLanes::new();
-        // The verifier's stitch buffer has room for a 16-byte move past any
-        // key; a short key here is padded to one.
-        let mut pad = [0u8; LANE_KEY];
-        for (keys, out) in keys.chunks(4).zip(out.chunks_mut(4)) {
-            for &key in keys {
-                if key.len() <= LANE_KEY {
-                    pad[..key.len()].copy_from_slice(key);
-                    lanes.push(&pad, key.len(), 0);
-                } else {
-                    lanes.push(key, key.len(), 0);
-                }
-            }
-            let (t, mask) = lanes.tags();
-            for (l, o) in out.iter_mut().enumerate() {
-                if mask >> l & 1 == 1 {
-                    *o = t[l];
-                }
+        for (i, (&key, o)) in keys.iter().zip(out.iter_mut()).enumerate() {
+            if !tag_unchecked(i) {
+                *o = tag(key_hash(key));
             }
         }
     }
