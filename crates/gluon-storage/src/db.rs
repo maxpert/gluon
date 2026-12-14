@@ -3931,14 +3931,18 @@ impl Db {
         r
     }
 
-    /// A forward iterator over live pairs, unpositioned (slice 048a).
-    /// `OverBudget` when reader-held memory is at its cap; `InvalidArgument`
-    /// when `lower_bound >= upper_bound` both set.
-    //
-    // Red-commit stub: the implementation replaces it.
+    /// A forward iterator over live pairs, unpositioned (slice 048a; see
+    /// [`DbIter`]). It reads at `opts.snapshot`, or else at the latest
+    /// visible seq now, and nothing written after changes what it returns.
+    /// It may live across any writes, flushes and compactions, on any
+    /// thread, its own included: compactions defer the deletion of the
+    /// tables it holds, and flushes move the memtables it holds out of the
+    /// memtables share. `OverBudget`, at once and holding nothing, when the
+    /// flushed memtables readers hold are at or above the memtables share
+    /// (iterators already live keep working); `InvalidArgument` when
+    /// `lower_bound >= upper_bound`, both set.
     pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
-        let _ = opts;
-        Err(db_iter::not_implemented())
+        DbIter::new(&self.core, opts)
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
@@ -4676,9 +4680,9 @@ impl Core {
     ///    from starting meanwhile.
     /// 4. Slice 048a: the purge of deferred compaction inputs.
     ///
-    /// Slice 048a (P2): the install retires the memtable
-    /// ([`Memtable::retire`]): its charge leaves the memtables share, so
-    /// writers never wait on a reader that still holds it.
+    /// Slice 048a (P2): the install retires the memtable if a reader still
+    /// holds it ([`Memtable::retire`]): its charge leaves the memtables
+    /// share, so writers never wait on a reader that holds it.
     fn flush_body(&self, job: &Sealed) -> Result<()> {
         let handle = self.build_l0(&job.mem)?;
         let old: Vec<u64> = {
@@ -4706,12 +4710,25 @@ impl Core {
                     version: Arc::new(version),
                 }
             });
+            let front = st.pending.pop_front();
+            debug_assert!(
+                front
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.mem, &job.mem))
+            );
+            drop(front);
             // Slice 048a (P2): the installed version no longer holds the
             // memtable; readers that still do hold it as reader-held bytes,
-            // and writers no longer wait for it.
-            job.mem.retire(Some(&self.tables));
-            let front = st.pending.pop_front();
-            debug_assert!(front.is_some_and(|s| Arc::ptr_eq(&s.mem, &job.mem)));
+            // and writers no longer wait for it. Only if a reader holds it:
+            // with `job` (this flush's) its only reference, no reader can
+            // take one any more (every super version that held it is gone),
+            // and it is freed as this flush returns, its `Drop` releasing
+            // the memtables share as before the slice. Retiring it anyway
+            // would show its bytes as reader-held until then, after the
+            // flush has been reported done (decision).
+            if Arc::strong_count(&job.mem) > 1 {
+                job.mem.retire(Some(&self.tables));
+            }
             st.flushed += 1;
             let r = job.log_number;
             let old = st.wal_segments.iter().copied().filter(|&s| s < r).collect();

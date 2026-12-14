@@ -43,7 +43,7 @@ use std::sync::{Arc, OnceLock};
 use crossbeam_epoch as epoch;
 use crossbeam_skiplist::base::{self, SkipList};
 
-use crate::budget::{Held, Ledger, ReaderCharge};
+use crate::budget::{Ledger, ReaderCharge};
 use crate::key::{Kind, Seq, key_hash};
 use crate::page::{Canary, planted};
 use crate::table_cache::TableCache;
@@ -401,7 +401,7 @@ impl Memtable {
             return;
         }
         let bytes = self.approximate_bytes() as u64;
-        let mut charge = ReaderCharge::new(l, room, Held::Memtable);
+        let mut charge = ReaderCharge::new(l, room);
         charge.set(bytes);
         let keep = planted(Canary::RetireKeepsMemtableCharge);
         let retired = Retired {
@@ -929,6 +929,17 @@ impl MemRange {
     #[inline]
     pub(crate) fn value(&self) -> &[u8] {
         self.0.cur_value()
+    }
+
+    /// Bytes of buffers the cursor holds (slice 048a, P3: a long-lived
+    /// iterator charges them): its flat key, value and slot buffers and
+    /// its position key.
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        let c = &self.0;
+        c.keys.capacity()
+            + c.vals.capacity()
+            + c.slots.capacity() * size_of::<Slot>()
+            + c.key.capacity()
     }
 }
 

@@ -27,18 +27,20 @@
 //! # Reader-held bytes (slice 048a)
 //!
 //! What a reader holds across calls is charged to the metadata share
-//! through a [`ReaderCharge`] (ruling 2: through `MetaCharge`, so the table
-//! cache makes room for it), and counted again, apart, as **reader-held**:
+//! (ruling 2: through the table cache's make-room path, as `MetaCharge`
+//! grows, so the cache evicts rather than let the share pass its limit):
 //!
-//! - **memtables:** a flushed memtable leaves the memtables share when the
-//!   flush installs the version that drops it (`Memtable::retire`), and
-//!   is charged as reader-held until its last holder drops it. So writers
-//!   never wait on a memtable that a reader holds;
+//! - **retired memtables:** a flushed memtable leaves the memtables share
+//!   when the flush installs the version that drops it
+//!   (`Memtable::retire`), and is charged as reader-held ([`ReaderCharge`])
+//!   until its last holder drops it. So writers never wait on a memtable
+//!   that a reader holds. These bytes are also counted apart
+//!   ([`Ledger::reader_memtables`]);
 //! - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
-//!   buffers, updated when their capacity changes.
+//!   buffers, a `MetaCharge` updated when their capacity changes.
 //!
-//! `Db::iter` refuses (`OverBudget`) once the reader-held memtable bytes
-//! reach the memtables share's limit ([`Ledger::readers_at_cap`]).
+//! `Db::iter` refuses (`OverBudget`) once the retired memtables readers
+//! hold reach the memtables share's limit ([`Ledger::readers_at_cap`]).
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -315,10 +317,9 @@ pub(crate) struct Ledger {
     background: AtomicU64,
     /// The most the background share held at once (slice 031).
     background_peak: AtomicU64,
-    /// Slice 048a: reader-held bytes, also counted in `metadata`: retired
-    /// memtables a reader still holds, and long-lived readers' buffers.
+    /// Slice 048a: retired memtables readers still hold, also counted in
+    /// `metadata`.
     reader_memtables: AtomicU64,
-    reader_buffers: AtomicU64,
     room: Mutex<()>,
     freed: Condvar,
 }
@@ -330,7 +331,7 @@ impl fmt::Debug for Ledger {
             .field("memtables", &self.memtables())
             .field("metadata", &self.metadata.load(Ordering::Relaxed))
             .field("background", &self.background.load(Ordering::Relaxed))
-            .field("reader_held", &self.reader_held())
+            .field("reader_memtables", &self.reader_memtables())
             .finish()
     }
 }
@@ -344,7 +345,6 @@ impl Ledger {
             background: AtomicU64::new(0),
             background_peak: AtomicU64::new(0),
             reader_memtables: AtomicU64::new(0),
-            reader_buffers: AtomicU64::new(0),
             room: Mutex::new(()),
             freed: Condvar::new(),
         }
@@ -453,27 +453,17 @@ impl Ledger {
         }
     }
 
-    /// Slice 048a: the reader-held bytes, (retired memtables, buffers),
-    /// both part of the metadata share's live bytes.
-    pub(crate) fn reader_held(&self) -> (u64, u64) {
-        (
-            self.reader_memtables.load(Ordering::Acquire),
-            self.reader_buffers.load(Ordering::Acquire),
-        )
+    /// Slice 048a: the retired memtables readers still hold, part of the
+    /// metadata share's live bytes.
+    pub(crate) fn reader_memtables(&self) -> u64 {
+        self.reader_memtables.load(Ordering::Acquire)
     }
 
     /// Slice 048a (P4): whether a new long-lived reader must be refused:
     /// the retired memtables readers hold are at or above the memtables
     /// share's limit.
     pub(crate) fn readers_at_cap(&self) -> bool {
-        self.reader_held().0 >= self.limits.memtables
-    }
-
-    fn reader_counter(&self, held: Held) -> &AtomicU64 {
-        match held {
-            Held::Memtable => &self.reader_memtables,
-            Held::Buffers => &self.reader_buffers,
-        }
+        self.reader_memtables() >= self.limits.memtables
     }
 
     /// The live bytes of the shares this ledger counts: (memtables,
@@ -530,52 +520,34 @@ impl Drop for Charge {
 // ---------------------------------------------------------------------------
 // Reader-held charges (slice 048a)
 
-/// What a [`ReaderCharge`] holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Held {
-    /// A flushed memtable a reader still holds (`Memtable::retire`).
-    Memtable,
-    /// A long-lived reader's buffers (`DbIter`).
-    Buffers,
-}
-
-/// Reader-held bytes (see "Reader-held bytes" in the module docs): a
-/// metadata charge whose growth makes room in the table cache
-/// ([`MetaCharge::set`]), also counted as reader-held. Released on drop.
+/// A retired memtable's charge (see "Reader-held bytes" in the module
+/// docs): a metadata charge whose growth makes room in the table cache
+/// ([`MetaCharge::set`]), also counted in [`Ledger::reader_memtables`].
+/// Released on drop.
 #[derive(Debug)]
 pub(crate) struct ReaderCharge {
-    /// Declared first: released before the reader-held count, so the
-    /// reader-held bytes never exceed what `metadata` counts for them.
+    /// Released as the field drops, after `drop` has lowered the
+    /// reader-held count, so the reader-held bytes never exceed what
+    /// `metadata` counts for them.
     meta: MetaCharge,
     ledger: Arc<Ledger>,
-    held: Held,
     bytes: u64,
 }
 
 impl ReaderCharge {
     /// A charge of 0 to `ledger`, whose growth makes room in `room`.
-    pub(crate) fn new(
-        ledger: &Arc<Ledger>,
-        room: Option<&Arc<TableCache>>,
-        held: Held,
-    ) -> ReaderCharge {
+    pub(crate) fn new(ledger: &Arc<Ledger>, room: Option<&Arc<TableCache>>) -> ReaderCharge {
         ReaderCharge {
             meta: MetaCharge::new(ledger, room),
             ledger: Arc::clone(ledger),
-            held,
             bytes: 0,
         }
-    }
-
-    /// The bytes charged.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
     }
 
     /// Makes the charge `bytes`: the metadata share first when it grows,
     /// the reader-held count first when it shrinks.
     pub(crate) fn set(&mut self, bytes: u64) {
-        let c = self.ledger.reader_counter(self.held);
+        let c = &self.ledger.reader_memtables;
         if bytes >= self.bytes {
             self.meta.set(bytes);
             c.fetch_add(bytes - self.bytes, Ordering::AcqRel);
@@ -590,7 +562,7 @@ impl ReaderCharge {
 impl Drop for ReaderCharge {
     fn drop(&mut self) {
         self.ledger
-            .reader_counter(self.held)
+            .reader_memtables
             .fetch_sub(self.bytes, Ordering::AcqRel);
         // `meta` releases the metadata charge as it drops.
     }

@@ -1,48 +1,200 @@
-//! Slice 048a: [`DbIter`], the public forward iterator.
+//! Slice 048a (`the design notes`, Part 2):
+//! [`DbIter`], the public forward iterator.
 //!
-//! Red-commit stub: every call fails (or reports nothing) until the slice
-//! implements it.
+//! # What it holds
+//!
+//! - **One pin.** The super version current at creation, by `Arc`
+//!   (`load_full`: one shared increment, at creation only), and the seq it
+//!   reads at: the snapshot's, or `visible` loaded after the version, the
+//!   order and argument of `Core::pin`. It registers no snapshot: the
+//!   pinned version holds every memtable and table that seq needs. It is a
+//!   long-lived pin (P1): a compaction whose inputs it holds defers their
+//!   deletion instead of waiting for it, and a flush retires the memtables
+//!   it holds (P2). So it may live across any writes, flushes and
+//!   compactions, its own thread's included, in every `Background` mode.
+//! - **A merge over owned sources** ([`MergingIter`]): the memtable and
+//!   the sealed memtables (each a cursor that owns its map), each L0 table
+//!   (loaded, owned), and each deeper level in its owned form
+//!   ([`ReadSet::owned_level`], I1). The merge is built at the first
+//!   positioning call, so `Db::iter` itself reads nothing and allocates
+//!   nothing per source; later positioning calls re-seek it in place.
+//!   Reads go through the block cache if the store has one, adaptive from
+//!   one group, with no limit hint (`ReadSet::user`).
+//! - **Its buffers' charge** (P3): the read-ahead, entry and cursor
+//!   buffers of its sources and the merge's own state, a metadata charge
+//!   whose growth makes room in the table cache (`MetaCharge`; ruling 2).
+//!   The charge is recomputed
+//!   after every positioning call, after a `next` that lends a value
+//!   longer than any lent before, and every [`CHECK_EVERY`] `next` calls
+//!   (decision: a source's buffers grow only while it steps, and walking
+//!   every source on every `next` would cost a scan's speed); the ledger
+//!   is touched only when the bytes changed. Released on drop.
+//! - **Its drop** ([`LongPin`], the last field, so it runs after the pin
+//!   and the sources are gone) releases the charge and ends the
+//!   long-lived pin, with no I/O. It holds the store's core by `Arc`: a
+//!   destructor that borrowed the `Db` would make every holder's drop
+//!   order matter to the borrow checker.
+//!
+//! # Resolution (forward)
+//!
+//! As `iter::scan_with`: an entry above the read seq is passed
+//! (`advance`); a visible tombstone skips its user key in every source
+//! (`skip_user_key`); a visible value stops the iterator there, and `key`
+//! and `value` lend from the winning source; `next` is `skip_user_key`,
+//! then resolution. Resolution stops, and the iterator becomes invalid, at
+//! the first key at or above `upper_bound`. Nothing is copied per entry
+//! beyond what the sources copy.
+//!
+//! # Errors
+//!
+//! A positioning call that fails returns its error and leaves the
+//! iterator invalid; a later one starts afresh (it re-seeks every source,
+//! or rebuilds the merge if it was never built). `next` on an invalid
+//! iterator is `Ok`. A read error never poisons the store.
 
+use std::cell::Cell;
 use std::fmt;
-use std::io;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use super::Db;
+use super::{Core, IterOptions, SuperVersion};
 use crate::error::{Error, Result};
+use crate::iter::{MergingIter, ReadSet};
+use crate::key::{Kind, Seq};
+use crate::page::{Canary, planted};
+use crate::table_cache::MetaCharge;
 
-/// The error every stub call returns.
-pub(super) fn not_implemented() -> Error {
-    Error::Io(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "slice 048a: DbIter is not implemented yet",
-    ))
+/// `next` calls between two checks of the buffers' charge (see the module
+/// docs).
+const CHECK_EVERY: u32 = 64;
+
+/// A forward, bounded, snapshot-consistent iterator over a [`Db`]
+/// (slice 048a). `Send`, not `Sync`. Borrows the `Db`, so `close` cannot
+/// run while it lives. See the module docs.
+///
+/// [`Db`]: super::Db
+pub struct DbIter<'db> {
+    core: &'db Core,
+    state: State<'db>,
+    /// Declared after `state`: dropped after the pin and the sources.
+    pin: LongPin,
+    /// Not `Sync`: the iterator is one cursor, moved, not shared.
+    _not_sync: PhantomData<Cell<()>>,
 }
 
-/// A forward, bounded, snapshot-consistent iterator over a [`Db`]. Send,
-/// not Sync. Borrows the `Db`, so `close` cannot run while it lives.
-pub struct DbIter<'db> {
-    _db: PhantomData<&'db Db>,
-    // The real iterator owns a pin and buffers (drop glue); so does the stub,
-    // so that callers' `drop(it)` stays meaningful.
-    _held: Vec<u8>,
+/// The long-lived pin's registration and the buffers' charge, ended on
+/// drop (see "Its drop" in the module docs).
+struct LongPin {
+    core: Arc<Core>,
+    /// The iterator's buffers, charged to the metadata share; released as
+    /// the field drops.
+    charge: MetaCharge,
+    /// The bytes `charge` holds.
+    charged: u64,
+}
+
+impl Drop for LongPin {
+    /// No I/O (Decision 4): a deferred deletion this pin held up is purged
+    /// by the worker (`Threads`) or the next background step.
+    fn drop(&mut self) {
+        self.core.unpin_long();
+    }
+}
+
+struct State<'db> {
+    sv: Arc<SuperVersion>,
+    seq: Seq,
+    lower: Option<Box<[u8]>>,
+    upper: Option<Box<[u8]>>,
+    /// Built at the first positioning call. Boxed: keeps `DbIter` small
+    /// to move (one allocation, beside the merge's own, at the build).
+    merge: Option<Box<MergingIter<'db>>>,
+    /// Positioned on a visible pair: the merge's winner.
+    valid: bool,
+    /// `next` calls left until the next charge check.
+    check_in: u32,
+    /// The longest value lent since the last charge check.
+    longest: usize,
 }
 
 impl fmt::Debug for DbIter<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DbIter").finish_non_exhaustive()
+        f.debug_struct("DbIter")
+            .field("seq", &self.state.seq)
+            .field("valid", &self.state.valid)
+            .field("charged", &self.pin.charged)
+            .finish_non_exhaustive()
     }
 }
 
-impl DbIter<'_> {
+impl<'db> DbIter<'db> {
+    /// `Db::iter`: refuses bad bounds and, at the cap (P4), refuses at once
+    /// and holds nothing; else takes the pin (see the module docs).
+    pub(super) fn new(arc: &'db Arc<Core>, o: IterOptions<'_>) -> Result<DbIter<'db>> {
+        let core: &'db Core = arc;
+        if let (Some(lo), Some(hi)) = (o.lower_bound, o.upper_bound)
+            && lo >= hi
+        {
+            return Err(Error::InvalidArgument(format!(
+                "iterator lower bound ({} B) at or above its upper bound ({} B)",
+                lo.len(),
+                hi.len()
+            )));
+        }
+        if core.ledger.readers_at_cap() {
+            return Err(Error::OverBudget(format!(
+                "readers hold {} B of flushed memtables, at or above the memtables share's \
+                 limit {} B: drop an iterator first",
+                core.ledger.reader_memtables(),
+                core.ledger.limits.memtables
+            )));
+        }
+        // Registered before the version is loaded: a compaction that
+        // waits for readers of an older version stops waiting (P1). From
+        // here `pin` ends it, on every path.
+        core.pin_long();
+        let pin = LongPin {
+            core: Arc::clone(arc),
+            charge: MetaCharge::new(&core.ledger, Some(&core.tables)),
+            charged: 0,
+        };
+        // The version first, then the seq (`Core::pin`).
+        let sv = core.current.load_full();
+        let seq = match o.snapshot {
+            Some(s) => s.seq(),
+            None => core.visible.load(Ordering::Acquire),
+        };
+        Ok(DbIter {
+            core,
+            state: State {
+                sv,
+                seq,
+                lower: o.lower_bound.map(Box::from),
+                upper: o.upper_bound.map(Box::from),
+                merge: None,
+                valid: false,
+                check_in: CHECK_EVERY,
+                longest: 0,
+            },
+            pin,
+            _not_sync: PhantomData,
+        })
+    }
+
     /// Positions at the first live key `>= lower_bound` and `< upper_bound`.
     pub fn seek_to_first(&mut self) -> Result<()> {
-        Err(not_implemented())
+        let r = self.position(None);
+        // Decision 7: one user op per seek-family call.
+        self.core.gate.op_done(1);
+        r
     }
 
     /// The first live key `>= max(key, lower_bound)` and `< upper_bound`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
-        let _ = key;
-        Err(not_implemented())
+        let r = self.position(Some(key));
+        self.core.gate.op_done(1);
+        r
     }
 
     /// The next live key. On an unpositioned or exhausted iterator: Ok,
@@ -50,21 +202,165 @@ impl DbIter<'_> {
     // A lending cursor (the spec's name), not an `Iterator`.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<()> {
-        Err(not_implemented())
+        let st = &mut self.state;
+        if !st.valid {
+            return Ok(());
+        }
+        let r = st
+            .merge
+            .as_mut()
+            .map_or(Ok(()), |m| m.skip_user_key())
+            .and_then(|()| st.resolve());
+        if r.is_err() {
+            st.valid = false;
+        }
+        st.check_in -= 1;
+        if st.check_in == 0 || st.value().is_some_and(|v| v.len() > st.longest) {
+            self.update_charge();
+        }
+        r
     }
 
     /// Whether the iterator is positioned on a pair.
     pub fn valid(&self) -> bool {
-        false
+        self.state.valid
     }
 
     /// `None` when not valid. Lent until the next `&mut self` call.
     pub fn key(&self) -> Option<&[u8]> {
-        None
+        self.state.key()
     }
 
     /// `None` when not valid. Lent until the next `&mut self` call.
     pub fn value(&self) -> Option<&[u8]> {
-        None
+        self.state.value()
     }
+
+    /// Seeks every source to `max(key, lower_bound)` (from the start if
+    /// neither is set), building the merge if it is not built, then
+    /// resolves. Any error leaves the iterator invalid.
+    fn position(&mut self, key: Option<&[u8]>) -> Result<()> {
+        let st = &mut self.state;
+        st.valid = false;
+        let r = st.seek(self.core, key);
+        if r.is_err() {
+            st.valid = false;
+        }
+        self.update_charge();
+        r
+    }
+
+    /// Charges what the merge and its sources hold now, if it changed.
+    fn update_charge(&mut self) {
+        let st = &mut self.state;
+        st.check_in = CHECK_EVERY;
+        st.longest = st.value().map_or(0, <[u8]>::len).max(st.longest);
+        let bytes = st.merge.as_ref().map_or(0, |m| {
+            size_of::<MergingIter<'_>>().saturating_add(m.held_bytes())
+        }) as u64;
+        let pin = &mut self.pin;
+        if bytes != pin.charged {
+            pin.charge.set(bytes);
+            pin.charged = bytes;
+        }
+    }
+}
+
+impl<'db> State<'db> {
+    fn seek(&mut self, core: &'db Core, key: Option<&[u8]>) -> Result<()> {
+        let target = match (key, self.lower.as_deref()) {
+            (Some(k), Some(lo)) => Some(if k < lo { lo } else { k }),
+            (k, lo) => k.or(lo),
+        };
+        // At or past the upper bound already: nothing to read.
+        if let (Some(t), Some(up)) = (target, self.upper.as_deref())
+            && t >= up
+            && !planted(Canary::IterUpperInclusive)
+        {
+            return Ok(());
+        }
+        match self.merge.as_mut() {
+            Some(m) => m.seek(target)?,
+            None => self.merge = Some(Box::new(build(core, &self.sv, target)?)),
+        }
+        self.resolve()
+    }
+
+    /// From the merge's current entry, steps to the first visible value
+    /// below the upper bound (see "Resolution" in the module docs).
+    fn resolve(&mut self) -> Result<()> {
+        self.valid = false;
+        let Some(m) = self.merge.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            let Some(w) = m.current() else {
+                return Ok(());
+            };
+            let s = m.source(w);
+            if let Some(up) = self.upper.as_deref() {
+                let key = s.key();
+                let past = if planted(Canary::IterUpperInclusive) {
+                    key > up
+                } else {
+                    key >= up
+                };
+                if past {
+                    return Ok(());
+                }
+            }
+            if s.seq() > self.seq && !planted(Canary::IterIgnoresSnapshot) {
+                m.advance()?;
+                continue;
+            }
+            match s.kind() {
+                Kind::Value => {
+                    self.valid = true;
+                    return Ok(());
+                }
+                Kind::Tombstone if planted(Canary::IterTombstoneAdvances) => m.advance()?,
+                Kind::Tombstone => m.skip_user_key()?,
+            }
+        }
+    }
+
+    fn key(&self) -> Option<&[u8]> {
+        if !self.valid {
+            return None;
+        }
+        let m = self.merge.as_ref()?;
+        Some(m.source(m.current()?).key())
+    }
+
+    fn value(&self) -> Option<&[u8]> {
+        if !self.valid {
+            return None;
+        }
+        let m = self.merge.as_ref()?;
+        Some(m.source(m.current()?).value())
+    }
+}
+
+/// The merge over `sv` (see "What it holds" in the module docs), from the
+/// first entry whose user key is `>= start` (from the beginning if
+/// `None`).
+fn build<'db>(
+    core: &'db Core,
+    sv: &Arc<SuperVersion>,
+    start: Option<&[u8]>,
+) -> Result<MergingIter<'db>> {
+    let mut set = ReadSet::user(core.cache.as_deref());
+    let mut levels = sv.version.levels.iter().enumerate();
+    if let Some((_, l0)) = levels.next() {
+        for t in l0 {
+            set.table(t)?;
+        }
+    }
+    for (i, l) in levels {
+        if !l.is_empty() {
+            set.owned_level(&sv.version, i);
+        }
+    }
+    let sources = set.sources(std::iter::once(&sv.mem).chain(&sv.imms));
+    MergingIter::new(sources, start)
 }

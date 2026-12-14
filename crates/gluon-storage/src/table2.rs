@@ -3534,6 +3534,16 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
+    /// Bytes of buffers this iterator holds (slice 048a, P3: a long-lived
+    /// iterator charges them): the read-ahead buffer, the value and key
+    /// buffers and the run-page list.
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.span.as_ref().map_or(0, BlockBuf::alloc_len)
+            + self.value.capacity()
+            + self.entry.key.capacity()
+            + self.runs.capacity() * size_of::<Arc<CachedPage>>()
+    }
+
     /// Whether the read-ahead buffer holds group `ord`.
     #[inline]
     fn in_span(&self, ord: u32) -> bool {
