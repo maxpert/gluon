@@ -96,12 +96,6 @@ pub struct Memtable {
     /// Stored (release) after the entry is in the map, so a reader that
     /// loads it (acquire) finds every entry up to it in the map.
     max_seq: AtomicU64,
-    /// Slice 047 (M): entries inserted, raised (release) before an insert
-    /// touches the map, so before its seq can become visible: a `get` that
-    /// loads 0 after loading the store's visible seq (acquire) holds no
-    /// write acknowledged before it started, and returns at once, with no
-    /// epoch pin.
-    entries: AtomicU64,
     /// The store's memory ledger (slice 028), if this memtable is charged
     /// to one: every insert adds its charge, and the drop releases the
     /// total, so a sealed or flushed memtable counts until it is gone.
@@ -369,7 +363,6 @@ impl Memtable {
             map: Arc::new(SkipList::new(epoch::default_collector().clone())),
             bytes: AtomicUsize::new(0),
             max_seq: AtomicU64::new(0),
-            entries: AtomicU64::new(0),
             ledger,
         }
     }
@@ -394,16 +387,6 @@ impl Memtable {
             !self.map.contains_key(&ikey, guard),
             "memtable: duplicate insert of (key, seq {seq})"
         );
-        // Slice 047 (M): before the entry, so before its seq is published.
-        // The `MemCountAfterPublish` canary raises it one insert late (the
-        // first entry of a memtable stays hidden from `get`).
-        #[cfg(gluon_canary)]
-        let lag = crate::page::planted(crate::page::Canary::MemCountAfterPublish);
-        #[cfg(not(gluon_canary))]
-        let lag = false;
-        if !lag || !self.map.is_empty() {
-            self.entries.fetch_add(1, AtomicOrdering::Release);
-        }
         let added = entry_charge(key.len(), value.len());
         // `insert` hands back a counted entry for the new node; release it
         // at once so the node's count returns to its installed levels.
@@ -439,14 +422,6 @@ impl Memtable {
     /// The newest version of `key` whose seq is `<= snapshot`, as
     /// `(seq, kind, value)`.
     pub fn get(&self, key: &[u8], snapshot: Seq) -> Option<(Seq, Kind, Vec<u8>)> {
-        // Slice 047 (M): an empty memtable answers before the epoch pin (a
-        // SeqCst fence). The count is raised before an insert's seq can be
-        // published, and the caller loaded the visible seq (acquire) before
-        // this load, so a write acknowledged before this `get` started is
-        // counted here.
-        if self.entries.load(AtomicOrdering::Acquire) == 0 {
-            return None;
-        }
         let probe = Probe::new(key, snapshot);
         let probe: &dyn LookupKey = &probe;
         // In internal order, the first entry at or after `(key, snapshot)`
