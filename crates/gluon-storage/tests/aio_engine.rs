@@ -99,6 +99,27 @@ fn apply(db: &Db, mode: Mode) {
     }
 }
 
+/// Stops a `Background::Threads` store's gated background work before its
+/// stats are read for quiescence (slice 046/047 ruling): the user threads
+/// have joined, but the flush and compaction workers may still hold a
+/// gated op. With no write running:
+///
+/// - `flush` returns once every sealed memtable is flushed; what the flush
+///   worker does after that (WAL deletions, a directory sync) is not gated
+///   (`GatedFs` gates table reads and writes only), and no memtable is
+///   left to flush;
+/// - `compact` waits for a running compaction (its claim is released only
+///   after its last table I/O), then runs every triggered compaction on
+///   this thread until none is due, so none is left for the worker.
+///
+/// No sleep and no retry: both calls are synchronous.
+fn stop_background(db: &Db, ctx: &str) {
+    db.flush()
+        .unwrap_or_else(|e| panic!("{ctx}: drain: flush: {e}"));
+    db.compact()
+        .unwrap_or_else(|e| panic!("{ctx}: drain: compact: {e}"));
+}
+
 /// The concurrent run of 8.4 on `fs` at `dir`.
 fn concurrent_results(fs: Arc<dyn Fs>, dir: &Path, mode: Mode, ctx: &str) {
     let db = Db::open(fs, dir, opts_for(mode)).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
@@ -215,6 +236,10 @@ fn concurrent_results(fs: Arc<dyn Fs>, dir: &Path, mode: Mode, ctx: &str) {
             "{ctx}: final get B {i}"
         );
     }
+    let (db2, ctx2) = (Arc::clone(&db), ctx.clone());
+    within(&format!("{ctx}: drain"), move || {
+        stop_background(&db2, &ctx2)
+    });
     let s = db.io_stats();
     assert_eq!(
         (s.fg.in_flight, s.bg.in_flight, s.fg.waiting, s.bg.waiting),
@@ -341,6 +366,10 @@ fn stalls_complete(fs: Arc<dyn Fs>, dir: &Path, ctx: &str) {
         for h in hs {
             h.join().unwrap();
         }
+    });
+    let (db2, ctx2) = (Arc::clone(&db), ctx.to_string());
+    within(&format!("{ctx}: drain"), move || {
+        stop_background(&db2, &ctx2)
     });
     let s = db.io_stats();
     assert!(
