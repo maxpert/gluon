@@ -426,24 +426,11 @@ pub mod canary {
         /// Slice 045: the batched tag pass (four keys at a time) skips its
         /// last lane.
         TagPassSkipsLastLane,
-        /// Slice 047 (F): the fused find never matches the page's last
-        /// entry.
-        FusedFindSkipsLast,
-        /// Slice 047 (F): the fused separator check compares the last
-        /// entry's key with level 0's separator but not its seq.
-        FusedSeparatorIgnoresSeq,
-        /// Slice 047 (F): the fused find answers the first entry of the
-        /// needle's key, whatever its seq (it ignores the snapshot).
-        FusedFindIgnoresSnapshot,
-        /// Slice 047 (S): the register stitch drops the last suffix byte of
-        /// a 16-byte key (the key it hashes and compares is 15 bytes).
+        /// Slice 047: the full check's key stitch drops the last byte of a
+        /// 16-byte key (the key it hashes is 15 bytes), so a good page's tag
+        /// check fails. (Planted on the existing stitch; slice 047's S was
+        /// dropped.)
         StitchDropsLastByte16,
-        /// Slice 047 (M): the memtable's entry count is raised after the
-        /// insert's seq is published, simulated by raising it at the next
-        /// insert into the same memtable: the first entry of a fresh
-        /// memtable stays hidden from `Memtable::get` until a second one
-        /// arrives. Planted on the inserting thread.
-        MemCountAfterPublish,
         /// Slice 047 (C): the cache's insert skips its existing-key check,
         /// so a key inserted twice is charged and linked twice.
         CacheInsertSkipsExisting,
@@ -453,6 +440,13 @@ pub mod canary {
         /// Slice 047 (V): a later read compares the page's trailer with the
         /// recorded checksum without computing K1 over the page.
         VerifiedTrustsTrailer,
+        /// Slice 047 review 1 (R4), a test hook rather than a bug: on this
+        /// thread, the K1 checksum V computes for a key page on the get
+        /// path stands as 0 (no real page can be built with a K1 of 0). A
+        /// page whose trailer is 0 then passes K1, and V's `recorded != 0`
+        /// sentinel alone keeps it from the identity check on a fresh
+        /// table.
+        KeyPageK1Zero,
     }
 
     thread_local! {
@@ -503,21 +497,15 @@ mod canary {
         TagPassSkipsLastLane,
         // Slice 047 (red-commit stubs; the implementation plants them).
         #[allow(dead_code)]
-        FusedFindSkipsLast,
-        #[allow(dead_code)]
-        FusedSeparatorIgnoresSeq,
-        #[allow(dead_code)]
-        FusedFindIgnoresSnapshot,
-        #[allow(dead_code)]
         StitchDropsLastByte16,
-        #[allow(dead_code)]
-        MemCountAfterPublish,
         #[allow(dead_code)]
         CacheInsertSkipsExisting,
         #[allow(dead_code)]
         VerifiedRecordedAtK1,
         #[allow(dead_code)]
         VerifiedTrustsTrailer,
+        #[allow(dead_code)]
+        KeyPageK1Zero,
     }
 
     #[inline(always)]

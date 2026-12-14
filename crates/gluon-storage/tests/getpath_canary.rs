@@ -13,16 +13,20 @@
 //!
 //! | Planted bug | Named tests |
 //! |---|---|
-//! | `page::FusedFindSkipsLast`: F's find never matches the page's last entry | `fused_find_matches_get_tagged`; `db_matches_the_model` |
-//! | `page::FusedSeparatorIgnoresSeq`: F's separator check compares keys only | `fused_find_matches_get_tagged`; `forged_separators_are_corruption` |
-//! | `page::FusedFindIgnoresSnapshot`: F's find takes the newest version | `fused_find_matches_get_tagged`; `db_matches_the_model` |
-//! | `page::StitchDropsLastByte16`: S's register stitch drops byte 16 of a 16-byte key | `fused_find_matches_get_tagged`; `db_matches_the_model` |
-//! | `page::MemCountAfterPublish`: M's entry count lags the published seq (raised at the memtable's next insert) | `memtable_race` |
+//! | `page::StitchDropsLastByte16`: the full check's key stitch drops byte 16 of a 16-byte key | `db_matches_the_model` |
 //! | `control::GNeverSamples`: G never samples (the gate never leaves Startup) | `sampling_follows_the_mode`; `engine_leaves_startup_with_exact_counts` |
 //! | `control::GCountsSampledOnly`: G counts `ops` and `bytes` of sampled reads only | `counts_equal_the_file_system_1_thread`; `engine_leaves_startup_with_exact_counts` |
 //! | `page::CacheInsertSkipsExisting`: C's insert skips the existing-key check | `a_key_inserted_twice_is_charged_once`; `concurrent_cold_gets_keep_the_charge_exact` |
 //! | `page::VerifiedRecordedAtK1`: V records a page at K1, before the full check | `forged_pages_fail_every_time` |
 //! | `page::VerifiedTrustsTrailer`: V trusts a recorded trailer without computing K1 | `a_flip_after_a_good_read_is_corruption` |
+//!
+//! **Review 1, R4** ([`a_k1_zero_key_page_is_never_trusted_on_a_fresh_table`])
+//! uses the test hook `page::KeyPageK1Zero` (not a bug): on the planting
+//! thread the K1 checksum V computes for a key page on the get path stands
+//! as 0, since no real page with a K1 of 0 can be built. A key page whose
+//! trailer is 0 then passes K1, and on a fresh table (nothing recorded, the
+//! column all 0) only V's `recorded != 0` sentinel keeps it from the
+//! identity check.
 
 #![cfg(gluon_canary)]
 
@@ -41,7 +45,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use gluon_storage::fs::control::canary as control;
 use gluon_storage::page::canary as page;
 
-use getpath_util::{named, panic_text};
+use gluon_storage::table2::key_page_checks;
+
+use getpath_util::named::{cache_off, expect_corruption, expect_value, key_in, v_store};
+use getpath_util::{Forge, forge_somewhere, named, panic_text};
 
 #[derive(Debug, Clone, Copy)]
 enum Bug {
@@ -81,55 +88,18 @@ fn canary(b: Bug, name: &str, f: &dyn Fn()) {
     );
 }
 
-const FUSED: &str = "fused_find_matches_get_tagged";
 const MODEL: &str = "db_matches_the_model";
-
-fn fused() {
-    named::fused_find_matches_get_tagged();
-}
 
 fn model() {
     named::db_matches_the_model(0);
 }
 
 #[test]
-fn canary_fused_find_skipping_the_last_entry() {
-    let b = Bug::Page(page::Canary::FusedFindSkipsLast);
-    canary(b, FUSED, &fused);
-    canary(b, MODEL, &model);
-}
-
-#[test]
-fn canary_fused_separator_check_ignoring_the_seq() {
-    let b = Bug::Page(page::Canary::FusedSeparatorIgnoresSeq);
-    canary(b, FUSED, &fused);
-    canary(
-        b,
-        "forged_separators_are_corruption",
-        &named::forged_separators_are_corruption,
-    );
-}
-
-#[test]
-fn canary_fused_find_ignoring_the_snapshot() {
-    let b = Bug::Page(page::Canary::FusedFindIgnoresSnapshot);
-    canary(b, FUSED, &fused);
-    canary(b, MODEL, &model);
-}
-
-#[test]
 fn canary_stitch_dropping_byte_16() {
-    let b = Bug::Page(page::Canary::StitchDropsLastByte16);
-    canary(b, FUSED, &fused);
-    canary(b, MODEL, &model);
-}
-
-#[test]
-fn canary_memtable_count_raised_after_publish() {
     canary(
-        Bug::Page(page::Canary::MemCountAfterPublish),
-        "memtable_race",
-        &|| named::memtable_race(0, 3_000),
+        Bug::Page(page::Canary::StitchDropsLastByte16),
+        MODEL,
+        &model,
     );
 }
 
@@ -194,4 +164,76 @@ fn canary_verified_trusting_the_trailer() {
         "a_flip_after_a_good_read_is_corruption",
         &named::a_flip_after_a_good_read_is_corruption,
     );
+}
+
+/// The trailer (K1's checksum) of a 4 KiB page: its last 8 bytes.
+const TRAILER: std::ops::Range<usize> = 4_088..4_096;
+
+/// `(full, identity)` key-page checks `f` runs on this thread, with the
+/// hook `KeyPageK1Zero` planted for it alone.
+fn with_k1_zero<R>(f: impl FnOnce() -> R) -> (u64, u64, R) {
+    let a = key_page_checks();
+    page::plant(Some(page::Canary::KeyPageK1Zero));
+    let r = f();
+    page::plant(None);
+    let b = key_page_checks();
+    (b.full - a.full, b.identity - a.identity, r)
+}
+
+/// **Review 1, R4: V's `recorded != 0` sentinel.** On a fresh table (the
+/// verified column all 0), a key page whose computed K1 is 0 (the hook)
+/// and whose trailer is 0 is never trusted, cache off:
+///
+/// - the page's own bytes with the trailer zeroed: each of three `get`s of
+///   a key on it runs the full check (never identity), with the model's
+///   answer;
+/// - a checksum-valid separator forgery (`Forge::LastKey`) with the
+///   trailer zeroed: each of three `get`s is `Corruption`, by the full
+///   check.
+#[test]
+fn a_k1_zero_key_page_is_never_trusted_on_a_fresh_table() {
+    plant(None);
+    let s = v_store();
+    let o = s.geo.groups() / 3;
+    let p = s.key_page(o);
+    let k = key_in(&s, o);
+    let mut zero = s.page(p);
+    zero[TRAILER].fill(0);
+    let ctx = format!(
+        "{}: key page {p} (group {o}), trailer 0, K1 standing as 0",
+        s.name
+    );
+    let (db, swap) = s.open(cache_off(), &ctx);
+    swap.set_page(&s.path, p, &zero);
+    for pass in 0..3 {
+        let ctx = format!("{ctx}, get {pass}");
+        let (full, identity, ()) = with_k1_zero(|| expect_value(&s, &db, &k, &ctx));
+        assert_eq!(
+            (full, identity),
+            (1, 0),
+            "{ctx}: (full, identity) key-page checks: a page with K1 0 is never trusted"
+        );
+    }
+    db.close().unwrap();
+
+    let (o, mut bad) = forge_somewhere(&s, 5, Forge::LastKey);
+    bad[TRAILER].fill(0);
+    let p = s.key_page(o);
+    let k = key_in(&s, o);
+    let ctx = format!(
+        "{}: a LastKey forgery on key page {p} (group {o}), trailer 0, K1 standing as 0",
+        s.name
+    );
+    let (db, swap) = s.open(cache_off(), &ctx);
+    swap.set_page(&s.path, p, &bad);
+    for pass in 0..3 {
+        let ctx = format!("{ctx}, get {pass}");
+        let (full, identity, ()) = with_k1_zero(|| expect_corruption(&db, &k, &ctx));
+        assert_eq!(
+            (full, identity),
+            (1, 0),
+            "{ctx}: (full, identity) key-page checks"
+        );
+    }
+    db.close().unwrap();
 }

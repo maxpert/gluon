@@ -15,8 +15,9 @@
 //!   inserted twice is charged once, and 8 threads missing on the same
 //!   pages keep the charge exact.
 //!
-//! All pass before the slice (they pin today's behaviour); the canaries
-//! `MemCountAfterPublish` and `CacheInsertSkipsExisting` must fail them.
+//! All pass before the slice (they pin today's behaviour). Slice 047
+//! dropped M and C; these stay as guards of the memtable and the cache.
+//! The canary `CacheInsertSkipsExisting` must fail the two cache tests.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_race`.
 

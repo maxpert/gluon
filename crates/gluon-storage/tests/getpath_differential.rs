@@ -1,17 +1,6 @@
 //! Slice 047, acceptance 1 (**unchanged results**) and 8 (**unchanged**:
 //! the cache's page count at 8 MiB, scans and `multi_get`).
 //!
-//! - **Table level** ([`fused_find_matches_get_tagged`], F and S): for
-//!   every key page of five fixtures (at least 200 pages: keys of 0 to 24
-//!   bytes under `cp_len` 0 to 16, 1 KiB keys of `FF` bytes, head ties,
-//!   `CONT_NEXT` chains, tombstones, inline, run and large values), every
-//!   key on the page and absent keys, at every snapshot that matters and at
-//!   every SIMD level this CPU has: the fused probe of the verifier
-//!   (`page::testing::fused_check`) answers as `KeyPageView::get` (the K3
-//!   search `get_tagged` runs), names the last entry as the needle and as
-//!   the separator exactly when they are, and accepts exactly the pages
-//!   the verifier accepts. `GLUON_SIMD=scalar` changes only the process
-//!   kernels; this test runs every level itself.
 //! - **Engine** ([`db_matches_the_model`]): `get`, `get_at`, `multi_get`
 //!   and a full scan against a model, with the cache off, at 8 pages and
 //!   on; an empty memtable, a full one and sealed ones; snapshots at every
@@ -24,8 +13,9 @@
 //! counts are pinned by the existing `g5_counts` and `scan_merge_*`
 //! targets, which this slice keeps green.
 //!
-//! Before the slice, the engine tests pass (they pin today's answers) and
-//! the table-level test fails at the `todo!` of `fused_check`.
+//! Both pass before the slice (they pin today's answers). The table-level
+//! test of the fused find (F) and the stitch (S) went with those items,
+//! which slice 047 dropped.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_differential`.
 
@@ -39,11 +29,6 @@ mod getpath_util;
 use g4_util::{PAGE_COST, Region, Store, all_inline, capacity_pages};
 use getpath_util::named;
 use getpath_util::seeds;
-
-#[test]
-fn fused_find_matches_get_tagged() {
-    named::fused_find_matches_get_tagged();
-}
 
 #[test]
 fn db_matches_the_model() {

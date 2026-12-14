@@ -30,9 +30,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -148,15 +148,57 @@ pub fn on_fresh_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 // ---------------------------------------------------------------------------
 // ScriptFs
 
+thread_local! {
+    /// Whether this thread's reads of a [`ScriptClock`] block while its
+    /// freeze is armed ([`freeze_this_thread`]).
+    static FREEZE_ME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread's clock reads as freezable (review 1, R3: a thread
+/// that reads the clock while holding the gate's lock, as a grant in
+/// `wake_locked` does, then holds that lock until [`ScriptClock::thaw`]).
+pub fn freeze_this_thread(on: bool) {
+    FREEZE_ME.with(|f| f.set(on));
+}
+
 /// The scripted clock.
 #[derive(Debug, Default)]
 pub struct ScriptClock {
     pub now: AtomicU64,
     pub reads: AtomicU64,
+    /// Armed: a clock read on a thread marked by [`freeze_this_thread`]
+    /// blocks until [`ScriptClock::thaw`].
+    freeze: Mutex<bool>,
+    thawed: Condvar,
+    /// Clock reads blocked now.
+    pub frozen: AtomicU64,
+}
+
+impl ScriptClock {
+    /// Arms the freeze.
+    pub fn arm_freeze(&self) {
+        *self.freeze.lock().unwrap() = true;
+    }
+
+    /// Disarms the freeze and wakes the blocked clock reads.
+    pub fn thaw(&self) {
+        *self.freeze.lock().unwrap() = false;
+        self.thawed.notify_all();
+    }
 }
 
 impl IoClock for ScriptClock {
     fn now_ns(&self) -> u64 {
+        if FREEZE_ME.with(|f| f.get()) {
+            let mut armed = self.freeze.lock().unwrap();
+            if *armed {
+                self.frozen.fetch_add(1, Ordering::SeqCst);
+                while *armed {
+                    armed = self.thawed.wait(armed).unwrap();
+                }
+                self.frozen.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.now.load(Ordering::SeqCst)
     }
 }
@@ -194,6 +236,9 @@ pub struct ScriptFs {
     pub inner: Arc<dyn Fs>,
     pub clock: Arc<ScriptClock>,
     pub hold: Arc<Hold>,
+    /// The offsets of the table reads that entered the file system while
+    /// a clock read was frozen ([`ScriptClock::arm_freeze`]), in order.
+    pub entered_frozen: Arc<Mutex<Vec<u64>>>,
 }
 
 impl ScriptFs {
@@ -204,6 +249,7 @@ impl ScriptFs {
             inner,
             clock: Arc::new(ScriptClock::default()),
             hold: Arc::new(Hold::default()),
+            entered_frozen: Arc::default(),
         }
     }
 
@@ -221,11 +267,18 @@ impl ScriptFs {
             inner: Arc::new(sim),
             clock: Arc::new(ScriptClock::default()),
             hold: Arc::new(Hold::default()),
+            entered_frozen: Arc::default(),
         }
     }
 
     pub fn arc(&self) -> Arc<dyn Fs> {
         Arc::new(self.clone())
+    }
+
+    /// Whether a read of `offset` entered the file system while a clock
+    /// read was frozen.
+    pub fn entered_frozen(&self, offset: u64) -> bool {
+        self.entered_frozen.lock().unwrap().contains(&offset)
     }
 }
 
@@ -234,10 +287,14 @@ struct ScriptRead {
     inner: Arc<dyn ReadableFile>,
     clock: Arc<ScriptClock>,
     hold: Arc<Hold>,
+    entered_frozen: Arc<Mutex<Vec<u64>>>,
 }
 
 impl ScriptRead {
     fn serve(&self, offset: u64, len: usize) {
+        if self.clock.frozen.load(Ordering::SeqCst) > 0 {
+            self.entered_frozen.lock().unwrap().push(offset);
+        }
         if offset == HOLD_OFFSET {
             self.hold.enter();
         }
@@ -321,6 +378,7 @@ impl Fs for ScriptFs {
             inner,
             clock: Arc::clone(&self.clock),
             hold: Arc::clone(&self.hold),
+            entered_frozen: Arc::clone(&self.entered_frozen),
         }))
     }
     fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
@@ -855,4 +913,393 @@ pub fn sample(done_ns: u64, latency_ns: u64) -> Sample {
 /// A reading of the controller after a run.
 pub fn reading(c: &Controller) -> (Vec<IoRound>, IoStats) {
     (c.trace(), c.stats())
+}
+
+// ---------------------------------------------------------------------------
+// Review 1 (R1-R3): weights
+
+/// Foreground reads on `f` until the gate is in Steady (at most 100,000).
+pub fn to_steady(g: &GatedFs, f: &Arc<dyn ReadableFile>, ctx: &str) {
+    let mut buf = [0u8; 1];
+    let mut n = 0;
+    while g.stats().mode != IoMode::Steady {
+        read(f, IoClass::Foreground, 0, &mut buf);
+        n += 1;
+        assert!(
+            n < 100_000,
+            "{ctx}: test bug: the gate never reaches Steady"
+        );
+    }
+}
+
+/// Runs `last` (this thread's last foreground reads) while a background
+/// read is held inside `fs` (at [`HOLD_OFFSET`], through `g`): every
+/// foreground read is then sampled, and by ruling R1/R2 carries the reads
+/// its countdown counted before it. With one such read per countdown in
+/// use, the foreground's sample weights sum to its reads.
+pub fn with_background_held<R>(g: &Arc<GatedFs>, fs: &ScriptFs, last: impl FnOnce() -> R) -> R {
+    fs.hold.arm();
+    thread::scope(|sc| {
+        let g2 = Arc::clone(g);
+        let bg = sc.spawn(move || {
+            let f = g2.open(&table()).unwrap();
+            let mut b = vec![0u8; PAGE as usize];
+            read(&f, IoClass::Background, HOLD_OFFSET, &mut b);
+        });
+        wait_until("the held background read inside", || {
+            fs.hold.inside.load(Ordering::SeqCst) == 1
+        });
+        let r = last();
+        fs.hold.release();
+        bg.join().unwrap();
+        r
+    })
+}
+
+/// `(ops, weight, samples)` of the foreground.
+pub fn fg_weight(g: &GatedFs) -> (u64, u64, u64) {
+    let s = g.stats();
+    (s.fg.ops, s.fg.weight, s.fg.samples)
+}
+
+/// Ruling R1/R2's invariant, after the run has settled: the foreground's
+/// sample weights sum to its reads.
+#[track_caller]
+pub fn assert_weights_sum_to_reads(g: &GatedFs, ctx: &str) {
+    let (ops, weight, samples) = fg_weight(g);
+    assert_eq!(
+        weight, ops,
+        "{ctx}: the foreground sample weights sum to {weight}, but {ops} foreground reads \
+         completed ({samples} samples)"
+    );
+}
+
+/// Foreground reads per thread in the weight tests: not a multiple of
+/// `FG_SAMPLE`, so a countdown stops part-way and the run's last read
+/// must carry the rest.
+pub const WEIGHT_READS: u64 = 4_099;
+
+/// **R1.** Two adaptive gates (two [`ScriptFs`]), both in Steady, read in
+/// strict alternation on one thread (A, B, A, B, ...): each gate's
+/// controller is fed (its foreground samples and its rounds advance), and
+/// each gate's sample weights sum to its own reads. A countdown kept per
+/// thread rather than per gate samples only the gate whose reads land on
+/// its `FG_SAMPLE`-th step (the reviewer's run: "samples A 0 B 24576;
+/// rounds A +0 B +6").
+pub fn two_gates_in_turn_each_feed_their_controller() {
+    on_fresh_thread(|| {
+        const N: u64 = 65_539;
+        let (fs_a, a, fa) = script_gate();
+        let (fs_b, b, fb) = script_gate();
+        to_steady(&a, &fa, "R1, gate A");
+        to_steady(&b, &fb, "R1, gate B");
+        let (a0, b0) = (a.stats(), b.stats());
+        let mut buf = [0u8; 1];
+        for _ in 0..N {
+            read(&fa, IoClass::Foreground, 0, &mut buf);
+            read(&fb, IoClass::Foreground, 0, &mut buf);
+        }
+        // One read each with a background op in flight: sampled, carrying
+        // what its gate's countdown counted.
+        with_background_held(&a, &fs_a, || read(&fa, IoClass::Foreground, 0, &mut buf));
+        with_background_held(&b, &fs_b, || read(&fb, IoClass::Foreground, 0, &mut buf));
+        let (a1, b1) = (a.stats(), b.stats());
+        let ctx = format!(
+            "R1, two gates read in turn on one thread, {N} reads each in Steady: \
+             samples A +{} B +{}; rounds A +{} B +{}",
+            a1.fg.samples - a0.fg.samples,
+            b1.fg.samples - b0.fg.samples,
+            a1.rounds - a0.rounds,
+            b1.rounds - b0.rounds
+        );
+        assert!(
+            a1.fg.samples > a0.fg.samples + 1 && b1.fg.samples > b0.fg.samples + 1,
+            "{ctx}: each gate's foreground reads must be sampled"
+        );
+        assert!(
+            a1.rounds > a0.rounds && b1.rounds > b0.rounds,
+            "{ctx}: each gate's controller must run rounds"
+        );
+        assert_weights_sum_to_reads(&a, &format!("{ctx}: gate A"));
+        assert_weights_sum_to_reads(&b, &format!("{ctx}: gate B"));
+    });
+}
+
+/// **R2.** One thread's foreground reads in Steady, each overlapping a
+/// held background op with chance 1 in 4 (seeded), the last one always:
+/// the overlapping reads are sampled and carry the reads their countdown
+/// counted before them, so the foreground's sample weights sum to its
+/// reads exactly.
+pub fn overlapping_reads_carry_their_countdown(seed: u64) {
+    on_fresh_thread(|| {
+        const N: u64 = 1_024;
+        let ctx = format!("R2, seed {seed}");
+        let (fs, g, f) = script_gate();
+        to_steady(&g, &f, &ctx);
+        let mut rng = SimRng::new(seed);
+        let mut buf = [0u8; 1];
+        let mut overlapped = 0;
+        for i in 0..N {
+            if i + 1 == N || rng.chance(1, 4) {
+                with_background_held(&g, &fs, || read(&f, IoClass::Foreground, 0, &mut buf));
+                overlapped += 1;
+            } else {
+                read(&f, IoClass::Foreground, 0, &mut buf);
+            }
+        }
+        assert_weights_sum_to_reads(
+            &g,
+            &format!(
+                "{ctx}: {N} foreground reads in Steady, {overlapped} of them with a \
+                 background op in flight"
+            ),
+        );
+    });
+}
+
+/// **R3, the weight invariant.** `threads` threads each make
+/// [`WEIGHT_READS`] foreground reads in Steady (with `background`, while
+/// another thread makes background reads all along); then each makes one
+/// more with a background op held in flight (sampled, carrying its
+/// countdown). The foreground's sample weights sum to its reads.
+pub fn weights_sum_to_reads(threads: usize, background: bool) {
+    let ctx = format!("R3, {threads} thread(s), background reads all along: {background}");
+    let (fs, g, f) = script_gate();
+    to_steady(&g, &f, &ctx);
+    let stop = AtomicBool::new(false);
+    let bar = Barrier::new(threads + 1);
+    thread::scope(|sc| {
+        let bg = background.then(|| {
+            let (g2, stop) = (Arc::clone(&g), &stop);
+            sc.spawn(move || {
+                let f = g2.open(&table()).unwrap();
+                let mut b = vec![0u8; PAGE as usize];
+                while !stop.load(Ordering::SeqCst) {
+                    read(&f, IoClass::Background, PAGE, &mut b);
+                }
+            })
+        });
+        for _ in 0..threads {
+            let (g2, bar) = (Arc::clone(&g), &bar);
+            sc.spawn(move || {
+                let f = g2.open(&table()).unwrap();
+                let mut buf = [0u8; 1];
+                for i in 0..WEIGHT_READS {
+                    read(&f, IoClass::Foreground, (i % 8) * PAGE, &mut buf);
+                }
+                bar.wait(); // reads done
+                bar.wait(); // a background op held
+                read(&f, IoClass::Foreground, 0, &mut buf);
+                bar.wait(); // last reads done
+            });
+        }
+        bar.wait();
+        stop.store(true, Ordering::SeqCst);
+        if let Some(h) = bg {
+            h.join().unwrap();
+        }
+        fs.hold.arm();
+        let g2 = Arc::clone(&g);
+        let held = sc.spawn(move || {
+            let f = g2.open(&table()).unwrap();
+            let mut b = vec![0u8; PAGE as usize];
+            read(&f, IoClass::Background, HOLD_OFFSET, &mut b);
+        });
+        wait_until(&format!("{ctx}: the held background read inside"), || {
+            fs.hold.inside.load(Ordering::SeqCst) == 1
+        });
+        bar.wait();
+        bar.wait();
+        fs.hold.release();
+        held.join().unwrap();
+    });
+    assert_weights_sum_to_reads(&g, &ctx);
+}
+
+/// The offset of the read the overtaking tests start (no other read of
+/// theirs uses it).
+pub const OVERTAKE_OFFSET: u64 = 5 * PAGE;
+
+/// Yields the overtaking tests give the new read to overtake. Bounded: the
+/// right outcome is that it does not, and a read blocked on the gate's
+/// lock shows nothing to wait for. Never a false failure; the bound only
+/// sets how surely a gate that lets the read overtake is caught.
+pub const OVERTAKE_YIELDS: u32 = 200_000;
+
+fn waiting_of(g: &GatedFs, class: IoClass) -> u64 {
+    let s = g.stats();
+    match class {
+        IoClass::Foreground => s.fg.waiting,
+        IoClass::Background => s.bg.waiting,
+    }
+}
+
+/// The overtaking check. Limits forced to `before`; one `class` read held
+/// inside the file system and two more waiting for a permit. A thread
+/// marked by [`freeze_this_thread`] calls `raise`, whose wake grants one
+/// waiter and freezes at the grant's clock read with the gate's lock held:
+/// one `class` waiter is left, with the fast path open (`raise` lifts the
+/// foreground limit to `0xFFFF`, or promotes the background waiters by a
+/// stall). A new foreground read then starts; it must not enter the file
+/// system while the waiter waits (it may enter only once the lock is free
+/// again, after the waiter's grant).
+fn a_new_read_does_not_overtake(
+    ctx: &str,
+    class: IoClass,
+    before: (u32, u32),
+    raise: &(dyn Fn(&GatedFs) + Sync),
+    lower: &dyn Fn(&GatedFs),
+) {
+    let (fs, g, _f) = script_gate();
+    g.force_limits(Some(before));
+    fs.hold.arm();
+    let started = AtomicBool::new(false);
+    let overtook = thread::scope(|sc| {
+        let spawn_read = |class: IoClass, offset: u64| {
+            let f = g.open(&table()).unwrap();
+            let started = &started;
+            sc.spawn(move || {
+                let mut b = [0u8; 1];
+                if offset == OVERTAKE_OFFSET {
+                    started.store(true, Ordering::SeqCst);
+                }
+                read(&f, class, offset, &mut b);
+            })
+        };
+        let held = spawn_read(class, HOLD_OFFSET);
+        wait_until(&format!("{ctx}: the held read inside"), || {
+            fs.hold.inside.load(Ordering::SeqCst) == 1
+        });
+        let w1 = spawn_read(class, PAGE);
+        wait_until(&format!("{ctx}: one waiter"), || waiting_of(&g, class) == 1);
+        let w2 = spawn_read(class, 2 * PAGE);
+        wait_until(&format!("{ctx}: two waiters"), || {
+            waiting_of(&g, class) == 2
+        });
+        fs.clock.arm_freeze();
+        let g2 = Arc::clone(&g);
+        let s = sc.spawn(move || {
+            freeze_this_thread(true);
+            raise(&g2);
+            freeze_this_thread(false);
+        });
+        wait_until(
+            &format!("{ctx}: a grant's clock read frozen with the gate's lock held"),
+            || fs.clock.frozen.load(Ordering::SeqCst) == 1,
+        );
+        let r = spawn_read(IoClass::Foreground, OVERTAKE_OFFSET);
+        wait_until(&format!("{ctx}: the new read started"), || {
+            started.load(Ordering::SeqCst)
+        });
+        let mut overtook = false;
+        for _ in 0..OVERTAKE_YIELDS {
+            if fs.entered_frozen(OVERTAKE_OFFSET) {
+                overtook = true;
+                break;
+            }
+            thread::yield_now();
+        }
+        fs.clock.thaw();
+        s.join().unwrap();
+        lower(&g);
+        fs.hold.release();
+        for h in [held, w1, w2, r] {
+            h.join().unwrap();
+        }
+        overtook || fs.entered_frozen(OVERTAKE_OFFSET)
+    });
+    assert!(
+        !overtook,
+        "{ctx}: a new foreground read entered the file system while a waiter it must not \
+         overtake still waited"
+    );
+}
+
+/// **R3, the fast-path admission guard, a foreground waiter.** Limits
+/// forced to `(1, 1)`: one foreground read held, two waiting. Forcing
+/// `(0xFFFF, 1)` opens the fast path; its wake grants one waiter and
+/// freezes. A new foreground read must not overtake the other.
+pub fn a_new_read_does_not_overtake_a_foreground_waiter() {
+    a_new_read_does_not_overtake(
+        "R3, a foreground waiter",
+        IoClass::Foreground,
+        (1, 1),
+        &|g| g.force_limits(Some((0xFFFF, 1))),
+        &|_| {},
+    );
+}
+
+/// **R3, the fast-path admission guard, a promoted background waiter.**
+/// Limits forced to `(0xFFFF, 1)` (the fast path open): one background
+/// read held, two waiting (`B` = 1). Raising the stall promotes them; its
+/// wake grants one and freezes. A new foreground read must not overtake
+/// the other while the stall is up.
+pub fn a_new_read_does_not_overtake_a_promoted_background_waiter() {
+    a_new_read_does_not_overtake(
+        "R3, a promoted background waiter while stalled",
+        IoClass::Background,
+        (0xFFFF, 1),
+        &|g| g.set_stalled(true),
+        &|g| g.set_stalled(false),
+    );
+}
+
+/// **R3, `op_done`'s batch flush.** Through an adaptive gate (outside
+/// Static, where `op_done` counts), observed as `IoStats::user_ops` (the
+/// ops handed to the controller):
+///
+/// - in Startup, 5 ops done on a thread reach the controller at that
+///   thread's next (sampled) read;
+/// - 7 more ops done on it reach it at the first sample after the
+///   thread's exit;
+/// - in Steady, 3 ops done on a fresh thread reach it by the thread's
+///   first sample (within `FG_SAMPLE` reads).
+pub fn op_done_reaches_the_controller_at_a_sample_and_at_thread_exit() {
+    let (_fs, g, f) = script_gate();
+    let user_ops = || g.stats().user_ops;
+    assert_ne!(
+        g.stats().mode,
+        IoMode::Steady,
+        "test bug: a fresh gate in Steady"
+    );
+    let mut buf = [0u8; 1];
+    on_fresh_thread(|| {
+        let mut buf = [0u8; 1];
+        g.op_done(5);
+        read(&f, IoClass::Foreground, 0, &mut buf);
+        assert_eq!(
+            user_ops(),
+            5,
+            "R3 op_done: 5 ops done, then a sampled read on the same thread (Startup)"
+        );
+        g.op_done(7);
+    });
+    read(&f, IoClass::Foreground, 0, &mut buf);
+    assert_eq!(
+        user_ops(),
+        12,
+        "R3 op_done: 7 more ops done on a thread that then exited, then a sampled read"
+    );
+    to_steady(&g, &f, "R3 op_done");
+    let before = user_ops();
+    on_fresh_thread(|| {
+        let mut buf = [0u8; 1];
+        g.op_done(3);
+        let s0 = g.stats().fg.samples;
+        let mut n = 0;
+        while g.stats().fg.samples == s0 {
+            read(&f, IoClass::Foreground, 0, &mut buf);
+            n += 1;
+            assert!(
+                n <= u64::from(FG_SAMPLE),
+                "R3 op_done: no sample within {FG_SAMPLE} reads in Steady"
+            );
+        }
+        assert_eq!(
+            user_ops() - before,
+            3,
+            "R3 op_done: 3 ops done in Steady, then this thread's reads up to a sample \
+             ({n} reads)"
+        );
+    });
 }
