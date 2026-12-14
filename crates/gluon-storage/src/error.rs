@@ -27,6 +27,10 @@ pub enum Error {
     /// Slice 032: the call would write, and the store was opened with
     /// `Options::read_only`.
     ReadOnly,
+    /// Slice 048a: the request would pin more reader-held memory than the
+    /// budget allows (e.g. `Db::iter` once reader-held bytes reach the
+    /// memtables share).
+    OverBudget(String),
 }
 
 impl Error {
@@ -40,6 +44,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Corruption(m) => write!(f, "corruption: {m}"),
+            Error::OverBudget(m) => write!(f, "over memory budget: {m}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             Error::Poisoned => write!(f, "store poisoned by an earlier write failure; reopen it"),
             Error::Busy(m) => write!(f, "store busy: {m}"),
