@@ -627,16 +627,6 @@ fn check_core<const STOP: u8>(
     // `g42_steps`, and dropped it: see [`tag_unchecked`]).
     let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
     key_buf[..cp].copy_from_slice(prefix);
-    // Slice 047 (S): for a key of at most 16 bytes, the key is built in a
-    // register (the prefix, loaded once, its head bytes and up to 12 suffix
-    // bytes from one bounds-checked 16-byte load) and stored once, so the
-    // hash's loads forward from that one store. Longer keys are stitched as
-    // before. The bytes hashed and compared are the same either way.
-    let short_prefix = if cp <= 16 {
-        load16(b, s.kheap_off).map(|x| u128::from_le_bytes(x) & low_bytes(cp))
-    } else {
-        None
-    };
     // Collected keys: sized once for the page (each key is at most `cp +
     // 4` bytes plus its suffix), with slack, trimmed after.
     let collect_base = collect.as_ref().map_or(0, |c| c.bytes.len());
@@ -665,35 +655,21 @@ fn check_core<const STOP: u8>(
         if key_len > MAX_KEY_LEN {
             return Err(at(&format!("entry {i}: key above 1,024 bytes")));
         }
-        let hk = head_key_bytes(stored_at(b, go + 4 * li));
-        let mut key_len = key_len;
-        if key_len <= 16
-            && let Some(p128) = short_prefix
-            && let Some(sfx) = load16(b, s.kheap_off + kprev)
-        {
-            let head = u128::from(u32::from_le_bytes(hk) & HEAD_MASK[valid]);
-            let mut kv = p128
-                | head.checked_shl(8 * cp as u32).unwrap_or(0)
-                | u128::from_le_bytes(sfx)
-                    .checked_shl(8 * (cp + valid) as u32)
-                    .unwrap_or(0);
-            if key_len == 16 && planted(Canary::StitchDropsLastByte16) {
-                kv &= low_bytes(15);
-                key_len = 15;
-            }
-            if let Some(dst) = key_buf.first_chunk_mut::<16>() {
-                *dst = kv.to_le_bytes();
-            }
+        key_buf[cp..cp + 4].copy_from_slice(&head_key_bytes(stored_at(b, go + 4 * li)));
+        move16(
+            &mut key_buf,
+            cp + valid,
+            b,
+            s.kheap_off + kprev,
+            suffix.len(),
+        );
+        // Slice 047's canary `StitchDropsLastByte16` (S itself was dropped):
+        // the stitched 16-byte key loses its last byte.
+        let key_len = if key_len == 16 && planted(Canary::StitchDropsLastByte16) {
+            15
         } else {
-            key_buf[cp..cp + 4].copy_from_slice(&hk);
-            move16(
-                &mut key_buf,
-                cp + valid,
-                b,
-                s.kheap_off + kprev,
-                suffix.len(),
-            );
-        }
+            key_len
+        };
         let stored_tag = b[go + G_TAGS + li];
         if stored_tag != tag(key_hash(&key_buf[..key_len])) && !tag_unchecked(i) {
             return Err(at(&format!("entry {i}: tag does not match the key")));
@@ -822,26 +798,6 @@ const _: () = {
     assert!(simd::PAGE_LEN == PAGE_SIZE);
     assert!(u32::from_le_bytes(simd::HEAD_PAD_BYTES) == u32::from_le_bytes(HEAD_PAD_BYTES));
 };
-
-/// The low `n` bytes of a 128-bit register (all of it from 16).
-#[inline(always)]
-fn low_bytes(n: usize) -> u128 {
-    if n >= 16 {
-        u128::MAX
-    } else {
-        (1u128 << (8 * n)) - 1
-    }
-}
-
-/// The head bytes a key holds, by its valid count `0..=4`, as a mask of
-/// the head's little-endian word.
-const HEAD_MASK: [u32; 5] = [0, 0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF];
-
-/// The 16 bytes at `at`, if the page has them.
-#[inline(always)]
-fn load16(b: &PageBuf, at: usize) -> Option<[u8; 16]> {
-    b.get(at..).and_then(|x| x.first_chunk::<16>()).copied()
-}
 
 /// Entry `i`'s seq from the seq column at `seq_off` of width `seq_w`
 /// (K4 bounded every delta); `seq_base` past the page.
