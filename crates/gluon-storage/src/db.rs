@@ -340,6 +340,15 @@ pub struct Options {
     /// No bound: an entry larger than the cache's probation ring is simply
     /// not cached. Values over 65,536 bytes are never cached.
     pub entry_cache_max_entry_bytes: u32,
+    /// Slice 044a (G5, design 04 §3.2): the reader gap `g`, in pages: a
+    /// point read moves up to `g` pages it does not need between two it
+    /// needs rather than split the read. A key page that misses the cache
+    /// is read with its group's whole run when the run is at most `min(g +
+    /// 1, 63)` pages; a run value's missing pages are read in clusters at
+    /// gap `g`. The writer's run cap for small values is `R = min(g + 1,
+    /// 64)`, so groups of small values are read whole. `0..=63`, default 1
+    /// (`R` = 2: the default writes the bytes it wrote before).
+    pub read_gap_pages: u8,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -402,6 +411,7 @@ impl Default for Options {
             key_page_share: 100,
             entry_cache_share: 0,
             entry_cache_max_entry_bytes: crate::entry_cache::DEFAULT_MAX_ENTRY_BYTES,
+            read_gap_pages: crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
         }
     }
 }
@@ -484,6 +494,7 @@ impl Options {
     /// - `inline_value_max` at most 2,048, `old_version_inline_max` at most
     ///   it, `tie_min_fill` at most 100 (slice 040, [`BuilderConfig`]).
     /// - `key_page_share` at most 100 (slice 043).
+    /// - `read_gap_pages` at most 63 (slice 044a).
     ///
     /// [`BuilderConfig`]: crate::page::BuilderConfig
     /// - `memory_budget` at least 256 MiB, and the shares within it (slice
@@ -497,13 +508,15 @@ impl Options {
     ///
     /// The size comparisons and the level targets saturate, so no value
     /// overflows.
-    /// The table v2 writer numbers these options give (slice 040); `S` and
-    /// `R` keep their defaults.
+    /// The table v2 writer numbers these options give (slice 040): `S`
+    /// keeps its default, and `R` is `min(g + 1, 64)` at the reader gap `g`
+    /// (slice 044a), 2 by default.
     pub(crate) fn builder_config(&self) -> crate::page::BuilderConfig {
         crate::page::BuilderConfig {
             inline_max: self.inline_value_max as usize,
             old_inline_max: self.old_version_inline_max as usize,
             tie_min_fill: self.tie_min_fill,
+            run_cap_pages: crate::pipeline::point::run_cap_pages(self.read_gap_pages),
             ..crate::page::BuilderConfig::default()
         }
     }
@@ -603,6 +616,13 @@ impl Options {
                     self.entry_cache_share, self.block_cache_bytes
                 ))
             })?;
+        }
+        if self.read_gap_pages > crate::pipeline::point::MAX_READ_GAP_PAGES {
+            return bad(format!(
+                "read_gap_pages {} above {}",
+                self.read_gap_pages,
+                crate::pipeline::point::MAX_READ_GAP_PAGES
+            ));
         }
         self.builder_config().validate()?;
         Limits::of(self)
@@ -2766,6 +2786,7 @@ impl Db {
             opts.l0_stop_trigger,
             opts.table_bytes,
         ));
+        tables.set_read_gap(opts.read_gap_pages);
         let mut version = Version::default();
         for (l, metas) in state.levels.iter().enumerate() {
             if l >= MAX_LEVELS && !metas.is_empty() {
@@ -5063,14 +5084,18 @@ fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// whose bounds hold `key` (a binary search over the level's table
 /// bounds), and stops at the first version found. Each table is probed in
 /// the G3 steps (slice 040, `LoadedTable::get`): filter, fence, then
-/// `get_value` through the block cache `pages`. A cached read allocates
-/// nothing but the returned value; a read that misses the cache adds the
-/// page buffer and its `Arc`; a large value is read from the file, never
-/// cached.
+/// `get_value_gap` through the block cache `pages`. A cached read
+/// allocates nothing but the returned value; a read that misses the cache
+/// adds, per page it admits, the page's `Arc` and its cache entry; a large
+/// value is read from the file, never cached.
 ///
 /// Slice 025: also returns the seq of the version found (a tombstone's
 /// included), 0 if none, which an entry cache fill records; `hash` is
 /// `key_hash(key)` if the caller has it.
+///
+/// Slice 044a: P0 first (the filter blocks of the first [`P0_TABLES`]
+/// candidate tables, design 04 §3.1), and one copy: the table writes the
+/// value straight into the returned `Vec`, reserved to its length.
 fn get_one(
     sv: &SuperVersion,
     snapshot: Seq,
@@ -5085,25 +5110,44 @@ fn get_one(
     }
     let hash = hash.unwrap_or_else(|| key_hash(key));
     let mut cache = CacheRef::new(pages);
-    with_scratch(|buf| {
-        let mut levels = sv.version.levels.iter();
-        if let Some(l0) = levels.next() {
-            for t in l0.iter().filter(|t| in_range(t, key)) {
-                if let Some((kind, seq)) = t.get(key, hash, snapshot, &mut cache, buf)? {
-                    return Ok((found(kind, buf), seq));
-                }
-            }
+    let mut tables = candidates(sv, key);
+    let mut first: [Option<&Arc<TableHandle>>; P0_TABLES] = [None; P0_TABLES];
+    if crate::pipeline::point::prefetch_on() {
+        for (slot, t) in first.iter_mut().zip(tables.by_ref()) {
+            t.prefetch_filter(hash);
+            *slot = Some(t);
         }
-        for level in levels {
-            let Some(t) = level_table(level, key) else {
-                continue;
-            };
-            if let Some((kind, seq)) = t.get(key, hash, snapshot, &mut cache, buf)? {
-                return Ok((found(kind, buf), seq));
-            }
+    }
+    let mut value = Vec::new();
+    for t in first.into_iter().flatten().chain(tables) {
+        if let Some((kind, seq)) = t.get(key, hash, snapshot, &mut cache, &mut value)? {
+            return Ok((
+                match kind {
+                    ValueKind::Tombstone => None,
+                    _ => Some(value),
+                },
+                seq,
+            ));
         }
-        Ok((None, 0))
-    })
+    }
+    Ok((None, 0))
+}
+
+/// The candidate tables P0 prefetches the filters of before the first
+/// probe (slice 044a): the rest are probed without it.
+const P0_TABLES: usize = 16;
+
+/// The tables that may hold `key`, newest first: the L0 tables whose bounds
+/// hold it, then the one table per deeper level whose bounds do.
+fn candidates<'a>(
+    sv: &'a SuperVersion,
+    key: &'a [u8],
+) -> impl Iterator<Item = &'a Arc<TableHandle>> {
+    let mut levels = sv.version.levels.iter();
+    let l0 = levels.next().map_or(&[][..], Vec::as_slice);
+    l0.iter()
+        .filter(move |t| in_range(t, key))
+        .chain(levels.filter_map(move |level| level_table(level, key)))
 }
 
 /// Kills the entry of every key `batch` writes (design 04 §4.4 step 2).

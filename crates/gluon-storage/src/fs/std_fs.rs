@@ -10,7 +10,11 @@
 //! the requested range is exposed from that buffer:
 //! [`ReadableFile::read_block`] returns the aligned buffer itself, with no
 //! copy; [`ReadableFile::read_exact_at`] copies the range into the
-//! caller's buffer. `A` and `M` are the override given to
+//! caller's buffer, unless the read is already aligned (offset and length
+//! multiples of `A`, the caller's buffer at a multiple of `M`), which it
+//! reads straight into the caller's buffer: the same OS read, with no
+//! buffer of its own and no copy (slice 044a, the point read's scratch).
+//! `A` and `M` are the override given to
 //! [`StdFs::uncached_with_alignment`], else `gluon_sys::io_alignment` of
 //! the table file, detected once per file when it is opened (tables are
 //! opened once and kept open).
@@ -380,6 +384,50 @@ impl AlignedReadable {
         Ok((buf, (offset - lo) as usize))
     }
 
+    /// Whether a read of `buf.len()` bytes at `offset` into `buf` is
+    /// already aligned (slice 044a): the offset and the length multiples of
+    /// the offset alignment, the address a multiple of the memory
+    /// alignment. Such a read needs no buffer of its own.
+    fn is_aligned(&self, offset: u64, buf: &[u8]) -> bool {
+        let a = self.align.offset;
+        offset.is_multiple_of(a as u64)
+            && buf.len().is_multiple_of(a)
+            && buf.as_ptr().addr().is_multiple_of(self.align.memory)
+    }
+
+    /// [`ReadableFile::read_exact_at`] of an aligned read (see
+    /// [`AlignedReadable::is_aligned`]): one OS read straight into `buf`,
+    /// with no buffer of its own and no copy (slice 044a). The read is the
+    /// one [`AlignedReadable::read_aligned`] would issue, `[offset, offset +
+    /// len)`; a range past the end of the file is `UnexpectedEof` before any
+    /// read, and a short count is `UnexpectedEof` after it.
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let len = buf.len();
+        let eof = || {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "read of {len} B at {offset} past the end of a {} B file",
+                    self.len
+                ),
+            )
+        };
+        u64::try_from(len)
+            .ok()
+            .and_then(|l| offset.checked_add(l))
+            .filter(|&e| e <= self.len)
+            .ok_or_else(eof)?;
+        let step = self.align.offset.max(self.align.memory);
+        let got = fill_aligned(len, step, |got| {
+            gluon_sys::pread(self.file.as_fd(), &mut buf[got..], offset + got as u64)
+        });
+        self.after_read(offset, len);
+        if got? < len {
+            return Err(eof());
+        }
+        Ok(())
+    }
+
     /// After an OS read of `[lo, lo + n)`: drops the range's cached pages
     /// unless the file was opened `O_DIRECT`. Runs whether the read
     /// succeeded or not.
@@ -417,6 +465,9 @@ impl ReadableFile for AlignedReadable {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
+        }
+        if self.is_aligned(offset, buf) {
+            return self.read_direct(offset, buf);
         }
         let (b, start) = self.read_aligned(offset, buf.len(), None)?;
         buf.copy_from_slice(&b[start..start + buf.len()]);

@@ -181,17 +181,32 @@ fn assert_right_sized(db: &Db, blocks: &[Block], group: u64, fill: Fill, mode: M
     );
 }
 
-/// The reads a fill must make: one per page it caches for `get` and
-/// `multi_get` (plus the table's two open reads, if the table cache opens
-/// it on first use); at least one for a scan or seeks.
+/// The reads a fill must make. For `get` and `multi_get`: at most one per
+/// page it caches, plus the table's two open reads (if the table cache opens
+/// it on first use); at least one per distinct key page the fill touches,
+/// since the cache starts empty and every last key is in its own group, whose
+/// key page no other group's read covers. At least one for a scan or seeks.
+///
+/// Slice 044a re-baseline (G5, design 04 §3.1, §3.2): a cold `get` whose
+/// group run is at most `min(g + 1, 63)` pages caches the key page and the
+/// run pages it needs from one coalesced read, so the reads can be fewer
+/// than the pages cached. The old premise (one read per page cached) became
+/// the upper bound; the lower bound is the distinct cold key pages. The
+/// charge checks (`assert_right_sized`) are unchanged.
 fn assert_fill_reads(reads: u64, blocks: &[Block], fill: Fill, ctx: &str) {
     match fill {
         Fill::Get | Fill::MultiGet => {
             let p = pages(blocks);
+            let key_pages = blocks
+                .iter()
+                .map(|b| b.offset)
+                .collect::<std::collections::BTreeSet<u64>>()
+                .len() as u64;
             assert!(
-                (p..=p + 2).contains(&reads),
-                "{ctx}: {reads} reads; expected one per page read ({p}), plus at most the \
-                 table's 2 open reads (premise)"
+                (key_pages..=p + 2).contains(&reads),
+                "{ctx}: {reads} reads; expected at least one per distinct cold key page \
+                 ({key_pages}) and at most one per page cached ({p}) plus the table's 2 \
+                 open reads (premise)"
             );
         }
         Fill::Scan | Fill::Seek => assert!(reads > 0, "{ctx}: no read (premise)"),
