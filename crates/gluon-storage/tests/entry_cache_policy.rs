@@ -39,6 +39,7 @@
 //! |---|---|
 //! | `NoBorrow`: a fill never borrows M (today's rule) | test 1, test 4 |
 //! | `FillAbsentOnFirstMiss`: an absent first miss fills ring S, as before slice 051 | test 6 |
+//! | `AbsentGhostPassesValue`: a value fill that finds an absent miss's fingerprint is a ghost hit (to M) | `a_value_fill_after_an_absent_miss_goes_to_probation` |
 //!
 //! ```sh
 //! scripts/heavy cargo test -p gluon-storage --release --test entry_cache_policy
@@ -493,9 +494,11 @@ fn hit_rate_guard_misses_track_distinct_keys_and_beat_an_lru() {
 // ---------------------------------------------------------------------------
 // 6. B2: an absent key's first miss fills nothing
 
-/// 10K keys `miss…` whose ghost fingerprints (bits 16-31 of the hash, the
-/// rule `entry_cache.rs` documents) are distinct: no first miss can be a
-/// ghost hit on another key's fingerprint, so none may fill.
+/// 10K keys `miss…` whose ghost fingerprints are distinct: no first miss
+/// can be a ghost hit on another key's fingerprint, so none may fill. The
+/// fingerprint is taken from bits 16-31 of the hash (`entry_cache.rs`);
+/// since the slice 051 review one of those bits may tag its origin, so the
+/// keys are picked distinct on bits 17-30, which any 15 of the 16 keep.
 fn absent_keys(n: usize) -> (Vec<Vec<u8>>, HashSet<u16>) {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(n);
@@ -503,20 +506,17 @@ fn absent_keys(n: usize) -> (Vec<Vec<u8>>, HashSet<u16>) {
     while out.len() < n {
         let k = key("miss", i);
         i += 1;
-        if seen.insert(ghost_fp(&k)) {
+        if seen.insert(fp_core(&k)) {
             out.push(k);
         }
     }
     (out, seen)
 }
 
-/// The ghost fingerprint `entry_cache.rs` documents: bits 16-31 of the
-/// hash, 0 mapped to 1.
-fn ghost_fp(k: &[u8]) -> u16 {
-    match (key_hash(k) >> 16) as u16 {
-        0 => 1,
-        f => f,
-    }
+/// Bits 17-30 of the hash: inside every ghost fingerprint of 15 or 16 of
+/// bits 16-31.
+fn fp_core(k: &[u8]) -> u16 {
+    ((key_hash(k) >> 17) & 0x3FFF) as u16
 }
 
 /// Acceptance 6: 10K distinct absent misses link nothing and fill nothing;
@@ -563,7 +563,7 @@ fn an_absent_keys_first_miss_records_only_its_ghost() {
     // fingerprint is none of the absent keys', so not a ghost hit.)
     let k = (0..)
         .map(|i| key("valu", i))
-        .find(|k| !fps.contains(&ghost_fp(k)))
+        .find(|k| !fps.contains(&fp_core(k)))
         .expect("a key");
     let h = key_hash(&k);
     assert_eq!(c.fill(h, &k, Some(&val(0)), SEQ, SEQ), Fill::Live);
@@ -571,6 +571,108 @@ fn an_absent_keys_first_miss_records_only_its_ghost() {
     assert_eq!((v.ring, v.state, v.freq), (Ring::S, State::Live, 0));
     let st = c.stats();
     assert_eq!((st.entries, st.fills, st.ghost_hits), (4, 4, 3), "{st:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Review finding (slice 051): an absent miss's fingerprint is no pass to M
+// for a value
+
+/// Fills both rings (one stripe, 152-byte entries), then promotes 500 keys
+/// `A…` to M: each filled and hit once in S, then pushed out of S by
+/// `2 × ns` never-hit fills. Returns the cache, the `A` keys and `ns`.
+fn main_with_a(tag: &'static str) -> (EntryCache, Vec<Vec<u8>>, u64) {
+    let c = one_stripe();
+    let (ns, nm) = per_ring(&c);
+    let mut p = Picker::new(&c, tag);
+    fill_never_hit(&c, &mut p, ns + nm);
+    let a: Vec<Vec<u8>> = (0..500).map(|i| key("A___", i)).collect();
+    for (i, k) in a.iter().enumerate() {
+        fill(&c, k, i as u64);
+        hit(&c, k, i as u64);
+    }
+    for i in 0..2 * ns {
+        let k = key("push", i);
+        let f = c.fill(key_hash(&k), &k, Some(&val(i)), SEQ, SEQ);
+        assert!(matches!(f, Fill::Live | Fill::Dropped), "{f:?}");
+    }
+    assert_eq!(a_in_m(&c, &a), 500, "fixture: A promoted to M");
+    (c, a, ns)
+}
+
+fn a_in_m(c: &EntryCache, a: &[Vec<u8>]) -> usize {
+    a.iter().filter(|k| ring(c, k) == Some(Ring::M)).count()
+}
+
+/// The slice 051 review's finding, and its ruling: a fingerprint records
+/// its origin. One stored by an absent first miss (B2) makes a later
+/// absent miss a ghost hit, but a value fill that finds it is no ghost
+/// hit: it drops the fingerprint and fills S (probation), counting no
+/// ghost hit. The pattern is a check-then-insert: `get(k)` absent (its
+/// fingerprint is stored), `put(k)` (its kill finds no entry), `get(k)`
+/// (a value miss).
+///
+/// After both rings fill and 500 keys `A` are promoted to M, `10 × ns`
+/// such keys are each missed absent, killed, and filled with a value once.
+/// The value fills must go to S like any one-hit value (S3-FIFO keeps
+/// one-hit keys out of M), and A must stay in M as in the control, which
+/// fills the same number of one-hit values with no absent miss first. A
+/// few fills may still meet a colliding fingerprint (15 or 16 bits), so
+/// the bound is 1% of the fills, not 0 (the finding: all but 2 of
+/// 12,190 went to M, and A fell to 0 of 500).
+#[test]
+fn a_value_fill_after_an_absent_miss_goes_to_probation() {
+    // The control: one-hit value fills only.
+    let (c, a, ns) = main_with_a("ctl_");
+    let keys = 10 * ns;
+    let g0 = c.stats().ghost_hits;
+    for i in 0..keys {
+        let k = key("one_", i);
+        let f = c.fill(key_hash(&k), &k, Some(&val(i)), SEQ, SEQ);
+        assert!(matches!(f, Fill::Live | Fill::Dropped), "{f:?}");
+    }
+    let control_a = a_in_m(&c, &a);
+    let control_ghosts = c.stats().ghost_hits - g0;
+    eprintln!("control: A in M {control_a}/500, ghost hits {control_ghosts} in {keys} fills");
+
+    // Check-then-insert keys.
+    let (c, a, _) = main_with_a("cti_");
+    let g0 = c.stats().ghost_hits;
+    let (mut to_m, mut in_s) = (0u64, 0u64);
+    for i in 0..keys {
+        let k = key("cti_", 1 << 30 | i);
+        let h = key_hash(&k);
+        assert_eq!(c.get(h, &k, SEQ), None, "key {i}");
+        let _ = c.fill(h, &k, None, SEQ, SEQ);
+        c.kill(h, &k);
+        let f = c.fill(h, &k, Some(&val(i)), SEQ, SEQ);
+        assert!(matches!(f, Fill::Live | Fill::Dropped), "{f:?}");
+        match ring(&c, &k) {
+            Some(Ring::M) => to_m += 1,
+            Some(Ring::S) => in_s += 1,
+            None => {}
+        }
+    }
+    let ghosts = c.stats().ghost_hits - g0;
+    let got_a = a_in_m(&c, &a);
+    eprintln!(
+        "check-then-insert: {to_m} of {keys} value fills went to M ({in_s} to S), \
+         ghost hits {ghosts}, A in M {got_a}/500"
+    );
+    assert!(
+        to_m * 100 <= keys,
+        "{to_m} of {keys} value fills after an absent miss went straight to M: an absent \
+         miss's fingerprint is no ghost hit for a value (slice 051 review)"
+    );
+    assert!(
+        ghosts * 100 <= keys,
+        "{ghosts} ghost hits in {keys} value fills after an absent miss: a value fill that \
+         finds an absent-tagged fingerprint counts no ghost hit"
+    );
+    assert!(
+        got_a >= control_a,
+        "A in M: {got_a} of 500 after the check-then-insert keys, {control_a} in the control: \
+         one-hit values displaced main"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -618,6 +720,15 @@ mod canaries {
             Canary::NoBorrow,
             "hit_rate_guard_misses_track_distinct_keys_and_beat_an_lru",
             hit_rate_guard_misses_track_distinct_keys_and_beat_an_lru,
+        );
+    }
+
+    #[test]
+    fn canary_absent_ghost_passing_a_value_fails_the_review_test() {
+        canary(
+            Canary::AbsentGhostPassesValue,
+            "a_value_fill_after_an_absent_miss_goes_to_probation",
+            a_value_fill_after_an_absent_miss_goes_to_probation,
         );
     }
 

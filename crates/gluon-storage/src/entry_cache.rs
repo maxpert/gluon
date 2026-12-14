@@ -391,6 +391,12 @@ pub mod canary {
         /// compaction writes, is 10,000 millibits per key (the value
         /// before slice 051). Must fail `filter_density`'s test 5.
         Density10Bits,
+        /// Slice 051 review: a value fill that finds a fingerprint an
+        /// absent first miss stored is a ghost hit and goes to M (the
+        /// fingerprint's origin is ignored). Must fail
+        /// `entry_cache_policy`'s
+        /// `a_value_fill_after_an_absent_miss_goes_to_probation`.
+        AbsentGhostPassesValue,
     }
 
     thread_local! {
