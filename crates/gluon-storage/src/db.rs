@@ -358,6 +358,17 @@ pub struct Options {
     /// size stay static (`read_gap_pages`, 64 pages). For A/B runs and
     /// count-exact tests.
     pub adaptive_io: bool,
+    /// Slice 050 (decision 5): the most of each block cache shard, in
+    /// percent, that paged metadata pages (index and filter pages of
+    /// tables held as shells) may hold at the `Meta` priority. `0..=100`,
+    /// default 50. (Red-commit stub: not validated, no effect yet.)
+    pub meta_page_share: u8,
+    /// Slice 050 (decision 6), a test and bench knob: caps the metadata
+    /// share's limit at `min(the remainder of the budget, value)`; it may
+    /// go below the 16 MiB floor, and the bytes it leaves stay
+    /// unallocated. `None`, the default, leaves the share as it is.
+    #[doc(hidden)]
+    pub metadata_limit: Option<u64>,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -422,6 +433,8 @@ impl Default for Options {
             entry_cache_max_entry_bytes: crate::entry_cache::DEFAULT_MAX_ENTRY_BYTES,
             read_gap_pages: crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
             adaptive_io: true,
+            meta_page_share: 50,
+            metadata_limit: None,
         }
     }
 }
@@ -3684,7 +3697,45 @@ impl Db {
             background: share(l.limits.background, background),
             metadata: share(l.limits.metadata, metadata),
             over: metadata > l.limits.metadata,
+            // Slice 050 red-commit stub.
+            metadata_wanted: 0,
         }
+    }
+
+    /// Slice 050 (tests): every table the table cache holds loaded now,
+    /// with its form, its metadata charge, the Full charge it would take
+    /// (`wanted`), and whether it is pinned. Takes the cache lock.
+    #[doc(hidden)]
+    pub fn table_charges(&self) -> Vec<crate::table_cache::TableCharge> {
+        todo!("slice 050: Db::table_charges")
+    }
+
+    /// Slice 050 (tests): per block cache shard, `(Meta charge, the shard's
+    /// Meta cap: meta_page_share percent of its capacity)`. Empty with the
+    /// cache off. A diagnostic: takes each shard's read lock in turn.
+    #[doc(hidden)]
+    pub fn cache_meta_usage(&self) -> Vec<(u64, u64)> {
+        todo!("slice 050: Db::cache_meta_usage")
+    }
+
+    /// Slice 050 (test hook, F3): demotes table `number`, if it is loaded
+    /// Full and not pinned, to a shell built from it with no I/O. Returns
+    /// whether it did.
+    #[doc(hidden)]
+    pub fn demote_table(&self, number: u64) -> Result<bool> {
+        let _ = number;
+        todo!("slice 050: Db::demote_table")
+    }
+
+    /// Slice 050 (test hook, F2): promotes table `number`, if it is loaded
+    /// as a shell and its Full charge fits the metadata share's free room
+    /// with `limit / 16` left over and no other promotion is in flight,
+    /// on this thread (charge, read, verify, swap). Never evicts. Returns
+    /// whether it did.
+    #[doc(hidden)]
+    pub fn promote_table(&self, number: u64) -> Result<bool> {
+        let _ = number;
+        todo!("slice 050: Db::promote_table")
     }
 
     /// The table cache's counters (slice 029), for tests and measurement.

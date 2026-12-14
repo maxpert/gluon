@@ -69,6 +69,10 @@ pub struct MemoryUsage {
     /// Metadata's live bytes exceed its limit. Phase 1 only reports this;
     /// slice 029 pages metadata to enforce the share.
     pub over: bool,
+    /// Slice 050 (G): the metadata charge every open table would take in
+    /// its Full form; more than `metadata.limit` means the store pages its
+    /// metadata. (Red-commit stub: always 0 until slice 050 lands.)
+    pub metadata_wanted: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -263,6 +267,13 @@ impl Limits {
         let metadata = match fixed.and_then(|f| budget.checked_sub(f)) {
             Some(m) if m >= MIN_METADATA_BYTES => m,
             _ => return refuse(Some(memtables)),
+        };
+        // Slice 050, decision 6 (test knob): cap the share at
+        // `min(remainder, value)`, possibly below the floor; the remainder
+        // left over stays unallocated.
+        let metadata = match o.metadata_limit {
+            Some(cap) => metadata.min(cap),
+            None => metadata,
         };
         Ok(Limits {
             budget,

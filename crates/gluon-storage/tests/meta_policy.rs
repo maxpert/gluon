@@ -1,0 +1,313 @@
+//! Slice 050, acceptance 5: **the residency policy** (F1 to F5).
+//!
+//! - F1: a table loads Full only when its Full charge fits the share's
+//!   free room without evicting anything; else as a shell.
+//! - F2: a promotion never evicts (`named::promotion_never_evicts`).
+//! - F5: read-only uniform gets at 2×: after warm-up, no promotion, no
+//!   demotion and no table load.
+//! - Flush and compaction churn: promotions ≤ demotions + tables
+//!   registered (and, F5, each at most one per table registered).
+//! - L0 tables are Full and pinned.
+//! - F3: every unpinned Full table is demoted before any shell is evicted.
+//! - F2: at most one promotion in flight. A held read (`LogFs::hold`)
+//!   keeps a promotion's region read in flight; a get on another shell
+//!   meanwhile reads paged and does not promote.
+//!
+//! Red on `main`: `Db::table_charges` and the hooks are stubs, and the
+//! table cache reloads whole tables (F5's `opened` moves).
+//!
+//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_policy`.
+
+mod meta_util;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use gluon_storage::Db;
+use gluon_storage::table_cache::TableForm;
+
+use meta_util::named::{self, key_in, measured_gets, shells, unpinned_full};
+use meta_util::*;
+
+/// The table numbers in the store now.
+fn numbers(fs: &LogFs) -> BTreeSet<u64> {
+    tables(&*fs.arc()).iter().map(|t| t.number).collect()
+}
+
+/// F1: the store opens at 2× (open loads every table, in key order): no
+/// eviction, demotion or shell eviction; each Full table fit the room the
+/// tables before it left; each shell's Full charge did not.
+#[test]
+fn f1_full_only_when_it_fits_without_eviction() {
+    let s = big();
+    let (db, _fs) = s.open(Share::TwoX, Cache::Warm);
+    let limit = s.limit(Share::TwoX).unwrap();
+    let st = db.table_cache_stats();
+    assert!(
+        st.evicted == 0 && st.demotions == 0 && st.shell_evictions == 0,
+        "loading at 2x evicted: {st:?}"
+    );
+    let cs = charges(&db);
+    let mut order: Vec<&TableInfo> = s.tables.iter().collect();
+    order.sort_by(|a, b| a.smallest.cmp(&b.smallest));
+    let mut live = 0u64;
+    let (mut full, mut shell) = (0, 0);
+    for t in order {
+        let c = cs
+            .get(&t.number)
+            .unwrap_or_else(|| panic!("table {} not loaded", t.number));
+        match c.form {
+            TableForm::Full => {
+                full += 1;
+                assert!(
+                    live + c.charge <= limit,
+                    "table {}: Full at {} B with {live} B live: did not fit {limit} B",
+                    t.number,
+                    c.charge
+                );
+            }
+            TableForm::Shell => {
+                shell += 1;
+                assert!(
+                    live + c.wanted > limit,
+                    "table {}: a shell, but its Full charge {} B fit ({live} B live, limit \
+                     {limit} B)",
+                    t.number,
+                    c.wanted
+                );
+            }
+        }
+        live += c.charge;
+    }
+    assert!(full > 0 && shell > 0, "2x: {full} Full, {shell} shells");
+    assert_eq!(st.full, full);
+    assert_eq!(st.shells, shell);
+}
+
+#[test]
+fn a_promotion_never_evicts() {
+    named::promotion_never_evicts();
+}
+
+/// F5: read-only uniform gets at 2× after warm-up: no promotion, no
+/// demotion, no load of either form.
+#[test]
+fn read_only_steady_state_moves_nothing() {
+    let s = big();
+    let (db, fs) = s.open(Share::TwoX, Cache::Warm);
+    fs.set_logging(false);
+    warm_up(s, &db, measured_gets(), "warm-up");
+    let a = db.table_cache_stats();
+    for i in uniform(s, 0xF5, measured_gets()) {
+        get_ok(s, &db, i, "steady");
+    }
+    let d = delta(&a, &db.table_cache_stats());
+    assert!(
+        d.promotions == 0
+            && d.demotions == 0
+            && d.opened == 0
+            && d.full_loads == 0
+            && d.shell_loads == 0
+            && d.shell_evictions == 0,
+        "read-only steady state after warm-up: {d:?}"
+    );
+}
+
+/// Flush and compaction churn at 2× (`Inline`): overwrites of the fixture's
+/// keys, so compactions rewrite its tables. Promotions ≤ demotions +
+/// tables registered; and, F5, demotions and promotions each at most one
+/// per table registered. Tables registered are bounded by the new table
+/// numbers (the newest table always survives a compaction).
+#[test]
+fn churn_promotions_are_bounded_by_installs() {
+    let s = big();
+    let (db, fs) = s.open_with(Share::TwoX, Cache::Warm, |o| o.memtable_bytes = 1 << 20);
+    fs.set_logging(false);
+    warm_up(s, &db, measured_gets() / 4, "warm-up");
+    let before = numbers(&fs);
+    let top = *before.iter().max().unwrap();
+    let a = db.table_cache_stats();
+    let mut rng = Rng::new(77);
+    for round in 0..8 {
+        let mut b = gluon_storage::WriteBatch::new();
+        for _ in 0..4_000 {
+            let i = rng.below(s.n);
+            b.put(&s.key(i), &s.value(i));
+        }
+        db.write(&b, false).unwrap();
+        for i in uniform(s, round, 2_000) {
+            get_ok(s, &db, i, &format!("round {round}"));
+        }
+    }
+    db.flush().unwrap();
+    db.compact().unwrap();
+    let d = delta(&a, &db.table_cache_stats());
+    assert!(
+        d.shell_loads > 0,
+        "fixture: no table was read as a shell; {d:?}"
+    );
+    let after = numbers(&fs);
+    let registered = after.iter().max().unwrap().saturating_sub(top);
+    assert!(registered > 0, "fixture: no table was registered");
+    assert!(
+        d.promotions <= d.demotions + registered,
+        "{} promotions > {} demotions + {registered} tables registered; {d:?}",
+        d.promotions,
+        d.demotions
+    );
+    assert!(
+        d.demotions <= registered && d.promotions <= registered,
+        "F5: more than one demotion or promotion per table registered ({registered}); {d:?}"
+    );
+}
+
+/// L0 tables are Full and pinned.
+#[test]
+fn l0_tables_are_full_and_pinned() {
+    let s = big();
+    let (db, fs) = s.open(Share::TwoX, Cache::Warm);
+    db.check_table_cache().unwrap();
+    let before = numbers(&fs);
+    let mut b = gluon_storage::WriteBatch::new();
+    for j in 0..5_000u64 {
+        let k = format!("w{j:015}").into_bytes();
+        b.put(&k, &value(&k, 2, 100));
+    }
+    db.write(&b, false).unwrap();
+    db.flush().unwrap();
+    assert!(db.shape().tables[0] > 0, "fixture: no L0 table");
+    let cs = charges(&db);
+    let new: Vec<u64> = numbers(&fs).difference(&before).copied().collect();
+    assert!(!new.is_empty());
+    for n in new {
+        let c = cs
+            .get(&n)
+            .unwrap_or_else(|| panic!("L0 table {n} not loaded"));
+        assert!(
+            c.form == TableForm::Full && c.pinned,
+            "L0 table {n}: {c:?}, want Full and pinned"
+        );
+    }
+}
+
+/// F3: as L0 tables (Full, pinned) fill the share, unpinned Full tables
+/// are demoted first; a shell is evicted only once no unpinned Full table
+/// is left.
+#[test]
+fn full_tables_are_demoted_before_any_shell_is_evicted() {
+    let s = big();
+    let (db, fs) = s.open_with(Share::TwoX, Cache::Warm, |o| {
+        o.memtable_bytes = 2 << 20;
+        o.l0_compaction_trigger = 1000;
+        o.l0_stop_trigger = 1000;
+    });
+    fs.set_logging(false);
+    db.check_table_cache().unwrap();
+    let mut evicted_at = None;
+    for round in 0..40u64 {
+        let a = db.table_cache_stats();
+        let mut b = gluon_storage::WriteBatch::new();
+        for j in 0..15_000u64 {
+            let k = format!("w{round:03}{j:012}").into_bytes();
+            b.put(&k, &value(&k, 3, 100));
+        }
+        db.write(&b, false).unwrap();
+        db.flush().unwrap();
+        let st = db.table_cache_stats();
+        if st.shell_evictions > a.shell_evictions {
+            let left = unpinned_full(&db);
+            assert!(
+                left.is_empty(),
+                "round {round}: a shell was evicted while Full tables {left:?} were not demoted; \
+                 {st:?}"
+            );
+            evicted_at.get_or_insert(round);
+        }
+    }
+    let st = db.table_cache_stats();
+    assert!(
+        evicted_at.is_some() && st.demotions > 0,
+        "fixture: no shell was evicted after 40 flushes; {st:?}"
+    );
+}
+
+/// F2: one promotion in flight. Three demotions make room; a get on shell
+/// B starts a promotion whose region read is held; meanwhile a get on
+/// shell C reads paged (no region read), C stays a shell, and the
+/// promotion hook on C declines. Released, B is Full: one promotion.
+#[test]
+fn at_most_one_promotion_in_flight() {
+    let s = big();
+    let (db, fs) = s.open(Share::TwoX, Cache::Warm);
+    db.check_table_cache().unwrap();
+    for &n in &unpinned_full(&db)[..3] {
+        assert!(db.demote_table(n).unwrap(), "demote {n}");
+    }
+    let sh = shells(&db);
+    assert!(sh.len() >= 2);
+    let (b, c) = (sh[0], sh[sh.len() / 2]);
+    let tb = s.tables.iter().find(|t| t.number == b).unwrap().clone();
+    fs.hold(move |r| r.table == b && tb.is_region(r));
+    let _release = fs.releaser();
+    let a = db.table_cache_stats();
+    let db = Arc::new(db);
+    let reader = {
+        let db = Arc::clone(&db);
+        let p = Planted::here();
+        std::thread::spawn(move || {
+            p.plant();
+            let s = big();
+            get_ok(s, &db, key_in(s, b), "the promoting get");
+        })
+    };
+    let held = fs.wait_held();
+    assert_eq!(held.table, b);
+    let m = fs.mark();
+    get_ok(s, &db, key_in(s, c), "the get on C during the promotion");
+    let reads = fs.since(m);
+    let cl = classify(&s.tables, &reads);
+    assert_eq!(
+        cl.regions, 0,
+        "C was read whole while B's promotion was in flight"
+    );
+    assert!(!db.promote_table(c).unwrap(), "a second promotion started");
+    assert!(shells(&db).contains(&c), "C is not a shell");
+    fs.release();
+    reader.join().unwrap();
+    let d = delta(&a, &db.table_cache_stats());
+    assert_eq!(d.promotions, 1, "{d:?}");
+    let cs = charges(&db);
+    assert_eq!(cs[&b].form, TableForm::Full, "B after its promotion");
+    let db: Db = Arc::try_unwrap(db).ok().unwrap();
+    db.close().unwrap();
+}
+
+/// Ruling 11: a scan on shells walks their index pages and promotes
+/// nothing, even with room for a promotion.
+#[test]
+fn a_scan_never_promotes() {
+    let s = big();
+    let (db, fs) = s.open(Share::TwoX, Cache::Warm);
+    db.check_table_cache().unwrap();
+    for &n in &unpinned_full(&db)[..3] {
+        assert!(db.demote_table(n).unwrap(), "demote {n}");
+    }
+    let sh = shells(&db);
+    let a = db.table_cache_stats();
+    let m = fs.mark();
+    for &n in &sh {
+        let i = key_in(s, n);
+        let got = db.scan(&s.key(i), None, 2_000).unwrap();
+        assert_eq!(
+            got.len(),
+            2_000.min((s.n - i) as usize),
+            "scan in shell {n}"
+        );
+        assert_eq!(got[0], (s.key(i), s.value(i)));
+    }
+    let d = delta(&a, &db.table_cache_stats());
+    let cl = classify(&s.tables, &fs.since(m));
+    assert_eq!(d.promotions, 0, "a scan promoted: {d:?}");
+    assert_eq!(cl.regions, 0, "a scan read a region: {cl:?}");
+    assert_eq!(shells(&db), sh, "the shells changed under scans");
+}

@@ -1526,3 +1526,130 @@ fn binary_rejects_an_unknown_workload_without_panicking() {
     assert!(!out.status.success(), "an unknown workload succeeded");
     assert_ne!(out.status.code(), Some(101), "the binary panicked");
 }
+
+// ---------------------------------------------------------------------------
+// Slice 050 (G): the meta line's `table_cache` object
+
+/// Slice 050, acceptance 8: a Gluon `run` records `Db::table_cache_stats`
+/// before and after the timed phase in the meta line's `table_cache`
+/// object (`before`, `after`: every `TableCacheStats` field by its name),
+/// and derives `full_loads_per_op`, `region_bytes_per_op` and
+/// `meta_page_reads_per_op` from the two over the timed ops.
+///
+/// The shape (where the derived fields live) is this test's reading of
+/// the spec: in the `table_cache` object, beside `before` and `after`.
+#[test]
+fn meta_line_records_the_table_cache_object() {
+    let root = env::temp_dir().join(format!("gluon-harness-050-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = root.join("data");
+    let dir = dir.to_str().unwrap();
+    let load = root.join("load.jsonl");
+    let out = root.join("run.jsonl");
+    let run = |args: &[&str]| {
+        let r = bench_bin(args);
+        assert!(
+            r.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    };
+    run(&[
+        "load",
+        "--dir",
+        dir,
+        "--keys",
+        "20000",
+        "--value-size",
+        "100",
+        "--settle",
+        "compact",
+        "--out",
+        load.to_str().unwrap(),
+    ]);
+    const OPS: u64 = 4000;
+    run(&[
+        "run",
+        "readrandom",
+        "--dir",
+        dir,
+        "--ops",
+        "4000",
+        "--dist",
+        "uniform",
+        "--warmup-pct",
+        "0",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let text = std::fs::read_to_string(&out).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let meta: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["kind"] == "meta")
+        .collect();
+    assert_eq!(meta.len(), 1, "{text}");
+    let tc = &meta[0]["table_cache"];
+    assert!(
+        tc.is_object(),
+        "no table_cache object in the meta line: {}",
+        meta[0]
+    );
+    let counters = [
+        "opened",
+        "evicted",
+        "full_loads",
+        "region_bytes",
+        "shell_loads",
+        "promotions",
+        "demotions",
+        "shell_evictions",
+        "meta_page_reads",
+        "meta_page_hits",
+    ];
+    let gauges = ["open", "pinned", "full", "shells"];
+    let field = |side: &str, f: &str| {
+        tc[side][f]
+            .as_u64()
+            .unwrap_or_else(|| panic!("table_cache.{side}.{f} missing: {tc}"))
+    };
+    for f in counters {
+        assert!(
+            field("after", f) >= field("before", f),
+            "table_cache.{f} fell: {tc}"
+        );
+    }
+    for side in ["before", "after"] {
+        for f in gauges {
+            field(side, f);
+        }
+        assert_eq!(
+            field(side, "full") + field(side, "shells"),
+            field(side, "open"),
+            "table_cache.{side}: full + shells is not open: {tc}"
+        );
+    }
+    for (derived, f) in [
+        ("full_loads_per_op", "full_loads"),
+        ("region_bytes_per_op", "region_bytes"),
+        ("meta_page_reads_per_op", "meta_page_reads"),
+    ] {
+        let got = tc[derived]
+            .as_f64()
+            .unwrap_or_else(|| panic!("table_cache.{derived} missing: {tc}"));
+        let want = (field("after", f) - field("before", f)) as f64 / OPS as f64;
+        assert!(
+            (got - want).abs() <= 1e-9 * want.max(1.0),
+            "table_cache.{derived} = {got}, want {want}: {tc}"
+        );
+    }
+    // 20,000 keys fit the default share: every table Full, nothing paged.
+    assert_eq!(field("after", "shells"), 0, "{tc}");
+    assert_eq!(
+        field("after", "full_loads") - field("before", "full_loads"),
+        0,
+        "{tc}"
+    );
+}

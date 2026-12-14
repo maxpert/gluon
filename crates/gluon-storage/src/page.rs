@@ -447,6 +447,27 @@ pub mod canary {
         /// sentinel alone keeps it from the identity check on a fresh
         /// table.
         KeyPageK1Zero,
+        /// Slice 050: a get on a shell falls back to loading the table's
+        /// whole metadata region.
+        ShellReloadsRegion,
+        /// Slice 050: a promotion may evict other tables to make room.
+        PromotionEvicts,
+        /// Slice 050: a filter page not in the block cache counts as
+        /// "absent".
+        FilterMissIsAbsent,
+        /// Slice 050: descent skips B3 rule 1 (a child's last entry equals
+        /// the parent's separator).
+        DescentSkipsSeparator,
+        /// Slice 050: descent skips B3 rule 2 (a child's first entry
+        /// follows the bound carried down).
+        DescentSkipsLowerBound,
+        /// Slice 050: the B4 successor (and the iterator's level 0 page
+        /// crossing) skips `order_across`.
+        SuccessorSkipsOrder,
+        /// Slice 050: metadata pages are admitted `Normal`, not `Meta`.
+        MetaAdmittedNormal,
+        /// Slice 050: the shell charge omits the root frame.
+        ShellChargeOmitsRoot,
     }
 
     thread_local! {
@@ -506,6 +527,23 @@ mod canary {
         VerifiedTrustsTrailer,
         #[allow(dead_code)]
         KeyPageK1Zero,
+        // Slice 050 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        ShellReloadsRegion,
+        #[allow(dead_code)]
+        PromotionEvicts,
+        #[allow(dead_code)]
+        FilterMissIsAbsent,
+        #[allow(dead_code)]
+        DescentSkipsSeparator,
+        #[allow(dead_code)]
+        DescentSkipsLowerBound,
+        #[allow(dead_code)]
+        SuccessorSkipsOrder,
+        #[allow(dead_code)]
+        MetaAdmittedNormal,
+        #[allow(dead_code)]
+        ShellChargeOmitsRoot,
     }
 
     #[inline(always)]

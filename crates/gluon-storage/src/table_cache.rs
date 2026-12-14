@@ -204,6 +204,52 @@ pub struct TableCacheStats {
     /// Tables pinned now, L0's included (see "Pinned tables" in the
     /// module docs).
     pub pinned: u64,
+    // Slice 050 (G), red-commit stubs: always 0 until the slice lands.
+    /// Tables loaded in the Full form now.
+    pub full: u64,
+    /// Tables loaded as shells now.
+    pub shells: u64,
+    /// Region reads (`[filter_first, index_root)`), at a first Full load
+    /// and at a promotion.
+    pub full_loads: u64,
+    /// The bytes of those region reads.
+    pub region_bytes: u64,
+    /// Tables loaded as shells (one 8 KiB tail read each).
+    pub shell_loads: u64,
+    /// Shells promoted to Full.
+    pub promotions: u64,
+    /// Full tables demoted to shells.
+    pub demotions: u64,
+    /// Shells evicted.
+    pub shell_evictions: u64,
+    /// Index and filter pages read from a table file on a block cache miss.
+    pub meta_page_reads: u64,
+    /// Index and filter pages found in the block cache.
+    pub meta_page_hits: u64,
+}
+
+/// The form a loaded table takes (slice 050, A).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableForm {
+    /// The filter pages, index level 0 decoded and the fence.
+    Full,
+    /// The footer, the cutoffs, the seed and the root index page.
+    Shell,
+}
+
+/// One loaded table's metadata charge (slice 050, tests).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCharge {
+    /// The table's file number.
+    pub number: u64,
+    pub form: TableForm,
+    /// Its charge to the metadata share now.
+    pub charge: u64,
+    /// The charge it would take Full (its charge, when Full).
+    pub wanted: u64,
+    pub pinned: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +495,7 @@ impl TableCache {
             opened: self.opened.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
             pinned: self.pinned_tables.load(Ordering::Relaxed),
+            ..TableCacheStats::default()
         }
     }
 

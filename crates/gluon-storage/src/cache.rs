@@ -279,6 +279,11 @@ pub enum Priority {
     Normal,
     /// The first to go: a run page a scan read.
     Low,
+    /// Slice 050 (E): an index or filter page of a table held as a shell,
+    /// above `Protected`: admitted while the shard's `Meta` charge stays
+    /// within `meta_page_share`; never evicted by `Protected`, `Normal` or
+    /// `Low` inserts. (Red-commit stub.)
+    Meta,
 }
 
 /// No slot: the end of a list.
@@ -297,6 +302,7 @@ impl Priority {
             Priority::Protected => PROTECTED,
             Priority::Normal => NORMAL,
             Priority::Low => LOW,
+            Priority::Meta => todo!("slice 050: Priority::Meta"),
         }
     }
 }
@@ -516,6 +522,25 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// (at most 100) of each shard's capacity.
     pub fn with_key_page_share(capacity: u64, shards: usize, key_page_share: u8) -> Self {
         Self::sized(capacity, shards, 0, key_page_share)
+    }
+
+    /// Slice 050 (E): as [`BlockCache::with_key_page_share`], with `Meta`
+    /// entries kept within `meta_page_share` percent (at most 100) of each
+    /// shard's capacity. (Red-commit stub.)
+    pub fn with_shares(
+        capacity: u64,
+        shards: usize,
+        key_page_share: u8,
+        meta_page_share: u8,
+    ) -> Self {
+        let _ = (capacity, shards, key_page_share, meta_page_share);
+        todo!("slice 050: BlockCache::with_shares")
+    }
+
+    /// Slice 050 (E): the charge of the `Meta` entries held, per shard. A
+    /// diagnostic: takes each shard's read lock in turn. (Red-commit stub.)
+    pub fn meta_usage(&self) -> Vec<u64> {
+        todo!("slice 050: BlockCache::meta_usage")
     }
 
     /// As [`BlockCache::with_shards`]; with `entry_len` > 0, each shard's
