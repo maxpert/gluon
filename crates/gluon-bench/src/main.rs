@@ -30,6 +30,7 @@ use gluon_bench::workload::{
 use gluon_storage::budget;
 use gluon_storage::db::Background;
 use gluon_storage::fs::StdFs;
+use gluon_storage::fs::gate::IoStats;
 use gluon_storage::{Db, Options};
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +71,9 @@ ENGINE (sizes take K/M/G suffixes):
                             cache report adds the entry cache's counters
   --read-gap G              Gluon: the reader gap in pages, 0..=63 (default 1; slice 044a);
                             the writer's run cap is min(G + 1, 64)
+  --adaptive-io on|off      Gluon: the adaptive I/O controller (default on; slice 046). The
+                            meta line's io object holds io_stats at the end of the warm-up
+                            and of the run; stderr gets one adaptive-io: line per run
   --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 512)
   --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0)
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
@@ -342,6 +346,9 @@ struct EngineSel {
     entry_cache_share: Option<u8>,
     /// `--read-gap`: Gluon's `Options::read_gap_pages` (slice 044a).
     read_gap: Option<u8>,
+    /// `--adaptive-io on|off`: Gluon's `Options::adaptive_io` (slice 046);
+    /// `None` for its default (on).
+    adaptive_io: Option<bool>,
     /// `--inline-value-max`: Gluon's `Options::inline_value_max` (`C`).
     inline_value_max: Option<u32>,
     /// `--old-inline-max`: Gluon's `Options::old_version_inline_max` (`O`).
@@ -423,6 +430,12 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             .num("read-gap")?
             .map(|v| u8::try_from(v).map_err(|_| format!("--read-gap: {v} above 255")))
             .transpose()?,
+        adaptive_io: match a.take("adaptive-io").as_deref() {
+            None => None,
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            Some(v) => return Err(format!("--adaptive-io: {v:?} is not on or off")),
+        },
         inline_value_max: a
             .num("inline-value-max")?
             .map(|v| u32::try_from(v).map_err(|_| format!("--inline-value-max: {v} too large")))
@@ -454,6 +467,9 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         return Err(
             "--entry-cache-share is Gluon's (RocksDB's row_cache is slice 028's)".to_string(),
         );
+    }
+    if sel.rocksdb && sel.adaptive_io.is_some() {
+        return Err("--adaptive-io is Gluon's".to_string());
     }
     if sel.rocksdb
         && (sel.read_gap.is_some()
@@ -611,6 +627,9 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     if let Some(g) = sel.read_gap {
         opts.read_gap_pages = g;
     }
+    if let Some(on) = sel.adaptive_io {
+        opts.adaptive_io = on;
+    }
     if let Some(c) = sel.inline_value_max {
         opts.inline_value_max = c;
     }
@@ -684,6 +703,7 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
             o.entry_cache_max_entry_bytes.to_string(),
         ),
         ("read_gap_pages", o.read_gap_pages.to_string()),
+        ("adaptive_io", o.adaptive_io.to_string()),
         ("inline_value_max", o.inline_value_max.to_string()),
         (
             "old_version_inline_max",
@@ -990,6 +1010,142 @@ struct MetaLine {
     nofile_soft_after: Option<u64>,
     #[serde(default)]
     nofile_hard: Option<u64>,
+    /// Gluon's I/O gate and controller (slice 046): `Db::io_stats` at the
+    /// end of the warm-up and at the end of the run; `None` for RocksDB
+    /// and older lines.
+    #[serde(default)]
+    io: Option<IoReport>,
+}
+
+/// The meta line's `io` object (slice 046).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct IoReport {
+    warmup: IoSnapshot,
+    run: IoSnapshot,
+}
+
+/// One `Db::io_stats` reading. `T`, `B`, `g`, `P_c`, `Xmax` and `lmin`
+/// are the values then; `waits_per_op` covers the phase (open to the end
+/// of the warm-up, then the timed pass); `fg_in_flight_avg` and
+/// `bg_in_flight_avg` are time-averaged from open.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct IoSnapshot {
+    mode: String,
+    target: u32,
+    bg_cap: u32,
+    gap: u8,
+    compaction_read_pages: u32,
+    t_bdp: f64,
+    queue_allowance: u32,
+    xmax_per_s: f64,
+    handoff_ns: u64,
+    lmin_ns: Vec<u64>,
+    rounds: u64,
+    gap_changes: u64,
+    /// The `g` of each round in the controller's trace (its last 64
+    /// rounds), distinct and sorted: the held `g` and the climb's probes
+    /// (§15). Empty for older lines.
+    #[serde(default)]
+    gaps_in_trace: Vec<u8>,
+    promotions: u64,
+    fg_ops: u64,
+    bg_ops: u64,
+    ungated_ops: u64,
+    fg_waits: u64,
+    bg_waits: u64,
+    waits_per_op: f64,
+    fg_in_flight_avg: f64,
+    bg_in_flight_avg: f64,
+    fg_latency_p99_ns: u64,
+    bg_latency_p99_ns: u64,
+}
+
+impl IoSnapshot {
+    /// `s`, with waits per gated op since `since` (the start of the phase).
+    fn new(s: &IoStats, since: Option<&IoStats>) -> IoSnapshot {
+        let (w0, o0) = since.map_or((0, 0), |p| (p.fg.waits + p.bg.waits, p.fg.ops + p.bg.ops));
+        let waits = (s.fg.waits + s.bg.waits).saturating_sub(w0);
+        let ops = (s.fg.ops + s.bg.ops).saturating_sub(o0);
+        IoSnapshot {
+            mode: format!("{:?}", s.mode),
+            target: s.target,
+            bg_cap: s.bg_cap,
+            gap: s.gap,
+            compaction_read_pages: s.compaction_read_pages,
+            t_bdp: finite(s.t_bdp),
+            queue_allowance: s.queue_allowance,
+            xmax_per_s: finite(s.xmax_per_s),
+            handoff_ns: s.handoff_ns,
+            lmin_ns: s.lmin_ns.to_vec(),
+            rounds: s.rounds,
+            gap_changes: s.gap_changes,
+            gaps_in_trace: Vec::new(),
+            promotions: s.promotions,
+            fg_ops: s.fg.ops,
+            bg_ops: s.bg.ops,
+            ungated_ops: s.ungated.ops,
+            fg_waits: s.fg.waits,
+            bg_waits: s.bg.waits,
+            waits_per_op: if ops == 0 {
+                0.0
+            } else {
+                waits as f64 / ops as f64
+            },
+            fg_in_flight_avg: finite(s.fg.in_flight_avg),
+            bg_in_flight_avg: finite(s.bg.in_flight_avg),
+            fg_latency_p99_ns: s.fg.latency_p99_ns,
+            bg_latency_p99_ns: s.bg.latency_p99_ns,
+        }
+    }
+}
+
+/// JSON has no non-finite numbers: they are written as 0.
+fn finite(x: f64) -> f64 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// The `io` report columns: a header, then a row per phase.
+fn format_io(io: &IoReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9} {:>8} {:>8} {:>10}  g_in_trace",
+        "io", "mode", "T", "B", "g", "P_c", "waits/op", "fg_infl", "bg_infl", "xmax/s"
+    );
+    for (phase, s) in [("warm-up", &io.warmup), ("run", &io.run)] {
+        let _ = writeln!(
+            out,
+            "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9.4} {:>8.2} {:>8.2} {:>10.0}  {:?}",
+            phase,
+            s.mode,
+            s.target,
+            s.bg_cap,
+            s.gap,
+            s.compaction_read_pages,
+            s.waits_per_op,
+            s.fg_in_flight_avg,
+            s.bg_in_flight_avg,
+            s.xmax_per_s,
+            s.gaps_in_trace,
+        );
+    }
+    out
+}
+
+/// The distinct `g` of the controller's traced rounds, sorted (§15).
+fn trace_gaps(db: &Db) -> Vec<u8> {
+    let mut g: Vec<u8> = db.io_trace().iter().map(|r| r.gap).collect();
+    g.sort_unstable();
+    g.dedup();
+    g
+}
+
+/// The run's stderr line (slice 046 §7).
+fn io_line(s: &IoStats) -> String {
+    format!(
+        "adaptive-io: T={} B={} g={} Pc={} xmax={:.0} lmin={:?}",
+        s.target, s.bg_cap, s.gap, s.compaction_read_pages, s.xmax_per_s, s.lmin_ns
+    )
 }
 
 /// The `RLIMIT_NOFILE` limits around the startup raise (slice 029).
@@ -1082,6 +1238,7 @@ impl MetaLine {
             nofile_soft_before: NOFILE.get().and_then(|n| n.before),
             nofile_soft_after: NOFILE.get().and_then(|n| n.after),
             nofile_hard: NOFILE.get().and_then(|n| n.hard),
+            io: None,
         }
     }
 
@@ -1277,6 +1434,22 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     };
     let warmup_ns = t_warm.elapsed().as_nanos() as u64;
     let cache_after_warmup = Some((store.cache)());
+    let io_warm = store
+        .gluon_db
+        .as_ref()
+        .map(|d| (d.io_stats(), trace_gaps(d)));
+    // Slice 046: the `io` object and the stderr line, at the end of the run.
+    let io_report = |db: Option<&Arc<Db>>| -> Option<IoReport> {
+        let (db, (warm, warm_gaps)) = (db?, io_warm.as_ref()?);
+        let end = db.io_stats();
+        let end_gaps = trace_gaps(db);
+        eprintln!("{} gaps_in_trace={end_gaps:?}", io_line(&end));
+        let mut warmup = IoSnapshot::new(warm, None);
+        warmup.gaps_in_trace.clone_from(warm_gaps);
+        let mut run = IoSnapshot::new(&end, Some(warm));
+        run.gaps_in_trace = end_gaps;
+        Some(IoReport { warmup, run })
+    };
     let warm_meta = |m: &mut MetaLine| {
         m.warmup_ops = warmup_ops;
         m.warmup_kind = if warmup_scan { "scan" } else { "ops" }.to_string();
@@ -1311,8 +1484,12 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         meta.query_reads_per_query = report.query_reads_per_query();
         meta.query_read_ops = report.query_read_ops;
         meta.background_read_ops = report.background_read_ops();
+        meta.io = io_report(store.gluon_db.as_ref());
         out.json(&meta.json()?)?;
         print!("{}", format_table(&[rec]));
+        if let Some(io) = &meta.io {
+            print!("{}", format_io(io));
+        }
         return store.close();
     }
 
@@ -1372,8 +1549,12 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     };
     meta.reader_span_ns = span(&detail.reader_spans);
     meta.writer_span_ns = span(&detail.writer_spans);
+    meta.io = io_report(store.gluon_db.as_ref());
     out.json(&meta.json()?)?;
     print!("{}", format_table(&[rec]));
+    if let Some(io) = &meta.io {
+        print!("{}", format_io(io));
+    }
     store.close()
 }
 
@@ -1481,6 +1662,7 @@ fn cmd_report(a: Args) -> Result<(), Failure> {
     a.finish()?;
     let mut records = Vec::new();
     let mut scaling: Vec<MetaLine> = Vec::new();
+    let mut ios: Vec<(String, String, IoReport)> = Vec::new();
     for (n, line) in text
         .lines()
         .enumerate()
@@ -1489,6 +1671,9 @@ fn cmd_report(a: Args) -> Result<(), Failure> {
         if let Ok(r) = RunRecord::from_json_line(line) {
             records.push(r);
         } else if let Ok(s) = serde_json::from_str::<MetaLine>(line) {
+            if let Some(io) = &s.io {
+                ios.push((s.engine.clone(), s.workload.clone(), io.clone()));
+            }
             if s.threaded {
                 scaling.push(s);
             }
@@ -1497,6 +1682,10 @@ fn cmd_report(a: Args) -> Result<(), Failure> {
         }
     }
     print!("{}", format_table(&records));
+    for (engine, workload, io) in &ios {
+        println!("\n{engine} {workload}");
+        print!("{}", format_io(io));
+    }
     let mut workloads: Vec<&str> = Vec::new();
     for s in &scaling {
         if !workloads.contains(&s.workload.as_str()) {

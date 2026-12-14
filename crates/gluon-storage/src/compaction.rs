@@ -393,6 +393,9 @@ pub(crate) struct Job<'a> {
     /// to its ledger's background share (slice 028; slice 040: everything a
     /// table v2 builder buffers, the large region included).
     pub tables: &'a Arc<TableCache>,
+    /// Slice 046: the inputs' read size in pages (`P_c`, at most
+    /// `READAHEAD_PAGES`), the I/O controller's when the job started.
+    pub read_pages: u64,
 }
 
 /// Merges the inputs of `pick` and writes the outputs (table v2, slice
@@ -418,7 +421,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     //
     // Inputs are loaded through the table cache as they are reached
     // (slice 029): every L0 table is loaded already.
-    let mut set = ReadSet::new(None);
+    let mut set = ReadSet::compaction(job.read_pages);
     if pick.level == 0 {
         for t in &pick.upper {
             set.table(t)?;

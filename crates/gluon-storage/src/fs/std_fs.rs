@@ -578,6 +578,32 @@ impl Fs for StdFs {
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         Ok(Box::new(StdLock::acquire(path, false)?))
     }
+
+    /// Slice 046 (§5): a monotonic clock (`Instant`), the only clock the
+    /// store reads.
+    fn io_clock(&self) -> Option<Arc<dyn super::IoClock>> {
+        Some(Arc::new(InstantClock::new()))
+    }
+}
+
+/// Slice 046 (§5): [`StdFs`]'s I/O clock, nanoseconds since it was made.
+#[derive(Debug)]
+struct InstantClock {
+    origin: std::time::Instant,
+}
+
+impl InstantClock {
+    fn new() -> InstantClock {
+        InstantClock {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+impl super::IoClock for InstantClock {
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
 }
 
 /// A lock held by [`StdFs::lock`]: the locked file, open. Dropping it
@@ -695,6 +721,10 @@ impl Fs for UncachedStdFs {
 
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         StdFs.lock_existing(path)
+    }
+
+    fn io_clock(&self) -> Option<Arc<dyn super::IoClock>> {
+        StdFs.io_clock()
     }
 }
 

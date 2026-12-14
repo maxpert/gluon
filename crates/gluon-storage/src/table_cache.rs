@@ -322,8 +322,10 @@ pub(crate) struct TableCache {
     pin_reserve: AtomicU64,
 
     /// The reader gap `g` its tables' point reads use (slice 044a,
-    /// `Options::read_gap_pages`); each table copies it when it loads.
-    read_gap: AtomicU8,
+    /// `Options::read_gap_pages`). Slice 046: live; each table holds this
+    /// cell and reads it per operation, and the I/O gate stores the online
+    /// `g` into it (`GatedFs::attach_gap`).
+    read_gap: Arc<AtomicU8>,
 
     /// Bytes of tables evicted while held, still charged until their last
     /// holder drops them (see [`TableCache::evict_meta`]).
@@ -370,7 +372,9 @@ impl TableCache {
             pending: AtomicU64::new(0),
             pinned_tables: AtomicU64::new(0),
             pin_reserve: AtomicU64::new(u64::MAX),
-            read_gap: AtomicU8::new(crate::pipeline::point::DEFAULT_READ_GAP_PAGES),
+            read_gap: Arc::new(AtomicU8::new(
+                crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
+            )),
             waiters: AtomicU64::new(0),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
@@ -392,6 +396,11 @@ impl TableCache {
     /// The reader gap tables loaded now take.
     pub(crate) fn read_gap(&self) -> u8 {
         self.read_gap.load(Ordering::Relaxed)
+    }
+
+    /// The live gap's cell, shared with every table loaded (slice 046).
+    pub(crate) fn read_gap_cell(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.read_gap)
     }
 
     /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
@@ -1000,7 +1009,7 @@ pub(crate) struct LoadedTable {
     charge: Option<MetaCharge>,
     /// The reader gap `g` of its point reads (slice 044a), the table
     /// cache's when it loaded.
-    gap: u8,
+    gap: Arc<AtomicU8>,
 }
 
 impl LoadedTable {
@@ -1047,7 +1056,7 @@ impl LoadedTable {
             table,
             used: AtomicBool::new(false),
             charge: None,
-            gap: cache.read_gap(),
+            gap: cache.read_gap_cell(),
         };
         charge.set(t.metadata_bytes());
         t.charge = Some(charge);
@@ -1060,7 +1069,9 @@ impl LoadedTable {
             table,
             used: AtomicBool::new(false),
             charge: None,
-            gap: crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
+            gap: Arc::new(AtomicU8::new(
+                crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
+            )),
         }
     }
 
@@ -1125,7 +1136,14 @@ impl LoadedTable {
         // The filter's hash is reused by the page search (slice 045).
         Ok(self
             .table
-            .get_value_hashed(key, hash, snapshot, cache, out, self.gap)?
+            .get_value_hashed(
+                key,
+                hash,
+                snapshot,
+                cache,
+                out,
+                self.gap.load(Ordering::Relaxed),
+            )?
             .map(|f| (f.kind, f.seq)))
     }
 

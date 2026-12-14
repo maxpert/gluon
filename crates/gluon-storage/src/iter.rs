@@ -44,7 +44,7 @@ use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{EntryRef, PageCache, ReadAhead, Table2, Table2Iter};
+use crate::table2::{EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -282,9 +282,10 @@ enum Reads {
     /// An engine scan of at most this many entries (ruling R1): adaptive,
     /// each source's reads sized from what the limit still asks for.
     Hinted(usize),
-    /// Compaction: `READAHEAD_PAGES`-page reads from the first, from the
-    /// file (its inputs are read in order, whole).
-    Direct,
+    /// Compaction: reads of this many pages (`P_c`, slice 046; at most
+    /// `READAHEAD_PAGES`) from the first, from the file (its inputs are
+    /// read in order, whole).
+    Direct(u64),
 }
 
 impl<'a> TableIt<'a> {
@@ -303,7 +304,7 @@ impl<'a> TableIt<'a> {
                 TableIt::Cached(
                     match reads {
                         Reads::Hinted(limit) => it.hinted(limit),
-                        Reads::Scan | Reads::Direct => it,
+                        Reads::Scan | Reads::Direct(_) => it,
                     }
                     .with_read_ahead(ra),
                 )
@@ -314,7 +315,7 @@ impl<'a> TableIt<'a> {
                     match reads {
                         Reads::Hinted(limit) => it.adaptive().hinted(limit),
                         Reads::Scan => it.adaptive(),
-                        Reads::Direct => it,
+                        Reads::Direct(pages) => it.with_max_pages(pages),
                     }
                     .with_read_ahead(ra),
                 )
@@ -518,10 +519,19 @@ impl<'a> ReadSet<'a> {
             reads: if pages.is_some() {
                 Reads::Scan
             } else {
-                Reads::Direct
+                Reads::Direct(READAHEAD_PAGES)
             },
             tables: Vec::new(),
             levels: Vec::new(),
+        }
+    }
+
+    /// Compaction's set (slice 046): from the files, in reads of
+    /// `read_pages` pages (`P_c`), within `1..=READAHEAD_PAGES`.
+    pub(crate) fn compaction(read_pages: u64) -> ReadSet<'a> {
+        ReadSet {
+            reads: Reads::Direct(read_pages.clamp(1, READAHEAD_PAGES)),
+            ..ReadSet::new(None)
         }
     }
 

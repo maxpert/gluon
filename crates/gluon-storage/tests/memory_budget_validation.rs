@@ -19,6 +19,7 @@ mod memory_budget_util;
 
 use gluon_storage::db::Background;
 use gluon_storage::fs::SimFs;
+use gluon_storage::fs::control::CONTROL_CHARGE;
 use gluon_storage::{Error, Options};
 use memory_budget_util::*;
 
@@ -58,7 +59,10 @@ fn exactly_256_mib_opens() {
 
 /// The defaults open: 64 MiB memtables × (2 + 1) = 192 MiB, an 8 MiB
 /// cache, and the background reserve and metadata in the other 56 MiB. A
-/// new store holds nothing, so every share's live bytes are 0.
+/// new store holds nothing, so every share's live bytes are 0, but for the
+/// I/O controller's state, charged to metadata at open while
+/// `adaptive_io` is on (slice 046, ruling 9): `CONTROL_CHARGE`, and 0 with
+/// `adaptive_io` off.
 #[test]
 fn the_defaults_open() {
     let o = Options::default();
@@ -80,10 +84,28 @@ fn the_defaults_open() {
             u.background.live,
             u.metadata.live
         ),
-        (0, 0, 0, 0),
-        "a new store holds nothing: {u:?}"
+        (0, 0, 0, CONTROL_CHARGE as u64),
+        "a new store holds nothing but its controller: {u:?}"
     );
     assert!(!u.over, "{u:?}");
+    db.close().unwrap();
+
+    let mut o = Options::default();
+    o.adaptive_io = false;
+    let fs = SimFs::new();
+    let db = open_sim(&fs, o.clone()).unwrap_or_else(|e| panic!("adaptive_io off: {e}"));
+    let u = db.memory_usage();
+    check_usage(&u, &o, "adaptive_io off");
+    assert_eq!(
+        (
+            u.memtables.live,
+            u.block_cache.live,
+            u.background.live,
+            u.metadata.live
+        ),
+        (0, 0, 0, 0),
+        "adaptive_io off: a new store holds nothing: {u:?}"
+    );
     db.close().unwrap();
 }
 

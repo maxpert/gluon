@@ -1,0 +1,903 @@
+//! Slice 046 (§4): `GatedFs`, a two-class semaphore in front of table reads
+//! and writes, driven by the controller (`fs::control`).
+//!
+//! - **Gated:** a table file's (`.gtb`) `read_exact_at` and `read_block`,
+//!   one permit of the thread's class each ([`with_class`]); and its write
+//!   hand-overs, one background permit each whatever the thread's class:
+//!   `flush`, `sync`, and an `append` that takes the bytes since the last
+//!   hand-over past 1 MiB (`StdFs`'s write buffer). Every other file (the
+//!   WAL, the manifest, `CURRENT`) is only counted, as "ungated".
+//! - **Fast path:** one atomic word packs the in-flight and waiting counts
+//!   of both classes; a second holds the controller's limits. Under its
+//!   limit with no waiter of its class, an op takes its permit with one
+//!   compare-and-swap and gives it back with one `fetch_sub`, no lock.
+//! - **Slow path:** a waiter registers on the word under the mutex, in the
+//!   same compare-and-swap that finds it may not go, then waits on its
+//!   class's condvar. A release that sees waiters takes the mutex and
+//!   grants permits (the word's counts move at the grant, so a granted
+//!   waiter holds its permit before it runs); no wake-up is lost.
+//! - **The controller** is fed one sample per completed read under the
+//!   mutex in adaptive mode (decision: the round accumulators stay a plain
+//!   struct, so the pure state machine of the discrete-event tests is the
+//!   one the gate runs). Static mode never takes the mutex but to wake a
+//!   waiter, and never makes one (it admits everything).
+//! - **Foreground is counted, not limited** (§12 ruling 4, applied after
+//!   the §9 bench: limiting it to `T` cost 6 to 25% at 4 and 8 readers on
+//!   the RAM disk). In adaptive mode a foreground op always takes its
+//!   permit at once and is measured as before; `T` and `B` bound
+//!   background only (background still yields to the foreground in
+//!   flight, and keeps its floor of one). Forced limits
+//!   ([`GatedFs::force_limits`]) still limit the foreground, as the gate
+//!   tests need. A promoted (stalled) background op then goes at once
+//!   too.
+//! - **Permits are RAII guards,** released on `Err` and on unwind. A permit
+//!   is held only across one call into the inner file, which takes no
+//!   engine lock, and a thread waits only while holding none: the wait
+//!   graph cannot cycle.
+
+use std::cell::Cell;
+use std::fmt;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+pub use super::control::{
+    ClassStats, ControlConfig, IoClass, IoKind, IoMode, IoRound, IoStats, Occupancy, Sample,
+};
+use super::control::{Controller, Limits, wake_class};
+use super::{BlockBuf, FileLock, Fs, IoClock, ReadableFile, WritableFile, is_table_path};
+
+thread_local! {
+    static CLASS: Cell<IoClass> = const { Cell::new(IoClass::Foreground) };
+}
+
+/// Runs `f` with this thread's I/O class set to `class`, and restores the
+/// previous class after it, on unwind too.
+pub fn with_class<R>(class: IoClass, f: impl FnOnce() -> R) -> R {
+    struct Restore(IoClass);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CLASS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CLASS.with(|c| c.replace(class)));
+    f()
+}
+
+/// This thread's I/O class.
+pub fn current_class() -> IoClass {
+    CLASS.with(Cell::get)
+}
+
+/// The write buffer a hand-over drains: `StdFs`'s, 1 MiB.
+const HANDOVER_BYTES: u64 = 1 << 20;
+const PAGE: u64 = 4096;
+/// The foreground limit the gate publishes in adaptive mode (ruling 4):
+/// above any in-flight count the 16-bit word can hold, so never reached.
+const FG_COUNTED: u32 = 0xFFFF;
+
+/// The limits the gate admits by: the controller's, but in adaptive mode
+/// with no forced limits the foreground is counted, not limited (ruling 4).
+fn gate_limits(adaptive: bool, ctrl: &Controller) -> Limits {
+    let mut l = ctrl.limits();
+    if adaptive && !ctrl.is_forced() {
+        l.fg = FG_COUNTED;
+    }
+    l
+}
+
+/// No forced gap.
+const NO_GAP: u16 = u16::MAX;
+
+// ---------------------------------------------------------------------------
+// The word: in flight and waiting, per class, 16 bits each.
+
+const FG_IN: u64 = 1;
+const BG_IN: u64 = 1 << 16;
+const FG_WAIT: u64 = 1 << 32;
+const BG_WAIT: u64 = 1 << 48;
+
+fn field(w: u64, shift: u32) -> u32 {
+    (w >> shift & 0xFFFF) as u32
+}
+
+fn in_inc(c: IoClass) -> u64 {
+    match c {
+        IoClass::Foreground => FG_IN,
+        IoClass::Background => BG_IN,
+    }
+}
+
+fn wait_inc(c: IoClass) -> u64 {
+    match c {
+        IoClass::Foreground => FG_WAIT,
+        IoClass::Background => BG_WAIT,
+    }
+}
+
+fn idx(c: IoClass) -> usize {
+    match c {
+        IoClass::Foreground => 0,
+        IoClass::Background => 1,
+    }
+}
+
+fn occupancy(w: u64, stalled: bool) -> Occupancy {
+    Occupancy {
+        fg_in_flight: field(w, 0),
+        bg_in_flight: field(w, 16),
+        fg_waiting: field(w, 32),
+        bg_waiting: field(w, 48),
+        stalled,
+    }
+}
+
+fn in_flight(w: u64) -> u32 {
+    field(w, 0) + field(w, 16)
+}
+
+fn waiting(w: u64) -> u32 {
+    field(w, 32) + field(w, 48)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---------------------------------------------------------------------------
+// Counters
+
+/// One class's counters (§6).
+struct Counters {
+    ops: AtomicU64,
+    bytes: AtomicU64,
+    waits: AtomicU64,
+    wait_ns: AtomicU64,
+    /// Σ latency (issue to done), ns: its mean, and with the clock's span
+    /// the time-averaged ops in flight (Little's law).
+    latency_ns: AtomicU64,
+    peak: AtomicU64,
+    /// Latencies by `64 - leading_zeros(ns)`: bucket `k` holds
+    /// `[2^(k-1), 2^k)`.
+    hist: [AtomicU64; 65],
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Counters {
+            ops: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            wait_ns: AtomicU64::new(0),
+            latency_ns: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            hist: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl Counters {
+    fn op(&self, bytes: u64) {
+        self.ops.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn latency(&self, ns: u64) {
+        self.latency_ns.fetch_add(ns, Ordering::Relaxed);
+        let k = (u64::BITS - ns.leading_zeros()) as usize;
+        self.hist[k].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn stats(&self, in_flight: u32, waiting: u32, span_ns: u64) -> ClassStats {
+        let ops = self.ops.load(Ordering::Relaxed);
+        let lat = self.latency_ns.load(Ordering::Relaxed);
+        let total: u64 = self.hist.iter().map(|h| h.load(Ordering::Relaxed)).sum();
+        let mut p99 = 0;
+        if total > 0 {
+            let rank = (total * 99).div_ceil(100);
+            let mut seen = 0;
+            for (k, h) in self.hist.iter().enumerate() {
+                seen += h.load(Ordering::Relaxed);
+                if seen >= rank {
+                    // The bucket's upper bound.
+                    p99 = match k {
+                        0 => 0,
+                        64.. => u64::MAX,
+                        _ => (1u64 << k) - 1,
+                    };
+                    break;
+                }
+            }
+        }
+        ClassStats {
+            ops,
+            bytes: self.bytes.load(Ordering::Relaxed),
+            waits: self.waits.load(Ordering::Relaxed),
+            wait_ns: self.wait_ns.load(Ordering::Relaxed),
+            latency_mean_ns: lat.checked_div(total).unwrap_or(0),
+            latency_p99_ns: p99,
+            in_flight: u64::from(in_flight),
+            in_flight_peak: self.peak.load(Ordering::Relaxed),
+            in_flight_avg: if span_ns > 0 {
+                lat as f64 / span_ns as f64
+            } else {
+                0.0
+            },
+            waiting: u64::from(waiting),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The gate
+
+/// What the mutex guards.
+#[derive(Debug)]
+struct Inner {
+    ctrl: Controller,
+    /// Permits granted to waiters of each class and not yet taken.
+    grants: [u32; 2],
+    /// The clock at the last grant of each class (for `H`).
+    grant_ns: [u64; 2],
+    /// The table cache's live gap, once the store attaches it.
+    gap_sink: Option<Arc<AtomicU8>>,
+    /// `Db::force_io_gap`.
+    forced_gap: Option<u8>,
+}
+
+struct Shared {
+    clock: Option<Arc<dyn IoClock>>,
+    /// The controller adapts (`adaptive_io` and a clock).
+    adaptive: bool,
+    word: AtomicU64,
+    limits: AtomicU64,
+    /// Writers waiting on background work now (the stall flag, counted).
+    stall: AtomicU32,
+    closed: AtomicBool,
+    inner: Mutex<Inner>,
+    cv: [Condvar; 2],
+    class: [Counters; 2],
+    ungated: Counters,
+    promotions: AtomicU64,
+    /// Foreground user ops finished since the controller last took them
+    /// ([`GatedFs::op_done`]; §15's climb signal), adaptive mode only.
+    ops_pending: AtomicU64,
+    /// `P_c` and the live `g` (or the forced one), for lock-free reads.
+    compaction_pages: AtomicU32,
+    gap: AtomicU8,
+    forced_gap: AtomicU16,
+    born_ns: u64,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gate")
+            .field("adaptive", &self.adaptive)
+            .field(
+                "word",
+                &format_args!("{:#018x}", self.word.load(Ordering::Relaxed)),
+            )
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// A permit, held across one call into the inner file. Dropping it (on
+/// unwind) releases it.
+struct Permit<'a> {
+    g: &'a Shared,
+    class: IoClass,
+    armed: bool,
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.g.release(self.class, None);
+        }
+    }
+}
+
+/// How an op got its permit.
+struct Admission {
+    /// Ops holding permits right after it took its own, itself included.
+    n_issue: u32,
+    waited: bool,
+    /// The clock when the permit was granted to it (if it waited).
+    granted_ns: u64,
+}
+
+impl Shared {
+    fn now(&self) -> u64 {
+        self.clock.as_ref().map_or(0, |c| c.now_ns())
+    }
+
+    fn stalled(&self) -> bool {
+        self.stall.load(Ordering::Acquire) > 0
+    }
+
+    fn admissible(&self, class: IoClass, w: u64) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        let l = Limits::unpack(self.limits.load(Ordering::Acquire));
+        super::control::admit(&l, class, &occupancy(w, self.stalled()), false)
+    }
+
+    fn note_peak(&self, class: IoClass, w: u64) {
+        let n = match class {
+            IoClass::Foreground => field(w, 0),
+            IoClass::Background => field(w, 16),
+        };
+        self.class[idx(class)]
+            .peak
+            .fetch_max(u64::from(n), Ordering::Relaxed);
+    }
+
+    /// Takes a permit of `class`, waiting if the limits say so.
+    fn acquire(&self, class: IoClass) -> Admission {
+        if class == IoClass::Background && self.stalled() {
+            self.promotions.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut w = self.word.load(Ordering::Acquire);
+        while self.admissible(class, w) {
+            let next = w + in_inc(class);
+            match self
+                .word
+                .compare_exchange_weak(w, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.note_peak(class, next);
+                    return Admission {
+                        n_issue: in_flight(next),
+                        waited: false,
+                        granted_ns: 0,
+                    };
+                }
+                Err(x) => w = x,
+            }
+        }
+        self.acquire_slow(class)
+    }
+
+    fn acquire_slow(&self, class: IoClass) -> Admission {
+        let asked = self.now();
+        let c = idx(class);
+        let mut inner = lock(&self.inner);
+        // Admitted, or registered as a waiter, in one compare-and-swap: a
+        // release that comes later sees the waiter and wakes it.
+        let mut w = self.word.load(Ordering::Acquire);
+        loop {
+            let go = self.admissible(class, w);
+            let next = if go {
+                w + in_inc(class)
+            } else {
+                w + wait_inc(class)
+            };
+            match self
+                .word
+                .compare_exchange(w, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) if go => {
+                    drop(inner);
+                    self.note_peak(class, next);
+                    return Admission {
+                        n_issue: in_flight(next),
+                        waited: false,
+                        granted_ns: 0,
+                    };
+                }
+                Ok(_) => break,
+                Err(x) => w = x,
+            }
+        }
+        let granted_ns = loop {
+            if inner.grants[c] > 0 {
+                inner.grants[c] -= 1;
+                break inner.grant_ns[c];
+            }
+            if self.closed.load(Ordering::Acquire) {
+                // Shutdown admits everything: take the permit unasked.
+                self.word.fetch_add(
+                    in_inc(class).wrapping_sub(wait_inc(class)),
+                    Ordering::AcqRel,
+                );
+                break self.now();
+            }
+            inner = self.cv[c]
+                .wait(inner)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
+        drop(inner);
+        let w = self.word.load(Ordering::Acquire);
+        self.note_peak(class, w);
+        let counters = &self.class[c];
+        counters.waits.fetch_add(1, Ordering::Relaxed);
+        counters
+            .wait_ns
+            .fetch_add(self.now().saturating_sub(asked), Ordering::Relaxed);
+        Admission {
+            n_issue: in_flight(w).max(1),
+            waited: true,
+            granted_ns,
+        }
+    }
+
+    /// Grants permits to waiters while the controller admits one. Mutex
+    /// held.
+    fn wake_locked(&self, inner: &mut Inner) {
+        loop {
+            let w = self.word.load(Ordering::Acquire);
+            if waiting(w) == 0 {
+                return;
+            }
+            let o = occupancy(w, self.stalled());
+            let class = if self.closed.load(Ordering::Acquire) {
+                if o.fg_waiting > 0 {
+                    IoClass::Foreground
+                } else {
+                    IoClass::Background
+                }
+            } else {
+                match wake_class(&gate_limits(self.adaptive, &inner.ctrl), &o) {
+                    Some(c) => c,
+                    None => return,
+                }
+            };
+            let next = w.wrapping_add(in_inc(class).wrapping_sub(wait_inc(class)));
+            if self
+                .word
+                .compare_exchange(w, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let c = idx(class);
+            inner.grants[c] += 1;
+            inner.grant_ns[c] = self.now();
+            self.cv[c].notify_one();
+        }
+    }
+
+    /// After the controller may have changed: publishes its limits, `P_c`
+    /// and `g`. Mutex held.
+    fn publish(&self, inner: &Inner) {
+        self.limits.store(
+            gate_limits(self.adaptive, &inner.ctrl).pack(),
+            Ordering::Release,
+        );
+        self.compaction_pages
+            .store(inner.ctrl.compaction_read_pages(), Ordering::Relaxed);
+        let g = inner.forced_gap.unwrap_or(inner.ctrl.gap());
+        if self.gap.swap(g, Ordering::Relaxed) != g
+            && let Some(sink) = &inner.gap_sink
+        {
+            sink.store(g, Ordering::Relaxed);
+        }
+    }
+
+    /// Gives a permit back; feeds `sample` (its `n_d` filled in here) to an
+    /// adaptive controller; wakes waiters.
+    fn release(&self, class: IoClass, sample: Option<Sample>) {
+        let w = self.word.fetch_sub(in_inc(class), Ordering::AcqRel);
+        let feed = self.adaptive && sample.is_some();
+        if !feed && waiting(w) == 0 {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        if let Some(mut s) = sample.filter(|_| self.adaptive) {
+            s.in_flight_done = in_flight(w).max(1);
+            let rounds = inner.ctrl.rounds();
+            // The user ops finished since the last sample, before this
+            // read's completion (`Controller::on_op` follows the
+            // `on_complete` of an op's last read).
+            let ops = self.ops_pending.swap(0, Ordering::Relaxed);
+            if ops > 0 {
+                inner.ctrl.on_ops(IoClass::Foreground, ops);
+            }
+            inner.ctrl.on_complete(&s);
+            if inner.ctrl.rounds() != rounds {
+                self.publish(&inner);
+            }
+        }
+        self.wake_locked(&mut inner);
+    }
+
+    /// Runs one gated op of `kind` moving `bytes` bytes.
+    fn op<R>(&self, kind: IoKind, bytes: u64, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        // §4: table writes take background permits, whatever the thread.
+        let class = match kind {
+            IoKind::Read => current_class(),
+            IoKind::Write => IoClass::Background,
+        };
+        let adm = self.acquire(class);
+        let mut permit = Permit {
+            g: self,
+            class,
+            armed: true,
+        };
+        let issue = self.now();
+        let r = f();
+        let done = self.now();
+        let latency = done.saturating_sub(issue);
+        let counters = &self.class[idx(class)];
+        counters.op(bytes);
+        counters.latency(latency);
+        #[cfg(gluon_canary)]
+        if r.is_err()
+            && super::control::canary::planted()
+                == Some(super::control::canary::Canary::LeakPermitOnErr)
+        {
+            permit.armed = false;
+            return r;
+        }
+        permit.armed = false;
+        let sample = r.is_ok().then(|| Sample {
+            class,
+            kind,
+            pages: u32::try_from(bytes.div_ceil(PAGE)).unwrap_or(u32::MAX),
+            latency_ns: latency,
+            done_ns: done,
+            in_flight_issue: adm.n_issue,
+            in_flight_done: 0,
+            waited: adm.waited,
+            handoff_ns: if adm.waited {
+                issue.saturating_sub(adm.granted_ns)
+            } else {
+                0
+            },
+        });
+        self.release(class, sample);
+        r
+    }
+}
+
+/// An `Fs` that gates every table read and table write hand-over of
+/// `inner` (§4) and forwards every method.
+#[derive(Debug)]
+pub struct GatedFs {
+    inner: Arc<dyn Fs>,
+    g: Arc<Shared>,
+}
+
+impl GatedFs {
+    /// Wraps `inner`. Adaptive if `cfg.adaptive` and `inner.io_clock()` is
+    /// `Some`; static otherwise.
+    pub fn new(inner: Arc<dyn Fs>, cfg: ControlConfig) -> GatedFs {
+        let clock = inner.io_clock();
+        let adaptive = cfg.adaptive && clock.is_some();
+        let ctrl = Controller::new(ControlConfig { adaptive, ..cfg });
+        let born_ns = clock.as_ref().map_or(0, |c| c.now_ns());
+        let g = Shared {
+            clock,
+            adaptive,
+            word: AtomicU64::new(0),
+            limits: AtomicU64::new(gate_limits(adaptive, &ctrl).pack()),
+            stall: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
+            compaction_pages: AtomicU32::new(ctrl.compaction_read_pages()),
+            gap: AtomicU8::new(ctrl.gap()),
+            forced_gap: AtomicU16::new(NO_GAP),
+            inner: Mutex::new(Inner {
+                ctrl,
+                grants: [0; 2],
+                grant_ns: [0; 2],
+                gap_sink: None,
+                forced_gap: None,
+            }),
+            cv: [Condvar::new(), Condvar::new()],
+            class: [Counters::default(), Counters::default()],
+            ungated: Counters::default(),
+            promotions: AtomicU64::new(0),
+            ops_pending: AtomicU64::new(0),
+            born_ns,
+        };
+        GatedFs {
+            inner,
+            g: Arc::new(g),
+        }
+    }
+
+    /// The stats (§6): the controller's and the per-class counters.
+    pub fn stats(&self) -> IoStats {
+        let (mut s, forced) = {
+            let inner = lock(&self.g.inner);
+            (inner.ctrl.stats(), inner.forced_gap)
+        };
+        if let Some(gap) = forced {
+            s.gap = gap;
+        }
+        s.promotions = self.g.promotions.load(Ordering::Relaxed);
+        let w = self.g.word.load(Ordering::Acquire);
+        let span = self.g.now().saturating_sub(self.g.born_ns);
+        s.fg = self.g.class[0].stats(field(w, 0), field(w, 32), span);
+        s.bg = self.g.class[1].stats(field(w, 16), field(w, 48), span);
+        s.ungated = self.g.ungated.stats(0, 0, 0);
+        s
+    }
+
+    /// `n` user ops finished on this thread (§15: the `g` climb counts
+    /// foreground ops per clock ns). Counted only in adaptive mode and in
+    /// the foreground class; one relaxed add, taken by the controller at
+    /// the next read's completion.
+    pub fn op_done(&self, n: u64) {
+        if self.g.adaptive && current_class() == IoClass::Foreground {
+            self.g.ops_pending.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// The last 64 rounds, oldest first.
+    pub fn trace(&self) -> Vec<IoRound> {
+        lock(&self.g.inner).ctrl.trace()
+    }
+
+    /// Wakes every waiter and admits everything from now on (§4,
+    /// "Shutdown").
+    pub fn close(&self) {
+        self.g.closed.store(true, Ordering::Release);
+        let mut inner = lock(&self.g.inner);
+        self.g.wake_locked(&mut inner);
+        drop(inner);
+        for cv in &self.g.cv {
+            cv.notify_all();
+        }
+    }
+
+    /// Overrides `T` and `B` (`testing::force_limits`, §8.4); `None`
+    /// clears the override.
+    pub fn force_limits(&self, limits: Option<(u32, u32)>) {
+        let mut inner = lock(&self.g.inner);
+        inner.ctrl.force_limits(limits);
+        self.g.publish(&inner);
+        self.g.wake_locked(&mut inner);
+    }
+
+    /// Raises (`true`) or lowers the stall flag: while raised, background
+    /// ops rank as foreground (§3, "Stall promotion"). Calls nest: the
+    /// flag is up while more raises than lowers have been made (several
+    /// writers may wait at once).
+    pub fn set_stalled(&self, stalled: bool) {
+        if stalled {
+            self.g.stall.fetch_add(1, Ordering::AcqRel);
+        } else {
+            let mut n = self.g.stall.load(Ordering::Acquire);
+            while n > 0 {
+                match self.g.stall.compare_exchange_weak(
+                    n,
+                    n - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(x) => n = x,
+                }
+            }
+        }
+        if waiting(self.g.word.load(Ordering::Acquire)) > 0 {
+            let mut inner = lock(&self.g.inner);
+            self.g.wake_locked(&mut inner);
+        }
+    }
+
+    /// `P_c`: the compaction read size in pages, within [16, 64].
+    pub(crate) fn compaction_read_pages(&self) -> u32 {
+        self.g.compaction_pages.load(Ordering::Relaxed)
+    }
+
+    /// The live `g` (the forced one while forced).
+    pub(crate) fn gap(&self) -> u8 {
+        let f = self.g.forced_gap.load(Ordering::Relaxed);
+        if f == NO_GAP {
+            self.g.gap.load(Ordering::Relaxed)
+        } else {
+            f as u8
+        }
+    }
+
+    /// Makes `cell` (the table cache's gap, which every table reads per
+    /// operation) follow the live `g` from now on.
+    pub(crate) fn attach_gap(&self, cell: Arc<AtomicU8>) {
+        let mut inner = lock(&self.g.inner);
+        cell.store(self.gap(), Ordering::Relaxed);
+        inner.gap_sink = Some(cell);
+    }
+
+    /// Forces the live gap to `gap` (test hook), or lets the controller
+    /// set it again (`None`).
+    pub(crate) fn force_gap(&self, gap: Option<u8>) {
+        let mut inner = lock(&self.g.inner);
+        inner.forced_gap = gap;
+        self.g
+            .forced_gap
+            .store(gap.map_or(NO_GAP, u16::from), Ordering::Relaxed);
+        let g = gap.unwrap_or(inner.ctrl.gap());
+        self.g.gap.store(g, Ordering::Relaxed);
+        if let Some(sink) = &inner.gap_sink {
+            sink.store(g, Ordering::Relaxed);
+        }
+    }
+
+    fn file_name_is_table(path: &Path) -> bool {
+        is_table_path(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+/// A table file's reads, gated.
+#[derive(Debug)]
+struct GatedRead {
+    inner: Arc<dyn ReadableFile>,
+    g: Arc<Shared>,
+}
+
+impl ReadableFile for GatedRead {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let n = buf.len() as u64;
+        self.g
+            .op(IoKind::Read, n, || self.inner.read_exact_at(offset, buf))
+    }
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        self.g.op(IoKind::Read, len as u64, || {
+            self.inner.read_block(offset, len, spare)
+        })
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+/// Any other file's reads, counted.
+#[derive(Debug)]
+struct CountedRead {
+    inner: Arc<dyn ReadableFile>,
+    g: Arc<Shared>,
+}
+
+impl ReadableFile for CountedRead {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.g.ungated.op(buf.len() as u64);
+        self.inner.read_exact_at(offset, buf)
+    }
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        self.g.ungated.op(len as u64);
+        self.inner.read_block(offset, len, spare)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+/// A table file's writes: its hand-overs gated.
+#[derive(Debug)]
+struct GatedWrite {
+    inner: Box<dyn WritableFile>,
+    g: Arc<Shared>,
+    /// Bytes appended since the last hand-over, by `StdFs`'s buffer rule.
+    since: u64,
+    /// Bytes appended since the last gated op (what it hands over).
+    pending: u64,
+}
+
+impl WritableFile for GatedWrite {
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        let n = data.len() as u64;
+        self.pending += n;
+        if self.since + n > HANDOVER_BYTES {
+            self.since = if n >= HANDOVER_BYTES { 0 } else { n };
+            let bytes = std::mem::take(&mut self.pending);
+            let inner = &mut self.inner;
+            self.g.op(IoKind::Write, bytes, || inner.append(data))
+        } else {
+            self.since += n;
+            self.inner.append(data)
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.since = 0;
+        let bytes = std::mem::take(&mut self.pending);
+        let inner = &mut self.inner;
+        self.g.op(IoKind::Write, bytes, || inner.flush())
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.since = 0;
+        let bytes = std::mem::take(&mut self.pending);
+        let inner = &mut self.inner;
+        self.g.op(IoKind::Write, bytes, || inner.sync())
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+/// Any other file's writes, counted.
+#[derive(Debug)]
+struct CountedWrite {
+    inner: Box<dyn WritableFile>,
+    g: Arc<Shared>,
+}
+
+impl WritableFile for CountedWrite {
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        self.g.ungated.op(data.len() as u64);
+        self.inner.append(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.g.ungated.op(0);
+        self.inner.flush()
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.g.ungated.op(0);
+        self.inner.sync()
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+impl Fs for GatedFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir(path)
+    }
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_dir(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        let inner = self.inner.create(path)?;
+        let g = Arc::clone(&self.g);
+        Ok(if GatedFs::file_name_is_table(path) {
+            Box::new(GatedWrite {
+                inner,
+                g,
+                since: 0,
+                pending: 0,
+            })
+        } else {
+            Box::new(CountedWrite { inner, g })
+        })
+    }
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+        let inner = self.inner.open(path)?;
+        let g = Arc::clone(&self.g);
+        Ok(if GatedFs::file_name_is_table(path) {
+            Arc::new(GatedRead { inner, g })
+        } else {
+            Arc::new(CountedRead { inner, g })
+        })
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_file(path)
+    }
+    fn nonce(&self) -> u64 {
+        self.inner.nonce()
+    }
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock(path)
+    }
+    fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock_existing(path)
+    }
+    fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
+        self.inner.io_clock()
+    }
+}

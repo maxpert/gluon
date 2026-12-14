@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gluon_storage::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
+use gluon_storage::fs::{BlockBuf, Fs, IoClock, ReadableFile, WritableFile};
 
 thread_local! {
     /// Read ops and bytes done by this thread through any [`CountingFs`].
@@ -209,6 +209,11 @@ impl Fs for CountingFs {
     }
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
         self.inner.lock_existing(path)
+    }
+    /// Slice 046: the device clock of the file system underneath, so the
+    /// engine's I/O controller runs adaptive under the harness too.
+    fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
+        self.inner.io_clock()
     }
     // `read_all` is the trait's default: `open`, then one `read_exact_at`
     // of the file's length, so it counts as one read op.
