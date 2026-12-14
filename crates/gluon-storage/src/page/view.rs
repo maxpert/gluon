@@ -27,17 +27,7 @@
 //!    `mismatch`, in place).
 //!
 //! The order of the rules differs from G1's; the set does not, so the
-//! verdicts are equal.
-//!
-//! Slice 047 (F): a point read's verification of a freshly read key page
-//! also answers the read ([`KeyPageView::parse_probed`]): as pass 6 stitches
-//! each key it compares the entry's tag with the needle's and, on a match,
-//! the key, recording the first entry of the needle's key at or below the
-//! snapshot (what K3 and `visible_from` would find, as one key's versions
-//! are contiguous and newest first), and at the last entry whether its key
-//! is the needle's and whether it is index level 0's separator, key and
-//! seq. Every rule still runs; the answer is read only from a page that
-//! passed them all. Every rejection is `Error::Corruption`; nothing is
+//! verdicts are equal. Every rejection is `Error::Corruption`; nothing is
 //! allocated, and every index is checked before use, so a kernel that
 //! accepted a bad page could not make this code panic.
 //!
@@ -293,56 +283,6 @@ fn check_collect(
     check_until::<STOP_NONE>(page, page_no, role, k, collect)
 }
 
-/// Slice 047 (F): what a point read hands the verifier of a freshly read
-/// key page: the needle, its tag (`tag(key_hash(key))`), the snapshot, and
-/// index level 0's separator of the page.
-#[derive(Debug, Clone, Copy)]
-struct Probe<'k> {
-    key: &'k [u8],
-    tag: u8,
-    snapshot: Seq,
-    sep_key: &'k [u8],
-    sep_seq: Seq,
-}
-
-/// No answer: what a verification with no probe reports.
-const NO_ANSWER: FusedAnswer = FusedAnswer {
-    found: None,
-    last_is_needle: false,
-    last_is_separator: false,
-};
-
-/// Slice 047 (F): what the fused probe of the per-key pass found on a
-/// key page (the needle, its tag, the snapshot and level 0's separator
-/// handed to the verifier).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FusedAnswer {
-    /// The first entry whose key equals the needle and whose seq is at
-    /// most the snapshot: `KeyPageView::get(needle, snapshot)`.
-    pub found: Option<usize>,
-    /// The last entry's key equals the needle (`step_for`'s test for
-    /// `CONT_NEXT`: the key's versions may go on past the page).
-    pub last_is_needle: bool,
-    /// The last entry's key and seq equal the separator's.
-    pub last_is_separator: bool,
-}
-
-/// [`check_until`] with every rule, the fused `probe` answered in pass 6,
-/// and `sum`, when given, standing for the K1 checksum of the page's
-/// first 4,088 bytes (slice 047, V: the caller computed it already).
-fn check_probed(
-    page: &PageBuf,
-    page_no: u32,
-    role: Role<'_>,
-    k: &'static Kernels,
-    probe: Option<&Probe<'_>>,
-    sum: Option<u64>,
-) -> Result<(Layout, FusedAnswer)> {
-    let mut ans = NO_ANSWER;
-    let l = check_core::<STOP_NONE>(page, page_no, role, k, None, probe, sum, &mut ans)?;
-    Ok((l, ans))
-}
-
 /// Steps of [`check_until`] (slice 042's step benchmark): `STOP_K1` returns
 /// after the trailer and K1, `STOP_HEADER` after the header and section
 /// rules, `STOP_GROUPS` after K4, `STOP_COLUMNS` after K16, K17 and the
@@ -362,22 +302,18 @@ fn check_until<const STOP: u8>(
     k: &'static Kernels,
     collect: Option<&mut KeyCollect<'_>>,
 ) -> Result<Layout> {
-    let mut ans = NO_ANSWER;
-    check_core::<STOP>(page, page_no, role, k, collect, None, None, &mut ans)
+    check_summed::<STOP>(page, page_no, role, k, collect, None)
 }
 
-/// [`check_until`], with slice 047's fused `probe` (answered into `ans`)
-/// and a precomputed K1 `sum`.
-#[allow(clippy::too_many_arguments)]
-fn check_core<const STOP: u8>(
+/// [`check_until`] with `sum`, when given, standing for the K1 checksum of
+/// the page's first 4,088 bytes (slice 047, V: the caller computed it).
+fn check_summed<const STOP: u8>(
     page: &PageBuf,
     page_no: u32,
     role: Role<'_>,
     k: &'static Kernels,
     mut collect: Option<&mut KeyCollect<'_>>,
-    probe: Option<&Probe<'_>>,
     sum: Option<u64>,
-    ans: &mut FusedAnswer,
 ) -> Result<Layout> {
     count_check();
     let b = page;
@@ -674,29 +610,6 @@ fn check_core<const STOP: u8>(
         if stored_tag != tag(key_hash(&key_buf[..key_len])) && !tag_unchecked(i) {
             return Err(at(&format!("entry {i}: tag does not match the key")));
         }
-        if let Some(p) = probe {
-            // Slice 047 (F). A tag other than the needle's is a key other
-            // than the needle (the tag was just checked to be the key's).
-            let key = &key_buf[..key_len];
-            let last = i + 1 == n;
-            if stored_tag == p.tag && key == p.key {
-                if last {
-                    ans.last_is_needle = true;
-                }
-                if ans.found.is_none()
-                    && !(last && planted(Canary::FusedFindSkipsLast))
-                    && (planted(Canary::FusedFindIgnoresSnapshot)
-                        || seq_in(b, seq_base, s.seq_off, seq_w, i) <= p.snapshot)
-                {
-                    ans.found = Some(i);
-                }
-            }
-            if last {
-                ans.last_is_separator = key == p.sep_key
-                    && (planted(Canary::FusedSeparatorIgnoresSeq)
-                        || seq_in(b, seq_base, s.seq_off, seq_w, i) == p.sep_seq);
-            }
-        }
         if (order.ties[i / 64] >> (i % 64)) & 1 == 1 {
             // Heads equal: the valid counts decide, then the suffixes.
             let ord = valid
@@ -798,21 +711,6 @@ const _: () = {
     assert!(simd::PAGE_LEN == PAGE_SIZE);
     assert!(u32::from_le_bytes(simd::HEAD_PAD_BYTES) == u32::from_le_bytes(HEAD_PAD_BYTES));
 };
-
-/// Entry `i`'s seq from the seq column at `seq_off` of width `seq_w`
-/// (K4 bounded every delta); `seq_base` past the page.
-#[inline]
-fn seq_in(b: &PageBuf, seq_base: Seq, seq_off: usize, seq_w: usize, i: usize) -> Seq {
-    if seq_w == 0 {
-        return seq_base;
-    }
-    let at = seq_off + i * seq_w;
-    let mut d = [0u8; 8];
-    if let (Some(dst), Some(src)) = (d.get_mut(..seq_w), b.get(at..at + seq_w)) {
-        dst.copy_from_slice(src);
-    }
-    seq_base.saturating_add(u64::from_le_bytes(d))
-}
 
 /// The 4 stored head bytes at `at`.
 #[inline(always)]
@@ -931,37 +829,6 @@ impl<'a> KeyPageView<'a> {
         Ok(KeyPageView { page, kernels, l })
     }
 
-    /// Slice 047 (F): [`KeyPageView::parse_with_kernels`] of a freshly read
-    /// key page with the point read's probe answered in the same pass:
-    /// `key` and its tag `t`, `snapshot`, and index level 0's separator
-    /// `(sep_key, sep_seq)` of the page. Accepts and rejects exactly the
-    /// pages `parse_with_kernels` does. `sum`, when given, is the K1
-    /// checksum of the page's first 4,088 bytes, already computed by the
-    /// caller (slice 047, V).
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub(crate) fn parse_probed(
-        page: &'a PageBuf,
-        page_no: u32,
-        ctx: &TableContext,
-        kernels: &'static Kernels,
-        key: &[u8],
-        t: u8,
-        snapshot: Seq,
-        separator: (&[u8], Seq),
-        sum: Option<u64>,
-    ) -> Result<(Self, FusedAnswer)> {
-        let probe = Probe {
-            key,
-            tag: t,
-            snapshot,
-            sep_key: separator.0,
-            sep_seq: separator.1,
-        };
-        let (l, ans) = check_probed(page, page_no, Role::Key(ctx), kernels, Some(&probe), sum)?;
-        Ok((KeyPageView { page, kernels, l }, ans))
-    }
-
     /// Slice 047 (V): [`KeyPageView::parse_with_kernels`] with `sum`, the K1
     /// checksum of the page's first 4,088 bytes, already computed by the
     /// caller.
@@ -973,7 +840,7 @@ impl<'a> KeyPageView<'a> {
         kernels: &'static Kernels,
         sum: Option<u64>,
     ) -> Result<Self> {
-        let (l, _) = check_probed(page, page_no, Role::Key(ctx), kernels, None, sum)?;
+        let l = check_summed::<STOP_NONE>(page, page_no, Role::Key(ctx), kernels, None, sum)?;
         Ok(KeyPageView { page, kernels, l })
     }
 
@@ -1810,7 +1677,20 @@ pub mod testing {
         }
     }
 
-    pub use super::FusedAnswer;
+    /// Slice 047 (F): what the fused probe of the per-key pass found on a
+    /// key page (the needle, its tag, the snapshot and level 0's separator
+    /// handed to the verifier).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FusedAnswer {
+        /// The first entry whose key equals the needle and whose seq is at
+        /// most the snapshot: `KeyPageView::get(needle, snapshot)`.
+        pub found: Option<usize>,
+        /// The last entry's key equals the needle (`step_for`'s test for
+        /// `CONT_NEXT`: the key's versions may go on past the page).
+        pub last_is_needle: bool,
+        /// The last entry's key and seq equal the separator's.
+        pub last_is_separator: bool,
+    }
 
     /// Slice 047 (F): the full verifier on `page` (a key page of `ctx` at
     /// `page_no`) with the fused probe: `needle`, its tag `t` (=
@@ -1829,10 +1709,8 @@ pub mod testing {
         snapshot: Seq,
         separator: (&[u8], Seq),
     ) -> Result<(TestLayout, FusedAnswer)> {
-        let v = super::KeyPageView::parse_probed(
-            page, page_no, ctx, kernels, needle, t, snapshot, separator, None,
-        )?;
-        Ok((v.0.l.into(), v.1))
+        let _ = (page, page_no, ctx, kernels, needle, t, snapshot, separator);
+        todo!("slice 047 (F): the fused find and separator check")
     }
 
     /// The verifier stopped after `step` (the step benchmark): `Ok` when
