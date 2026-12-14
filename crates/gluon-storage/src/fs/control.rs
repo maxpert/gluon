@@ -927,6 +927,16 @@ impl Controller {
         }
     }
 
+    /// One user op of `class` finished (a `get`, one key of a `multi_get`,
+    /// a scan step...): the signal of the `g` hill climb (§15), which
+    /// measures foreground ops completed per clock ns over a round. Called
+    /// after the [`Controller::on_complete`] of the op's last I/O; the
+    /// round's clock span comes from the samples' `done_ns`.
+    pub fn on_op(&mut self, class: IoClass) {
+        let _ = class;
+        todo!("slice 046 §15: Controller::on_op")
+    }
+
     /// Overrides `T` and `B` (`Some((t, b))`) until cleared (`None`); the
     /// estimators keep running (§8.4, `force_limits`).
     pub fn force_limits(&mut self, limits: Option<(u32, u32)>) {
@@ -1096,6 +1106,8 @@ pub mod canary {
         LminMean,
         /// The writer's `R` follows the online `g`.
         RFollowsGap,
+        /// The `g` hill climb moves on any win: no 2% margin (§15).
+        GNoMargin,
     }
 
     thread_local! {

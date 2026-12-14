@@ -52,7 +52,10 @@
 //! Rows: `aio_bench row: pass=.. cell=.. mode=.. value=.. readers=.. ops=..
 //! ns_per_op=.. p99_ns=.. kops=.. reads_per_op=.. T=.. B=.. g=.. Pc=..
 //! waits_per_op=.. in_flight_avg=..`; then `aio_bench ratio: cell=..
-//! value=.. readers=.. pass=.. on_over_off=..` per pass.
+//! value=.. readers=.. pass=.. on_over_off=..` per pass; at the end
+//! `aio_bench check15: value=1500 readers=.. median_on_over_off=..
+//! verdict=..` for readers 1, 4 and 8 (§15: no slower than `off`; the test
+//! fails if a cell's median ratio is below 0.98).
 
 mod aio_util;
 
@@ -112,9 +115,13 @@ fn store_path(value: usize, keys: u64, suffix: &str) -> PathBuf {
     bench_dir().join(format!("aio-{value}-{keys}{suffix}"))
 }
 
+/// §15: the budget holds the cache. The default 256 MiB budget fits its
+/// default 8 MiB cache; the bench's cache (5% of the 1.5 KB store is about
+/// 78 MB) is added on top, so every other share keeps its default size.
 fn opts(adaptive: bool, gap: u8, cache: u64) -> Options {
     let mut o = Options::default();
     o.background = Background::Threads;
+    o.memory_budget += cache;
     o.block_cache_bytes = cache;
     o.adaptive_io = adaptive;
     o.read_gap_pages = gap;
@@ -229,7 +236,8 @@ fn gets(db: &Arc<Db>, keys: u64, readers: usize, ops: u64, seed: u64) -> (f64, u
     (ns / readers as f64, p99(all), kops)
 }
 
-fn uncached_get(pass: u64, value_len: usize, readers: usize, modes: &[String]) {
+/// Returns the pass's `on / off` throughput ratio when both ran.
+fn uncached_get(pass: u64, value_len: usize, readers: usize, modes: &[String]) -> Option<f64> {
     let keys = knob("GLUON_AIO_BENCH_KEYS", 1_000_000);
     let ops = knob("GLUON_AIO_BENCH_OPS", 200_000);
     let path = store_path(value_len, keys, "");
@@ -276,13 +284,47 @@ fn uncached_get(pass: u64, value_len: usize, readers: usize, modes: &[String]) {
         kops.insert(mode, k);
         Arc::try_unwrap(db).unwrap().close().unwrap();
     }
-    if let (Some(a), Some(b)) = (kops.get("off"), kops.get("on")) {
+    let (a, b) = (kops.get("off")?, kops.get("on")?);
+    println!(
+        "aio_bench ratio: cell=uncached_get value={value_len} readers={readers} pass={pass} \
+         on_over_off={:.4}",
+        b / a
+    );
+    Some(b / a)
+}
+
+/// §15's check: the 1.5 KB `uncached_get` cells at readers 1, 4 and 8 are
+/// no slower with the controller on than off. Judged on the median of the
+/// per-pass ratios, at 0.98 or more (the 2% §15 allows the other cells;
+/// one pass's noise does not decide). Prints one row per cell, then fails
+/// if any cell is slower.
+fn check_15(ratios: &BTreeMap<(usize, usize), Vec<f64>>) {
+    let mut slower = Vec::new();
+    for readers in [1usize, 4, 8] {
+        let Some(r) = ratios.get(&(1500, readers)) else {
+            println!("aio_bench check15: value=1500 readers={readers} not run");
+            continue;
+        };
+        let mut v = r.clone();
+        v.sort_by(f64::total_cmp);
+        let median = v[v.len() / 2];
+        let ok = median >= 0.98;
         println!(
-            "aio_bench ratio: cell=uncached_get value={value_len} readers={readers} pass={pass} \
-             on_over_off={:.4}",
-            b / a
+            "aio_bench check15: value=1500 readers={readers} passes={} median_on_over_off={median:.4} \
+             min={:.4} max={:.4} verdict={}",
+            v.len(),
+            v[0],
+            v[v.len() - 1],
+            if ok { "ok" } else { "SLOWER" }
         );
+        if !ok {
+            slower.push((readers, median));
+        }
     }
+    assert!(
+        slower.is_empty(),
+        "§15: 1.5 KB uncached_get is slower with adaptive_io on: {slower:?} (readers, median on/off)"
+    );
 }
 
 fn compact_cell(pass: u64, value_len: usize, modes: &[String]) {
@@ -527,6 +569,7 @@ fn aio_bench_cells() {
         }
         return;
     }
+    let mut ratios: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
     for pass in 1..=passes {
         if cells.iter().any(|c| c == "gate_cost") {
             gate_cost(pass);
@@ -534,12 +577,17 @@ fn aio_bench_cells() {
         for &v in &values {
             if cells.iter().any(|c| c == "uncached_get") {
                 for &r in &readers {
-                    uncached_get(pass, v, r, &modes);
+                    if let Some(x) = uncached_get(pass, v, r, &modes) {
+                        ratios.entry((v, r)).or_default().push(x);
+                    }
                 }
             }
             if cells.iter().any(|c| c == "compact_all") {
                 compact_cell(pass, v, &modes);
             }
         }
+    }
+    if cells.iter().any(|c| c == "uncached_get") && values.contains(&1500) {
+        check_15(&ratios);
     }
 }

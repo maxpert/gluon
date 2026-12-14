@@ -18,6 +18,7 @@
 #![allow(dead_code)]
 
 pub mod des;
+pub mod gclimb;
 pub mod named;
 
 use std::collections::BTreeMap;
