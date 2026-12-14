@@ -438,7 +438,10 @@ impl BytesRun {
             put_manual(&db, &a_key(i), &bytes_val(i, 0));
         }
         let mut rng = SimRng::new(46);
-        for _ in 0..12_000 {
+        // Slice 047 (G): Steady rounds count samples, and a thread's
+        // foreground reads are sampled 1 in 8, so 8 times slice 046's
+        // 12,000 gets complete the Steady rounds the `g` vote needs.
+        for _ in 0..96_000 {
             let i = pick(&mut rng, n);
             assert_eq!(db.get(&a_key(i)).unwrap(), Some(bytes_val(i, 0)), "get {i}");
         }
