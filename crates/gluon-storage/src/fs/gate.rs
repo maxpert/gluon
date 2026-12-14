@@ -706,9 +706,8 @@ impl Shared {
         if class == IoClass::Background {
             return (true, 1);
         }
-        let always = adm.waited
-            || field(adm.word, 16) > 0
-            || self.mode.load(Ordering::Relaxed) != STEADY;
+        let always =
+            adm.waited || field(adm.word, 16) > 0 || self.mode.load(Ordering::Relaxed) != STEADY;
         SINCE.with(|c| {
             if always {
                 c.set(0);
@@ -743,8 +742,7 @@ impl Shared {
         let r = f();
         let c = idx(class);
         #[cfg(gluon_canary)]
-        let count =
-            sampled || !canary_is(super::control::canary::Canary::GCountsSampledOnly);
+        let count = sampled || !canary_is(super::control::canary::Canary::GCountsSampledOnly);
         #[cfg(not(gluon_canary))]
         let count = true;
         if count {
