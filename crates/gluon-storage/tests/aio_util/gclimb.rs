@@ -46,8 +46,11 @@
 //!   the `g` in force during that round. `IoStats::gap` is the `g` the
 //!   climb holds (a probe round reports the held `g`), and
 //!   `IoStats::gap_changes` counts moves of the held `g`, not probes.
-//! - `g/2` rounds down (63 probes 31); `2g` is clamped to 63; at `g` = 0
-//!   all three probes are 0, so the climb cannot leave 0.
+//! - Ruling (§15 follow-up): `g/2` rounds down (63 probes 31); the up
+//!   probe is `max(1, 2g)` clamped to 63, so from `g` = 0 the climb
+//!   probes 0, 0 and 1 and can leave 0.
+//! - Ruling: the latency model sets `g` only in the first 8 Steady rounds;
+//!   after that only the climb moves it.
 //! - Probe rounds are Steady rounds; whether ProbeMin rounds count in the
 //!   8-round cycle is open, so the pattern checks allow one or two probes
 //!   of each kind per 8 Steady rounds.
@@ -460,9 +463,9 @@ pub fn held_at_end(s: &Sim<Controller>, ctx: &str) -> u8 {
     g
 }
 
-/// `g/2`, `g`, `2g` clamped to 63.
+/// `g/2` (rounded down), `g`, and `max(1, 2g)` clamped to 63.
 pub fn probe_set(g: u8) -> [u8; 3] {
-    [g / 2, g, (u16::from(g) * 2).min(63) as u8]
+    [g / 2, g, (u16::from(g) * 2).clamp(1, 63) as u8]
 }
 
 // ---------------------------------------------------------------------------
@@ -515,8 +518,8 @@ pub fn moves(held: &[u8]) -> usize {
 /// so a correct climb makes no move; 2 allows one false move and its
 /// return (a probe round that overlaps a ProbeBW or ProbeMin round). A
 /// climb that moves on any win picks the luckiest of three noisy probes
-/// and moves in most cycles. The prior is 16 so that a random walk has
-/// room before it reaches 0, where all probes are 0.
+/// and moves in most cycles. The prior is 16, mid-range, so such a walk
+/// is not held at either clamp.
 pub fn flat_curve_holds_g() {
     let mut bus = Bus::mac();
     bus.jitter_pct = 10;

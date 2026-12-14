@@ -237,19 +237,23 @@ fn probes_are_half_g_g_and_double_g_every_8_rounds() {
     pattern(5);
 }
 
+/// `2g` is clamped to 63 (63 probes 31 and 63; 40 probes 20 and 63);
+/// `g/2` rounds down (1 probes 0); the up probe is at least 1, so 0
+/// probes 0 and 1.
 #[test]
 fn probes_are_clamped_to_0_and_63() {
     pattern(63);
     pattern(40);
     pattern(1);
-    // At 0 every probe is 0.
-    let (c, held) = scripted(0, 120, &|_| BASE);
-    assert!(
-        steady_gaps(&c).iter().all(|&g| g == 0),
-        "{:?}",
-        steady_gaps(&c)
-    );
-    assert_eq!(moves(&held), 0);
+    pattern(0);
+}
+
+/// From `g` = 0 the climb leaves 0 when `g` = 1 wins past the margin.
+#[test]
+fn the_climb_leaves_0() {
+    let (c, held) = scripted(0, 360, &|g| if g >= 1 { WIN } else { BASE });
+    assert_eq!(c.stats().gap, 1, "held after each round: {held:?}");
+    assert_eq!(moves(&held), 1, "{held:?}");
 }
 
 /// `2g` faster by 1.5%: no move in 40 cycles.
