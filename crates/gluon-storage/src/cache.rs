@@ -141,7 +141,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::table::CachedBlock;
-use crate::table2::{CachedPage, PageClass, Table2Cache};
+use crate::table2::{CachedPage, PAGE_SIZE, PageClass, Table2Cache};
 
 /// Bytes charged per entry on top of the block's length (slice 012,
 /// requirement 1): the cache's own per-entry memory, so that `usage()` is
@@ -253,11 +253,19 @@ impl Hasher for KeyHasher {
 
 type Map<H> = HashMap<(u64, u64), MapEntry<H>, BuildHasherDefault<KeyHasher>>;
 
-/// A held entry, as the map stores it: the value and its ring slot.
+/// A held entry, as the map stores it: the value, its ring slot (below
+/// `NIL`), and a prefetch hint ([`NO_HINT`] for none): for a page of
+/// [`Pages`], where its frame lies from its `CachedPage`, in 8-byte units
+/// (slice 045). The hint takes half of the slot's former word, so the
+/// entry is as large as before and [`ENTRY_OVERHEAD`] does not change.
 struct MapEntry<H> {
     value: H,
-    slot: usize,
+    slot: u32,
+    hint: i32,
 }
+
+/// No prefetch hint.
+const NO_HINT: i32 = i32::MIN;
 
 /// How an insert is admitted (slice 043, design 04 §2.4); see the module
 /// documentation, "Priorities".
@@ -436,16 +444,16 @@ impl<H> ShardInner<H> {
         }
     }
 
-    /// Evicts one entry that is not protected, `LOW` before `NORMAL`.
-    /// `false` when neither list holds one.
-    fn evict_unprotected(&mut self) -> bool {
+    /// Evicts one entry that is not protected, `LOW` before `NORMAL`, and
+    /// returns its value (slice 045: the caller may hand one back for
+    /// reuse). `None` when neither list holds one.
+    fn evict_unprotected_value(&mut self) -> Option<Option<H>> {
         for l in [LOW, NORMAL] {
             if let Some(i) = self.victim(l) {
-                drop(self.remove_slot(i));
-                return true;
+                return Some(self.remove_slot(i));
             }
         }
-        false
+        None
     }
 
     /// Moves the protected entry CLOCK picks to the tail of `NORMAL` with
@@ -584,6 +592,13 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     ///
     /// Takes the shard's read lock and allocates nothing.
     pub fn get(&self, file: u64, index: u64) -> Option<H> {
+        self.get_then(file, index, |_, _| {})
+    }
+
+    /// [`BlockCache::get`], calling `before` with the held value and its
+    /// hint under the read lock, before the value is cloned.
+    #[inline]
+    fn get_then(&self, file: u64, index: u64, before: impl FnOnce(&H, i32)) -> Option<H> {
         let shard = self.shard(file, index);
         if shard.capacity == 0 {
             return None;
@@ -592,8 +607,9 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         let e = g.map.get(&(file, index))?;
         // The value is cloned from the map's bucket; the slot's line is
         // touched only for its reference bit, which nothing waits on.
+        before(&e.value, e.hint);
         let value = e.value.clone();
-        if let Some(slot) = g.ring.get(e.slot)
+        if let Some(slot) = g.ring.get(e.slot as usize)
             // Load first: a hot slot's bit is usually set already, and a
             // plain load leaves its cache line shared between readers.
             && !slot.referenced.load(Ordering::Relaxed)
@@ -622,25 +638,56 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// protected entry CLOCK picks is demoted to `Normal`, or as `Normal`
     /// when it alone is larger than the share.
     pub fn insert_with(&self, file: u64, index: u64, value: H, len: u64, priority: Priority) {
+        drop(self.insert_evicting(file, index, value, len, priority));
+    }
+
+    /// As [`BlockCache::insert_with`], returning the first value the
+    /// insert evicted instead of dropping it (slice 045: the reader reuses
+    /// its frame when no one else holds it), or else the value itself
+    /// when it was not kept (bypassed, or larger than the shard). Other
+    /// evicted values are dropped under the lock, as `insert_with` drops
+    /// them; a replaced one after it.
+    pub fn insert_evicting(
+        &self,
+        file: u64,
+        index: u64,
+        value: H,
+        len: u64,
+        priority: Priority,
+    ) -> Option<H> {
+        self.insert_hinted(file, index, value, len, priority, NO_HINT)
+    }
+
+    /// [`BlockCache::insert_evicting`], the entry keeping `hint`.
+    fn insert_hinted(
+        &self,
+        file: u64,
+        index: u64,
+        value: H,
+        len: u64,
+        priority: Priority,
+        hint: i32,
+    ) -> Option<H> {
         let shard = self.shard(file, index);
         let charge = len.saturating_add(ENTRY_OVERHEAD);
         if charge > shard.capacity || charge > u64::from(u32::MAX) {
-            return;
+            return Some(value);
         }
         let key = (file, index);
-        // A replaced or bypassed value is dropped after the lock is
-        // released. Evicted ones are dropped under it: a free or a count
-        // decrement, never an allocation.
+        // A replaced value is dropped after the lock is released. Evicted
+        // ones are dropped under it (a free or a count decrement, never an
+        // allocation), but for the first, which is returned.
         let mut old: Option<H> = None;
+        let mut evicted: Option<H> = None;
         let mut bypassed: Option<H> = None;
         {
             let mut g = shard.write();
             let g = &mut *g;
-            if let Some(i) = g.map.get(&key).map(|e| e.slot) {
+            if let Some(i) = g.map.get(&key).map(|e| e.slot as usize) {
                 let slot = &mut g.ring[i];
                 if u64::from(slot.charge) == charge {
                     *slot.referenced.get_mut() = true;
-                    return;
+                    return Some(value);
                 }
                 old = g.remove_slot(i);
             }
@@ -668,8 +715,10 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                 // so evicting every unprotected entry makes room, and this
                 // ends.
                 while shard.capacity - g.usage < charge {
-                    if !g.evict_unprotected() {
-                        break;
+                    match g.evict_unprotected_value() {
+                        None => break,
+                        Some(v) if evicted.is_none() => evicted = v,
+                        Some(v) => drop(v),
                     }
                 }
                 // Always true (see above); kept total, so that a broken
@@ -698,7 +747,15 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     }
                 };
                 g.push_tail(i, list);
-                g.map.insert(key, MapEntry { value, slot: i });
+                // Below `NIL` (checked above): fits.
+                g.map.insert(
+                    key,
+                    MapEntry {
+                        value,
+                        slot: i as u32,
+                        hint,
+                    },
+                );
                 g.usage += charge;
             } else {
                 bypassed = Some(value);
@@ -706,7 +763,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             shard.usage.store(g.usage, Ordering::Relaxed);
         }
         drop(old);
-        drop(bypassed);
+        evicted.or(bypassed)
     }
 
     /// Removes every entry whose first key word is one of `files` (slice
@@ -835,12 +892,98 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
             key_page_share,
         )
     }
+
+    /// [`BlockCache::get`] of a page that, on a hit and when the read path
+    /// prefetches, first hints the CPU to fetch the frame's bytes `[from,
+    /// from + len)` (clamped to the page; slice 045). The frame's address
+    /// comes from the entry's hint and the handle's address, both in the
+    /// map's bucket, so its lines are fetched alongside the `CachedPage`'s
+    /// rather than after it (the handle's frame pointer is not waited for,
+    /// as a page inline in its handle was not). Not counted: the P2 and P3
+    /// hints stay where they are.
+    #[inline]
+    pub(crate) fn get_page(
+        &self,
+        file: u64,
+        index: u64,
+        from: usize,
+        len: usize,
+    ) -> Option<Arc<CachedPage>> {
+        if len == 0 || !crate::table::prefetch_on() {
+            return self.get(file, index);
+        }
+        self.get_then(file, index, |p, hint| {
+            if hint != NO_HINT {
+                let handle = Arc::as_ptr(p).cast::<u8>();
+                // The frame's address, as a pointer derived from the handle
+                // (only ever prefetched, never read through).
+                let frame = handle
+                    .wrapping_add(frame_at(handle as usize, hint).wrapping_sub(handle as usize));
+                prefetch_frame(frame, from, len);
+            }
+        })
+    }
+
+    /// [`BlockCache::insert_evicting`] of a page at [`PAGE_CHARGE`], the
+    /// entry keeping the frame's prefetch hint ([`BlockCache::get_page`]).
+    #[inline]
+    pub(crate) fn insert_page_evicting(
+        &self,
+        file: u64,
+        index: u64,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
+        let hint = frame_hint(&value);
+        self.insert_hinted(file, index, value, PAGE_CHARGE, priority, hint)
+    }
 }
 
-/// The bytes one cached page holds: its `CachedPage` (4,096 bytes and the
-/// derived layout) in one `Arc` allocation with its two counts. Every entry
-/// is charged this plus [`ENTRY_OVERHEAD`]: key and run pages alike.
-pub const PAGE_CHARGE: u64 = (size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64;
+/// Where `p`'s frame lies from its `CachedPage`: the 4 KiB page of the
+/// frame (4,096-aligned) less the page of the handle, or [`NO_HINT`] when
+/// that does not fit an `i32` (more than 8 TiB apart). The allocator may
+/// put the two far apart (macOS: hundreds of GiB), so the hint counts
+/// pages. Only addresses are compared; nothing is read through them.
+fn frame_hint(p: &Arc<CachedPage>) -> i32 {
+    let frame = p.bytes().as_ptr() as usize;
+    let handle = Arc::as_ptr(p) as usize;
+    if !frame.is_multiple_of(PAGE_SIZE) {
+        return NO_HINT;
+    }
+    let d = ((frame / PAGE_SIZE) as i64).wrapping_sub((handle / PAGE_SIZE) as i64);
+    i32::try_from(d)
+        .ok()
+        .filter(|&h| h != NO_HINT)
+        .unwrap_or(NO_HINT)
+}
+
+/// The frame address `hint` ([`frame_hint`]) gives for the handle at
+/// `handle`.
+#[inline]
+fn frame_at(handle: usize, hint: i32) -> usize {
+    (handle / PAGE_SIZE)
+        .wrapping_add_signed(hint as isize)
+        .wrapping_mul(PAGE_SIZE)
+}
+
+/// Hints the CPU to fetch bytes `[from, from + len)` of the 4 KiB frame at
+/// `frame` (clamped to it), one hint per 64 bytes. A hint never faults and
+/// nothing depends on it (`gluon_simd::prefetch_read`).
+#[inline]
+fn prefetch_frame(frame: *const u8, from: usize, len: usize) {
+    let end = from.saturating_add(len).min(PAGE_SIZE);
+    let mut at = from;
+    while at < end {
+        gluon_simd::prefetch_read(frame.wrapping_add(at));
+        at += 64;
+    }
+}
+
+/// The bytes one cached page holds (slice 045): its 4,096-byte frame,
+/// and its `CachedPage` handle (the derived layout and the frame's box) in
+/// one `Arc` allocation with its two counts. Every entry is charged this
+/// plus [`ENTRY_OVERHEAD`]: key and run pages alike.
+pub const PAGE_CHARGE: u64 = (PAGE_SIZE + size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64;
 
 /// The second key word of page `page` of class `class`.
 #[inline]
@@ -874,6 +1017,21 @@ impl Table2Cache for CacheRef<'_> {
         self.pages?.get(object_id, page_key(page, class))
     }
 
+    /// Slice 045: the frame's `[from, from + len)` hinted from the entry
+    /// ([`BlockCache::get_page`]).
+    #[inline]
+    fn get_at(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        from: usize,
+        len: usize,
+    ) -> Option<Arc<CachedPage>> {
+        self.pages?
+            .get_page(object_id, page_key(page, class), from, len)
+    }
+
     #[inline]
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
         self.insert_with(object_id, page, class, value, Priority::Normal);
@@ -889,14 +1047,23 @@ impl Table2Cache for CacheRef<'_> {
         priority: Priority,
     ) {
         if let Some(p) = self.pages {
-            p.insert_with(
-                object_id,
-                page_key(page, class),
-                value,
-                PAGE_CHARGE,
-                priority,
-            );
+            drop(p.insert_page_evicting(object_id, page_key(page, class), value, priority));
         }
+    }
+
+    /// Slice 045: the page the insert evicted (or did not keep), for the
+    /// reader to reuse its frame when no one else holds it.
+    #[inline]
+    fn insert_recycling(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
+        self.pages?
+            .insert_page_evicting(object_id, page_key(page, class), value, priority)
     }
 }
 
@@ -936,6 +1103,19 @@ impl<'a> BatchCache<'a> {
 impl Table2Cache for BatchCache<'_> {
     #[inline]
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
+        self.get_at(object_id, page, class, 0, 0)
+    }
+
+    /// A held page as it is; else [`CacheRef::get_at`] (slice 045).
+    #[inline]
+    fn get_at(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        from: usize,
+        len: usize,
+    ) -> Option<Arc<CachedPage>> {
         let key = page_key(page, class);
         let held = self
             .memo
@@ -946,7 +1126,7 @@ impl Table2Cache for BatchCache<'_> {
         if held.is_some() {
             return held;
         }
-        let v = self.shared.get(object_id, page, class)?;
+        let v = self.shared.get_at(object_id, page, class, from, len)?;
         self.keep(object_id, key, &v);
         Some(v)
     }
@@ -969,24 +1149,90 @@ impl Table2Cache for BatchCache<'_> {
         self.shared
             .insert_with(object_id, page, class, value, priority);
     }
+
+    #[inline]
+    fn insert_recycling(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
+        self.keep(object_id, page_key(page, class), &value);
+        self.shared
+            .insert_recycling(object_id, page, class, value, priority)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Slice 040: a cached page charges exactly its one allocation (the
-    /// `Arc`'s two counts and the `CachedPage`), which is one page plus its
-    /// handle, within the 128 bytes the engine tests allow past 4,096
-    /// (review L4: the exact sum, not only the bounds).
+    /// Slice 040: a cached page charges exactly its allocations, which are
+    /// one page plus its handle, within the 128 bytes the engine tests
+    /// allow past 4,096 (review L4: the exact sum, not only the bounds).
+    /// Slice 045: the page is a frame of its own, beside the `Arc` (its two
+    /// counts and the `CachedPage` handle); the 1,936-page floor at 8 MiB
+    /// holds `PAGE_CHARGE` at 4,175 or below.
     #[test]
     fn a_page_charges_one_page_and_its_handle() {
         assert_eq!(
             PAGE_CHARGE,
-            (size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64
+            (4096 + size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64
         );
+        if size_of::<usize>() == 8 {
+            assert_eq!(size_of::<CachedPage>(), 48);
+            assert_eq!(PAGE_CHARGE, 4160);
+        }
+        const { assert!(PAGE_CHARGE <= 4175) };
         const { assert!(PAGE_CHARGE >= 4096) };
         const { assert!(PAGE_CHARGE <= 4096 + 128) };
+    }
+
+    /// Slice 045: a page's entry keeps where its frame lies (in 8-byte
+    /// units from its `CachedPage`), and a hinted hit returns the page
+    /// inserted; a block inserted without a page has no hint. The entry
+    /// stays 16 bytes, as before the hint.
+    #[test]
+    fn a_page_entry_hints_its_frame_and_stays_16_bytes() {
+        if size_of::<usize>() == 8 {
+            assert_eq!(size_of::<MapEntry<Arc<CachedPage>>>(), 16);
+        }
+        let pages = BlockCache::for_pages(1 << 20);
+        let p = CachedPage::blank();
+        let at = p.bytes().as_ptr() as usize;
+        assert!(
+            pages
+                .insert_page_evicting(7, 3, Arc::clone(&p), Priority::Normal)
+                .is_none()
+        );
+        let mut seen = None;
+        let got = pages.get_then(7, 3, |v, hint| {
+            seen = Some((Arc::as_ptr(v) as usize, hint));
+        });
+        assert!(got.is_some_and(|g| Arc::ptr_eq(&g, &p)));
+        let (handle, hint) = seen.expect("a hit");
+        assert_ne!(hint, NO_HINT);
+        assert_eq!(frame_at(handle, hint), at);
+        // Hinted hits and misses at any range, past the page included.
+        for (from, len) in [(0, 0), (0, 4096), (4000, 4096), (9000, 64)] {
+            assert!(
+                pages
+                    .get_page(7, 3, from, len)
+                    .is_some_and(|g| Arc::ptr_eq(&g, &p))
+            );
+            assert!(pages.get_page(7, 4, from, len).is_none());
+        }
+        // `insert_evicting` keeps no hint.
+        assert!(
+            pages
+                .insert_evicting(8, 3, Arc::clone(&p), PAGE_CHARGE, Priority::Normal)
+                .is_none()
+        );
+        let mut hint = 0;
+        assert!(pages.get_then(8, 3, |_, h| hint = h).is_some());
+        assert_eq!(hint, NO_HINT);
     }
 
     #[test]
@@ -1095,7 +1341,7 @@ mod tests {
                     let slot = &g.ring[i as usize];
                     assert_eq!(slot.list, l, "shard {s}: slot {i} on list {l}");
                     assert_eq!(slot.prev, prev, "shard {s}: slot {i}'s prev");
-                    assert!(g.map.get(&slot.key).is_some_and(|e| e.slot == i as usize));
+                    assert!(g.map.get(&slot.key).is_some_and(|e| e.slot == i));
                     bytes += u64::from(slot.charge);
                     prev = i;
                     i = slot.next;
@@ -1124,7 +1370,9 @@ mod tests {
         H: Clone + Send + Sync,
     {
         let g = c.shard(file, index).read();
-        g.map.get(&(file, index)).map(|e| g.ring[e.slot].list)
+        g.map
+            .get(&(file, index))
+            .map(|e| g.ring[e.slot as usize].list)
     }
 
     const E: u64 = 100;

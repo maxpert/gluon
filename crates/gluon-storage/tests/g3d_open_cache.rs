@@ -16,9 +16,15 @@
 //! filling the empty cache and then evicting (about four times the
 //! cache's pages). Each get's allocations are counted alone.
 //!
-//! **The rule:** every one of these gets allocates the same number of
-//! times as a get in the churning steady state (its value, the page and
-//! its buffer). A cache whose maps, rings and free lists start empty
+//! **The rule** (slice 045, Contents 2): a get that finds a spare frame on
+//! its thread reads its page into it and allocates its value alone; a get
+//! that finds none allocates exactly the page beyond that (its
+//! `Arc<CachedPage>` and its frame). Each get that evicts hands the
+//! evicted page to the thread as a spare (at most `SPARE_PAGES`); a get
+//! that fills the cache evicts nothing. So while the cache fills each get
+//! allocates the page (but where a shard already churns and left a
+//! spare), and in the churn every get allocates its value alone. Nothing
+//! else: a cache whose maps, rings and free lists start empty
 //! (`Pages::new`) grows them while it fills and when it first evicts, each
 //! growth one more allocation in the get that caused it, at fixed points:
 //! the test fails on every run, not on an unlucky one.
@@ -37,6 +43,7 @@ use std::sync::Arc;
 use g3d_util::Geometry;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs};
+use gluon_storage::pipeline::SPARE_PAGES;
 use gluon_storage::{Db, Options, WriteBatch};
 
 thread_local! {
@@ -98,6 +105,11 @@ fn counted<R>(f: impl FnOnce() -> R) -> (R, u64) {
 const KEYS: u64 = 32_000;
 const VALUE: usize = 100;
 const CACHE: u64 = 1 << 20;
+/// A `get`'s own allocation: the value it returns.
+const VALUE_ALLOCS: u64 = 1;
+/// A page admitted with no spare frame to reuse (slice 045): its
+/// `Arc<CachedPage>` and its 4 KiB-aligned frame.
+const PAGE_ALLOCS: u64 = 2;
 
 fn key(i: u64) -> Vec<u8> {
     let mut k = vec![0u8; 16];
@@ -171,11 +183,21 @@ fn every_cold_get_allocates_alike_from_an_empty_cache_through_its_churn() {
     }
     let mut counts: Vec<u64> = Vec::new();
     let mut entries = Vec::new();
+    let mut filling = Vec::new();
     for k in &keys[1..] {
+        let e0 = db.cache_entries();
         let (v, n) = counted(|| db.get(k).unwrap());
         assert_eq!(v.as_ref(), values.get(k), "test bug: a get's value");
+        let e1 = db.cache_entries();
+        // Every get misses and admits its page: the cache grows by one
+        // (filling) or stays as large, having evicted one (churning).
+        assert!(
+            e1 == e0 || e1 == e0 + 1,
+            "test bug: a get changed the cache from {e0} to {e1} pages"
+        );
         counts.push(n);
-        entries.push(db.cache_entries());
+        entries.push(e1);
+        filling.push(e1 == e0 + 1);
     }
     let most = *entries.iter().max().unwrap();
     let first_full = entries.iter().position(|&e| e == most).unwrap();
@@ -185,14 +207,55 @@ fn every_cold_get_allocates_alike_from_an_empty_cache_through_its_churn() {
         counts.len(),
         first_full + 1
     );
-    // The steady state: the allocations of the last get, deep in the churn.
-    let steady = counts[counts.len() - 1];
+    // Slice 045 (Contents 2): a get reads its page into one of the
+    // thread's spare frames when it holds one, and allocates its value
+    // alone; with no spare it allocates its value and the page (its
+    // `Arc<CachedPage>` and its frame). A get that evicts (churning) hands
+    // the evicted page to the thread as a spare, after its read; a get
+    // that fills the cache evicts nothing. In the churn every get finds
+    // the spare the get before it left, so it allocates its value alone.
+    // The insert path adds nothing to either.
+    let churning = VALUE_ALLOCS;
+    let filled = VALUE_ALLOCS + PAGE_ALLOCS;
+    let mut spares = 0usize;
+    let mut want = Vec::with_capacity(counts.len());
+    for &f in &filling {
+        if spares > 0 {
+            spares -= 1;
+            want.push(churning);
+        } else {
+            want.push(filled);
+        }
+        if !f {
+            spares = (spares + 1).min(SPARE_PAGES);
+        }
+    }
     let odd: Vec<String> = counts
         .iter()
         .enumerate()
-        .filter(|&(_, &n)| n != steady)
-        .map(|(j, &n)| format!("get {} ({} pages cached after): {n}", j + 1, entries[j]))
+        .filter(|&(j, &n)| n != want[j])
+        .map(|(j, &n)| {
+            format!(
+                "get {} ({}, {} pages cached after): {n}, want {}",
+                j + 1,
+                if filling[j] { "filling" } else { "churning" },
+                entries[j],
+                want[j]
+            )
+        })
         .collect();
+    // Deep in the churn: the value alone.
+    assert_eq!(
+        counts[counts.len() - 1],
+        churning,
+        "the last get, deep in the churn, allocated otherwise than its value"
+    );
+    let fills = filling.iter().filter(|&&f| f).count();
+    assert!(
+        fills > 0 && fills < counts.len(),
+        "test bug: {fills} filling gets of {}",
+        counts.len()
+    );
     let mut hist: BTreeMap<u64, usize> = BTreeMap::new();
     for &n in &counts {
         *hist.entry(n).or_default() += 1;
@@ -206,8 +269,9 @@ fn every_cold_get_allocates_alike_from_an_empty_cache_through_its_churn() {
     );
     assert!(
         odd.is_empty(),
-        "{} of {} cold gets allocated otherwise than a get in the churning cache ({steady}): \
-         the cache's insert path allocated (allocations per get {hist:?}):\n{}",
+        "{} of {} cold gets allocated otherwise than their value ({churning}), plus the page \
+         ({PAGE_ALLOCS}) for a get that finds no spare frame: the cache's insert path \
+         allocated (allocations per get {hist:?}, {fills} filling gets):\n{}",
         odd.len(),
         counts.len(),
         odd.iter().take(40).cloned().collect::<Vec<_>>().join("\n")

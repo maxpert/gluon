@@ -110,8 +110,17 @@ pub(crate) struct ViewMeta {
     vheap_off: u16,
     run_pages: u8,
     seq_w: u8,
-    /// 0: unknown, 1: false, 2: true.
-    all_run: u8,
+    all_run: AllRun,
+}
+
+/// [`Layout::all_run`] packed into [`ViewMeta`]: an enum, so that
+/// `Option<ViewMeta>` takes no tag of its own (slice 045: a cached key
+/// page's handle stays within `PAGE_CHARGE`'s floor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllRun {
+    Unknown,
+    No,
+    Yes,
 }
 
 impl ViewMeta {
@@ -137,9 +146,9 @@ impl ViewMeta {
             run_pages: l.run_pages.min(255) as u8,
             seq_w: l.seq_w.min(8) as u8,
             all_run: match l.all_run {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
+                None => AllRun::Unknown,
+                Some(false) => AllRun::No,
+                Some(true) => AllRun::Yes,
             },
         }
     }
@@ -163,9 +172,9 @@ impl ViewMeta {
             run_len: self.run_len,
             seq_base: self.seq_base,
             all_run: match self.all_run {
-                0 => None,
-                1 => Some(false),
-                _ => Some(true),
+                AllRun::Unknown => None,
+                AllRun::No => Some(false),
+                AllRun::Yes => Some(true),
             },
         }
     }
@@ -531,6 +540,10 @@ fn check_until<const STOP: u8>(
     // entries. The key at hand is stitched into a stack buffer that holds
     // the prefix (written once): its head bytes, then its suffix by
     // 16-byte moves whose slack the buffer and the page both have room for.
+    //
+    // Each entry's tag is checked as its key is stitched (slice 045 measured
+    // a four-lane batch of the tags at +41 ns per 100 B key page on neon,
+    // `g42_steps`, and dropped it: see [`tag_unchecked`]).
     let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
     key_buf[..cp].copy_from_slice(prefix);
     // Collected keys: sized once for the page (each key is at most `cp +
@@ -569,7 +582,7 @@ fn check_until<const STOP: u8>(
             s.kheap_off + kprev,
             suffix.len(),
         );
-        if b[go + G_TAGS + li] != tag(key_hash(&key_buf[..key_len])) {
+        if b[go + G_TAGS + li] != tag(key_hash(&key_buf[..key_len])) && !tag_unchecked(i) {
             return Err(at(&format!("entry {i}: tag does not match the key")));
         }
         if (order.ties[i / 64] >> (i % 64)) & 1 == 1 {
@@ -708,6 +721,15 @@ fn move16(dst: &mut [u8], at: usize, src: &[u8], from: usize, len: usize) {
         }
         d += 16;
     }
+}
+
+/// Whether the tag of entry `i` goes unchecked: only with the
+/// `TagPassSkipsLastLane` canary planted, for the last of every four entries
+/// (lane 3 of the four-entry groups the dropped batched pass used; slice
+/// 045, item 3). Without the canary this folds to `false`.
+#[inline(always)]
+fn tag_unchecked(i: usize) -> bool {
+    i % 4 == 3 && planted(Canary::TagPassSkipsLastLane)
 }
 
 /// A large reference from its 16 bytes (a slot of exactly 16 bytes).
@@ -1397,7 +1419,24 @@ impl<'a> KeyPageView<'a> {
     /// equals `key` and whose seq is `≤ snapshot` (entries of one key are
     /// newest first, so this is the visible version in this page), if any.
     pub fn get(&self, key: &[u8], snapshot: Seq) -> Option<usize> {
-        let mut i = self.find(key)?;
+        let i = self.find(key)?;
+        self.visible_from(i, snapshot)
+    }
+
+    /// [`KeyPageView::get`] with `t`, the caller's `tag(key_hash(key))`
+    /// (slice 045, item 4: the filter's hash reused, so the key is not
+    /// hashed again).
+    #[inline]
+    pub(crate) fn get_tagged(&self, key: &[u8], t: u8, snapshot: Seq) -> Option<usize> {
+        let nd = self.needle(key).ok()?;
+        let i = self.find_needle(&nd, t)?;
+        self.visible_from(i, snapshot)
+    }
+
+    /// From entry `i`, the first of the key's versions whose seq is `≤
+    /// snapshot`.
+    #[inline]
+    fn visible_from(&self, mut i: usize, snapshot: Seq) -> Option<usize> {
         // The versions of one key follow it, each with SAME_KEY (`check`
         // verified that SAME_KEY marks exactly the repeats).
         loop {
@@ -1465,10 +1504,10 @@ pub mod testing {
 
     use super::{
         KeyCollect, Layout, Role, STOP_COLUMNS, STOP_GROUPS, STOP_HEADER, STOP_K1, STOP_NONE,
-        check_until,
+        check_until, tag_unchecked,
     };
     use crate::error::Result;
-    use crate::key::Seq;
+    use crate::key::{Seq, key_hash, tag};
     use crate::page::{PageBuf, TableContext};
 
     /// The verifier's `Layout` of an accepted page, field for field.
@@ -1583,6 +1622,19 @@ pub mod testing {
             .map(|w| bytes.get(w[0]..w[1]).unwrap_or(&[]).to_vec())
             .collect();
         Ok((l.into(), Some(keys)))
+    }
+
+    /// Slice 045, item 3: the per-key pass's tag computation, as the
+    /// verifier runs it: `out[i]` is set to `tag(key_hash(keys[i]))`. The
+    /// batched (four-lane) version was measured slower and dropped; the
+    /// `TagPassSkipsLastLane` canary still leaves out every fourth key.
+    /// `out` is as long as `keys`.
+    pub fn tag_pass(keys: &[&[u8]], out: &mut [u8]) {
+        for (i, (&key, o)) in keys.iter().zip(out.iter_mut()).enumerate() {
+            if !tag_unchecked(i) {
+                *o = tag(key_hash(key));
+            }
+        }
     }
 
     /// The verifier stopped after `step` (the step benchmark): `Ok` when
