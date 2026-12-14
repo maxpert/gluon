@@ -9,8 +9,8 @@
 //! # The algorithm, in brief (spec §3)
 //!
 //! - **Estimators:** `lmin[k]` per size bucket (a windowed minimum, BBR's
-//!   RTprop), `Xmax` (an 8-round windowed maximum of the work rate `W`,
-//!   BBR's BtlBw), `H` (the median hand-off), and the occupancy fit
+//!   RTprop), `Xmax` (the maximum of the work rate `W` over the last 10
+//!   Startup and Steady rounds, every round entering, BBR's BtlBw; §16), `H` (the median hand-off), and the occupancy fit
 //!   `occ(p) = a + b·p` for the reader gap `g` and the compaction read size
 //!   `P_c`.
 //! - **Depth `T`:** `ceil(Xmax × (lmin[0] + H)) + q`, within `[1, 2 ×
@@ -276,6 +276,9 @@ const PC_MIN: u32 = 16;
 const PC_MAX: u32 = 64;
 /// The largest reader gap (`pipeline::point::MAX_READ_GAP_PAGES`).
 const GAP_MAX: u8 = 63;
+/// §16: `Xmax` is the maximum over this many rounds.
+const XMAX_ROUNDS: usize = 10;
+
 /// §15: the model sets the held `g` only in the first 8 Steady rounds.
 const MODEL_ROUNDS: u64 = 8;
 /// §15: the climb moves only on a win of at least 2%.
@@ -470,6 +473,9 @@ struct RoundAcc {
     /// Foreground user ops finished ([`Controller::on_op`]), for the `g`
     /// climb (§15).
     ops: u64,
+    /// The longest latency among the round's samples: the least span the
+    /// round may have (§16).
+    max_latency_ns: u64,
 }
 
 /// A ring of one value per round over the last [`WINDOW`] rounds; a slot
@@ -542,7 +548,10 @@ pub struct Controller {
     /// The running ProbeMin round's minimum per bucket (0: none yet).
     probe_min: [u64; BUCKETS],
     xmax: f64,
-    xmax_ring: Ring<f64>,
+    /// `W` of the last [`XMAX_ROUNDS`] Startup and Steady rounds (a ring,
+    /// `xmax_n` written so far); `Xmax` is their maximum (§16).
+    xmax_win: [f64; XMAX_ROUNDS],
+    xmax_n: u64,
     handoff: u64,
     handoff_ring: Ring<u64>,
     /// `r_fg` of the rounds with no background op.
@@ -599,7 +608,8 @@ impl Controller {
             lmin_round: [0; BUCKETS],
             probe_min: [0; BUCKETS],
             xmax: 0.0,
-            xmax_ring: Ring::default(),
+            xmax_win: [0.0; XMAX_ROUNDS],
+            xmax_n: 0,
             handoff: 0,
             handoff_ring: Ring::default(),
             ref_ring: Ring::default(),
@@ -740,6 +750,7 @@ impl Controller {
         let lk = self.lmin[k].max(1);
         let a = &mut self.acc;
         a.reads += 1;
+        a.max_latency_ns = a.max_latency_ns.max(l);
         a.work += lk as f64 / base as f64;
         if s.waited {
             a.waited = true;
@@ -770,9 +781,15 @@ impl Controller {
         // The `g` in force during the round that ran (a probe's included).
         let ran_gap = self.gap();
         self.rounds += 1;
-        let span = now.saturating_sub(self.round_start_ns).max(1);
-        self.round_start_ns = now;
         let acc = std::mem::take(&mut self.acc);
+        // §16: a stale closing `done_ns` (a sample measured, then held up
+        // before the gate's mutex) cannot shrink the round below its
+        // longest op; the start never moves back.
+        let span = now
+            .saturating_sub(self.round_start_ns)
+            .max(acc.max_latency_ns)
+            .max(1);
+        self.round_start_ns = self.round_start_ns.max(now);
         let w = acc.work * 1e9 / span as f64;
         let r_fg = if acc.fg_n > 0 {
             acc.fg_ratio / f64::from(acc.fg_n)
@@ -780,14 +797,14 @@ impl Controller {
             0.0
         };
 
-        // Xmax: a gate-limited round always enters the window; an
-        // app-limited one only if it raises the maximum (BBR). The maximum
-        // is taken again only when a round enters.
-        if acc.waited || w >= self.xmax {
-            self.xmax_ring.put(self.rounds, w);
-            let mut v = [0.0; WINDOW];
-            let n = self.xmax_ring.valid(self.rounds, &mut v);
-            self.xmax = v[..n].iter().copied().fold(0.0, f64::max);
+        // Xmax (§16): the maximum `W` over the last 10 Startup and Steady
+        // rounds, every round entering whether or not it waited, so a spike
+        // expires. ProbeMin rounds (foreground at depth 1) do not enter.
+        if ran != IoMode::ProbeMin {
+            self.xmax_win[(self.xmax_n % XMAX_ROUNDS as u64) as usize] = w;
+            self.xmax_n += 1;
+            let n = (self.xmax_n as usize).min(XMAX_ROUNDS);
+            self.xmax = self.xmax_win[..n].iter().copied().fold(0.0, f64::max);
         }
         // H: the median of the round's hand-offs, then the median over the
         // window's rounds that had any; 0 when nothing waited.
@@ -800,14 +817,14 @@ impl Controller {
         let mut hv = [0u64; WINDOW];
         let n = self.handoff_ring.valid(self.rounds, &mut hv);
         self.handoff = median(&mut hv[..n]);
-        self.t_bdp = self.xmax * (self.lmin_base() + self.handoff) as f64 / 1e9;
+        self.t_bdp = self.xmax * self.lmin_base().saturating_add(self.handoff) as f64 / 1e9;
 
         match ran {
             IoMode::Startup => {
                 if self.xmax > 0.0 && self.xmax >= self.full_bw * GROWTH {
                     self.full_bw = self.xmax;
                     self.full_count = 0;
-                    self.base = (self.base * 2).min(T_MAX);
+                    self.base = self.base.saturating_mul(2).min(T_MAX);
                 } else {
                     self.full_count += 1;
                     if self.full_count >= FULL_ROUNDS {
@@ -852,7 +869,7 @@ impl Controller {
         }
         if self.mode == IoMode::Steady {
             let c = ceil_depth(self.t_bdp);
-            let hi = (2 * c).clamp(1, T_MAX);
+            let hi = c.saturating_mul(2).clamp(1, T_MAX);
             let base = c.saturating_add(self.queue).clamp(1, hi);
             self.queue = base.saturating_sub(c);
             self.base = base;
@@ -863,7 +880,8 @@ impl Controller {
             } else if ran == IoMode::Steady && self.steady_rounds.is_multiple_of(PROBE_EVERY) {
                 // ProbeBW: the next round runs at 1.25 × T.
                 let p = (f64::from(base) * PROBE_GAIN).ceil() as u32;
-                self.target = p.clamp(base + 1, T_MAX.max(base));
+                // §16: never above `T_MAX` (at `T_MAX` it probes nothing).
+                self.target = p.max(base.saturating_add(1)).min(T_MAX).max(base);
             }
         }
         // The `g` climb (§15): a Steady round past the model's measures its
