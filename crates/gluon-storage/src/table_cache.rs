@@ -1122,9 +1122,10 @@ impl LoadedTable {
         if !self.table.may_contain(hash) {
             return Ok(None);
         }
+        // The filter's hash is reused by the page search (slice 045).
         Ok(self
             .table
-            .get_value_gap(key, snapshot, cache, out, self.gap)?
+            .get_value_hashed(key, hash, snapshot, cache, out, self.gap)?
             .map(|f| (f.kind, f.seq)))
     }
 

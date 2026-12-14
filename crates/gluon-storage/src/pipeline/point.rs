@@ -29,6 +29,33 @@
 //!   `read_exact_at` rather than `read_block`, as `cache_sized_charge` pins
 //!   point reads as exact.
 //!
+//! # Frames (slice 045)
+//!
+//! - A **single-page read** (a key page alone, a one-page run cluster, a
+//!   group whose run pages are all cached) goes through
+//!   [`ReadScratch::read_frame`]: straight into the cache frame that will
+//!   hold the page (`read_exact_at` into its 4 KiB-aligned bytes, which the
+//!   uncached `StdFs` reads into with one OS read and no copy), verified
+//!   there, and admitted as is. A frame that fails verification, or whose
+//!   read fails, is never admitted: it goes back as a spare.
+//! - A **multi-page read** stays in the scratch above; each page it admits
+//!   is copied once into a frame, its read-through pages never
+//!   ([`page_copies`] counts the copies in debug builds).
+//! - **Spares** ([`take_frame`], [`recycle`]): up to [`SPARE_PAGES`]
+//!   uncharged frames per thread, newest first. A page becomes a spare when
+//!   the cache hands it back from an insert (the first page the insert
+//!   evicted, or the page itself when not kept) or when the op that read it
+//!   ends and the cache did not keep it, and only if no one else holds it
+//!   (one strong count, no weak ones); otherwise it is dropped. So once the
+//!   cache is full, or with it off, a single-page miss allocates nothing.
+//! - Choices the slice left open: the frame is a `Box` of a 4 KiB-aligned
+//!   page type (8 bytes, safe Rust; no `gluon-sys` frame and no `unsafe`),
+//!   with the layout's `Option` niche-packed, so `PAGE_CHARGE` stays 4,160
+//!   bytes on 64-bit; `read_exact_at` rather than `read_block` with a spare
+//!   (the aligned read path of 044a already reads in place); a whole-group
+//!   miss whose run pages are all cached reads its key page into a frame
+//!   (a single-page read).
+//!
 //! # Prefetch (§3.1, under `GLUON_PREFETCH`)
 //!
 //! [`prefetch_lines`] issues one hint per 64 bytes from a span's first
@@ -64,12 +91,14 @@
 //!   pages with one cache lookup each: bit operations, no SIMD path;
 //!   [`next_cluster`] has a scalar oracle test.
 
-use std::cell::Cell;
-use std::sync::LazyLock;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, LazyLock};
 
 use crate::error::{Error, Result};
 use crate::fs::ReadableFile;
-use crate::page::{PAGE_SIZE, PageBuf};
+use crate::page::Canary;
+use crate::page::{PAGE_SIZE, PageBuf, planted};
+use crate::table2::CachedPage;
 use gluon_sys::AlignedBuf;
 
 /// `Options::read_gap_pages` by default: 1, so `R` = 2, the writer's run
@@ -99,7 +128,27 @@ pub const SPARE_PAGES: usize = 4;
 /// multi-page read copies each admitted page once), in debug builds;
 /// `None` in release builds.
 pub(crate) fn page_copies() -> Option<u64> {
-    todo!("slice 045: the debug page-copy counter")
+    #[cfg(debug_assertions)]
+    {
+        Some(COPIES.with(Cell::get))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static COPIES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts one page copied into a cache frame on this thread (debug
+/// builds; nothing in release).
+#[inline(always)]
+pub(crate) fn count_copy() {
+    #[cfg(debug_assertions)]
+    COPIES.with(|c| c.set(c.get() + 1));
 }
 
 /// The writer's run cap `R` at reader gap `g`: `min(g + 1, 64)`.
@@ -151,6 +200,79 @@ pub(crate) fn next_cluster(missing: u32, from: u32, gap: u8) -> Option<(u32, u32
 }
 
 // ---------------------------------------------------------------------------
+// Spare frames (slice 045, Contents 2)
+
+thread_local! {
+    /// The thread's spare cache frames: pages no one else holds, kept
+    /// between reads so a miss reads into one instead of allocating
+    /// (ruling 1: at most [`SPARE_PAGES`], uncharged). Newest last.
+    static SPARES: RefCell<Spares> = const { RefCell::new(Spares::new()) };
+}
+
+struct Spares {
+    pages: [Option<Arc<CachedPage>>; SPARE_PAGES],
+    n: usize,
+}
+
+impl Spares {
+    const fn new() -> Spares {
+        Spares {
+            pages: [const { None }; SPARE_PAGES],
+            n: 0,
+        }
+    }
+}
+
+/// A frame to read or copy a page into: the thread's newest spare, else a
+/// new one (two allocations, `PAGE_CHARGE` bytes). Held only by the
+/// caller: its bytes are the old page's until overwritten, its layout
+/// cleared.
+#[inline]
+pub(crate) fn take_frame() -> (Arc<CachedPage>, bool) {
+    let spare = SPARES
+        .try_with(|s| {
+            let mut s = s.try_borrow_mut().ok()?;
+            let n = s.n.checked_sub(1)?;
+            s.n = n;
+            s.pages.get_mut(n)?.take()
+        })
+        .ok()
+        .flatten();
+    match spare {
+        Some(f) => (f, true),
+        None => (CachedPage::blank(), false),
+    }
+}
+
+/// Keeps `page` as a spare frame if no one else holds it (the uniqueness
+/// rule: a page any reader or the cache still holds is never reused) and
+/// the thread has fewer than [`SPARE_PAGES`]; else drops this reference.
+#[inline]
+pub(crate) fn recycle(page: Arc<CachedPage>) {
+    // With one strong count and no weak ones (none is ever made), no one
+    // else holds the page, and no one can get it again: only the cache
+    // hands out new references, and it does not hold it.
+    if Arc::strong_count(&page) != 1 || Arc::weak_count(&page) != 0 {
+        return;
+    }
+    let _ = SPARES.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            let n = s.n;
+            if let Some(slot) = s.pages.get_mut(n) {
+                *slot = Some(page);
+                s.n = n + 1;
+            }
+        }
+    });
+}
+
+/// Spare frames this thread holds (tests).
+#[cfg(test)]
+pub(crate) fn spares() -> usize {
+    SPARES.with(|s| s.borrow().n)
+}
+
+// ---------------------------------------------------------------------------
 // The read scratch
 
 thread_local! {
@@ -174,6 +296,11 @@ fn corrupt(msg: impl Into<String>) -> Error {
 pub(crate) struct ReadScratch {
     buf: Option<AlignedBuf>,
     taken: bool,
+    /// Under the `SpareSkipsUniqueness` canary: the bytes a spare frame
+    /// held before [`ReadScratch::read_frame`] read into it, put back by
+    /// [`ReadScratch::before_admit`] (the frame admitted with its old
+    /// bytes for the page read). Always `None` otherwise.
+    stale: Option<Box<PageBuf>>,
 }
 
 impl ReadScratch {
@@ -211,6 +338,44 @@ impl ReadScratch {
         file.read_exact_at(u64::from(first) * PAGE_SIZE as u64, b)?;
         let (b, _) = b.as_chunks::<PAGE_SIZE>();
         Ok(b)
+    }
+
+    /// Reads logical page `page` of `file` straight into a cache frame
+    /// (slice 045, Contents 1): the thread's newest spare, else a new one.
+    /// The frame is 4 KiB-aligned, so the uncached `StdFs` reads into it
+    /// with one OS read and no copy. The frame comes back with no layout;
+    /// the caller verifies it in place, then admits it or, if it fails,
+    /// [`recycle`]s it. A failed read recycles it here.
+    pub(crate) fn read_frame(
+        &mut self,
+        file: &dyn ReadableFile,
+        page: u32,
+    ) -> Result<Arc<CachedPage>> {
+        let (mut f, spare) = take_frame();
+        // Unique (a spare, or new), so this never copies.
+        let m = Arc::make_mut(&mut f);
+        m.clear_meta();
+        if spare && planted(Canary::SpareSkipsUniqueness) {
+            self.stale = Some(Box::new(*m.bytes()));
+        }
+        match file.read_exact_at(u64::from(page) * PAGE_SIZE as u64, m.frame_mut()) {
+            Ok(()) => Ok(f),
+            Err(e) => {
+                recycle(f);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Called on a page [`ReadScratch::read_frame`] read, once it is
+    /// verified and before it is admitted. Does nothing, except under the
+    /// `SpareSkipsUniqueness` canary, which puts the spare's old bytes back
+    /// (a frame reused while another page's reader still held it).
+    #[inline(always)]
+    pub(crate) fn before_admit(&mut self, f: &mut Arc<CachedPage>) {
+        if let Some(old) = self.stale.take() {
+            Arc::make_mut(f).frame_mut().copy_from_slice(&old[..]);
+        }
     }
 }
 
@@ -371,6 +536,43 @@ mod tests {
                 assert_eq!(clusters(missing, gap), clusters_oracle(missing, gap));
             }
         }
+    }
+
+    /// Slice 045: a page another holder shares is never kept as a spare; a
+    /// unique one is, up to `SPARE_PAGES`; `take_frame` hands back the
+    /// newest spare, then new frames.
+    #[test]
+    fn spares_keep_only_unique_pages_up_to_spare_pages() {
+        std::thread::spawn(|| {
+            assert_eq!(spares(), 0);
+            let shared = CachedPage::blank();
+            let other = Arc::clone(&shared);
+            recycle(shared);
+            assert_eq!(spares(), 0, "a shared page was kept");
+            recycle(other);
+            assert_eq!(spares(), 1, "the last holder's page was not kept");
+            let pages: Vec<_> = (0..SPARE_PAGES + 2).map(|_| CachedPage::blank()).collect();
+            let newest = pages[SPARE_PAGES - 2].bytes().as_ptr();
+            for p in pages {
+                recycle(p);
+            }
+            assert_eq!(spares(), SPARE_PAGES);
+            let (f, spare) = take_frame();
+            assert!(
+                spare && f.bytes().as_ptr() == newest,
+                "not the newest spare"
+            );
+            assert_eq!(Arc::strong_count(&f), 1);
+            for _ in 1..SPARE_PAGES {
+                assert!(take_frame().1);
+            }
+            assert_eq!(spares(), 0);
+            let (f, spare) = take_frame();
+            assert!(!spare, "a frame from no spare");
+            assert!(f.bytes().as_ptr().addr().is_multiple_of(PAGE_SIZE));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

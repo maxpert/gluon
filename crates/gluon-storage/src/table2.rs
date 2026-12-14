@@ -118,7 +118,7 @@ use crate::error::{Error, Result};
 use crate::fence::{FenceIndex, FenceKeys};
 use crate::filter::SALT;
 use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
-use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash};
+use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 use crate::page::index::IndexContext;
 use crate::page::{
     Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView,
@@ -127,7 +127,8 @@ use crate::page::{
 };
 use crate::pipeline::point::{
     DEFAULT_READ_GAP_PAGES, MAX_READ_GAP_PAGES, MAX_VALUE_PAGES, Point, ReadScratch,
-    VALUE_PREFETCH_BYTES, burst_cap, next_cluster, prefetch_lines, prefetch_on, whole_group,
+    VALUE_PREFETCH_BYTES, burst_cap, count_copy, next_cluster, prefetch_lines, prefetch_on,
+    recycle, take_frame, whole_group,
 };
 
 pub use crate::page::{
@@ -1421,36 +1422,72 @@ pub enum PageClass {
     Run,
 }
 
-/// A verified page as a [`Table2Cache`] holds it: its bytes and, for a key
-/// page, the layout its verification derived, so a hit reads no header and
-/// derives nothing. Only a table reader makes one, after verifying the page.
+/// A cache frame (slice 045): one page, aligned to 4 KiB, so that the
+/// uncached `StdFs` reads a page straight into it (one OS read, no bounce
+/// buffer, no copy). Held by an 8-byte `Box`.
+#[derive(Clone)]
+#[repr(C, align(4096))]
+struct Frame(PageBuf);
+
+/// A verified page as a [`Table2Cache`] holds it: its bytes, in a 4 KiB
+/// frame of their own, and, for a key page, the layout its verification
+/// derived, so a hit reads no header and derives nothing. Only a table
+/// reader makes one, after verifying the page.
+///
+/// Slice 045: a single-page miss reads straight into the frame it admits,
+/// verifies it there, and admits that frame; frames the cache evicts, or
+/// did not keep, go back to the reading thread as spares
+/// ([`crate::pipeline::SPARE_PAGES`]) when no one else holds them. The
+/// handle is the layout (40 bytes, its `Option` niche-packed) and the
+/// frame's 8-byte box: `PAGE_CHARGE` is the frame, the handle and the
+/// `Arc`'s two counts.
+#[derive(Clone)]
 pub struct CachedPage {
     meta: Option<ViewMeta>,
-    bytes: PageBuf,
+    frame: Box<Frame>,
 }
 
 impl CachedPage {
-    /// A page of `bytes` with `meta`, copied once, straight into its
-    /// allocation (slice 044a): the frame is allocated zeroed first and
-    /// the bytes copied in place, rather than built on the stack and moved
-    /// (two copies of 4 KiB). Inlined: out of line, the zeroed frame is
-    /// built on the stack and moved, a second copy.
-    #[inline(always)]
+    /// A new, zeroed frame with no layout: two allocations, the `Arc` and
+    /// the frame, of `PAGE_CHARGE` bytes together.
+    #[inline(never)]
+    pub(crate) fn blank() -> Arc<CachedPage> {
+        Arc::new(CachedPage {
+            meta: None,
+            frame: Box::new(Frame([0; PAGE_SIZE])),
+        })
+    }
+
+    /// A page of `bytes` with `meta`, copied once into a frame: a spare
+    /// frame of this thread's, else a new one (slice 045: a multi-page
+    /// read's admitted pages, and a scan's).
+    #[inline]
     fn copied(meta: Option<ViewMeta>, bytes: &PageBuf) -> Arc<CachedPage> {
-        let mut p = Arc::new(CachedPage {
-            meta,
-            bytes: [0; PAGE_SIZE],
-        });
-        // A fresh `Arc` is unique, so this always copies.
-        if let Some(m) = Arc::get_mut(&mut p) {
-            m.bytes.copy_from_slice(bytes);
-        }
+        let (mut p, _) = take_frame();
+        // A spare or a new frame is unique, so this never clones.
+        let m = Arc::make_mut(&mut p);
+        m.meta = meta;
+        m.frame.0.copy_from_slice(bytes);
+        count_copy();
         p
     }
 
+    /// Clears the layout (a frame about to be read into).
+    #[inline]
+    pub(crate) fn clear_meta(&mut self) {
+        self.meta = None;
+    }
+
+    /// The frame's bytes, to read into.
+    #[inline]
+    pub(crate) fn frame_mut(&mut self) -> &mut PageBuf {
+        &mut self.frame.0
+    }
+
     /// The page's 4,096 bytes.
+    #[inline]
     pub fn bytes(&self) -> &PageBuf {
-        &self.bytes
+        &self.frame.0
     }
 
     /// The page's class.
@@ -1465,7 +1502,7 @@ impl CachedPage {
     /// A key page with its layout, read in place.
     fn view(&self, kernels: &'static Kernels) -> Option<KeyPageView<'_>> {
         self.meta
-            .map(|m| KeyPageView::attach(&self.bytes, kernels, m))
+            .map(|m| KeyPageView::attach(self.bytes(), kernels, m))
     }
 }
 
@@ -1502,6 +1539,39 @@ pub trait Table2Cache {
     ) {
         let _ = priority;
         self.insert(object_id, page, class, value);
+    }
+
+    /// [`Table2Cache::insert_with`], returning a page the insert evicted
+    /// (or did not keep), if any, so the reading thread can reuse its frame
+    /// when no one else holds it (slice 045). The table calls this; the
+    /// default inserts with `insert_with` and returns nothing.
+    #[inline]
+    fn insert_recycling(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
+        self.insert_with(object_id, page, class, value, priority);
+        None
+    }
+}
+
+/// Admits `value` to `cache` as `insert_recycling` does, and keeps the
+/// page it hands back as a spare frame when no one else holds it.
+#[inline]
+fn admit<C: Table2Cache + ?Sized>(
+    cache: &mut C,
+    object_id: u64,
+    page: u32,
+    class: PageClass,
+    value: Arc<CachedPage>,
+    priority: Priority,
+) {
+    if let Some(old) = cache.insert_recycling(object_id, page, class, value, priority) {
+        recycle(old);
     }
 }
 
@@ -1696,7 +1766,7 @@ impl RunSpan {
             .ok_or_else(|| corrupt("a run page missing, or cached as a key page"))?;
         let (lo, hi) = self.piece(j);
         let b = p
-            .bytes
+            .bytes()
             .get(lo..hi)
             .ok_or_else(|| corrupt("a run range past its page"))?;
         out.extend_from_slice(b);
@@ -2004,17 +2074,61 @@ impl Table2 {
         Ok(())
     }
 
-    /// Reads key page `g` alone (one 4 KiB read through `sc`) and verifies
-    /// it (K1, K4, its level 0 entry). The caller admits it.
-    #[cold]
-    fn load_key_page(&self, g: &GroupLoc, sc: &mut ReadScratch) -> Result<Arc<CachedPage>> {
-        let b = sc
-            .read(&*self.file, g.page, 1)?
-            .first()
-            .ok_or_else(|| corrupt("a short key page read"))?;
-        let v = KeyPageView::parse_with_kernels(b, g.page, &self.context(), self.kernels)?;
+    /// Reads key page `g` alone (one 4 KiB read through `sc`, straight into
+    /// a cache frame), verifies it in place (K1, K4, its level 0 entry) and
+    /// admits that frame (slice 045). A frame that fails is never admitted:
+    /// it goes back to the thread as a spare.
+    fn load_key_page<C: Table2Cache + ?Sized>(
+        &self,
+        g: &GroupLoc,
+        cache: &mut C,
+        sc: &mut ReadScratch,
+    ) -> Result<Arc<CachedPage>> {
+        let f = self.read_key_frame(g, cache, sc)?;
+        admit(
+            cache,
+            self.footer.object_id,
+            g.page,
+            PageClass::Key,
+            Arc::clone(&f),
+            key_priority(g),
+        );
+        Ok(f)
+    }
+
+    /// Reads key page `g` alone straight into a cache frame and verifies it
+    /// there (K1, K4, its level 0 entry): the frame, with its layout, not
+    /// yet admitted. A frame that fails goes back to the thread as a spare.
+    fn read_key_frame<C: Table2Cache + ?Sized>(
+        &self,
+        g: &GroupLoc,
+        cache: &mut C,
+        sc: &mut ReadScratch,
+    ) -> Result<Arc<CachedPage>> {
+        let mut f = sc.read_frame(&*self.file, g.page)?;
+        if planted(Canary::AdmitBeforeVerify) {
+            let id = self.footer.object_id;
+            cache.insert_with(id, g.page, PageClass::Key, Arc::clone(&f), key_priority(g));
+        }
+        let meta = match self.verify_key_frame(&f, g) {
+            Ok(m) => m,
+            Err(e) => {
+                recycle(f);
+                return Err(e);
+            }
+        };
+        sc.before_admit(&mut f);
+        Arc::make_mut(&mut f).meta = Some(meta);
+        Ok(f)
+    }
+
+    /// Key page `g` in frame `f`, verified (K1, K4, its level 0 entry):
+    /// its layout.
+    #[inline]
+    fn verify_key_frame(&self, f: &CachedPage, g: &GroupLoc) -> Result<ViewMeta> {
+        let v = KeyPageView::parse_with_kernels(f.bytes(), g.page, &self.context(), self.kernels)?;
         self.check_against_level0(&v, g)?;
-        Ok(CachedPage::copied(Some(v.detach()), b))
+        Ok(v.detach())
     }
 
     /// The level 0 entry of `ordinal`, or `Corruption`.
@@ -2027,9 +2141,22 @@ impl Table2 {
     /// What key page `g` (viewed as `v`) says of `key` at `snapshot`: K2
     /// and K3, then `CONT_NEXT` to `p + 1 + run_pages` when the key's
     /// versions may go on past the page.
+    /// `t` is the key's tag when the caller has its hash (slice 045, item
+    /// 4), so K3 does not hash the key again.
     #[inline]
-    fn step_for(&self, v: &KeyPageView<'_>, g: &GroupLoc, key: &[u8], snapshot: Seq) -> Step {
-        match v.get(key, snapshot) {
+    fn step_for(
+        &self,
+        v: &KeyPageView<'_>,
+        g: &GroupLoc,
+        key: &[u8],
+        t: Option<u8>,
+        snapshot: Seq,
+    ) -> Step {
+        let i = match t {
+            Some(t) => v.get_tagged(key, t, snapshot),
+            None => v.get(key, snapshot),
+        };
+        match i {
             Some(i) => Step::Found(Found {
                 group: *g,
                 // At most 255.
@@ -2057,7 +2184,8 @@ impl Table2 {
     /// fence's key page, then each `CONT_NEXT` successor, through
     /// [`Table2::visit`]. With `out`, the found version's value goes there
     /// (`out` empty on entry). `gap` is the reader gap; `None` reads every
-    /// key page alone (`Table2::get`, which needs no value).
+    /// key page alone (`Table2::get`, which needs no value). `hash` is
+    /// `key_hash(key)` when the caller has it.
     fn point<C: Table2Cache + ?Sized>(
         &self,
         key: &[u8],
@@ -2065,7 +2193,9 @@ impl Table2 {
         cache: &mut C,
         mut out: Option<&mut Vec<u8>>,
         gap: Option<u8>,
+        hash: Option<u64>,
     ) -> Result<Option<Found>> {
+        let t = hash.map(tag);
         let n = self.footer.key_pages;
         let mut ord = self
             .fence
@@ -2081,7 +2211,7 @@ impl Table2 {
                 )));
             }
             let step = self.visit(&g, cache, out.as_deref_mut(), gap, &mut sc, |v| {
-                Ok(self.step_for(v, &g, key, snapshot))
+                Ok(self.step_for(v, &g, key, t, snapshot))
             })?;
             match step {
                 Step::Found(f) => return Ok(Some(f)),
@@ -2116,13 +2246,13 @@ impl Table2 {
         R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
     {
         let id = self.footer.object_id;
-        let page = match cache.get(id, g.page, PageClass::Key) {
+        let (page, read) = match cache.get(id, g.page, PageClass::Key) {
             Some(p) => {
                 if prefetch_on() {
                     let burst = (64 * usize::from(g.front)).min(burst_cap());
-                    prefetch_lines(Point::P2, &p.bytes, 0, burst);
+                    prefetch_lines(Point::P2, p.bytes(), 0, burst);
                 }
-                p
+                (p, false)
             }
             None => {
                 if let Some(gap) = gap
@@ -2136,18 +2266,24 @@ impl Table2 {
                         self.visit_group::<C, R, MAX_RUN_PAGES>(g, cache, out, gap, sc, resolve)
                     };
                 }
-                let p = self.load_key_page(g, sc)?;
-                cache.insert_with(id, g.page, PageClass::Key, Arc::clone(&p), key_priority(g));
-                p
+                (self.load_key_page(g, cache, sc)?, true)
             }
         };
-        let v = page
-            .view(self.kernels)
-            .ok_or_else(|| corrupt("a run page cached as a key page"))?;
-        let step = resolve(&v)?;
-        if let (Step::Found(f), Some(out)) = (&step, out) {
-            let gap = gap.unwrap_or(DEFAULT_READ_GAP_PAGES);
-            self.value_into(f, &v, cache, out, gap, sc)?;
+        let step = {
+            let v = page
+                .view(self.kernels)
+                .ok_or_else(|| corrupt("a run page cached as a key page"))?;
+            let step = resolve(&v)?;
+            if let (Step::Found(f), Some(out)) = (&step, out) {
+                let gap = gap.unwrap_or(DEFAULT_READ_GAP_PAGES);
+                self.value_into(f, &v, cache, out, gap, sc)?;
+            }
+            step
+        };
+        // A page this op read that the cache did not keep (a bypass, or the
+        // cache off) becomes a spare (slice 045).
+        if read {
+            recycle(page);
         }
         Ok(step)
     }
@@ -2209,6 +2345,10 @@ impl Table2 {
                 break;
             }
         }
+        if last == 0 {
+            // Every run page cached: the read is the key page alone.
+            return self.visit_key_alone(g, cache, out, gap, sc, resolve, &held);
+        }
         let looked_up = last.saturating_sub(1);
         let pages = sc.read(&*self.file, p, 1 + last as usize)?;
         let kp = pages.first().ok_or_else(|| corrupt("a short group read"))?;
@@ -2249,9 +2389,18 @@ impl Table2 {
                 count_check();
             }
         }
-        // Everything the operation needs from the read verified: admit.
+        // Everything the operation needs from the read verified: admit,
+        // each admitted page copied once into a frame of its own (slice
+        // 045); read-through pages stay in the scratch.
         let key = CachedPage::copied(Some(v.detach()), kp);
-        cache.insert_with(id, p, PageClass::Key, Arc::clone(&key), key_priority(g));
+        admit(
+            cache,
+            id,
+            p,
+            PageClass::Key,
+            Arc::clone(&key),
+            key_priority(g),
+        );
         let admit_through = planted(Canary::AdmitReadThrough);
         for j in 0..last {
             let needed = need >> j & 1 == 1;
@@ -2260,7 +2409,8 @@ impl Table2 {
                     .get(1 + j as usize)
                     .ok_or_else(|| corrupt("a short group read"))?;
                 let rp = CachedPage::copied(None, rp);
-                cache.insert_with(
+                admit(
+                    cache,
                     id,
                     p + 1 + j,
                     PageClass::Run,
@@ -2288,6 +2438,70 @@ impl Table2 {
                 }
             }
         }
+        // The pages this op admitted that the cache did not keep become
+        // spares (slice 045).
+        recycle(key);
+        let mut m = need;
+        while m != 0 {
+            let j = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if let Some(rp) = held.get_mut(j).and_then(Option::take) {
+                recycle(rp);
+            }
+        }
+        Ok(step)
+    }
+
+    /// [`Table2::visit_group`] when every run page of the group is cached
+    /// (held in `held`, by run page): the key page is read alone, straight
+    /// into its frame, verified there and `resolve`d, then admitted (as
+    /// the whole-group read admits nothing before `resolve`); a run value
+    /// is copied from the held pages.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_key_alone<C, R>(
+        &self,
+        g: &GroupLoc,
+        cache: &mut C,
+        out: Option<&mut Vec<u8>>,
+        gap: u8,
+        sc: &mut ReadScratch,
+        resolve: R,
+        held: &[Option<Arc<CachedPage>>],
+    ) -> Result<Step>
+    where
+        C: Table2Cache + ?Sized,
+        R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
+    {
+        let key = self.read_key_frame(g, cache, sc)?;
+        let step = {
+            let v = key
+                .view(self.kernels)
+                .ok_or_else(|| corrupt("a run page cached as a key page"))?;
+            let step = resolve(&v)?;
+            admit(
+                cache,
+                self.footer.object_id,
+                g.page,
+                PageClass::Key,
+                Arc::clone(&key),
+                key_priority(g),
+            );
+            if let (Step::Found(f), Some(out)) = (&step, out) {
+                match f.value {
+                    ValueLoc::Run { start, end } => {
+                        let s = RunSpan::of(&v, start, end)?;
+                        out.reserve_exact(s.len());
+                        for j in s.j0..=s.j1 {
+                            let page = held.get(j as usize).and_then(Option::as_deref);
+                            s.copy(j, page, out)?;
+                        }
+                    }
+                    _ => self.value_into(f, &v, cache, out, gap, sc)?,
+                }
+            }
+            step
+        };
+        recycle(key);
         Ok(step)
     }
 
@@ -2302,7 +2516,7 @@ impl Table2 {
         snapshot: Seq,
         cache: &mut C,
     ) -> Result<Option<Found>> {
-        self.point(key, snapshot, cache, None, None)
+        self.point(key, snapshot, cache, None, None, None)
     }
 
     /// [`Table2::get_value_gap`] at the default gap, 1 (slice 044, ruling 1).
@@ -2340,7 +2554,7 @@ impl Table2 {
     ) -> Result<Option<Found>> {
         out.clear();
         let gap = g.min(MAX_READ_GAP_PAGES);
-        self.point(key, snapshot, cache, Some(out), Some(gap))
+        self.point(key, snapshot, cache, Some(out), Some(gap), None)
     }
 
     /// [`Table2::get_value_gap`] with `hash`, the caller's `key_hash(key)`
@@ -2358,8 +2572,9 @@ impl Table2 {
         out: &mut Vec<u8>,
         g: u8,
     ) -> Result<Option<Found>> {
-        let _ = (key, hash, snapshot, cache, out, g);
-        todo!("slice 045: get_value_hashed")
+        out.clear();
+        let gap = g.min(MAX_READ_GAP_PAGES);
+        self.point(key, snapshot, cache, Some(out), Some(gap), Some(hash))
     }
 
     /// The bytes of `found`'s value into `out` (cleared first): inline from
@@ -2475,13 +2690,42 @@ impl Table2 {
             && let Some(p) = &held[0]
         {
             let (lo, hi) = s.piece(s.j0);
-            prefetch_lines(Point::P3, &p.bytes, lo, (hi - lo).min(VALUE_PREFETCH_BYTES));
+            prefetch_lines(
+                Point::P3,
+                p.bytes(),
+                lo,
+                (hi - lo).min(VALUE_PREFETCH_BYTES),
+            );
         }
         out.reserve_exact(s.len());
         let mut i = 0u32;
         while let Some((a, b)) = next_cluster(missing, i, gap) {
             for c in i..a {
                 s.copy(s.j0 + c, held[c as usize].as_deref(), out)?;
+            }
+            if a == b {
+                // One missing page: read straight into a frame, verified
+                // there and admitted as read (slice 045).
+                let mut rp = sc.read_frame(&*self.file, first + a)?;
+                if let Err(e) = v.verify_run_page(s.j0 + a, rp.bytes()) {
+                    recycle(rp);
+                    return Err(e);
+                }
+                count_check();
+                sc.before_admit(&mut rp);
+                s.copy(s.j0 + a, Some(&*rp), out)?;
+                // A run page a point read needed (slice 043).
+                admit(
+                    cache,
+                    id,
+                    first + a,
+                    PageClass::Run,
+                    Arc::clone(&rp),
+                    Priority::Normal,
+                );
+                recycle(rp);
+                i = b + 1;
+                continue;
             }
             let pages = sc.read(&*self.file, first + a, (b - a + 1) as usize)?;
             let page = |c: u32| {
@@ -2505,7 +2749,15 @@ impl Table2 {
                     );
                     let rp = CachedPage::copied(None, rp);
                     // A run page a point read needed (slice 043).
-                    cache.insert_with(id, first + c, PageClass::Run, rp, Priority::Normal);
+                    admit(
+                        cache,
+                        id,
+                        first + c,
+                        PageClass::Run,
+                        Arc::clone(&rp),
+                        Priority::Normal,
+                    );
+                    recycle(rp);
                 } else {
                     s.copy(s.j0 + c, held[c as usize].as_deref(), out)?;
                 }
@@ -2988,7 +3240,7 @@ fn loaded_key_page<'b>(
     cur_at: usize,
 ) -> Result<&'b PageBuf> {
     let page = match (key, span) {
-        (Some(k), _) if cached => Some(&k.bytes),
+        (Some(k), _) if cached => Some(k.bytes()),
         (_, Some(buf)) if !cached => page_at(buf, cur_at),
         _ => None,
     };
@@ -3251,15 +3503,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
                 .ok_or_else(|| corrupt("a run page not read"))?;
             count_check();
-            runs.push(Arc::new(CachedPage {
-                meta: None,
-                bytes: *rp,
-            }));
+            // Copied once into a frame: a spare of this thread's, else a
+            // new one (slice 045).
+            runs.push(CachedPage::copied(None, rp));
         }
-        let key = Arc::new(CachedPage {
-            meta: Some(v.detach()),
-            bytes: *v.page_bytes(),
-        });
+        let key = CachedPage::copied(Some(v.detach()), v.page_bytes());
         Ok((g, key))
     }
 
@@ -3292,7 +3540,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         // Slice 043: the key page by its class; the run pages a scan read
         // are `Low`, the first to go (every run page of a group the scan
         // reaches; only the needed ones is G6's).
-        cache.insert_with(
+        // Pages the inserts evict become this thread's spares when no one
+        // else holds them (slice 045).
+        admit(
+            cache,
             id,
             g.page,
             PageClass::Key,
@@ -3300,7 +3551,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             key_priority(&g),
         );
         for (j, r) in runs.iter().enumerate() {
-            cache.insert_with(
+            admit(
+                cache,
                 id,
                 g.page + 1 + j as u32,
                 PageClass::Run,
@@ -3327,7 +3579,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 return Err(corrupt("the cache returned a run page for a key page"));
             };
             hit = true;
-            let run_pages = KeyPageView::attach(&kp.bytes, t.kernels, m).run_pages();
+            let run_pages = KeyPageView::attach(kp.bytes(), t.kernels, m).run_pages();
             for j in 0..run_pages {
                 match cache.get(id, g.page + 1 + j, PageClass::Run) {
                     Some(r) => self.runs.push(run_hit(r)?),
@@ -3452,7 +3704,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                             let piece = self
                                 .runs
                                 .get(j)
-                                .and_then(|r| r.bytes.get(lo..hi))
+                                .and_then(|r| r.bytes().get(lo..hi))
                                 .ok_or_else(|| corrupt("a run value past the group's run"))?;
                             self.value.extend_from_slice(piece);
                         }
@@ -3480,12 +3732,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             Src::KeyPage(lo, hi) => self
                 .key
                 .as_ref()
-                .and_then(|k| k.bytes.get(lo..hi))
+                .and_then(|k| k.bytes().get(lo..hi))
                 .ok_or_else(|| corrupt("an inline value past the page"))?,
             Src::RunPage(j, lo, hi) => self
                 .runs
                 .get(j)
-                .and_then(|r| r.bytes.get(lo..hi))
+                .and_then(|r| r.bytes().get(lo..hi))
                 .ok_or_else(|| corrupt("a run value past the group's run"))?,
         };
         Ok(Some(EntryRef {
