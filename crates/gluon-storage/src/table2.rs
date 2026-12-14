@@ -110,6 +110,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use gluon_simd::Kernels;
 
@@ -809,6 +810,10 @@ struct Level0 {
     pages: Vec<u32>,
     runs: Vec<u8>,
     fronts: Vec<u8>,
+    /// Slice 047 (V): per key page of an open table, the checksum (K1) of
+    /// the bytes that last passed every rule and the level 0 check; 0 when
+    /// none has. Empty in a builder's level 0.
+    verified: Box<[AtomicU64]>,
 }
 
 impl Level0 {
@@ -842,7 +847,8 @@ impl Level0 {
             + self.seqs.capacity() * size_of::<Seq>()
             + self.pages.capacity() * size_of::<u32>()
             + self.runs.capacity()
-            + self.fronts.capacity()) as u64
+            + self.fronts.capacity()
+            + self.verified.len() * size_of::<AtomicU64>()) as u64
     }
 }
 
@@ -1687,7 +1693,28 @@ pub struct KeyPageChecks {
 /// Slice 047 (V): [`KeyPageChecks`] so far on this thread. Both kinds also
 /// count in [`page_checks`].
 pub fn key_page_checks() -> KeyPageChecks {
-    todo!("slice 047 (V): the split of key-page checks")
+    KEY_PAGE_CHECKS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// [`key_page_checks`] of this thread.
+    static KEY_PAGE_CHECKS: std::cell::Cell<KeyPageChecks> =
+        const { std::cell::Cell::new(KeyPageChecks { full: 0, identity: 0 }) };
+}
+
+/// Counts one key-page check on this thread: a full one, or an identity
+/// one.
+#[inline]
+fn count_key_page_check(full: bool) {
+    KEY_PAGE_CHECKS.with(|c| {
+        let mut k = c.get();
+        if full {
+            k.full += 1;
+        } else {
+            k.identity += 1;
+        }
+        c.set(k);
+    });
 }
 
 /// One entry of [`Table2Iter`], borrowed until the next call.
@@ -1877,7 +1904,11 @@ impl Table2 {
     /// [`Table2::resident_bytes`] once open.
     pub fn implied_bytes(f: &Footer, pages: u32) -> u64 {
         let meta = u64::from(pages.saturating_sub(1).saturating_sub(f.filter_first));
-        let per_entry = (size_of::<usize>() + size_of::<Seq>() + size_of::<u32>() + 2) as u64;
+        let per_entry = (size_of::<usize>()
+            + size_of::<Seq>()
+            + size_of::<u32>()
+            + 2
+            + size_of::<AtomicU64>()) as u64;
         meta * PAGE_SIZE as u64 + u64::from(f.key_pages) * per_entry
     }
 
@@ -2187,12 +2218,68 @@ impl Table2 {
     /// its level 0 entry. With `needle` (slice 047, F), the verification
     /// pass also answers the point read, and the separator rule takes the
     /// pass's answer.
+    ///
+    /// Slice 047 (V): K1 runs first, always. When the checksum it computes
+    /// equals the page's trailer and the checksum recorded when page `g`
+    /// last passed the full check, the bytes are those (unless XXH3-64
+    /// collides): an identity check, which takes the layout from the
+    /// header ([`KeyPageView::trusted`]) and answers no probe. Otherwise
+    /// the full check runs (with K1's result), and records the checksum
+    /// once every rule and the level 0 check passed.
     #[inline]
     fn verify_key_page<'p>(
         &self,
         page: &'p PageBuf,
         g: &GroupLoc,
         needle: Option<&Needle<'_>>,
+    ) -> Result<(KeyPageView<'p>, Option<FusedAnswer>)> {
+        let slot = self.level0.verified.get(g.ordinal as usize);
+        let recorded = slot.map_or(0, |s| s.load(AtomicOrdering::Relaxed));
+        let trailer = page.last_chunk::<8>().map_or(0, |t| u64::from_le_bytes(*t));
+        let sum = page
+            .first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
+            .map(|b| self.kernels.xxh3_4088(b, self.footer_seed()));
+        let identity = if planted(Canary::VerifiedTrustsTrailer) {
+            recorded != 0 && trailer == recorded
+        } else {
+            recorded != 0 && sum == Some(trailer) && trailer == recorded
+        };
+        if identity {
+            count_check();
+            count_key_page_check(false);
+            return Ok((KeyPageView::trusted(page, g.page, self.kernels), None));
+        }
+        count_key_page_check(true);
+        if let Some(s) = slot
+            && sum == Some(trailer)
+            && planted(Canary::VerifiedRecordedAtK1)
+        {
+            s.store(trailer, AtomicOrdering::Relaxed);
+        }
+        let r = self.full_key_check(page, g, needle, sum)?;
+        if let (Some(s), Some(c)) = (slot, sum) {
+            s.store(c, AtomicOrdering::Relaxed);
+        }
+        Ok(r)
+    }
+
+    /// The seed of the table's page checksums (K1).
+    #[inline]
+    fn footer_seed(&self) -> u64 {
+        self.context().seed
+    }
+
+    /// Key page `g`'s full check (every page rule and its level 0 entry),
+    /// `sum` its K1 checksum when computed; with `needle` (slice 047, F)
+    /// the verification pass also answers the point read, and the
+    /// separator rule takes the pass's answer.
+    #[inline]
+    fn full_key_check<'p>(
+        &self,
+        page: &'p PageBuf,
+        g: &GroupLoc,
+        needle: Option<&Needle<'_>>,
+        sum: Option<u64>,
     ) -> Result<(KeyPageView<'p>, Option<FusedAnswer>)> {
         if let Some(nd) = needle
             && let Some(sep) = self.group_last(g.ordinal)
@@ -2207,14 +2294,28 @@ impl Table2 {
                 t,
                 nd.snapshot,
                 sep,
-                None,
+                sum,
             )?;
             self.check_level0_with(&v, g, Some(ans.last_is_separator))?;
             return Ok((v, Some(ans)));
         }
-        let v = KeyPageView::parse_with_kernels(page, g.page, &self.context(), self.kernels)?;
+        let v = KeyPageView::parse_summed(page, g.page, &self.context(), self.kernels, sum)?;
         self.check_against_level0(&v, g)?;
         Ok((v, None))
+    }
+
+    /// Slice 047 (V): the scan path's verification of key page `g`: always
+    /// the full check, which records the page's checksum once it passed.
+    fn verify_key_page_full<'p>(&self, page: &'p PageBuf, g: &GroupLoc) -> Result<KeyPageView<'p>> {
+        let sum = page
+            .first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
+            .map(|b| self.kernels.xxh3_4088(b, self.footer_seed()));
+        count_key_page_check(true);
+        let (v, _) = self.full_key_check(page, g, None, sum)?;
+        if let (Some(s), Some(c)) = (self.level0.verified.get(g.ordinal as usize), sum) {
+            s.store(c, AtomicOrdering::Relaxed);
+        }
+        Ok(v)
     }
 
     /// The level 0 entry of `ordinal`, or `Corruption`.
@@ -3249,6 +3350,9 @@ fn load_index(f: &Footer, mp: &[PageBuf], seed: u64, k: &'static Kernels) -> Res
     if l0.key(n - 1) != f.largest.as_slice() {
         return Err(corrupt("footer: largest is not index level 0's last key"));
     }
+    // Slice 047 (V): nothing recorded yet; a table opened again starts
+    // unrecorded.
+    l0.verified = (0..n).map(|_| AtomicU64::new(0)).collect();
     Ok(l0)
 }
 
@@ -3663,8 +3767,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let at = (g.page - self.span_first) as usize * PAGE_SIZE;
         let page =
             page_at(buf, at).ok_or_else(|| corrupt(format!("group at {}: not read", g.page)))?;
-        let v = KeyPageView::parse_with_kernels(page, g.page, &t.context(), t.kernels)?;
-        t.check_against_level0(&v, g)?;
+        let v = t.verify_key_page_full(page, g)?;
         for j in 0..v.run_pages() {
             let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
                 .ok_or_else(|| corrupt(format!("group at {}: run page {j} not read", g.page)))?;
