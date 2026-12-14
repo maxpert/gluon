@@ -297,8 +297,8 @@ fn oversized_filling_miss_adds_at_most_the_copy() {
 }
 
 /// A filling miss under an exact-size `Fs` adds nothing: the slice-020
-/// bound, and one page-sized allocation, the page read (v1: the framed
-/// read buffer, by size).
+/// bound, and no page-sized allocation (slice 045: the page is read into a
+/// recycled frame, so only the value is allocated).
 #[test]
 fn exact_filling_miss_adds_nothing() {
     let s = Steady::new(Mode::Forward, 1 << 20);
@@ -314,8 +314,9 @@ fn exact_filling_miss_adds_nothing() {
         );
         assert_eq!(
             a.big().len(),
-            1,
-            "{ctx}: block-sized allocations {:?}: the one expected is the page read; no copy",
+            0,
+            "{ctx}: block-sized allocations {:?}: none expected (the page is read into a \
+             recycled frame); no copy",
             a.big()
         );
     }
