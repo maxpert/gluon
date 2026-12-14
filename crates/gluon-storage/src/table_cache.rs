@@ -100,31 +100,47 @@
 //! # Deleting tables
 //!
 //! A compaction deletes its inputs only after the manifest edit that drops
-//! them is synced (unchanged), and, since this slice, only once no reader
-//! holds them: it waits for the inputs' handles to drop
-//! ([`TableCache::wait_unreferenced`]). A reader of an older version (a
-//! long scan, a get that pinned the version before the install) holds the
-//! handles through that version, so the files it may still have to reopen
-//! stay on disk until it is done; the descriptor bound can close their
-//! files meanwhile. A table is closed when its handle and the last read
-//! holding it are gone, and only then deleted. Readers never wait for a
-//! compaction, so the wait ends. It also ends when the store is poisoned
-//! or shuts down (slice 030, F9): the compaction then leaves its inputs on
-//! disk, and the next open deletes them, since the synced edit names them
-//! in a `RemoveTable` (slice 026, rule (a)).
+//! them is synced (unchanged), and only once no reader holds them: no
+//! version and no read holds a handle of theirs. A reader of an older
+//! version (a scan, a get that pinned the version before the install)
+//! holds the handles through that version, so the files it may still have
+//! to reopen stay on disk until it is done; the descriptor bound can close
+//! their files meanwhile. A table is closed when its handle and the last
+//! read holding it are gone, and only then deleted.
 //!
-//! This relies on no public API holding a version across calls: `get`,
-//! `multi_get`, `scan` and `scan_at` pin a super version for the call
-//! only, and a [`Snapshot`](crate::db::Snapshot) holds a sequence number,
-//! not a version. A caller-driven holder would block the compaction's
-//! deletion step, and so the next compaction, for as long as it lives.
+//! Slice 048a (long-lived read pins): a reader may hold a version across
+//! calls (a `DbIter`, or the `VersionPin` test seam), so compaction must
+//! not wait for readers while one lives.
 //!
-//! TODO(streaming iterator): a public iterator that lives across calls
-//! must hold its version without blocking compaction forever. It should
-//! register as a reader that `wait_unreferenced` can skip: for example,
-//! compaction leaves such a reader's inputs to a deferred-deletion list
-//! (deleted when the iterator drops them, after the manifest edit that
-//! dropped them is synced), instead of waiting for it.
+//! - **No long-lived pin live** (the store counts them): the compaction
+//!   waits for its inputs' handles to drop
+//!   ([`TableCache::wait_unreferenced`]), as since slice 029, then deletes
+//!   them. Transient readers never wait for a compaction, so the wait ends.
+//!   It also ends when the store is poisoned or shuts down (slice 030, F9):
+//!   the compaction then leaves its inputs on disk, and the next open
+//!   deletes them, since the synced edit names them in a `RemoveTable`
+//!   (slice 026, rule (a)).
+//! - **A long-lived pin live when the wait starts, or taken during it**:
+//!   the compaction stops waiting and hands its inputs (their numbers and
+//!   `Weak` handles) to the store's [`DeferredTables`], then returns. The
+//!   wait's stop condition reads the pin count under the cache lock, and
+//!   a new pin wakes the cache's waiters while a compaction waits, so no
+//!   wakeup is lost.
+//! - **The purge** (`Core::purge`) takes out every deferred compaction's
+//!   inputs once none of their handles is alive
+//!   ([`DeferredTables::take_unreferenced`]) and deletes them exactly as a
+//!   compaction does: their cached pages erased, each file removed, one
+//!   directory sync, then the manifest told they are gone
+//!   (`ManifestWriter::tables_deleted`; until then every roll carries
+//!   their proof). It runs at the end of every flush and compaction, in
+//!   `run_background_once`, on the compaction worker when a long-lived pin
+//!   drops (`Threads`), and in `close`. Dropping a pin does no I/O. A
+//!   poisoned store purges nothing, and a crash or a `Drop` without
+//!   `close` leaves the deferred inputs to the next open (rule (a)).
+//!
+//! With no long-lived pin ever live, the deferred list stays empty and a
+//! compaction's waits, deletions and order of `Fs` calls are those of
+//! slice 029.
 //!
 //! # Locks
 //!
@@ -755,8 +771,9 @@ impl TableCache {
     /// `stop` is checked under the cache lock, so it must take no engine
     /// lock; whoever makes it true then calls [`TableCache::wake_waiters`],
     /// which takes the cache lock before it notifies, so no wakeup is lost.
-    // TODO(streaming iterator): skip readers registered as long-lived and
-    // defer their inputs' deletion instead of waiting (module docs).
+    /// Slice 048a: the store's `stop` also holds once a long-lived pin is
+    /// live; a new pin wakes the waiters while a compaction waits (see
+    /// "Deleting tables" in the module docs).
     pub(crate) fn wait_unreferenced(
         &self,
         handles: &[Weak<TableHandle>],
@@ -778,6 +795,58 @@ impl TableCache {
     /// `stop` condition just became true sees it (slice 030, F9).
     pub(crate) fn wake_waiters(&self) {
         self.wake();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deferred deletions (slice 048a)
+
+/// One compaction's inputs whose deletion a long-lived reader deferred.
+#[derive(Debug)]
+struct Deferred {
+    numbers: Vec<u64>,
+    handles: Vec<Weak<TableHandle>>,
+}
+
+/// The store's deferred deletions (see "Deleting tables" in the module
+/// docs): compactions' inputs, each compaction's as one entry, deleted
+/// together once none of their handles is alive. The lock is a leaf: no
+/// lock is taken under it, and no I/O runs under it.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredTables {
+    list: Mutex<Vec<Deferred>>,
+    /// Entries in `list`, readable without the lock.
+    len: AtomicU64,
+}
+
+impl DeferredTables {
+    /// Defers one compaction's inputs: `numbers` and their handles.
+    pub(crate) fn push(&self, numbers: Vec<u64>, handles: Vec<Weak<TableHandle>>) {
+        let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        l.push(Deferred { numbers, handles });
+        self.len.store(l.len() as u64, Ordering::Release);
+    }
+
+    /// Whether no deletion is deferred.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Acquire) == 0
+    }
+
+    /// Takes out every entry none of whose handles is alive and returns
+    /// their table numbers, in the order they were deferred. With
+    /// `ignore_weak` (the `PurgeIgnoresWeak` canary) every entry.
+    pub(crate) fn take_unreferenced(&self, ignore_weak: bool) -> Vec<u64> {
+        let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        l.retain(|d| {
+            let gone = ignore_weak || d.handles.iter().all(|w| w.strong_count() == 0);
+            if gone {
+                out.extend_from_slice(&d.numbers);
+            }
+            !gone
+        });
+        self.len.store(l.len() as u64, Ordering::Release);
+        out
     }
 }
 

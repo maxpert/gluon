@@ -37,14 +37,16 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::mem::size_of;
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use crossbeam_epoch as epoch;
 use crossbeam_skiplist::base::{self, SkipList};
 
-use crate::budget::Ledger;
+use crate::budget::{Held, Ledger, ReaderCharge};
 use crate::key::{Kind, Seq, key_hash};
+use crate::page::{Canary, planted};
+use crate::table_cache::TableCache;
 
 /// Estimated bookkeeping bytes per entry on top of its key and value bytes,
 /// derived from the current types: the map's key and value structs (the key
@@ -98,8 +100,22 @@ pub struct Memtable {
     max_seq: AtomicU64,
     /// The store's memory ledger (slice 028), if this memtable is charged
     /// to one: every insert adds its charge, and the drop releases the
-    /// total, so a sealed or flushed memtable counts until it is gone.
+    /// total, so a sealed memtable counts until it is flushed.
     ledger: Option<Arc<Ledger>>,
+    /// Slice 048a (P2): set once the flush that dropped this memtable from
+    /// the version retired it: its charge moved from the memtables share
+    /// to the reader-held charge, released when the memtable drops.
+    retired: OnceLock<Retired>,
+}
+
+/// A retired memtable's charge (slice 048a, P2).
+#[derive(Debug)]
+struct Retired {
+    /// The reader-held charge, released as the memtable drops.
+    _charge: ReaderCharge,
+    /// The `RetireKeepsMemtableCharge` canary: the memtables share still
+    /// counts the bytes, so the drop releases them there too.
+    kept: Option<u64>,
 }
 
 impl fmt::Debug for Memtable {
@@ -364,6 +380,36 @@ impl Memtable {
             bytes: AtomicUsize::new(0),
             max_seq: AtomicU64::new(0),
             ledger,
+            retired: OnceLock::new(),
+        }
+    }
+
+    /// Slice 048a (P2): the flush that wrote this memtable has installed
+    /// the version that drops it, and still holds it. Moves its charge
+    /// from the memtables share to the reader-held charge (the metadata
+    /// share, making room in the table cache `room`), then wakes writers
+    /// waiting for memtable room: a writer never waits on a memtable that
+    /// only readers hold. The drop releases the reader-held charge
+    /// instead. Once; later calls, and a memtable charged to no ledger, do
+    /// nothing. The memtable takes no inserts after its seal, so its
+    /// charge no longer changes.
+    pub(crate) fn retire(&self, room: Option<&Arc<TableCache>>) {
+        let Some(l) = &self.ledger else {
+            return;
+        };
+        if planted(Canary::RetireSkipped) || self.retired.get().is_some() {
+            return;
+        }
+        let bytes = self.approximate_bytes() as u64;
+        let mut charge = ReaderCharge::new(l, room, Held::Memtable);
+        charge.set(bytes);
+        let keep = planted(Canary::RetireKeepsMemtableCharge);
+        let retired = Retired {
+            _charge: charge,
+            kept: keep.then_some(bytes),
+        };
+        if self.retired.set(retired).is_ok() && !keep {
+            l.release_memtable(bytes);
         }
     }
 
@@ -492,12 +538,22 @@ impl Memtable {
 }
 
 impl Drop for Memtable {
-    /// Releases the memtable's charge (slice 028). Iterators that still
-    /// hold the map keep its entries alive a little longer; they are
-    /// transient and uncounted.
+    /// Releases the memtable's charge (slice 028): from the memtables
+    /// share, or, once retired (slice 048a), from the reader-held charge,
+    /// which the `retired` field releases as it drops. Cursors that still
+    /// hold the map keep its entries alive a little longer; a long-lived
+    /// reader (`DbIter`) holds the memtable itself, so its entries stay
+    /// charged while it lives.
     fn drop(&mut self) {
-        if let Some(l) = &self.ledger {
-            l.release_memtable(self.approximate_bytes() as u64);
+        let Some(l) = &self.ledger else {
+            return;
+        };
+        match self.retired.get() {
+            None => l.release_memtable(self.approximate_bytes() as u64),
+            Some(Retired {
+                kept: Some(bytes), ..
+            }) => l.release_memtable(*bytes),
+            Some(_) => {}
         }
     }
 }
