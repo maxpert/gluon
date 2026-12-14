@@ -426,6 +426,33 @@ pub mod canary {
         /// Slice 045: the batched tag pass (four keys at a time) skips its
         /// last lane.
         TagPassSkipsLastLane,
+        /// Slice 047 (F): the fused find never matches the page's last
+        /// entry.
+        FusedFindSkipsLast,
+        /// Slice 047 (F): the fused separator check compares the last
+        /// entry's key with level 0's separator but not its seq.
+        FusedSeparatorIgnoresSeq,
+        /// Slice 047 (F): the fused find answers the first entry of the
+        /// needle's key, whatever its seq (it ignores the snapshot).
+        FusedFindIgnoresSnapshot,
+        /// Slice 047 (S): the register stitch drops the last suffix byte of
+        /// a 16-byte key (the key it hashes and compares is 15 bytes).
+        StitchDropsLastByte16,
+        /// Slice 047 (M): the memtable's entry count is raised after the
+        /// insert's seq is published, simulated by raising it at the next
+        /// insert into the same memtable: the first entry of a fresh
+        /// memtable stays hidden from `Memtable::get` until a second one
+        /// arrives. Planted on the inserting thread.
+        MemCountAfterPublish,
+        /// Slice 047 (C): the cache's insert skips its existing-key check,
+        /// so a key inserted twice is charged and linked twice.
+        CacheInsertSkipsExisting,
+        /// Slice 047 (V): a key page's checksum is recorded as verified when
+        /// K1 passes, before the rest of the full check runs.
+        VerifiedRecordedAtK1,
+        /// Slice 047 (V): a later read compares the page's trailer with the
+        /// recorded checksum without computing K1 over the page.
+        VerifiedTrustsTrailer,
     }
 
     thread_local! {
@@ -474,6 +501,23 @@ mod canary {
         SpareSkipsUniqueness,
         #[allow(dead_code)]
         TagPassSkipsLastLane,
+        // Slice 047 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        FusedFindSkipsLast,
+        #[allow(dead_code)]
+        FusedSeparatorIgnoresSeq,
+        #[allow(dead_code)]
+        FusedFindIgnoresSnapshot,
+        #[allow(dead_code)]
+        StitchDropsLastByte16,
+        #[allow(dead_code)]
+        MemCountAfterPublish,
+        #[allow(dead_code)]
+        CacheInsertSkipsExisting,
+        #[allow(dead_code)]
+        VerifiedRecordedAtK1,
+        #[allow(dead_code)]
+        VerifiedTrustsTrailer,
     }
 
     #[inline(always)]

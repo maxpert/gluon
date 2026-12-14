@@ -90,6 +90,12 @@ fn gate_limits(adaptive: bool, ctrl: &Controller) -> Limits {
 /// No forced gap.
 const NO_GAP: u16 = u16::MAX;
 
+/// Slice 047 (G): in Steady, with no background op in flight, a thread
+/// samples every `FG_SAMPLE`-th foreground read (a thread-local countdown
+/// since its last sample), and the controller weighs that sample by
+/// `FG_SAMPLE`.
+pub const FG_SAMPLE: u32 = 8;
+
 // ---------------------------------------------------------------------------
 // The word: in flight and waiting, per class, 16 bits each.
 
@@ -225,6 +231,8 @@ impl Counters {
                 0.0
             },
             waiting: u64::from(waiting),
+            // Every op with a latency recorded was sampled.
+            samples: total,
         }
     }
 }

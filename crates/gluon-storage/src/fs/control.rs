@@ -154,6 +154,12 @@ pub struct ClassStats {
     pub in_flight_avg: f64,
     /// Ops waiting for a permit now (§8.4, quiescence).
     pub waiting: u64,
+    /// Slice 047 (G): the sampled ops among `ops`, those whose clock was
+    /// read, whose latency is in `latency_mean_ns` and `latency_p99_ns`, and
+    /// that fed the controller. Every op before G; with G a foreground read
+    /// is sampled 1 in `FG_SAMPLE` in Steady with no background op in
+    /// flight, and always otherwise.
+    pub samples: u64,
 }
 
 /// `Db::io_stats` (§6).
@@ -1001,6 +1007,17 @@ impl Controller {
         }
     }
 
+    /// Slice 047 (G): [`Controller::on_complete`] for a sample that stands
+    /// for `weight` ops of its class (a foreground read sampled 1 in
+    /// `FG_SAMPLE` stands for that many reads): it counts `weight` times in
+    /// the round's work and in the fit's sums, so `W`, `Xmax` and `T_bdp`
+    /// stay in true units, and once toward the round's length (rounds count
+    /// samples). `on_complete(s)` is `on_complete_weighted(s, 1)`.
+    pub fn on_complete_weighted(&mut self, s: &Sample, weight: u32) {
+        let _ = (s, weight);
+        todo!("slice 047 (G): a weighted sample")
+    }
+
     /// One user op of `class` finished (a `get`, one key of a `multi_get`,
     /// a scan step...): the signal of the `g` hill climb (§15), which
     /// measures foreground ops completed per clock ns over a round. Called
@@ -1250,6 +1267,12 @@ pub mod canary {
         RFollowsGap,
         /// The `g` hill climb moves on any win: no 2% margin (§15).
         GNoMargin,
+        /// Slice 047 (G): the gate never takes a sample, so the controller
+        /// is never fed (the engine never leaves Startup).
+        GNeverSamples,
+        /// Slice 047 (G): the gate counts an op in `ops` and `bytes` only
+        /// when it samples it.
+        GCountsSampledOnly,
     }
 
     thread_local! {

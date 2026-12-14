@@ -1659,6 +1659,25 @@ pub fn page_checks() -> u64 {
     crate::page::checks()
 }
 
+/// Slice 047 (V): key-page verifications run on this thread, split by
+/// kind. Index and run pages are not counted here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyPageChecks {
+    /// Full checks: every page rule (`check_until`) and the page's level 0
+    /// entry, on a read whose bytes were not recorded as verified.
+    pub full: u64,
+    /// Identity checks: K1 and the header only, on a read whose computed
+    /// checksum equals its trailer and the checksum recorded when the page
+    /// last passed a full check.
+    pub identity: u64,
+}
+
+/// Slice 047 (V): [`KeyPageChecks`] so far on this thread. Both kinds also
+/// count in [`page_checks`].
+pub fn key_page_checks() -> KeyPageChecks {
+    todo!("slice 047 (V): the split of key-page checks")
+}
+
 /// One entry of [`Table2Iter`], borrowed until the next call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryRef<'a> {
