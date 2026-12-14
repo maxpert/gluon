@@ -160,6 +160,12 @@ pub struct ClassStats {
     /// is sampled 1 in `FG_SAMPLE` in Steady with no background op in
     /// flight, and always otherwise.
     pub samples: u64,
+    /// Slice 047 review 1 (R1-R3): the sum of the samples' weights, the ops
+    /// the samples stand for. For the foreground, over any run, it equals
+    /// the foreground reads completed (ruling R1/R2's invariant), counting
+    /// a read once its countdown's sample has carried it. Every sample
+    /// weighs 1 before G, so this is `samples` there.
+    pub weight: u64,
 }
 
 /// `Db::io_stats` (§6).
@@ -197,6 +203,10 @@ pub struct IoStats {
     pub rounds: u64,
     /// Background ops run at foreground rank.
     pub promotions: u64,
+    /// Slice 047 review 1 (R3): the foreground user ops handed to the
+    /// controller so far (`GatedFs::op_done`, after any batching; counted
+    /// outside Static mode, as `Controller::on_ops` counts them).
+    pub user_ops: u64,
     /// Foreground ops.
     pub fg: ClassStats,
     /// Background ops.
@@ -579,6 +589,8 @@ pub struct Controller {
     /// The last fit's proposal: +1 up, -1 down, 0 none.
     gap_vote: i8,
     gap_changes: u64,
+    /// The user ops [`Controller::on_ops`] has counted (`IoStats::user_ops`).
+    user_ops: u64,
     compaction_pages: u32,
     rounds: u64,
     steady_rounds: u64,
@@ -629,6 +641,7 @@ impl Controller {
             climb: [None; 3],
             gap_vote: 0,
             gap_changes: 0,
+            user_ops: 0,
             compaction_pages: PC_MAX,
             rounds: 0,
             steady_rounds: 0,
@@ -1032,6 +1045,7 @@ impl Controller {
     pub(crate) fn on_ops(&mut self, class: IoClass, n: u64) {
         if self.mode != IoMode::Static && class == IoClass::Foreground {
             self.acc.ops = self.acc.ops.saturating_add(n);
+            self.user_ops = self.user_ops.saturating_add(n);
         }
     }
 
@@ -1167,6 +1181,7 @@ impl Controller {
             xmax_per_s: self.xmax,
             handoff_ns: self.handoff,
             rounds: self.rounds,
+            user_ops: self.user_ops,
             ..IoStats::default()
         }
     }

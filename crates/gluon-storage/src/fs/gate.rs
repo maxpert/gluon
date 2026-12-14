@@ -233,6 +233,8 @@ impl Counters {
             waiting: u64::from(waiting),
             // Every op with a latency recorded was sampled.
             samples: total,
+            // Every sample weighs 1 here.
+            weight: total,
         }
     }
 }

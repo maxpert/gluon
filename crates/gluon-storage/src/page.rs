@@ -440,6 +440,13 @@ pub mod canary {
         /// Slice 047 (V): a later read compares the page's trailer with the
         /// recorded checksum without computing K1 over the page.
         VerifiedTrustsTrailer,
+        /// Slice 047 review 1 (R4), a test hook rather than a bug: on this
+        /// thread, the K1 checksum V computes for a key page on the get
+        /// path stands as 0 (no real page can be built with a K1 of 0). A
+        /// page whose trailer is 0 then passes K1, and V's `recorded != 0`
+        /// sentinel alone keeps it from the identity check on a fresh
+        /// table.
+        KeyPageK1Zero,
     }
 
     thread_local! {
@@ -497,6 +504,8 @@ mod canary {
         VerifiedRecordedAtK1,
         #[allow(dead_code)]
         VerifiedTrustsTrailer,
+        #[allow(dead_code)]
+        KeyPageK1Zero,
     }
 
     #[inline(always)]
