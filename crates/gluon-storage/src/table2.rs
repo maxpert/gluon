@@ -1904,11 +1904,9 @@ impl Table2 {
     /// [`Table2::resident_bytes`] once open.
     pub fn implied_bytes(f: &Footer, pages: u32) -> u64 {
         let meta = u64::from(pages.saturating_sub(1).saturating_sub(f.filter_first));
-        let per_entry = (size_of::<usize>()
-            + size_of::<Seq>()
-            + size_of::<u32>()
-            + 2
-            + size_of::<AtomicU64>()) as u64;
+        let per_entry =
+            (size_of::<usize>() + size_of::<Seq>() + size_of::<u32>() + 2 + size_of::<AtomicU64>())
+                as u64;
         meta * PAGE_SIZE as u64 + u64::from(f.key_pages) * per_entry
     }
 
@@ -2517,25 +2515,22 @@ impl Table2 {
                         .view(self.kernels)
                         .ok_or_else(|| corrupt("a run page cached as a key page"))?;
                     let step = resolve(&v, ans.as_ref())?;
-                    match (&step, out) {
-                        (Step::Found(f), Some(out)) => {
-                            if matches!(f.value, ValueLoc::Run { .. }) {
-                                let gap = gap.unwrap_or(DEFAULT_READ_GAP_PAGES);
-                                admit(
-                                    cache,
-                                    id,
-                                    g.page,
-                                    PageClass::Key,
-                                    Arc::clone(&p),
-                                    key_priority(g),
-                                );
-                                self.value_into(f, &v, cache, out, gap, sc)?;
-                                recycle(p);
-                                return Ok(step);
-                            }
-                            self.value_into(f, &v, cache, out, 0, sc)?;
+                    if let (Step::Found(f), Some(out)) = (&step, out) {
+                        if matches!(f.value, ValueLoc::Run { .. }) {
+                            let gap = gap.unwrap_or(DEFAULT_READ_GAP_PAGES);
+                            admit(
+                                cache,
+                                id,
+                                g.page,
+                                PageClass::Key,
+                                Arc::clone(&p),
+                                key_priority(g),
+                            );
+                            self.value_into(f, &v, cache, out, gap, sc)?;
+                            recycle(p);
+                            return Ok(step);
                         }
-                        _ => {}
+                        self.value_into(f, &v, cache, out, 0, sc)?;
                     }
                     step
                 };
