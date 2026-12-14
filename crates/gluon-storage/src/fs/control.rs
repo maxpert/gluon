@@ -737,49 +737,12 @@ impl Controller {
     }
 
     /// Feeds one completed op; ends a round after 256 (Startup, ProbeMin)
-    /// or 4,096 (Steady) completions.
+    /// or 4,096 (Steady) completions. `on_complete_weighted(s, 1)`.
     ///
     /// Only reads drive the estimators and count toward a round; a write
     /// holds a background permit and shows in the gate's stats only.
     pub fn on_complete(&mut self, s: &Sample) {
-        if self.mode == IoMode::Static || s.kind == IoKind::Write {
-            return;
-        }
-        if !self.started {
-            self.started = true;
-            self.round_start_ns = s.done_ns.saturating_sub(s.latency_ns);
-        }
-        let k = bucket(s.pages);
-        let l = s.latency_ns.max(1);
-        self.update_lmin(k, l);
-        let base = self.lmin_base().max(1);
-        let lk = self.lmin[k].max(1);
-        let a = &mut self.acc;
-        a.reads += 1;
-        a.max_latency_ns = a.max_latency_ns.max(l);
-        a.work += lk as f64 / base as f64;
-        if s.waited {
-            a.waited = true;
-            let i = a.handoff_n as usize % HANDOFF_SAMPLES;
-            a.handoff[i] = s.handoff_ns.min(u64::from(u32::MAX)) as u32;
-            a.handoff_n = a.handoff_n.saturating_add(1);
-        }
-        match s.class {
-            IoClass::Background => a.any_bg = true,
-            IoClass::Foreground => {
-                a.fg_n += 1;
-                a.fg_ratio += l as f64 / lk as f64;
-            }
-        }
-        // `occ`: the op's share of device time.
-        let depth = f64::from(s.in_flight_issue.max(1) + s.in_flight_done.max(1)) / 2.0;
-        let f = &mut a.fit[k];
-        f.n += 1;
-        f.sum_p += f64::from(s.pages.max(1));
-        f.sum_occ += l as f64 / depth;
-        if a.reads >= self.round_len() {
-            self.end_round(s.done_ns);
-        }
+        self.on_complete_weighted(s, 1);
     }
 
     fn end_round(&mut self, now: u64) {
@@ -1013,9 +976,52 @@ impl Controller {
     /// the round's work and in the fit's sums, so `W`, `Xmax` and `T_bdp`
     /// stay in true units, and once toward the round's length (rounds count
     /// samples). `on_complete(s)` is `on_complete_weighted(s, 1)`.
+    ///
+    /// Decision: the foreground latency ratio's count and sum, and each fit
+    /// bucket's count, are weighted too, so their means are those of the
+    /// reads the samples stand for and a bucket enters the fit at 64 reads
+    /// (`FIT_MIN_SAMPLES`), as before sampling. A weight of 0 counts as 1.
     pub fn on_complete_weighted(&mut self, s: &Sample, weight: u32) {
-        let _ = (s, weight);
-        todo!("slice 047 (G): a weighted sample")
+        if self.mode == IoMode::Static || s.kind == IoKind::Write {
+            return;
+        }
+        let wn = weight.max(1);
+        let w = f64::from(wn);
+        if !self.started {
+            self.started = true;
+            self.round_start_ns = s.done_ns.saturating_sub(s.latency_ns);
+        }
+        let k = bucket(s.pages);
+        let l = s.latency_ns.max(1);
+        self.update_lmin(k, l);
+        let base = self.lmin_base().max(1);
+        let lk = self.lmin[k].max(1);
+        let a = &mut self.acc;
+        a.reads += 1;
+        a.max_latency_ns = a.max_latency_ns.max(l);
+        a.work += w * (lk as f64 / base as f64);
+        if s.waited {
+            a.waited = true;
+            let i = a.handoff_n as usize % HANDOFF_SAMPLES;
+            a.handoff[i] = s.handoff_ns.min(u64::from(u32::MAX)) as u32;
+            a.handoff_n = a.handoff_n.saturating_add(1);
+        }
+        match s.class {
+            IoClass::Background => a.any_bg = true,
+            IoClass::Foreground => {
+                a.fg_n = a.fg_n.saturating_add(wn);
+                a.fg_ratio += w * (l as f64 / lk as f64);
+            }
+        }
+        // `occ`: the op's share of device time.
+        let depth = f64::from(s.in_flight_issue.max(1) + s.in_flight_done.max(1)) / 2.0;
+        let f = &mut a.fit[k];
+        f.n = f.n.saturating_add(wn);
+        f.sum_p += w * f64::from(s.pages.max(1));
+        f.sum_occ += w * (l as f64 / depth);
+        if a.reads >= self.round_len() {
+            self.end_round(s.done_ns);
+        }
     }
 
     /// One user op of `class` finished (a `get`, one key of a `multi_get`,

@@ -16,11 +16,29 @@
 //!   class's condvar. A release that sees waiters takes the mutex and
 //!   grants permits (the word's counts move at the grant, so a granted
 //!   waiter holds its permit before it runs); no wake-up is lost.
-//! - **The controller** is fed one sample per completed read under the
+//! - **The controller** is fed one sample per sampled read under the
 //!   mutex in adaptive mode (decision: the round accumulators stay a plain
 //!   struct, so the pure state machine of the discrete-event tests is the
 //!   one the gate runs). Static mode never takes the mutex but to wake a
 //!   waiter, and never makes one (it admits everything).
+//! - **Sampling (slice 047, G).** Only a sampled op reads the clock,
+//!   records its latency and feeds the controller. An op is sampled when
+//!   it is a background op, waited for its permit, acquired a word that
+//!   shows a background op in flight, runs while the mode is not Steady,
+//!   or is the thread's [`FG_SAMPLE`]-th foreground read since its last
+//!   foreground sample (a thread-local countdown). The countdown's samples
+//!   weigh `FG_SAMPLE` in the controller, every other sample 1. `ops` and
+//!   `bytes` count every op, exactly, in cache-line-padded stripes (one per
+//!   thread slot) summed by [`GatedFs::stats`]; the latency mean and p99
+//!   are over the samples, and the time-averaged occupancy over the
+//!   samples' weighted latencies.
+//! - **The foreground fast path (slice 047, G).** While the foreground is
+//!   counted, not limited (adaptive with no forced limits, or static), a
+//!   foreground op takes its permit with one `fetch_add` on the word, and
+//!   gives it back with one `fetch_sub`; the peak is written only when the
+//!   new count passes a relaxed load of it. A word that shows a foreground
+//!   waiter (or a promoted background waiter while stalled) makes it give
+//!   the permit back and take the slow path, as admission did before.
 //! - **Foreground is counted, not limited** (§12 ruling 4, applied after
 //!   the §9 bench: limiting it to `T` cost 6 to 25% at 4 and 8 readers on
 //!   the RAM disk). In adaptive mode a foreground op always takes its
@@ -35,12 +53,12 @@
 //!   engine lock, and a thread waits only while holding none: the wait
 //!   graph cannot cycle.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 pub use super::control::{
     ClassStats, ControlConfig, IoClass, IoKind, IoMode, IoRound, IoStats, Occupancy, Sample,
@@ -95,6 +113,84 @@ const NO_GAP: u16 = u16::MAX;
 /// since its last sample), and the controller weighs that sample by
 /// `FG_SAMPLE`.
 pub const FG_SAMPLE: u32 = 8;
+
+/// User ops a thread batches before handing them to the controller
+/// ([`GatedFs::op_done`]); a sample of the thread's flushes them sooner.
+const OPS_BATCH: u64 = 64;
+
+/// Stripes of `ops` and `bytes` per gate: one per thread slot, modulo.
+const STRIPES: usize = 16;
+
+/// One stripe of `ops` and `bytes`, per class, on cache lines of its own
+/// (128 bytes: Apple's line, two of x86-64's).
+#[derive(Default)]
+#[repr(align(128))]
+struct Stripe {
+    ops: [AtomicU64; 2],
+    bytes: [AtomicU64; 2],
+}
+
+/// The next thread slot to hand out.
+static NEXT_SLOT: AtomicU32 = AtomicU32::new(0);
+
+/// The user ops of [`GatedFs::op_done`] this thread has not yet handed to
+/// its gate: flushed at `OPS_BATCH`, at the thread's next sample of that
+/// gate, when the thread turns to another gate, and at thread exit.
+struct OpBatch {
+    gate: Weak<Shared>,
+    n: u64,
+}
+
+impl OpBatch {
+    /// Hands the batch to its gate, if it is still there.
+    fn flush(&mut self) {
+        let n = std::mem::take(&mut self.n);
+        if n > 0
+            && let Some(g) = self.gate.upgrade()
+        {
+            g.ops_pending.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for OpBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    /// This thread's stripe slot (`u32::MAX`: none yet).
+    static SLOT: Cell<u32> = const { Cell::new(u32::MAX) };
+    /// Foreground reads since this thread's last foreground sample.
+    static SINCE: Cell<u32> = const { Cell::new(0) };
+    static OPS: RefCell<OpBatch> = const {
+        RefCell::new(OpBatch {
+            gate: Weak::new(),
+            n: 0,
+        })
+    };
+}
+
+/// This thread's stripe.
+#[inline]
+fn stripe_index() -> usize {
+    let s = SLOT.with(|s| {
+        let v = s.get();
+        if v != u32::MAX {
+            return v;
+        }
+        let n = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) & (u32::MAX >> 1);
+        s.set(n);
+        n
+    });
+    s as usize % STRIPES
+}
+
+#[cfg(gluon_canary)]
+fn canary_is(c: super::control::canary::Canary) -> bool {
+    super::control::canary::planted() == Some(c)
+}
 
 // ---------------------------------------------------------------------------
 // The word: in flight and waiting, per class, 16 bits each.
@@ -160,9 +256,11 @@ struct Counters {
     bytes: AtomicU64,
     waits: AtomicU64,
     wait_ns: AtomicU64,
-    /// Σ latency (issue to done), ns: its mean, and with the clock's span
-    /// the time-averaged ops in flight (Little's law).
+    /// Σ latency (issue to done) of the samples, ns: their mean.
     latency_ns: AtomicU64,
+    /// Σ latency × weight of the samples, ns: with the clock's span the
+    /// time-averaged ops in flight (Little's law), in true units.
+    latency_w_ns: AtomicU64,
     peak: AtomicU64,
     /// Latencies by `64 - leading_zeros(ns)`: bucket `k` holds
     /// `[2^(k-1), 2^k)`.
@@ -177,6 +275,7 @@ impl Default for Counters {
             waits: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
+            latency_w_ns: AtomicU64::new(0),
             peak: AtomicU64::new(0),
             hist: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -189,8 +288,11 @@ impl Counters {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn latency(&self, ns: u64) {
+    /// One sample of `ns`, standing for `weight` ops.
+    fn latency(&self, ns: u64, weight: u32) {
         self.latency_ns.fetch_add(ns, Ordering::Relaxed);
+        self.latency_w_ns
+            .fetch_add(ns.saturating_mul(u64::from(weight)), Ordering::Relaxed);
         let k = (u64::BITS - ns.leading_zeros()) as usize;
         self.hist[k].fetch_add(1, Ordering::Relaxed);
     }
@@ -198,6 +300,7 @@ impl Counters {
     fn stats(&self, in_flight: u32, waiting: u32, span_ns: u64) -> ClassStats {
         let ops = self.ops.load(Ordering::Relaxed);
         let lat = self.latency_ns.load(Ordering::Relaxed);
+        let lat_w = self.latency_w_ns.load(Ordering::Relaxed);
         let total: u64 = self.hist.iter().map(|h| h.load(Ordering::Relaxed)).sum();
         let mut p99 = 0;
         if total > 0 {
@@ -226,7 +329,7 @@ impl Counters {
             in_flight: u64::from(in_flight),
             in_flight_peak: self.peak.load(Ordering::Relaxed),
             in_flight_avg: if span_ns > 0 {
-                lat as f64 / span_ns as f64
+                lat_w as f64 / span_ns as f64
             } else {
                 0.0
             },
@@ -266,6 +369,11 @@ struct Shared {
     inner: Mutex<Inner>,
     cv: [Condvar; 2],
     class: [Counters; 2],
+    /// `ops` and `bytes` of the two classes, striped by thread slot.
+    stripes: [Stripe; STRIPES],
+    /// The controller's mode, published with its limits (the sampling
+    /// rule reads it).
+    mode: AtomicU8,
     ungated: Counters,
     promotions: AtomicU64,
     /// Foreground user ops finished since the controller last took them
@@ -302,7 +410,7 @@ struct Permit<'a> {
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.g.release(self.class, None);
+            self.g.release(self.class, None, 1);
         }
     }
 }
@@ -314,7 +422,20 @@ struct Admission {
     waited: bool,
     /// The clock when the permit was granted to it (if it waited).
     granted_ns: u64,
+    /// The word right after it took its permit.
+    word: u64,
 }
+
+fn mode_code(m: IoMode) -> u8 {
+    match m {
+        IoMode::Static => 0,
+        IoMode::Startup => 1,
+        IoMode::Steady => 2,
+        IoMode::ProbeMin => 3,
+    }
+}
+
+const STEADY: u8 = 2;
 
 impl Shared {
     fn now(&self) -> u64 {
@@ -334,18 +455,57 @@ impl Shared {
     }
 
     fn note_peak(&self, class: IoClass, w: u64) {
-        let n = match class {
+        let n = u64::from(match class {
             IoClass::Foreground => field(w, 0),
             IoClass::Background => field(w, 16),
-        };
-        self.class[idx(class)]
-            .peak
-            .fetch_max(u64::from(n), Ordering::Relaxed);
+        });
+        let peak = &self.class[idx(class)].peak;
+        // Slice 047 (G): a shared line is written only on a new peak.
+        if n > peak.load(Ordering::Relaxed) {
+            peak.fetch_max(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Slice 047 (G): a foreground permit by one `fetch_add`, while the
+    /// limits count the foreground rather than limit it (adaptive with no
+    /// forced limits, or static). `None` when they limit it, or when the
+    /// word shows what admission would wait for (a foreground waiter, a
+    /// promoted background waiter while stalled, a count near the field's
+    /// top): the permit is then given back and the caller takes the usual
+    /// path.
+    #[inline]
+    fn acquire_fg_fast(&self) -> Option<Admission> {
+        let l = Limits::unpack(self.limits.load(Ordering::Acquire));
+        if !(l.unlimited || l.fg >= FG_COUNTED) {
+            return None;
+        }
+        let prev = self.word.fetch_add(FG_IN, Ordering::AcqRel);
+        let next = prev + FG_IN;
+        let room = field(prev, 0) < 0xFFFE && in_flight(prev) < 0xFFFE;
+        let clear = l.unlimited
+            || self.closed.load(Ordering::Relaxed)
+            || (field(prev, 32) == 0 && (field(prev, 48) == 0 || !self.stalled()));
+        if room && clear {
+            self.note_peak(IoClass::Foreground, next);
+            return Some(Admission {
+                n_issue: in_flight(next),
+                waited: false,
+                granted_ns: 0,
+                word: next,
+            });
+        }
+        // Give it back (waking any waiter the count held up).
+        self.release(IoClass::Foreground, None, 1);
+        None
     }
 
     /// Takes a permit of `class`, waiting if the limits say so.
     fn acquire(&self, class: IoClass) -> Admission {
-        if class == IoClass::Background && self.stalled() {
+        if class == IoClass::Foreground {
+            if let Some(a) = self.acquire_fg_fast() {
+                return a;
+            }
+        } else if self.stalled() {
             self.promotions.fetch_add(1, Ordering::Relaxed);
         }
         let mut w = self.word.load(Ordering::Acquire);
@@ -361,6 +521,7 @@ impl Shared {
                         n_issue: in_flight(next),
                         waited: false,
                         granted_ns: 0,
+                        word: next,
                     };
                 }
                 Err(x) => w = x,
@@ -394,6 +555,7 @@ impl Shared {
                         n_issue: in_flight(next),
                         waited: false,
                         granted_ns: 0,
+                        word: next,
                     };
                 }
                 Ok(_) => break,
@@ -429,6 +591,7 @@ impl Shared {
             n_issue: in_flight(w).max(1),
             waited: true,
             granted_ns,
+            word: w,
         }
     }
 
@@ -475,6 +638,8 @@ impl Shared {
             gate_limits(self.adaptive, &inner.ctrl).pack(),
             Ordering::Release,
         );
+        self.mode
+            .store(mode_code(inner.ctrl.mode()), Ordering::Relaxed);
         self.compaction_pages
             .store(inner.ctrl.compaction_read_pages(), Ordering::Relaxed);
         let g = inner.forced_gap.unwrap_or(inner.ctrl.gap());
@@ -485,9 +650,10 @@ impl Shared {
         }
     }
 
-    /// Gives a permit back; feeds `sample` (its `n_d` filled in here) to an
-    /// adaptive controller; wakes waiters.
-    fn release(&self, class: IoClass, sample: Option<Sample>) {
+    /// Gives a permit back; feeds `sample` (its `n_d` filled in here),
+    /// standing for `weight` ops, to an adaptive controller, with the user
+    /// ops finished since the last sample; wakes waiters.
+    fn release(&self, class: IoClass, sample: Option<Sample>, weight: u32) {
         let w = self.word.fetch_sub(in_inc(class), Ordering::AcqRel);
         let feed = self.adaptive && sample.is_some();
         if !feed && waiting(w) == 0 {
@@ -499,17 +665,64 @@ impl Shared {
             let rounds = inner.ctrl.rounds();
             // The user ops finished since the last sample, before this
             // read's completion (`Controller::on_op` follows the
-            // `on_complete` of an op's last read).
+            // `on_complete` of an op's last read): this thread's batch
+            // first (slice 047).
+            self.flush_ops_here();
             let ops = self.ops_pending.swap(0, Ordering::Relaxed);
             if ops > 0 {
                 inner.ctrl.on_ops(IoClass::Foreground, ops);
             }
-            inner.ctrl.on_complete(&s);
+            inner.ctrl.on_complete_weighted(&s, weight);
             if inner.ctrl.rounds() != rounds {
                 self.publish(&inner);
             }
         }
         self.wake_locked(&mut inner);
+    }
+
+    /// Hands this thread's batch of user ops to this gate, if it is this
+    /// gate's.
+    fn flush_ops_here(&self) {
+        let _ = OPS.try_with(|b| {
+            if let Ok(mut b) = b.try_borrow_mut()
+                && std::ptr::eq(b.gate.as_ptr(), self)
+            {
+                let n = std::mem::take(&mut b.n);
+                if n > 0 {
+                    self.ops_pending.fetch_add(n, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    /// Whether this op is sampled (module docs, "Sampling"), and the weight
+    /// its sample carries. Moves this thread's countdown.
+    #[inline]
+    fn sampling(&self, class: IoClass, adm: &Admission) -> (bool, u32) {
+        #[cfg(gluon_canary)]
+        if canary_is(super::control::canary::Canary::GNeverSamples) {
+            return (false, 1);
+        }
+        if class == IoClass::Background {
+            return (true, 1);
+        }
+        let always = adm.waited
+            || field(adm.word, 16) > 0
+            || self.mode.load(Ordering::Relaxed) != STEADY;
+        SINCE.with(|c| {
+            if always {
+                c.set(0);
+                return (true, 1);
+            }
+            let n = c.get() + 1;
+            if n >= FG_SAMPLE {
+                c.set(0);
+                (true, FG_SAMPLE)
+            } else {
+                c.set(n);
+                (false, 1)
+            }
+        })
     }
 
     /// Runs one gated op of `kind` moving `bytes` bytes.
@@ -525,13 +738,25 @@ impl Shared {
             class,
             armed: true,
         };
-        let issue = self.now();
+        let (sampled, weight) = self.sampling(class, &adm);
+        let issue = if sampled { self.now() } else { 0 };
         let r = f();
-        let done = self.now();
-        let latency = done.saturating_sub(issue);
-        let counters = &self.class[idx(class)];
-        counters.op(bytes);
-        counters.latency(latency);
+        let c = idx(class);
+        #[cfg(gluon_canary)]
+        let count =
+            sampled || !canary_is(super::control::canary::Canary::GCountsSampledOnly);
+        #[cfg(not(gluon_canary))]
+        let count = true;
+        if count {
+            let st = &self.stripes[stripe_index()];
+            st.ops[c].fetch_add(1, Ordering::Relaxed);
+            st.bytes[c].fetch_add(bytes, Ordering::Relaxed);
+        }
+        let mut done = 0;
+        if sampled {
+            done = self.now();
+            self.class[c].latency(done.saturating_sub(issue), weight);
+        }
         #[cfg(gluon_canary)]
         if r.is_err()
             && super::control::canary::planted()
@@ -541,11 +766,11 @@ impl Shared {
             return r;
         }
         permit.armed = false;
-        let sample = r.is_ok().then(|| Sample {
+        let sample = (sampled && r.is_ok()).then(|| Sample {
             class,
             kind,
             pages: u32::try_from(bytes.div_ceil(PAGE)).unwrap_or(u32::MAX),
-            latency_ns: latency,
+            latency_ns: done.saturating_sub(issue),
             done_ns: done,
             in_flight_issue: adm.n_issue,
             in_flight_done: 0,
@@ -556,7 +781,7 @@ impl Shared {
                 0
             },
         });
-        self.release(class, sample);
+        self.release(class, sample, weight);
         r
     }
 }
@@ -576,6 +801,7 @@ impl GatedFs {
         let clock = inner.io_clock();
         let adaptive = cfg.adaptive && clock.is_some();
         let ctrl = Controller::new(ControlConfig { adaptive, ..cfg });
+        let mode = mode_code(ctrl.mode());
         let born_ns = clock.as_ref().map_or(0, |c| c.now_ns());
         let g = Shared {
             clock,
@@ -596,6 +822,8 @@ impl GatedFs {
             }),
             cv: [Condvar::new(), Condvar::new()],
             class: [Counters::default(), Counters::default()],
+            stripes: std::array::from_fn(|_| Stripe::default()),
+            mode: AtomicU8::new(mode),
             ungated: Counters::default(),
             promotions: AtomicU64::new(0),
             ops_pending: AtomicU64::new(0),
@@ -621,16 +849,45 @@ impl GatedFs {
         let span = self.g.now().saturating_sub(self.g.born_ns);
         s.fg = self.g.class[0].stats(field(w, 0), field(w, 32), span);
         s.bg = self.g.class[1].stats(field(w, 16), field(w, 48), span);
+        // Slice 047 (G): `ops` and `bytes` from the stripes.
+        for (c, cs) in [&mut s.fg, &mut s.bg].into_iter().enumerate() {
+            cs.ops = 0;
+            cs.bytes = 0;
+            for st in &self.g.stripes {
+                cs.ops += st.ops[c].load(Ordering::Relaxed);
+                cs.bytes += st.bytes[c].load(Ordering::Relaxed);
+            }
+        }
         s.ungated = self.g.ungated.stats(0, 0, 0);
         s
     }
 
     /// `n` user ops finished on this thread (§15: the `g` climb counts
     /// foreground ops per clock ns). Counted only in adaptive mode and in
-    /// the foreground class; one relaxed add, taken by the controller at
-    /// the next read's completion.
+    /// the foreground class. Slice 047 (G): batched per thread, so the
+    /// controller sees them at most [`OPS_BATCH`] ops late per thread: at
+    /// the thread's next sample, at `OPS_BATCH` ops, when the thread turns
+    /// to another gate, or at its exit.
     pub fn op_done(&self, n: u64) {
-        if self.g.adaptive && current_class() == IoClass::Foreground {
+        if !(self.g.adaptive && current_class() == IoClass::Foreground) {
+            return;
+        }
+        let batched = OPS.try_with(|b| {
+            let Ok(mut b) = b.try_borrow_mut() else {
+                return false;
+            };
+            if !std::ptr::eq(b.gate.as_ptr(), Arc::as_ptr(&self.g)) {
+                b.flush();
+                b.gate = Arc::downgrade(&self.g);
+            }
+            b.n = b.n.saturating_add(n);
+            if b.n >= OPS_BATCH {
+                let k = std::mem::take(&mut b.n);
+                self.g.ops_pending.fetch_add(k, Ordering::Relaxed);
+            }
+            true
+        });
+        if batched != Ok(true) {
             self.g.ops_pending.fetch_add(n, Ordering::Relaxed);
         }
     }
