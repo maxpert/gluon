@@ -1524,6 +1524,23 @@ pub trait Table2Cache {
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>>;
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>);
 
+    /// [`Table2Cache::get`] by a reader that will next touch the page's
+    /// bytes `[from, from + len)`: a cache that can may start fetching them
+    /// before the handle arrives (slice 045, the engine's page cache). A
+    /// hint only; the default is `get`.
+    #[inline]
+    fn get_at(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: PageClass,
+        from: usize,
+        len: usize,
+    ) -> Option<Arc<CachedPage>> {
+        let _ = (from, len);
+        self.get(object_id, page, class)
+    }
+
     /// [`Table2Cache::insert`], admitted as `priority` (slice 043, design
     /// 04 §2.4): the table calls this, never `insert`. A key page with
     /// runs is `Protected` (a key page with no run `Normal`), a run page a
@@ -2246,10 +2263,12 @@ impl Table2 {
         R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
     {
         let id = self.footer.object_id;
-        let (page, read) = match cache.get(id, g.page, PageClass::Key) {
+        let burst = (64 * usize::from(g.front)).min(burst_cap());
+        // The front burst is hinted from the cache entry as the page is
+        // found, then again (P2) from the handle (slice 045).
+        let (page, read) = match cache.get_at(id, g.page, PageClass::Key, 0, burst) {
             Some(p) => {
                 if prefetch_on() {
-                    let burst = (64 * usize::from(g.front)).min(burst_cap());
                     prefetch_lines(Point::P2, p.bytes(), 0, burst);
                 }
                 (p, false)
@@ -2681,7 +2700,11 @@ impl Table2 {
             [const { None }; MAX_VALUE_PAGES];
         let mut missing = 0u32;
         for i in 0..n {
-            match cache.get(id, first + i, PageClass::Run) {
+            // The value's piece of the page, hinted from the cache entry
+            // (slice 045).
+            let (lo, hi) = s.piece(s.j0 + i);
+            let hint = (hi - lo).min(VALUE_PREFETCH_BYTES);
+            match cache.get_at(id, first + i, PageClass::Run, lo, hint) {
                 Some(p) => held[i as usize] = Some(run_hit(p)?),
                 None => missing |= 1 << i,
             }
