@@ -44,8 +44,10 @@
 //! # Decisions the design leaves open (see the slice report)
 //!
 //! - The stripe of a hash is its low bits; the bucket its multiply-high;
-//!   the ghost line the multiply-high too, and its fingerprint bits 16-31
-//!   (0 maps to 1, as 0 marks an empty lane).
+//!   the ghost line the multiply-high too. A fingerprint is bits 17-31
+//!   of the hash (0 maps to 1, as 0 marks an empty lane) and, in its bit
+//!   15, its origin: set for an absent first miss (B2), clear for a
+//!   probation eviction (slice 051 review ruling).
 //! - A ghost hit removes the fingerprint. Probation evictions and absent
 //!   first misses (B2) enter the ghost set; an entry evicted from ring M,
 //!   borrowed or not, does not.
@@ -64,6 +66,12 @@
 //!     (no [`Stats`] field moves). The key's next miss is a ghost hit and
 //!     fills into M. A ghost-hit absent fill that finds its bucket full of
 //!     M entries is dropped and leaves its fingerprint in place.
+//!   - **Origin (review ruling).** An absent fill is a ghost hit on a
+//!     fingerprint of either origin (an untagged one is taken first). A
+//!     value fill is a ghost hit only on an untagged one (a probation
+//!     eviction); an absent-tagged one is removed, and the value goes to
+//!     S (or borrows M) with no ghost hit counted, so a check-then-insert
+//!     (`get` absent, `put`, `get`) does not skip probation.
 //! - An entry promoted from S to M restarts at frequency 0 (ruling 9).
 //! - A fill whose entry is larger than ring S (it cannot pass probation)
 //!   is [`Fill::TooLarge`] (ruling 6).
@@ -455,6 +463,7 @@ mod canary {
         NoBorrow,
         FillAbsentOnFirstMiss,
         Density10Bits,
+        AbsentGhostPassesValue,
     }
 
     #[inline(always)]
@@ -539,11 +548,15 @@ impl GhostLine {
     }
 }
 
-/// The ghost fingerprint of `hash`: bits 16-31, with 0 (an empty lane)
-/// mapped to 1.
+/// The origin bit of a fingerprint: set when an absent first miss (B2)
+/// stored it, clear when a probation eviction did.
+const GHOST_ABSENT: u16 = 1 << 15;
+
+/// The ghost fingerprint of `hash` without its origin bit: bits 17-31,
+/// with 0 (an empty lane) mapped to 1.
 #[inline]
 fn ghost_fp(hash: u64) -> u16 {
-    match (hash >> 16) as u16 {
+    match (hash >> 17) as u16 & !GHOST_ABSENT {
         0 => 1,
         f => f,
     }
@@ -837,17 +850,45 @@ impl Stripe {
         bucket_of(hash, self.ghost.len() as u64) as usize
     }
 
-    /// Whether `hash`'s fingerprint is in the ghost set, leaving it there.
-    fn ghost_has(&self, k: &Kernels, hash: u64) -> bool {
-        ghost_mask(k, &self.ghost[self.ghost_line(hash)], ghost_fp(hash)) != 0
+    /// The lanes of `hash`'s line holding its fingerprint: `(untagged,
+    /// absent-tagged)`.
+    fn ghost_lanes(&self, k: &Kernels, hash: u64) -> (u32, u32) {
+        let line = &self.ghost[self.ghost_line(hash)];
+        let fp = ghost_fp(hash);
+        (
+            ghost_mask(k, line, fp),
+            ghost_mask(k, line, fp | GHOST_ABSENT),
+        )
     }
 
-    /// Whether `hash`'s fingerprint is in the ghost set; a hit removes it.
-    fn ghost_take(&mut self, k: &Kernels, hash: u64) -> bool {
-        let li = self.ghost_line(hash);
-        let fp = ghost_fp(hash);
-        let line = &mut self.ghost[li];
-        let m = ghost_mask(k, line, fp);
+    /// Whether `hash`'s fingerprint, of either origin, is in the ghost
+    /// set, leaving it there.
+    fn ghost_has(&self, k: &Kernels, hash: u64) -> bool {
+        let (u, t) = self.ghost_lanes(k, hash);
+        u | t != 0
+    }
+
+    /// Whether a fill of `hash` is a ghost hit; a hit removes the
+    /// fingerprint it used. An absent fill (`absent`) hits a fingerprint
+    /// of either origin, untagged first. A value fill hits only an
+    /// untagged one, and removes an absent-tagged one without a hit (the
+    /// review ruling; the `AbsentGhostPassesValue` canary lets it hit).
+    fn ghost_take_for(&mut self, k: &Kernels, hash: u64, absent: bool) -> bool {
+        let (u, t) = self.ghost_lanes(k, hash);
+        let pass = absent || planted(Canary::AbsentGhostPassesValue);
+        let line = self.ghost_line(hash);
+        let line = &mut self.ghost[line];
+        if !pass && t != 0 {
+            // A stale hint: the key now has a value.
+            line.set_lane(t.trailing_zeros() as usize, 0);
+        }
+        let m = if u != 0 {
+            u
+        } else if pass {
+            t
+        } else {
+            0
+        };
         if m == 0 {
             return false;
         }
@@ -855,11 +896,28 @@ impl Stripe {
         true
     }
 
+    /// Whether `hash`'s untagged fingerprint is in the ghost set; a hit
+    /// removes it (a value fill's [`Stripe::ghost_take_for`]).
+    #[cfg(test)]
+    fn ghost_take(&mut self, k: &Kernels, hash: u64) -> bool {
+        self.ghost_take_for(k, hash, false)
+    }
+
+    /// Stores `hash`'s fingerprint, untagged (a probation eviction).
     fn ghost_put(&mut self, hash: u64) {
+        self.ghost_store(ghost_fp(hash), hash);
+    }
+
+    /// Stores `hash`'s fingerprint tagged absent (B2's first miss).
+    fn ghost_put_absent(&mut self, hash: u64) {
+        self.ghost_store(ghost_fp(hash) | GHOST_ABSENT, hash);
+    }
+
+    fn ghost_store(&mut self, fp: u16, hash: u64) {
         let li = self.ghost_line(hash);
         let line = &mut self.ghost[li];
         let c = line.cursor();
-        line.set_lane(c, ghost_fp(hash));
+        line.set_lane(c, fp);
         line.set_cursor(c + 1);
     }
 
@@ -1263,11 +1321,11 @@ impl EntryCache {
         let mut st = write(slot);
 
         // B2 (§4.5 amendment): an absent answer's first miss records only
-        // its ghost fingerprint. Checked before the way is chosen, so it
-        // evicts nothing; a ghost hit leaves the fingerprint for the
-        // `ghost_take` below, which sends the entry to M.
+        // its ghost fingerprint, tagged absent. Checked before the way is
+        // chosen, so it evicts nothing; a ghost hit leaves the fingerprint
+        // for the `ghost_take_for` below, which sends the entry to M.
         if answer.is_none() && !planted(Canary::FillAbsentOnFirstMiss) && !st.ghost_has(k, hash) {
-            st.ghost_put(hash);
+            st.ghost_put_absent(hash);
             return Fill::Ghosted;
         }
 
@@ -1294,7 +1352,7 @@ impl EntryCache {
         // cannot place them without evicting and M can (the borrow, §4.5
         // amendment A: nothing is evicted while M has free bytes); else in
         // S. A borrow is not a ghost hit and is not counted as one.
-        let ghost = st.ghost_take(k, hash);
+        let ghost = st.ghost_take_for(k, hash, answer.is_none());
         let to_m = ghost
             || (!planted(Canary::NoBorrow) && st.s.place(n).is_none() && st.m.place(n).is_some());
         let at = if to_m {
@@ -1540,8 +1598,9 @@ mod tests {
         let k = gluon_simd::kernels();
         let mut c = EntryCache::with_stripes(MIN_SHARE_BYTES, 1024, 1).unwrap();
         let st = c.stripes[0].lock.get_mut().unwrap();
-        // 32 hashes in line 0 (top bits 0), distinct fingerprints.
-        let hs: Vec<u64> = (1..=32u64).map(|i| i << 16).collect();
+        // 32 hashes in line 0 (top bits 0), distinct fingerprints (bits
+        // 17-31 since the slice 051 review; were bits 16-31).
+        let hs: Vec<u64> = (1..=32u64).map(|i| i << 17).collect();
         for &h in &hs {
             st.ghost_put(h);
         }
@@ -1561,7 +1620,7 @@ mod tests {
         let k = gluon_simd::kernels();
         let c = EntryCache::with_stripes(MIN_SHARE_BYTES, 1024, 1).unwrap();
         // 17 hashes in bucket 0 (top bits 0), distinct fingerprints.
-        let hs: Vec<u64> = (1..=17u64).map(|i| i << 16).collect();
+        let hs: Vec<u64> = (1..=17u64).map(|i| i << 17).collect();
         let key = |i: usize| format!("key-{i:02}").into_bytes();
         // 16 value fills that are ghost hits: a bucket full of M entries.
         for (i, &h) in hs[..16].iter().enumerate() {
@@ -1580,6 +1639,43 @@ mod tests {
             "a dropped fill leaves the fingerprint"
         );
         assert_eq!(c.peek(h, &kk), None);
+    }
+
+    /// Slice 051 review ruling: a fingerprint's origin decides who may hit
+    /// it. Absent fills hit either origin; value fills only an untagged
+    /// one, and drop an absent-tagged one without a hit.
+    #[test]
+    fn a_fingerprints_origin_decides_who_hits_it() {
+        let k = gluon_simd::kernels();
+        let mut c = EntryCache::with_stripes(MIN_SHARE_BYTES, 1024, 1).unwrap();
+        let st = c.stripes[0].lock.get_mut().unwrap();
+        // Bits 17-31 of the hash; bit 16 and bit 32 do not change it.
+        let (a, b) = (5u64 << 17, (5u64 << 17) | 1 << 16 | 1 << 32);
+        assert_eq!(ghost_fp(a), ghost_fp(b));
+        assert_eq!(ghost_fp(a), 5);
+        assert_eq!(ghost_fp(1 << 16), 1, "0 maps to 1");
+        assert_eq!(ghost_fp(1 << 31), 1 << 14);
+        // Absent-tagged: a value fill removes it without a hit.
+        st.ghost_put_absent(a);
+        assert!(st.ghost_has(k, a));
+        assert!(!st.ghost_take_for(k, a, false));
+        assert!(!st.ghost_has(k, a), "the stale hint is gone");
+        // Absent-tagged: an absent fill hits it.
+        st.ghost_put_absent(a);
+        assert!(st.ghost_take_for(k, a, true));
+        assert!(!st.ghost_has(k, a));
+        // Untagged: both kinds of fill hit it.
+        st.ghost_put(a);
+        assert!(st.ghost_take_for(k, a, true));
+        st.ghost_put(a);
+        assert!(st.ghost_take_for(k, a, false));
+        assert!(!st.ghost_has(k, a));
+        // Both stored: a value fill takes the untagged one and drops the
+        // tagged one.
+        st.ghost_put_absent(a);
+        st.ghost_put(a);
+        assert!(st.ghost_take_for(k, a, false));
+        assert!(!st.ghost_has(k, a));
     }
 
     #[test]
