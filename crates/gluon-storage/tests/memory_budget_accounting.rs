@@ -58,6 +58,7 @@ use std::thread;
 
 use gluon_storage::budget::MemoryUsage;
 use gluon_storage::db::Background;
+use gluon_storage::fs::control::CONTROL_CHARGE;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::Kind;
 use gluon_storage::{Db, Options, WriteBatch};
@@ -246,17 +247,32 @@ fn table_charges(fs: &SimFs) -> (u64, u64, u64) {
     (ts.len() as u64, sum, slack)
 }
 
-/// Whether `metadata.live` matches the tables' charges, or why not.
-fn metadata_matches(u: &MemoryUsage, fs: &SimFs) -> Result<(), String> {
-    let (n, sum, slack) = table_charges(fs);
+/// The I/O controller's state, charged to metadata at open while
+/// `adaptive_io` is on (slice 046, ruling 9).
+fn control_charge(o: &Options) -> u64 {
+    if o.adaptive_io {
+        CONTROL_CHARGE as u64
+    } else {
+        0
+    }
+}
+
+/// Whether `metadata.live` matches the tables' charges plus the
+/// controller's, or why not.
+fn metadata_matches(u: &MemoryUsage, fs: &SimFs, o: &Options) -> Result<(), String> {
+    let (n, tables, slack) = table_charges(fs);
+    let control = control_charge(o);
+    let sum = tables + control;
     let live = u.metadata.live;
-    if n == 0 && live != 0 {
-        return Err(format!("no table, but metadata.live is {live}"));
+    if n == 0 && live != control {
+        return Err(format!(
+            "no table, but metadata.live is {live}, not the controller's {control}"
+        ));
     }
     if live < sum || live > sum + slack {
         return Err(format!(
             "metadata.live {live} outside [{sum}, {sum} + {slack}]: the {n} tables' \
-             resident bytes are {sum}"
+             resident bytes are {tables}, the controller's charge {control}"
         ));
     }
     Ok(())
@@ -286,7 +302,10 @@ struct Run {
 
 impl Run {
     fn new(mode: Background, seed: u64) -> Self {
-        let o = opts(mode);
+        let mut o = opts(mode);
+        // Slice 046: odd seeds run with the controller off, so its charge
+        // is checked both ways.
+        o.adaptive_io = seed.is_multiple_of(2);
         let fs = SimFs::new();
         let db = open_sim(&fs, o.clone()).expect("open");
         Run {
@@ -475,7 +494,7 @@ impl Run {
                 u.background.live, 0,
                 "{ctx}: no flush or compaction is running; {u:?}"
             );
-            if let Err(e) = metadata_matches(&u, &self.fs) {
+            if let Err(e) = metadata_matches(&u, &self.fs, &self.o) {
                 panic!("{ctx}: {e}; {u:?}");
             }
         }
@@ -496,7 +515,7 @@ impl Run {
         let mut last = String::new();
         for _ in 0..METADATA_RETRIES {
             let u = self.db().memory_usage();
-            match metadata_matches(&u, &self.fs) {
+            match metadata_matches(&u, &self.fs, &self.o) {
                 Ok(()) => {
                     check_usage(&u, &self.o, &ctx);
                     return;

@@ -22,9 +22,17 @@ use std::sync::Arc;
 
 use gluon_sys::AlignedBuf;
 
+mod clock;
+#[doc(hidden)]
+pub mod control;
+mod device;
+pub mod gate;
 mod sim;
 mod std_fs;
 
+pub use clock::IoClock;
+#[doc(hidden)]
+pub use device::SimDevice;
 pub use sim::{CrashKind, Rot, SimFs, SimOp, SimRng};
 pub use std_fs::StdFs;
 
@@ -244,6 +252,15 @@ pub trait Fs: Send + Sync + Debug {
                 path.display()
             ),
         ))
+    }
+
+    /// Slice 046 (§5): the clock the I/O gate times ops with, if this file
+    /// system has one. `StdFs` returns a monotonic `Instant`-based clock,
+    /// `SimFs` a virtual one once a device is set
+    /// (`SimFs::set_device`). The default, `None`, runs the gate in static
+    /// mode; a wrapper `Fs` forwards its inner file system's.
+    fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
+        None
     }
 
     /// Reads a whole file.

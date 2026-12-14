@@ -349,6 +349,13 @@ pub struct Options {
     /// 64)`, so groups of small values are read whole. `0..=63`, default 1
     /// (`R` = 2: the default writes the bytes it wrote before).
     pub read_gap_pages: u8,
+    /// Slice 046: the adaptive I/O controller (§3, §4). True (the default):
+    /// the gate limits table I/O in flight to the controller's targets and
+    /// `g` and the compaction read size follow the device. False: the gate
+    /// counts and reports but never waits, and `g` and the compaction read
+    /// size stay static (`read_gap_pages`, 64 pages). For A/B runs and
+    /// count-exact tests.
+    pub adaptive_io: bool,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -412,6 +419,7 @@ impl Default for Options {
             entry_cache_share: 0,
             entry_cache_max_entry_bytes: crate::entry_cache::DEFAULT_MAX_ENTRY_BYTES,
             read_gap_pages: crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
+            adaptive_io: true,
         }
     }
 }
@@ -3788,6 +3796,37 @@ impl Db {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let sv = self.pin().0;
         scan_sv(&sv, snap.seq, self.core.cache.as_deref(), start, end, limit)
+    }
+
+    /// Slice 046 (§6): the I/O gate's and the controller's stats.
+    /// RED-COMMIT STUB.
+    pub fn io_stats(&self) -> crate::fs::gate::IoStats {
+        todo!("slice 046: Db::io_stats")
+    }
+
+    /// Slice 046 (§6): the controller's last 64 rounds, oldest first.
+    /// RED-COMMIT STUB.
+    #[doc(hidden)]
+    pub fn io_trace(&self) -> Vec<crate::fs::gate::IoRound> {
+        todo!("slice 046: Db::io_trace")
+    }
+
+    /// Slice 046 (§8.4, `testing::force_limits`): overrides the gate's `T`
+    /// and `B` (`Some((t, b))`) until cleared (`None`). RED-COMMIT STUB.
+    #[doc(hidden)]
+    pub fn force_io_limits(&self, limits: Option<(u32, u32)>) {
+        let _ = limits;
+        todo!("slice 046: Db::force_io_limits")
+    }
+
+    /// Slice 046 (test hook, §8.4 and §8.5): stores `g` into the live gap
+    /// every table reads, and stops the controller from changing it, until
+    /// cleared (`None`). The writer's `R` must not follow it (ruling 2).
+    /// RED-COMMIT STUB.
+    #[doc(hidden)]
+    pub fn force_io_gap(&self, gap: Option<u8>) {
+        let _ = gap;
+        todo!("slice 046: Db::force_io_gap")
     }
 }
 

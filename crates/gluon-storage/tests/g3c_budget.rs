@@ -32,6 +32,7 @@ use std::thread;
 use g3c_util::*;
 use gluon_storage::budget::MemoryUsage;
 use gluon_storage::db::Background;
+use gluon_storage::fs::control::CONTROL_CHARGE;
 use gluon_storage::fs::{FileLock, Fs, ReadableFile, SimFs, WritableFile};
 use gluon_storage::table2::PAGE_SIZE;
 use gluon_storage::{Db, Options};
@@ -90,14 +91,25 @@ fn check_ledger(u: &MemoryUsage, db: &Db, quiet: bool, ctx: &str) {
     }
 }
 
-/// The metadata share's live bytes against the live tables' resident bytes.
-fn check_metadata(db: &Db, fs: &Arc<dyn Fs>, ctx: &str) {
+/// The I/O controller's state, charged to metadata at open while
+/// `adaptive_io` is on (slice 046, ruling 9).
+fn control_charge(o: &Options) -> u64 {
+    if o.adaptive_io {
+        CONTROL_CHARGE as u64
+    } else {
+        0
+    }
+}
+
+/// The metadata share's live bytes against the live tables' resident bytes
+/// plus the controller's charge (`control`).
+fn check_metadata(db: &Db, fs: &Arc<dyn Fs>, control: u64, ctx: &str) {
     let n = db
         .check_table_cache()
         .unwrap_or_else(|e| panic!("{ctx}: load every table: {e}"));
     let ts = assert_store_v2(fs, ctx);
     assert_eq!(n as usize, ts.len(), "{ctx}: tables the version names");
-    let resident: u64 = ts.iter().map(|t| t.table.resident_bytes()).sum();
+    let resident: u64 = ts.iter().map(|t| t.table.resident_bytes()).sum::<u64>() + control;
     let slack: u64 = ts
         .iter()
         .map(|t| {
@@ -110,14 +122,15 @@ fn check_metadata(db: &Db, fs: &Arc<dyn Fs>, ctx: &str) {
     assert!(!u.over, "{ctx}: fixture: metadata within its share");
     assert!(
         u.metadata.live >= resident,
-        "{ctx}: metadata live {} below the {} tables' resident bytes {resident}",
+        "{ctx}: metadata live {} below the {} tables' resident bytes plus the \
+         controller's {control}: {resident}",
         u.metadata.live,
         ts.len()
     );
     assert!(
         u.metadata.live <= resident + slack,
-        "{ctx}: metadata live {} above the {} tables' resident bytes {resident} plus \
-         {slack} of slack",
+        "{ctx}: metadata live {} above the {} tables' resident bytes plus the \
+         controller's {control} ({resident}) plus {slack} of slack",
         u.metadata.live,
         ts.len()
     );
@@ -135,13 +148,24 @@ fn put_range(db: &Db, m: &mut Model, from: u32, to: u32, tag: u64) {
 
 #[test]
 fn every_open_tables_resident_bytes_are_charged() {
+    for adaptive in [true, false] {
+        charged_with(adaptive);
+    }
+}
+
+/// With `adaptive_io` on, metadata also holds the controller's state
+/// (`CONTROL_CHARGE`, slice 046 ruling 9); with it off, only tables.
+fn charged_with(adaptive: bool) {
+    let mut o = opts();
+    o.adaptive_io = adaptive;
+    let control = control_charge(&o);
     let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
     let mut m = Model::new();
-    let db = Db::open(Arc::clone(&fs), dir(), opts()).unwrap();
+    let db = Db::open(Arc::clone(&fs), dir(), o.clone()).unwrap();
     assert_eq!(
         db.memory_usage().metadata.live,
-        0,
-        "a new store holds no table"
+        control,
+        "adaptive_io {adaptive}: a new store holds no table, only its controller"
     );
     for round in 0..4u64 {
         put_range(
@@ -152,17 +176,37 @@ fn every_open_tables_resident_bytes_are_charged() {
             round,
         );
         db.flush().unwrap();
-        check_metadata(&db, &fs, &format!("after flush {round}"));
+        check_metadata(
+            &db,
+            &fs,
+            control,
+            &format!("adaptive_io {adaptive}, after flush {round}"),
+        );
     }
     db.compact().unwrap();
-    check_metadata(&db, &fs, "after a compaction removed the L0 tables");
+    check_metadata(
+        &db,
+        &fs,
+        control,
+        &format!("adaptive_io {adaptive}, after a compaction removed the L0 tables"),
+    );
     check_all(&db, &m, &m.keys().cloned().collect::<Vec<_>>(), "reads");
     // Reads fill the block cache; the metadata charge does not move.
-    check_metadata(&db, &fs, "after reads");
+    check_metadata(
+        &db,
+        &fs,
+        control,
+        &format!("adaptive_io {adaptive}, after reads"),
+    );
     db.close().unwrap();
 
-    let db = Db::open(Arc::clone(&fs), dir(), opts()).unwrap();
-    check_metadata(&db, &fs, "after a reopen");
+    let db = Db::open(Arc::clone(&fs), dir(), o.clone()).unwrap();
+    check_metadata(
+        &db,
+        &fs,
+        control,
+        &format!("adaptive_io {adaptive}, after a reopen"),
+    );
     db.close().unwrap();
 }
 
@@ -410,6 +454,6 @@ fn the_large_region_charge_is_visible_during_flush_and_compaction_and_released()
     let large = new_large_bytes(&fs, &before, ctx);
     check_large_charge(&samples, &large, &db, ctx);
     check_all(&db, &m, &m.keys().cloned().collect::<Vec<_>>(), ctx);
-    check_metadata(&db, &fs, ctx);
+    check_metadata(&db, &fs, control_charge(&opts()), ctx);
     db.close().unwrap();
 }

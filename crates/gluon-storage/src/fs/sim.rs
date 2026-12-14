@@ -852,6 +852,15 @@ impl SimFs {
         });
     }
 
+    /// Slice 046 (§5): with `Some(dev)`, [`Fs::io_clock`] returns this file
+    /// system's virtual clock, which each op advances by its service time
+    /// on `dev` (exact single-threaded); `None` removes the device and the
+    /// clock. RED-COMMIT STUB.
+    pub fn set_device(&self, dev: Option<super::SimDevice>) {
+        let _ = dev;
+        todo!("slice 046: SimFs::set_device")
+    }
+
     /// Disarms every fault [`SimFs::fail_next`] armed.
     pub fn clear_faults(&self) {
         lock(&self.state).faults.clear();
