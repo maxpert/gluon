@@ -193,6 +193,24 @@ pub struct IoRound {
     pub mode: IoMode,
 }
 
+/// Rounds the trace keeps (§6): the last 64.
+pub const CONTROL_TRACE_ROUNDS: usize = 64;
+
+/// The controller's fixed bytes, its trace aside: the struct with its
+/// fixed-size estimators (9 `lmin` buckets, 9 fit buckets, and 8-round
+/// rings for `Xmax`, `H` and the Vegas reference). A literal reading of §3
+/// measured 800 B of struct plus 3 × 8 × 8 = 192 B of rings, 992 B,
+/// rounded up to 1 KiB.
+pub const CONTROL_FIXED_BYTES: usize = 1024;
+
+/// Ruling 9 (rule 8): the bytes a store charges to the metadata share at
+/// open for its controller when `Options::adaptive_io` is on, and not when
+/// off: `CONTROL_FIXED_BYTES + CONTROL_TRACE_ROUNDS ×
+/// size_of::<IoRound>()` = 1,024 + 64 × 48 = 4,096 B on 64-bit targets.
+/// The per-file gate wrappers are not charged.
+pub const CONTROL_CHARGE: usize =
+    CONTROL_FIXED_BYTES + CONTROL_TRACE_ROUNDS * std::mem::size_of::<IoRound>();
+
 /// The controller (§3). At most 8 KiB, fixed size; constant work per
 /// sample, and a fit over at most 9 buckets per round.
 #[derive(Debug)]
