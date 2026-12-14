@@ -246,8 +246,18 @@ impl Hasher for KeyHasher {
         self.n += 1;
     }
 
+    /// Slice 047 (C): one folded 64 × 64 → 128-bit multiply (both halves
+    /// XORed) rather than [`mix`]'s three rounds: the map hashes each key
+    /// once per probe, once per insert and once per victim. The keys are
+    /// the engine's own `(file, page)` words, so the hash needs to spread
+    /// them, not to resist an adversary; both halves of the product depend
+    /// on every input bit, which feeds hashbrown's bucket (low) and tag
+    /// (high) bits alike.
     fn finish(&self) -> u64 {
-        mix(self.words[0], self.words[1], MAP_SEED)
+        let x = self.words[0] ^ MAP_SEED ^ self.words[1].rotate_left(32);
+        let m = u128::from(x) * u128::from(0x9E37_79B9_7F4A_7C15u64 ^ self.words[1]);
+        let m2 = (m as u64 ^ (m >> 64) as u64) as u128 * 0xFF51_AFD7_ED55_8CCDu128;
+        m2 as u64 ^ (m2 >> 64) as u64
     }
 }
 
@@ -579,12 +589,29 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     }
 
     fn shard(&self, file: u64, index: u64) -> &Shard<H> {
-        let i = if self.shard_bits == 0 {
+        &self.shards[self.shard_index(file, index)]
+    }
+
+    /// The shard of `(file, index)`, by number (slice 047, C: a reader that
+    /// probes then inserts one key mixes it once).
+    #[inline]
+    pub(crate) fn shard_index(&self, file: u64, index: u64) -> usize {
+        if self.shard_bits == 0 {
             0
         } else {
             (mix(file, index, SHARD_SEED) >> (64 - self.shard_bits)) as usize
-        };
-        &self.shards[i]
+        }
+    }
+
+    /// Shard `at`, which the caller took from [`BlockCache::shard_index`]
+    /// of `(file, index)` (a debug build checks it).
+    #[inline]
+    fn shard_at(&self, at: usize, file: u64, index: u64) -> &Shard<H> {
+        debug_assert_eq!(at, self.shard_index(file, index), "a key's shard number");
+        match self.shards.get(at) {
+            Some(s) => s,
+            None => self.shard(file, index),
+        }
     }
 
     /// The cached block at `(file, index)`, if any: a clone of the handle
@@ -599,7 +626,19 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// hint under the read lock, before the value is cloned.
     #[inline]
     fn get_then(&self, file: u64, index: u64, before: impl FnOnce(&H, i32)) -> Option<H> {
-        let shard = self.shard(file, index);
+        self.get_then_in(self.shard_index(file, index), file, index, before)
+    }
+
+    /// [`BlockCache::get_then`] in shard `at` ([`BlockCache::shard_index`]).
+    #[inline]
+    fn get_then_in(
+        &self,
+        at: usize,
+        file: u64,
+        index: u64,
+        before: impl FnOnce(&H, i32),
+    ) -> Option<H> {
+        let shard = self.shard_at(at, file, index);
         if shard.capacity == 0 {
             return None;
         }
@@ -668,7 +707,24 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         priority: Priority,
         hint: i32,
     ) -> Option<H> {
-        let shard = self.shard(file, index);
+        let at = self.shard_index(file, index);
+        self.insert_hinted_in(at, file, index, value, len, priority, hint)
+    }
+
+    /// [`BlockCache::insert_hinted`] in shard `at`
+    /// ([`BlockCache::shard_index`]).
+    #[allow(clippy::too_many_arguments)]
+    fn insert_hinted_in(
+        &self,
+        at: usize,
+        file: u64,
+        index: u64,
+        value: H,
+        len: u64,
+        priority: Priority,
+        hint: i32,
+    ) -> Option<H> {
+        let shard = self.shard_at(at, file, index);
         let charge = len.saturating_add(ENTRY_OVERHEAD);
         if charge > shard.capacity || charge > u64::from(u32::MAX) {
             return Some(value);
@@ -683,7 +739,12 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         {
             let mut g = shard.write();
             let g = &mut *g;
-            if let Some(i) = g.map.get(&key).map(|e| e.slot as usize) {
+            let held = if crate::page::planted(crate::page::Canary::CacheInsertSkipsExisting) {
+                None
+            } else {
+                g.map.get(&key).map(|e| e.slot as usize)
+            };
+            if let Some(i) = held {
                 let slot = &mut g.ring[i];
                 if u64::from(slot.charge) == charge {
                     *slot.referenced.get_mut() = true;
@@ -909,10 +970,23 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
         from: usize,
         len: usize,
     ) -> Option<Arc<CachedPage>> {
+        self.get_page_in(self.shard_index(file, index), file, index, from, len)
+    }
+
+    /// [`BlockCache::get_page`] in shard `at` ([`BlockCache::shard_index`]).
+    #[inline]
+    pub(crate) fn get_page_in(
+        &self,
+        at: usize,
+        file: u64,
+        index: u64,
+        from: usize,
+        len: usize,
+    ) -> Option<Arc<CachedPage>> {
         if len == 0 || !crate::table::prefetch_on() {
-            return self.get(file, index);
+            return self.get_then_in(at, file, index, |_, _| {});
         }
-        self.get_then(file, index, |p, hint| {
+        self.get_then_in(at, file, index, |p, hint| {
             if hint != NO_HINT {
                 let handle = Arc::as_ptr(p).cast::<u8>();
                 // The frame's address, as a pointer derived from the handle
@@ -934,8 +1008,23 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
         value: Arc<CachedPage>,
         priority: Priority,
     ) -> Option<Arc<CachedPage>> {
+        let at = self.shard_index(file, index);
+        self.insert_page_evicting_in(at, file, index, value, priority)
+    }
+
+    /// [`BlockCache::insert_page_evicting`] in shard `at`
+    /// ([`BlockCache::shard_index`]).
+    #[inline]
+    pub(crate) fn insert_page_evicting_in(
+        &self,
+        at: usize,
+        file: u64,
+        index: u64,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
         let hint = frame_hint(&value);
-        self.insert_hinted(file, index, value, PAGE_CHARGE, priority, hint)
+        self.insert_hinted_in(at, file, index, value, PAGE_CHARGE, priority, hint)
     }
 }
 
@@ -999,22 +1088,44 @@ fn page_key(page: u32, class: PageClass) -> u64 {
 /// `get` and `insert` go straight to [`Pages`] (each takes a shard lock for
 /// the call only); with no cache, nothing is found and nothing kept. Made
 /// per call on the stack.
+///
+/// Slice 047 (C): it keeps the shard of the last key it looked up, so the
+/// insert of a page the probe missed does not mix the key again.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CacheRef<'a> {
     pages: Option<&'a Pages>,
+    /// The last key probed and its shard number.
+    last: Option<(u64, u64, usize)>,
 }
 
 impl<'a> CacheRef<'a> {
     #[inline]
     pub(crate) fn new(pages: Option<&'a Pages>) -> CacheRef<'a> {
-        CacheRef { pages }
+        CacheRef { pages, last: None }
+    }
+
+    /// The shard of `(file, index)` in `pages`, from the last probe when it
+    /// was this key.
+    #[inline]
+    fn shard_of(&mut self, pages: &Pages, file: u64, index: u64) -> usize {
+        match self.last {
+            Some((f, i, at)) if f == file && i == index => at,
+            _ => {
+                let at = pages.shard_index(file, index);
+                self.last = Some((file, index, at));
+                at
+            }
+        }
     }
 }
 
 impl Table2Cache for CacheRef<'_> {
     #[inline]
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
-        self.pages?.get(object_id, page_key(page, class))
+        let pages = self.pages?;
+        let key = page_key(page, class);
+        let at = self.shard_of(pages, object_id, key);
+        pages.get_then_in(at, object_id, key, |_, _| {})
     }
 
     /// Slice 045: the frame's `[from, from + len)` hinted from the entry
@@ -1028,8 +1139,10 @@ impl Table2Cache for CacheRef<'_> {
         from: usize,
         len: usize,
     ) -> Option<Arc<CachedPage>> {
-        self.pages?
-            .get_page(object_id, page_key(page, class), from, len)
+        let pages = self.pages?;
+        let key = page_key(page, class);
+        let at = self.shard_of(pages, object_id, key);
+        pages.get_page_in(at, object_id, key, from, len)
     }
 
     #[inline]
@@ -1046,13 +1159,13 @@ impl Table2Cache for CacheRef<'_> {
         value: Arc<CachedPage>,
         priority: Priority,
     ) {
-        if let Some(p) = self.pages {
-            drop(p.insert_page_evicting(object_id, page_key(page, class), value, priority));
-        }
+        drop(self.insert_recycling(object_id, page, class, value, priority));
     }
 
     /// Slice 045: the page the insert evicted (or did not keep), for the
-    /// reader to reuse its frame when no one else holds it.
+    /// reader to reuse its frame when no one else holds it. With no cache,
+    /// the page itself (slice 047, C: a caller that admits its only handle
+    /// gets the frame back to recycle).
     #[inline]
     fn insert_recycling(
         &mut self,
@@ -1062,8 +1175,12 @@ impl Table2Cache for CacheRef<'_> {
         value: Arc<CachedPage>,
         priority: Priority,
     ) -> Option<Arc<CachedPage>> {
-        self.pages?
-            .insert_page_evicting(object_id, page_key(page, class), value, priority)
+        let Some(pages) = self.pages else {
+            return Some(value);
+        };
+        let key = page_key(page, class);
+        let at = self.shard_of(pages, object_id, key);
+        pages.insert_page_evicting_in(at, object_id, key, value, priority)
     }
 }
 
