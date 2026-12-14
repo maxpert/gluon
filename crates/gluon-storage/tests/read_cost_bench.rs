@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gluon_storage::fs::{Fs, ReadableFile, StdFs};
+use gluon_storage::fs::{ReadableFile, StdFs};
 
 const FILE_LEN: u64 = 512 << 20;
 const SIZES: [usize; 8] = [512, 1024, 2048, 4096, 8192, 16384, 65536, 262144];

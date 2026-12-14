@@ -369,9 +369,12 @@ pub fn key_hdr(page: &[u8]) -> KeyHdr {
     }
 }
 
-/// Offset of entry `i`'s tag byte in a key page (group `i / 16`, `+0x60`).
+/// Offset of entry `i`'s tag byte in a key page: group `i / 16` (128 bytes
+/// each from `0x80`), then its tags column at `+0x40` (`layout.rs`
+/// `G_TAGS`; design 03: heads `+0x00`, tags `+0x40`, `kend` `+0x50`, kinds
+/// `+0x70`).
 pub fn tag_at(i: usize) -> usize {
-    0x80 + 128 * (i / 16) + 0x60 + i % 16
+    0x80 + 128 * (i / 16) + 0x40 + i % 16
 }
 
 /// Rewrites a page's trailer checksum (K1: XXH3-64 of bytes `0..0xFF8`
@@ -414,7 +417,7 @@ pub fn key_page_flips(page: &[u8]) -> Vec<Flip> {
     add("header (kheap_off)", 0x0E, 0x08, false);
     add("hints", 0x40, 0x02, false);
     add("groups (heads)", 0x80, 0x04, false);
-    add("groups (kend)", 0x80 + 0x40, 0x01, false);
+    add("groups (kend)", 0x80 + 0x50, 0x01, false);
     add("groups (kinds)", 0x80 + 0x70, 0x40, false);
     add("tags", tag_at(h.n - 1), 0x20, false);
     if h.seq_w > 0 {
