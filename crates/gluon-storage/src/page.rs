@@ -412,6 +412,20 @@ pub mod canary {
         /// index level 0 entry (`run`), not from the key page's header, and
         /// does not compare the two.
         RunFromIndex,
+        /// Slice 044a: a whole-group read verifies its read-through pages
+        /// (`rhash`, counted in `page_checks`).
+        VerifyReadThrough,
+        /// Slice 044a: a whole-group read admits its read-through pages.
+        AdmitReadThrough,
+        /// Slice 045: a frame read on the point path is admitted before it
+        /// is verified (a frame that fails verification stays resident).
+        AdmitBeforeVerify,
+        /// Slice 045: a spare frame is reused without the uniqueness check,
+        /// simulated by admitting the spare's old bytes for the page read.
+        SpareSkipsUniqueness,
+        /// Slice 045: the batched tag pass (four keys at a time) skips its
+        /// last lane.
+        TagPassSkipsLastLane,
     }
 
     thread_local! {
@@ -451,6 +465,15 @@ mod canary {
         MissingContNext,
         DescentNoLevelCheck,
         RunFromIndex,
+        VerifyReadThrough,
+        AdmitReadThrough,
+        // Slice 045 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        AdmitBeforeVerify,
+        #[allow(dead_code)]
+        SpareSkipsUniqueness,
+        #[allow(dead_code)]
+        TagPassSkipsLastLane,
     }
 
     #[inline(always)]

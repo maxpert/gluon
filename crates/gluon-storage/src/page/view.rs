@@ -1585,6 +1585,15 @@ pub mod testing {
         Ok((l.into(), Some(keys)))
     }
 
+    /// Slice 045, item 3: the per-key pass's batched tag computation (four
+    /// keys at a time, interleaved), as the verifier runs it: `out[i]` is
+    /// set to the tag of `keys[i]`, which must be exactly
+    /// `tag(key_hash(keys[i]))`. `out` is as long as `keys`.
+    pub fn tag_pass(keys: &[&[u8]], out: &mut [u8]) {
+        let _ = (keys, out);
+        todo!("slice 045: the batched tag pass")
+    }
+
     /// The verifier stopped after `step` (the step benchmark): `Ok` when
     /// every rule up to there holds. With `collect`, keys are collected
     /// into its buffers (cleared first).

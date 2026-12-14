@@ -28,6 +28,8 @@ pub mod manifest;
 pub mod memtable;
 #[doc(hidden)]
 pub mod page;
+#[doc(hidden)]
+pub mod pipeline;
 mod table;
 pub mod table2;
 pub mod table_cache;
