@@ -1042,6 +1042,11 @@ struct IoSnapshot {
     lmin_ns: Vec<u64>,
     rounds: u64,
     gap_changes: u64,
+    /// The `g` of each round in the controller's trace (its last 64
+    /// rounds), distinct and sorted: the held `g` and the climb's probes
+    /// (§15). Empty for older lines.
+    #[serde(default)]
+    gaps_in_trace: Vec<u8>,
     promotions: u64,
     fg_ops: u64,
     bg_ops: u64,
@@ -1074,6 +1079,7 @@ impl IoSnapshot {
             lmin_ns: s.lmin_ns.to_vec(),
             rounds: s.rounds,
             gap_changes: s.gap_changes,
+            gaps_in_trace: Vec::new(),
             promotions: s.promotions,
             fg_ops: s.fg.ops,
             bg_ops: s.bg.ops,
@@ -1103,13 +1109,13 @@ fn format_io(io: &IoReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9} {:>8} {:>8} {:>10}",
+        "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9} {:>8} {:>8} {:>10}  g_in_trace",
         "io", "mode", "T", "B", "g", "P_c", "waits/op", "fg_infl", "bg_infl", "xmax/s"
     );
     for (phase, s) in [("warm-up", &io.warmup), ("run", &io.run)] {
         let _ = writeln!(
             out,
-            "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9.4} {:>8.2} {:>8.2} {:>10.0}",
+            "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9.4} {:>8.2} {:>8.2} {:>10.0}  {:?}",
             phase,
             s.mode,
             s.target,
@@ -1120,9 +1126,18 @@ fn format_io(io: &IoReport) -> String {
             s.fg_in_flight_avg,
             s.bg_in_flight_avg,
             s.xmax_per_s,
+            s.gaps_in_trace,
         );
     }
     out
+}
+
+/// The distinct `g` of the controller's traced rounds, sorted (§15).
+fn trace_gaps(db: &Db) -> Vec<u8> {
+    let mut g: Vec<u8> = db.io_trace().iter().map(|r| r.gap).collect();
+    g.sort_unstable();
+    g.dedup();
+    g
 }
 
 /// The run's stderr line (slice 046 §7).
@@ -1419,16 +1434,21 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     };
     let warmup_ns = t_warm.elapsed().as_nanos() as u64;
     let cache_after_warmup = Some((store.cache)());
-    let io_warm = store.gluon_db.as_ref().map(|d| d.io_stats());
+    let io_warm = store
+        .gluon_db
+        .as_ref()
+        .map(|d| (d.io_stats(), trace_gaps(d)));
     // Slice 046: the `io` object and the stderr line, at the end of the run.
     let io_report = |db: Option<&Arc<Db>>| -> Option<IoReport> {
-        let (db, warm) = (db?, io_warm.as_ref()?);
+        let (db, (warm, warm_gaps)) = (db?, io_warm.as_ref()?);
         let end = db.io_stats();
-        eprintln!("{}", io_line(&end));
-        Some(IoReport {
-            warmup: IoSnapshot::new(warm, None),
-            run: IoSnapshot::new(&end, Some(warm)),
-        })
+        let end_gaps = trace_gaps(db);
+        eprintln!("{} gaps_in_trace={end_gaps:?}", io_line(&end));
+        let mut warmup = IoSnapshot::new(warm, None);
+        warmup.gaps_in_trace.clone_from(warm_gaps);
+        let mut run = IoSnapshot::new(&end, Some(warm));
+        run.gaps_in_trace = end_gaps;
+        Some(IoReport { warmup, run })
     };
     let warm_meta = |m: &mut MetaLine| {
         m.warmup_ops = warmup_ops;
