@@ -367,43 +367,6 @@ impl ReadScratch {
         }
     }
 
-    /// Slice 047 (C): [`ReadScratch::read_frame`], then `then` on the frame
-    /// through the same unique borrow (one uniqueness check per miss frame
-    /// rather than one for the read and one for the layout), then
-    /// [`ReadScratch::before_admit`]'s canary. An error from `then` recycles
-    /// the frame.
-    pub(crate) fn read_frame_with<T>(
-        &mut self,
-        file: &dyn ReadableFile,
-        page: u32,
-        then: impl FnOnce(&mut CachedPage) -> Result<T>,
-    ) -> Result<(Arc<CachedPage>, T)> {
-        let (mut f, spare) = take_frame();
-        // Unique (a spare, or new), so this never copies.
-        let m = Arc::make_mut(&mut f);
-        m.clear_meta();
-        if spare && planted(Canary::SpareSkipsUniqueness) {
-            self.stale = Some(Box::new(*m.bytes()));
-        }
-        let r = match file.read_exact_at(u64::from(page) * PAGE_SIZE as u64, m.frame_mut()) {
-            Ok(()) => then(m),
-            Err(e) => Err(e.into()),
-        };
-        match r {
-            Ok(t) => {
-                if let Some(old) = self.stale.take() {
-                    m.frame_mut().copy_from_slice(&old[..]);
-                }
-                Ok((f, t))
-            }
-            Err(e) => {
-                self.stale = None;
-                recycle(f);
-                Err(e)
-            }
-        }
-    }
-
     /// Called on a page [`ReadScratch::read_frame`] read, once it is
     /// verified and before it is admitted. Does nothing, except under the
     /// `SpareSkipsUniqueness` canary, which puts the spare's old bytes back
