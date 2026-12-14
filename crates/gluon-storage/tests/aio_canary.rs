@@ -22,6 +22,7 @@
 //! | `LeakPermitOnErr`: a failed op keeps its permit | `gated_err_releases_permit`, `db_get_err_releases_permit` (8.4) |
 //! | `LminMean`: `lmin` is a mean | `converges_and_holds_mac_with_jitter` (8.1, holds) |
 //! | `RFollowsGap`: the writer's `R` follows the live `g` | `forced_gap_writes_identical_tables` (8.5) |
+//! | `GNoMargin`: the `g` climb moves on any win | `gclimb::flat_curve_holds_g` (§15) |
 //!
 //! `adaptive_and_static_write_identical_tables` would fail too, but only
 //! if the adaptive run's live `g` moved before the tables were written,
@@ -37,7 +38,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use gluon_storage::fs::control::canary::{Canary, plant};
 
-use aio_util::{named, panic_text};
+use aio_util::{gclimb, named, panic_text};
 
 fn passes(f: &dyn Fn()) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -112,5 +113,14 @@ fn canary_r_following_the_gap_fails_the_forced_gap_bytes_test() {
         Canary::RFollowsGap,
         "forced_gap_writes_identical_tables",
         &named::forced_gap_writes_identical_tables,
+    );
+}
+
+#[test]
+fn canary_g_without_margin_fails_the_flat_curve_test() {
+    canary(
+        Canary::GNoMargin,
+        "flat_curve_holds_g",
+        &gclimb::flat_curve_holds_g,
     );
 }
