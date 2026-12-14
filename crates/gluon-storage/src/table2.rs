@@ -3204,6 +3204,9 @@ pub struct Table2Iter<
     /// Whether reads grow from one group (slice 041), or are
     /// [`READAHEAD_PAGES`] pages from the first (`Direct`).
     adaptive: bool,
+    /// The most pages one read holds (a whole group longer than it is read
+    /// whole): [`READAHEAD_PAGES`], or compaction's `P_c` (slice 046).
+    max_pages: u64,
     /// Adaptive: the next read's size in groups.
     ra_groups: u64,
     /// A hinted scan's limit (ruling R1): the size starts (and a seek
@@ -3305,6 +3308,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             span_first: 0,
             span_ords: (0, 0),
             adaptive,
+            max_pages: READAHEAD_PAGES,
             ra_groups: 1,
             limit: None,
             yielded: 0,
@@ -3334,6 +3338,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// no cache, whose iterator reads the file.
     pub(crate) fn adaptive(mut self) -> Self {
         self.adaptive = true;
+        self
+    }
+
+    /// Caps each read at `pages` pages, within `1..=READAHEAD_PAGES`
+    /// (slice 046: compaction's `P_c`). A group longer than that is still
+    /// read whole.
+    pub(crate) fn with_max_pages(mut self, pages: u64) -> Self {
+        self.max_pages = pages.clamp(1, READAHEAD_PAGES);
         self
     }
 
@@ -3465,7 +3477,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             let go = t.loc(o)?;
             // Level 0 tiles the group region (checked at open).
             let gend = u64::from(go.page) + 1 + u64::from(go.run);
-            if o > ord && gend - start > READAHEAD_PAGES {
+            if o > ord && gend - start > self.max_pages {
                 break;
             }
             end = gend;

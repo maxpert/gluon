@@ -139,6 +139,8 @@ use crate::cache::{BatchCache, CacheRef, Pages, SharedPages};
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Output, Pick};
 use crate::entry_cache::{self, Canary, EntryCache, Point, planted};
 use crate::error::{Error, Result};
+use crate::fs::control::CONTROL_CHARGE;
+use crate::fs::gate::{ControlConfig, GatedFs, IoClass, with_class};
 use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 use crate::iter::{self, ReadSet};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
@@ -959,7 +961,15 @@ impl Drop for ManualFloor<'_> {
 
 /// What the `Db` and its worker threads share.
 struct Core {
+    /// The store's file system: [`Core::gate`] over the one `Db::open`
+    /// was given (slice 046).
     fs: Arc<dyn Fs>,
+    /// The I/O gate every engine I/O passes through (slice 046): it limits
+    /// table I/O in flight and tunes `g` and `P_c`.
+    gate: Arc<GatedFs>,
+    /// The controller's state, charged to the metadata share while
+    /// `adaptive_io` is on (slice 046, ruling 9).
+    _control: Option<budget::Charge>,
     dir: PathBuf,
     opts: Options,
     /// The table v2 writer numbers, from `opts` (slice 040).
@@ -2435,8 +2445,18 @@ impl Db {
     pub fn open(fs: Arc<dyn Fs>, dir: &Path, opts: Options) -> Result<Db> {
         let limits = opts.check()?;
         let dir = dir.to_path_buf();
+        // Slice 046: every engine I/O, recovery's included, passes through
+        // the I/O gate, wrapped once here.
+        let gate = Arc::new(GatedFs::new(
+            fs,
+            ControlConfig {
+                adaptive: opts.adaptive_io,
+                gap_prior: opts.read_gap_pages,
+            },
+        ));
+        let fs: Arc<dyn Fs> = Arc::clone(&gate) as Arc<dyn Fs>;
         if opts.read_only {
-            return Db::open_read_only(fs, dir, opts, limits);
+            return Db::open_read_only(fs, gate, dir, opts, limits);
         }
         let wal_dir = dir.join(WAL_DIR);
         // Slice 032: the open writes through `OpenFs`, which records the
@@ -2549,7 +2569,7 @@ impl Db {
             reserve_missing,
             background_peak: background_peak.max(rec.ledger.background_peak()),
         };
-        Db::assemble(fs, dir, opts, rec, store_lock, report)
+        Db::assemble(fs, gate, dir, opts, rec, store_lock, report)
     }
 
     /// Slice 032: a read-only open (see [`Options::read_only`]). It writes
@@ -2572,7 +2592,13 @@ impl Db {
     ///
     /// Steps 6 to 9 are not run. The files a read-write open would delete
     /// or move to `lost/` are listed in [`RecoveryReport::unreferenced`].
-    fn open_read_only(fs: Arc<dyn Fs>, dir: PathBuf, opts: Options, limits: Limits) -> Result<Db> {
+    fn open_read_only(
+        fs: Arc<dyn Fs>,
+        gate: Arc<GatedFs>,
+        dir: PathBuf,
+        opts: Options,
+        limits: Limits,
+    ) -> Result<Db> {
         let rfs: Arc<dyn Fs> = Arc::new(OpenFs::deny(fs, &dir));
         match rfs.list(&dir) {
             Ok(_) => {}
@@ -2613,7 +2639,7 @@ impl Db {
             reserve_missing: false,
             background_peak: rec.ledger.background_peak(),
         };
-        Db::assemble(rfs, dir, opts, rec, store_lock, report)
+        Db::assemble(rfs, gate, dir, opts, rec, store_lock, report)
     }
 
     /// Steps 2 to 9 of [`Db::open`] (2 to 5 for a read-only open), under
@@ -3196,8 +3222,10 @@ impl Db {
     /// The `Db` over what an open recovered: no I/O, but for the worker
     /// threads of `Background::Threads`, which a read-only store never
     /// starts.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         fs: Arc<dyn Fs>,
+        gate: Arc<GatedFs>,
         dir: PathBuf,
         opts: Options,
         rec: Recovered,
@@ -3236,8 +3264,17 @@ impl Db {
             version: Arc::new(version),
         };
         let threads = opts.background == Background::Threads && !opts.read_only;
+        // Slice 046: the tables read the gate's live `g`; the controller's
+        // state is charged to metadata while `adaptive_io` is on, clock or
+        // not (ruling 9).
+        gate.attach_gap(tables.read_gap_cell());
+        let control = opts
+            .adaptive_io
+            .then(|| budget::Charge::new(&ledger, budget::Kind::Metadata, CONTROL_CHARGE as u64));
         let core = Arc::new(Core {
             fs,
+            gate,
+            _control: control,
             dir,
             opts,
             table_opts,
@@ -3308,6 +3345,9 @@ impl Db {
     /// it is running and starts no other; pending work stays in the WAL and
     /// is recovered by the next open.
     fn stop_workers(&mut self) {
+        // Slice 046: waiters wake and everything is admitted from now on,
+        // so no step the workers finish waits on a permit.
+        self.core.gate.close();
         if self.workers.is_empty() {
             return;
         }
@@ -3469,7 +3509,8 @@ impl Db {
     /// `Poisoned`. For `Background::Manual`; harmless in the other modes.
     pub fn run_background_once(&self) -> Result<bool> {
         self.core.writable()?;
-        self.core.run_background_once()
+        // Slice 046: the step's I/O is background.
+        with_class(IoClass::Background, || self.core.run_background_once())
     }
 
     /// Stops and joins the background workers, then syncs the WAL if it
@@ -3799,34 +3840,29 @@ impl Db {
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
-    /// RED-COMMIT STUB.
     pub fn io_stats(&self) -> crate::fs::gate::IoStats {
-        todo!("slice 046: Db::io_stats")
+        self.core.gate.stats()
     }
 
     /// Slice 046 (§6): the controller's last 64 rounds, oldest first.
-    /// RED-COMMIT STUB.
     #[doc(hidden)]
     pub fn io_trace(&self) -> Vec<crate::fs::gate::IoRound> {
-        todo!("slice 046: Db::io_trace")
+        self.core.gate.trace()
     }
 
     /// Slice 046 (§8.4, `testing::force_limits`): overrides the gate's `T`
-    /// and `B` (`Some((t, b))`) until cleared (`None`). RED-COMMIT STUB.
+    /// and `B` (`Some((t, b))`) until cleared (`None`).
     #[doc(hidden)]
     pub fn force_io_limits(&self, limits: Option<(u32, u32)>) {
-        let _ = limits;
-        todo!("slice 046: Db::force_io_limits")
+        self.core.gate.force_limits(limits);
     }
 
     /// Slice 046 (test hook, §8.4 and §8.5): stores `g` into the live gap
     /// every table reads, and stops the controller from changing it, until
     /// cleared (`None`). The writer's `R` must not follow it (ruling 2).
-    /// RED-COMMIT STUB.
     #[doc(hidden)]
     pub fn force_io_gap(&self, gap: Option<u8>) {
-        let _ = gap;
-        todo!("slice 046: Db::force_io_gap")
+        self.core.gate.force_gap(gap);
     }
 }
 
@@ -3842,6 +3878,10 @@ impl Drop for Db {
 /// The flush worker: flushes sealed memtables, oldest first, until told to
 /// stop or the store is poisoned. Waits on `work` when there is none.
 fn flush_worker(core: &Core) {
+    with_class(IoClass::Background, || flush_loop(core));
+}
+
+fn flush_loop(core: &Core) {
     let mut st = core.state();
     loop {
         if st.shutdown || core.is_poisoned() {
@@ -3866,6 +3906,10 @@ fn flush_worker(core: &Core) {
 /// The compaction worker: runs triggered compactions until none fires, then
 /// waits on `work` (a flush or a compaction finishing signals it).
 fn compaction_worker(core: &Core) {
+    with_class(IoClass::Background, || compaction_loop(core));
+}
+
+fn compaction_loop(core: &Core) {
     let mut st = core.state();
     loop {
         if st.shutdown || core.is_poisoned() {
@@ -3884,7 +3928,40 @@ fn compaction_worker(core: &Core) {
     }
 }
 
+/// Slice 046: raises the gate's stall flag while a writer waits on
+/// background work (background ops then rank as foreground), and lowers it
+/// when dropped, on unwind too.
+struct Stall<'a>(&'a GatedFs);
+
+impl<'a> Stall<'a> {
+    fn raise(gate: &'a GatedFs) -> Stall<'a> {
+        gate.set_stalled(true);
+        Stall(gate)
+    }
+}
+
+impl Drop for Stall<'_> {
+    fn drop(&mut self) {
+        self.0.set_stalled(false);
+    }
+}
+
 impl Core {
+    /// The table writer's numbers: `R` from `Options::read_gap_pages`,
+    /// never from the online `g` (slice 046, ruling 2: table bytes do not
+    /// depend on timing). The `RFollowsGap` canary plants the bug.
+    fn table_opts(&self) -> Table2Options {
+        #[cfg(gluon_canary)]
+        if crate::fs::control::canary::planted()
+            == Some(crate::fs::control::canary::Canary::RFollowsGap)
+        {
+            let mut t = self.table_opts;
+            t.groups.run_cap_pages = crate::pipeline::point::run_cap_pages(self.gate.gap());
+            return t;
+        }
+        self.table_opts
+    }
+
     // -----------------------------------------------------------------------
     // Locks and poison
 
@@ -4210,11 +4287,15 @@ impl Core {
         if full || self.ledger.memtables_over(charge) {
             if inline {
                 // The pre-018 path: flush and compact before the write,
-                // with the writer mutex held.
-                self.seal(&mut w, false)?;
-                let target = self.state().sealed;
-                self.flush_until(target, true)?;
-                self.compact_sync(false)?;
+                // with the writer mutex held. Slice 046: background I/O,
+                // promoted, as the writer waits on it.
+                let _stall = Stall::raise(&self.gate);
+                with_class(IoClass::Background, || {
+                    self.seal(&mut w, false)?;
+                    let target = self.state().sealed;
+                    self.flush_until(target, true)?;
+                    self.compact_sync(false)
+                })?;
             } else {
                 // Sealing hands the memtable to a flush, which is what
                 // frees memtable bytes.
@@ -4316,6 +4397,7 @@ impl Core {
         if self.l0_tables() < stop {
             return Ok(());
         }
+        let _stall = Stall::raise(&self.gate);
         let mut st = self.state();
         while self.l0_tables() >= stop {
             self.check()?;
@@ -4335,6 +4417,7 @@ impl Core {
         if !self.ledger.memtables_over(bytes) {
             return Ok(());
         }
+        let _stall = Stall::raise(&self.gate);
         self.ledger
             .wait_for_memtables(bytes, || self.is_poisoned())?;
         self.check()
@@ -4349,6 +4432,7 @@ impl Core {
         if !full(self) {
             return Ok(());
         }
+        let _stall = Stall::raise(&self.gate);
         let mut st = self.state();
         while full(self) {
             self.check()?;
@@ -4573,7 +4657,7 @@ impl Core {
         let out = TableOut {
             fs: &self.fs,
             dir: &self.dir,
-            table_opts: self.table_opts,
+            table_opts: self.table_opts(),
             tables: &self.tables,
             identity: self.identity,
         };
@@ -4879,12 +4963,14 @@ impl Core {
         let cjob = Job {
             fs: &self.fs,
             dir: &self.dir,
-            table_opts: self.table_opts,
+            table_opts: self.table_opts(),
             identity: self.identity,
             table_bytes: self.opts.table_bytes,
             oldest: self.compaction_oldest(),
             bottom,
             tables: &self.tables,
+            // Slice 046: `P_c`, read once as the job starts.
+            read_pages: u64::from(self.gate.compaction_read_pages()),
         };
 
         // Outputs synced, then their directory entries.

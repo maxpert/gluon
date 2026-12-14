@@ -36,6 +36,12 @@ pub use device::SimDevice;
 pub use sim::{CrashKind, Rot, SimFs, SimOp, SimRng};
 pub use std_fs::StdFs;
 
+/// Slice 046 (§4): whether `path` names a table file (`.gtb`), whose reads
+/// and write hand-overs the I/O gate ([`gate::GatedFs`]) gates.
+pub(crate) fn is_table_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "gtb")
+}
+
 /// A file being written sequentially.
 ///
 /// A byte appended to it is in one of three states (slice 014):

@@ -541,6 +541,51 @@ struct State {
     in_flight: Option<(NodeRef, u64, u64)>,
     /// Slice 032: operations the capacity failed so far.
     full_rejections: u64,
+    /// Slice 046: the simulated device and the virtual clock it drives
+    /// ([`SimFs::set_device`]); a crash image starts with none.
+    device: Option<SimDev>,
+}
+
+/// Slice 046 (§5): a [`SimDevice`](super::SimDevice) in use: its jitter's
+/// generator and the virtual clock each read advances.
+#[derive(Debug)]
+struct SimDev {
+    dev: super::SimDevice,
+    rng: SimRng,
+    clock: Arc<SimClock>,
+}
+
+impl SimDev {
+    /// The service time of a read of `len` bytes: `a + b·p`, `p =
+    /// ceil(len / 4096)`, scaled by a jitter factor drawn uniformly from
+    /// `[1 − j/100, 1 + j/100]` (in whole percent).
+    fn service_ns(&mut self, len: usize) -> u64 {
+        let d = self.dev;
+        let pages = (len as u64).div_ceil(4096);
+        let mut svc = d
+            .base_ns
+            .saturating_add(d.ns_per_page.saturating_mul(pages));
+        if d.jitter_pct > 0 {
+            let j = u64::from(d.jitter_pct.min(99));
+            let f = 100 - j + self.rng.below(2 * j + 1);
+            svc = svc.saturating_mul(f) / 100;
+        }
+        svc
+    }
+}
+
+/// Slice 046: a [`SimFs`]'s virtual clock: single-threaded, each read
+/// advances it by exactly its service time on the device; with threads, by
+/// every read's, in whatever order they run. Monotonic either way.
+#[derive(Debug, Default)]
+struct SimClock {
+    ns: std::sync::atomic::AtomicU64,
+}
+
+impl super::IoClock for SimClock {
+    fn now_ns(&self) -> u64 {
+        self.ns.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// In-memory [`Fs`] with crash simulation. Cloning shares the same state.
@@ -855,10 +900,35 @@ impl SimFs {
     /// Slice 046 (§5): with `Some(dev)`, [`Fs::io_clock`] returns this file
     /// system's virtual clock, which each op advances by its service time
     /// on `dev` (exact single-threaded); `None` removes the device and the
-    /// clock. RED-COMMIT STUB.
+    /// clock.
+    ///
+    /// The clock advances on each `read_exact_at` (and so `read_block`) by
+    /// `a + b·p` with jitter; channels and the IOPS cap are not modelled
+    /// here (decision: single-threaded they never bind at depth 1, and the
+    /// controller's own tests use the discrete-event model). A device set
+    /// again keeps the clock, so it never goes back.
     pub fn set_device(&self, dev: Option<super::SimDevice>) {
-        let _ = dev;
-        todo!("slice 046: SimFs::set_device")
+        let mut st = lock(&self.state);
+        let clock = st
+            .device
+            .as_ref()
+            .map_or_else(|| Arc::new(SimClock::default()), |d| Arc::clone(&d.clock));
+        st.device = dev.map(|dev| SimDev {
+            dev,
+            rng: SimRng::new(dev.seed ^ 0x5EED_DE1C_E000_0046),
+            clock,
+        });
+    }
+
+    /// Slice 046: advances the virtual clock by a read of `len` bytes.
+    fn read_service(&self, len: usize) {
+        let mut st = lock(&self.state);
+        if let Some(d) = st.device.as_mut() {
+            let svc = d.service_ns(len);
+            d.clock
+                .ns
+                .fetch_add(svc, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     /// Disarms every fault [`SimFs::fail_next`] armed.
@@ -1213,6 +1283,7 @@ fn image_state(img: Image, knobs: Knobs) -> State {
         knobs,
         in_flight: None,
         full_rejections: 0,
+        device: None,
     }
 }
 
@@ -1827,6 +1898,8 @@ impl ReadableFile for SimReadable {
             .filter(|&h| h <= n.data.len())
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         n.data.read(lo, buf);
+        drop(n);
+        self.fs.read_service(buf.len());
         Ok(())
     }
 
@@ -2114,6 +2187,14 @@ impl Fs for SimFs {
     /// file, so there is none to require.
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         Fs::lock(self, path)
+    }
+
+    /// Slice 046: the virtual clock, while a device is set.
+    fn io_clock(&self) -> Option<Arc<dyn super::IoClock>> {
+        let st = lock(&self.state);
+        st.device
+            .as_ref()
+            .map(|d| Arc::clone(&d.clock) as Arc<dyn super::IoClock>)
     }
 }
 
