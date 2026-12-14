@@ -140,7 +140,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use arc_swap::ArcSwapOption;
@@ -321,6 +321,10 @@ pub(crate) struct TableCache {
     /// `u64::MAX` until set: the quarter rule alone.
     pin_reserve: AtomicU64,
 
+    /// The reader gap `g` its tables' point reads use (slice 044a,
+    /// `Options::read_gap_pages`); each table copies it when it loads.
+    read_gap: AtomicU8,
+
     /// Bytes of tables evicted while held, still charged until their last
     /// holder drops them (see [`TableCache::evict_meta`]).
     pending: AtomicU64,
@@ -366,6 +370,7 @@ impl TableCache {
             pending: AtomicU64::new(0),
             pinned_tables: AtomicU64::new(0),
             pin_reserve: AtomicU64::new(u64::MAX),
+            read_gap: AtomicU8::new(crate::pipeline::point::DEFAULT_READ_GAP_PAGES),
             waiters: AtomicU64::new(0),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
@@ -376,6 +381,17 @@ impl TableCache {
     /// ([`pin_reserve`]).
     pub(crate) fn set_pin_reserve(&self, file_bytes: u64) {
         self.pin_reserve.store(file_bytes, Ordering::Relaxed);
+    }
+
+    /// Sets the reader gap of the point reads of tables loaded from now on
+    /// (slice 044a): the store sets it once, before any table loads.
+    pub(crate) fn set_read_gap(&self, gap: u8) {
+        self.read_gap.store(gap, Ordering::Relaxed);
+    }
+
+    /// The reader gap tables loaded now take.
+    pub(crate) fn read_gap(&self) -> u8 {
+        self.read_gap.load(Ordering::Relaxed)
     }
 
     /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
@@ -982,6 +998,9 @@ pub(crate) struct LoadedTable {
     /// share while the table lives (slice 028), so a table a compaction
     /// removed counts until its last reader drops it.
     charge: Option<MetaCharge>,
+    /// The reader gap `g` of its point reads (slice 044a), the table
+    /// cache's when it loaded.
+    gap: u8,
 }
 
 impl LoadedTable {
@@ -1028,6 +1047,7 @@ impl LoadedTable {
             table,
             used: AtomicBool::new(false),
             charge: None,
+            gap: cache.read_gap(),
         };
         charge.set(t.metadata_bytes());
         t.charge = Some(charge);
@@ -1040,6 +1060,7 @@ impl LoadedTable {
             table,
             used: AtomicBool::new(false),
             charge: None,
+            gap: crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
         }
     }
 
@@ -1082,12 +1103,13 @@ impl LoadedTable {
 
     /// The newest version of `key` at `snapshot` in this table (slice
     /// 040): the filter (`hash` is `key_hash(key)`), the fence, then
-    /// `Table2::get_value` through the block cache view `cache` (a miss
-    /// reads and verifies the page and caches it; a hit verifies nothing;
-    /// a large value is read from the file, bypassing the cache). The value
-    /// goes to `out` (cleared first); its kind and seq (slice 025: an
-    /// entry cache fill records it) are returned, `None` if the table holds
-    /// no version of `key` visible at `snapshot`.
+    /// `Table2::get_value_gap` at the store's reader gap (slice 044a)
+    /// through the block cache view `cache` (a miss reads and verifies what
+    /// the read needs and caches it; a hit verifies nothing; a large value
+    /// is read from the file, bypassing the cache). The value goes to `out`
+    /// (cleared first, then reserved to the value's length); its kind and
+    /// seq (slice 025: an entry cache fill records it) are returned, `None`
+    /// if the table holds no version of `key` visible at `snapshot`.
     #[inline]
     pub(crate) fn get<C: Table2Cache>(
         &self,
@@ -1100,10 +1122,18 @@ impl LoadedTable {
         if !self.table.may_contain(hash) {
             return Ok(None);
         }
+        // The filter's hash is reused by the page search (slice 045).
         Ok(self
             .table
-            .get_value(key, snapshot, cache, out)?
+            .get_value_hashed(key, hash, snapshot, cache, out, self.gap)?
             .map(|f| (f.kind, f.seq)))
+    }
+
+    /// P0 (design 04 §3.1, slice 044a): prefetches the filter block `hash`
+    /// probes.
+    #[inline]
+    pub(crate) fn prefetch_filter(&self, hash: u64) {
+        self.table.prefetch_filter(hash);
     }
 }
 
@@ -1314,6 +1344,17 @@ impl TableHandle {
         drop(g);
         let t = self.table()?;
         f(&t)
+    }
+
+    /// P0 (slice 044a): [`LoadedTable::prefetch_filter`] if the table is
+    /// loaded; nothing (no load, no reference bit) if it is not.
+    #[inline]
+    pub(crate) fn prefetch_filter(&self, hash: u64) {
+        if let Some(t) = self.pin.get() {
+            t.prefetch_filter(hash);
+        } else if let Some(t) = self.slot.load().as_ref() {
+            t.prefetch_filter(hash);
+        }
     }
 
     /// [`LoadedTable::get`] through [`TableHandle::with`].

@@ -47,28 +47,28 @@
 //!   not masked. A torn orphan (whole pages, but its last page is not a
 //!   footer) gets no footer mask: a flip at `0x10..0x20` of its last page
 //!   is a difference.
-//! - **L4: each cached page charges exactly** `size_of::<CachedPage>() + 2
-//!   × size_of::<usize>() + ENTRY_OVERHEAD` (its one `Arc` allocation and
-//!   the entry overhead), so `cache_usage() == cache_entries() × that`,
-//!   over many pages and after each `get`.
+//! - **L4: each cached page charges exactly** `PAGE_CHARGE +
+//!   ENTRY_OVERHEAD` (what one cached page holds: since slice 045 its
+//!   `Arc<CachedPage>` and its separate 4 KiB-aligned frame; and the entry
+//!   overhead), so `cache_usage() == cache_entries() × that`, over many
+//!   pages and after each `get`.
 
 mod g3c_util;
 
 use std::collections::BTreeSet;
 use std::io;
-use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use g3c_util::*;
-use gluon_storage::cache::ENTRY_OVERHEAD;
+use gluon_storage::cache::{ENTRY_OVERHEAD, PAGE_CHARGE};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{
     BlockBuf, CrashKind, FileLock, Fs, ReadableFile, SimFs, SimRng, WritableFile,
 };
 use gluon_storage::key::MAX_SEQ;
-use gluon_storage::table2::{CachedPage, FOOTER_MAGIC, PAGE_SIZE, PageCache, ValueLoc};
+use gluon_storage::table2::{FOOTER_MAGIC, PAGE_SIZE, PageCache, ValueLoc};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 const MIB: u64 = 1 << 20;
@@ -812,7 +812,13 @@ fn l4_value(i: u32) -> Vec<u8> {
 
 #[test]
 fn each_cached_page_charges_its_allocation_plus_the_entry_overhead() {
-    let per = (size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64 + ENTRY_OVERHEAD;
+    // Slice 045: the page bytes are a separate frame, so the per-entry
+    // charge is the public `PAGE_CHARGE` (the `Arc<CachedPage>` and its
+    // frame) plus the entry overhead, exactly.
+    let per = PAGE_CHARGE + ENTRY_OVERHEAD;
+    eprintln!(
+        "per-entry charge {per} B (PAGE_CHARGE {PAGE_CHARGE} + ENTRY_OVERHEAD {ENTRY_OVERHEAD})"
+    );
     let mut o = l2_opts();
     o.block_cache_bytes = 64 << 20;
     let db = Db::open(Arc::new(SimFs::new()), dir(), o).unwrap();
@@ -835,7 +841,7 @@ fn each_cached_page_charges_its_allocation_plus_the_entry_overhead() {
             u1 - u0,
             (e1 - e0) * per,
             "get {i}: {} new entries charged {} B, want {per} B each \
-             (size_of::<CachedPage>() + 2 × size_of::<usize>() + ENTRY_OVERHEAD)",
+             (PAGE_CHARGE + ENTRY_OVERHEAD)",
             e1 - e0,
             u1 - u0
         );
