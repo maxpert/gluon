@@ -123,7 +123,7 @@ fn read_cost() {
     assert_eq!(file.len(), FILE_LEN);
 
     println!("cell,size_B,threads,reads,p50_ns,mean_ns,reads_per_s,GB_per_s");
-    let cell =|label: &str, size: usize, threads: usize| {
+    let cell = |label: &str, size: usize, threads: usize| {
         let reads = match size {
             s if s <= 16384 => 200_000,
             65536 => 100_000,
@@ -173,8 +173,14 @@ fn read_cost() {
             f2.read_exact_at(off, &mut a).unwrap();
             std::hint::black_box(&a);
         });
-        println!("pair,2x4096,1,200000,{},{:.0},{:.0},{:.3}", two.p50, two.mean, two.rate, two.gbs);
-        println!("pair,1x8192,1,200000,{},{:.0},{:.0},{:.3}", one.p50, one.mean, one.rate, one.gbs);
+        println!(
+            "pair,2x4096,1,200000,{},{:.0},{:.0},{:.3}",
+            two.p50, two.mean, two.rate, two.gbs
+        );
+        println!(
+            "pair,1x8192,1,200000,{},{:.0},{:.0},{:.3}",
+            one.p50, one.mean, one.rate, one.gbs
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
