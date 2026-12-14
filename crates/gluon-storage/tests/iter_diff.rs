@@ -19,6 +19,16 @@
 //! `GLUON_SIMD=scalar` runs in a child process
 //! ([`scalar_simd_child`]); this process runs the native level.
 //!
+//! **The reader cap (ruling B2):** parked iterators hold retired
+//! memtables (32 KiB memtables, `max_imms` 2), so `Db::iter` may refuse
+//! with `OverBudget` once what readers hold reaches the memtables share.
+//! Every `Db::iter` here goes through [`open_iter`]: on `OverBudget` at
+//! least one iterator must be parked (or, in `Manual`, sealed memtables be
+//! held); it drops the oldest parked iterator (or, with none parked, runs
+//! the pending `Manual` work) and retries. Once nothing is parked the
+//! retry must succeed. The events are counted and printed per seed; any
+//! other error fails the seed.
+//!
 //! **`scan` equals the iterator:** at random points, `Db::scan_at(snap,
 //! start, end, n)` equals the first `n` pairs of `iter(lower = start,
 //! upper = end)` at the same snapshot after `seek_to_first`.
@@ -39,7 +49,7 @@ use std::sync::Arc;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{SimFs, SimRng};
 use gluon_storage::key::Seq;
-use gluon_storage::{Db, DbIter, IterOptions, Options, Snapshot, WriteBatch};
+use gluon_storage::{Db, DbIter, Error, IterOptions, Options, Snapshot, WriteBatch};
 
 use bg_util::{panic_text, seeds};
 use iter_util::*;
@@ -235,6 +245,54 @@ fn bounded(vm: &VModel, seq: Seq, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Pairs
 }
 
 // ---------------------------------------------------------------------------
+// The reader cap
+
+/// `Db::iter(io)`, handling the reader cap (ruling B2). On `OverBudget`:
+/// at least one iterator is parked, or (`Manual`) sealed memtables are
+/// held; the oldest parked iterator is dropped (or, with none parked, the
+/// pending `Manual` work runs) and the call is retried. With nothing
+/// parked and nothing sealed, `OverBudget` fails the seed, as does any
+/// other error. `hits` counts the refusals.
+fn open_iter<'a>(
+    db: &'a Db,
+    io: IterOptions<'_>,
+    parked: &mut Vec<Parked<'a>>,
+    mode: Background,
+    hits: &mut u64,
+    ctx: &str,
+) -> DbIter<'a> {
+    loop {
+        match db.iter(io) {
+            Ok(it) => return it,
+            Err(Error::OverBudget(msg)) => {
+                *hits += 1;
+                let imms = db.shape().imms;
+                eprintln!(
+                    "{ctx}: OverBudget #{hits} with {} parked, {imms} sealed: {msg}",
+                    parked.len()
+                );
+                if !parked.is_empty() {
+                    // Pushed in creation order: index 0 is the oldest.
+                    drop(parked.remove(0));
+                } else if mode == Background::Manual && imms > 0 {
+                    drain(db, ctx);
+                    assert_eq!(
+                        db.shape().imms,
+                        0,
+                        "{ctx}: OverBudget: draining left sealed memtables"
+                    );
+                } else {
+                    panic!(
+                        "{ctx}: Db::iter: OverBudget with no iterator parked and no sealed                          memtable held ({mode:?}): {msg}"
+                    );
+                }
+            }
+            Err(e) => panic!("{ctx}: Db::iter: {e}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // One seed
 
 fn options(seed: u64, rng: &mut SimRng) -> (Options, Background, u64) {
@@ -267,6 +325,7 @@ fn run_seed(seed: u64) {
     let mut snaps: Vec<Snapshot> = Vec::new();
     let mut parked: Vec<Parked<'_>> = Vec::new();
     let mut opened = 0u64;
+    let mut over_budget = 0u64;
     let key = |rng: &mut SimRng| u[rng.below(u.len() as u64) as usize].clone();
     for op in 0..OPS {
         let ctx = format!("seed {seed} ({mode:?}, cache {cache}), op {op}");
@@ -375,9 +434,7 @@ fn run_seed(seed: u64) {
                 if let Some(h) = &hi {
                     io = io.upper_bound(h);
                 }
-                let it = db
-                    .iter(io)
-                    .unwrap_or_else(|e| panic!("{ctx}: Db::iter: {e}"));
+                let it = open_iter(&db, io, &mut parked, mode, &mut over_budget, &ctx);
                 let want = bounded(&vm, seq, lo.as_deref(), hi.as_deref());
                 opened += 1;
                 let mut p = Parked {
@@ -434,7 +491,17 @@ fn run_seed(seed: u64) {
                     }
                 }
             }
-            _ => scan_equals_iter(&db, &vm, &snaps, last, &u, &mut rng, &ctx),
+            _ => scan_equals_iter(
+                &db,
+                &vm,
+                &snaps,
+                &mut parked,
+                mode,
+                &mut over_budget,
+                &u,
+                &mut rng,
+                &ctx,
+            ),
         }
     }
     for mut p in parked.drain(..) {
@@ -442,7 +509,19 @@ fn run_seed(seed: u64) {
         assert_pairs(&got, &p.want, &format!("{}: final walk", p.name));
     }
     drop(snaps);
-    let got = walk(&db, IterOptions::default()).unwrap();
+    let ctx = format!("seed {seed} ({mode:?}, cache {cache}): final state");
+    let mut it = open_iter(
+        &db,
+        IterOptions::default(),
+        &mut parked,
+        mode,
+        &mut over_budget,
+        &ctx,
+    );
+    let got = walk_all(&mut it).unwrap_or_else(|e| panic!("{ctx}: walk: {e}"));
+    drop(it);
+    drop(parked);
+    eprintln!("seed {seed} ({mode:?}, cache {cache}): {over_budget} OverBudget events");
     assert_pairs(
         &got,
         &pairs(&vm.at(last)),
@@ -453,11 +532,14 @@ fn run_seed(seed: u64) {
 
 /// `Db::scan_at(snap, start, end, n)` equals the first `n` pairs of an
 /// iterator with `lower = start`, `upper = end` at the same snapshot.
-fn scan_equals_iter(
-    db: &Db,
+#[allow(clippy::too_many_arguments)]
+fn scan_equals_iter<'a>(
+    db: &'a Db,
     vm: &VModel,
     snaps: &[Snapshot],
-    last: Seq,
+    parked: &mut Vec<Parked<'a>>,
+    mode: Background,
+    hits: &mut u64,
     u: &[Vec<u8>],
     rng: &mut SimRng,
     ctx: &str,
@@ -492,9 +574,7 @@ fn scan_equals_iter(
     if let Some(e) = &end {
         io = io.upper_bound(e);
     }
-    let mut it = db
-        .iter(io)
-        .unwrap_or_else(|e| panic!("{ctx}: Db::iter: {e}"));
+    let mut it = open_iter(db, io, parked, mode, hits, &ctx);
     it.seek_to_first().unwrap();
     let mut got = Pairs::new();
     while it.valid() && got.len() < n {
@@ -507,7 +587,6 @@ fn scan_equals_iter(
         .take(n)
         .collect();
     assert_pairs(&scanned, &want, &format!("{ctx}: scan against the model"));
-    let _ = last;
 }
 
 // ---------------------------------------------------------------------------

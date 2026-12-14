@@ -334,9 +334,23 @@ pub fn deferred<'a>(
     m: &mut Model,
     ctx: &str,
 ) -> (Holder<'a>, Vec<u64>) {
+    let (holder, inputs, _) = deferred_at(db, fs, kind, m, ctx);
+    (holder, inputs)
+}
+
+/// [`deferred`], also returning the model as it stood when the holder was
+/// taken (after round 0, before round 1): what an iterator holder sees.
+pub fn deferred_at<'a>(
+    db: &'a Db,
+    fs: &dyn Fs,
+    kind: PinKind,
+    m: &mut Model,
+    ctx: &str,
+) -> (Holder<'a>, Vec<u64>, Model) {
     round(db, m, 0, ctx);
     let first = table_numbers(fs);
     assert_eq!(first.len(), 1, "{ctx}: fixture: one L0 table after round 0");
+    let at_hold = m.clone();
     let holder = hold(db, kind, ctx);
     round(db, m, 1, ctx);
     // The inputs: round 0's table and round 1's flush output, the lowest
@@ -352,7 +366,7 @@ pub fn deferred<'a>(
         wait_until(HANG, || l0(&db.shape()) == 0),
         "{ctx}: fixture: the compaction never installed its edit"
     );
-    (holder, inputs)
+    (holder, inputs, at_hold)
 }
 
 /// Asserts every table in `inputs` is still a file of the store.

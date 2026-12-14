@@ -182,12 +182,9 @@ pub fn purge_keeps_inputs_a_live_holder_pins(mode: Background, kind: PinKind) {
         let sim = SimFs::new();
         let db = open_on(Arc::new(sim.clone()), &pin_opts(mode), &ctx);
         let mut m = Model::new();
-        let (mut holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
-        let at_creation: Model = m
-            .iter()
-            .filter(|(_, v)| v.starts_with(b"r0-"))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        // The holder was taken right after round 0: it sees all of round
+        // 0's pairs, not just the ones round 1 left untouched.
+        let (mut holder, inputs, at_creation) = deferred_at(&db, &sim, kind, &mut m, &ctx);
         db.run_background_once()
             .unwrap_or_else(|e| panic!("{ctx}: a background step while held: {e}"));
         assert_on_disk(&sim, &inputs, &format!("{ctx}: after a step while held"));
