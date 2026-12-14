@@ -260,6 +260,9 @@ struct Shared {
     class: [Counters; 2],
     ungated: Counters,
     promotions: AtomicU64,
+    /// Foreground user ops finished since the controller last took them
+    /// ([`GatedFs::op_done`]; §15's climb signal), adaptive mode only.
+    ops_pending: AtomicU64,
     /// `P_c` and the live `g` (or the forced one), for lock-free reads.
     compaction_pages: AtomicU32,
     gap: AtomicU8,
@@ -486,6 +489,13 @@ impl Shared {
         if let Some(mut s) = sample.filter(|_| self.adaptive) {
             s.in_flight_done = in_flight(w).max(1);
             let rounds = inner.ctrl.rounds();
+            // The user ops finished since the last sample, before this
+            // read's completion (`Controller::on_op` follows the
+            // `on_complete` of an op's last read).
+            let ops = self.ops_pending.swap(0, Ordering::Relaxed);
+            if ops > 0 {
+                inner.ctrl.on_ops(IoClass::Foreground, ops);
+            }
             inner.ctrl.on_complete(&s);
             if inner.ctrl.rounds() != rounds {
                 self.publish(&inner);
@@ -580,6 +590,7 @@ impl GatedFs {
             class: [Counters::default(), Counters::default()],
             ungated: Counters::default(),
             promotions: AtomicU64::new(0),
+            ops_pending: AtomicU64::new(0),
             born_ns,
         };
         GatedFs {
@@ -604,6 +615,16 @@ impl GatedFs {
         s.bg = self.g.class[1].stats(field(w, 16), field(w, 48), span);
         s.ungated = self.g.ungated.stats(0, 0, 0);
         s
+    }
+
+    /// `n` user ops finished on this thread (§15: the `g` climb counts
+    /// foreground ops per clock ns). Counted only in adaptive mode and in
+    /// the foreground class; one relaxed add, taken by the controller at
+    /// the next read's completion.
+    pub fn op_done(&self, n: u64) {
+        if self.g.adaptive && current_class() == IoClass::Foreground {
+            self.g.ops_pending.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     /// The last 64 rounds, oldest first.

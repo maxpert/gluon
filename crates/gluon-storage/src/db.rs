@@ -3734,19 +3734,24 @@ impl Db {
 
     /// The newest visible value of `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match &self.core.entry {
+        let r = match &self.core.entry {
             None => {
                 let (sv, seq) = self.pin();
                 get_one(&sv, seq, key, None, self.core.cache.as_deref()).map(|(v, _)| v)
             }
             Some(ec) => self.core.get_cached(ec, key),
-        }
+        };
+        // Slice 046 §15: one user op for the `g` climb.
+        self.core.gate.op_done(1);
+        r
     }
 
     /// [`Db::get`] for every key, as one batch.
     pub fn multi_get(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         let (sv, seq) = self.pin();
-        lookup(&sv, seq, keys, self.core.cache.as_deref())
+        let r = lookup(&sv, seq, keys, self.core.cache.as_deref());
+        self.core.gate.op_done(keys.len() as u64);
+        r
     }
 
     /// A snapshot at the current visible seq.
@@ -3794,6 +3799,9 @@ impl Db {
     // Slice 025: with the entry cache on, an entry usable at the snapshot's
     // seq serves it (design 04 §4.3); a snapshot read never fills (§4.5).
     pub fn get_at(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        // Slice 046 §15: one user op (counted as it starts; it has several
+        // returns).
+        self.core.gate.op_done(1);
         let pages = self.core.cache.as_deref();
         let Some(ec) = &self.core.entry else {
             let sv = self.pin().0;
@@ -3824,7 +3832,9 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let (sv, seq) = self.pin();
-        scan_sv(&sv, seq, self.core.cache.as_deref(), start, end, limit)
+        let r = scan_sv(&sv, seq, self.core.cache.as_deref(), start, end, limit);
+        self.core.gate.op_done(1);
+        r
     }
 
     /// [`Db::scan`] at `snap`.
@@ -3836,7 +3846,9 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let sv = self.pin().0;
-        scan_sv(&sv, snap.seq, self.core.cache.as_deref(), start, end, limit)
+        let r = scan_sv(&sv, snap.seq, self.core.cache.as_deref(), start, end, limit);
+        self.core.gate.op_done(1);
+        r
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.

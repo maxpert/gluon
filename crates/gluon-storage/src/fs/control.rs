@@ -19,6 +19,17 @@
 //!   at 1.25 × `T`; ProbeMin one round at a foreground limit of 1 when
 //!   `lmin[0]` is 64 rounds old.
 //! - **Background cap `B`:** AIMD on the foreground latency ratio.
+//! - **Reader gap `g` (§15):** the fit's `floor(a / b)` sets the held `g`
+//!   only in the first 8 Steady rounds. After that a measured hill climb
+//!   moves it: in each cycle of 8 Steady rounds, slot 2 runs at `g/2`, slot
+//!   4 is the cycle's `g` round and slot 6 runs at `max(1, 2g)` (clamped to
+//!   63), each measuring foreground user ops ([`Controller::on_op`]) per
+//!   clock ns; after slot 6 the held `g` moves to the best probe if it beats
+//!   the `g` round by 2%, never on a cycle with a round of no ops. Slots 0
+//!   and 1 are ProbeBW's round and the one after it, so a probe never runs
+//!   at ProbeBW's raised `T`; ProbeMin rounds are not Steady and do not
+//!   advance the cycle. [`Controller::gap`] is the `g` in force, a probe's
+//!   included; [`IoStats::gap`] is the held `g`.
 //!
 //! Decisions the spec left open are noted where they are made: the
 //! no-reference fallback of `B` (1), `ceil`/`floor` ignoring float noise
@@ -265,6 +276,27 @@ const PC_MIN: u32 = 16;
 const PC_MAX: u32 = 64;
 /// The largest reader gap (`pipeline::point::MAX_READ_GAP_PAGES`).
 const GAP_MAX: u8 = 63;
+/// §15: the model sets the held `g` only in the first 8 Steady rounds.
+const MODEL_ROUNDS: u64 = 8;
+/// §15: the climb moves only on a win of at least 2%.
+const CLIMB_MARGIN: f64 = 1.02;
+/// The slots of the climb's 8-round cycle (Steady rounds): `g/2`, the
+/// cycle's `g` round, then `2g`. Slot 0 is ProbeBW's round and slot 1 the
+/// one after it, so a probe never shares a round with ProbeBW's raised `T`.
+const SLOT_LO: u64 = 2;
+const SLOT_REF: u64 = 4;
+const SLOT_HI: u64 = 6;
+
+/// The climb's probes around `g`: `g/2` rounded down, `g`, and
+/// `max(1, 2g)` clamped to 63 (§15 rulings).
+fn probe_set(g: u8) -> [u8; 3] {
+    [
+        g / 2,
+        g,
+        (u16::from(g) * 2).clamp(1, u16::from(GAP_MAX)) as u8,
+    ]
+}
+
 /// Slack below an integer that `ceil` and `floor` ignore, so that a value
 /// a float sum leaves at `8.000000001` or `3.9999999` counts as its integer.
 const EPS: f64 = 1e-6;
@@ -435,6 +467,9 @@ struct RoundAcc {
     /// The round's last hand-offs, ns, and how many it had.
     handoff: [u32; HANDOFF_SAMPLES],
     handoff_n: u32,
+    /// Foreground user ops finished ([`Controller::on_op`]), for the `g`
+    /// climb (§15).
+    ops: u64,
 }
 
 /// A ring of one value per round over the last [`WINDOW`] rounds; a slot
@@ -519,7 +554,13 @@ pub struct Controller {
     fit_a: f64,
     fit_b: f64,
     fitted: bool,
+    /// The held `g`: the model's in the first [`MODEL_ROUNDS`] Steady
+    /// rounds, then the climb's (§15).
     gap: u8,
+    /// The climb's probe in force this round (`g/2` or `2g`), if any.
+    probe: Option<u8>,
+    /// This cycle's foreground ops per clock ns at `g/2`, `g` and `2g`.
+    climb: [Option<f64>; 3],
     /// The last fit's proposal: +1 up, -1 down, 0 none.
     gap_vote: i8,
     gap_changes: u64,
@@ -568,6 +609,8 @@ impl Controller {
             fit_b: 0.0,
             fitted: false,
             gap: cfg.gap_prior.min(GAP_MAX),
+            probe: None,
+            climb: [None; 3],
             gap_vote: 0,
             gap_changes: 0,
             compaction_pages: PC_MAX,
@@ -724,6 +767,8 @@ impl Controller {
 
     fn end_round(&mut self, now: u64) {
         let ran = self.mode;
+        // The `g` in force during the round that ran (a probe's included).
+        let ran_gap = self.gap();
         self.rounds += 1;
         let span = now.saturating_sub(self.round_start_ns).max(1);
         self.round_start_ns = now;
@@ -821,13 +866,20 @@ impl Controller {
                 self.target = p.clamp(base + 1, T_MAX.max(base));
             }
         }
+        // The `g` climb (§15): a Steady round past the model's measures its
+        // slot of the cycle; then the next round's probe.
+        if ran == IoMode::Steady && self.steady_rounds > MODEL_ROUNDS {
+            let rate = (acc.ops > 0).then(|| acc.ops as f64 / span as f64);
+            self.climb_round(rate);
+        }
+        self.probe = self.next_probe();
         let i = ((self.rounds - 1) % CONTROL_TRACE_ROUNDS as u64) as usize;
         self.trace[i] = IoRound {
             round: self.rounds,
             clock_ns: now,
             target: self.target,
             bg_cap: self.bg_cap,
-            gap: self.gap,
+            gap: ran_gap,
             work_rate: w,
             r_fg,
             mode: ran,
@@ -908,6 +960,10 @@ impl Controller {
             p *= 2;
         }
         self.compaction_pages = p;
+        // §15: the model gives only the starting `g`.
+        if self.steady_rounds > MODEL_ROUNDS {
+            return;
+        }
         let want = (g_raw + EPS).floor().min(f64::from(GAP_MAX)) as u8;
         let vote: i8 = match want.cmp(&self.gap) {
             std::cmp::Ordering::Greater => 1,
@@ -933,8 +989,72 @@ impl Controller {
     /// after the [`Controller::on_complete`] of the op's last I/O; the
     /// round's clock span comes from the samples' `done_ns`.
     pub fn on_op(&mut self, class: IoClass) {
-        let _ = class;
-        todo!("slice 046 §15: Controller::on_op")
+        self.on_ops(class, 1);
+    }
+
+    /// [`Controller::on_op`] for `n` ops at once (the gate drains its
+    /// count under its mutex).
+    pub(crate) fn on_ops(&mut self, class: IoClass, n: u64) {
+        if self.mode != IoMode::Static && class == IoClass::Foreground {
+            self.acc.ops = self.acc.ops.saturating_add(n);
+        }
+    }
+
+    /// The climb's probe for the next round: `g/2` in slot
+    /// [`SLOT_LO`] of the 8-round cycle and `2g` in [`SLOT_HI`], once
+    /// the model's rounds are over and only in Steady.
+    fn next_probe(&self) -> Option<u8> {
+        if self.mode != IoMode::Steady {
+            return None;
+        }
+        let s = self.steady_rounds + 1;
+        if s <= MODEL_ROUNDS {
+            return None;
+        }
+        let [lo, _, hi] = probe_set(self.gap);
+        match (s - 1) % PROBE_EVERY {
+            SLOT_LO => Some(lo),
+            SLOT_HI => Some(hi),
+            _ => None,
+        }
+    }
+
+    /// Records a climbing Steady round's rate in its slot; after the last
+    /// slot, moves the held `g` to the best of `g/2`, `g` and `2g` if it
+    /// beats the cycle's `g` round by [`CLIMB_MARGIN`], and only when all
+    /// three rounds measured ops.
+    fn climb_round(&mut self, rate: Option<f64>) {
+        match (self.steady_rounds - 1) % PROBE_EVERY {
+            SLOT_LO => self.climb[0] = rate,
+            SLOT_REF => self.climb[1] = rate,
+            SLOT_HI => {
+                self.climb[2] = rate;
+                let cycle = std::mem::take(&mut self.climb);
+                let [Some(r_lo), Some(r_g), Some(r_hi)] = cycle else {
+                    return;
+                };
+                let [lo, g, hi] = probe_set(self.gap);
+                let mut best = (g, r_g);
+                for (p, r) in [(lo, r_lo), (hi, r_hi)] {
+                    if p != g && r > best.1 {
+                        best = (p, r);
+                    }
+                }
+                #[cfg(gluon_canary)]
+                let margin = if canary_is(canary::Canary::GNoMargin) {
+                    1.0
+                } else {
+                    CLIMB_MARGIN
+                };
+                #[cfg(not(gluon_canary))]
+                let margin = CLIMB_MARGIN;
+                if best.0 != g && best.1 >= r_g * margin {
+                    self.gap = best.0;
+                    self.gap_changes += 1;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Overrides `T` and `B` (`Some((t, b))`) until cleared (`None`); the
@@ -963,9 +1083,13 @@ impl Controller {
         self.forced.map_or(self.bg_cap, |(_, b)| b.max(1))
     }
 
-    /// The live `g`.
+    /// The `g` in force: the held `g`, or the climb's probe during a
+    /// probe round (§15). [`IoStats::gap`] is the held `g`.
     pub fn gap(&self) -> u8 {
-        self.gap
+        if self.mode == IoMode::Static {
+            return self.gap;
+        }
+        self.probe.unwrap_or(self.gap)
     }
 
     /// `P_c`, in pages: within [16, 64].
