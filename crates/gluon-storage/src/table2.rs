@@ -2209,9 +2209,15 @@ impl Table2 {
         let slot = self.level0.verified.get(g.ordinal as usize);
         let recorded = slot.map_or(0, |s| s.load(AtomicOrdering::Relaxed));
         let trailer = page.last_chunk::<8>().map_or(0, |t| u64::from_le_bytes(*t));
-        let sum = page
-            .first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
-            .map(|b| self.kernels.xxh3_4088(b, self.footer_seed()));
+        let sum = if planted(Canary::KeyPageK1Zero) {
+            // Review 1 (R4)'s test hook: the computed K1 stands as 0.
+            Some(0)
+        } else {
+            page.first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
+                .map(|b| self.kernels.xxh3_4088(b, self.footer_seed()))
+        };
+        // `recorded != 0`: 0 is "not recorded", so a page whose K1 is 0 is
+        // never trusted on a fresh table.
         let identity = if planted(Canary::VerifiedTrustsTrailer) {
             recorded != 0 && trailer == recorded
         } else {

@@ -25,9 +25,13 @@
 //!   records its latency and feeds the controller. An op is sampled when
 //!   it is a background op, waited for its permit, acquired a word that
 //!   shows a background op in flight, runs while the mode is not Steady,
-//!   or is the thread's [`FG_SAMPLE`]-th foreground read since its last
-//!   foreground sample (a thread-local countdown). The countdown's samples
-//!   weigh `FG_SAMPLE` in the controller, every other sample 1. `ops` and
+//!   or is the [`FG_SAMPLE`]-th foreground read its countdown counted
+//!   since its last sample. The countdown is the gate's, one per stripe
+//!   (an atomic count, swapped to 0 at each foreground sample; review 1,
+//!   R1 and R2): a foreground sample weighs the reads that swap takes,
+//!   itself and those counted before it, so over any run the foreground
+//!   sample weights sum to the foreground reads (a read a concurrent
+//!   sample carried is not sampled again). Background samples weigh 1. `ops` and
 //!   `bytes` count every op, exactly, in cache-line-padded stripes (one per
 //!   thread slot) summed by [`GatedFs::stats`]; the latency mean and p99
 //!   are over the samples, and the time-averaged occupancy over the
@@ -128,6 +132,9 @@ const STRIPES: usize = 16;
 struct Stripe {
     ops: [AtomicU64; 2],
     bytes: [AtomicU64; 2],
+    /// Foreground reads of this stripe not yet carried by a sample (the
+    /// gate's sampling countdown, review 1 R1/R2).
+    since: AtomicU32,
 }
 
 /// The next thread slot to hand out.
@@ -162,8 +169,6 @@ impl Drop for OpBatch {
 thread_local! {
     /// This thread's stripe slot (`u32::MAX`: none yet).
     static SLOT: Cell<u32> = const { Cell::new(u32::MAX) };
-    /// Foreground reads since this thread's last foreground sample.
-    static SINCE: Cell<u32> = const { Cell::new(0) };
     static OPS: RefCell<OpBatch> = const {
         RefCell::new(OpBatch {
             gate: Weak::new(),
@@ -261,6 +266,8 @@ struct Counters {
     /// Σ latency × weight of the samples, ns: with the clock's span the
     /// time-averaged ops in flight (Little's law), in true units.
     latency_w_ns: AtomicU64,
+    /// Σ weight of the samples: the ops they stand for.
+    weight: AtomicU64,
     peak: AtomicU64,
     /// Latencies by `64 - leading_zeros(ns)`: bucket `k` holds
     /// `[2^(k-1), 2^k)`.
@@ -276,6 +283,7 @@ impl Default for Counters {
             wait_ns: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             latency_w_ns: AtomicU64::new(0),
+            weight: AtomicU64::new(0),
             peak: AtomicU64::new(0),
             hist: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -293,6 +301,7 @@ impl Counters {
         self.latency_ns.fetch_add(ns, Ordering::Relaxed);
         self.latency_w_ns
             .fetch_add(ns.saturating_mul(u64::from(weight)), Ordering::Relaxed);
+        self.weight.fetch_add(u64::from(weight), Ordering::Relaxed);
         let k = (u64::BITS - ns.leading_zeros()) as usize;
         self.hist[k].fetch_add(1, Ordering::Relaxed);
     }
@@ -336,8 +345,7 @@ impl Counters {
             waiting: u64::from(waiting),
             // Every op with a latency recorded was sampled.
             samples: total,
-            // Every sample weighs 1 here.
-            weight: total,
+            weight: self.weight.load(Ordering::Relaxed),
         }
     }
 }
@@ -698,7 +706,10 @@ impl Shared {
     }
 
     /// Whether this op is sampled (module docs, "Sampling"), and the weight
-    /// its sample carries. Moves this thread's countdown.
+    /// its sample carries: 1 for a background op; for a foreground read,
+    /// the reads its stripe's countdown held when the sample swapped it to
+    /// 0 (this read included). A read whose count a concurrent sample took
+    /// first is carried by that sample, and is not sampled.
     #[inline]
     fn sampling(&self, class: IoClass, adm: &Admission) -> (bool, u32) {
         #[cfg(gluon_canary)]
@@ -710,20 +721,15 @@ impl Shared {
         }
         let always =
             adm.waited || field(adm.word, 16) > 0 || self.mode.load(Ordering::Relaxed) != STEADY;
-        SINCE.with(|c| {
-            if always {
-                c.set(0);
-                return (true, 1);
-            }
-            let n = c.get() + 1;
-            if n >= FG_SAMPLE {
-                c.set(0);
-                (true, FG_SAMPLE)
-            } else {
-                c.set(n);
-                (false, 1)
-            }
-        })
+        let since = &self.stripes[stripe_index()].since;
+        let n = since.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if !always && n < FG_SAMPLE {
+            return (false, 1);
+        }
+        match since.swap(0, Ordering::Relaxed) {
+            0 => (false, 1),
+            w => (true, w),
+        }
     }
 
     /// Runs one gated op of `kind` moving `bytes` bytes.
