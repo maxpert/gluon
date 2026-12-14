@@ -2343,6 +2343,25 @@ impl Table2 {
         self.point(key, snapshot, cache, Some(out), Some(gap))
     }
 
+    /// [`Table2::get_value_gap`] with `hash`, the caller's `key_hash(key)`
+    /// (slice 045, item 4: the filter's hash, reused so the page search
+    /// does not hash the key again). Same result, reads and admissions as
+    /// `get_value_gap(key, snapshot, cache, out, g)` when `hash` is
+    /// `key_hash(key)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_value_hashed<C: Table2Cache + ?Sized>(
+        &self,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+        cache: &mut C,
+        out: &mut Vec<u8>,
+        g: u8,
+    ) -> Result<Option<Found>> {
+        let _ = (key, hash, snapshot, cache, out, g);
+        todo!("slice 045: get_value_hashed")
+    }
+
     /// The bytes of `found`'s value into `out` (cleared first): inline from
     /// the cached key page, a run range from the group's run pages (read and
     /// checked against `rhash` on a miss, then cached), a large extent read

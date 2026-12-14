@@ -10,6 +10,8 @@
 
 pub(crate) mod point;
 
+pub use point::SPARE_PAGES;
+
 /// Test hooks (hidden): not an API.
 #[doc(hidden)]
 pub mod testing {
@@ -29,6 +31,15 @@ pub mod testing {
     /// 2,048.
     pub fn burst_cap() -> usize {
         super::point::burst_cap()
+    }
+
+    /// Pages copied into cache frames on this thread so far, in debug
+    /// builds; `None` in release builds (slice 045, acceptance 1). A
+    /// single-page read admits the frame it read into (no copy); a
+    /// multi-page read copies each page it admits once, and its
+    /// read-through pages never.
+    pub fn page_copies() -> Option<u64> {
+        super::point::page_copies()
     }
 
     /// Whether the read path prefetches in this process (`GLUON_PREFETCH`).

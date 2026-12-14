@@ -90,6 +90,18 @@ pub(crate) const MAX_VALUE_PAGES: usize = 17;
 /// whole group at a gap of up to 15.
 pub(crate) const SCRATCH_MIN_PAGES: usize = MAX_VALUE_PAGES;
 
+/// The most spare cache frames a thread keeps between point reads (slice
+/// 045, ruling 1): uncharged, never a frame any reader still holds.
+pub const SPARE_PAGES: usize = 4;
+
+/// Pages copied into cache frames on this thread so far (slice 045,
+/// acceptance 1: a single-page read is admitted as read, with no copy; a
+/// multi-page read copies each admitted page once), in debug builds;
+/// `None` in release builds.
+pub(crate) fn page_copies() -> Option<u64> {
+    todo!("slice 045: the debug page-copy counter")
+}
+
 /// The writer's run cap `R` at reader gap `g`: `min(g + 1, 64)`.
 #[inline]
 pub(crate) fn run_cap_pages(gap: u8) -> usize {
