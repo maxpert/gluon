@@ -136,6 +136,18 @@ pub use crate::page::{
     ValueKind, ValueLoc,
 };
 
+use crate::page::testing::FusedAnswer;
+
+/// Slice 047 (F): a point read's key, its tag when the caller has its hash,
+/// and its snapshot, handed to the verifier of a freshly read key page so
+/// the verification pass answers the read.
+#[derive(Debug, Clone, Copy)]
+struct Needle<'k> {
+    key: &'k [u8],
+    tag: Option<u8>,
+    snapshot: Seq,
+}
+
 /// `page_type` of a `GF2` filter page (design 03 §1.2).
 pub const PAGE_TYPE_FILTER: u8 = 3;
 /// `page_type` of a `GW1` window page: reserved, never written.
@@ -2075,6 +2087,18 @@ impl Table2 {
     /// and `CONT_PREV` clear on the first key page, `CONT_NEXT` on the last
     /// (design 04 §1.8 "Group position").
     fn check_against_level0(&self, v: &KeyPageView<'_>, g: &GroupLoc) -> Result<()> {
+        self.check_level0_with(v, g, None)
+    }
+
+    /// [`Table2::check_against_level0`]; with `last_is_separator`, the
+    /// separator rule is that answer of the fused pass (slice 047, F)
+    /// rather than a compare of the last entry here.
+    fn check_level0_with(
+        &self,
+        v: &KeyPageView<'_>,
+        g: &GroupLoc,
+        last_is_separator: Option<bool>,
+    ) -> Result<()> {
         let p = g.page;
         if v.run_pages() != u32::from(g.run) && !planted(Canary::RunFromIndex) {
             return Err(corrupt(format!(
@@ -2090,9 +2114,12 @@ impl Table2 {
                 g.front
             )));
         }
-        let ok = match (self.group_last(g.ordinal), v.len().checked_sub(1)) {
-            (Some((key, seq)), Some(last)) => v.entry_is(last, key, seq),
-            _ => false,
+        let ok = match last_is_separator {
+            Some(ok) => ok,
+            None => match (self.group_last(g.ordinal), v.len().checked_sub(1)) {
+                (Some((key, seq)), Some(last)) => v.entry_is(last, key, seq),
+                _ => false,
+            },
         };
         if !ok {
             return Err(corrupt(format!(
@@ -2119,8 +2146,9 @@ impl Table2 {
         g: &GroupLoc,
         cache: &mut C,
         sc: &mut ReadScratch,
-    ) -> Result<Arc<CachedPage>> {
-        let f = self.read_key_frame(g, cache, sc)?;
+        needle: Option<&Needle<'_>>,
+    ) -> Result<(Arc<CachedPage>, Option<FusedAnswer>)> {
+        let (f, ans) = self.read_key_frame(g, cache, sc, needle)?;
         admit(
             cache,
             self.footer.object_id,
@@ -2129,7 +2157,7 @@ impl Table2 {
             Arc::clone(&f),
             key_priority(g),
         );
-        Ok(f)
+        Ok((f, ans))
     }
 
     /// Reads key page `g` alone straight into a cache frame and verifies it
@@ -2140,13 +2168,14 @@ impl Table2 {
         g: &GroupLoc,
         cache: &mut C,
         sc: &mut ReadScratch,
-    ) -> Result<Arc<CachedPage>> {
+        needle: Option<&Needle<'_>>,
+    ) -> Result<(Arc<CachedPage>, Option<FusedAnswer>)> {
         let mut f = sc.read_frame(&*self.file, g.page)?;
         if planted(Canary::AdmitBeforeVerify) {
             let id = self.footer.object_id;
             cache.insert_with(id, g.page, PageClass::Key, Arc::clone(&f), key_priority(g));
         }
-        let meta = match self.verify_key_frame(&f, g) {
+        let (meta, ans) = match self.verify_key_frame(&f, g, needle) {
             Ok(m) => m,
             Err(e) => {
                 recycle(f);
@@ -2155,16 +2184,54 @@ impl Table2 {
         };
         sc.before_admit(&mut f);
         Arc::make_mut(&mut f).meta = Some(meta);
-        Ok(f)
+        Ok((f, ans))
     }
 
     /// Key page `g` in frame `f`, verified (K1, K4, its level 0 entry):
-    /// its layout.
+    /// its layout, and with `needle` what the fused pass found.
     #[inline]
-    fn verify_key_frame(&self, f: &CachedPage, g: &GroupLoc) -> Result<ViewMeta> {
-        let v = KeyPageView::parse_with_kernels(f.bytes(), g.page, &self.context(), self.kernels)?;
+    fn verify_key_frame(
+        &self,
+        f: &CachedPage,
+        g: &GroupLoc,
+        needle: Option<&Needle<'_>>,
+    ) -> Result<(ViewMeta, Option<FusedAnswer>)> {
+        let (v, ans) = self.verify_key_page(f.bytes(), g, needle)?;
+        Ok((v.detach(), ans))
+    }
+
+    /// Key page `g`, freshly read as `page`, verified: every page rule and
+    /// its level 0 entry. With `needle` (slice 047, F), the verification
+    /// pass also answers the point read, and the separator rule takes the
+    /// pass's answer.
+    #[inline]
+    fn verify_key_page<'p>(
+        &self,
+        page: &'p PageBuf,
+        g: &GroupLoc,
+        needle: Option<&Needle<'_>>,
+    ) -> Result<(KeyPageView<'p>, Option<FusedAnswer>)> {
+        if let Some(nd) = needle
+            && let Some(sep) = self.group_last(g.ordinal)
+        {
+            let t = nd.tag.unwrap_or_else(|| tag(key_hash(nd.key)));
+            let (v, ans) = KeyPageView::parse_probed(
+                page,
+                g.page,
+                &self.context(),
+                self.kernels,
+                nd.key,
+                t,
+                nd.snapshot,
+                sep,
+                None,
+            )?;
+            self.check_level0_with(&v, g, Some(ans.last_is_separator))?;
+            return Ok((v, Some(ans)));
+        }
+        let v = KeyPageView::parse_with_kernels(page, g.page, &self.context(), self.kernels)?;
         self.check_against_level0(&v, g)?;
-        Ok(v.detach())
+        Ok((v, None))
     }
 
     /// The level 0 entry of `ordinal`, or `Corruption`.
@@ -2216,6 +2283,34 @@ impl Table2 {
         }
     }
 
+    /// [`Table2::step_for`] from the fused pass's answer `ans` for the
+    /// read's key and snapshot on key page `g`, viewed as `v` (slice 047,
+    /// F): no K2/K3 search.
+    #[inline]
+    fn step_fused(&self, v: &KeyPageView<'_>, g: &GroupLoc, ans: &FusedAnswer) -> Step {
+        match ans.found {
+            Some(i) if i < v.len() => Step::Found(Found {
+                group: *g,
+                // At most 255.
+                index: i as u16,
+                seq: v.seq_at(i),
+                kind: v.kind_at(i),
+                value: v.value(i),
+            }),
+            _ => {
+                if v.is_empty() || !v.cont_next() || !ans.last_is_needle {
+                    return Step::Absent;
+                }
+                let run = if planted(Canary::RunFromIndex) {
+                    u64::from(g.run)
+                } else {
+                    u64::from(v.run_pages())
+                };
+                Step::Next(u64::from(g.page) + 1 + run)
+            }
+        }
+    }
+
     /// The point walk (design 04 §3.2 steps 6 to 9 and "Cold path"): the
     /// fence's key page, then each `CONT_NEXT` successor, through
     /// [`Table2::visit`]. With `out`, the found version's value goes there
@@ -2232,6 +2327,11 @@ impl Table2 {
         hash: Option<u64>,
     ) -> Result<Option<Found>> {
         let t = hash.map(tag);
+        let needle = Needle {
+            key,
+            tag: t,
+            snapshot,
+        };
         let n = self.footer.key_pages;
         let mut ord = self
             .fence
@@ -2246,9 +2346,21 @@ impl Table2 {
                     g.page
                 )));
             }
-            let step = self.visit(&g, cache, out.as_deref_mut(), gap, &mut sc, |v| {
-                Ok(self.step_for(v, &g, key, t, snapshot))
-            })?;
+            let resolve = |v: &KeyPageView<'_>, ans: Option<&FusedAnswer>| {
+                Ok(match ans {
+                    Some(a) => self.step_fused(v, &g, a),
+                    None => self.step_for(v, &g, key, t, snapshot),
+                })
+            };
+            let step = self.visit(
+                &g,
+                cache,
+                out.as_deref_mut(),
+                gap,
+                &mut sc,
+                Some(&needle),
+                resolve,
+            )?;
             match step {
                 Step::Found(f) => return Ok(Some(f)),
                 Step::Absent => return Ok(None),
@@ -2268,6 +2380,7 @@ impl Table2 {
     ///   pages:** [`Table2::visit_group`], one read of the group.
     /// - **Any other miss:** the key page alone, verified and admitted,
     ///   then `resolve` and the value as on a hit.
+    #[allow(clippy::too_many_arguments)]
     fn visit<C, R>(
         &self,
         g: &GroupLoc,
@@ -2275,22 +2388,23 @@ impl Table2 {
         out: Option<&mut Vec<u8>>,
         gap: Option<u8>,
         sc: &mut ReadScratch,
+        needle: Option<&Needle<'_>>,
         resolve: R,
     ) -> Result<Step>
     where
         C: Table2Cache + ?Sized,
-        R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
+        R: FnOnce(&KeyPageView<'_>, Option<&FusedAnswer>) -> Result<Step>,
     {
         let id = self.footer.object_id;
         let burst = (64 * usize::from(g.front)).min(burst_cap());
         // The front burst is hinted from the cache entry as the page is
         // found, then again (P2) from the handle (slice 045).
-        let (page, read) = match cache.get_at(id, g.page, PageClass::Key, 0, burst) {
+        let (page, read, ans) = match cache.get_at(id, g.page, PageClass::Key, 0, burst) {
             Some(p) => {
                 if prefetch_on() {
                     prefetch_lines(Point::P2, p.bytes(), 0, burst);
                 }
-                (p, false)
+                (p, false, None)
             }
             None => {
                 if let Some(gap) = gap
@@ -2299,19 +2413,22 @@ impl Table2 {
                 {
                     // Runs of up to 4 pages (the default gap's 2) hold 4.
                     return if g.run <= 4 {
-                        self.visit_group::<C, R, 4>(g, cache, out, gap, sc, resolve)
+                        self.visit_group::<C, R, 4>(g, cache, out, gap, sc, needle, resolve)
                     } else {
-                        self.visit_group::<C, R, MAX_RUN_PAGES>(g, cache, out, gap, sc, resolve)
+                        self.visit_group::<C, R, MAX_RUN_PAGES>(
+                            g, cache, out, gap, sc, needle, resolve,
+                        )
                     };
                 }
-                (self.load_key_page(g, cache, sc)?, true)
+                let (p, ans) = self.load_key_page(g, cache, sc, needle)?;
+                (p, true, ans)
             }
         };
         let step = {
             let v = page
                 .view(self.kernels)
                 .ok_or_else(|| corrupt("a run page cached as a key page"))?;
-            let step = resolve(&v)?;
+            let step = resolve(&v, ans.as_ref())?;
             if let (Step::Found(f), Some(out)) = (&step, out) {
                 let gap = gap.unwrap_or(DEFAULT_READ_GAP_PAGES);
                 self.value_into(f, &v, cache, out, gap, sc)?;
@@ -2347,6 +2464,7 @@ impl Table2 {
     ///
     /// Every other page of the read is read-through: not verified, not
     /// admitted, not copied out of the read buffer (design 04 §2.4).
+    #[allow(clippy::too_many_arguments)]
     fn visit_group<C, R, const N: usize>(
         &self,
         g: &GroupLoc,
@@ -2354,11 +2472,12 @@ impl Table2 {
         out: Option<&mut Vec<u8>>,
         gap: u8,
         sc: &mut ReadScratch,
+        needle: Option<&Needle<'_>>,
         resolve: R,
     ) -> Result<Step>
     where
         C: Table2Cache + ?Sized,
-        R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
+        R: FnOnce(&KeyPageView<'_>, Option<&FusedAnswer>) -> Result<Step>,
     {
         let id = self.footer.object_id;
         let p = g.page;
@@ -2385,14 +2504,13 @@ impl Table2 {
         }
         if last == 0 {
             // Every run page cached: the read is the key page alone.
-            return self.visit_key_alone(g, cache, out, gap, sc, resolve, &held);
+            return self.visit_key_alone(g, cache, out, gap, sc, needle, resolve, &held);
         }
         let looked_up = last.saturating_sub(1);
         let pages = sc.read(&*self.file, p, 1 + last as usize)?;
         let kp = pages.first().ok_or_else(|| corrupt("a short group read"))?;
-        let v = KeyPageView::parse_with_kernels(kp, p, &self.context(), self.kernels)?;
-        self.check_against_level0(&v, g)?;
-        let step = resolve(&v)?;
+        let (v, ans) = self.verify_key_page(kp, g, needle)?;
+        let step = resolve(&v, ans.as_ref())?;
         // The value's run pages, and those of them the read moved and the
         // cache did not hold (bit j: run page j).
         let mut value: Option<RunSpan> = None;
@@ -2503,19 +2621,20 @@ impl Table2 {
         out: Option<&mut Vec<u8>>,
         gap: u8,
         sc: &mut ReadScratch,
+        needle: Option<&Needle<'_>>,
         resolve: R,
         held: &[Option<Arc<CachedPage>>],
     ) -> Result<Step>
     where
         C: Table2Cache + ?Sized,
-        R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
+        R: FnOnce(&KeyPageView<'_>, Option<&FusedAnswer>) -> Result<Step>,
     {
-        let key = self.read_key_frame(g, cache, sc)?;
+        let (key, ans) = self.read_key_frame(g, cache, sc, needle)?;
         let step = {
             let v = key
                 .view(self.kernels)
                 .ok_or_else(|| corrupt("a run page cached as a key page"))?;
-            let step = resolve(&v)?;
+            let step = resolve(&v, ans.as_ref())?;
             admit(
                 cache,
                 self.footer.object_id,
@@ -2633,7 +2752,7 @@ impl Table2 {
             return Err(corrupt("read_value: a group this table does not have"));
         }
         let mut sc = ReadScratch::new();
-        let check = |v: &KeyPageView<'_>| {
+        let check = |v: &KeyPageView<'_>, _: Option<&FusedAnswer>| {
             let i = usize::from(found.index);
             if i >= v.len()
                 || v.value(i) != found.value
@@ -2650,6 +2769,7 @@ impl Table2 {
             Some(out),
             Some(DEFAULT_READ_GAP_PAGES),
             &mut sc,
+            None,
             check,
         )?;
         Ok(())
