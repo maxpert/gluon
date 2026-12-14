@@ -1637,42 +1637,6 @@ pub mod testing {
         }
     }
 
-    /// Slice 047 (F): what the fused probe of the per-key pass found on a
-    /// key page (the needle, its tag, the snapshot and level 0's separator
-    /// handed to the verifier).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct FusedAnswer {
-        /// The first entry whose key equals the needle and whose seq is at
-        /// most the snapshot: `KeyPageView::get(needle, snapshot)`.
-        pub found: Option<usize>,
-        /// The last entry's key equals the needle (`step_for`'s test for
-        /// `CONT_NEXT`: the key's versions may go on past the page).
-        pub last_is_needle: bool,
-        /// The last entry's key and seq equal the separator's.
-        pub last_is_separator: bool,
-    }
-
-    /// Slice 047 (F): the full verifier on `page` (a key page of `ctx` at
-    /// `page_no`) with the fused probe: `needle`, its tag `t` (=
-    /// `tag(key_hash(needle))`), `snapshot` and the separator `(sep_key,
-    /// sep_seq)`. Every rule still runs: the page's verdict and layout are
-    /// [`test_check`]'s; on `Ok`, what the probe found, computed in the
-    /// same pass over the keys.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fused_check(
-        page: &PageBuf,
-        page_no: u32,
-        ctx: &TableContext,
-        kernels: &'static Kernels,
-        needle: &[u8],
-        t: u8,
-        snapshot: Seq,
-        separator: (&[u8], Seq),
-    ) -> Result<(TestLayout, FusedAnswer)> {
-        let _ = (page, page_no, ctx, kernels, needle, t, snapshot, separator);
-        todo!("slice 047 (F): the fused find and separator check")
-    }
-
     /// The verifier stopped after `step` (the step benchmark): `Ok` when
     /// every rule up to there holds. With `collect`, keys are collected
     /// into its buffers (cleared first).

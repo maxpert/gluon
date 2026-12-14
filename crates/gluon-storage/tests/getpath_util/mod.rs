@@ -13,13 +13,10 @@
 //! ClassStats::samples                               G: the ops sampled (clock read, latency
 //!                                                   counted, controller fed)
 //! Controller::on_complete_weighted(&Sample, w)      G: a sample standing for `w` ops
-//! gluon_storage::page::testing::{fused_check, FusedAnswer}
-//!                                                   F: the verifier with the fused probe
 //! gluon_storage::table2::{key_page_checks, KeyPageChecks}
 //!                                                   V: full and identity key-page checks
-//! page::canary::Canary::{FusedFindSkipsLast, FusedSeparatorIgnoresSeq,
-//!     FusedFindIgnoresSnapshot, StitchDropsLastByte16, MemCountAfterPublish,
-//!     CacheInsertSkipsExisting, VerifiedRecordedAtK1, VerifiedTrustsTrailer}
+//! page::canary::Canary::{StitchDropsLastByte16, CacheInsertSkipsExisting,
+//!     VerifiedRecordedAtK1, VerifiedTrustsTrailer}
 //! fs::control::canary::Canary::{GNeverSamples, GCountsSampledOnly}
 //!                                                   (--cfg gluon_canary)
 //! ```

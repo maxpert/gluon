@@ -3,11 +3,7 @@
 //!
 //! | Canary | Named tests |
 //! |---|---|
-//! | `FusedFindSkipsLast` | [`fused_find_matches_get_tagged`] |
-//! | `FusedSeparatorIgnoresSeq` | [`fused_find_matches_get_tagged`]; [`forged_separators_are_corruption`] |
-//! | `FusedFindIgnoresSnapshot` | [`fused_find_matches_get_tagged`]; [`db_matches_the_model`] |
-//! | `StitchDropsLastByte16` | [`fused_find_matches_get_tagged`]; [`db_matches_the_model`] |
-//! | `MemCountAfterPublish` | [`memtable_race`] |
+//! | `StitchDropsLastByte16` | [`db_matches_the_model`] |
 //! | `CacheInsertSkipsExisting` | [`a_key_inserted_twice_is_charged_once`]; [`concurrent_cold_gets_keep_the_charge_exact`] |
 //! | `VerifiedRecordedAtK1` | [`forged_pages_fail_every_time`] |
 //! | `VerifiedTrustsTrailer` | [`a_flip_after_a_good_read_is_corruption`] |
@@ -18,336 +14,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use gluon_simd::{Kernels, SimdLevel};
 use gluon_storage::cache::{BlockCache, ENTRY_OVERHEAD};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{SimFs, SimRng};
-use gluon_storage::key::{Kind, MAX_SEQ, Seq, key_hash, tag};
-use gluon_storage::page::KeyPageView;
-use gluon_storage::page::testing::{fused_check, test_check};
-use gluon_storage::table2::PAGE_SIZE;
+use gluon_storage::key::{Kind, Seq};
 use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 
 use super::*;
 use crate::g4_util::{self, PAGE_COST, Region, Rng, Store, all_inline};
-use crate::g5_util::{Entry, Fixture, config, val};
-use crate::getcpu_util::{key_hdr, reseal};
-
-// ===========================================================================
-// F and S at table level: the fused find against `get_tagged`
-
-/// Keys of lengths 0 to 24 under prefixes of 0 to 16 bytes: family `f`
-/// shares `f` bytes, then a byte that varies across a key page (so a page
-/// inside the family has `cp_len` = `f`), then a tail of 0 to `24 - f - 1`
-/// bytes; `FF` bytes in some tails; some keys in three versions, some
-/// tombstones; small values so pages hold many keys.
-pub fn lengths_fixture() -> Fixture {
-    let mut rng = SimRng::new(0x0047_F001);
-    let mut es = Vec::new();
-    let mut seq: Seq = 10;
-    es.push(Entry::put(b"", 5, val(b"", 5, 7)));
-    for f in 0..=16usize {
-        let prefix = vec![b'A' + f as u8; f];
-        for d in 0..=255u32 {
-            // Family 0's first byte stays clear of the other families'
-            // prefix bytes (0x41..=0x51), so their pages do not mix.
-            if f == 0 && (0x40..0x60).contains(&d) {
-                continue;
-            }
-            let tails = if d % 2 == 0 { 2 } else { 1 };
-            for t in 0..tails {
-                let room = 24 - f - 1;
-                let tl = rng.below(room as u64 + 1) as usize;
-                let mut k = prefix.clone();
-                k.push(d as u8);
-                for x in 0..tl {
-                    let b = if (d + x as u32).is_multiple_of(11) {
-                        0xFF
-                    } else {
-                        b'a' + ((t as u32 + x as u32 * 7 + d) % 26) as u8
-                    };
-                    k.push(b);
-                }
-                let versions = if d % 17 == 3 { 3 } else { 1 };
-                for v in 0..versions {
-                    seq += 1;
-                    if (d + v) % 23 == 7 {
-                        es.push(Entry::del(&k, seq));
-                    } else {
-                        let len = rng.below(24) as usize;
-                        es.push(Entry::put(&k, seq, val(&k, seq, len)));
-                    }
-                }
-            }
-        }
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    es.retain(|e| seen.insert((e.key.clone(), e.seq)));
-    Fixture::build("lengths 0..=24, cp 0..=16", config(2048, 2048, 0, 2), es)
-}
-
-/// 1,024-byte keys (and 1,023, 1,000), `FF`-filled, a few per page, with
-/// some old versions.
-pub fn long_keys_fixture() -> Fixture {
-    let mut es = Vec::new();
-    let mut seq: Seq = 100;
-    for i in 0..300usize {
-        let len = match i % 5 {
-            0 => 1_000,
-            1 => 1_023,
-            _ => 1_024,
-        };
-        let mut k = vec![0xFF; len];
-        k[len - 3] = (i / 256) as u8;
-        k[len - 2] = (i % 256) as u8;
-        k[len - 1] = if i % 7 == 0 { 0xFF } else { b'k' };
-        let versions = if i % 9 == 4 { 2 } else { 1 };
-        for _ in 0..versions {
-            seq += 1;
-            es.push(Entry::put(&k, seq, val(&k, seq, 30)));
-        }
-    }
-    Fixture::build("1 KiB keys", config(2048, 2048, 0, 2), es)
-}
-
-/// One hot key in 400 versions across key pages (`CONT_NEXT` chains)
-/// between short keys, inline.
-pub fn versions_fixture() -> Fixture {
-    let mut es = Vec::new();
-    for k in 0..200u64 {
-        let key = format!("a/{k:05}").into_bytes();
-        es.push(Entry::put(&key, 10 + k, val(&key, k, (k % 40) as usize)));
-    }
-    for s in 0..400u64 {
-        let v = val(b"hot", s, 20 + (s % 20) as usize);
-        es.push(Entry::put(b"hot", 1_000 + s, v));
-    }
-    for k in 0..200u64 {
-        let key = format!("z/{k:05}").into_bytes();
-        es.push(Entry::put(&key, 10 + k, val(&key, k, (k % 40) as usize)));
-    }
-    Fixture::build("CONT_NEXT chains", config(2048, 2048, 0, 2), es)
-}
-
-/// 16-byte keys with inline (100 B), run (600 and 1,500 B) and large
-/// (70,000 B) values and tombstones, at `C` = 512.
-pub fn values_fixture() -> Fixture {
-    let mut es = Vec::new();
-    for i in 0..7_000usize {
-        let k = crate::g5_util::key16(i);
-        let seq = 10 + i as Seq;
-        let e = match i % 50 {
-            7 => Entry::del(&k, seq),
-            11 if i % 500 == 11 => Entry::put(&k, seq, val(&k, seq, 70_000)),
-            x if x % 5 == 0 => Entry::put(&k, seq, val(&k, seq, 600)),
-            x if x % 7 == 0 => Entry::put(&k, seq, val(&k, seq, 1_500)),
-            _ => Entry::put(&k, seq, val(&k, seq, 100)),
-        };
-        es.push(e);
-    }
-    Fixture::build("inline, run and large values", config(512, 0, 128, 2), es)
-}
-
-/// The fixtures of [`fused_find_matches_get_tagged`].
-pub fn fused_fixtures() -> Vec<Fixture> {
-    vec![
-        lengths_fixture(),
-        long_keys_fixture(),
-        crate::getcpu_util::named::tag_fixture(),
-        versions_fixture(),
-        values_fixture(),
-    ]
-}
-
-/// Needles for key page `v`: every distinct key on it, and absent keys
-/// before, between and after them (each key with a `00` byte appended,
-/// with its last byte dropped, the empty key, `FF` keys of 1, 16 and
-/// 1,025 bytes).
-fn needles(v: &KeyPageView<'_>) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for i in 0..v.len() {
-        let k = v.entry(i).key;
-        if out.last() != Some(&k) {
-            out.push(k);
-        }
-    }
-    let present = out.len();
-    for i in 0..present {
-        let mut a = out[i].clone();
-        a.push(0);
-        out.push(a);
-        if !out[i].is_empty() {
-            let b = out[i][..out[i].len() - 1].to_vec();
-            out.push(b);
-        }
-    }
-    out.push(Vec::new());
-    out.push(vec![0xFF]);
-    out.push(vec![0xFF; 16]);
-    out.push(vec![0xFF; 1_025]);
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Snapshots for needle `k` on page `v`: `MAX_SEQ`, 0, and each seq of
-/// the page's entries of `k`, and that seq minus 1.
-fn snapshots(v: &KeyPageView<'_>, k: &[u8]) -> Vec<Seq> {
-    let mut out = vec![MAX_SEQ, 0];
-    for i in 0..v.len() {
-        let e = v.entry(i);
-        if e.key == k {
-            out.push(e.seq);
-            out.push(e.seq.saturating_sub(1));
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-/// **F, acceptance 1 (table level).** For every key page of
-/// [`fused_fixtures`] (at least 200), every needle ([`needles`]: every key
-/// on the page and absent ones) and every snapshot ([`snapshots`]), at
-/// every SIMD level this CPU has: `fused_check` accepts exactly the pages
-/// `test_check` accepts, with the same layout, and its answer equals
-/// `KeyPageView::get` (the K3 search `get_tagged` runs, with the tag of
-/// `key_hash`), whether the last entry's key is the needle, and whether
-/// the last entry is the separator, for the true separator and for one
-/// off in its key and one off in its seq alone. Then three resealed flips
-/// per page: `fused_check` rejects exactly what `test_check` rejects.
-pub fn fused_find_matches_get_tagged() {
-    let levels = SimdLevel::available();
-    let mut pages = 0usize;
-    let mut probes = 0u64;
-    let mut found_last = 0u64;
-    let mut older = 0u64;
-    let mut cps = std::collections::BTreeSet::new();
-    let mut lens16 = 0u64;
-    for fx in fused_fixtures() {
-        let ctx = fx.oracle.context();
-        let mut rng = SimRng::new(0x0047_F00D ^ fx.bytes.len() as u64);
-        for o in 0..fx.geo.groups() {
-            let p = fx.geo.page[o as usize];
-            let at = p as usize * PAGE_SIZE;
-            let page: [u8; PAGE_SIZE] = fx.bytes[at..at + PAGE_SIZE].try_into().unwrap();
-            cps.insert(u16::from_le_bytes([page[6], page[7]]));
-            pages += 1;
-            for &level in &levels {
-                let k: &'static Kernels = Kernels::for_level(level).unwrap();
-                let name = format!("{}: key page {p} ({level:?})", fx.name);
-                let (want_layout, _) = test_check(&page, p, &ctx, None, k, false)
-                    .unwrap_or_else(|e| panic!("{name}: an intact page rejected: {e}"));
-                let v = KeyPageView::parse_with_kernels(&page, p, &ctx, k)
-                    .unwrap_or_else(|e| panic!("{name}: an intact page rejected: {e}"));
-                let n = v.len();
-                let last = v.entry(n - 1);
-                let seps: [(Vec<u8>, Seq); 3] = [
-                    (last.key.clone(), last.seq),
-                    (
-                        {
-                            let mut x = last.key.clone();
-                            x.push(0);
-                            x
-                        },
-                        last.seq,
-                    ),
-                    (last.key.clone(), last.seq ^ 1),
-                ];
-                for needle in needles(&v) {
-                    if needle.len() == 16 {
-                        lens16 += 1;
-                    }
-                    let t = tag(key_hash(&needle));
-                    for snap in snapshots(&v, &needle) {
-                        let want_found = v.get(&needle, snap);
-                        for (si, (sk, ss)) in seps.iter().enumerate() {
-                            // The off separators on a sample of the probes.
-                            if si > 0 && rng.below(8) != 0 {
-                                continue;
-                            }
-                            let pctx = format!(
-                                "{name}: needle {} ({} B), snapshot {snap}, separator {si} \
-                                 ({} seq {ss})",
-                                show(&needle),
-                                needle.len(),
-                                show(sk)
-                            );
-                            let (layout, ans) =
-                                fused_check(&page, p, &ctx, k, &needle, t, snap, (sk, *ss))
-                                    .unwrap_or_else(|e| {
-                                        panic!("{pctx}: fused_check rejects an intact page: {e}")
-                                    });
-                            assert_eq!(layout, want_layout, "{pctx}: the layout");
-                            assert_eq!(ans.found, want_found, "{pctx}: the entry found");
-                            assert_eq!(
-                                ans.last_is_needle,
-                                last.key == needle,
-                                "{pctx}: whether the last entry is the needle's key"
-                            );
-                            assert_eq!(
-                                ans.last_is_separator,
-                                last.key == *sk && last.seq == *ss,
-                                "{pctx}: whether the last entry is the separator"
-                            );
-                            probes += 1;
-                            if want_found == Some(n - 1) {
-                                found_last += 1;
-                            }
-                            if want_found.is_some() && snap != MAX_SEQ {
-                                older += 1;
-                            }
-                        }
-                    }
-                }
-                // Resealed flips: the same verdict as the verifier.
-                let h = key_hdr(&page);
-                for _ in 0..3 {
-                    let at = rng.below(0xFF8) as usize;
-                    let mask = 1u8 << rng.below(8);
-                    let mut bad = page;
-                    bad[at] ^= mask;
-                    reseal(&mut bad, fx.id.seed());
-                    let want = test_check(&bad, p, &ctx, None, k, false).map(|(l, _)| l);
-                    let needle = last.key.clone();
-                    let got = fused_check(
-                        &bad,
-                        p,
-                        &ctx,
-                        k,
-                        &needle,
-                        tag(key_hash(&needle)),
-                        MAX_SEQ,
-                        (&last.key, last.seq),
-                    )
-                    .map(|(l, _)| l);
-                    match (&want, &got) {
-                        (Ok(a), Ok(b)) => assert_eq!(a, b, "{name}: byte {at} ^ {mask:#04x}"),
-                        (Err(Error::Corruption(_)), Err(Error::Corruption(_))) => {}
-                        _ => panic!(
-                            "{name} (n {}): byte {at} ^ {mask:#04x} resealed: test_check {:?}, \
-                             fused_check {:?}",
-                            h.n,
-                            want.as_ref().err(),
-                            got.as_ref().err()
-                        ),
-                    }
-                }
-            }
-        }
-    }
-    assert!(pages >= 200, "test bug: {pages} key pages");
-    assert!(
-        found_last >= 100 && older >= 100 && lens16 >= 100,
-        "test bug: {found_last} probes found the last entry, {older} an older version, \
-         {lens16} needles of 16 B"
-    );
-    assert!(
-        (0..=16).all(|c| cps.contains(&c)),
-        "test bug: cp_len values {cps:?}"
-    );
-    eprintln!("fused find: {pages} pages, {probes} probes");
-}
+use crate::getcpu_util::key_hdr;
 
 // ===========================================================================
 // The engine against a model
@@ -474,8 +149,8 @@ fn check_db(db: &Db, m: &Versions, snaps: &[(Snapshot, Seq)], absent: &[Vec<u8>]
     let latest = m.latest();
     // First the keys with several versions at every snapshot, oldest
     // first (ruling Q3): the first read of their key pages is a snapshot
-    // read, which the full check's fused find serves (later reads of the
-    // same bytes take V's identity path, or the cache).
+    // read, which the full check serves (later reads of the same bytes
+    // take V's identity path, or the cache).
     for (snap, seq) in snaps {
         for (k, vs) in m.0.iter() {
             if vs.len() >= 2 {
@@ -1012,7 +687,7 @@ pub fn a_flip_after_a_good_read_is_corruption() {
     }
 }
 
-/// **F canary `FusedSeparatorIgnoresSeq` (engine).** The separator
+/// **Separators (a guard of `check_against_level0`).** The separator
 /// forgeries ([`Forge::LastKey`], [`Forge::LastSeq`]: valid pages whose
 /// last entry is not level 0's separator, in key or in seq alone), read
 /// through `Db::get` with the cache off and on: `Corruption` for every

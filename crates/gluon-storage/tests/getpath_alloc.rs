@@ -1,6 +1,6 @@
-//! Slice 047, acceptance 3 (**allocation**): the get path's changes (G's
-//! lean gate path, M's empty-memtable return, F's fused check, V's
-//! identity check) allocate nothing.
+//! Slice 047, acceptance 3 (**allocation**): the get path's changes that
+//! slice 047 kept (G's lean gate path, V's identity check) allocate
+//! nothing.
 //!
 //! - **Engine** ([`full_cache_adaptive`], [`cache_off_adaptive`],
 //!   [`full_cache_static`], [`cache_off_static`]): with a full 64-page cache

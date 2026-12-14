@@ -13,11 +13,7 @@
 //!
 //! | Planted bug | Named tests |
 //! |---|---|
-//! | `page::FusedFindSkipsLast`: F's find never matches the page's last entry | `fused_find_matches_get_tagged`; `db_matches_the_model` |
-//! | `page::FusedSeparatorIgnoresSeq`: F's separator check compares keys only | `fused_find_matches_get_tagged`; `forged_separators_are_corruption` |
-//! | `page::FusedFindIgnoresSnapshot`: F's find takes the newest version | `fused_find_matches_get_tagged`; `db_matches_the_model` |
-//! | `page::StitchDropsLastByte16`: S's register stitch drops byte 16 of a 16-byte key | `fused_find_matches_get_tagged`; `db_matches_the_model` |
-//! | `page::MemCountAfterPublish`: M's entry count lags the published seq (raised at the memtable's next insert) | `memtable_race` |
+//! | `page::StitchDropsLastByte16`: the full check's key stitch drops byte 16 of a 16-byte key | `db_matches_the_model` |
 //! | `control::GNeverSamples`: G never samples (the gate never leaves Startup) | `sampling_follows_the_mode`; `engine_leaves_startup_with_exact_counts` |
 //! | `control::GCountsSampledOnly`: G counts `ops` and `bytes` of sampled reads only | `counts_equal_the_file_system_1_thread`; `engine_leaves_startup_with_exact_counts` |
 //! | `page::CacheInsertSkipsExisting`: C's insert skips the existing-key check | `a_key_inserted_twice_is_charged_once`; `concurrent_cold_gets_keep_the_charge_exact` |
@@ -81,55 +77,18 @@ fn canary(b: Bug, name: &str, f: &dyn Fn()) {
     );
 }
 
-const FUSED: &str = "fused_find_matches_get_tagged";
 const MODEL: &str = "db_matches_the_model";
-
-fn fused() {
-    named::fused_find_matches_get_tagged();
-}
 
 fn model() {
     named::db_matches_the_model(0);
 }
 
 #[test]
-fn canary_fused_find_skipping_the_last_entry() {
-    let b = Bug::Page(page::Canary::FusedFindSkipsLast);
-    canary(b, FUSED, &fused);
-    canary(b, MODEL, &model);
-}
-
-#[test]
-fn canary_fused_separator_check_ignoring_the_seq() {
-    let b = Bug::Page(page::Canary::FusedSeparatorIgnoresSeq);
-    canary(b, FUSED, &fused);
-    canary(
-        b,
-        "forged_separators_are_corruption",
-        &named::forged_separators_are_corruption,
-    );
-}
-
-#[test]
-fn canary_fused_find_ignoring_the_snapshot() {
-    let b = Bug::Page(page::Canary::FusedFindIgnoresSnapshot);
-    canary(b, FUSED, &fused);
-    canary(b, MODEL, &model);
-}
-
-#[test]
 fn canary_stitch_dropping_byte_16() {
-    let b = Bug::Page(page::Canary::StitchDropsLastByte16);
-    canary(b, FUSED, &fused);
-    canary(b, MODEL, &model);
-}
-
-#[test]
-fn canary_memtable_count_raised_after_publish() {
     canary(
-        Bug::Page(page::Canary::MemCountAfterPublish),
-        "memtable_race",
-        &|| named::memtable_race(0, 3_000),
+        Bug::Page(page::Canary::StitchDropsLastByte16),
+        MODEL,
+        &model,
     );
 }
 
