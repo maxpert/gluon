@@ -116,9 +116,17 @@ impl<'a> TableBounds<'a> {
     }
 
     /// Every key of the table is < k. Inclusive: largest < k; Exclusive: largest <= k; Unbounded: never.
-    #[inline]
+    ///
+    /// Written as its own match, not `!below_end(k)`: the inclusive arm is
+    /// then the pre-049c `largest < k` (one `memcmp(largest, k)` whose sign
+    /// is the answer), which the get path's level search runs per probe.
+    #[inline(always)]
     pub(crate) fn ends_before(&self, k: &[u8]) -> bool {
-        !self.below_end(k)
+        match self.kind() {
+            End::Inclusive => self.largest < k,
+            End::Exclusive => self.largest <= k,
+            End::Unbounded => false,
+        }
     }
 
     /// Some key is in both the table and [lo, hi).
@@ -299,3 +307,36 @@ pub(crate) fn next_after<T>(
 
 #[cfg(test)]
 mod tests;
+
+/// `ends_before` is written as its own match (the get path's codegen); it
+/// must stay the complement of `below_end` for every end kind.
+#[cfg(test)]
+mod complement {
+    use super::{End, TableBounds};
+
+    #[test]
+    fn ends_before_is_not_below_end() {
+        let keys: [&[u8]; 7] = [b"", b"\x00", b"a", b"a\x00", b"b", b"\xff", b"\xff\xff"];
+        for end in [End::Inclusive, End::Exclusive, End::Unbounded] {
+            for &largest in &keys {
+                let largest = if end == End::Unbounded {
+                    &b""[..]
+                } else {
+                    largest
+                };
+                let t = TableBounds {
+                    smallest: b"",
+                    largest,
+                    end,
+                };
+                for &k in &keys {
+                    assert_eq!(
+                        t.ends_before(k),
+                        !t.below_end(k),
+                        "{end:?} largest={largest:?} k={k:?}"
+                    );
+                }
+            }
+        }
+    }
+}
