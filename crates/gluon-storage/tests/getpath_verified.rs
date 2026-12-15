@@ -64,7 +64,7 @@ use gluon_storage::table2::{KeyPageChecks, key_page_checks, page_checks};
 
 use getcpu_util::DropCache;
 use getpath_util::named::{self, cache_off, expect_corruption, expect_value, key_in, v_store};
-use getpath_util::{FORGES, forge_somewhere, on_fresh_thread, show};
+use getpath_util::{FORGES, PathStore, forge_somewhere, on_fresh_thread, show};
 
 /// The checks `f` runs on this thread: `(full, identity, page_checks)`.
 fn checks_of<R>(f: impl FnOnce() -> R) -> (u64, u64, u64, R) {
@@ -197,13 +197,28 @@ const MAIN_METADATA_LIVE: u64 = 17_308;
 /// once per table through `TABLE_OVERHEAD` (ruling Q2): in
 /// `metadata.live`, not in `resident_bytes()`.
 const COLUMN_HANDLE: u64 = 16;
+/// The filter pages of [`v_store`]'s table on `main` (`8ccb98f`), at the
+/// default density then (10,000 millibits per key), inside both figures
+/// above. Slice 051 raised the default to 11,000; the store is built by a
+/// flush, which takes the default, so the figures are compared without
+/// the filter pages: this test is about the column, not the filter.
+const MAIN_FILTER_BYTES: u64 = 4096;
+
+/// The resident filter pages of [`v_store`]'s table.
+fn filter_bytes(s: &PathStore) -> u64 {
+    let f = s.live.table.footer();
+    u64::from(f.filter_planes) * u64::from(f.filter_pages_per_plane) * 4096
+}
 
 #[test]
 fn the_column_costs_8_bytes_per_key_page() {
     let s = v_store();
     let kp = u64::from(s.live.table.footer().key_pages);
     assert_eq!(kp, u64::from(s.geo.groups()), "test bug: key pages");
-    let r = s.live.table.resident_bytes();
+    // The filter's pages, at whatever density the default is, in place of
+    // main's (slice 051).
+    let fb = filter_bytes(&s);
+    let r = s.live.table.resident_bytes() - fb + MAIN_FILTER_BYTES;
     assert_eq!(
         r,
         MAIN_RESIDENT_BYTES + 8 * kp,
@@ -212,7 +227,7 @@ fn the_column_costs_8_bytes_per_key_page() {
         r as i64 - MAIN_RESIDENT_BYTES as i64
     );
     let (db, _swap) = s.open(cache_off(), "charge");
-    let m = db.memory_usage().metadata.live;
+    let m = db.memory_usage().metadata.live - fb + MAIN_FILTER_BYTES;
     assert_eq!(
         m,
         MAIN_METADATA_LIVE + 8 * kp + COLUMN_HANDLE,

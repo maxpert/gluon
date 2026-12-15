@@ -8,6 +8,10 @@
 //!
 //! Every store here runs `Background::Inline` over `SimFs` with 8 MiB of
 //! cache at a 50% share (4 MiB of entries), from `entry_cache_util::on`.
+//!
+//! Slice 051 (§4.5 amendment, B2): an absent key's first miss records only
+//! its ghost fingerprint; its second miss fills the absent entry (into
+//! M). The tests that need an absent entry miss twice.
 
 mod bg_util;
 mod entry_cache_util;
@@ -78,15 +82,28 @@ fn a_get_of_a_key_never_written_fills_an_absent_entry() {
     let db = db_on();
     let q = db.put(b"other", b"o").unwrap();
     assert_eq!(db.get(b"absent").unwrap(), None);
+    assert!(
+        db.entry_cache_peek(b"absent").is_none(),
+        "a first absent miss records only the key's ghost (slice 051, B2)"
+    );
+    assert_eq!(fills(&db), 0, "a first absent miss fills nothing");
+    assert_eq!(db.get(b"absent").unwrap(), None);
     let e = db
         .entry_cache_peek(b"absent")
-        .expect("negative entries are on by default");
+        .expect("the second miss fills: negative entries are on by default");
     assert_eq!(e.value, None);
+    assert_eq!(e.state, State::Live);
+    assert_eq!(
+        (e.ring, e.freq),
+        (Ring::M, 0),
+        "a ghost hit fills straight to M"
+    );
     // An absent entry made by the engine is valid only from its `as_of`
     // (review L1), so its `vseq` is `as_of`, not 0.
     assert_eq!((e.as_of, e.vseq), (q, q));
     assert_eq!(db.get(b"absent").unwrap(), None);
     assert_eq!(db.entry_cache_peek(b"absent").unwrap().freq, 1);
+    assert_eq!(fills(&db), 1);
 }
 
 #[test]
@@ -96,6 +113,8 @@ fn a_tombstone_fills_an_absent_entry_at_its_seq() {
     let before = db.snapshot();
     let d = db.delete(b"k").unwrap();
     let after = db.snapshot();
+    // Two misses: the second fills the absent entry (slice 051, B2).
+    assert_eq!(db.get(b"k").unwrap(), None);
     assert_eq!(db.get(b"k").unwrap(), None);
     let e = db.entry_cache_peek(b"k").unwrap();
     assert_eq!(e.value, None);
@@ -178,6 +197,8 @@ fn a_write_kills_the_keys_entry_before_it_returns() {
     // A delete kills too, and the absent entry after it.
     db.delete(b"k").unwrap();
     assert!(db.entry_cache_peek(b"k").is_none());
+    // Two misses fill the absent entry (slice 051, B2).
+    assert_eq!(db.get(b"k").unwrap(), None);
     assert_eq!(db.get(b"k").unwrap(), None);
     assert!(db.entry_cache_peek(b"k").is_some());
     db.put(b"k", b"v2").unwrap();
@@ -246,6 +267,8 @@ fn flush_and_compaction_leave_entries_in_place() {
     for k in &keys {
         db.get(k).unwrap();
     }
+    // An absent key's second miss fills it (slice 051, B2).
+    db.get(b"absent").unwrap();
     let before: Vec<_> = keys.iter().map(|k| db.entry_cache_peek(k)).collect();
     assert!(before.iter().all(Option::is_some));
     db.flush().unwrap();
@@ -293,7 +316,10 @@ fn reads_of(reads: &AtomicU64, f: impl FnOnce()) -> u64 {
 fn a_hit_reads_no_table_even_after_compaction_rewrote_it() {
     let (db, _fs, reads) = counted(on(Background::Inline), 2000);
     assert_eq!(db.get(b"k0777").unwrap(), Some(value("v777", 100)));
+    // Two misses fill the absent entry (slice 051, B2).
     assert_eq!(db.get(b"absent").unwrap(), None);
+    assert_eq!(db.get(b"absent").unwrap(), None);
+    assert!(db.entry_cache_peek(b"absent").is_some());
     // New tables: their blocks are in no cache, but the entries are.
     db.put(b"k9999", b"x").unwrap();
     db.flush().unwrap();

@@ -15,6 +15,12 @@
 //! - **L6, design §7 and §4.3.** A `get_at` whose snapshot may use the entry
 //!   is served by the entry cache: it reads no table and counts a hit.
 //!
+//! Slice 051 (§4.5 amendments of 2026-12-14): S evicts nothing while M has
+//! free bytes (a fill S cannot place borrows M), so the L6 frequency tests
+//! first fill both rings with never-hit entries ([`fill_main`]); and an
+//! absent key's first miss fills nothing (its second does), so the
+//! snapshot test misses its absent key twice.
+//!
 //! ```sh
 //! scripts/heavy cargo test -p gluon-storage --release --test entry_cache_review
 //! ```
@@ -231,6 +237,32 @@ fn m_allocs(c: &EntryCache) -> u64 {
     s.promotions + s.ghost_hits
 }
 
+/// Fills both rings with never-hit keys `q…`: the first `per_s` go to S,
+/// the next `per_m` borrow M (slice 051). After it M has no room for
+/// another entry, and S evicts its tail as S3-FIFO does.
+fn fill_main(c: &EntryCache) {
+    let (n, m) = (per_s(c), per_m(c));
+    for i in 0..n + m {
+        fill(c, &key('q', i), i);
+    }
+    let st = c.stats();
+    assert_eq!(
+        (st.evictions, st.entries, st.promotions, st.ghost_hits),
+        (0, n + m, 0, 0),
+        "fixture: {n} + {m} fills fill both rings without evicting (slice 051): {st:?}"
+    );
+    assert_eq!(
+        at(c, &key('q', n)),
+        Some((Ring::M, 0)),
+        "fixture: the first fill past S borrowed M"
+    );
+    assert_eq!(
+        at(c, &key('q', n + m - 1)),
+        Some((Ring::M, 0)),
+        "fixture: M took {m}"
+    );
+}
+
 /// Fills never-hit keys `f…` until `k`'s entry leaves ring S.
 fn push_out_of_s(c: &EntryCache, k: &[u8]) {
     let n = per_s(c);
@@ -245,6 +277,7 @@ fn push_out_of_s(c: &EntryCache, k: &[u8]) {
 #[test]
 fn promotion_from_probation_restarts_the_frequency_at_0() {
     let c = cache();
+    fill_main(&c);
     let h = key('h', 0);
     fill(&c, &h, 0);
     for _ in 0..3 {
@@ -281,19 +314,23 @@ fn each_pass_of_ring_ms_tail_lowers_the_frequency_by_one() {
     let c = cache();
     let m = per_m(&c);
     assert!(m > 1000, "ring M holds {m} entries of 256 bytes");
+    fill_main(&c);
     let h = key('H', 0);
     fill(&c, &h, 0);
     hit(&c, &h, 0);
     push_out_of_s(&c, &h);
-    assert_eq!(m_allocs(&c), 1, "H is M's first entry, at its tail");
+    // M is full of the never-hit fillers, oldest at its tail, and H was
+    // promoted to its head: the fillers go first, one per allocation.
+    assert_eq!(c.stats().promotions, 1, "H is the only promotion");
+    assert_eq!(at(&c, &h), Some((Ring::M, 0)));
     for _ in 0..3 {
         hit(&c, &h, 0);
     }
     assert_eq!(at(&c, &h), Some((Ring::M, MAX_FREQ)));
-    // H is at M's tail, and M holds `m` entries: the first pass over H
-    // comes with allocation `m` after it, the second about `m - 1` after
-    // that (every other entry has frequency 0 in M and is evicted), and so
-    // on. Each check sits half a ring between two passes.
+    // H is at M's head behind `m - 1` fillers of frequency 0: the first
+    // pass over H comes with allocation `m` after it, the second about
+    // `m - 1` after that (every other entry has frequency 0 in M and is
+    // evicted), and so on. Each check sits half a ring between two passes.
     let mut next = 0;
     churn_m(&c, &mut next, m + m / 2);
     assert_eq!(
@@ -353,6 +390,9 @@ fn a_snapshot_read_hit_is_served_by_the_entry_cache_and_reads_no_table() {
     // entry's `as_of` (§4.3, second line).
     let mid = db.snapshot();
     assert_eq!(mid.seq(), p);
+    // Slice 051 (B2): the first miss records the key's ghost; the second
+    // fills its absent entry.
+    assert_eq!(db.get(gone).unwrap(), None);
     assert_eq!(db.get(gone).unwrap(), None);
     let q = db.put(b"zz-last", b"x").unwrap();
     // Filled from the memtable: no page of `k`'s tables is read.
@@ -362,7 +402,9 @@ fn a_snapshot_read_hit_is_served_by_the_entry_cache_and_reads_no_table() {
         .expect("a get at the latest seq fills");
     assert_eq!((e.as_of, e.vseq, e.freq), (q, p, 0));
     let a = db.entry_cache_peek(gone).expect("an absent entry");
-    assert_eq!((a.vseq, a.freq), (a.as_of, 0));
+    assert_eq!(a.vseq, a.as_of);
+    // 0 once the second miss filled it (slice 051); counted from here.
+    let a_freq = a.freq;
     // The key's new version moves into tables written after the fills,
     // whose pages no read has brought into the page cache: L0's range
     // (`k0777` to `zz-last`) makes the compaction rewrite every table from
@@ -387,7 +429,7 @@ fn a_snapshot_read_hit_is_served_by_the_entry_cache_and_reads_no_table() {
         Some(2),
         "each snapshot hit counts (§4.5)"
     );
-    assert_eq!(db.entry_cache_peek(gone).map(|e| e.freq), Some(2));
+    assert_eq!(db.entry_cache_peek(gone).map(|e| e.freq), Some(a_freq + 2));
 
     // Control: a snapshot read of an uncached key in the rewritten tables
     // reads them, so the zero above is the cache's doing.

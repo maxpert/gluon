@@ -518,7 +518,7 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
         );
         let got = (m.number, bytes.len(), xxhash_rust::xxh3::xxh3_64(&bytes));
         eprintln!("{ctx}: flushed table (number, length, xxh3) = {got:?}");
-        if let Some(want) = GOLDEN_V2 {
+        if let Some(want) = golden_v2() {
             assert_eq!(
                 got, want,
                 "{ctx}: the flushed table's (number, length, xxh3) changed"
@@ -530,6 +530,21 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
 /// The table v2 golden `(number, length, xxh3)`: blessed by the maintainer
 /// once slice 040's flush writes table v2.
 const GOLDEN_V2: Option<(u64, usize, u64)> = Some((4, 28672, 13850219813105750639));
+/// [`GOLDEN_V2`] at the filter density slice 051 made the default, 11,000
+/// millibits per key: only the filter bytes differ (same page count).
+const GOLDEN_V2_11_BITS: Option<(u64, usize, u64)> = Some((4, 28672, 13228219001729235757));
+
+/// The golden of the default filter density. A flush takes
+/// `Table2Options::default()` and `Options` carries no filter density, so
+/// it cannot be pinned here: each density this file knows has its pinned
+/// bytes, and any other is a failure.
+fn golden_v2() -> Option<(u64, usize, u64)> {
+    match Table2Options::default().filter_millibits_per_key {
+        10_000 => GOLDEN_V2,
+        11_000 => GOLDEN_V2_11_BITS,
+        mb => panic!("no golden for the default filter density {mb}"),
+    }
+}
 
 /// Tables only hold fewer entries: a flush that drops versions writes
 /// exactly the bytes a `Table2Builder` writes for the kept versions, with

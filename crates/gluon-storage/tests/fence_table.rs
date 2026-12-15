@@ -82,9 +82,12 @@ fn sim() -> (SimFs, Arc<dyn Fs>) {
 /// Writes `entries` (internal order) as table `number`.
 fn write_table(fs: &Arc<dyn Fs>, number: u64, entries: &[Ent], block_bytes: usize) {
     let path = table_path(Path::new("db"), number);
+    // The filter density is pinned at the value the golden table was
+    // recorded with (the default before slice 051 raised it to 11,000):
+    // the golden pins the format, not the default.
     let opts = TableOptions {
         block_bytes,
-        ..TableOptions::default()
+        filter_millibits_per_key: 10_000,
     };
     let mut b = TableBuilder::new(fs, &path, number, opts).unwrap();
     for (k, s, kind, v) in entries {
