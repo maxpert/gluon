@@ -290,6 +290,12 @@ pub enum Point {
     /// The writer finished the kill step, probing or not, and is about to
     /// publish (step 3). Reached only with the cache on.
     WriteKilled,
+    /// Slice 048a (review R1): a compaction found its inputs not
+    /// unreferenced (a long-lived pin was live at its first load of the
+    /// pin count, or the store is poisoned or stopping) and is about to
+    /// decide whether to defer their deletion. Reached only with the cache
+    /// on, on the thread that runs the compaction.
+    CompactionPinsChecked,
     /// Canary builds only: a `get` with `Canary::ProbeBeforeLoad` planted
     /// probed the cache and is about to load `S`.
     #[cfg(gluon_canary)]

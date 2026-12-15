@@ -5241,6 +5241,11 @@ impl Core {
             r
         };
         if !unreferenced {
+            // Test hook (review R1): a pin dropped here, between this
+            // step's loads of the pin count.
+            if let Some(ec) = &self.entry {
+                ec.hook(Point::CompactionPinsChecked);
+            }
             if self.is_poisoned() {
                 return Err(Error::Poisoned);
             }

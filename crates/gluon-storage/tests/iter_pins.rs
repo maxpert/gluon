@@ -27,6 +27,13 @@
 //!   reader-held bytes reach the memtables share, changes nothing, and live
 //!   iterators keep working; an iterator's buffers appear in
 //!   `memory_usage()` and go on drop.
+//! - **Review rulings** (R1-R3): a pin dropped between a compaction's
+//!   two loads of the pin count ([`pin_dropped_between_the_loads`], at the
+//!   hidden hook point `entry_cache::Point::CompactionPinsChecked`) still
+//!   has its inputs deleted, with no step and no reopen; in `Threads` a
+//!   holder's drop alone purges ([`threads_purge_on_drop`]); a `next`
+//!   whose sources' buffers grew, landing or exhausting, is charged within
+//!   that `next` ([`hidden_growth`]).
 //!
 //! Before the slice: a `VersionPin` case hangs (the compaction waits for
 //! the pin; the hang guard fails it after 10 s), and every `DbIter` case
@@ -50,10 +57,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gluon_storage::db::Background;
+use gluon_storage::entry_cache::{Hook, Point};
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::{DbIter, Error, IterOptions, WriteBatch};
 
-use bg_util::wait_until;
+use bg_util::{l0, wait_until};
 use iter_util::named;
 use iter_util::*;
 
@@ -814,3 +822,235 @@ fn charge(mode: Background) {
 }
 
 per_mode!(charge_of_an_iterator, charge);
+
+// ---------------------------------------------------------------------------
+// Review rulings R1, R2, R3
+
+/// R1: the last long-lived pin is dropped after the compaction found its
+/// inputs pinned (its wait skipped) and before it decides whether to
+/// defer them. The inputs must still go, by the compaction's own purge,
+/// with no later step and no reopen: deferred, never leaked until the
+/// next open.
+///
+/// The drop happens at the hidden hook point `CompactionPinsChecked`
+/// (`entry_cache::Point`, reached only with the entry cache on), on the
+/// thread running the compaction: the hook takes the `VersionPin` out of
+/// its slot and drops it there, and records the store's tables at that
+/// moment (the inputs are still on disk then).
+fn pin_dropped_between_the_loads(mode: Background) {
+    let ctx = format!("pin dropped between the compaction's loads ({mode:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let mut o = pin_opts(mode);
+        // The entry cache on (its 4 MiB minimum): the hook needs it.
+        o.block_cache_bytes = 16 << 20;
+        o.entry_cache_share = 25;
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        let mut m = Model::new();
+        round(&db, &mut m, 0, &ctx);
+        let first = table_numbers(&sim);
+        assert_eq!(first.len(), 1, "{ctx}: fixture: one L0 table after round 0");
+        let slot = Arc::new(Mutex::new(Some(db.pin_version())));
+        let at_hook: Arc<Mutex<Option<BTreeSet<u64>>>> = Arc::new(Mutex::new(None));
+        let fired = Arc::new(AtomicU64::new(0));
+        let hook: Hook = {
+            let (slot, at_hook, fired, sim) = (
+                Arc::clone(&slot),
+                Arc::clone(&at_hook),
+                Arc::clone(&fired),
+                sim.clone(),
+            );
+            Arc::new(move |p: Point| {
+                if p != Point::CompactionPinsChecked {
+                    return;
+                }
+                fired.fetch_add(1, Ordering::SeqCst);
+                let pin = slot.lock().unwrap().take();
+                if pin.is_some() {
+                    *at_hook.lock().unwrap() = Some(table_numbers(&sim));
+                }
+                drop(pin);
+            })
+        };
+        db.set_entry_cache_hook(Some(hook));
+        round(&db, &mut m, 1, &ctx);
+        assert!(
+            wait_until(HANG / 2, || at_hook.lock().unwrap().is_some()),
+            "{ctx}: fixture: the compaction never reached the hook with the pin live \
+             (fired {} times)",
+            fired.load(Ordering::SeqCst)
+        );
+        // The inputs: round 0's table and round 1's flush output, the
+        // lowest new number on disk at the hook (see `deferred`).
+        let seen = at_hook.lock().unwrap().clone().unwrap();
+        let flushed = seen
+            .difference(&first)
+            .next()
+            .copied()
+            .unwrap_or_else(|| panic!("{ctx}: fixture: round 1 flushed no table"));
+        let inputs: Vec<u64> = first.iter().copied().chain([flushed]).collect();
+        assert!(
+            wait_until(HANG / 2, || l0(&db.shape()) == 0),
+            "{ctx}: fixture: the compaction never installed its edit"
+        );
+        let set: BTreeSet<u64> = inputs.iter().copied().collect();
+        assert!(
+            wait_until(HANG / 2, || table_numbers(&sim).is_disjoint(&set)),
+            "{ctx}: inputs {inputs:?} still on disk after the compaction returned, with no \
+             pin live (tables now {:?}): neither deleted nor deferred",
+            table_numbers(&sim)
+        );
+        assert_gone(&sim, &inputs, &ctx);
+        db.set_entry_cache_hook(None);
+        let got = db.scan(b"", None, usize::MAX).unwrap();
+        assert_pairs(&got, &pairs(&m), &format!("{ctx}: data"));
+        db.close().unwrap();
+        reopen_holds(Arc::new(sim.clone()), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+per_mode!(
+    pin_dropped_between_compaction_loads,
+    pin_dropped_between_the_loads
+);
+
+/// R3: in `Threads`, dropping the last holder of deferred inputs, with no
+/// background step, no flush or compaction and no `close`, has the worker
+/// purge them.
+fn threads_purge_on_drop(kind: PinKind) {
+    let ctx = format!("Threads purge on the holder's drop ({kind:?})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let o = pin_opts(Background::Threads);
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        let mut m = Model::new();
+        let (holder, inputs) = deferred(&db, &sim, kind, &mut m, &ctx);
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: while held"));
+        drop(holder);
+        let set: BTreeSet<u64> = inputs.iter().copied().collect();
+        assert!(
+            wait_until(HANG / 2, || table_numbers(&sim).is_disjoint(&set)),
+            "{ctx}: inputs {inputs:?} still on disk after the drop (tables {:?})",
+            table_numbers(&sim)
+        );
+        assert_gone(&sim, &inputs, &ctx);
+        db.close().unwrap();
+        reopen_holds(Arc::new(sim.clone()), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+#[test]
+fn threads_purge_on_drop_version() {
+    threads_purge_on_drop(PinKind::Version);
+}
+
+#[test]
+fn threads_purge_on_drop_iter() {
+    threads_purge_on_drop(PinKind::Iter);
+}
+
+/// The size of the hidden versions in [`hidden_growth`].
+const HIDDEN: usize = 1 << 20;
+
+/// R2: buffer growth during `next` is charged within that `next`.
+///
+/// One L0 table holds `a00..a19`, `m-key` and `z00..z19` (small values,
+/// under a snapshot), and, written after the snapshot, a 1 MiB version of
+/// `m-key` and a 1 MiB `zz-hidden`: both hidden at the snapshot.
+///
+/// - **Landing** (`exhaust` false): an iterator at the snapshot steps
+///   from `a19` to `m-key`, past the hidden 1 MiB version (its table
+///   source copies it): within that same `next`,
+///   `memory_usage().metadata.live` rises by at least 1 MiB. The value it
+///   lands on is small, and fewer than 64 `next` calls ran.
+/// - **Exhausting** (`exhaust` true): an iterator at the snapshot from
+///   `z` steps from `z19` past the hidden `zz-hidden` and is exhausted:
+///   that exhausting `next` updates the charge (at least 1 MiB more).
+///
+/// Each case also records the charge with the buffers resynced (a
+/// `seek`) as a fixture check that the buffers do hold the hidden bytes.
+/// One test per case, so each fails on its own.
+fn hidden_growth(mode: Background, exhaust: bool) {
+    let ctx = format!("hidden growth charged within the next ({mode:?}, exhaust {exhaust})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let mut o = pin_opts(mode);
+        o.memtable_bytes = 8 << 20;
+        o.l0_compaction_trigger = 64;
+        let db = open_on(Arc::new(sim.clone()), &o, &ctx);
+        for i in 0..20 {
+            db.put(format!("a{i:02}").as_bytes(), b"small").unwrap();
+        }
+        db.put(b"m-key", b"small").unwrap();
+        for i in 0..20 {
+            db.put(format!("z{i:02}").as_bytes(), b"small").unwrap();
+        }
+        let snap = db.snapshot();
+        db.put(b"m-key", &value("hidden", HIDDEN)).unwrap();
+        db.put(b"zz-hidden", &value("hidden-end", HIDDEN)).unwrap();
+        db.flush().unwrap();
+        db.check_table_cache().unwrap();
+        let live = || db.memory_usage().metadata.live;
+        let base = live();
+        let (lower, last): (&[u8], &[u8]) = if exhaust {
+            (b"z", b"z19")
+        } else {
+            (b"", b"a19")
+        };
+        let mut it = db
+            .iter(IterOptions::default().snapshot(&snap).lower_bound(lower))
+            .unwrap();
+        it.seek_to_first().unwrap();
+        let mut nexts = 0;
+        while it.key().is_some_and(|k| k < last) {
+            it.next().unwrap();
+            nexts += 1;
+        }
+        assert_eq!(it.key(), Some(last), "{ctx}: fixture");
+        assert!(nexts + 1 < 64, "{ctx}: fixture: {} nexts", nexts + 1);
+        let before = live();
+        it.next().unwrap();
+        let after = live();
+        let resync: &[u8] = if exhaust {
+            assert!(!it.valid(), "{ctx}: the iterator is exhausted");
+            b"zz-hidden"
+        } else {
+            assert_eq!(it.key(), Some(&b"m-key"[..]), "{ctx}: the next key");
+            assert_eq!(
+                it.value(),
+                Some(&b"small"[..]),
+                "{ctx}: the visible version"
+            );
+            b"m-key"
+        };
+        it.seek(resync).unwrap();
+        if exhaust {
+            assert!(!it.valid(), "{ctx}: zz-hidden is hidden at the snapshot");
+        }
+        let resynced = live();
+        eprintln!(
+            "{ctx}: charge +{} B within the next, +{} B after a seek",
+            after.saturating_sub(before),
+            resynced.saturating_sub(before)
+        );
+        assert!(
+            resynced >= before + HIDDEN as u64,
+            "{ctx}: fixture: the buffers hold {} B more after passing the hidden version",
+            resynced.saturating_sub(before)
+        );
+        assert!(
+            after >= before + HIDDEN as u64,
+            "{ctx}: the next past a hidden 1 MiB version charged {} B within that next (the \
+             buffers hold {} B more): the growth is off the ledger while parked",
+            after.saturating_sub(before),
+            resynced.saturating_sub(before)
+        );
+        drop(it);
+        assert_eq!(live(), base, "{ctx}: the iterator's charge outlives it");
+        drop(snap);
+        db.close().unwrap();
+    })
+}
+
+per_mode!(hidden_growth_charged_landing, |m| hidden_growth(m, false));
+per_mode!(hidden_growth_charged_exhausting, |m| hidden_growth(m, true));
