@@ -1854,9 +1854,11 @@ impl Fence {
 pub(crate) struct Shell {
     root: Arc<CachedPage>,
     stats: Arc<MetaPageStats>,
-    /// The charge the table would take Full (`TableCharge::wanted`): the
-    /// Full charge it had before a demotion, else F1's estimate.
-    wanted: u64,
+    /// The charge the table would take Full (`TableCharge::wanted`): its
+    /// exact Full charge once a region read learned it (a demotion, a load
+    /// or a promotion that read the region but did not keep it, review F3),
+    /// else F1's estimate.
+    wanted: std::sync::atomic::AtomicU64,
     /// F2: a promotion of this shell failed (its region did not read or
     /// verify); it is not tried again, and the shell reads paged.
     promote_failed: std::sync::atomic::AtomicBool,
@@ -1865,7 +1867,13 @@ pub(crate) struct Shell {
 impl Shell {
     /// The charge the table would take Full.
     pub(crate) fn wanted(&self) -> u64 {
-        self.wanted
+        self.wanted.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Records the exact Full charge a region read learned (review F3), so
+    /// a later promotion is judged by it rather than by the estimate.
+    pub(crate) fn set_wanted(&self, bytes: u64) {
+        self.wanted.store(bytes, AtomicOrdering::Relaxed);
     }
 
     /// Whether a promotion of this shell failed.
@@ -3556,7 +3564,7 @@ impl Table2 {
             fence: Fence::Shell(Box::new(Shell {
                 root: tail.root,
                 stats,
-                wanted,
+                wanted: std::sync::atomic::AtomicU64::new(wanted),
                 promote_failed: std::sync::atomic::AtomicBool::new(false),
             })),
         })

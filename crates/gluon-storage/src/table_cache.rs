@@ -58,12 +58,18 @@
 //!   leaving room for every table the cache has a handle for but has never
 //!   loaded to load as a shell (decision of this slice: so that an open,
 //!   which makes every handle first, never demotes a table it just loaded
-//!   Full); else it loads as a shell, with no further read.
+//!   Full); else it loads as a shell, with no further read. Once the
+//!   region is read, the table stays Full only if its exact charge fits
+//!   the same way; else it becomes a shell at once (review F3). A table
+//!   just written ([`TableCache::register`]) has its whole region read and
+//!   verified whatever its form (review F1).
 //! - **F2:** a get on a shell promotes it afterwards (one region read, on
 //!   the reading thread) when its Full charge fits the free room (its own
 //!   shell charge counted as free) with `limit / 16` left over and no
-//!   other promotion is in flight; a
-//!   promotion never evicts. A scan never promotes.
+//!   other promotion is in flight; the Full form is installed only if its
+//!   exact charge fits so too (review F3). A promotion never evicts; a
+//!   failed one is counted (`promote_failures`) and not retried. A scan
+//!   never promotes.
 //! - **F3:** room is made by demoting the least recently used unpinned
 //!   Full table to a shell (built from it, no I/O), idle ones first; only
 //!   when none is left is a shell evicted, idle ones first.
@@ -199,6 +205,7 @@ struct FormStats {
     promotions: AtomicU64,
     demotions: AtomicU64,
     shell_evictions: AtomicU64,
+    promote_failures: AtomicU64,
 }
 
 impl FormStats {
@@ -595,8 +602,7 @@ impl TableCache {
             shell_evictions: self.forms.shell_evictions.load(Ordering::Relaxed),
             meta_page_reads: self.meta_pages.reads.load(Ordering::Relaxed),
             meta_page_hits: self.meta_pages.hits.load(Ordering::Relaxed),
-            // Slice 050 review F2 (red-commit stub): not counted yet.
-            promote_failures: 0,
+            promote_failures: self.forms.promote_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -663,22 +669,30 @@ impl TableCache {
     }
 
     /// A handle for a table just written (a flush's in L0, a compaction's
-    /// below), loaded: what `Table2::open` verifies (the footer, filter
-    /// and index pages) is verified here, and the table is in the cache
-    /// for its first reads.
+    /// below), loaded: what `Table2::open` verifies (the footer, every
+    /// filter and index page, and the whole-tree rules) is verified here
+    /// whatever form F1 then holds it in (review F1: a shell keeps none of
+    /// the bytes), and the table is in the cache for its first reads. A
+    /// damaged page is `Corruption`, before the caller's manifest edit.
     pub(crate) fn register(
         self: &Arc<Self>,
         meta: TableMeta,
         l0: bool,
     ) -> Result<Arc<TableHandle>> {
         let h = self.handle(meta, l0);
-        h.table()?;
+        self.load_as(&h, true)?;
         Ok(h)
     }
 
     /// Loads `h`'s table, or waits for the thread loading it. On success
     /// the table is in the handle's slot.
     fn load(self: &Arc<Self>, h: &Arc<TableHandle>) -> Result<Arc<LoadedTable>> {
+        self.load_as(h, false)
+    }
+
+    /// [`TableCache::load`]; `whole`: the region is read and verified even
+    /// if the table is then held as a shell ([`LoadedTable::load`]).
+    fn load_as(self: &Arc<Self>, h: &Arc<TableHandle>, whole: bool) -> Result<Arc<LoadedTable>> {
         let mut held = self.lock();
         loop {
             if let Some(t) = h.slot.load_full() {
@@ -691,7 +705,7 @@ impl TableCache {
             held = self.wait(held);
         }
         drop(held);
-        let r = LoadedTable::load(self, &h.meta, h.l0);
+        let r = LoadedTable::load(self, &h.meta, h.l0, whole);
         let mut held = self.lock();
         h.loading.store(false, Ordering::Relaxed);
         let r = r.map(|t| {
@@ -1048,14 +1062,30 @@ impl TableCache {
             <= limit
     }
 
+    /// Review F3: with a promotion's exact charge in `live`, whether the
+    /// share less `shell`'s charge (the Full replaces it) leaves `limit /
+    /// 16` free. Lock held.
+    fn exact_fits(&self, shell: &LoadedTable) -> bool {
+        let limit = self.ledger.limits.metadata;
+        self.ledger
+            .live()
+            .2
+            .saturating_sub(shell.charged())
+            .saturating_add(limit / PROMOTION_MARGIN)
+            <= limit
+    }
+
     /// **F2: promotes `shell`, `h`'s shell, to Full** on this thread, if it
     /// may ([`TableCache::may_promote`], again under the lock, and the
     /// store-wide flag taken): charges its Full charge with no eviction,
     /// reads and verifies its region ([`Table2::promoted`]), charges the
     /// exact bytes (never evicting), and swaps the slot if it still holds
-    /// `shell`. Readers holding the shell keep it until they drop it. A
-    /// failed read or check leaves the shell (it reads paged) and marks it
-    /// so it is not tried again. Returns the Full table it installed.
+    /// `shell` and the exact charge fits with the margin (review F3; else
+    /// the bytes are dropped and the shell's `wanted` becomes the exact
+    /// charge). Readers holding the shell keep it until they drop it. A
+    /// failed read or check leaves the shell (it reads paged), is counted
+    /// in `promote_failures` and marks the shell so it is not tried again.
+    /// Returns the Full table it installed.
     pub(crate) fn promote(
         self: &Arc<Self>,
         h: &TableHandle,
@@ -1092,6 +1122,8 @@ impl TableCache {
         let (table, bytes) = match shell.table.promoted() {
             Ok(r) => r,
             Err(_) => {
+                // Review F2: counted, and not tried again.
+                self.forms.promote_failures.fetch_add(1, Ordering::Relaxed);
                 if let Some(s) = shell.table.shell() {
                     s.set_promote_failed();
                 }
@@ -1113,8 +1145,19 @@ impl TableCache {
             charge.set_raw(exact);
         }
         t.charge = Some(charge);
-        let t = Arc::new(t);
         let held = self.lock();
+        // Review F3: installed only if the exact charge fits with the
+        // margin (`live` holds it now, and the shell's, which it replaces).
+        // If not, the shell stays, judged from now on by the exact charge.
+        if !evicts && !self.exact_fits(shell) {
+            drop(held);
+            if let Some(s) = shell.table.shell() {
+                s.set_wanted(exact);
+            }
+            drop(t);
+            return None;
+        }
+        let t = Arc::new(t);
         let current = h.slot.load_full();
         if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, shell)) {
             drop(current);
@@ -1456,6 +1499,14 @@ pub(crate) fn full_estimate(f: &crate::table2::Footer, pages: u32) -> u64 {
         .saturating_add(kp.saturating_mul(8) + 128)
 }
 
+/// [`LoadedTable::metadata_bytes`] of `table`.
+fn metadata_bytes_of(table: &Table2) -> u64 {
+    let f = table.footer();
+    table.resident_bytes()
+        + (f.smallest.capacity() + f.largest.capacity()) as u64
+        + TABLE_OVERHEAD as u64
+}
+
 /// What a shell of a table whose footer is `f` charges (slice 050, A):
 /// its root frame, its footer's two keys and `SHELL_OVERHEAD`
 /// ([`TABLE_OVERHEAD`] and the shell's box).
@@ -1474,13 +1525,23 @@ impl LoadedTable {
     ///
     /// - **Full** if the table is in L0 (charged making room, as before),
     ///   or if [`full_estimate`] fits the share's free room now with no
-    ///   eviction (charged as it is): the region `[filter_first, footer)` is
-    ///   read and verified ([`Table2::full_of`]), and the charge set to the
-    ///   exact bytes, making room for any growth;
-    /// - **else a shell**, with no further read, charged making room (F3).
+    ///   eviction (charged as it is), and then its exact charge does too
+    ///   (review F3): the region `[filter_first, footer)` is read and
+    ///   verified ([`Table2::full_of`]) first;
+    /// - **else a shell**: with no further read, charged making room (F3);
+    ///   or, if the region was read (the estimate fit and the exact charge
+    ///   did not, or `whole`), built from the Full form with no I/O and the
+    ///   region's bytes dropped, its exact charge recorded as `wanted`.
     ///
-    /// A failed load drops its charge.
-    pub(crate) fn load(cache: &Arc<TableCache>, meta: &TableMeta, l0: bool) -> Result<LoadedTable> {
+    /// `whole` (a table just written, [`TableCache::register`], review F1):
+    /// the region is read and verified whatever the form. A failed load
+    /// drops its charge.
+    pub(crate) fn load(
+        cache: &Arc<TableCache>,
+        meta: &TableMeta,
+        l0: bool,
+        whole: bool,
+    ) -> Result<LoadedTable> {
         let slot = FileSlot::new(meta.number);
         let len = slot.read(cache, |f| Ok(f.len()))?;
         let file: Arc<dyn ReadableFile> = Arc::new(SlotFile {
@@ -1504,36 +1565,41 @@ impl LoadedTable {
         let tail = Table2::read_tail(&*file, pages, &identity(meta), kernels)?;
         let est = full_estimate(tail.footer(), pages);
         let mut charge = MetaCharge::in_cache(cache);
-        let full = if l0 {
+        // F1 keeps room for every other table not loaded yet to load as a
+        // shell (this one's shell charge each), so that loading them never
+        // demotes a table this load made Full.
+        let others = cache.unloaded.load(Ordering::Relaxed).saturating_sub(1);
+        let reserve = others.saturating_mul(shell_charge(tail.footer()));
+        let fits = if l0 {
             charge.set(est);
             true
         } else {
-            // F1 keeps room for every other table not loaded yet to load as
-            // a shell (this one's shell charge each), so that loading them
-            // never demotes a table this load made Full.
-            let others = cache.unloaded.load(Ordering::Relaxed).saturating_sub(1);
-            let reserve = others.saturating_mul(shell_charge(tail.footer()));
             cache.charge_if_fits(&mut charge, est, reserve)
         };
-        let mut t = if full {
+        let table = if fits || whole {
             let (table, bytes) = Table2::full_of(tail, file, kernels)?;
             cache.forms.full_loads.fetch_add(1, Ordering::Relaxed);
             cache.forms.region_bytes.fetch_add(bytes, Ordering::Relaxed);
-            LoadedTable {
-                table,
-                used: AtomicBool::new(false),
-                charge: None,
-                gap: cache.read_gap_cell(),
+            let exact = metadata_bytes_of(&table);
+            // Review F3: Full only if the exact charge fits as the estimate
+            // had to (L0: always, making room as before).
+            if l0 || (fits && cache.charge_if_fits(&mut charge, exact, reserve)) {
+                table
+            } else {
+                let shell = table.demoted(Arc::clone(&cache.meta_pages), exact)?;
+                cache.forms.shell_loads.fetch_add(1, Ordering::Relaxed);
+                shell
             }
         } else {
             let table = Table2::shell_of(tail, file, kernels, Arc::clone(&cache.meta_pages), est)?;
             cache.forms.shell_loads.fetch_add(1, Ordering::Relaxed);
-            LoadedTable {
-                table,
-                used: AtomicBool::new(false),
-                charge: None,
-                gap: cache.read_gap_cell(),
-            }
+            table
+        };
+        let mut t = LoadedTable {
+            table,
+            used: AtomicBool::new(false),
+            charge: None,
+            gap: cache.read_gap_cell(),
         };
         charge.set(t.metadata_bytes());
         t.charge = Some(charge);
@@ -1597,10 +1663,7 @@ impl LoadedTable {
     /// `PAGE_CHARGE`, its keys and `SHELL_OVERHEAD`, a constant
     /// ([`Table2::resident_bytes`] plus `TABLE_OVERHEAD`).
     pub(crate) fn metadata_bytes(&self) -> u64 {
-        let f = self.table.footer();
-        self.table.resident_bytes()
-            + (f.smallest.capacity() + f.largest.capacity()) as u64
-            + TABLE_OVERHEAD as u64
+        metadata_bytes_of(&self.table)
     }
 
     /// Sets the table cache's reference bit, if clear (slice 029).

@@ -71,8 +71,10 @@ pub struct MemoryUsage {
     pub over: bool,
     /// Slice 050 (G): the metadata charge every table the current version
     /// holds loaded would take in its Full form: a Full table's charge; a
-    /// shell's, the Full charge it had before a demotion, else its footer's
-    /// estimate (implied bytes, keys and overhead). More than
+    /// shell's, its exact Full charge once a region read learned it (a
+    /// demotion, or a load or promotion that read the region and did not
+    /// keep it), else its footer's estimate (implied bytes, keys and
+    /// overhead). More than
     /// `metadata.limit` means the store pages its metadata
     /// ([`Db::table_cache_stats`](crate::Db::table_cache_stats) counts the
     /// pages).
