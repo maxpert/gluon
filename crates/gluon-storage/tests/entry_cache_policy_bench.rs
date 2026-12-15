@@ -28,7 +28,7 @@
 //! cache (B2); remove the store before each build's run to include B1.
 //! Knobs: `GLUON_EC_POLICY_BENCH_KEYS` (1,000,000 written),
 //! `GLUON_EC_POLICY_BENCH_OPS` (1,000,000 measured, after as many warm-up
-//! ops), `GLUON_EC_POLICY_BENCH_CACHE_MIB` (40),
+//! ops), `GLUON_EC_POLICY_BENCH_CACHE_MIB` (32),
 //! `GLUON_EC_POLICY_BENCH_SHARE` (20, percent).
 //!
 //! Wall-clock time is used only for the ns figures, which nothing asserts.
@@ -128,7 +128,7 @@ struct Setup {
 fn setup() -> Setup {
     let n = env_u64("GLUON_EC_POLICY_BENCH_KEYS", 1_000_000);
     let ops = env_u64("GLUON_EC_POLICY_BENCH_OPS", 1_000_000);
-    let cache = env_u64("GLUON_EC_POLICY_BENCH_CACHE_MIB", 40) << 20;
+    let cache = env_u64("GLUON_EC_POLICY_BENCH_CACHE_MIB", 32) << 20;
     let share = env_u64("GLUON_EC_POLICY_BENCH_SHARE", 20) as u8;
     let dir = store(n);
     eprintln!(
