@@ -477,6 +477,11 @@ fn count_le_heads<'k, S: StartAt + ?Sized>(
         Ordering::Greater => return done(n),
         Ordering::Equal => {}
     }
+    // One start is its own prefix (`cp` is its length): the key starts
+    // with it, so is at or past it, with no head to take or rank.
+    if n == 1 && starts.start_at(0).len() == cp {
+        return done(1);
+    }
     // The key starts with the prefix: search on the rest.
     let rest = key.get(cp..).unwrap_or_default();
     let r = (rest, head_of(rest));
