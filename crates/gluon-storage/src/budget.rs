@@ -461,9 +461,13 @@ impl Ledger {
     fn add_within(&self, kind: Kind, bytes: u64, limit: u64, pending: &AtomicU64) -> bool {
         let c = self.counter(kind);
         loop {
-            let less = pending.load(Ordering::SeqCst);
-            seam();
+            // The live count first, then `pending` (as `make_room` reads
+            // them): a charge's drop lowers `pending` before its live
+            // bytes, so bytes freed in between count as live, never as
+            // freed twice (review P2 (b)).
             let cur = c.load(Ordering::SeqCst);
+            seam();
+            let less = pending.load(Ordering::SeqCst);
             let Some(next) = cur.checked_add(bytes) else {
                 return false;
             };
@@ -559,11 +563,15 @@ impl Charge {
     /// Grows the charge to `bytes` when the growth needs room made by
     /// eviction: `make_room(extra)` evicts until `extra` more bytes fit
     /// the share (`TableCache::make_room`, cache lock held by the
-    /// caller). Slice 048a, review P2.
+    /// caller). The charge grows first and room is made after (`extra`
+    /// 0), so a lock-free growth elsewhere ([`Charge::try_grow`]) cannot
+    /// take the room this one made and leave the share over its limit
+    /// while something could still be evicted (slice 048a, review P2
+    /// (a)).
     pub(crate) fn grow_locked(&mut self, bytes: u64, make_room: impl FnOnce(u64)) {
-        make_room(bytes.saturating_sub(self.bytes));
-        seam();
         self.set(bytes);
+        seam();
+        make_room(0);
     }
 }
 
