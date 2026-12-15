@@ -80,33 +80,68 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
     i + crate::scalar::mismatch(&a[i..n], &b[i..n])
 }
 
+/// Lane numbers 0 to 15, four per `u32` vector: the mask of the lanes
+/// below `n` in [`rank16_u64`].
+const LANE_IDX: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Below this many lanes, [`rank16_u64`] compares them one by one: fewer
+/// instructions than 16 lanes of vectors (§5 bench ruling B2).
+const RANK_SCALAR_BELOW: usize = 4;
+
 /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned
-/// 64-bit compares, so no bias is needed. Only the `n / 2` whole pairs
-/// below `n` are loaded (§5 bench ruling B2: a short list pays for its
-/// own lanes, not 16), and an odd last lane is compared on its own, so
-/// lanes `n..16` are never read.
+/// 64-bit compares, so no bias is needed.
+///
+/// §5 bench ruling C2: all 16 lanes are compared at once (eight
+/// independent 2-lane compares per side), each pair of 64-bit masks is
+/// narrowed to four 32-bit lanes (`uzp1`), the four are summed as a tree,
+/// and one `addv` per side reduces them: no chain of per-pair adds and no
+/// branch per pair. A node with fewer than 16 real lanes ANDs the
+/// narrowed masks with "lane < n" (the lanes past `n` are read, as the
+/// array is 16 long, but never counted). Below 4 lanes, a scalar loop.
 #[target_feature(enable = "neon")]
 unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
     let n = n.min(16);
+    if n < RANK_SCALAR_BELOW {
+        let (mut lt, mut le) = (0u32, 0u32);
+        for &h in heads.iter().take(n) {
+            lt += u32::from(h < needle);
+            le += u32::from(h <= needle);
+        }
+        return (lt, le);
+    }
     let nd = vdupq_n_u64(needle);
     let p = heads.as_ptr();
-    let mut lt = vdupq_n_u64(0);
-    let mut le = vdupq_n_u64(0);
-    for i in 0..n / 2 {
-        // SAFETY: 2 * i + 1 < n <= 16, so both lanes are in bounds;
-        // vld1q_u64 needs only `u64` alignment, which the reference gives.
-        let h = unsafe { vld1q_u64(p.add(2 * i)) };
-        // A true lane is all ones (u64::MAX); subtracting it adds 1.
-        lt = vsubq_u64(lt, vcltq_u64(h, nd));
-        le = vsubq_u64(le, vcleq_u64(h, nd));
+    // SAFETY: `heads` is 16 `u64`s, so lanes 2j and 2j + 1 are in bounds
+    // for j < 8; vld1q_u64 needs only `u64` alignment, which the
+    // reference gives.
+    let h: [uint64x2_t; 8] = core::array::from_fn(|j| unsafe { vld1q_u64(p.add(2 * j)) });
+    // Masks narrowed to 32 bits: lanes 4j..4j+4 of each side, all ones
+    // where true (lane order kept: `uzp1` takes the low halves of `a`'s
+    // two lanes, then of `b`'s).
+    let narrow = |a: uint64x2_t, b: uint64x2_t| {
+        vuzp1q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b))
+    };
+    let mut lt: [uint32x4_t; 4] =
+        core::array::from_fn(|j| narrow(vcltq_u64(h[2 * j], nd), vcltq_u64(h[2 * j + 1], nd)));
+    let mut le: [uint32x4_t; 4] =
+        core::array::from_fn(|j| narrow(vcleq_u64(h[2 * j], nd), vcleq_u64(h[2 * j + 1], nd)));
+    if n < 16 {
+        let nv = vdupq_n_u32(n as u32);
+        let ix = LANE_IDX.as_ptr();
+        for j in 0..4 {
+            // SAFETY: LANE_IDX is 16 `u32`s; lanes 4j..4j+4 for j < 4.
+            let valid = vcltq_u32(unsafe { vld1q_u32(ix.add(4 * j)) }, nv);
+            lt[j] = vandq_u32(lt[j], valid);
+            le[j] = vandq_u32(le[j], valid);
+        }
     }
-    let (mut lt, mut le) = (vaddvq_u64(lt) as u32, vaddvq_u64(le) as u32);
-    if n % 2 == 1 {
-        let h = heads[n - 1];
-        lt += u32::from(h < needle);
-        le += u32::from(h <= needle);
-    }
-    (lt, le)
+    // A true lane is all ones (-1 as two's complement): the sums are the
+    // counts negated.
+    let sum = |v: [uint32x4_t; 4]| {
+        let s = vaddq_u32(vaddq_u32(v[0], v[1]), vaddq_u32(v[2], v[3]));
+        vaddvq_u32(s).wrapping_neg()
+    };
+    (sum(lt), sum(le))
 }
 
 /// Slice 049b: how many of `seqs` are `> snapshot` (unsigned), four lanes

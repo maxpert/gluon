@@ -15,7 +15,7 @@
 //!
 //! `insert` is a resumable generator ([`InsertGen`]) over a region of one
 //! or more lists. It yields runs of untouched fragments, which the builder
-//! copies column by column, and the pieces the new tombstone makes. A
+//! copies block by block, and the pieces the new tombstone makes. A
 //! `MemFrags` insert splits its output into leaves of at most 32 by
 //! replaying a copy of the generator, which allocates nothing.
 
@@ -72,8 +72,8 @@ impl Totals {
     pub(super) fn of(l: &FragList) -> Totals {
         Totals {
             frags: l.len(),
-            seqs: l.seqs.len(),
-            key_bytes: l.keys.len(),
+            seqs: l.seq_count() as usize,
+            key_bytes: l.key_bytes() as usize,
         }
     }
 
@@ -92,11 +92,7 @@ impl Sink for Totals {
 
     fn run(&mut self, src: &FragList, a: usize, b: usize) {
         if a < b {
-            self.add(
-                b - a,
-                (src.seq_off[b] - src.seq_off[a]) as usize,
-                (src.start_off[b] - src.start_off[a]) as usize,
-            );
+            self.add(b - a, src.qo(b) - src.qo(a), src.so(b) - src.so(a));
         }
     }
 }
@@ -298,7 +294,7 @@ pub(super) struct InsertGen<'a> {
 
 impl<'a> InsertGen<'a> {
     pub(super) fn new(region: Region<'a>, s: &'a [u8], e: Option<&'a [u8]>, r: Seq) -> Self {
-        InsertGen {
+        let mut g = InsertGen {
             region,
             k: gluon_simd::kernels(),
             s,
@@ -311,7 +307,28 @@ impl<'a> InsertGen<'a> {
             post: 0,
             prev: Prev::NegInf,
             step: Step::Enter,
+        };
+        // The first list's searches now, so every copy (the counting
+        // replays) starts past them (§5 bench ruling C3).
+        g.enter();
+        g
+    }
+
+    /// Step `Enter`: the next list's `pre` and `post` (two searches), or
+    /// on to `Final` past the last list.
+    fn enter(&mut self) {
+        if self.leaf >= self.region.len() {
+            self.step = Step::Final;
+            return;
         }
+        let l = self.region.get(self.leaf);
+        self.pre = l.count_end_le(self.k, self.s);
+        self.post = match self.e {
+            Some(e) => l.count_start_lt(self.k, e),
+            None => l.len(),
+        };
+        self.i = self.pre;
+        self.step = Step::Pre;
     }
 
     /// A gap piece `[lo, hi) {r}`.
@@ -338,20 +355,7 @@ impl<'a> InsertGen<'a> {
     pub(super) fn next(&mut self) -> Option<Item<'a>> {
         loop {
             match self.step {
-                Step::Enter => {
-                    if self.leaf >= self.region.len() {
-                        self.step = Step::Final;
-                        continue;
-                    }
-                    let l = self.region.get(self.leaf);
-                    self.pre = l.count_end_le(self.k, self.s);
-                    self.post = match self.e {
-                        Some(e) => l.count_start_lt(self.k, e),
-                        None => l.len(),
-                    };
-                    self.i = self.pre;
-                    self.step = Step::Pre;
-                }
+                Step::Enter => self.enter(),
                 Step::Pre => {
                     self.step = Step::Gap;
                     if self.pre > 0 {
@@ -619,7 +623,7 @@ impl MergeOut for FragListBuilder {
 
     #[inline]
     fn piece_run(&mut self, seqs: &[Seq]) {
-        self.seqs.extend_from_slice(seqs);
+        self.push_seqs(seqs);
     }
 
     #[inline]
@@ -774,7 +778,7 @@ pub fn merged_totals(lists: &[&FragList]) -> Totals {
 /// the output's columns (`FragList::column_bytes` of those totals, the
 /// fence not included) would pass `limit_bytes`, or when the output would
 /// pass `u32` offsets ([`Totals::fits`]). Otherwise it builds the list in
-/// one allocation per column sized to those totals, then the fence; it
+/// one allocation per block sized to those totals, then the fence; it
 /// holds no copy of a sequence or bound, so its peak heap is its output
 /// plus what `FenceIndex::build` uses while it runs. 049e charges
 /// `merged_totals` to its budget before it calls `merge`, and passes what

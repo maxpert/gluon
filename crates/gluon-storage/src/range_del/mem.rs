@@ -7,8 +7,16 @@
 //! it meets none, and shares every other leaf by `Arc`. The rewritten
 //! fragments are split evenly into `ceil(F / 32)` new leaves. Sizing each
 //! new leaf replays a copy of the insert generator, so an insert allocates
-//! only the new leaves' columns, fences and `Arc`s, the new slice of
+//! only the new leaves' blocks, fences and `Arc`s, the new slice of
 //! leaves and the new top heads column.
+//!
+//! **Allocations of an insert (§5 bench ruling C3).** With `p` new leaves,
+//! of which those above 16 fragments build a fence:
+//! `2 + 4 p + Σ fence(new leaf)`: the slice of leaves and the top heads
+//! column (one each), then per new leaf its three blocks (`u64`, `u32`,
+//! keys; none is empty, as a leaf has a fragment) and its `Arc`, plus what
+//! `FenceIndex::build` allocates over its starts past `cp`. A narrow
+//! insert into a leaf with room makes one leaf: `6 + fence(leaf)`.
 //!
 //! # The top level (§5 bench rulings B1 and B3)
 //!
@@ -202,13 +210,15 @@ impl MemFrags {
     fn count_first_le(&self, k: &Kernels, key: &[u8]) -> usize {
         let n = self.leaves.len();
         let starts = LeafStarts(&self.leaves);
-        match count_le_heads(k, &starts, &self.heads, n, self.prefix(), key) {
-            Ok(c) => c,
+        let found = count_le_heads(k, &starts, &self.heads, n, self.prefix(), key);
+        match (found.count, found.rest) {
+            (Ok(c), _) => c,
             // A head tie across tree nodes: leaves whose first starts share
             // 8 bytes past the prefix. A binary search settles it.
-            Err(lo) => {
+            (Err(lo), Some(r)) => count_le_in(k, &starts, self.cp, r, lo, n),
+            (Err(lo), None) => {
                 let rest = key.get(self.cp..).unwrap_or_default();
-                count_le_in(k, &starts, self.cp, rest, lo, n)
+                count_le_in(k, &starts, self.cp, (rest, head_of(rest)), lo, n)
             }
         }
     }
