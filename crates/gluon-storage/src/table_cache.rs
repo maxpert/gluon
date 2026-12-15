@@ -1012,17 +1012,20 @@ impl TableCache {
     /// Full table, then a held one; only when no Full table is left to
     /// demote, evict an idle shell, then a held one. A held table's bytes
     /// (pending) count as freed: they are, when its last holder drops it,
-    /// with no further call here (review fix 1).
-    fn make_room(self: &Arc<Self>, held: &mut Held<'_>, extra: u64) {
+    /// with no further call here (review fix 1). Returns whether `extra`
+    /// fits; `false` means nothing more can be demoted or evicted (slice
+    /// 048a: `MetaCharge::set` charges regardless only then).
+    fn make_room(self: &Arc<Self>, held: &mut Held<'_>, extra: u64) -> bool {
         while self.over_by(extra) {
             if !self.demote_one(held, false)
                 && !self.demote_one(held, true)
                 && !self.evict_shell(held, false)
                 && !self.evict_shell(held, true)
             {
-                return;
+                return false;
             }
         }
+        true
     }
 
     /// Whether `extra` more bytes would pass the share, pending bytes
@@ -1301,7 +1304,7 @@ pub(crate) struct MetaCharge {
     bytes: u64,
     room: Option<Arc<TableCache>>,
     /// The bytes counted in `TableCache::pending` for this charge (see
-    /// `TableCache::evict_meta`); 0 if none.
+    /// `TableCache::demote_locked`, `TableCache::evict_shell`); 0 if none.
     pending: AtomicU64,
 }
 
@@ -1331,7 +1334,8 @@ impl MetaCharge {
     }
 
     /// Counts the charge as pending: its table was evicted while held
-    /// (see `TableCache::evict_meta`). Once; lock held.
+    /// (see `TableCache::demote_locked`, `TableCache::evict_shell`). Once;
+    /// lock held.
     pub(crate) fn mark_pending(&self) {
         if self.bytes > 0
             && let Some(cache) = &self.room
@@ -1391,7 +1395,9 @@ impl MetaCharge {
                 if !self.charge.try_grow(bytes, limit, &cache.pending) {
                     let mut held = cache.lock();
                     self.charge
-                        .grow_locked(bytes, |extra| cache.make_room(&mut held, extra));
+                        .grow_locked(bytes, limit, &cache.pending, |extra| {
+                            cache.make_room(&mut held, extra)
+                        });
                 }
             }
             _ => self.charge.set(bytes),
