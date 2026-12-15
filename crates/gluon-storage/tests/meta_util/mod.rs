@@ -1004,6 +1004,34 @@ impl Store {
         }
     }
 
+    /// The sum of the shell charges, each table's own (shells may differ by
+    /// their footer keys): every table opened at a 1-byte share, one at a
+    /// time.
+    pub fn shell_sum_each(&self) -> u64 {
+        let (db, _fs) = self.open(Share::Bytes(1), Cache::Warm);
+        let mut sum = 0;
+        for t in &self.tables {
+            let k = self.key(self.range_of(t).0);
+            db.get(&k).unwrap();
+            let c = db
+                .table_charges()
+                .into_iter()
+                .find(|c| c.number == t.number)
+                .unwrap_or_else(|| {
+                    panic!("{}: table {} not loaded after a get", self.name, t.number)
+                });
+            assert_eq!(
+                c.form,
+                TableForm::Shell,
+                "{}: at a 1-byte share: {c:?}",
+                self.name
+            );
+            sum += c.charge;
+        }
+        db.close().unwrap();
+        sum
+    }
+
     /// The sum of the shell charges: every table's shell charge.
     pub fn shell_sum(&self) -> u64 {
         shell_charge(self) * self.tables.len() as u64
