@@ -1510,6 +1510,28 @@ impl<'a> KeyPageView<'a> {
         }
     }
 
+    /// Slice 048b (R4): the index of the first entry whose user key is
+    /// `> key`, or `len()` when there is none: the upper bound a reverse
+    /// seek positions at. As [`KeyPageView::seek`], with the binary search
+    /// inside the head tie run going past the entries equal to `key`.
+    pub(crate) fn seek_after(&self, key: &[u8]) -> usize {
+        let nd = match self.needle(key) {
+            Ok(nd) => nd,
+            Err(Ordering::Less) => return 0,
+            Err(_) => return self.l.n,
+        };
+        let (mut lo, mut hi) = self.tie_run(nd.head);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cmp_tied(mid, &nd) == Ordering::Greater {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
     /// [`KeyPageView::seek`] of a split needle.
     #[inline]
     fn seek_needle(&self, nd: &Needle<'_>) -> usize {
