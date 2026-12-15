@@ -604,6 +604,15 @@ impl Memtable {
 /// grown to a refill's size, refilling allocates nothing. The current
 /// entry is lent out of them ([`MemRange::key`] and the like) until the
 /// next step.
+///
+/// Reverse (slice 048b, R3): a reverse refill re-seeks the same way, to
+/// the last entry strictly before its position (or at or before a seek
+/// key, or the map's last entry), walks back from there through
+/// `Range::next_back` (one O(log n) search per entry: crossbeam's skiplist
+/// has no back links), and copies up to the same number of entries,
+/// doubling from [`FIRST_REFILL`] to [`REFILL`] as forward. Its buffers
+/// grow by the refill's mean entry size rather than [`reserve_for`]'s, so
+/// they stay about a refill's bytes whatever the refill's alignment.
 struct Cursor {
     map: Arc<Map>,
     /// Key bytes of the buffered entries, end to end.
@@ -628,8 +637,20 @@ struct Cursor {
     max_seq: Seq,
     /// Entries the next refill reads at most.
     refill: usize,
-    /// A refill reached the end of the map.
+    /// A refill reached the end of the map (in reverse: its start).
     done: bool,
+    /// Slice 048b (R3): the cursor walks backwards. The buffer then holds
+    /// a reverse refill's entries in the order they are yielded (internal
+    /// order descending), so stepping through it is the same as forward;
+    /// only the refill differs ([`Cursor::fill_rev`]). Set by the reverse
+    /// seeks, cleared by [`Cursor::seek`]. `prev` on a forward cursor
+    /// turns it round by a reverse seek strictly before its current entry
+    /// (`turn_back`); the merge above never steps a cursor the other way,
+    /// it re-seeks.
+    rev: bool,
+    /// Reverse only, before the first refill: start from the map's last
+    /// entry (`seek_to_last`) rather than from `key`.
+    from_end: bool,
 }
 
 /// One buffered entry: where its key and value lie in the cursor's flat
@@ -674,6 +695,8 @@ impl Cursor {
             max_seq,
             refill: FIRST_REFILL,
             done: false,
+            rev: false,
+            from_end: false,
         }
     }
 
@@ -686,6 +709,8 @@ impl Cursor {
         self.after = None;
         self.refill = FIRST_REFILL;
         self.done = false;
+        self.rev = false;
+        self.from_end = false;
     }
 
     /// Empties the buffer; no entry is current.
@@ -759,6 +784,139 @@ impl Cursor {
         self.after = Some(0);
         self.clear();
         self.advance()
+    }
+
+    /// Slice 048b (R3): turns the cursor to reverse; the next
+    /// [`Cursor::prev`] reaches the last entry whose user key is `<= key`
+    /// (the oldest version of the greatest such key). Keeps the buffers'
+    /// capacity.
+    fn seek_rev(&mut self, key: &[u8]) {
+        self.seek_back(key, None);
+    }
+
+    /// As [`Cursor::seek_rev`], with `< key`: the refill starts strictly
+    /// before `(key, Seq::MAX)`, which sorts before every version of `key`.
+    fn seek_rev_before(&mut self, key: &[u8]) {
+        self.seek_back(key, Some(Seq::MAX));
+    }
+
+    /// Turns the cursor to reverse; the next [`Cursor::prev`] reaches the
+    /// map's last entry.
+    fn seek_to_last(&mut self) {
+        self.seek_back(&[], None);
+        self.from_end = true;
+    }
+
+    /// The reverse seeks: the next reverse refill reads back from
+    /// `(key, 0)` inclusive (`after` `None`: every version of `key`, the
+    /// greatest position a version of it can have) or from strictly
+    /// before `(key, seq)`.
+    fn seek_back(&mut self, key: &[u8], after: Option<Seq>) {
+        self.clear();
+        self.key.clear();
+        self.key.extend_from_slice(key);
+        self.after = after;
+        self.refill = FIRST_REFILL;
+        self.done = false;
+        self.rev = true;
+        self.from_end = false;
+    }
+
+    /// Steps to the previous entry in internal order (skipping those above
+    /// `max_seq`); false before the first. On a forward cursor it first
+    /// turns around ([`Cursor::turn_back`]).
+    fn prev(&mut self) -> bool {
+        if !self.rev {
+            self.turn_back();
+        }
+        loop {
+            if self.pos < self.slots.len() {
+                self.pos += 1;
+                self.valid = true;
+                return true;
+            }
+            if self.done {
+                self.valid = false;
+                return false;
+            }
+            self.fill_rev();
+        }
+    }
+
+    /// Turns a forward cursor to reverse in place: the next step back
+    /// reaches the entry before the current one, or, with none current,
+    /// the entry before the start (if the cursor has read nothing) or the
+    /// last entry (if it ran off the end). The merge never needs this (it
+    /// seeks to turn); it keeps `prev` total.
+    #[cold]
+    fn turn_back(&mut self) {
+        match self.slot().copied() {
+            Some(cur) => {
+                let k = self
+                    .keys
+                    .get(cur.key_start..cur.key_end)
+                    .unwrap_or_default()
+                    .to_vec();
+                self.seek_back(&k, Some(cur.seq));
+            }
+            None if self.after.is_none() && !self.done => {
+                let k = std::mem::take(&mut self.key);
+                self.seek_back(&k, Some(Seq::MAX));
+            }
+            None => self.seek_to_last(),
+        }
+    }
+
+    /// Steps back past every version of the current entry's user key, to
+    /// the last entry (its oldest version) of the greatest smaller user
+    /// key; false before the first. From no current entry it is a plain
+    /// step back.
+    fn skip_user_key_back(&mut self) -> bool {
+        let Some(&cur) = self.slot() else {
+            return self.prev();
+        };
+        if !self.rev {
+            // A forward cursor: back from before every version of its key.
+            let k = self
+                .keys
+                .get(cur.key_start..cur.key_end)
+                .unwrap_or_default()
+                .to_vec();
+            self.seek_back(&k, Some(Seq::MAX));
+            return self.prev();
+        }
+        while self.pos < self.slots.len() {
+            let s = self.slots[self.pos];
+            self.pos += 1;
+            if s.prefix != cur.prefix
+                || self.keys.get(s.key_start..s.key_end)
+                    != self.keys.get(cur.key_start..cur.key_end)
+            {
+                return true;
+            }
+        }
+        if self.done {
+            self.valid = false;
+            return false;
+        }
+        // Every buffered entry from the current one on has its user key.
+        // Refill from strictly before `(key, Seq::MAX)`: past every version
+        // of `key`, whatever its seq, without reading them. The position
+        // (the last entry read) is normally that key; it is a smaller one
+        // when the last entries read were above `max_seq`, and then the
+        // hidden entries between are read again (and skipped again).
+        if self.keys.get(cur.key_start..cur.key_end) != Some(self.key.as_slice()) {
+            let k = self
+                .keys
+                .get(cur.key_start..cur.key_end)
+                .unwrap_or_default();
+            self.key.clear();
+            self.key.extend_from_slice(k);
+        }
+        self.after = Some(Seq::MAX);
+        self.from_end = false;
+        self.clear();
+        self.prev()
     }
 
     /// The current entry's user key (empty if there is none).
@@ -857,6 +1015,79 @@ impl Cursor {
             None => self.done = true,
         }
     }
+
+    /// Slice 048b (R3): the reverse refill. Reads up to `self.refill`
+    /// entries backwards from the position (skipping those above
+    /// `max_seq`) into the buffer, in the order read (internal order
+    /// descending), and moves the position to the last one read; sets
+    /// `done` if the map's start came first. The position is `(key, 0)`
+    /// inclusive before the first refill of a `seek_rev` (every version of
+    /// `key`), the map's end for `seek_to_last`, and else strictly before
+    /// `(key, after)`. The skiplist has no back links: each step back is
+    /// one search from the top (crossbeam's `next_back`), `O(log n)`
+    /// (Decision E2). The guard is dropped before returning, as forward.
+    fn fill_rev(&mut self) {
+        let limit = self.refill;
+        self.refill = (limit * 2).min(REFILL);
+        self.clear();
+        if self.slots.capacity() < REFILL {
+            self.slots.reserve(REFILL);
+        }
+        let probe = Probe::new(&self.key, self.after.unwrap_or(0));
+        let probe: &dyn LookupKey = &probe;
+        let hi = match self.after {
+            _ if self.from_end => Bound::Unbounded,
+            None => Bound::Included(probe),
+            Some(_) if planted(Canary::MemRevInclusive) => Bound::Included(probe),
+            Some(_) => Bound::Excluded(probe),
+        };
+        let mut read = 0;
+        let guard = &epoch::pin();
+        let mut last: Option<base::Entry<'_, '_, InternalKey, Entry>> = None;
+        for e in self
+            .map
+            .range::<dyn LookupKey, _>((Bound::Unbounded, hi), guard)
+            .rev()
+        {
+            let (k, v) = (e.key(), e.value());
+            if k.seq <= self.max_seq {
+                // Room for this entry and the rest of a full refill at the
+                // refill's mean sizes so far: one large value does not
+                // reserve a refill of large values (see `reserve_mean`).
+                let (copied, left) = (self.slots.len(), REFILL.saturating_sub(read + 1));
+                reserve_mean(&mut self.keys, k.key.len(), copied, left);
+                reserve_mean(&mut self.vals, v.value.len(), copied, left);
+                let key_start = self.keys.len();
+                self.keys.extend_from_slice(&k.key);
+                let val_start = self.vals.len();
+                self.vals.extend_from_slice(&v.value);
+                self.slots.push(Slot {
+                    prefix: k.prefix,
+                    key_start,
+                    key_end: self.keys.len(),
+                    val_start,
+                    val_end: self.vals.len(),
+                    seq: k.seq,
+                    kind: v.kind,
+                });
+            }
+            read += 1;
+            if read == limit {
+                last = Some(e);
+                break;
+            }
+        }
+        self.from_end = false;
+        match last {
+            Some(e) => {
+                let k = e.key();
+                self.key.clear();
+                self.key.extend_from_slice(&k.key);
+                self.after = Some(k.seq);
+            }
+            None => self.done = true,
+        }
+    }
 }
 
 /// Makes room in `buf` for `len` more bytes; if it must grow, for `len`
@@ -871,6 +1102,27 @@ fn reserve_for(buf: &mut Vec<u8>, len: usize, entries: usize) {
 
 /// Most bytes a cursor buffer reserves ahead of need: see [`reserve_for`].
 const RESERVE_AHEAD: usize = 256 << 10;
+
+/// Slice 048b: the reverse refill's growth. Makes room in `buf` for `len`
+/// more bytes; if it must grow, for those and for `left` more entries at
+/// the mean size of this refill's `copied` entries and this one, up to
+/// [`RESERVE_AHEAD`] bytes. Unlike [`reserve_for`], where a large value
+/// falls in a refill does not decide how much it reserves (`len` × the
+/// entries left would reserve a refill of large values for one met early
+/// in it), so a reverse walk's buffers grow to about a refill's bytes,
+/// whatever the refills' alignment. Once grown to the largest refill
+/// passed, refilling allocates nothing, as forward.
+#[inline]
+fn reserve_mean(buf: &mut Vec<u8>, len: usize, copied: usize, left: usize) {
+    if buf.capacity() - buf.len() < len {
+        let mean = (buf.len() + len) / (copied + 1);
+        buf.reserve(
+            len.saturating_add(mean.saturating_mul(left))
+                .min(RESERVE_AHEAD)
+                .max(len),
+        );
+    }
+}
 
 /// Iterator returned by [`Memtable::range`].
 ///
@@ -899,6 +1151,33 @@ impl MemRange {
     /// false at the end.
     pub(crate) fn skip_user_key(&mut self) -> bool {
         self.0.skip_user_key()
+    }
+
+    /// Slice 048b: the next [`MemRange::prev`] reaches the last entry
+    /// whose user key is `<= key`. No entry is current until then.
+    pub(crate) fn seek_rev(&mut self, key: &[u8]) {
+        self.0.seek_rev(key);
+    }
+
+    /// Slice 048b: as [`MemRange::seek_rev`], with `< key`.
+    pub(crate) fn seek_rev_before(&mut self, key: &[u8]) {
+        self.0.seek_rev_before(key);
+    }
+
+    /// Slice 048b: the next [`MemRange::prev`] reaches the last entry.
+    pub(crate) fn seek_to_last(&mut self) {
+        self.0.seek_to_last();
+    }
+
+    /// Slice 048b: steps to the previous entry; false before the first.
+    pub(crate) fn prev(&mut self) -> bool {
+        self.0.prev()
+    }
+
+    /// Slice 048b: steps back to the last entry of the greatest user key
+    /// below the current one's; false before the first.
+    pub(crate) fn skip_user_key_back(&mut self) -> bool {
+        self.0.skip_user_key_back()
     }
 
     /// The current entry's user key.
@@ -965,6 +1244,10 @@ impl Iterator for MemIter {
 
 #[cfg(test)]
 mod tests;
+
+/// Slice 048b's red tests for the reverse cursor (acceptance §4.5).
+#[cfg(test)]
+mod rev_tests;
 
 /// Implementer tests for maintainer rulings not covered by `tests.rs`.
 #[cfg(test)]

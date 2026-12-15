@@ -28,6 +28,18 @@
 //!   [`LINEAR_MAX_SOURCES`] sources (measured: 1) a linear pass over the
 //!   heads instead. Both pick the least head under the same total order,
 //!   so they agree exactly.
+//! - **Reverse (slice 048b, R1, R2).** A merge positioned by
+//!   [`MergingIter::seek_rev`] or [`MergingIter::seek_rev_before`] yields
+//!   internal keys in reverse: user key descending, then seq ascending. The
+//!   selection is the same loser tree (or linear pass) over the same heads,
+//!   with the order reversed by a const generic on the compare, so the
+//!   forward path compiles to the code it was. A merge does not turn
+//!   round in place: a direction change is a re-seek of every source
+//!   (`DbIter` does it, R5). Each source steps back on its own: a memtable
+//!   cursor by reverse refills, a table by its key pages backwards (and a
+//!   shell by its index level 0 pages backwards), a level by its tables
+//!   from last to first. v1 tables are forward only: a reverse seek over
+//!   one is `InvalidArgument`.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -39,9 +51,10 @@ use gluon_simd::Kernels;
 use crate::block::Entry;
 use crate::cache::{CacheRef, Pages};
 use crate::db::{TableHandle, Version};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
+use crate::page::{Canary, planted};
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
 use crate::table2::{EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
@@ -148,6 +161,78 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// Slice 048b (R2): positions the source so that the next
+    /// [`Source::prev`] reaches its last entry whose user key is `<= key`
+    /// (its last entry if `None`). No entry is current until then.
+    /// `InvalidArgument` on a forward-only source (`V1`).
+    fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
+        match self {
+            Source::Mem(m) => {
+                match key {
+                    Some(k) => m.seek_rev(k),
+                    None => m.seek_to_last(),
+                }
+                Ok(())
+            }
+            Source::Table(t) => match key {
+                Some(k) => t.it.seek_for_prev(k),
+                None => t.it.seek_to_last(),
+            },
+            Source::Level(l) => l.seek_rev(key),
+            Source::V1(_) => Err(forward_only()),
+        }
+    }
+
+    /// As [`Source::seek_rev`], on the last entry whose user key is
+    /// `< key` (a direction switch).
+    fn seek_rev_before(&mut self, key: &[u8]) -> Result<()> {
+        match self {
+            Source::Mem(m) => {
+                m.seek_rev_before(key);
+                Ok(())
+            }
+            Source::Table(t) => t.it.seek_before(key),
+            Source::Level(l) => l.seek_rev_before(key),
+            Source::V1(_) => Err(forward_only()),
+        }
+    }
+
+    /// Steps back to the previous entry; `Ok(false)` before the first.
+    #[inline]
+    fn prev(&mut self) -> Result<bool> {
+        match self {
+            Source::Mem(m) => Ok(m.prev()),
+            Source::Table(t) => t.it.step_back(&mut t.cur),
+            Source::Level(l) => l.prev(),
+            Source::V1(_) => Err(forward_only()),
+        }
+    }
+
+    /// Steps back past every remaining version of the current user key,
+    /// to the last entry with a smaller one; `Ok(false)` before the first.
+    fn skip_user_key_back(&mut self) -> Result<bool> {
+        match self {
+            Source::Mem(m) => Ok(m.skip_user_key_back()),
+            Source::Table(t) => t.it.skip_back(&mut t.cur),
+            Source::Level(l) => l.skip_user_key_back(),
+            Source::V1(_) => Err(forward_only()),
+        }
+    }
+
+    /// Slice 048b (R5, ruling R6): the next read starts again at one group
+    /// (a direction switch).
+    fn restart_read_ahead(&mut self) {
+        match self {
+            Source::Table(t) => t.it.restart_read_ahead(),
+            Source::Level(l) => {
+                if let Some(it) = l.it.as_mut() {
+                    it.restart_read_ahead();
+                }
+            }
+            Source::Mem(_) | Source::V1(_) => {}
+        }
+    }
+
     /// The current entry's user key, valid until the next step.
     #[inline]
     pub(crate) fn key(&self) -> &[u8] {
@@ -225,6 +310,13 @@ impl<'a> Source<'a> {
             Source::V1(t) => t.value(),
         }
     }
+}
+
+/// A reverse call on `Source::V1`, the `scan_sources` test hook's
+/// forward-only v1 table (slice 048b, R2).
+#[cold]
+fn forward_only() -> Error {
+    Error::InvalidArgument("a v1 table source is forward-only: no reverse iteration".into())
 }
 
 /// A table source's current entry (slice 040). `Table2Iter` lends each
@@ -403,6 +495,86 @@ impl<'a> TableIt<'a> {
             }
         }
     }
+
+    /// Slice 048b: positions after the last entry whose user key is
+    /// `<= key` ([`Table2Iter::seek_for_prev`]).
+    fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
+        match self {
+            TableIt::Cached(i) => i.seek_for_prev(key),
+            TableIt::Direct(i) => i.seek_for_prev(key),
+        }
+    }
+
+    /// Slice 048b: positions after the last entry whose user key is
+    /// `< key`.
+    fn seek_before(&mut self, key: &[u8]) -> Result<()> {
+        match self {
+            TableIt::Cached(i) => i.seek_before(key),
+            TableIt::Direct(i) => i.seek_before(key),
+        }
+    }
+
+    /// Slice 048b: positions after the table's last entry (a seek).
+    fn seek_to_last(&mut self) -> Result<()> {
+        match self {
+            TableIt::Cached(i) => i.seek_to_last(),
+            TableIt::Direct(i) => i.seek_to_last(),
+        }
+    }
+
+    /// Slice 048b: positions after the table's last entry, keeping the
+    /// read size handed over (a level's reverse walk).
+    fn seek_end(&mut self) -> Result<()> {
+        match self {
+            TableIt::Cached(i) => i.seek_end(),
+            TableIt::Direct(i) => i.seek_end(),
+        }
+    }
+
+    /// Slice 048b: the next read starts again at one group.
+    fn restart_read_ahead(&mut self) {
+        match self {
+            TableIt::Cached(i) => i.restart_read_ahead(),
+            TableIt::Direct(i) => i.restart_read_ahead(),
+        }
+    }
+
+    /// Slice 048b: steps back to the previous entry, copied into `cur`;
+    /// `Ok(false)` before the first.
+    #[inline]
+    fn step_back(&mut self, cur: &mut Current) -> Result<bool> {
+        let e = match self {
+            TableIt::Cached(i) => i.prev()?,
+            TableIt::Direct(i) => i.prev()?,
+        };
+        match e {
+            Some(e) => {
+                cur.set(&e);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Slice 048b: steps back past every entry whose user key is `cur`'s,
+    /// to the last with a smaller one, copied into `cur`; `Ok(false)`
+    /// before the first. Passed entries are compared in place.
+    fn skip_back(&mut self, cur: &mut Current) -> Result<bool> {
+        loop {
+            let e = match self {
+                TableIt::Cached(i) => i.prev()?,
+                TableIt::Direct(i) => i.prev()?,
+            };
+            match e {
+                Some(e) if e.key == cur.key.as_slice() => {}
+                Some(e) => {
+                    cur.set(&e);
+                    return Ok(true);
+                }
+                None => return Ok(false),
+            }
+        }
+    }
 }
 
 /// One table v2 as a source.
@@ -529,6 +701,111 @@ impl<'a> LevelIter<'a> {
                 self.live = false;
             }
             if !self.open(self.next)? {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Slice 048b (R2): opens the last table whose smallest key is `<=
+    /// key` (the last table if `None`) and positions after its last entry
+    /// whose user key is `<= key`; with no such table the level has
+    /// nothing in reverse. The read-ahead state is handed over by
+    /// [`LevelIter::open`], as forward.
+    fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
+        let tables = self.tables.get();
+        let i = match key {
+            Some(k) => tables.partition_point(|t| t.meta.smallest.as_slice() <= k),
+            None => tables.len(),
+        };
+        self.live = false;
+        let Some(i) = i.checked_sub(1) else {
+            self.next = 0;
+            return Ok(());
+        };
+        if self.open(i)?
+            && let Some(it) = self.it.as_mut()
+        {
+            match key {
+                Some(k) => it.seek_for_prev(k)?,
+                None => it.seek_to_last()?,
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`LevelIter::seek_rev`], on the last entry whose user key is
+    /// `< key`: the last table whose smallest key is `< key`.
+    fn seek_rev_before(&mut self, key: &[u8]) -> Result<()> {
+        let i = self
+            .tables
+            .get()
+            .partition_point(|t| t.meta.smallest.as_slice() < key);
+        self.live = false;
+        let Some(i) = i.checked_sub(1) else {
+            self.next = 0;
+            return Ok(());
+        };
+        if self.open(i)?
+            && let Some(it) = self.it.as_mut()
+        {
+            it.seek_before(key)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the table before the one read (`next - 2`, as `open` leaves
+    /// `next` one past the table it opens), positioned after its last
+    /// entry; `false` (and nothing before) at the level's first table.
+    fn open_back(&mut self) -> Result<bool> {
+        let Some(i) = self.next.checked_sub(2) else {
+            self.next = 0;
+            self.live = false;
+            return Ok(false);
+        };
+        if !self.open(i)? {
+            return Ok(false);
+        }
+        if let Some(it) = self.it.as_mut() {
+            it.seek_end()?;
+        }
+        Ok(true)
+    }
+
+    /// Slice 048b: steps back to the previous entry, across the level's
+    /// tables; `Ok(false)` before the first.
+    fn prev(&mut self) -> Result<bool> {
+        loop {
+            if self.live
+                && let Some(it) = self.it.as_mut()
+            {
+                if it.step_back(&mut self.cur)? {
+                    return Ok(true);
+                }
+                self.live = false;
+            }
+            if !self.open_back()? {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Slice 048b: steps back past every version of the current user key,
+    /// across the level's tables (the key stays in the current entry's
+    /// buffer from table to table, as forward).
+    fn skip_user_key_back(&mut self) -> Result<bool> {
+        if !self.live {
+            return self.prev();
+        }
+        loop {
+            if self.live
+                && let Some(it) = self.it.as_mut()
+            {
+                if it.skip_back(&mut self.cur)? {
+                    return Ok(true);
+                }
+                self.live = false;
+            }
+            if !self.open_back()? {
                 return Ok(false);
             }
         }
@@ -721,6 +998,12 @@ pub(crate) struct MergingIter<'a, const W: bool = false> {
     /// Watched only: a stepped source's buffers grew since
     /// [`MergingIter::take_grew`].
     grew: bool,
+    /// Slice 048b (R1): the merge runs in reverse (set by the reverse
+    /// seeks, cleared by [`MergingIter::seek`]). Selection then orders by
+    /// the exact reverse of internal order through its own instance of
+    /// the compare (`less::<true>`), so the forward compare carries no
+    /// direction test.
+    rev: bool,
 }
 
 impl<const W: bool> fmt::Debug for MergingIter<'_, W> {
@@ -776,9 +1059,30 @@ impl<'a> MergingIter<'a> {
             winner: None,
             seen: Vec::new(),
             grew: false,
+            rev: false,
         };
-        it.rebuild();
+        it.rebuild::<false>();
         Ok(it)
+    }
+
+    /// Slice 048b: a merge over `sources` (newest first) positioned
+    /// nowhere: no source is read until the first seek of either kind
+    /// (a `DbIter` whose first call is a reverse seek reads no first
+    /// group of any table).
+    pub(crate) fn unpositioned(sources: Vec<Source<'a>>) -> Self {
+        let k = sources.len();
+        let tree = k > LINEAR_MAX_SOURCES;
+        MergingIter {
+            heads: vec![Head::DONE; k],
+            sources,
+            kernels: gluon_simd::kernels(),
+            use_tree: tree,
+            tree: if tree { vec![0; 3 * k] } else { Vec::new() },
+            winner: None,
+            seen: Vec::new(),
+            grew: false,
+            rev: false,
+        }
     }
 
     /// This merge, watched (see `W`): a `DbIter`'s, which charges its
@@ -795,6 +1099,7 @@ impl<'a> MergingIter<'a> {
             winner: self.winner,
             seen,
             grew: false,
+            rev: self.rev,
         }
     }
 }
@@ -808,13 +1113,14 @@ impl<'a, const W: bool> MergingIter<'a, W> {
     /// succeeds.
     pub(crate) fn seek(&mut self, key: Option<&[u8]>) -> Result<()> {
         let key = key.unwrap_or_default();
+        self.rev = false;
         for i in 0..self.sources.len() {
             self.heads[i] = Head::DONE;
             self.sources[i].seek(key)?;
             let live = self.sources[i].advance()?;
             self.heads[i] = Head::of(&self.sources[i], live);
         }
-        self.rebuild();
+        self.rebuild::<false>();
         Ok(())
     }
 
@@ -857,17 +1163,24 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             .fold(own, |acc, s| acc.saturating_add(s.held_bytes()))
     }
 
-    /// Whether source `a`'s head sorts before source `b`'s: internal order,
-    /// exhausted sources last, and the lower index first on a full tie. A
-    /// strict total order, so the linear pass and the tree agree.
+    /// Whether source `a`'s head sorts before source `b`'s: internal order
+    /// (`R` false) or its exact reverse (`R` true: user key descending,
+    /// then seq ascending; slice 048b, R1), exhausted sources last, and the
+    /// lower index first on a full tie. A strict total order, so the
+    /// linear pass and the tree agree. `R` is a const: each direction has
+    /// its own compare, with no test of the direction in it.
     #[inline]
-    fn less(&self, a: usize, b: usize) -> bool {
+    fn less<const R: bool>(&self, a: usize, b: usize) -> bool {
         let (ha, hb) = (self.heads[a], self.heads[b]);
         if !(ha.live && hb.live) {
             return if ha.live == hb.live { a < b } else { ha.live };
         }
         if ha.prefix != hb.prefix {
-            return ha.prefix < hb.prefix;
+            return if R {
+                ha.prefix > hb.prefix
+            } else {
+                ha.prefix < hb.prefix
+            };
         }
         let keys = if ha.len > PREFIX_LEN && hb.len > PREFIX_LEN {
             // Bytes 0..8 are equal; compare from byte 8.
@@ -883,7 +1196,14 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             // prefix) is a prefix of the other, or equal to it.
             ha.len.cmp(&hb.len)
         };
-        match keys.then(hb.seq.cmp(&ha.seq)) {
+        let order = if !R {
+            keys.then(hb.seq.cmp(&ha.seq))
+        } else if planted(Canary::RevMergeIgnoresSeq) {
+            keys.reverse()
+        } else {
+            keys.reverse().then(ha.seq.cmp(&hb.seq))
+        };
+        match order {
             Ordering::Less => true,
             Ordering::Greater => false,
             Ordering::Equal => a < b,
@@ -901,26 +1221,26 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             && (ha.len <= PREFIX_LEN || self.sources[a].key() == self.sources[b].key())
     }
 
-    /// The least live head by a linear pass.
-    fn select_linear(&self) -> Option<usize> {
+    /// The least live head (in direction `R`) by a linear pass.
+    fn select_linear<const R: bool>(&self) -> Option<usize> {
         let mut best: Option<usize> = None;
         for i in 0..self.heads.len() {
             if !self.heads[i].live {
                 continue;
             }
             best = match best {
-                Some(b) if !self.less(i, b) => Some(b),
+                Some(b) if !self.less::<R>(i, b) => Some(b),
                 _ => Some(i),
             };
         }
         best
     }
 
-    /// Recomputes the winner from every head: a linear pass, or a full
-    /// rebuild of the tree.
-    fn rebuild(&mut self) {
+    /// Recomputes the winner (in direction `R`) from every head: a linear
+    /// pass, or a full rebuild of the tree.
+    fn rebuild<const R: bool>(&mut self) {
         if !self.use_tree {
-            self.winner = self.select_linear();
+            self.winner = self.select_linear::<R>();
             return;
         }
         let k = self.heads.len();
@@ -934,7 +1254,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         }
         for p in (1..k).rev() {
             let (a, b) = (self.tree[k + 2 * p], self.tree[k + 2 * p + 1]);
-            let (w, l) = if self.less(a, b) { (a, b) } else { (b, a) };
+            let (w, l) = if self.less::<R>(a, b) { (a, b) } else { (b, a) };
             self.tree[k + p] = w;
             self.tree[p] = l;
         }
@@ -943,10 +1263,10 @@ impl<'a, const W: bool> MergingIter<'a, W> {
     }
 
     /// Replays the path from source `i`'s leaf to the root after `i`, the
-    /// winner, changed: one compare per level.
-    fn replay(&mut self, i: usize) {
+    /// winner, changed: one compare per level (in direction `R`).
+    fn replay<const R: bool>(&mut self, i: usize) {
         if !self.use_tree {
-            self.winner = self.select_linear();
+            self.winner = self.select_linear::<R>();
             return;
         }
         let k = self.heads.len();
@@ -954,7 +1274,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         let mut p = (k + i) / 2;
         while p >= 1 {
             let l = self.tree[p];
-            if self.less(l, w) {
+            if self.less::<R>(l, w) {
                 self.tree[p] = w;
                 w = l;
             }
@@ -990,7 +1310,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         let live = self.sources[w].advance()?;
         self.note(w);
         self.heads[w] = Head::of(&self.sources[w], live);
-        self.replay(w);
+        self.replay::<false>(w);
         Ok(())
     }
 
@@ -1018,11 +1338,107 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         self.heads[w] = Head::of(&self.sources[w], live);
         if others {
             // A loser tree replays only the winner's path.
-            self.rebuild();
+            self.rebuild::<false>();
         } else {
-            self.replay(w);
+            self.replay::<false>(w);
         }
         Ok(())
+    }
+
+    /// Slice 048b (R1, R2): turns the merge to reverse and positions
+    /// every source on its last entry whose user key is `<= key` (each
+    /// source's last entry if `None`); the winner is then the greatest
+    /// entry in internal order among them (user key descending, seq
+    /// ascending). Every source is moved and the selection rebuilt, as
+    /// [`MergingIter::seek`]. `InvalidArgument` on a forward-only source
+    /// (`Source::V1`).
+    pub(crate) fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
+        self.rev = true;
+        for i in 0..self.sources.len() {
+            self.heads[i] = Head::DONE;
+            self.sources[i].seek_rev(key)?;
+            let live = self.sources[i].prev()?;
+            self.heads[i] = Head::of(&self.sources[i], live);
+        }
+        self.rebuild::<true>();
+        Ok(())
+    }
+
+    /// As [`MergingIter::seek_rev`], on each source's last entry whose
+    /// user key is `< key` (a direction switch).
+    pub(crate) fn seek_rev_before(&mut self, key: &[u8]) -> Result<()> {
+        self.rev = true;
+        for i in 0..self.sources.len() {
+            self.heads[i] = Head::DONE;
+            self.sources[i].seek_rev_before(key)?;
+            let live = self.sources[i].prev()?;
+            self.heads[i] = Head::of(&self.sources[i], live);
+        }
+        self.rebuild::<true>();
+        Ok(())
+    }
+
+    /// In reverse, steps the winning source back past its entry (the
+    /// reverse twin of [`MergingIter::advance`]). `InvalidArgument` on a
+    /// forward merge: a merge turns by seeking.
+    pub(crate) fn prev(&mut self) -> Result<()> {
+        if !self.rev {
+            return Err(not_reversed());
+        }
+        let Some(w) = self.winner else {
+            return Ok(());
+        };
+        let live = self.sources[w].prev()?;
+        self.note(w);
+        self.heads[w] = Head::of(&self.sources[w], live);
+        self.replay::<true>(w);
+        Ok(())
+    }
+
+    /// In reverse, steps every source holding the winner's user key back
+    /// past all its versions (the reverse twin of
+    /// [`MergingIter::skip_user_key`]): they are all at the heads, since
+    /// the winner's key is the greatest of them.
+    pub(crate) fn skip_user_key_back(&mut self) -> Result<()> {
+        if !self.rev {
+            return Err(not_reversed());
+        }
+        let Some(w) = self.winner else {
+            return Ok(());
+        };
+        let mut others = false;
+        for j in 0..self.sources.len() {
+            if j != w && self.same_user_key(j, w) {
+                let live = self.sources[j].skip_user_key_back()?;
+                self.note(j);
+                self.heads[j] = Head::of(&self.sources[j], live);
+                others = true;
+            }
+        }
+        let live = self.sources[w].skip_user_key_back()?;
+        self.note(w);
+        self.heads[w] = Head::of(&self.sources[w], live);
+        if others {
+            self.rebuild::<true>();
+        } else {
+            self.replay::<true>(w);
+        }
+        Ok(())
+    }
+
+    /// Whether the merge runs in reverse.
+    #[inline]
+    pub(crate) fn is_rev(&self) -> bool {
+        self.rev
+    }
+
+    /// Slice 048b (R5, ruling R6): every table source's next read starts
+    /// again at one group (a `DbIter`'s direction switch, before it
+    /// re-seeks).
+    pub(crate) fn restart_read_ahead(&mut self) {
+        for s in &mut self.sources {
+            s.restart_read_ahead();
+        }
     }
 
     /// The next entry in internal order, copied out, or `None` at the end.
@@ -1041,6 +1457,12 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         self.advance()?;
         Ok(Some(e))
     }
+}
+
+/// A reverse step on a merge that a forward seek positioned.
+#[cold]
+fn not_reversed() -> Error {
+    Error::InvalidArgument("a reverse step on a forward merge: seek in reverse first".into())
 }
 
 /// Live pairs with `start <= key < end` (no upper bound if `end` is `None`)
@@ -1158,6 +1580,10 @@ pub fn scan_sources(
     let sources = out;
     scan_with(sources, snapshot, start, end, limit, kernels)
 }
+
+/// Slice 048b's red tests for the reverse merge (acceptance §4.6).
+#[cfg(test)]
+mod rev_tests;
 
 #[cfg(test)]
 mod tests {

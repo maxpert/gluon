@@ -1,5 +1,6 @@
 //! Slice 048a (`the design notes`, Part 2):
-//! [`DbIter`], the public forward iterator.
+//! [`DbIter`], the public iterator; slice 048b
+//! (`the design notes`) adds reverse.
 //!
 //! # What it holds
 //!
@@ -24,7 +25,8 @@
 //!   buffers of its sources and the merge's own state, a metadata charge
 //!   whose growth makes room in the table cache (`MetaCharge`; ruling 2).
 //!   The charge is recomputed
-//!   after every positioning call, after any `next` in which a source's
+//!   after every positioning call and every direction switch (048b: a
+//!   switch re-seeks every source), after any `next` in which a source's
 //!   buffer grew, after a `next` that leaves the iterator invalid, and
 //!   every [`CHECK_EVERY`] `next` calls, which catches shrinking (review
 //!   R2). The merge is a watched one (`MergingIter<'_, true>`): after each
@@ -49,6 +51,38 @@
 //! the first key at or above `upper_bound`. Nothing is copied per entry
 //! beyond what the sources copy.
 //!
+//! # Resolution (reverse, slice 048b)
+//!
+//! The merge runs in reverse internal order (user key descending, seq
+//! ascending), so a key's versions arrive oldest first, from every source
+//! and from every key page of a version chain (`CONT_PREV`). The resolver
+//! decides a key only once the merge has passed all its versions (E1,
+//! RocksDB's `PrevInternal`): it copies the key into the **saved entry**
+//! when it reaches it, and, for each version at or below the read seq,
+//! the kind (and a value's bytes) over the saved one, so the saved entry
+//! ends on the newest visible version. A version above the read seq ends
+//! the key: every later one is newer still, so the merge skips the key's
+//! remaining versions in every source (`skip_user_key_back`). When the
+//! merge leaves the key, a saved value makes the iterator valid there
+//! (`key` and `value` lend from the saved entry) and a tombstone, or
+//! nothing visible, goes on to the next smaller key. Resolution stops, and
+//! the iterator becomes invalid, at the first key below `lower_bound`; a
+//! reverse seek at or past `upper_bound` starts below it. `prev` is
+//! resolution from where the last one stopped (the merge already stands
+//! on the next smaller key).
+//!
+//! **Direction switches** (R5, E4) re-seek every source: `prev` after a
+//! forward position saves the current key and seeks every source to its
+//! last entry below it (`seek_rev_before`); `next` after a reverse one
+//! seeks every source forward to the saved key and skips its versions.
+//! Either way the read size restarts at one group (ruling R6). One seek per
+//! source per switch.
+//!
+//! The saved key's buffer is 1 KiB (the longest key) from the first
+//! reverse call, and the value's grows to the largest visible value
+//! passed; both are part of the charge (P3), and neither allocates per
+//! entry once grown.
+//!
 //! # Errors
 //!
 //! A positioning call that fails returns its error and leaves the
@@ -64,8 +98,8 @@ use std::sync::atomic::Ordering;
 
 use super::{Core, IterOptions, SuperVersion};
 use crate::error::{Error, Result};
-use crate::iter::{MergingIter, ReadSet};
-use crate::key::{Kind, Seq};
+use crate::iter::{MergingIter, ReadSet, Source};
+use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::page::{Canary, planted};
 use crate::table_cache::MetaCharge;
 
@@ -114,10 +148,25 @@ struct State<'db> {
     /// Built at the first positioning call. Boxed: keeps `DbIter` small
     /// to move (one allocation, beside the merge's own, at the build).
     merge: Option<Box<MergingIter<'db, true>>>,
-    /// Positioned on a visible pair: the merge's winner.
+    /// Positioned on a visible pair: the merge's winner (forward), or the
+    /// saved entry (reverse).
     valid: bool,
     /// `next` calls left until the next charge check.
     check_in: u32,
+    /// Slice 048b: positioned by a reverse call. The merge then runs in
+    /// reverse and stands at the first entry past the current key, and
+    /// `key` and `value` lend from the saved entry (see "Resolution
+    /// (reverse)" in the module docs).
+    rev: bool,
+    /// The saved entry's key: the user key being resolved in reverse, and
+    /// once decided the current key. 1 KiB (`MAX_KEY_LEN`) from the first
+    /// reverse call, so it never grows; empty until then.
+    saved_key: Vec<u8>,
+    /// The saved entry's value: the newest visible version's value seen so
+    /// far, grown to the largest visible value passed.
+    saved_value: Vec<u8>,
+    /// The saved buffers' capacities when last charged.
+    saved_charged: usize,
 }
 
 impl fmt::Debug for DbIter<'_> {
@@ -177,6 +226,10 @@ impl<'db> DbIter<'db> {
                 merge: None,
                 valid: false,
                 check_in: CHECK_EVERY,
+                rev: false,
+                saved_key: Vec::new(),
+                saved_value: Vec::new(),
+                saved_charged: 0,
             },
             pin,
             _not_sync: PhantomData,
@@ -207,6 +260,9 @@ impl<'db> DbIter<'db> {
         if !st.valid {
             return Ok(());
         }
+        if st.rev {
+            return self.switch(State::turn_forward);
+        }
         let r = st
             .merge
             .as_mut()
@@ -217,6 +273,48 @@ impl<'db> DbIter<'db> {
         }
         st.check_in -= 1;
         if st.check_in == 0 || !st.valid || st.merge.as_ref().is_some_and(|m| m.grew()) {
+            self.update_charge();
+        }
+        r
+    }
+
+    /// Slice 048b: positions at the last live key `< upper_bound` and
+    /// `>= lower_bound` (invalid if there is none).
+    pub fn seek_to_last(&mut self) -> Result<()> {
+        let r = self.position_rev(None);
+        // Decision 7: one user op per seek-family call.
+        self.core.gate.op_done(1);
+        r
+    }
+
+    /// Slice 048b: the last live key `<= key`, `< upper_bound` and
+    /// `>= lower_bound`.
+    pub fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
+        let r = self.position_rev(Some(key));
+        self.core.gate.op_done(1);
+        r
+    }
+
+    /// Slice 048b: the previous live key. On an unpositioned or exhausted
+    /// iterator: Ok, still invalid.
+    pub fn prev(&mut self) -> Result<()> {
+        let st = &mut self.state;
+        if !st.valid {
+            return Ok(());
+        }
+        if !st.rev {
+            return self.switch(State::turn_back);
+        }
+        let r = st.resolve_rev();
+        if r.is_err() {
+            st.valid = false;
+        }
+        st.check_in -= 1;
+        if st.check_in == 0
+            || !st.valid
+            || st.saved_bytes() != st.saved_charged
+            || st.merge.as_ref().is_some_and(|m| m.grew())
+        {
             self.update_charge();
         }
         r
@@ -237,6 +335,24 @@ impl<'db> DbIter<'db> {
         self.state.value()
     }
 
+    /// Slice 048b, R5: a direction switch (`turn`: [`State::turn_back`]
+    /// or [`State::turn_forward`]). It re-seeks every source, and a
+    /// re-seek, as a positioning call, notes no growth step by step, so
+    /// the charge is recomputed after it as after a positioning call
+    /// (048a P3; review ruling 5). Out of line: the steady `next` and
+    /// `prev` paths gain no work.
+    #[cold]
+    #[inline(never)]
+    fn switch(&mut self, turn: fn(&mut State<'db>) -> Result<()>) -> Result<()> {
+        let st = &mut self.state;
+        let r = turn(st);
+        if r.is_err() {
+            st.valid = false;
+        }
+        self.update_charge();
+        r
+    }
+
     /// Seeks every source to `max(key, lower_bound)` (from the start if
     /// neither is set), building the merge if it is not built, then
     /// resolves. Any error leaves the iterator invalid.
@@ -251,6 +367,21 @@ impl<'db> DbIter<'db> {
         r
     }
 
+    /// Slice 048b: seeks every source in reverse to `key` (`None`: the
+    /// end), clamped to the upper bound, building the merge if it is not
+    /// built, then resolves in reverse. Any error leaves the iterator
+    /// invalid.
+    fn position_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
+        let st = &mut self.state;
+        st.valid = false;
+        let r = st.seek_rev(self.core, key);
+        if r.is_err() {
+            st.valid = false;
+        }
+        self.update_charge();
+        r
+    }
+
     /// Charges what the merge and its sources hold now, if it changed.
     fn update_charge(&mut self) {
         let st = &mut self.state;
@@ -258,9 +389,14 @@ impl<'db> DbIter<'db> {
         if let Some(m) = st.merge.as_mut() {
             m.take_grew();
         }
-        let bytes = st.merge.as_ref().map_or(0, |m| {
-            size_of::<MergingIter<'_, true>>().saturating_add(m.held_bytes())
-        }) as u64;
+        st.saved_charged = st.saved_bytes();
+        let bytes = st
+            .merge
+            .as_ref()
+            .map_or(0, |m| {
+                size_of::<MergingIter<'_, true>>().saturating_add(m.held_bytes())
+            })
+            .saturating_add(st.saved_charged) as u64;
         let pin = &mut self.pin;
         if bytes != pin.charged {
             pin.charge.set(bytes);
@@ -271,6 +407,7 @@ impl<'db> DbIter<'db> {
 
 impl<'db> State<'db> {
     fn seek(&mut self, core: &'db Core, key: Option<&[u8]>) -> Result<()> {
+        self.rev = false;
         let target = match (key, self.lower.as_deref()) {
             (Some(k), Some(lo)) => Some(if k < lo { lo } else { k }),
             (k, lo) => k.or(lo),
@@ -333,6 +470,9 @@ impl<'db> State<'db> {
         if !self.valid {
             return None;
         }
+        if self.rev {
+            return Some(&self.saved_key);
+        }
         let m = self.merge.as_ref()?;
         Some(m.source(m.current()?).key())
     }
@@ -341,8 +481,144 @@ impl<'db> State<'db> {
         if !self.valid {
             return None;
         }
+        if self.rev {
+            return Some(&self.saved_value);
+        }
         let m = self.merge.as_ref()?;
         Some(m.source(m.current()?).value())
+    }
+
+    /// Bytes the saved entry's buffers hold.
+    #[inline]
+    fn saved_bytes(&self) -> usize {
+        self.saved_key.capacity() + self.saved_value.capacity()
+    }
+
+    /// The saved key's buffer at its full size (1 KiB), on the first
+    /// reverse call: it never grows after.
+    fn saved_ready(&mut self) {
+        if self.saved_key.capacity() < MAX_KEY_LEN {
+            self.saved_key.reserve(MAX_KEY_LEN - self.saved_key.len());
+        }
+    }
+
+    /// Slice 048b: a reverse seek (see "Resolution (reverse)" in the module
+    /// docs): `key` below the lower bound finds nothing and reads nothing;
+    /// `key` at or above the upper bound (or `None` with an upper bound)
+    /// lands before the upper bound; else on the last entry `<= key`.
+    fn seek_rev(&mut self, core: &'db Core, key: Option<&[u8]>) -> Result<()> {
+        self.rev = true;
+        self.saved_ready();
+        if let (Some(k), Some(lo)) = (key, self.lower.as_deref())
+            && k < lo
+        {
+            return Ok(());
+        }
+        if self.merge.is_none() {
+            let sources = sources(core, &self.sv)?;
+            self.merge = Some(Box::new(MergingIter::unpositioned(sources).watched()));
+        }
+        let Some(m) = self.merge.as_mut() else {
+            return Ok(());
+        };
+        match (key, self.upper.as_deref()) {
+            (Some(k), Some(up)) if k >= up => m.seek_rev_before(up)?,
+            (None, Some(up)) => m.seek_rev_before(up)?,
+            (k, _) => m.seek_rev(k)?,
+        }
+        self.resolve_rev()
+    }
+
+    /// Slice 048b, R5: `prev` on a forward iterator. The current key is
+    /// saved, every source is re-seeked to its last entry below it
+    /// (`seek_rev_before`; the read size restarts at one group), and
+    /// resolution runs in reverse.
+    fn turn_back(&mut self) -> Result<()> {
+        self.saved_ready();
+        let Some(m) = self.merge.as_mut() else {
+            return Ok(());
+        };
+        let Some(w) = m.current() else {
+            return Ok(());
+        };
+        self.saved_key.clear();
+        self.saved_key.extend_from_slice(m.source(w).key());
+        self.rev = true;
+        m.restart_read_ahead();
+        if planted(Canary::RevSwitchNoSkip) {
+            m.seek_rev(Some(&self.saved_key))?;
+        } else {
+            m.seek_rev_before(&self.saved_key)?;
+        }
+        self.resolve_rev()
+    }
+
+    /// Slice 048b, R5: `next` on a reverse iterator. Every source is
+    /// re-seeked to the current (saved) key, forward, the merge skips that
+    /// key's versions, and resolution runs forward.
+    fn turn_forward(&mut self) -> Result<()> {
+        let Some(m) = self.merge.as_mut() else {
+            return Ok(());
+        };
+        self.rev = false;
+        m.restart_read_ahead();
+        m.seek(Some(&self.saved_key))?;
+        if !planted(Canary::RevSwitchNoSkip)
+            && let Some(w) = m.current()
+            && m.source(w).key() == self.saved_key.as_slice()
+        {
+            m.skip_user_key()?;
+        }
+        self.resolve()
+    }
+
+    /// Slice 048b: from the merge's current entry, in reverse, decides
+    /// user keys until one is a visible value at or above the lower bound
+    /// (see "Resolution (reverse)" in the module docs).
+    fn resolve_rev(&mut self) -> Result<()> {
+        self.valid = false;
+        let Some(m) = self.merge.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            let Some(mut w) = m.current() else {
+                return Ok(());
+            };
+            let key = m.source(w).key();
+            if self.lower.as_deref().is_some_and(|lo| key < lo) {
+                return Ok(());
+            }
+            self.saved_key.clear();
+            self.saved_key.extend_from_slice(key);
+            // The kind of the newest visible version passed so far.
+            let mut newest: Option<Kind> = None;
+            loop {
+                let s = m.source(w);
+                if s.seq() > self.seq {
+                    // Every later version of the key, in any source, is
+                    // newer still.
+                    m.skip_user_key_back()?;
+                    break;
+                }
+                if newest.is_none() || !planted(Canary::RevKeepsOldest) {
+                    let kind = s.kind();
+                    if kind == Kind::Value {
+                        self.saved_value.clear();
+                        self.saved_value.extend_from_slice(s.value());
+                    }
+                    newest = Some(kind);
+                }
+                m.prev()?;
+                match m.current() {
+                    Some(n) if m.source(n).key() == self.saved_key.as_slice() => w = n,
+                    _ => break,
+                }
+            }
+            if newest == Some(Kind::Value) {
+                self.valid = true;
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -354,6 +630,11 @@ fn build<'db>(
     sv: &Arc<SuperVersion>,
     start: Option<&[u8]>,
 ) -> Result<MergingIter<'db>> {
+    MergingIter::new(sources(core, sv)?, start)
+}
+
+/// The sources over `sv`, newest first, unpositioned.
+fn sources<'db>(core: &'db Core, sv: &Arc<SuperVersion>) -> Result<Vec<Source<'db>>> {
     let mut set = ReadSet::user(core.cache.as_deref());
     let mut levels = sv.version.levels.iter().enumerate();
     if let Some((_, l0)) = levels.next() {
@@ -366,6 +647,5 @@ fn build<'db>(
             set.owned_level(&sv.version, i);
         }
     }
-    let sources = set.sources(std::iter::once(&sv.mem).chain(&sv.imms));
-    MergingIter::new(sources, start)
+    Ok(set.sources(std::iter::once(&sv.mem).chain(&sv.imms)))
 }

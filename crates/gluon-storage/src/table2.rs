@@ -4656,6 +4656,11 @@ pub struct Table2Iter<
     /// Slice 050 (D): on a shell, where the scan is on index level 0
     /// (`None` before the first seek).
     shell: Option<Box<ShellCursor>>,
+    /// Slice 048b (R4): positioned by a reverse call (`seek_for_prev`,
+    /// `seek_to_last`): a read on a miss is one ascending block that ends
+    /// at the group needed ([`Table2Iter::read_span_rev`]). Cleared by
+    /// [`Table2Iter::seek`].
+    rev: bool,
 }
 
 /// Slice 050 (D): a scan's place on a shell's index level 0. The
@@ -4857,6 +4862,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             },
             value: Vec::with_capacity(PAGE_SIZE),
             shell: None,
+            rev: false,
         }
     }
 
@@ -5106,6 +5112,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     /// Positions before the first entry whose user key is `≥ key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
+        self.rev = false;
         if lent(&self.table).is_shell() {
             return self.shell_seek(key);
         }
@@ -5147,6 +5154,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// entries were shadowed) spends the hint (ruling L4): it is one group,
     /// and the reads after it double from there with no hint cap.
     fn read_span(&mut self, ord: u32) -> Result<()> {
+        if self.rev && !planted(Canary::RevSpanStartsAtGroup) {
+            return self.read_span_rev(ord);
+        }
         let g = self.loc(ord)?;
         let end_ord = self.end_ord();
         let t = lent(&self.table);
@@ -5342,6 +5352,44 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     fn load_inner(&mut self, ord: u32) -> Result<()> {
         let k = lent(&self.table).kernels;
+        let (g, meta) = self.load_group(ord)?;
+        let t = lent(&self.table);
+        let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
+        if let Some(prev_next) = self.prev_cont_next {
+            if prev_next != v.cont_prev() {
+                return Err(corrupt(format!(
+                    "key page at {}: CONT_PREV disagrees with the previous CONT_NEXT",
+                    g.page
+                )));
+            }
+            let before = match &self.shell {
+                Some(c) => Some((c.prev.key.as_slice(), c.prev.seq)),
+                None => ord.checked_sub(1).and_then(|p| t.group_last(p)),
+            };
+            let Some((pk, ps)) = before else {
+                return Err(corrupt("no key page before"));
+            };
+            if !order_across(v.cmp_key(0, pk), ps, v.seq_at(0), v.cont_prev()) {
+                return Err(corrupt(format!(
+                    "key page at {}: out of internal order with the previous key page",
+                    g.page
+                )));
+            }
+        }
+        self.prev_cont_next = Some(v.cont_next());
+        self.meta = Some(meta);
+        self.pos = 0;
+        self.next_ord = ord + 1;
+        Ok(())
+    }
+
+    /// Group `ord`'s key page (and run pages) loaded, from the cache or
+    /// read and verified, with nothing checked against a neighbour: the
+    /// part of a load both directions share. On a shell, the group's
+    /// separator becomes `sep` (the one before moves to `prev`).
+    #[inline(always)]
+    fn load_group(&mut self, ord: u32) -> Result<(GroupLoc, FullMeta)> {
+        let k = lent(&self.table).kernels;
         self.meta = None;
         let g = self.loc(ord)?;
         if let Some(c) = self.shell.as_mut() {
@@ -5373,65 +5421,553 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             self.cur_at = at;
             m
         };
-        let t = lent(&self.table);
-        let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
-        if let Some(prev_next) = self.prev_cont_next {
-            if prev_next != v.cont_prev() {
-                return Err(corrupt(format!(
-                    "key page at {}: CONT_PREV disagrees with the previous CONT_NEXT",
-                    g.page
-                )));
-            }
-            let before = match &self.shell {
-                Some(c) => Some((c.prev.key.as_slice(), c.prev.seq)),
-                None => ord.checked_sub(1).and_then(|p| t.group_last(p)),
+        Ok((g, meta))
+    }
+
+    // ─────────────────────────── reverse (slice 048b, R4) ───────────────────────────
+    //
+    // The position is the forward one read the other way: the loaded group
+    // (`next_ord - 1`) and `pos`, the index of the entry after the one
+    // `prev` returns next. A reverse seek loads the group holding its
+    // target and sets `pos` past it; `prev` returns entry `pos - 1` and,
+    // at `pos == 0`, steps to the group before (`back`), checking the pair
+    // across the boundary with the forward step's rules, mirrored.
+
+    /// Slice 048b: the previous entry, or `None` before the first.
+    pub fn prev(&mut self) -> Result<Option<EntryRef<'_>>> {
+        let meta = loop {
+            let Some(meta) = self.meta else {
+                return Ok(None);
             };
-            let Some((pk, ps)) = before else {
-                return Err(corrupt("no key page before"));
-            };
-            if !order_across(v.cmp_key(0, pk), ps, v.seq_at(0), v.cont_prev()) {
-                return Err(corrupt(format!(
-                    "key page at {}: out of internal order with the previous key page",
-                    g.page
-                )));
+            if self.pos > 0 {
+                break meta;
             }
+            if !self.back()? {
+                return Ok(None);
+            }
+        };
+        self.pos -= 1;
+        self.entry_at(meta, self.pos)
+    }
+
+    /// Slice 048b: positions after the last entry whose user key is
+    /// `<= key`, so that [`Table2Iter::prev`] returns it. Reads the group
+    /// holding that entry, and the groups after it only while the key's
+    /// versions continue into them (`CONT_NEXT`).
+    pub fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
+        self.seek_back(Some(key), true)
+    }
+
+    /// Slice 048b: positions after the table's last entry.
+    pub fn seek_to_last(&mut self) -> Result<()> {
+        self.seek_back(None, true)
+    }
+
+    /// Slice 048b: positions after the last entry whose user key is
+    /// `< key` (a merge's direction switch: every version of `key` is
+    /// passed). Reads the group where `key` would start, and none after.
+    pub(crate) fn seek_before(&mut self, key: &[u8]) -> Result<()> {
+        self.seek_back(Some(key), false)
+    }
+
+    /// Slice 048b: positions after the table's last entry without
+    /// restarting the read size: a level's reverse walk entering the table
+    /// before the one it finished, whose read-ahead state it was handed
+    /// (R2, "as forward": [`Table2Iter::with_read_ahead`]).
+    pub(crate) fn seek_end(&mut self) -> Result<()> {
+        self.rev = true;
+        self.meta = None;
+        self.prev_cont_next = None;
+        if lent(&self.table).is_shell() {
+            return self.shell_seek_back(None, true, false);
         }
-        self.prev_cont_next = Some(v.cont_next());
+        let n = lent(&self.table).footer.key_pages;
+        match n.checked_sub(1) {
+            Some(last) => self.load_back(last, None),
+            None => Ok(()),
+        }
+    }
+
+    /// Slice 048b (R5, ruling R6): a direction switch restarts the read
+    /// size at one group (or a hinted scan's hint).
+    pub(crate) fn restart_read_ahead(&mut self) {
+        self.ra_groups = self.initial_groups();
+    }
+
+    /// The reverse seeks: `key` `None` is the table's end; `incl` takes
+    /// the entries whose user key equals `key` (`seek_for_prev`) or not
+    /// (`seek_before`). A seek outside the read-ahead span starts the read
+    /// size again, as forward.
+    fn seek_back(&mut self, key: Option<&[u8]>, incl: bool) -> Result<()> {
+        self.rev = true;
+        self.meta = None;
+        self.prev_cont_next = None;
+        if lent(&self.table).is_shell() {
+            return self.shell_seek_back(key, incl, true);
+        }
+        let t = lent(&self.table);
+        let (k, n) = (t.kernels, t.footer.key_pages);
+        // The first group whose last user key is `>= key`: every entry
+        // `<= key` (`< key`) is in it or before it, but for versions of
+        // `key` continuing past it.
+        let ord = match key {
+            Some(key) => u32::try_from(t.fence.index().search_seek(&t.level0, key, k))
+                .unwrap_or(u32::MAX)
+                .min(n),
+            None => n,
+        };
+        let (ord, key) = if ord >= n {
+            // Past the last group's last key: the table's end.
+            match n.checked_sub(1) {
+                Some(last) => (last, None),
+                None => return Ok(()),
+            }
+        } else {
+            (ord, key)
+        };
+        if !self.in_span(ord) {
+            self.ra_groups = self.initial_groups();
+        }
+        self.load_back(ord, None)?;
+        match key {
+            Some(key) => self.settle_back(key, incl),
+            None => Ok(()),
+        }
+    }
+
+    /// After a reverse seek loaded the group the fence gave for `key`
+    /// (with `pos` at its end): `pos` past the last entry whose user key
+    /// is `<= key` (`incl`) or `< key`. With `incl`, while the loaded
+    /// group ends on `key` and its `CONT_NEXT` is set, the key's versions
+    /// go on into the next group: it is loaded too (in sequence, checked
+    /// as forward), and so on until they end. An error ends the iteration
+    /// with no group loaded, as [`Table2Iter::load_back`] and
+    /// [`Table2Iter::back`] do: no later `prev` returns an entry of the
+    /// group held before the error (review ruling 3).
+    fn settle_back(&mut self, key: &[u8], incl: bool) -> Result<()> {
+        let r = self.settle_back_inner(key, incl);
+        if r.is_err() {
+            self.meta = None;
+            self.finish();
+        }
+        r
+    }
+
+    fn settle_back_inner(&mut self, key: &[u8], incl: bool) -> Result<()> {
+        let k = lent(&self.table).kernels;
+        loop {
+            let Some(meta) = self.meta else {
+                return Ok(());
+            };
+            let (pos, more) = {
+                let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
+                if incl {
+                    let p = v.seek_after(key);
+                    (p, p == v.len() && v.cont_next())
+                } else {
+                    (v.seek(key), false)
+                }
+            };
+            self.pos = pos;
+            if !more {
+                return Ok(());
+            }
+            // `CONT_NEXT` on the loaded group: the next one holds more
+            // versions of `key`.
+            if self.next_ord >= self.end_ord() && !self.cross()? {
+                return Err(corrupt("CONT_NEXT on a table's last key page"));
+            }
+            self.load(self.next_ord)?;
+        }
+    }
+
+    /// Loads group `ord` for a reverse walk, with `pos` past its last
+    /// entry. `cont_prev`: the `CONT_PREV` of the group after it, which
+    /// the walk just left, and which this group's `CONT_NEXT` must equal
+    /// (D04 §1.8, the forward step's rule mirrored). An error ends the
+    /// iteration.
+    fn load_back(&mut self, ord: u32, cont_prev: Option<bool>) -> Result<()> {
+        let r = self.load_back_inner(ord, cont_prev);
+        if r.is_err() {
+            self.meta = None;
+            self.finish();
+        }
+        r
+    }
+
+    fn load_back_inner(&mut self, ord: u32, cont_prev: Option<bool>) -> Result<()> {
+        let k = lent(&self.table).kernels;
+        let (g, meta) = self.load_group(ord)?;
+        let (cont_next, len) = {
+            let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
+            (v.cont_next(), v.len())
+        };
+        if let Some(cp) = cont_prev
+            && cp != cont_next
+            && !planted(Canary::RevSkipsContCheck)
+        {
+            return Err(corrupt(format!(
+                "key page at {}: CONT_NEXT disagrees with the next key page's CONT_PREV",
+                g.page
+            )));
+        }
+        // In sequence for a forward step from here, too.
+        self.prev_cont_next = Some(cont_next);
+        self.pos = len;
         self.meta = Some(meta);
-        self.pos = 0;
         self.next_ord = ord + 1;
         Ok(())
     }
 
-    /// The next entry, or `None` at the end.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<EntryRef<'_>>> {
-        let k = lent(&self.table).kernels;
-        if lent(&self.table).is_shell() && self.shell.is_none() {
-            // Slice 050: a shell's scan starts with a descent to its first
-            // key page.
-            self.shell_seek(&[])?;
+    /// At entry 0 of the loaded group: loads the group before it, with
+    /// `pos` past its last entry; `false` at the table's first group. The
+    /// pair across the boundary is checked as the forward step from that
+    /// group to this one checks it: `order_across` of this group's first
+    /// entry against the one before's last (its level 0 separator), here,
+    /// before this group is let go; `CONT_NEXT` there equal to `CONT_PREV`
+    /// here, once it is loaded ([`Table2Iter::load_back`]). The one
+    /// before's last entry against its separator is checked when it is
+    /// verified (`check_against_level0`), as forward. An error ends the
+    /// iteration.
+    fn back(&mut self) -> Result<bool> {
+        let r = self.back_inner();
+        if r.is_err() {
+            self.meta = None;
+            self.finish();
         }
-        // A loaded group with an entry left, loading the next group when
-        // the loaded one is done.
-        let meta = loop {
-            if let Some(meta) = self.meta {
-                let n = KeyPageView::attach_full(self.key_bytes()?, k, &meta).len();
-                if self.pos < n {
-                    break meta;
+        r
+    }
+
+    fn back_inner(&mut self) -> Result<bool> {
+        let Some(meta) = self.meta else {
+            return Ok(false);
+        };
+        let Some(cur) = self.next_ord.checked_sub(1) else {
+            return Err(corrupt("no group loaded"));
+        };
+        let shell = self.shell.is_some();
+        let before = if shell {
+            let base = self.shell.as_ref().map_or(0, |c| c.base);
+            if cur > base {
+                cur - 1
+            } else {
+                // The held index page's first group: its last group is
+                // the one before, on the index page before it.
+                if !self.cross_back()? {
+                    return Ok(false);
                 }
-                self.meta = None;
+                match self.shell.as_ref().map(|c| c.end()) {
+                    Some(e) if e > 0 => e - 1,
+                    _ => return Err(corrupt("an index page with no entries")),
+                }
             }
-            if self.next_ord >= self.end_ord() && !self.cross()? {
-                return Ok(None);
+        } else {
+            match cur.checked_sub(1) {
+                Some(b) => b,
+                None => return Ok(false),
             }
-            self.load(self.next_ord)?;
         };
         let t = lent(&self.table);
+        let k = t.kernels;
+        let cont_prev = {
+            let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
+            let ok = match &self.shell {
+                Some(c) => {
+                    let page = c
+                        .page
+                        .as_ref()
+                        .ok_or_else(|| corrupt("the scan is past the end"))?;
+                    let lv = page
+                        .view(k)
+                        .ok_or_else(|| corrupt("an index page with no layout"))?;
+                    let j = before
+                        .checked_sub(c.base)
+                        .map(|j| j as usize)
+                        .filter(|&j| j < lv.len())
+                        .ok_or_else(|| corrupt("a key page past the held index page"))?;
+                    order_across(
+                        v.key_ref(0).cmp_with(&lv.key_ref(j), k),
+                        lv.seq_at(j),
+                        v.seq_at(0),
+                        v.cont_prev(),
+                    )
+                }
+                None => {
+                    let (pk, ps) = t
+                        .group_last(before)
+                        .ok_or_else(|| corrupt("no key page before"))?;
+                    order_across(v.cmp_key(0, pk), ps, v.seq_at(0), v.cont_prev())
+                }
+            };
+            if !ok {
+                return Err(corrupt(format!(
+                    "key page at {}: out of internal order with the previous key page",
+                    v.page_no()
+                )));
+            }
+            v.cont_prev()
+        };
+        self.load_back(before, Some(cont_prev))?;
+        if cont_prev && planted(Canary::RevIgnoresContPrev) {
+            // The canary: the key that continued into the group just left
+            // is taken as decided there; its newer versions here are
+            // skipped.
+            if let Some(meta) = self.meta {
+                let p = {
+                    let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
+                    let mut e = scratch_entry();
+                    v.entry_into(v.len().saturating_sub(1), &mut e);
+                    v.seek(&e.key)
+                };
+                self.pos = p;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads, on a miss at group `ord` in a reverse walk, the whole groups
+    /// that end at it: `[ord - n + 1, ord]` as one ascending `read_block`,
+    /// `n` at most `ra_groups` when adaptive (which then doubles, up to
+    /// [`READAHEAD_PAGES`]), and the groups below `ord` only while the read
+    /// stays within `max_pages` (group `ord` itself is read whole). The
+    /// mirror of [`Table2Iter::read_span`] (slice 041; R4), so reverse
+    /// reads go at descending offsets. A reverse reader has no limit hint:
+    /// `limit` sizes forward scans only. On a shell the read stays within
+    /// the held index page's groups.
+    fn read_span_rev(&mut self, ord: u32) -> Result<()> {
+        let g = self.loc(ord)?;
+        let first_ord = self.shell.as_ref().map_or(0, |c| c.base);
+        let limit = if self.adaptive {
+            self.ra_groups
+        } else {
+            u64::MAX
+        };
+        let end = u64::from(g.page) + 1 + u64::from(g.run);
+        let mut start = u64::from(g.page);
+        let (mut o, mut count) = (ord, 1u64);
+        while count < limit && o > first_ord {
+            let go = self.loc(o - 1)?;
+            let gstart = u64::from(go.page);
+            // Level 0 tiles the group region (checked at open): group
+            // `o - 1` ends where group `o` starts.
+            if end.saturating_sub(gstart) > self.max_pages || gstart >= start {
+                break;
+            }
+            start = gstart;
+            o -= 1;
+            count += 1;
+        }
+        let t = lent(&self.table);
+        self.span_ords = (0, 0);
+        let spare = self.span.take();
+        let buf = t.file.read_block(
+            start * PAGE_SIZE as u64,
+            ((end - start) as usize) * PAGE_SIZE,
+            spare,
+        )?;
+        self.span = Some(buf);
+        self.span_first = u32::try_from(start).map_err(|_| corrupt("a key page past 2^32"))?;
+        self.span_ords = (o, ord + 1);
+        if self.adaptive {
+            self.ra_groups = (self.ra_groups * 2).min(READAHEAD_PAGES);
+        }
+        Ok(())
+    }
+
+    /// Slice 048b on a shell: a reverse seek. The descent by user key
+    /// (as forward) lands on the first level 0 entry whose separator's
+    /// key is `>= key`, which [`Table2Iter::seek_back`]'s rule then uses;
+    /// the table's end descends by the root's last separator, in key and
+    /// seq, to the last group. `seek`: a seek (the read size starts again
+    /// outside the span), not a level's entry into the table
+    /// ([`Table2Iter::seek_end`]).
+    fn shell_seek_back(&mut self, key: Option<&[u8]>, incl: bool, seek: bool) -> Result<()> {
+        let t = lent(&self.table);
+        let Some(sh) = t.shell() else {
+            return Err(corrupt("a shell seek on a Full table"));
+        };
+        let k = t.kernels;
+        // The read-ahead's ordinals start again: nothing in it is reused.
+        self.span_ords = (0, 0);
+        if seek {
+            self.ra_groups = self.initial_groups();
+        }
+        let c = self
+            .shell
+            .get_or_insert_with(|| Box::new(ShellCursor::new()));
+        let mut sc = ReadScratch::new();
+        let mut fresh = Fresh::new();
+        let id = t.footer.object_id;
+        // The table's end: the root's last separator, as the target.
+        let last = match key {
+            Some(_) => None,
+            None => {
+                let v = sh
+                    .root
+                    .view(k)
+                    .ok_or_else(|| corrupt("an index page with no layout"))?;
+                let n = v
+                    .len()
+                    .checked_sub(1)
+                    .ok_or_else(|| corrupt("an empty root index page"))?;
+                v.entry_into(n, &mut self.entry);
+                Some(v.seq_at(n))
+            }
+        };
+        let target: &[u8] = match key {
+            Some(key) => key,
+            None => &self.entry.key,
+        };
+        let r = match lent_cache(&mut self.cache) {
+            Some(cache) => {
+                let r = t.shell_descend(sh, target, last, cache, &mut sc, &mut fresh);
+                if r.is_ok() {
+                    fresh.admit(cache, id);
+                }
+                r
+            }
+            None => t.shell_descend(sh, target, last, &mut NoCache, &mut sc, &mut fresh),
+        };
+        fresh.discard();
+        let at = match r {
+            Ok(Some(at)) => Some(at),
+            Ok(None) => None,
+            Err(e) => {
+                c.finish();
+                self.next_ord = 0;
+                return Err(e);
+            }
+        };
+        let (ord, key) = match at {
+            Some(at) => {
+                let ord = at.i as u32;
+                if let Err(e) = c.hold(at.page.into_arc(), 0, k) {
+                    c.finish();
+                    self.next_ord = 0;
+                    return Err(e);
+                }
+                (ord, key)
+            }
+            None if key.is_some() => {
+                // Past the root's last separator: every entry is `<=
+                // key`; the table's end.
+                c.finish();
+                self.next_ord = 0;
+                return self.shell_seek_back(None, incl, false);
+            }
+            None => {
+                c.finish();
+                self.next_ord = 0;
+                return Err(corrupt("the root's last separator not found"));
+            }
+        };
+        self.load_back(ord, None)?;
+        match key {
+            Some(key) => self.settle_back(key, incl),
+            None => Ok(()),
+        }
+    }
+
+    /// Slice 048b (B4 mirrored): on a shell whose held index page's first
+    /// group the reverse walk left, holds the index page before it: the
+    /// logical page before, read through the cache and verified at level
+    /// 0. The held page's first entry must follow the one before's last
+    /// by `order_across`, with `CONT_PREV` here equal to its `CONT_NEXT`,
+    /// and the one before must end where the held page's `aux` starts.
+    /// `false` at the table's first key page (`aux` 0). The read-ahead
+    /// span is forgotten (its ordinals were the held page's).
+    fn cross_back(&mut self) -> Result<bool> {
+        let t = lent(&self.table);
+        let k = t.kernels;
+        let (Some(sh), Some(c)) = (t.shell(), self.shell.as_mut()) else {
+            return Ok(false);
+        };
+        let Some(page) = c.page.clone() else {
+            return Ok(false);
+        };
+        let (no, aux) = {
+            let v = page
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            (v.page_no(), v.aux())
+        };
+        if aux == 0 {
+            return Ok(false);
+        }
+        let no = no
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("index level 0 before page 0"))?;
+        // B4 mirrored, checked before anything read here is admitted (as
+        // `shell_advance` does forward, slice 050's `Fresh` contract): the
+        // held page's first entry follows the one before's last by
+        // `order_across`, with `CONT_PREV` here equal to its `CONT_NEXT`,
+        // and the one before ends where the held page's `aux` starts. A
+        // page that fails is dropped here and recycled by `discard`.
+        let check = |before: Arc<CachedPage>| -> Result<Arc<CachedPage>> {
+            let v = page
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            let pv = before
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            let last = pv
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| corrupt("an index page with no entries"))?;
+            if !planted(Canary::SuccessorSkipsOrder)
+                && (pv.cont_next() != v.cont_prev()
+                    || !order_across(
+                        v.key_ref(0).cmp_with(&pv.key_ref(last), k),
+                        pv.seq_at(last),
+                        v.seq_at(0),
+                        v.cont_prev(),
+                    ))
+            {
+                return Err(corrupt(format!(
+                    "index level 0 page {}: out of order with the page before",
+                    v.page_no()
+                )));
+            }
+            let end = u64::from(pv.aux()) + pv.len() as u64 + sum_runs(pv.vheap(), pv.len());
+            if end != u64::from(aux) {
+                return Err(corrupt(format!(
+                    "index level 0 page {}: aux is not where the page before ended",
+                    v.page_no()
+                )));
+            }
+            Ok(before)
+        };
+        let mut sc = ReadScratch::new();
+        let mut fresh = Fresh::new();
+        let id = t.footer.object_id;
+        let r = match lent_cache(&mut self.cache) {
+            Some(cache) => {
+                let r = t
+                    .index_page(sh, no, 0, cache, &mut sc, &mut fresh)
+                    .and_then(check);
+                if r.is_ok() {
+                    fresh.admit(cache, id);
+                }
+                r
+            }
+            None => t
+                .index_page(sh, no, 0, &mut NoCache, &mut sc, &mut fresh)
+                .and_then(check),
+        };
+        fresh.discard();
+        let before = r?;
+        c.hold(before, 0, k)?;
+        self.span_ords = (0, 0);
+        Ok(true)
+    }
+
+    /// Entry `i` of the loaded group (`meta`), its value lent from the
+    /// group's pages or copied into `value`: the decode `next` and `prev`
+    /// share.
+    #[inline(always)]
+    fn entry_at(&mut self, meta: FullMeta, i: usize) -> Result<Option<EntryRef<'_>>> {
+        let t = lent(&self.table);
         let cached = self.cache.is_some();
-        let i = self.pos;
-        self.pos += 1;
-        self.yielded = self.yielded.saturating_add(1);
         let src = {
             let page = loaded_key_page(cached, &self.key, &self.span, self.cur_at)?;
             KeyPageView::attach_full(page, t.kernels, &meta).entry_into(i, &mut self.entry);
@@ -5502,6 +6038,36 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             kind: self.entry.kind,
             value,
         }))
+    }
+
+    /// The next entry, or `None` at the end.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<EntryRef<'_>>> {
+        let k = lent(&self.table).kernels;
+        if lent(&self.table).is_shell() && self.shell.is_none() {
+            // Slice 050: a shell's scan starts with a descent to its first
+            // key page.
+            self.shell_seek(&[])?;
+        }
+        // A loaded group with an entry left, loading the next group when
+        // the loaded one is done.
+        let meta = loop {
+            if let Some(meta) = self.meta {
+                let n = KeyPageView::attach_full(self.key_bytes()?, k, &meta).len();
+                if self.pos < n {
+                    break meta;
+                }
+                self.meta = None;
+            }
+            if self.next_ord >= self.end_ord() && !self.cross()? {
+                return Ok(None);
+            }
+            self.load(self.next_ord)?;
+        };
+        let i = self.pos;
+        self.pos += 1;
+        self.yielded = self.yielded.saturating_add(1);
+        self.entry_at(meta, i)
     }
 }
 
@@ -5683,5 +6249,194 @@ mod tests {
         assert_eq!(hint_groups(0, 3, 100), u64::MAX);
         assert_eq!(hint_groups(1, u32::MAX, u64::MAX), u64::MAX);
         assert_eq!(hint_groups(u64::MAX, 1, u64::MAX), 2);
+    }
+
+    /// Slice 048b review ruling 3 (red): a reverse seek on a **shell**
+    /// whose key's versions continue (`CONT_NEXT`) past the held level 0
+    /// page fails when crossing to the next level 0 page (here a flipped
+    /// bit in it: `cross` is `Err`). After that error no `prev` returns an
+    /// entry: each is `Ok(None)` or an error, as a forward `next` after an
+    /// error returns none (048a: "an error ends the iteration"; the
+    /// forward control below). A shell is only reachable inside the crate
+    /// (`Table2::shell_of`), so this is a unit test; on a Full table the
+    /// same seek's failure is a `load`, which clears the group first
+    /// (`tests/rev_table.rs` pins that).
+    #[test]
+    fn no_prev_returns_an_entry_after_a_shell_reverse_seek_fails_crossing() {
+        use crate::fs::SimFs;
+        use crate::page::index::parse_index_page;
+        let id = ObjectIdentity {
+            store_uuid: [5; 16],
+            origin_shard: 0,
+            object_id: 21,
+            nonce: 4,
+        };
+        let k = gluon_simd::kernels();
+        // 1,000-byte keys (few separators per index page) around one hot
+        // key whose 600 versions of 1,500 bytes (inline: C = O = 2,048)
+        // span about 300 key pages: more than one level 0 page holds.
+        let pad = |s: &str| {
+            let mut key = s.as_bytes().to_vec();
+            key.resize(1000, b'.');
+            key
+        };
+        let o = Table2Options {
+            groups: BuilderConfig {
+                inline_max: 2048,
+                old_inline_max: 2048,
+                ..BuilderConfig::default()
+            },
+            ..Table2Options::default()
+        };
+        let mut b = Table2Builder::new(MemSink::default(), o, id).unwrap();
+        for i in 0..40u64 {
+            b.add(
+                &pad(&format!("a{i:04}")),
+                10_000 + i,
+                Kind::Value,
+                &[i as u8; 100],
+            )
+            .unwrap();
+        }
+        let hot = pad("h");
+        for v in (0..600u64).rev() {
+            b.add(&hot, 100 + v, Kind::Value, &[v as u8; 1500]).unwrap();
+        }
+        for i in 0..40u64 {
+            b.add(
+                &pad(&format!("z{i:04}")),
+                20_000 + i,
+                Kind::Value,
+                &[i as u8; 100],
+            )
+            .unwrap();
+        }
+        let (sink, meta) = b.finish().unwrap();
+        let mut pages = sink.pages;
+        let f = &meta.footer;
+        let ctx = IndexContext {
+            object_id: id.object_id,
+            seed: id.seed(),
+            group_pages: f.group_pages,
+            index_first: f.index_first,
+            index_pages: f.index_pages,
+            index_levels: f.index_levels,
+        };
+        // Index level 0's pages, in page order.
+        let level0: Vec<(u32, crate::page::index::IndexPage)> = (f.index_first
+            ..f.index_first + f.index_pages)
+            .filter(|&no| pages[no as usize][0x09] == 0)
+            .map(|no| {
+                (
+                    no,
+                    parse_index_page(&pages[no as usize], no, 0, &ctx).unwrap(),
+                )
+            })
+            .collect();
+        // The level 0 page holding the hot key's first group; its last
+        // entry continues into the next one.
+        let j = level0
+            .iter()
+            .position(|(_, p)| p.entries().iter().any(|e| e.key == hot))
+            .expect("test bug: no hot separator");
+        assert!(
+            level0[j].1.entries().last().unwrap().key == hot
+                && level0[j].1.flags() & (1 << 3) != 0
+                && j + 1 < level0.len(),
+            "test bug: the hot key's chain does not cross level 0 page {}",
+            level0[j].0
+        );
+        let bad = level0[j + 1].0;
+        pages[bad as usize][0x200] ^= 0x10;
+        let fs = SimFs::new();
+        fs.create_dir_all(Path::new("/d")).unwrap();
+        let path = Path::new("/d/t.gtb");
+        let mut w = fs.create(path).unwrap();
+        for p in &pages {
+            w.append(p).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        let file = fs.open(path).unwrap();
+        let tail = Table2::read_tail(&*file, meta.pages, &id, k).unwrap();
+        let t = Table2::shell_of(tail, file, k, Arc::new(MetaPageStats::default()), 0).unwrap();
+        assert!(t.is_shell());
+        fn after<C: Table2Cache + ?Sized>(
+            it: &mut Table2Iter<'_, C>,
+            hot: &[u8],
+            out: &mut Vec<String>,
+            how: &str,
+        ) {
+            match it.seek_for_prev(hot) {
+                Err(Error::Corruption(_)) => {}
+                other => {
+                    out.push(format!(
+                        "{how}: test bug: seek_for_prev(hot) gave {:?}, want Corruption",
+                        other.map(|()| "Ok")
+                    ));
+                    return;
+                }
+            }
+            for n in 0..5 {
+                // `Ok(None)` and errors are both right.
+                if let Ok(Some(e)) = it.prev() {
+                    out.push(format!(
+                        "{how}: prev {n} after the failed seek_for_prev returned an entry \
+                         (seq {})",
+                        e.seq
+                    ));
+                    return;
+                }
+            }
+        }
+        fn forward<C: Table2Cache + ?Sized>(
+            it: &mut Table2Iter<'_, C>,
+            hot: &[u8],
+            out: &mut Vec<String>,
+            how: &str,
+        ) {
+            if let Err(e) = it.seek(hot) {
+                out.push(format!("{how}: test bug: forward seek(hot): {e}"));
+                return;
+            }
+            let mut failed = false;
+            for _ in 0..10_000 {
+                match it.next() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                out.push(format!(
+                    "{how}: test bug: forward: no error at the bad page"
+                ));
+                return;
+            }
+            for n in 0..5 {
+                if let Ok(Some(e)) = it.next() {
+                    out.push(format!(
+                        "{how}: forward: next {n} after the error returned an entry (seq {})",
+                        e.seq
+                    ));
+                    return;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        after(&mut t.iter(), &hot, &mut out, "direct");
+        let mut cache = PageCache::new();
+        after(&mut t.iter_cached(&mut cache), &hot, &mut out, "cached");
+        forward(&mut t.iter(), &hot, &mut out, "direct");
+        let mut cache = PageCache::new();
+        forward(&mut t.iter_cached(&mut cache), &hot, &mut out, "cached");
+        assert!(
+            out.is_empty(),
+            "level 0 page {bad} flipped:\n  {}",
+            out.join("\n  ")
+        );
     }
 }
