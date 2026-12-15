@@ -330,3 +330,45 @@ fn a_scan_never_promotes() {
     assert_eq!(cl.regions, 0, "a scan read a region: {cl:?}");
     assert_eq!(shells(&db), sh, "the shells changed under scans");
 }
+
+/// Ruling (slice 050 bug): `Db::open` takes the adaptive I/O controller's
+/// metadata charge (`CONTROL_CHARGE`, 4,096 B) before the tables load, so
+/// F1 and the evictions at open account for it and an idle store is never
+/// `over` after open. `adaptive_io` on; the share an exact multiple of the
+/// shell charge (half the tables' shells), so every table loads as a
+/// shell and the shells alone would fill the share exactly.
+#[test]
+fn open_charges_the_io_controller_before_the_tables() {
+    let s = big();
+    let shell = shell_charge(s);
+    let n = s.tables.len() as u64;
+    let limit = shell * (n / 2);
+    let control = gluon_storage::fs::control::CONTROL_CHARGE as u64;
+    assert!(
+        control < shell,
+        "fixture: the controller's charge {control} B >= a shell's {shell} B"
+    );
+    let (db, _fs) = s.open_with(Share::Bytes(limit), Cache::Warm, |o| o.adaptive_io = true);
+    let u = db.memory_usage();
+    let st = db.table_cache_stats();
+    let ctx = format!(
+        "{n} tables, shell {shell} B, limit {limit} B, controller {control} B; {u:?}; {st:?}"
+    );
+    assert_eq!(u.metadata.limit, limit, "{ctx}");
+    assert!(
+        u.metadata.live <= limit && !u.over,
+        "after open: metadata live {} B over the limit {limit} B (over {}): {ctx}",
+        u.metadata.live,
+        u.over
+    );
+    assert_eq!(st.demotions, 0, "{ctx}");
+    assert_eq!(st.full, 0, "a table loaded Full: {ctx}");
+    // F1 needs room for the controller and as many shells as fit after it.
+    let fit = (limit - control) / shell;
+    assert!(
+        st.evicted + st.shell_evictions <= n - fit,
+        "open evicted more than F1 needs ({} of {n}, {fit} fit): {ctx}",
+        st.evicted + st.shell_evictions
+    );
+    db.close().unwrap();
+}
