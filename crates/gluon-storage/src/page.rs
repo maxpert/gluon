@@ -468,6 +468,25 @@ pub mod canary {
         MetaAdmittedNormal,
         /// Slice 050: the shell charge omits the root frame.
         ShellChargeOmitsRoot,
+        /// Slice 048a: `DbIter`'s resolution ignores the read seq and takes
+        /// each key's newest version.
+        IterIgnoresSnapshot,
+        /// Slice 048a: a visible tombstone advances to the key's next
+        /// version instead of skipping the key (an older version reappears).
+        IterTombstoneAdvances,
+        /// Slice 048a: `DbIter` treats `upper_bound` as inclusive.
+        IterUpperInclusive,
+        /// Slice 048a: the purge ignores the deferred inputs' `Weak` counts
+        /// and deletes inputs a reader still holds.
+        PurgeIgnoresWeak,
+        /// Slice 048a: a compaction hands its inputs to the deferred list
+        /// before its manifest edit is synced.
+        DeferBeforeEditSynced,
+        /// Slice 048a: a flush does not `retire` the memtable it drops.
+        RetireSkipped,
+        /// Slice 048a: `retire` charges the reader-held share without
+        /// releasing the memtables counter.
+        RetireKeepsMemtableCharge,
     }
 
     thread_local! {
@@ -544,6 +563,21 @@ mod canary {
         MetaAdmittedNormal,
         #[allow(dead_code)]
         ShellChargeOmitsRoot,
+        // Slice 048a (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        IterIgnoresSnapshot,
+        #[allow(dead_code)]
+        IterTombstoneAdvances,
+        #[allow(dead_code)]
+        IterUpperInclusive,
+        #[allow(dead_code)]
+        PurgeIgnoresWeak,
+        #[allow(dead_code)]
+        DeferBeforeEditSynced,
+        #[allow(dead_code)]
+        RetireSkipped,
+        #[allow(dead_code)]
+        RetireKeepsMemtableCharge,
     }
 
     #[inline(always)]

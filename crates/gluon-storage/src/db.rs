@@ -146,13 +146,18 @@ use crate::iter::{self, ReadSet};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
+use crate::page::{Canary as PageCanary, planted as planted_page};
 use crate::table::{self, table_path};
-use crate::table_cache::{self, LoadedTable, TableCache};
+use crate::table_cache::{self, DeferredTables, LoadedTable, TableCache};
 use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
 use crate::wal::{self, WalWriter};
 
+// `db/iter.rs` (slice 048a), named apart from `crate::iter`.
+#[path = "db/iter.rs"]
+mod db_iter;
 mod open_fs;
 
+pub use db_iter::DbIter;
 use open_fs::OpenFs;
 
 const CURRENT: &str = "CURRENT";
@@ -758,6 +763,40 @@ impl Drop for Snapshot {
     }
 }
 
+/// What [`Db::iter`] reads (slice 048a): a snapshot and bounds on user
+/// keys. `#[non_exhaustive]`: start from `IterOptions::default()` and use
+/// the builder methods.
+#[derive(Debug, Default, Clone, Copy)]
+#[non_exhaustive]
+pub struct IterOptions<'a> {
+    /// Read at this snapshot; `None`: the latest visible seq when `Db::iter` runs.
+    pub snapshot: Option<&'a Snapshot>,
+    /// Inclusive lower bound on user keys. Copied by `Db::iter`.
+    pub lower_bound: Option<&'a [u8]>,
+    /// Exclusive upper bound on user keys. Copied by `Db::iter`.
+    pub upper_bound: Option<&'a [u8]>,
+}
+
+impl<'a> IterOptions<'a> {
+    /// Reads at `s`.
+    pub fn snapshot(mut self, s: &'a Snapshot) -> Self {
+        self.snapshot = Some(s);
+        self
+    }
+
+    /// Sets the inclusive lower bound.
+    pub fn lower_bound(mut self, k: &'a [u8]) -> Self {
+        self.lower_bound = Some(k);
+        self
+    }
+
+    /// Sets the exclusive upper bound.
+    pub fn upper_bound(mut self, k: &'a [u8]) -> Self {
+        self.upper_bound = Some(k);
+        self
+    }
+}
+
 /// State only the writer touches, under the writer mutex.
 #[derive(Debug)]
 struct Writer {
@@ -1029,6 +1068,21 @@ struct Core {
     /// its inputs checks it under the cache lock, where the state lock may
     /// not be taken (slice 030, F9).
     stopping: AtomicBool,
+    /// Slice 048a (P1): live long-lived read pins, every `DbIter` and
+    /// `VersionPin`. While one lives, a compaction does not wait for the
+    /// readers of its inputs: it defers their deletion (see "Deleting
+    /// tables" in `table_cache`).
+    long_pins: AtomicU64,
+    /// A compaction waits in `TableCache::wait_unreferenced`: a new pin
+    /// then wakes the cache's waiters. Paired with `long_pins` (SeqCst):
+    /// either the waiting compaction sees the pin, or the pin sees the
+    /// flag and wakes it.
+    compaction_waits: AtomicBool,
+    /// `Threads`: a long-lived pin dropped while deletions were deferred;
+    /// the compaction worker purges.
+    purge_due: AtomicBool,
+    /// Compactions' inputs whose deletion a long-lived pin deferred.
+    deferred: DeferredTables,
     snapshots: Arc<Snapshots>,
     /// The block cache every table shares (slice 012; slice 040: 4 KiB
     /// table v2 pages); `None` when `block_cache_bytes` is 0.
@@ -1100,9 +1154,24 @@ pub struct RecoveryReport {
 
 /// Holds the version current when it was taken, as a long-lived reader
 /// would (slice 030, F9): its tables stay referenced until it drops.
+/// Slice 048a: it counts as a long-lived pin (as a `DbIter` does), so
+/// compactions defer the deletion of the inputs it holds instead of
+/// waiting for it. Its drop does no I/O.
 #[doc(hidden)]
 pub struct VersionPin {
-    _sv: Arc<SuperVersion>,
+    sv: Option<Arc<SuperVersion>>,
+    core: std::sync::Weak<Core>,
+}
+
+impl Drop for VersionPin {
+    fn drop(&mut self) {
+        // The version first, so its tables' handles are gone by the time
+        // the worker is told to purge.
+        drop(self.sv.take());
+        if let Some(core) = self.core.upgrade() {
+            core.unpin_long();
+        }
+    }
 }
 
 impl fmt::Debug for VersionPin {
@@ -3341,6 +3410,10 @@ impl Db {
             identity,
             poisoned: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            long_pins: AtomicU64::new(0),
+            compaction_waits: AtomicBool::new(false),
+            purge_due: AtomicBool::new(false),
+            deferred: DeferredTables::default(),
             snapshots: Arc::new(Snapshots::default()),
             cache,
             tables,
@@ -3568,6 +3641,11 @@ impl Db {
     /// lost to a power loss (a process crash keeps them).
     pub fn close(mut self) -> Result<()> {
         self.stop_workers();
+        // Slice 048a: deletions deferred by long-lived pins that are gone
+        // (a `VersionPin` may outlive the store). A failure poisons.
+        if let Err(e) = self.core.guard(self.core.purge(true)) {
+            self.core.record(e);
+        }
         let err = self.core.state().error.take();
         let mut w = self.core.writer();
         let healthy = w.wal.as_ref().is_some_and(|wal| !wal.is_poisoned());
@@ -3616,8 +3694,10 @@ impl Db {
     /// test seam for compaction's wait on readers).
     #[doc(hidden)]
     pub fn pin_version(&self) -> VersionPin {
+        self.core.pin_long();
         VersionPin {
-            _sv: self.core.current(),
+            sv: Some(self.core.current()),
+            core: Arc::downgrade(&self.core),
         }
     }
 
@@ -3955,6 +4035,20 @@ impl Db {
         r
     }
 
+    /// A forward iterator over live pairs, unpositioned (slice 048a; see
+    /// [`DbIter`]). It reads at `opts.snapshot`, or else at the latest
+    /// visible seq now, and nothing written after changes what it returns.
+    /// It may live across any writes, flushes and compactions, on any
+    /// thread, its own included: compactions defer the deletion of the
+    /// tables it holds, and flushes move the memtables it holds out of the
+    /// memtables share. `OverBudget`, at once and holding nothing, when the
+    /// flushed memtables readers hold are at or above the memtables share
+    /// (iterators already live keep working); `InvalidArgument` when
+    /// `lower_bound >= upper_bound`, both set.
+    pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
+        DbIter::new(&self.core, opts)
+    }
+
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
     pub fn io_stats(&self) -> crate::fs::gate::IoStats {
         self.core.gate.stats()
@@ -4030,6 +4124,16 @@ fn compaction_loop(core: &Core) {
     loop {
         if st.shutdown || core.is_poisoned() {
             return;
+        }
+        // Slice 048a: a long-lived pin dropped while deletions were
+        // deferred (`Core::unpin_long`). A failure poisons.
+        if core.purge_due.swap(false, Ordering::AcqRel) {
+            drop(st);
+            if let Err(e) = core.guard(core.purge(false)) {
+                core.record(e);
+            }
+            st = core.state();
+            continue;
         }
         match core.begin_compaction(&mut st, Want::Triggered) {
             Some(job) => {
@@ -4418,14 +4522,16 @@ impl Core {
                 self.seal(&mut w, true)?;
             }
         }
-        // Inline and Threads wait until the batch fits the share (Inline:
-        // only for readers still holding a flushed memtable). Manual keeps
-        // its stall semantics: it stalls on sealed memtables (`seal` above
-        // waits for a slot) and L0, never on bytes, since only another
-        // thread's `run_background_once` could free them; its live bytes
-        // stay within `max_imms + 1` memtables, each sealed once full or
-        // once the share was over.
-        if self.opts.background != Background::Manual {
+        // Threads waits until the batch fits the share, for the flushes it
+        // sealed for. Inline flushed every sealed memtable above, and a
+        // flushed memtable leaves the share when its flush installs (slice
+        // 048a, `Memtable::retire`), even if a reader holds it: nothing is
+        // left to wait for. Manual keeps its stall semantics: it stalls on
+        // sealed memtables (`seal` above waits for a slot) and L0, never on
+        // bytes, since only another thread's `run_background_once` could
+        // free them; its live bytes stay within `max_imms + 1` memtables,
+        // each sealed once full or once the share was over.
+        if self.opts.background == Background::Threads {
             self.wait_for_memtables(charge)?;
         }
         if w.wal()?.len() >= self.opts.wal_segment_bytes {
@@ -4525,10 +4631,10 @@ impl Core {
 
     /// Waits while `bytes` more would take the memtables over their share
     /// (slice 028). Writer mutex held, so later writers queue behind this
-    /// one. What frees the bytes is a memtable's drop: a flush (on the
-    /// flush worker, or another thread's `run_background_once` in `Manual`
-    /// mode, as for `max_imms`; `Inline` mode flushed everything already)
-    /// or a reader unpinning a flushed memtable. Each drop wakes this.
+    /// one. What frees the bytes is a flush: its install retires the
+    /// memtable it wrote (slice 048a), which moves the memtable's charge
+    /// out of the share even if a reader still holds it, and wakes this.
+    /// A memtable that drops unretired (the store's own) wakes it too.
     fn wait_for_memtables(&self, bytes: u64) -> Result<()> {
         if !self.ledger.memtables_over(bytes) {
             return Ok(());
@@ -4676,6 +4782,11 @@ impl Core {
     /// 3. With the edit durable, delete the WAL segments below R and sync
     ///    the WAL directory. No lock; the flush claim keeps the next flush
     ///    from starting meanwhile.
+    /// 4. Slice 048a: the purge of deferred compaction inputs.
+    ///
+    /// Slice 048a (P2): the install retires the memtable if a reader still
+    /// holds it ([`Memtable::retire`]): its charge leaves the memtables
+    /// share, so writers never wait on a reader that holds it.
     fn flush_body(&self, job: &Sealed) -> Result<()> {
         let handle = self.build_l0(&job.mem)?;
         let old: Vec<u64> = {
@@ -4704,7 +4815,24 @@ impl Core {
                 }
             });
             let front = st.pending.pop_front();
-            debug_assert!(front.is_some_and(|s| Arc::ptr_eq(&s.mem, &job.mem)));
+            debug_assert!(
+                front
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.mem, &job.mem))
+            );
+            drop(front);
+            // Slice 048a (P2): the installed version no longer holds the
+            // memtable; readers that still do hold it as reader-held bytes,
+            // and writers no longer wait for it. Only if a reader holds it:
+            // with `job` (this flush's) its only reference, no reader can
+            // take one any more (every super version that held it is gone),
+            // and it is freed as this flush returns, its `Drop` releasing
+            // the memtables share as before the slice. Retiring it anyway
+            // would show its bytes as reader-held until then, after the
+            // flush has been reported done (decision).
+            if Arc::strong_count(&job.mem) > 1 {
+                job.mem.retire(Some(&self.tables));
+            }
             st.flushed += 1;
             let r = job.log_number;
             let old = st.wal_segments.iter().copied().filter(|&s| s < r).collect();
@@ -4723,7 +4851,8 @@ impl Core {
             }
             self.fs.sync_dir(&self.dir.join(WAL_DIR))?;
         }
-        Ok(())
+        // Slice 048a: deletions deferred by long-lived pins now gone.
+        self.purge(false)
     }
 
     /// Writes `imm` as a new table, syncs it and the directory, and opens
@@ -5068,6 +5197,11 @@ impl Core {
     ///    and sync the directory. No lock; the compaction claim keeps the
     ///    next one from starting. A poisoned store or a shutdown ends the
     ///    wait and leaves the inputs to the next open (slice 030, F9).
+    ///    Slice 048a: while a long-lived pin lives (one live when the wait
+    ///    starts, or taken during it), the inputs are deferred instead, and
+    ///    the step returns; the purge deletes them, in the same order, once
+    ///    no handle of theirs is alive.
+    /// 4. Slice 048a: the purge of earlier deferred inputs.
     fn compaction_body(&self, job: CompactionJob) -> Result<()> {
         let CompactionJob { pick, bottom } = job;
         let out_level = pick.output_level();
@@ -5118,55 +5252,21 @@ impl Core {
             .chain(&pick.lower)
             .map(|t| t.meta.number)
             .collect();
-        {
-            let mut st = self.state();
-            edit.next_file(self.next_file.load(Ordering::Relaxed));
-            let manifest = st.manifest_mut()?;
-            manifest.append(&edit)?;
-            // Slice 036: until their removal is durable, every manifest
-            // roll carries the inputs' proof.
-            manifest.awaiting_deletion(
-                pick.upper
-                    .iter()
-                    .map(|t| (level_u8, t.meta.clone()))
-                    .chain(pick.lower.iter().map(|t| (out_level_u8, t.meta.clone()))),
-            );
-            self.install(&mut st, |cur| {
-                let mut version = (*cur.version).clone();
-                while version.levels.len() <= out_level {
-                    version.levels.push(Vec::new());
-                }
-                for l in [pick.level, out_level] {
-                    version.levels[l].retain(|t| !gone.contains(&t.meta.number));
-                }
-                let lower = &mut version.levels[out_level];
-                lower.extend(handles.iter().cloned());
-                lower.sort_by(|a, b| a.meta.smallest.cmp(&b.meta.smallest));
-                while version.levels.last().is_some_and(Vec::is_empty) {
-                    version.levels.pop();
-                }
-                SuperVersion {
-                    mem: Arc::clone(&cur.mem),
-                    imms: cur.imms.clone(),
-                    version: Arc::new(version),
-                }
-            });
-            if pick.level > 0
-                && let Some(t) = pick.upper.last()
-            {
-                if st.compact_pointers.len() <= pick.level {
-                    st.compact_pointers.resize(pick.level + 1, Vec::new());
-                }
-                st.compact_pointers[pick.level] = t.meta.largest.clone();
-            }
-            self.roll_manifest_if_due(&mut st)?;
-        }
-        // L0 may have shrunk: wake writers stalled on it now.
-        self.progress.notify_all();
-
-        // Only now, with the edit durable and no reader holding them, the
-        // inputs go (slice 029). This step held them through the pick:
-        // let go first.
+        // Slice 036: until their removal is durable, every manifest roll
+        // carries the inputs' proof.
+        let awaiting: Vec<(u8, TableMeta)> = pick
+            .upper
+            .iter()
+            .map(|t| (level_u8, t.meta.clone()))
+            .chain(pick.lower.iter().map(|t| (out_level_u8, t.meta.clone())))
+            .collect();
+        let pointer = (pick.level > 0)
+            .then(|| pick.upper.last().map(|t| t.meta.largest.clone()))
+            .flatten();
+        let pick_level = pick.level;
+        // What the deletion waits for, or a deferral keeps: the inputs'
+        // handles. This step held them through the pick: let go first (the
+        // version still holds them until the install).
         let inputs: Vec<std::sync::Weak<TableHandle>> = pick
             .upper
             .iter()
@@ -5174,18 +5274,96 @@ impl Core {
             .map(Arc::downgrade)
             .collect();
         drop(pick);
-        // Slice 030 (F9): the wait ends on poison and on shutdown too. The
-        // inputs then stay on disk; the next open deletes them, since the
-        // synced edit names them (rule (a)).
-        let unreferenced = self.tables.wait_unreferenced(&inputs, || {
-            self.is_poisoned() || self.stopping.load(Ordering::Acquire)
-        });
+        let compacted = |cur: &SuperVersion| {
+            let mut version = (*cur.version).clone();
+            while version.levels.len() <= out_level {
+                version.levels.push(Vec::new());
+            }
+            for l in [pick_level, out_level] {
+                version.levels[l].retain(|t| !gone.contains(&t.meta.number));
+            }
+            let lower = &mut version.levels[out_level];
+            lower.extend(handles.iter().cloned());
+            lower.sort_by(|a, b| a.meta.smallest.cmp(&b.meta.smallest));
+            while version.levels.last().is_some_and(Vec::is_empty) {
+                version.levels.pop();
+            }
+            SuperVersion {
+                mem: Arc::clone(&cur.mem),
+                imms: cur.imms.clone(),
+                version: Arc::new(version),
+            }
+        };
+        // The `DeferBeforeEditSynced` canary (slice 048a): with a long-lived
+        // pin live, the install and the deferral (one entry per input) come
+        // before the edit is synced, and a purge runs there.
+        let early = planted_page(PageCanary::DeferBeforeEditSynced) && self.long_pins_live();
+        if early {
+            self.install(&mut self.state(), compacted);
+            for (n, w) in gone.iter().zip(&inputs) {
+                self.deferred.push(vec![*n], vec![w.clone()]);
+            }
+            self.purge(false)?;
+        }
+        {
+            let mut st = self.state();
+            edit.next_file(self.next_file.load(Ordering::Relaxed));
+            let manifest = st.manifest_mut()?;
+            manifest.append(&edit)?;
+            manifest.awaiting_deletion(awaiting);
+            if !early {
+                self.install(&mut st, compacted);
+            }
+            if let Some(largest) = pointer {
+                if st.compact_pointers.len() <= pick_level {
+                    st.compact_pointers.resize(pick_level + 1, Vec::new());
+                }
+                st.compact_pointers[pick_level] = largest;
+            }
+            self.roll_manifest_if_due(&mut st)?;
+        }
+        // L0 may have shrunk: wake writers stalled on it now.
+        self.progress.notify_all();
+        if early {
+            return Ok(());
+        }
+
+        // Only now, with the edit durable and no reader holding them, the
+        // inputs go (slice 029). Slice 048a: while a long-lived pin lives,
+        // they are deferred instead (see "Deleting tables" in
+        // `table_cache`): at once if one is live now, or as soon as one is
+        // taken while this waits.
+        let unreferenced = !self.long_pins_live() && {
+            self.compaction_waits.store(true, Ordering::SeqCst);
+            // Slice 030 (F9): the wait ends on poison and on shutdown too.
+            // The inputs then stay on disk; the next open deletes them,
+            // since the synced edit names them (rule (a)).
+            let r = self.tables.wait_unreferenced(&inputs, || {
+                self.is_poisoned() || self.stopping.load(Ordering::Acquire) || self.long_pins_live()
+            });
+            self.compaction_waits.store(false, Ordering::SeqCst);
+            r
+        };
         if !unreferenced {
-            return if self.is_poisoned() {
-                Err(Error::Poisoned)
-            } else {
-                Ok(())
-            };
+            // Test hook (review R1): a pin dropped here, between this
+            // step's loads of the pin count.
+            if let Some(ec) = &self.entry {
+                ec.hook(Point::CompactionPinsChecked);
+            }
+            if self.is_poisoned() {
+                return Err(Error::Poisoned);
+            }
+            // Shutting down: the inputs stay on disk, and the next open
+            // deletes them (rule (a)).
+            if self.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // Deferred whether or not a pin is still live (review R1): the
+            // pin that stopped the wait may already be gone, and deferring
+            // is always safe; the purge deletes them once no handle lives,
+            // here at once if none does.
+            self.deferred.push(gone, inputs);
+            return self.purge(false);
         }
         // Slice 043: the inputs' cached pages go with them, their charges
         // released. The synced edit dropped the inputs and no reader holds
@@ -5193,18 +5371,85 @@ impl Core {
         // this, their protected key pages would keep their protection
         // until other key pages displaced them, and at a share of 100 they
         // can fill the cache, so that every run page is bypassed.
+        self.delete_tables(&gone)?;
+        // Slice 048a: deletions deferred by long-lived pins now gone.
+        self.purge(false)
+    }
+
+    /// Deletes the tables `gone`, which a synced manifest edit dropped and
+    /// no reader holds: their cached pages erased (slice 043), each file
+    /// removed, then one directory sync; then the manifest is told, so
+    /// later rolls no longer carry their proof (slice 036). An error is
+    /// returned at once; the caller's step poisons the store, and the next
+    /// open deletes what is left (rule (a)).
+    fn delete_tables(&self, gone: &[u64]) -> Result<()> {
         if let Some(c) = &self.cache {
-            c.erase_files(&gone);
+            c.erase_files(gone);
         }
-        for n in &gone {
+        for n in gone {
             self.fs.remove(&table_path(&self.dir, *n))?;
         }
         self.fs.sync_dir(&self.dir)?;
-        // Slice 036: durably gone, so later rolls no longer carry them.
         if let Some(m) = self.state().manifest.as_mut() {
-            m.tables_deleted(&gone);
+            m.tables_deleted(gone);
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Long-lived read pins (slice 048a, P1)
+
+    /// Whether a long-lived pin is live.
+    fn long_pins_live(&self) -> bool {
+        self.long_pins.load(Ordering::SeqCst) > 0
+    }
+
+    /// Registers a long-lived pin. A compaction waiting for the readers of
+    /// its inputs is woken, so it stops waiting and defers them. Takes no
+    /// lock unless one waits.
+    fn pin_long(&self) {
+        self.long_pins.fetch_add(1, Ordering::SeqCst);
+        if self.compaction_waits.load(Ordering::SeqCst) {
+            self.tables.wake_waiters();
+        }
+    }
+
+    /// Ends a long-lived pin, after its holder let go of its version. No
+    /// I/O (Decision 4): if deletions are deferred, the compaction worker
+    /// is told to purge (`Threads`); `Inline` and `Manual` purge at their
+    /// next background step, flush, compaction or `close`.
+    fn unpin_long(&self) {
+        self.long_pins.fetch_sub(1, Ordering::SeqCst);
+        if self.opts.background == Background::Threads && !self.deferred.is_empty() {
+            // Set and signalled under the state lock, which the worker
+            // checks it under: no wakeup is lost.
+            let st = self.state();
+            self.purge_due.store(true, Ordering::Release);
+            drop(st);
+            self.work.notify_all();
+        }
+    }
+
+    /// The purge (see "Deleting tables" in `table_cache`): deletes every
+    /// deferred compaction's inputs none of whose handles is alive, in the
+    /// order of [`Core::delete_tables`]. Nothing on a poisoned store, nor,
+    /// unless `closing` (`Db::close`, after the workers stopped), on a
+    /// stopping one: the tables stay for the next open. An error is
+    /// returned for the caller to poison the store. No lock held.
+    fn purge(&self, closing: bool) -> Result<()> {
+        if self.deferred.is_empty()
+            || self.is_poisoned()
+            || (!closing && self.stopping.load(Ordering::Acquire))
+        {
+            return Ok(());
+        }
+        let gone = self
+            .deferred
+            .take_unreferenced(planted_page(PageCanary::PurgeIgnoresWeak));
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.delete_tables(&gone)
     }
 
     /// Slice 036 (DUR-3): rolls the manifest if the edit just appended left
@@ -5230,6 +5475,10 @@ impl Core {
 
     fn run_background_once(&self) -> Result<bool> {
         self.check()?;
+        // Slice 048a: deletions deferred by long-lived pins now gone. A
+        // failure poisons, as a step's does.
+        let purged = self.purge(false);
+        self.guard(purged)?;
         let job = self.begin_flush(&mut self.state());
         if let Some(job) = job {
             self.run_flush(job)?;

@@ -130,31 +130,47 @@
 //! # Deleting tables
 //!
 //! A compaction deletes its inputs only after the manifest edit that drops
-//! them is synced (unchanged), and, since this slice, only once no reader
-//! holds them: it waits for the inputs' handles to drop
-//! ([`TableCache::wait_unreferenced`]). A reader of an older version (a
-//! long scan, a get that pinned the version before the install) holds the
-//! handles through that version, so the files it may still have to reopen
-//! stay on disk until it is done; the descriptor bound can close their
-//! files meanwhile. A table is closed when its handle and the last read
-//! holding it are gone, and only then deleted. Readers never wait for a
-//! compaction, so the wait ends. It also ends when the store is poisoned
-//! or shuts down (slice 030, F9): the compaction then leaves its inputs on
-//! disk, and the next open deletes them, since the synced edit names them
-//! in a `RemoveTable` (slice 026, rule (a)).
+//! them is synced (unchanged), and only once no reader holds them: no
+//! version and no read holds a handle of theirs. A reader of an older
+//! version (a scan, a get that pinned the version before the install)
+//! holds the handles through that version, so the files it may still have
+//! to reopen stay on disk until it is done; the descriptor bound can close
+//! their files meanwhile. A table is closed when its handle and the last
+//! read holding it are gone, and only then deleted.
 //!
-//! This relies on no public API holding a version across calls: `get`,
-//! `multi_get`, `scan` and `scan_at` pin a super version for the call
-//! only, and a [`Snapshot`](crate::db::Snapshot) holds a sequence number,
-//! not a version. A caller-driven holder would block the compaction's
-//! deletion step, and so the next compaction, for as long as it lives.
+//! Slice 048a (long-lived read pins): a reader may hold a version across
+//! calls (a `DbIter`, or the `VersionPin` test seam), so compaction must
+//! not wait for readers while one lives.
 //!
-//! TODO(streaming iterator): a public iterator that lives across calls
-//! must hold its version without blocking compaction forever. It should
-//! register as a reader that `wait_unreferenced` can skip: for example,
-//! compaction leaves such a reader's inputs to a deferred-deletion list
-//! (deleted when the iterator drops them, after the manifest edit that
-//! dropped them is synced), instead of waiting for it.
+//! - **No long-lived pin live** (the store counts them): the compaction
+//!   waits for its inputs' handles to drop
+//!   ([`TableCache::wait_unreferenced`]), as since slice 029, then deletes
+//!   them. Transient readers never wait for a compaction, so the wait ends.
+//!   It also ends when the store is poisoned or shuts down (slice 030, F9):
+//!   the compaction then leaves its inputs on disk, and the next open
+//!   deletes them, since the synced edit names them in a `RemoveTable`
+//!   (slice 026, rule (a)).
+//! - **A long-lived pin live when the wait starts, or taken during it**:
+//!   the compaction stops waiting and hands its inputs (their numbers and
+//!   `Weak` handles) to the store's [`DeferredTables`], then returns. The
+//!   wait's stop condition reads the pin count under the cache lock, and
+//!   a new pin wakes the cache's waiters while a compaction waits, so no
+//!   wakeup is lost.
+//! - **The purge** (`Core::purge`) takes out every deferred compaction's
+//!   inputs once none of their handles is alive
+//!   ([`DeferredTables::take_unreferenced`]) and deletes them exactly as a
+//!   compaction does: their cached pages erased, each file removed, one
+//!   directory sync, then the manifest told they are gone
+//!   (`ManifestWriter::tables_deleted`; until then every roll carries
+//!   their proof). It runs at the end of every flush and compaction, in
+//!   `run_background_once`, on the compaction worker when a long-lived pin
+//!   drops (`Threads`), and in `close`. Dropping a pin does no I/O. A
+//!   poisoned store purges nothing, and a crash or a `Drop` without
+//!   `close` leaves the deferred inputs to the next open (rule (a)).
+//!
+//! With no long-lived pin ever live, the deferred list stays empty and a
+//! compaction's waits, deletions and order of `Fs` calls are those of
+//! slice 029.
 //!
 //! # Locks
 //!
@@ -1028,6 +1044,10 @@ impl TableCache {
         if self.over_by(bytes.saturating_sub(charge.bytes).saturating_add(reserve)) {
             return false;
         }
+        // Slice 050 race test hook (048a merge): a lock-free growth on
+        // another thread may land here, after the decision and before the
+        // charge (`tests::charge_if_fits_*`).
+        budget::seam();
         charge.set_raw(bytes);
         true
     }
@@ -1112,6 +1132,9 @@ impl TableCache {
                 if !self.promotion_fits(shell) {
                     return None;
                 }
+                // Slice 050 race test hook (048a merge): as in
+                // `charge_if_fits` (`tests::promotion_*`).
+                budget::seam();
                 charge.set_raw(shell.wanted());
             }
         }
@@ -1205,8 +1228,9 @@ impl TableCache {
     /// `stop` is checked under the cache lock, so it must take no engine
     /// lock; whoever makes it true then calls [`TableCache::wake_waiters`],
     /// which takes the cache lock before it notifies, so no wakeup is lost.
-    // TODO(streaming iterator): skip readers registered as long-lived and
-    // defer their inputs' deletion instead of waiting (module docs).
+    /// Slice 048a: the store's `stop` also holds once a long-lived pin is
+    /// live; a new pin wakes the waiters while a compaction waits (see
+    /// "Deleting tables" in the module docs).
     pub(crate) fn wait_unreferenced(
         &self,
         handles: &[Weak<TableHandle>],
@@ -1228,6 +1252,58 @@ impl TableCache {
     /// `stop` condition just became true sees it (slice 030, F9).
     pub(crate) fn wake_waiters(&self) {
         self.wake();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deferred deletions (slice 048a)
+
+/// One compaction's inputs whose deletion a long-lived reader deferred.
+#[derive(Debug)]
+struct Deferred {
+    numbers: Vec<u64>,
+    handles: Vec<Weak<TableHandle>>,
+}
+
+/// The store's deferred deletions (see "Deleting tables" in the module
+/// docs): compactions' inputs, each compaction's as one entry, deleted
+/// together once none of their handles is alive. The lock is a leaf: no
+/// lock is taken under it, and no I/O runs under it.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredTables {
+    list: Mutex<Vec<Deferred>>,
+    /// Entries in `list`, readable without the lock.
+    len: AtomicU64,
+}
+
+impl DeferredTables {
+    /// Defers one compaction's inputs: `numbers` and their handles.
+    pub(crate) fn push(&self, numbers: Vec<u64>, handles: Vec<Weak<TableHandle>>) {
+        let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        l.push(Deferred { numbers, handles });
+        self.len.store(l.len() as u64, Ordering::Release);
+    }
+
+    /// Whether no deletion is deferred.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Acquire) == 0
+    }
+
+    /// Takes out every entry none of whose handles is alive and returns
+    /// their table numbers, in the order they were deferred. With
+    /// `ignore_weak` (the `PurgeIgnoresWeak` canary) every entry.
+    pub(crate) fn take_unreferenced(&self, ignore_weak: bool) -> Vec<u64> {
+        let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        l.retain(|d| {
+            let gone = ignore_weak || d.handles.iter().all(|w| w.strong_count() == 0);
+            if gone {
+                out.extend_from_slice(&d.numbers);
+            }
+            !gone
+        });
+        self.len.store(l.len() as u64, Ordering::Release);
+        out
     }
 }
 
@@ -1304,13 +1380,21 @@ impl MetaCharge {
         self.bytes
     }
 
-    /// Makes the charge `bytes`.
+    /// Makes the charge `bytes`. Growth that fits the share's free room
+    /// (the test [`TableCache::make_room`] makes: live less pending, plus
+    /// the growth, within the limit) is added with one compare-and-swap,
+    /// without the cache lock; only growth that needs room made by
+    /// eviction takes the lock (slice 048a, review P2: long-lived
+    /// iterators on many threads grow their charges at every seek).
     pub(crate) fn set(&mut self, bytes: u64) {
         match &self.room {
             Some(cache) if bytes > self.bytes => {
-                let mut held = cache.lock();
-                cache.make_room(&mut held, bytes - self.bytes);
-                self.charge.set(bytes);
+                let limit = cache.ledger.limits.metadata;
+                if !self.charge.try_grow(bytes, limit, &cache.pending) {
+                    let mut held = cache.lock();
+                    self.charge
+                        .grow_locked(bytes, |extra| cache.make_room(&mut held, extra));
+                }
             }
             _ => self.charge.set(bytes),
         }
@@ -1990,5 +2074,225 @@ impl TableHandle {
         out: &mut Vec<u8>,
     ) -> Result<Option<(ValueKind, Seq)>> {
         self.with(|t| t.get(key, hash, snapshot, cache, out))
+    }
+}
+
+/// Slice 050 (048a merge): the fit checks against 048a's lock-free growth.
+/// A fit check decides under the cache lock and then charges, but a
+/// lock-free growth ([`Charge::try_grow`], `MetaCharge::set`'s fast path)
+/// takes no lock: one landing between the decision and the charge leaves
+/// both in, past what the check allowed. Each test runs that growth by hand
+/// at [`budget::seam`], which the check must reach between its decision and
+/// its charge (or inside a compare-and-swap that makes them one step).
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::budget::Limits;
+    use crate::fs::SimFs;
+    use crate::table2::{FileSink, Footer, Table2Builder, Table2Options};
+
+    fn cache_with(limit: u64) -> (Arc<Ledger>, Arc<TableCache>) {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        cache_on(fs, limit)
+    }
+
+    fn cache_on(fs: Arc<dyn Fs>, limit: u64) -> (Arc<Ledger>, Arc<TableCache>) {
+        let ledger = Arc::new(Ledger::new(Limits {
+            budget: 1 << 40,
+            memtables: 1 << 30,
+            block_cache: 0,
+            background: 1 << 30,
+            metadata: limit,
+        }));
+        let cache = TableCache::new(fs, PathBuf::from("/t"), None, Arc::clone(&ledger), 64);
+        (ledger, cache)
+    }
+
+    /// (whether the seam was reached, whether the growth went in, its
+    /// charge).
+    type Growth = (
+        Rc<Cell<bool>>,
+        Rc<Cell<bool>>,
+        Rc<std::cell::RefCell<Charge>>,
+    );
+
+    /// Another thread's lock-free growth to `bytes`, run at the next seam.
+    fn grow_at_seam(cache: &Arc<TableCache>, bytes: u64) -> Growth {
+        let ran = Rc::new(Cell::new(false));
+        let grew = Rc::new(Cell::new(false));
+        let other = Rc::new(std::cell::RefCell::new(Charge::new(
+            &cache.ledger,
+            budget::Kind::Metadata,
+            0,
+        )));
+        let (r, g, o, c) = (
+            Rc::clone(&ran),
+            Rc::clone(&grew),
+            Rc::clone(&other),
+            Arc::clone(cache),
+        );
+        budget::at_seam(move || {
+            r.set(true);
+            let limit = c.ledger.limits.metadata;
+            g.set(o.borrow_mut().try_grow(bytes, limit, &c.pending));
+        });
+        (ran, grew, other)
+    }
+
+    /// F1's check (`charge_if_fits`) with `held` bytes already charged
+    /// elsewhere and `charge` at `from`: charges `bytes` with `reserve`
+    /// left over while another thread grows by `grow` lock-free.
+    fn race_charge_if_fits(from: u64, bytes: u64, reserve: u64, held: u64, grow: u64) {
+        const LIMIT: u64 = 1_000;
+        let (ledger, cache) = cache_with(LIMIT);
+        let _held = Charge::new(&ledger, budget::Kind::Metadata, held);
+        let mut charge = MetaCharge::in_cache(&cache);
+        if from > 0 {
+            assert!(cache.charge_if_fits(&mut charge, from, 0), "fixture");
+        }
+        // Fixture: each alone fits; both together do not.
+        let before = ledger.live().2;
+        assert_eq!(before, held + from);
+        assert!(
+            before - from + bytes + reserve <= LIMIT,
+            "fixture: the charge alone fits"
+        );
+        assert!(before + grow <= LIMIT, "fixture: the growth alone fits");
+        assert!(
+            before - from + bytes + grow > LIMIT,
+            "fixture: both do not fit"
+        );
+        let (ran, grew, other) = grow_at_seam(&cache, grow);
+        let fitted = cache.charge_if_fits(&mut charge, bytes, reserve);
+        let live = ledger.live().2;
+        assert!(
+            ran.get(),
+            "the seam was never reached between charge_if_fits's decision and its charge"
+        );
+        assert!(
+            live <= LIMIT,
+            "the metadata share ends {} B over its limit of {LIMIT} B: charge_if_fits \
+             decided {bytes} B fit (reserve {reserve}), then charged them on top of a \
+             lock-free growth of {grow} B that took the room (fitted {fitted}, grew {})",
+            live - LIMIT,
+            grew.get()
+        );
+        assert!(
+            !(fitted && grew.get()),
+            "both the fit and the lock-free growth went in"
+        );
+        drop(other);
+        drop(charge);
+    }
+
+    /// Case 1, the load's estimate (`LoadedTable::load`): a fresh charge,
+    /// with a reserve for the tables not loaded yet.
+    #[test]
+    fn charge_if_fits_refuses_room_a_lock_free_growth_took() {
+        race_charge_if_fits(0, 400, 100, 300, 350);
+    }
+
+    /// Case 1, the load's exact charge (review F3): the charge already
+    /// holds the estimate and grows to the exact bytes.
+    #[test]
+    fn charge_if_fits_exact_refuses_room_a_lock_free_growth_took() {
+        race_charge_if_fits(200, 500, 0, 300, 300);
+    }
+
+    /// A table v2 of `n` keys written to `/t` on `fs`: its manifest
+    /// record, page count and footer.
+    fn write_table(fs: &Arc<dyn Fs>, number: u64, n: u64) -> (TableMeta, u32, Footer) {
+        let identity = ObjectIdentity {
+            store_uuid: [0x50; 16],
+            origin_shard: 0,
+            object_id: number,
+            nonce: 0x0050_0050,
+        };
+        let sink = FileSink::create(fs, &table_path(Path::new("/t"), number)).unwrap();
+        let mut b = Table2Builder::new(sink, Table2Options::default(), identity).unwrap();
+        for i in 0..n {
+            b.add(
+                format!("key{i:08}").as_bytes(),
+                i + 1,
+                Kind::Value,
+                &i.to_le_bytes(),
+            )
+            .unwrap();
+        }
+        let (_, meta) = b.finish().unwrap();
+        let f = meta.footer.clone();
+        (
+            TableMeta {
+                number,
+                size: u64::from(meta.pages) * PAGE_SIZE as u64,
+                smallest: f.smallest.clone(),
+                largest: f.largest.clone(),
+                min_seq: f.min_seq,
+                max_seq: f.max_seq,
+                entries: f.entries,
+                nonce: identity.nonce,
+                store_uuid: identity.store_uuid,
+                origin_shard: identity.origin_shard,
+            },
+            meta.pages,
+            f,
+        )
+    }
+
+    /// Case 2, F2's promotion: `promotion_fits` decides under the lock,
+    /// then the shell's `wanted` is charged. A lock-free growth that lands
+    /// between them takes the room the decision counted on; the promotion
+    /// then charges its estimate on top and reads the region with the
+    /// share over its limit by more than F2's allowance (the shell's own
+    /// charge, less the margin). Either the promotion is refused or the
+    /// growth is; never both in.
+    #[test]
+    fn promotion_refuses_room_a_lock_free_growth_took() {
+        // The limit from the table's own estimate: twice it.
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, pages, footer) = write_table(&fs, 7, 5_000);
+        let wanted = full_estimate(&footer, pages);
+        let limit = 2 * wanted;
+        let (ledger, cache) = cache_on(fs, limit);
+        // Loaded as a shell: the share is full while it loads.
+        let blocker = Charge::new(&ledger, budget::Kind::Metadata, limit);
+        let h = cache.handle(meta, false);
+        let shell = h.table().unwrap();
+        assert!(shell.table.is_shell(), "fixture: loaded as a shell");
+        drop(blocker);
+        let s = shell.charged();
+        assert_eq!(shell.wanted(), wanted, "fixture: wanted is the estimate");
+        let margin = limit / PROMOTION_MARGIN;
+        let live0 = ledger.live().2;
+        assert_eq!(live0, s, "fixture: the shell alone is charged");
+        assert!(cache.promotion_fits(&shell), "fixture: the promotion fits");
+        let grow = limit - live0;
+        assert!(wanted + margin > s, "fixture: both exceed F2's allowance");
+        let loads = cache.forms.full_loads.load(Ordering::Relaxed);
+        let (ran, grew, other) = grow_at_seam(&cache, grow);
+        let promoted = cache.promote(&h, &shell).is_some();
+        let read = cache.forms.full_loads.load(Ordering::Relaxed) > loads;
+        assert!(
+            ran.get(),
+            "the seam was never reached between the promotion's decision and its charge"
+        );
+        assert!(
+            !(grew.get() && read),
+            "the promotion charged its estimate of {wanted} B on top of a lock-free growth \
+             of {grow} B that took its room: while the region was read the metadata share \
+             was {} B, {} B over its limit of {limit} B (F2 allows {} B: the shell's \
+             charge less the margin); promoted {promoted}",
+            live0 + grow + wanted,
+            live0 + grow + wanted - limit,
+            s.saturating_sub(margin),
+        );
+        assert!(ledger.live().2 <= limit, "the share ends over its limit");
+        drop(other);
     }
 }
