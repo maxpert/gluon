@@ -88,6 +88,8 @@
 //!   `crash.rs`).
 
 mod audit_util;
+#[path = "rdel_fmt_util/tag8.rs"]
+mod tag8;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -100,7 +102,7 @@ use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::key::{MAX_SEQ, Seq};
 use gluon_storage::manifest::{
-    Identity, ManifestWriter, TableMeta, VersionEdit, VersionState, manifest_path, recover,
+    Identity, ManifestWriter, TableMeta, TableRd, VersionEdit, VersionState, manifest_path, recover,
 };
 
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
@@ -206,6 +208,7 @@ fn meta(
         nonce: nonce_of(number),
         store_uuid: IDENT.store_uuid,
         origin_shard: IDENT.origin_shard,
+        rd: None,
     }
 }
 
@@ -226,6 +229,9 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 p.push(3);
                 put_u64(&mut p, *v);
             }
+            // Slice 049a: a table with range tombstones is tag 8 (design 05
+            // §2.4): tag 7's fields, then its five.
+            Add(level, m) if m.rd.is_some() => p.extend_from_slice(&tag8::tag8(*level, m)),
             Add(level, m) => {
                 assert_eq!(m.size % PAGE, 0, "fixture: size in whole pages");
                 p.push(7);
@@ -405,7 +411,7 @@ fn decode_payload(p: &[u8], ctx: &str) -> Vec<Tag> {
             1 => LogNumber(c.u64()),
             2 => NextFile(c.u64()),
             3 => LastSeq(c.u64()),
-            7 => {
+            t @ (7 | 8) => {
                 let level = c.u8();
                 let number = c.u64();
                 let pages = c.u32();
@@ -417,6 +423,14 @@ fn decode_payload(p: &[u8], ctx: &str) -> Vec<Tag> {
                 let min_seq = c.u64();
                 let max_seq = c.u64();
                 let entries = c.u64();
+                // Slice 049a: tag 8's five fields.
+                let rd = (t == 8).then(|| TableRd {
+                    bound_flags: c.u8(),
+                    fragments: c.u32(),
+                    min_seq: c.u64(),
+                    max_seq: c.u64(),
+                    covered: c.u64(),
+                });
                 Add(
                     level,
                     TableMeta {
@@ -430,6 +444,7 @@ fn decode_payload(p: &[u8], ctx: &str) -> Vec<Tag> {
                         nonce,
                         store_uuid,
                         origin_shard,
+                        rd,
                     },
                 )
             }
@@ -986,6 +1001,7 @@ fn rand_meta(rng: &mut SimRng, number: u64, level: u8, last_seq: Seq) -> TableMe
         nonce: rand_u64(rng),
         store_uuid,
         origin_shard,
+        rd: None,
     }
 }
 
@@ -2212,4 +2228,218 @@ fn failed_append_poisons_the_writer() {
         let ctx = format!("{mode:?} image seed {s}");
         check_one_of(&recover_ok(&img, &ctx), &[s1.clone(), s2.clone()], &ctx);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049a §4.4: tag 8 (`AddTable3`) in the spec encoder and in the
+// random edits. `rand_meta` and `rand_edit` are unchanged; these wrap them.
+// ---------------------------------------------------------------------------
+
+/// `m` as a valid tag 8 record (design 05 §2.4's validation): a random
+/// `bound_flags` with bounds that satisfy it, `entries = 0` (with both
+/// point sequences 0) one time in four, `rd_fragments >= 1`, `1 <=
+/// rd_min_seq <= rd_max_seq <= last_seq`, and `rd_covered` of 0, 1,
+/// `u64::MAX` or random.
+fn as_tag8(rng: &mut SimRng, mut m: TableMeta, last_seq: Seq) -> TableMeta {
+    let flags = rng.below(3) as u8;
+    if rng.chance(1, 4) && flags != 0 {
+        m.entries = 0;
+        m.min_seq = 0;
+        m.max_seq = 0;
+    } else if m.entries == 0 {
+        m.entries = 1;
+    }
+    match flags {
+        0 => {}
+        1 => {
+            if m.largest <= m.smallest {
+                m.largest = m.smallest.clone();
+                m.largest.push(0x00);
+            }
+        }
+        _ => m.largest = Vec::new(),
+    }
+    let (min_seq, max_seq) = rand_seq_range(rng, last_seq);
+    m.rd = Some(TableRd {
+        bound_flags: flags,
+        fragments: match rng.below(3) {
+            0 => 1,
+            1 => u32::MAX,
+            _ => 1 + rng.below(1 << 20) as u32,
+        },
+        min_seq,
+        max_seq,
+        covered: match rng.below(4) {
+            0 => 0,
+            1 => 1,
+            2 => u64::MAX,
+            _ => rng.next_u64(),
+        },
+    });
+    m
+}
+
+/// [`rand_edit`] with each added table turned into a tag 8 record half the
+/// time (a trivial move keeps the moved table's record).
+fn rand_edit8(rng: &mut SimRng, cur: &Model, counter: &mut u64) -> Vec<Tag> {
+    let tags = rand_edit(rng, cur, counter);
+    let mut last_seq = cur.last_seq;
+    tags.into_iter()
+        .map(|t| match t {
+            LastSeq(v) => {
+                last_seq = v;
+                LastSeq(v)
+            }
+            Add(l, m) if m.rd.is_none() && !cur.tables().iter().any(|&(_, n)| n == m.number) => {
+                if rng.chance(1, 2) {
+                    Add(l, as_tag8(rng, m, last_seq))
+                } else {
+                    Add(l, m)
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// [`rand_model`] with each table a tag 8 record half the time.
+fn rand_model8(rng: &mut SimRng, counter: &mut u64) -> Model {
+    let mut m = rand_model(rng, counter);
+    let last = m.last_seq;
+    for tables in m.levels.values_mut() {
+        for t in tables.values_mut() {
+            if rng.chance(1, 2) {
+                *t = as_tag8(rng, t.clone(), last);
+            }
+        }
+    }
+    m
+}
+
+/// Slice 049a: the spec encoder's tag 8, read by `recover`: every
+/// `bound_flags`, `entries = 0`, `rd_covered` 0, 1 and `u64::MAX`, in the
+/// snapshot record and in an edit; and the writer's bytes for them equal
+/// the spec encoder's.
+#[test]
+fn tag8_records_round_trip() {
+    let mut snap = golden_snapshot();
+    let mut rng = SimRng::new(0x049A);
+    let mut n = 0x900;
+    for flags in 0..3u8 {
+        for (entries, covered) in [(5u64, 0u64), (0, 1), (7, u64::MAX)] {
+            if flags == 0 && entries == 0 {
+                continue;
+            }
+            let mut m = meta(n, 3, b"a", b"m", 3, 9, entries);
+            if entries == 0 {
+                m.min_seq = 0;
+                m.max_seq = 0;
+            }
+            if flags == 2 {
+                m.largest = Vec::new();
+            }
+            m.rd = Some(TableRd {
+                bound_flags: flags,
+                fragments: 1 + rng.below(9) as u32,
+                min_seq: 2,
+                max_seq: 11,
+                covered,
+            });
+            snap.apply(&[Add(u8::from(n % 2 == 0), m)]);
+            n += 1;
+        }
+    }
+    snap.next_file = n + 10;
+    snap.last_seq = snap.last_seq.max(11);
+    let mut edit = Vec::new();
+    for (i, t) in snap.tables().into_iter().take(3).enumerate() {
+        let (l, num) = t;
+        let mut m = snap.levels[&l][&num].clone();
+        m.number = n + i as u64;
+        edit.push(Add(l, as_tag8(&mut rng, m, snap.last_seq)));
+    }
+    let want = snap.applied(&edit);
+
+    let built = manifest_bytes(5, &[snap.snapshot_tags(), edit.clone()]);
+    let fs = build_store(5, &built.bytes);
+    check_state(&recover_ok(&fs, "spec encoder"), &want, "spec encoder");
+
+    let fs = new_fs();
+    let mut w = try_create(&fs, 6, &snap).unwrap_or_else(|e| panic!("create with tag 8: {e}"));
+    append(&mut w, &edit);
+    check_state(&recover_ok(&fs, "writer"), &want, "writer");
+    let (_, recs) = parse_manifest(&fs.read_all(&spec_manifest_path(6)).unwrap(), "writer");
+    let mut decoded = Model::default();
+    for r in &recs {
+        decoded.apply(&r.tags);
+    }
+    assert!(
+        decoded == want,
+        "the writer's tag 8 bytes decode to the model"
+    );
+}
+
+/// Slice 049a §4.4: [`crash_cycles`] with tag 8 tables in the snapshots and
+/// the edits. `GLUON_CRASH_SEEDS` seeds (20 in Small).
+#[test]
+fn crash_cycles_with_tag8() {
+    for_each_seed("crash_cycles_with_tag8", |seed| {
+        let mut rng = SimRng::new(seed ^ 0x049A_0008);
+        let mut counter = 1;
+        let mut fs = new_fs();
+        let mut s0 = rand_model8(&mut rng, &mut counter);
+        let n0 = alloc(&mut counter);
+        s0.next_file = counter;
+        create(&fs, n0, &s0);
+        let mut cands = vec![s0];
+        for cycle in 0..5 {
+            let ctx = format!("seed {seed} cycle {cycle}");
+            let got = recover_ok(&fs, &ctx);
+            check_one_of(&got, &cands, &ctx);
+            let mut snap = Model::of(&got).unwrap();
+            let number = alloc(&mut counter);
+            snap.next_file = counter;
+            let cut = rng.chance(3, 4).then(|| rng.below(40));
+            if let Some(c) = cut {
+                fs.cut_power_after(c);
+            }
+            cands.push(snap.clone());
+            match try_create(&fs, number, &snap) {
+                Ok(mut w) => {
+                    cands = vec![snap.clone()];
+                    let mut cur = snap;
+                    for _ in 0..1 + rng.below(8) {
+                        let e = rand_edit8(&mut rng, &cur, &mut counter);
+                        let next = cur.applied(&e);
+                        cands.push(next.clone());
+                        match w.append(&edit_of(&e)) {
+                            Ok(()) => {
+                                cands = vec![next.clone()];
+                                cur = next;
+                            }
+                            Err(err) => {
+                                assert!(
+                                    fs.is_powered_off(),
+                                    "{ctx}: append failed without a power cut: {err}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => assert!(
+                    fs.is_powered_off(),
+                    "{ctx}: create failed without a power cut: {err}"
+                ),
+            }
+            let kind = if rng.chance(1, 3) {
+                CrashKind::Process
+            } else {
+                CrashKind::PowerLoss
+            };
+            fs = fs.crash(kind, &mut rng);
+        }
+        let got = recover_ok(&fs, &format!("seed {seed} final"));
+        check_one_of(&got, &cands, &format!("seed {seed} final"));
+    });
 }

@@ -145,6 +145,7 @@ use crate::pipeline::point::{
     VALUE_PREFETCH_BYTES, burst_cap, count_copy, next_cluster, prefetch_lines, prefetch_on,
     recycle, take_frame, whole_group,
 };
+use crate::range_del::FragList;
 use gluon_sys::AlignedBuf;
 
 pub use crate::page::{
@@ -372,6 +373,30 @@ pub struct Footer {
     pub old_inline_max: u16,
     pub smallest: Vec<u8>,
     pub largest: Vec<u8>,
+    /// Slice 049a (design 05 §2.2): `Some` exactly when flag bit 0
+    /// `HAS_RANGE_DELS` is set.
+    pub rd: Option<FooterRd>,
+}
+
+/// Slice 049a: the footer's range-tombstone fields, `0xC4..0xE8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FooterRd {
+    pub pages: u32,
+    pub fragments: u32,
+    pub seqs: u32,
+    pub min_seq: Seq,
+    pub max_seq: Seq,
+    pub key_bytes: u64,
+}
+
+/// Slice 049a: `page_type` of a range-tombstone section page.
+pub const PAGE_TYPE_RANGE_DEL: u8 = 9;
+
+/// Slice 049a (design 05 §2.4): a table's extended bounds `(smallest,
+/// largest, bound_flags)` from its footer and its fragments.
+pub fn extended_bounds(footer: &Footer, frags: Option<&FragList>) -> (Vec<u8>, Vec<u8>, u8) {
+    let _ = (footer, frags);
+    todo!("slice 049a: extended_bounds")
 }
 
 const F_VERSION: usize = 0x08;
@@ -568,6 +593,7 @@ fn parse_footer_with(
         old_inline_max: le16(b, F_OLD_INLINE_MAX),
         smallest: b[F_SMALLEST..F_SMALLEST + smallest_len].to_vec(),
         largest: b[F_LARGEST..F_LARGEST + largest_len].to_vec(),
+        rd: None,
     };
     let u = u64::from;
 
@@ -749,6 +775,8 @@ pub struct Table2Meta {
     /// `pages − 1`.
     pub pages: u32,
     pub footer: Footer,
+    /// Slice 049a: the table's fragments, when it has any.
+    pub range_dels: Option<Arc<FragList>>,
 }
 
 /// Calls its argument with each distinct key's `key_hash`: the filter's
@@ -962,6 +990,14 @@ impl<S: PageSink> Table2Builder<S> {
         self.keep_hashes = false;
         self.recharge();
         self
+    }
+
+    /// Slice 049a: the table's range tombstones, before `finish`. The list
+    /// must be canonical (`FragList::is_canonical`), else `InvalidArgument`
+    /// (the build poisoned). An empty list is no list.
+    pub fn range_dels(&mut self, frags: Arc<FragList>) -> Result<()> {
+        let _ = frags;
+        todo!("slice 049a: Table2Builder::range_dels")
     }
 
     /// Charges the builder's buffered bytes to `charge` from now on.
@@ -1209,6 +1245,7 @@ impl<S: PageSink> Table2Builder<S> {
             old_inline_max: self.options.groups.old_inline_max as u16,
             smallest: std::mem::take(&mut self.smallest),
             largest,
+            rd: None,
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -1222,6 +1259,7 @@ impl<S: PageSink> Table2Builder<S> {
                 identity: id,
                 pages,
                 footer,
+                range_dels: None,
             },
         ))
     }
@@ -2151,6 +2189,12 @@ impl Table2 {
 
     pub fn footer(&self) -> &Footer {
         &self.footer
+    }
+
+    /// Slice 049a: the table's decoded range-tombstone section, when it has
+    /// one.
+    pub fn range_dels(&self) -> Option<&Arc<FragList>> {
+        todo!("slice 049a: Table2::range_dels")
     }
 
     /// The context the page parsers take, from the footer.

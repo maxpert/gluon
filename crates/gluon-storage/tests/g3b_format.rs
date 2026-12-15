@@ -27,6 +27,8 @@
 //!   (`InvalidArgument`, as for every edit replay would reject).
 
 mod g3b_util;
+#[path = "rdel_fmt_util/tag8.rs"]
+mod tag8;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -34,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use gluon_storage::Error;
 use gluon_storage::fs::{CrashKind, Fs, SimRng};
 use gluon_storage::manifest::{
-    Identity, ManifestWriter, TableMeta, VersionEdit, VersionState, recover_with_dead,
+    Identity, ManifestWriter, TableMeta, TableRd, VersionEdit, VersionState, recover_with_dead,
 };
 
 use g3b_util::*;
@@ -678,4 +680,161 @@ fn recovery_of_a_hostile_manifest_writes_nothing() {
     let before = dir_image(&fs);
     let _ = recover_no_panic(&fs, "second Identity");
     assert!(dir_image(&fs) == before, "recovery changed the directory");
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049a §4.6: tag 8 (`AddTable3`, design 05 §2.4) golden bytes.
+// ---------------------------------------------------------------------------
+
+/// The tag 8 golden manifest's number.
+const GOLDEN_TAG8_NUMBER: u64 = 0x51;
+/// XXH3-64 (seed 0) of the tag 8 golden manifest file: the golden snapshot,
+/// then one edit with a tag 7 record and tag 8 records with `bound_flags`
+/// 0, 1 (entry-free) and 2. Pinned at the red commit from the spec encoder
+/// (`tag8_spec_encoding` checks it without the writer).
+const GOLDEN_TAG8_FILE_XXH3: u64 = 0xa6f7_7f99_1b36_ed75;
+
+/// The tag 8 golden edit's tables, in edit order, with their levels: a
+/// tag 7 table, then tag 8 tables with `bound_flags` 0 (`rd_covered` 0),
+/// 1 (entry-free, `rd_covered` 1) and 2 (`rd_covered` `u64::MAX`).
+fn tag8_golden_tables() -> Vec<(u8, TableMeta)> {
+    let id = golden_identity();
+    let mk = |n: u64, pages: u32| {
+        let mut t = table(n, pages, nonce_of(n));
+        t.store_uuid = id.store_uuid;
+        t
+    };
+    let t40 = mk(0x40, 2);
+    let mut t41 = mk(0x41, 4);
+    t41.smallest = b"a".to_vec();
+    t41.largest = b"p".to_vec();
+    t41.min_seq = 101;
+    t41.max_seq = 150;
+    t41.entries = 40;
+    t41.rd = Some(TableRd {
+        bound_flags: 0,
+        fragments: 2,
+        min_seq: 120,
+        max_seq: 160,
+        covered: 0,
+    });
+    let mut t42 = mk(0x42, 2);
+    t42.smallest = Vec::new();
+    t42.largest = b"z".to_vec();
+    t42.min_seq = 0;
+    t42.max_seq = 0;
+    t42.entries = 0;
+    t42.rd = Some(TableRd {
+        bound_flags: 1,
+        fragments: 2,
+        min_seq: 3,
+        max_seq: 9,
+        covered: 1,
+    });
+    let mut t43 = mk(0x43, 3);
+    t43.smallest = vec![0xFF; 3];
+    t43.largest = Vec::new();
+    t43.min_seq = 170;
+    t43.max_seq = 180;
+    t43.entries = 7;
+    t43.rd = Some(TableRd {
+        bound_flags: 2,
+        fragments: 1,
+        min_seq: 190,
+        max_seq: 190,
+        covered: u64::MAX,
+    });
+    vec![(0, t40), (1, t41), (0, t42), (2, t43)]
+}
+
+/// The tag 8 golden edit as the spec encodes it.
+fn tag8_golden_edit() -> Vec<Tag> {
+    let mut e: Vec<Tag> = tag8_golden_tables()
+        .into_iter()
+        .map(|(l, m)| Tag::Raw(tag8::add_tag(l, &m)))
+        .collect();
+    e.push(Tag::NextFile(0x52));
+    e.push(Tag::LastSeq(300));
+    e
+}
+
+/// The tag 8 golden manifest, from the spec encoder.
+fn tag8_golden_spec() -> Vec<u8> {
+    let edits = vec![snapshot_tags(&golden_snapshot()), tag8_golden_edit()];
+    manifest_with_nonce(GOLDEN_TAG8_NUMBER, GOLDEN_NONCE, &edits).bytes
+}
+
+/// Pins the spec encoding of the tag 8 golden data (no writer involved):
+/// tag 8's layout field by field, tag 7 for the table without `rd`
+/// (byte-identical to `payload`'s tag 7), and the file's XXH3.
+#[test]
+fn tag8_spec_encoding() {
+    let tables = tag8_golden_tables();
+    let (l, m) = &tables[1];
+    let p = tag8::tag8(*l, m);
+    let mut want = payload(&[Tag::Add2(*l, m.clone())]);
+    want[0] = 8;
+    want.push(0);
+    want.extend_from_slice(&2u32.to_le_bytes());
+    want.extend_from_slice(&120u64.to_le_bytes());
+    want.extend_from_slice(&160u64.to_le_bytes());
+    want.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        p, want,
+        "tag 8 is tag 7's fields, then bound_flags and the four rd fields"
+    );
+    let (l, m) = &tables[0];
+    assert_eq!(
+        tag8::add_tag(*l, m),
+        payload(&[Tag::Add2(*l, m.clone())]),
+        "a table without rd is tag 7"
+    );
+    let h = xxh3(&tag8_golden_spec(), 0);
+    assert_eq!(
+        h, GOLDEN_TAG8_FILE_XXH3,
+        "tag 8 golden fingerprint changed: {h:#018x}"
+    );
+}
+
+/// Slice 049a §4.6 (`tag8_golden_bytes`): the writer, with the nonce
+/// fixed, writes the golden snapshot and the tag 8 edit byte-equal to the
+/// spec encoding, whose XXH3 is pinned; `recover` returns every record
+/// equal, `rd` included.
+#[test]
+fn tag8_golden_bytes() {
+    let fs = new_fs();
+    let fixed = fixed_nonce(&fs, GOLDEN_NONCE);
+    let mut w = ManifestWriter::create(&fixed, dir(), GOLDEN_TAG8_NUMBER, &golden_snapshot())
+        .unwrap_or_else(|e| panic!("create: {e}"));
+    let mut e = VersionEdit::new();
+    for (l, m) in tag8_golden_tables() {
+        e.add_table(l, m);
+    }
+    e.next_file(0x52);
+    e.last_seq(300);
+    w.append(&e)
+        .unwrap_or_else(|err| panic!("append the tag 8 edit: {err}"));
+    let file = fs
+        .read_all(&path(&manifest_name(GOLDEN_TAG8_NUMBER)))
+        .unwrap();
+    assert!(
+        file == tag8_golden_spec(),
+        "the writer's file differs from the spec encoding of the tag 8 golden data"
+    );
+    assert_eq!(
+        xxh3(&file, 0),
+        GOLDEN_TAG8_FILE_XXH3,
+        "tag 8 golden file fingerprint"
+    );
+    let (v, _) = recover_with_dead(&g3b_util::dynfs(&fs), dir())
+        .unwrap_or_else(|e| panic!("recover the tag 8 golden: {e}"));
+    let got = metas(&v);
+    for (l, m) in tag8_golden_tables() {
+        assert!(
+            got.contains(&(usize::from(l), m.clone())),
+            "table {:#x} at L{l} recovered equal (rd {:?})",
+            m.number,
+            m.rd
+        );
+    }
 }

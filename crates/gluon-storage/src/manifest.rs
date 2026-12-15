@@ -231,6 +231,22 @@ pub struct TableMeta {
     pub store_uuid: [u8; 16],
     /// Slice 039: the shard of the store that wrote the table.
     pub origin_shard: u32,
+    /// Slice 049a (design 05 §2.4): `Some` exactly when the table has
+    /// range tombstones and is recorded with tag 8 `AddTable3`; then
+    /// `smallest` and `largest` are the extended bounds.
+    pub rd: Option<TableRd>,
+}
+
+/// Slice 049a: tag 8's five fields after tag 7's (design 05 §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRd {
+    /// Bit 0 `largest_exclusive`, bit 1 `largest_unbounded`; at most 2.
+    pub bound_flags: u8,
+    pub fragments: u32,
+    pub min_seq: Seq,
+    pub max_seq: Seq,
+    /// A scheduling hint (049f): any value is accepted.
+    pub covered: u64,
 }
 
 /// The state a manifest records: tables per level (index = level), plus the
@@ -455,6 +471,7 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
                     nonce,
                     store_uuid,
                     origin_shard,
+                    rd: None,
                 },
             )
         }
@@ -1365,6 +1382,7 @@ mod tests {
             nonce: number,
             store_uuid: [0; 16],
             origin_shard: 0,
+            rd: None,
         }
     }
 

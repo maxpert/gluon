@@ -2261,6 +2261,7 @@ mod tests {
                 nonce: identity.nonce,
                 store_uuid: identity.store_uuid,
                 origin_shard: identity.origin_shard,
+                rd: None,
             },
             meta.pages,
             f,

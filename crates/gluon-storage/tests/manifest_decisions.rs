@@ -115,6 +115,7 @@ fn meta(number: u64, smallest: &[u8], largest: &[u8]) -> TableMeta {
         nonce: nonce_of(number),
         store_uuid: IDENT.store_uuid,
         origin_shard: IDENT.origin_shard,
+        rd: None,
     }
 }
 

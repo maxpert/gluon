@@ -414,8 +414,10 @@ fn batch_ops_inserted_at_consecutive_seqs_later_op_wins() {
     let s: Seq = 100;
     let m = Memtable::new();
     for (i, op) in BatchIter::new(b.body()).unwrap().enumerate() {
-        let op = op.unwrap();
-        m.insert(op.key, s + i as Seq, op.kind, op.value);
+        let crate::batch::BatchOp::Point { kind, key, value } = op.unwrap() else {
+            panic!("a point batch decodes to point ops");
+        };
+        m.insert(key, s + i as Seq, kind, value);
     }
     assert_eq!(m.max_seq(), s + u64::from(b.len()) - 1);
     assert_eq!(m.get(b"k", s - 1), None);

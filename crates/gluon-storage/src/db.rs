@@ -133,7 +133,7 @@ use std::thread::{self, JoinHandle};
 
 use arc_swap::{ArcSwap, Guard};
 
-use crate::batch::{BatchIter, WriteBatch};
+use crate::batch::{BatchIter, BatchOp, WriteBatch};
 use crate::bounds::{self, Bounds, TableBounds, handle_bounds};
 use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::{BatchCache, CacheRef, Pages, SharedPages};
@@ -2087,8 +2087,10 @@ impl Replay<'_> {
         match ev {
             wal::ReplayEvent::Record(seq, body) => {
                 for (i, op) in BatchIter::new(body)?.enumerate() {
-                    let op = op?;
-                    self.cur.insert(op.key, seq + i as u64, op.kind, op.value);
+                    let BatchOp::Point { kind, key, value } = op? else {
+                        todo!("slice 049a: replay refuses op 3")
+                    };
+                    self.cur.insert(key, seq + i as u64, kind, value);
                 }
             }
             wal::ReplayEvent::SegmentEnd { next, last_seq } => {
@@ -4458,13 +4460,11 @@ impl Core {
         // shares is reported as such whatever its op count.
         let mut charge = 0u64;
         for op in BatchIter::new(batch.body())? {
-            let op = op?;
-            let value = if op.kind == Kind::Value {
-                op.value.len()
-            } else {
-                0
+            let BatchOp::Point { kind, key, value } = op? else {
+                todo!("slice 049a: write refuses op 3")
             };
-            charge = charge.saturating_add(memtable::entry_charge(op.key.len(), value) as u64);
+            let value = if kind == Kind::Value { value.len() } else { 0 };
+            charge = charge.saturating_add(memtable::entry_charge(key.len(), value) as u64);
         }
         // A batch may borrow the metadata share's unused bytes, as a
         // replay does, but no more (review round 2, L3): the memtables
@@ -4577,8 +4577,10 @@ impl Core {
         let decoded = BatchIter::new(batch.body());
         let decoded = self.guard(decoded)?;
         for (i, op) in decoded.enumerate() {
-            let op = self.guard(op)?;
-            mem.insert(op.key, first + i as u64, op.kind, op.value);
+            let BatchOp::Point { kind, key, value } = self.guard(op)? else {
+                todo!("slice 049a: write refuses op 3")
+            };
+            mem.insert(key, first + i as u64, kind, value);
         }
         w.last_seq = last;
         self.visible.store(last, Ordering::Release);
@@ -4602,7 +4604,9 @@ impl Core {
             && let Ok(ops) = BatchIter::new(batch.body())
         {
             for op in ops.flatten() {
-                ec.stamp(key_hash(op.key), last);
+                if let BatchOp::Point { key, .. } = op {
+                    ec.stamp(key_hash(key), last);
+                }
             }
         }
         ec.hook(Point::WriteStamped);
@@ -5650,7 +5654,9 @@ fn candidates<'a>(
 fn kill_batch(ec: &EntryCache, batch: &WriteBatch) {
     if let Ok(ops) = BatchIter::new(batch.body()) {
         for op in ops.flatten() {
-            ec.kill(key_hash(op.key), op.key);
+            if let BatchOp::Point { key, .. } = op {
+                ec.kill(key_hash(key), key);
+            }
         }
     }
 }
@@ -6596,6 +6602,7 @@ mod tests {
                     nonce: handle.meta.nonce,
                     store_uuid: out.identity.store_uuid,
                     origin_shard: out.identity.origin_shard,
+                    rd: None,
                 },
                 handle.meta,
                 "oldest {oldest}"

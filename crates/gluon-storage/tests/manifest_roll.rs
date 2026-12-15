@@ -689,6 +689,7 @@ fn roll_speed_report() {
                 nonce: phantom,
                 store_uuid: state.identity.store_uuid,
                 origin_shard: state.identity.origin_shard,
+                rd: None,
             };
             e.add_table(1, meta).remove_table(1, phantom);
             phantom += 1;

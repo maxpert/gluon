@@ -1742,6 +1742,7 @@ mod tests {
                     nonce: 7,
                     store_uuid: [4; 16],
                     origin_shard: 0,
+                    rd: None,
                 };
                 let table = Table2::open(&fs, &path, m.pages, identity(&meta)).unwrap();
                 TableHandle::fixed(meta, Arc::new(LoadedTable::fixed(table)))

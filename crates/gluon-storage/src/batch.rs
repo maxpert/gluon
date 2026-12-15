@@ -65,6 +65,14 @@ impl WriteBatch {
         self
     }
 
+    /// Deletes every key in `[start, end)`; `None` is no upper bound
+    /// (design 05 §1.5). `Db::write` refuses a batch holding one until
+    /// slice 049d.
+    pub fn delete_range(&mut self, start: &[u8], end: Option<&[u8]>) -> &mut Self {
+        let _ = (start, end);
+        todo!("slice 049a: batch op 3")
+    }
+
     fn bump(&mut self) {
         self.count += 1;
         self.body[..4].copy_from_slice(&self.count.to_le_bytes());
@@ -123,28 +131,40 @@ pub(crate) fn validate_body(body: &[u8]) -> Result<u32> {
     }
     for op in BatchIter::new(body)? {
         let op = op?;
-        if op.key.len() > MAX_KEY_LEN {
+        // Slice 049a red commit: op 3 is never decoded yet.
+        let BatchOp::Point { key, value, .. } = op else {
+            todo!("slice 049a: validate op 3")
+        };
+        let op = (key, value);
+        if op.0.len() > MAX_KEY_LEN {
             return Err(Error::InvalidArgument(format!(
                 "key of {} bytes exceeds {MAX_KEY_LEN}",
-                op.key.len()
+                op.0.len()
             )));
         }
-        if op.value.len() > MAX_VALUE_LEN {
+        if op.1.len() > MAX_VALUE_LEN {
             return Err(Error::InvalidArgument(format!(
                 "value of {} bytes exceeds {MAX_VALUE_LEN}",
-                op.value.len()
+                op.1.len()
             )));
         }
     }
     Ok(count)
 }
 
-/// One decoded operation.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BatchOp<'a> {
-    pub kind: Kind,
-    pub key: &'a [u8],
-    pub value: &'a [u8],
+/// One decoded operation (slice 049a, decision 4): a point op (1 or 2),
+/// or a range delete (op 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchOp<'a> {
+    Point {
+        kind: Kind,
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+    Range {
+        start: &'a [u8],
+        end: Option<&'a [u8]>,
+    },
 }
 
 /// Iterates the operations of an encoded batch body.
@@ -188,7 +208,7 @@ impl<'a> BatchIter<'a> {
         let vlen = usize::try_from(vlen).map_err(|_| Error::corruption("value length"))?;
         let key = self.r.take(klen)?;
         let value = self.r.take(vlen)?;
-        Ok(BatchOp { kind, key, value })
+        Ok(BatchOp::Point { kind, key, value })
     }
 }
 
@@ -216,6 +236,9 @@ impl<'a> Iterator for BatchIter<'a> {
 }
 
 #[cfg(test)]
+mod rdel_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -229,10 +252,21 @@ mod tests {
             .collect();
         assert_eq!(ops.len(), 3);
         assert_eq!(
-            (ops[0].kind, ops[0].key, ops[0].value),
-            (Kind::Value, &b"k1"[..], &b"v1"[..])
+            ops[0],
+            BatchOp::Point {
+                kind: Kind::Value,
+                key: b"k1",
+                value: b"v1"
+            }
         );
-        assert_eq!((ops[1].kind, ops[1].key), (Kind::Tombstone, &b"k2"[..]));
+        assert!(matches!(
+            ops[1],
+            BatchOp::Point {
+                kind: Kind::Tombstone,
+                key: b"k2",
+                ..
+            }
+        ));
         assert_eq!(BatchIter::count(b.body()).unwrap(), 3);
     }
 
