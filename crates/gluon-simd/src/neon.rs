@@ -98,12 +98,18 @@ const RANK_SCALAR_BELOW: usize = 8;
 /// independent 2-lane compares per side), each pair of 64-bit masks is
 /// narrowed to four 32-bit lanes (`uzp1`), the four are summed as a tree,
 /// and one `addv` per side reduces them: no chain of per-pair adds and no
-/// branch per pair. A node with fewer than 16 real lanes ANDs the
-/// narrowed masks with "lane < n" (the lanes past `n` are read, as the
-/// array is 16 long, but never counted). Below 8 lanes, a scalar loop.
+/// branch per pair. A node of 8 to 15 real lanes ANDs the narrowed masks
+/// with "lane < n" (the lanes past `n` are read, as the array is 16 long,
+/// but never counted). Below 8 lanes, a scalar loop.
+///
+/// §5 bench round 3, ruling D2: a full node (16 lanes) takes the portable
+/// loop ([`crate::scalar::rank16_u64`] with a constant count), which LLVM
+/// unrolls into NEON compares of its own (checked by disassembly).
 #[target_feature(enable = "neon")]
 unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
-    let n = n.min(16);
+    if n >= 16 {
+        return crate::scalar::rank16_u64(heads, 16, needle);
+    }
     if n < RANK_SCALAR_BELOW {
         let (mut lt, mut le) = (0u32, 0u32);
         for &h in heads.iter().take(n) {
@@ -128,15 +134,14 @@ unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
         core::array::from_fn(|j| narrow(vcltq_u64(h[2 * j], nd), vcltq_u64(h[2 * j + 1], nd)));
     let mut le: [uint32x4_t; 4] =
         core::array::from_fn(|j| narrow(vcleq_u64(h[2 * j], nd), vcleq_u64(h[2 * j + 1], nd)));
-    if n < 16 {
-        let nv = vdupq_n_u32(n as u32);
-        let ix = LANE_IDX.as_ptr();
-        for j in 0..4 {
-            // SAFETY: LANE_IDX is 16 `u32`s; lanes 4j..4j+4 for j < 4.
-            let valid = vcltq_u32(unsafe { vld1q_u32(ix.add(4 * j)) }, nv);
-            lt[j] = vandq_u32(lt[j], valid);
-            le[j] = vandq_u32(le[j], valid);
-        }
+    // 8 to 15 real lanes: count only those.
+    let nv = vdupq_n_u32(n as u32);
+    let ix = LANE_IDX.as_ptr();
+    for j in 0..4 {
+        // SAFETY: LANE_IDX is 16 `u32`s; lanes 4j..4j+4 for j < 4.
+        let valid = vcltq_u32(unsafe { vld1q_u32(ix.add(4 * j)) }, nv);
+        lt[j] = vandq_u32(lt[j], valid);
+        le[j] = vandq_u32(le[j], valid);
     }
     // A true lane is all ones (-1 as two's complement): the sums are the
     // counts negated.
