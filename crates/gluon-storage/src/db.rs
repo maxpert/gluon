@@ -785,9 +785,40 @@ pub(crate) use crate::table_cache::TableHandle;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Version {
     pub levels: Vec<Vec<Arc<TableHandle>>>,
+    /// Slice 049d (design 05 §5.1): per level, the indexes in `levels` of
+    /// its marked tables (a tag 8 record with `rd_fragments > 0`), in the
+    /// level's order. Set by [`Version::indexed`] before the version is
+    /// shared; empty levels at the end are left out.
+    pub rd_tables: Vec<Vec<usize>>,
 }
 
 impl Version {
+    /// `self` with [`Version::rd_tables`] computed from its levels: every
+    /// version is indexed once, as it is built, before it is shared.
+    pub(crate) fn indexed(mut self) -> Version {
+        let mut rd: Vec<Vec<usize>> = self
+            .levels
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.meta.rd.is_some_and(|r| r.fragments > 0))
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .collect();
+        while rd.last().is_some_and(Vec::is_empty) {
+            rd.pop();
+        }
+        self.rd_tables = rd;
+        self
+    }
+
+    /// Whether some table holds fragments.
+    pub(crate) fn has_range_dels(&self) -> bool {
+        !self.rd_tables.is_empty()
+    }
+
     /// The manifest's view of this version, for a snapshot record.
     fn metas(&self) -> Vec<Vec<TableMeta>> {
         self.levels
@@ -809,6 +840,31 @@ pub(crate) struct SuperVersion {
     mem: Arc<Memtable>,
     imms: Vec<Arc<Memtable>>,
     version: Arc<Version>,
+    /// Slice 049d (design 05 §5.1): some table of `version` has fragments,
+    /// or some sealed memtable has its flag set. Computed at install; the
+    /// mutable memtable's flag is the only one read per operation.
+    rd_static: bool,
+}
+
+impl SuperVersion {
+    fn new(mem: Arc<Memtable>, imms: Vec<Arc<Memtable>>, version: Arc<Version>) -> SuperVersion {
+        let rd_static = version.has_range_dels() || imms.iter().any(|m| m.has_range_dels());
+        SuperVersion {
+            mem,
+            imms,
+            version,
+            rd_static,
+        }
+    }
+
+    /// Design 05 §5.1's two checks: whether a read at a sequence loaded
+    /// before this call may meet a range tombstone. The flag is loaded
+    /// after the read's `S`, so a flag set by a write at or below `S` is
+    /// seen.
+    #[inline]
+    pub(crate) fn may_have_range_dels(&self) -> bool {
+        self.rd_static || self.mem.has_range_dels()
+    }
 }
 
 /// Live snapshots: seq → count.
@@ -966,6 +1022,20 @@ struct BgState {
     shutdown: bool,
     /// The first error of a worker thread, for [`Db::close`].
     error: Option<Error>,
+    /// Slice 049d (decision 3): the last compaction refused at the range
+    /// tombstone carry. A triggered pick is not retried while it holds
+    /// ([`Core::refusal_holds`]): the version is the one it was picked
+    /// from and `compaction_oldest()` has not risen.
+    refused: Option<Refusal>,
+}
+
+/// Slice 049d (decision 3): a compaction refused at the carry: the version
+/// it was picked from (weak: it holds none of the tables) and the
+/// `oldest` it ran with.
+#[derive(Debug)]
+struct Refusal {
+    version: std::sync::Weak<Version>,
+    oldest: Seq,
 }
 
 impl BgState {
@@ -980,6 +1050,9 @@ impl BgState {
 #[derive(Debug)]
 struct CompactionJob {
     pick: Pick,
+    /// The version the pick was made from (slice 049d: a refusal records
+    /// it; weak, so the job holds no table beyond its inputs).
+    version: std::sync::Weak<Version>,
     /// No level below the output holds data (see `compaction::Job`). Only
     /// compactions change the levels below L0, and one runs at a time, so
     /// this stays true until the job commits.
@@ -1175,6 +1248,9 @@ struct Core {
     /// `Threads`: a long-lived pin dropped while deletions were deferred;
     /// the compaction worker purges.
     purge_due: AtomicBool,
+    /// Slice 049d (decision 3): compactions refused at the range
+    /// tombstone carry since open (`MemoryUsage::carry_refusals`).
+    carry_refusals: AtomicU64,
     /// Compactions' inputs whose deletion a long-lived pin deferred.
     deferred: DeferredTables,
     snapshots: Arc<Snapshots>,
@@ -2103,12 +2179,66 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
         }
         prev = Some(key);
     }
+    // Slice 049d (design 05 §6.1): the memtable's range tombstones,
+    // pruned against `oldest` (no floor dropped: older sources may hold
+    // what they cover) and made canonical, as the table's section; a
+    // memtable of range deletes only becomes an entry-free table.
+    let _rd_charge = match imm.range_dels().filter(|f| !f.is_empty()) {
+        Some(list) => Some(flush_range_dels(out, &mut b, &list, oldest)?),
+        None => None,
+    };
     // Every user key of `imm` keeps a version (the rule keeps the newest
     // at or below `oldest`, and every newer one), so these are the
     // table's keys; the builder checks their count.
     let meta = b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?;
     out.fs.sync_dir(out.dir)?;
     out.tables.register(meta, true)
+}
+
+/// Slice 049d (design 05 §6.1, decision 4): gives the builder `b` the
+/// section of the memtable list `list`: flat (`MemFrags::to_list`), pruned
+/// against `oldest` with no floor dropped, canonical. The flat copy and the
+/// two lists derived from it are charged to the background share before
+/// any is built; the returned charge holds the final list until the table
+/// is written. `TooLarge` cannot happen (the memtable cap is far below
+/// `u32` offsets): it is a bug, and fails the flush, which poisons.
+fn flush_range_dels(
+    out: &TableOut<'_>,
+    b: &mut Output,
+    list: &crate::range_del::MemFrags,
+    oldest: Seq,
+) -> Result<budget::Charge> {
+    use crate::range_del::{FragList, canonical, prune};
+    let (mut frags, mut seqs, mut keys) = (0u64, 0u64, 0u64);
+    for l in list.leaves() {
+        frags += l.len() as u64;
+        seqs += l.seq_count();
+        keys += l.key_bytes();
+    }
+    let cols = FragList::column_bytes(frags, seqs, keys);
+    // The flat copy (with its fence), the pruned list and the canonical
+    // one, at most each.
+    let mut charge = budget::Charge::new(out.tables.ledger(), budget::Kind::Background, 0);
+    charge.set(cols.saturating_add(cols / 8).saturating_mul(3));
+    let flat = list.to_list().map_err(|e| {
+        Error::InvalidArgument(format!(
+            "flush: the memtable's range tombstones ({frags} fragments, {seqs} sequences, \
+             {keys} key bytes) do not fit one list: {e}"
+        ))
+    })?;
+    // The canary prunes every list to its newest sequence.
+    let floor = if planted_page(PageCanary::FlushPruneIgnoresSnapshot) {
+        list.max_seq()
+    } else {
+        oldest
+    };
+    let pruned = prune(&flat, floor, |_, _| false);
+    drop(flat);
+    let fin = canonical(&pruned);
+    drop(pruned);
+    charge.set(fin.memory_bytes());
+    b.range_dels(Arc::new(fin))?;
+    Ok(charge)
 }
 
 /// WAL replay at open (slice 028, DUR-7): the records stream in one
@@ -2150,6 +2280,9 @@ struct Replay<'a> {
     /// Slice 032: a read-only open, which cannot flush: a replay past the
     /// budget is refused instead (ruling 3).
     read_only: bool,
+    /// Slice 049d (decision 5): `memtable_range_del_bytes` in effect: a
+    /// segment end also flushes a memtable whose list reached it.
+    rd_cap: u64,
 }
 
 /// Raw WAL bytes open holds (the segment the replay is reading, or one it
@@ -2218,8 +2351,16 @@ impl Replay<'_> {
     /// Flushes the memtable, whose records all have seqs up to `last_seq`,
     /// if it puts the ledger past the budget. Returns whether it did; the
     /// caller moves the floor.
+    ///
+    /// Slice 049d (decision 5): also if its range tombstone list reached
+    /// `memtable_range_del_bytes`, as a write would seal it (a read-only
+    /// open keeps it: it is not over the budget).
     fn flush_if_over(&mut self, last_seq: Seq) -> Result<bool> {
-        if self.cur.is_empty() || !self.out.tables.ledger().replay_over() {
+        if self.cur.is_empty() {
+            return Ok(false);
+        }
+        let over = self.out.tables.ledger().replay_over();
+        if !over && (self.read_only || self.cur.range_del_bytes() < self.rd_cap) {
             return Ok(false);
         }
         if self.read_only {
@@ -3180,6 +3321,7 @@ impl Db {
             floor,
             next_file: &mut next_file,
             read_only,
+            rd_cap: opts.memtable_range_del_cap(),
         };
         let end = chain.replay(|ev| replay.event(ev))?;
         if end.damaged && opts.paranoid_checks {
@@ -3489,11 +3631,7 @@ impl Db {
         } else {
             None
         };
-        let sv = SuperVersion {
-            mem: Arc::new(mem),
-            imms: Vec::new(),
-            version: Arc::new(version),
-        };
+        let sv = SuperVersion::new(Arc::new(mem), Vec::new(), Arc::new(version.indexed()));
         let threads = opts.background == Background::Threads && !opts.read_only;
         // Slice 046: the tables read the gate's live `g`; the controller's
         // charge (`recover` took it) lives as long as the store.
@@ -3523,6 +3661,7 @@ impl Db {
                 flushed: 0,
                 shutdown: false,
                 error: None,
+                refused: None,
             }),
             work: Condvar::new(),
             progress: Condvar::new(),
@@ -3535,6 +3674,7 @@ impl Db {
             long_pins: AtomicU64::new(0),
             compaction_waits: AtomicBool::new(false),
             purge_due: AtomicBool::new(false),
+            carry_refusals: AtomicU64::new(0),
             deferred: DeferredTables::default(),
             snapshots: Arc::new(Snapshots::default()),
             cache,
@@ -3945,7 +4085,7 @@ impl Db {
                 .sum(),
             // Slice 049d (decision 3): the implementer counts the carry's
             // refusals.
-            carry_refusals: 0,
+            carry_refusals: self.core.carry_refusals.load(Ordering::Relaxed),
         }
     }
 
@@ -3967,7 +4107,41 @@ impl Db {
     /// tombstones now (see [`RangeDelStats`]).
     #[doc(hidden)]
     pub fn range_del_stats(&self) -> RangeDelStats {
-        todo!("slice 049d: Db::range_del_stats")
+        let sv = self.core.current();
+        let memtables = std::iter::once(&sv.mem)
+            .chain(&sv.imms)
+            .map(|m| m.range_del_bytes())
+            .collect();
+        let mut tables = Vec::new();
+        for (level, l) in sv.version.levels.iter().enumerate() {
+            for t in l {
+                let Some(rd) = t.meta.rd else {
+                    continue;
+                };
+                // The section's stream bytes, from the list (loaded if it
+                // is not: a test hook).
+                let section_bytes = t
+                    .range_dels()
+                    .ok()
+                    .flatten()
+                    .map_or(0, |l| compaction::section_bytes(&l));
+                tables.push(TableRangeDels {
+                    level,
+                    number: t.meta.number,
+                    rd_fragments: rd.fragments,
+                    rd_min_seq: rd.min_seq,
+                    rd_max_seq: rd.max_seq,
+                    rd_covered: rd.covered,
+                    section_bytes,
+                });
+            }
+        }
+        RangeDelStats {
+            rd_static: sv.rd_static,
+            mem_flag: sv.mem.has_range_dels(),
+            memtables,
+            tables,
+        }
     }
 
     /// Slice 049d (test hook, read-only): per table number, how many times
@@ -3976,7 +4150,7 @@ impl Db {
     /// loaded are absent.
     #[doc(hidden)]
     pub fn table_load_counts(&self) -> std::collections::BTreeMap<u64, u64> {
-        todo!("slice 049d: Db::table_load_counts")
+        self.core.tables.load_counts()
     }
 
     /// Slice 049d (test hook): empties the table cache of every loaded
@@ -3986,7 +4160,12 @@ impl Db {
     /// [`Db::table_load_counts`]). Returns how many tables it unloaded.
     #[doc(hidden)]
     pub fn empty_table_cache(&self) -> u64 {
-        todo!("slice 049d: Db::empty_table_cache")
+        let sv = self.core.current();
+        let mut n = 0;
+        for t in sv.version.levels.iter().flatten() {
+            n += u64::from(self.core.tables.unload(t));
+        }
+        n
     }
 
     /// Slice 050 (tests): per block cache shard, `(Meta charge, the shard's
@@ -4301,6 +4480,8 @@ fn compaction_loop(core: &Core) {
         match core.begin_compaction(&mut st, Want::Triggered) {
             Some(job) => {
                 drop(st);
+                // Slice 049d (decision 3): a refusal is not an error; the
+                // pick waits for a new version or a higher `oldest`.
                 if let Err(e) = core.run_compaction(job) {
                     core.record(e);
                 }
@@ -4800,6 +4981,18 @@ impl Core {
         let mut st = self.state();
         while self.l0_tables() >= stop {
             self.check()?;
+            // Slice 049d (decision 3): writes never hang behind a refused
+            // pick. While the refusal holds, no compaction will free L0:
+            // the write is refused. A refusal that no longer holds (the
+            // version changed or `oldest` rose) asks the worker to try
+            // the pick again.
+            if st.refused.is_some() {
+                let version = Arc::clone(&self.current().version);
+                if self.refusal_holds(&st, &version) {
+                    return Err(self.l0_refused());
+                }
+                self.work.notify_all();
+            }
             st = wait(&self.progress, st);
         }
         drop(st);
@@ -4869,12 +5062,14 @@ impl Core {
 
         let mut st = self.state();
         st.wal_segments.push(r);
-        self.install(&mut st, |cur| SuperVersion {
-            mem: Arc::new(Memtable::charged(Arc::clone(&self.ledger))),
-            imms: std::iter::once(Arc::clone(&mem))
-                .chain(cur.imms.iter().cloned())
-                .collect(),
-            version: Arc::clone(&cur.version),
+        self.install(&mut st, |cur| {
+            SuperVersion::new(
+                Arc::new(Memtable::charged(Arc::clone(&self.ledger))),
+                std::iter::once(Arc::clone(&mem))
+                    .chain(cur.imms.iter().cloned())
+                    .collect(),
+                Arc::clone(&cur.version),
+            )
         });
         st.pending.push_back(Sealed {
             mem,
@@ -4980,16 +5175,15 @@ impl Core {
                     version.levels.push(Vec::new());
                 }
                 version.levels[0].insert(0, Arc::clone(&handle));
-                SuperVersion {
-                    mem: Arc::clone(&cur.mem),
-                    imms: cur
-                        .imms
+                SuperVersion::new(
+                    Arc::clone(&cur.mem),
+                    cur.imms
                         .iter()
                         .filter(|m| !Arc::ptr_eq(m, &job.mem))
                         .cloned()
                         .collect(),
-                    version: Arc::new(version),
-                }
+                    Arc::new(version.indexed()),
+                )
             });
             let front = st.pending.pop_front();
             debug_assert!(
@@ -5218,7 +5412,9 @@ impl Core {
             }
             if let Some(job) = self.begin_compaction(&mut st, Want::Level(level)) {
                 drop(st);
-                self.run_compaction(job)?;
+                if let Some(refused) = self.run_compaction(job)? {
+                    return Err(refused);
+                }
             }
             level += 1;
         }
@@ -5264,7 +5460,14 @@ impl Core {
             match self.begin_compaction(&mut st, want) {
                 Some(job) => {
                     drop(st);
-                    self.run_compaction(job)?;
+                    if let Some(refused) = self.run_compaction(job)? {
+                        // Slice 049d (decision 3): `Db::compact`'s L0 pick
+                        // returns the refusal; a triggered one (after a
+                        // flush, or a write's room in `Inline`) ends the
+                        // steps: it is not retried until the version
+                        // changes or `oldest` rises.
+                        return if manual { Err(refused) } else { Ok(()) };
+                    }
                     st = self.state();
                 }
                 None if manual => {}
@@ -5309,21 +5512,72 @@ impl Core {
         {
             return None;
         }
+        // Slice 049d (decision 3): a triggered pick refused at the carry is
+        // not retried until the version changes or `oldest` rises.
+        if want == Want::Triggered && self.refusal_holds(st, &version) {
+            return None;
+        }
         let bottom = version.is_bottom(pick.output_level());
         st.compacting = true;
-        Some(CompactionJob { pick, bottom })
+        Some(CompactionJob {
+            pick,
+            version: Arc::downgrade(&version),
+            bottom,
+        })
+    }
+
+    /// Slice 049d (decision 3): whether the last carry refusal still
+    /// holds for `version` (the current one): it was picked from it, and
+    /// `compaction_oldest()` has not risen since. State lock held.
+    fn refusal_holds(&self, st: &BgState, version: &Arc<Version>) -> bool {
+        st.refused.as_ref().is_some_and(|r| {
+            r.version
+                .upgrade()
+                .is_some_and(|v| Arc::ptr_eq(&v, version))
+                && r.oldest >= self.compaction_oldest()
+        })
+    }
+
+    /// The error a refused carry gives a writer stalled on L0 (decision 3:
+    /// writes never hang behind it).
+    fn l0_refused(&self) -> Error {
+        Error::OverBudget(format!(
+            "L0 holds {} tables, at its stop trigger, and its compaction was refused: the \
+             range tombstones it carries do not fit the background share while a snapshot \
+             holds them (release old snapshots)",
+            self.l0_tables()
+        ))
     }
 
     /// Runs a claimed compaction, then releases the claim; an error or a
     /// panic poisons (see [`ClaimGuard`]).
-    fn run_compaction(&self, job: CompactionJob) -> Result<()> {
+    ///
+    /// Slice 049d (decision 3): `Ok(Some(e))` is a refusal at the carry
+    /// (`e` is `OverBudget`): the job ended before any output, the store
+    /// is not poisoned, the refusal is recorded (`BgState::refused`) and
+    /// counted (`MemoryUsage::carry_refusals`).
+    fn run_compaction(&self, job: CompactionJob) -> Result<Option<Error>> {
         let guard = ClaimGuard {
             core: self,
             kind: StepKind::Compaction,
         };
-        let r = self.compaction_body(job);
-        guard.release(r.as_ref().err());
-        r
+        let version = job.version.clone();
+        match self.compaction_body(job) {
+            Ok(None) => {
+                guard.release(None);
+                Ok(None)
+            }
+            Ok(Some((why, oldest))) => {
+                self.state().refused = Some(Refusal { version, oldest });
+                self.carry_refusals.fetch_add(1, Ordering::Relaxed);
+                guard.release(None);
+                Ok(Some(Error::OverBudget(why)))
+            }
+            Err(e) => {
+                guard.release(Some(&e));
+                Err(e)
+            }
+        }
     }
 
     /// The oldest seq any reader can still read at, for the drop rule of a
@@ -5379,8 +5633,11 @@ impl Core {
     ///    the step returns; the purge deletes them, in the same order, once
     ///    no handle of theirs is alive.
     /// 4. Slice 048a: the purge of earlier deferred inputs.
-    fn compaction_body(&self, job: CompactionJob) -> Result<()> {
-        let CompactionJob { pick, bottom } = job;
+    ///
+    /// Slice 049d: `Ok(Some((why, oldest)))` is decision 3's refusal at the
+    /// carry, before step 1 wrote anything.
+    fn compaction_body(&self, job: CompactionJob) -> Result<Option<(String, Seq)>> {
+        let CompactionJob { pick, bottom, .. } = job;
         let out_level = pick.output_level();
         let out_level_u8 = u8::try_from(out_level)
             .ok()
@@ -5398,10 +5655,14 @@ impl Core {
             tables: &self.tables,
             // Slice 046: `P_c`, read once as the job starts.
             read_pages: u64::from(self.gate.compaction_read_pages()),
+            table_range_del_bytes: self.opts.table_range_del_bytes,
         };
 
         // Outputs synced, then their directory entries.
-        let outputs = compaction::run(&cjob, &pick, &self.next_file)?;
+        let outputs = match compaction::run(&cjob, &pick, &self.next_file)? {
+            compaction::Ran::Outputs(o) => o,
+            compaction::Ran::Refused(why) => return Ok(Some((why, cjob.oldest))),
+        };
         if !outputs.is_empty() {
             self.fs.sync_dir(&self.dir)?;
         }
@@ -5469,11 +5730,11 @@ impl Core {
             while version.levels.last().is_some_and(Vec::is_empty) {
                 version.levels.pop();
             }
-            SuperVersion {
-                mem: Arc::clone(&cur.mem),
-                imms: cur.imms.clone(),
-                version: Arc::new(version),
-            }
+            SuperVersion::new(
+                Arc::clone(&cur.mem),
+                cur.imms.clone(),
+                Arc::new(version.indexed()),
+            )
         };
         // The `DeferBeforeEditSynced` canary (slice 048a): with a long-lived
         // pin live, the install and the deferral (one entry per input) come
@@ -5506,7 +5767,7 @@ impl Core {
         // L0 may have shrunk: wake writers stalled on it now.
         self.progress.notify_all();
         if early {
-            return Ok(());
+            return Ok(None);
         }
 
         // Only now, with the edit durable and no reader holding them, the
@@ -5537,14 +5798,14 @@ impl Core {
             // Shutting down: the inputs stay on disk, and the next open
             // deletes them (rule (a)).
             if self.stopping.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(None);
             }
             // Deferred whether or not a pin is still live (review R1): the
             // pin that stopped the wait may already be gone, and deferring
             // is always safe; the purge deletes them once no handle lives,
             // here at once if none does.
             self.deferred.push(gone, inputs);
-            return self.purge(false);
+            return self.purge(false).map(|()| None);
         }
         // Slice 043: the inputs' cached pages go with them, their charges
         // released. The synced edit dropped the inputs and no reader holds
@@ -5554,7 +5815,7 @@ impl Core {
         // can fill the cache, so that every run page is bypassed.
         self.delete_tables(&gone)?;
         // Slice 048a: deletions deferred by long-lived pins now gone.
-        self.purge(false)
+        self.purge(false).map(|()| None)
     }
 
     /// Deletes the tables `gone`, which a synced manifest edit dropped and
@@ -5667,7 +5928,9 @@ impl Core {
         }
         let job = self.begin_compaction(&mut self.state(), Want::Triggered);
         if let Some(job) = job {
-            self.run_compaction(job)?;
+            if let Some(refused) = self.run_compaction(job)? {
+                return Err(refused);
+            }
             return Ok(true);
         }
         Ok(false)
@@ -6871,6 +7134,7 @@ mod tests {
             floor,
             next_file: &mut next_file,
             read_only: false,
+            rd_cap: Options::default().memtable_range_del_cap(),
         };
         let mut held = 0u64;
         let mut while_held = 0;

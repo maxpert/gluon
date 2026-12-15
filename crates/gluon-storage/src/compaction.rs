@@ -58,15 +58,18 @@ use std::sync::atomic::AtomicU64;
 use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};
 use crate::db::{TableHandle, Version, alloc_shared};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::fs::Fs;
 use crate::iter::{MergingIter, ReadSet};
-use crate::key::{Kind, Seq};
-use crate::manifest::{Identity, TableMeta};
+use crate::key::{Kind, MAX_KEY_LEN, Seq};
+use crate::manifest::{Identity, TableMeta, TableRd};
+use crate::page::{Canary, planted};
+use crate::range_del::{self, FragError, FragList};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
 use crate::table2::{
-    BuildCharge, FileSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Meta, Table2Options,
+    self, BuildCharge, FileSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Meta,
+    Table2Options,
 };
 
 /// Levels L0 to L(MAX_LEVELS - 1). Level numbers are a `u8` in the
@@ -317,6 +320,12 @@ impl Output {
         self.keys
     }
 
+    /// Slice 049d: the table's range tombstones (canonical; an empty list
+    /// means none), written as its section at `finish`.
+    pub(crate) fn range_dels(&mut self, frags: Arc<FragList>) -> Result<()> {
+        self.builder.range_dels(frags)
+    }
+
     /// Writes the large region, filter, index and footer, syncs the file
     /// (not its directory entry: the caller's `sync_dir`) and closes it.
     /// Returns the table's manifest record: its size in whole pages, its
@@ -344,22 +353,49 @@ impl Output {
         Output::record(id, builder.finish_with_key_hashes(key_hashes)?)
     }
 
-    /// The manifest record of the finished table.
+    /// The manifest record of the finished table. Slice 049d (design 05
+    /// §2.4, §6.4): a table with a section is recorded by tag 8, with its
+    /// extended bounds (`table2::extended_bounds`), its `rd_*` values from
+    /// the footer and `rd_covered = 0` (049f computes it); one without, by
+    /// tag 7 with its point bounds, as before.
     fn record(id: ObjectIdentity, (sink, meta): (FileSink, Table2Meta)) -> Result<TableMeta> {
         drop(sink);
-        let f = meta.footer;
+        let Table2Meta {
+            pages,
+            footer: f,
+            range_dels,
+            ..
+        } = meta;
+        let (smallest, largest, rd) = match (&f.rd, range_dels.as_deref()) {
+            (Some(frd), Some(list)) if !list.is_empty() => {
+                let (smallest, largest, bound_flags) = if planted(Canary::BoundsIgnoreFragments) {
+                    (f.smallest.clone(), f.largest.clone(), 0)
+                } else {
+                    table2::extended_bounds(&f, Some(list))
+                };
+                let rd = TableRd {
+                    bound_flags,
+                    fragments: frd.fragments,
+                    min_seq: frd.min_seq,
+                    max_seq: frd.max_seq,
+                    covered: 0,
+                };
+                (smallest, largest, Some(rd))
+            }
+            _ => (f.smallest.clone(), f.largest.clone(), None),
+        };
         Ok(TableMeta {
             number: id.object_id,
-            size: u64::from(meta.pages) * PAGE_SIZE as u64,
-            smallest: f.smallest,
-            largest: f.largest,
+            size: u64::from(pages) * PAGE_SIZE as u64,
+            smallest,
+            largest,
             min_seq: f.min_seq,
             max_seq: f.max_seq,
             entries: f.entries,
             nonce: id.nonce,
             store_uuid: id.store_uuid,
             origin_shard: id.origin_shard,
-            rd: None,
+            rd,
         })
     }
 }
@@ -387,6 +423,21 @@ pub(crate) struct Job<'a> {
     /// Slice 046: the inputs' read size in pages (`P_c`, at most
     /// `READAHEAD_PAGES`), the I/O controller's when the job started.
     pub read_pages: u64,
+    /// Slice 049d (design 05 §6.4): the section cap of an output,
+    /// `Options::table_range_del_bytes`, in stream bytes.
+    pub table_range_del_bytes: u64,
+}
+
+/// What [`run`] did (slice 049d, decision 3).
+#[derive(Debug)]
+pub(crate) enum Ran {
+    /// The outputs' manifest records, in key order; empty if every entry
+    /// was dropped and no fragment was carried.
+    Outputs(Vec<TableMeta>),
+    /// The carry's merged fragments did not fit the background share (or
+    /// `merge` returned `TooLarge`): the job ended before it created any
+    /// output. The message names the totals.
+    Refused(String),
 }
 
 /// Merges the inputs of `pick` and writes the outputs (table v2, slice
@@ -394,11 +445,23 @@ pub(crate) struct Job<'a> {
 /// store's shared counter `next_file`; this runs under no engine lock
 /// (slice 018). Returns the outputs' manifest records in key order, each
 /// with its nonce (slice 039: one `Fs::nonce` draw per output, taken when
-/// the output is created); empty if every entry was dropped.
+/// the output is created); empty if every entry was dropped and no
+/// fragment is carried.
+///
+/// Slice 049d: the inputs' range tombstones are carried ([`gather`]):
+/// merged, pruned against `oldest` and made canonical, then clipped at the
+/// output cuts ([`Sections`]). No version is dropped for being covered
+/// (049e). If the carry does not fit the background share the job ends
+/// before it creates any output: [`Ran::Refused`] (decision 3).
 ///
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
-pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Vec<TableMeta>> {
+pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
+    // The carry first: a refusal must come before any output exists.
+    let carry = match gather(job, pick)? {
+        Ok(c) => c,
+        Err(why) => return Ok(Ran::Refused(why)),
+    };
     // Slice 040: the inputs are read straight from their files (read
     // ahead, every group verified when reached), never through the block
     // cache: a compaction reads each page once, and its inputs are about
@@ -425,9 +488,13 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     }
     let mut it = MergingIter::new(set.sources(std::iter::empty()), None)?;
 
-    let mut outputs = Vec::new();
-    // The output being written and its estimated size.
-    let mut out: Option<(Output, u64)> = None;
+    let mut w = Writer {
+        job,
+        next_file,
+        outputs: Vec::new(),
+        out: None,
+        sections: carry.map(|c| Sections::new(c, job.table_range_del_bytes)),
+    };
     // The current user key, in a buffer reused from key to key: the merge
     // lends each entry, and only kept ones are copied (into the output).
     let mut cur_key: Vec<u8> = Vec::new();
@@ -436,17 +503,19 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     let mut new_key = true;
     let mut rule = DropRule::new(job.oldest, job.bottom);
     let key_limit = budget::output_key_limit(job.table_bytes);
-    while let Some(w) = it.current() {
-        let s = it.source(w);
+    while let Some(wi) = it.current() {
+        let s = it.source(wi);
         let (key, seq, kind, value) = (s.key(), s.seq(), s.kind(), s.value());
         if !started || cur_key.as_slice() != key {
-            // A user-key boundary: the only place an output may be cut.
-            if out
-                .as_ref()
-                .is_some_and(|(b, size)| *size >= job.table_bytes || b.keys() >= key_limit)
-                && let Some((b, _)) = out.take()
-            {
-                outputs.push(b.finish()?);
+            // A user-key boundary: the only place an output with entries
+            // may be cut. The section cap first (it may cut before `key`),
+            // then the size rule, which counts the pending section bytes.
+            let last = started.then_some(cur_key.as_slice());
+            let pending = w.section_cap(last, Some(key))?;
+            if w.out.as_ref().is_some_and(|(b, size)| {
+                size.saturating_add(pending) >= job.table_bytes || b.keys() >= key_limit
+            }) {
+                w.cut(Some(key))?;
             }
             cur_key.clear();
             cur_key.extend_from_slice(key);
@@ -455,22 +524,10 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
             rule.next_key();
         }
         if rule.keep(seq, kind) {
-            let (b, size) = match out.as_mut() {
-                Some(o) => o,
-                None => {
-                    let n = alloc_shared(next_file)?;
-                    let b = Output::create(
-                        job.fs,
-                        job.dir,
-                        n,
-                        &job.identity,
-                        job.table_opts,
-                        job.tables.ledger(),
-                    )?;
-                    new_key = true;
-                    out.insert((b, 0))
-                }
-            };
+            let (b, size) = w.open()?;
+            if b.keys() == 0 && *size == 0 {
+                new_key = true;
+            }
             b.add(key, seq, kind, value, new_key)?;
             new_key = false;
             *size = size
@@ -480,8 +537,523 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
         }
         it.advance()?;
     }
-    if let Some((b, _)) = out {
-        outputs.push(b.finish()?);
+    let last = started.then_some(cur_key.as_slice());
+    w.section_cap(last, None)?;
+    w.cut(None)?;
+    Ok(Ran::Outputs(w.outputs))
+}
+
+/// The outputs of one [`run`] as they are written.
+struct Writer<'j, 'a> {
+    job: &'j Job<'a>,
+    next_file: &'j AtomicU64,
+    outputs: Vec<TableMeta>,
+    /// The output being written and its estimated entry bytes.
+    out: Option<(Output, u64)>,
+    /// The carried fragments, if any input had some.
+    sections: Option<Sections>,
+}
+
+impl Writer<'_, '_> {
+    /// The open output, created if there is none.
+    fn open(&mut self) -> Result<&mut (Output, u64)> {
+        if self.out.is_none() {
+            let b = self.create()?;
+            self.out = Some((b, 0));
+        }
+        match self.out.as_mut() {
+            Some(o) => Ok(o),
+            None => Err(Error::corruption("compaction: no open output")),
+        }
     }
-    Ok(outputs)
+
+    fn create(&self) -> Result<Output> {
+        let n = alloc_shared(self.next_file)?;
+        Output::create(
+            self.job.fs,
+            self.job.dir,
+            n,
+            &self.job.identity,
+            self.job.table_opts,
+            self.job.tables.ledger(),
+        )
+    }
+
+    /// Ends the open output at `c` (the first key of the next output;
+    /// `None`: the last output): its section is the carried fragments in
+    /// `[lo, c)`. An output with entries is finished whatever its
+    /// section; one with no entries only if its section is not empty
+    /// (an entry-free table); none is written with neither.
+    fn cut(&mut self, c: Option<&[u8]>) -> Result<()> {
+        let piece = match self.sections.as_mut() {
+            Some(sec) => sec.take(c),
+            None => None,
+        };
+        if piece.is_none()
+            && let Some(sec) = self.sections.as_mut()
+        {
+            sec.release_piece();
+        }
+        let out = self.out.take();
+        let mut b = match (out, &piece) {
+            (Some((b, _)), _) => b,
+            (None, Some(_)) => self.create()?,
+            (None, None) => return Ok(()),
+        };
+        if let Some(p) = piece
+            && !planted(Canary::CarryDropsFragments)
+        {
+            b.range_dels(p)?;
+        }
+        self.outputs.push(b.finish()?);
+        if let Some(sec) = self.sections.as_mut() {
+            sec.release_piece();
+        }
+        Ok(())
+    }
+
+    /// The section cap at a user-key boundary (design 05 §6.4): `last` is
+    /// the user key the open output (if any) holds last, `next` the key
+    /// about to be read (`None`: the merge's end). While the fragments
+    /// pending for the open output up to just past `next` pass the cap
+    /// with more than one piece, the output is cut at the largest point in
+    /// `(last, next]` (just past `last`, a fragment start, or `next`) that
+    /// keeps its section within the cap, or at the next fragment start if
+    /// none does (one fragment over the cap alone, written whole). Returns
+    /// the pending section bytes then, for the size rule.
+    fn section_cap(&mut self, last: Option<&[u8]>, next: Option<&[u8]>) -> Result<u64> {
+        loop {
+            let Some(sec) = self.sections.as_mut() else {
+                return Ok(0);
+            };
+            // `last` belongs to the open output only while it is open.
+            let last = if self.out.is_some() { last } else { None };
+            let succ_next = next.map(succ);
+            let (bytes, pieces) = sec.peek(succ_next.as_deref());
+            if bytes <= sec.cap || pieces <= 1 {
+                sec.commit(succ_next.as_deref());
+                return Ok(bytes);
+            }
+            let c = sec.choose(last, next);
+            self.cut(c.as_deref())?;
+        }
+    }
+}
+
+/// The successor of `k` in key order: `k` followed by a zero byte.
+fn succ(k: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(k.len() + 1);
+    v.extend_from_slice(k);
+    v.push(0);
+    v
+}
+
+/// LEB128 length of `v`.
+fn varint_len(mut v: u64) -> u64 {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// A fragment's record bytes in the section stream (design 05 §2.2):
+/// three varints, its bounds and its sequences.
+fn record_bytes(start: &[u8], end: Option<&[u8]>, seqs: usize) -> u64 {
+    let el = end.map_or(0, <[u8]>::len) as u64;
+    varint_len(start.len() as u64)
+        + varint_len(el)
+        + varint_len(seqs as u64)
+        + start.len() as u64
+        + el
+        + 8 * seqs as u64
+}
+
+/// Slice 049d: a list's section stream bytes, what
+/// `table_range_del_bytes` caps.
+pub(crate) fn section_bytes(l: &FragList) -> u64 {
+    (0..l.len())
+        .map(|i| record_bytes(l.start(i), l.end(i), l.seqs(i).len()))
+        .sum()
+}
+
+/// The carry's merged fragments and the background charge that holds
+/// them (and each output's piece while it is written).
+#[derive(Debug)]
+struct Carry {
+    list: Arc<FragList>,
+    charge: Charge,
+    /// Bytes `charge` holds for `list`.
+    held: u64,
+}
+
+/// Whether `prune(l, oldest, |_, _| false)` would change `l`: some
+/// fragment holds two sequences at or below `oldest`.
+fn needs_prune(l: &FragList, oldest: Seq) -> bool {
+    (0..l.len()).any(|i| {
+        let q = l.seqs(i);
+        q.len() - q.partition_point(|&s| s > oldest) >= 2
+    })
+}
+
+/// [`FragList::column_bytes`] of `l`'s totals: what a copy of it, or a
+/// list derived from it by `prune`, `clip` or `canonical`, takes at most
+/// in columns.
+fn columns_of(l: &FragList) -> u64 {
+    FragList::column_bytes(l.len() as u64, l.seq_count(), l.key_bytes())
+}
+
+/// A fence's allowance on top of a list's columns (`merge` builds one
+/// above 16 fragments; it is a fraction of the columns).
+fn with_fence(cols: u64) -> u64 {
+    cols.saturating_add(cols / 8)
+}
+
+/// The carry (design 05 §6.2 step 1, §6.3 without the drop; slice 049d
+/// §1 steps 1 and 2): every input's list, pruned against `oldest` (with no
+/// floor dropped: every reader reads at `S >= oldest`), merged, pruned
+/// again and made canonical. Each list is charged to the background share
+/// before it is built; `merge` takes the charge as its limit. `Ok(Err)` is
+/// decision 3's refusal, before any output: a charge that does not fit, or
+/// `merge`'s `TooLarge`. `Ok(Ok(None)`: no input has fragments.
+fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry>, String>> {
+    let mut lists: Vec<Arc<FragList>> = Vec::new();
+    for t in pick.upper.iter().chain(&pick.lower) {
+        if let Some(l) = t.range_dels()?
+            && !l.is_empty()
+        {
+            lists.push(l);
+        }
+    }
+    if lists.is_empty() {
+        return Ok(Ok(None));
+    }
+    let ledger = job.tables.ledger();
+    let limit = ledger.limits.background;
+    let nothing_pending = AtomicU64::new(0);
+    let mut charge = Charge::new(ledger, budget::Kind::Background, 0);
+    let mut held = 0u64;
+    let refuse = |what: &str, bytes: u64| {
+        Err(format!(
+            "the compaction's range tombstone carry needs {bytes} B for {what}, more than the              background share ({limit} B) has free; the job ends before any output (049e \
+             replaces this refusal)"
+        ))
+    };
+    // 1. Each input pruned against `oldest`.
+    let oldest = job.oldest;
+    let mut inputs: Vec<Arc<FragList>> = Vec::with_capacity(lists.len());
+    for l in lists {
+        if !needs_prune(&l, oldest) {
+            inputs.push(l);
+            continue;
+        }
+        let est = columns_of(&l);
+        if !charge.try_grow(held.saturating_add(est), limit, &nothing_pending) {
+            return Ok(refuse("an input's pruned list", est));
+        }
+        let p = range_del::prune(&l, oldest, |_, _| false);
+        held = held.saturating_add(p.memory_bytes());
+        charge.set(held);
+        inputs.push(Arc::new(p));
+    }
+    // 2. The merge, charged at its totals before it allocates.
+    let refs: Vec<&FragList> = inputs.iter().map(|a| &**a).collect();
+    let t = range_del::merged_totals(&refs);
+    let cols = FragList::column_bytes(t.frags as u64, t.seqs as u64, t.key_bytes as u64);
+    let want = with_fence(cols);
+    let totals = format!(
+        "the merge of {} lists ({} fragments, {} sequences, {} key bytes)",
+        refs.len(),
+        t.frags,
+        t.seqs,
+        t.key_bytes
+    );
+    if !t.fits() || !charge.try_grow(held.saturating_add(want), limit, &nothing_pending) {
+        return Ok(refuse(&totals, want));
+    }
+    let merged = match range_del::merge(&refs, want) {
+        Ok(m) => m,
+        Err(FragError::TooLarge) => return Ok(refuse(&totals, want)),
+        Err(e) => {
+            return Err(Error::corruption(format!(
+                "compaction: the inputs' range tombstones do not merge: {e}"
+            )));
+        }
+    };
+    drop(refs);
+    drop(inputs);
+    held = merged.memory_bytes();
+    charge.set(held);
+    // 3. Pruned again (the union of the inputs' lists can hold several
+    //    sequences at or below `oldest`), then canonical.
+    let merged = if needs_prune(&merged, oldest) {
+        let est = columns_of(&merged);
+        if !charge.try_grow(held.saturating_add(est), limit, &nothing_pending) {
+            return Ok(refuse("the merge's pruned list", est));
+        }
+        let p = range_del::prune(&merged, oldest, |_, _| false);
+        drop(merged);
+        held = p.memory_bytes();
+        charge.set(held);
+        p
+    } else {
+        merged
+    };
+    let fin = if merged.is_canonical() {
+        merged
+    } else {
+        let est = columns_of(&merged);
+        if !charge.try_grow(held.saturating_add(est), limit, &nothing_pending) {
+            return Ok(refuse("the merge's canonical list", est));
+        }
+        let c = range_del::canonical(&merged);
+        drop(merged);
+        held = c.memory_bytes();
+        charge.set(held);
+        c
+    };
+    if fin.is_empty() {
+        return Ok(Ok(None));
+    }
+    Ok(Ok(Some(Carry {
+        list: Arc::new(fin),
+        charge,
+        held,
+    })))
+}
+
+/// The carried fragments' assignment to outputs (design 05 §6.4): output
+/// `i` gets `clip(list, cut[i-1], cut[i])`, the first open below and the
+/// last open above. The open output's pending section is measured as the
+/// merge moves, from where it was (`b`, `sum`), not from its start.
+#[derive(Debug)]
+struct Sections {
+    carry: Carry,
+    cap: u64,
+    /// The open output's lower bound (`None`: the first output).
+    lo: Option<Vec<u8>>,
+    /// The first fragment whose end is above `lo`.
+    a: usize,
+    /// The fragments in `[a, b)` end at or before the last committed
+    /// position; their records (starts clipped at `lo`) sum to `sum`.
+    b: usize,
+    sum: u64,
+    /// The bytes charged for the piece being written.
+    piece: u64,
+}
+
+impl Sections {
+    fn new(carry: Carry, cap: u64) -> Sections {
+        Sections {
+            carry,
+            cap,
+            lo: None,
+            a: 0,
+            b: 0,
+            sum: 0,
+            piece: 0,
+        }
+    }
+
+    fn list(&self) -> &FragList {
+        &self.carry.list
+    }
+
+    /// Fragment `i`'s start clipped at `lo`.
+    fn start(&self, i: usize) -> &[u8] {
+        let s = self.list().start(i);
+        match self.lo.as_deref() {
+            Some(l) if l > s => l,
+            _ => s,
+        }
+    }
+
+    /// Whether fragment `i` ends at or before `x` (`None`: no bound).
+    fn ends_by(&self, i: usize, x: Option<&[u8]>) -> bool {
+        match (self.list().end(i), x) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(e), Some(x)) => e <= x,
+        }
+    }
+
+    /// Fragment `i`'s record clipped to `[lo, hi)`.
+    fn rec(&self, i: usize, hi: Option<&[u8]>) -> u64 {
+        let l = self.list();
+        let end = match (l.end(i), hi) {
+            (Some(e), Some(h)) => Some(if h < e { h } else { e }),
+            (e, None) => e,
+            (None, h) => h,
+        };
+        record_bytes(self.start(i), end, l.seqs(i).len())
+    }
+
+    /// From the state `(b, sum)`, the pending bytes and pieces of the
+    /// open output if it ended at `x`, and the state advanced to `x`.
+    /// Stops adding whole fragments once past the cap.
+    fn measure(&self, mut b: usize, mut sum: u64, x: Option<&[u8]>) -> (u64, usize, usize, u64) {
+        let n = self.list().len();
+        while b < n && self.ends_by(b, x) && sum <= self.cap {
+            sum = sum.saturating_add(self.rec(b, None));
+            b += 1;
+        }
+        let mut bytes = sum;
+        let mut pieces = b - self.a;
+        if b < n && x.is_some_and(|x| self.list().start(b) < x) && !self.ends_by(b, x) {
+            bytes = bytes.saturating_add(self.rec(b, x));
+            pieces += 1;
+        } else if b < n && sum > self.cap {
+            // Stopped early: one more piece at least.
+            pieces += 1;
+        }
+        (bytes, pieces, b, sum)
+    }
+
+    /// The pending bytes and pieces if the open output ended at `x`.
+    fn peek(&self, x: Option<&[u8]>) -> (u64, usize) {
+        let (bytes, pieces, _, _) = self.measure(self.b, self.sum, x);
+        (bytes, pieces)
+    }
+
+    /// Advances the committed state to `x` (every later query is at or
+    /// past it).
+    fn commit(&mut self, x: Option<&[u8]>) {
+        let (_, _, b, sum) = self.measure(self.b, self.sum, x);
+        self.b = b;
+        self.sum = sum;
+    }
+
+    /// The first fragment whose start is above `x`.
+    fn first_start_above(&self, x: &[u8]) -> usize {
+        match self.list().locate(x) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        }
+    }
+
+    /// The cut for [`Writer::section_cap`]: the largest candidate in
+    /// `(last, next]`, above `lo`, whose section stays within the cap, or
+    /// the smallest candidate if none does. Candidates, ascending: just
+    /// past `last` (if the output holds entries and the bound stays a
+    /// valid key), each fragment start, then `next`.
+    fn choose(&self, last: Option<&[u8]>, next: Option<&[u8]>) -> Option<Vec<u8>> {
+        let floor: Option<&[u8]> = match (last, self.lo.as_deref()) {
+            (Some(l), Some(lo)) => Some(if l > lo { l } else { lo }),
+            (l, lo) => l.or(lo),
+        };
+        let mut cands: Vec<Vec<u8>> = Vec::new();
+        if self.a >= self.list().len() {
+            return next.map(<[u8]>::to_vec);
+        }
+        if let Some(l) = last
+            && l.len() < MAX_KEY_LEN
+        {
+            cands.push(succ(l));
+        }
+        let n = self.list().len();
+        let mut j = floor.map_or(
+            // The first output with nothing before: every start above the
+            // first fragment's.
+            1,
+            |f| self.first_start_above(f),
+        );
+        while j < n {
+            let s = self.list().start(j);
+            if next.is_some_and(|x| s >= x) {
+                break;
+            }
+            if cands.last().is_none_or(|c| c.as_slice() < s) {
+                cands.push(s.to_vec());
+            }
+            j += 1;
+        }
+        if let Some(x) = next
+            && cands.last().is_none_or(|c| c.as_slice() < x)
+        {
+            cands.push(x.to_vec());
+        }
+        let (mut b, mut sum) = (self.b, self.sum);
+        let mut best: Option<Vec<u8>> = None;
+        for c in cands.iter() {
+            let (bytes, _, nb, ns) = self.measure(b, sum, Some(c));
+            if bytes > self.cap {
+                break;
+            }
+            (b, sum) = (nb, ns);
+            best = Some(c.clone());
+        }
+        // None fits: the first fragment pending is over the cap alone. Cut
+        // at the first candidate past its end, so it is written whole in
+        // one output, not split in two over-cap pieces; else the smallest.
+        best.or_else(|| {
+            let whole = match self.list().end(self.a) {
+                Some(e) => cands.iter().position(|c| c.as_slice() >= e),
+                None => None,
+            };
+            match whole {
+                Some(i) => Some(cands.swap_remove(i)),
+                None => cands.into_iter().next(),
+            }
+        })
+    }
+
+    /// The open output's section, ending at `c`, and the next output's
+    /// start: `clip(list, lo, c)` (the `ClipDropsPiece` canary leaves out
+    /// a piece that began before `lo`). Charged before it is built; the
+    /// charge is held until [`Sections::release_piece`].
+    fn take(&mut self, c: Option<&[u8]>) -> Option<Arc<FragList>> {
+        let list = Arc::clone(&self.carry.list);
+        let lo = match self.lo.as_deref() {
+            Some(l) if planted(Canary::ClipDropsPiece) => {
+                let j = match list.locate(l) {
+                    Ok(i) if list.start(i) < l => i + 1,
+                    Ok(i) | Err(i) => i,
+                };
+                Some(if j < list.len() {
+                    list.start(j).to_vec()
+                } else {
+                    l.to_vec()
+                })
+            }
+            l => l.map(<[u8]>::to_vec),
+        };
+        // An upper bound of the piece's columns: the fragments it meets,
+        // with both of its bounds counted in full.
+        let first = self.a;
+        let mut last = first;
+        while last < list.len() && c.is_none_or(|c| list.start(last) < c) {
+            last += 1;
+        }
+        let (mut seqs, mut keys) = (0u64, 0u64);
+        for i in first..last {
+            seqs += list.seqs(i).len() as u64;
+            keys += (list.start(i).len() + list.end(i).map_or(0, <[u8]>::len)) as u64;
+        }
+        keys += (lo.as_ref().map_or(0, Vec::len) + c.map_or(0, <[u8]>::len)) as u64;
+        let est = FragList::column_bytes((last - first) as u64, seqs, keys);
+        self.piece = est;
+        self.carry.charge.set(self.carry.held.saturating_add(est));
+        let piece = range_del::clip(&list, lo.as_deref(), c);
+        // The next output starts at `c`.
+        if let Some(c) = c {
+            self.lo = Some(c.to_vec());
+            self.a = match list.locate(c) {
+                Ok(i) | Err(i) => i,
+            };
+        } else {
+            self.a = list.len();
+        }
+        self.b = self.a;
+        self.sum = 0;
+        (!piece.is_empty()).then(|| Arc::new(piece))
+    }
+
+    /// The piece just written is dropped: its charge goes.
+    fn release_piece(&mut self) {
+        if self.piece > 0 {
+            self.piece = 0;
+            self.carry.charge.set(self.carry.held);
+        }
+    }
 }

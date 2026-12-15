@@ -37,8 +37,10 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::mem::size_of;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
+
+use arc_swap::ArcSwapOption;
 
 use crossbeam_epoch as epoch;
 use crossbeam_skiplist::base::{self, SkipList};
@@ -46,6 +48,7 @@ use crossbeam_skiplist::base::{self, SkipList};
 use crate::budget::{Ledger, ReaderCharge};
 use crate::key::{Kind, Seq, key_hash};
 use crate::page::{Canary, planted};
+use crate::range_del::MemFrags;
 use crate::table_cache::TableCache;
 
 /// Estimated bookkeeping bytes per entry on top of its key and value bytes,
@@ -106,6 +109,13 @@ pub struct Memtable {
     /// the version retired it: its charge moved from the memtables share
     /// to the reader-held charge, released when the memtable drops.
     retired: OnceLock<Retired>,
+    /// Slice 049d (design 05 §3.2): the range tombstone list, `None` until
+    /// the first range delete. Replaced whole by the one writer
+    /// ([`Memtable::swap_range_dels`]); readers load it without a lock.
+    frags: ArcSwapOption<MemFrags>,
+    /// Set (release) before the first list is swapped in, never cleared:
+    /// a reader that loads it set (acquire) finds the list.
+    has_range_dels: AtomicBool,
 }
 
 /// A retired memtable's charge (slice 048a, P2).
@@ -381,6 +391,8 @@ impl Memtable {
             max_seq: AtomicU64::new(0),
             ledger,
             retired: OnceLock::new(),
+            frags: ArcSwapOption::empty(),
+            has_range_dels: AtomicBool::new(false),
         }
     }
 
@@ -446,20 +458,7 @@ impl Memtable {
                 guard,
             )
             .release(guard);
-        // Saturating add. A CAS loop rather than `fetch_add` so the count
-        // never wraps; with one writer the first attempt succeeds.
-        let mut cur = self.bytes.load(AtomicOrdering::Relaxed);
-        while let Err(now) = self.bytes.compare_exchange_weak(
-            cur,
-            cur.saturating_add(added),
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-        ) {
-            cur = now;
-        }
-        if let Some(l) = &self.ledger {
-            l.charge_memtable(added as u64);
-        }
+        self.charge(added as u64);
         // After the map insert, so that `max_seq` never names an entry a
         // reader cannot find yet (`iter` relies on this).
         self.max_seq.fetch_max(seq, AtomicOrdering::Release);
@@ -491,21 +490,91 @@ impl Memtable {
         self.bytes.load(AtomicOrdering::Relaxed)
     }
 
-    /// Whether nothing has been inserted.
+    /// Adds `bytes` to the memtable's count and to its ledger's memtables
+    /// share. Saturating: a CAS loop rather than `fetch_add` so the count
+    /// never wraps; with one writer the first attempt succeeds.
+    fn charge(&self, bytes: u64) {
+        let added = usize::try_from(bytes).unwrap_or(usize::MAX);
+        let mut cur = self.bytes.load(AtomicOrdering::Relaxed);
+        while let Err(now) = self.bytes.compare_exchange_weak(
+            cur,
+            cur.saturating_add(added),
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            cur = now;
+        }
+        if let Some(l) = &self.ledger {
+            l.charge_memtable(bytes);
+        }
+    }
+
+    /// Whether nothing has been inserted: no entry and no range tombstone
+    /// (slice 049d: a memtable holding only range deletes is not empty, so
+    /// it seals and flushes).
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && !self.has_range_dels()
     }
 
     /// Slice 049d (design 05 §3.2): the memtable's range tombstone list,
     /// `None` while it holds none.
-    pub fn range_dels(&self) -> Option<Arc<crate::range_del::MemFrags>> {
-        todo!("slice 049d: Memtable::range_dels")
+    pub fn range_dels(&self) -> Option<Arc<MemFrags>> {
+        self.frags.load_full()
     }
 
     /// Slice 049d (design 05 §3.2, §5.1): whether a range tombstone was
     /// inserted (set before the list is swapped in; never cleared).
+    #[inline]
     pub fn has_range_dels(&self) -> bool {
-        todo!("slice 049d: Memtable::has_range_dels")
+        self.has_range_dels.load(AtomicOrdering::Acquire)
+    }
+
+    /// Slice 049d: `MemFrags::bytes()` of the list, 0 without one.
+    pub(crate) fn range_del_bytes(&self) -> u64 {
+        self.frags.load().as_ref().map_or(0, |f| f.bytes())
+    }
+
+    /// Slice 049d (decision 2): charges a range batch's growth before its
+    /// list is swapped in: the list's `bytes()` growth plus each range
+    /// op's entry charge (its two bounds as key and value). The writer
+    /// calls it under the writer mutex before the WAL append; the charge
+    /// joins the memtable's count, released with it.
+    pub(crate) fn charge_range_dels(&self, bytes: u64) {
+        self.charge(bytes);
+    }
+
+    /// Slice 049d (design 05 §3.2, step 4): installs `list`, built by the
+    /// one writer from the current one with sequences above every one in
+    /// it, and charged ([`Memtable::charge_range_dels`]). The flag is set
+    /// first, then the list swapped in.
+    pub(crate) fn swap_range_dels(&self, list: Arc<MemFrags>) {
+        if !self.has_range_dels.load(AtomicOrdering::Relaxed) {
+            self.has_range_dels.store(true, AtomicOrdering::Release);
+        }
+        self.frags.store(Some(list));
+    }
+
+    /// Slice 049d: adds `[start, end) @ seq` to the list and charges it, as
+    /// the WAL replay does op by op (one writer, no reader yet).
+    pub(crate) fn insert_range(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        seq: Seq,
+    ) -> crate::error::Result<()> {
+        let cur = self.range_dels();
+        let before = cur.as_ref().map_or(0, |f| f.bytes());
+        let next = match &cur {
+            Some(f) => f.insert(start, end, seq)?,
+            None => MemFrags::new().insert(start, end, seq)?,
+        };
+        let added = next
+            .bytes()
+            .saturating_sub(before)
+            .saturating_add(entry_charge(start.len(), end.map_or(0, <[u8]>::len)) as u64);
+        self.charge(added);
+        self.swap_range_dels(Arc::new(next));
+        Ok(())
     }
 
     /// The largest seq inserted, or 0 when empty.

@@ -498,6 +498,10 @@ pub(crate) struct TableCache {
     pinned_files: AtomicU64,
     /// Openers waiting for a file to go idle (see [`TableCache::read_done`]).
     waiters: AtomicU64,
+    /// Slice 049d (test hook, `Db::table_load_counts`): per table number,
+    /// the loads of either form (`LoadedTable::load`) since the cache was
+    /// made. Bumped once per successful load, off the hot path.
+    loads: Mutex<std::collections::BTreeMap<u64, u64>>,
     rings: Mutex<Rings>,
     /// Signalled when a file closes, a load or open ends, a handle drops,
     /// or a read ends while an opener waits.
@@ -543,6 +547,7 @@ impl TableCache {
                 crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
             )),
             waiters: AtomicU64::new(0),
+            loads: Mutex::new(std::collections::BTreeMap::new()),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
@@ -743,6 +748,12 @@ impl TableCache {
             h.loaded_once(self);
             // Ruling 14: a load of either form.
             self.opened.fetch_add(1, Ordering::Relaxed);
+            *self
+                .loads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(h.meta.number)
+                .or_insert(0) += 1;
             // Pinned: L0's, and any that leaves the metadata share roomy
             // (see "Pinned tables" in the module docs). The charge for `t`
             // is already in `live`.
@@ -1220,6 +1231,40 @@ impl TableCache {
             }
             _ => false,
         }
+    }
+
+    /// Slice 049d (test hook, `Db::empty_table_cache`): unloads `h`'s
+    /// table if it is loaded, not pinned and held by nothing but its slot,
+    /// as eviction would (its charge released, its file closed), with no
+    /// I/O. Returns whether it did.
+    pub(crate) fn unload(self: &Arc<Self>, h: &TableHandle) -> bool {
+        let _held = self.lock();
+        if h.pin.get().is_some() {
+            return false;
+        }
+        let Some(t) = h.slot.load_full() else {
+            return false;
+        };
+        // `t` and the slot: 2. A third is a holder.
+        if Arc::strong_count(&t) > 2 {
+            return false;
+        }
+        drop(t);
+        h.in_ring.store(false, Ordering::Relaxed);
+        if let Some(old) = h.slot.swap(None) {
+            self.count_out(&old);
+        }
+        self.evicted.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Slice 049d (test hook): the loads per table number
+    /// ([`TableCache::loads`]).
+    pub(crate) fn load_counts(&self) -> std::collections::BTreeMap<u64, u64> {
+        self.loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Waits until every handle of `handles` is gone: no version and no
@@ -1746,8 +1791,24 @@ impl LoadedTable {
         } else {
             cache.charge_if_fits(&mut charge, est, reserve)
         };
+        // 049a low 2 (slice 049d): a load that reads the region although
+        // its estimate did not fit (`whole`) charges the section's columns
+        // first, as a shell does: the list is never decoded uncharged.
+        if !fits && whole && tail.footer().rd.is_some() {
+            charge.set(shell_charge(tail.footer()));
+        }
+        // The `RdEngineChargeAfterDecode` canary: the charge is dropped
+        // before the decode, on every path, and taken again after it.
+        let planted_after = planted(Canary::RdEngineChargeAfterDecode);
+        let held_before = charge.bytes();
+        if planted_after {
+            charge.set_raw(0);
+        }
         let table = if fits || whole {
             let (table, bytes) = Table2::full_of(tail, file, kernels)?;
+            if planted_after {
+                charge.set_raw(held_before);
+            }
             cache.forms.full_loads.fetch_add(1, Ordering::Relaxed);
             cache.forms.region_bytes.fetch_add(bytes, Ordering::Relaxed);
             let exact = metadata_bytes_of(&table);
@@ -1764,7 +1825,7 @@ impl LoadedTable {
             // Slice 049a (decision 1): a flagged shell reads its section,
             // `[rd_first, index_first)`, in one more read, charged first
             // (the shell's charge holds the list's columns).
-            if tail.footer().rd.is_some() {
+            if tail.footer().rd.is_some() && !planted_after {
                 charge.set(shell_charge(tail.footer()));
             }
             Table2::read_section(&*file, &mut tail, kernels)?;
@@ -2156,6 +2217,24 @@ impl TableHandle {
             return false;
         };
         t.table.is_shell() && c.promote(self, &t).is_some()
+    }
+
+    /// Slice 049d: the table's range-tombstone list, loading the table if
+    /// it is not loaded; `None` for a table without one. The list is
+    /// resident once the table is loaded, in either form (design 05 §8),
+    /// so this does no I/O beyond the load. The `Arc` keeps the list alive
+    /// if the table is then evicted.
+    #[inline]
+    pub(crate) fn range_dels(self: &Arc<Self>) -> Result<Option<Arc<FragList>>> {
+        if self.meta.rd.is_none() {
+            return Ok(None);
+        }
+        if let Some(t) = self.pin.get() {
+            return Ok(t.table.range_dels().cloned());
+        }
+        // Loaded as `table` loads (no promotion: a compaction's input or a
+        // scan's level source takes only the list).
+        Ok(self.table()?.table.range_dels().cloned())
     }
 
     /// [`LoadedTable::get`] through [`TableHandle::with`].
