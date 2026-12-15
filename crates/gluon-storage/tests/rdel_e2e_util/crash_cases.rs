@@ -26,9 +26,9 @@ use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 
 use gluon_storage::{Db, DbIter, IterOptions, Options};
 
-use super::check::{self, At, Cursor, Step as IStep};
+use super::check::{self, At, Cursor, MPos, Step as IStep};
 use super::crash::{Case, Track, View, run_seeds, seeds};
-use super::model::{Model, Op};
+use super::model::{Model, Op, show};
 use super::{disk, open, small};
 
 const DEFAULT_SEEDS: u64 = 20;
@@ -455,9 +455,28 @@ pub fn roll_with_tag8_tables() {
     assert!(seen.cycles > 0, "{}: {seen:?}", case.name);
 }
 
-/// Walks `it` (opened at `s` over the model `m`) by random steps.
-fn walk(it: &mut DbIter<'_>, m: &Model, s: u64, pool: &[Vec<u8>], rng: &mut SimRng, ctx: &str) {
+/// Walks `it` (opened at `s` over the model `m`) by random steps. With
+/// `sought = Some(k)` the caller already positioned `it` by `seek(k)`: the
+/// model starts at that position, and `it` is checked there first.
+fn walk(
+    it: &mut DbIter<'_>,
+    m: &Model,
+    s: u64,
+    sought: Option<&[u8]>,
+    pool: &[Vec<u8>],
+    rng: &mut SimRng,
+    ctx: &str,
+) {
     let mut c = Cursor::new(m.bounded(s, None, None), None);
+    if let Some(k) = sought {
+        let i = c.want.partition_point(|(w, _)| w.as_slice() < k);
+        c.pos = if i < c.want.len() {
+            MPos::At(i)
+        } else {
+            MPos::Invalid
+        };
+        c.check(it, &format!("{ctx}: at its seek {}", show(k)));
+    }
     for j in 0..12 {
         let st = match rng.below(6) {
             0 => IStep::Seek(check::probe(rng, pool)),
@@ -508,6 +527,7 @@ pub fn evicted_lists_under_an_iterator() {
                 &mut it,
                 &m,
                 s,
+                Some(b"k"),
                 &pool,
                 rng,
                 &format!("step {i}: iterator at {s}"),
@@ -551,6 +571,7 @@ pub fn iterators_across_carrying_compactions() {
             &mut it,
             &m,
             s,
+            None,
             &pool,
             rng,
             &format!("step {i}: iterator at {s}"),

@@ -372,11 +372,13 @@ pub fn same_source() {
         ctx,
     );
     write(&db, &mut m, &[p(b"k3", b"after")], false, ctx);
+    // A range over `k4` (not over `k3`, whose put follows the first range
+    // and stays visible), then `k4`'s put in the same batch (§1.2).
     write(
         &db,
         &mut m,
         &[
-            Range(b"k".to_vec(), Some(b"k4".to_vec())),
+            Range(b"k35".to_vec(), Some(b"k45".to_vec())),
             p(b"k4", b"after"),
         ],
         false,

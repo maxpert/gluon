@@ -372,14 +372,33 @@ pub fn engine_charges_before_section_decode() {
             &format!("{case}: after the compaction"),
         );
         if limit.is_some() {
-            // 4. A shell load.
-            let unloaded = db.empty_table_cache();
+            // 4. A shell load. The walks above may already have evicted the
+            // L1 table (each open `DbIter`'s charge presses the 1-byte
+            // share), so what is pinned is the state, not who unloaded it:
+            // after the cache is emptied the table is not loaded, and the
+            // probed `get` loads it (its load count rises).
+            db.empty_table_cache();
+            let resident: Vec<_> = db
+                .table_charges()
+                .into_iter()
+                .filter(|c| c.number == t.number)
+                .collect();
             assert!(
-                unloaded >= 1,
-                "{case}: the L1 table is unloaded: {unloaded}"
+                resident.is_empty(),
+                "{case}: the L1 table {} is still loaded after the cache is emptied: \
+                 {resident:?}",
+                t.number
             );
+            let loads = |db: &Db| db.table_load_counts().get(&t.number).copied().unwrap_or(0);
+            let before = loads(&db);
             let (r, ev) = probed(&probe, || db.get(b"r000700a5"));
             assert_eq!(r.unwrap(), None, "{case}: a key under a range delete");
+            assert!(
+                loads(&db) > before,
+                "{case}: 4. the get loads the L1 table {} (loads {before} -> {})",
+                t.number,
+                loads(&db)
+            );
             charged_before_decode(&ev, t.number, tot, &format!("{case}: 4. a shell load"));
             metadata_is_the_tables(&db, &fs, base, &format!("{case}: after the shell load"));
         }

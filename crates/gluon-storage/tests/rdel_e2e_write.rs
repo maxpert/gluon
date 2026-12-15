@@ -234,6 +234,11 @@ fn wal_store(seed: u64, o: &Options, n: u64) -> (SimFs, Model, Vec<Vec<u8>>) {
 fn replay_equals_the_model() {
     let mut o = opts();
     o.wal_segment_bytes = 4 << 10;
+    // The fixture's lists (about 66 KiB at seed 0) stay below the cap, so
+    // nothing seals and the reopen replays every op (the cap has its own
+    // tests). The cap is at most `memtable_bytes / 8`.
+    o.memtable_bytes = 8 << 20;
+    o.memtable_range_del_bytes = 1 << 20;
     for_each_seed(
         "replay_equals_the_model",
         "GLUON_RDEL_SEED",

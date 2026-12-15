@@ -174,8 +174,11 @@ impl Gate {
         }
     }
 
-    /// Runs `name` to its end, through every park.
+    /// Runs `name` to its end, through every park. `name` is parked at a
+    /// point whose event the caller already took with [`Gate::next`], so
+    /// it is let go first; then each later park is let go as it arrives.
     pub fn finish(&self, name: &str) {
+        self.go(name);
         loop {
             match self.next(name) {
                 Ev::Done => return,
