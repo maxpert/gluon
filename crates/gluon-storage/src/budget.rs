@@ -499,12 +499,14 @@ impl Ledger {
     }
 
     /// The live bytes of the shares this ledger counts: (memtables,
-    /// background, metadata).
+    /// background, metadata). Acquire, so a caller that then reads the
+    /// table cache's pending count sees it lowered whenever it sees the
+    /// charge's drop (`TableCache::make_room`; see `Drop for Charge`).
     pub(crate) fn live(&self) -> (u64, u64, u64) {
         (
             self.memtables(),
-            self.background.load(Ordering::Relaxed),
-            self.metadata.load(Ordering::Relaxed),
+            self.background.load(Ordering::Acquire),
+            self.metadata.load(Ordering::Acquire),
         )
     }
 }
@@ -586,9 +588,14 @@ fn seam() {
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        // Release: a reader whose load sees this decrement also sees every
+        // write before it, such as `MetaCharge::drop` lowering the table
+        // cache's pending count, so the freed bytes are never counted
+        // twice (`Ledger::add_within`, `TableCache::make_room`; slice
+        // 048a, P2 re-review).
         self.ledger
             .counter(self.kind)
-            .fetch_sub(self.bytes, Ordering::Relaxed);
+            .fetch_sub(self.bytes, Ordering::Release);
     }
 }
 
