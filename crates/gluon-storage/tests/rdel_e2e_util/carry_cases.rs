@@ -946,13 +946,13 @@ pub fn refusal_opts(mode: Background) -> Options {
     o
 }
 
-fn is_over_budget<T: std::fmt::Debug>(r: &gluon_storage::Result<T>) -> bool {
+pub fn is_over_budget<T: std::fmt::Debug>(r: &gluon_storage::Result<T>) -> bool {
     matches!(r, Err(Error::OverBudget(_)))
 }
 
 /// Builds the refusal's two L0 tables; the second `flush` may already be
 /// refused (its triggered compaction). Returns the snapshot.
-fn refusal_fixture(db: &Arc<Db>, m: &mut Model, ctx: &str) -> gluon_storage::Snapshot {
+pub fn refusal_fixture(db: &Arc<Db>, m: &mut Model, ctx: &str) -> gluon_storage::Snapshot {
     for i in 0..20u64 {
         write(
             db,
