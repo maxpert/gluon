@@ -509,6 +509,13 @@ pub mod canary {
         /// Slice 048b: the memtable's reverse refill restarts at its
         /// position inclusive (a duplicate entry).
         MemRevInclusive,
+        /// Slice 049c: `TableBounds` treats an `Exclusive` end as
+        /// `Inclusive`.
+        ExclusiveAsInclusive,
+        /// Slice 049c: `next_after` compares `smallest > largest` whatever
+        /// the pointer's end kind (it skips a neighbour that starts at an
+        /// exclusive end).
+        PointerSkipsTouching,
     }
 
     thread_local! {
@@ -615,6 +622,11 @@ mod canary {
         RevSkipsContCheck,
         #[allow(dead_code)]
         MemRevInclusive,
+        // Slice 049c (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        ExclusiveAsInclusive,
+        #[allow(dead_code)]
+        PointerSkipsTouching,
     }
 
     #[inline(always)]
