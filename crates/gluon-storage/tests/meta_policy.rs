@@ -364,11 +364,13 @@ fn open_charges_the_io_controller_before_the_tables() {
     assert_eq!(st.demotions, 0, "{ctx}");
     assert_eq!(st.full, 0, "a table loaded Full: {ctx}");
     // F1 needs room for the controller and as many shells as fit after it.
+    // A shell eviction counts in `evicted` too (`shell_evictions` is a
+    // subset), so `evicted` alone is every eviction.
     let fit = (limit - control) / shell;
     assert!(
-        st.evicted + st.shell_evictions <= n - fit,
+        st.evicted <= n - fit,
         "open evicted more than F1 needs ({} of {n}, {fit} fit): {ctx}",
-        st.evicted + st.shell_evictions
+        st.evicted
     );
     db.close().unwrap();
 }
