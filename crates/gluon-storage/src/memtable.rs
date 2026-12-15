@@ -630,6 +630,9 @@ struct Cursor {
     refill: usize,
     /// A refill reached the end of the map.
     done: bool,
+    /// Slice 048a (review R2): a buffer grew in a refill since
+    /// [`MemRange::clear_grew`]; a long-lived iterator recharges.
+    grew: bool,
 }
 
 /// One buffered entry: where its key and value lie in the cursor's flat
@@ -674,6 +677,7 @@ impl Cursor {
             max_seq,
             refill: FIRST_REFILL,
             done: false,
+            grew: false,
         }
     }
 
@@ -798,6 +802,7 @@ impl Cursor {
     fn fill(&mut self) {
         let limit = self.refill;
         self.refill = (limit * 2).min(REFILL);
+        let had = self.buffer_bytes();
         self.clear();
         // Room for a full refill from the start, so the buffers do not
         // grow again as the refills double.
@@ -856,6 +861,15 @@ impl Cursor {
             }
             None => self.done = true,
         }
+        self.grew |= self.buffer_bytes() > had;
+    }
+
+    /// Bytes of the cursor's buffers: see [`MemRange::buffer_bytes`].
+    fn buffer_bytes(&self) -> usize {
+        self.keys.capacity()
+            + self.vals.capacity()
+            + self.slots.capacity() * size_of::<Slot>()
+            + self.key.capacity()
     }
 }
 
@@ -935,11 +949,19 @@ impl MemRange {
     /// iterator charges them): its flat key, value and slot buffers and
     /// its position key.
     pub(crate) fn buffer_bytes(&self) -> usize {
-        let c = &self.0;
-        c.keys.capacity()
-            + c.vals.capacity()
-            + c.slots.capacity() * size_of::<Slot>()
-            + c.key.capacity()
+        self.0.buffer_bytes()
+    }
+
+    /// Whether a buffer grew since [`MemRange::clear_grew`] (slice 048a,
+    /// review R2): checked once per refill, not per entry.
+    #[inline]
+    pub(crate) fn grew(&self) -> bool {
+        self.0.grew
+    }
+
+    /// Clears [`MemRange::grew`].
+    pub(crate) fn clear_grew(&mut self) {
+        self.0.grew = false;
     }
 }
 

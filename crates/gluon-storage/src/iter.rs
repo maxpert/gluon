@@ -197,6 +197,38 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// Whether one of the source's buffers grew since
+    /// [`Source::clear_grew`] (slice 048a, review R2): flags its buffers
+    /// set where they grow, read here without walking them.
+    #[inline]
+    fn grew(&self) -> bool {
+        match self {
+            Source::Mem(m) => m.grew(),
+            Source::Table(t) => t.cur.grew | t.it.grew(),
+            Source::Level(l) => l.grew | l.cur.grew | l.it.as_ref().is_some_and(TableIt::grew),
+            Source::V1(_) => false,
+        }
+    }
+
+    /// Clears [`Source::grew`].
+    fn clear_grew(&mut self) {
+        match self {
+            Source::Mem(m) => m.clear_grew(),
+            Source::Table(t) => {
+                t.cur.grew = false;
+                t.it.clear_grew();
+            }
+            Source::Level(l) => {
+                l.grew = false;
+                l.cur.grew = false;
+                if let Some(it) = l.it.as_mut() {
+                    it.clear_grew();
+                }
+            }
+            Source::V1(_) => {}
+        }
+    }
+
     /// Bytes of buffers the source holds (slice 048a, P3): its read-ahead
     /// and entry buffers, or its memtable cursor's.
     fn held_bytes(&self) -> usize {
@@ -237,6 +269,8 @@ struct Current {
     seq: Seq,
     kind: Kind,
     value: Vec<u8>,
+    /// Slice 048a (review R2): `value` grew since the flag was cleared.
+    grew: bool,
 }
 
 impl Current {
@@ -250,6 +284,7 @@ impl Current {
             seq: 0,
             kind: Kind::Value,
             value: Vec::new(),
+            grew: false,
         }
     }
 
@@ -264,6 +299,9 @@ impl Current {
         self.key.extend_from_slice(e.key);
         self.seq = e.seq;
         self.kind = kind_of(e.kind);
+        // The key buffer never grows (see `new`); the value buffer grows
+        // exactly when the value is longer than its capacity.
+        self.grew |= e.value.len() > self.value.capacity();
         self.value.clear();
         self.value.extend_from_slice(e.value);
     }
@@ -347,6 +385,22 @@ impl<'a> TableIt<'a> {
         match self {
             TableIt::Cached(i) => i.buffer_bytes(),
             TableIt::Direct(i) => i.buffer_bytes(),
+        }
+    }
+
+    /// Whether a buffer grew (slice 048a, review R2).
+    #[inline]
+    fn grew(&self) -> bool {
+        match self {
+            TableIt::Cached(i) => i.grew(),
+            TableIt::Direct(i) => i.grew(),
+        }
+    }
+
+    fn clear_grew(&mut self) {
+        match self {
+            TableIt::Cached(i) => i.clear_grew(),
+            TableIt::Direct(i) => i.clear_grew(),
         }
     }
 
@@ -449,6 +503,9 @@ pub(crate) struct LevelIter<'a> {
     cur: Current,
     /// Whether `it` is positioned in table `next - 1` and may have more.
     live: bool,
+    /// Slice 048a (review R2): a table was opened (its iterator's buffers
+    /// replace the last one's) since the flag was cleared.
+    grew: bool,
 }
 
 impl<'a> LevelIter<'a> {
@@ -472,6 +529,7 @@ impl<'a> LevelIter<'a> {
         self.it = Some(TableIt::new(h.table()?, self.pages, self.reads, ra));
         self.next = i + 1;
         self.live = true;
+        self.grew = true;
         Ok(true)
     }
 
@@ -652,6 +710,7 @@ impl<'a> ReadSet<'a> {
                 it: None,
                 cur: Current::new(),
                 live: false,
+                grew: false,
             }));
         }
         out
@@ -708,6 +767,12 @@ pub(crate) struct MergingIter<'a> {
     tree: Vec<usize>,
     /// The source holding the least head, if any is live.
     winner: Option<usize>,
+    /// Slice 048a (review R2): note the stepped sources' buffer growth in
+    /// `grew` (a long-lived iterator's merge only; one predictable branch
+    /// per step otherwise).
+    watch: bool,
+    /// A stepped source's buffer grew since [`MergingIter::take_grew`].
+    grew: bool,
 }
 
 impl fmt::Debug for MergingIter<'_> {
@@ -761,6 +826,8 @@ impl<'a> MergingIter<'a> {
             use_tree: tree,
             tree: if tree { vec![0; 3 * k] } else { Vec::new() },
             winner: None,
+            watch: false,
+            grew: false,
         };
         it.rebuild();
         Ok(it)
@@ -782,6 +849,38 @@ impl<'a> MergingIter<'a> {
         }
         self.rebuild();
         Ok(())
+    }
+
+    /// Makes the merge note its sources' buffer growth (slice 048a, review
+    /// R2): see [`MergingIter::grew`].
+    pub(crate) fn watch_growth(&mut self) {
+        self.watch = true;
+    }
+
+    /// Whether a source's buffer grew in a step since
+    /// [`MergingIter::take_grew`] (only if [`MergingIter::watch_growth`]).
+    #[inline]
+    pub(crate) fn grew(&self) -> bool {
+        self.grew
+    }
+
+    /// Clears [`MergingIter::grew`] and every source's flags; returns what
+    /// it was. Walks every source: for a recharge, not per step.
+    pub(crate) fn take_grew(&mut self) -> bool {
+        let g = self.grew;
+        self.grew = false;
+        for s in &mut self.sources {
+            s.clear_grew();
+        }
+        g
+    }
+
+    /// Notes source `i`'s growth after a step (see `watch`).
+    #[inline]
+    fn note(&mut self, i: usize) {
+        if self.watch && self.sources[i].grew() {
+            self.grew = true;
+        }
     }
 
     /// Bytes the merge holds (slice 048a, P3): its sources' buffers, and
@@ -926,6 +1025,7 @@ impl<'a> MergingIter<'a> {
             return Ok(());
         };
         let live = self.sources[w].advance()?;
+        self.note(w);
         self.heads[w] = Head::of(&self.sources[w], live);
         self.replay(w);
         Ok(())
@@ -945,11 +1045,13 @@ impl<'a> MergingIter<'a> {
         for j in 0..self.sources.len() {
             if j != w && self.same_user_key(j, w) {
                 let live = self.sources[j].skip_user_key()?;
+                self.note(j);
                 self.heads[j] = Head::of(&self.sources[j], live);
                 others = true;
             }
         }
         let live = self.sources[w].skip_user_key()?;
+        self.note(w);
         self.heads[w] = Head::of(&self.sources[w], live);
         if others {
             // A loser tree replays only the winner's path.

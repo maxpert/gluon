@@ -24,11 +24,14 @@
 //!   buffers of its sources and the merge's own state, a metadata charge
 //!   whose growth makes room in the table cache (`MetaCharge`; ruling 2).
 //!   The charge is recomputed
-//!   after every positioning call, after a `next` that lends a value
-//!   longer than any lent before, and every [`CHECK_EVERY`] `next` calls
-//!   (decision: a source's buffers grow only while it steps, and walking
-//!   every source on every `next` would cost a scan's speed); the ledger
-//!   is touched only when the bytes changed. Released on drop.
+//!   after every positioning call, after any `next` in which a source's
+//!   buffer grew, after a `next` that leaves the iterator invalid, and
+//!   every [`CHECK_EVERY`] `next` calls, which catches shrinking (review
+//!   R2). Growth is flagged where a buffer grows (a refill, a read into
+//!   the read-ahead, a longer value copied, a table opened) and the merge
+//!   notes it per step, so a `next` reads one flag rather than walking the
+//!   sources; the ledger is touched only when the bytes changed. Released
+//!   on drop.
 //! - **Its drop** ([`LongPin`], the last field, so it runs after the pin
 //!   and the sources are gone) releases the charge and ends the
 //!   long-lived pin, with no I/O. It holds the store's core by `Arc`: a
@@ -114,8 +117,6 @@ struct State<'db> {
     valid: bool,
     /// `next` calls left until the next charge check.
     check_in: u32,
-    /// The longest value lent since the last charge check.
-    longest: usize,
 }
 
 impl fmt::Debug for DbIter<'_> {
@@ -175,7 +176,6 @@ impl<'db> DbIter<'db> {
                 merge: None,
                 valid: false,
                 check_in: CHECK_EVERY,
-                longest: 0,
             },
             pin,
             _not_sync: PhantomData,
@@ -215,7 +215,7 @@ impl<'db> DbIter<'db> {
             st.valid = false;
         }
         st.check_in -= 1;
-        if st.check_in == 0 || st.value().is_some_and(|v| v.len() > st.longest) {
+        if st.check_in == 0 || !st.valid || st.merge.as_ref().is_some_and(|m| m.grew()) {
             self.update_charge();
         }
         r
@@ -254,7 +254,9 @@ impl<'db> DbIter<'db> {
     fn update_charge(&mut self) {
         let st = &mut self.state;
         st.check_in = CHECK_EVERY;
-        st.longest = st.value().map_or(0, <[u8]>::len).max(st.longest);
+        if let Some(m) = st.merge.as_mut() {
+            m.take_grew();
+        }
         let bytes = st.merge.as_ref().map_or(0, |m| {
             size_of::<MergingIter<'_>>().saturating_add(m.held_bytes())
         }) as u64;
@@ -281,7 +283,11 @@ impl<'db> State<'db> {
         }
         match self.merge.as_mut() {
             Some(m) => m.seek(target)?,
-            None => self.merge = Some(Box::new(build(core, &self.sv, target)?)),
+            None => {
+                let mut m = build(core, &self.sv, target)?;
+                m.watch_growth();
+                self.merge = Some(Box::new(m));
+            }
         }
         self.resolve()
     }

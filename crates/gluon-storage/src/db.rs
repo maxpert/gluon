@@ -5249,11 +5249,17 @@ impl Core {
             if self.is_poisoned() {
                 return Err(Error::Poisoned);
             }
-            if self.long_pins_live() {
-                self.deferred.push(gone, inputs);
-                return self.purge(false);
+            // Shutting down: the inputs stay on disk, and the next open
+            // deletes them (rule (a)).
+            if self.stopping.load(Ordering::Acquire) {
+                return Ok(());
             }
-            return Ok(());
+            // Deferred whether or not a pin is still live (review R1): the
+            // pin that stopped the wait may already be gone, and deferring
+            // is always safe; the purge deletes them once no handle lives,
+            // here at once if none does.
+            self.deferred.push(gone, inputs);
+            return self.purge(false);
         }
         // Slice 043: the inputs' cached pages go with them, their charges
         // released. The synced edit dropped the inputs and no reader holds
