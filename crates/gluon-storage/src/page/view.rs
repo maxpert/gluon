@@ -79,6 +79,96 @@ fn cmp_bytes(k: &Kernels, a: &[u8], b: &[u8]) -> Ordering {
     }
 }
 
+/// Slice 050 (fix round, R1): a user key where a key or index page holds
+/// it, in its three parts (the page prefix, the head's valid bytes, the
+/// suffix), or a key's bytes whole. A shell's walk compares the separators
+/// of two pages through these, with no copy of either key.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeyRef<'a> {
+    prefix: &'a [u8],
+    head: [u8; 4],
+    /// The head's valid bytes, `0..=4`.
+    valid: u8,
+    suffix: &'a [u8],
+}
+
+impl<'a> KeyRef<'a> {
+    /// The key `key`, whole.
+    #[inline]
+    pub(crate) fn whole(key: &'a [u8]) -> KeyRef<'a> {
+        KeyRef {
+            prefix: key,
+            head: [0; 4],
+            valid: 0,
+            suffix: &[],
+        }
+    }
+
+    /// The key's three parts, in order.
+    #[inline]
+    fn parts(&self) -> [&[u8]; 3] {
+        [
+            self.prefix,
+            self.head.get(..usize::from(self.valid)).unwrap_or(&[]),
+            self.suffix,
+        ]
+    }
+
+    /// The key's length in bytes.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.prefix.len() + usize::from(self.valid) + self.suffix.len()
+    }
+
+    /// Order of this key against `other`, bytewise (as the keys' bytes
+    /// whole would compare), in place.
+    #[inline]
+    pub(crate) fn cmp_with(&self, other: &KeyRef<'_>, k: &Kernels) -> Ordering {
+        cmp_parts(k, self.parts(), other.parts())
+    }
+
+    /// Whether this key equals `other`.
+    #[inline]
+    pub(crate) fn eq_with(&self, other: &KeyRef<'_>, k: &Kernels) -> bool {
+        self.len() == other.len() && self.cmp_with(other, k) == Ordering::Equal
+    }
+}
+
+/// Order of the concatenation of `a`'s parts against `b`'s, bytewise: the
+/// overlap of the current parts at a time, by `mismatch` when it is 16
+/// bytes or more, else byte by byte.
+fn cmp_parts(k: &Kernels, a: [&[u8]; 3], b: [&[u8]; 3]) -> Ordering {
+    let (mut ai, mut bi) = (0usize, 0usize);
+    let (mut x, mut y): (&[u8], &[u8]) = (a[0], b[0]);
+    loop {
+        while x.is_empty() && ai + 1 < a.len() {
+            ai += 1;
+            x = a[ai];
+        }
+        while y.is_empty() && bi + 1 < b.len() {
+            bi += 1;
+            y = b[bi];
+        }
+        if x.is_empty() || y.is_empty() {
+            // A key that ended first is a prefix of the other.
+            return (!x.is_empty()).cmp(&!y.is_empty());
+        }
+        let n = x.len().min(y.len());
+        let (xs, xr) = x.split_at(n);
+        let (ys, yr) = y.split_at(n);
+        let m = if n >= 16 {
+            k.mismatch(xs, ys)
+        } else {
+            xs.iter().zip(ys).take_while(|(p, q)| p == q).count()
+        };
+        if let (Some(p), Some(q)) = (xs.get(m), ys.get(m)) {
+            return p.cmp(q);
+        }
+        x = xr;
+        y = yr;
+    }
+}
+
 /// Bits `lo..hi` set, for `lo <= hi <= 16`.
 #[inline]
 fn lane_mask(lo: usize, hi: usize) -> u32 {
@@ -1096,14 +1186,31 @@ impl<'a> KeyPageView<'a> {
         self.seq(i) == seq && self.cmp_key(i, key) == Ordering::Equal
     }
 
+    /// Slice 050 (R1): entry `i`'s user key in place, in its parts.
+    /// `i < len()`.
+    #[inline]
+    pub(crate) fn key_ref(&self, i: usize) -> KeyRef<'a> {
+        let valid = self.valid(i);
+        KeyRef {
+            prefix: self.prefix(),
+            head: head_key_bytes(self.stored_head(i)),
+            // At most 4.
+            valid: valid as u8,
+            suffix: self.suffix(i),
+        }
+    }
+
     /// **K2 in internal order**: the index of the first entry whose `(user
     /// key, seq)` is at or after `(key, snapshot)` (key ascending, seq
     /// descending), or `len()`. Index separators are searched this way.
+    /// The needle is split once, for the seek and the tie walk.
     pub(crate) fn seek_internal(&self, key: &[u8], snapshot: Seq) -> usize {
-        let mut i = self.seek(key);
-        let Ok(nd) = self.needle(key) else {
-            return i;
+        let nd = match self.needle(key) {
+            Ok(nd) => nd,
+            Err(Ordering::Less) => return 0,
+            Err(_) => return self.l.n,
         };
+        let mut i = self.seek_needle(&nd);
         while i < self.l.n && self.seq(i) > snapshot && self.key_equals(i, &nd) {
             i += 1;
         }
@@ -1396,18 +1503,23 @@ impl<'a> KeyPageView<'a> {
     /// group, then a binary search by full key (`mismatch`) inside the head
     /// tie run.
     pub fn seek(&self, key: &[u8]) -> usize {
-        let nd = match self.needle(key) {
-            Ok(nd) => nd,
-            Err(Ordering::Less) => return 0,
-            Err(_) => return self.l.n,
-        };
+        match self.needle(key) {
+            Ok(nd) => self.seek_needle(&nd),
+            Err(Ordering::Less) => 0,
+            Err(_) => self.l.n,
+        }
+    }
+
+    /// [`KeyPageView::seek`] of a split needle.
+    #[inline]
+    fn seek_needle(&self, nd: &Needle<'_>) -> usize {
         let (mut lo, mut hi) = self.tie_run(nd.head);
         if planted(Canary::K2NoTieSearch) {
             return lo;
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.cmp_tied(mid, &nd) == Ordering::Less {
+            if self.cmp_tied(mid, nd) == Ordering::Less {
                 lo = mid + 1;
             } else {
                 hi = mid;

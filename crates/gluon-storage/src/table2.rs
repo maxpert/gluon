@@ -136,7 +136,7 @@ use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 use crate::page::index::IndexContext;
 use crate::page::{
-    Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView,
+    Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView, KeyRef,
     LARGE_VALUE_MAX, MAX_ENTRIES, MAX_RUN_PAGES, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta,
     count_check, planted, read_large,
 };
@@ -1907,10 +1907,12 @@ pub(crate) struct MetaPageStats {
 
 /// A key page's level 0 entry as a shell's walk holds it (slice 050, B3
 /// rule 4): its separator, and whether the key page is the table's first
-/// (`CONT_PREV` must be clear) or last (`CONT_NEXT` must be clear).
+/// (`CONT_PREV` must be clear) or last (`CONT_NEXT` must be clear). The
+/// fix round's R1: the separator's key is read in place, in the level 0
+/// page the walk holds (or from the scan's copy), never stitched.
 #[derive(Debug, Clone, Copy)]
 struct Sep<'a> {
-    key: &'a [u8],
+    key: KeyRef<'a>,
     seq: Seq,
     first: bool,
     last: bool,
@@ -2349,19 +2351,23 @@ impl Table2 {
                 g.front
             )));
         }
-        // Slice 050: a shell's walk gives the entry it holds (B3 rule 4);
-        // a Full table's is its resident level 0's.
-        let entry = match sep {
-            Some(s) => Some((s.key, s.seq, s.first, s.last)),
-            None => self.group_last(g.ordinal).map(|(key, seq)| {
-                let last = g.ordinal + 1 == self.footer.key_pages;
-                (key, seq, g.ordinal == 0, last)
-            }),
-        };
-        let (first, last_page) = entry.map_or((false, false), |e| (e.2, e.3));
-        let ok = match (entry, v.len().checked_sub(1)) {
-            (Some((key, seq, _, _)), Some(last)) => v.entry_is(last, key, seq),
-            _ => false,
+        // Slice 050: a shell's walk gives the entry it holds (B3 rule 4),
+        // compared in place; a Full table's is its resident level 0's.
+        let (ok, first, last_page) = match sep {
+            Some(s) => {
+                let ok = v.len().checked_sub(1).is_some_and(|last| {
+                    v.seq_at(last) == s.seq && v.key_ref(last).eq_with(&s.key, self.kernels)
+                });
+                (ok, s.first, s.last)
+            }
+            None => match (self.group_last(g.ordinal), v.len().checked_sub(1)) {
+                (Some((key, seq)), Some(last)) => (
+                    v.entry_is(last, key, seq),
+                    g.ordinal == 0,
+                    g.ordinal + 1 == self.footer.key_pages,
+                ),
+                _ => (false, false, false),
+            },
         };
         if !ok {
             return Err(corrupt(format!(
@@ -3274,37 +3280,6 @@ impl Table2Cache for NoCache {
     fn insert(&mut self, _: u64, _: u32, _: PageClass, _: Arc<CachedPage>) {}
 }
 
-/// The two key buffers a shell's walk compares across pages with (B3,
-/// B4): the separator it follows and the bound before it, each with room
-/// for the longest key. Taken from the thread when a walk starts and handed
-/// back after, so a warm get allocates nothing for them (slice 050,
-/// acceptance 7); a nested walk (none today) finds none and makes its own.
-struct WalkKeys {
-    sep: PageEntry,
-    bound: PageEntry,
-}
-
-thread_local! {
-    static WALK_KEYS: std::cell::Cell<Option<WalkKeys>> = const { std::cell::Cell::new(None) };
-}
-
-impl WalkKeys {
-    fn take() -> WalkKeys {
-        WALK_KEYS
-            .try_with(std::cell::Cell::take)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| WalkKeys {
-                sep: scratch_entry(),
-                bound: scratch_entry(),
-            })
-    }
-
-    fn give_back(self) {
-        let _ = WALK_KEYS.try_with(|c| c.set(Some(self)));
-    }
-}
-
 /// An entry buffer with room for the longest key.
 fn scratch_entry() -> PageEntry {
     PageEntry {
@@ -3316,13 +3291,97 @@ fn scratch_entry() -> PageEntry {
     }
 }
 
+/// An index page a shell's walk holds (fix round, R1): the shell's root,
+/// borrowed (no count of the shared root's `Arc` moves per get), or a page
+/// from the cache or the file.
+enum Held<'s> {
+    Root(&'s Arc<CachedPage>),
+    Page(Arc<CachedPage>),
+}
+
+impl Held<'_> {
+    /// The page.
+    #[inline]
+    fn page(&self) -> &CachedPage {
+        match self {
+            Held::Root(r) => r,
+            Held::Page(p) => p,
+        }
+    }
+
+    /// The page as a handle of its own.
+    fn into_arc(self) -> Arc<CachedPage> {
+        match self {
+            Held::Root(r) => Arc::clone(r),
+            Held::Page(p) => p,
+        }
+    }
+
+    /// Lets the page go: a page of its own becomes a spare frame when no
+    /// one else holds it; the root stays the shell's.
+    #[inline]
+    fn release(self) {
+        if let Held::Page(p) = self {
+            recycle(p);
+        }
+    }
+}
+
+/// The lower bound a shell's descent checks a child page's first entry
+/// against (B3 rule 2), in place: none (the leftmost path), entry `b` of
+/// the parent page, or entry `b` of a page further up.
+enum Bound<'s> {
+    None,
+    InParent(usize),
+    Above(Held<'s>, usize),
+}
+
+impl Bound<'_> {
+    fn release(self) {
+        if let Bound::Above(h, _) = self {
+            h.release();
+        }
+    }
+}
+
 /// Where a shell's walk is on index level 0 (B, D): a level 0 page (with
 /// its layout), its entry `i`, and the logical page of entry `i`'s key
 /// page.
-struct L0At {
-    page: Arc<CachedPage>,
+struct L0At<'s> {
+    page: Held<'s>,
     i: usize,
     at: u32,
+}
+
+/// Entries `[0, i)` of a level 0 page's value heap `vh` (`[run, front]`
+/// each): `Σ run`. Eight bytes at a time, the four `run` bytes of each
+/// word summed in 16-bit lanes (at most 64 words a round, so no lane
+/// carries), then the tail. Equal to the bytewise sum
+/// (`sum_runs_scalar`, the oracle).
+#[inline]
+fn sum_runs(vh: &[u8], i: usize) -> u64 {
+    const RUN_BYTES: u64 = 0x00FF_00FF_00FF_00FF;
+    let bytes = vh.get(..2 * i).unwrap_or(vh);
+    let (words, tail) = bytes.as_chunks::<8>();
+    let mut total = 0u64;
+    for round in words.chunks(64) {
+        let mut acc = 0u64;
+        for w in round {
+            acc += u64::from_le_bytes(*w) & RUN_BYTES;
+        }
+        total += (acc & 0xFFFF) + ((acc >> 16) & 0xFFFF) + ((acc >> 32) & 0xFFFF) + (acc >> 48);
+    }
+    total + tail.iter().step_by(2).map(|&r| u64::from(r)).sum::<u64>()
+}
+
+/// The bytewise oracle of [`sum_runs`].
+#[cfg(test)]
+fn sum_runs_scalar(vh: &[u8], i: usize) -> u64 {
+    vh.iter()
+        .step_by(2)
+        .take(i)
+        .map(|&r| u64::from(r))
+        .sum::<u64>()
 }
 
 /// The most index pages one walk holds back from the cache ([`Fresh`]).
@@ -3717,7 +3776,6 @@ impl Table2 {
         if !self.shell_may_contain(sh, h, cache, &mut sc)? {
             return Ok(None);
         }
-        let mut keys = WalkKeys::take();
         let mut fresh = Fresh::new();
         let r = self.shell_walk(
             sh,
@@ -3728,14 +3786,12 @@ impl Table2 {
             gap,
             tag(h),
             &mut sc,
-            &mut keys,
             &mut fresh,
         );
         match r {
             Ok(_) => fresh.admit(cache, self.footer.object_id),
             Err(_) => fresh.discard(),
         }
-        keys.give_back();
         r
     }
 
@@ -3751,65 +3807,92 @@ impl Table2 {
         gap: Option<u8>,
         t: u8,
         sc: &mut ReadScratch,
-        keys: &mut WalkKeys,
         fresh: &mut Fresh,
     ) -> Result<Option<Found>> {
-        let Some(mut cur) = self.shell_descend(sh, key, Some(snapshot), cache, sc, keys, fresh)?
-        else {
+        let Some(mut cur) = self.shell_descend(sh, key, Some(snapshot), cache, sc, fresh)? else {
             return Ok(None);
         };
         let mut expect: Option<u64> = None;
         let r = loop {
-            let g = match self.shell_loc(&cur) {
-                Ok(g) => g,
-                Err(e) => break Err(e),
+            let step = {
+                // The level 0 entry, read in place: its key page and its
+                // separator (R1: no copy).
+                let v = match cur.page.page().view(self.kernels) {
+                    Some(v) => v,
+                    None => break Err(corrupt("an index page with no layout")),
+                };
+                let g = match self.shell_loc(&v, &cur) {
+                    Ok(g) => g,
+                    Err(e) => break Err(e),
+                };
+                if expect.is_some_and(|e| e != u64::from(g.page)) {
+                    break Err(corrupt(format!(
+                        "key page at {}: not at p + 1 + run_pages of the page before",
+                        g.page
+                    )));
+                }
+                let sep = self.sep_at(&v, cur.i, &g);
+                self.visit(&g, cache, out.as_deref_mut(), gap, sc, Some(&sep), |kv| {
+                    Ok(self.step_for(kv, &g, key, Some(t), snapshot))
+                })
             };
-            if expect.is_some_and(|e| e != u64::from(g.page)) {
-                break Err(corrupt(format!(
-                    "key page at {}: not at p + 1 + run_pages of the page before",
-                    g.page
-                )));
-            }
-            let sep = self.sep_of(&keys.sep, &g);
-            let step = self.visit(&g, cache, out.as_deref_mut(), gap, sc, Some(&sep), |v| {
-                Ok(self.step_for(v, &g, key, Some(t), snapshot))
-            });
             match step {
                 Ok(Step::Found(f)) => break Ok(Some(f)),
                 Ok(Step::Absent) => break Ok(None),
                 Ok(Step::Next(p)) => expect = Some(p),
                 Err(e) => break Err(e),
             }
-            match self.shell_advance(sh, &mut cur, cache, sc, &mut keys.sep, fresh) {
+            match self.shell_advance(sh, &mut cur, cache, sc, fresh) {
                 Ok(true) => {}
                 Ok(false) => break Ok(None),
                 Err(e) => break Err(e),
             }
         };
-        recycle(cur.page);
+        cur.page.release();
         r
     }
 
-    /// The level 0 entry `sep` (a key page's separator, held by a walk) of
-    /// key page `g`, with its place: the first key page starts the group
-    /// region, the last ends it.
+    /// The place of key page `g` in the group region: the first key page
+    /// starts it, the last ends it.
+    #[inline]
+    fn sep_place(&self, g: &GroupLoc) -> (bool, bool) {
+        (
+            g.page == 0,
+            u64::from(g.page) + 1 + u64::from(g.run) == u64::from(self.footer.group_pages),
+        )
+    }
+
+    /// The level 0 entry `sep` (a key page's separator, copied by a scan)
+    /// of key page `g`, with its place.
     #[inline]
     fn sep_of<'e>(&self, sep: &'e PageEntry, g: &GroupLoc) -> Sep<'e> {
+        let (first, last) = self.sep_place(g);
         Sep {
-            key: &sep.key,
+            key: KeyRef::whole(&sep.key),
             seq: sep.seq,
-            first: g.page == 0,
-            last: u64::from(g.page) + 1 + u64::from(g.run) == u64::from(self.footer.group_pages),
+            first,
+            last,
         }
     }
 
-    /// The key page `cur` names, from its level 0 entry: page, `run` and
-    /// `front` (no ordinal: [`SHELL_ORDINAL`]).
-    fn shell_loc(&self, cur: &L0At) -> Result<GroupLoc> {
-        let v = cur
-            .page
-            .view(self.kernels)
-            .ok_or_else(|| corrupt("an index page with no layout"))?;
+    /// Entry `i` of level 0 page `v` as key page `g`'s separator, in place,
+    /// with its place.
+    #[inline]
+    fn sep_at<'e>(&self, v: &KeyPageView<'e>, i: usize, g: &GroupLoc) -> Sep<'e> {
+        let (first, last) = self.sep_place(g);
+        Sep {
+            key: v.key_ref(i),
+            seq: v.seq_at(i),
+            first,
+            last,
+        }
+    }
+
+    /// The key page `cur` names, from its level 0 entry (`v`, the view of
+    /// `cur`'s page): page, `run` and `front` (no ordinal:
+    /// [`SHELL_ORDINAL`]).
+    #[inline]
+    fn shell_loc(&self, v: &KeyPageView<'_>, cur: &L0At<'_>) -> Result<GroupLoc> {
         let vh = v.vheap();
         match (vh.get(2 * cur.i), vh.get(2 * cur.i + 1)) {
             (Some(&run), Some(&front)) => Ok(GroupLoc {
@@ -3833,123 +3916,207 @@ impl Table2 {
     /// parent's entry `i − 1`, or the bound carried down) by `order_across`,
     /// with `CONT_PREV` clear when there is none (rule 2). At level 0 the
     /// key page is at `aux + i + Σ run[t < i]` (rule 3; `check_children`
-    /// bounded it inside `group_pages`). `keys.sep` ends holding the level 0
-    /// separator. `None` when the target is past the root's last entry.
-    /// At most `index_levels − 1` page fetches; never a loop.
-    #[allow(clippy::too_many_arguments)]
-    fn shell_descend<C: Table2Cache + ?Sized>(
+    /// bounded it inside `group_pages`). `None` when the target is past the
+    /// root's last entry. At most `index_levels − 1` page fetches; never a
+    /// loop.
+    ///
+    /// Fix round (R1): the separators are compared in place. The walk
+    /// holds the parent page (and the page of the bound, when it is
+    /// further up) instead of copying their entries, and borrows the root.
+    fn shell_descend<'s, C: Table2Cache + ?Sized>(
         &self,
-        sh: &Shell,
+        sh: &'s Shell,
         key: &[u8],
         snapshot: Option<Seq>,
         cache: &mut C,
         sc: &mut ReadScratch,
-        keys: &mut WalkKeys,
         fresh: &mut Fresh,
-    ) -> Result<Option<L0At>> {
+    ) -> Result<Option<L0At<'s>>> {
         let k = self.kernels;
         let mut level = self
             .footer
             .index_levels
             .checked_sub(1)
             .ok_or_else(|| corrupt("footer: no index levels"))?;
-        let mut page = Arc::clone(&sh.root);
-        let mut below_root = false;
-        let mut bound = false;
-        loop {
-            let (i, child) = {
-                let v = page
-                    .view(k)
-                    .ok_or_else(|| corrupt("an index page with no layout"))?;
-                let n = v.len();
-                if n == 0 {
-                    return Err(corrupt(format!("index page {}: no entries", v.page_no())));
-                }
-                if below_root {
-                    if !planted(Canary::DescentSkipsSeparator)
-                        && !v.entry_is(n - 1, &keys.sep.key, keys.sep.seq)
-                    {
-                        return Err(corrupt(format!(
-                            "index page {}: its last entry is not its parent's separator",
-                            v.page_no()
-                        )));
-                    }
-                    if !planted(Canary::DescentSkipsLowerBound) {
-                        let ok = if bound {
-                            order_across(
-                                v.cmp_key(0, &keys.bound.key),
-                                keys.bound.seq,
-                                v.seq_at(0),
-                                v.cont_prev(),
-                            )
-                        } else {
-                            !v.cont_prev()
-                        };
-                        if !ok {
-                            return Err(corrupt(format!(
-                                "index page {}: its first entry does not follow the separator \
-                                 before its parent's",
-                                v.page_no()
-                            )));
-                        }
-                    }
-                }
-                let i = match snapshot {
-                    Some(s) => v.seek_internal(key, s),
-                    None => v.seek(key),
-                };
-                if i >= n {
-                    return Ok(None);
-                }
-                if i > 0 {
-                    v.entry_into(i - 1, &mut keys.bound);
-                    bound = true;
-                }
-                v.entry_into(i, &mut keys.sep);
-                let mut child = u64::from(v.aux()) + i as u64;
-                if level == 0 {
-                    child += v
-                        .vheap()
-                        .iter()
-                        .step_by(2)
-                        .take(i)
-                        .map(|&r| u64::from(r))
-                        .sum::<u64>();
-                }
-                (i, child)
+        let mut page = Held::Root(&sh.root);
+        // The parent page and its chosen entry: the separator of `page`.
+        let mut parent: Option<(Held<'s>, usize)> = None;
+        let mut bound = Bound::None;
+        let r = loop {
+            let picked = self.descend_step(&page, parent.as_ref(), &bound, key, snapshot, level);
+            let (i, child) = match picked {
+                Ok(Some(ic)) => ic,
+                Ok(None) => break Ok(None),
+                Err(e) => break Err(e),
             };
-            let child = u32::try_from(child).map_err(|_| corrupt("a child past 2^32 pages"))?;
             if level == 0 {
-                return Ok(Some(L0At { page, i, at: child }));
+                break Ok(Some(i));
             }
+            let child = match u32::try_from(child) {
+                Ok(c) => c,
+                Err(_) => break Err(corrupt("a child past 2^32 pages")),
+            };
             level -= 1;
-            let next = self.index_page(sh, child, level, cache, sc, fresh)?;
-            recycle(std::mem::replace(&mut page, next));
-            below_root = true;
+            let next = match self.index_page(sh, child, level, cache, sc, fresh) {
+                Ok(n) => n,
+                Err(e) => break Err(e),
+            };
+            // `page` becomes the parent; the bound moves down: entry
+            // `i − 1` of the new parent, or the one carried (which leaves
+            // the old parent with it when it was there).
+            let old = parent.replace((std::mem::replace(&mut page, Held::Page(next)), i));
+            let carried = std::mem::replace(&mut bound, Bound::None);
+            bound = if i > 0 {
+                carried.release();
+                if let Some((o, _)) = old {
+                    o.release();
+                }
+                Bound::InParent(i - 1)
+            } else {
+                match (carried, old) {
+                    (Bound::InParent(b), Some((o, _))) => Bound::Above(o, b),
+                    (c, o) => {
+                        if let Some((o, _)) = o {
+                            o.release();
+                        }
+                        c
+                    }
+                }
+            };
+        };
+        if let Some((p, _)) = parent {
+            p.release();
+        }
+        bound.release();
+        match r {
+            Ok(Some(i)) => {
+                // Level 0: the child is the key page of entry `i`.
+                let at = {
+                    let v = page
+                        .page()
+                        .view(k)
+                        .ok_or_else(|| corrupt("an index page with no layout"));
+                    v.and_then(|v| {
+                        let c = u64::from(v.aux()) + i as u64 + sum_runs(v.vheap(), i);
+                        u32::try_from(c).map_err(|_| corrupt("a child past 2^32 pages"))
+                    })
+                };
+                match at {
+                    Ok(at) => Ok(Some(L0At { page, i, at })),
+                    Err(e) => {
+                        page.release();
+                        Err(e)
+                    }
+                }
+            }
+            Ok(None) => {
+                page.release();
+                Ok(None)
+            }
+            Err(e) => {
+                page.release();
+                Err(e)
+            }
         }
     }
 
-    /// **B4: the next key page** after `cur`'s, whose separator `sep`
-    /// holds: entry `i + 1` of the same level 0 page, or else entry 0 of
-    /// the next level 0 page (logical page + 1), read through `cache` and
-    /// verified at level 0, whose first entry must follow `sep` by
+    /// One level of [`Table2::shell_descend`]: index page `page` (at
+    /// `level`) checked against its path (B3 rules 1 and 2, when it has a
+    /// parent), and the entry its search picks with the child's logical
+    /// page (`aux + i`, below level 0; at level 0 the caller adds the runs).
+    /// `None` past the page's last entry.
+    #[inline]
+    fn descend_step(
+        &self,
+        page: &Held<'_>,
+        parent: Option<&(Held<'_>, usize)>,
+        bound: &Bound<'_>,
+        key: &[u8],
+        snapshot: Option<Seq>,
+        level: u8,
+    ) -> Result<Option<(usize, u64)>> {
+        let k = self.kernels;
+        let no_layout = || corrupt("an index page with no layout");
+        let v = page.page().view(k).ok_or_else(no_layout)?;
+        let n = v.len();
+        let Some(last) = n.checked_sub(1) else {
+            return Err(corrupt(format!("index page {}: no entries", v.page_no())));
+        };
+        if let Some((pp, pi)) = parent {
+            let pv = pp.page().view(k).ok_or_else(no_layout)?;
+            let pi = *pi;
+            if pi >= pv.len() {
+                return Err(corrupt("a separator past its index page"));
+            }
+            if !planted(Canary::DescentSkipsSeparator)
+                && !(v.seq_at(last) == pv.seq_at(pi) && v.key_ref(last).eq_with(&pv.key_ref(pi), k))
+            {
+                return Err(corrupt(format!(
+                    "index page {}: its last entry is not its parent's separator",
+                    v.page_no()
+                )));
+            }
+            if !planted(Canary::DescentSkipsLowerBound) {
+                let follows = |bv: &KeyPageView<'_>, b: usize| {
+                    b < bv.len()
+                        && order_across(
+                            v.key_ref(0).cmp_with(&bv.key_ref(b), k),
+                            bv.seq_at(b),
+                            v.seq_at(0),
+                            v.cont_prev(),
+                        )
+                };
+                let ok = match bound {
+                    Bound::None => !v.cont_prev(),
+                    Bound::InParent(b) => follows(&pv, *b),
+                    Bound::Above(h, b) => follows(&h.page().view(k).ok_or_else(no_layout)?, *b),
+                };
+                if !ok {
+                    return Err(corrupt(format!(
+                        "index page {}: its first entry does not follow the separator \
+                         before its parent's",
+                        v.page_no()
+                    )));
+                }
+            }
+        }
+        let i = match snapshot {
+            Some(s) => v.seek_internal(key, s),
+            None => v.seek(key),
+        };
+        if i >= n {
+            return Ok(None);
+        }
+        let child = if level == 0 {
+            0
+        } else {
+            u64::from(v.aux()) + i as u64
+        };
+        Ok(Some((i, child)))
+    }
+
+    /// **B4: the next key page** after `cur`'s: entry `i + 1` of the same
+    /// level 0 page, or else entry 0 of the next level 0 page (the logical
+    /// page after it), read through `cache` and verified at level 0, whose
+    /// first entry must follow `cur`'s entry (its separator, compared in
+    /// place) by
     /// `order_across` (with `CONT_PREV` equal to the page before's
     /// `CONT_NEXT`), and whose `aux` must be where the page before ended.
-    /// `sep` then holds the new entry's separator. `false` at the table's
-    /// last key page (level 0 ends at `group_pages`).
-    fn shell_advance<C: Table2Cache + ?Sized>(
+    /// `false` at the table's last key page (level 0 ends at
+    /// `group_pages`).
+    fn shell_advance<'s, C: Table2Cache + ?Sized>(
         &self,
-        sh: &Shell,
-        cur: &mut L0At,
+        sh: &'s Shell,
+        cur: &mut L0At<'s>,
         cache: &mut C,
         sc: &mut ReadScratch,
-        sep: &mut PageEntry,
         fresh: &mut Fresh,
     ) -> Result<bool> {
         let k = self.kernels;
         let (end, cont_next, no) = {
             let v = cur
                 .page
+                .page()
                 .view(k)
                 .ok_or_else(|| corrupt("an index page with no layout"))?;
             let run = *v
@@ -3960,7 +4127,6 @@ impl Table2 {
             if cur.i + 1 < v.len() {
                 cur.i += 1;
                 cur.at = u32::try_from(end).map_err(|_| corrupt("a key page past 2^32"))?;
-                v.entry_into(cur.i, sep);
                 return Ok(true);
             }
             (end, v.cont_next(), v.page_no())
@@ -3973,14 +4139,19 @@ impl Table2 {
             .ok_or_else(|| corrupt("an index page at 2^32"))?;
         let next = self.index_page(sh, no, 0, cache, sc, fresh)?;
         {
+            let v = cur
+                .page
+                .page()
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
             let nv = next
                 .view(k)
                 .ok_or_else(|| corrupt("an index page with no layout"))?;
             if !planted(Canary::SuccessorSkipsOrder)
                 && (cont_next != nv.cont_prev()
                     || !order_across(
-                        nv.cmp_key(0, &sep.key),
-                        sep.seq,
+                        nv.key_ref(0).cmp_with(&v.key_ref(cur.i), k),
+                        v.seq_at(cur.i),
                         nv.seq_at(0),
                         nv.cont_prev(),
                     ))
@@ -3994,11 +4165,10 @@ impl Table2 {
                     "index level 0 page {no}: aux is not where the page before ended"
                 )));
             }
-            nv.entry_into(0, sep);
         }
-        recycle(std::mem::replace(&mut cur.page, next));
+        std::mem::replace(&mut cur.page, Held::Page(next)).release();
         cur.i = 0;
-        cur.at = end as u32;
+        cur.at = u32::try_from(end).map_err(|_| corrupt("a key page past 2^32"))?;
         Ok(true)
     }
 
@@ -4506,8 +4676,6 @@ struct ShellCursor {
     /// The separator of the group loaded before, when the scan loads in
     /// sequence: the bound its successor's first entry follows.
     prev: PageEntry,
-    /// The walk's key buffers (seek, crossing).
-    keys: WalkKeys,
 }
 
 impl ShellCursor {
@@ -4518,10 +4686,6 @@ impl ShellCursor {
             starts: Vec::new(),
             sep: scratch_entry(),
             prev: scratch_entry(),
-            keys: WalkKeys {
-                sep: scratch_entry(),
-                bound: scratch_entry(),
-            },
         }
     }
 
@@ -4749,38 +4913,29 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             c.finish();
             return Err(corrupt("an index page with no entries"));
         };
-        {
-            let v = page
-                .view(t.kernels)
-                .ok_or_else(|| corrupt("an index page with no layout"))?;
-            v.entry_into(last, &mut c.keys.sep);
-        }
-        let mut cur = L0At { page, i: last, at };
+        let mut cur = L0At {
+            page: Held::Page(page),
+            i: last,
+            at,
+        };
         let mut sc = ReadScratch::new();
         let mut fresh = Fresh::new();
         let id = t.footer.object_id;
         let r = match lent_cache(&mut self.cache) {
             Some(cache) => {
-                let r = t.shell_advance(sh, &mut cur, cache, &mut sc, &mut c.keys.sep, &mut fresh);
+                let r = t.shell_advance(sh, &mut cur, cache, &mut sc, &mut fresh);
                 if r.is_ok() {
                     fresh.admit(cache, id);
                 }
                 r
             }
-            None => t.shell_advance(
-                sh,
-                &mut cur,
-                &mut NoCache,
-                &mut sc,
-                &mut c.keys.sep,
-                &mut fresh,
-            ),
+            None => t.shell_advance(sh, &mut cur, &mut NoCache, &mut sc, &mut fresh),
         };
         fresh.discard();
         match r {
             Ok(true) => {
                 let base = c.base + n as u32;
-                if let Err(e) = c.hold(cur.page, base, t.kernels) {
+                if let Err(e) = c.hold(cur.page.into_arc(), base, t.kernels) {
                     c.finish();
                     return Err(e);
                 }
@@ -4788,13 +4943,13 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 Ok(true)
             }
             Ok(false) => {
-                recycle(cur.page);
+                cur.page.release();
                 c.finish();
                 self.next_ord = 0;
                 Ok(false)
             }
             Err(e) => {
-                recycle(cur.page);
+                cur.page.release();
                 c.finish();
                 self.next_ord = 0;
                 Err(e)
@@ -4823,21 +4978,13 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let id = t.footer.object_id;
         let r = match lent_cache(&mut self.cache) {
             Some(cache) => {
-                let r = t.shell_descend(sh, key, None, cache, &mut sc, &mut c.keys, &mut fresh);
+                let r = t.shell_descend(sh, key, None, cache, &mut sc, &mut fresh);
                 if r.is_ok() {
                     fresh.admit(cache, id);
                 }
                 r
             }
-            None => t.shell_descend(
-                sh,
-                key,
-                None,
-                &mut NoCache,
-                &mut sc,
-                &mut c.keys,
-                &mut fresh,
-            ),
+            None => t.shell_descend(sh, key, None, &mut NoCache, &mut sc, &mut fresh),
         };
         fresh.discard();
         let at = match r {
@@ -4853,13 +5000,13 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 return Err(e);
             }
         };
-        if let Err(e) = c.hold(at.page, 0, t.kernels) {
+        let ord = at.i as u32;
+        if let Err(e) = c.hold(at.page.into_arc(), 0, t.kernels) {
             c.finish();
             self.next_ord = 0;
             return Err(e);
         }
         self.ra_groups = self.initial_groups();
-        let ord = at.i as u32;
         let k = t.kernels;
         self.load(ord)?;
         if let Some(meta) = self.meta {
@@ -5431,6 +5578,97 @@ mod tests {
         // levels and the footer: a handful of calls.
         let calls_n = calls.runs.len();
         assert!(calls_n <= group_pages / DRAIN_PAGES + 8, "{calls_n} calls");
+    }
+
+    /// Slice 050 fix round (R1): the run sum of a shell's descent equals
+    /// the bytewise sum, for every prefix of value heaps of 0..=600 bytes
+    /// (level 0 pages hold at most 256 entries, 512 bytes) of random runs,
+    /// all-255 runs included.
+    #[test]
+    fn sum_runs_equals_the_bytewise_sum() {
+        let mut rng = crate::fs::SimRng::new(50);
+        for len in 0..=600usize {
+            let vh: Vec<u8> = (0..len)
+                .map(|j| {
+                    if len % 7 == 0 {
+                        0xFF
+                    } else {
+                        (rng.next_u64() >> (8 * (j % 8))) as u8
+                    }
+                })
+                .collect();
+            for i in 0..=len / 2 + 2 {
+                assert_eq!(
+                    sum_runs(&vh, i),
+                    sum_runs_scalar(&vh, i),
+                    "len {len}, i {i}"
+                );
+            }
+        }
+    }
+
+    /// Slice 050 fix round (R1): a key read in place ([`KeyRef`]) orders
+    /// against another page's, and against whole bytes, exactly as the
+    /// keys' bytes do: keys of 0..=40 bytes under shared and differing
+    /// prefixes, on pages of different prefix lengths, every pair.
+    #[test]
+    fn key_refs_order_as_the_keys_bytes_do() {
+        let id = ObjectIdentity {
+            store_uuid: [7; 16],
+            origin_shard: 0,
+            object_id: 11,
+            nonce: 5,
+        };
+        let mut rng = crate::fs::SimRng::new(7);
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for g in 0..6u8 {
+            // Each group shares a prefix of g × 3 bytes: pages of
+            // different `cp`.
+            let prefix: Vec<u8> = (0..3 * g).map(|j| b'a' + (j % 3)).collect();
+            for _ in 0..120 {
+                let len = rng.below(41) as usize;
+                let mut k = prefix.clone();
+                k.extend((0..len).map(|_| b"abc\x00\xff"[rng.below(5) as usize]));
+                keys.push(k);
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        let c = BuilderConfig::default();
+        let mut b = GroupBuilder::new(c, id).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            b.add(k, 1 + i as u64, Kind::Value, b"v").unwrap();
+        }
+        let r = b.finish().unwrap();
+        let ctx = TableContext {
+            object_id: id.object_id,
+            seed: id.seed(),
+            cutoffs: c.cutoffs().unwrap(),
+            group_pages: r.group_pages,
+            large_pages: r.large_pages,
+        };
+        let views: Vec<KeyPageView<'_>> = r
+            .refs
+            .iter()
+            .map(|g| KeyPageView::parse(&r.pages[g.page as usize], g.page, &ctx).unwrap())
+            .collect();
+        assert!(views.len() >= 3, "{} key pages", views.len());
+        let k = views[0].kernels();
+        let entries: Vec<(KeyRef<'_>, Vec<u8>)> = views
+            .iter()
+            .flat_map(|v| (0..v.len()).map(move |i| (v.key_ref(i), v.entry(i).key)))
+            .collect();
+        assert_eq!(entries.len(), keys.len());
+        for (a, ab) in &entries {
+            assert_eq!(a.len(), ab.len());
+            for (b, bb) in entries.iter().step_by(3) {
+                let want = ab.cmp(bb);
+                assert_eq!(a.cmp_with(b, k), want, "{ab:?} against {bb:?}");
+                assert_eq!(a.cmp_with(&KeyRef::whole(bb), k), want);
+                assert_eq!(KeyRef::whole(ab).cmp_with(b, k), want);
+                assert_eq!(a.eq_with(b, k), want == Ordering::Equal);
+            }
+        }
     }
 
     /// Ruling R1's hint: exact, saturating, and no estimate for a footer
