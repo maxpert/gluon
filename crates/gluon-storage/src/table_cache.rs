@@ -1059,6 +1059,56 @@ impl TableCache {
         true
     }
 
+    /// Slice 049d, M-B ruling (c): grows `charge`, a metadata [`Charge`]
+    /// that holds `held` bytes (a compaction's range tombstone carry, its
+    /// borrow), by up to `want` bytes within `limit` (the share's limit,
+    /// less what the memtables borrowed from it). Room is made the way any
+    /// metadata growth makes it ([`TableCache::make_room`]'s steps: demote
+    /// the least recently used Full table to a shell, then evict a shell),
+    /// with two differences: only tables nobody holds are touched (never a
+    /// pinned table, never one a read or compaction holds), and no pending
+    /// bytes count as freed, so the share's live bytes stay within `limit`
+    /// at every moment, the evicted tables' bytes released before the
+    /// borrow is charged. Returns the bytes added: `want` if they fit, or
+    /// fit once room was made; else as many as fit once nothing idle is
+    /// left to evict (0 included).
+    ///
+    /// Lock order: the cache lock alone, a leaf (see "Locks" in the module
+    /// docs); under it only the ledger's atomic counters and the drops of
+    /// evicted tables, which never take it again.
+    pub(crate) fn borrow_evicting(
+        self: &Arc<Self>,
+        charge: &mut Charge,
+        held: u64,
+        want: u64,
+        limit: u64,
+    ) -> u64 {
+        let none = AtomicU64::new(0);
+        if want == 0 || charge.try_grow(held.saturating_add(want), limit, &none) {
+            return want;
+        }
+        let mut guard = self.lock();
+        // A lock-free growth elsewhere may take the room between the fit
+        // and the charge: then room is made again, a bounded number of
+        // times (each round evicts or finds nothing left to evict).
+        for _ in 0..64 {
+            while self.ledger.live().2.saturating_add(want) > limit {
+                if !self.demote_one(&mut guard, false) && !self.evict_shell(&mut guard, false) {
+                    break;
+                }
+            }
+            budget::seam();
+            let take = limit.saturating_sub(self.ledger.live().2).min(want);
+            if take == 0 {
+                return 0;
+            }
+            if charge.try_grow(held.saturating_add(take), limit, &none) {
+                return take;
+            }
+        }
+        0
+    }
+
     /// Whether `extra` more bytes would pass the share, pending bytes
     /// counted as freed.
     fn over_by(&self, extra: u64) -> bool {
@@ -2670,5 +2720,81 @@ mod tests {
         assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
         assert_eq!(ledger.live().2, 2 * shell, "the shell and the growth");
         drop(grow);
+    }
+    /// Slice 049d, M-B conflict ruling (c) (added by the implementer): a
+    /// carry's borrow makes room by demoting an idle unpinned table, the
+    /// share never over its limit at any addition; a table a reader holds
+    /// and a pinned (L0) table are left alone, and the borrow then takes
+    /// only what fits, counting nothing pending as freed.
+    #[test]
+    fn carry_borrow_evicts_only_idle_unpinned_tables() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, pages, _) = write_table(&fs, 15, 5_000);
+        let (est, exact, shell) = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            (
+                full_estimate(t.table.footer(), pages),
+                t.charged(),
+                metadata_bytes_of(&s),
+            )
+        };
+        let limit = est + shell / 2;
+        assert!(exact <= limit, "fixture: Full fits ({exact} of {limit})");
+        assert!(exact + shell > limit, "fixture: the borrow needs room");
+        assert!(2 * shell <= limit, "fixture: a demotion makes the room");
+
+        // Idle and unpinned: demoted, the whole borrow charged.
+        let (ledger, cache) = cache_on(Arc::clone(&fs), limit);
+        let h = cache.handle(meta.clone(), false);
+        let t = h.table().unwrap();
+        assert!(!t.table.is_shell(), "fixture: loaded Full");
+        assert!(h.pin.get().is_none(), "fixture: not pinned");
+        drop(t);
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        budget::take_metadata_peak();
+        let got = cache.borrow_evicting(&mut c, 0, shell, limit);
+        let peak = budget::take_metadata_peak();
+        assert_eq!(got, shell, "the borrow fits once the table is demoted");
+        assert_eq!(cache.forms.demotions.load(Ordering::Relaxed), 1);
+        assert!(h.table().unwrap().table.is_shell(), "demoted to a shell");
+        assert!(peak <= limit, "the share reached {peak} B of {limit} B");
+        assert_eq!(ledger.live().2, 2 * shell, "the shell and the borrow");
+        drop(c);
+        drop(h);
+
+        // Held by a reader: left alone; the borrow takes what fits.
+        let (ledger, cache) = cache_on(Arc::clone(&fs), limit);
+        let h = cache.handle(meta.clone(), false);
+        let held = h.table().unwrap();
+        assert!(!held.table.is_shell() && h.pin.get().is_none(), "fixture");
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        let got = cache.borrow_evicting(&mut c, 0, shell, limit);
+        assert_eq!(got, limit - exact, "only the unused bytes");
+        assert_eq!(cache.forms.demotions.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
+        assert!(ledger.live().2 <= limit);
+        drop(c);
+        drop(held);
+        drop(h);
+
+        // Pinned (an L0 table): left alone.
+        let (ledger, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, true);
+        let t = h.table().unwrap();
+        assert!(h.pin.get().is_some(), "fixture: pinned");
+        drop(t);
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        let got = cache.borrow_evicting(&mut c, 0, shell, limit);
+        assert_eq!(got, limit - exact, "only the unused bytes");
+        assert_eq!(cache.forms.demotions.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.forms.shell_evictions.load(Ordering::Relaxed), 0);
+        assert!(ledger.live().2 <= limit);
     }
 }

@@ -5761,7 +5761,11 @@ impl Core {
             read_pages: u64::from(self.gate.compaction_read_pages()),
             table_range_del_bytes: self.opts.table_range_del_bytes,
             builder_reserve: budget::reserve_terms(&self.opts).1,
-            flush_reserve: budget::reserve_terms(&self.opts).0,
+            // M-B conflict ruling (d): the flush term's range tombstone part.
+            flush_rd_part: compaction::flush_rd_part(
+                self.opts.memtable_range_del_cap(),
+                DERIVED_RANGE_DEL_MAX,
+            ),
         };
 
         // Outputs synced, then their directory entries.

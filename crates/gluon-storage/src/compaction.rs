@@ -427,13 +427,13 @@ pub(crate) struct Job<'a> {
     /// `Options::table_range_del_bytes`, in stream bytes.
     pub table_range_del_bytes: u64,
     /// Review 1, L2: the output builder's reserve, one compaction's term of
-    /// the background reserve (`budget::reserve_terms`): the carry is
-    /// admitted only if the share also has this much free for the builder.
+    /// the background reserve (`budget::reserve_terms`): a carry that falls
+    /// back on the background share leaves this much free for the builder.
     pub builder_reserve: u64,
-    /// Re-review, M-B: one flush's term of the background reserve
-    /// (`budget::reserve_terms`): the carry's background part leaves it
-    /// free too, for a flush that runs beside the compaction.
-    pub flush_reserve: u64,
+    /// The M-B conflict ruling, (d): the flush term's range tombstone part
+    /// ([`flush_rd_part`]): the carry borrows at most one background share
+    /// less it, and its fallback leaves it free.
+    pub flush_rd_part: u64,
 }
 
 /// What [`run`] did (slice 049d, decision 3).
@@ -704,48 +704,89 @@ struct Carry {
 }
 
 /// The carry's charge (ruling on review 1's fix round, decision 1; fix 4;
-/// re-review, M-B): the background share first, up to its limit less one
-/// flush's term and one compaction's term (`budget::reserve_terms`), so
-/// that a flush beside the compaction and the compaction's own output
-/// builder both have their terms free (with the reserve formula of today
-/// that leaves nothing: the share is exactly the two terms); the rest
-/// borrowed from the metadata share's unused bytes, as
-/// `Ledger::memtables_headroom` lets the memtables borrow them. The borrow
-/// is a metadata charge, so the table cache (which keeps the share within
-/// its limit) and `memtables_headroom` both see it, and it is admitted
-/// only within what the memtables have not borrowed already: no byte is
-/// lent twice, no share passes its limit, and the live bytes stay within
-/// the budget. Fix 4 ruling: the borrow is at most one background share
-/// ([`CarryCharge::borrow_cap`]). Both parts are [`Charge`]s, so the whole
+/// re-review, M-B; the M-B conflict ruling, (b) + (c) + (d)):
+///
+/// - **(b) Borrow first.** Each growth is borrowed from the metadata
+///   share as far as it can be, as `Ledger::memtables_headroom` lets the
+///   memtables borrow its unused bytes; what the borrow cannot cover falls
+///   back to the background share, up to its limit less the output
+///   builder's reserve (one compaction's term, `budget::reserve_terms`)
+///   and less the flush term's range tombstone part, checked: the rule
+///   before M-B (`3d69e48`), in bytes, since that commit added the range
+///   tombstone part to the flush term (0 at every derived list cap, so
+///   the fallback is exactly the share less the compaction term there).
+///   When the borrow covers everything, the carry takes nothing from the
+///   background share, so a flush beside the compaction and the
+///   compaction's own builder both have their terms free (M-B). Only a
+///   store whose metadata share cannot lend (held or pinned tables fill
+///   it) falls back.
+/// - **(c) The borrow evicts.** With a table cache, the borrow makes room
+///   by demoting and evicting unpinned table-cache residents that nobody
+///   holds ([`TableCache::borrow_evicting`]), the steps any metadata
+///   growth takes, and never counts pending bytes as freed: the metadata
+///   share stays within its limit throughout.
+/// - **(d) The borrow cap** is one background share less the flush term's
+///   range tombstone part ([`flush_rd_part`]).
+///
+/// The borrow is a metadata charge, so the table cache (which keeps the
+/// share within its limit) and `memtables_headroom` both see it, and it
+/// is admitted only within what the memtables have not borrowed already:
+/// no byte is lent twice, no share passes its limit, and the live bytes
+/// stay within the budget. Both parts are [`Charge`]s, so the whole
 /// charge is released when the job ends, whether it wrote its outputs,
 /// was refused or failed.
 ///
 /// Re-review, L-D: the charge only grows through
-/// [`CarryCharge::try_grow`] (checked; a refusal changes nothing);
+/// [`CarryCharge::try_grow`] (checked; a refusal changes nothing, though
+/// residents it evicted stay evicted);
 /// [`CarryCharge::shrink_to`] only shrinks it.
 #[derive(Debug)]
 struct CarryCharge {
     ledger: Arc<Ledger>,
+    /// The store's table cache, whose idle residents the borrow may evict
+    /// (`None` in unit tests: no eviction).
+    room: Option<Arc<TableCache>>,
     bg: Charge,
     bg_bytes: u64,
     meta: Charge,
     meta_bytes: u64,
     /// The most the background share may hold with the carry's part in
-    /// it: its limit less the terms kept free.
+    /// it: its limit less the builder's reserve and the flush term's range
+    /// tombstone part (the fallback).
     bg_limit: u64,
+    /// (d): the most the carry borrows.
+    borrow_cap: u64,
+}
+
+/// The M-B conflict ruling, (d): the flush term's range tombstone part,
+/// `range_del_flush_bytes(rd_cap) − range_del_flush_bytes(derived_max)`
+/// for the configured list cap `rd_cap` and the largest derived one
+/// (256 KiB): 0 for every derived cap. The carry borrows at most one
+/// background share less it, and its fallback leaves it free.
+pub(crate) fn flush_rd_part(rd_cap: u64, derived_max: u64) -> u64 {
+    budget::range_del_flush_bytes(rd_cap).saturating_sub(budget::range_del_flush_bytes(derived_max))
 }
 
 impl CarryCharge {
-    /// `keep`: the background bytes the carry leaves free, one flush's
-    /// term plus one compaction's (M-B).
-    fn new(ledger: &Arc<Ledger>, keep: u64) -> CarryCharge {
+    /// `keep`: the background bytes the fallback leaves free (one
+    /// compaction's term and the flush term's range tombstone part);
+    /// `borrow_cap`: (d). `room`: the table cache the borrow may evict
+    /// from (c).
+    fn new(
+        ledger: &Arc<Ledger>,
+        room: Option<&Arc<TableCache>>,
+        keep: u64,
+        borrow_cap: u64,
+    ) -> CarryCharge {
         CarryCharge {
             ledger: Arc::clone(ledger),
+            room: room.cloned(),
             bg: Charge::new(ledger, budget::Kind::Background, 0),
             bg_bytes: 0,
             meta: Charge::new(ledger, budget::Kind::Metadata, 0),
             meta_bytes: 0,
             bg_limit: ledger.limits.background.saturating_sub(keep),
+            borrow_cap,
         }
     }
 
@@ -753,13 +794,11 @@ impl CarryCharge {
         self.bg_bytes.saturating_add(self.meta_bytes)
     }
 
-    /// Fix 4 ruling: the most the carry borrows from the metadata share,
-    /// one background share. Per carry, which is the whole borrow: one
-    /// compaction runs at a time (`Core`'s `compacting`). With it a default store carries about
-    /// 2 × 14 MiB of fragments, and decision 3's refusal fixtures
-    /// (`rdel_e2e_carry`'s, about 36 MB merged) are still refused.
+    /// (d): the most the carry borrows from the metadata share. Per carry,
+    /// which is the whole borrow: one compaction runs at a time (`Core`'s
+    /// `compacting`).
     fn borrow_cap(&self) -> u64 {
-        self.ledger.limits.background
+        self.borrow_cap
     }
 
     /// The most the metadata share's counter may hold with the borrow in
@@ -771,60 +810,78 @@ impl CarryCharge {
         self.ledger.limits.metadata.saturating_sub(lent)
     }
 
-    /// Grows the charge to `total` only if it fits: what the background
-    /// share has free (beside the terms kept free), then what the
-    /// metadata share has unused, within [`CarryCharge::borrow_cap`]. If
-    /// not, nothing changed. A charge at or above `total` is shrunk to it.
+    /// Borrows up to `want` more bytes (c): with a table cache, evicting
+    /// its idle unpinned residents as needed; without, only what the share
+    /// has unused. Returns the bytes added to `meta` (not yet to
+    /// `meta_bytes`).
+    fn borrow(&mut self, want: u64) -> u64 {
+        if want == 0 {
+            return 0;
+        }
+        let limit = self.meta_limit();
+        if let Some(cache) = &self.room {
+            return cache.borrow_evicting(&mut self.meta, self.meta_bytes, want, limit);
+        }
+        let none = AtomicU64::new(0);
+        loop {
+            let (_, _, live) = self.ledger.live();
+            let take = limit.saturating_sub(live).min(want);
+            if take == 0 {
+                return 0;
+            }
+            if self.meta.try_grow(self.meta_bytes + take, limit, &none) {
+                return take;
+            }
+        }
+    }
+
+    /// Grows the charge to `total` only if it fits (b): borrowed first, up
+    /// to [`CarryCharge::borrow_cap`] (c: evicting idle residents), the
+    /// rest from the background share within its limit less the builder's
+    /// reserve and the flush term's range tombstone part. If not, nothing
+    /// is charged. A charge at or above `total` is
+    /// shrunk to it.
     fn try_grow(&mut self, total: u64) -> bool {
         let cur = self.bytes();
         if total <= cur {
             self.shrink_to(total);
             return true;
         }
-        let nothing_pending = AtomicU64::new(0);
         let extra = total - cur;
-        let (_, bg_live, _) = self.ledger.live();
-        let mut to_bg = extra.min(self.bg_limit.saturating_sub(bg_live));
-        if to_bg > 0
+        let want = extra.min(self.borrow_cap.saturating_sub(self.meta_bytes));
+        let lent = self.borrow(want);
+        let rest = extra - lent;
+        let nothing_pending = AtomicU64::new(0);
+        if rest > 0
             && !self
                 .bg
-                .try_grow(self.bg_bytes + to_bg, self.bg_limit, &nothing_pending)
+                .try_grow(self.bg_bytes + rest, self.bg_limit, &nothing_pending)
         {
-            // Lost a race for the room: borrow it all.
-            to_bg = 0;
-        }
-        let to_meta = extra - to_bg;
-        if to_meta > 0
-            && (self.meta_bytes.saturating_add(to_meta) > self.borrow_cap()
-                || !self.meta.try_grow(
-                    self.meta_bytes + to_meta,
-                    self.meta_limit(),
-                    &nothing_pending,
-                ))
-        {
-            // Nothing changed: the background part goes back.
-            self.bg.set(self.bg_bytes);
+            // Nothing charged: the borrow goes back.
+            self.meta.set(self.meta_bytes);
             return false;
         }
-        self.bg_bytes += to_bg;
-        self.meta_bytes += to_meta;
+        self.meta_bytes += lent;
+        self.bg_bytes += rest;
         true
     }
 
-    /// Shrinks the charge to `total` (the borrow is returned first); a
-    /// `total` above the charge changes nothing (re-review, L-D: growth
-    /// goes through [`CarryCharge::try_grow`] only).
+    /// Shrinks the charge to `total`; a `total` above the charge changes
+    /// nothing (re-review, L-D: growth goes through
+    /// [`CarryCharge::try_grow`] only). The background part, the fallback,
+    /// is returned first (M-B conflict ruling: the carry holds the
+    /// background share only for what it could not borrow).
     fn shrink_to(&mut self, total: u64) {
         let cur = self.bytes();
         if total >= cur {
             return;
         }
         let less = cur - total;
-        let from_meta = less.min(self.meta_bytes);
-        self.meta_bytes -= from_meta;
-        self.bg_bytes -= less - from_meta;
-        self.meta.set(self.meta_bytes);
+        let from_bg = less.min(self.bg_bytes);
+        self.bg_bytes -= from_bg;
+        self.meta_bytes -= less - from_bg;
         self.bg.set(self.bg_bytes);
+        self.meta.set(self.meta_bytes);
     }
 
     /// Makes the charge exactly `total`: a shrink, or a checked growth
@@ -1049,17 +1106,24 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     let ledger = job.tables.ledger();
     let limit = ledger.limits.background;
     let meta_limit = ledger.limits.metadata;
-    let (flush, builder) = (job.flush_reserve, job.builder_reserve);
-    let mut charge = CarryCharge::new(ledger, flush.saturating_add(builder));
+    let builder = job.builder_reserve;
+    let rd = job.flush_rd_part;
+    let mut charge = CarryCharge::new(
+        ledger,
+        Some(job.tables),
+        builder.saturating_add(rd),
+        limit.saturating_sub(rd),
+    );
     let borrow = charge.borrow_cap();
     let mut held = 0u64;
     let refuse = |what: &str, bytes: u64| -> String {
         format!(
             "the compaction's range tombstone carry needs {bytes} B for {what}, more than the \
-             background share ({limit} B, less one flush's term of {flush} B and the output \
-             builder's reserve of {builder} B) has free with the metadata share's unused bytes \
-             ({meta_limit} B share; at most {borrow} B borrowed); the job ends before any output \
-             (049e replaces this refusal)"
+             metadata share can lend ({meta_limit} B share, idle table-cache residents \
+             evicted; at most {borrow} B borrowed) with what the background share ({limit} B, \
+             less the output builder's reserve of {builder} B and the flush term's range \
+             tombstone part of {rd} B) has free; the job ends before any output (049e replaces \
+             this refusal)"
         )
     };
     // Re-review, L-D: settles the charge at a list's exact bytes once it
@@ -1157,12 +1221,13 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     // 4. Review 1, L2: admitted up front, before any output exists: the
     //    list held and room for its largest clip piece (re-review M-A:
     //    [`piece_bound`], one section's worth plus one fragment), beside
-    //    the terms `CarryCharge` keeps free in the background share (M-B:
-    //    a flush's, and the output builder's, `Output::create`'s charge).
-    //    The list and the piece room stay charged until the job ends; the
-    //    builder charges its own buffers as it writes, within the room
-    //    kept free. Ruling on review 1's fix round: what the background
-    //    share lacks is borrowed from the metadata share's unused bytes.
+    //    the output builder's reserve (`Output::create`'s charge). The
+    //    list and the piece room stay charged until the job ends; the
+    //    builder charges its own buffers as it writes. M-B conflict
+    //    ruling: borrowed from the metadata share first (evicting idle
+    //    table-cache residents), the rest from the background share less
+    //    the builder's reserve and the flush term's range tombstone part
+    //    ([`CarryCharge`]).
     let piece = piece_bound(&fin, job.table_range_del_bytes);
     let need = held.saturating_add(piece);
     if !charge.try_grow(need) {
@@ -1503,38 +1568,51 @@ mod carry_charge_tests {
         (bg, meta)
     }
 
+    /// The M-B conflict ruling's charge with no table cache: a 2 MiB
+    /// builder reserve, a 10 MiB borrow cap.
+    fn charge(l: &Arc<Ledger>) -> CarryCharge {
+        CarryCharge::new(l, None, 2 * MB, 10 * MB)
+    }
+
     #[test]
-    fn background_first_then_borrow_keeps_builder_reserve_free() {
+    fn borrow_first_then_fall_back_keeps_builder_reserve_free() {
         let l = ledger();
-        let mut c = CarryCharge::new(&l, 2 * MB);
+        let mut c = charge(&l);
+        // (b): borrowed first, nothing from the background share.
         assert!(c.try_grow(5 * MB));
-        assert_eq!(live(&l), (5 * MB, 0));
-        // 8 MiB of background (10 less the 2 MiB reserve), 4 borrowed.
+        assert_eq!(live(&l), (0, 5 * MB));
+        // The 10 MiB cap (d), then the fallback.
         assert!(c.try_grow(12 * MB));
-        assert_eq!(live(&l), (8 * MB, 4 * MB));
-        // A shrink returns the borrow first.
+        assert_eq!(live(&l), (2 * MB, 10 * MB));
+        // 8 MiB of background (10 less the 2 MiB reserve) at most.
+        assert!(c.try_grow(18 * MB));
+        assert_eq!(live(&l), (8 * MB, 10 * MB));
+        assert!(!c.try_grow(18 * MB + 1));
+        assert_eq!(live(&l), (8 * MB, 10 * MB), "a refusal changes nothing");
+        // A shrink returns the fallback first.
         c.try_grow(9 * MB);
-        assert_eq!(live(&l), (8 * MB, MB));
+        assert_eq!(live(&l), (0, 9 * MB));
         c.try_grow(3 * MB);
-        assert_eq!(live(&l), (3 * MB, 0));
+        assert_eq!(live(&l), (0, 3 * MB));
         drop(c);
         assert_eq!(live(&l), (0, 0));
     }
 
     #[test]
-    fn borrow_capped_at_one_background_share_refusal_changes_nothing() {
+    fn refusal_gives_the_borrow_back() {
         let l = ledger();
-        let mut c = CarryCharge::new(&l, 2 * MB);
-        // 8 MiB of background + the 10 MiB cap.
-        assert!(c.try_grow(18 * MB));
-        assert_eq!(live(&l), (8 * MB, 10 * MB));
-        assert!(!c.try_grow(18 * MB + 1));
-        assert_eq!(live(&l), (8 * MB, 10 * MB));
-        drop(c);
-        assert_eq!(live(&l), (0, 0));
-        // From empty: the background part goes back on a refusal.
-        let mut d = CarryCharge::new(&l, 2 * MB);
+        let mut d = charge(&l);
         assert!(!d.try_grow(18 * MB + 1));
+        assert_eq!(live(&l), (0, 0));
+        // A background share another job holds: the fallback is checked
+        // against the share's live bytes.
+        let other = Charge::new(&l, budget::Kind::Background, 7 * MB);
+        assert!(!d.try_grow(11 * MB + 1));
+        assert_eq!(live(&l), (7 * MB, 0));
+        assert!(d.try_grow(11 * MB));
+        assert_eq!(live(&l), (8 * MB, 10 * MB));
+        drop(d);
+        drop(other);
         assert_eq!(live(&l), (0, 0));
     }
 
@@ -1543,7 +1621,7 @@ mod carry_charge_tests {
         let l = ledger();
         // The table cache holds 25 MiB: 5 unused.
         let tc = Charge::new(&l, budget::Kind::Metadata, 25 * MB);
-        let mut c = CarryCharge::new(&l, 2 * MB);
+        let mut c = charge(&l);
         assert!(!c.try_grow(8 * MB + 5 * MB + 1));
         assert_eq!(live(&l), (0, 25 * MB));
         assert!(c.try_grow(8 * MB + 5 * MB));
@@ -1564,6 +1642,18 @@ mod carry_charge_tests {
         l.release_memtable(23 * MB);
         drop(c);
         assert_eq!(live(&l), (0, 0));
+    }
+
+    /// (d): the flush term's range tombstone part, 0 at every derived
+    /// cap.
+    #[test]
+    fn flush_rd_part_is_zero_at_derived_caps() {
+        let k = 256 << 10;
+        assert_eq!(flush_rd_part(k, k), 0);
+        assert_eq!(flush_rd_part(64 << 10, k), 0);
+        let part = budget::range_del_flush_bytes(MB) - budget::range_del_flush_bytes(k);
+        assert!(part > 0);
+        assert_eq!(flush_rd_part(MB, k), part);
     }
 }
 
@@ -1744,7 +1834,7 @@ mod bound_tests {
             background: 10 * MB,
             metadata: 30 * MB,
         }));
-        let mut c = CarryCharge::new(&l, 10 * MB);
+        let mut c = CarryCharge::new(&l, None, 10 * MB, 10 * MB);
         assert!(c.try_grow(4 * MB));
         assert_eq!(
             l.live(),
@@ -1837,7 +1927,7 @@ mod bound_tests {
             let room = piece_bound(&list, cap);
             let carry = Carry {
                 list: Arc::clone(&list),
-                charge: CarryCharge::new(&ledger, 0),
+                charge: CarryCharge::new(&ledger, None, 0, u64::MAX),
                 piece_room: room,
             };
             let mut sec = Sections::new(carry, cap);
