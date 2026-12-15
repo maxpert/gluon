@@ -39,6 +39,17 @@
 //! - `prefix_divergence` (`rdel_util::named`, also the canaries'
 //!   `PrefixShortKey` and `PrefixAboveAsBelow`): the fixed case.
 //!
+//! - **Reach:** each seed asserts its probes reached every case of the
+//!   skip, and one non-empty prefix length per seed (rotating with the
+//!   seed) reaches all of them by construction, asserted on its own: it
+//!   takes the bench-shape prefix (keys exist below and above it), its
+//!   first start is the prefix itself (so keys shorter than `cp` meet a
+//!   first start equal to the prefix), and keys above the prefix are
+//!   covered. The insert test makes its wide range unbounded and adds
+//!   single-key ranges at the prefix and at the family's largest key; the
+//!   `MemFrags` test makes the family's first key the prefix (its
+//!   unbounded tail covers the keys above).
+//!
 //! Seeds: `GLUON_RDEL_SEEDS` (default 16), `GLUON_RDEL_SEED=n` replays one.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_frag_prefix`.
@@ -170,6 +181,29 @@ fn family(rng: &mut SimRng, prefix: &[u8], n: usize) -> Vec<Vec<u8>> {
     }
     v.sort();
     v
+}
+
+/// The index in [`PREFIX_LENS`] (never the empty prefix) at which a seed
+/// forces the first start to be the prefix itself, so that every seed
+/// reaches `Reach::short_on_first` by construction; it rotates over the
+/// non-empty lengths with the seed.
+fn forced_pi(seed: u64) -> usize {
+    1 + (seed % (PREFIX_LENS.len() as u64 - 1)) as usize
+}
+
+/// The prefix mode at the forced length: the bench shape (`k0…0`), which
+/// has keys both below and above it (all `FF` has none above, all `00`
+/// none below, random edge bytes may be either); `drawn` elsewhere.
+fn forced_mode(forced: bool, drawn: u64) -> u64 {
+    if forced { 3 } else { drawn }
+}
+
+/// Makes the family's smallest key the prefix itself (it is the prefix or
+/// `prefix ‖ 00`; the prefix is below every other key, so `keys` stays
+/// sorted and distinct). Draws nothing from the generator.
+fn first_is_prefix(keys: &mut [Vec<u8>], prefix: &[u8]) {
+    debug_assert!(keys[0] == prefix || keys[0] == tight(prefix));
+    keys[0] = prefix.to_vec();
 }
 
 /// A descending list of 1 to 8 distinct sequences from `1..=60`.
@@ -493,12 +527,40 @@ fn insert_lists_with_shared_prefixes() {
             let mut reach = Reach::default();
             for (pi, &p) in PREFIX_LENS.iter().enumerate() {
                 let mut rng = SimRng::new(seed << 16 ^ (pi as u64) << 8 ^ 0x1B5E);
-                let mode = rng.below(4);
+                let forced = pi == forced_pi(seed);
+                let mode = forced_mode(forced, rng.below(4));
                 let prefix = prefix_of(&mut rng, p, mode);
                 let count = 2 + rng.below(80) as usize;
-                let keys = family(&mut rng, &prefix, count);
+                let mut keys = family(&mut rng, &prefix, count);
+                if forced {
+                    first_is_prefix(&mut keys, &prefix);
+                }
                 let n = 1 + rng.below(120) as usize;
-                let tombs = prefix_tombs(&mut rng, &prefix, &keys, n, seed + pi as u64);
+                let mut tombs = prefix_tombs(&mut rng, &prefix, &keys, n, seed + pi as u64);
+                if forced {
+                    // The wide range (the one tombstone whose end does not
+                    // share the prefix) becomes unbounded: no start leaves
+                    // the prefix, and every key above it is covered. Then
+                    // the prefix and the family's largest key as single-key
+                    // ranges: the first fragment starts at the prefix (no
+                    // start is below it) and another at the largest key, so
+                    // the list's `cp` is the prefix and its first start
+                    // equals it.
+                    for t in &mut tombs {
+                        if !matches!(&t.end, Some(e) if e.starts_with(&prefix)) {
+                            t.end = None;
+                        }
+                    }
+                    let hi = keys[keys.len() - 1].clone();
+                    for s in [prefix.clone(), hi] {
+                        tombs.push(Tomb {
+                            end: Some(tight(&s)),
+                            start: s,
+                            seq: tombs.len() as Seq + 1,
+                        });
+                    }
+                }
+                let n = tombs.len();
                 let raw = Raw::new(tombs.clone());
                 let flat = build_by_insert(&tombs);
                 let ctx = format!(
@@ -521,6 +583,17 @@ fn insert_lists_with_shared_prefixes() {
                 });
                 if flat.len() >= 2 {
                     reach.add(flat.start(0), list_cp(&flat), &probes, &raw);
+                }
+                if forced {
+                    assert!(
+                        flat.len() >= 2
+                            && flat.start(0) == prefix.as_slice()
+                            && list_cp(&flat) == p,
+                        "{ctx}: the forced list starts at the prefix, its cp"
+                    );
+                    let mut own = Reach::default();
+                    own.add(flat.start(0), p, &probes, &raw);
+                    own.assert_all(&format!("{ctx}, the forced list"));
                 }
             }
             reach.assert_all("insert lists");
@@ -695,14 +768,26 @@ fn memfrags_top_prefix_stays_and_shrinks() {
             let mut reach = Reach::default();
             for (pi, &p) in PREFIX_LENS.iter().enumerate() {
                 let mut rng = SimRng::new(seed << 16 ^ (pi as u64) << 8 ^ 0x3E3B1);
-                let mode = rng.below(4);
+                let forced = pi == forced_pi(seed);
+                let mode = forced_mode(forced, rng.below(4));
                 let prefix = prefix_of(&mut rng, p, mode);
-                let keys = family(&mut rng, &prefix, 60);
+                let mut keys = family(&mut rng, &prefix, 60);
+                // The "one leaf" phase inserts the family's first key first
+                // and nothing goes below it until the range below the
+                // prefix, so with that key the prefix itself the first leaf
+                // starts at the prefix (the top `cp`) while the scenario
+                // asserts two or more leaves inside it; the unbounded tail
+                // then covers every key above it.
+                if forced {
+                    first_is_prefix(&mut keys, &prefix);
+                }
                 let base_probes = prefix_probes(&mut rng, &prefix);
                 let mut m = MemFrags::new();
                 let mut tombs: Vec<Tomb> = Vec::new();
                 let mut kept: Vec<(MemFrags, usize)> = Vec::new();
                 let mut cps: Vec<(&'static str, usize, usize)> = Vec::new();
+                // The cases the forced length reaches on its own.
+                let mut own = Reach::default();
                 for phase in phases(&mut rng, &prefix, &keys) {
                     for (s, e) in phase.tombs {
                         let seq = tombs.len() as Seq + 1;
@@ -745,6 +830,9 @@ fn memfrags_top_prefix_stays_and_shrinks() {
                         sweep_mem(&ctx, &next, &raw, &probes, &snaps);
                         if next.leaves().len() >= 2 {
                             reach.add(next.leaves()[0].start(0), cp, &probes, &raw);
+                            if forced {
+                                own.add(next.leaves()[0].start(0), cp, &probes, &raw);
+                            }
                         }
                         // The previous value, unchanged.
                         let prev_raw = Raw::new(tombs[..tombs.len() - 1].to_vec());
@@ -777,6 +865,9 @@ fn memfrags_top_prefix_stays_and_shrinks() {
                     !inside.is_empty() && inside.iter().all(|&c| c >= p),
                     "{ctx}: the top prefix inside it ({cps:?})"
                 );
+                if forced {
+                    own.assert_all(&format!("{ctx}, the forced length ({cps:?})"));
+                }
                 // A range diverging below inside the prefix shrinks the top
                 // prefix to where it diverges.
                 if let Some(j) = prefix.iter().rposition(|&b| b > 0) {
