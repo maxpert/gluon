@@ -8,6 +8,8 @@
 //!   independent nodes) at every SIMD level against a brute-force count.
 //! - `builder_blocks_are_exact`: the three blocks of a built list, over
 //!   and under reserved builders included.
+//! - `end_heads_against_brute_force`: step 3 through the end heads (above
+//!   32 fragments), head ties included.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --lib range_del::`.
 
@@ -189,6 +191,65 @@ fn builder_blocks_are_exact() {
                     FragList::column_bytes(n as u64, seqs as u64, kb as u64)
                         + l.test_fence().map_or(0, |f| f.memory_bytes() as u64),
                     "{ctx}: exact"
+                );
+            }
+        }
+    }
+}
+
+/// Above 32 fragments `cover`'s step 3 reads the end heads: ends whose
+/// first 8 bytes past `cp` tie the key's (so the bytes past them decide),
+/// ends of 1 to 12 bytes past `cp`, and keys at, below and above every
+/// end, against brute force at every level.
+#[test]
+fn end_heads_against_brute_force() {
+    for (n, tail) in [(33usize, 0usize), (40, 1), (100, 9), (300, 4)] {
+        let mut b = FragListBuilder::with_capacity(n, n, 0);
+        let mut frags: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0..n {
+            // Start `pp ‖ i(2) ‖ 00 × tail`, end the same with `0x80` or
+            // `T ‖ 0x01` past it, so start and end tie on 8 bytes when
+            // `tail >= 6`.
+            let mut s = b"pp".to_vec();
+            s.extend((i as u16).to_be_bytes());
+            s.extend(std::iter::repeat_n(0u8, tail));
+            let mut e = s.clone();
+            if i % 2 == 0 {
+                e.push(0x80);
+            } else {
+                e.extend([0x00, 0x01]);
+            }
+            b.push(&s, Some(&e), &[i as Seq + 1]).expect("push");
+            frags.push((s, e));
+        }
+        let l = b.finish();
+        assert_eq!(l.end_heads().len(), n, "{n}: end heads");
+        let mut probes: Vec<Vec<u8>> = vec![Vec::new(), b"pp".to_vec(), vec![0xFF; 20]];
+        for (s, e) in &frags {
+            for x in [s, e] {
+                probes.push(x.clone());
+                let mut a = x.clone();
+                a.push(0);
+                probes.push(a);
+                probes.push(x[..x.len() - 1].to_vec());
+                let mut c = x.clone();
+                if let Some(last) = c.last_mut() {
+                    *last = last.wrapping_add(1);
+                }
+                probes.push(c);
+            }
+        }
+        for k in levels() {
+            for p in &probes {
+                let want = frags
+                    .iter()
+                    .position(|(s, e)| s.as_slice() <= p.as_slice() && p.as_slice() < e.as_slice())
+                    .map_or(0, |i| i as Seq + 1);
+                assert_eq!(
+                    l.cover_with(k, p, MAX_SEQ),
+                    want,
+                    "{n} tail {tail} level {}: cover({p:x?})",
+                    k.level()
                 );
             }
         }

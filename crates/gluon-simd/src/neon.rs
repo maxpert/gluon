@@ -84,9 +84,12 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
 /// below `n` in [`rank16_u64`].
 const LANE_IDX: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// Below this many lanes, [`rank16_u64`] compares them one by one: fewer
-/// instructions than 16 lanes of vectors (§5 bench ruling B2).
-const RANK_SCALAR_BELOW: usize = 4;
+/// Below this many lanes, [`rank16_u64`] compares them one by one: a
+/// shorter dependency chain than 16 lanes of vectors (no moves between
+/// general and vector registers), which `MemFrags` leaves (16 to 32
+/// fragments, so 0 to 16 in their second half) need. Measured (§5 bench
+/// round 3): 8 keeps NEON at or below scalar on `mem_cover`, 4 did not.
+const RANK_SCALAR_BELOW: usize = 8;
 
 /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned
 /// 64-bit compares, so no bias is needed.
@@ -97,7 +100,7 @@ const RANK_SCALAR_BELOW: usize = 4;
 /// and one `addv` per side reduces them: no chain of per-pair adds and no
 /// branch per pair. A node with fewer than 16 real lanes ANDs the
 /// narrowed masks with "lane < n" (the lanes past `n` are read, as the
-/// array is 16 long, but never counted). Below 4 lanes, a scalar loop.
+/// array is 16 long, but never counted). Below 8 lanes, a scalar loop.
 #[target_feature(enable = "neon")]
 unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
     let n = n.min(16);

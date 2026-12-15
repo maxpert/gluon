@@ -26,7 +26,10 @@
 //! `unsafe`):
 //!
 //! - `heads: Vec<u64>`: the heads tree (`head_lanes(n)` lanes), then
-//!   `newest` (`n`), then `seqs`.
+//!   `newest` (`n`), then, above 32 fragments, the end heads (`n`: the
+//!   first 8 bytes of each end past `cp`, so `cover`'s step 3 reads
+//!   neither offsets nor key bytes unless the key's head ties the end's;
+//!   [`ENDS_ABOVE`] says why not at 32 or fewer), then `seqs`.
 //! - `offs: Vec<u32>`: per fragment `start_off[i]`, `seq_off[i]`,
 //!   `end_off[i]`, then `start_off[n]`, `seq_off[n]`: `3n + 2`, as the
 //!   three columns held. One fragment's offsets sit together, so `cover`'s
@@ -40,7 +43,8 @@
 //! `n + 1`th end offset would repeat `start_off[n]`). Its list is
 //! `seqs[seq_off[i]..seq_off[i + 1]]`, strictly descending, and
 //! `newest[i]` is its first element. Every block is appended to in key
-//! order, except the front of `heads` (the tree and `newest`), which the
+//! order, except the front of `heads` (the tree, `newest` and the end
+//! heads), which the
 //! builder reserves and `finish` writes.
 //!
 //! **Heads past the common prefix (§5 bench ruling B1).** A list keeps
@@ -119,6 +123,19 @@ pub const FIRST_LE_ABOVE: usize = 4;
 
 /// Lanes of `rank16_u64`.
 const RANK_LANES: usize = 16;
+
+/// A list keeps end heads (see the module docs) when it has more
+/// fragments than this: `cover` on a flat list gains about 4 ns at 4,096
+/// fragments, but a `MemFrags` leaf (at most 32) would pay more to build
+/// them on every insert (35 to 45 ns) than its `cover` gains (§5 bench
+/// round 3, measured).
+const ENDS_ABOVE: usize = LEAF_FRAGMENTS;
+
+/// End-head lanes of a list of `n` fragments.
+#[inline]
+fn end_lanes(n: usize) -> usize {
+    if n > ENDS_ABOVE { n } else { 0 }
+}
 
 /// The most key bytes, and the most sequences, one list may hold: its
 /// offsets are `u32`. Every `TooLarge` guard compares against this.
@@ -484,7 +501,7 @@ fn count_le_heads<'k, S: StartAt + ?Sized>(
 pub struct FragList {
     /// The `u64` block (§5 bench ruling C3): the heads tree
     /// (`head_lanes(n)` lanes, from 0), then `newest` (`n`, from `nw`),
-    /// then `seqs` (from `nw + n`).
+    /// then the end heads (`end_lanes(n)`, from `nw + n`), then `seqs`.
     heads: Vec<u64>,
     /// The `u32` block: per fragment `i`, `start_off[i]`, `seq_off[i]`,
     /// `end_off[i]`; then `start_off[n]`, `seq_off[n]`. Empty when empty.
@@ -576,7 +593,20 @@ impl FragList {
     /// Every sequence, fragment by fragment.
     #[inline]
     fn all_seqs(&self) -> &[Seq] {
-        self.heads.get(self.nw + self.n..).unwrap_or_default()
+        self.heads
+            .get(self.nw + self.n + end_lanes(self.n)..)
+            .unwrap_or_default()
+    }
+
+    /// The end heads: `head_of(end(i)[cp..])` for every fragment but the
+    /// last (whose end need not share the prefix; its lane is unused).
+    /// Empty at [`ENDS_ABOVE`] fragments or fewer.
+    #[inline]
+    fn end_heads(&self) -> &[u64] {
+        let at = self.nw + self.n;
+        self.heads
+            .get(at..at + end_lanes(self.n))
+            .unwrap_or_default()
     }
 
     /// The `newest` column.
@@ -658,16 +688,22 @@ impl FragList {
         };
         // Step 3: a key at or past the end is in the gap after it. Below
         // the last fragment the key lies between two starts, so it shares
-        // their prefix, as does the end between them: compare past it,
-        // from the head step 2 took of the key (C4: no second pass over
-        // the key's bytes).
-        if let Some(e) = self.end(i) {
-            let o = match found.1 {
-                Some((rest, h)) if i + 1 < self.len() => {
-                    cmp_headed(k, rest, h, e.get(self.cp..).unwrap_or_default())
+        // their prefix, as does the end between them (which is bounded):
+        // compare the head step 2 took of the key past the prefix with the
+        // end's, kept in the `u64` block (C4: no offsets and no key bytes
+        // unless the heads tie).
+        let o = match found.1 {
+            Some((rest, h)) if i + 1 < self.len() => match self.end_heads().get(i) {
+                Some(&eh) if eh != h => Some(h.cmp(&eh)),
+                // A tie, or a list without end heads: the end's bytes.
+                _ => {
+                    let e = self.end(i).unwrap_or_default();
+                    Some(cmp_headed(k, rest, h, e.get(self.cp..).unwrap_or_default()))
                 }
-                _ => cmp_keys(k, key, e),
-            };
+            },
+            _ => self.end(i).map(|e| cmp_keys(k, key, e)),
+        };
+        if let Some(o) = o {
             let past = if planted(Canary::InclusiveEnd) {
                 o == Ordering::Greater
             } else {
@@ -829,6 +865,11 @@ impl FragList {
             .saturating_add(key_bytes)
             .saturating_add(seqs.saturating_mul(8))
             .saturating_add(fragments.saturating_mul(8))
+            .saturating_add(if fragments > ENDS_ABOVE as u64 {
+                fragments.saturating_mul(8)
+            } else {
+                0
+            })
     }
 
     /// Test hook: the `heads` column (§3.1), level 0 of the heads tree
@@ -891,8 +932,8 @@ impl Eq for FragList {}
 /// front.
 #[derive(Debug)]
 pub struct FragListBuilder {
-    /// The `u64` block: `front` reserved lanes (the heads tree and
-    /// `newest`, which `finish` writes), then the sequences.
+    /// The `u64` block: `front` reserved lanes (the heads tree, `newest`
+    /// and the end heads, which `finish` writes), then the sequences.
     words: Vec<u64>,
     front: usize,
     /// The `u32` block, as the list's (`finish` appends the last pair).
@@ -917,7 +958,9 @@ impl FragListBuilder {
             (0, 0)
         } else {
             (
-                head_lanes(fragments).saturating_add(fragments),
+                head_lanes(fragments)
+                    .saturating_add(fragments)
+                    .saturating_add(end_lanes(fragments)),
                 fragments.saturating_mul(3).saturating_add(2),
             )
         };
@@ -1094,7 +1137,7 @@ impl FragListBuilder {
             _ => {
                 self.offs.push(self.keys.len() as u32);
                 self.offs.push(self.seq_len() as u32);
-                (head_lanes(n), head_lanes(n) + n)
+                (head_lanes(n), head_lanes(n) + n + end_lanes(n))
             }
         };
         if self.front != need {
@@ -1117,9 +1160,15 @@ impl FragListBuilder {
             *h = head_of(start(i).get(cp..).unwrap_or_default());
         }
         fill_levels(tree, n);
-        let (newest, seqs) = rest.split_at_mut(n);
+        let (newest, rest) = rest.split_at_mut(n);
+        let (ends, seqs) = rest.split_at_mut(end_lanes(n));
         for (i, q) in newest.iter_mut().enumerate() {
             *q = seqs.get(offs[3 * i + 1] as usize).copied().unwrap_or(0);
+        }
+        for (i, h) in ends.iter_mut().enumerate() {
+            let (a, b) = (offs[3 * i + 2] as usize, offs[3 * i + 3] as usize);
+            let end = keys.get(a..b).unwrap_or_default();
+            *h = head_of(end.get(cp..).unwrap_or_default());
         }
         let mut l = FragList {
             heads: self.words,
