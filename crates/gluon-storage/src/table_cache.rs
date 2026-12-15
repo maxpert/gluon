@@ -296,6 +296,9 @@ pub struct TableCacheStats {
     pub meta_page_reads: u64,
     /// Index and filter pages found in the block cache.
     pub meta_page_hits: u64,
+    /// Slice 050 review F2: promotions whose region read or verification
+    /// failed (the table stays a shell, marked not to retry).
+    pub promote_failures: u64,
 }
 
 /// The form a loaded table takes (slice 050, A).
@@ -592,6 +595,8 @@ impl TableCache {
             shell_evictions: self.forms.shell_evictions.load(Ordering::Relaxed),
             meta_page_reads: self.meta_pages.reads.load(Ordering::Relaxed),
             meta_page_hits: self.meta_pages.hits.load(Ordering::Relaxed),
+            // Slice 050 review F2 (red-commit stub): not counted yet.
+            promote_failures: 0,
         }
     }
 

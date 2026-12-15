@@ -247,9 +247,40 @@ struct Log {
     count: AtomicU64,
     hold: Mutex<HoldState>,
     cv: Condvar,
+    /// Fails the next read that matches, once (`LogFs::fail_once`).
+    fail: Mutex<Option<Pred>>,
+    /// Reads failed by `fail`.
+    failed: AtomicU64,
+    /// Table files opened above this number get one page damaged in every
+    /// read (`LogFs::damage_new`).
+    damage: Mutex<Option<(u64, Damage)>>,
+    /// The tables `damage` damaged, and the page.
+    damaged: Mutex<Vec<(u64, u32)>>,
+}
+
+/// Which page of a new table [`LogFs::damage_new`] damages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Damage {
+    /// The first filter page (`filter_first`).
+    Filter,
+    /// The first index page (`index_first`), of a table whose index has
+    /// at least two levels (so it is not the root, which the tail read
+    /// checks).
+    Index,
 }
 
 impl Log {
+    /// Whether this read is to fail (the armed `fail_once`).
+    fn fails(&self, r: &Read) -> bool {
+        let mut f = lock(&self.fail);
+        if f.as_ref().is_some_and(|p| p(r)) {
+            *f = None;
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// Overlays the patched pages of `table` on `buf`, read at `offset`.
     fn overlay(&self, table: u64, offset: u64, buf: &mut [u8]) {
         if !self.patched.load(Ordering::Acquire) {
@@ -406,6 +437,72 @@ impl LogFs {
         self.log.patched.store(true, Ordering::Release);
     }
 
+    /// Fails the next table read that matches `pred` with an I/O error,
+    /// once. [`LogFs::failed`] counts the reads failed.
+    pub fn fail_once(&self, pred: impl Fn(&Read) -> bool + Send + Sync + 'static) {
+        *lock(&self.log.fail) = Some(Box::new(pred));
+    }
+
+    /// Reads failed by [`LogFs::fail_once`].
+    pub fn failed(&self) -> u64 {
+        self.log.failed.load(Ordering::Relaxed)
+    }
+
+    /// From now on, a table file numbered above `above` that is opened
+    /// whole (its footer readable) gets page `which` damaged (one bit
+    /// flipped) in every read through this file system: a page that went
+    /// bad after the file was written and synced, before it was read
+    /// back. The file's bytes are unchanged. [`LogFs::damaged`] lists the
+    /// tables and pages.
+    pub fn damage_new(&self, above: u64, which: Damage) {
+        *lock(&self.log.damage) = Some((above, which));
+    }
+
+    /// Stops damaging new tables (pages damaged stay damaged).
+    pub fn stop_damage(&self) {
+        *lock(&self.log.damage) = None;
+    }
+
+    /// The `(table, page)`s [`LogFs::damage_new`] damaged.
+    pub fn damaged(&self) -> Vec<(u64, u32)> {
+        lock(&self.log.damaged).clone()
+    }
+
+    fn damage_on_open(&self, table: u64, f: &dyn ReadableFile) {
+        let Some((above, which)) = *lock(&self.log.damage) else {
+            return;
+        };
+        if table <= above || lock(&self.log.damaged).iter().any(|d| d.0 == table) {
+            return;
+        }
+        let len = f.len();
+        if len < 2 * PS || !len.is_multiple_of(PS) {
+            return;
+        }
+        let mut footer = vec![0u8; PAGE_SIZE];
+        if f.read_exact_at(len - PS, &mut footer).is_err() || &footer[..8] != b"GLUONTB2" {
+            return;
+        }
+        let page = match which {
+            Damage::Filter => le32(&footer, 0x50),
+            Damage::Index => {
+                let (levels, first, root) =
+                    (footer[0x62], le32(&footer, 0x64), le32(&footer, 0x6C));
+                if levels < 2 || first == root {
+                    return;
+                }
+                first
+            }
+        };
+        let mut bytes = vec![0u8; PAGE_SIZE];
+        if f.read_exact_at(u64::from(page) * PS, &mut bytes).is_err() {
+            return;
+        }
+        bytes[0x200] ^= 0x10;
+        lock(&self.log.damaged).push((table, page));
+        self.patch(table, page, &bytes);
+    }
+
     /// Lets the held read go on, and disarms the hold.
     pub fn release(&self) {
         let mut h = lock(&self.log.hold);
@@ -438,21 +535,29 @@ impl std::fmt::Debug for LogReadable {
 
 impl ReadableFile for LogReadable {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.log.record(Read {
+        let r = Read {
             table: self.table,
             offset,
             len: buf.len() as u64,
-        });
+        };
+        self.log.record(r);
+        if self.log.fails(&r) {
+            return Err(io::Error::other("LogFs: injected read failure"));
+        }
         self.inner.read_exact_at(offset, buf)?;
         self.log.overlay(self.table, offset, buf);
         Ok(())
     }
     fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
-        self.log.record(Read {
+        let r = Read {
             table: self.table,
             offset,
             len: len as u64,
-        });
+        };
+        self.log.record(r);
+        if self.log.fails(&r) {
+            return Err(io::Error::other("LogFs: injected read failure"));
+        }
         let b = self.inner.read_block(offset, len, spare)?;
         if !self.log.patched.load(Ordering::Acquire) {
             return Ok(b);
@@ -476,6 +581,9 @@ impl Fs for LogFs {
     }
     fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
         let f = self.inner.open(path)?;
+        if let Some(table) = table_number(path) {
+            self.damage_on_open(table, &*f);
+        }
         match table_number(path) {
             Some(table) => Ok(Arc::new(LogReadable {
                 inner: f,
@@ -1141,6 +1249,7 @@ pub fn delta(a: &TableCacheStats, b: &TableCacheStats) -> TableCacheStats {
     d.shell_evictions = b.shell_evictions - a.shell_evictions;
     d.meta_page_reads = b.meta_page_reads - a.meta_page_reads;
     d.meta_page_hits = b.meta_page_hits - a.meta_page_hits;
+    d.promote_failures = b.promote_failures - a.promote_failures;
     d
 }
 
