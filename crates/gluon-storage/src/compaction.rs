@@ -696,10 +696,10 @@ pub(crate) fn section_bytes(l: &FragList) -> u64 {
         .sum()
 }
 
-/// The carry's merged fragments and the background charge that holds
-/// them and room for the largest piece an output can clip from them
-/// (review 1, L2: admitted up front, with the output builder's reserve, by
-/// [`gather`]; every piece is built within it).
+/// The carry's merged fragments and the charge that holds them and room
+/// for the largest piece an output can clip from them (review 1, L2:
+/// admitted up front, beside the output builder's reserve, by [`gather`];
+/// every piece is built within it; fix 4: [`CarryCharge`]).
 #[derive(Debug)]
 struct Carry {
     list: Arc<FragList>,
@@ -707,14 +707,19 @@ struct Carry {
     _charge: CarryCharge,
 }
 
-/// The carry's charge (ruling on review 1's fix round, decision 1): the
-/// background share first, up to its limit less the output builder's
+/// The carry's charge (ruling on review 1's fix round, decision 1; fix 4):
+/// the background share first, up to its limit less the output builder's
 /// reserve, so the reserve stays free; the rest borrowed from the
 /// metadata share's unused bytes, as `Ledger::memtables_headroom` lets
 /// the memtables borrow them. The borrow is a metadata charge, so the
 /// table cache (which keeps the share within its limit) and
-/// `memtables_headroom` both see it: no byte is lent twice, no share
-/// passes its limit, and the live bytes stay within the budget.
+/// `memtables_headroom` both see it, and it is admitted only within what
+/// the memtables have not borrowed already: no byte is lent twice, no
+/// share passes its limit, and the live bytes stay within the budget.
+/// Fix 4 ruling: the borrow is at most one background share
+/// ([`CarryCharge::borrow_cap`]). Both parts are [`Charge`]s, so the whole
+/// charge is released when the job ends, whether it wrote its outputs,
+/// was refused or failed.
 #[derive(Debug)]
 struct CarryCharge {
     ledger: Arc<Ledger>,
@@ -743,9 +748,28 @@ impl CarryCharge {
         self.bg_bytes.saturating_add(self.meta_bytes)
     }
 
+    /// Fix 4 ruling: the most the carry borrows from the metadata share,
+    /// one background share. Per carry, which is the whole borrow: one
+    /// compaction runs at a time (`Core`'s `compacting`). With it a default store carries about
+    /// 2 × 14 MiB of fragments, and decision 3's refusal fixtures
+    /// (`rdel_e2e_carry`'s, about 36 MB merged) are still refused.
+    fn borrow_cap(&self) -> u64 {
+        self.ledger.limits.background
+    }
+
+    /// The most the metadata share's counter may hold with the borrow in
+    /// it: its limit less what the memtables borrowed from it already
+    /// (their bytes over their own share, `Ledger::memtables_headroom`).
+    fn meta_limit(&self) -> u64 {
+        let (memtables, _, _) = self.ledger.live();
+        let lent = memtables.saturating_sub(self.ledger.limits.memtables);
+        self.ledger.limits.metadata.saturating_sub(lent)
+    }
+
     /// Grows the charge to `total` only if it fits: what the background
     /// share has free (beside the builder's reserve), then what the
-    /// metadata share has unused. If not, nothing changed.
+    /// metadata share has unused, within [`CarryCharge::borrow_cap`]. If
+    /// not, nothing changed. A charge at or above `total` is set to it.
     fn try_grow(&mut self, total: u64) -> bool {
         let cur = self.bytes();
         if total <= cur {
@@ -766,12 +790,14 @@ impl CarryCharge {
         }
         let to_meta = extra - to_bg;
         if to_meta > 0
-            && !self.meta.try_grow(
-                self.meta_bytes + to_meta,
-                self.meta_limit(),
-                &nothing_pending,
-            )
+            && (self.meta_bytes.saturating_add(to_meta) > self.borrow_cap()
+                || !self.meta.try_grow(
+                    self.meta_bytes + to_meta,
+                    self.meta_limit(),
+                    &nothing_pending,
+                ))
         {
+            // Nothing changed: the background part goes back.
             self.bg.set(self.bg_bytes);
             return false;
         }
@@ -780,47 +806,25 @@ impl CarryCharge {
         true
     }
 
-    /// The most the metadata share may hold with the carry's borrow in it.
-    fn meta_limit(&self) -> u64 {
-        let limit = self.ledger.limits.metadata;
-        match CARRY_BORROW_CAP {
-            Some(cap) => {
-                // The borrow itself at most `cap` × the background share.
-                let (_, _, meta_live) = self.ledger.live();
-                let most = self.ledger.limits.background.saturating_mul(cap);
-                limit.min(
-                    meta_live
-                        .saturating_sub(self.meta_bytes)
-                        .saturating_add(most),
-                )
-            }
-            None => limit,
-        }
-    }
-
-    /// Makes the charge `total`: a shrink returns the borrow first; a
-    /// growth (none is expected past what `try_grow` admitted) is charged
-    /// to the background share, as `Charge::set` would.
+    /// Makes the charge `total`, so it counts exactly the bytes held: a
+    /// shrink returns the borrow first; a growth (none is expected past
+    /// what `try_grow` admitted, as a list's bytes are within its
+    /// estimate) is charged to the background share, as `Charge::set`
+    /// would.
     fn set(&mut self, total: u64) {
         let cur = self.bytes();
         if total <= cur {
-            self.meta_bytes = self.meta_bytes.saturating_sub(cur - total);
-            self.bg_bytes = total - self.meta_bytes;
+            let less = cur - total;
+            let from_meta = less.min(self.meta_bytes);
+            self.meta_bytes -= from_meta;
+            self.bg_bytes -= less - from_meta;
         } else {
             self.bg_bytes += total - cur;
         }
-        self.bg.set(self.bg_bytes);
         self.meta.set(self.meta_bytes);
+        self.bg.set(self.bg_bytes);
     }
 }
-
-/// Open decision (speed-fix round): the carry's borrow from the metadata
-/// share is capped at `n` background shares (`None`: uncapped, the
-/// metadata share's whole unused bytes). With `Some(1)` a default store
-/// carries about 2 × 14 MiB of fragments; decision 3's refusal fixtures
-/// (`rdel_e2e_carry`'s, about 36 MB merged) are still refused. Uncapped,
-/// they fit the metadata share and are not.
-const CARRY_BORROW_CAP: Option<u64> = Some(1);
 
 /// Review 1, L2: the most any piece `clip(list, lo, c)` takes, with its
 /// fence: every fragment, every sequence and every key byte of `list`,
@@ -1205,5 +1209,94 @@ impl Sections {
         self.b = self.a;
         self.sum = 0;
         (!piece.is_empty()).then(|| Arc::new(piece))
+    }
+}
+
+#[cfg(test)]
+mod carry_charge_tests {
+    //! Fix 4: the carry's charge borrows the metadata share's unused bytes
+    //! (added by the implementer).
+    use super::*;
+    use crate::budget::Limits;
+
+    const MB: u64 = 1 << 20;
+
+    fn ledger() -> Arc<Ledger> {
+        Arc::new(Ledger::new(Limits {
+            budget: 100 * MB,
+            memtables: 20 * MB,
+            block_cache: 40 * MB,
+            background: 10 * MB,
+            metadata: 30 * MB,
+        }))
+    }
+
+    /// (background live, metadata live).
+    fn live(l: &Ledger) -> (u64, u64) {
+        let (_, bg, meta) = l.live();
+        (bg, meta)
+    }
+
+    #[test]
+    fn background_first_then_borrow_keeps_builder_reserve_free() {
+        let l = ledger();
+        let mut c = CarryCharge::new(&l, 2 * MB);
+        assert!(c.try_grow(5 * MB));
+        assert_eq!(live(&l), (5 * MB, 0));
+        // 8 MiB of background (10 less the 2 MiB reserve), 4 borrowed.
+        assert!(c.try_grow(12 * MB));
+        assert_eq!(live(&l), (8 * MB, 4 * MB));
+        // A shrink returns the borrow first.
+        c.try_grow(9 * MB);
+        assert_eq!(live(&l), (8 * MB, MB));
+        c.try_grow(3 * MB);
+        assert_eq!(live(&l), (3 * MB, 0));
+        drop(c);
+        assert_eq!(live(&l), (0, 0));
+    }
+
+    #[test]
+    fn borrow_capped_at_one_background_share_refusal_changes_nothing() {
+        let l = ledger();
+        let mut c = CarryCharge::new(&l, 2 * MB);
+        // 8 MiB of background + the 10 MiB cap.
+        assert!(c.try_grow(18 * MB));
+        assert_eq!(live(&l), (8 * MB, 10 * MB));
+        assert!(!c.try_grow(18 * MB + 1));
+        assert_eq!(live(&l), (8 * MB, 10 * MB));
+        drop(c);
+        assert_eq!(live(&l), (0, 0));
+        // From empty: the background part goes back on a refusal.
+        let mut d = CarryCharge::new(&l, 2 * MB);
+        assert!(!d.try_grow(18 * MB + 1));
+        assert_eq!(live(&l), (0, 0));
+    }
+
+    #[test]
+    fn borrow_sees_the_table_cache_and_the_memtables() {
+        let l = ledger();
+        // The table cache holds 25 MiB: 5 unused.
+        let tc = Charge::new(&l, budget::Kind::Metadata, 25 * MB);
+        let mut c = CarryCharge::new(&l, 2 * MB);
+        assert!(!c.try_grow(8 * MB + 5 * MB + 1));
+        assert_eq!(live(&l), (0, 25 * MB));
+        assert!(c.try_grow(8 * MB + 5 * MB));
+        assert_eq!(live(&l), (8 * MB, 30 * MB));
+        // `memtables_headroom` sees the borrow: nothing left to lend.
+        assert_eq!(l.memtables_headroom(), 20 * MB);
+        c.try_grow(0);
+        drop(tc);
+        // The memtables borrowed 3 MiB of the metadata share already.
+        l.charge_memtable(23 * MB);
+        assert!(!c.try_grow(8 * MB + 27 * MB + 1));
+        assert!(!c.try_grow(8 * MB + 10 * MB + 1));
+        let mut tight = Charge::new(&l, budget::Kind::Metadata, 20 * MB);
+        assert!(!c.try_grow(8 * MB + 7 * MB + 1));
+        assert!(c.try_grow(8 * MB + 7 * MB));
+        assert_eq!(live(&l), (8 * MB, 27 * MB));
+        tight.set(0);
+        l.release_memtable(23 * MB);
+        drop(c);
+        assert_eq!(live(&l), (0, 0));
     }
 }
