@@ -2198,29 +2198,31 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
 
 /// Slice 049d (design 05 §6.1, decision 4): gives the builder `b` the
 /// section of the memtable list `list`: flat (`MemFrags::to_list`), pruned
-/// against `oldest` with no floor dropped, canonical. The flat copy and the
-/// two lists derived from it are charged to the background share before
-/// any is built; the returned charge holds the final list until the table
-/// is written. `TooLarge` cannot happen (the memtable cap is far below
-/// `u32` offsets): it is a bug, and fails the flush, which poisons.
+/// against `oldest` with no floor dropped, canonical. What the flat copy
+/// and the two lists derived from it hold at once is charged to the
+/// background share before any is built (`compaction::flush_list_bound`,
+/// an upper bound with their fences; re-review: the flush term covers it
+/// for a list at the configured cap, `budget::range_del_flush_bytes`); the
+/// returned charge holds the final list until the table is written.
+/// `TooLarge` cannot happen (the memtable cap is far below `u32`
+/// offsets): it is a bug, and fails the flush, which poisons.
 fn flush_range_dels(
     out: &TableOut<'_>,
     b: &mut Output,
     list: &crate::range_del::MemFrags,
     oldest: Seq,
 ) -> Result<budget::Charge> {
-    use crate::range_del::{FragList, canonical, prune};
+    use crate::range_del::{canonical, prune};
     let (mut frags, mut seqs, mut keys) = (0u64, 0u64, 0u64);
     for l in list.leaves() {
         frags += l.len() as u64;
         seqs += l.seq_count();
         keys += l.key_bytes();
     }
-    let cols = FragList::column_bytes(frags, seqs, keys);
-    // The flat copy (with its fence), the pruned list and the canonical
-    // one, at most each.
+    // The flat copy with the pruned list, then the pruned list with the
+    // canonical one, each with its fence.
     let mut charge = budget::Charge::new(out.tables.ledger(), budget::Kind::Background, 0);
-    charge.set(cols.saturating_add(cols / 8).saturating_mul(3));
+    charge.set(crate::compaction::flush_list_bound(frags, seqs, keys));
     let flat = list.to_list().map_err(|e| {
         Error::InvalidArgument(format!(
             "flush: the memtable's range tombstones ({frags} fragments, {seqs} sequences, \
@@ -5627,11 +5629,26 @@ impl Core {
 
     /// The error a refused carry gives a writer stalled on L0 (decision 3:
     /// writes never hang behind it).
+    /// Re-review, M-A: the cause is named as it is now: with a snapshot
+    /// live, the snapshot keeps sequences the carry could prune; with
+    /// none, the fragments themselves are too many, as no fragment is
+    /// dropped before 049e's GC.
     fn l0_refused(&self) -> Error {
+        let snapshots = lock(&self.snapshots.live).len();
+        let cause = if snapshots > 0 {
+            format!(
+                "do not fit the background share and the metadata share's unused bytes while \
+                 {snapshots} snapshot(s) hold them (release old snapshots)"
+            )
+        } else {
+            "do not fit the background share and the metadata share's unused bytes, with no \
+             snapshot held: the store holds more range tombstone fragments than one \
+             compaction can carry, and none is dropped until range tombstone GC (049e)"
+                .to_string()
+        };
         Error::OverBudget(format!(
             "L0 holds {} tables, at its stop trigger, and its compaction was refused: the \
-             range tombstones it carries do not fit the background share while a snapshot \
-             holds them (release old snapshots)",
+             range tombstones it carries {cause}",
             self.l0_tables()
         ))
     }
@@ -5744,6 +5761,7 @@ impl Core {
             read_pages: u64::from(self.gate.compaction_read_pages()),
             table_range_del_bytes: self.opts.table_range_del_bytes,
             builder_reserve: budget::reserve_terms(&self.opts).1,
+            flush_reserve: budget::reserve_terms(&self.opts).0,
         };
 
         // Outputs synced, then their directory entries.

@@ -156,6 +156,44 @@ fn flush_reserve(o: &Options) -> u64 {
     JOB_FIXED
         .saturating_add(WRITE_BUFFER)
         .saturating_add(block_cost(o.block_bytes as u64))
+        .saturating_add(range_del_flush_extra(o.memtable_range_del_cap()))
+}
+
+/// The largest derived `memtable_range_del_bytes` (slice 049d): the flush
+/// term's fixed part covers the range tombstone work of a list up to it.
+const RANGE_DEL_DERIVED_MAX: u64 = 256 << 10;
+
+/// Slice 049d, re-review ruling on the flush term: an upper bound on what
+/// a flush charges for its memtable's range tombstone list
+/// (`db::flush_range_dels`: `compaction::flush_list_bound` of the list's
+/// totals) when the list's leaves take at most `list_bytes` bytes
+/// (`MemFrags::bytes()`, which the memtable cap bounds).
+///
+/// A leaf of `m` fragments takes at least `28m + 8q + k` bytes (a head
+/// lane, three offsets and a `newest` lane per fragment, its `q`
+/// sequences and `k` bound bytes; `q >= m`), so a list whose leaves take
+/// `B` bytes has `N <= B/36` fragments and `8Q + K <= B - 28N`. The flat
+/// list's bound (`compaction::list_bound`: columns `8·heads(N) + 28N + 8 +
+/// 8Q + K`, fence at most `24.8N + 80·levels + 1032 + K/17`) is then at
+/// most `33.3N + 88·levels + 1168 + (18/17)·B`, so the flush's two lists
+/// and prune's column (`8N`) take at most `4.2·B + 3.6 KiB` (at most 7
+/// levels below 2^28 fragments). `range_del_flush_bound_covers_lists`
+/// (`compaction.rs`) checks it on adversarial lists.
+#[doc(hidden)]
+pub fn range_del_flush_bytes(list_bytes: u64) -> u64 {
+    list_bytes
+        .saturating_mul(9)
+        .div_ceil(2)
+        .saturating_add(4 << 10)
+}
+
+/// What the flush term adds for a list cap above the largest derived one:
+/// the range tombstone work's bound at `cap` less its bound at
+/// [`RANGE_DEL_DERIVED_MAX`], which the term's fixed part (its write
+/// buffer and fixed buffers, which no builder charges) covers. 0 for every
+/// derived cap, so the defaults are unchanged.
+fn range_del_flush_extra(cap: u64) -> u64 {
+    range_del_flush_bytes(cap).saturating_sub(range_del_flush_bytes(RANGE_DEL_DERIVED_MAX))
 }
 
 /// The reserve for one compaction: the job's fixed buffers and its
@@ -199,6 +237,7 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 ///
 /// ```text
 /// flush      = 1.5 MiB + 4 × block_bytes
+///              + 4.5 × max(0, list cap − 256 KiB)   (slice 049d)
 /// compaction = 1.5 MiB + 4 × block_bytes
 ///              + (l0 stop + max_imms + 1) × (block_bytes + 8.5 KiB)
 ///              + 8 × max(table_bytes / 48 + 1, 8192)
@@ -216,7 +255,10 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// filter hash per distinct key, and an output is cut at
 /// `max(table_bytes / 48 + 1, 8192)` keys: what fits it of the measured
 /// worst case (16-byte key and value), and at least one hash chunk.
-/// Defaults: 13.9 MiB (14,555,312 B).
+/// Defaults: 13.9 MiB (14,555,312 B). The list cap is
+/// `memtable_range_del_bytes` in effect: a cap above the largest derived
+/// one (256 KiB) adds its range tombstone flush work's bound
+/// ([`range_del_flush_bytes`]) beyond that at 256 KiB.
 ///
 /// What a job builds that outlives it, the new table's index and filter,
 /// is charged to the metadata share as it is built. The formula depends
