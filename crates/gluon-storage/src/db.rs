@@ -134,6 +134,7 @@ use std::thread::{self, JoinHandle};
 use arc_swap::{ArcSwap, Guard};
 
 use crate::batch::{BatchIter, WriteBatch};
+use crate::bounds::{self, Bounds, TableBounds, handle_bounds};
 use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::{BatchCache, CacheRef, Pages, SharedPages};
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Output, Pick};
@@ -853,8 +854,9 @@ struct BgState {
     /// Live WAL segments, ascending: the recovered chain, then every
     /// segment this session created.
     wal_segments: Vec<u64>,
-    /// Per level, the largest key of the last table compacted out of it.
-    compact_pointers: Vec<Vec<u8>>,
+    /// Per level, the bounds of the last table compacted out of it (slice
+    /// 049c: its end with its kind); `None` for a level never picked.
+    compact_pointers: Vec<Option<Bounds>>,
     /// A flush step is running (one at a time, so oldest first).
     flushing: bool,
     /// A compaction step is running (one at a time).
@@ -1923,7 +1925,7 @@ fn missing_is_corruption(e: Error, what: &Path) -> Error {
 fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     for (l, tables) in levels.iter().enumerate() {
         for t in tables {
-            if t.smallest > t.largest {
+            if !TableBounds::of(t).is_valid() {
                 return Err(Error::corruption(format!(
                     "table {} at L{l}: smallest key above largest",
                     t.number
@@ -1933,13 +1935,13 @@ fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
         if l == 0 {
             continue;
         }
-        for w in tables.windows(2) {
-            if w[0].largest >= w[1].smallest {
-                return Err(Error::corruption(format!(
-                    "tables {} and {} overlap at L{l}",
-                    w[0].number, w[1].number
-                )));
-            }
+        // Every table is valid here, so an error is a pair that overlaps.
+        if let Err(i) = bounds::level_check(tables, bounds::meta_bounds) {
+            let (a, b) = (&tables[i], tables.get(i + 1).unwrap_or(&tables[i]));
+            return Err(Error::corruption(format!(
+                "tables {} and {} overlap at L{l}",
+                a.number, b.number
+            )));
         }
     }
     Ok(())
@@ -5261,7 +5263,11 @@ impl Core {
             .chain(pick.lower.iter().map(|t| (out_level_u8, t.meta.clone())))
             .collect();
         let pointer = (pick.level > 0)
-            .then(|| pick.upper.last().map(|t| t.meta.largest.clone()))
+            .then(|| {
+                pick.upper
+                    .last()
+                    .map(|t| TableBounds::of(&t.meta).to_bounds())
+            })
             .flatten();
         let pick_level = pick.level;
         // What the deletion waits for, or a deferral keeps: the inputs'
@@ -5314,11 +5320,11 @@ impl Core {
             if !early {
                 self.install(&mut st, compacted);
             }
-            if let Some(largest) = pointer {
+            if let Some(last) = pointer {
                 if st.compact_pointers.len() <= pick_level {
-                    st.compact_pointers.resize(pick_level + 1, Vec::new());
+                    st.compact_pointers.resize(pick_level + 1, None);
                 }
-                st.compact_pointers[pick_level] = largest;
+                st.compact_pointers[pick_level] = Some(last);
             }
             self.roll_manifest_if_due(&mut st)?;
         }
@@ -5656,11 +5662,11 @@ fn visible(kind: Kind, value: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// The only table of a sorted, non-overlapping level that can hold `key`:
-/// the first whose largest key is `>= key`, if its smallest is `<= key`.
+/// the first that does not end before `key`, if it starts at or before it
+/// (`bounds::level_find`; slice 049c).
 #[inline]
 fn level_table<'a>(level: &'a [Arc<TableHandle>], key: &[u8]) -> Option<&'a Arc<TableHandle>> {
-    let ti = level.partition_point(|t| t.meta.largest.as_slice() < key);
-    level.get(ti).filter(|t| t.meta.smallest.as_slice() <= key)
+    bounds::level_find(level, handle_bounds, key).map(|ti| &level[ti])
 }
 
 /// Point lookups of `keys` at `snapshot`, as one batch (`Db::multi_get`):
@@ -5745,11 +5751,7 @@ fn lookup(
             // Fence search over table bounds: each key's only candidate table.
             by_table.clear();
             by_table.extend(pending.iter().filter_map(|&i| {
-                let ti = level.partition_point(|t| t.meta.largest.as_slice() < keys[i]);
-                level
-                    .get(ti)
-                    .filter(|t| t.meta.smallest.as_slice() <= keys[i])
-                    .map(|_| (ti, i))
+                bounds::level_find(level, handle_bounds, keys[i]).map(|ti| (ti, i))
             }));
             by_table.sort_unstable_by(by_key);
             for group in by_table.chunk_by(|a, b| a.0 == b.0) {
@@ -5764,7 +5766,7 @@ fn lookup(
 }
 
 fn in_range(t: &TableHandle, key: &[u8]) -> bool {
-    t.meta.smallest.as_slice() <= key && key <= t.meta.largest.as_slice()
+    TableBounds::of(&t.meta).contains(key)
 }
 
 /// The state of one `multi_get` batch that `probe_table` works on: the
