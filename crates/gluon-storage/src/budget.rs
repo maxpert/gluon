@@ -778,4 +778,42 @@ mod tests {
         );
         drop(other);
     }
+
+    /// Merge gate of slice 048a (`table_cache_metadata::
+    /// metadata_within_share_threads`): no one may observe the share over
+    /// its limit while evictable tables remain, not even inside
+    /// `grow_locked`. Charging first and evicting after opened such a
+    /// window; a sampler at the seam sees it.
+    #[test]
+    fn grow_locked_never_shows_the_share_over_its_limit() {
+        let l = ledger();
+        let none = AtomicU64::new(0);
+        // Three evictable tables of 200 B: 600 B live.
+        let idle = Rc::new(RefCell::new(vec![
+            Charge::new(&l, Kind::Metadata, 200),
+            Charge::new(&l, Kind::Metadata, 200),
+            Charge::new(&l, Kind::Metadata, 200),
+        ]));
+        let mut c = Charge::new(&l, Kind::Metadata, 0);
+        assert!(!c.try_grow(600, 1_000, &none), "fixture: 600 B do not fit");
+        // A sampler (`Db::memory_usage`) inside `grow_locked`.
+        let seen = Rc::new(Cell::new(None));
+        let (l2, i2, s2) = (Arc::clone(&l), Rc::clone(&idle), Rc::clone(&seen));
+        at_seam(move || s2.set(Some((l2.live().2, i2.borrow().len()))));
+        let make_room = |extra: u64| {
+            while l.live().2.saturating_add(extra) > 1_000 {
+                if idle.borrow_mut().pop().is_none() {
+                    return;
+                }
+            }
+        };
+        c.grow_locked(600, make_room);
+        let (live, left) = seen.get().expect("the sampler ran");
+        assert!(
+            live <= 1_000 || left == 0,
+            "a sampler saw the share at {live} B, over its limit of 1,000 B, with {left} \
+             evictable tables left"
+        );
+        assert!(l.live().2 <= 1_000, "the share ends within its limit");
+    }
 }
