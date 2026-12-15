@@ -206,12 +206,15 @@ impl MemFrags {
     /// [`FragError::TooLarge`] when it would pass `u32` offsets
     /// (`Totals::fits`, review 1, L2).
     pub fn to_list(&self) -> std::result::Result<FragList, FragError> {
-        // Red stub (review 1, L2): the `fits()` check is the implementer's.
         let mut t = Totals::default();
         for l in self.leaves.iter() {
-            t.frags += l.len();
-            t.seqs += l.seq_count() as usize;
-            t.key_bytes += l.key_bytes() as usize;
+            let lt = Totals::of(l);
+            t.add(lt.frags, lt.seqs, lt.key_bytes);
+        }
+        // Every leaf fits, but their sum may not: refuse rather than wrap
+        // the offsets `copy_run` writes.
+        if !t.fits() {
+            return Err(FragError::TooLarge);
         }
         let mut b = t.builder();
         for l in self.leaves.iter() {

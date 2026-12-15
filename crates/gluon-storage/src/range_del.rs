@@ -11,7 +11,9 @@
 //!   one allocation per column sized up front; it checks the structural
 //!   rules and returns a [`FragError`], never panics.
 //! - The fragmenter (§3.3, [`insert`], [`merge`], [`prune`], [`clip`],
-//!   [`canonical`]): pure functions from lists to a new list.
+//!   [`canonical`]): pure functions from lists to a new list. A merge can
+//!   be far larger than its inputs (review 1, M1): [`merged_totals`]
+//!   counts it without allocating, and `merge` takes a byte limit.
 //! - [`MemFrags`] (§3.2): the memtable's list as leaves of 1 to 32
 //!   fragments behind `Arc`s, with a fence over the leaves; an insert
 //!   shares every leaf it does not meet.
@@ -29,8 +31,11 @@
 //! `heads` with zeros to 16 lanes, so `rank16_u64` reads it in place; the
 //! padding is part of the column (and of [`FragList::column_bytes`]). An
 //! empty list allocates nothing. Offsets are `u32`, so a list holds less
-//! than 4 GiB of key bytes and fewer than 2^32 sequences: the caps of
-//! design 05 §8 keep every list far below that.
+//! than 4 GiB of key bytes and fewer than 2^32 sequences. Every builder
+//! of a list checks this ([`Totals::fits`]) before it writes an offset:
+//! `push`, `insert` and `MemFrags::insert` refuse, `MemFrags::to_list`
+//! and `merge` return [`FragError::TooLarge`]. `prune`, `clip` and
+//! `canonical` are bounded by their input.
 //!
 //! # Memory (rule 8)
 //!
@@ -547,6 +552,18 @@ impl FragListBuilder {
     /// their totals were counted (and checked against `u32`) beforehand.
     fn put(&mut self, start: &[u8], end: Option<&[u8]>, head: Option<Seq>, tail: &[Seq]) {
         debug_assert!(head.is_some() || !tail.is_empty());
+        self.open(start, end);
+        if let Some(h) = head {
+            self.seqs.push(h);
+        }
+        self.seqs.extend_from_slice(tail);
+        self.close();
+    }
+
+    /// Starts one fragment, unchecked: its bounds and head. Its list is
+    /// what is appended to `seqs` before [`FragListBuilder::close`].
+    #[inline]
+    fn open(&mut self, start: &[u8], end: Option<&[u8]>) {
         self.begin();
         self.keys.extend_from_slice(start);
         self.end_off.push(self.keys.len() as u32);
@@ -555,16 +572,21 @@ impl FragListBuilder {
         }
         self.start_off.push(self.keys.len() as u32);
         self.heads.push(head_of(start));
-        if let Some(h) = head {
-            self.seqs.push(h);
-        }
-        self.seqs.extend_from_slice(tail);
+        self.unbounded = end.is_none();
+    }
+
+    /// Ends the fragment [`FragListBuilder::open`] started: its list is
+    /// the sequences appended since (non-empty, strictly descending).
+    #[inline]
+    fn close(&mut self) {
+        let from = self.seq_off.last().map_or(0, |&o| o as usize);
+        let list = self.seqs.get(from..).unwrap_or_default();
+        debug_assert!(!list.is_empty());
+        let newest = list.first().copied().unwrap_or(0);
+        let oldest = list.last().copied().unwrap_or(0);
         self.seq_off.push(self.seqs.len() as u32);
-        let newest = head.or_else(|| tail.first().copied()).unwrap_or(0);
-        let oldest = tail.last().copied().or(head).unwrap_or(0);
         self.note_seqs(newest, oldest);
         self.newest.push(newest);
-        self.unbounded = end.is_none();
     }
 
     /// Appends fragments `a..b` of `src` unchanged, column by column.
@@ -669,7 +691,7 @@ impl std::fmt::Display for FragError {
             FragError::NoSeqs => "fragment has no sequence",
             FragError::SeqsNotDescending => "fragment sequences not strictly descending",
             FragError::SeqOutOfRange => "fragment sequence outside 1..=MAX_SEQ",
-            FragError::TooLarge => "fragment list above u32 offsets",
+            FragError::TooLarge => "fragment list above u32 offsets or the byte limit",
         };
         f.write_str(m)
     }

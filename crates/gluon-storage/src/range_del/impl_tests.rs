@@ -1,8 +1,9 @@
 //! Implementation tests of slice 049b beyond the acceptance tests in
 //! `tests.rs` (added by the implementer): the leaf split and neighbour
-//! rules of `MemFrags::insert`, `merge` of repeated sequences, and the
+//! rules of `MemFrags::insert`, `merge` of repeated sequences, the
 //! internal searches `count_start_le`, `count_start_lt` and `count_end_le`
-//! against brute force on both search paths (rank and fence).
+//! against brute force on both search paths (rank and fence), and
+//! `merge`'s two cursor kinds (walked, and searched above 32 inputs).
 
 use std::sync::Arc;
 
@@ -142,4 +143,91 @@ fn searches_match_brute_force() {
             assert_eq!(l.count_end_le(k, p), end_le, "{n}: count_end_le({p:02x?})");
         }
     }
+}
+
+/// `n` lists of overlapping tombstones with interleaved sequences
+/// (sequence `r` goes to list `r % n`), so the covering lists of a piece
+/// overlap in sequence range; the last list repeats the first, so some
+/// sequences are in two inputs.
+fn interleaved(n: u64, per: u64) -> Vec<FragList> {
+    let mut lists = vec![FragList::empty(); n as usize];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for r in 1..=n * per {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let a = (x >> 33) % 200;
+        let w = 1 + (x >> 50) % 40;
+        let j = (r % n) as usize;
+        lists[j] = insert(&lists[j], &key(a), Some(&key(a + w)), r).expect("insert");
+    }
+    let first = lists[0].clone();
+    lists.push(first);
+    lists
+}
+
+fn walked(lists: &[&FragList]) -> (Totals, FragList) {
+    let mut t = Totals::default();
+    fragment::merge_into(lists, &mut fragment::Walk([0; 32]), &mut t);
+    let mut b = t.builder();
+    fragment::merge_into(lists, &mut fragment::Walk([0; 32]), &mut b);
+    (t, b.finish())
+}
+
+fn searched(lists: &[&FragList]) -> (Totals, FragList) {
+    let k = gluon_simd::kernels();
+    let mut t = Totals::default();
+    fragment::merge_into(lists, &mut fragment::Search(k), &mut t);
+    let mut b = t.builder();
+    fragment::merge_into(lists, &mut fragment::Search(k), &mut b);
+    (t, b.finish())
+}
+
+fn totals_of(l: &FragList) -> Totals {
+    Totals {
+        frags: l.len(),
+        seqs: l.seq_count() as usize,
+        key_bytes: l.key_bytes() as usize,
+    }
+}
+
+/// Walked and searched cursors give the same merge, equal to merging one
+/// input at a time; above 32 inputs `merge` searches, and `merged_totals`
+/// still counts its output exactly.
+#[test]
+fn merge_cursor_kinds_agree() {
+    for n in [2u64, 5, 31] {
+        let lists = interleaved(n, 12);
+        let refs: Vec<&FragList> = lists.iter().collect();
+        let (wt, w) = walked(&refs);
+        let (st, s) = searched(&refs);
+        assert_eq!(wt, st, "{n} lists: totals");
+        assert_eq!(w, s, "{n} lists: lists");
+        assert_eq!(totals_of(&w), wt, "{n} lists: totals vs list");
+        let mut fold = FragList::empty();
+        for l in &lists {
+            fold = merge(&[&fold, l], u64::MAX).expect("merge");
+        }
+        assert_eq!(w, fold, "{n} lists: vs one at a time");
+        assert_eq!(
+            merge(&refs, u64::MAX).expect("merge"),
+            w,
+            "{n} lists: merge"
+        );
+    }
+    // 40 inputs (41 with the repeat): `merge` takes the searched path.
+    let lists = interleaved(40, 6);
+    let refs: Vec<&FragList> = lists.iter().collect();
+    assert!(refs.len() > 32);
+    let t = merged_totals(&refs);
+    let m = merge(&refs, t.column_bytes()).expect("merge at its totals");
+    assert_eq!(totals_of(&m), t, "41 lists: merged_totals vs merge");
+    let mut fold = FragList::empty();
+    for l in &lists {
+        fold = merge(&[&fold, l], u64::MAX).expect("merge");
+    }
+    assert_eq!(m, fold, "41 lists: vs one at a time");
+    assert_eq!(
+        merge(&refs, t.column_bytes() - 1).map(|l| l.len()),
+        Err(FragError::TooLarge),
+        "41 lists: one byte under"
+    );
 }

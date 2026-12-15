@@ -5,6 +5,14 @@
 //! counts the totals ([`Totals`]), one that writes a builder sized exactly
 //! to them, so a list's columns are allocated once and hold no slack.
 //!
+//! `merge` is the one output not bounded by its inputs (review 1, M1):
+//! its counting pass is public ([`merged_totals`], which allocates
+//! nothing), and `merge` refuses, before it allocates, an output above
+//! the caller's byte limit. Its two passes are one sweep ([`merge_into`])
+//! over the inputs' bounds in key order, with a cursor per input, written
+//! to a counter or to the builder; the union of the covering lists is
+//! copied in runs, so the sweep holds no sequence of its own.
+//!
 //! `insert` is a resumable generator ([`InsertGen`]) over a region of one
 //! or more lists. It yields runs of untouched fragments, which the builder
 //! copies column by column, and the pieces the new tombstone makes. A
@@ -50,18 +58,45 @@ impl Totals {
     }
 }
 
+impl Totals {
+    /// Adds `frags` fragments of `seqs` sequences and `key_bytes` key
+    /// bytes, saturating: a count that saturates does not fit.
+    #[inline]
+    pub(super) fn add(&mut self, frags: usize, seqs: usize, key_bytes: usize) {
+        self.frags = self.frags.saturating_add(frags);
+        self.seqs = self.seqs.saturating_add(seqs);
+        self.key_bytes = self.key_bytes.saturating_add(key_bytes);
+    }
+
+    /// A list's own totals.
+    pub(super) fn of(l: &FragList) -> Totals {
+        Totals {
+            frags: l.len(),
+            seqs: l.seqs.len(),
+            key_bytes: l.keys.len(),
+        }
+    }
+
+    /// [`FragList::column_bytes`] of these totals: the heap of a list's
+    /// columns, without its fence.
+    pub(super) fn column_bytes(&self) -> u64 {
+        FragList::column_bytes(self.frags as u64, self.seqs as u64, self.key_bytes as u64)
+    }
+}
+
 impl Sink for Totals {
     fn piece(&mut self, start: &[u8], end: Option<&[u8]>, head: Option<Seq>, tail: &[Seq]) {
-        self.frags += 1;
-        self.seqs += usize::from(head.is_some()) + tail.len();
-        self.key_bytes += start.len() + end.map_or(0, <[u8]>::len);
+        let seqs = usize::from(head.is_some()).saturating_add(tail.len());
+        self.add(1, seqs, start.len() + end.map_or(0, <[u8]>::len));
     }
 
     fn run(&mut self, src: &FragList, a: usize, b: usize) {
         if a < b {
-            self.frags += b - a;
-            self.seqs += (src.seq_off[b] - src.seq_off[a]) as usize;
-            self.key_bytes += (src.start_off[b] - src.start_off[a]) as usize;
+            self.add(
+                b - a,
+                (src.seq_off[b] - src.seq_off[a]) as usize,
+                (src.start_off[b] - src.start_off[a]) as usize,
+            );
         }
     }
 }
@@ -81,9 +116,10 @@ impl Sink for FragListBuilder {
 /// # Panics
 ///
 /// When the output would pass `u32::MAX` key bytes or sequences. The
-/// inputs of `merge`, `prune`, `clip` and `canonical` are lists already
-/// held in memory under the caps of design 05 §8 (at most 16 MiB a table
-/// section), so this is a budget violation by the caller, not bad input.
+/// outputs of `prune`, `clip` and `canonical` are bounded by their input
+/// (a list already held in memory, under the caps of design 05 §8), so
+/// this is a budget violation by the caller, not bad input. (`merge` is
+/// not bounded by its inputs and returns `TooLarge` instead.)
 fn build_with(emit: impl Fn(&mut dyn Sink)) -> FragList {
     let mut t = Totals::default();
     emit(&mut t);
@@ -511,81 +547,249 @@ pub fn insert(frags: &FragList, start: &[u8], end: Option<&[u8]>, r: Seq) -> Res
 // ---------------------------------------------------------------------------
 // merge, prune, clip, canonical
 
-/// The totals of `merge(lists, _)`'s output, counted without allocating
-/// (review 1, M1): what a caller charges before it merges.
+/// Up to this many inputs, `merge` and [`merged_totals`] keep one cursor
+/// per input in a stack array; above it, they find each input's fragment
+/// by search at every bound. Either way, counting allocates nothing.
+const MERGE_CURSORS: usize = 32;
+
+/// Per input, the first fragment that ends above the current bound (the
+/// one that covers it, or the next one).
+pub(super) trait Cursors {
+    /// That fragment of `lists[j]` at bound `b`; `b` never decreases from
+    /// one call to the next.
+    fn at(&mut self, lists: &[&FragList], j: usize, b: &[u8]) -> usize;
+}
+
+/// One cursor per input (at most [`MERGE_CURSORS`]), walked forward:
+/// each moves past every fragment of its input once in a whole merge.
+pub(super) struct Walk(pub(super) [usize; MERGE_CURSORS]);
+
+impl Cursors for Walk {
+    #[inline]
+    fn at(&mut self, lists: &[&FragList], j: usize, b: &[u8]) -> usize {
+        let l = lists[j];
+        let c = &mut self.0[j];
+        while *c < l.len() && l.end(*c).is_some_and(|e| e <= b) {
+            *c += 1;
+        }
+        *c
+    }
+}
+
+/// No state: each input's fragment found by its fence or `rank16_u64`.
+pub(super) struct Search(pub(super) &'static Kernels);
+
+impl Cursors for Search {
+    #[inline]
+    fn at(&mut self, lists: &[&FragList], j: usize, b: &[u8]) -> usize {
+        lists[j].count_end_le(self.0, b)
+    }
+}
+
+/// Where `merge`'s pieces go: a counter ([`Totals`]) or a builder.
+pub(super) trait MergeOut {
+    /// Starts the piece `[start, end)`; `None` is unbounded.
+    fn piece_open(&mut self, start: &[u8], end: Option<&[u8]>);
+    /// Appends a run of the piece's list, all below the previous run.
+    fn piece_run(&mut self, seqs: &[Seq]);
+    /// Ends the piece.
+    fn piece_close(&mut self);
+}
+
+impl MergeOut for Totals {
+    #[inline]
+    fn piece_open(&mut self, start: &[u8], end: Option<&[u8]>) {
+        self.add(1, 0, start.len() + end.map_or(0, <[u8]>::len));
+    }
+
+    #[inline]
+    fn piece_run(&mut self, seqs: &[Seq]) {
+        self.add(0, seqs.len(), 0);
+    }
+
+    #[inline]
+    fn piece_close(&mut self) {}
+}
+
+impl MergeOut for FragListBuilder {
+    #[inline]
+    fn piece_open(&mut self, start: &[u8], end: Option<&[u8]>) {
+        self.open(start, end);
+    }
+
+    #[inline]
+    fn piece_run(&mut self, seqs: &[Seq]) {
+        self.seqs.extend_from_slice(seqs);
+    }
+
+    #[inline]
+    fn piece_close(&mut self) {
+        self.close();
+    }
+}
+
+/// §3.3's merge, piece by piece, into `out`. The bounds are every start
+/// and end of every input, visited in order without collecting them: the
+/// next bound is the least edge above the current one over the inputs'
+/// current fragments. A piece `[b, next)` that some input covers gets the
+/// descending union of the covering lists ([`union_into`]). Every edge
+/// is a bound, so an input's fragment covers all of a piece or none of
+/// it. Allocates nothing.
+pub(super) fn merge_into<'a>(
+    lists: &[&'a FragList],
+    cur: &mut impl Cursors,
+    out: &mut impl MergeOut,
+) {
+    let first = lists
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|&l| l.start(0))
+        .min();
+    let Some(mut b) = first else {
+        return;
+    };
+    loop {
+        // The least edge above `b`; `None`: no input has one.
+        let mut next: Option<&'a [u8]> = None;
+        let mut covered = false;
+        for (j, &l) in lists.iter().enumerate() {
+            let i = cur.at(lists, j, b);
+            if i >= l.len() {
+                continue;
+            }
+            let s = l.start(i);
+            // Fragment `i` ends above `b`: its start is above `b`, or it
+            // covers `b` and its end is the edge (none when unbounded).
+            let edge = if s > b {
+                Some(s)
+            } else {
+                covered = true;
+                l.end(i)
+            };
+            if let Some(e) = edge {
+                next = Some(next.map_or(e, |n| n.min(e)));
+            }
+        }
+        if covered {
+            out.piece_open(b, next);
+            union_into(lists, cur, b, out);
+            out.piece_close();
+        }
+        match next {
+            Some(n) => b = n,
+            None => return,
+        }
+    }
+}
+
+/// The descending union of the lists of the fragments that cover `b`,
+/// written to `out` in runs: each step finds the input whose next
+/// sequence is the largest and copies its sequences above every other
+/// input's next one. A sequence in several lists is written once.
+/// Disjoint lists take one step each.
+fn union_into(lists: &[&FragList], cur: &mut impl Cursors, b: &[u8], out: &mut impl MergeOut) {
+    // The last sequence written; the next one is below it.
+    let mut last: Option<Seq> = None;
+    loop {
+        let mut best: &[Seq] = &[];
+        let mut second: Option<Seq> = None;
+        for (j, &l) in lists.iter().enumerate() {
+            let i = cur.at(lists, j, b);
+            if i >= l.len() || l.start(i) > b {
+                continue;
+            }
+            let list = l.seqs(i);
+            let rest = match last {
+                Some(x) => &list[list.partition_point(|&q| q >= x)..],
+                None => list,
+            };
+            let Some(&v) = rest.first() else {
+                continue;
+            };
+            match best.first() {
+                Some(&w) if w >= v => second = second.max(Some(v)),
+                Some(&w) => {
+                    second = second.max(Some(w));
+                    best = rest;
+                }
+                None => best = rest,
+            }
+        }
+        if best.is_empty() {
+            return;
+        }
+        let n = match second {
+            // At least one: on a tie the other copy is skipped next step.
+            Some(y) => best.partition_point(|&q| q > y).max(1),
+            None => best.len(),
+        };
+        let run = &best[..n];
+        out.piece_run(run);
+        last = run.last().copied();
+    }
+}
+
+/// [`merge_into`] with a cursor per input on the stack, or by search above
+/// [`MERGE_CURSORS`] inputs.
+fn merge_any(lists: &[&FragList], out: &mut impl MergeOut) {
+    if lists.len() <= MERGE_CURSORS {
+        merge_into(lists, &mut Walk([0; MERGE_CURSORS]), out);
+    } else {
+        merge_into(lists, &mut Search(gluon_simd::kernels()), out);
+    }
+}
+
+/// The one non-empty input, when there is exactly one.
+fn only<'a>(lists: &[&'a FragList]) -> Option<&'a FragList> {
+    let mut it = lists.iter().copied().filter(|l| !l.is_empty());
+    let one = it.next()?;
+    it.next().is_none().then_some(one)
+}
+
+/// The totals of [`merge`]'s output (fragments, sequences, key bytes),
+/// counted without building it and without allocating (review 1, M1). The
+/// counts saturate rather than overflow; a saturated count does not
+/// [`Totals::fits`].
+///
+/// A merge is not bounded by its inputs: one fragment of `F` sequences
+/// merged with `M` small fragments inside it gives about `2·F·M`
+/// sequences. So a caller charges these totals
+/// ([`FragList::column_bytes`]) to its budget before it merges.
 pub fn merged_totals(lists: &[&FragList]) -> Totals {
-    let _ = lists;
-    todo!("slice 049b review 1 (M1): merged_totals")
+    if let Some(one) = only(lists) {
+        return Totals::of(one);
+    }
+    let mut t = Totals::default();
+    merge_any(lists, &mut t);
+    t
 }
 
 /// §3.3: splits at every boundary of every input; each piece's list is the
 /// descending union of the lists that cover it. Inputs may overlap in key
 /// range. Sequences are unique across them in use; a repeated one is kept
-/// once.
+/// once. Leaves its inputs as they were.
 ///
-/// Bounded (review 1, M1): it counts the output first
-/// ([`merged_totals`]) and returns [`FragError::TooLarge`], before it
-/// allocates anything, when the output's columns
-/// (`FragList::column_bytes` of those totals, the fence not included)
-/// would pass `limit_bytes`, or when the output would pass `u32` offsets.
+/// Bounded (review 1, M1): it counts the output first ([`merged_totals`])
+/// and returns [`FragError::TooLarge`], before it allocates anything, when
+/// the output's columns (`FragList::column_bytes` of those totals, the
+/// fence not included) would pass `limit_bytes`, or when the output would
+/// pass `u32` offsets ([`Totals::fits`]). Otherwise it builds the list in
+/// one allocation per column sized to those totals, then the fence; it
+/// holds no copy of a sequence or bound, so its peak heap is its output
+/// plus what `FenceIndex::build` uses while it runs. 049e charges
+/// `merged_totals` to its budget before it calls `merge`, and passes what
+/// it charged as `limit_bytes`.
 pub fn merge(lists: &[&FragList], limit_bytes: u64) -> std::result::Result<FragList, FragError> {
-    // Red stub (review 1, M1): the count and both refusals are the
-    // implementer's; this is the unbounded merge.
-    let _ = limit_bytes;
-    let lists: Vec<&FragList> = lists.iter().copied().filter(|l| !l.is_empty()).collect();
-    match lists.as_slice() {
-        [] => return Ok(FragList::empty()),
-        [one] => return Ok((*one).clone()),
-        _ => {}
+    let t = merged_totals(lists);
+    if !t.fits() || t.column_bytes() > limit_bytes {
+        return Err(FragError::TooLarge);
     }
-    let mut bounds: Vec<&[u8]> = Vec::with_capacity(lists.iter().map(|l| 2 * l.len()).sum());
-    for l in &lists {
-        for i in 0..l.len() {
-            bounds.push(l.start(i));
-            if let Some(e) = l.end(i) {
-                bounds.push(e);
-            }
-        }
+    if let Some(one) = only(lists) {
+        return Ok(one.clone());
     }
-    bounds.sort_unstable();
-    bounds.dedup();
-    // Each output piece: its bound index and its list in `pool`.
-    let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(bounds.len());
-    let mut pool: Vec<Seq> = Vec::new();
-    // Per list: the first fragment that ends above the current bound.
-    let mut cursor = vec![0usize; lists.len()];
-    for (j, &b) in bounds.iter().enumerate() {
-        let from = pool.len();
-        for (l, c) in lists.iter().zip(cursor.iter_mut()) {
-            while *c < l.len() && l.end(*c).is_some_and(|e| e <= b) {
-                *c += 1;
-            }
-            // Every edge is a bound, so a fragment covers all of the piece
-            // `[b, next bound)` or none of it.
-            if *c < l.len() && l.start(*c) <= b {
-                pool.extend_from_slice(l.seqs(*c));
-            }
-        }
-        let piece = &mut pool[from..];
-        if piece.is_empty() {
-            continue;
-        }
-        piece.sort_unstable_by(|x, y| y.cmp(x));
-        let mut w = 1;
-        for r in 1..piece.len() {
-            if piece[r] != piece[w - 1] {
-                piece[w] = piece[r];
-                w += 1;
-            }
-        }
-        pool.truncate(from + w);
-        plan.push((j, from, from + w));
-    }
-    Ok(build_with(|sink| {
-        for &(j, a, b) in &plan {
-            sink.piece(bounds[j], bounds.get(j + 1).copied(), None, &pool[a..b]);
-        }
-    }))
+    let mut b = t.builder();
+    merge_any(lists, &mut b);
+    Ok(b.finish())
 }
 
 /// §3.3: keeps every sequence above `oldest` and the newest at or below it,
