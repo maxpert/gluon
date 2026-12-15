@@ -101,6 +101,7 @@ use crate::error::{Error, Result};
 use crate::iter::{MergingIter, ReadSet, Source};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::page::{Canary, planted};
+use crate::range_del::SpanCursor;
 use crate::table_cache::MetaCharge;
 
 /// `next` calls between two checks of the buffers' charge (see the module
@@ -167,6 +168,10 @@ struct State<'db> {
     saved_value: Vec<u8>,
     /// The saved buffers' capacities when last charged.
     saved_charged: usize,
+    /// Slice 049d (design 05 §5.4, §5.6): the span cursor, built with the
+    /// merge when a range tombstone may exist; `None` otherwise. Boxed, as
+    /// the merge.
+    span: Option<Box<SpanCursor>>,
 }
 
 impl fmt::Debug for DbIter<'_> {
@@ -230,6 +235,7 @@ impl<'db> DbIter<'db> {
                 saved_key: Vec::new(),
                 saved_value: Vec::new(),
                 saved_charged: 0,
+                span: None,
             },
             pin,
             _not_sync: PhantomData,
@@ -272,7 +278,11 @@ impl<'db> DbIter<'db> {
             st.valid = false;
         }
         st.check_in -= 1;
-        if st.check_in == 0 || !st.valid || st.merge.as_ref().is_some_and(|m| m.grew()) {
+        if st.check_in == 0
+            || !st.valid
+            || st.merge.as_ref().is_some_and(|m| m.grew())
+            || st.span_changed()
+        {
             self.update_charge();
         }
         r
@@ -314,6 +324,7 @@ impl<'db> DbIter<'db> {
             || !st.valid
             || st.saved_bytes() != st.saved_charged
             || st.merge.as_ref().is_some_and(|m| m.grew())
+            || st.span_changed()
         {
             self.update_charge();
         }
@@ -397,6 +408,14 @@ impl<'db> DbIter<'db> {
                 size_of::<MergingIter<'_, true>>().saturating_add(m.held_bytes())
             })
             .saturating_add(st.saved_charged) as u64;
+        // Slice 049d (§8): the level lists the span cursor holds, which the
+        // table cache may have let go.
+        if let Some(sp) = st.span.as_mut() {
+            sp.take_changed();
+        }
+        let bytes = bytes.saturating_add(st.span.as_ref().map_or(0, |sp| {
+            (size_of::<SpanCursor>() as u64).saturating_add(sp.held_bytes())
+        }));
         let pin = &mut self.pin;
         if bytes != pin.charged {
             pin.charge.set(bytes);
@@ -422,10 +441,18 @@ impl<'db> State<'db> {
         match self.merge.as_mut() {
             Some(m) => m.seek(target)?,
             None => {
+                self.span = super::span_cursor(&self.sv, self.seq)?.map(Box::new);
                 self.merge = Some(Box::new(build(core, &self.sv, target)?.watched()));
             }
         }
         self.resolve()
+    }
+
+    /// Slice 049d: whether the span cursor's held lists changed since the
+    /// last charge.
+    #[inline]
+    fn span_changed(&mut self) -> bool {
+        self.span.as_mut().is_some_and(|sp| sp.take_changed())
     }
 
     /// From the merge's current entry, steps to the first visible value
@@ -453,6 +480,14 @@ impl<'db> State<'db> {
             }
             if s.seq() > self.seq && !planted(Canary::IterIgnoresSnapshot) {
                 m.advance()?;
+                continue;
+            }
+            // Slice 049d (design 05 §5.4): the newest visible version,
+            // covered by a newer range tombstone: the key is dead.
+            if let Some(sp) = self.span.as_mut()
+                && sp.seq_at(s.key())?.0 > s.seq()
+            {
+                m.skip_user_key()?;
                 continue;
             }
             match s.kind() {
@@ -515,6 +550,7 @@ impl<'db> State<'db> {
             return Ok(());
         }
         if self.merge.is_none() {
+            self.span = super::span_cursor(&self.sv, self.seq)?.map(Box::new);
             let sources = sources(core, &self.sv)?;
             self.merge = Some(Box::new(MergingIter::unpositioned(sources).watched()));
         }
@@ -590,8 +626,10 @@ impl<'db> State<'db> {
             }
             self.saved_key.clear();
             self.saved_key.extend_from_slice(key);
-            // The kind of the newest visible version passed so far.
+            // The kind of the newest visible version passed so far, and
+            // its sequence (slice 049d: compared with the cover).
             let mut newest: Option<Kind> = None;
+            let mut newest_seq: Seq = 0;
             loop {
                 let s = m.source(w);
                 if s.seq() > self.seq {
@@ -607,6 +645,7 @@ impl<'db> State<'db> {
                         self.saved_value.extend_from_slice(s.value());
                     }
                     newest = Some(kind);
+                    newest_seq = s.seq();
                 }
                 m.prev()?;
                 match m.current() {
@@ -615,8 +654,16 @@ impl<'db> State<'db> {
                 }
             }
             if newest == Some(Kind::Value) {
-                self.valid = true;
-                return Ok(());
+                // Slice 049d (design 05 §5.4): unless a newer range
+                // tombstone covers it.
+                let covered = match self.span.as_mut() {
+                    Some(sp) => sp.seq_at(&self.saved_key)?.0 > newest_seq,
+                    None => false,
+                };
+                if !covered {
+                    self.valid = true;
+                    return Ok(());
+                }
             }
         }
     }

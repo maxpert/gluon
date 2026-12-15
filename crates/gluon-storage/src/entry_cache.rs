@@ -1123,7 +1123,17 @@ pub struct EntryCache {
     allocated: u64,
     hooked: AtomicBool,
     hook: Mutex<Option<Hook>>,
+    /// Slice 049d (design 05 §4.2): the largest sequence of the last range
+    /// delete, stored before it is published. An entry filled before it
+    /// (`as_of < range_epoch`) is not used, and a fill below it dies. On a
+    /// line of its own: only range deletes write it.
+    range_epoch: Epoch,
 }
+
+/// [`EntryCache::range_epoch`]'s line.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct Epoch(AtomicU64);
 
 impl std::fmt::Debug for EntryCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1197,7 +1207,23 @@ impl EntryCache {
             allocated,
             hooked: AtomicBool::new(false),
             hook: Mutex::new(None),
+            range_epoch: Epoch::default(),
         })
+    }
+
+    /// Slice 049d (design 05 §4.2), the writer's store: `r` is the largest
+    /// sequence of a range delete batch, stored (sequentially consistent)
+    /// before the batch is published. Monotonic: writes are serialised and
+    /// sequences rise.
+    #[inline]
+    pub(crate) fn store_range_epoch(&self, r: Seq) {
+        self.range_epoch.0.store(r, Ordering::SeqCst);
+    }
+
+    /// The range epoch (design 05 §4.2).
+    #[inline]
+    fn range_epoch(&self) -> Seq {
+        self.range_epoch.0.load(Ordering::SeqCst)
     }
 
     pub fn layout(&self) -> Layout {
@@ -1269,6 +1295,14 @@ impl EntryCache {
         let buf = &st.ring(m).buf;
         let h = header(buf, off);
         if h.state != LIVE || !h.usable(s) {
+            return None;
+        }
+        // Slice 049d (design 05 §4.2): an entry filled before the last
+        // range delete may be covered by it; the writer names no key, so
+        // the epoch refuses it.
+        if h.as_of < self.range_epoch()
+            && !crate::page::planted(crate::page::Canary::ProbeIgnoresEpoch)
+        {
             return None;
         }
         let meta = &st.buckets[w.bucket].meta[w.way];
@@ -1426,7 +1460,9 @@ impl EntryCache {
         if link_late {
             linked.fetch_add(1, Ordering::SeqCst);
         }
-        if stamp > as_of {
+        // Slice 049d (design 05 §4.2): or a range delete the fill did not
+        // see.
+        if stamp.max(self.range_epoch()) > as_of {
             st.unlink(me, linked);
             st.c.killed_fills += 1;
             return Fill::Killed;
@@ -1459,7 +1495,10 @@ impl EntryCache {
     ) -> Fill {
         drop(st);
         self.hook(Point::FillInserted);
-        let stale = self.stamps[stamp_slot(hash)].load(Ordering::SeqCst) > as_of;
+        let stale = self.stamps[stamp_slot(hash)]
+            .load(Ordering::SeqCst)
+            .max(self.range_epoch())
+            > as_of;
         let mut st = write(slot);
         let mut from = 0;
         while let Some(w) = st.find_from(self.kernels, hash, key, from) {

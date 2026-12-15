@@ -112,9 +112,11 @@ use crate::page::{Canary, planted};
 
 mod fragment;
 mod mem;
+mod span;
 
 pub use fragment::{Totals, canonical, clip, insert, merge, merged_totals, prune};
 pub use mem::MemFrags;
+pub(crate) use span::SpanCursor;
 
 pub use crate::key::Seq;
 

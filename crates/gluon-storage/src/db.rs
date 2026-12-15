@@ -148,6 +148,7 @@ use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
 use crate::page::{Canary as PageCanary, planted as planted_page};
+use crate::range_del::SpanCursor;
 use crate::table::{self, table_path};
 use crate::table_cache::{self, DeferredTables, LoadedTable, TableCache};
 use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
@@ -5968,7 +5969,40 @@ fn scan_sv(
         set.level(l);
     }
     let sources = set.sources(std::iter::once(&sv.mem).chain(&sv.imms));
-    iter::scan(sources, snapshot, start, end, limit)
+    // Slice 049d (design 05 §5.1, §5.4): the span cursor, only when a
+    // range tombstone may exist.
+    let mut span = span_cursor(sv, snapshot)?;
+    iter::scan_spanned(sources, snapshot, start, end, limit, span.as_mut())
+}
+
+/// Slice 049d (design 05 §5.4, §5.7): the span cursor of a scan of `sv` at
+/// `snapshot`, or `None` when no range tombstone can be met (§5.1: the
+/// version and the sealed memtables hold none, and the memtable's flag is
+/// clear; the flag is loaded after `snapshot` was). Sources newest first:
+/// the memtable lists, then each L0 table's list (L0 tables are read by
+/// the scan anyway), then each level with marked tables (lazily, §5.7).
+pub(crate) fn span_cursor(sv: &SuperVersion, snapshot: Seq) -> Result<Option<SpanCursor>> {
+    if !sv.may_have_range_dels() {
+        return Ok(None);
+    }
+    let mut span = SpanCursor::new(snapshot);
+    for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
+        if let Some(f) = mem.range_dels() {
+            span.mem(f);
+        }
+    }
+    let mut levels = sv.version.levels.iter().enumerate();
+    if let Some((_, l0)) = levels.next() {
+        for t in l0.iter().filter(|t| t.meta.rd.is_some()) {
+            if let Some(list) = t.range_dels()? {
+                span.table(list);
+            }
+        }
+    }
+    for (i, _) in levels {
+        span.level(&sv.version, i);
+    }
+    Ok((!span.is_empty()).then_some(span))
 }
 
 /// The most a point read's scratch keeps between reads (slice 040).
@@ -6030,6 +6064,9 @@ fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// Slice 044a: P0 first (the filter blocks of the first [`P0_TABLES`]
 /// candidate tables, design 04 §3.1), and one copy: the table writes the
 /// value straight into the returned `Vec`, reserved to its length.
+///
+/// Slice 049d (design 05 §5.1-§5.3): when §5.1's checks say a range
+/// tombstone may exist, [`get_one_rd`] answers instead.
 fn get_one(
     sv: &SuperVersion,
     snapshot: Seq,
@@ -6037,6 +6074,9 @@ fn get_one(
     hash: Option<u64>,
     pages: Option<&Pages>,
 ) -> Result<(Option<Vec<u8>>, Seq)> {
+    if sv.may_have_range_dels() {
+        return get_one_rd(sv, snapshot, key, hash, pages);
+    }
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
         if let Some((seq, kind, value)) = mem.get(key, snapshot) {
             return Ok((visible(kind, value), seq));
@@ -6062,6 +6102,76 @@ fn get_one(
                 },
                 seq,
             ));
+        }
+    }
+    Ok((None, 0))
+}
+
+/// Design 05 §5.2's decision for one source, from its covering sequence
+/// `c` at the snapshot (0 if none) and the version it found, if any:
+/// `Some((answer, vseq))` ends the get (§4.2's `vseq` table), `None` goes
+/// on to the next source.
+#[inline]
+fn decide<T>(c: Seq, point: Option<(T, Seq)>) -> Option<(Option<T>, Seq)> {
+    match point {
+        // The canary: the source's own cover is not compared.
+        Some((v, p)) if planted_page(PageCanary::NoEarlyStopCompare) => Some((Some(v), p)),
+        Some((_, p)) if c > p => Some((None, c)),
+        Some((v, p)) => Some((Some(v), p)),
+        None if c > 0 => Some((None, c)),
+        None => None,
+    }
+}
+
+/// [`get_one`] when a range tombstone may exist (design 05 §5.2): per
+/// source, newest first, the covering sequence `c` at the snapshot is
+/// computed before the point lookup (a filter that rejects the key must
+/// not skip the source's tombstones), then [`decide`]. A tombstone above
+/// every older version (`c > 0` with no version here) stops the get: no
+/// older source is read. Candidate tables are chosen by their extended
+/// bounds (the manifest's), so a table whose fragments run past its last
+/// entry is visited.
+fn get_one_rd(
+    sv: &SuperVersion,
+    snapshot: Seq,
+    key: &[u8],
+    hash: Option<u64>,
+    pages: Option<&Pages>,
+) -> Result<(Option<Vec<u8>>, Seq)> {
+    for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
+        let c = mem.range_dels().map_or(0, |f| f.cover(key, snapshot));
+        let point = mem
+            .get(key, snapshot)
+            .map(|(seq, kind, value)| ((kind, value), seq));
+        if let Some((ans, vseq)) = decide(c, point) {
+            return Ok((ans.and_then(|(kind, value)| visible(kind, value)), vseq));
+        }
+    }
+    let hash = hash.unwrap_or_else(|| key_hash(key));
+    let mut cache = CacheRef::new(pages);
+    let mut value = Vec::new();
+    for t in candidates(sv, key) {
+        let r = t.with(|lt| {
+            let c = lt
+                .table()
+                .range_dels()
+                .map_or(0, |l| l.cover(key, snapshot));
+            let point = lt.get(key, hash, snapshot, &mut cache, &mut value)?;
+            // The canary: a source whose filter rejects the key (so its
+            // lookup finds nothing) loses its tombstones.
+            let c = if point.is_none() && planted_page(PageCanary::CoverAfterFilter) {
+                0
+            } else {
+                c
+            };
+            Ok(decide(c, point))
+        })?;
+        if let Some((ans, vseq)) = r {
+            let v = match ans {
+                Some(ValueKind::Tombstone) | None => None,
+                Some(_) => Some(std::mem::take(&mut value)),
+            };
+            return Ok((v, vseq));
         }
     }
     Ok((None, 0))
@@ -6132,16 +6242,26 @@ fn lookup(
     let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
     let mut pending: Vec<usize> = (0..n).collect();
 
+    // Slice 049d (design 05 §5.3): with a range tombstone possible, each
+    // source's covering sequence per key, before its lookup (`decide`).
+    let rd = sv.may_have_range_dels();
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
         if pending.is_empty() {
             return Ok(out);
         }
-        pending.retain(|&i| match mem.get(keys[i], snapshot) {
-            Some((_, kind, value)) => {
-                out[i] = visible(kind, value);
-                false
+        let frags = if rd { mem.range_dels() } else { None };
+        pending.retain(|&i| {
+            let c = frags.as_ref().map_or(0, |f| f.cover(keys[i], snapshot));
+            let point = mem
+                .get(keys[i], snapshot)
+                .map(|(seq, kind, value)| ((kind, value), seq));
+            match decide(c, point) {
+                Some((ans, _)) => {
+                    out[i] = ans.and_then(|(kind, value)| visible(kind, value));
+                    false
+                }
+                None => true,
             }
-            None => true,
         });
     }
     if pending.is_empty() {
@@ -6160,6 +6280,7 @@ fn lookup(
             out: &mut out,
             resolved: &mut resolved,
             buf,
+            rd,
         };
         // Table, then key: each table's keys in key order.
         let by_key = |a: &(usize, usize), b: &(usize, usize)| {
@@ -6220,6 +6341,9 @@ struct Batch<'a> {
     out: &'a mut [Option<Vec<u8>>],
     resolved: &'a mut [bool],
     buf: &'a mut Vec<u8>,
+    /// Slice 049d: a range tombstone may exist (design 05 §5.1): each
+    /// table's covering sequence is taken per key (§5.3).
+    rd: bool,
 }
 
 impl Batch<'_> {
@@ -6241,6 +6365,9 @@ impl Batch<'_> {
         table: &LoadedTable,
         cand: impl Iterator<Item = usize>,
     ) -> Result<()> {
+        if let Some(frags) = table.table().range_dels().filter(|_| self.rd) {
+            return self.probe_loaded_rd(table, frags, cand);
+        }
         for i in cand {
             if let Some((kind, _)) = table.get(
                 self.keys[i],
@@ -6251,6 +6378,44 @@ impl Batch<'_> {
             )? {
                 self.out[i] = found(kind, self.buf);
                 self.resolved[i] = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Batch::probe_loaded`] on a table with fragments `frags` (design 05
+    /// §5.3): per key, its covering sequence before its lookup, then
+    /// [`decide`].
+    fn probe_loaded_rd(
+        &mut self,
+        table: &LoadedTable,
+        frags: &crate::range_del::FragList,
+        cand: impl Iterator<Item = usize>,
+    ) -> Result<()> {
+        for i in cand {
+            let c = frags.cover(self.keys[i], self.snapshot);
+            let point = table.get(
+                self.keys[i],
+                self.hashes[i],
+                self.snapshot,
+                &mut self.cache,
+                self.buf,
+            )?;
+            let c = if point.is_none() && planted_page(PageCanary::CoverAfterFilter) {
+                0
+            } else {
+                c
+            };
+            match decide(c, point) {
+                Some((Some(kind), _)) => {
+                    self.out[i] = found(kind, self.buf);
+                    self.resolved[i] = true;
+                }
+                Some((None, _)) => {
+                    self.out[i] = None;
+                    self.resolved[i] = true;
+                }
+                None => {}
             }
         }
         Ok(())
