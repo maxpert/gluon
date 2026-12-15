@@ -1037,26 +1037,24 @@ impl TableCache {
     }
 
     /// **F1:** charges `bytes` to `charge` if they fit the share's free room
-    /// now with no eviction and `reserve` bytes left over, under the lock;
-    /// returns whether they did.
-    fn charge_if_fits(self: &Arc<Self>, charge: &mut MetaCharge, bytes: u64, reserve: u64) -> bool {
-        let _held = self.lock();
-        if self.over_by(bytes.saturating_sub(charge.bytes).saturating_add(reserve)) {
-            return false;
+    /// now with no eviction and `reserve` bytes left over (pending bytes
+    /// counted as freed, as [`TableCache::make_room`] counts them); returns
+    /// whether they did. The decision and the charge are one
+    /// compare-and-swap ([`MetaCharge::try_grow`]), so a lock-free growth
+    /// elsewhere cannot take the room between them (048a merge). A charge
+    /// at or above `bytes` shrinks to it and fits.
+    fn charge_if_fits(&self, charge: &mut MetaCharge, bytes: u64, reserve: u64) -> bool {
+        match self.ledger.limits.metadata.checked_sub(reserve) {
+            Some(limit) => charge.try_grow(bytes, limit),
+            None => false,
         }
-        // Slice 050 race test hook (048a merge): a lock-free growth on
-        // another thread may land here, after the decision and before the
-        // charge (`tests::charge_if_fits_*`).
-        budget::seam();
-        charge.set_raw(bytes);
-        true
     }
 
     /// **F2:** whether a promotion of `t` (a shell) may start: none is in
     /// flight, its earlier one did not fail, and its Full charge fits the
     /// share's free room with `limit / 16` left over. A relaxed pre-check
-    /// for the get path; [`TableCache::promote`] checks again under the
-    /// lock.
+    /// for the get path; [`TableCache::promote`] decides again as it
+    /// charges (one compare-and-swap).
     #[inline]
     fn may_promote(&self, t: &LoadedTable) -> bool {
         !self.promoting.load(Ordering::Relaxed)
@@ -1096,8 +1094,9 @@ impl TableCache {
     }
 
     /// **F2: promotes `shell`, `h`'s shell, to Full** on this thread, if it
-    /// may ([`TableCache::may_promote`], again under the lock, and the
-    /// store-wide flag taken): charges its Full charge with no eviction,
+    /// may (the store-wide flag taken, the slot still holding `shell`, and
+    /// F2's fit decided and charged in one compare-and-swap,
+    /// [`MetaCharge::try_grow`]): charges its Full charge with no eviction,
     /// reads and verifies its region ([`Table2::promoted`]), charges the
     /// exact bytes (never evicting), and swaps the slot if it still holds
     /// `shell` and the exact charge fits with the margin (review F3; else
@@ -1128,14 +1127,15 @@ impl TableCache {
             if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, shell)) {
                 return None;
             }
-            if !evicts {
-                if !self.promotion_fits(shell) {
-                    return None;
-                }
-                // Slice 050 race test hook (048a merge): as in
-                // `charge_if_fits` (`tests::promotion_*`).
-                budget::seam();
-                charge.set_raw(shell.wanted());
+        }
+        if !evicts {
+            // F2's fit (`promotion_fits`), decided and charged in one
+            // compare-and-swap (048a merge): `live + wanted ≤ limit −
+            // limit/16 + the shell's charge`, pending counted as freed.
+            let limit = self.ledger.limits.metadata;
+            let within = (limit - limit / PROMOTION_MARGIN).saturating_add(shell.charged());
+            if !charge.try_grow(shell.wanted(), within) {
+                return None;
             }
         }
         if evicts {
@@ -1367,9 +1367,10 @@ impl MetaCharge {
         MetaCharge::new(&cache.ledger, Some(cache))
     }
 
-    /// Makes the charge `bytes` without making room (slice 050: F1's
-    /// charge that fits, a demotion's shell under the lock, a promotion,
-    /// which never evicts).
+    /// Makes the charge `bytes` without making room or checking the share
+    /// (slice 050: a demotion's shell under the lock, a promotion's exact
+    /// bytes, checked after and rolled back if they do not fit). A fit
+    /// check charges through [`MetaCharge::try_grow`] instead.
     pub(crate) fn set_raw(&mut self, bytes: u64) {
         self.charge.set(bytes);
         self.bytes = bytes;
@@ -1378,6 +1379,21 @@ impl MetaCharge {
     /// The bytes charged.
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Grows the charge to `bytes` only if the share's live bytes, less
+    /// the bytes the cache counts as pending, stay within `limit` after it:
+    /// the decision and the charge in one compare-and-swap
+    /// ([`Charge::try_grow`]), never evicting. Returns whether it grew (a
+    /// charge at or above `bytes` shrinks to it and returns true).
+    pub(crate) fn try_grow(&mut self, bytes: u64, limit: u64) -> bool {
+        let none = AtomicU64::new(0);
+        let pending = self.room.as_ref().map_or(&none, |c| &c.pending);
+        let grew = self.charge.try_grow(bytes, limit, pending);
+        if grew {
+            self.bytes = bytes;
+        }
+        grew
     }
 
     /// Makes the charge `bytes`. Growth that fits the share's free room
