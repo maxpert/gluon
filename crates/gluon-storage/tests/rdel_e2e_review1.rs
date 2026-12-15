@@ -887,7 +887,26 @@ fn l2_reserve_case(
     Arc<Db>,
     Model,
 ) {
-    let o = l2_opts();
+    l2_reserve_case_with(l2_opts(), n_of, |_| {}, step, ctx)
+}
+
+/// [`l2_reserve_case`] with options `o`; `before` sees the store after the
+/// writes and their flushes, just before `compact_all`.
+fn l2_reserve_case_with(
+    o: Options,
+    n_of: impl FnOnce(u64, u64, u64) -> u64,
+    before: impl FnOnce(&Db),
+    step: &Step,
+    ctx: &str,
+) -> (
+    gluon_storage::Result<()>,
+    u64,
+    u64,
+    u64,
+    bool,
+    Arc<Db>,
+    Model,
+) {
     let builder = gluon_storage::budget::reserve_terms(&o).1;
     let fs = SimFs::new();
     let probe = Arc::new(Probe::default());
@@ -911,6 +930,7 @@ fn l2_reserve_case(
     let l0 = db.shape().tables.first().copied().unwrap_or(0);
     assert!(l0 >= 2, "{ctx}: fixture: {l0} L0 tables");
     let refusals = db.memory_usage().carry_refusals;
+    before(&db);
     step.at("compact_all (sampled)");
     probe.armed.store(true, Ordering::Release);
     let r = db.compact_all();
@@ -928,21 +948,29 @@ fn l2_reserve_case(
 
 /// A carry whose columns lie between `(limit - builder) / 2` and
 /// `limit / 2`: the list and its largest piece fit the share, but not with
-/// the builder's reserve beside them. Refused up front (decision 3's
-/// `OverBudget`, counted, not poisoned), never written over the share.
+/// the builder's reserve beside them. The metadata share is capped at 1 B
+/// (`metadata_limit`), so it has no unused bytes the carry could borrow
+/// (ruling "Fix 4": the borrow comes from the metadata share's unused
+/// bytes). Refused up front (decision 3's `OverBudget`, counted, not
+/// poisoned), never written over the share.
 #[test]
 fn l2_carry_refused_when_builder_reserve_does_not_fit() {
-    let name = "L2 extended: list + piece fit, builder reserve does not (Manual)";
+    let name = "L2 extended: list + piece fit, builder reserve does not, no headroom (Manual)";
     watch(name, Duration::from_secs(30), move |step| {
         let ctx = name;
+        let mut o = l2_opts();
+        o.metadata_limit = Some(1);
         let mut cols = 0;
-        let (r, peak, limit, builder, counted, db, mut m) = l2_reserve_case(
+        let mut usage = None;
+        let (r, peak, limit, builder, counted, db, mut m) = l2_reserve_case_with(
+            o,
             |limit, builder, per| {
                 // Midway between the two bounds.
                 let n = (limit - builder / 2) / 2 / per;
                 cols = FragList::column_bytes(n, n, n * 2 * L2_KEY as u64);
                 n
             },
+            |db| usage = Some(db.memory_usage()),
             step,
             ctx,
         );
@@ -950,6 +978,27 @@ fn l2_carry_refused_when_builder_reserve_does_not_fit() {
             cols > (limit - builder) / 2 && cols < limit / 2,
             "{ctx}: fixture: {cols} B of columns, not between ({limit} - {builder}) / 2 and \
              {limit} / 2"
+        );
+        // No headroom to borrow: the list and its piece (at least twice the
+        // columns) beside the builder's reserve pass the background share
+        // by `short` bytes; the metadata share's unused bytes before
+        // `compact_all`, and its whole limit (so at no moment during it),
+        // are below that.
+        let u = usage.expect("the hook ran");
+        let short = 2 * cols + builder - limit;
+        let headroom = u.metadata.limit.saturating_sub(u.metadata.live);
+        eprintln!(
+            "{ctx}: background share {limit} B, builder reserve {builder} B, {cols} B of \
+             columns, shortfall {short} B; metadata share {} B, {} B live, headroom \
+             {headroom} B",
+            u.metadata.limit, u.metadata.live
+        );
+        assert!(
+            headroom < short && u.metadata.limit < short,
+            "{ctx}: fixture: the metadata share ({} B, {} B live, {headroom} B unused) could \
+             lend the {short} B the carry lacks: the test would not pin the refusal",
+            u.metadata.limit,
+            u.metadata.live
         );
         assert!(
             is_over_budget(&r),
