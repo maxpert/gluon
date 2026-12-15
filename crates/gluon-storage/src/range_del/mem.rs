@@ -7,16 +7,23 @@
 //! it meets none, and shares every other leaf by `Arc`. The rewritten
 //! fragments are split evenly into `ceil(F / 32)` new leaves. Sizing each
 //! new leaf replays a copy of the insert generator, so an insert allocates
-//! only the new leaves' blocks, fences and `Arc`s, the new slice of
-//! leaves and the new top heads column.
+//! only the new leaves' blocks and `Arc`s, the new slice of leaves and the
+//! new top heads column.
 //!
-//! **Allocations of an insert (§5 bench ruling C3).** With `p` new leaves,
-//! of which those above 16 fragments build a fence:
-//! `2 + 4 p + Σ fence(new leaf)`: the slice of leaves and the top heads
-//! column (one each), then per new leaf its three blocks (`u64`, `u32`,
-//! keys; none is empty, as a leaf has a fragment) and its `Arc`, plus what
-//! `FenceIndex::build` allocates over its starts past `cp`. A narrow
-//! insert into a leaf with room makes one leaf: `6 + fence(leaf)`.
+//! **Leaves carry no fence (§5 bench round 3, ruling D1).** A leaf's at
+//! most 32 starts are ranked by its heads tree's two nodes exactly, so a
+//! head tie across them is settled by a binary search over the tied
+//! starts' full keys; a fence would never be read, and building it was
+//! about a quarter of a disjoint insert at 4,000 fragments. A leaf is
+//! built from its exact totals, so its `memory_bytes()` is its
+//! `column_bytes`. Flat lists made from leaves (`to_list`, `merge`) are
+//! built by the builder's `finish` and keep the fence above 16.
+//!
+//! **Allocations of an insert (§5 bench rulings C3 and D1).** With `p`
+//! new leaves: `2 + 4 p`: the slice of leaves and the top heads column
+//! (one each), then per new leaf its three blocks (`u64`, `u32`, keys;
+//! none is empty, as a leaf has a fragment) and its `Arc`. A narrow insert
+//! into a leaf with room makes one leaf: 6.
 //!
 //! # The top level (§5 bench rulings B1 and B3)
 //!
@@ -88,7 +95,8 @@ fn leaf_head(l: &FragList, cp: usize) -> u64 {
 /// §3.2. Immutable: `insert` returns a new value.
 #[derive(Debug)]
 pub struct MemFrags {
-    /// In key order, disjoint, each of 1 to 32 fragments.
+    /// In key order, disjoint, each of 1 to 32 fragments, without a fence
+    /// (D1).
     leaves: Box<[Arc<FragList>]>,
     /// The heads tree over each leaf's first start past `cp`
     /// (`head_lanes(leaves.len())` lanes; see the module docs).
@@ -147,7 +155,7 @@ impl MemFrags {
             let totals: Totals = if parts == 1 { total } else { sp.totals(size) };
             let mut builder = totals.builder();
             sp.drain(size, &mut builder);
-            let leaf = builder.finish();
+            let leaf = builder.finish_leaf();
             added += leaf_bytes(&leaf);
             leaves.push(Arc::new(leaf));
         }

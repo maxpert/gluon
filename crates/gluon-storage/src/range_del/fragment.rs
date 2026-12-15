@@ -789,7 +789,9 @@ pub fn merge(lists: &[&FragList], limit_bytes: u64) -> std::result::Result<FragL
         return Err(FragError::TooLarge);
     }
     if let Some(one) = only(lists) {
-        return Ok(one.clone());
+        // A flat output keeps its fence above 16, even when its one input
+        // is a `MemFrags` leaf, which has none (D1).
+        return Ok(one.clone().into_flat());
     }
     let mut b = t.builder();
     merge_any(lists, &mut b);

@@ -69,7 +69,8 @@
 //! # Memory (rule 8)
 //!
 //! [`FragList::memory_bytes`] is the exact heap a list holds: its block
-//! capacities plus its fence. [`MemFrags::bytes`] is the exact heap of a
+//! capacities plus its fence (none in a `MemFrags` leaf, whose
+//! `memory_bytes` is its [`FragList::column_bytes`]). [`MemFrags::bytes`] is the exact heap of a
 //! `MemFrags`: its slice of leaves, its top heads column, and for each leaf the `Arc`
 //! block (counters plus the `FragList` struct) and the leaf's
 //! `memory_bytes`. A leaf shared by two values is counted by each.
@@ -84,9 +85,13 @@
 //! starts whose head ties the key's. A tie that runs across tree nodes
 //! (starts that share 8 bytes past `cp` over more than one node) goes to
 //! the fence (`FenceIndex::search_seek`, over the starts past `cp`, built
-//! above 16 fragments), whose second head column settles long runs. Step
-//! 3 compares the key's head past `cp` (taken once, in step 2) with the
-//! end's, and its bytes past 8 only on a head tie. Its list scan is
+//! above 16 fragments), whose second head column settles long runs. A
+//! `MemFrags` leaf (at most 32 fragments) has no fence (§5 bench round 3,
+//! ruling D1): its two nodes are ranked exactly, so a tie across them is a
+//! binary search over the tied starts' full keys, and building a fence on
+//! every insert cost more (about 245 ns of a 1 µs insert) than it saved.
+//! Step 3 compares the key's head past `cp` (taken once, in step 2) with
+//! the end's, and its bytes past 8 only on a head tie. Its list scan is
 //! `first_le_u64` for lists longer than 4. Key compares are loop-free word
 //! compares up to 32 bytes and the `mismatch` kernel above (C4: a byte
 //! loop over 3 to 7 byte tails was most of `cover`'s own time).
@@ -115,8 +120,9 @@ pub use crate::key::Seq;
 
 /// Fragments per `MemFrags` leaf, at most (design 05 §8, in-memory constant).
 pub const LEAF_FRAGMENTS: usize = 32;
-/// A `FragList` has a fence when `len() > FENCE_ABOVE` (it settles head
-/// ties that span nodes of the heads tree; see the module docs).
+/// A flat `FragList` has a fence when `len() > FENCE_ABOVE` (it settles
+/// head ties that span nodes of the heads tree; see the module docs). A
+/// `MemFrags` leaf has none (§5 bench round 3, ruling D1).
 pub const FENCE_ABOVE: usize = 16;
 /// `cover` uses `first_le_u64` for lists longer than `FIRST_LE_ABOVE`.
 pub const FIRST_LE_ABOVE: usize = 4;
@@ -522,7 +528,8 @@ pub struct FragList {
     /// last, as they are sorted); 0 when empty. `heads` and the fence are
     /// over the starts past it (§5 bench ruling B1).
     cp: usize,
-    /// Over the starts past `cp`, exactly when `len() > FENCE_ABOVE`.
+    /// Over the starts past `cp`, exactly when `len() > FENCE_ABOVE`, except
+    /// in a `MemFrags` leaf, which has none (§5 bench round 3, ruling D1).
     fence: Option<FenceIndex>,
 }
 
@@ -877,6 +884,16 @@ impl FragList {
             })
     }
 
+    /// This list as a flat list: with its fence above 16 fragments, built
+    /// here when it has none (a copy of a `MemFrags` leaf, §5 bench round
+    /// 3, ruling D1).
+    pub(super) fn into_flat(mut self) -> FragList {
+        if self.n > FENCE_ABOVE && self.fence.is_none() {
+            self.fence = Some(FenceIndex::build(&Suffixes(&self)));
+        }
+        self
+    }
+
     /// Test hook: the `heads` column (§3.1), level 0 of the heads tree
     /// (without its padding and upper levels).
     #[cfg(test)]
@@ -900,7 +917,8 @@ impl FragList {
 
 impl Clone for FragList {
     /// Exact-size copies of the blocks, and the fence rebuilt (it holds no
-    /// key, only heads and prefixes derived from the starts).
+    /// key, only heads and prefixes derived from the starts) when there is
+    /// one: a `MemFrags` leaf's clone stays without (D1).
     fn clone(&self) -> FragList {
         let mut l = FragList {
             heads: self.heads.clone(),
@@ -1135,7 +1153,27 @@ impl FragListBuilder {
     /// `with_capacity` reserved): the heads past `cp` and the levels of
     /// the heads tree (B1), then `newest`. Builds the fence over the
     /// starts past `cp` above 16 fragments.
-    pub fn finish(mut self) -> FragList {
+    pub fn finish(self) -> FragList {
+        let mut l = self.finish_columns();
+        if l.n > FENCE_ABOVE {
+            l.fence = Some(FenceIndex::build(&Suffixes(&l)));
+        }
+        l
+    }
+
+    /// [`FragListBuilder::finish`] for a `MemFrags` leaf (§5 bench round
+    /// 3, ruling D1): no fence at any size. A leaf holds at most
+    /// [`LEAF_FRAGMENTS`] fragments, which [`rank_heads`] ranks as two
+    /// nodes of 16 exactly (never `open`), so a head tie across them is a
+    /// binary search over the tied starts, and the fence would never be
+    /// read. Its `memory_bytes()` is its `column_bytes`.
+    pub(super) fn finish_leaf(self) -> FragList {
+        debug_assert!(self.n <= LEAF_FRAGMENTS);
+        self.finish_columns()
+    }
+
+    /// [`FragListBuilder::finish`] without the fence.
+    fn finish_columns(mut self) -> FragList {
         let n = self.n;
         let (lanes, need) = match n {
             0 => (0, 0),
@@ -1175,7 +1213,7 @@ impl FragListBuilder {
             let end = keys.get(a..b).unwrap_or_default();
             *h = head_of(end.get(cp..).unwrap_or_default());
         }
-        let mut l = FragList {
+        FragList {
             heads: self.words,
             offs: self.offs,
             keys: self.keys,
@@ -1185,11 +1223,7 @@ impl FragListBuilder {
             max_seq: self.max_seq,
             cp,
             fence: None,
-        };
-        if n > FENCE_ABOVE {
-            l.fence = Some(FenceIndex::build(&Suffixes(&l)));
         }
-        l
     }
 }
 
