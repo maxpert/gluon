@@ -556,3 +556,60 @@ fn merge_allocates_nothing_when_it_refuses() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Review 2: the many-input path (more than 32 inputs, `Search` not `Walk`)
+
+/// `n` lists of 20 fragments each (so each has a fence), interleaved:
+/// list `j`'s fragment `i` is `[k(100i + j), k(100i + j + 50))`, with its
+/// own two sequences.
+fn interleaved_lists(n: u64) -> Vec<FragList> {
+    (0..n)
+        .map(|j| {
+            let mut b = FragListBuilder::with_capacity(20, 40, 20 * 2 * 7);
+            for i in 0..20u64 {
+                let s = k6(i * 100 + j);
+                let e = k6(i * 100 + j + 50);
+                b.push(&s, Some(&e), &[1000 * j + 2 * i + 2, 1000 * j + 2 * i + 1])
+                    .expect("push");
+            }
+            let l = b.finish();
+            assert!(l.len() > range_del::FENCE_ABOVE, "input {j} has a fence");
+            l
+        })
+        .collect()
+}
+
+/// Review 2: `merged_totals` and a refusing `merge` allocate nothing, and
+/// `merge` at the limit holds exactly the column bytes plus the fence,
+/// with the input counts around the 32-cursor boundary: 32 (the cursor
+/// walk), 33 and 40 (the per-input search).
+#[test]
+fn many_inputs_merge_allocates_nothing_when_it_refuses() {
+    for n in [32u64, 33, 40] {
+        let lists = interleaved_lists(n);
+        let refs: Vec<&FragList> = lists.iter().collect();
+        let ctx = format!("{n} inputs");
+        let (a, t) = allocations(|| range_del::merged_totals(&refs));
+        assert_eq!(a, 0, "{ctx}: merged_totals made {a} allocations ({t:?})");
+        let cb = column_bytes(&t);
+        let (a, r) = allocations(|| range_del::merge(&refs, cb - 1).map(|l| l.len()));
+        assert_eq!(
+            r,
+            Err(range_del::FragError::TooLarge),
+            "{ctx}: one byte under {cb}"
+        );
+        assert_eq!(a, 0, "{ctx}: the refusing merge made {a} allocations");
+        let (_, bytes, m) = measure(|| range_del::merge(&refs, cb).expect("at the limit"));
+        assert_eq!(
+            (m.len(), m.seq_count() as usize, m.key_bytes() as usize),
+            (t.frags, t.seqs, t.key_bytes),
+            "{ctx}: the merged list matches the totals"
+        );
+        assert_eq!(
+            bytes,
+            (cb + list_fence_cost(&m).1 as u64) as i64,
+            "{ctx}: the heap of the merged list at the limit"
+        );
+    }
+}
