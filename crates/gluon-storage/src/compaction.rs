@@ -55,6 +55,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};
 use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::Result;
@@ -113,34 +114,24 @@ pub(crate) fn level_bytes(tables: &[Arc<TableHandle>]) -> u64 {
 }
 
 /// Tables of `level` (sorted, non-overlapping) whose key range intersects
-/// `[smallest, largest]`.
-fn overlapping(
-    level: &[Arc<TableHandle>],
-    smallest: &[u8],
-    largest: &[u8],
-) -> Vec<Arc<TableHandle>> {
-    level
-        .iter()
-        .filter(|t| t.meta.largest.as_slice() >= smallest && t.meta.smallest.as_slice() <= largest)
-        .cloned()
-        .collect()
+/// `[lo, hi)`, with an end of any kind (`bounds::level_overlapping`).
+fn overlapping(level: &[Arc<TableHandle>], lo: &[u8], hi: QueryEnd<'_>) -> Vec<Arc<TableHandle>> {
+    level[bounds::level_overlapping(level, handle_bounds, lo, hi)].to_vec()
 }
 
-/// The key range covered by `tables`, which must not be empty.
-fn key_range(tables: &[Arc<TableHandle>]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let smallest = tables.iter().map(|t| &t.meta.smallest).min()?;
-    let largest = tables.iter().map(|t| &t.meta.largest).max()?;
-    Some((smallest.clone(), largest.clone()))
+/// The bounds covering `tables`; `None` if there are none.
+fn key_range(tables: &[Arc<TableHandle>]) -> Option<Bounds> {
+    Bounds::union(tables.iter().map(handle_bounds))
 }
 
 /// Every L0 table, and the L1 tables they overlap; `None` if L0 is empty.
 pub(crate) fn pick_l0(v: &Version) -> Option<Pick> {
     let upper = v.levels.first()?.clone();
-    let (lo, hi) = key_range(&upper)?;
+    let range = key_range(&upper)?;
     let lower = v
         .levels
         .get(1)
-        .map(|l| overlapping(l, &lo, &hi))
+        .map(|l| overlapping(l, &range.smallest, range.query_end()))
         .unwrap_or_default();
     Some(Pick {
         level: 0,
@@ -170,15 +161,16 @@ pub(crate) fn pick_level(v: &Version, level: usize) -> Option<Pick> {
 }
 
 /// The compaction a trigger asks for, if any: L0 by count first, then the
-/// shallowest level over its target size. `pointers[n]` is the largest key
-/// of the last table compacted out of level n; the next pick at that level
-/// is the first table after it, wrapping around.
+/// shallowest level over its target size. `pointers[n]` is the bounds of
+/// the last table compacted out of level n (`None` if none was); the next
+/// pick at that level is the first table its end is before, wrapping
+/// around (`bounds::next_after`), and table 0 for a level never picked.
 pub(crate) fn pick_triggered(
     v: &Version,
     l0_trigger: usize,
     base: u64,
     multiplier: u64,
-    pointers: &[Vec<u8>],
+    pointers: &[Option<Bounds>],
 ) -> Option<Pick> {
     if v.levels.first().is_some_and(|l0| l0.len() >= l0_trigger) {
         return pick_l0(v);
@@ -189,17 +181,15 @@ pub(crate) fn pick_triggered(
             continue;
         }
         let i = match pointers.get(level) {
-            Some(p) => tables
-                .iter()
-                .position(|t| t.meta.smallest.as_slice() > p.as_slice())
-                .unwrap_or(0),
-            None => 0,
+            Some(Some(p)) => bounds::next_after(tables, handle_bounds, p),
+            _ => 0,
         };
         let upper = vec![Arc::clone(&tables[i])];
+        let range = handle_bounds(&tables[i]);
         let lower = v
             .levels
             .get(level + 1)
-            .map(|l| overlapping(l, &tables[i].meta.smallest, &tables[i].meta.largest))
+            .map(|l| overlapping(l, range.smallest, range.query_end()))
             .unwrap_or_default();
         return Some(Pick {
             level,
