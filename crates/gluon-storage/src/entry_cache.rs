@@ -1168,6 +1168,21 @@ pub(crate) fn check_share(share_bytes: u64) -> Result<()> {
     plan(share_bytes, default_stripes(share_bytes)).map(|_| ())
 }
 
+/// [`EntryCache::get`]'s miss for an entry filled before the last range
+/// delete (design 05 §4.2). Rare, and `#[cold]` says so (slice 049d, speed
+/// proof P1): as a plain `return None` the extra branch halved the hit
+/// path's static frequency, and LLVM then left the hit's
+/// `RawVecInner::try_allocate_in` (the `to_vec`) and the stripe's
+/// `RwLockReadGuard` drop out of line in `Db::get`, two calls per hit that
+/// `main` inlines. `inline(never)` keeps the call, and so the hint, until
+/// the branch weights are set. (`std::hint::cold_path` needs Rust 1.95;
+/// the MSRV is 1.91.)
+#[cold]
+#[inline(never)]
+fn refused_by_epoch() -> Option<Option<Vec<u8>>> {
+    None
+}
+
 impl EntryCache {
     /// A cache of `share_bytes`, striped by the block cache's rule (cores
     /// and capacity, `cache::shard_count`). Below [`MIN_SHARE_BYTES`] is
@@ -1322,7 +1337,7 @@ impl EntryCache {
         if h.as_of < self.range_epoch_probe()
             && !crate::page::planted(crate::page::Canary::ProbeIgnoresEpoch)
         {
-            return None;
+            return refused_by_epoch();
         }
         let meta = &st.buckets[w.bucket].meta[w.way];
         let x = meta.load(Ordering::Relaxed);
