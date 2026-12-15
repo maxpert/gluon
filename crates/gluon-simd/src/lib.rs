@@ -159,6 +159,9 @@ pub struct Kernels {
     // Page verification kernels (slice 042); semantics in [`page`].
     order_heads: unsafe fn(&[u8; page::PAGE_LEN], usize) -> page::HeadOrder,
     value_rules: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
+    // Range-tombstone kernels (slice 049b); semantics in [`scalar`].
+    rank16_u64: unsafe fn(&[u64; 16], usize, u64) -> (u32, u32),
+    first_le_u64: unsafe fn(&[u64], u64) -> usize,
 }
 
 impl fmt::Debug for Kernels {
@@ -186,6 +189,8 @@ static SCALAR: Kernels = Kernels {
     wanted_pages: page::wanted_pages_unsafe,
     order_heads: page::order_heads_unsafe,
     value_rules: page::value_rules_unsafe,
+    rank16_u64: scalar::rank16_u64_unsafe,
+    first_le_u64: scalar::first_le_u64_unsafe,
 };
 
 impl Kernels {
@@ -390,6 +395,30 @@ impl Kernels {
     ) -> page::ValueSummary {
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.value_rules)(page, p) }
+    }
+
+    /// Slice 049b: `(lt, le)`, how many of `heads[..n]` are `< needle` and
+    /// `<= needle`, compared as unsigned `u64` ([`scalar::rank16_u64`]).
+    /// Lanes `n..16` are ignored, whatever they hold.
+    ///
+    /// # Panics
+    ///
+    /// When `n > 16`.
+    #[inline]
+    pub fn rank16_u64(&self, heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
+        assert!(n <= 16, "rank16_u64: n {n} is above 16");
+        // SAFETY: tables are only handed out for available levels (see type
+        // docs); `n` was checked above.
+        unsafe { (self.rank16_u64)(heads, n, needle) }
+    }
+
+    /// Slice 049b: how many elements of `seqs` are `> snapshot`
+    /// ([`scalar::first_le_u64`]). For a strictly descending list that is
+    /// the index of the first element `<= snapshot` (`seqs.len()` if none).
+    #[inline]
+    pub fn first_le_u64(&self, seqs: &[u64], snapshot: u64) -> usize {
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { (self.first_le_u64)(seqs, snapshot) }
     }
 }
 

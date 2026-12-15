@@ -43,6 +43,9 @@ pub(crate) static SSE42: Kernels = Kernels {
     wanted_pages: crate::page::x86::sse42::wanted_pages,
     order_heads: crate::page::x86::sse42::order_heads,
     value_rules: crate::page::x86::sse42::value_rules,
+    // Slice 049b red-commit stubs: the scalar kernels until the x86 ones land.
+    rank16_u64: crate::scalar::rank16_u64_unsafe,
+    first_le_u64: crate::scalar::first_le_u64_unsafe,
 };
 
 pub(crate) static AVX2: Kernels = Kernels {
@@ -62,6 +65,9 @@ pub(crate) static AVX2: Kernels = Kernels {
     wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
+    // Slice 049b red-commit stubs: the scalar kernels until the x86 ones land.
+    rank16_u64: crate::scalar::rank16_u64_unsafe,
+    first_le_u64: crate::scalar::first_le_u64_unsafe,
 };
 
 pub(crate) static AVX512: Kernels = Kernels {
@@ -82,6 +88,9 @@ pub(crate) static AVX512: Kernels = Kernels {
     wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
+    // Slice 049b red-commit stubs: the scalar kernels until the x86 ones land.
+    rank16_u64: crate::scalar::rank16_u64_unsafe,
+    first_le_u64: crate::scalar::first_le_u64_unsafe,
 };
 
 mod sse42 {

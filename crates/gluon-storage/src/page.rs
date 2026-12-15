@@ -509,6 +509,14 @@ pub mod canary {
         /// Slice 048b: the memtable's reverse refill restarts at its
         /// position inclusive (a duplicate entry).
         MemRevInclusive,
+        /// Slice 049b: the fragmenter's `insert` keeps only the newest
+        /// sequence of each fragment it adds to.
+        SingleSeqFragment,
+        /// Slice 049b: `MemFrags::insert` prunes the lists of the leaves it
+        /// rewrites to their newest sequence.
+        PruneInMemtable,
+        /// Slice 049b: `cover` treats a fragment's `end` as inclusive.
+        InclusiveEnd,
     }
 
     thread_local! {
@@ -615,6 +623,13 @@ mod canary {
         RevSkipsContCheck,
         #[allow(dead_code)]
         MemRevInclusive,
+        // Slice 049b (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        SingleSeqFragment,
+        #[allow(dead_code)]
+        PruneInMemtable,
+        #[allow(dead_code)]
+        InclusiveEnd,
     }
 
     #[inline(always)]

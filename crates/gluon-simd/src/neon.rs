@@ -25,6 +25,9 @@ pub(crate) static KERNELS: Kernels = Kernels {
     wanted_pages: crate::page::neon::wanted_pages,
     order_heads: crate::page::neon::order_heads,
     value_rules: crate::page::neon::value_rules,
+    // Slice 049b red-commit stubs: the scalar kernels until the NEON ones land.
+    rank16_u64: crate::scalar::rank16_u64_unsafe,
+    first_le_u64: crate::scalar::first_le_u64_unsafe,
 };
 
 /// Bit weights 1, 2, 4, ... 128 for each half of a 16-byte mask.
