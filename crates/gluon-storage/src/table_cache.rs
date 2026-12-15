@@ -2797,4 +2797,101 @@ mod tests {
         assert_eq!(cache.forms.shell_evictions.load(Ordering::Relaxed), 0);
         assert!(ledger.live().2 <= limit);
     }
+
+    /// Narrow re-review, gap 4 (added by the test-author): with pending
+    /// bytes in the share (a held Full table demoted, its bytes freed only
+    /// when its holder drops it), `borrow_evicting` never counts them as
+    /// freed. The share has `x` unused bytes and nothing idle to evict (the
+    /// shell is held too); the borrow wants `2x`. Between its fit and its
+    /// charge a lock-free growth elsewhere takes the `x` bytes: the
+    /// borrow's checked growth must then fail and the borrow take nothing,
+    /// the share never over its limit. Counting the pending bytes as freed
+    /// would charge `x` on top, `x` past the limit.
+    #[test]
+    fn carry_borrow_never_counts_pending_as_freed() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, _, _) = write_table(&fs, 17, 5_000);
+        let (exact, shell) = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            (t.charged(), metadata_bytes_of(&s))
+        };
+        let x = shell;
+        assert!(
+            x > 0 && x < exact,
+            "fixture: {x} B of room, {exact} B pending"
+        );
+        let limit = exact + shell + x;
+        let (ledger, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, false);
+        let held = h.table().unwrap();
+        assert!(!held.table.is_shell() && h.pin.get().is_none(), "fixture");
+        assert_eq!(held.charged(), exact, "fixture: the Full charge");
+        // A growth past the room demotes the held table: its bytes pending.
+        let mut grow = MetaCharge::in_cache(&cache);
+        grow.set(shell + x + 1);
+        let sh = h.table().unwrap();
+        assert!(sh.table.is_shell(), "fixture: the held table was demoted");
+        assert_eq!(
+            cache.pending.load(Ordering::SeqCst),
+            exact,
+            "fixture: the held Full table's bytes are pending"
+        );
+        drop(grow);
+        assert_eq!(
+            ledger.live().2,
+            limit - x,
+            "fixture: the held Full table and the held shell; {x} B unused"
+        );
+
+        // The lock-free growth runs at the third seam: the first fit's,
+        // then the one before the room is measured, then the charge's.
+        let ran = Rc::new(Cell::new(false));
+        let other = Rc::new(std::cell::RefCell::new(Charge::new(
+            &ledger,
+            budget::Kind::Metadata,
+            0,
+        )));
+        let (r, o) = (Rc::clone(&ran), Rc::clone(&other));
+        budget::at_seam(move || {
+            budget::at_seam(move || {
+                budget::at_seam(move || {
+                    let none = AtomicU64::new(0);
+                    r.set(o.borrow_mut().try_grow(x, limit, &none));
+                });
+            });
+        });
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        budget::take_metadata_peak();
+        let got = cache.borrow_evicting(&mut c, 0, 2 * x, limit);
+        let peak = budget::take_metadata_peak();
+        let live = ledger.live().2;
+        assert!(
+            ran.get(),
+            "fixture: the lock-free growth took the room between the fit and the charge"
+        );
+        assert_eq!(
+            got, 0,
+            "the room went to the lock-free growth; the {exact} B pending are not freed yet, \
+             so the borrow takes nothing (it took {got} B, the share {live} B of {limit} B)"
+        );
+        assert!(
+            live <= limit && peak <= limit,
+            "the share holds {live} B (peak {peak} B), over its {limit} B limit"
+        );
+        assert_eq!(cache.pending.load(Ordering::SeqCst), exact, "still pending");
+        assert_eq!(cache.forms.shell_evictions.load(Ordering::Relaxed), 0);
+        drop(c);
+        drop(other);
+        drop(sh);
+        drop(held);
+        assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
+        drop(h);
+    }
 }

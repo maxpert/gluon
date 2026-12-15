@@ -1852,6 +1852,84 @@ mod bound_tests {
         assert_eq!(l.live(), (0, 0, 0));
     }
 
+    /// Narrow re-review, gap 5 (added by the test-author): [`Sections::take`]
+    /// with its piece room below the piece's need grows the carry's charge
+    /// only through the checked growth. With no room in the budget (no
+    /// borrow, no fallback) it returns an error before building the piece
+    /// and charges nothing; with room it charges the difference first and
+    /// raises the room to the need. In debug builds the bound's
+    /// `debug_assert` fires first (`piece_bound`'s argument says no piece
+    /// passes it), so the test expects that panic there.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "passes piece_bound"))]
+    fn take_past_piece_room_is_checked() {
+        let l = Arc::new(Ledger::new(Limits {
+            budget: 100 * MB,
+            memtables: 20 * MB,
+            block_cache: 40 * MB,
+            background: 10 * MB,
+            metadata: 30 * MB,
+        }));
+        let mut b = FragListBuilder::with_capacity(200, 200, 200 * 8);
+        for i in 0..200u32 {
+            let s = (2 * i).to_be_bytes();
+            let e = (2 * i + 1).to_be_bytes();
+            b.push(&s, Some(&e), &[u64::from(i) + 1]).unwrap();
+        }
+        let list = Arc::new(b.finish());
+        let need = clip_bound(&list, 0, None, None);
+        assert!(need > 0, "fixture");
+        let cap = 1 << 20;
+
+        // No room: no borrow (cap 0), no fallback (the whole background
+        // share kept). The room starts at 0, below the piece's need.
+        let carry = Carry {
+            list: Arc::clone(&list),
+            charge: CarryCharge::new(&l, None, 10 * MB, 0),
+            piece_room: 0,
+        };
+        let mut sec = Sections::new(carry, cap);
+        let r = sec.take(None);
+        assert!(
+            r.is_err(),
+            "a piece of up to {need} B past its 0 B room, with no room in the budget, must \
+             fail the job before it is built, not be charged unchecked: {:?}",
+            r.map(|p| p.map(|p| p.memory_bytes()))
+        );
+        assert_eq!(sec.carry.piece_room, 0, "a refused growth leaves the room");
+        assert_eq!(
+            sec.carry.charge.bytes(),
+            0,
+            "a refused growth charges nothing"
+        );
+        assert_eq!(l.live(), (0, 0, 0), "nothing charged to any share");
+        drop(sec);
+
+        // Room to borrow: the difference is charged first, then the piece
+        // is built.
+        let carry = Carry {
+            list: Arc::clone(&list),
+            charge: CarryCharge::new(&l, None, 0, u64::MAX),
+            piece_room: 0,
+        };
+        let mut sec = Sections::new(carry, cap);
+        let piece = sec
+            .take(None)
+            .unwrap()
+            .expect("the whole list as one piece");
+        assert_eq!(piece.len(), list.len());
+        assert_eq!(sec.carry.piece_room, need, "the room grew to the need");
+        assert_eq!(
+            sec.carry.charge.bytes(),
+            need,
+            "charged before it was built"
+        );
+        assert!(piece.memory_bytes() <= need);
+        assert_eq!(l.live(), (0, 0, need), "borrowed from the metadata share");
+        drop(sec);
+        assert_eq!(l.live(), (0, 0, 0));
+    }
+
     /// A random list: sorted disjoint fragments (some touching, some with
     /// an empty first start or an unbounded last), bounds of 1 to 24
     /// bytes over a small alphabet (or `MAX_KEY_LEN`), 1 to 4 sequences.
