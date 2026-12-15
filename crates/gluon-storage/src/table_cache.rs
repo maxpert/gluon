@@ -60,8 +60,9 @@
 //!   which makes every handle first, never demotes a table it just loaded
 //!   Full); else it loads as a shell, with no further read.
 //! - **F2:** a get on a shell promotes it afterwards (one region read, on
-//!   the reading thread) when its Full charge fits the free room with
-//!   `limit / 16` left over and no other promotion is in flight; a
+//!   the reading thread) when its Full charge fits the free room (its own
+//!   shell charge counted as free) with `limit / 16` left over and no
+//!   other promotion is in flight; a
 //!   promotion never evicts. A scan never promotes.
 //! - **F3:** room is made by demoting the least recently used unpinned
 //!   Full table to a shell (built from it, no I/O), idle ones first; only
@@ -1021,16 +1022,23 @@ impl TableCache {
     fn may_promote(&self, t: &LoadedTable) -> bool {
         !self.promoting.load(Ordering::Relaxed)
             && t.table.shell().is_some_and(|s| !s.promote_failed())
-            && (planted(Canary::PromotionEvicts) || self.promotion_fits(t.wanted()))
+            && (planted(Canary::PromotionEvicts) || self.promotion_fits(t))
     }
 
-    /// F2's room: `live + wanted + limit / 16 ≤ limit`.
-    fn promotion_fits(&self, wanted: u64) -> bool {
+    /// F2's room for `shell`: the share after the promotion, `live -
+    /// shell's charge + wanted`, leaves at least `limit / 16` free. The
+    /// free room counts the shell's own charge as free, as
+    /// [`TableCache::charge_if_fits`] counts a charge's current bytes: the
+    /// Full replaces it. (While the region is read both are charged, so the
+    /// share may pass its limit by at most that shell charge, less the
+    /// margin, for the read's duration; nothing is evicted for it.)
+    fn promotion_fits(&self, shell: &LoadedTable) -> bool {
         let limit = self.ledger.limits.metadata;
         self.ledger
             .live()
             .2
-            .saturating_add(wanted)
+            .saturating_sub(shell.charged())
+            .saturating_add(shell.wanted())
             .saturating_add(limit / PROMOTION_MARGIN)
             <= limit
     }
@@ -1066,7 +1074,7 @@ impl TableCache {
                 return None;
             }
             if !evicts {
-                if !self.promotion_fits(shell.wanted()) {
+                if !self.promotion_fits(shell) {
                     return None;
                 }
                 charge.set_raw(shell.wanted());
