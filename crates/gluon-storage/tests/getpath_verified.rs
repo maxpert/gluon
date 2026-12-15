@@ -17,7 +17,8 @@
 //!   `resident_bytes()` and the store's `metadata.live` are exactly their
 //!   values on `main` (`8ccb98f`, measured by this red commit) plus 8 B per
 //!   key page; `metadata.live` also gains 16 B per table, the column's
-//!   handle in `Level0`, charged through `TABLE_OVERHEAD` (ruling Q2). A
+//!   handle in `Level0`, charged through `TABLE_OVERHEAD` (ruling Q2), and
+//!   slice 049a's 96 B growth of `TABLE_OVERHEAD` itself. A
 //!   table reloaded after eviction starts unrecorded
 //!   ([`a_table_reloaded_after_eviction_starts_unrecorded`], at table
 //!   level: a second `Table2::open` of the file).
@@ -197,6 +198,16 @@ const MAIN_METADATA_LIVE: u64 = 17_308;
 /// once per table through `TABLE_OVERHEAD` (ruling Q2): in
 /// `metadata.live`, not in `resident_bytes()`.
 const COLUMN_HANDLE: u64 = 16;
+/// Slice 049a grew `TABLE_OVERHEAD` (accepted, maintainer's ruling): the
+/// spec's `Footer::rd: Option<FooterRd>`, `Table2::range_dels` and
+/// `TableMeta::rd` moved `size_of::<LoadedTable>()` from 656 B to 712 B
+/// and `size_of::<TableHandle>()` from 160 B to 200 B, so `TABLE_OVERHEAD`
+/// went from 1,048 B on `main` to 1,144 B. `TABLE_OVERHEAD` is crate
+/// private, so the growth is stated here by its two parts and added to
+/// `main`'s figure: `metadata.live` is `main`'s plus this plus the column.
+const LOADED_TABLE_GROWTH: u64 = 712 - 656;
+const TABLE_HANDLE_GROWTH: u64 = 200 - 160;
+const TABLE_OVERHEAD_GROWTH: u64 = LOADED_TABLE_GROWTH + TABLE_HANDLE_GROWTH;
 /// The filter pages of [`v_store`]'s table on `main` (`8ccb98f`), at the
 /// default density then (10,000 millibits per key), inside both figures
 /// above. Slice 051 raised the default to 11,000; the store is built by a
@@ -230,9 +241,10 @@ fn the_column_costs_8_bytes_per_key_page() {
     let m = db.memory_usage().metadata.live - fb + MAIN_FILTER_BYTES;
     assert_eq!(
         m,
-        MAIN_METADATA_LIVE + 8 * kp + COLUMN_HANDLE,
-        "metadata.live: main's {MAIN_METADATA_LIVE} B plus 8 B for each of {kp} key pages \
-         plus {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than main)",
+        MAIN_METADATA_LIVE + TABLE_OVERHEAD_GROWTH + 8 * kp + COLUMN_HANDLE,
+        "metadata.live: main's {MAIN_METADATA_LIVE} B plus {TABLE_OVERHEAD_GROWTH} B of \
+         TABLE_OVERHEAD growth (slice 049a) plus 8 B for each of {kp} key pages plus \
+         {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than main)",
         m as i64 - MAIN_METADATA_LIVE as i64
     );
     db.close().unwrap();
