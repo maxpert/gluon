@@ -27,11 +27,12 @@
 //!   after every positioning call, after any `next` in which a source's
 //!   buffer grew, after a `next` that leaves the iterator invalid, and
 //!   every [`CHECK_EVERY`] `next` calls, which catches shrinking (review
-//!   R2). Growth is flagged where a buffer grows (a refill, a read into
-//!   the read-ahead, a longer value copied, a table opened) and the merge
-//!   notes it per step, so a `next` reads one flag rather than walking the
-//!   sources; the ledger is touched only when the bytes changed. Released
-//!   on drop.
+//!   R2). The merge is a watched one (`MergingIter<'_, true>`): after each
+//!   step it compares the stepped source's buffer bytes with the mark of
+//!   the last charge and sets one flag, so a `next` reads one flag rather
+//!   than walking the sources, and `Db::scan`'s unwatched merge carries no
+//!   such check (review P1). The ledger is touched only when the bytes
+//!   changed. Released on drop.
 //! - **Its drop** ([`LongPin`], the last field, so it runs after the pin
 //!   and the sources are gone) releases the charge and ends the
 //!   long-lived pin, with no I/O. It holds the store's core by `Arc`: a
@@ -112,7 +113,7 @@ struct State<'db> {
     upper: Option<Box<[u8]>>,
     /// Built at the first positioning call. Boxed: keeps `DbIter` small
     /// to move (one allocation, beside the merge's own, at the build).
-    merge: Option<Box<MergingIter<'db>>>,
+    merge: Option<Box<MergingIter<'db, true>>>,
     /// Positioned on a visible pair: the merge's winner.
     valid: bool,
     /// `next` calls left until the next charge check.
@@ -258,7 +259,7 @@ impl<'db> DbIter<'db> {
             m.take_grew();
         }
         let bytes = st.merge.as_ref().map_or(0, |m| {
-            size_of::<MergingIter<'_>>().saturating_add(m.held_bytes())
+            size_of::<MergingIter<'_, true>>().saturating_add(m.held_bytes())
         }) as u64;
         let pin = &mut self.pin;
         if bytes != pin.charged {
@@ -284,9 +285,7 @@ impl<'db> State<'db> {
         match self.merge.as_mut() {
             Some(m) => m.seek(target)?,
             None => {
-                let mut m = build(core, &self.sv, target)?;
-                m.watch_growth();
-                self.merge = Some(Box::new(m));
+                self.merge = Some(Box::new(build(core, &self.sv, target)?.watched()));
             }
         }
         self.resolve()

@@ -453,6 +453,32 @@ impl Ledger {
         }
     }
 
+    /// Adds `bytes` to `kind` only if `kind`'s live bytes, less `less`,
+    /// stay within `limit` after it: one compare-and-swap loop, no lock
+    /// (slice 048a, review P2: [`Charge::try_grow`]). Returns whether it
+    /// added. The count stays exact either way.
+    fn add_within(&self, kind: Kind, bytes: u64, limit: u64, less: u64) -> bool {
+        let c = self.counter(kind);
+        let mut cur = c.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next.saturating_sub(less) > limit {
+                return false;
+            }
+            match c.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    if kind == Kind::Background {
+                        self.background_peak.fetch_max(next, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                Err(now) => cur = now,
+            }
+        }
+    }
+
     /// Slice 048a: the retired memtables readers still hold, part of the
     /// metadata share's live bytes.
     pub(crate) fn reader_memtables(&self) -> u64 {
@@ -506,6 +532,25 @@ impl Charge {
                 .fetch_sub(self.bytes - bytes, Ordering::Relaxed);
         }
         self.bytes = bytes;
+    }
+
+    /// Grows the charge to `bytes` only if its share's live bytes, less
+    /// `less`, stay within `limit` after the growth (slice 048a, review
+    /// P2: `MetaCharge`'s growth without the cache lock when the share has
+    /// room). Returns whether it grew; if not, nothing changed. A charge
+    /// at or above `bytes` is set as [`Charge::set`] would.
+    pub(crate) fn try_grow(&mut self, bytes: u64, limit: u64, less: u64) -> bool {
+        if bytes <= self.bytes {
+            self.set(bytes);
+            return true;
+        }
+        let grew = self
+            .ledger
+            .add_within(self.kind, bytes - self.bytes, limit, less);
+        if grew {
+            self.bytes = bytes;
+        }
+        grew
     }
 }
 
@@ -565,5 +610,41 @@ impl Drop for ReaderCharge {
             .reader_memtables
             .fetch_sub(self.bytes, Ordering::AcqRel);
         // `meta` releases the metadata charge as it drops.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger() -> Arc<Ledger> {
+        Arc::new(Ledger::new(Limits {
+            budget: 1 << 30,
+            memtables: 1 << 20,
+            block_cache: 0,
+            background: 1 << 20,
+            metadata: 1_000,
+        }))
+    }
+
+    /// Slice 048a (review P2): `try_grow` adds growth that fits the limit
+    /// (less the bytes counted as pending) with no lock, refuses growth
+    /// that does not and then changes nothing, and keeps the count exact.
+    #[test]
+    fn try_grow_fits_or_changes_nothing() {
+        let l = ledger();
+        let other = Charge::new(&l, Kind::Metadata, 600);
+        let mut c = Charge::new(&l, Kind::Metadata, 0);
+        assert!(c.try_grow(400, 1_000, 0));
+        assert_eq!(l.live().2, 1_000);
+        assert!(!c.try_grow(401, 1_000, 0), "1 B past the limit");
+        assert_eq!(l.live().2, 1_000, "a refused growth changes nothing");
+        assert!(c.try_grow(500, 1_000, 100), "pending bytes do not count");
+        assert_eq!(l.live().2, 1_100);
+        assert!(c.try_grow(10, 1_000, 0), "shrinking always succeeds");
+        assert_eq!(l.live().2, 610);
+        drop(c);
+        drop(other);
+        assert_eq!(l.live().2, 0);
     }
 }

@@ -197,40 +197,9 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Whether one of the source's buffers grew since
-    /// [`Source::clear_grew`] (slice 048a, review R2): flags its buffers
-    /// set where they grow, read here without walking them.
-    #[inline]
-    fn grew(&self) -> bool {
-        match self {
-            Source::Mem(m) => m.grew(),
-            Source::Table(t) => t.cur.grew | t.it.grew(),
-            Source::Level(l) => l.grew | l.cur.grew | l.it.as_ref().is_some_and(TableIt::grew),
-            Source::V1(_) => false,
-        }
-    }
-
-    /// Clears [`Source::grew`].
-    fn clear_grew(&mut self) {
-        match self {
-            Source::Mem(m) => m.clear_grew(),
-            Source::Table(t) => {
-                t.cur.grew = false;
-                t.it.clear_grew();
-            }
-            Source::Level(l) => {
-                l.grew = false;
-                l.cur.grew = false;
-                if let Some(it) = l.it.as_mut() {
-                    it.clear_grew();
-                }
-            }
-            Source::V1(_) => {}
-        }
-    }
-
     /// Bytes of buffers the source holds (slice 048a, P3): its read-ahead
     /// and entry buffers, or its memtable cursor's.
+    #[inline]
     fn held_bytes(&self) -> usize {
         match self {
             Source::Mem(m) => m.buffer_bytes(),
@@ -269,8 +238,6 @@ struct Current {
     seq: Seq,
     kind: Kind,
     value: Vec<u8>,
-    /// Slice 048a (review R2): `value` grew since the flag was cleared.
-    grew: bool,
 }
 
 impl Current {
@@ -284,11 +251,11 @@ impl Current {
             seq: 0,
             kind: Kind::Value,
             value: Vec::new(),
-            grew: false,
         }
     }
 
     /// Bytes its buffers hold.
+    #[inline]
     fn held_bytes(&self) -> usize {
         self.key.capacity() + self.value.capacity()
     }
@@ -299,9 +266,6 @@ impl Current {
         self.key.extend_from_slice(e.key);
         self.seq = e.seq;
         self.kind = kind_of(e.kind);
-        // The key buffer never grows (see `new`); the value buffer grows
-        // exactly when the value is longer than its capacity.
-        self.grew |= e.value.len() > self.value.capacity();
         self.value.clear();
         self.value.extend_from_slice(e.value);
     }
@@ -381,26 +345,11 @@ impl<'a> TableIt<'a> {
     }
 
     /// Bytes of buffers the iterator holds (slice 048a, P3).
+    #[inline]
     fn held_bytes(&self) -> usize {
         match self {
             TableIt::Cached(i) => i.buffer_bytes(),
             TableIt::Direct(i) => i.buffer_bytes(),
-        }
-    }
-
-    /// Whether a buffer grew (slice 048a, review R2).
-    #[inline]
-    fn grew(&self) -> bool {
-        match self {
-            TableIt::Cached(i) => i.grew(),
-            TableIt::Direct(i) => i.grew(),
-        }
-    }
-
-    fn clear_grew(&mut self) {
-        match self {
-            TableIt::Cached(i) => i.clear_grew(),
-            TableIt::Direct(i) => i.clear_grew(),
         }
     }
 
@@ -503,9 +452,6 @@ pub(crate) struct LevelIter<'a> {
     cur: Current,
     /// Whether `it` is positioned in table `next - 1` and may have more.
     live: bool,
-    /// Slice 048a (review R2): a table was opened (its iterator's buffers
-    /// replace the last one's) since the flag was cleared.
-    grew: bool,
 }
 
 impl<'a> LevelIter<'a> {
@@ -529,7 +475,6 @@ impl<'a> LevelIter<'a> {
         self.it = Some(TableIt::new(h.table()?, self.pages, self.reads, ra));
         self.next = i + 1;
         self.live = true;
-        self.grew = true;
         Ok(true)
     }
 
@@ -710,7 +655,6 @@ impl<'a> ReadSet<'a> {
                 it: None,
                 cur: Current::new(),
                 live: false,
-                grew: false,
             }));
         }
         out
@@ -752,7 +696,11 @@ impl Head {
 }
 
 /// Merges sources into one stream in internal order.
-pub(crate) struct MergingIter<'a> {
+///
+/// `W` (slice 048a, review R2 and P1): a watched merge (a `DbIter`'s)
+/// notes after each step whether the stepped source's buffers grew; an
+/// unwatched one (`Db::scan`, compaction) compiles without that check.
+pub(crate) struct MergingIter<'a, const W: bool = false> {
     sources: Vec<Source<'a>>,
     /// One per source.
     heads: Vec<Head>,
@@ -767,15 +715,15 @@ pub(crate) struct MergingIter<'a> {
     tree: Vec<usize>,
     /// The source holding the least head, if any is live.
     winner: Option<usize>,
-    /// Slice 048a (review R2): note the stepped sources' buffer growth in
-    /// `grew` (a long-lived iterator's merge only; one predictable branch
-    /// per step otherwise).
-    watch: bool,
-    /// A stepped source's buffer grew since [`MergingIter::take_grew`].
+    /// Watched only: each source's buffer bytes when last charged; a step
+    /// that leaves a source above its mark sets `grew`. Empty otherwise.
+    seen: Vec<usize>,
+    /// Watched only: a stepped source's buffers grew since
+    /// [`MergingIter::take_grew`].
     grew: bool,
 }
 
-impl fmt::Debug for MergingIter<'_> {
+impl<const W: bool> fmt::Debug for MergingIter<'_, W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MergingIter")
             .field("sources", &self.sources)
@@ -826,13 +774,32 @@ impl<'a> MergingIter<'a> {
             use_tree: tree,
             tree: if tree { vec![0; 3 * k] } else { Vec::new() },
             winner: None,
-            watch: false,
+            seen: Vec::new(),
             grew: false,
         };
         it.rebuild();
         Ok(it)
     }
 
+    /// This merge, watched (see `W`): a `DbIter`'s, which charges its
+    /// sources' buffers (slice 048a, P3) and recharges after a step in
+    /// which one grew (review R2).
+    pub(crate) fn watched(self) -> MergingIter<'a, true> {
+        let seen = self.sources.iter().map(Source::held_bytes).collect();
+        MergingIter {
+            sources: self.sources,
+            heads: self.heads,
+            kernels: self.kernels,
+            use_tree: self.use_tree,
+            tree: self.tree,
+            winner: self.winner,
+            seen,
+            grew: false,
+        }
+    }
+}
+
+impl<'a, const W: bool> MergingIter<'a, W> {
     /// Positions every source at its first entry whose user key is
     /// `>= key` (each source's first entry if `None`), as a new merge over
     /// the same sources would be (slice 048a: a long-lived iterator's
@@ -851,34 +818,29 @@ impl<'a> MergingIter<'a> {
         Ok(())
     }
 
-    /// Makes the merge note its sources' buffer growth (slice 048a, review
-    /// R2): see [`MergingIter::grew`].
-    pub(crate) fn watch_growth(&mut self) {
-        self.watch = true;
-    }
-
-    /// Whether a source's buffer grew in a step since
-    /// [`MergingIter::take_grew`] (only if [`MergingIter::watch_growth`]).
+    /// Watched: whether a source's buffers grew in a step since
+    /// [`MergingIter::take_grew`]. Always false unwatched.
     #[inline]
     pub(crate) fn grew(&self) -> bool {
-        self.grew
+        W && self.grew
     }
 
-    /// Clears [`MergingIter::grew`] and every source's flags; returns what
-    /// it was. Walks every source: for a recharge, not per step.
-    pub(crate) fn take_grew(&mut self) -> bool {
-        let g = self.grew;
-        self.grew = false;
-        for s in &mut self.sources {
-            s.clear_grew();
+    /// Watched: clears [`MergingIter::grew`] and marks every source's
+    /// buffer bytes now. Walks every source: for a recharge, not per step.
+    pub(crate) fn take_grew(&mut self) {
+        if W {
+            self.grew = false;
+            for (m, s) in self.seen.iter_mut().zip(&self.sources) {
+                *m = s.held_bytes();
+            }
         }
-        g
     }
 
-    /// Notes source `i`'s growth after a step (see `watch`).
-    #[inline]
+    /// Watched: notes whether source `i`'s buffers grew past their mark
+    /// after a step. Compiled out unwatched.
+    #[inline(always)]
     fn note(&mut self, i: usize) {
-        if self.watch && self.sources[i].grew() {
+        if W && self.sources[i].held_bytes() > self.seen.get(i).copied().unwrap_or(usize::MAX) {
             self.grew = true;
         }
     }
@@ -887,6 +849,7 @@ impl<'a> MergingIter<'a> {
     /// its own selection state.
     pub(crate) fn held_bytes(&self) -> usize {
         let own = self.sources.capacity() * size_of::<Source<'_>>()
+            + self.seen.capacity() * size_of::<usize>()
             + self.heads.capacity() * size_of::<Head>()
             + self.tree.capacity() * size_of::<usize>();
         self.sources

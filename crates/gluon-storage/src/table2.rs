@@ -3360,9 +3360,6 @@ pub struct Table2Iter<
     /// A value that is not one slice of a page: large, or a run value
     /// across run pages read through a cache.
     value: Vec<u8>,
-    /// Slice 048a (review R2): a buffer grew (the read-ahead or `value`)
-    /// since [`Table2Iter::clear_grew`]; a long-lived iterator recharges.
-    grew: bool,
 }
 
 impl<C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> std::fmt::Debug
@@ -3462,7 +3459,6 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 value: ValueLoc::None,
             },
             value: Vec::with_capacity(PAGE_SIZE),
-            grew: false,
         }
     }
 
@@ -3548,19 +3544,6 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             + self.runs.capacity() * size_of::<Arc<CachedPage>>()
     }
 
-    /// Whether a buffer grew since [`Table2Iter::clear_grew`] (slice 048a,
-    /// review R2). Set only where one can grow (a read into the read-ahead
-    /// buffer, a value stitched or read into `value`), not per entry.
-    #[inline]
-    pub(crate) fn grew(&self) -> bool {
-        self.grew
-    }
-
-    /// Clears [`Table2Iter::grew`].
-    pub(crate) fn clear_grew(&mut self) {
-        self.grew = false;
-    }
-
     /// Whether the read-ahead buffer holds group `ord`.
     #[inline]
     fn in_span(&self, ord: u32) -> bool {
@@ -3644,13 +3627,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         // allocate only while their size grows.
         self.span_ords = (0, 0);
         let spare = self.span.take();
-        let had = spare.as_ref().map_or(0, BlockBuf::alloc_len);
         let buf = t.file.read_block(
             start * PAGE_SIZE as u64,
             ((end - start) as usize) * PAGE_SIZE,
             spare,
         )?;
-        self.grew |= buf.alloc_len() > had;
         self.span = Some(buf);
         self.span_first = g.page;
         self.span_ords = (ord, o);
@@ -3890,7 +3871,6 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                         Src::RunPage(j0, s - j0 * PAGE_SIZE, e - j0 * PAGE_SIZE)
                     } else {
                         // Across run pages: stitched into `value`.
-                        let had = self.value.capacity();
                         self.value.clear();
                         for j in j0..=j1 {
                             let lo = s.max(j * PAGE_SIZE) - j * PAGE_SIZE;
@@ -3902,15 +3882,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                                 .ok_or_else(|| corrupt("a run value past the group's run"))?;
                             self.value.extend_from_slice(piece);
                         }
-                        self.grew |= self.value.capacity() > had;
                         Src::Owned
                     }
                 }
                 ValueLoc::Large(r) => {
-                    let had = self.value.capacity();
-                    let r = t.read_large_into(&r, &mut self.value);
-                    self.grew |= self.value.capacity() > had;
-                    if let Err(e) = r {
+                    if let Err(e) = t.read_large_into(&r, &mut self.value) {
                         self.meta = None;
                         self.next_ord = t.footer.key_pages;
                         return Err(e);

@@ -910,13 +910,22 @@ impl MetaCharge {
         MetaCharge::new(&cache.ledger, Some(cache))
     }
 
-    /// Makes the charge `bytes`.
+    /// Makes the charge `bytes`. Growth that fits the share's free room
+    /// (the test [`TableCache::make_room`] makes: live less pending, plus
+    /// the growth, within the limit) is added with one compare-and-swap,
+    /// without the cache lock; only growth that needs room made by
+    /// eviction takes the lock (slice 048a, review P2: long-lived
+    /// iterators on many threads grow their charges at every seek).
     pub(crate) fn set(&mut self, bytes: u64) {
         match &self.room {
             Some(cache) if bytes > self.bytes => {
-                let mut held = cache.lock();
-                cache.make_room(&mut held, bytes - self.bytes);
-                self.charge.set(bytes);
+                let limit = cache.ledger.limits.metadata;
+                let less = cache.pending.load(Ordering::SeqCst);
+                if !self.charge.try_grow(bytes, limit, less) {
+                    let mut held = cache.lock();
+                    cache.make_room(&mut held, bytes - self.bytes);
+                    self.charge.set(bytes);
+                }
             }
             _ => self.charge.set(bytes),
         }
