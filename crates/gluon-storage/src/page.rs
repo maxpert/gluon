@@ -487,6 +487,28 @@ pub mod canary {
         /// Slice 048a: `retire` charges the reader-held share without
         /// releasing the memtables counter.
         RetireKeepsMemtableCharge,
+        /// Slice 048b: the reverse resolver keeps a key's oldest visible
+        /// version instead of its newest.
+        RevKeepsOldest,
+        /// Slice 048b: the reverse resolver decides a key at a key-page
+        /// boundary without the previous page (it ignores `CONT_PREV`):
+        /// the pending canary.
+        RevIgnoresContPrev,
+        /// Slice 048b: the reverse merge orders equal user keys by source
+        /// alone (it ignores the seq).
+        RevMergeIgnoresSeq,
+        /// Slice 048b: a direction switch does not skip the current key
+        /// (it is returned twice).
+        RevSwitchNoSkip,
+        /// Slice 048b: the reverse read-ahead span starts at the needed
+        /// group instead of ending at it.
+        RevSpanStartsAtGroup,
+        /// Slice 048b: the reverse table walk skips the `CONT_NEXT` =
+        /// `CONT_PREV` check.
+        RevSkipsContCheck,
+        /// Slice 048b: the memtable's reverse refill restarts at its
+        /// position inclusive (a duplicate entry).
+        MemRevInclusive,
     }
 
     thread_local! {
@@ -578,6 +600,21 @@ mod canary {
         RetireSkipped,
         #[allow(dead_code)]
         RetireKeepsMemtableCharge,
+        // Slice 048b (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        RevKeepsOldest,
+        #[allow(dead_code)]
+        RevIgnoresContPrev,
+        #[allow(dead_code)]
+        RevMergeIgnoresSeq,
+        #[allow(dead_code)]
+        RevSwitchNoSkip,
+        #[allow(dead_code)]
+        RevSpanStartsAtGroup,
+        #[allow(dead_code)]
+        RevSkipsContCheck,
+        #[allow(dead_code)]
+        MemRevInclusive,
     }
 
     #[inline(always)]

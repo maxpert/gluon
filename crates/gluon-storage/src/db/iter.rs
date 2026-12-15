@@ -222,6 +222,25 @@ impl<'db> DbIter<'db> {
         r
     }
 
+    /// Slice 048b: positions at the last live key `< upper_bound` and
+    /// `>= lower_bound` (invalid if there is none).
+    pub fn seek_to_last(&mut self) -> Result<()> {
+        todo!("slice 048b: DbIter::seek_to_last")
+    }
+
+    /// Slice 048b: the last live key `<= key`, `< upper_bound` and
+    /// `>= lower_bound`.
+    pub fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
+        let _ = key;
+        todo!("slice 048b: DbIter::seek_for_prev")
+    }
+
+    /// Slice 048b: the previous live key. On an unpositioned or exhausted
+    /// iterator: Ok, still invalid.
+    pub fn prev(&mut self) -> Result<()> {
+        todo!("slice 048b: DbIter::prev")
+    }
+
     /// Whether the iterator is positioned on a pair.
     pub fn valid(&self) -> bool {
         self.state.valid

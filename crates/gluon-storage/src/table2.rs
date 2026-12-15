@@ -5403,6 +5403,23 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
+    /// Slice 048b: the previous entry, or `None` before the first.
+    pub fn prev(&mut self) -> Result<Option<EntryRef<'_>>> {
+        todo!("slice 048b: Table2Iter::prev")
+    }
+
+    /// Slice 048b: positions after the last entry whose user key is
+    /// `<= key`, so that [`Table2Iter::prev`] returns it.
+    pub fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
+        let _ = key;
+        todo!("slice 048b: Table2Iter::seek_for_prev")
+    }
+
+    /// Slice 048b: positions after the table's last entry.
+    pub fn seek_to_last(&mut self) -> Result<()> {
+        todo!("slice 048b: Table2Iter::seek_to_last")
+    }
+
     /// The next entry, or `None` at the end.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<EntryRef<'_>>> {

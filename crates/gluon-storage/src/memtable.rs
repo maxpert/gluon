@@ -761,6 +761,47 @@ impl Cursor {
         self.advance()
     }
 
+    /// Slice 048b (R3; red-commit stub): turns the cursor to reverse; the
+    /// next [`Cursor::prev`] reaches the last entry whose user key is
+    /// `<= key` (the oldest version of the greatest such key). Keeps the
+    /// buffers' capacity.
+    #[allow(dead_code)]
+    fn seek_rev(&mut self, key: &[u8]) {
+        let _ = key;
+        todo!("slice 048b: Cursor::seek_rev")
+    }
+
+    /// Slice 048b (red-commit stub): as [`Cursor::seek_rev`], with `< key`.
+    #[allow(dead_code)]
+    fn seek_rev_before(&mut self, key: &[u8]) {
+        let _ = key;
+        todo!("slice 048b: Cursor::seek_rev_before")
+    }
+
+    /// Slice 048b (red-commit stub): turns the cursor to reverse; the next
+    /// [`Cursor::prev`] reaches the map's last entry.
+    #[allow(dead_code)]
+    fn seek_to_last(&mut self) {
+        todo!("slice 048b: Cursor::seek_to_last")
+    }
+
+    /// Slice 048b (red-commit stub): steps to the previous entry in
+    /// internal order (skipping those above `max_seq`); false before the
+    /// first.
+    #[allow(dead_code)]
+    fn prev(&mut self) -> bool {
+        todo!("slice 048b: Cursor::prev")
+    }
+
+    /// Slice 048b (red-commit stub): steps back past every version of the
+    /// current entry's user key, to the last entry (its oldest version)
+    /// of the greatest smaller user key; false before the first. From no
+    /// current entry it is a plain step back.
+    #[allow(dead_code)]
+    fn skip_user_key_back(&mut self) -> bool {
+        todo!("slice 048b: Cursor::skip_user_key_back")
+    }
+
     /// The current entry's user key (empty if there is none).
     #[inline]
     fn cur_key(&self) -> &[u8] {
@@ -901,6 +942,38 @@ impl MemRange {
         self.0.skip_user_key()
     }
 
+    /// Slice 048b: the next [`MemRange::prev`] reaches the last entry
+    /// whose user key is `<= key`. No entry is current until then.
+    #[allow(dead_code)]
+    pub(crate) fn seek_rev(&mut self, key: &[u8]) {
+        self.0.seek_rev(key);
+    }
+
+    /// Slice 048b: as [`MemRange::seek_rev`], with `< key`.
+    #[allow(dead_code)]
+    pub(crate) fn seek_rev_before(&mut self, key: &[u8]) {
+        self.0.seek_rev_before(key);
+    }
+
+    /// Slice 048b: the next [`MemRange::prev`] reaches the last entry.
+    #[allow(dead_code)]
+    pub(crate) fn seek_to_last(&mut self) {
+        self.0.seek_to_last();
+    }
+
+    /// Slice 048b: steps to the previous entry; false before the first.
+    #[allow(dead_code)]
+    pub(crate) fn prev(&mut self) -> bool {
+        self.0.prev()
+    }
+
+    /// Slice 048b: steps back to the last entry of the greatest user key
+    /// below the current one's; false before the first.
+    #[allow(dead_code)]
+    pub(crate) fn skip_user_key_back(&mut self) -> bool {
+        self.0.skip_user_key_back()
+    }
+
     /// The current entry's user key.
     #[inline]
     pub(crate) fn key(&self) -> &[u8] {
@@ -965,6 +1038,10 @@ impl Iterator for MemIter {
 
 #[cfg(test)]
 mod tests;
+
+/// Slice 048b's red tests for the reverse cursor (acceptance §4.5).
+#[cfg(test)]
+mod rev_tests;
 
 /// Implementer tests for maintainer rulings not covered by `tests.rs`.
 #[cfg(test)]

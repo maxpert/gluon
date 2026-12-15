@@ -1025,6 +1025,42 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         Ok(())
     }
 
+    /// Slice 048b (R1, R2; red-commit stub): turns the merge to reverse
+    /// and positions every source on its last entry whose user key is
+    /// `<= key` (each source's last entry if `None`); the winner is then
+    /// the greatest entry in internal order among them (user key
+    /// descending, seq ascending). `InvalidArgument` on a forward-only
+    /// source (`Source::V1`).
+    #[allow(dead_code)]
+    pub(crate) fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
+        let _ = key;
+        todo!("slice 048b: MergingIter::seek_rev")
+    }
+
+    /// Slice 048b (red-commit stub): as [`MergingIter::seek_rev`], on
+    /// each source's last entry whose user key is `< key` (a direction
+    /// switch).
+    #[allow(dead_code)]
+    pub(crate) fn seek_rev_before(&mut self, key: &[u8]) -> Result<()> {
+        let _ = key;
+        todo!("slice 048b: MergingIter::seek_rev_before")
+    }
+
+    /// Slice 048b (red-commit stub): in reverse, steps the winning source
+    /// back past its entry (the reverse twin of [`MergingIter::advance`]).
+    #[allow(dead_code)]
+    pub(crate) fn prev(&mut self) -> Result<()> {
+        todo!("slice 048b: MergingIter::prev")
+    }
+
+    /// Slice 048b (red-commit stub): in reverse, steps every source
+    /// holding the winner's user key back past all its versions (the
+    /// reverse twin of [`MergingIter::skip_user_key`]).
+    #[allow(dead_code)]
+    pub(crate) fn skip_user_key_back(&mut self) -> Result<()> {
+        todo!("slice 048b: MergingIter::skip_user_key_back")
+    }
+
     /// The next entry in internal order, copied out, or `None` at the end.
     /// For compaction, which writes every entry it keeps.
     pub(crate) fn next(&mut self) -> Result<Option<Entry>> {
@@ -1158,6 +1194,10 @@ pub fn scan_sources(
     let sources = out;
     scan_with(sources, snapshot, start, end, limit, kernels)
 }
+
+/// Slice 048b's red tests for the reverse merge (acceptance §4.6).
+#[cfg(test)]
+mod rev_tests;
 
 #[cfg(test)]
 mod tests {
