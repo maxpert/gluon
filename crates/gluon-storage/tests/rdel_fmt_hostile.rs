@@ -483,6 +483,47 @@ fn footer_entry_free_fields() {
     }
 }
 
+/// §2.5 "Footer", decision 2: an entry-free table's footer regions are
+/// pinned (`large_first = filter_first = 0`, `index_first = rd_pages`, the
+/// section then the footer tiling the object). Each of `large_first`
+/// (0x3C), `filter_first` (0x50) and `index_first` (0x64) off its value,
+/// one at a time; `filter_first` past the footer page among them (a reader
+/// that trusted it would compute `footer_no - filter_first`).
+#[test]
+fn footer_entry_free_regions() {
+    let env = Env::new();
+    let valid = env.e();
+    control(&env, &valid);
+    let footer_no = valid.n_pages() - 1;
+    let rd_pages = valid.footer.rd.unwrap().pages;
+    assert_eq!(rd_pages, footer_no, "fixture: the section, then the footer");
+    let cases: Vec<(&str, usize, u32)> = vec![
+        ("large_first", 0x3C, 1),
+        ("large_first", 0x3C, footer_no),
+        ("large_first", 0x3C, footer_no + 1),
+        ("large_first", 0x3C, u32::MAX),
+        ("filter_first", 0x50, 1),
+        ("filter_first", 0x50, rd_pages),
+        ("filter_first", 0x50, footer_no + 1),
+        ("filter_first", 0x50, u32::MAX),
+        ("index_first", 0x64, 0),
+        ("index_first", 0x64, 1),
+        ("index_first", 0x64, rd_pages - 1),
+        ("index_first", 0x64, rd_pages + 1),
+        ("index_first", 0x64, u32::MAX),
+    ];
+    for (name, at, v) in cases {
+        let mut t = valid.clone();
+        t.poke_footer(|b| put32(b, at, v));
+        hostile(
+            &env,
+            &valid,
+            &t,
+            &format!("entry-free, {name} {v} (footer_no {footer_no}, rd_pages {rd_pages})"),
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pages
 // ---------------------------------------------------------------------------
