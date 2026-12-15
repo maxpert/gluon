@@ -40,6 +40,7 @@
 
 mod audit_util;
 mod g3c_util;
+mod rdel_e2e_util;
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -449,4 +450,21 @@ fn crashes_in_v2_flushes_and_compactions_recover_every_key() {
     for seed in seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", 8) {
         run(seed);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `g3c_crash`: an entry-free table, cuts between its `sync_dir` and its edit and between the edit and the WAL deletion.
+#[test]
+fn range_deletes_entry_free_table_cuts() {
+    rdel_e2e_util::crash_cases::entry_free_table_cuts();
+}
+
+/// Slice 049d §4.8 `g3c_crash`: a tombstone-only table holding the newest sequence, recovered on reopen.
+#[test]
+fn range_deletes_tombstone_only_table_holds_last_seq() {
+    rdel_e2e_util::crash_cases::tombstone_only_table_holds_last_seq();
 }

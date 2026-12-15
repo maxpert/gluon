@@ -40,6 +40,7 @@
 
 mod bg_util;
 mod iter_util;
+mod rdel_e2e_util;
 
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -630,4 +631,17 @@ fn scalar_simd_child() {
         "the GLUON_SIMD=scalar child failed ({}):\n{text}",
         out.status
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.2: range deletes (new function only; the workload lives in
+// `rdel_e2e_util::iters`).
+
+/// §4.2: parked iterators across range deletes, flushes and compactions
+/// whose inputs carry fragments, stepped both ways; every observation
+/// equals the model at the iterator's sequence. Seeds as
+/// [`iterator_matches_the_model`].
+#[test]
+fn iterator_with_range_deletes_matches_the_model() {
+    for_each_seed(50, rdel_e2e_util::iters::parked_iterators);
 }

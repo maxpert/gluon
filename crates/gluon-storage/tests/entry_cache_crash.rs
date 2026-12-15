@@ -39,6 +39,7 @@
 //! A failure names its seed and mode.
 
 mod entry_cache_util;
+mod rdel_e2e_util;
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -481,4 +482,15 @@ fn crash_cycles_with_the_entry_cache_on() {
 #[test]
 fn background_crash_cycles_with_the_entry_cache_on() {
     run_mode(Background::Manual);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `entry_cache_crash`: the cache full and hot when a range delete commits, then a crash.
+#[test]
+fn range_deletes_hot_cache_then_range_delete() {
+    rdel_e2e_util::crash_cases::hot_cache_then_range_delete();
 }

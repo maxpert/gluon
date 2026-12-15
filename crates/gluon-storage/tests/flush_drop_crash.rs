@@ -78,6 +78,7 @@
 mod audit_util;
 mod bg_util;
 mod flush_drop_util;
+mod rdel_e2e_util;
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -877,4 +878,15 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
         total.versions_flushed,
         total.flushes_checked
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `flush_drop_crash`: a snapshot live across a range delete; pruning at flush and at compaction.
+#[test]
+fn range_deletes_snapshot_across_range_delete() {
+    rdel_e2e_util::crash_cases::snapshot_across_range_delete();
 }

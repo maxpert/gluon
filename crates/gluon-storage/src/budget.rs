@@ -98,6 +98,12 @@ pub struct MemoryUsage {
     /// ([`Db::table_cache_stats`](crate::Db::table_cache_stats) counts the
     /// pages).
     pub metadata_wanted: u64,
+    /// Slice 049d (decision 3): compactions refused at the range tombstone
+    /// carry since the store opened: the merged fragments' charge did not
+    /// fit the background share, or `merge` returned `TooLarge`. Each
+    /// ended before it created an output, with `OverBudget`, and did not
+    /// poison the store.
+    pub carry_refusals: u64,
 }
 
 // ---------------------------------------------------------------------------

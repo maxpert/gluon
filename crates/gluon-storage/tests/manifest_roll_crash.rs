@@ -56,6 +56,7 @@
 mod audit_util;
 mod bg_util;
 mod manifest_roll_util;
+mod rdel_e2e_util;
 
 use std::env;
 use std::io;
@@ -772,4 +773,15 @@ fn roll_while_inputs_are_removed_keeps_their_proof() {
             tables_deleted_window_trial(seed, &knobs, ENDS[seed as usize % ENDS.len()]);
         },
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `manifest_roll_crash`: a roll whose snapshot and carry records hold engine-made tag 8 tables.
+#[test]
+fn range_deletes_roll_with_tag8_tables() {
+    rdel_e2e_util::crash_cases::roll_with_tag8_tables();
 }

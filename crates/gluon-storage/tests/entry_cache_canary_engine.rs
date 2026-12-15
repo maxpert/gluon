@@ -19,6 +19,7 @@
 #![cfg(gluon_canary)]
 
 mod entry_cache_util;
+mod rdel_e2e_util;
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -223,4 +224,36 @@ fn each_canary_is_caught_and_the_engine_is_not() {
         assert!(f(Some(c)), "{name}: the canary was not caught");
         eprintln!("{name}: caught");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.3 and §4.9: the range-delete canaries of the entry cache
+// (`page::canary`), planted in the engine. New functions only.
+
+fn caught(name: &str, f: fn(), c: gluon_storage::page::canary::Canary) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    gluon_storage::page::canary::plant(None);
+    f();
+    gluon_storage::page::canary::plant(Some(c));
+    let r = catch_unwind(AssertUnwindSafe(f));
+    gluon_storage::page::canary::plant(None);
+    assert!(r.is_err(), "{name}: the canary {c:?} was not caught");
+    eprintln!("{name}: {c:?} caught");
+}
+
+/// `EpochAfterPublish` fails `filler_parked_across_range_delete`;
+/// `ProbeIgnoresEpoch` fails the probe test. Each passes unplanted.
+#[test]
+fn range_delete_canaries_are_caught_and_the_engine_is_not() {
+    use gluon_storage::page::canary::Canary as Rd;
+    caught(
+        "filler_parked_across_range_delete",
+        rdel_e2e_util::ec::filler_parked_across_range_delete,
+        Rd::EpochAfterPublish,
+    );
+    caught(
+        "probe_refuses_entries_filled_before",
+        rdel_e2e_util::ec::probe_refuses_entries_filled_before,
+        Rd::ProbeIgnoresEpoch,
+    );
 }

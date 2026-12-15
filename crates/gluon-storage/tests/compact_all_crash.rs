@@ -89,6 +89,7 @@ mod audit_util;
 mod bg_util;
 mod compact_all_util;
 mod flush_drop_util;
+mod rdel_e2e_util;
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1047,4 +1048,15 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
             assert!(db.put(b"x", b"y").is_ok(), "{ctx}: write");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `compact_all_crash`: `compact_all` with range deletes and the carry (no drop yet).
+#[test]
+fn range_deletes_compact_all_carry() {
+    rdel_e2e_util::crash_cases::compact_all_carry();
 }

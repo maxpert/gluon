@@ -79,6 +79,7 @@
 //! Without the cfg, nothing is planted and the canary test is not built.
 
 mod entry_cache_util;
+mod rdel_e2e_util;
 
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -679,4 +680,18 @@ fn canaries_are_caught_by_the_race() {
             eprintln!("canary {c:?} caught: {why}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.3: range deletes (design 05 §4.2). New functions only; the
+// schedules live in `rdel_e2e_util::ec`, shared with `rdel_e2e_canary.rs`.
+
+/// §4.3 `filler_parked_across_range_delete`: a reader parked at
+/// `FillResolved` across a range delete covering its key; its fill goes
+/// `DEAD`, never `LIVE`, and every later probe at `S >= r` misses. A
+/// second schedule steps the writer point by point (`EpochAfterPublish`'s
+/// window).
+#[test]
+fn filler_parked_across_range_delete() {
+    rdel_e2e_util::ec::filler_parked_across_range_delete();
 }

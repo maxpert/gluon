@@ -496,6 +496,18 @@ impl Memtable {
         self.map.is_empty()
     }
 
+    /// Slice 049d (design 05 §3.2): the memtable's range tombstone list,
+    /// `None` while it holds none.
+    pub fn range_dels(&self) -> Option<Arc<crate::range_del::MemFrags>> {
+        todo!("slice 049d: Memtable::range_dels")
+    }
+
+    /// Slice 049d (design 05 §3.2, §5.1): whether a range tombstone was
+    /// inserted (set before the list is swapped in; never cleared).
+    pub fn has_range_dels(&self) -> bool {
+        todo!("slice 049d: Memtable::has_range_dels")
+    }
+
     /// The largest seq inserted, or 0 when empty.
     pub fn max_seq(&self) -> Seq {
         self.max_seq.load(AtomicOrdering::Acquire)

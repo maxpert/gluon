@@ -73,6 +73,7 @@
 
 mod audit_util;
 mod bg_util;
+mod rdel_e2e_util;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -1321,4 +1322,15 @@ fn flush_cut_before_its_edit_with_a_newer_sealed_memtable_loses_nothing_synced()
             assert_db_eq(r.db(), &want, &r.u, "after the flush crash, drained");
         },
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `bg_crash`: cuts inside a flush with fragments and inside a compaction whose fragments span output cuts.
+#[test]
+fn range_deletes_cut_inside_flush_and_compaction() {
+    rdel_e2e_util::crash_cases::cut_inside_flush_and_compaction();
 }

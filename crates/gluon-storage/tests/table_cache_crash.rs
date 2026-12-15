@@ -72,6 +72,7 @@
 //! L5).
 
 mod audit_util;
+mod rdel_e2e_util;
 mod table_cache_util;
 
 use std::path::Path;
@@ -654,4 +655,15 @@ fn crash_cycles_with_max_open_files_4() {
          {MAX_OPEN} tables)",
         runs.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `table_cache_crash`: tables with fragments evicted and reloaded under `max_open_files = 4`, an iterator holding a list.
+#[test]
+fn range_deletes_evicted_lists_under_an_iterator() {
+    rdel_e2e_util::crash_cases::evicted_lists_under_an_iterator();
 }

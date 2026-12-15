@@ -31,6 +31,7 @@
 
 mod bg_util;
 mod iter_util;
+mod rdel_e2e_util;
 mod rev_util;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -294,4 +295,17 @@ fn scalar_simd_child() {
         "the GLUON_SIMD=scalar child failed ({}):\n{text}",
         out.status
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.2: range deletes (new function only; the workload lives in
+// `rdel_e2e_util::iters`).
+
+/// §4.2 and §5.6: with range deletes, whole reverse walks equal reversed
+/// forward walks and the model, at the latest sequence and every live
+/// snapshot, with random bounds; and random walks with direction
+/// switches. Seeds as [`reverse_equals_reversed_forward`].
+#[test]
+fn reverse_equals_reversed_forward_with_range_deletes() {
+    for_each_seed(50, rdel_e2e_util::iters::reverse_walks);
 }

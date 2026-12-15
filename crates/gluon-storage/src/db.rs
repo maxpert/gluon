@@ -376,6 +376,54 @@ pub struct Options {
     /// unallocated. `None`, the default, leaves the share as it is.
     #[doc(hidden)]
     pub metadata_limit: Option<u64>,
+    /// Slice 049d (design 05 §4.3, §8): the cap on one memtable's range
+    /// tombstone list, `MemFrags::bytes()`. The memtable is sealed once
+    /// its list reaches it. 0, the default, means derived:
+    /// `memtable_bytes / 256`, clamped to 64 KiB..=256 KiB. Otherwise
+    /// 4 KiB..=`min(memtable_bytes / 8, 16 MiB)` (049d decision 4); a
+    /// value outside is `InvalidArgument` at open.
+    pub memtable_range_del_bytes: u64,
+    /// Slice 049d (design 05 §4.3, §6.4, §8): the cap on the range
+    /// tombstone section of one compaction output; an output is cut once
+    /// its pending fragments pass it. Default 256 KiB; 4 KiB..=16 MiB, else
+    /// `InvalidArgument` at open.
+    pub table_range_del_bytes: u64,
+}
+
+/// Slice 049d (test hook, [`Db::range_del_stats`]): the range tombstones
+/// a store holds now, read without I/O.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RangeDelStats {
+    /// The current super version's `rd_static` (design 05 §5.1): some
+    /// table has `rd_fragments > 0` or some sealed memtable has its flag
+    /// set.
+    pub rd_static: bool,
+    /// The mutable memtable's `has_range_dels`.
+    pub mem_flag: bool,
+    /// `MemFrags::bytes()` of each memtable of the current super version:
+    /// the mutable one first, then the sealed ones newest first (0 for a
+    /// memtable with no list).
+    pub memtables: Vec<u64>,
+    /// Every table of the current version with fragments (`rd` set),
+    /// level by level, in the version's order.
+    pub tables: Vec<TableRangeDels>,
+}
+
+/// Slice 049d: one table's range tombstones, for [`RangeDelStats`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableRangeDels {
+    pub level: usize,
+    pub number: u64,
+    /// The manifest's tag 8 fields.
+    pub rd_fragments: u32,
+    pub rd_min_seq: Seq,
+    pub rd_max_seq: Seq,
+    pub rd_covered: u64,
+    /// The section's stream bytes: the sum of its records' encoded
+    /// lengths (design 05 §2.2), what `table_range_del_bytes` caps.
+    pub section_bytes: u64,
 }
 
 /// Where flushes and compactions run (slice 018).
@@ -442,9 +490,27 @@ impl Default for Options {
             adaptive_io: true,
             meta_page_share: 50,
             metadata_limit: None,
+            memtable_range_del_bytes: 0,
+            table_range_del_bytes: DEFAULT_TABLE_RANGE_DEL_BYTES,
         }
     }
 }
+
+/// Slice 049d: the smallest explicit `memtable_range_del_bytes` and
+/// `table_range_del_bytes`, 4 KiB.
+pub(crate) const MIN_RANGE_DEL_BYTES: u64 = 4 << 10;
+
+/// Slice 049d: the largest `memtable_range_del_bytes` and
+/// `table_range_del_bytes`, 16 MiB (decision 4: far below a list's `u32`
+/// offsets).
+pub(crate) const MAX_RANGE_DEL_BYTES: u64 = 16 << 20;
+
+/// Slice 049d: the default `table_range_del_bytes`, 256 KiB.
+pub(crate) const DEFAULT_TABLE_RANGE_DEL_BYTES: u64 = 256 << 10;
+
+/// Slice 049d: the derived `memtable_range_del_bytes` clamp.
+const DERIVED_RANGE_DEL_MIN: u64 = 64 << 10;
+const DERIVED_RANGE_DEL_MAX: u64 = 256 << 10;
 
 /// Largest `memtable_bytes`. A flush writes the whole memtable as one
 /// table, whose index and filter blocks are framed with `u32` lengths
@@ -662,8 +728,34 @@ impl Options {
                 crate::pipeline::point::MAX_READ_GAP_PAGES
             ));
         }
+        if self.memtable_range_del_bytes != 0 {
+            let hi = (self.memtable_bytes as u64 / 8).min(MAX_RANGE_DEL_BYTES);
+            if !(MIN_RANGE_DEL_BYTES..=hi).contains(&self.memtable_range_del_bytes) {
+                return bad(format!(
+                    "memtable_range_del_bytes {} outside {MIN_RANGE_DEL_BYTES}..={hi} \
+                     (0 derives it; at most memtable_bytes / 8 and 16 MiB)",
+                    self.memtable_range_del_bytes
+                ));
+            }
+        }
+        if !(MIN_RANGE_DEL_BYTES..=MAX_RANGE_DEL_BYTES).contains(&self.table_range_del_bytes) {
+            return bad(format!(
+                "table_range_del_bytes {} outside {MIN_RANGE_DEL_BYTES}..={MAX_RANGE_DEL_BYTES}",
+                self.table_range_del_bytes
+            ));
+        }
         self.builder_config().validate()?;
         Limits::of(self)
+    }
+
+    /// Slice 049d: the effective `memtable_range_del_bytes`: the option,
+    /// or when 0 the derived `memtable_bytes / 256` clamped to
+    /// 64 KiB..=256 KiB.
+    pub(crate) fn memtable_range_del_cap(&self) -> u64 {
+        if self.memtable_range_del_bytes != 0 {
+            return self.memtable_range_del_bytes;
+        }
+        (self.memtable_bytes as u64 / 256).clamp(DERIVED_RANGE_DEL_MIN, DERIVED_RANGE_DEL_MAX)
     }
 
     /// The entry cache's bytes (slice 025, design 04 §4.6):
@@ -3545,6 +3637,18 @@ impl Db {
         self.write(&b, self.core.opts.sync_writes)
     }
 
+    /// Slice 049d (design 05 §1.5): deletes every key in `[start, end)`;
+    /// `None` is no upper bound. One batch of one op 3, syncing iff
+    /// `Options::sync_writes`; returns its sequence. `InvalidArgument` as
+    /// [`WriteBatch::validate`](crate::WriteBatch) says: `end = Some(e)`
+    /// with `start >= e` (`Some(b"")` included), or a bound longer than
+    /// 1,024 bytes. Nothing is written then, and the store is not
+    /// poisoned.
+    pub fn delete_range(&self, start: &[u8], end: Option<&[u8]>) -> Result<Seq> {
+        let _ = (start, end);
+        todo!("slice 049d: Db::delete_range")
+    }
+
     /// Makes every write so far durable.
     ///
     /// On a poisoned store (slice 030, F5) this still syncs the WAL if no
@@ -3839,6 +3943,9 @@ impl Db {
                 .flatten()
                 .filter_map(|t| t.wanted())
                 .sum(),
+            // Slice 049d (decision 3): the implementer counts the carry's
+            // refusals.
+            carry_refusals: 0,
         }
     }
 
@@ -3854,6 +3961,32 @@ impl Db {
             .flatten()
             .filter_map(|t| t.charge_info())
             .collect()
+    }
+
+    /// Slice 049d (test hook, read-only): what the store holds of range
+    /// tombstones now (see [`RangeDelStats`]).
+    #[doc(hidden)]
+    pub fn range_del_stats(&self) -> RangeDelStats {
+        todo!("slice 049d: Db::range_del_stats")
+    }
+
+    /// Slice 049d (test hook, read-only): per table number, how many times
+    /// the table cache loaded the table (`LoadedTable::load`, either form)
+    /// since the store opened. A promotion is not a load. Tables never
+    /// loaded are absent.
+    #[doc(hidden)]
+    pub fn table_load_counts(&self) -> std::collections::BTreeMap<u64, u64> {
+        todo!("slice 049d: Db::table_load_counts")
+    }
+
+    /// Slice 049d (test hook): empties the table cache of every loaded
+    /// table that is neither pinned (L0's, and those F4 pinned) nor held
+    /// by a reader or a compaction, as eviction would, with no I/O; the
+    /// next read of such a table loads it again (and counts in
+    /// [`Db::table_load_counts`]). Returns how many tables it unloaded.
+    #[doc(hidden)]
+    pub fn empty_table_cache(&self) -> u64 {
+        todo!("slice 049d: Db::empty_table_cache")
     }
 
     /// Slice 050 (tests): per block cache shard, `(Meta charge, the shard's

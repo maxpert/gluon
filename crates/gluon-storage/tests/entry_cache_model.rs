@@ -67,6 +67,7 @@
 //! `entry_cache_race.rs` catches them.
 
 mod entry_cache_util;
+mod rdel_e2e_util;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -721,4 +722,53 @@ fn canaries_are_caught_by_the_model() {
             eprintln!("canary {c:?} caught: {text}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.3: range deletes (design 05 §4.2). New functions only.
+
+/// §4.3: the op mix with range deletes (and delayed fills across them),
+/// the cache on and off; every answer equals the model, so the two runs'
+/// answers are equal. Seeds: `GLUON_EC_MODEL_SEEDS` (default 3),
+/// `GLUON_EC_MODEL_SEED=n`; `GLUON_EC_MODEL_OPS` ops (default 1,500).
+#[test]
+fn range_deletes_cache_on_equals_off() {
+    let n = std::env::var("GLUON_EC_MODEL_OPS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(1_500);
+    for seed in seeds("GLUON_EC_MODEL_SEEDS", "GLUON_EC_MODEL_SEED", 3) {
+        let run = |on: bool| {
+            catch_unwind(AssertUnwindSafe(|| {
+                rdel_e2e_util::ec::model_mix(seed, on, n)
+            }))
+            .unwrap_or_else(|p| {
+                panic!(
+                    "range deletes, cache on {on}: seed {seed} failed (replay with \
+                     GLUON_EC_MODEL_SEED={seed}): {}",
+                    panic_text(&*p)
+                )
+            })
+        };
+        let on = run(true);
+        let off = run(false);
+        assert_eq!(
+            on, off,
+            "seed {seed}: the answers with the cache on and off differ"
+        );
+    }
+}
+
+/// §4.3 probe: an entry filled before a range delete is refused at every
+/// `S >= r`; at `S < r` it may hit.
+#[test]
+fn range_delete_probe_refuses_older_entries() {
+    rdel_e2e_util::ec::probe_refuses_entries_filled_before();
+}
+
+/// §4.3 `vseq`: each row of design 05 §4.2's table, through the entry a
+/// fill leaves.
+#[test]
+fn range_delete_vseq_rows() {
+    rdel_e2e_util::ec::vseq_rows();
 }

@@ -1311,3 +1311,7 @@ mod tree_tests;
 
 #[cfg(test)]
 mod prim_tests;
+
+// Slice 049d §4.6, decision 4 (the red tests).
+#[cfg(test)]
+mod e2e_tests;
