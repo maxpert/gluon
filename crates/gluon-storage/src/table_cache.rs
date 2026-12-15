@@ -210,6 +210,17 @@ const PIN_FRACTION: u64 = 4;
 /// fits the share's free room with `limit / PROMOTION_MARGIN` left over.
 const PROMOTION_MARGIN: u64 = 16;
 
+/// F2's bound on `live + wanted` for a promotion of a shell charged
+/// `shell` bytes, at a share of `limit`: the margin left after the shell's
+/// charge is replaced (`limit − limit/16 + shell`), and never past the
+/// limit while both are charged, as they are while the region is read
+/// (slice 050 fix round; `TableCache::promotion_fits`).
+fn promotion_limit(limit: u64, shell: u64) -> u64 {
+    (limit - limit / PROMOTION_MARGIN)
+        .saturating_add(shell)
+        .min(limit)
+}
+
 /// Slice 050 (G): the counters and gauges of the two forms.
 #[derive(Debug, Default)]
 struct FormStats {
@@ -924,36 +935,44 @@ impl TableCache {
 
     /// Demotes `t`, `h`'s Full table, to a shell built from it with no I/O
     /// (F3): its root page copied and verified again, charged as it is (no
-    /// room made: the caller is making room). The Full table leaves the
-    /// slot; if anyone still holds it its bytes are pending. If the shell
-    /// cannot be built (the resident root fails its checks: a bug), the
-    /// table is evicted instead. Lock held.
+    /// room made: the caller is making room). If the shell cannot be built
+    /// (the resident root fails its checks: a bug), the table is evicted
+    /// instead. Lock held.
+    ///
+    /// Review T1 (the 048a rule, `Charge::grow_locked`): the share is never
+    /// over its limit, not even for a moment, while the Full table could
+    /// still be released. So the Full table leaves the slot first, and its
+    /// charge goes with it (or, if anyone still holds it, its bytes become
+    /// pending and are freed when the last holder drops it); only then is
+    /// the shell charged and put in the slot. Between the two the slot is
+    /// empty, under the lock: a reader that finds it empty loads through
+    /// [`TableCache::load`], which waits for the lock and then finds the
+    /// shell.
     fn demote_locked(self: &Arc<Self>, h: &TableHandle, t: Arc<LoadedTable>) {
-        let shell = t
-            .table
-            .demoted(Arc::clone(&self.meta_pages), t.charged())
-            .map(|table| LoadedTable::around(self, table, &t.gap));
-        let next = match shell {
-            Ok(s) => {
-                self.forms.demotions.fetch_add(1, Ordering::Relaxed);
-                Some(Arc::new(s))
-            }
-            Err(_) => {
-                h.in_ring.store(false, Ordering::Relaxed);
-                self.evicted.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        };
-        if let Some(s) = &next {
-            self.count_in(s);
-        }
+        let shell = t.table.demoted(Arc::clone(&self.meta_pages), t.charged());
+        let gap = Arc::clone(&t.gap);
         drop(t);
-        if let Some(old) = h.slot.swap(next) {
+        if let Some(old) = h.slot.swap(None) {
             self.count_out(&old);
             // The slot's reference and `old`: a third is a holder (an
             // `ArcSwap` guard's debt is paid by the swap).
             if Arc::strong_count(&old) > 1 {
                 old.mark_pending();
+            }
+            // Dropped here if nothing else holds it: its charge is
+            // released before the shell's is added.
+            drop(old);
+        }
+        match shell {
+            Ok(table) => {
+                let s = Arc::new(LoadedTable::around(self, table, &gap));
+                self.forms.demotions.fetch_add(1, Ordering::Relaxed);
+                self.count_in(&s);
+                h.slot.store(Some(s));
+            }
+            Err(_) => {
+                h.in_ring.store(false, Ordering::Relaxed);
+                self.evicted.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1069,18 +1088,17 @@ impl TableCache {
     /// shell's charge + wanted`, leaves at least `limit / 16` free. The
     /// free room counts the shell's own charge as free, as
     /// [`TableCache::charge_if_fits`] counts a charge's current bytes: the
-    /// Full replaces it. (While the region is read both are charged, so the
-    /// share may pass its limit by at most that shell charge, less the
-    /// margin, for the read's duration; nothing is evicted for it.)
+    /// Full replaces it. While the region is read both are charged, so
+    /// they must also fit the limit together, `live + wanted ≤ limit`
+    /// (slice 050 fix round, the 048a rule of `Charge::grow_locked`: the
+    /// share is never over its limit, not even for a moment, while
+    /// something could be evicted; a promotion evicts nothing). That
+    /// second test binds only while the shell's charge is above
+    /// `limit / 16`, a share below about 16 shells.
     fn promotion_fits(&self, shell: &LoadedTable) -> bool {
         let limit = self.ledger.limits.metadata;
-        self.ledger
-            .live()
-            .2
-            .saturating_sub(shell.charged())
-            .saturating_add(shell.wanted())
-            .saturating_add(limit / PROMOTION_MARGIN)
-            <= limit
+        let live = self.ledger.live().2;
+        live.saturating_add(shell.wanted()) <= promotion_limit(limit, shell.charged())
     }
 
     /// **F2: promotes `shell`, `h`'s shell, to Full** on this thread, if it
@@ -1119,10 +1137,9 @@ impl TableCache {
             }
         }
         // F2's fit (`promotion_fits`), decided and charged in one
-        // compare-and-swap (048a merge): `live + wanted ≤ limit − limit/16 +
-        // the shell's charge`, pending counted as freed.
-        let limit = self.ledger.limits.metadata;
-        let within = (limit - limit / PROMOTION_MARGIN).saturating_add(shell.charged());
+        // compare-and-swap (048a merge): `live + wanted ≤ min(limit,
+        // limit − limit/16 + the shell's charge)`, pending counted as freed.
+        let within = promotion_limit(self.ledger.limits.metadata, shell.charged());
         if !evicts && !charge.try_grow(shell.wanted(), within) {
             return None;
         }
@@ -1354,8 +1371,9 @@ impl MetaCharge {
     }
 
     /// Makes the charge `bytes` without making room or checking the share
-    /// (slice 050: a demotion's shell, under the lock, which replaces a
-    /// larger Full charge). A fit check charges through
+    /// (slice 050: a demotion's shell, under the lock, charged only after
+    /// the larger Full charge it replaces was released or made pending,
+    /// `TableCache::demote_locked`). A fit check charges through
     /// [`MetaCharge::try_grow`] instead.
     pub(crate) fn set_raw(&mut self, bytes: u64) {
         self.charge.set(bytes);
@@ -1695,7 +1713,8 @@ impl LoadedTable {
     }
 
     /// `table` (a demotion's shell, F3) charged to `cache` as it is, with
-    /// no room made (the caller holds the lock and is making room).
+    /// no room made (the caller holds the lock, is making room, and has
+    /// already released the Full table's charge or made it pending).
     /// `gap` is its reader gap.
     fn around(cache: &Arc<TableCache>, table: Table2, gap: &Arc<AtomicU8>) -> LoadedTable {
         let mut t = LoadedTable {
@@ -2374,6 +2393,122 @@ mod tests {
             peak - limit
         );
         assert!(ledger.live().2 <= limit, "the share ends over its limit");
+        assert_eq!(ledger.live().2, 2 * shell, "the shell and the growth");
+        drop(grow);
+    }
+
+    /// Fix round (review T1, the other `around`-style charge): a promotion
+    /// charges the Full table while its shell is still charged (the shell
+    /// serves reads until the swap, so it cannot be released first). F2's
+    /// fit counts the shell's charge as free, so with a shell charge above
+    /// `limit / 16` the two together passed the limit while the region was
+    /// read, with other tables still evictable. The promotion must fit
+    /// with both charged: every addition on this thread is sampled
+    /// (`budget::take_metadata_peak`).
+    #[test]
+    fn promotion_never_shows_the_share_over_its_limit() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, pages, footer) = write_table(&fs, 11, 5_000);
+        let wanted = full_estimate(&footer, pages);
+        let (exact, shell) = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            assert!(!t.table.is_shell(), "fixture: the probe loads Full");
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            (t.charged(), metadata_bytes_of(&s))
+        };
+        // F2's margin leaves the Full charge room, counting the shell's
+        // charge as free; the two together do not fit.
+        let limit = wanted.max(exact) * PROMOTION_MARGIN / (PROMOTION_MARGIN - 1) + 64;
+        assert!(
+            wanted.max(exact) + limit / PROMOTION_MARGIN <= limit,
+            "fixture: F2's margin is left"
+        );
+        assert!(exact + shell > limit, "fixture: both together do not fit");
+        let (ledger, cache) = cache_on(fs, limit);
+        let blocker = Charge::new(&ledger, budget::Kind::Metadata, limit);
+        let h = cache.handle(meta, false);
+        let t = h.table().unwrap();
+        assert!(t.table.is_shell(), "fixture: loaded as a shell");
+        drop(blocker);
+        assert_eq!(t.charged(), shell, "fixture: the shell's charge");
+        assert_eq!(
+            ledger.live().2,
+            shell,
+            "fixture: the shell alone is charged"
+        );
+        budget::take_metadata_peak();
+        let promoted = cache.promote(&h, &t).is_some();
+        let peak = budget::take_metadata_peak();
+        assert!(
+            peak <= limit,
+            "the metadata share was {peak} B inside the promotion, {} B over its limit of \
+             {limit} B (Full {exact} B charged on top of the shell's {shell} B); promoted \
+             {promoted}",
+            peak - limit
+        );
+        drop(t);
+        assert!(ledger.live().2 <= limit, "the share ends over its limit");
+    }
+
+    /// Fix round (review T1): a demotion of a Full table a reader still
+    /// holds releases nothing while it is held. Its bytes stay live and
+    /// are counted as pending (so room-making does not evict more in their
+    /// place) until the last holder drops it, then they leave both counts.
+    #[test]
+    fn demotion_of_a_held_table_keeps_its_bytes_pending() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, pages, _) = write_table(&fs, 13, 5_000);
+        let (est, exact, shell) = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            (
+                full_estimate(t.table.footer(), pages),
+                t.charged(),
+                metadata_bytes_of(&s),
+            )
+        };
+        let limit = est + shell / 2;
+        let (ledger, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, false);
+        let held = h.table().unwrap();
+        assert!(!held.table.is_shell(), "fixture: loaded Full");
+        assert_eq!(held.charged(), exact, "fixture: the Full charge");
+        let demotions = cache.forms.demotions.load(Ordering::Relaxed);
+        let mut grow = MetaCharge::in_cache(&cache);
+        grow.set(shell);
+        assert_eq!(
+            cache.forms.demotions.load(Ordering::Relaxed) - demotions,
+            1,
+            "the growth demoted the held table"
+        );
+        assert!(
+            h.table().unwrap().table.is_shell(),
+            "the slot holds the shell"
+        );
+        assert_eq!(
+            cache.pending.load(Ordering::SeqCst),
+            exact,
+            "the held Full table's bytes are pending"
+        );
+        assert_eq!(
+            ledger.live().2,
+            exact + 2 * shell,
+            "the held Full table, its shell and the growth are live"
+        );
+        drop(held);
+        assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
         assert_eq!(ledger.live().2, 2 * shell, "the shell and the growth");
         drop(grow);
     }
