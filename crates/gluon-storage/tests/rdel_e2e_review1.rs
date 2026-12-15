@@ -543,7 +543,7 @@ fn h1_wide_fragment_over_cap_threads() {
 #[test]
 fn refusal_ended_by_snapshot_drop_wakes_worker() {
     let name = "refusal ended by a snapshot drop (Threads)";
-    watch(name, Duration::from_secs(60), move |step| {
+    watch(name, Duration::from_secs(20), move |step| {
         let ctx = name;
         let fs = SimFs::new();
         let db = Arc::new(open_ok(
