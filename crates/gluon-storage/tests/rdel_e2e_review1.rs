@@ -1049,3 +1049,126 @@ fn l2_carry_fits_with_builder_reserve() {
         check::full(&db, &m, At::latest(&db), &format!("{ctx}: after"));
     });
 }
+
+// ---------------------------------------------------------------------------
+// Added by the implementer (speed-fix round; "Review 1 fix round" ruling on
+// decision 1): the carry's admission may borrow the budget's unused
+// headroom, the way `memtables_headroom` borrows the metadata share's
+// unused bytes. The builder reserve stays free, and no share passes its
+// limit, so the live bytes stay within the budget.
+
+/// Every share within its limit, and their sum within the budget.
+fn within_budget(db: &Db, at: &str) {
+    let u = db.memory_usage();
+    for (name, s) in [
+        ("memtables", u.memtables),
+        ("block cache", u.block_cache),
+        ("background", u.background),
+        ("metadata", u.metadata),
+    ] {
+        assert!(
+            s.live <= s.limit,
+            "{at}: the {name} share holds {} B, over its {} B limit",
+            s.live,
+            s.limit
+        );
+    }
+    let live = u.memtables.live + u.block_cache.live + u.background.live + u.metadata.live;
+    assert!(
+        live <= u.budget,
+        "{at}: {live} B live, over the {} B budget",
+        u.budget
+    );
+}
+
+/// Default options (`Inline`), no snapshot: 50,000 disjoint range deletes,
+/// each its own write, flushed as their lists reach the cap and compacted
+/// inline as L0 fills, then `flush` and `compact_all`. The carried list
+/// (no fragment is ever dropped in 049d) grows past what the background
+/// share holds beside the builder's reserve (about 0.7 MiB at the
+/// defaults), so it borrows. No write, flush or compaction is refused,
+/// the background share never passes its limit (sampled at every table
+/// file create, append and sync during `compact_all`), and every share
+/// stays within its limit. Red on `00b89ad`: the carry is refused, L0
+/// fills, and a write returns `OverBudget`.
+#[test]
+fn carry_borrows_unused_headroom_at_defaults() {
+    let name = "carry headroom: 50,000 disjoint range deletes, default options";
+    watch(name, Duration::from_secs(120), move |step| {
+        let ctx = name;
+        const N: u64 = 50_000;
+        let o = Options::default();
+        let fs = SimFs::new();
+        let probe = Arc::new(Probe::default());
+        let db = open_probed(&fs, &probe, &o, ctx);
+        let _opener = Opener(Arc::clone(&probe));
+        let del = |i: u64| {
+            (
+                format!("d{i:08}a").into_bytes(),
+                format!("d{i:08}b").into_bytes(),
+            )
+        };
+        step.at("puts");
+        // A key under every 100th delete (covered) and one beside it (live).
+        for i in (0..N).step_by(100) {
+            db.put(format!("d{i:08}a").as_bytes(), b"dead")
+                .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
+            db.put(format!("d{i:08}c").as_bytes(), b"live")
+                .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
+        }
+        step.at("range deletes");
+        for i in 0..N {
+            let (s, e) = del(i);
+            db.delete_range(&s, Some(&e))
+                .unwrap_or_else(|err| panic!("{ctx}: delete_range {i}: {err}"));
+            if i % 5_000 == 4_999 {
+                within_budget(&db, &format!("{ctx}: after {} deletes", i + 1));
+            }
+        }
+        step.at("flush");
+        db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
+        within_budget(&db, &format!("{ctx}: after flush"));
+        step.at("compact_all (sampled)");
+        probe.armed.store(true, Ordering::Release);
+        let r = db.compact_all();
+        probe.armed.store(false, Ordering::Release);
+        let peak = probe.peak.load(Ordering::Relaxed);
+        let limit = db.memory_usage().background.limit;
+        eprintln!(
+            "{ctx}: background share {limit} B; peak {peak} B over {} samples (at {}); \
+             compact_all: {r:?}; {:?}",
+            probe.samples.load(Ordering::Relaxed),
+            probe.peak_at.lock().unwrap(),
+            db.memory_usage()
+        );
+        r.unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
+        assert_eq!(
+            db.memory_usage().carry_refusals,
+            0,
+            "{ctx}: no carry was refused"
+        );
+        assert!(
+            peak <= limit,
+            "{ctx}: the background share held {peak} B during compact_all, over its {limit} B \
+             limit"
+        );
+        within_budget(&db, &format!("{ctx}: after compact_all"));
+        let rd = db.range_del_stats();
+        let carried: u64 = rd.tables.iter().map(|t| u64::from(t.rd_fragments)).sum();
+        assert!(
+            carried >= N,
+            "{ctx}: {carried} fragments carried, fewer than the {N} disjoint deletes"
+        );
+        step.at("reads");
+        for i in (0..N).step_by(100) {
+            let dead = db
+                .get(format!("d{i:08}a").as_bytes())
+                .unwrap_or_else(|e| panic!("{ctx}: get: {e}"));
+            assert_eq!(dead, None, "{ctx}: d{i:08}a is under a range delete");
+            let live = db
+                .get(format!("d{i:08}c").as_bytes())
+                .unwrap_or_else(|e| panic!("{ctx}: get: {e}"));
+            assert_eq!(live.as_deref(), Some(&b"live"[..]), "{ctx}: d{i:08}c");
+        }
+    });
+}

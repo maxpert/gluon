@@ -704,8 +704,123 @@ pub(crate) fn section_bytes(l: &FragList) -> u64 {
 struct Carry {
     list: Arc<FragList>,
     /// Held until the job ends.
-    _charge: Charge,
+    _charge: CarryCharge,
 }
+
+/// The carry's charge (ruling on review 1's fix round, decision 1): the
+/// background share first, up to its limit less the output builder's
+/// reserve, so the reserve stays free; the rest borrowed from the
+/// metadata share's unused bytes, as `Ledger::memtables_headroom` lets
+/// the memtables borrow them. The borrow is a metadata charge, so the
+/// table cache (which keeps the share within its limit) and
+/// `memtables_headroom` both see it: no byte is lent twice, no share
+/// passes its limit, and the live bytes stay within the budget.
+#[derive(Debug)]
+struct CarryCharge {
+    ledger: Arc<Ledger>,
+    bg: Charge,
+    bg_bytes: u64,
+    meta: Charge,
+    meta_bytes: u64,
+    /// The most the background share may hold with the carry's part in
+    /// it: its limit less the builder's reserve.
+    bg_limit: u64,
+}
+
+impl CarryCharge {
+    fn new(ledger: &Arc<Ledger>, builder_reserve: u64) -> CarryCharge {
+        CarryCharge {
+            ledger: Arc::clone(ledger),
+            bg: Charge::new(ledger, budget::Kind::Background, 0),
+            bg_bytes: 0,
+            meta: Charge::new(ledger, budget::Kind::Metadata, 0),
+            meta_bytes: 0,
+            bg_limit: ledger.limits.background.saturating_sub(builder_reserve),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bg_bytes.saturating_add(self.meta_bytes)
+    }
+
+    /// Grows the charge to `total` only if it fits: what the background
+    /// share has free (beside the builder's reserve), then what the
+    /// metadata share has unused. If not, nothing changed.
+    fn try_grow(&mut self, total: u64) -> bool {
+        let cur = self.bytes();
+        if total <= cur {
+            self.set(total);
+            return true;
+        }
+        let nothing_pending = AtomicU64::new(0);
+        let extra = total - cur;
+        let (_, bg_live, _) = self.ledger.live();
+        let mut to_bg = extra.min(self.bg_limit.saturating_sub(bg_live));
+        if to_bg > 0
+            && !self
+                .bg
+                .try_grow(self.bg_bytes + to_bg, self.bg_limit, &nothing_pending)
+        {
+            // Lost a race for the room: borrow it all.
+            to_bg = 0;
+        }
+        let to_meta = extra - to_bg;
+        if to_meta > 0
+            && !self.meta.try_grow(
+                self.meta_bytes + to_meta,
+                self.meta_limit(),
+                &nothing_pending,
+            )
+        {
+            self.bg.set(self.bg_bytes);
+            return false;
+        }
+        self.bg_bytes += to_bg;
+        self.meta_bytes += to_meta;
+        true
+    }
+
+    /// The most the metadata share may hold with the carry's borrow in it.
+    fn meta_limit(&self) -> u64 {
+        let limit = self.ledger.limits.metadata;
+        match CARRY_BORROW_CAP {
+            Some(cap) => {
+                // The borrow itself at most `cap` × the background share.
+                let (_, _, meta_live) = self.ledger.live();
+                let most = self.ledger.limits.background.saturating_mul(cap);
+                limit.min(
+                    meta_live
+                        .saturating_sub(self.meta_bytes)
+                        .saturating_add(most),
+                )
+            }
+            None => limit,
+        }
+    }
+
+    /// Makes the charge `total`: a shrink returns the borrow first; a
+    /// growth (none is expected past what `try_grow` admitted) is charged
+    /// to the background share, as `Charge::set` would.
+    fn set(&mut self, total: u64) {
+        let cur = self.bytes();
+        if total <= cur {
+            self.meta_bytes = self.meta_bytes.saturating_sub(cur - total);
+            self.bg_bytes = total - self.meta_bytes;
+        } else {
+            self.bg_bytes += total - cur;
+        }
+        self.bg.set(self.bg_bytes);
+        self.meta.set(self.meta_bytes);
+    }
+}
+
+/// Open decision (speed-fix round): the carry's borrow from the metadata
+/// share is capped at `n` background shares (`None`: uncapped, the
+/// metadata share's whole unused bytes). With `Some(1)` a default store
+/// carries about 2 × 14 MiB of fragments; decision 3's refusal fixtures
+/// (`rdel_e2e_carry`'s, about 36 MB merged) are still refused. Uncapped,
+/// they fit the metadata share and are not.
+const CARRY_BORROW_CAP: Option<u64> = Some(1);
 
 /// Review 1, L2: the most any piece `clip(list, lo, c)` takes, with its
 /// fence: every fragment, every sequence and every key byte of `list`,
@@ -763,14 +878,16 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     }
     let ledger = job.tables.ledger();
     let limit = ledger.limits.background;
-    let nothing_pending = AtomicU64::new(0);
-    let mut charge = Charge::new(ledger, budget::Kind::Background, 0);
+    let meta_limit = ledger.limits.metadata;
+    let builder = job.builder_reserve;
+    let mut charge = CarryCharge::new(ledger, builder);
     let mut held = 0u64;
     let refuse = |what: &str, bytes: u64| {
         Err(format!(
             "the compaction's range tombstone carry needs {bytes} B for {what}, more than the \
-             background share ({limit} B) has free; the job ends before any output (049e \
-             replaces this refusal)"
+             background share ({limit} B, less the output builder's reserve of {builder} B) has \
+             free with the metadata share's unused bytes ({meta_limit} B share); the job ends \
+             before any output (049e replaces this refusal)"
         ))
     };
     // 1. Each input pruned against `oldest`.
@@ -782,7 +899,7 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
             continue;
         }
         let est = columns_of(&l);
-        if !charge.try_grow(held.saturating_add(est), limit, &nothing_pending) {
+        if !charge.try_grow(held.saturating_add(est)) {
             return Ok(refuse("an input's pruned list", est));
         }
         let p = range_del::prune(&l, oldest, |_, _| false);
@@ -802,7 +919,7 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
         t.seqs,
         t.key_bytes
     );
-    if !t.fits() || !charge.try_grow(held.saturating_add(want), limit, &nothing_pending) {
+    if !t.fits() || !charge.try_grow(held.saturating_add(want)) {
         return Ok(refuse(&totals, want));
     }
     let merged = match range_del::merge(&refs, want) {
@@ -822,7 +939,7 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     //    sequences at or below `oldest`), then canonical.
     let merged = if needs_prune(&merged, oldest) {
         let est = columns_of(&merged);
-        if !charge.try_grow(held.saturating_add(est), limit, &nothing_pending) {
+        if !charge.try_grow(held.saturating_add(est)) {
             return Ok(refuse("the merge's pruned list", est));
         }
         let p = range_del::prune(&merged, oldest, |_, _| false);
@@ -837,7 +954,7 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
         merged
     } else {
         let est = columns_of(&merged);
-        if !charge.try_grow(held.saturating_add(est), limit, &nothing_pending) {
+        if !charge.try_grow(held.saturating_add(est)) {
             return Ok(refuse("the merge's canonical list", est));
         }
         let c = range_del::canonical(&merged);
@@ -850,26 +967,22 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
         return Ok(Ok(None));
     }
     // 4. Review 1, L2: admitted up front, before any output exists: the
-    //    list held, room for its largest clip piece, and the output
+    //    list held and room for its largest clip piece, beside the output
     //    builder's reserve (`Output::create`'s charge, one compaction's
-    //    term of the background reserve). The list and the piece room stay
+    //    term of the background reserve), which `CarryCharge` keeps free
+    //    in the background share. The list and the piece room stay
     //    charged until the job ends; the builder charges its own buffers
-    //    as it writes, within the room this check saw free.
+    //    as it writes, within the room kept free. Ruling on review 1's fix
+    //    round: what the background share lacks is borrowed from the
+    //    metadata share's unused bytes.
     let piece = piece_bound(&fin);
-    let need = held
-        .saturating_add(piece)
-        .saturating_add(job.builder_reserve);
-    if !charge.try_grow(need, limit, &nothing_pending) {
+    let need = held.saturating_add(piece);
+    if !charge.try_grow(need) {
         return Ok(refuse(
-            &format!(
-                "the carried list ({held} B), its largest output piece ({piece} B) and the \
-                 output builder's reserve ({} B)",
-                job.builder_reserve
-            ),
+            &format!("the carried list ({held} B) and its largest output piece ({piece} B)"),
             need,
         ));
     }
-    charge.set(held.saturating_add(piece));
     Ok(Ok(Some(Carry {
         list: Arc::new(fin),
         _charge: charge,
