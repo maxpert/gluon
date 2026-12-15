@@ -6233,4 +6233,193 @@ mod tests {
         assert_eq!(hint_groups(1, u32::MAX, u64::MAX), u64::MAX);
         assert_eq!(hint_groups(u64::MAX, 1, u64::MAX), 2);
     }
+
+    /// Slice 048b review ruling 3 (red): a reverse seek on a **shell**
+    /// whose key's versions continue (`CONT_NEXT`) past the held level 0
+    /// page fails when crossing to the next level 0 page (here a flipped
+    /// bit in it: `cross` is `Err`). After that error no `prev` returns an
+    /// entry: each is `Ok(None)` or an error, as a forward `next` after an
+    /// error returns none (048a: "an error ends the iteration"; the
+    /// forward control below). A shell is only reachable inside the crate
+    /// (`Table2::shell_of`), so this is a unit test; on a Full table the
+    /// same seek's failure is a `load`, which clears the group first
+    /// (`tests/rev_table.rs` pins that).
+    #[test]
+    fn no_prev_returns_an_entry_after_a_shell_reverse_seek_fails_crossing() {
+        use crate::fs::SimFs;
+        use crate::page::index::parse_index_page;
+        let id = ObjectIdentity {
+            store_uuid: [5; 16],
+            origin_shard: 0,
+            object_id: 21,
+            nonce: 4,
+        };
+        let k = gluon_simd::kernels();
+        // 1,000-byte keys (few separators per index page) around one hot
+        // key whose 600 versions of 1,500 bytes (inline: C = O = 2,048)
+        // span about 300 key pages: more than one level 0 page holds.
+        let pad = |s: &str| {
+            let mut key = s.as_bytes().to_vec();
+            key.resize(1000, b'.');
+            key
+        };
+        let o = Table2Options {
+            groups: BuilderConfig {
+                inline_max: 2048,
+                old_inline_max: 2048,
+                ..BuilderConfig::default()
+            },
+            ..Table2Options::default()
+        };
+        let mut b = Table2Builder::new(MemSink::default(), o, id).unwrap();
+        for i in 0..40u64 {
+            b.add(
+                &pad(&format!("a{i:04}")),
+                10_000 + i,
+                Kind::Value,
+                &[i as u8; 100],
+            )
+            .unwrap();
+        }
+        let hot = pad("h");
+        for v in (0..600u64).rev() {
+            b.add(&hot, 100 + v, Kind::Value, &[v as u8; 1500]).unwrap();
+        }
+        for i in 0..40u64 {
+            b.add(
+                &pad(&format!("z{i:04}")),
+                20_000 + i,
+                Kind::Value,
+                &[i as u8; 100],
+            )
+            .unwrap();
+        }
+        let (sink, meta) = b.finish().unwrap();
+        let mut pages = sink.pages;
+        let f = &meta.footer;
+        let ctx = IndexContext {
+            object_id: id.object_id,
+            seed: id.seed(),
+            group_pages: f.group_pages,
+            index_first: f.index_first,
+            index_pages: f.index_pages,
+            index_levels: f.index_levels,
+        };
+        // Index level 0's pages, in page order.
+        let level0: Vec<(u32, crate::page::index::IndexPage)> = (f.index_first
+            ..f.index_first + f.index_pages)
+            .filter(|&no| pages[no as usize][0x09] == 0)
+            .map(|no| {
+                (
+                    no,
+                    parse_index_page(&pages[no as usize], no, 0, &ctx).unwrap(),
+                )
+            })
+            .collect();
+        // The level 0 page holding the hot key's first group; its last
+        // entry continues into the next one.
+        let j = level0
+            .iter()
+            .position(|(_, p)| p.entries().iter().any(|e| e.key == hot))
+            .expect("test bug: no hot separator");
+        assert!(
+            level0[j].1.entries().last().unwrap().key == hot
+                && level0[j].1.flags() & (1 << 3) != 0
+                && j + 1 < level0.len(),
+            "test bug: the hot key's chain does not cross level 0 page {}",
+            level0[j].0
+        );
+        let bad = level0[j + 1].0;
+        pages[bad as usize][0x200] ^= 0x10;
+        let fs = SimFs::new();
+        fs.create_dir_all(Path::new("/d")).unwrap();
+        let path = Path::new("/d/t.gtb");
+        let mut w = fs.create(path).unwrap();
+        for p in &pages {
+            w.append(p).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        let file = fs.open(path).unwrap();
+        let tail = Table2::read_tail(&*file, meta.pages, &id, k).unwrap();
+        let t = Table2::shell_of(tail, file, k, Arc::new(MetaPageStats::default()), 0).unwrap();
+        assert!(t.is_shell());
+        fn after<C: Table2Cache + ?Sized>(
+            it: &mut Table2Iter<'_, C>,
+            hot: &[u8],
+            out: &mut Vec<String>,
+            how: &str,
+        ) {
+            match it.seek_for_prev(hot) {
+                Err(Error::Corruption(_)) => {}
+                other => {
+                    out.push(format!(
+                        "{how}: test bug: seek_for_prev(hot) gave {:?}, want Corruption",
+                        other.map(|()| "Ok")
+                    ));
+                    return;
+                }
+            }
+            for n in 0..5 {
+                // `Ok(None)` and errors are both right.
+                if let Ok(Some(e)) = it.prev() {
+                    out.push(format!(
+                        "{how}: prev {n} after the failed seek_for_prev returned an entry \
+                         (seq {})",
+                        e.seq
+                    ));
+                    return;
+                }
+            }
+        }
+        fn forward<C: Table2Cache + ?Sized>(
+            it: &mut Table2Iter<'_, C>,
+            hot: &[u8],
+            out: &mut Vec<String>,
+            how: &str,
+        ) {
+            if let Err(e) = it.seek(hot) {
+                out.push(format!("{how}: test bug: forward seek(hot): {e}"));
+                return;
+            }
+            let mut failed = false;
+            for _ in 0..10_000 {
+                match it.next() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                out.push(format!(
+                    "{how}: test bug: forward: no error at the bad page"
+                ));
+                return;
+            }
+            for n in 0..5 {
+                if let Ok(Some(e)) = it.next() {
+                    out.push(format!(
+                        "{how}: forward: next {n} after the error returned an entry (seq {})",
+                        e.seq
+                    ));
+                    return;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        after(&mut t.iter(), &hot, &mut out, "direct");
+        let mut cache = PageCache::new();
+        after(&mut t.iter_cached(&mut cache), &hot, &mut out, "cached");
+        forward(&mut t.iter(), &hot, &mut out, "direct");
+        let mut cache = PageCache::new();
+        forward(&mut t.iter_cached(&mut cache), &hot, &mut out, "cached");
+        assert!(
+            out.is_empty(),
+            "level 0 page {bad} flipped:\n  {}",
+            out.join("\n  ")
+        );
+    }
 }

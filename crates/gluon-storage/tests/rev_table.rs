@@ -27,6 +27,14 @@
 //!   two adjacent groups swapped (out of order, and each page's last entry
 //!   no longer its level 0 separator); two key pages of one level 0 page
 //!   swapped (ruling 2(a): the separator check alone).
+//!   Review ruling 1: a key page whose first entry is replaced by an
+//!   earlier key of the group before (restamped and resealed, so it still
+//!   agrees with its own level 0 separator, `run` and `front`): only the
+//!   full-table `order_across` check of the reverse step catches it.
+//! - **After an error** (review ruling 3): once a reverse call returned an
+//!   error, no later `prev` returns an entry (`Ok(None)` or an error), as
+//!   a forward `next` after an error returns none (048a: "an error ends
+//!   the iteration"; the forward control is in the same test).
 //! - **Bit flips.** A flipped bit (no reseal) in a key page or a run page
 //!   of a group the reverse walk reaches is `Corruption`, and no page of
 //!   that group is cached; the same flip in a group beyond where the
@@ -475,6 +483,257 @@ fn base_inline() -> (Model, RefTable) {
     assert_eq!(t.footer.group_pages, t.footer.key_pages, "test bug: runs");
     assert!(t.footer.key_pages >= 4, "test bug: few key pages");
     (m, t)
+}
+
+/// Review ruling 1 (slice 048b): the first entry of key page `b`
+/// (ordinal `i + 1`) replaced by the second-to-last key of the group
+/// before (ordinal `i`), the page rebuilt by the reference writer,
+/// restamped at `b` and resealed. It is valid by itself, and it agrees
+/// with its own level 0 separator (its last entry), `run` and `front`
+/// (asserted), and both `CONT` bits are clear: only `order_across` of its
+/// first entry against the group before's last catches it, in reverse
+/// when the walk steps from `b` back to `a`. Cached and direct.
+#[test]
+fn hostile_first_entry_before_the_previous_groups_last_is_corruption_in_reverse() {
+    let (m, base) = base_inline();
+    let ents = m.entries();
+    let refs = &base.region.refs;
+    let i = refs.len() / 2;
+    let pa = &base.region.partition[i];
+    let pb = &base.region.partition[i + 1];
+    assert!(
+        pa.len() >= 2 && pb.len() >= 2,
+        "test bug: groups {i}, {} too small",
+        i + 1
+    );
+    let mut mb = Model::default();
+    for (j, e) in ents[pb.clone()].iter().enumerate() {
+        let key = if j == 0 {
+            ents[pa.end - 2].key.clone()
+        } else {
+            e.key.clone()
+        };
+        mb.put(&key, e.seq, e.kind, &e.value);
+    }
+    let rt = ref_table(&mb, &topts_co(2048, 0), ID, 1);
+    assert_eq!(
+        rt.region.refs.len(),
+        1,
+        "test bug: the forgery is one key page"
+    );
+    let r0 = &rt.region.refs[0];
+    let rb = &refs[i + 1];
+    assert_eq!(
+        (r0.run, r0.front, &r0.last_key, r0.last_seq),
+        (rb.run, rb.front, &rb.last_key, rb.last_seq),
+        "test bug: the forged page does not fit group {}'s level 0 entry",
+        i + 1
+    );
+    let b = rb.page;
+    let mut pages = base.pages.clone();
+    pages[b as usize] = rt.pages[r0.page as usize];
+    restamp(&mut pages, b);
+    assert_eq!(
+        le16(&pages[b as usize], 0x02) & (CONT_PREV | CONT_NEXT),
+        0,
+        "test bug: CONT bits on the forged page"
+    );
+    let forged = (ents[pa.end - 2].key.clone(), ents[pb.start].seq);
+    let what = format!(
+        "key page {b} (group {}): first entry before group {i}'s last",
+        i + 1
+    );
+    let want: Vec<Got> = ents.iter().rev().map(own_model).collect();
+    for k in levels() {
+        for cached in [true, false] {
+            let ctx = format!(
+                "{what}: level {}, {}",
+                k.level(),
+                if cached { "cached" } else { "direct" }
+            );
+            let (fs, path) = fs_with(&pages, &ID);
+            let t = Table2::open_with_kernels(&fs, &path, base.n_pages(), ID, k)
+                .unwrap_or_else(|e| panic!("{ctx}: test bug: open: {e}"));
+            let r = no_panic(|| {
+                let mut cache = PageCache::new();
+                if cached {
+                    reverse_until_err(&mut t.iter_cached(&mut cache))
+                } else {
+                    reverse_until_err(&mut t.iter())
+                }
+            })
+            .unwrap_or_else(|p| panic!("{ctx}: panicked: {p}"));
+            let (got, end) = r;
+            // Every entry before the error is the model's, but for the
+            // last one returned, which may be the forged page's own entry
+            // 0: R4 checks the pair when the walk moves from the page to
+            // the one before, after the page's entries.
+            let mut n = got.len();
+            if n > 0 && (got[n - 1].0.clone(), got[n - 1].1) == forged {
+                n -= 1;
+            }
+            if let Some(j) = (0..n).find(|&j| want.get(j) != Some(&got[j])) {
+                panic!(
+                    "{ctx}: reverse entry {j} is {:?}@{}, not the model's",
+                    got[j].0.escape_ascii().to_string(),
+                    got[j].1
+                );
+            }
+            match end {
+                Err(Error::Corruption(_)) => {}
+                Err(e) => panic!("{ctx}: not Corruption: {e}"),
+                Ok(()) => panic!(
+                    "{ctx}: the hostile table was read whole in reverse ({} entries)",
+                    got.len()
+                ),
+            }
+        }
+    }
+}
+
+/// Every entry from `seek_to_last` back, by `prev`, until the start or
+/// the first error (or past the entry count of any fixture here).
+fn reverse_until_err<C: gluon_storage::table2::Table2Cache + ?Sized>(
+    it: &mut Table2Iter<'_, C>,
+) -> (Vec<Got>, Result<(), Error>) {
+    let mut out = Vec::new();
+    if let Err(e) = it.seek_to_last() {
+        return (out, Err(e));
+    }
+    loop {
+        match it.prev() {
+            Ok(Some(e)) => out.push(own_entry(&e)),
+            Ok(None) => return (out, Ok(())),
+            Err(e) => return (out, Err(e)),
+        }
+        if out.len() > 1_000_000 {
+            return (out, Ok(()));
+        }
+    }
+}
+
+/// Review ruling 3 (slice 048b): `base_versions`'s hot key spans groups
+/// `g0`, `g0 + 1`, ...; group `g0 + 1` is damaged by `damage`. A
+/// `seek_for_prev` on the hot key must load it (the versions continue
+/// past `g0`: `CONT_NEXT`), and fails. After that error, no `prev` returns
+/// an entry: each is `Ok(None)` or an error, never the entries of a group
+/// the failed seek had loaded. The forward control: `seek` to the hot key,
+/// `next` until the same group fails, then no `next` returns an entry
+/// either. Cached and direct.
+fn no_entries_after_a_failed_reverse_seek(what: &str, damage: impl Fn(&mut PageBuf)) {
+    let (_, base) = base_versions();
+    let refs = &base.region.refs;
+    let g0 = (0..refs.len())
+        .find(|&g| le16(&base.pages[refs[g].page as usize], 0x02) & CONT_NEXT != 0)
+        .expect("test bug: no chain");
+    assert!(g0 + 2 < refs.len(), "test bug: the chain ends the table");
+    let p = refs[g0 + 1].page;
+    let mut pages = base.pages.clone();
+    damage(&mut pages[p as usize]);
+    let ctx = format!(
+        "{what} on key page {p} (group {}, the hot key's second)",
+        g0 + 1
+    );
+    let (fs, path) = fs_with(&pages, &ID);
+    let t = Table2::open_with_kernels(&fs, &path, base.n_pages(), ID, scalar())
+        .unwrap_or_else(|e| panic!("{ctx}: test bug: open: {e}"));
+    for cached in [true, false] {
+        let ctx = format!("{ctx}, {}", if cached { "cached" } else { "direct" });
+        let r = no_panic(|| -> Vec<String> {
+            let mut out = Vec::new();
+            if cached {
+                let mut cache = PageCache::new();
+                after_error_reverse(&mut t.iter_cached(&mut cache), &mut out);
+                let mut cache = PageCache::new();
+                after_error_forward(&mut t.iter_cached(&mut cache), &mut out);
+            } else {
+                after_error_reverse(&mut t.iter(), &mut out);
+                after_error_forward(&mut t.iter(), &mut out);
+            }
+            out
+        })
+        .unwrap_or_else(|p| panic!("{ctx}: panicked: {p}"));
+        assert!(r.is_empty(), "{ctx}:\n  {}", r.join("\n  "));
+    }
+}
+
+/// `seek_for_prev(hot)` fails; then five `prev` calls, none of which may
+/// return an entry.
+fn after_error_reverse<C: gluon_storage::table2::Table2Cache + ?Sized>(
+    it: &mut Table2Iter<'_, C>,
+    out: &mut Vec<String>,
+) {
+    match it.seek_for_prev(b"hot") {
+        Err(Error::Corruption(_)) => {}
+        other => {
+            out.push(format!(
+                "test bug: reverse: seek_for_prev(hot) gave {:?}, want Corruption",
+                other.map(|()| "Ok")
+            ));
+            return;
+        }
+    }
+    for n in 0..5 {
+        if let Ok(Some(e)) = it.prev() {
+            out.push(format!(
+                "reverse: prev {n} after the failed seek_for_prev returned an entry {:?}@{}",
+                e.key.escape_ascii().to_string(),
+                e.seq
+            ));
+            return;
+        }
+    }
+}
+
+/// The forward control: `seek(hot)`, `next` until the damaged group
+/// fails, then five `next` calls, none of which may return an entry.
+fn after_error_forward<C: gluon_storage::table2::Table2Cache + ?Sized>(
+    it: &mut Table2Iter<'_, C>,
+    out: &mut Vec<String>,
+) {
+    if let Err(e) = it.seek(b"hot") {
+        out.push(format!("test bug: forward: seek(hot): {e}"));
+        return;
+    }
+    let mut failed = false;
+    for _ in 0..10_000 {
+        match it.next() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    if !failed {
+        out.push("test bug: forward: the damaged group gave no error".into());
+        return;
+    }
+    for n in 0..5 {
+        if let Ok(Some(e)) = it.next() {
+            out.push(format!(
+                "forward: next {n} after the error returned an entry {:?}@{}",
+                e.key.escape_ascii().to_string(),
+                e.seq
+            ));
+            return;
+        }
+    }
+}
+
+#[test]
+fn no_prev_returns_an_entry_after_a_reverse_seek_fails_on_a_flipped_bit() {
+    no_entries_after_a_failed_reverse_seek("a flipped bit", |p| p[0x300] ^= 0x10);
+}
+
+#[test]
+fn no_prev_returns_an_entry_after_a_reverse_seek_fails_on_a_cont_mismatch() {
+    no_entries_after_a_failed_reverse_seek("CONT_PREV cleared (resealed)", |p| {
+        let f = le16(p, 0x02) & !CONT_PREV;
+        put16(p, 0x02, f);
+        reseal(p, seed_of(&ID));
+    });
 }
 
 /// Restamps page `to` of `pages` with its own position and reseals it.
