@@ -86,10 +86,14 @@ pub fn g3a_seeds(default: u64) -> Vec<u64> {
 }
 
 /// Table options with the given writer numbers and 10 bits per key.
+///
+/// The density is pinned at 10,000, not the default (11,000 since slice
+/// 051): the goldens of `g3a_golden.rs` record `filter_millibits=10000`
+/// and pin the format, not the default.
 pub fn topts(c: BuilderConfig) -> Table2Options {
     Table2Options {
         groups: c,
-        filter_millibits_per_key: DEFAULT_FILTER_MILLIBITS_PER_KEY,
+        filter_millibits_per_key: 10_000,
     }
 }
 

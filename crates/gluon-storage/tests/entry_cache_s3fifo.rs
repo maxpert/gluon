@@ -3,9 +3,17 @@
 //! (`EntryCache::layout`).
 //!
 //! Every entry here is 256 bytes (an 8-byte key and a 216-byte value), so
-//! ring S holds `ring_s_bytes / 256` of them, and about 1.2 per bucket at
-//! most while S alone is full: no bucket fills up unless a test means it
+//! ring S holds `ring_s_bytes / 256` of them, and both rings about 3 per
+//! bucket on average when full: no bucket fills up unless a test means it
 //! to. Keys are `key_hash` of their bytes, as in the `Db`.
+//!
+//! Slice 051 (§4.5 amendment of 2026-12-14): while ring M has free bytes,
+//! a fill that S cannot place without evicting borrows M, so S evicts
+//! nothing until both rings are full. The tests of S3-FIFO's steady state
+//! (probation evicting, promotion, ghost hits, M's tail walk) therefore
+//! first fill M with never-hit entries ([`fill_main`]); from there on the
+//! rules are the ones they always tested. `entry_cache_policy.rs` tests
+//! the borrow itself.
 //!
 //! Readings the spec leaves open, which these tests avoid depending on:
 //! - whether an entry copied from S to M keeps its frequency or restarts
@@ -67,6 +75,53 @@ fn per_m(c: &EntryCache) -> u64 {
     c.layout().ring_m_bytes / 256
 }
 
+/// Fills both rings with never-hit 256-byte keys `q…`, none in bucket
+/// `skip`: the first `per_s` go to S, the next `per_m` borrow M (slice
+/// 051), after which M has no room for another entry and S evicts its
+/// tail as S3-FIFO does. Returns the keys in fill order.
+fn fill_main_except(c: &EntryCache, skip: Option<u64>) -> Vec<Vec<u8>> {
+    let (n, m) = (per_s(c), per_m(c));
+    let buckets = c.layout().buckets;
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while (keys.len() as u64) < n + m {
+        let k = key('q', i);
+        i += 1;
+        if skip.is_some_and(|b| bucket_of(key_hash(&k), buckets) == b) {
+            continue;
+        }
+        fill(c, &k, i);
+        keys.push(k);
+    }
+    // The state the tests start from: S full, M full, nothing evicted.
+    let st = c.stats();
+    assert_eq!(
+        (st.evictions, st.entries),
+        (0, n + m),
+        "fixture: {n} + {m} fills fill both rings without evicting (slice 051): {st:?}"
+    );
+    assert_eq!(
+        ring(c, &keys[0]),
+        Some(Ring::S),
+        "fixture: S took the first"
+    );
+    assert_eq!(
+        ring(c, &keys[n as usize]),
+        Some(Ring::M),
+        "fixture: the first fill past S borrowed M"
+    );
+    assert_eq!(
+        ring(c, &keys[(n + m - 1) as usize]),
+        Some(Ring::M),
+        "fixture: M took {m}"
+    );
+    keys
+}
+
+fn fill_main(c: &EntryCache) -> Vec<Vec<u8>> {
+    fill_main_except(c, None)
+}
+
 #[test]
 fn a_new_entry_goes_to_probation_with_frequency_0() {
     let c = cache();
@@ -95,6 +150,7 @@ fn probation_evicts_unhit_entries_oldest_first() {
     let c = cache();
     let n = per_s(&c);
     assert!(n > 500, "ring S holds {n} entries of 256 bytes");
+    fill_main(&c);
     for i in 0..3 * n {
         fill(&c, &key('p', i), i);
     }
@@ -116,15 +172,23 @@ fn probation_evicts_unhit_entries_oldest_first() {
     assert!(st.evictions >= 2 * n - 2, "{st:?}");
     assert_eq!(st.promotions, 0, "nothing was hit: {st:?}");
     // Nothing went to M: an entry never hit never leaves probation alive.
-    for i in 0..3 * n {
-        assert_ne!(ring(&c, &key('p', i)), Some(Ring::M), "{i}");
-    }
+    // (A fill whose fingerprint collides with a ghost goes straight to M;
+    // those are the only ones allowed there.)
+    let in_m = (0..3 * n)
+        .filter(|&i| ring(&c, &key('p', i)) == Some(Ring::M))
+        .count() as u64;
+    assert!(
+        in_m <= st.ghost_hits,
+        "{in_m} never-hit entries reached M with {} ghost hits: {st:?}",
+        st.ghost_hits
+    );
 }
 
 #[test]
 fn a_hit_on_probation_promotes_to_main() {
     let c = cache();
     let n = per_s(&c);
+    fill_main(&c);
     let h = key('h', 0);
     fill(&c, &h, 0);
     hit(&c, &h, 0);
@@ -144,6 +208,7 @@ fn a_hit_on_probation_promotes_to_main() {
 fn a_ghost_hit_goes_straight_to_main() {
     let c = cache();
     let n = per_s(&c);
+    fill_main(&c);
     let g = key('g', 0);
     fill(&c, &g, 0);
     // Just enough to push `g` out of S, and only a few more.
@@ -153,14 +218,16 @@ fn a_ghost_hit_goes_straight_to_main() {
         i += 1;
         assert!(i <= n + 8, "g still in S after {i} fills of {n}");
     }
-    assert_eq!(c.stats().ghost_hits, 0);
+    // (A filler whose fingerprint collides with a ghost may have been a
+    // ghost hit too: count from here.)
+    let before = c.stats().ghost_hits;
     fill(&c, &g, 0);
     assert_eq!(
         ring(&c, &g),
         Some(Ring::M),
         "its fingerprint was in the ghost set"
     );
-    assert_eq!(c.stats().ghost_hits, 1);
+    assert_eq!(c.stats().ghost_hits, before + 1);
     // A key never seen is not a ghost.
     let fresh = key('z', 0);
     fill(&c, &fresh, 0);
@@ -171,6 +238,7 @@ fn a_ghost_hit_goes_straight_to_main() {
 fn one_hit_keys_never_displace_main() {
     let c = cache();
     let n = per_s(&c);
+    fill_main(&c);
     // Set A: 500 entries promoted to M.
     for i in 0..500 {
         fill(&c, &key('A', i), i);
@@ -200,6 +268,7 @@ fn main_keeps_what_is_hit_and_evicts_the_rest() {
     let c = cache();
     let n = per_s(&c);
     let m = per_m(&c);
+    fill_main(&c);
     // Set A, promoted and never hit again; H, promoted and hit often.
     let hot = key('H', 0);
     fill(&c, &hot, 0);
@@ -306,6 +375,7 @@ fn a_full_bucket_of_main_entries_drops_the_fill() {
     let c = cache();
     let n = per_s(&c);
     let (b, hs) = same_bucket(&c);
+    fill_main_except(&c, Some(b));
     for (i, (h, k)) in hs.iter().take(16).enumerate() {
         assert_eq!(
             c.fill(*h, k, Some(&val(i as u64)), SEQ, SEQ),

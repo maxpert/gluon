@@ -178,7 +178,12 @@ fn a_reader_that_loaded_s_before_a_delete_and_a_bottom_compaction_reads_its_vers
         );
 
         // 5. Another thread's get at the latest seq finds no version and
-        //    fills an absent entry.
+        //    fills an absent entry. Since slice 051 (B2) a first absent
+        //    miss records only the key's ghost, so it misses twice: the
+        //    second fills.
+        let d = Arc::clone(&db);
+        let got = within("the first miss", move || d.get(K).unwrap());
+        assert_eq!(got, None, "{mode:?}");
         let d = Arc::clone(&db);
         let got = within("the filling get", move || d.get(K).unwrap());
         assert_eq!(got, None, "{mode:?}");

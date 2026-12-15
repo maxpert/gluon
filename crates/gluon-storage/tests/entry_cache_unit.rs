@@ -10,6 +10,11 @@
 //!
 //! Seeds: `GLUON_EC_UNIT_SEEDS` (default 8), `GLUON_EC_UNIT_SEED=n`
 //! replays one. A failure names its seed.
+//!
+//! Slice 051 (§4.5 amendment, B2): an absent key's first miss records only
+//! its ghost fingerprint and its second fills it, so the tests here that
+//! need an absent entry fill it twice ([`fill_absent`]);
+//! `entry_cache_policy.rs` tests the first miss itself.
 
 mod entry_cache_util;
 
@@ -43,6 +48,14 @@ fn for_each_seed(test: &str, f: impl Fn(u64)) {
 /// tests can compute.
 fn small() -> EntryCache {
     EntryCache::with_stripes(4 * MIB, 1024, 1).expect("4 MiB cache")
+}
+
+/// An absent entry for `key`, as a `get` that misses twice makes it (slice
+/// 051, B2): the first fill records the ghost (what it returns is not
+/// specified), the second fills. Returns the second fill.
+fn fill_absent(c: &EntryCache, h: u64, key: &[u8], as_of: Seq, vseq: Seq) -> Fill {
+    let _ = c.fill(h, key, None, as_of, vseq);
+    c.fill(h, key, None, as_of, vseq)
 }
 
 /// Hashes worth testing at their edges.
@@ -294,7 +307,10 @@ fn validity_rule_at_random_read_seqs() {
                 let n = rng.below(200);
                 Some(entry_cache_util::rand_bytes(&mut rng, n))
             };
-            let f = c.fill(h, &key, answer.as_deref(), as_of, vseq);
+            let f = match &answer {
+                Some(v) => c.fill(h, &key, Some(v), as_of, vseq),
+                None => fill_absent(&c, h, &key, as_of, vseq),
+            };
             assert_eq!(
                 f,
                 Fill::Live,
@@ -341,7 +357,7 @@ fn an_absent_entry_without_a_version_serves_every_read_seq() {
     let c = small();
     let key = b"never-written";
     let h = key_hash(key);
-    assert_eq!(c.fill(h, key, None, 500, 0), Fill::Live);
+    assert_eq!(fill_absent(&c, h, key, 500, 0), Fill::Live);
     for s in [0, 1, 7, 499, 500, 501, u64::MAX >> 8] {
         assert_eq!(c.get(h, key, s), Some(None), "absent, vseq 0, at {s}");
     }
@@ -353,7 +369,7 @@ fn an_absent_entry_from_a_tombstone_serves_from_the_tombstone_on() {
     let key = b"deleted";
     let h = key_hash(key);
     // The tombstone is at 40; the get resolved at 90.
-    assert_eq!(c.fill(h, key, None, 90, 40), Fill::Live);
+    assert_eq!(fill_absent(&c, h, key, 90, 40), Fill::Live);
     for s in [0, 1, 39] {
         assert_eq!(c.get(h, key, s), None, "below the tombstone, at {s}");
     }
@@ -436,7 +452,7 @@ fn a_kill_unlinks_the_entry() {
     let (k1, k2) = (b"one".as_slice(), b"two".as_slice());
     let (h1, h2) = (key_hash(k1), key_hash(k2));
     assert_eq!(c.fill(h1, k1, Some(b"1"), 5, 5), Fill::Live);
-    assert_eq!(c.fill(h2, k2, None, 5, 0), Fill::Live);
+    assert_eq!(fill_absent(&c, h2, k2, 5, 0), Fill::Live);
     c.kill(h1, k1);
     assert_eq!(c.peek(h1, k1), None);
     assert_eq!(c.get(h1, k1, 5), None);
@@ -555,7 +571,7 @@ fn entries_over_max_entry_bytes_are_not_cached() {
     assert_eq!(c.peek(h9, k9), None);
     // Absent entries count their key.
     let kk = vec![b'k'; 992];
-    assert_eq!(c.fill(key_hash(&kk), &kk, None, 5, 0), Fill::Live);
+    assert_eq!(fill_absent(&c, key_hash(&kk), &kk, 5, 0), Fill::Live);
     let kk = vec![b'k'; 993];
     assert_eq!(c.fill(key_hash(&kk), &kk, None, 5, 0), Fill::TooLarge);
     // A key longer than a u16 can say is never cached, whatever the limit.

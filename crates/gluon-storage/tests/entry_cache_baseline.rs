@@ -27,11 +27,28 @@ use bg_util::{Ev, HookFs, is_table};
 use gluon_simd::{Kernels, SimdLevel};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
+use gluon_storage::table2::Table2Options;
 
 /// The workload with the cache off, at `main` `46cb1d4` (table v2, before
 /// slice 025). The v1 port pinned `0x8216_f7fe_10ff_0ddd` at `c6ca783`;
 /// table v2 changed the bytes, so this is today's value.
 const GOLDEN_OFF: u64 = 0xbbc2_5ca8_bbb4_4afc;
+/// The same workload with the filter density slice 051 made the default,
+/// 11,000 millibits per key: only the tables' filter pages (and what
+/// records their page counts) differ.
+const GOLDEN_OFF_11_BITS: u64 = 0xc5a2_efc4_a8f4_6294;
+
+/// The golden of the default filter density. The store's options carry no
+/// filter density (a flush takes `Table2Options::default()`), so the
+/// density cannot be pinned here: each density this file knows has its
+/// pinned bytes, and any other is a failure.
+fn golden_off() -> u64 {
+    match Table2Options::default().filter_millibits_per_key {
+        10_000 => GOLDEN_OFF,
+        11_000 => GOLDEN_OFF_11_BITS,
+        mb => panic!("no golden for the default filter density {mb}"),
+    }
+}
 
 #[test]
 fn bytes_on_disk_with_the_cache_off_match_the_golden_hash() {
@@ -41,10 +58,11 @@ fn bytes_on_disk_with_the_cache_off_match_the_golden_hash() {
         "the workload made tables"
     );
     let d = digest(&f);
+    let golden = golden_off();
     assert_eq!(
         d,
-        GOLDEN_OFF,
-        "store bytes with the cache off: {d:#018x}, golden {GOLDEN_OFF:#018x}; files: {:?}",
+        golden,
+        "store bytes with the cache off: {d:#018x}, golden {golden:#018x}; files: {:?}",
         f.iter()
             .map(|(p, b)| (p.as_str(), b.len()))
             .collect::<Vec<_>>()
