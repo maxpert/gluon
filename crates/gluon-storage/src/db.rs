@@ -2120,6 +2120,9 @@ struct Recovered {
     damaged_wal: Vec<String>,
     unreferenced: Vec<String>,
     memtables_peak: u64,
+    /// The I/O controller's metadata charge, taken before the tables load
+    /// (slice 050); `None` when `adaptive_io` is off.
+    control: Option<budget::Charge>,
 }
 
 /// The error of a failed store lock: `Busy` if another holder has it.
@@ -2677,6 +2680,13 @@ impl Db {
     ) -> std::result::Result<Recovered, Failed> {
         let read_only = matches!(mode, Mode::ReadOnly);
         let ledger = Arc::clone(ledger);
+        // Slice 046: the controller's state is charged to metadata while
+        // `adaptive_io` is on (ruling 9). Slice 050: charged before any
+        // table loads, so F1 and F3 count it and an idle store is never
+        // over its share after open.
+        let control = opts
+            .adaptive_io
+            .then(|| budget::Charge::new(&ledger, budget::Kind::Metadata, CONTROL_CHARGE as u64));
         // The most open charges the memtables share at once (`Held`).
         let peak = Arc::new(AtomicU64::new(0));
         let dir = dir.to_path_buf();
@@ -3057,6 +3067,7 @@ impl Db {
             );
             unreferenced.sort();
             return Ok(Recovered {
+                control,
                 ledger,
                 cache,
                 tables,
@@ -3227,6 +3238,7 @@ impl Db {
         lost_files.sort();
         lost_files.dedup();
         Ok(Recovered {
+            control,
             ledger,
             cache,
             tables,
@@ -3259,6 +3271,7 @@ impl Db {
         report: RecoveryReport,
     ) -> Result<Db> {
         let Recovered {
+            control,
             ledger,
             cache,
             tables,
@@ -3291,12 +3304,8 @@ impl Db {
         };
         let threads = opts.background == Background::Threads && !opts.read_only;
         // Slice 046: the tables read the gate's live `g`; the controller's
-        // state is charged to metadata while `adaptive_io` is on, clock or
-        // not (ruling 9).
+        // charge (`recover` took it) lives as long as the store.
         gate.attach_gap(tables.read_gap_cell());
-        let control = opts
-            .adaptive_io
-            .then(|| budget::Charge::new(&ledger, budget::Kind::Metadata, CONTROL_CHARGE as u64));
         let core = Arc::new(Core {
             fs,
             gate,
