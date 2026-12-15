@@ -116,7 +116,7 @@ mod span;
 
 pub use fragment::{Totals, canonical, clip, insert, merge, merged_totals, prune};
 pub use mem::MemFrags;
-pub(crate) use span::SpanCursor;
+pub(crate) use span::{MemHeld, SpanCursor};
 
 pub use crate::key::Seq;
 

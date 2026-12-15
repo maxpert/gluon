@@ -517,9 +517,35 @@ impl Memtable {
     }
 
     /// Slice 049d (design 05 §3.2): the memtable's range tombstone list,
-    /// `None` while it holds none.
+    /// `None` while it holds none. An owned `Arc`, for a holder that keeps
+    /// it (an iterator's span cursor, flush, the writer): it writes the
+    /// list's shared count, so a point read uses
+    /// [`Memtable::range_cover`] or [`Memtable::range_dels_guard`].
     pub fn range_dels(&self) -> Option<Arc<MemFrags>> {
         self.frags.load_full()
+    }
+
+    /// Slice 049d (speed proof, P4): the newest covering sequence of `key`
+    /// at `snapshot` in the list, 0 without one. The list is read under an
+    /// `ArcSwapOption::load` guard held only for the lookup: no shared
+    /// reference count is written, so concurrent readers of one list do
+    /// not contend on its `Arc`.
+    #[inline]
+    pub(crate) fn range_cover(&self, key: &[u8], snapshot: Seq) -> Seq {
+        self.frags
+            .load()
+            .as_ref()
+            .map_or(0, |f| f.cover(key, snapshot))
+    }
+
+    /// Slice 049d (speed proof, P4): the list under an `ArcSwapOption`
+    /// guard, for a short read that looks up several keys (`multi_get`'s
+    /// pass over one memtable, a bounded scan's span cursor). No shared
+    /// reference count is written while a per-thread slot is free; hold it
+    /// only for the read.
+    #[inline]
+    pub(crate) fn range_dels_guard(&self) -> arc_swap::Guard<Option<Arc<MemFrags>>> {
+        self.frags.load()
     }
 
     /// Slice 049d (design 05 §3.2, §5.1): whether a range tombstone was

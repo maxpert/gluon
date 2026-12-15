@@ -13,9 +13,11 @@
 //! One per source of the scan that holds tombstones, newest first (the
 //! rank is the index):
 //!
-//! - a memtable: its `Arc<MemFrags>`, loaded once, after the scan's `S`
-//!   (a later range delete has a sequence above `S`, so it changes no
-//!   answer);
+//! - a memtable: its `MemFrags`, loaded once, after the scan's `S` (a
+//!   later range delete has a sequence above `S`, so it changes no
+//!   answer). A cursor that lives one call (`Db::scan`) holds it under an
+//!   `ArcSwapOption` guard, so its setup writes no shared count; one that
+//!   outlives the call (`DbIter`) owns an `Arc` ([`MemHeld`]);
 //! - an L0 table with fragments: its `Arc<FragList>`;
 //! - a level with marked tables (`Version::rd_tables`): the level itself
 //!   (§5.7). A level's span at `k` comes from the manifest bounds and one
@@ -268,11 +270,44 @@ fn point_range_holds(h: &Arc<TableHandle>, k: &[u8]) -> Result<bool> {
     Ok(f.entries > 0 && f.smallest.as_slice() <= k && k <= f.largest.as_slice())
 }
 
+/// A memtable's list as a cursor holds it (speed proof, P4: no shared
+/// count is written for a cursor that lives one call).
+pub(crate) enum MemHeld {
+    /// Owned: for a cursor that outlives one call (`DbIter`).
+    Owned(Arc<MemFrags>),
+    /// Under the memtable's `ArcSwapOption` guard
+    /// ([`crate::memtable::Memtable::range_dels_guard`]): for a cursor
+    /// that lives one call (`Db::scan`, `Db::scan_at`).
+    Guard(arc_swap::Guard<Option<Arc<MemFrags>>>),
+}
+
+impl MemHeld {
+    /// The list, `None` for a guard over no list.
+    fn get(&self) -> Option<&MemFrags> {
+        match self {
+            MemHeld::Owned(a) => Some(a),
+            MemHeld::Guard(g) => g.as_deref(),
+        }
+    }
+}
+
+impl std::fmt::Debug for MemHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple(match self {
+            MemHeld::Owned(_) => "Owned",
+            MemHeld::Guard(_) => "Guard",
+        })
+        .field(&self.get())
+        .finish()
+    }
+}
+
 /// One fragment source of a scan.
 #[derive(Debug)]
 enum Source {
-    /// A memtable's list (its leaves).
-    Mem(Arc<MemFrags>, Cached),
+    /// A memtable's list (its leaves); `get()` is `Some` (checked when it
+    /// is added).
+    Mem(MemHeld, Cached),
     /// An L0 table's list, as one leaf.
     List([Arc<FragList>; 1], Cached),
     /// A level with marked tables.
@@ -298,9 +333,12 @@ impl SpanCursor {
         }
     }
 
-    /// Adds a memtable's list (empty lists are left out).
-    pub(crate) fn mem(&mut self, list: Arc<MemFrags>) {
-        if !list.is_empty() && list.min_seq() <= self.snapshot {
+    /// Adds a memtable's list (absent and empty lists are left out).
+    pub(crate) fn mem(&mut self, list: MemHeld) {
+        if list
+            .get()
+            .is_some_and(|l| !l.is_empty() && l.min_seq() <= self.snapshot)
+        {
             self.sources.push(Source::Mem(list, Cached::default()));
         }
     }
@@ -337,7 +375,10 @@ impl SpanCursor {
         let mut best = (0, 0);
         for (rank, src) in self.sources.iter_mut().enumerate() {
             let q = match src {
-                Source::Mem(list, cached) => cached.seq_at(list.leaves(), k, s),
+                Source::Mem(list, cached) => {
+                    let leaves = list.get().map_or(&[][..], MemFrags::leaves);
+                    cached.seq_at(leaves, k, s)
+                }
                 Source::List(list, cached) => cached.seq_at(list, k, s),
                 Source::Level(l) => {
                     let (q, changed) = l.seq_at(k, s)?;

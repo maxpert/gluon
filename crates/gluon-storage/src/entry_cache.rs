@@ -1108,12 +1108,22 @@ fn plan(share: u64, stripes: u32) -> Result<(Layout, Plan, u64)> {
 
 /// One entry cache: buckets, rings, ghost set and stamp table, all inside
 /// its share (§4.2, §4.6). `Send + Sync`.
+///
+/// `repr(C)` (slice 049d, speed proof P1): the fields every probe reads
+/// come first, together, so a probe touches one line of the struct.
+#[repr(C)]
 pub struct EntryCache {
     stripes: Box<[StripeSlot]>,
     stripe_mask: u64,
-    stamps: Box<[AtomicU64]>,
-    stamp_stores: AtomicU64,
     kernels: &'static Kernels,
+    /// Slice 049d (design 05 §4.2): the largest sequence of the last range
+    /// delete, stored before it is published. An entry filled before it
+    /// (`as_of < range_epoch`) is not used, and a fill below it dies.
+    /// Beside the fields every probe reads (speed proof, P1): only range
+    /// deletes write it, so the line stays shared in every reader's cache
+    /// and the probe's load costs no extra line.
+    range_epoch: AtomicU64,
+    stamps: Box<[AtomicU64]>,
     max_entry_bytes: u32,
     /// Ring S's bytes per stripe: the largest entry that can pass
     /// probation.
@@ -1123,17 +1133,9 @@ pub struct EntryCache {
     allocated: u64,
     hooked: AtomicBool,
     hook: Mutex<Option<Hook>>,
-    /// Slice 049d (design 05 §4.2): the largest sequence of the last range
-    /// delete, stored before it is published. An entry filled before it
-    /// (`as_of < range_epoch`) is not used, and a fill below it dies. On a
-    /// line of its own: only range deletes write it.
-    range_epoch: Epoch,
+    /// Written by every stamp store: last, away from the probe's fields.
+    stamp_stores: AtomicU64,
 }
-
-/// [`EntryCache::range_epoch`]'s line.
-#[repr(align(128))]
-#[derive(Debug, Default)]
-struct Epoch(AtomicU64);
 
 impl std::fmt::Debug for EntryCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1207,7 +1209,7 @@ impl EntryCache {
             allocated,
             hooked: AtomicBool::new(false),
             hook: Mutex::new(None),
-            range_epoch: Epoch::default(),
+            range_epoch: AtomicU64::new(0),
         })
     }
 
@@ -1217,13 +1219,30 @@ impl EntryCache {
     /// sequences rise.
     #[inline]
     pub(crate) fn store_range_epoch(&self, r: Seq) {
-        self.range_epoch.0.store(r, Ordering::SeqCst);
+        self.range_epoch.store(r, Ordering::SeqCst);
     }
 
-    /// The range epoch (design 05 §4.2).
+    /// The range epoch (design 05 §4.2), for a fill: sequentially
+    /// consistent, with the stamp loads beside it.
     #[inline]
     fn range_epoch(&self) -> Seq {
-        self.range_epoch.0.load(Ordering::SeqCst)
+        self.range_epoch.load(Ordering::SeqCst)
+    }
+
+    /// The range epoch for a probe (speed proof, P1): an acquire load
+    /// (`ldapr` on arm64, a plain load on x86), not a sequentially
+    /// consistent one (`ldar`, which waits for the thread's earlier
+    /// release stores, such as the last probe's stripe unlock, to drain).
+    ///
+    /// Enough for D2: the writer stores the epoch before it publishes
+    /// `visible` (a release store), and the reader loaded its `s` from
+    /// `visible` with acquire before this load, in program order. So a
+    /// reader whose `s` includes a range delete sees its epoch here, and
+    /// refuses an entry filled before it. A reader whose `s` is below the
+    /// delete may see either epoch; both answers are right at `s`.
+    #[inline]
+    fn range_epoch_probe(&self) -> Seq {
+        self.range_epoch.load(Ordering::Acquire)
     }
 
     pub fn layout(&self) -> Layout {
@@ -1300,7 +1319,7 @@ impl EntryCache {
         // Slice 049d (design 05 §4.2): an entry filled before the last
         // range delete may be covered by it; the writer names no key, so
         // the epoch refuses it.
-        if h.as_of < self.range_epoch()
+        if h.as_of < self.range_epoch_probe()
             && !crate::page::planted(crate::page::Canary::ProbeIgnoresEpoch)
         {
             return None;

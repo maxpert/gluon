@@ -148,7 +148,7 @@ use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
 use crate::page::{Canary as PageCanary, planted as planted_page};
-use crate::range_del::SpanCursor;
+use crate::range_del::{MemHeld, SpanCursor};
 use crate::table::{self, table_path};
 use crate::table_cache::{self, DeferredTables, LoadedTable, TableCache};
 use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
@@ -6058,7 +6058,7 @@ fn scan_sv(
     let sources = set.sources(std::iter::once(&sv.mem).chain(&sv.imms));
     // Slice 049d (design 05 §5.1, §5.4): the span cursor, only when a
     // range tombstone may exist.
-    let mut span = span_cursor(sv, snapshot)?;
+    let mut span = span_cursor(sv, snapshot, false)?;
     iter::scan_spanned(sources, snapshot, start, end, limit, span.as_mut())
 }
 
@@ -6068,14 +6068,26 @@ fn scan_sv(
 /// clear; the flag is loaded after `snapshot` was). Sources newest first:
 /// the memtable lists, then each L0 table's list (L0 tables are read by
 /// the scan anyway), then each level with marked tables (lazily, §5.7).
-pub(crate) fn span_cursor(sv: &SuperVersion, snapshot: Seq) -> Result<Option<SpanCursor>> {
+///
+/// `owned`: the cursor outlives the call (`DbIter`), so it owns each
+/// memtable list's `Arc`; otherwise (a bounded scan) it holds them under
+/// `ArcSwapOption` guards and writes no shared count (speed proof, P4).
+pub(crate) fn span_cursor(
+    sv: &SuperVersion,
+    snapshot: Seq,
+    owned: bool,
+) -> Result<Option<SpanCursor>> {
     if !sv.may_have_range_dels() {
         return Ok(None);
     }
     let mut span = SpanCursor::new(snapshot);
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
-        if let Some(f) = mem.range_dels() {
-            span.mem(f);
+        if owned {
+            if let Some(f) = mem.range_dels() {
+                span.mem(MemHeld::Owned(f));
+            }
+        } else {
+            span.mem(MemHeld::Guard(mem.range_dels_guard()));
         }
     }
     let mut levels = sv.version.levels.iter().enumerate();
@@ -6226,7 +6238,9 @@ fn get_one_rd(
     pages: Option<&Pages>,
 ) -> Result<(Option<Vec<u8>>, Seq)> {
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
-        let c = mem.range_dels().map_or(0, |f| f.cover(key, snapshot));
+        // No shared count is written (speed proof, P4): the list is read
+        // under a guard held only for the lookup.
+        let c = mem.range_cover(key, snapshot);
         let point = mem
             .get(key, snapshot)
             .map(|(seq, kind, value)| ((kind, value), seq));
@@ -6404,9 +6418,12 @@ fn lookup(
         if pending.is_empty() {
             return Ok(out);
         }
-        let frags = if rd { mem.range_dels() } else { None };
+        // A guard, held for this memtable's pass only: no shared count is
+        // written (speed proof, P4).
+        let frags = rd.then(|| mem.range_dels_guard());
+        let frags = frags.as_ref().and_then(|g| g.as_deref());
         pending.retain(|&i| {
-            let c = frags.as_ref().map_or(0, |f| f.cover(keys[i], snapshot));
+            let c = frags.map_or(0, |f| f.cover(keys[i], snapshot));
             let point = mem
                 .get(keys[i], snapshot)
                 .map(|(seq, kind, value)| ((kind, value), seq));

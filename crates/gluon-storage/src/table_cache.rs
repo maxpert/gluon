@@ -2232,6 +2232,13 @@ impl TableHandle {
         if let Some(t) = self.pin.get() {
             return Ok(t.table.range_dels().cloned());
         }
+        // A loaded table is read under its slot's guard: the list's count
+        // is the only shared count written (speed proof, P4), not the
+        // table's too.
+        if let Some(t) = self.slot.load().as_ref() {
+            t.touch();
+            return Ok(t.table.range_dels().cloned());
+        }
         // Loaded as `table` loads (no promotion: a compaction's input or a
         // scan's level source takes only the list).
         Ok(self.table()?.table.range_dels().cloned())

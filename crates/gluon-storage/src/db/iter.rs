@@ -441,7 +441,7 @@ impl<'db> State<'db> {
         match self.merge.as_mut() {
             Some(m) => m.seek(target)?,
             None => {
-                self.span = super::span_cursor(&self.sv, self.seq)?.map(Box::new);
+                self.span = super::span_cursor(&self.sv, self.seq, true)?.map(Box::new);
                 self.merge = Some(Box::new(build(core, &self.sv, target)?.watched()));
             }
         }
@@ -550,7 +550,7 @@ impl<'db> State<'db> {
             return Ok(());
         }
         if self.merge.is_none() {
-            self.span = super::span_cursor(&self.sv, self.seq)?.map(Box::new);
+            self.span = super::span_cursor(&self.sv, self.seq, true)?.map(Box::new);
             let sources = sources(core, &self.sv)?;
             self.merge = Some(Box::new(MergingIter::unpositioned(sources).watched()));
         }

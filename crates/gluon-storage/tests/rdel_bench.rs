@@ -42,6 +42,9 @@
 //!   range tombstones (in gaps, covering no key) in the memtable and 1,000
 //!   in one L0 table. Pass: at most `get_none` + 2 × `mem_cover` + 2 ×
 //!   `cover` at 4,096 fragments, the same pass.
+//! - **`get_live0`** (P3's reference, added by 049d's speed-fix round):
+//!   `get_live` with 0 fragments (no range delete; the same keys, the
+//!   entry cache off), in the same binary and pass.
 //! - **`get_dead`** (P4, B only): a `get` of missing keys, then one range
 //!   delete over the middle half of the keys (not compacted), then a `get`
 //!   of keys under it. Pass: dead at most 1.0 × missing.
@@ -410,12 +413,13 @@ fn rdel_bench_cells() {
             "load" => store::load(&cfg),
             "get_none_ec" => store::get_none_ec(&cfg),
             "get_live" => store::get_live(&cfg),
+            "get_live0" => store::get_live0(&cfg),
             "get_dead" => store::get_dead(&cfg),
             "write" => store::write(&cfg),
             "queue" => store::queue(&cfg),
             other => panic!(
                 "unknown cell {other:?} (cover, mem_cover, insert, load, get_none_ec, get_live, \
-                 get_dead, write, queue)"
+                 get_live0, get_dead, write, queue)"
             ),
         }
     }
@@ -603,6 +607,22 @@ mod store {
             db.get(k).unwrap();
         }
         gets_row(cfg, "get_live", "live", &db, &live);
+    }
+
+    /// P3's reference (speed-proof ruling, added by the implementer): the
+    /// `get_live` cell's shape with 0 fragments: the same copy of the
+    /// store, the entry cache off, the same 4,096 live keys warmed the
+    /// same way, and no range delete. Run in the same binary and pass as
+    /// `get_live`; gate: `get_live <= get_live0 + 2 x mem_cover + 2 x
+    /// cover` (4,096 fragments) at every reader count.
+    pub fn get_live0(cfg: &Cfg) {
+        let db = Db::open(StdFs::uncached(), &copy("get_live0"), options(0)).unwrap();
+        db.flush().unwrap();
+        let live: Vec<Vec<u8>> = (0..4096u64).map(|i| key(i * (keys() / 4096))).collect();
+        for k in &live {
+            db.get(k).unwrap();
+        }
+        gets_row(cfg, "get_live0", "live", &db, &live);
     }
 
     /// P4: missing keys, then keys under an uncompacted range tombstone.
