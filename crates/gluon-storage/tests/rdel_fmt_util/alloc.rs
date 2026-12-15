@@ -9,6 +9,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::AtomicUsize;
 
 use gluon_storage::range_del::FragList;
 use gluon_storage::table2::{Footer, FooterRd, Table2};
@@ -142,8 +143,9 @@ pub fn open_counted(t: &RdTable) -> OpenAllocs {
 /// footer's totals, and no byte of the list has been allocated (the open
 /// allocated less than the list's columns, and nothing as large as its key
 /// block); after `before_meta`, the open allocates at most the section's
-/// raw pages, the columns and the fence more than the same table without
-/// a section. With entries and entry-free.
+/// raw pages, `memory_bytes` (the columns and the fence), the list's `Arc`
+/// block and one transient as large as the fence more than the same table
+/// without a section. With entries and entry-free.
 pub fn charge_before_section_allocation() {
     let frags = big_list();
     for model in [m50(), Model::default()] {
@@ -192,12 +194,22 @@ pub fn charge_before_section_allocation() {
             let t0 = rd_table(&model, &o(), ID, &[]);
             let a0 = open_counted(&t0);
             let extra = a.after.0.saturating_sub(a0.after.0);
-            let allowed = u64::from(rd.pages) * 4096 + mem;
+            // The raw section pages the region read holds; the list's heap
+            // (`memory_bytes`: its columns and its fence); the one block
+            // `Arc::new` allocates for it (the list beside the strong and
+            // weak counts); and, while the fence is built, at most one
+            // transient as large as the fence it keeps (`memory_bytes` less
+            // the columns, `column_bytes` being exact).
+            let raw = u64::from(rd.pages) * 4096;
+            let arc = (size_of::<FragList>() + 2 * size_of::<AtomicUsize>()) as u64;
+            let fence = mem - col;
+            let allowed = raw + mem + arc + fence;
             assert!(
                 extra <= allowed,
                 "{tag}: the open allocated {extra} bytes more after before_meta than the table \
-                 without a section; allowed {allowed} (raw pages {} + list {mem})",
-                u64::from(rd.pages) * 4096
+                 without a section; allowed {allowed} (raw pages {raw} + list {mem} + Arc block \
+                 {arc} + one fence-sized transient {fence}); {} over",
+                extra.saturating_sub(allowed)
             );
         }
     }

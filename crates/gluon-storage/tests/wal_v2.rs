@@ -2114,7 +2114,8 @@ fn golden_v2_range_records() {
     );
     let (end, _) = check_record_at("range record", &file, 7, HDR, header_checksum(&file));
     assert_eq!(end, file.len());
-    let r = recover(&dynfs(&fs), store(), 0).unwrap();
+    // From floor 7: the segment is the chain's first.
+    let r = recover(&dynfs(&fs), store(), 7).unwrap();
     assert_eq!(r.records, vec![(200, body)], "recovered intact");
     assert_eq!(r.max_seq, 202, "op 3 takes one sequence per op");
 }

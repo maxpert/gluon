@@ -285,6 +285,22 @@ fn loaded(db: &Db) -> TableCharge {
     charge_of(db, T)
 }
 
+/// [`store::opts`] with a metadata share under which `T` loads Full but
+/// unpinned, so that it can be demoted (slice 050 F4: a pinned table never
+/// is). The limit is 4 × `T`'s Full charge less 1 (measured on a fork):
+/// `T`'s own charge passes a quarter of it, and the pin reserve's
+/// hundreds of MiB pass the rest; every table of the fixture still loads
+/// Full, with room for `T`'s promotion and its `limit / 16`.
+fn unpinned_opts(f: &Fixture) -> gluon_storage::Options {
+    let db = store::open(&f.fs.fork(), store::opts()).unwrap();
+    let c = loaded(&db);
+    assert_eq!(c.form, TableForm::Full, "fixture: T loads Full by default");
+    drop(db);
+    let mut o = store::opts();
+    o.metadata_limit = Some(4 * c.charge - 1);
+    o
+}
+
 /// §4.3, exact charges: Full and shell, after a demotion and a promotion.
 #[test]
 fn a_flagged_table_charges_its_list() {
@@ -292,11 +308,17 @@ fn a_flagged_table_charges_its_list() {
     let plain = fixture(false);
     let (mem, col, raw) = t_list(&flagged);
 
-    // Full.
-    let dbf = store::open(&flagged.fs, store::opts()).unwrap();
-    let dbp = store::open(&plain.fs, store::opts()).unwrap();
+    // Full, unpinned (so that it can be demoted below).
+    let dbf = store::open(&flagged.fs, unpinned_opts(&flagged)).unwrap();
+    let dbp = store::open(&plain.fs, unpinned_opts(&plain)).unwrap();
     let (cf, cp) = (loaded(&dbf), loaded(&dbp));
     assert_eq!((cf.form, cp.form), (TableForm::Full, TableForm::Full));
+    assert!(
+        !cf.pinned && !cp.pinned,
+        "fixture: T is unpinned (flagged {}, plain {})",
+        cf.pinned,
+        cp.pinned
+    );
     assert_eq!(
         cf.charge,
         cp.charge + raw + mem,

@@ -821,9 +821,14 @@ fn manifest_record_rules() {
             },
         ));
     }
+    // `good` is unbounded (`frags3` ends with `[zz, ∞)`): its `largest` is
+    // empty, so the case sets one.
+    assert_eq!((rd8.bound_flags, good.largest.len()), (2, 0), "fixture");
+    let mut m = good.clone();
+    m.largest = b"zz".to_vec();
     cases.push((
         "bound_flags 2 with a non-empty largest",
-        good.clone(),
+        m,
         Rd8 {
             bound_flags: 2,
             ..rd8
@@ -839,8 +844,11 @@ fn manifest_record_rules() {
             ..rd8
         },
     ));
+    // A `largest` below `smallest` (`a000x..`). Swapping the two would give
+    // `smallest` empty, below the old smallest: an ordered pair.
     let mut m = good.clone();
-    std::mem::swap(&mut m.smallest, &mut m.largest);
+    m.largest = b"a".to_vec();
+    assert!(m.smallest > m.largest, "fixture");
     cases.push((
         "bound_flags 1 with smallest > largest",
         m.clone(),

@@ -7,8 +7,9 @@
 //!   already includes `FragList::column_bytes(...)` of the footer's
 //!   totals; the open has allocated less than the list's columns and
 //!   nothing as large as its key block; after `before_meta`, it allocates
-//!   at most the raw section pages and `memory_bytes` more than the same
-//!   table without a section. With entries and entry-free.
+//!   at most the raw section pages, `memory_bytes`, the list's `Arc` block
+//!   and one transient as large as the fence more than the same table
+//!   without a section. With entries and entry-free.
 //! - Hostile totals cannot size an allocation: a one-page section whose
 //!   footer claims the largest `rd_fragments`, `rd_seqs` or `rd_key_bytes`
 //!   rule 3 allows fails with at most 64 KiB plus one page allocated.

@@ -237,6 +237,9 @@ pub fn expected_fence_seek(t: &Table2, key: &[u8]) -> Option<u32> {
 pub fn miss_keys(model: &Model, rng: &mut SimRng, n: usize) -> Vec<Vec<u8>> {
     let keys: Vec<&Vec<u8>> = model.0.keys().collect();
     let mut out = vec![Vec::new(), vec![0xFF; 1024], b"\x00".to_vec()];
+    // An entry-free table (slice 049a) has no key to derive a miss from:
+    // only the fixed misses above.
+    let n = if keys.is_empty() { 0 } else { n };
     for _ in 0..n {
         let k = keys[rng.below(keys.len() as u64) as usize];
         let mut a = k.clone();

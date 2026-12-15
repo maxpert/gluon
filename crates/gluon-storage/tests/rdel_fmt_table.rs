@@ -651,6 +651,20 @@ fn engine_full_and_shell_read_the_same_answers() {
                         .unwrap_or_else(|e| panic!("{form}: get({}): {e}", show(k)));
                     assert_eq!(&got, v, "{form}: get({})", show(k));
                 }
+                // The form the gets read, checked before the scans, which
+                // may evict a shell (slice 050).
+                if form == "shell" {
+                    let ch = db.table_charges();
+                    let c = ch
+                        .iter()
+                        .find(|c| c.number == 100)
+                        .expect("table 100 is loaded");
+                    assert_eq!(
+                        c.form,
+                        gluon_storage::table_cache::TableForm::Shell,
+                        "the shell form"
+                    );
+                }
                 let mut it = db.iter(IterOptions::default()).unwrap();
                 it.seek_to_first().unwrap();
                 let mut fwd = Vec::new();
@@ -672,33 +686,22 @@ fn engine_full_and_shell_read_the_same_answers() {
                 }
                 rev.reverse();
                 assert!(rev == live, "{form}: reverse scan");
-                if form == "shell" {
-                    let ch = db.table_charges();
-                    let c = ch
-                        .iter()
-                        .find(|c| c.number == 100)
-                        .expect("table 100 is loaded");
-                    assert_eq!(
-                        c.form,
-                        gluon_storage::table_cache::TableForm::Shell,
-                        "the shell form"
-                    );
-                }
             }
         },
     );
 }
 
-/// The reads of table 100 while the first `get` of `key` loads it.
+/// The reads of table 100 from before `Db::open`, which loads it (slice
+/// 050 F1), through the first `get` of `key`.
 fn first_load_reads(
     fs: &gluon_storage::fs::SimFs,
     o: gluon_storage::Options,
     key: &[u8],
 ) -> Vec<meta_util::Read> {
     let log = meta_util::LogFs::over(g3b_util::dynfs(fs));
-    let db = store::open_on(log.arc(), o).unwrap_or_else(|e| panic!("open: {e}"));
     log.set_logging(true);
     let m = log.mark();
+    let db = store::open_on(log.arc(), o).unwrap_or_else(|e| panic!("open: {e}"));
     db.get(key).unwrap_or_else(|e| panic!("get: {e}"));
     log.since(m)
         .into_iter()

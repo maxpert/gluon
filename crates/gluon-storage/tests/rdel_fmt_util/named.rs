@@ -252,7 +252,8 @@ pub fn tombstone_only_table_holds_last_seq() {
         meta: t.meta(),
         tag8: true,
     };
-    store::add_tables(&fs, std::slice::from_ref(&p), &[], 500, Wal::None(90));
+    // `LogNumber` 0: no WAL, and no floor a missing segment would break.
+    store::add_tables(&fs, std::slice::from_ref(&p), &[], 500, Wal::None(0));
     let ro = store::open_ro(&fs, store::opts());
     assert!(ro.is_ok(), "read-only open: {:?}", ro.err());
     drop(ro);
