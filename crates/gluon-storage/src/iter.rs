@@ -38,7 +38,7 @@ use gluon_simd::Kernels;
 
 use crate::block::Entry;
 use crate::cache::{CacheRef, Pages};
-use crate::db::TableHandle;
+use crate::db::{TableHandle, Version};
 use crate::error::Result;
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
@@ -93,7 +93,7 @@ impl fmt::Debug for Source<'_> {
         match self {
             Source::Mem(_) => f.write_str("Source::Mem"),
             Source::Table(_) => f.write_str("Source::Table"),
-            Source::Level(l) => write!(f, "Source::Level({} tables)", l.tables.len()),
+            Source::Level(l) => write!(f, "Source::Level({} tables)", l.tables.get().len()),
             Source::V1(_) => f.write_str("Source::V1"),
         }
     }
@@ -108,7 +108,10 @@ impl<'a> Source<'a> {
     }
 
     /// Positions the source so that the next step reaches its first entry
-    /// whose user key is `>= key`. No entry is current until then.
+    /// whose user key is `>= key`. No entry is current until then. Any
+    /// source can be moved so on its own, forward or back, at any time
+    /// (slice 048a: [`MergingIter::seek`] moves them all; a range
+    /// tombstone's skip-to-key would move one, then replay the selection).
     fn seek(&mut self, key: &[u8]) -> Result<()> {
         match self {
             Source::Mem(m) => {
@@ -194,6 +197,18 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// Bytes of buffers the source holds (slice 048a, P3): its read-ahead
+    /// and entry buffers, or its memtable cursor's.
+    #[inline]
+    fn held_bytes(&self) -> usize {
+        match self {
+            Source::Mem(m) => m.buffer_bytes(),
+            Source::Table(t) => t.cur.held_bytes() + t.it.held_bytes(),
+            Source::Level(l) => l.cur.held_bytes() + l.it.as_ref().map_or(0, TableIt::held_bytes),
+            Source::V1(_) => 0,
+        }
+    }
+
     /// The current entry's value, valid until the next step.
     #[inline]
     pub(crate) fn value(&self) -> &[u8] {
@@ -237,6 +252,12 @@ impl Current {
             kind: Kind::Value,
             value: Vec::new(),
         }
+    }
+
+    /// Bytes its buffers hold.
+    #[inline]
+    fn held_bytes(&self) -> usize {
+        self.key.capacity() + self.value.capacity()
     }
 
     #[inline]
@@ -323,6 +344,15 @@ impl<'a> TableIt<'a> {
         }
     }
 
+    /// Bytes of buffers the iterator holds (slice 048a, P3).
+    #[inline]
+    fn held_bytes(&self) -> usize {
+        match self {
+            TableIt::Cached(i) => i.buffer_bytes(),
+            TableIt::Direct(i) => i.buffer_bytes(),
+        }
+    }
+
     /// The read-ahead buffer and size, for the source's next table.
     fn take_read_ahead(&mut self) -> ReadAhead {
         match self {
@@ -381,6 +411,27 @@ pub(crate) struct TableSource<'a> {
     cur: Current,
 }
 
+/// The tables a [`LevelIter`] reads (slice 048a, I1): borrowed from a
+/// version the caller pins for the merge's life (compaction, `Db::scan`:
+/// no atomic on their path), or owned through the version itself (a
+/// `DbIter`, which owns its pin and cannot lend from it to its own
+/// fields): one `Arc` increment for the version, not one per table.
+pub(crate) enum LevelTables<'a> {
+    Borrowed(&'a [Arc<TableHandle>]),
+    Owned(Arc<Version>, usize),
+}
+
+impl LevelTables<'_> {
+    /// The level's tables, sorted by key.
+    #[inline]
+    fn get(&self) -> &[Arc<TableHandle>] {
+        match self {
+            LevelTables::Borrowed(t) => t,
+            LevelTables::Owned(v, l) => v.levels.get(*l).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
 /// The tables of one level (L1+), sorted and non-overlapping, read one
 /// after the other. Each table is loaded through the table cache when the
 /// level reaches it (slice 029) and held by its iterator only while the
@@ -389,7 +440,7 @@ pub(crate) struct TableSource<'a> {
 /// passed. Its entries go through one [`Current`], whose buffers carry
 /// over from table to table.
 pub(crate) struct LevelIter<'a> {
-    tables: &'a [Arc<TableHandle>],
+    tables: LevelTables<'a>,
     /// The block cache the tables read through, or `None` to read their
     /// files directly.
     pages: Option<&'a Pages>,
@@ -418,7 +469,7 @@ impl<'a> LevelIter<'a> {
             .map(|mut it| it.take_read_ahead())
             .unwrap_or_default();
         self.live = false;
-        let Some(h) = self.tables.get(i) else {
+        let Some(h) = self.tables.get().get(i) else {
             return Ok(false);
         };
         self.it = Some(TableIt::new(h.table()?, self.pages, self.reads, ra));
@@ -432,6 +483,7 @@ impl<'a> LevelIter<'a> {
         // ends below it (fence search over table bounds).
         let i = self
             .tables
+            .get()
             .partition_point(|t| t.meta.largest.as_slice() < key);
         self.live = false;
         self.next = i;
@@ -506,7 +558,7 @@ pub(crate) struct ReadSet<'a> {
     pages: Option<&'a Pages>,
     reads: Reads,
     tables: Vec<Arc<LoadedTable>>,
-    levels: Vec<&'a [Arc<TableHandle>]>,
+    levels: Vec<LevelTables<'a>>,
 }
 
 impl<'a> ReadSet<'a> {
@@ -545,6 +597,17 @@ impl<'a> ReadSet<'a> {
         }
     }
 
+    /// A long-lived reader's set (slice 048a, `DbIter`): a user scan's
+    /// adaptive reads (one group, then doubling up to `READAHEAD_PAGES`
+    /// pages), with no limit hint, through `pages` if the store has a
+    /// cache, else from the files.
+    pub(crate) fn user(pages: Option<&'a Pages>) -> ReadSet<'a> {
+        ReadSet {
+            reads: Reads::Scan,
+            ..ReadSet::new(pages)
+        }
+    }
+
     /// Adds one table as its own source, loading it now.
     pub(crate) fn table(&mut self, h: &Arc<TableHandle>) -> Result<()> {
         self.tables.push(h.table()?);
@@ -553,7 +616,14 @@ impl<'a> ReadSet<'a> {
 
     /// Adds a level (sorted, non-overlapping tables) as one source.
     pub(crate) fn level(&mut self, tables: &'a [Arc<TableHandle>]) {
-        self.levels.push(tables);
+        self.levels.push(LevelTables::Borrowed(tables));
+    }
+
+    /// Adds level `level` of `version` as one source that owns the
+    /// version (slice 048a, I1): for a reader that owns its pin.
+    pub(crate) fn owned_level(&mut self, version: &Arc<Version>, level: usize) {
+        self.levels
+            .push(LevelTables::Owned(Arc::clone(version), level));
     }
 
     /// The sources, newest first: `mems`, then the tables in the order
@@ -626,7 +696,11 @@ impl Head {
 }
 
 /// Merges sources into one stream in internal order.
-pub(crate) struct MergingIter<'a> {
+///
+/// `W` (slice 048a, review R2 and P1): a watched merge (a `DbIter`'s)
+/// notes after each step whether the stepped source's buffers grew; an
+/// unwatched one (`Db::scan`, compaction) compiles without that check.
+pub(crate) struct MergingIter<'a, const W: bool = false> {
     sources: Vec<Source<'a>>,
     /// One per source.
     heads: Vec<Head>,
@@ -641,9 +715,15 @@ pub(crate) struct MergingIter<'a> {
     tree: Vec<usize>,
     /// The source holding the least head, if any is live.
     winner: Option<usize>,
+    /// Watched only: each source's buffer bytes when last charged; a step
+    /// that leaves a source above its mark sets `grew`. Empty otherwise.
+    seen: Vec<usize>,
+    /// Watched only: a stepped source's buffers grew since
+    /// [`MergingIter::take_grew`].
+    grew: bool,
 }
 
-impl fmt::Debug for MergingIter<'_> {
+impl<const W: bool> fmt::Debug for MergingIter<'_, W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MergingIter")
             .field("sources", &self.sources)
@@ -694,9 +774,87 @@ impl<'a> MergingIter<'a> {
             use_tree: tree,
             tree: if tree { vec![0; 3 * k] } else { Vec::new() },
             winner: None,
+            seen: Vec::new(),
+            grew: false,
         };
         it.rebuild();
         Ok(it)
+    }
+
+    /// This merge, watched (see `W`): a `DbIter`'s, which charges its
+    /// sources' buffers (slice 048a, P3) and recharges after a step in
+    /// which one grew (review R2).
+    pub(crate) fn watched(self) -> MergingIter<'a, true> {
+        let seen = self.sources.iter().map(Source::held_bytes).collect();
+        MergingIter {
+            sources: self.sources,
+            heads: self.heads,
+            kernels: self.kernels,
+            use_tree: self.use_tree,
+            tree: self.tree,
+            winner: self.winner,
+            seen,
+            grew: false,
+        }
+    }
+}
+
+impl<'a, const W: bool> MergingIter<'a, W> {
+    /// Positions every source at its first entry whose user key is
+    /// `>= key` (each source's first entry if `None`), as a new merge over
+    /// the same sources would be (slice 048a: a long-lived iterator's
+    /// seeks). Every source is moved and the selection rebuilt, so a
+    /// merge an error left half-stepped is whole again after this
+    /// succeeds.
+    pub(crate) fn seek(&mut self, key: Option<&[u8]>) -> Result<()> {
+        let key = key.unwrap_or_default();
+        for i in 0..self.sources.len() {
+            self.heads[i] = Head::DONE;
+            self.sources[i].seek(key)?;
+            let live = self.sources[i].advance()?;
+            self.heads[i] = Head::of(&self.sources[i], live);
+        }
+        self.rebuild();
+        Ok(())
+    }
+
+    /// Watched: whether a source's buffers grew in a step since
+    /// [`MergingIter::take_grew`]. Always false unwatched.
+    #[inline]
+    pub(crate) fn grew(&self) -> bool {
+        W && self.grew
+    }
+
+    /// Watched: clears [`MergingIter::grew`] and marks every source's
+    /// buffer bytes now. Walks every source: for a recharge, not per step.
+    pub(crate) fn take_grew(&mut self) {
+        if W {
+            self.grew = false;
+            for (m, s) in self.seen.iter_mut().zip(&self.sources) {
+                *m = s.held_bytes();
+            }
+        }
+    }
+
+    /// Watched: notes whether source `i`'s buffers grew past their mark
+    /// after a step. Compiled out unwatched.
+    #[inline(always)]
+    fn note(&mut self, i: usize) {
+        if W && self.sources[i].held_bytes() > self.seen.get(i).copied().unwrap_or(usize::MAX) {
+            self.grew = true;
+        }
+    }
+
+    /// Bytes the merge holds (slice 048a, P3): its sources' buffers, and
+    /// its own selection state.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let own = self.sources.capacity() * size_of::<Source<'_>>()
+            + self.seen.capacity() * size_of::<usize>()
+            + self.heads.capacity() * size_of::<Head>()
+            + self.tree.capacity() * size_of::<usize>();
+        self.sources
+            .iter()
+            .fold(own, |acc, s| acc.saturating_add(s.held_bytes()))
     }
 
     /// Whether source `a`'s head sorts before source `b`'s: internal order,
@@ -830,6 +988,7 @@ impl<'a> MergingIter<'a> {
             return Ok(());
         };
         let live = self.sources[w].advance()?;
+        self.note(w);
         self.heads[w] = Head::of(&self.sources[w], live);
         self.replay(w);
         Ok(())
@@ -849,11 +1008,13 @@ impl<'a> MergingIter<'a> {
         for j in 0..self.sources.len() {
             if j != w && self.same_user_key(j, w) {
                 let live = self.sources[j].skip_user_key()?;
+                self.note(j);
                 self.heads[j] = Head::of(&self.sources[j], live);
                 others = true;
             }
         }
         let live = self.sources[w].skip_user_key()?;
+        self.note(w);
         self.heads[w] = Head::of(&self.sources[w], live);
         if others {
             // A loser tree replays only the winner's path.
