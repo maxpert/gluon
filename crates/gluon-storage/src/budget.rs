@@ -563,17 +563,34 @@ impl Charge {
     }
 
     /// Grows the charge to `bytes` when the growth needs room made by
-    /// eviction: `make_room(extra)` evicts until `extra` more bytes fit
-    /// the share (`TableCache::make_room`, cache lock held by the
-    /// caller). The charge grows first and room is made after (`extra`
-    /// 0), so a lock-free growth elsewhere ([`Charge::try_grow`]) cannot
-    /// take the room this one made and leave the share over its limit
-    /// while something could still be evicted (slice 048a, review P2
-    /// (a)).
-    pub(crate) fn grow_locked(&mut self, bytes: u64, make_room: impl FnOnce(u64)) {
-        self.set(bytes);
-        seam();
-        make_room(0);
+    /// eviction (cache lock held by the caller): `make_room(extra)` evicts
+    /// until `extra` more bytes fit the share, less the bytes `pending`
+    /// counts as freed, and returns whether they fit; `false` means
+    /// nothing is left to evict (`TableCache::make_room`). The growth is
+    /// then added with [`Charge::try_grow`]'s check, so the share is never
+    /// over its limit, not even for a moment, while something could be
+    /// evicted (slice 048a, merge-gate ruling). If a lock-free growth
+    /// elsewhere took the room first, the check fails and room is made
+    /// again (review P2 (a)). Only with nothing left to evict is the
+    /// growth charged regardless (tables held or pinned past the share).
+    pub(crate) fn grow_locked(
+        &mut self,
+        bytes: u64,
+        limit: u64,
+        pending: &AtomicU64,
+        mut make_room: impl FnMut(u64) -> bool,
+    ) {
+        loop {
+            let fits = make_room(bytes.saturating_sub(self.bytes));
+            seam();
+            if self.try_grow(bytes, limit, pending) {
+                return;
+            }
+            if !fits {
+                self.set(bytes);
+                return;
+            }
+        }
     }
 }
 
@@ -763,11 +780,12 @@ mod tests {
         let make_room = |extra: u64| {
             while l.live().2.saturating_add(extra) > 1_000 {
                 if idle.borrow_mut().pop().is_none() {
-                    return;
+                    return false;
                 }
             }
+            true
         };
-        c.grow_locked(600, make_room);
+        c.grow_locked(600, 1_000, &none, make_room);
         let left = idle.borrow().len();
         assert!(
             l.live().2 <= 1_000 || left == 0,
@@ -775,6 +793,10 @@ mod tests {
              (the other growth took the room: {})",
             l.live().2 - 1_000,
             other_grew.get()
+        );
+        assert!(
+            other_grew.get(),
+            "the other growth ran at the seam and took the room made"
         );
         drop(other);
     }
@@ -803,11 +825,12 @@ mod tests {
         let make_room = |extra: u64| {
             while l.live().2.saturating_add(extra) > 1_000 {
                 if idle.borrow_mut().pop().is_none() {
-                    return;
+                    return false;
                 }
             }
+            true
         };
-        c.grow_locked(600, make_room);
+        c.grow_locked(600, 1_000, &none, make_room);
         let (live, left) = seen.get().expect("the sampler ran");
         assert!(
             live <= 1_000 || left == 0,

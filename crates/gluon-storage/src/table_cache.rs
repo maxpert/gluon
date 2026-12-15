@@ -745,8 +745,10 @@ impl TableCache {
     /// nothing more can be evicted. Lock held. Idle tables go first; a held
     /// one only when no idle one is left, and its bytes (pending) count as
     /// freed: they are, when its last holder drops it, with no further
-    /// call here (review fix 1).
-    fn make_room(&self, held: &mut Held<'_>, extra: u64) {
+    /// call here (review fix 1). Returns whether `extra` fits; `false`
+    /// means nothing more can be evicted (slice 048a: `MetaCharge::set`
+    /// charges regardless only then).
+    fn make_room(&self, held: &mut Held<'_>, extra: u64) -> bool {
         let limit = self.ledger.limits.metadata;
         while self
             .ledger
@@ -757,9 +759,10 @@ impl TableCache {
             > limit
         {
             if !self.evict_meta(held, false) && !self.evict_meta(held, true) {
-                return;
+                return false;
             }
         }
+        true
     }
 
     /// Waits until every handle of `handles` is gone: no version and no
@@ -923,7 +926,9 @@ impl MetaCharge {
                 if !self.charge.try_grow(bytes, limit, &cache.pending) {
                     let mut held = cache.lock();
                     self.charge
-                        .grow_locked(bytes, |extra| cache.make_room(&mut held, extra));
+                        .grow_locked(bytes, limit, &cache.pending, |extra| {
+                            cache.make_room(&mut held, extra)
+                        });
                 }
             }
             _ => self.charge.set(bytes),
