@@ -1026,17 +1026,26 @@ struct BgState {
     /// Slice 049d (decision 3): the last compaction refused at the range
     /// tombstone carry. A triggered pick is not retried while it holds
     /// ([`Core::refusal_holds`]): the version is the one it was picked
-    /// from and `compaction_oldest()` has not risen.
+    /// from, `compaction_oldest()` has not risen, and (narrow re-review,
+    /// M1) the carry's room is still below its need.
     refused: Option<Refusal>,
 }
 
 /// Slice 049d (decision 3): a compaction refused at the carry: the version
-/// it was picked from (weak: it holds none of the tables) and the
-/// `oldest` it ran with.
+/// it was picked from (weak: it holds none of the tables), the `oldest` it
+/// ran with, and (narrow re-review, M1) what the carry was short of.
 #[derive(Debug)]
 struct Refusal {
     version: std::sync::Weak<Version>,
     oldest: Seq,
+    /// The carry's whole charge at the step refused (`u64::MAX`: no room
+    /// can do).
+    need: u64,
+    /// The room it had at the refusal (borrowable plus fallback).
+    room: u64,
+    /// Whether `need` is within the most room a carry can have: the
+    /// shortage was others' (`compaction::Refused::transient`).
+    transient: bool,
 }
 
 impl BgState {
@@ -5075,11 +5084,19 @@ impl Core {
             // the write is refused. A refusal that no longer holds (the
             // version changed or `oldest` rose) asks the worker to try
             // the pick again.
-            if st.refused.is_some() {
+            //
+            // Narrow re-review, M1: a refusal also ends when the carry's
+            // room is back (readers dropped the residents it could not
+            // evict). It is then cleared here, under the state lock, so the
+            // worker's pick cannot decide otherwise: the worker retries the
+            // pick (or, in `Manual` mode, `run_background_once` does), and
+            // its end (installed or refused again) signals `progress`.
+            if let Some(r) = &st.refused {
                 let version = Arc::clone(&self.current().version);
                 if self.refusal_holds(&st, &version) {
-                    return Err(self.l0_refused());
+                    return Err(self.l0_refused(r.transient));
                 }
+                st.refused = None;
                 self.work.notify_all();
             }
             st = wait(&self.progress, st);
@@ -5602,7 +5619,9 @@ impl Core {
             return None;
         }
         // Slice 049d (decision 3): a triggered pick refused at the carry is
-        // not retried until the version changes or `oldest` rises.
+        // not retried until the version changes or `oldest` rises, or
+        // (narrow re-review, M1) the carry's room is back: re-evaluated on
+        // every pick, from the ledger's counters.
         if want == Want::Triggered && self.refusal_holds(st, &version) {
             return None;
         }
@@ -5616,15 +5635,44 @@ impl Core {
     }
 
     /// Slice 049d (decision 3): whether the last carry refusal still
-    /// holds for `version` (the current one): it was picked from it, and
-    /// `compaction_oldest()` has not risen since. State lock held.
+    /// holds for `version` (the current one): it was picked from it,
+    /// `compaction_oldest()` has not risen since, and (narrow re-review,
+    /// M1) the room a carry has now is still below its need. State lock
+    /// held.
+    ///
+    /// The room is read from the ledger's atomic counters
+    /// (`compaction::carry_room`): no lock beyond the snapshot list's that
+    /// `compaction_oldest` takes already, no list rebuilt. A retry also
+    /// needs the room to have grown past what the refusal had: if the room
+    /// the counters show was enough at the refusal (an estimate a race can
+    /// skew), the same pick is not retried until something frees more, so
+    /// a refusal never repeats on an unchanged ledger.
+    ///
+    /// The counters do not tell idle table-cache residents (which the
+    /// carry's borrow evicts) from held ones: a resident a reader held at
+    /// the refusal, never demoted, stays charged after the reader drops
+    /// it, and is not seen as room. Residents that were demoted or evicted
+    /// while held are (their pending bytes leave the share when the reader
+    /// drops them), as is anything a flush, the memtables or the block
+    /// cache release.
     fn refusal_holds(&self, st: &BgState, version: &Arc<Version>) -> bool {
         st.refused.as_ref().is_some_and(|r| {
             r.version
                 .upgrade()
                 .is_some_and(|v| Arc::ptr_eq(&v, version))
                 && r.oldest >= self.compaction_oldest()
+                && self.carry_room() < r.need.max(r.room.saturating_add(1))
         })
+    }
+
+    /// Narrow re-review, M1: the room a carry would have now
+    /// (`compaction::carry_room`, with the job's terms; lock-free).
+    fn carry_room(&self) -> u64 {
+        compaction::carry_room(
+            &self.ledger,
+            budget::reserve_terms(&self.opts).1,
+            compaction::flush_rd_part(self.opts.memtable_range_del_cap(), DERIVED_RANGE_DEL_MAX),
+        )
     }
 
     /// The error a refused carry gives a writer stalled on L0 (decision 3:
@@ -5633,9 +5681,18 @@ impl Core {
     /// live, the snapshot keeps sequences the carry could prune; with
     /// none, the fragments themselves are too many, as no fragment is
     /// dropped before 049e's GC.
-    fn l0_refused(&self) -> Error {
+    /// Narrow re-review, M1: a `transient` refusal (the carry needs no more
+    /// than the most room a carry can have) is named as a shortage of
+    /// room others hold, which the write after it frees retries.
+    fn l0_refused(&self, transient: bool) -> Error {
         let snapshots = lock(&self.snapshots.live).len();
-        let cause = if snapshots > 0 {
+        let cause = if transient {
+            "do not fit the room the background share and the metadata share's unused bytes \
+             have now, though they fit the most a carry can have: a transient shortage (others \
+             hold the room: table-cache residents that readers hold, the memtables' borrow, a \
+             flush); the compaction is retried on a later write once the room is back"
+                .to_string()
+        } else if snapshots > 0 {
             format!(
                 "do not fit the background share and the metadata share's unused bytes while \
                  {snapshots} snapshot(s) hold them (release old snapshots)"
@@ -5671,11 +5728,17 @@ impl Core {
                 guard.release(None);
                 Ok(None)
             }
-            Ok(Some((why, oldest))) => {
-                self.state().refused = Some(Refusal { version, oldest });
+            Ok(Some((refused, oldest))) => {
+                self.state().refused = Some(Refusal {
+                    version,
+                    oldest,
+                    need: refused.need,
+                    room: refused.room,
+                    transient: refused.transient(),
+                });
                 self.carry_refusals.fetch_add(1, Ordering::Relaxed);
                 guard.release(None);
-                Ok(Some(Error::OverBudget(why)))
+                Ok(Some(Error::OverBudget(refused.why)))
             }
             Err(e) => {
                 guard.release(Some(&e));
@@ -5738,9 +5801,9 @@ impl Core {
     ///    no handle of theirs is alive.
     /// 4. Slice 048a: the purge of earlier deferred inputs.
     ///
-    /// Slice 049d: `Ok(Some((why, oldest)))` is decision 3's refusal at the
-    /// carry, before step 1 wrote anything.
-    fn compaction_body(&self, job: CompactionJob) -> Result<Option<(String, Seq)>> {
+    /// Slice 049d: `Ok(Some((refused, oldest)))` is decision 3's refusal at
+    /// the carry, before step 1 wrote anything.
+    fn compaction_body(&self, job: CompactionJob) -> Result<Option<(compaction::Refused, Seq)>> {
         let CompactionJob { pick, bottom, .. } = job;
         let out_level = pick.output_level();
         let out_level_u8 = u8::try_from(out_level)
@@ -5771,7 +5834,7 @@ impl Core {
         // Outputs synced, then their directory entries.
         let outputs = match compaction::run(&cjob, &pick, &self.next_file)? {
             compaction::Ran::Outputs(o) => o,
-            compaction::Ran::Refused(why) => return Ok(Some((why, cjob.oldest))),
+            compaction::Ran::Refused(refused) => return Ok(Some((refused, cjob.oldest))),
         };
         if !outputs.is_empty() {
             self.fs.sync_dir(&self.dir)?;

@@ -445,7 +445,37 @@ pub(crate) enum Ran {
     /// The carry's merged fragments did not fit the background share (or
     /// `merge` returned `TooLarge`): the job ended before it created any
     /// output. The message names the totals.
-    Refused(String),
+    Refused(Refused),
+}
+
+/// Narrow re-review, M1: a refusal at the carry, with what it was short
+/// of. A refusal whose `need` is at most `most` is a transient shortage:
+/// others held the room (table-cache residents readers hold, pending
+/// bytes, the memtables' borrow, a running flush's charge), and the store
+/// retries the pick once [`carry_room`] reaches `need` again.
+#[derive(Debug, Clone)]
+pub(crate) struct Refused {
+    /// The message; it names the totals.
+    pub why: String,
+    /// The carry's whole charge at the step refused (`u64::MAX` when no
+    /// room can do: the merge's totals pass `FragList`'s limits, or
+    /// `merge` returned `TooLarge`).
+    pub need: u64,
+    /// The room the carry had at the refusal ([`CarryCharge::room`]:
+    /// borrowable plus fallback, its own charge included), measured after
+    /// the borrow evicted what it could.
+    pub room: u64,
+    /// The most room a carry can ever have: the borrow cap within the
+    /// metadata share's limit, plus the fallback ([`carry_most`]).
+    pub most: u64,
+}
+
+impl Refused {
+    /// Whether the shortage was transient (others held the room), not the
+    /// carry itself larger than any room a carry can have.
+    pub(crate) fn transient(&self) -> bool {
+        self.need <= self.most
+    }
 }
 
 /// Merges the inputs of `pick` and writes the outputs (table v2, slice
@@ -468,7 +498,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     // The carry first: a refusal must come before any output exists.
     let carry = match gather(job, pick)? {
         Ok(c) => c,
-        Err(why) => return Ok(Ran::Refused(why)),
+        Err(refused) => return Ok(Ran::Refused(refused)),
     };
     // Slice 040: the inputs are read straight from their files (read
     // ahead, every group verified when reached), never through the block
@@ -767,7 +797,72 @@ pub(crate) fn flush_rd_part(rd_cap: u64, derived_max: u64) -> u64 {
     budget::range_del_flush_bytes(rd_cap).saturating_sub(budget::range_del_flush_bytes(derived_max))
 }
 
+/// Narrow re-review, M1: the `(keep, borrow_cap)` [`gather`] builds its
+/// [`CarryCharge`] with, for a background share of `background` bytes, the
+/// output builder's reserve `builder` and the flush term's range
+/// tombstone part `rd`: the fallback leaves `builder + rd` free, and the
+/// borrow takes at most one background share less `rd` (d).
+fn carry_terms(background: u64, builder: u64, rd: u64) -> (u64, u64) {
+    (builder.saturating_add(rd), background.saturating_sub(rd))
+}
+
+/// Narrow re-review, M1: the room a carry has, read from the ledger's
+/// atomic counters alone (no lock, no list): what it could borrow from
+/// the metadata share's unused bytes (its limit less the memtables'
+/// borrow, less the live bytes, pending ones included: they are never
+/// counted as freed), capped at `borrow_cap`, plus the background share's
+/// unused bytes below `bg_limit`; `meta_bytes` and `bg_bytes` are the
+/// carry's own charge (0 with none), which counts as its room. Idle
+/// table-cache residents the borrow could evict are not counted: the
+/// counters do not tell them from held ones (see `Core::refusal_holds`).
+fn room_of(ledger: &Ledger, bg_limit: u64, borrow_cap: u64, meta_bytes: u64, bg_bytes: u64) -> u64 {
+    let (memtables, bg_live, meta_live) = ledger.live();
+    let lent = memtables.saturating_sub(ledger.limits.memtables);
+    let meta_limit = ledger.limits.metadata.saturating_sub(lent);
+    let borrowable = meta_bytes
+        .saturating_add(meta_limit.saturating_sub(meta_live))
+        .min(borrow_cap);
+    let fallback = bg_bytes.saturating_add(bg_limit.saturating_sub(bg_live));
+    borrowable.saturating_add(fallback)
+}
+
+/// Narrow re-review, M1: the room a carry would have now, with no carry
+/// charged ([`room_of`] at [`carry_terms`]); a job's `builder_reserve`
+/// and `flush_rd_part`. Lock-free: the ledger's atomic counters only.
+pub(crate) fn carry_room(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
+    let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
+    room_of(
+        ledger,
+        ledger.limits.background.saturating_sub(keep),
+        cap,
+        0,
+        0,
+    )
+}
+
+/// Narrow re-review, M1: the most room a carry can ever have: the borrow
+/// cap within the metadata share's limit, plus the background share less
+/// what the fallback leaves free. A carry that needs more is refused
+/// whatever readers, flushes or the memtables release.
+pub(crate) fn carry_most(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
+    let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
+    cap.min(ledger.limits.metadata)
+        .saturating_add(ledger.limits.background.saturating_sub(keep))
+}
+
 impl CarryCharge {
+    /// Narrow re-review, M1: the room this carry has now, its own charge
+    /// included ([`room_of`]).
+    fn room(&self) -> u64 {
+        room_of(
+            &self.ledger,
+            self.bg_limit,
+            self.borrow_cap,
+            self.meta_bytes,
+            self.bg_bytes,
+        )
+    }
+
     /// `keep`: the background bytes the fallback leaves free (one
     /// compaction's term and the flush term's range tombstone part);
     /// `borrow_cap`: (d). `room`: the table cache the borrow may evict
@@ -1091,7 +1186,7 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
 /// would be checked); `merge` takes the charge as its limit. `Ok(Err)` is
 /// decision 3's refusal, before any output: a charge that does not fit, or
 /// `merge`'s `TooLarge`. `Ok(Ok(None)`: no input has fragments.
-fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry>, String>> {
+fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry>, Refused>> {
     let mut lists: Vec<Arc<FragList>> = Vec::new();
     for t in pick.upper.iter().chain(&pick.lower) {
         if let Some(l) = t.range_dels()?
@@ -1108,23 +1203,39 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     let meta_limit = ledger.limits.metadata;
     let builder = job.builder_reserve;
     let rd = job.flush_rd_part;
-    let mut charge = CarryCharge::new(
-        ledger,
-        Some(job.tables),
-        builder.saturating_add(rd),
-        limit.saturating_sub(rd),
-    );
+    let (keep, cap) = carry_terms(limit, builder, rd);
+    let mut charge = CarryCharge::new(ledger, Some(job.tables), keep, cap);
     let borrow = charge.borrow_cap();
+    let most = carry_most(ledger, builder, rd);
     let mut held = 0u64;
-    let refuse = |what: &str, bytes: u64| -> String {
-        format!(
-            "the compaction's range tombstone carry needs {bytes} B for {what}, more than the \
-             metadata share can lend ({meta_limit} B share, idle table-cache residents \
-             evicted; at most {borrow} B borrowed) with what the background share ({limit} B, \
-             less the output builder's reserve of {builder} B and the flush term's range \
-             tombstone part of {rd} B) has free; the job ends before any output (049e replaces \
-             this refusal)"
-        )
+    // Narrow re-review, M1: a refusal records the carry's whole charge at
+    // the step refused (`need`) and the room it had then (`room`, its own
+    // charge included, measured after the failed growth's borrow evicted
+    // what it could), so the store can retry once the room is back.
+    let refuse = |charge: &CarryCharge, what: &str, bytes: u64, need: u64| -> Refused {
+        let room = charge.room();
+        let short = if need <= most {
+            format!(
+                "; a transient shortage: {room} B of room at the refusal, of the {most} B a \
+                 carry can have, the rest held by others (table-cache residents readers hold, \
+                 the memtables' borrow, a flush), so the pick is retried once the room is back"
+            )
+        } else {
+            String::new()
+        };
+        Refused {
+            why: format!(
+                "the compaction's range tombstone carry needs {bytes} B for {what}, more than \
+                 the metadata share can lend ({meta_limit} B share, idle table-cache \
+                 residents evicted; at most {borrow} B borrowed) with what the background \
+                 share ({limit} B, less the output builder's reserve of {builder} B and the \
+                 flush term's range tombstone part of {rd} B) has free{short}; the job ends \
+                 before any output (049e replaces this refusal)"
+            ),
+            need,
+            room,
+            most,
+        }
     };
     // Re-review, L-D: settles the charge at a list's exact bytes once it
     // is built: a shrink from its bound; a growth only if it fits.
@@ -1132,7 +1243,7 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
         if charge.settle(bytes) {
             Ok(())
         } else {
-            Err(refuse(what, bytes))
+            Err(refuse(charge, what, bytes, bytes))
         }
     };
     // 1. Each input pruned against `oldest`.
@@ -1145,7 +1256,8 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
         }
         let est = prune_bound(l.len() as u64, l.seq_count(), l.key_bytes());
         if !charge.try_grow(held.saturating_add(est)) {
-            return Ok(Err(refuse("an input's pruned list", est)));
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(&charge, "an input's pruned list", est, need)));
         }
         let p = range_del::prune(&l, oldest, |_, _| false);
         held = held.saturating_add(p.memory_bytes());
@@ -1165,12 +1277,18 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
         t.seqs,
         t.key_bytes
     );
-    if !t.fits() || !charge.try_grow(held.saturating_add(want)) {
-        return Ok(Err(refuse(&totals, want)));
+    // No room can do for totals past `FragList`'s limits, or for a merge
+    // that finds its bound too small: `need` is then `u64::MAX`.
+    if !t.fits() {
+        return Ok(Err(refuse(&charge, &totals, want, u64::MAX)));
+    }
+    if !charge.try_grow(held.saturating_add(want)) {
+        let need = held.saturating_add(want);
+        return Ok(Err(refuse(&charge, &totals, want, need)));
     }
     let merged = match range_del::merge(&refs, want) {
         Ok(m) => m,
-        Err(FragError::TooLarge) => return Ok(Err(refuse(&totals, want))),
+        Err(FragError::TooLarge) => return Ok(Err(refuse(&charge, &totals, want, u64::MAX))),
         Err(e) => {
             return Err(Error::corruption(format!(
                 "compaction: the inputs' range tombstones do not merge: {e}"
@@ -1188,7 +1306,8 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     let merged = if needs_prune(&merged, oldest) {
         let est = prune_bound(merged.len() as u64, merged.seq_count(), merged.key_bytes());
         if !charge.try_grow(held.saturating_add(est)) {
-            return Ok(Err(refuse("the merge's pruned list", est)));
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(&charge, "the merge's pruned list", est, need)));
         }
         let p = range_del::prune(&merged, oldest, |_, _| false);
         drop(merged);
@@ -1205,7 +1324,13 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     } else {
         let est = bound_of(&merged);
         if !charge.try_grow(held.saturating_add(est)) {
-            return Ok(Err(refuse("the merge's canonical list", est)));
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(
+                &charge,
+                "the merge's canonical list",
+                est,
+                need,
+            )));
         }
         let c = range_del::canonical(&merged);
         drop(merged);
@@ -1232,7 +1357,9 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     let need = held.saturating_add(piece);
     if !charge.try_grow(need) {
         return Ok(Err(refuse(
+            &charge,
             &format!("the carried list ({held} B) and its largest output piece ({piece} B)"),
+            need,
             need,
         )));
     }
@@ -1654,6 +1781,48 @@ mod carry_charge_tests {
         let part = budget::range_del_flush_bytes(MB) - budget::range_del_flush_bytes(k);
         assert!(part > 0);
         assert_eq!(flush_rd_part(MB, k), part);
+    }
+
+    /// Narrow re-review, M1 (added by the implementer): the room a carry
+    /// has is exactly the most `try_grow` reaches, its own charge
+    /// included, and a refused growth's need is above it; the same
+    /// measure with no carry charged ([`carry_room`]) sees what others
+    /// release, and nothing else moves it.
+    #[test]
+    fn room_is_what_try_grow_reaches() {
+        let l = ledger();
+        // `carry_terms` at a 2 MiB builder reserve and no rd part: the
+        // borrow cap is the whole 10 MiB background share.
+        let (keep, cap) = carry_terms(10 * MB, 2 * MB, 0);
+        assert_eq!((keep, cap), (2 * MB, 10 * MB));
+        assert_eq!(carry_most(&l, 2 * MB, 0), 10 * MB + 8 * MB);
+        // Others hold 27 MiB of the metadata share and 5 MiB of the
+        // background share: 3 MiB to borrow, 3 MiB to fall back on.
+        let mut residents = Charge::new(&l, budget::Kind::Metadata, 27 * MB);
+        let mut flush = Charge::new(&l, budget::Kind::Background, 5 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 6 * MB);
+        let mut c = charge(&l);
+        assert!(c.try_grow(4 * MB));
+        assert_eq!(c.room(), 6 * MB, "its own charge counts as its room");
+        let need = 6 * MB + 1;
+        assert!(!c.try_grow(need));
+        assert!(c.room() < need);
+        assert!(c.try_grow(c.room()), "the room is reachable");
+        drop(c);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 6 * MB, "a released carry");
+        // Readers drop residents (their pending bytes leave the share).
+        residents.set(20 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 10 * MB + 3 * MB, "capped");
+        // The memtables' borrow is not room.
+        l.charge_memtable(25 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 5 * MB + 3 * MB);
+        l.release_memtable(25 * MB);
+        flush.set(0);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 10 * MB + 8 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), carry_most(&l, 2 * MB, 0));
+        // The rd part leaves the fallback and the cap (d).
+        assert_eq!(carry_most(&l, 2 * MB, MB), 9 * MB + 7 * MB);
+        residents.set(0);
     }
 }
 
