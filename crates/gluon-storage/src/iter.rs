@@ -49,6 +49,7 @@ use std::sync::Arc;
 use gluon_simd::Kernels;
 
 use crate::block::Entry;
+use crate::bounds::handle_bounds;
 use crate::cache::{CacheRef, Pages};
 use crate::db::{TableHandle, Version};
 use crate::error::{Error, Result};
@@ -651,12 +652,12 @@ impl<'a> LevelIter<'a> {
     }
 
     fn seek(&mut self, key: &[u8]) -> Result<()> {
-        // The first table whose largest key is >= `key`: every earlier one
-        // ends below it (fence search over table bounds).
+        // The first table that does not end before `key`: every earlier one
+        // ends below it (fence search over table bounds; slice 049c).
         let i = self
             .tables
             .get()
-            .partition_point(|t| t.meta.largest.as_slice() < key);
+            .partition_point(|t| handle_bounds(t).ends_before(key));
         self.live = false;
         self.next = i;
         if self.open(i)?
