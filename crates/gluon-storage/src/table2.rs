@@ -5540,8 +5540,20 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// is `<= key` (`incl`) or `< key`. With `incl`, while the loaded
     /// group ends on `key` and its `CONT_NEXT` is set, the key's versions
     /// go on into the next group: it is loaded too (in sequence, checked
-    /// as forward), and so on until they end.
+    /// as forward), and so on until they end. An error ends the iteration
+    /// with no group loaded, as [`Table2Iter::load_back`] and
+    /// [`Table2Iter::back`] do: no later `prev` returns an entry of the
+    /// group held before the error (review ruling 3).
     fn settle_back(&mut self, key: &[u8], incl: bool) -> Result<()> {
+        let r = self.settle_back_inner(key, incl);
+        if r.is_err() {
+            self.meta = None;
+            self.finish();
+        }
+        r
+    }
+
+    fn settle_back_inner(&mut self, key: &[u8], incl: bool) -> Result<()> {
         let k = lent(&self.table).kernels;
         loop {
             let Some(meta) = self.meta else {
@@ -5563,7 +5575,6 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             // `CONT_NEXT` on the loaded group: the next one holds more
             // versions of `key`.
             if self.next_ord >= self.end_ord() && !self.cross()? {
-                self.finish();
                 return Err(corrupt("CONT_NEXT on a table's last key page"));
             }
             self.load(self.next_ord)?;
@@ -5886,22 +5897,13 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let no = no
             .checked_sub(1)
             .ok_or_else(|| corrupt("index level 0 before page 0"))?;
-        let mut sc = ReadScratch::new();
-        let mut fresh = Fresh::new();
-        let id = t.footer.object_id;
-        let r = match lent_cache(&mut self.cache) {
-            Some(cache) => {
-                let r = t.index_page(sh, no, 0, cache, &mut sc, &mut fresh);
-                if r.is_ok() {
-                    fresh.admit(cache, id);
-                }
-                r
-            }
-            None => t.index_page(sh, no, 0, &mut NoCache, &mut sc, &mut fresh),
-        };
-        fresh.discard();
-        let before = r?;
-        let checked = (|| -> Result<()> {
+        // B4 mirrored, checked before anything read here is admitted (as
+        // `shell_advance` does forward, slice 050's `Fresh` contract): the
+        // held page's first entry follows the one before's last by
+        // `order_across`, with `CONT_PREV` here equal to its `CONT_NEXT`,
+        // and the one before ends where the held page's `aux` starts. A
+        // page that fails is dropped here and recycled by `discard`.
+        let check = |before: Arc<CachedPage>| -> Result<Arc<CachedPage>> {
             let v = page
                 .view(k)
                 .ok_or_else(|| corrupt("an index page with no layout"))?;
@@ -5933,12 +5935,27 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                     v.page_no()
                 )));
             }
-            Ok(())
-        })();
-        if let Err(e) = checked {
-            recycle(before);
-            return Err(e);
-        }
+            Ok(before)
+        };
+        let mut sc = ReadScratch::new();
+        let mut fresh = Fresh::new();
+        let id = t.footer.object_id;
+        let r = match lent_cache(&mut self.cache) {
+            Some(cache) => {
+                let r = t
+                    .index_page(sh, no, 0, cache, &mut sc, &mut fresh)
+                    .and_then(check);
+                if r.is_ok() {
+                    fresh.admit(cache, id);
+                }
+                r
+            }
+            None => t
+                .index_page(sh, no, 0, &mut NoCache, &mut sc, &mut fresh)
+                .and_then(check),
+        };
+        fresh.discard();
+        let before = r?;
         c.hold(before, 0, k)?;
         self.span_ords = (0, 0);
         Ok(true)

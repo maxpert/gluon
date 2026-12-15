@@ -25,7 +25,8 @@
 //!   buffers of its sources and the merge's own state, a metadata charge
 //!   whose growth makes room in the table cache (`MetaCharge`; ruling 2).
 //!   The charge is recomputed
-//!   after every positioning call, after any `next` in which a source's
+//!   after every positioning call and every direction switch (048b: a
+//!   switch re-seeks every source), after any `next` in which a source's
 //!   buffer grew, after a `next` that leaves the iterator invalid, and
 //!   every [`CHECK_EVERY`] `next` calls, which catches shrinking (review
 //!   R2). The merge is a watched one (`MergingIter<'_, true>`): after each
@@ -259,14 +260,14 @@ impl<'db> DbIter<'db> {
         if !st.valid {
             return Ok(());
         }
-        let r = if st.rev {
-            st.turn_forward()
-        } else {
-            st.merge
-                .as_mut()
-                .map_or(Ok(()), |m| m.skip_user_key())
-                .and_then(|()| st.resolve())
-        };
+        if st.rev {
+            return self.switch(State::turn_forward);
+        }
+        let r = st
+            .merge
+            .as_mut()
+            .map_or(Ok(()), |m| m.skip_user_key())
+            .and_then(|()| st.resolve());
         if r.is_err() {
             st.valid = false;
         }
@@ -301,11 +302,10 @@ impl<'db> DbIter<'db> {
         if !st.valid {
             return Ok(());
         }
-        let r = if st.rev {
-            st.resolve_rev()
-        } else {
-            st.turn_back()
-        };
+        if !st.rev {
+            return self.switch(State::turn_back);
+        }
+        let r = st.resolve_rev();
         if r.is_err() {
             st.valid = false;
         }
@@ -333,6 +333,24 @@ impl<'db> DbIter<'db> {
     /// `None` when not valid. Lent until the next `&mut self` call.
     pub fn value(&self) -> Option<&[u8]> {
         self.state.value()
+    }
+
+    /// Slice 048b, R5: a direction switch (`turn`: [`State::turn_back`]
+    /// or [`State::turn_forward`]). It re-seeks every source, and a
+    /// re-seek, as a positioning call, notes no growth step by step, so
+    /// the charge is recomputed after it as after a positioning call
+    /// (048a P3; review ruling 5). Out of line: the steady `next` and
+    /// `prev` paths gain no work.
+    #[cold]
+    #[inline(never)]
+    fn switch(&mut self, turn: fn(&mut State<'db>) -> Result<()>) -> Result<()> {
+        let st = &mut self.state;
+        let r = turn(st);
+        if r.is_err() {
+            st.valid = false;
+        }
+        self.update_charge();
+        r
     }
 
     /// Seeks every source to `max(key, lower_bound)` (from the start if
