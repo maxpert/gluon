@@ -2326,17 +2326,16 @@ impl Replay<'_> {
         match ev {
             wal::ReplayEvent::Record(seq, body) => {
                 for (i, op) in BatchIter::new(body)?.enumerate() {
-                    let BatchOp::Point { kind, key, value } = op? else {
-                        // Slice 049a: refused until 049d replays it. The
-                        // open fails, so the ops inserted before it (in a
-                        // memtable no flush has seen: flushes happen only
-                        // between segments) are dropped with it.
-                        return Err(Error::corruption(format!(
-                            "the WAL record at seq {seq} holds batch op 3 (a range delete), \
-                             which this build does not replay"
-                        )));
-                    };
-                    self.cur.insert(key, seq + i as u64, kind, value);
+                    match op? {
+                        BatchOp::Point { kind, key, value } => {
+                            self.cur.insert(key, seq + i as u64, kind, value);
+                        }
+                        // Slice 049d: into the memtable's list, charged as
+                        // the writer charges it.
+                        BatchOp::Range { start, end } => {
+                            self.cur.insert_range(start, end, seq + i as u64)?;
+                        }
+                    }
                 }
             }
             wal::ReplayEvent::SegmentEnd { next, last_seq } => {
@@ -3786,8 +3785,9 @@ impl Db {
     /// 1,024 bytes. Nothing is written then, and the store is not
     /// poisoned.
     pub fn delete_range(&self, start: &[u8], end: Option<&[u8]>) -> Result<Seq> {
-        let _ = (start, end);
-        todo!("slice 049d: Db::delete_range")
+        let mut b = WriteBatch::new();
+        b.delete_range(start, end);
+        self.write(&b, self.core.opts.sync_writes)
     }
 
     /// Makes every write so far durable.
@@ -4799,17 +4799,23 @@ impl Core {
         // Slice 033: refused for its charge before the limits of
         // `batch.validate` (keys, values, ops), so that a batch over the
         // shares is reported as such whatever its op count.
+        //
+        // Slice 049d (design 05 §4.1): a range op is charged its two bounds
+        // as a key and a value, here, and its list growth once the list is
+        // built (below, before the WAL append).
         let mut charge = 0u64;
+        let mut ranges = 0u32;
         for op in BatchIter::new(batch.body())? {
-            let BatchOp::Point { kind, key, value } = op? else {
-                // Slice 049a: refused, nothing written, until 049d.
-                return Err(Error::InvalidArgument(
-                    "a batch holding delete_range (batch op 3): not supported until slice 049d"
-                        .into(),
-                ));
+            let (klen, vlen) = match op? {
+                BatchOp::Point { kind, key, value } => {
+                    (key.len(), if kind == Kind::Value { value.len() } else { 0 })
+                }
+                BatchOp::Range { start, end } => {
+                    ranges += 1;
+                    (start.len(), end.map_or(0, <[u8]>::len))
+                }
             };
-            let value = if kind == Kind::Value { value.len() } else { 0 };
-            charge = charge.saturating_add(memtable::entry_charge(key.len(), value) as u64);
+            charge = charge.saturating_add(memtable::entry_charge(klen, vlen) as u64);
         }
         // A batch may borrow the metadata share's unused bytes, as a
         // replay does, but no more (review round 2, L3): the memtables
@@ -4827,6 +4833,22 @@ impl Core {
         batch.validate()?;
         if batch.is_empty() {
             return Err(Error::InvalidArgument("empty write batch".into()));
+        }
+        // Decision 2: a batch whose own list growth, on an empty list,
+        // passes `memtable_range_del_bytes` could never be written under
+        // the cap: refused, nothing written. One range op never can (the
+        // cap is at least 4 KiB, one fragment far less), so only batches of
+        // two or more are measured.
+        let rd_cap = self.opts.memtable_range_del_cap();
+        if ranges >= 2 {
+            let alone = range_list(None, batch, 1)?;
+            if alone.bytes() > rd_cap {
+                return Err(Error::InvalidArgument(format!(
+                    "a batch of {ranges} range deletes whose tombstone list alone takes {} B, \
+                     above memtable_range_del_bytes {rd_cap} B: split it",
+                    alone.bytes()
+                )));
+            }
         }
 
         let mut w = self.writer();
@@ -4850,7 +4872,12 @@ impl Core {
         if !inline {
             self.wait_for_l0()?;
         }
-        let full = self.current().mem.approximate_bytes() >= self.opts.memtable_bytes;
+        // Slice 049d (design 05 §4.3): a memtable whose range tombstone list
+        // reached `memtable_range_del_bytes` is full as well.
+        let full = {
+            let mem = &self.current().mem;
+            mem.approximate_bytes() >= self.opts.memtable_bytes || mem.range_del_bytes() >= rd_cap
+        };
         if full || self.ledger.memtables_over(charge) {
             if inline {
                 // The pre-018 path: flush and compact before the write,
@@ -4881,6 +4908,31 @@ impl Core {
         if self.opts.background == Background::Threads {
             self.wait_for_memtables(charge)?;
         }
+        // Slice 049d (decision 2): the batch's range ops, inserted into a
+        // copy of the memtable's list (path copying, §3.2) and its growth
+        // charged, under the writer mutex before the WAL append: a list
+        // that cannot be built is refused with nothing written. Swapped in
+        // after the append, before the publish.
+        let new_list = if ranges > 0 {
+            let mem = Arc::clone(&self.current().mem);
+            let cur = mem.range_dels();
+            let before = cur.as_ref().map_or(0, |f| f.bytes());
+            let list = range_list(cur.as_deref(), batch, first)?;
+            let growth = list.bytes().saturating_sub(before);
+            let mut keys = 0u64;
+            for op in BatchIter::new(batch.body())?.flatten() {
+                if let BatchOp::Range { start, end } = op {
+                    keys = keys.saturating_add(memtable::entry_charge(
+                        start.len(),
+                        end.map_or(0, <[u8]>::len),
+                    ) as u64);
+                }
+            }
+            mem.charge_range_dels(growth.saturating_add(keys));
+            Some((mem, Arc::new(list)))
+        } else {
+            None
+        };
         if w.wal()?.len() >= self.opts.wal_segment_bytes {
             let r = alloc_shared(&self.next_file);
             let r = self.guard(r)?;
@@ -4916,6 +4968,18 @@ impl Core {
         if let Some(ec) = &self.entry {
             self.stamp_and_kill(ec, batch, last, !kill_late);
         }
+        // Slice 049d (design 05 §4.1, §4.2): the range epoch (the batch's
+        // largest range sequence), then the list, both before the publish.
+        let epoch_late = planted_page(PageCanary::EpochAfterPublish);
+        let epoch = new_list.as_ref().map(|_| first + last_range_index(batch));
+        if let (Some(ec), Some(r)) = (&self.entry, epoch)
+            && !epoch_late
+        {
+            ec.store_range_epoch(r);
+        }
+        if let Some((mem, list)) = new_list {
+            mem.swap_range_dels(list);
+        }
         let mem = Arc::clone(&self.current().mem);
         // The same bytes decoded without error above; a failure here would
         // leave the WAL ahead of the memtable, so it poisons the store.
@@ -4926,17 +4990,18 @@ impl Core {
                 BatchOp::Point { kind, key, value } => {
                     mem.insert(key, first + i as u64, kind, value);
                 }
-                // Refused above, before the WAL: never reached. Were it
-                // reached, the WAL would be ahead of the memtable.
-                BatchOp::Range { .. } => {
-                    return self.guard(Err(Error::corruption(
-                        "batch op 3 reached the memtable insert",
-                    )));
-                }
+                // In the list swapped in above.
+                BatchOp::Range { .. } => {}
             }
         }
         w.last_seq = last;
         self.visible.store(last, Ordering::Release);
+        if epoch_late && let (Some(ec), Some(r)) = (&self.entry, epoch) {
+            // The canary: the epoch stored after the publish.
+            #[cfg(gluon_canary)]
+            ec.hook(Point::CanaryPublished);
+            ec.store_range_epoch(r);
+        }
         if kill_late && let Some(ec) = &self.entry {
             // The canary: the kill after the publish.
             #[cfg(gluon_canary)]
@@ -6192,6 +6257,38 @@ fn candidates<'a>(
     l0.iter()
         .filter(move |t| in_range(t, key))
         .chain(levels.filter_map(move |level| level_table(level, key)))
+}
+
+/// Slice 049d (design 05 §3.2): `cur` (or an empty list) with every range
+/// op of `batch` inserted, op `i` at `first + i`. The writer's copy, built
+/// before the WAL append; an error writes nothing.
+fn range_list(
+    cur: Option<&crate::range_del::MemFrags>,
+    batch: &WriteBatch,
+    first: Seq,
+) -> Result<crate::range_del::MemFrags> {
+    let empty = crate::range_del::MemFrags::new();
+    let mut list: Option<crate::range_del::MemFrags> = None;
+    for (i, op) in BatchIter::new(batch.body())?.enumerate() {
+        if let BatchOp::Range { start, end } = op? {
+            let from = list.as_ref().or(cur).unwrap_or(&empty);
+            list = Some(from.insert(start, end, first + i as u64)?);
+        }
+    }
+    Ok(list.unwrap_or(empty))
+}
+
+/// The index in `batch` of its last range op (0 if none).
+fn last_range_index(batch: &WriteBatch) -> u64 {
+    let mut last = 0;
+    if let Ok(ops) = BatchIter::new(batch.body()) {
+        for (i, op) in ops.enumerate() {
+            if let Ok(BatchOp::Range { .. }) = op {
+                last = i as u64;
+            }
+        }
+    }
+    last
 }
 
 /// Kills the entry of every key `batch` writes (design 04 §4.4 step 2).
