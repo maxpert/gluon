@@ -69,9 +69,13 @@ pub struct MemoryUsage {
     /// Metadata's live bytes exceed its limit. Phase 1 only reports this;
     /// slice 029 pages metadata to enforce the share.
     pub over: bool,
-    /// Slice 050 (G): the metadata charge every open table would take in
-    /// its Full form; more than `metadata.limit` means the store pages its
-    /// metadata. (Red-commit stub: always 0 until slice 050 lands.)
+    /// Slice 050 (G): the metadata charge every table the current version
+    /// holds loaded would take in its Full form: a Full table's charge; a
+    /// shell's, the Full charge it had before a demotion, else its footer's
+    /// estimate (implied bytes, keys and overhead). More than
+    /// `metadata.limit` means the store pages its metadata
+    /// ([`Db::table_cache_stats`](crate::Db::table_cache_stats) counts the
+    /// pages).
     pub metadata_wanted: u64,
 }
 

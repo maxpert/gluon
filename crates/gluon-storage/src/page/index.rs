@@ -76,7 +76,7 @@ fn root(ctx: &IndexContext) -> Result<u32> {
 /// §1.6, design 04 §1.8 "Index level 0"): level 0: `aux + n + Σ run ≤
 /// group_pages`; above: `[aux, aux + n)` inside the index region. Returns
 /// `aux`.
-fn check_children(
+pub(crate) fn check_children(
     v: &KeyPageView<'_>,
     page: &PageBuf,
     level: u8,

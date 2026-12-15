@@ -361,7 +361,8 @@ pub struct Options {
     /// Slice 050 (decision 5): the most of each block cache shard, in
     /// percent, that paged metadata pages (index and filter pages of
     /// tables held as shells) may hold at the `Meta` priority. `0..=100`,
-    /// default 50. (Red-commit stub: not validated, no effect yet.)
+    /// default 50. Above the share a new metadata page demotes the oldest
+    /// to `Normal`.
     pub meta_page_share: u8,
     /// Slice 050 (decision 6), a test and bench knob: caps the metadata
     /// share's limit at `min(the remainder of the budget, value)`; it may
@@ -516,7 +517,8 @@ impl Options {
     ///   included.
     /// - `inline_value_max` at most 2,048, `old_version_inline_max` at most
     ///   it, `tie_min_fill` at most 100 (slice 040, [`BuilderConfig`]).
-    /// - `key_page_share` at most 100 (slice 043).
+    /// - `key_page_share` at most 100 (slice 043), `meta_page_share` at
+    ///   most 100 (slice 050).
     /// - `read_gap_pages` at most 63 (slice 044a).
     ///
     /// [`BuilderConfig`]: crate::page::BuilderConfig
@@ -623,6 +625,12 @@ impl Options {
             return bad(format!(
                 "key_page_share {} above 100 (percent)",
                 self.key_page_share
+            ));
+        }
+        if self.meta_page_share > 100 {
+            return bad(format!(
+                "meta_page_share {} above 100 (percent)",
+                self.meta_page_share
             ));
         }
         if self.entry_cache_share > entry_cache::MAX_SHARE_PERCENT {
@@ -2815,9 +2823,10 @@ impl Db {
         //    starts empty.
         //    Slice 025: the entry cache's share is carved out of it.
         let cache: Option<SharedPages> = (opts.block_cache_bytes > 0).then(|| {
-            Arc::new(Pages::for_pages_with_share(
+            Arc::new(Pages::for_pages_with_shares(
                 opts.block_cache_bytes - opts.entry_cache_bytes(),
                 opts.key_page_share,
+                opts.meta_page_share,
             ))
         });
         let tables = TableCache::new(
@@ -2843,14 +2852,18 @@ impl Db {
                 ))
                 .into());
             }
-            let mut level = Vec::with_capacity(metas.len());
-            for m in metas {
-                let path = table_path(&dir, m.number);
-                let h = tables.handle(m.clone(), l == 0);
-                h.table().map_err(|e| missing_is_corruption(e, &path))?;
-                level.push(h);
-            }
+            let level: Vec<_> = metas
+                .iter()
+                .map(|m| tables.handle(m.clone(), l == 0))
+                .collect();
             version.levels.push(level);
+        }
+        // Slice 050 (F1): every handle exists before the first load, so
+        // each load knows how many tables are still to load (as shells at
+        // worst) and leaves them room.
+        for h in version.levels.iter().flatten() {
+            let path = table_path(&dir, h.meta.number);
+            h.table().map_err(|e| missing_is_corruption(e, &path))?;
         }
 
         // 4. The WAL chain from the floor (headers only), and next_file:
@@ -3697,8 +3710,15 @@ impl Db {
             background: share(l.limits.background, background),
             metadata: share(l.limits.metadata, metadata),
             over: metadata > l.limits.metadata,
-            // Slice 050 red-commit stub.
-            metadata_wanted: 0,
+            metadata_wanted: self
+                .core
+                .current()
+                .version
+                .levels
+                .iter()
+                .flatten()
+                .filter_map(|t| t.wanted())
+                .sum(),
         }
     }
 
@@ -3707,7 +3727,13 @@ impl Db {
     /// (`wanted`), and whether it is pinned. Takes the cache lock.
     #[doc(hidden)]
     pub fn table_charges(&self) -> Vec<crate::table_cache::TableCharge> {
-        todo!("slice 050: Db::table_charges")
+        let sv = self.core.current();
+        sv.version
+            .levels
+            .iter()
+            .flatten()
+            .filter_map(|t| t.charge_info())
+            .collect()
     }
 
     /// Slice 050 (tests): per block cache shard, `(Meta charge, the shard's
@@ -3715,7 +3741,9 @@ impl Db {
     /// cache off. A diagnostic: takes each shard's read lock in turn.
     #[doc(hidden)]
     pub fn cache_meta_usage(&self) -> Vec<(u64, u64)> {
-        todo!("slice 050: Db::cache_meta_usage")
+        self.core.cache.as_ref().map_or_else(Vec::new, |c| {
+            c.meta_usage().into_iter().zip(c.meta_caps()).collect()
+        })
     }
 
     /// Slice 050 (test hook, F3): demotes table `number`, if it is loaded
@@ -3723,8 +3751,14 @@ impl Db {
     /// whether it did.
     #[doc(hidden)]
     pub fn demote_table(&self, number: u64) -> Result<bool> {
-        let _ = number;
-        todo!("slice 050: Db::demote_table")
+        let sv = self.core.current();
+        Ok(sv
+            .version
+            .levels
+            .iter()
+            .flatten()
+            .find(|t| t.meta.number == number)
+            .is_some_and(|t| t.demote()))
     }
 
     /// Slice 050 (test hook, F2): promotes table `number`, if it is loaded
@@ -3734,12 +3768,21 @@ impl Db {
     /// whether it did.
     #[doc(hidden)]
     pub fn promote_table(&self, number: u64) -> Result<bool> {
-        let _ = number;
-        todo!("slice 050: Db::promote_table")
+        let sv = self.core.current();
+        Ok(sv
+            .version
+            .levels
+            .iter()
+            .flatten()
+            .find(|t| t.meta.number == number)
+            .is_some_and(|t| t.promote()))
     }
 
-    /// The table cache's counters (slice 029), for tests and measurement.
-    #[doc(hidden)]
+    /// The table cache's counters: open files and evictions (slice 029),
+    /// and how the tables' metadata is held (slice 050): tables Full and
+    /// as shells now, region reads, shell loads, promotions, demotions,
+    /// shell evictions, and the index and filter pages shells read and
+    /// found cached. See [`TableCacheStats`](crate::table_cache::TableCacheStats).
     pub fn table_cache_stats(&self) -> crate::table_cache::TableCacheStats {
         self.core.tables.stats()
     }

@@ -66,6 +66,10 @@ ENGINE (sizes take K/M/G suffixes):
   --max-imms N (2)  --l0-stop-trigger N (12)   Gluon write-stall limits
   --key-page-share P        Gluon: the percent of the block cache key pages with runs may
                             hold protected (default 100; slice 043)
+  --meta-page-share P       Gluon: the percent of each block cache shard paged index and
+                            filter pages may hold at the Meta priority (default 50; slice 050)
+  --metadata-limit B        Gluon: caps the metadata share at B bytes (a test and bench knob,
+                            below the 16 MiB floor allowed; slice 050)
   --entry-cache-share P     Gluon: the entry cache's percent of --block-cache, carved out of
                             it (default 0, off; at most 50, at least 4M; slice 025). The
                             cache report adds the entry cache's counters
@@ -341,6 +345,12 @@ struct EngineSel {
     /// `--key-page-share`: Gluon's `Options::key_page_share` (slice 043,
     /// experiment S1); `None` for its default.
     key_page_share: Option<u8>,
+    /// `--meta-page-share`: Gluon's `Options::meta_page_share` (slice 050);
+    /// `None` for its default.
+    meta_page_share: Option<u8>,
+    /// `--metadata-limit`: Gluon's `Options::metadata_limit` (slice 050);
+    /// `None` leaves the share as the budget makes it.
+    metadata_limit: Option<u64>,
     /// `--entry-cache-share`: Gluon's `Options::entry_cache_share` (slice
     /// 025); `None` for its default, 0 (off).
     entry_cache_share: Option<u8>,
@@ -422,6 +432,11 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             .num("key-page-share")?
             .map(|v| u8::try_from(v).map_err(|_| format!("--key-page-share: {v} above 255")))
             .transpose()?,
+        meta_page_share: a
+            .num("meta-page-share")?
+            .map(|v| u8::try_from(v).map_err(|_| format!("--meta-page-share: {v} above 255")))
+            .transpose()?,
+        metadata_limit: a.num("metadata-limit")?,
         entry_cache_share: a
             .num("entry-cache-share")?
             .map(|v| u8::try_from(v).map_err(|_| format!("--entry-cache-share: {v} above 255")))
@@ -462,6 +477,9 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
     }
     if sel.rocksdb && sel.key_page_share.is_some() {
         return Err("--key-page-share is Gluon's".to_string());
+    }
+    if sel.rocksdb && (sel.meta_page_share.is_some() || sel.metadata_limit.is_some()) {
+        return Err("--meta-page-share and --metadata-limit are Gluon's".to_string());
     }
     if sel.rocksdb && sel.entry_cache_share.is_some() {
         return Err(
@@ -621,6 +639,12 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     if let Some(s) = sel.key_page_share {
         opts.key_page_share = s;
     }
+    if let Some(s) = sel.meta_page_share {
+        opts.meta_page_share = s;
+    }
+    if let Some(b) = sel.metadata_limit {
+        opts.metadata_limit = Some(b);
+    }
     if let Some(s) = sel.entry_cache_share {
         opts.entry_cache_share = s;
     }
@@ -697,6 +721,12 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         ("sync_writes", o.sync_writes.to_string()),
         ("block_cache_bytes", o.block_cache_bytes.to_string()),
         ("key_page_share", o.key_page_share.to_string()),
+        ("meta_page_share", o.meta_page_share.to_string()),
+        (
+            "metadata_limit",
+            o.metadata_limit
+                .map_or_else(|| "none".to_string(), |b| b.to_string()),
+        ),
         ("entry_cache_share", o.entry_cache_share.to_string()),
         (
             "entry_cache_max_entry_bytes",
@@ -1015,6 +1045,90 @@ struct MetaLine {
     /// and older lines.
     #[serde(default)]
     io: Option<IoReport>,
+    /// Gluon's table cache (slice 050, G): `Db::table_cache_stats` before
+    /// and after the timed phase, and per-op rates over it; `None` for
+    /// RocksDB and older lines.
+    #[serde(default)]
+    table_cache: Option<TableCacheReport>,
+}
+
+/// The meta line's `table_cache` object (slice 050).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TableCacheReport {
+    before: TableCacheCounts,
+    after: TableCacheCounts,
+    /// Region reads (first Full loads and promotions) per op of the timed
+    /// phase (`--ops`).
+    full_loads_per_op: f64,
+    /// Their bytes per op.
+    region_bytes_per_op: f64,
+    /// Index and filter pages shells read from files per op.
+    meta_page_reads_per_op: f64,
+}
+
+/// `TableCacheStats`, field by field (it is `#[non_exhaustive]` and not
+/// serializable).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct TableCacheCounts {
+    max_open_files: u64,
+    open: u64,
+    opened: u64,
+    evicted: u64,
+    pinned: u64,
+    full: u64,
+    shells: u64,
+    full_loads: u64,
+    region_bytes: u64,
+    shell_loads: u64,
+    promotions: u64,
+    demotions: u64,
+    shell_evictions: u64,
+    meta_page_reads: u64,
+    meta_page_hits: u64,
+}
+
+impl TableCacheCounts {
+    fn of(db: &Db) -> TableCacheCounts {
+        let s = db.table_cache_stats();
+        TableCacheCounts {
+            max_open_files: s.max_open_files,
+            open: s.open,
+            opened: s.opened,
+            evicted: s.evicted,
+            pinned: s.pinned,
+            full: s.full,
+            shells: s.shells,
+            full_loads: s.full_loads,
+            region_bytes: s.region_bytes,
+            shell_loads: s.shell_loads,
+            promotions: s.promotions,
+            demotions: s.demotions,
+            shell_evictions: s.shell_evictions,
+            meta_page_reads: s.meta_page_reads,
+            meta_page_hits: s.meta_page_hits,
+        }
+    }
+}
+
+impl TableCacheReport {
+    /// `before` and the store's counters now, over `ops` operations.
+    fn new(before: TableCacheCounts, db: &Db, ops: u64) -> TableCacheReport {
+        let after = TableCacheCounts::of(db);
+        let per = |a: u64, b: u64| {
+            if ops == 0 {
+                0.0
+            } else {
+                a.saturating_sub(b) as f64 / ops as f64
+            }
+        };
+        TableCacheReport {
+            full_loads_per_op: per(after.full_loads, before.full_loads),
+            region_bytes_per_op: per(after.region_bytes, before.region_bytes),
+            meta_page_reads_per_op: per(after.meta_page_reads, before.meta_page_reads),
+            before,
+            after,
+        }
+    }
 }
 
 /// The meta line's `io` object (slice 046).
@@ -1239,6 +1353,7 @@ impl MetaLine {
             nofile_soft_after: NOFILE.get().and_then(|n| n.after),
             nofile_hard: NOFILE.get().and_then(|n| n.hard),
             io: None,
+            table_cache: None,
         }
     }
 
@@ -1434,6 +1549,11 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     };
     let warmup_ns = t_warm.elapsed().as_nanos() as u64;
     let cache_after_warmup = Some((store.cache)());
+    // Slice 050: the table cache before the timed phase.
+    let tc_before = store.gluon_db.as_deref().map(TableCacheCounts::of);
+    let table_cache = |db: Option<&Arc<Db>>| -> Option<TableCacheReport> {
+        Some(TableCacheReport::new(tc_before?, db?, spec.op_count))
+    };
     let io_warm = store
         .gluon_db
         .as_ref()
@@ -1485,6 +1605,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         meta.query_read_ops = report.query_read_ops;
         meta.background_read_ops = report.background_read_ops();
         meta.io = io_report(store.gluon_db.as_ref());
+        meta.table_cache = table_cache(store.gluon_db.as_ref());
         out.json(&meta.json()?)?;
         print!("{}", format_table(&[rec]));
         if let Some(io) = &meta.io {
@@ -1550,6 +1671,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     meta.reader_span_ns = span(&detail.reader_spans);
     meta.writer_span_ns = span(&detail.writer_spans);
     meta.io = io_report(store.gluon_db.as_ref());
+    meta.table_cache = table_cache(store.gluon_db.as_ref());
     out.json(&meta.json()?)?;
     print!("{}", format_table(&[rec]));
     if let Some(io) = &meta.io {

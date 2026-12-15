@@ -70,6 +70,20 @@
 //! (design 04 §3.1). [`Table2::get`] needs no value and reads key pages
 //! alone.
 //!
+//! **Shells (slice 050).** A table the engine holds as a shell keeps only
+//! its footer and its root index page (`Table2::read_tail` reads and
+//! verifies both in one 8 KiB read). A lookup on a shell probes the filter
+//! page its hash needs, then descends from the root, each index page
+//! through the cache (`MetaClass`, admitted `Meta`; a miss reads the one
+//! page and verifies it whole, at its expected level), checking the path:
+//! a child's last entry is its parent's separator, its first entry follows
+//! the separator before, the key page is where level 0's running sum puts
+//! it, and the key page agrees with its level 0 entry. A version chain that
+//! goes on past a level 0 page continues on the next one, checked against
+//! the page before. Pages a walk read are admitted only once it succeeds.
+//! A scan on a shell descends to its first key page and crosses level 0
+//! pages the same way; it never loads the region.
+//!
 //! The iterator reads through a cache ([`Table2::iter_cached`]) or the
 //! file ([`Table2::iter`]); on a miss it reads ahead into one reused
 //! buffer: through a cache, adaptively (one group, then doubling up to
@@ -131,6 +145,7 @@ use crate::pipeline::point::{
     VALUE_PREFETCH_BYTES, burst_cap, count_copy, next_cluster, prefetch_lines, prefetch_on,
     recycle, take_frame, whole_group,
 };
+use gluon_sys::AlignedBuf;
 
 pub use crate::page::{
     BuilderConfig, Cutoffs, GroupRef, LargeRef, ObjectIdentity, PAGE_SIZE, PageBuf, TableContext,
@@ -1428,6 +1443,42 @@ pub enum PageClass {
     Run,
 }
 
+impl PageClass {
+    /// The class's code in a cache key (`page << 2 | code`).
+    #[inline]
+    pub(crate) fn code(self) -> u64 {
+        match self {
+            PageClass::Key => 0,
+            PageClass::Run => 1,
+        }
+    }
+}
+
+/// Slice 050 (E): the class of a metadata page a table held as a shell
+/// reads through the cache (design 04 §2.3's typed lookups). Kept apart
+/// from [`PageClass`], whose two classes callers match on: only the
+/// engine's cache views hold metadata pages
+/// ([`Table2Cache::get_meta`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetaClass {
+    /// An index page, cached with the layout its verification derived.
+    Index,
+    /// A filter page (`GF2`), cached with no layout.
+    Filter,
+}
+
+impl MetaClass {
+    /// The class's code in a cache key (`page << 2 | code`), apart from
+    /// [`PageClass::code`]'s.
+    #[inline]
+    pub(crate) fn code(self) -> u64 {
+        match self {
+            MetaClass::Index => 2,
+            MetaClass::Filter => 3,
+        }
+    }
+}
+
 /// A cache frame (slice 045): one page, aligned to 4 KiB, so that the
 /// uncached `StdFs` reads a page straight into it (one OS read, no bounce
 /// buffer, no copy). Held by an 8-byte `Box`.
@@ -1475,6 +1526,17 @@ impl CachedPage {
         m.meta = meta;
         m.frame.0.copy_from_slice(bytes);
         count_copy();
+        p
+    }
+
+    /// A page of `bytes` with `meta`, copied into a frame (a spare of this
+    /// thread's, else a new one) without counting a copy: slice 050's tail
+    /// and demotion, which copy a shell's root once, at load.
+    fn filled(meta: Option<ViewMeta>, bytes: &PageBuf) -> Arc<CachedPage> {
+        let (mut p, _) = take_frame();
+        let m = Arc::make_mut(&mut p);
+        m.meta = meta;
+        m.frame.0.copy_from_slice(bytes);
         p
     }
 
@@ -1580,6 +1642,32 @@ pub trait Table2Cache {
         self.insert_with(object_id, page, class, value, priority);
         None
     }
+
+    /// Slice 050 (E): metadata page `page` of class `class` of a table held
+    /// as a shell, if the cache holds it. The default holds none (a cache
+    /// that is not the engine's: every shell read misses).
+    #[inline]
+    fn get_meta(&mut self, object_id: u64, page: u32, class: MetaClass) -> Option<Arc<CachedPage>> {
+        let _ = (object_id, page, class);
+        None
+    }
+
+    /// Slice 050 (E): admits a shell's metadata page as `priority`,
+    /// returning a page the insert evicted or did not keep, as
+    /// [`Table2Cache::insert_recycling`]. The default keeps nothing and
+    /// hands `value` back.
+    #[inline]
+    fn insert_meta(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: MetaClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
+        let _ = (object_id, page, class, priority);
+        Some(value)
+    }
 }
 
 /// Admits `value` to `cache` as `insert_recycling` does, and keeps the
@@ -1620,11 +1708,7 @@ pub struct PageCache {
 
 #[inline]
 fn cache_key(object_id: u64, page: u32, class: PageClass) -> (u64, u64) {
-    let c = match class {
-        PageClass::Key => 0,
-        PageClass::Run => 1,
-    };
-    (object_id, u64::from(page) << 1 | c)
+    (object_id, u64::from(page) << 2 | class.code())
 }
 
 impl PageCache {
@@ -1716,6 +1800,13 @@ pub struct EntryRef<'a> {
 }
 
 /// An open table v2.
+///
+/// Slice 050 (A): in one of two forms. **Full** (`shell` is `None`): the
+/// filter and index pages, index level 0 decoded and the fence, as before.
+/// **Shell**: the footer, cutoffs and seed, and the root index page,
+/// verified once ([`Shell`]); `meta`, `level0` and `fence` are empty, and
+/// every read pages the filter and index through the cache (B, C, D). The
+/// Full paths are unchanged behind one branch on `shell`.
 pub struct Table2 {
     footer: Footer,
     seed: u64,
@@ -1726,8 +1817,92 @@ pub struct Table2 {
     meta: BlockBuf,
     /// Index level 0, resident: the fence's entries.
     level0: Level0,
-    fence: FenceIndex,
+    /// The fence over level 0; slice 050: or, on a shell, its [`Shell`].
+    fence: Fence,
 }
+
+/// Slice 050: a Full table's fence, or a shell's root (a shell has no
+/// level 0 to fence). One field, so the shell costs a Full table nothing:
+/// the box takes the place of the fence, with the variant in a niche of the
+/// fence's fields (`TABLE_OVERHEAD`, and so a Full table's charge, are as
+/// before the slice; checked below).
+enum Fence {
+    Full(FenceIndex),
+    Shell(Box<Shell>),
+}
+
+const _: () = assert!(size_of::<Fence>() == size_of::<FenceIndex>());
+
+/// The fence of a shell: empty (no read reaches it; the shell's paths
+/// branch off first).
+static NO_FENCE: std::sync::LazyLock<FenceIndex> = std::sync::LazyLock::new(FenceIndex::default);
+
+impl Fence {
+    #[inline]
+    fn index(&self) -> &FenceIndex {
+        match self {
+            Fence::Full(f) => f,
+            Fence::Shell(_) => &NO_FENCE,
+        }
+    }
+}
+
+/// Slice 050 (A): what a table held as a shell keeps besides its footer:
+/// the root index page, verified once at load (its frame, with the layout
+/// its verification derived), and the table cache's counters of metadata
+/// page reads and hits.
+pub(crate) struct Shell {
+    root: Arc<CachedPage>,
+    stats: Arc<MetaPageStats>,
+    /// The charge the table would take Full (`TableCharge::wanted`): the
+    /// Full charge it had before a demotion, else F1's estimate.
+    wanted: u64,
+    /// F2: a promotion of this shell failed (its region did not read or
+    /// verify); it is not tried again, and the shell reads paged.
+    promote_failed: std::sync::atomic::AtomicBool,
+}
+
+impl Shell {
+    /// The charge the table would take Full.
+    pub(crate) fn wanted(&self) -> u64 {
+        self.wanted
+    }
+
+    /// Whether a promotion of this shell failed.
+    pub(crate) fn promote_failed(&self) -> bool {
+        self.promote_failed.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Records that a promotion of this shell failed.
+    pub(crate) fn set_promote_failed(&self) {
+        self.promote_failed.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Slice 050 (G): a store's counters of the index and filter pages its
+/// shells read from a file (a cache miss) and found in the cache. Relaxed
+/// atomics, exact.
+#[derive(Debug, Default)]
+pub(crate) struct MetaPageStats {
+    pub(crate) reads: AtomicU64,
+    pub(crate) hits: AtomicU64,
+}
+
+/// A key page's level 0 entry as a shell's walk holds it (slice 050, B3
+/// rule 4): its separator, and whether the key page is the table's first
+/// (`CONT_PREV` must be clear) or last (`CONT_NEXT` must be clear).
+#[derive(Debug, Clone, Copy)]
+struct Sep<'a> {
+    key: &'a [u8],
+    seq: Seq,
+    first: bool,
+    last: bool,
+}
+
+/// The ordinal of a key page a shell's walk reached: a shell has no
+/// resident level 0, so its key pages carry no ordinal (no `verified`
+/// slot, no fence position).
+const SHELL_ORDINAL: u32 = u32::MAX;
 
 impl std::fmt::Debug for Table2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1951,7 +2126,7 @@ impl Table2 {
             kernels,
             meta,
             level0,
-            fence,
+            fence: Fence::Full(fence),
         })
     }
 
@@ -1985,8 +2160,37 @@ impl Table2 {
     /// The bytes the open table keeps resident, for its owner to charge:
     /// the filter and index pages, index level 0 (by capacity) and the
     /// fence built over it.
+    ///
+    /// Slice 050: a shell keeps its root page's frame ([`PAGE_CHARGE`](
+    /// crate::cache::PAGE_CHARGE)) and its [`Shell`].
     pub fn resident_bytes(&self) -> u64 {
-        self.meta.len() as u64 + self.level0.memory_bytes() + self.fence.memory_bytes() as u64
+        if self.shell().is_some() {
+            let root = if planted(Canary::ShellChargeOmitsRoot) {
+                0
+            } else {
+                crate::cache::PAGE_CHARGE
+            };
+            return root + size_of::<Shell>() as u64;
+        }
+        self.meta.len() as u64
+            + self.level0.memory_bytes()
+            + self.fence.index().memory_bytes() as u64
+    }
+
+    /// Slice 050: whether the table is held as a shell.
+    #[inline]
+    pub fn is_shell(&self) -> bool {
+        self.shell().is_some()
+    }
+
+    /// Slice 050: the shell's root and counters, when the table is held as
+    /// a shell.
+    #[inline]
+    pub(crate) fn shell(&self) -> Option<&Shell> {
+        match &self.fence {
+            Fence::Shell(s) => Some(s),
+            Fence::Full(_) => None,
+        }
     }
 
     /// Pages `[filter_first, footer)`.
@@ -2068,6 +2272,7 @@ impl Table2 {
     pub fn fence_get(&self, key: &[u8], snapshot: Seq) -> Option<GroupLoc> {
         let i = self
             .fence
+            .index()
             .search_get(&self.level0, key, snapshot, self.kernels);
         self.group(u32::try_from(i).ok()?)
     }
@@ -2075,7 +2280,10 @@ impl Table2 {
     /// **The fence, for a seek:** the first key page whose last user key is
     /// `≥ key`; `None` past the last.
     pub fn fence_seek(&self, key: &[u8]) -> Option<GroupLoc> {
-        let i = self.fence.search_seek(&self.level0, key, self.kernels);
+        let i = self
+            .fence
+            .index()
+            .search_seek(&self.level0, key, self.kernels);
         self.group(u32::try_from(i).ok()?)
     }
 
@@ -2103,7 +2311,12 @@ impl Table2 {
     /// entry: `run` (the header's `run_pages`), `front`, the last entry,
     /// and `CONT_PREV` clear on the first key page, `CONT_NEXT` on the last
     /// (design 04 §1.8 "Group position").
-    fn check_against_level0(&self, v: &KeyPageView<'_>, g: &GroupLoc) -> Result<()> {
+    fn check_against_level0(
+        &self,
+        v: &KeyPageView<'_>,
+        g: &GroupLoc,
+        sep: Option<&Sep<'_>>,
+    ) -> Result<()> {
         let p = g.page;
         if v.run_pages() != u32::from(g.run) && !planted(Canary::RunFromIndex) {
             return Err(corrupt(format!(
@@ -2119,8 +2332,18 @@ impl Table2 {
                 g.front
             )));
         }
-        let ok = match (self.group_last(g.ordinal), v.len().checked_sub(1)) {
-            (Some((key, seq)), Some(last)) => v.entry_is(last, key, seq),
+        // Slice 050: a shell's walk gives the entry it holds (B3 rule 4);
+        // a Full table's is its resident level 0's.
+        let entry = match sep {
+            Some(s) => Some((s.key, s.seq, s.first, s.last)),
+            None => self.group_last(g.ordinal).map(|(key, seq)| {
+                let last = g.ordinal + 1 == self.footer.key_pages;
+                (key, seq, g.ordinal == 0, last)
+            }),
+        };
+        let (first, last_page) = entry.map_or((false, false), |e| (e.2, e.3));
+        let ok = match (entry, v.len().checked_sub(1)) {
+            (Some((key, seq, _, _)), Some(last)) => v.entry_is(last, key, seq),
             _ => false,
         };
         if !ok {
@@ -2128,10 +2351,10 @@ impl Table2 {
                 "key page at {p}: its last entry is not index level 0's separator"
             )));
         }
-        if g.ordinal == 0 && v.cont_prev() {
+        if first && v.cont_prev() {
             return Err(corrupt(format!("key page at {p}: CONT_PREV on key page 0")));
         }
-        if g.ordinal + 1 == self.footer.key_pages && v.cont_next() {
+        if last_page && v.cont_next() {
             return Err(corrupt(format!(
                 "key page at {p}: CONT_NEXT on the last key page"
             )));
@@ -2148,8 +2371,9 @@ impl Table2 {
         g: &GroupLoc,
         cache: &mut C,
         sc: &mut ReadScratch,
+        sep: Option<&Sep<'_>>,
     ) -> Result<Arc<CachedPage>> {
-        let f = self.read_key_frame(g, cache, sc)?;
+        let f = self.read_key_frame(g, cache, sc, sep)?;
         admit(
             cache,
             self.footer.object_id,
@@ -2169,13 +2393,14 @@ impl Table2 {
         g: &GroupLoc,
         cache: &mut C,
         sc: &mut ReadScratch,
+        sep: Option<&Sep<'_>>,
     ) -> Result<Arc<CachedPage>> {
         let mut f = sc.read_frame(&*self.file, g.page)?;
         if planted(Canary::AdmitBeforeVerify) {
             let id = self.footer.object_id;
             cache.insert_with(id, g.page, PageClass::Key, Arc::clone(&f), key_priority(g));
         }
-        let meta = match self.verify_key_frame(&f, g) {
+        let meta = match self.verify_key_frame(&f, g, sep) {
             Ok(m) => m,
             Err(e) => {
                 recycle(f);
@@ -2190,8 +2415,13 @@ impl Table2 {
     /// Key page `g` in frame `f`, verified (K1, K4, its level 0 entry):
     /// its layout.
     #[inline]
-    fn verify_key_frame(&self, f: &CachedPage, g: &GroupLoc) -> Result<ViewMeta> {
-        Ok(self.verify_key_page(f.bytes(), g)?.detach())
+    fn verify_key_frame(
+        &self,
+        f: &CachedPage,
+        g: &GroupLoc,
+        sep: Option<&Sep<'_>>,
+    ) -> Result<ViewMeta> {
+        Ok(self.verify_key_page(f.bytes(), g, sep)?.detach())
     }
 
     /// Key page `g`, freshly read as `page`, verified: every page rule and
@@ -2205,7 +2435,12 @@ impl Table2 {
     /// (with K1's result), and records the checksum once every rule and
     /// the level 0 check passed.
     #[inline]
-    fn verify_key_page<'p>(&self, page: &'p PageBuf, g: &GroupLoc) -> Result<KeyPageView<'p>> {
+    fn verify_key_page<'p>(
+        &self,
+        page: &'p PageBuf,
+        g: &GroupLoc,
+        sep: Option<&Sep<'_>>,
+    ) -> Result<KeyPageView<'p>> {
         let slot = self.level0.verified.get(g.ordinal as usize);
         let recorded = slot.map_or(0, |s| s.load(AtomicOrdering::Relaxed));
         let trailer = page.last_chunk::<8>().map_or(0, |t| u64::from_le_bytes(*t));
@@ -2235,7 +2470,7 @@ impl Table2 {
         {
             s.store(trailer, AtomicOrdering::Relaxed);
         }
-        let v = self.full_key_check(page, g, sum)?;
+        let v = self.full_key_check(page, g, sum, sep)?;
         if let (Some(s), Some(c)) = (slot, sum) {
             s.store(c, AtomicOrdering::Relaxed);
         }
@@ -2256,20 +2491,26 @@ impl Table2 {
         page: &'p PageBuf,
         g: &GroupLoc,
         sum: Option<u64>,
+        sep: Option<&Sep<'_>>,
     ) -> Result<KeyPageView<'p>> {
         let v = KeyPageView::parse_summed(page, g.page, &self.context(), self.kernels, sum)?;
-        self.check_against_level0(&v, g)?;
+        self.check_against_level0(&v, g, sep)?;
         Ok(v)
     }
 
     /// Slice 047 (V): the scan path's verification of key page `g`: always
     /// the full check, which records the page's checksum once it passed.
-    fn verify_key_page_full<'p>(&self, page: &'p PageBuf, g: &GroupLoc) -> Result<KeyPageView<'p>> {
+    fn verify_key_page_full<'p>(
+        &self,
+        page: &'p PageBuf,
+        g: &GroupLoc,
+        sep: Option<&Sep<'_>>,
+    ) -> Result<KeyPageView<'p>> {
         let sum = page
             .first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
             .map(|b| self.kernels.xxh3_4088(b, self.footer_seed()));
         count_key_page_check(true);
-        let v = self.full_key_check(page, g, sum)?;
+        let v = self.full_key_check(page, g, sum, sep)?;
         if let (Some(s), Some(c)) = (self.level0.verified.get(g.ordinal as usize), sum) {
             s.store(c, AtomicOrdering::Relaxed);
         }
@@ -2340,10 +2581,14 @@ impl Table2 {
         gap: Option<u8>,
         hash: Option<u64>,
     ) -> Result<Option<Found>> {
+        if let Some(sh) = self.shell() {
+            return self.shell_point(sh, key, snapshot, cache, out, gap, hash);
+        }
         let t = hash.map(tag);
         let n = self.footer.key_pages;
         let mut ord = self
             .fence
+            .index()
             .search_get(&self.level0, key, snapshot, self.kernels) as u64;
         let mut expect: Option<u64> = None;
         let mut sc = ReadScratch::new();
@@ -2355,7 +2600,7 @@ impl Table2 {
                     g.page
                 )));
             }
-            let step = self.visit(&g, cache, out.as_deref_mut(), gap, &mut sc, |v| {
+            let step = self.visit(&g, cache, out.as_deref_mut(), gap, &mut sc, None, |v| {
                 Ok(self.step_for(v, &g, key, t, snapshot))
             })?;
             match step {
@@ -2377,6 +2622,7 @@ impl Table2 {
     ///   pages:** [`Table2::visit_group`], one read of the group.
     /// - **Any other miss:** the key page alone, verified and admitted,
     ///   then `resolve` and the value as on a hit.
+    #[allow(clippy::too_many_arguments)]
     fn visit<C, R>(
         &self,
         g: &GroupLoc,
@@ -2384,6 +2630,7 @@ impl Table2 {
         out: Option<&mut Vec<u8>>,
         gap: Option<u8>,
         sc: &mut ReadScratch,
+        sep: Option<&Sep<'_>>,
         resolve: R,
     ) -> Result<Step>
     where
@@ -2408,12 +2655,14 @@ impl Table2 {
                 {
                     // Runs of up to 4 pages (the default gap's 2) hold 4.
                     return if g.run <= 4 {
-                        self.visit_group::<C, R, 4>(g, cache, out, gap, sc, resolve)
+                        self.visit_group::<C, R, 4>(g, cache, out, gap, sc, sep, resolve)
                     } else {
-                        self.visit_group::<C, R, MAX_RUN_PAGES>(g, cache, out, gap, sc, resolve)
+                        self.visit_group::<C, R, MAX_RUN_PAGES>(
+                            g, cache, out, gap, sc, sep, resolve,
+                        )
                     };
                 }
-                (self.load_key_page(g, cache, sc)?, true)
+                (self.load_key_page(g, cache, sc, sep)?, true)
             }
         };
         let step = {
@@ -2456,6 +2705,7 @@ impl Table2 {
     ///
     /// Every other page of the read is read-through: not verified, not
     /// admitted, not copied out of the read buffer (design 04 §2.4).
+    #[allow(clippy::too_many_arguments)]
     fn visit_group<C, R, const N: usize>(
         &self,
         g: &GroupLoc,
@@ -2463,6 +2713,7 @@ impl Table2 {
         out: Option<&mut Vec<u8>>,
         gap: u8,
         sc: &mut ReadScratch,
+        sep: Option<&Sep<'_>>,
         resolve: R,
     ) -> Result<Step>
     where
@@ -2494,12 +2745,12 @@ impl Table2 {
         }
         if last == 0 {
             // Every run page cached: the read is the key page alone.
-            return self.visit_key_alone(g, cache, out, gap, sc, resolve, &held);
+            return self.visit_key_alone(g, cache, out, gap, sc, sep, resolve, &held);
         }
         let looked_up = last.saturating_sub(1);
         let pages = sc.read(&*self.file, p, 1 + last as usize)?;
         let kp = pages.first().ok_or_else(|| corrupt("a short group read"))?;
-        let v = self.verify_key_page(kp, g)?;
+        let v = self.verify_key_page(kp, g, sep)?;
         let step = resolve(&v)?;
         // The value's run pages, and those of them the read moved and the
         // cache did not hold (bit j: run page j).
@@ -2611,6 +2862,7 @@ impl Table2 {
         out: Option<&mut Vec<u8>>,
         gap: u8,
         sc: &mut ReadScratch,
+        sep: Option<&Sep<'_>>,
         resolve: R,
         held: &[Option<Arc<CachedPage>>],
     ) -> Result<Step>
@@ -2618,7 +2870,7 @@ impl Table2 {
         C: Table2Cache + ?Sized,
         R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
     {
-        let key = self.read_key_frame(g, cache, sc)?;
+        let key = self.read_key_frame(g, cache, sc, sep)?;
         let step = {
             let v = key
                 .view(self.kernels)
@@ -2758,6 +3010,7 @@ impl Table2 {
             Some(out),
             Some(DEFAULT_READ_GAP_PAGES),
             &mut sc,
+            None,
             check,
         )?;
         Ok(())
@@ -2972,38 +3225,891 @@ impl Table2 {
     }
 }
 
+// ───────────────────────────── shells (slice 050) ─────────────────────────────
+
+/// The two pages at a table's end, read in one 8 KiB read (slice 050, F1):
+/// the footer, verified, and the root index page in a frame of its own,
+/// verified, with its layout. A shell is this; a Full load reads the
+/// region after it.
+pub(crate) struct Tail {
+    footer: Footer,
+    seed: u64,
+    cutoffs: Cutoffs,
+    root: Arc<CachedPage>,
+}
+
+impl Tail {
+    /// The verified footer.
+    pub(crate) fn footer(&self) -> &Footer {
+        &self.footer
+    }
+}
+
+/// A [`Table2Cache`] that holds nothing: a shell's iterator reads its index
+/// pages through it when it reads with no cache (compaction's inputs).
+struct NoCache;
+
+impl Table2Cache for NoCache {
+    fn get(&mut self, _: u64, _: u32, _: PageClass) -> Option<Arc<CachedPage>> {
+        None
+    }
+
+    fn insert(&mut self, _: u64, _: u32, _: PageClass, _: Arc<CachedPage>) {}
+}
+
+/// The two key buffers a shell's walk compares across pages with (B3,
+/// B4): the separator it follows and the bound before it, each with room
+/// for the longest key. Taken from the thread when a walk starts and handed
+/// back after, so a warm get allocates nothing for them (slice 050,
+/// acceptance 7); a nested walk (none today) finds none and makes its own.
+struct WalkKeys {
+    sep: PageEntry,
+    bound: PageEntry,
+}
+
+thread_local! {
+    static WALK_KEYS: std::cell::Cell<Option<WalkKeys>> = const { std::cell::Cell::new(None) };
+}
+
+impl WalkKeys {
+    fn take() -> WalkKeys {
+        WALK_KEYS
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| WalkKeys {
+                sep: scratch_entry(),
+                bound: scratch_entry(),
+            })
+    }
+
+    fn give_back(self) {
+        let _ = WALK_KEYS.try_with(|c| c.set(Some(self)));
+    }
+}
+
+/// An entry buffer with room for the longest key.
+fn scratch_entry() -> PageEntry {
+    PageEntry {
+        key: Vec::with_capacity(MAX_KEY_LEN),
+        seq: 0,
+        kind: ValueKind::Inline,
+        same_key: false,
+        value: ValueLoc::None,
+    }
+}
+
+/// Where a shell's walk is on index level 0 (B, D): a level 0 page (with
+/// its layout), its entry `i`, and the logical page of entry `i`'s key
+/// page.
+struct L0At {
+    page: Arc<CachedPage>,
+    i: usize,
+    at: u32,
+}
+
+/// The most index pages one walk holds back from the cache ([`Fresh`]).
+const FRESH_PAGES: usize = 8;
+
+/// Index pages a shell's walk read from the file and verified, not yet
+/// admitted (slice 050): a page passes its own checks when read, but the
+/// path checks against its parent (B3 rules 1 and 2), its successor
+/// checks (B4) and the key page's check against its level 0 entry (rule
+/// 4) come after, so a walk admits its pages only once it succeeds; a
+/// failed walk caches none of them, and the next read of the page reads
+/// and fails again. A fixed array: no allocation. A walk that reads more
+/// pages than it holds admits the oldest early (they passed every check
+/// so far).
+struct Fresh {
+    pages: [Option<(u32, Arc<CachedPage>)>; FRESH_PAGES],
+    n: usize,
+}
+
+impl Fresh {
+    fn new() -> Fresh {
+        Fresh {
+            pages: [const { None }; FRESH_PAGES],
+            n: 0,
+        }
+    }
+
+    /// Holds index page `no` (`page`) back; admits the held ones first if
+    /// the array is full.
+    fn push<C: Table2Cache + ?Sized>(
+        &mut self,
+        cache: &mut C,
+        id: u64,
+        no: u32,
+        page: &Arc<CachedPage>,
+    ) {
+        if self.n == FRESH_PAGES {
+            self.admit(cache, id);
+        }
+        if let Some(slot) = self.pages.get_mut(self.n) {
+            *slot = Some((no, Arc::clone(page)));
+            self.n += 1;
+        }
+    }
+
+    /// Admits every held page to `cache` as `Meta`; a page the insert
+    /// evicts (or did not keep) becomes a spare when no one else holds it.
+    fn admit<C: Table2Cache + ?Sized>(&mut self, cache: &mut C, id: u64) {
+        for slot in self.pages.iter_mut().take(self.n) {
+            if let Some((no, page)) = slot.take()
+                && let Some(old) =
+                    cache.insert_meta(id, no, MetaClass::Index, page, meta_priority())
+            {
+                recycle(old);
+            }
+        }
+        self.n = 0;
+    }
+
+    /// Drops every held page (a failed walk).
+    fn discard(&mut self) {
+        for slot in self.pages.iter_mut().take(self.n) {
+            if let Some((_, page)) = slot.take() {
+                recycle(page);
+            }
+        }
+        self.n = 0;
+    }
+}
+
+/// How a shell's metadata pages are admitted: `Meta` (slice 050, E).
+#[inline]
+fn meta_priority() -> Priority {
+    if planted(Canary::MetaAdmittedNormal) {
+        Priority::Normal
+    } else {
+        Priority::Meta
+    }
+}
+
+/// The index context of a table with footer `f` and seed `seed`.
+fn index_context_of(f: &Footer, seed: u64) -> IndexContext {
+    IndexContext {
+        object_id: f.object_id,
+        seed,
+        group_pages: f.group_pages,
+        index_first: f.index_first,
+        index_pages: f.index_pages,
+        index_levels: f.index_levels,
+    }
+}
+
+/// Verifies `page` as index page `no` at `level` of the table with footer
+/// `f` (slice 050, B2): `parse_index_page`'s checks (the trailer, the
+/// `GB2` page rules, the index kind rule, `ilevel`, the children's bounds),
+/// and at level 0 every value 2 bytes. Its layout.
+fn verify_index_page(
+    f: &Footer,
+    seed: u64,
+    k: &'static Kernels,
+    page: &PageBuf,
+    no: u32,
+    level: u8,
+) -> Result<ViewMeta> {
+    if level >= f.index_levels {
+        return Err(corrupt(format!(
+            "index page {no}: level {level} is not below index_levels"
+        )));
+    }
+    let v = KeyPageView::parse_index(page, no, level, f.object_id, seed, k)?;
+    crate::page::index::check_children(&v, page, level, &index_context_of(f, seed))?;
+    if level == 0 && v.vheap().len() != 2 * v.len() {
+        return Err(corrupt(format!(
+            "index page {no}: a level 0 value that is not 2 bytes"
+        )));
+    }
+    if v.is_empty() {
+        return Err(corrupt(format!("index page {no}: no entries")));
+    }
+    Ok(v.detach())
+}
+
+/// Verifies `page` as the root of the table with footer `f` (slice 050,
+/// A): an index page at `index_levels − 1`, the only page of its level
+/// (`CONT_PREV` and `CONT_NEXT` clear), whose last separator is the
+/// footer's `largest`. Its layout.
+fn verify_root(f: &Footer, seed: u64, k: &'static Kernels, page: &PageBuf) -> Result<ViewMeta> {
+    let level = f
+        .index_levels
+        .checked_sub(1)
+        .ok_or_else(|| corrupt("footer: no index levels"))?;
+    let meta = verify_index_page(f, seed, k, page, f.index_root, level)?;
+    let v = KeyPageView::attach(page, k, meta);
+    if v.cont_prev() || v.cont_next() {
+        return Err(corrupt("the index root: CONT_PREV or CONT_NEXT set"));
+    }
+    if v.cmp_key(v.len() - 1, &f.largest) != Ordering::Equal {
+        return Err(corrupt("footer: largest is not the index root's last key"));
+    }
+    Ok(meta)
+}
+
+/// Verifies `GF2` filter page `q` of plane `p` (logical page
+/// `filter_first + p × filter_pages_per_plane + q`), held as `b`: its
+/// trailer, layout, hash, `planes`, `plane`, `n_blocks`, `first_block = q
+/// S`, `slots = min(S, n_blocks − first_block)`, and zeros in the reserved
+/// bytes, the unused slots and up to `0xFE8` (design 03 §1.6). Slice 050:
+/// the per-page part of [`check_filter`], which a shell runs on each
+/// filter page it reads.
+fn check_filter_page(
+    f: &Footer,
+    b: &PageBuf,
+    p: u32,
+    q: u32,
+    seed: u64,
+    k: &Kernels,
+) -> Result<()> {
+    let planes = u32::from(f.filter_planes);
+    let per = FILTER_SLOTS_PER_PLANE * planes;
+    let slot_bytes = 32 / planes as usize;
+    let no = f.filter_first + p * f.filter_pages_per_plane + q;
+    check_trailer(b, seed, f.object_id, no, PAGE_TYPE_FILTER, "filter page", k)?;
+    let first = q * per;
+    let slots = per.min(f.filter_blocks.saturating_sub(first));
+    let unused = G_SLOTS_AT + slots as usize * slot_bytes;
+    let ok = b[G_LAYOUT] == GF2_LAYOUT
+        && b[G_HASH] == FILTER_HASH_XXH3
+        && u32::from(b[G_PLANES]) == planes
+        && u32::from(b[G_PLANE]) == p
+        && le32(b, G_N_BLOCKS) == f.filter_blocks
+        && le32(b, G_FIRST_BLOCK) == first
+        && u32::from(le16(b, G_SLOTS)) == slots
+        && zero(k, &b[G_RESERVED..G_SLOTS_AT])
+        && unused <= PAYLOAD_END
+        && zero(k, &b[unused..PAYLOAD_END]);
+    if !ok {
+        return Err(corrupt(format!(
+            "filter page at {no}: a header field, an unused slot or a reserved byte is wrong"
+        )));
+    }
+    Ok(())
+}
+
+impl Table2 {
+    /// Slice 050 (A, F1): reads table `file`'s last two pages, `[pages − 2,
+    /// pages)`, in one 8 KiB read, and verifies them: the footer (bound to
+    /// `identity` and `pages`, as `open` checks it) and the root index page
+    /// ([`verify_root`]). A file whose length is not `pages × 4096` is
+    /// `Corruption` before any read.
+    pub(crate) fn read_tail(
+        file: &dyn ReadableFile,
+        pages: u32,
+        identity: &ObjectIdentity,
+        k: &'static Kernels,
+    ) -> Result<Tail> {
+        let len = u64::from(pages) * PAGE_SIZE as u64;
+        if pages < 2 || file.len() != len {
+            return Err(corrupt(format!(
+                "the file holds {} bytes, the manifest says {pages} pages",
+                file.len()
+            )));
+        }
+        let mut b = [[0u8; PAGE_SIZE]; 2];
+        file.read_exact_at(
+            u64::from(pages - 2) * PAGE_SIZE as u64,
+            b.as_flattened_mut(),
+        )?;
+        let [root, fp] = &b;
+        let footer = parse_footer_with(fp, pages, identity, k)?;
+        let seed = identity.seed();
+        let cutoffs = Cutoffs::new(
+            usize::from(footer.inline_max),
+            usize::from(footer.old_inline_max),
+        )
+        .map_err(|_| corrupt("footer: (C, O) out of range"))?;
+        // `parse_footer` tiled the index up to the footer: its last page,
+        // the root, is the page before.
+        if footer.index_root != pages - 2 {
+            return Err(corrupt("footer: the index root is not the page before it"));
+        }
+        let meta = verify_root(&footer, seed, k, root)?;
+        Ok(Tail {
+            footer,
+            seed,
+            cutoffs,
+            root: CachedPage::filled(Some(meta), root),
+        })
+    }
+
+    /// Slice 050 (A): the table of `tail` held as a shell. No I/O.
+    /// `wanted` is the charge the table would take Full.
+    pub(crate) fn shell_of(
+        tail: Tail,
+        file: Arc<dyn ReadableFile>,
+        kernels: &'static Kernels,
+        stats: Arc<MetaPageStats>,
+        wanted: u64,
+    ) -> Result<Table2> {
+        let empty = AlignedBuf::zeroed(0, PAGE_SIZE)?;
+        Ok(Table2 {
+            footer: tail.footer,
+            seed: tail.seed,
+            cutoffs: tail.cutoffs,
+            file,
+            kernels,
+            meta: BlockBuf::new(empty, 0, 0)?,
+            level0: Level0::default(),
+            fence: Fence::Shell(Box::new(Shell {
+                root: tail.root,
+                stats,
+                wanted,
+                promote_failed: std::sync::atomic::AtomicBool::new(false),
+            })),
+        })
+    }
+
+    /// Slice 050 (F1, F2): the table of `tail` in its Full form: one read of
+    /// `[filter_first, footer)` (the root again included, so the region is
+    /// one buffer, as `open` reads it), every page verified (`check_filter`,
+    /// `load_index`), level 0 and the fence built. Returns the table and the
+    /// bytes the region read moved.
+    pub(crate) fn full_of(
+        tail: Tail,
+        file: Arc<dyn ReadableFile>,
+        kernels: &'static Kernels,
+    ) -> Result<(Table2, u64)> {
+        let Tail {
+            footer,
+            seed,
+            cutoffs,
+            root,
+        } = tail;
+        drop(root);
+        Self::full_from(footer, seed, cutoffs, file, kernels)
+    }
+
+    /// [`Table2::full_of`] from the footer's parts.
+    fn full_from(
+        footer: Footer,
+        seed: u64,
+        cutoffs: Cutoffs,
+        file: Arc<dyn ReadableFile>,
+        kernels: &'static Kernels,
+    ) -> Result<(Table2, u64)> {
+        let k = kernels;
+        let footer_no = footer
+            .index_root
+            .checked_add(1)
+            .ok_or_else(|| corrupt("footer: the root at 2^32"))?;
+        let n = footer_no
+            .checked_sub(footer.filter_first)
+            .ok_or_else(|| corrupt("footer: filter_first past the footer"))?;
+        let bytes = n as usize * PAGE_SIZE;
+        let meta = file.read_block(
+            u64::from(footer.filter_first) * PAGE_SIZE as u64,
+            bytes,
+            None,
+        )?;
+        let (mp, rest) = meta.as_chunks::<PAGE_SIZE>();
+        if mp.len() != n as usize || !rest.is_empty() {
+            return Err(corrupt("short read of the filter and index"));
+        }
+        check_filter(&footer, mp, seed, k)?;
+        let level0 = load_index(&footer, mp, seed, k)?;
+        let fence = FenceIndex::build(&level0);
+        Ok((
+            Table2 {
+                footer,
+                seed,
+                cutoffs,
+                file,
+                kernels,
+                meta,
+                level0,
+                fence: Fence::Full(fence),
+            },
+            bytes as u64,
+        ))
+    }
+
+    /// Slice 050 (F2): this shell's Full form, as [`Table2::full_of`] (one
+    /// region read, every page verified). `Corruption` on a Full table.
+    pub(crate) fn promoted(&self) -> Result<(Table2, u64)> {
+        if self.shell().is_none() {
+            return Err(corrupt("promoting a table that is not a shell"));
+        }
+        Self::full_from(
+            self.footer.clone(),
+            self.seed,
+            self.cutoffs,
+            Arc::clone(&self.file),
+            self.kernels,
+        )
+    }
+
+    /// Slice 050 (F3): this Full table as a shell, built from its resident
+    /// pages with no I/O: its root page copied into a frame of its own and
+    /// verified again. `Corruption` on a shell.
+    /// `wanted` is the Full charge the table had.
+    pub(crate) fn demoted(&self, stats: Arc<MetaPageStats>, wanted: u64) -> Result<Table2> {
+        if self.shell().is_some() {
+            return Err(corrupt("demoting a shell"));
+        }
+        let at = self
+            .footer
+            .index_root
+            .checked_sub(self.footer.filter_first)
+            .ok_or_else(|| corrupt("footer: the root before filter_first"))?;
+        let page = self
+            .meta_pages()
+            .get(at as usize)
+            .ok_or_else(|| corrupt("the index root is not resident"))?;
+        let meta = verify_root(&self.footer, self.seed, self.kernels, page)?;
+        let tail = Tail {
+            footer: self.footer.clone(),
+            seed: self.seed,
+            cutoffs: self.cutoffs,
+            root: CachedPage::filled(Some(meta), page),
+        };
+        Self::shell_of(tail, Arc::clone(&self.file), self.kernels, stats, wanted)
+    }
+
+    /// Slice 050 (B, C): [`Table2::point`] on a shell: the filter page the
+    /// hash probes (C), the descent from the root (B2, B3), then the key
+    /// pages as the Full walk visits them, with each `CONT_NEXT` successor
+    /// found sideways (B4).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn shell_point<C: Table2Cache + ?Sized>(
+        &self,
+        sh: &Shell,
+        key: &[u8],
+        snapshot: Seq,
+        cache: &mut C,
+        out: Option<&mut Vec<u8>>,
+        gap: Option<u8>,
+        hash: Option<u64>,
+    ) -> Result<Option<Found>> {
+        if planted(Canary::ShellReloadsRegion) {
+            // The canary: the shell reads its whole region for the get.
+            let (full, _) = Self::full_from(
+                self.footer.clone(),
+                self.seed,
+                self.cutoffs,
+                Arc::clone(&self.file),
+                self.kernels,
+            )?;
+            return full.point(key, snapshot, cache, out, gap, hash);
+        }
+        let h = hash.unwrap_or_else(|| key_hash(key));
+        let mut sc = ReadScratch::new();
+        if !self.shell_may_contain(sh, h, cache, &mut sc)? {
+            return Ok(None);
+        }
+        let mut keys = WalkKeys::take();
+        let mut fresh = Fresh::new();
+        let r = self.shell_walk(
+            sh,
+            key,
+            snapshot,
+            cache,
+            out,
+            gap,
+            tag(h),
+            &mut sc,
+            &mut keys,
+            &mut fresh,
+        );
+        match r {
+            Ok(_) => fresh.admit(cache, self.footer.object_id),
+            Err(_) => fresh.discard(),
+        }
+        keys.give_back();
+        r
+    }
+
+    /// The walk of [`Table2::shell_point`] past the filter.
+    #[allow(clippy::too_many_arguments)]
+    fn shell_walk<C: Table2Cache + ?Sized>(
+        &self,
+        sh: &Shell,
+        key: &[u8],
+        snapshot: Seq,
+        cache: &mut C,
+        mut out: Option<&mut Vec<u8>>,
+        gap: Option<u8>,
+        t: u8,
+        sc: &mut ReadScratch,
+        keys: &mut WalkKeys,
+        fresh: &mut Fresh,
+    ) -> Result<Option<Found>> {
+        let Some(mut cur) = self.shell_descend(sh, key, Some(snapshot), cache, sc, keys, fresh)?
+        else {
+            return Ok(None);
+        };
+        let mut expect: Option<u64> = None;
+        let r = loop {
+            let g = match self.shell_loc(&cur) {
+                Ok(g) => g,
+                Err(e) => break Err(e),
+            };
+            if expect.is_some_and(|e| e != u64::from(g.page)) {
+                break Err(corrupt(format!(
+                    "key page at {}: not at p + 1 + run_pages of the page before",
+                    g.page
+                )));
+            }
+            let sep = self.sep_of(&keys.sep, &g);
+            let step = self.visit(&g, cache, out.as_deref_mut(), gap, sc, Some(&sep), |v| {
+                Ok(self.step_for(v, &g, key, Some(t), snapshot))
+            });
+            match step {
+                Ok(Step::Found(f)) => break Ok(Some(f)),
+                Ok(Step::Absent) => break Ok(None),
+                Ok(Step::Next(p)) => expect = Some(p),
+                Err(e) => break Err(e),
+            }
+            match self.shell_advance(sh, &mut cur, cache, sc, &mut keys.sep, fresh) {
+                Ok(true) => {}
+                Ok(false) => break Ok(None),
+                Err(e) => break Err(e),
+            }
+        };
+        recycle(cur.page);
+        r
+    }
+
+    /// The level 0 entry `sep` (a key page's separator, held by a walk) of
+    /// key page `g`, with its place: the first key page starts the group
+    /// region, the last ends it.
+    #[inline]
+    fn sep_of<'e>(&self, sep: &'e PageEntry, g: &GroupLoc) -> Sep<'e> {
+        Sep {
+            key: &sep.key,
+            seq: sep.seq,
+            first: g.page == 0,
+            last: u64::from(g.page) + 1 + u64::from(g.run) == u64::from(self.footer.group_pages),
+        }
+    }
+
+    /// The key page `cur` names, from its level 0 entry: page, `run` and
+    /// `front` (no ordinal: [`SHELL_ORDINAL`]).
+    fn shell_loc(&self, cur: &L0At) -> Result<GroupLoc> {
+        let v = cur
+            .page
+            .view(self.kernels)
+            .ok_or_else(|| corrupt("an index page with no layout"))?;
+        let vh = v.vheap();
+        match (vh.get(2 * cur.i), vh.get(2 * cur.i + 1)) {
+            (Some(&run), Some(&front)) => Ok(GroupLoc {
+                ordinal: SHELL_ORDINAL,
+                page: cur.at,
+                run,
+                front,
+            }),
+            _ => Err(corrupt("a level 0 entry past its page")),
+        }
+    }
+
+    /// **B2, B3: the descent on a shell.** From the root, at each index page
+    /// the entry the search picks names the child: `seek_internal(key,
+    /// snapshot)` for a point read (the first separator at or after `(key,
+    /// snapshot)` in internal order), `seek(key)` for a scan's seek (the
+    /// first whose user key is at least `key`). Each page below the root
+    /// comes through `cache` ([`Table2::index_page`]) and is checked against
+    /// the path: its last entry is its parent's separator, in key and seq
+    /// (rule 1), and its first entry follows the separator before (the
+    /// parent's entry `i − 1`, or the bound carried down) by `order_across`,
+    /// with `CONT_PREV` clear when there is none (rule 2). At level 0 the
+    /// key page is at `aux + i + Σ run[t < i]` (rule 3; `check_children`
+    /// bounded it inside `group_pages`). `keys.sep` ends holding the level 0
+    /// separator. `None` when the target is past the root's last entry.
+    /// At most `index_levels − 1` page fetches; never a loop.
+    #[allow(clippy::too_many_arguments)]
+    fn shell_descend<C: Table2Cache + ?Sized>(
+        &self,
+        sh: &Shell,
+        key: &[u8],
+        snapshot: Option<Seq>,
+        cache: &mut C,
+        sc: &mut ReadScratch,
+        keys: &mut WalkKeys,
+        fresh: &mut Fresh,
+    ) -> Result<Option<L0At>> {
+        let k = self.kernels;
+        let mut level = self
+            .footer
+            .index_levels
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("footer: no index levels"))?;
+        let mut page = Arc::clone(&sh.root);
+        let mut below_root = false;
+        let mut bound = false;
+        loop {
+            let (i, child) = {
+                let v = page
+                    .view(k)
+                    .ok_or_else(|| corrupt("an index page with no layout"))?;
+                let n = v.len();
+                if n == 0 {
+                    return Err(corrupt(format!("index page {}: no entries", v.page_no())));
+                }
+                if below_root {
+                    if !planted(Canary::DescentSkipsSeparator)
+                        && !v.entry_is(n - 1, &keys.sep.key, keys.sep.seq)
+                    {
+                        return Err(corrupt(format!(
+                            "index page {}: its last entry is not its parent's separator",
+                            v.page_no()
+                        )));
+                    }
+                    if !planted(Canary::DescentSkipsLowerBound) {
+                        let ok = if bound {
+                            order_across(
+                                v.cmp_key(0, &keys.bound.key),
+                                keys.bound.seq,
+                                v.seq_at(0),
+                                v.cont_prev(),
+                            )
+                        } else {
+                            !v.cont_prev()
+                        };
+                        if !ok {
+                            return Err(corrupt(format!(
+                                "index page {}: its first entry does not follow the separator \
+                                 before its parent's",
+                                v.page_no()
+                            )));
+                        }
+                    }
+                }
+                let i = match snapshot {
+                    Some(s) => v.seek_internal(key, s),
+                    None => v.seek(key),
+                };
+                if i >= n {
+                    return Ok(None);
+                }
+                if i > 0 {
+                    v.entry_into(i - 1, &mut keys.bound);
+                    bound = true;
+                }
+                v.entry_into(i, &mut keys.sep);
+                let mut child = u64::from(v.aux()) + i as u64;
+                if level == 0 {
+                    child += v
+                        .vheap()
+                        .iter()
+                        .step_by(2)
+                        .take(i)
+                        .map(|&r| u64::from(r))
+                        .sum::<u64>();
+                }
+                (i, child)
+            };
+            let child = u32::try_from(child).map_err(|_| corrupt("a child past 2^32 pages"))?;
+            if level == 0 {
+                return Ok(Some(L0At { page, i, at: child }));
+            }
+            level -= 1;
+            let next = self.index_page(sh, child, level, cache, sc, fresh)?;
+            recycle(std::mem::replace(&mut page, next));
+            below_root = true;
+        }
+    }
+
+    /// **B4: the next key page** after `cur`'s, whose separator `sep`
+    /// holds: entry `i + 1` of the same level 0 page, or else entry 0 of
+    /// the next level 0 page (logical page + 1), read through `cache` and
+    /// verified at level 0, whose first entry must follow `sep` by
+    /// `order_across` (with `CONT_PREV` equal to the page before's
+    /// `CONT_NEXT`), and whose `aux` must be where the page before ended.
+    /// `sep` then holds the new entry's separator. `false` at the table's
+    /// last key page (level 0 ends at `group_pages`).
+    fn shell_advance<C: Table2Cache + ?Sized>(
+        &self,
+        sh: &Shell,
+        cur: &mut L0At,
+        cache: &mut C,
+        sc: &mut ReadScratch,
+        sep: &mut PageEntry,
+        fresh: &mut Fresh,
+    ) -> Result<bool> {
+        let k = self.kernels;
+        let (end, cont_next, no) = {
+            let v = cur
+                .page
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            let run = *v
+                .vheap()
+                .get(2 * cur.i)
+                .ok_or_else(|| corrupt("a level 0 entry past its page"))?;
+            let end = u64::from(cur.at) + 1 + u64::from(run);
+            if cur.i + 1 < v.len() {
+                cur.i += 1;
+                cur.at = u32::try_from(end).map_err(|_| corrupt("a key page past 2^32"))?;
+                v.entry_into(cur.i, sep);
+                return Ok(true);
+            }
+            (end, v.cont_next(), v.page_no())
+        };
+        if end >= u64::from(self.footer.group_pages) {
+            return Ok(false);
+        }
+        let no = no
+            .checked_add(1)
+            .ok_or_else(|| corrupt("an index page at 2^32"))?;
+        let next = self.index_page(sh, no, 0, cache, sc, fresh)?;
+        {
+            let nv = next
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            if !planted(Canary::SuccessorSkipsOrder)
+                && (cont_next != nv.cont_prev()
+                    || !order_across(
+                        nv.cmp_key(0, &sep.key),
+                        sep.seq,
+                        nv.seq_at(0),
+                        nv.cont_prev(),
+                    ))
+            {
+                return Err(corrupt(format!(
+                    "index level 0 page {no}: out of order with the page before"
+                )));
+            }
+            if u64::from(nv.aux()) != end {
+                return Err(corrupt(format!(
+                    "index level 0 page {no}: aux is not where the page before ended"
+                )));
+            }
+            nv.entry_into(0, sep);
+        }
+        recycle(std::mem::replace(&mut cur.page, next));
+        cur.i = 0;
+        cur.at = end as u32;
+        Ok(true)
+    }
+
+    /// Index page `no` of this shell, expected at `level` (B2): a cache hit
+    /// (class `Index`) attaches the layout it was admitted with; a miss
+    /// reads the one page into a frame (the thread's spare, else a new
+    /// one), verifies it ([`verify_index_page`]) and holds it in `fresh`,
+    /// admitted `Meta` once the walk succeeds. A page that fails is never
+    /// admitted.
+    fn index_page<C: Table2Cache + ?Sized>(
+        &self,
+        sh: &Shell,
+        no: u32,
+        level: u8,
+        cache: &mut C,
+        sc: &mut ReadScratch,
+        fresh: &mut Fresh,
+    ) -> Result<Arc<CachedPage>> {
+        let id = self.footer.object_id;
+        if let Some(p) = cache.get_meta(id, no, MetaClass::Index) {
+            if p.meta.is_none() {
+                return Err(corrupt(
+                    "the cache returned a page with no layout for an index page",
+                ));
+            }
+            sh.stats.hits.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(p);
+        }
+        let mut f = sc.read_frame(&*self.file, no)?;
+        let meta =
+            match verify_index_page(&self.footer, self.seed, self.kernels, f.bytes(), no, level) {
+                Ok(m) => m,
+                Err(e) => {
+                    recycle(f);
+                    return Err(e);
+                }
+            };
+        sc.before_admit(&mut f);
+        Arc::make_mut(&mut f).meta = Some(meta);
+        sh.stats.reads.fetch_add(1, AtomicOrdering::Relaxed);
+        fresh.push(cache, id, no, &f);
+        Ok(f)
+    }
+
+    /// **C: the paged filter probe.** For each plane the footer names, plane
+    /// 0 first, the filter page that holds `hash`'s block, through `cache`
+    /// (class `Filter`): a miss reads the page, runs [`check_filter_page`]
+    /// on it and admits it `Meta`. A missing page is never taken as
+    /// "absent". `false` only if a plane rules the key out.
+    fn shell_may_contain<C: Table2Cache + ?Sized>(
+        &self,
+        sh: &Shell,
+        hash: u64,
+        cache: &mut C,
+        sc: &mut ReadScratch,
+    ) -> Result<bool> {
+        let f = &self.footer;
+        let id = f.object_id;
+        let planes = u32::from(f.filter_planes);
+        let words = 8 / planes as usize;
+        let per = FILTER_SLOTS_PER_PLANE * planes;
+        let blk = block_of(hash, f.filter_blocks);
+        let (q, s) = (blk / per, (blk % per) as usize);
+        if q >= f.filter_pages_per_plane {
+            return Err(corrupt("a filter block past the filter pages"));
+        }
+        let m = masks(hash);
+        for p in 0..planes {
+            let no = f.filter_first + p * f.filter_pages_per_plane + q;
+            let page = match cache.get_meta(id, no, MetaClass::Filter) {
+                Some(pg) => {
+                    if pg.meta.is_some() {
+                        return Err(corrupt(
+                            "the cache returned a key or index page for a filter page",
+                        ));
+                    }
+                    sh.stats.hits.fetch_add(1, AtomicOrdering::Relaxed);
+                    pg
+                }
+                None => {
+                    if planted(Canary::FilterMissIsAbsent) {
+                        return Ok(false);
+                    }
+                    let mut pg = sc.read_frame(&*self.file, no)?;
+                    if let Err(e) = check_filter_page(f, pg.bytes(), p, q, self.seed, self.kernels)
+                    {
+                        recycle(pg);
+                        return Err(e);
+                    }
+                    sc.before_admit(&mut pg);
+                    sh.stats.reads.fetch_add(1, AtomicOrdering::Relaxed);
+                    if let Some(old) = cache.insert_meta(
+                        id,
+                        no,
+                        MetaClass::Filter,
+                        Arc::clone(&pg),
+                        meta_priority(),
+                    ) {
+                        recycle(old);
+                    }
+                    pg
+                }
+            };
+            let at = G_SLOTS_AT + 4 * words * s;
+            let hit =
+                (0..words).all(|w| le32(page.bytes(), at + 4 * w) & m[p as usize * words + w] != 0);
+            recycle(page);
+            if !hit {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Verifies every `GF2` page of the footer's planes (design 03 §1.6 "`GF2`
 /// filter page"): its trailer, layout, hash, `planes`, `plane`, `n_blocks`,
 /// `first_block = q × S`, `slots = min(S, n_blocks − first_block)`, and
 /// zeros in the reserved bytes, the unused slots and up to `0xFE8`.
 fn check_filter(f: &Footer, mp: &[PageBuf], seed: u64, k: &Kernels) -> Result<()> {
     let planes = u32::from(f.filter_planes);
-    let per = FILTER_SLOTS_PER_PLANE * planes;
-    let slot_bytes = 32 / planes as usize;
     for p in 0..planes {
         for q in 0..f.filter_pages_per_plane {
             let idx = p * f.filter_pages_per_plane + q;
-            let no = f.filter_first + idx;
             let b = mp
                 .get(idx as usize)
                 .ok_or_else(|| corrupt("a filter page past the read"))?;
-            check_trailer(b, seed, f.object_id, no, PAGE_TYPE_FILTER, "filter page", k)?;
-            let first = q * per;
-            let slots = per.min(f.filter_blocks - first);
-            let ok = b[G_LAYOUT] == GF2_LAYOUT
-                && b[G_HASH] == FILTER_HASH_XXH3
-                && u32::from(b[G_PLANES]) == planes
-                && u32::from(b[G_PLANE]) == p
-                && le32(b, G_N_BLOCKS) == f.filter_blocks
-                && le32(b, G_FIRST_BLOCK) == first
-                && u32::from(le16(b, G_SLOTS)) == slots
-                && zero(k, &b[G_RESERVED..G_SLOTS_AT])
-                && zero(k, &b[G_SLOTS_AT + slots as usize * slot_bytes..PAYLOAD_END]);
-            if !ok {
-                return Err(corrupt(format!(
-                    "filter page at {no}: a header field, an unused slot or a reserved byte is wrong"
-                )));
-            }
+            check_filter_page(f, b, p, q, seed, k)?;
         }
     }
     Ok(())
@@ -3360,6 +4466,116 @@ pub struct Table2Iter<
     /// A value that is not one slice of a page: large, or a run value
     /// across run pages read through a cache.
     value: Vec<u8>,
+    /// Slice 050 (D): on a shell, where the scan is on index level 0
+    /// (`None` before the first seek).
+    shell: Option<Box<ShellCursor>>,
+}
+
+/// Slice 050 (D): a scan's place on a shell's index level 0. The
+/// iterator's ordinals are `base + j` for entry `j` of the level 0 page it
+/// holds (`base` grows by the page's entries at each crossing, so the
+/// read-ahead's ordinals stay apart); its reads stay within that page's key
+/// pages. A seek descends from the root ([`Table2::shell_descend`]); the
+/// next page is reached sideways ([`Table2::shell_advance`], B4). The scan
+/// never promotes the table and never reads its region.
+struct ShellCursor {
+    /// The level 0 page, with its layout; `None`: the scan is past the end.
+    page: Option<Arc<CachedPage>>,
+    base: u32,
+    /// The logical page of each entry's key page: `aux + j + Σ run[t < j]`.
+    starts: Vec<u32>,
+    /// The separator of the group being loaded (B3 rule 4).
+    sep: PageEntry,
+    /// The separator of the group loaded before, when the scan loads in
+    /// sequence: the bound its successor's first entry follows.
+    prev: PageEntry,
+    /// The walk's key buffers (seek, crossing).
+    keys: WalkKeys,
+}
+
+impl ShellCursor {
+    fn new() -> ShellCursor {
+        ShellCursor {
+            page: None,
+            base: 0,
+            starts: Vec::new(),
+            sep: scratch_entry(),
+            prev: scratch_entry(),
+            keys: WalkKeys {
+                sep: scratch_entry(),
+                bound: scratch_entry(),
+            },
+        }
+    }
+
+    /// One past the last ordinal of the held page (`0` past the end).
+    fn end(&self) -> u32 {
+        match self.page {
+            Some(_) => self.base + self.starts.len() as u32,
+            None => 0,
+        }
+    }
+
+    /// Holds level 0 page `page` from ordinal `base`, its key pages from
+    /// its `aux` (`check_children` bounded them within the group region).
+    fn hold(&mut self, page: Arc<CachedPage>, base: u32, k: &'static Kernels) -> Result<()> {
+        self.starts.clear();
+        {
+            let v = page
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            let mut at = u64::from(v.aux());
+            for pair in v.vheap().as_chunks::<2>().0.iter().take(v.len()) {
+                self.starts
+                    .push(u32::try_from(at).map_err(|_| corrupt("a key page past 2^32"))?);
+                at += 1 + u64::from(pair[0]);
+            }
+            if self.starts.len() != v.len() {
+                return Err(corrupt("a level 0 entry past its page"));
+            }
+        }
+        if let Some(old) = self.page.replace(page) {
+            recycle(old);
+        }
+        self.base = base;
+        Ok(())
+    }
+
+    /// Ends the scan.
+    fn finish(&mut self) {
+        if let Some(old) = self.page.take() {
+            recycle(old);
+        }
+        self.starts.clear();
+    }
+
+    /// Group `ord`'s place: its key page, `run` and `front`.
+    fn loc(&self, ord: u32, k: &'static Kernels) -> Result<GroupLoc> {
+        let page = self
+            .page
+            .as_ref()
+            .ok_or_else(|| corrupt("the scan is past the end"))?;
+        let j = ord
+            .checked_sub(self.base)
+            .ok_or_else(|| corrupt("a key page before the held index page"))?
+            as usize;
+        let v = page
+            .view(k)
+            .ok_or_else(|| corrupt("an index page with no layout"))?;
+        match (
+            self.starts.get(j),
+            v.vheap().get(2 * j),
+            v.vheap().get(2 * j + 1),
+        ) {
+            (Some(&at), Some(&run), Some(&front)) => Ok(GroupLoc {
+                ordinal: ord,
+                page: at,
+                run,
+                front,
+            }),
+            _ => Err(corrupt("a key page past the held index page")),
+        }
+    }
 }
 
 impl<C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> std::fmt::Debug
@@ -3459,7 +4675,181 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 value: ValueLoc::None,
             },
             value: Vec::with_capacity(PAGE_SIZE),
+            shell: None,
         }
+    }
+
+    /// Slice 050: group `ord`'s place, from the resident level 0 or the
+    /// shell's held index page.
+    fn loc(&self, ord: u32) -> Result<GroupLoc> {
+        let t = lent(&self.table);
+        match &self.shell {
+            Some(c) => c.loc(ord, t.kernels),
+            None => t.loc(ord),
+        }
+    }
+
+    /// One past the last ordinal the iterator can load without crossing to
+    /// another index page: `key_pages` on a Full table.
+    fn end_ord(&self) -> u32 {
+        let t = lent(&self.table);
+        if t.shell().is_some() {
+            self.shell.as_ref().map_or(0, |c| c.end())
+        } else {
+            t.footer.key_pages
+        }
+    }
+
+    /// Ends the iteration (after an error, or past the end).
+    fn finish(&mut self) {
+        self.next_ord = self.end_ord();
+        if let Some(c) = self.shell.as_mut() {
+            c.finish();
+            self.next_ord = 0;
+        }
+    }
+
+    /// The separator of the group being loaded, on a shell (B3 rule 4).
+    fn sep(&self, g: &GroupLoc) -> Option<Sep<'_>> {
+        let t = lent(&self.table);
+        let c = self.shell.as_ref()?;
+        Some(t.sep_of(&c.sep, g))
+    }
+
+    /// Slice 050 (D): on a shell whose held index page is done, the next
+    /// level 0 page (B4); `false` past the table's last key page (and on a
+    /// Full table, whose level 0 is all resident).
+    fn cross(&mut self) -> Result<bool> {
+        let t = lent(&self.table);
+        let (Some(sh), Some(c)) = (t.shell(), self.shell.as_mut()) else {
+            return Ok(false);
+        };
+        let Some(page) = c.page.clone() else {
+            return Ok(false);
+        };
+        let n = c.starts.len();
+        let (Some(last), Some(&at)) = (n.checked_sub(1), c.starts.last()) else {
+            c.finish();
+            return Err(corrupt("an index page with no entries"));
+        };
+        {
+            let v = page
+                .view(t.kernels)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            v.entry_into(last, &mut c.keys.sep);
+        }
+        let mut cur = L0At { page, i: last, at };
+        let mut sc = ReadScratch::new();
+        let mut fresh = Fresh::new();
+        let id = t.footer.object_id;
+        let r = match lent_cache(&mut self.cache) {
+            Some(cache) => {
+                let r = t.shell_advance(sh, &mut cur, cache, &mut sc, &mut c.keys.sep, &mut fresh);
+                if r.is_ok() {
+                    fresh.admit(cache, id);
+                }
+                r
+            }
+            None => t.shell_advance(
+                sh,
+                &mut cur,
+                &mut NoCache,
+                &mut sc,
+                &mut c.keys.sep,
+                &mut fresh,
+            ),
+        };
+        fresh.discard();
+        match r {
+            Ok(true) => {
+                let base = c.base + n as u32;
+                if let Err(e) = c.hold(cur.page, base, t.kernels) {
+                    c.finish();
+                    return Err(e);
+                }
+                self.next_ord = base;
+                Ok(true)
+            }
+            Ok(false) => {
+                recycle(cur.page);
+                c.finish();
+                self.next_ord = 0;
+                Ok(false)
+            }
+            Err(e) => {
+                recycle(cur.page);
+                c.finish();
+                self.next_ord = 0;
+                Err(e)
+            }
+        }
+    }
+
+    /// Slice 050 (D): a seek on a shell: the descent from the root, by user
+    /// key (`v.seek`), to the level 0 entry whose key page holds the first
+    /// entry `≥ key`; that page's group is loaded. Past the end: none.
+    fn shell_seek(&mut self, key: &[u8]) -> Result<()> {
+        let t = lent(&self.table);
+        let Some(sh) = t.shell() else {
+            return Err(corrupt("a shell seek on a Full table"));
+        };
+        let c = self
+            .shell
+            .get_or_insert_with(|| Box::new(ShellCursor::new()));
+        self.meta = None;
+        self.prev_cont_next = None;
+        // The read-ahead's ordinals start again: nothing in it is reused.
+        self.span_ords = (0, 0);
+        self.ra_groups = 1;
+        let mut sc = ReadScratch::new();
+        let mut fresh = Fresh::new();
+        let id = t.footer.object_id;
+        let r = match lent_cache(&mut self.cache) {
+            Some(cache) => {
+                let r = t.shell_descend(sh, key, None, cache, &mut sc, &mut c.keys, &mut fresh);
+                if r.is_ok() {
+                    fresh.admit(cache, id);
+                }
+                r
+            }
+            None => t.shell_descend(
+                sh,
+                key,
+                None,
+                &mut NoCache,
+                &mut sc,
+                &mut c.keys,
+                &mut fresh,
+            ),
+        };
+        fresh.discard();
+        let at = match r {
+            Ok(Some(at)) => at,
+            Ok(None) => {
+                c.finish();
+                self.next_ord = 0;
+                return Ok(());
+            }
+            Err(e) => {
+                c.finish();
+                self.next_ord = 0;
+                return Err(e);
+            }
+        };
+        if let Err(e) = c.hold(at.page, 0, t.kernels) {
+            c.finish();
+            self.next_ord = 0;
+            return Err(e);
+        }
+        self.ra_groups = self.initial_groups();
+        let ord = at.i as u32;
+        let k = t.kernels;
+        self.load(ord)?;
+        if let Some(meta) = self.meta {
+            let pos = KeyPageView::attach_full(self.key_bytes()?, k, &meta).seek(key);
+            self.pos = pos;
+        }
+        Ok(())
     }
 
     /// Makes the reads adaptive (slice 041): one group first, then
@@ -3542,11 +4932,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     /// Positions before the first entry whose user key is `≥ key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
+        if lent(&self.table).is_shell() {
+            return self.shell_seek(key);
+        }
         let t = lent(&self.table);
         let (k, key_pages) = (t.kernels, t.footer.key_pages);
         self.meta = None;
         self.prev_cont_next = None;
-        let i = t.fence.search_seek(&t.level0, key, k);
+        let i = t.fence.index().search_seek(&t.level0, key, k);
         let ord = u32::try_from(i).unwrap_or(u32::MAX);
         if ord >= key_pages {
             self.next_ord = key_pages;
@@ -3580,8 +4973,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// entries were shadowed) spends the hint (ruling L4): it is one group,
     /// and the reads after it double from there with no hint cap.
     fn read_span(&mut self, ord: u32) -> Result<()> {
+        let g = self.loc(ord)?;
+        let end_ord = self.end_ord();
         let t = lent(&self.table);
-        let g = t.loc(ord)?;
         let limit = if self.adaptive {
             let cap = match self.limit {
                 None => u64::MAX,
@@ -3603,8 +4997,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let start = u64::from(g.page);
         let mut end = start;
         let mut o = ord;
-        while o < t.footer.key_pages && u64::from(o - ord) < limit {
-            let go = t.loc(o)?;
+        while o < end_ord && u64::from(o - ord) < limit {
+            let go = self.loc(o)?;
             // Level 0 tiles the group region (checked at open).
             let gend = u64::from(go.page) + 1 + u64::from(go.run);
             if o > ord && gend - start > self.max_pages {
@@ -3644,7 +5038,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let at = (g.page - self.span_first) as usize * PAGE_SIZE;
         let page =
             page_at(buf, at).ok_or_else(|| corrupt(format!("group at {}: not read", g.page)))?;
-        let v = t.verify_key_page_full(page, g)?;
+        let v = t.verify_key_page_full(page, g, self.sep(g).as_ref())?;
         for j in 0..v.run_pages() {
             let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
                 .ok_or_else(|| corrupt(format!("group at {}: run page {j} not read", g.page)))?;
@@ -3660,7 +5054,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         o: u32,
         runs: &mut Vec<Arc<CachedPage>>,
     ) -> Result<(GroupLoc, Arc<CachedPage>)> {
-        let g = lent(&self.table).loc(o)?;
+        let g = self.loc(o)?;
         let (v, at) = self.verify_from_span(&g)?;
         let buf = self.span.as_deref().unwrap_or_default();
         for j in 0..v.run_pages() {
@@ -3764,12 +5158,30 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// Loads group `ord` (from the cache, or read ahead and verified) and
     /// checks its key page against the page before.
     fn load(&mut self, ord: u32) -> Result<()> {
-        let t = lent(&self.table);
-        let k = t.kernels;
+        let r = self.load_inner(ord);
+        if r.is_err() {
+            // Ends the iteration on an error.
+            self.finish();
+        }
+        r
+    }
+
+    fn load_inner(&mut self, ord: u32) -> Result<()> {
+        let k = lent(&self.table).kernels;
         self.meta = None;
-        // Ends the iteration on an error.
-        self.next_ord = t.footer.key_pages;
-        let g = t.loc(ord)?;
+        let g = self.loc(ord)?;
+        if let Some(c) = self.shell.as_mut() {
+            // The separator before becomes the bound (in sequence).
+            std::mem::swap(&mut c.prev, &mut c.sep);
+            let page = c
+                .page
+                .as_ref()
+                .ok_or_else(|| corrupt("the scan is past the end"))?;
+            let v = page
+                .view(k)
+                .ok_or_else(|| corrupt("an index page with no layout"))?;
+            v.entry_into((ord - c.base) as usize, &mut c.sep);
+        }
         let meta = if self.cache.is_some() {
             self.key = None;
             self.load_cached(&g)?;
@@ -3796,7 +5208,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                     g.page
                 )));
             }
-            let Some((pk, ps)) = ord.checked_sub(1).and_then(|p| t.group_last(p)) else {
+            let before = match &self.shell {
+                Some(c) => Some((c.prev.key.as_slice(), c.prev.seq)),
+                None => ord.checked_sub(1).and_then(|p| t.group_last(p)),
+            };
+            let Some((pk, ps)) = before else {
                 return Err(corrupt("no key page before"));
             };
             if !order_across(v.cmp_key(0, pk), ps, v.seq_at(0), v.cont_prev()) {
@@ -3816,10 +5232,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// The next entry, or `None` at the end.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<EntryRef<'_>>> {
-        let (k, key_pages) = {
-            let t = lent(&self.table);
-            (t.kernels, t.footer.key_pages)
-        };
+        let k = lent(&self.table).kernels;
+        if lent(&self.table).is_shell() && self.shell.is_none() {
+            // Slice 050: a shell's scan starts with a descent to its first
+            // key page.
+            self.shell_seek(&[])?;
+        }
         // A loaded group with an entry left, loading the next group when
         // the loaded one is done.
         let meta = loop {
@@ -3830,7 +5248,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 }
                 self.meta = None;
             }
-            if self.next_ord >= key_pages {
+            if self.next_ord >= self.end_ord() && !self.cross()? {
                 return Ok(None);
             }
             self.load(self.next_ord)?;
@@ -3878,7 +5296,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 ValueLoc::Large(r) => {
                     if let Err(e) = t.read_large_into(&r, &mut self.value) {
                         self.meta = None;
-                        self.next_ord = t.footer.key_pages;
+                        self.finish();
                         return Err(e);
                     }
                     Src::Owned

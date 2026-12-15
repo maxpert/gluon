@@ -4,8 +4,9 @@
 //!
 //! **Slice 040 (table v2).** The engine's unit is one verified 4 KiB page of
 //! a table v2, a `table2::CachedPage`, keyed by (table file number,
-//! logical page, class): the second key word is `page << 1 | class`, class
-//! 0 a key page and 1 a run page ([`Pages`], [`CacheRef`]). Each entry is
+//! logical page, class): the second key word is `page << 2 | class`, class
+//! 0 a key page, 1 a run page, and (slice 050) 2 an index page and 3 a
+//! filter page ([`Pages`], [`CacheRef`]). Each entry is
 //! charged [`PAGE_CHARGE`] (the page's one allocation: its bytes, the
 //! layout its verification derived and the `Arc` counts) plus
 //! [`ENTRY_OVERHEAD`]; charging, CLOCK and sharding are as below. A hit
@@ -111,6 +112,16 @@
 //!   an entry off a list that the bounds above show is not empty, and is
 //!   also stopped (bypassing) if that list is empty.
 //!
+//! - **`Meta`** (slice 050: an index or filter page of a table held as a
+//!   shell): above `Protected`. Admitted while the shard's `Meta` charge
+//!   plus the entry stays within `meta_page_share` percent of the shard;
+//!   past it, the `Meta` entry CLOCK picks is demoted to `Normal` with its
+//!   bit set, as a protected one is. `Protected`, `Normal` and `Low`
+//!   inserts never evict a `Meta` entry: the bypass counts it as
+//!   protected, and a `Protected` insert's share is capped at the shard
+//!   less its `Meta` charge. A `Meta` insert that finds no unprotected
+//!   entry to evict demotes protected ones to make room. An entry larger
+//!   than the `Meta` share (a share of 0 included) is admitted `Normal`.
 //! - **Deleted tables** ([`BlockCache::erase_files`]): once a compaction's
 //!   synced edit has dropped its inputs and no reader holds them, their
 //!   pages are erased and their charges released. Without it, protected
@@ -141,7 +152,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::table::CachedBlock;
-use crate::table2::{CachedPage, PAGE_SIZE, PageClass, Table2Cache};
+use crate::table2::{CachedPage, MetaClass, PAGE_SIZE, PageClass, Table2Cache};
 
 /// Bytes charged per entry on top of the block's length (slice 012,
 /// requirement 1): the cache's own per-entry memory, so that `usage()` is
@@ -280,9 +291,11 @@ pub enum Priority {
     /// The first to go: a run page a scan read.
     Low,
     /// Slice 050 (E): an index or filter page of a table held as a shell,
-    /// above `Protected`: admitted while the shard's `Meta` charge stays
-    /// within `meta_page_share`; never evicted by `Protected`, `Normal` or
-    /// `Low` inserts. (Red-commit stub.)
+    /// above `Protected`: admitted while the shard's `Meta` charge plus the
+    /// entry stays within `meta_page_share` percent of the shard; past it,
+    /// the `Meta` entry CLOCK picks is demoted to `Normal` with its bit set.
+    /// Never evicted by `Protected`, `Normal` or `Low` inserts. An entry
+    /// larger than the whole `Meta` share is admitted `Normal`.
     Meta,
 }
 
@@ -293,7 +306,12 @@ const NIL: u32 = u32::MAX;
 const PROTECTED: u8 = 0;
 const NORMAL: u8 = 1;
 const LOW: u8 = 2;
-const FREE: u8 = 3;
+const META: u8 = 3;
+const FREE: u8 = 4;
+
+/// The `Meta` share of a cache made without one (slice 050): the
+/// `Options::meta_page_share` default.
+pub const DEFAULT_META_PAGE_SHARE: u8 = 50;
 
 impl Priority {
     #[inline]
@@ -302,7 +320,7 @@ impl Priority {
             Priority::Protected => PROTECTED,
             Priority::Normal => NORMAL,
             Priority::Low => LOW,
-            Priority::Meta => todo!("slice 050: Priority::Meta"),
+            Priority::Meta => META,
         }
     }
 }
@@ -320,7 +338,8 @@ struct Slot {
     /// CLOCK's reference bit: set by a hit (under the read lock), cleared
     /// when the slot reaches its list's head and is passed over.
     referenced: AtomicBool,
-    /// The list the slot is on: `PROTECTED`, `NORMAL`, `LOW`, or `FREE`.
+    /// The list the slot is on: `PROTECTED`, `NORMAL`, `LOW`, `META`, or
+    /// `FREE`.
     list: u8,
 }
 
@@ -345,8 +364,8 @@ struct ShardInner<H> {
     ring: Vec<Slot>,
     /// Ring slots that are free.
     free: Vec<usize>,
-    /// The `PROTECTED`, `NORMAL` and `LOW` lists, oldest first.
-    lists: [List; 3],
+    /// The `PROTECTED`, `NORMAL`, `LOW` and `META` lists, oldest first.
+    lists: [List; 4],
     /// The charge held; mirrored into `Shard::usage`.
     usage: u64,
 }
@@ -362,6 +381,9 @@ struct Shard<H> {
     /// The most charge `Protected` entries hold: `key_page_share` percent
     /// of `capacity`, rounded down.
     protect: u64,
+    /// The most charge `Meta` entries hold: `meta_page_share` percent of
+    /// `capacity`, rounded down (slice 050).
+    meta_cap: u64,
 }
 
 impl<H> Shard<H> {
@@ -468,7 +490,14 @@ impl<H> ShardInner<H> {
     /// insert that demoted it does not evict it at once. `false` when none
     /// is protected.
     fn demote_protected(&mut self) -> bool {
-        match self.victim(PROTECTED) {
+        self.demote(PROTECTED)
+    }
+
+    /// Moves the entry of list `l` CLOCK picks to the tail of `NORMAL`
+    /// with its bit set (043's demotion rule; slice 050 applies it to
+    /// `Meta` too). `false` when `l` is empty.
+    fn demote(&mut self, l: u8) -> bool {
+        match self.victim(l) {
             Some(i) => {
                 self.unlink(i);
                 self.push_tail(i, NORMAL);
@@ -477,6 +506,14 @@ impl<H> ShardInner<H> {
             }
             None => false,
         }
+    }
+
+    /// The charge that `Normal` and `Low` inserts never evict: the
+    /// `Protected` and `Meta` entries (slice 050: 043's bypass counts
+    /// `Meta` as protected).
+    #[inline]
+    fn kept(&self) -> u64 {
+        self.lists[PROTECTED as usize].bytes + self.lists[META as usize].bytes
     }
 }
 
@@ -514,33 +551,47 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// `capacity / shards` bytes, so the shares never add up to more than
     /// `capacity`.
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
-        Self::sized(capacity, shards, 0, 100)
+        Self::sized(capacity, shards, 0, 100, DEFAULT_META_PAGE_SHARE)
     }
 
     /// As [`BlockCache::with_shards`], with `Protected` entries (see
     /// [`BlockCache::insert_with`]) kept within `key_page_share` percent
     /// (at most 100) of each shard's capacity.
     pub fn with_key_page_share(capacity: u64, shards: usize, key_page_share: u8) -> Self {
-        Self::sized(capacity, shards, 0, key_page_share)
+        Self::sized(capacity, shards, 0, key_page_share, DEFAULT_META_PAGE_SHARE)
     }
 
     /// Slice 050 (E): as [`BlockCache::with_key_page_share`], with `Meta`
     /// entries kept within `meta_page_share` percent (at most 100) of each
-    /// shard's capacity. (Red-commit stub.)
+    /// shard's capacity.
     pub fn with_shares(
         capacity: u64,
         shards: usize,
         key_page_share: u8,
         meta_page_share: u8,
     ) -> Self {
-        let _ = (capacity, shards, key_page_share, meta_page_share);
-        todo!("slice 050: BlockCache::with_shares")
+        Self::sized(capacity, shards, 0, key_page_share, meta_page_share)
     }
 
     /// Slice 050 (E): the charge of the `Meta` entries held, per shard. A
-    /// diagnostic: takes each shard's read lock in turn. (Red-commit stub.)
+    /// diagnostic: takes each shard's read lock in turn.
     pub fn meta_usage(&self) -> Vec<u64> {
-        todo!("slice 050: BlockCache::meta_usage")
+        self.shards
+            .iter()
+            .map(|s| {
+                if s.capacity == 0 {
+                    0
+                } else {
+                    s.read().lists[META as usize].bytes
+                }
+            })
+            .collect()
+    }
+
+    /// Slice 050 (E): each shard's `Meta` cap, `meta_page_share` percent of
+    /// its capacity.
+    pub fn meta_caps(&self) -> Vec<u64> {
+        self.shards.iter().map(|s| s.meta_cap).collect()
     }
 
     /// As [`BlockCache::with_shards`]; with `entry_len` > 0, each shard's
@@ -557,11 +608,20 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// is now taken at creation instead of while the cache runs.
     ///
     /// `key_page_share` (percent, above 100 read as 100) bounds each
-    /// shard's `Protected` charge (slice 043).
-    fn sized(capacity: u64, shards: usize, entry_len: u64, key_page_share: u8) -> Self {
+    /// shard's `Protected` charge (slice 043), and `meta_page_share` its
+    /// `Meta` charge (slice 050).
+    fn sized(
+        capacity: u64,
+        shards: usize,
+        entry_len: u64,
+        key_page_share: u8,
+        meta_page_share: u8,
+    ) -> Self {
         let shards = shards.max(1).next_power_of_two();
         let share = capacity / shards as u64;
-        let protect = (u128::from(share) * u128::from(key_page_share.min(100)) / 100) as u64;
+        let pct = |p: u8| (u128::from(share) * u128::from(p.min(100)) / 100) as u64;
+        let protect = pct(key_page_share);
+        let meta_cap = pct(meta_page_share);
         let most = if entry_len == 0 {
             0
         } else {
@@ -577,12 +637,13 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     ),
                     ring: Vec::with_capacity(most),
                     free: Vec::with_capacity(most),
-                    lists: [EMPTY; 3],
+                    lists: [EMPTY; 4],
                     usage: 0,
                 }),
                 usage: AtomicU64::new(0),
                 capacity: share,
                 protect,
+                meta_cap,
             })
             .collect();
         BlockCache {
@@ -727,27 +788,54 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             if list == PROTECTED && charge > shard.protect {
                 list = NORMAL;
             }
-            let mut admit = if list == PROTECTED {
-                // Room within the share: protected entries demoted, in
-                // CLOCK order. Ends: while the protected charge is above
-                // `protect - charge >= 0` the list is not empty.
-                while g.lists[PROTECTED as usize].bytes + charge > shard.protect {
-                    if !g.demote_protected() {
-                        break;
+            // Slice 050: a `Meta` entry larger than the whole `Meta` share
+            // (a share of 0 included) is admitted `Normal`, as 043 admits
+            // such a `Protected` one.
+            if list == META && charge > shard.meta_cap {
+                list = NORMAL;
+            }
+            let mut admit = match list {
+                META => {
+                    // Room within the `Meta` share: `Meta` entries demoted
+                    // to `Normal`, in CLOCK order. Ends: while the `Meta`
+                    // charge is above `meta_cap - charge >= 0` the list is
+                    // not empty.
+                    while g.lists[META as usize].bytes + charge > shard.meta_cap {
+                        if !g.demote(META) {
+                            break;
+                        }
                     }
+                    true
                 }
-                true
-            } else {
-                // Bypass when only protected entries could make room.
-                shard.capacity - g.lists[PROTECTED as usize].bytes >= charge
+                PROTECTED => {
+                    // Room within the share, and beside the `Meta` entries
+                    // (which a `Protected` insert never evicts): protected
+                    // entries demoted, in CLOCK order. Ends: the list
+                    // empties at the latest.
+                    let bound = shard
+                        .protect
+                        .min(shard.capacity - g.lists[META as usize].bytes);
+                    while g.lists[PROTECTED as usize].bytes + charge > bound {
+                        if !g.demote_protected() {
+                            break;
+                        }
+                    }
+                    true
+                }
+                // Bypass when only protected or `Meta` entries could make
+                // room.
+                _ => shard.capacity - g.kept() >= charge,
             };
             if admit {
-                // Room in the shard, from unprotected entries only: the
-                // protected charge plus `charge` fits the capacity (above),
-                // so evicting every unprotected entry makes room, and this
-                // ends.
+                // Room in the shard, from unprotected entries: the kept
+                // charge plus `charge` fits the capacity (above), so
+                // evicting every unprotected entry makes room, and this
+                // ends. A `Meta` insert, above `Protected`, may also demote
+                // protected entries to make room (each demotion moves one
+                // entry to `Normal`, where the next pass evicts it).
                 while shard.capacity - g.usage < charge {
                     match g.evict_unprotected_value() {
+                        None if list == META && g.demote_protected() => {}
                         None => break,
                         Some(v) if evicted.is_none() => evicted = v,
                         Some(v) => drop(v),
@@ -896,7 +984,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
 }
 
 /// The engine's block cache (slice 040): verified table v2 pages, each a
-/// shared `CachedPage`, keyed by (table file number, `page << 1 |
+/// shared `CachedPage`, keyed by (table file number, `page << 2 |
 /// class`).
 pub type Pages = BlockCache<CachedPage, Arc<CachedPage>>;
 
@@ -916,12 +1004,20 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
     /// runs) kept within `key_page_share` percent of each shard (slice
     /// 043, `Options::key_page_share`).
     pub fn for_pages_with_share(capacity: u64, key_page_share: u8) -> Pages {
+        Self::for_pages_with_shares(capacity, key_page_share, DEFAULT_META_PAGE_SHARE)
+    }
+
+    /// As [`BlockCache::for_pages_with_share`], with `Meta` pages (a
+    /// shell's index and filter pages) kept within `meta_page_share`
+    /// percent of each shard (slice 050, `Options::meta_page_share`).
+    pub fn for_pages_with_shares(capacity: u64, key_page_share: u8, meta_page_share: u8) -> Pages {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         BlockCache::sized(
             capacity,
             shard_count(cores, capacity),
             PAGE_CHARGE,
             key_page_share,
+            meta_page_share,
         )
     }
 
@@ -1017,14 +1113,18 @@ fn prefetch_frame(frame: *const u8, from: usize, len: usize) {
 /// plus [`ENTRY_OVERHEAD`]: key and run pages alike.
 pub const PAGE_CHARGE: u64 = (PAGE_SIZE + size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64;
 
-/// The second key word of page `page` of class `class`.
+/// The second key word of page `page` of class `class` (slice 050: `page
+/// << 2 | class`, in memory only).
 #[inline]
 fn page_key(page: u32, class: PageClass) -> u64 {
-    let c = match class {
-        PageClass::Key => 0,
-        PageClass::Run => 1,
-    };
-    u64::from(page) << 1 | c
+    u64::from(page) << 2 | class.code()
+}
+
+/// The second key word of metadata page `page` of class `class` (slice
+/// 050): `page << 2 | 2` (index) or `| 3` (filter).
+#[inline]
+fn meta_key(page: u32, class: MetaClass) -> u64 {
+    u64::from(page) << 2 | class.code()
 }
 
 /// A table v2's view of the store's block cache for one read (slice 040):
@@ -1096,6 +1196,26 @@ impl Table2Cache for CacheRef<'_> {
     ) -> Option<Arc<CachedPage>> {
         self.pages?
             .insert_page_evicting(object_id, page_key(page, class), value, priority)
+    }
+
+    #[inline]
+    fn get_meta(&mut self, object_id: u64, page: u32, class: MetaClass) -> Option<Arc<CachedPage>> {
+        self.pages?.get(object_id, meta_key(page, class))
+    }
+
+    #[inline]
+    fn insert_meta(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: MetaClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
+        match self.pages {
+            Some(p) => p.insert_page_evicting(object_id, meta_key(page, class), value, priority),
+            None => Some(value),
+        }
     }
 }
 
@@ -1194,6 +1314,25 @@ impl Table2Cache for BatchCache<'_> {
         self.keep(object_id, page_key(page, class), &value);
         self.shared
             .insert_recycling(object_id, page, class, value, priority)
+    }
+
+    /// The shared cache's (a batch's memo holds key and run pages only).
+    #[inline]
+    fn get_meta(&mut self, object_id: u64, page: u32, class: MetaClass) -> Option<Arc<CachedPage>> {
+        self.shared.get_meta(object_id, page, class)
+    }
+
+    #[inline]
+    fn insert_meta(
+        &mut self,
+        object_id: u64,
+        page: u32,
+        class: MetaClass,
+        value: Arc<CachedPage>,
+        priority: Priority,
+    ) -> Option<Arc<CachedPage>> {
+        self.shared
+            .insert_meta(object_id, page, class, value, priority)
     }
 }
 
@@ -1324,7 +1463,7 @@ mod tests {
     fn a_sized_cache_does_not_grow_while_it_churns() {
         let len = PAGE_CHARGE;
         for (cap, shards) in [(2u64 << 20, 4usize), (512 << 10, 1), (8 << 20, 16)] {
-            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 100);
+            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 100, 50);
             let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
                 c.shards
                     .iter()
@@ -1638,7 +1777,7 @@ mod tests {
     #[test]
     fn a_sized_cache_does_not_grow_under_priorities() {
         let len = PAGE_CHARGE;
-        let c: BlockCache<u64> = BlockCache::sized(2 << 20, 4, len, 50);
+        let c: BlockCache<u64> = BlockCache::sized(2 << 20, 4, len, 50, DEFAULT_META_PAGE_SHARE);
         let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
             c.shards
                 .iter()
@@ -1706,7 +1845,8 @@ mod tests {
         };
         let grown: BlockCache<[u8; 4096]> = BlockCache::with_shards(CAP, shards);
         fill(&grown);
-        let sized: BlockCache<[u8; 4096]> = BlockCache::sized(CAP, shards, PAGE_CHARGE, 100);
+        let sized: BlockCache<[u8; 4096]> =
+            BlockCache::sized(CAP, shards, PAGE_CHARGE, 100, DEFAULT_META_PAGE_SHARE);
         fill(&sized);
         assert_eq!(grown.entries(), PAGES);
         assert_eq!(sized.entries(), PAGES);
