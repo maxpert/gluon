@@ -1133,6 +1133,7 @@ fn meta(number: u64, smallest: &[u8], largest: &[u8]) -> TableMeta {
         nonce: number,
         store_uuid: [0; 16],
         origin_shard: 0,
+        rd: None,
     }
 }
 

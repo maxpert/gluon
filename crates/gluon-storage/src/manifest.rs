@@ -33,7 +33,17 @@
 //!      7 AddTable2 (slice 039) u8 level, u64 number, u32 pages, u64 nonce,
 //!        16 B store_uuid, u32 origin_shard, bytes smallest, bytes largest,
 //!        u64 min_seq, u64 max_seq, u64 entries
+//!      8 AddTable3 (slice 049a, design 05 §2.4) tag 7's fields, then
+//!        u8 bound_flags, u32 rd_fragments, u64 rd_min_seq, u64 rd_max_seq,
+//!        u64 rd_covered
 //!      (u64 little-endian; bytes = canonical LEB128 length, then the bytes)
+//!
+//! Slice 049a: a table with range tombstones (`TableMeta::rd` is `Some`)
+//! is written as tag 8, in edits and in a roll's snapshot and carry
+//! records; every other table is still tag 7, byte for byte. Tag 8's
+//! `smallest` and `largest` are the table's extended bounds; `bound_flags`
+//! is 0 (`largest` inclusive), 1 (exclusive) or 2 (unbounded, `largest`
+//! empty). See [`check_rd`] for its rules.
 //!
 //! Slice 039 (G3b, design 03 §11.1): `Identity` is the first tag of
 //! record 0 and appears nowhere else; a manifest without one (an M0 store)
@@ -147,6 +157,8 @@ const TAG_ADD_TABLE: u8 = 4;
 const TAG_REMOVE_TABLE: u8 = 5;
 const TAG_IDENTITY: u8 = 6;
 const TAG_ADD_TABLE2: u8 = 7;
+/// Slice 049a: `AddTable3`, a table with range tombstones.
+const TAG_ADD_TABLE3: u8 = 8;
 
 /// Tag 7 records a table's size in pages of this many bytes (slice 039).
 pub const PAGE_BYTES: u64 = 4096;
@@ -231,6 +243,22 @@ pub struct TableMeta {
     pub store_uuid: [u8; 16],
     /// Slice 039: the shard of the store that wrote the table.
     pub origin_shard: u32,
+    /// Slice 049a (design 05 §2.4): `Some` exactly when the table has
+    /// range tombstones and is recorded with tag 8 `AddTable3`; then
+    /// `smallest` and `largest` are the extended bounds.
+    pub rd: Option<TableRd>,
+}
+
+/// Slice 049a: tag 8's five fields after tag 7's (design 05 §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRd {
+    /// Bit 0 `largest_exclusive`, bit 1 `largest_unbounded`; at most 2.
+    pub bound_flags: u8,
+    pub fragments: u32,
+    pub min_seq: Seq,
+    pub max_seq: Seq,
+    /// A scheduling hint (049f): any value is accepted.
+    pub covered: u64,
 }
 
 /// The state a manifest records: tables per level (index = level), plus the
@@ -352,7 +380,11 @@ fn encode_payload(tags: &[Tag]) -> Result<Vec<u8>> {
                         m.number, m.size
                     ))
                 })?;
-                p.push(TAG_ADD_TABLE2);
+                p.push(if m.rd.is_some() {
+                    TAG_ADD_TABLE3
+                } else {
+                    TAG_ADD_TABLE2
+                });
                 p.push(*level);
                 put_u64(&mut p, m.number);
                 put_u32(&mut p, pages);
@@ -364,6 +396,13 @@ fn encode_payload(tags: &[Tag]) -> Result<Vec<u8>> {
                 put_u64(&mut p, m.min_seq);
                 put_u64(&mut p, m.max_seq);
                 put_u64(&mut p, m.entries);
+                if let Some(rd) = &m.rd {
+                    p.push(rd.bound_flags);
+                    put_u32(&mut p, rd.fragments);
+                    put_u64(&mut p, rd.min_seq);
+                    put_u64(&mut p, rd.max_seq);
+                    put_u64(&mut p, rd.covered);
+                }
             }
             Tag::RemoveTable(level, n) => {
                 p.push(TAG_REMOVE_TABLE);
@@ -430,7 +469,7 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
                 writer_epoch,
             })
         }
-        TAG_ADD_TABLE2 => {
+        TAG_ADD_TABLE2 | TAG_ADD_TABLE3 => {
             let level = r.u8()?;
             let number = r.u64()?;
             let pages = r.u32()?;
@@ -442,6 +481,17 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
             let min_seq = r.u64()?;
             let max_seq = r.u64()?;
             let entries = r.u64()?;
+            let rd = if tag == TAG_ADD_TABLE3 {
+                Some(TableRd {
+                    bound_flags: r.u8()?,
+                    fragments: r.u32()?,
+                    min_seq: r.u64()?,
+                    max_seq: r.u64()?,
+                    covered: r.u64()?,
+                })
+            } else {
+                None
+            };
             Tag::AddTable(
                 level,
                 TableMeta {
@@ -455,6 +505,7 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
                     nonce,
                     store_uuid,
                     origin_shard,
+                    rd,
                 },
             )
         }
@@ -476,6 +527,7 @@ fn tag_name(tag: u8) -> Option<&'static str> {
         TAG_REMOVE_TABLE => "RemoveTable (tag 5)",
         TAG_IDENTITY => "Identity (tag 6)",
         TAG_ADD_TABLE2 => "AddTable2 (tag 7)",
+        TAG_ADD_TABLE3 => "AddTable3 (tag 8)",
         _ => return None,
     })
 }
@@ -675,6 +727,9 @@ fn validate(
                         m.number, m.min_seq, m.max_seq
                     ));
                 }
+                if let Some(rd) = &m.rd {
+                    check_rd(m, rd)?;
+                }
                 let cur = touched
                     .get(&m.number)
                     .copied()
@@ -709,6 +764,42 @@ fn validate(
         return Err(format!(
             "last_seq goes backwards from {last_seq} to {net_last_seq}"
         ));
+    }
+    Ok(())
+}
+
+/// Slice 049a: design 05 §2.4's rules of a tag 8 record `m` (whose `rd`
+/// is `rd`), each refused: `bound_flags` above 2; `bound_flags` 2 with a
+/// non-empty `largest`; `bound_flags` 1 with `smallest >= largest`, or 0
+/// with `smallest > largest`; `rd_fragments` 0; `rd_min_seq` 0 or above
+/// `rd_max_seq`, or `rd_max_seq` above `MAX_SEQ`; and with `entries` 0, a
+/// non-zero `min_seq` or `max_seq`, or `bound_flags` 0. `rd_covered` is a
+/// hint: any value is accepted.
+fn check_rd(m: &TableMeta, rd: &TableRd) -> std::result::Result<(), String> {
+    let n = m.number;
+    let bad = |what: String| Err(format!("AddTable3 (tag 8) of table {n}: {what}"));
+    match rd.bound_flags {
+        0 if m.smallest > m.largest => bad("bound_flags 0 with smallest above largest".into()),
+        1 if m.smallest >= m.largest => {
+            bad("bound_flags 1 (exclusive) with smallest not below largest".into())
+        }
+        2 if !m.largest.is_empty() => {
+            bad("bound_flags 2 (unbounded) with a non-empty largest".into())
+        }
+        0..=2 => Ok(()),
+        f => bad(format!("bound_flags {f:#x} is above 2")),
+    }?;
+    if rd.fragments == 0 {
+        return bad("rd_fragments is 0".into());
+    }
+    if rd.min_seq == 0 || rd.min_seq > rd.max_seq || rd.max_seq > MAX_SEQ {
+        return bad(format!(
+            "rd_min_seq {} and rd_max_seq {} are not 1 <= min <= max <= MAX_SEQ",
+            rd.min_seq, rd.max_seq
+        ));
+    }
+    if m.entries == 0 && (m.min_seq != 0 || m.max_seq != 0 || rd.bound_flags == 0) {
+        return bad("entries 0 with a non-zero min_seq or max_seq, or with bound_flags 0".into());
     }
     Ok(())
 }
@@ -1365,6 +1456,7 @@ mod tests {
             nonce: number,
             store_uuid: [0; 16],
             origin_shard: 0,
+            rd: None,
         }
     }
 

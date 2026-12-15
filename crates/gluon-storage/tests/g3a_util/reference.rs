@@ -223,7 +223,9 @@ pub fn encode_footer_raw(f: &Footer) -> PageBuf {
     let mut b = [0u8; PAGE_SIZE];
     b[0..8].copy_from_slice(b"GLUONTB2");
     put32(&mut b, 0x08, 2);
-    put32(&mut b, 0x0C, 0);
+    // Slice 049a: flag bit 0 and the `rd_*` fields only when `rd` is
+    // `Some`, so a footer without them is byte-identical.
+    put32(&mut b, 0x0C, u32::from(f.rd.is_some()));
     put64(&mut b, 0x10, f.object_id);
     put64(&mut b, 0x18, f.nonce);
     b[0x20..0x30].copy_from_slice(&f.store_uuid);
@@ -257,6 +259,14 @@ pub fn encode_footer_raw(f: &Footer) -> PageBuf {
     put64(&mut b, 0xB8, f.large_value_bytes);
     put16(&mut b, 0xC0, f.inline_max);
     put16(&mut b, 0xC2, f.old_inline_max);
+    if let Some(rd) = &f.rd {
+        put32(&mut b, 0xC4, rd.pages);
+        put32(&mut b, 0xC8, rd.fragments);
+        put32(&mut b, 0xCC, rd.seqs);
+        put64(&mut b, 0xD0, rd.min_seq);
+        put64(&mut b, 0xD8, rd.max_seq);
+        put64(&mut b, 0xE0, rd.key_bytes);
+    }
     b[0x100..0x100 + f.smallest.len()].copy_from_slice(&f.smallest);
     b[0x500..0x500 + f.largest.len()].copy_from_slice(&f.largest);
     b
@@ -373,6 +383,7 @@ pub fn ref_table(model: &Model, o: &Table2Options, id: ObjectIdentity, planes: u
         old_inline_max: c.old_inline_max as u16,
         smallest,
         largest,
+        rd: None,
     };
     let fp = pages.len() as u32;
     pages.push(encode_footer(&footer, fp, &id));

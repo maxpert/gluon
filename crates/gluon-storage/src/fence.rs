@@ -212,34 +212,137 @@ fn against_prefix(k: &Kernels, key: &[u8], prefix: &[u8]) -> Ordering {
     }
 }
 
-/// Appends a tree over `heads` (non-empty) to `nodes` and `levels`, leaves
-/// first; returns the number of levels.
-fn build_tree(heads: &[i32], nodes: &mut Vec<Node>, levels: &mut Vec<Level>) -> usize {
-    let mut cur: Vec<i32> = heads.to_vec();
-    let mut count = 0;
+/// The shape of a tree over `m` heads (`m >= 1`): `(levels, nodes)`.
+fn tree_shape(m: usize) -> (usize, usize) {
+    let (mut levels, mut nodes, mut entries) = (0, 0, m);
     loop {
-        levels.push(Level {
-            start: nodes.len(),
-            entries: cur.len(),
-        });
-        count += 1;
-        let mut next = Vec::with_capacity(cur.len().div_ceil(FANOUT));
-        for chunk in cur.chunks(FANOUT) {
-            let mut node = [0u8; 64];
-            for (lane, out) in node.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let h = chunk.get(lane).copied().unwrap_or(HEAD_PAD);
-                out.copy_from_slice(&h.to_le_bytes());
-            }
-            nodes.push(Node(node));
-            if let Some(&last) = chunk.last() {
-                next.push(last);
-            }
+        let here = entries.div_ceil(FANOUT);
+        levels += 1;
+        nodes += here;
+        if here <= 1 {
+            return (levels, nodes);
         }
-        if next.len() <= 1 {
+        entries = here;
+    }
+}
+
+/// The largest real head of node `j` of `level` (lane `real - 1`), whose
+/// nodes are in `nodes`.
+#[inline]
+fn node_last(nodes: &[Node], level: Level, j: usize) -> i32 {
+    let real = level.entries.saturating_sub(FANOUT * j).min(FANOUT);
+    nodes
+        .get(level.start + j)
+        .and_then(|n| n.0.as_chunks::<4>().0.get(real.wrapping_sub(1)))
+        .map_or(HEAD_PAD, |b| i32::from_le_bytes(*b))
+}
+
+/// Appends the node whose 16 lanes are `lanes` (one 64-byte store on a
+/// little-endian target).
+#[inline(always)]
+fn push_node(nodes: &mut Vec<Node>, lanes: &[i32; FANOUT]) {
+    let mut node = [0u8; 64];
+    for (out, h) in node.as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
+        *out = h.to_le_bytes();
+    }
+    nodes.push(Node(node));
+}
+
+/// Appends the levels above `leaves`, a tree's level 0 already in `nodes`
+/// (and `levels`); returns the tree's number of levels. Each level takes
+/// its heads (the largest of each child node) from the nodes just written,
+/// so it allocates nothing beyond what `nodes` and `levels` were sized for
+/// ([`tree_shape`]). Upper levels hold a fifteenth of a tree's nodes, so
+/// their lane-by-lane fill is off the build's hot path.
+fn push_upper(leaves: Level, nodes: &mut Vec<Node>, levels: &mut Vec<Level>) -> usize {
+    let mut count = 1;
+    let mut below = leaves;
+    loop {
+        let entries = below.entries.div_ceil(FANOUT);
+        if entries <= 1 {
             return count;
         }
-        cur = next;
+        let level = Level {
+            start: nodes.len(),
+            entries,
+        };
+        levels.push(level);
+        count += 1;
+        for j in 0..entries.div_ceil(FANOUT) {
+            let mut lanes = [HEAD_PAD; FANOUT];
+            for (lane, out) in lanes.iter_mut().enumerate() {
+                let i = FANOUT * j + lane;
+                if i < entries {
+                    *out = node_last(nodes, below, i);
+                }
+            }
+            push_node(nodes, &lanes);
+        }
+        below = level;
     }
+}
+
+/// Appends a tree over the `m` heads `head(0..m)` (`m >= 1`) to `nodes`
+/// and `levels`, leaves first; returns the number of levels. A run's
+/// head-B tree, whose heads are taken from the keys as the leaves are
+/// written; [`push_tree_heads`] builds the head-A tree from its column.
+fn push_tree(
+    m: usize,
+    head: impl Fn(usize) -> i32,
+    nodes: &mut Vec<Node>,
+    levels: &mut Vec<Level>,
+) -> usize {
+    let leaves = Level {
+        start: nodes.len(),
+        entries: m,
+    };
+    levels.push(leaves);
+    for j in 0..m.div_ceil(FANOUT) {
+        let base = FANOUT * j;
+        let real = m.saturating_sub(base).min(FANOUT);
+        let mut lanes = [HEAD_PAD; FANOUT];
+        for (lane, out) in lanes.iter_mut().enumerate().take(real) {
+            *out = head(base + lane);
+        }
+        push_node(nodes, &lanes);
+    }
+    push_upper(leaves, nodes, levels)
+}
+
+/// [`push_tree`] over the head column `heads` (non-empty): the leaves are
+/// whole 16-head chunks of the column, copied a node at a time, and the
+/// last chunk padded with `HEAD_PAD`.
+fn push_tree_heads(heads: &[i32], nodes: &mut Vec<Node>, levels: &mut Vec<Level>) -> usize {
+    let leaves = Level {
+        start: nodes.len(),
+        entries: heads.len(),
+    };
+    levels.push(leaves);
+    let (full, rest) = heads.as_chunks::<FANOUT>();
+    for lanes in full {
+        push_node(nodes, lanes);
+    }
+    if !rest.is_empty() {
+        let mut lanes = [HEAD_PAD; FANOUT];
+        for (out, h) in lanes.iter_mut().zip(rest) {
+            *out = *h;
+        }
+        push_node(nodes, &lanes);
+    }
+    push_upper(leaves, nodes, levels)
+}
+
+/// Whether `heads` may hold a run of more than 16 equal heads: such a run
+/// has equal heads 16 apart, whatever the order of the rest. One
+/// branch-free pass the compiler vectorizes; when it finds no such pair
+/// (no 17 consecutive index entries share a head A, as in a table of
+/// distinct keys), the build skips the two run passes.
+fn may_have_long_run(heads: &[i32]) -> bool {
+    let ahead = heads.get(FANOUT..).unwrap_or_default();
+    heads
+        .iter()
+        .zip(ahead)
+        .fold(false, |any, (a, b)| any | (a == b))
 }
 
 /// Lower bound of `h` in the tree whose levels (leaves first) are
@@ -311,53 +414,95 @@ fn settle<K: FenceKeys + ?Sized>(
 
 impl FenceIndex {
     /// Builds the index over `keys`.
+    ///
+    /// Sizes every buffer exactly before it fills it (slice 049a, ruling
+    /// 8): the build allocates the bytes the index keeps
+    /// ([`memory_bytes`](Self::memory_bytes)) and one transient, the head-A
+    /// column (`4 n` bytes, no more than the index's leaf nodes), with no
+    /// growth and no shrink.
     pub fn build<K: FenceKeys + ?Sized>(keys: &K) -> FenceIndex {
         let n = keys.count();
-        let mut idx = FenceIndex {
-            n,
-            ..FenceIndex::default()
-        };
         if n == 0 {
-            return idx;
+            return FenceIndex::default();
         }
         let cp = common_prefix(keys.key(0), keys.key(n - 1));
-        idx.cp = cp;
-        idx.prefixes
-            .extend_from_slice(keys.key(0).get(..cp).unwrap_or_default());
         let heads: Vec<i32> = (0..n).map(|i| head_at(keys.key(i), cp)).collect();
-        idx.a_levels = build_tree(&heads, &mut idx.nodes, &mut idx.levels);
-        idx.leaf_run = vec![NO_RUN; n.div_ceil(FANOUT)];
-
+        // The runs of more than 16 equal heads A: counted, then described,
+        // by the same walk; skipped when no two heads 16 apart are equal.
+        let run_len = |start: usize| {
+            let rest = heads.get(start..).unwrap_or_default();
+            match rest.split_first() {
+                Some((h, tail)) => 1 + tail.iter().take_while(|&x| x == h).count(),
+                None => 1,
+            }
+        };
+        let long_runs = may_have_long_run(&heads);
+        let mut n_runs = 0;
         let mut start = 0;
-        while start < n {
-            let h = heads[start];
-            let len = heads[start..].iter().take_while(|&&x| x == h).count();
+        while long_runs && start < n {
+            let len = run_len(start);
             if len > FANOUT {
-                let rcp = common_prefix(keys.key(start), keys.key(start + len - 1));
-                let p_off = idx.prefixes.len();
-                idx.prefixes
-                    .extend_from_slice(keys.key(start).get(cp..rcp).unwrap_or_default());
-                let b: Vec<i32> = (start..start + len)
-                    .map(|i| head_at(keys.key(i), rcp))
-                    .collect();
-                let lv_start = idx.levels.len();
-                let lv_len = build_tree(&b, &mut idx.nodes, &mut idx.levels);
-                idx.leaf_run[start / FANOUT] = idx.runs.len();
-                idx.runs.push(Run {
-                    start,
-                    len,
-                    rcp,
-                    p_off,
-                    lv_start,
-                    lv_len,
-                });
+                n_runs += 1;
             }
             start += len;
         }
-        idx.nodes.shrink_to_fit();
-        idx.prefixes.shrink_to_fit();
-        idx.levels.shrink_to_fit();
-        idx.runs.shrink_to_fit();
+        // Each run's prefix, levels and nodes follow the head-A tree's.
+        let (a_levels, a_nodes) = tree_shape(n);
+        let mut runs = Vec::with_capacity(n_runs);
+        let (mut n_levels, mut n_nodes, mut n_prefix) = (a_levels, a_nodes, cp);
+        let mut start = 0;
+        while n_runs > 0 && start < n {
+            let len = run_len(start);
+            if len > FANOUT {
+                let rcp = common_prefix(keys.key(start), keys.key(start + len - 1));
+                let (lv_len, nodes) = tree_shape(len);
+                runs.push(Run {
+                    start,
+                    len,
+                    rcp,
+                    p_off: n_prefix,
+                    lv_start: n_levels,
+                    lv_len,
+                });
+                n_prefix += rcp.saturating_sub(cp);
+                n_levels += lv_len;
+                n_nodes += nodes;
+            }
+            start += len;
+        }
+        let mut idx = FenceIndex {
+            n,
+            cp,
+            prefixes: Vec::with_capacity(n_prefix),
+            nodes: Vec::with_capacity(n_nodes),
+            levels: Vec::with_capacity(n_levels),
+            a_levels,
+            leaf_run: vec![NO_RUN; n.div_ceil(FANOUT)],
+            runs: Vec::new(),
+        };
+        idx.prefixes
+            .extend_from_slice(keys.key(0).get(..cp).unwrap_or_default());
+        push_tree_heads(&heads, &mut idx.nodes, &mut idx.levels);
+        drop(heads);
+        for (r, run) in runs.iter().enumerate() {
+            idx.prefixes
+                .extend_from_slice(keys.key(run.start).get(cp..run.rcp).unwrap_or_default());
+            let (s, rcp) = (run.start, run.rcp);
+            push_tree(
+                run.len,
+                |i| head_at(keys.key(s + i), rcp),
+                &mut idx.nodes,
+                &mut idx.levels,
+            );
+            if let Some(slot) = idx.leaf_run.get_mut(s / FANOUT) {
+                *slot = r;
+            }
+        }
+        idx.runs = runs;
+        debug_assert_eq!(idx.nodes.len(), idx.nodes.capacity());
+        debug_assert_eq!(idx.levels.len(), idx.levels.capacity());
+        debug_assert_eq!(idx.prefixes.len(), idx.prefixes.capacity());
+        debug_assert_eq!(idx.runs.len(), idx.runs.capacity());
         idx
     }
 
@@ -656,6 +801,135 @@ mod tests {
                 probes.extend([b"mmm".to_vec(), b"mmmm".to_vec(), b"mmmn".to_vec()]);
                 let snaps: Vec<Seq> = (0..=2 * len as Seq + 1).collect();
                 check(&keys, &probes, &snaps);
+            }
+        }
+    }
+
+    /// The tree build before slice 049a's ruling 8 (level by level through
+    /// a copy of the heads), as the oracle for `push_tree`'s layout.
+    fn reference_tree(heads: &[i32]) -> (Vec<[u8; 64]>, Vec<(usize, usize)>) {
+        let (mut nodes, mut levels) = (Vec::new(), Vec::new());
+        let mut cur = heads.to_vec();
+        loop {
+            levels.push((nodes.len(), cur.len()));
+            let mut next = Vec::new();
+            for chunk in cur.chunks(FANOUT) {
+                let mut node = [0u8; 64];
+                for (lane, out) in node.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let h = chunk.get(lane).copied().unwrap_or(HEAD_PAD);
+                    out.copy_from_slice(&h.to_le_bytes());
+                }
+                nodes.push(node);
+                next.extend(chunk.last());
+            }
+            if next.len() <= 1 {
+                return (nodes, levels);
+            }
+            cur = next;
+        }
+    }
+
+    /// Slice 049a, ruling 8: the exactly sized build lays out the same
+    /// nodes and levels as the reference, at every size up to four levels
+    /// deep, with `tree_shape` predicting both counts.
+    #[test]
+    fn exact_build_keeps_the_tree_layout() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for m in (1..=300).chain([4095, 4096, 4097, 65_536, 65_537]) {
+            let mut heads: Vec<i32> = (0..m)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    (rng >> 40) as i32 - (1 << 23)
+                })
+                .collect();
+            heads.sort_unstable();
+            let (want_nodes, want_levels) = reference_tree(&heads);
+            let (lv, nd) = tree_shape(m);
+            let (mut nodes, mut levels) = (Vec::with_capacity(nd), Vec::with_capacity(lv));
+            let got = push_tree(m, |i| heads[i], &mut nodes, &mut levels);
+            assert_eq!(
+                (got, levels.len(), nodes.len()),
+                (lv, lv, nd),
+                "m = {m}: shape"
+            );
+            assert_eq!(nodes.capacity(), nd, "m = {m}: nodes grew");
+            assert_eq!(levels.capacity(), lv, "m = {m}: levels grew");
+            let got_levels: Vec<(usize, usize)> =
+                levels.iter().map(|l| (l.start, l.entries)).collect();
+            assert_eq!(got_levels, want_levels, "m = {m}: levels");
+            let got_nodes: Vec<[u8; 64]> = nodes.iter().map(|n| n.0).collect();
+            assert!(got_nodes == want_nodes, "m = {m}: node bytes");
+        }
+    }
+
+    /// The head-A tree's column path (`push_tree_heads`, whole-chunk leaf
+    /// copies) lays out the same nodes and levels as the reference and as
+    /// `push_tree`, with ties and at every size up to four levels deep.
+    #[test]
+    fn column_build_keeps_the_tree_layout() {
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        for m in (1..=300).chain([4095, 4096, 4097, 65_536, 65_537]) {
+            let mut heads: Vec<i32> = (0..m)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    // Few distinct values at small sizes: ties and runs.
+                    ((rng >> 40) as i32 - (1 << 23)) / (1 << (20 - (m % 21)))
+                })
+                .collect();
+            heads.sort_unstable();
+            let (want_nodes, want_levels) = reference_tree(&heads);
+            let (lv, nd) = tree_shape(m);
+            let (mut nodes, mut levels) = (Vec::with_capacity(nd), Vec::with_capacity(lv));
+            let got = push_tree_heads(&heads, &mut nodes, &mut levels);
+            assert_eq!(
+                (got, levels.len(), nodes.len()),
+                (lv, lv, nd),
+                "m = {m}: shape"
+            );
+            assert_eq!(nodes.capacity(), nd, "m = {m}: nodes grew");
+            assert_eq!(levels.capacity(), lv, "m = {m}: levels grew");
+            let got_levels: Vec<(usize, usize)> =
+                levels.iter().map(|l| (l.start, l.entries)).collect();
+            assert_eq!(got_levels, want_levels, "m = {m}: levels");
+            let got_nodes: Vec<[u8; 64]> = nodes.iter().map(|n| n.0).collect();
+            assert!(got_nodes == want_nodes, "m = {m}: node bytes");
+        }
+    }
+
+    /// `may_have_long_run` never misses a run of more than 16 equal heads,
+    /// in any order, and on sorted heads finds exactly those.
+    #[test]
+    fn long_run_check_misses_no_run() {
+        let longest = |h: &[i32]| {
+            h.chunk_by(|a, b| a == b)
+                .map(<[i32]>::len)
+                .max()
+                .unwrap_or(0)
+        };
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for m in 0..200usize {
+            for distinct in [1i32, 2, 5, 9, 13, 40, 1000] {
+                let mut heads: Vec<i32> = (0..m)
+                    .map(|_| {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        (rng % distinct as u64) as i32
+                    })
+                    .collect();
+                if longest(&heads) > FANOUT {
+                    assert!(may_have_long_run(&heads), "m = {m}, unsorted");
+                }
+                heads.sort_unstable();
+                assert_eq!(
+                    may_have_long_run(&heads),
+                    longest(&heads) > FANOUT,
+                    "m = {m}, distinct = {distinct}, sorted"
+                );
             }
         }
     }

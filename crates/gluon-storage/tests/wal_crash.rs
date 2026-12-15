@@ -110,6 +110,9 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
 enum Op {
     Put(Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
+    /// Slice 049a: op 3 (design 05 §2.1), `[start, end)`; `None` is no
+    /// upper bound (`end_len = 0`).
+    Range(Vec<u8>, Option<Vec<u8>>),
 }
 
 /// A `WriteBatch` body (batch.rs): `u32 count`, then per op
@@ -131,6 +134,16 @@ fn batch(ops: &[Op]) -> Vec<u8> {
                 put_varint(&mut b, 0);
                 put_varint(&mut b, k.len() as u64);
                 b.extend_from_slice(k);
+            }
+            Op::Range(s, e) => {
+                b.push(3);
+                put_varint(&mut b, 0);
+                put_varint(&mut b, s.len() as u64);
+                put_varint(&mut b, e.as_ref().map_or(0, |e| e.len() as u64));
+                b.extend_from_slice(s);
+                if let Some(e) = e {
+                    b.extend_from_slice(e);
+                }
             }
         }
     }
@@ -1600,4 +1613,181 @@ fn mixed_crash_cycles_never_resurrect() {
     // Slice 031 (review L5): what the new knobs changed (counted over this
     // binary's tests so far).
     eprintln!("wal_crash: knob firings: {}", audit_util::knob_firings());
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049a: records holding batch op 3 (design 05 §2.1). The WAL's rules
+// do not change (no `RECORD_VERSION` bump, §7); these check that records
+// holding op 3 are appended, recovered intact and torn or lost by today's
+// rules.
+// ---------------------------------------------------------------------------
+
+/// A batch of 1 to 3 ops, at least one of them op 3: bounded (start below
+/// end) or unbounded, empty starts, `FF` keys and 1,024-byte bounds among
+/// them; puts and deletes beside.
+fn rand_range_body(rng: &mut SimRng) -> Vec<u8> {
+    let n = 1 + rng.below(3);
+    let at = rng.below(n);
+    let ops: Vec<Op> = (0..n)
+        .map(|i| {
+            if i == at || rng.chance(1, 3) {
+                let mut s = rand_key(rng);
+                if rng.chance(1, 10) {
+                    s = vec![0xFF; 1024];
+                }
+                let e = if rng.chance(1, 4) || s == vec![0xFF; 1024] {
+                    None
+                } else {
+                    // An end above the start: the start with a byte after it.
+                    let mut e = s.clone();
+                    if e.len() < 1024 {
+                        e.push(rng.next_u64() as u8);
+                    } else {
+                        e = vec![0xFF; 1024];
+                        if s == e {
+                            return Op::Range(s, None);
+                        }
+                    }
+                    Some(e)
+                };
+                Op::Range(s, e)
+            } else if rng.chance(1, 4) {
+                Op::Del(rand_key(rng))
+            } else {
+                let vlen = rng.below(80);
+                Op::Put(rand_key(rng), rand_bytes(rng, vlen))
+            }
+        })
+        .collect();
+    batch(&ops)
+}
+
+/// [`crash_cycles`] with every appended record holding op 3.
+fn range_crash_cycles(seed: u64, cycles: usize, kind_of: impl Fn(&mut SimRng) -> CrashKind) {
+    let mut rng = SimRng::new(seed ^ 0x049A_0000);
+    let mut fs = new_fs();
+    audit_util::Knobs::from_env().apply(&fs);
+    let mut first = Some(create(&fs, 1, 0, 0, 1));
+    let mut counter = 1;
+    let mut seq: Seq = 1;
+    let mut durable: Vec<Rec> = Vec::new();
+    let mut tail = None;
+    for cycle in 0..cycles {
+        let mut life = Life::default();
+        if rng.chance(2, 3) {
+            fs.cut_power_after(rng.below(150));
+        }
+        let steps = 5 + rng.below(35);
+        let writer = match first.take() {
+            Some(w) => Some(w),
+            None => {
+                let (prev, prev_end) = tail.expect("segment 1 is durable, so a tail exists");
+                counter += 1;
+                WalWriter::create(&dynfs(&fs), store(), counter, prev, prev_end, seq).ok()
+            }
+        };
+        if let Some(mut w) = writer {
+            for _ in 0..steps {
+                match rng.below(10) {
+                    0..=5 => {
+                        let r = (seq, rand_range_body(&mut rng));
+                        seq = seq_after(&r);
+                        life.attempted.push(r.clone());
+                        match w.append(r.0, &r.1) {
+                            Ok(()) => {}
+                            Err(Error::InvalidArgument(m)) => {
+                                panic!("cycle {cycle}: a well-formed op 3 refused at append: {m}")
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    6 | 7 => {
+                        if w.sync().is_err() {
+                            break;
+                        }
+                        life.acked = life.attempted.len();
+                    }
+                    _ => {
+                        counter += 1;
+                        if w.rollover(counter, seq).is_err() {
+                            break;
+                        }
+                        life.acked = life.attempted.len();
+                    }
+                }
+            }
+        }
+        let kind = kind_of(&mut rng);
+        let img = fs.crash(kind, &mut rng);
+        let ctx = format!("cycle {cycle} ({kind:?})");
+        let r = recover_ok(&img, 1, &ctx);
+        check_prefix(&ctx, &r.records, &durable, &life);
+        let (tn, _) = r.tail.unwrap_or_else(|| panic!("{ctx}: no tail"));
+        seal_recovered(&dynfs(&img), store(), tn).unwrap_or_else(|e| panic!("{ctx}: seal: {e}"));
+        durable = r.records;
+        tail = r.tail;
+        seq = durable.last().map(seq_after).unwrap_or(1);
+        fs = img;
+    }
+}
+
+/// Slice 049a §4.1: records holding op 3 under power loss and process
+/// crashes, several lives per seed: recovery returns an acknowledged prefix,
+/// never a resurrected or reordered record. `GLUON_CRASH_SEEDS` seeds (20
+/// in Small).
+#[test]
+fn range_records_crash_cycles() {
+    for_each_seed("range_records_crash_cycles", |seed| {
+        range_crash_cycles(seed, 4, |rng| {
+            if rng.chance(1, 2) {
+                CrashKind::Process
+            } else {
+                CrashKind::PowerLoss
+            }
+        });
+    });
+}
+
+/// Slice 049a §4.1: a tail of records holding op 3, truncated at every
+/// offset, recovers exactly the complete records before the cut; a flipped
+/// byte stops recovery before the damaged record.
+#[test]
+fn range_records_torn_or_flipped() {
+    let bodies = [
+        batch(&[Op::Range(b"a".to_vec(), Some(b"c".to_vec()))]),
+        batch(&[put(b"k", &[7; 600]), Op::Range(Vec::new(), None)]),
+        batch(&[Op::Range(vec![0xFF; 1024], None), del(b"k")]),
+    ];
+    let mut rs: Vec<Rec> = Vec::new();
+    let mut s = 1;
+    for b in &bodies {
+        rs.push((s, b.clone()));
+        s += op_count(b);
+    }
+    let seg = segment_bytes(1, 0, 0, 1, &rs);
+    let ends = rec_ends(&rs);
+    let r = recover_ok(&build(&Segs::from([(1, seg.clone())])), 1, "intact");
+    assert!(r.records == rs, "intact: got seqs {:?}", seqs(&r.records));
+    for t in HDR as usize..=seg.len() {
+        let ctx = format!("truncated to {t}");
+        let r = recover_ok(&build(&Segs::from([(1, seg[..t].to_vec())])), 1, &ctx);
+        let k = ends.iter().filter(|&&e| e <= t as u64).count();
+        assert!(
+            r.records == rs[..k],
+            "{ctx}: got seqs {:?}",
+            seqs(&r.records)
+        );
+    }
+    for i in HDR as usize..seg.len() {
+        let mut b = seg.clone();
+        b[i] ^= 1 << (i % 8);
+        let ctx = format!("byte {i} flipped");
+        let r = recover_ok(&build(&Segs::from([(1, b)])), 1, &ctx);
+        let j = ends.iter().filter(|&&e| e <= i as u64).count();
+        assert!(
+            r.records == rs[..j],
+            "{ctx}: got seqs {:?}",
+            seqs(&r.records)
+        );
+    }
 }

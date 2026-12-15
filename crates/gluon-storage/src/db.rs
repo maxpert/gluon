@@ -133,7 +133,7 @@ use std::thread::{self, JoinHandle};
 
 use arc_swap::{ArcSwap, Guard};
 
-use crate::batch::{BatchIter, WriteBatch};
+use crate::batch::{BatchIter, BatchOp, WriteBatch};
 use crate::bounds::{self, Bounds, TableBounds, handle_bounds};
 use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::{BatchCache, CacheRef, Pages, SharedPages};
@@ -1922,6 +1922,19 @@ fn missing_is_corruption(e: Error, what: &Path) -> Error {
 
 /// Checks the shape of a recovered version: key ranges are ordered within
 /// each table, and L1+ tables are sorted and do not overlap.
+/// Slice 049a (design 05 §2.4): the newest sequence table `t` holds, of
+/// its point entries (`max_seq`) and of its range tombstones
+/// (`rd_max_seq`): a tombstone-only table can hold the store's last
+/// sequence.
+fn table_last_seq(t: &TableMeta) -> Seq {
+    let rd = match t.rd {
+        Some(_) if planted_page(PageCanary::RdLastSeqPointOnly) => 0,
+        Some(r) => r.max_seq,
+        None => 0,
+    };
+    t.max_seq.max(rd)
+}
+
 fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     for (l, tables) in levels.iter().enumerate() {
         for t in tables {
@@ -2087,8 +2100,17 @@ impl Replay<'_> {
         match ev {
             wal::ReplayEvent::Record(seq, body) => {
                 for (i, op) in BatchIter::new(body)?.enumerate() {
-                    let op = op?;
-                    self.cur.insert(op.key, seq + i as u64, op.kind, op.value);
+                    let BatchOp::Point { kind, key, value } = op? else {
+                        // Slice 049a: refused until 049d replays it. The
+                        // open fails, so the ops inserted before it (in a
+                        // memtable no flush has seen: flushes happen only
+                        // between segments) are dropped with it.
+                        return Err(Error::corruption(format!(
+                            "the WAL record at seq {seq} holds batch op 3 (a range delete), \
+                             which this build does not replay"
+                        )));
+                    };
+                    self.cur.insert(key, seq + i as u64, kind, value);
                 }
             }
             wal::ReplayEvent::SegmentEnd { next, last_seq } => {
@@ -3023,7 +3045,7 @@ impl Db {
                 .levels
                 .iter()
                 .flatten()
-                .any(|t| t.max_seq >= state.last_seq)
+                .any(|t| table_last_seq(t) >= state.last_seq)
         {
             return Err(Error::corruption(format!(
                 "no WAL segment holds the log from floor {floor}, but the manifest's last seq \
@@ -3084,10 +3106,16 @@ impl Db {
             .into());
         }
         let last_seq = state.last_seq.max(end.max_seq);
-        if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
+        if let Some(t) = state
+            .levels
+            .iter()
+            .flatten()
+            .find(|t| table_last_seq(t) > last_seq)
+        {
             return Err(Error::corruption(format!(
                 "table {} holds seq {}, above the last seq {last_seq}",
-                t.number, t.max_seq
+                t.number,
+                table_last_seq(t)
             ))
             .into());
         }
@@ -4458,13 +4486,15 @@ impl Core {
         // shares is reported as such whatever its op count.
         let mut charge = 0u64;
         for op in BatchIter::new(batch.body())? {
-            let op = op?;
-            let value = if op.kind == Kind::Value {
-                op.value.len()
-            } else {
-                0
+            let BatchOp::Point { kind, key, value } = op? else {
+                // Slice 049a: refused, nothing written, until 049d.
+                return Err(Error::InvalidArgument(
+                    "a batch holding delete_range (batch op 3): not supported until slice 049d"
+                        .into(),
+                ));
             };
-            charge = charge.saturating_add(memtable::entry_charge(op.key.len(), value) as u64);
+            let value = if kind == Kind::Value { value.len() } else { 0 };
+            charge = charge.saturating_add(memtable::entry_charge(key.len(), value) as u64);
         }
         // A batch may borrow the metadata share's unused bytes, as a
         // replay does, but no more (review round 2, L3): the memtables
@@ -4577,8 +4607,18 @@ impl Core {
         let decoded = BatchIter::new(batch.body());
         let decoded = self.guard(decoded)?;
         for (i, op) in decoded.enumerate() {
-            let op = self.guard(op)?;
-            mem.insert(op.key, first + i as u64, op.kind, op.value);
+            match self.guard(op)? {
+                BatchOp::Point { kind, key, value } => {
+                    mem.insert(key, first + i as u64, kind, value);
+                }
+                // Refused above, before the WAL: never reached. Were it
+                // reached, the WAL would be ahead of the memtable.
+                BatchOp::Range { .. } => {
+                    return self.guard(Err(Error::corruption(
+                        "batch op 3 reached the memtable insert",
+                    )));
+                }
+            }
         }
         w.last_seq = last;
         self.visible.store(last, Ordering::Release);
@@ -4602,7 +4642,9 @@ impl Core {
             && let Ok(ops) = BatchIter::new(batch.body())
         {
             for op in ops.flatten() {
-                ec.stamp(key_hash(op.key), last);
+                if let BatchOp::Point { key, .. } = op {
+                    ec.stamp(key_hash(key), last);
+                }
             }
         }
         ec.hook(Point::WriteStamped);
@@ -5650,7 +5692,9 @@ fn candidates<'a>(
 fn kill_batch(ec: &EntryCache, batch: &WriteBatch) {
     if let Ok(ops) = BatchIter::new(batch.body()) {
         for op in ops.flatten() {
-            ec.kill(key_hash(op.key), op.key);
+            if let BatchOp::Point { key, .. } = op {
+                ec.kill(key_hash(key), key);
+            }
         }
     }
 }
@@ -6596,6 +6640,7 @@ mod tests {
                     nonce: handle.meta.nonce,
                     store_uuid: out.identity.store_uuid,
                     origin_shard: out.identity.origin_shard,
+                    rd: None,
                 },
                 handle.meta,
                 "oldest {oldest}"

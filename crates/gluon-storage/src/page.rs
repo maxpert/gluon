@@ -531,6 +531,18 @@ pub mod canary {
         /// the pointer's end kind (it skips a neighbour that starts at an
         /// exclusive end).
         PointerSkipsTouching,
+        /// Slice 049a: the load skips rule 12's comparison of the extended
+        /// bounds and the `rd_*` values with the manifest's tag 8 record.
+        RdSkipsManifestMatch,
+        /// Slice 049a: the section's decode skips the canonical-form check
+        /// (touching fragments with equal lists are accepted).
+        RdAcceptsEqualTouching,
+        /// Slice 049a: recovery's last sequence ignores `rd_max_seq` (it
+        /// takes the point entries' `max_seq` only).
+        RdLastSeqPointOnly,
+        /// Slice 049a: the section is decoded before its charge is taken
+        /// (before `open_charged`'s `before_meta`).
+        RdChargeAfterDecode,
     }
 
     thread_local! {
@@ -654,6 +666,15 @@ mod canary {
         ExclusiveAsInclusive,
         #[allow(dead_code)]
         PointerSkipsTouching,
+        // Slice 049a (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        RdSkipsManifestMatch,
+        #[allow(dead_code)]
+        RdAcceptsEqualTouching,
+        #[allow(dead_code)]
+        RdLastSeqPointOnly,
+        #[allow(dead_code)]
+        RdChargeAfterDecode,
     }
 
     #[inline(always)]

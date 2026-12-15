@@ -68,13 +68,21 @@ impl QueryEnd<'_> {
 }
 
 impl<'a> TableBounds<'a> {
-    /// 049c: always `End::Inclusive` (tag 7). 049a makes it read tag 8's `bound_flags`.
+    /// The bounds of a manifest record: tag 7 (`rd` is `None`) is
+    /// `Inclusive`; tag 8's `bound_flags` (slice 049a, design 05 §2.4) is
+    /// 0 `Inclusive`, 1 `Exclusive`, 2 `Unbounded` (the manifest refuses
+    /// any other value).
     #[inline]
     pub(crate) fn of(meta: &'a TableMeta) -> TableBounds<'a> {
+        let end = match meta.rd.map(|r| r.bound_flags) {
+            Some(1) => End::Exclusive,
+            Some(2) => End::Unbounded,
+            _ => End::Inclusive,
+        };
         TableBounds {
             smallest: &meta.smallest,
             largest: &meta.largest,
-            end: End::Inclusive,
+            end,
         }
     }
 

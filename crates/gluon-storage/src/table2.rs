@@ -145,6 +145,7 @@ use crate::pipeline::point::{
     VALUE_PREFETCH_BYTES, burst_cap, count_copy, next_cluster, prefetch_lines, prefetch_on,
     recycle, take_frame, whole_group,
 };
+use crate::range_del::{FragList, FragListBuilder};
 use gluon_sys::AlignedBuf;
 
 pub use crate::page::{
@@ -372,6 +373,345 @@ pub struct Footer {
     pub old_inline_max: u16,
     pub smallest: Vec<u8>,
     pub largest: Vec<u8>,
+    /// Slice 049a (design 05 §2.2): `Some` exactly when flag bit 0
+    /// `HAS_RANGE_DELS` is set.
+    pub rd: Option<FooterRd>,
+}
+
+/// Slice 049a: the footer's range-tombstone fields, `0xC4..0xE8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FooterRd {
+    pub pages: u32,
+    pub fragments: u32,
+    pub seqs: u32,
+    pub min_seq: Seq,
+    pub max_seq: Seq,
+    pub key_bytes: u64,
+}
+
+/// Slice 049a: `page_type` of a range-tombstone section page.
+pub const PAGE_TYPE_RANGE_DEL: u8 = 9;
+
+/// Slice 049a (design 05 §2.4): a table's extended bounds `(smallest,
+/// largest, bound_flags)` from its footer and its fragments. `smallest` is
+/// the lower of the first point key and the first fragment's start. With
+/// `p` the last point key and `e` the last fragment's end: an unbounded
+/// last fragment gives `("", 2)`; `e > p`, or no entries, `(e, 1)`
+/// (exclusive); otherwise `(p, 0)` (`e = p` among them: the fragment does
+/// not hold `p`). Without fragments (`None` or empty): the point bounds,
+/// inclusive.
+pub fn extended_bounds(footer: &Footer, frags: Option<&FragList>) -> (Vec<u8>, Vec<u8>, u8) {
+    let points = (footer.entries > 0).then_some((&footer.smallest[..], &footer.largest[..]));
+    let Some((l, last)) = frags.and_then(|l| Some((l, l.len().checked_sub(1)?))) else {
+        return (footer.smallest.clone(), footer.largest.clone(), 0);
+    };
+    let first = l.start(0);
+    let smallest = match points {
+        Some((s, _)) if s < first => s,
+        _ => first,
+    }
+    .to_vec();
+    match (l.end(last), points) {
+        (None, _) => (smallest, Vec::new(), 2),
+        (Some(e), None) => (smallest, e.to_vec(), 1),
+        (Some(e), Some((_, p))) if e > p => (smallest, e.to_vec(), 1),
+        (Some(_), Some((_, p))) => (smallest, p.to_vec(), 0),
+    }
+}
+
+/// Slice 049a: the range-tombstone section of `frags` (canonical, not
+/// empty) as its stream records, written straight into `n_pages` pages
+/// (design 05 §2.2): each page `used`, a zero word, then `used` stream
+/// bytes, every page but the last full. Not sealed.
+fn section_pages(frags: &FragList, n_pages: usize) -> Vec<PageBuf> {
+    struct Out {
+        pages: Vec<PageBuf>,
+        /// Stream bytes in the last page.
+        used: usize,
+    }
+    impl Out {
+        fn put(&mut self, mut b: &[u8]) {
+            while !b.is_empty() {
+                if self.pages.is_empty() || self.used == RD_USED_MAX {
+                    self.pages.push([0u8; PAGE_SIZE]);
+                    self.used = 0;
+                }
+                let take = b.len().min(RD_USED_MAX - self.used);
+                if let Some(page) = self.pages.last_mut() {
+                    let at = RD_STREAM + self.used;
+                    page[at..at + take].copy_from_slice(&b[..take]);
+                    self.used += take;
+                    put32(page, RD_USED, self.used as u32);
+                }
+                b = &b[take..];
+            }
+        }
+    }
+    let mut out = Out {
+        pages: Vec::with_capacity(n_pages),
+        used: 0,
+    };
+    let mut head = Vec::with_capacity(30);
+    for i in 0..frags.len() {
+        let (start, end, seqs) = (frags.start(i), frags.end(i), frags.seqs(i));
+        head.clear();
+        crate::coding::put_varint(&mut head, start.len() as u64);
+        crate::coding::put_varint(&mut head, end.map_or(0, <[u8]>::len) as u64);
+        crate::coding::put_varint(&mut head, seqs.len() as u64);
+        out.put(&head);
+        out.put(start);
+        out.put(end.unwrap_or_default());
+        for q in seqs {
+            out.put(&q.to_le_bytes());
+        }
+    }
+    out.pages
+}
+
+/// Slice 049a: the stream of a verified section, read across its pages (a
+/// record may cross a page boundary) without copying it whole: a key that
+/// crosses is copied into a scratch buffer of [`MAX_KEY_LEN`] bytes.
+struct Stream<'a> {
+    pages: &'a [PageBuf],
+    /// The page being read, and the offset in its stream bytes.
+    page: usize,
+    at: usize,
+}
+
+impl<'a> Stream<'a> {
+    /// The stream bytes of page `i` (its `used` was verified).
+    fn part(&self, i: usize) -> &'a [u8] {
+        self.pages.get(i).map_or(&[][..], |b| {
+            let used = (le32(b, RD_USED) as usize).min(RD_USED_MAX);
+            &b[RD_STREAM..RD_STREAM + used]
+        })
+    }
+
+    /// The bytes not yet read in the current page, moving to the next page
+    /// when it is done; empty at the stream's end.
+    fn rest(&mut self) -> &'a [u8] {
+        loop {
+            if self.page >= self.pages.len() {
+                return &[];
+            }
+            let p = self.part(self.page);
+            if self.at < p.len() {
+                return &p[self.at..];
+            }
+            self.page += 1;
+            self.at = 0;
+        }
+    }
+
+    fn at_end(&mut self) -> bool {
+        self.rest().is_empty()
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        let b = *self
+            .rest()
+            .first()
+            .ok_or_else(|| corrupt("range tombstones: the stream ends inside a record"))?;
+        self.at += 1;
+        Ok(b)
+    }
+
+    /// A canonical LEB128 varint of at most `max`.
+    fn varint(&mut self, max: u64) -> Result<u64> {
+        let mut v: u64 = 0;
+        for i in 0..10 {
+            let b = self.u8()?;
+            if i == 9 && b > 1 {
+                return Err(corrupt("range tombstones: a varint overflows"));
+            }
+            v |= u64::from(b & 0x7F) << (7 * i);
+            if b & 0x80 == 0 {
+                if i > 0 && b == 0 {
+                    return Err(corrupt("range tombstones: a non-canonical varint"));
+                }
+                if v > max {
+                    return Err(corrupt(format!(
+                        "range tombstones: a length of {v}, above {max}"
+                    )));
+                }
+                return Ok(v);
+            }
+        }
+        Err(corrupt("range tombstones: a varint is too long"))
+    }
+
+    /// The next `n` bytes (`n <= scratch.len()`): in place when they lie in
+    /// one page, else copied into `scratch`.
+    fn bytes<'s>(&mut self, n: usize, scratch: &'s mut [u8]) -> Result<&'s [u8]>
+    where
+        'a: 's,
+    {
+        let r = self.rest();
+        if r.len() >= n {
+            self.at += n;
+            return Ok(&r[..n]);
+        }
+        let out = scratch
+            .get_mut(..n)
+            .ok_or_else(|| corrupt("range tombstones: a key above 1,024 bytes"))?;
+        let mut got = 0;
+        while got < n {
+            let r = self.rest();
+            if r.is_empty() {
+                return Err(corrupt("range tombstones: the stream ends inside a record"));
+            }
+            let take = r.len().min(n - got);
+            out[got..got + take].copy_from_slice(&r[..take]);
+            got += take;
+            self.at += take;
+        }
+        Ok(out)
+    }
+
+    fn u64(&mut self) -> Result<Seq> {
+        let mut d = [0u8; 8];
+        let b = self.bytes(8, &mut d)?;
+        let mut w = [0u8; 8];
+        w.copy_from_slice(b);
+        Ok(u64::from_le_bytes(w))
+    }
+}
+
+/// Slice 049a: verifies the range-tombstone section `pages` (logical pages
+/// `first..`) of the table with footer `f`, whose `rd` is `rd` (rules 1 to
+/// 3 held), and decodes it into a flat list (design 05 §2.3, rules 4 to
+/// 10): each page's trailer (type 9, the object's id, its own number),
+/// `used` (4,064 in every page but the last, `1..=4,064` in it), the zero
+/// reserved word and the zeros after `used`; then exactly `rd_fragments`
+/// records ending exactly at the stream's end, with canonical varints,
+/// keys of at most 1,024 bytes, `start < end` when bounded and only the
+/// last unbounded, sorted without overlap, non-empty strictly descending
+/// lists within `[rd_min_seq, rd_max_seq]` attaining both, the totals
+/// equal to `rd_seqs` and `rd_key_bytes`, and the canonical form. The
+/// list's columns are sized by the footer's totals (which rule 3 bounded
+/// by the section's size) and filled with no further allocation, but for
+/// the fence above 16 fragments and the copy of a long list that crosses
+/// a page.
+fn decode_section(
+    f: &Footer,
+    rd: &FooterRd,
+    pages: &[PageBuf],
+    first: u32,
+    seed: u64,
+    k: &Kernels,
+) -> Result<FragList> {
+    if pages.len() != rd.pages as usize {
+        return Err(corrupt("range tombstones: a short read of the section"));
+    }
+    for (i, b) in pages.iter().enumerate() {
+        let no = first
+            .checked_add(i as u32)
+            .ok_or_else(|| corrupt("range tombstones: a page past 2^32"))?;
+        check_trailer(
+            b,
+            seed,
+            f.object_id,
+            no,
+            PAGE_TYPE_RANGE_DEL,
+            "range tombstone page",
+            k,
+        )?;
+        let used = le32(b, RD_USED) as usize;
+        let last = i + 1 == pages.len();
+        let ok_used = if last {
+            (1..=RD_USED_MAX).contains(&used)
+        } else {
+            used == RD_USED_MAX
+        };
+        if !ok_used || le32(b, RD_RESERVED) != 0 || !zero(k, &b[RD_STREAM + used..PAYLOAD_END]) {
+            return Err(corrupt(format!(
+                "range tombstone page at {no}: used, the reserved word or a byte after the \
+                 stream is wrong"
+            )));
+        }
+    }
+    // Rule 3 bounded the totals by the section's bytes (at most 2^44).
+    let (n, total_seqs) = (rd.fragments as usize, rd.seqs as usize);
+    let key_bytes = usize::try_from(rd.key_bytes)
+        .map_err(|_| corrupt("range tombstones: rd_key_bytes above the address space"))?;
+    let mut b = FragListBuilder::with_capacity(n, total_seqs, key_bytes);
+    let mut s = Stream {
+        pages,
+        page: 0,
+        at: 0,
+    };
+    let (mut start_buf, mut end_buf) = ([0u8; MAX_KEY_LEN], [0u8; MAX_KEY_LEN]);
+    // A list's sequences, reused; at most the stream's bytes over 8.
+    let mut seqs: Vec<Seq> = Vec::new();
+    let (mut seen_seqs, mut seen_keys) = (0u64, 0u64);
+    let (mut lo, mut hi) = (Seq::MAX, 0);
+    let max_key = MAX_KEY_LEN as u64;
+    for i in 0..n {
+        let start_len = s.varint(max_key)? as usize;
+        let end_len = s.varint(max_key)? as usize;
+        let n_seqs = s.varint(u64::from(rd.seqs))?;
+        if n_seqs == 0 {
+            return Err(corrupt(format!(
+                "range tombstones: fragment {i} has no sequence"
+            )));
+        }
+        if end_len == 0 && i + 1 != n {
+            return Err(corrupt(format!(
+                "range tombstones: fragment {i} is unbounded and not the last"
+            )));
+        }
+        seen_seqs += n_seqs;
+        seen_keys += (start_len + end_len) as u64;
+        if seen_seqs > u64::from(rd.seqs) || seen_keys > rd.key_bytes {
+            return Err(corrupt(
+                "range tombstones: the stream holds more sequences or key bytes than the footer",
+            ));
+        }
+        let start = s.bytes(start_len, &mut start_buf)?;
+        let end = match end_len {
+            0 => None,
+            len => Some(s.bytes(len, &mut end_buf)?),
+        };
+        seqs.clear();
+        // `n_seqs <= rd_seqs`, which rule 3 bounded by the section.
+        seqs.reserve(n_seqs as usize);
+        for _ in 0..n_seqs {
+            let q = s.u64()?;
+            if q < rd.min_seq || q > rd.max_seq {
+                return Err(corrupt(format!(
+                    "range tombstones: fragment {i}: sequence {q} outside [rd_min_seq, \
+                     rd_max_seq]"
+                )));
+            }
+            lo = lo.min(q);
+            hi = hi.max(q);
+            seqs.push(q);
+        }
+        b.push(start, end, &seqs)
+            .map_err(|e| corrupt(format!("range tombstones: fragment {i}: {e}")))?;
+    }
+    if !s.at_end() {
+        return Err(corrupt(
+            "range tombstones: the stream does not end after rd_fragments records",
+        ));
+    }
+    if seen_seqs != u64::from(rd.seqs) || seen_keys != rd.key_bytes {
+        return Err(corrupt(
+            "range tombstones: rd_seqs or rd_key_bytes differs from the stream's",
+        ));
+    }
+    if lo != rd.min_seq || hi != rd.max_seq {
+        return Err(corrupt(
+            "range tombstones: rd_min_seq or rd_max_seq is not attained",
+        ));
+    }
+    let list = b.finish();
+    if !list.is_canonical() && !planted(Canary::RdAcceptsEqualTouching) {
+        return Err(corrupt(
+            "range tombstones: touching fragments with equal lists (not canonical)",
+        ));
+    }
+    Ok(list)
 }
 
 const F_VERSION: usize = 0x08;
@@ -414,6 +754,25 @@ const F_LARGE_BYTES: usize = 0xB8;
 const F_INLINE_MAX: usize = 0xC0;
 const F_OLD_INLINE_MAX: usize = 0xC2;
 const F_RESERVED_C4: usize = 0xC4;
+/// Slice 049a: the range-tombstone fields (flag bit 0 set), then reserved
+/// `0xE8..0x100`.
+const F_RD_PAGES: usize = 0xC4;
+const F_RD_FRAGMENTS: usize = 0xC8;
+const F_RD_SEQS: usize = 0xCC;
+const F_RD_MIN_SEQ: usize = 0xD0;
+const F_RD_MAX_SEQ: usize = 0xD8;
+const F_RD_KEY_BYTES: usize = 0xE0;
+const F_RESERVED_E8: usize = 0xE8;
+/// Slice 049a: footer flag bit 0, `HAS_RANGE_DELS`.
+const FLAG_HAS_RANGE_DELS: u32 = 1;
+/// Slice 049a: stream bytes per range-tombstone section page.
+const RD_USED_MAX: usize = PAYLOAD_END - RD_STREAM;
+/// Slice 049a: a section page's `used`, its reserved word, its stream.
+const RD_USED: usize = 0x00;
+const RD_RESERVED: usize = 0x04;
+const RD_STREAM: usize = 0x08;
+/// The smallest stream record: three one-byte varints and one sequence.
+const RD_MIN_RECORD: u64 = 11;
 const F_SMALLEST: usize = 0x100;
 const F_LARGEST: usize = 0x500;
 const F_KEYS_END: usize = 0x900;
@@ -426,6 +785,11 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
     let mut b = [0u8; PAGE_SIZE];
     b[..8].copy_from_slice(&FOOTER_MAGIC);
     put32(&mut b, F_VERSION, TABLE_VERSION);
+    put32(
+        &mut b,
+        F_FLAGS,
+        u32::from(f.rd.is_some()) * FLAG_HAS_RANGE_DELS,
+    );
     put64(&mut b, F_OBJECT_ID, f.object_id);
     put64(&mut b, F_NONCE, f.nonce);
     b[F_UUID..F_UUID + 16].copy_from_slice(&f.store_uuid);
@@ -439,7 +803,8 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
     put32(&mut b, F_FILTER_BLOCKS, f.filter_blocks);
     put32(&mut b, F_FILTER_MILLIBITS, f.filter_millibits_per_key);
     b[F_FILTER_PLANES] = f.filter_planes;
-    b[F_FILTER_HASH] = FILTER_HASH_XXH3;
+    // Slice 049a (decision 2): an entry-free table has no filter.
+    b[F_FILTER_HASH] = if f.entries == 0 { 0 } else { FILTER_HASH_XXH3 };
     b[F_INDEX_LEVELS] = f.index_levels;
     put32(&mut b, F_INDEX_FIRST, f.index_first);
     put32(&mut b, F_INDEX_PAGES, f.index_pages);
@@ -458,6 +823,14 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
     put64(&mut b, F_LARGE_BYTES, f.large_value_bytes);
     put16(&mut b, F_INLINE_MAX, f.inline_max);
     put16(&mut b, F_OLD_INLINE_MAX, f.old_inline_max);
+    if let Some(rd) = &f.rd {
+        put32(&mut b, F_RD_PAGES, rd.pages);
+        put32(&mut b, F_RD_FRAGMENTS, rd.fragments);
+        put32(&mut b, F_RD_SEQS, rd.seqs);
+        put64(&mut b, F_RD_MIN_SEQ, rd.min_seq);
+        put64(&mut b, F_RD_MAX_SEQ, rd.max_seq);
+        put64(&mut b, F_RD_KEY_BYTES, rd.key_bytes);
+    }
     b[F_SMALLEST..F_SMALLEST + f.smallest.len()].copy_from_slice(&f.smallest);
     b[F_LARGEST..F_LARGEST + f.largest.len()].copy_from_slice(&f.largest);
     seal(&mut b, f.object_id, page_no, PAGE_TYPE_FOOTER, seed, k);
@@ -501,9 +874,15 @@ fn parse_footer_with(
     if b[..8] != FOOTER_MAGIC {
         return bad("bad magic");
     }
-    if le32(b, F_VERSION) != TABLE_VERSION || le32(b, F_FLAGS) != 0 {
-        return bad("version is not 2 or flags are not 0");
+    if le32(b, F_VERSION) != TABLE_VERSION {
+        return bad("version is not 2");
     }
+    // Slice 049a: flag bit 0 (`HAS_RANGE_DELS`) only.
+    let flags = le32(b, F_FLAGS);
+    if flags & !FLAG_HAS_RANGE_DELS != 0 {
+        return bad("a flag bit above bit 0 is set");
+    }
+    let has_rd = flags & FLAG_HAS_RANGE_DELS != 0;
     let mut store_uuid = [0u8; 16];
     store_uuid.copy_from_slice(&b[F_UUID..F_UUID + 16]);
     let object_id = le64(b, F_OBJECT_ID);
@@ -526,9 +905,12 @@ fn parse_footer_with(
     if le32(b, F_WINDOW_FIRST) != 0 || le32(b, F_WINDOW_PAGES) != 0 || le32(b, F_WINDOW_KEYS) != 0 {
         return bad("window fields are not 0 (window pages are reserved)");
     }
+    // With the flag clear, `0xC4..0x100` is zero; with it set, the `rd_*`
+    // fields fill `0xC4..0xE8` (slice 049a, rule 1).
+    let reserved_from = if has_rd { F_RESERVED_E8 } else { F_RESERVED_C4 };
     if b[F_RESERVED_63] != 0
         || le16(b, F_RESERVED_AE) != 0
-        || !zero(k, &b[F_RESERVED_C4..F_SMALLEST])
+        || !zero(k, &b[reserved_from..F_SMALLEST])
         || !zero(k, &b[F_SMALLEST + smallest_len..F_LARGEST])
         || !zero(k, &b[F_LARGEST + largest_len..F_KEYS_END])
         || !zero(k, &b[F_KEYS_END..PAYLOAD_END])
@@ -568,8 +950,31 @@ fn parse_footer_with(
         old_inline_max: le16(b, F_OLD_INLINE_MAX),
         smallest: b[F_SMALLEST..F_SMALLEST + smallest_len].to_vec(),
         largest: b[F_LARGEST..F_LARGEST + largest_len].to_vec(),
+        rd: has_rd.then(|| FooterRd {
+            pages: le32(b, F_RD_PAGES),
+            fragments: le32(b, F_RD_FRAGMENTS),
+            seqs: le32(b, F_RD_SEQS),
+            min_seq: le64(b, F_RD_MIN_SEQ),
+            max_seq: le64(b, F_RD_MAX_SEQ),
+            key_bytes: le64(b, F_RD_KEY_BYTES),
+        }),
     };
     let u = u64::from;
+
+    // Slice 049a: the section's fields (rules 1, 3 and 8's bounds), before
+    // anything is sized by them.
+    let rd_pages = match &f.rd {
+        Some(rd) => {
+            if let Err(m) = check_footer_rd(rd) {
+                return bad(m);
+            }
+            rd.pages
+        }
+        None => 0,
+    };
+    if f.entries == 0 {
+        return check_entry_free(f, b[F_FILTER_HASH], pages).or_else(&bad);
+    }
 
     // Groups (design 04 §1.8 "Footer").
     if f.key_pages == 0 || f.group_pages < f.key_pages || u(f.group_pages) > 65 * u(f.key_pages) {
@@ -590,9 +995,11 @@ fn parse_footer_with(
     {
         return bad("filter_blocks is 0 or filter_pages_per_plane is not ceil(blocks / slots)");
     }
-    // Tiling: groups, large, (no windows), filter, index, footer.
+    // Tiling: groups, large, (no windows), filter, the range-tombstone
+    // section (slice 049a, decision 1), index, footer.
     let filter_first = u(f.group_pages) + u(f.large_pages);
-    let index_first = filter_first + u64::from(f.filter_planes) * u(f.filter_pages_per_plane);
+    let rd_first = filter_first + u64::from(f.filter_planes) * u(f.filter_pages_per_plane);
+    let index_first = rd_first + u(rd_pages);
     if u(f.filter_first) != filter_first || u(f.index_first) != index_first {
         return bad("filter_first or index_first does not tile");
     }
@@ -644,6 +1051,84 @@ fn parse_footer_with(
         .is_none_or(|s| s > f.raw_value_bytes)
     {
         return bad("run_value_bytes + large_value_bytes above raw_value_bytes");
+    }
+    Ok(f)
+}
+
+/// Slice 049a, design 05 §2.3 rules 1, 3 and 8's footer bounds, on a
+/// flagged footer's fields: `rd_pages >= 1`, `rd_fragments >= 1`,
+/// `rd_seqs >= rd_fragments`; with `cap = rd_pages × 4,064`,
+/// `rd_fragments × 11`, `rd_seqs × 8` and `rd_key_bytes` each at most
+/// `cap`, and `rd_key_bytes + 8 rd_seqs + 3 rd_fragments <= cap` (in
+/// `u64`, which cannot overflow: each term is checked against `cap <
+/// 2^44` first); `1 <= rd_min_seq <= rd_max_seq <= MAX_SEQ`.
+fn check_footer_rd(rd: &FooterRd) -> std::result::Result<(), &'static str> {
+    if rd.pages == 0 || rd.fragments == 0 || rd.seqs < rd.fragments {
+        return Err(
+            "range tombstones: rd_pages or rd_fragments is 0, or rd_seqs below rd_fragments",
+        );
+    }
+    let cap = u64::from(rd.pages) * RD_USED_MAX as u64;
+    let (frags, seqs) = (u64::from(rd.fragments), u64::from(rd.seqs));
+    if frags * RD_MIN_RECORD > cap
+        || seqs * 8 > cap
+        || rd.key_bytes > cap
+        || rd.key_bytes + 8 * seqs + 3 * frags > cap
+    {
+        return Err("range tombstones: the totals do not fit rd_pages");
+    }
+    if rd.min_seq == 0 || rd.min_seq > rd.max_seq || rd.max_seq > MAX_SEQ {
+        return Err("range tombstones: not 1 <= rd_min_seq <= rd_max_seq <= MAX_SEQ");
+    }
+    Ok(())
+}
+
+/// Slice 049a (design 05 §2.2, rule 11, decision 2): a footer with
+/// `entries = 0` has the flag set; every field §2.2 lists is zero, and so
+/// are `filter_hash` (`hash`) and `filter_millibits_per_key`; the tiling is
+/// the section then the footer (`large_first = filter_first = 0`,
+/// `index_first = rd_pages`, `index_pages = index_root = 0`); `(C, O)` as
+/// any footer's.
+fn check_entry_free(f: Footer, hash: u8, pages: u32) -> std::result::Result<Footer, &'static str> {
+    let Some(rd) = &f.rd else {
+        return Err("entries is 0 in a table without range tombstones");
+    };
+    let fields = [
+        u64::from(f.key_pages),
+        u64::from(f.group_pages),
+        u64::from(f.large_pages),
+        u64::from(f.filter_pages_per_plane),
+        u64::from(f.filter_blocks),
+        u64::from(f.filter_millibits_per_key),
+        u64::from(f.filter_planes),
+        u64::from(hash),
+        u64::from(f.index_levels),
+        u64::from(f.index_pages),
+        u64::from(f.index_root),
+        f.distinct_keys,
+        f.tombstones,
+        f.min_seq,
+        f.max_seq,
+        f.raw_key_bytes,
+        f.raw_value_bytes,
+        f.smallest.len() as u64,
+        f.largest.len() as u64,
+        u64::from(f.tcp_len),
+        f.run_value_bytes,
+        f.large_value_bytes,
+    ];
+    if fields.iter().any(|&v| v != 0) {
+        return Err("entries is 0 with a non-zero key, filter, index, count or seq field");
+    }
+    if f.large_first != 0
+        || f.filter_first != 0
+        || f.index_first != rd.pages
+        || u64::from(rd.pages) + 1 != u64::from(pages)
+    {
+        return Err("entries is 0 and the section and the footer do not tile the object");
+    }
+    if usize::from(f.inline_max) > INLINE_LIMIT || f.old_inline_max > f.inline_max {
+        return Err("inline_max above 2,048 or old_inline_max above inline_max");
     }
     Ok(f)
 }
@@ -749,6 +1234,8 @@ pub struct Table2Meta {
     /// `pages − 1`.
     pub pages: u32,
     pub footer: Footer,
+    /// Slice 049a: the table's fragments, when it has any.
+    pub range_dels: Option<Arc<FragList>>,
 }
 
 /// Calls its argument with each distinct key's `key_hash`: the filter's
@@ -917,6 +1404,9 @@ pub struct Table2Builder<S: PageSink> {
     /// The bytes last given to `charge`.
     charged: u64,
     poisoned: bool,
+    /// Slice 049a: the table's range tombstones ([`Table2Builder::range_dels`]),
+    /// canonical and not empty.
+    range_dels: Option<Arc<FragList>>,
 }
 
 impl<S: PageSink> Table2Builder<S> {
@@ -950,6 +1440,7 @@ impl<S: PageSink> Table2Builder<S> {
             charge: None,
             charged: 0,
             poisoned: false,
+            range_dels: None,
         })
     }
 
@@ -962,6 +1453,31 @@ impl<S: PageSink> Table2Builder<S> {
         self.keep_hashes = false;
         self.recharge();
         self
+    }
+
+    /// Slice 049a: the table's range tombstones, before `finish`. The list
+    /// must be canonical (`FragList::is_canonical`), else `InvalidArgument`
+    /// (the build poisoned). An empty list is no list.
+    ///
+    /// The list is held, not copied; its section is written at `finish`,
+    /// after the filter and before the index (decision 1). A later call
+    /// replaces it.
+    pub fn range_dels(&mut self, frags: Arc<FragList>) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if frags.is_empty() {
+            self.range_dels = None;
+            return Ok(());
+        }
+        if !frags.is_canonical() {
+            self.poisoned = true;
+            return Err(invalid(
+                "range tombstones that are not canonical (touching fragments with equal lists)",
+            ));
+        }
+        self.range_dels = Some(frags);
+        Ok(())
     }
 
     /// Charges the builder's buffered bytes to `charge` from now on.
@@ -1087,8 +1603,12 @@ impl<S: PageSink> Table2Builder<S> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
+        let range_dels = self.range_dels.take();
         if self.stats.entries == 0 {
-            return Err(invalid("finish with no entries"));
+            return match range_dels {
+                None => Err(invalid("finish with no entries")),
+                Some(l) => self.finish_entry_free(l, key_hashes),
+            };
         }
         if !self.keep_hashes && key_hashes.is_none() {
             return Err(invalid(
@@ -1160,8 +1680,23 @@ impl<S: PageSink> Table2Builder<S> {
         self.hashes = Hashes::default();
         set_charge(&mut self.charge, &mut self.charged, held);
 
+        // Slice 049a (decision 1): the range-tombstone section, between the
+        // filter and the index.
+        let rd_first = fits(filter_first + ppp)?;
+        let rd = match &range_dels {
+            Some(l) => {
+                let (charge, charged) = (&mut self.charge, &mut self.charged);
+                let rd = write_section(&mut sink, l, rd_first, id, k, &mut |b| {
+                    set_charge(charge, charged, held + b)
+                })?;
+                set_charge(&mut self.charge, &mut self.charged, held);
+                Some(rd)
+            }
+            None => None,
+        };
+
         // The index, level 0 to the root; the charge follows its builders.
-        let index_first = fits(filter_first + ppp)?;
+        let index_first = fits(u64::from(rd_first) + u64::from(rd.map_or(0, |r| r.pages)))?;
         let (charge, charged) = (&mut self.charge, &mut self.charged);
         let (index_pages, index_levels) = write_index(
             &mut sink,
@@ -1209,6 +1744,7 @@ impl<S: PageSink> Table2Builder<S> {
             old_inline_max: self.options.groups.old_inline_max as u16,
             smallest: std::mem::take(&mut self.smallest),
             largest,
+            rd,
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -1222,9 +1758,155 @@ impl<S: PageSink> Table2Builder<S> {
                 identity: id,
                 pages,
                 footer,
+                range_dels,
             },
         ))
     }
+
+    /// Slice 049a (decision 2): a table with range tombstones `l` and no
+    /// entry: the section, then the footer, whose fields §2.2 lists are
+    /// zero (no groups, filter or index), `index_first = rd_pages` and
+    /// `(C, O)` the writer's. Caller-given key hashes must be none.
+    fn finish_entry_free(
+        mut self,
+        l: Arc<FragList>,
+        key_hashes: Option<&mut KeyHashes<'_>>,
+    ) -> Result<(S, Table2Meta)> {
+        if !self.keep_hashes && key_hashes.is_none() {
+            return Err(invalid(
+                "a builder without hashes finishes with the key hashes",
+            ));
+        }
+        if let Some(given) = key_hashes {
+            let mut count = 0u64;
+            given(&mut |_| count += 1);
+            if count != 0 {
+                return Err(invalid(format!(
+                    "{count} key hashes given for a table with no entries"
+                )));
+            }
+        }
+        let (Some(groups), Some(mut sink)) = (self.groups.take(), self.sink.take()) else {
+            return Err(Error::Poisoned);
+        };
+        drop(groups);
+        let (id, seed, k) = (self.identity, self.seed, self.kernels);
+        let (charge, charged) = (&mut self.charge, &mut self.charged);
+        let rd = write_section(&mut sink, &l, 0, id, k, &mut |b| {
+            set_charge(charge, charged, b)
+        })?;
+        let pages = rd
+            .pages
+            .checked_add(1)
+            .ok_or_else(|| invalid("the table passes 2^32 pages"))?;
+        let c = self.options.groups;
+        let footer = Footer {
+            object_id: id.object_id,
+            nonce: id.nonce,
+            store_uuid: id.store_uuid,
+            origin_shard: id.origin_shard,
+            key_pages: 0,
+            group_pages: 0,
+            large_first: 0,
+            large_pages: 0,
+            filter_first: 0,
+            filter_pages_per_plane: 0,
+            filter_blocks: 0,
+            filter_millibits_per_key: 0,
+            filter_planes: 0,
+            index_levels: 0,
+            index_first: rd.pages,
+            index_pages: 0,
+            index_root: 0,
+            entries: 0,
+            distinct_keys: 0,
+            tombstones: 0,
+            min_seq: 0,
+            max_seq: 0,
+            raw_key_bytes: 0,
+            raw_value_bytes: 0,
+            tcp_len: 0,
+            run_value_bytes: 0,
+            large_value_bytes: 0,
+            inline_max: c.inline_max as u16,
+            old_inline_max: c.old_inline_max as u16,
+            smallest: Vec::new(),
+            largest: Vec::new(),
+            rd: Some(rd),
+        };
+        let page = encode_footer(&footer, pages - 1, seed, k);
+        sink.append(&page)?;
+        sink.finish()?;
+        if let Some(mut c) = self.charge.take() {
+            c.set(0);
+        }
+        Ok((
+            sink,
+            Table2Meta {
+                identity: id,
+                pages,
+                footer,
+                range_dels: Some(l),
+            },
+        ))
+    }
+}
+
+/// Slice 049a: appends the range-tombstone section of `l` (canonical, not
+/// empty) to `sink` as logical pages `first..`, sealed (type 9), and
+/// returns the footer's `rd` fields. `on_held` gets the bytes its pages
+/// take before they are built, then 0.
+fn write_section<S: PageSink>(
+    sink: &mut S,
+    l: &FragList,
+    first: u32,
+    id: ObjectIdentity,
+    k: &Kernels,
+    on_held: &mut dyn FnMut(u64),
+) -> Result<FooterRd> {
+    let too_big = || invalid("the range-tombstone section passes 2^32 pages or its totals u32");
+    let n = l.len();
+    let stream_len: u64 = (0..n)
+        .map(|i| {
+            let (s, e, q) = (l.start(i), l.end(i).unwrap_or_default(), l.seqs(i));
+            (crate::coding::varint_len(s.len() as u64)
+                + crate::coding::varint_len(e.len() as u64)
+                + crate::coding::varint_len(q.len() as u64)
+                + s.len()
+                + e.len()
+                + 8 * q.len()) as u64
+        })
+        .sum();
+    let n_pages = u32::try_from(stream_len.div_ceil(RD_USED_MAX as u64)).map_err(|_| too_big())?;
+    if first.checked_add(n_pages).is_none() {
+        return Err(too_big());
+    }
+    let rd = FooterRd {
+        pages: n_pages,
+        fragments: u32::try_from(n).map_err(|_| too_big())?,
+        seqs: u32::try_from(l.seq_count()).map_err(|_| too_big())?,
+        min_seq: l.min_seq(),
+        max_seq: l.max_seq(),
+        key_bytes: l.key_bytes(),
+    };
+    on_held(u64::from(n_pages) * PAGE_SIZE as u64);
+    let mut pages = section_pages(l, n_pages as usize);
+    debug_assert_eq!(pages.len(), n_pages as usize);
+    let seed = id.seed();
+    for (i, page) in pages.iter_mut().enumerate() {
+        seal(
+            page,
+            id.object_id,
+            first + i as u32,
+            PAGE_TYPE_RANGE_DEL,
+            seed,
+            k,
+        );
+    }
+    sink.append_pages(&pages)?;
+    drop(pages);
+    on_held(0);
+    Ok(rd)
 }
 
 impl<S: PageSink> Drop for Table2Builder<S> {
@@ -1828,6 +2510,10 @@ pub struct Table2 {
     level0: Level0,
     /// The fence over level 0; slice 050: or, on a shell, its [`Shell`].
     fence: Fence,
+    /// Slice 049a: the decoded range-tombstone section, in both forms
+    /// (charged in [`Table2::resident_bytes`]); `None` when the flag is
+    /// clear.
+    range_dels: Option<Arc<FragList>>,
 }
 
 /// Slice 050: a Full table's fence, or a shell's root (a shell has no
@@ -1861,7 +2547,8 @@ impl Fence {
 /// its verification derived), and the table cache's counters of metadata
 /// page reads and hits.
 pub(crate) struct Shell {
-    root: Arc<CachedPage>,
+    /// `None` on an entry-free table (slice 049a), which has no index.
+    root: Option<Arc<CachedPage>>,
     stats: Arc<MetaPageStats>,
     /// The charge the table would take Full (`TableCharge::wanted`): its
     /// exact Full charge once a region read learned it (a demotion, a load
@@ -2084,12 +2771,20 @@ impl Table2 {
     /// per-entry columns (one entry per key page; its keys, whose lengths
     /// only the index pages give, are not counted). At most
     /// [`Table2::resident_bytes`] once open.
+    ///
+    /// Slice 049a: a flagged footer adds the columns of its range-tombstone
+    /// list, [`FragList::column_bytes`] of its totals (which `parse_footer`
+    /// bounded by the section's size); the section's raw pages are among
+    /// the pages read.
     pub fn implied_bytes(f: &Footer, pages: u32) -> u64 {
         let meta = u64::from(pages.saturating_sub(1).saturating_sub(f.filter_first));
         let per_entry =
             (size_of::<usize>() + size_of::<Seq>() + size_of::<u32>() + 2 + size_of::<AtomicU64>())
                 as u64;
-        meta * PAGE_SIZE as u64 + u64::from(f.key_pages) * per_entry
+        let rd = f.rd.as_ref().map_or(0, |rd| {
+            FragList::column_bytes(u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes)
+        });
+        meta * PAGE_SIZE as u64 + u64::from(f.key_pages) * per_entry + rd
     }
 
     fn open_inner(
@@ -2120,10 +2815,17 @@ impl Table2 {
             usize::from(footer.old_inline_max),
         )
         .map_err(|_| corrupt("footer: (C, O) out of range"))?;
-        before_meta(&footer)?;
+        // Slice 049a: the charge (`implied_bytes`, the list's columns
+        // among it) before the second read and the section's decode, which
+        // allocate it; the canary decodes first.
+        let late = planted(Canary::RdChargeAfterDecode) && footer.rd.is_some();
+        if !late {
+            before_meta(&footer)?;
+        }
 
-        // Read 2: the filter and the index, `[filter_first, footer)`. The
-        // footer tiled them inside the file's length.
+        // Read 2: the filter, the range-tombstone section and the index,
+        // `[filter_first, footer)`. The footer tiled them inside the file's
+        // length.
         let n = footer_no - footer.filter_first;
         let meta = file.read_block(
             u64::from(footer.filter_first) * PAGE_SIZE as u64,
@@ -2134,9 +2836,11 @@ impl Table2 {
         if mp.len() != n as usize || !rest.is_empty() {
             return Err(corrupt("short read of the filter and index"));
         }
-        check_filter(&footer, mp, seed, k)?;
-        let level0 = load_index(&footer, mp, seed, k)?;
-        let fence = FenceIndex::build(&level0);
+        let range_dels = section_of_region(&footer, mp, seed, k)?;
+        if late {
+            before_meta(&footer)?;
+        }
+        let (level0, fence) = index_of_region(&footer, mp, seed, k)?;
         Ok(Table2 {
             footer,
             seed,
@@ -2146,11 +2850,18 @@ impl Table2 {
             meta,
             level0,
             fence: Fence::Full(fence),
+            range_dels,
         })
     }
 
     pub fn footer(&self) -> &Footer {
         &self.footer
+    }
+
+    /// Slice 049a: the table's decoded range-tombstone section, when it has
+    /// one (in either form).
+    pub fn range_dels(&self) -> Option<&Arc<FragList>> {
+        self.range_dels.as_ref()
     }
 
     /// The context the page parsers take, from the footer.
@@ -2182,18 +2893,24 @@ impl Table2 {
     ///
     /// Slice 050: a shell keeps its root page's frame ([`PAGE_CHARGE`](
     /// crate::cache::PAGE_CHARGE)) and its [`Shell`].
+    ///
+    /// Slice 049a: both forms add the range-tombstone list's exact bytes
+    /// ([`FragList::memory_bytes`]); a Full table's region holds the
+    /// section's raw pages. An entry-free shell has no root page.
     pub fn resident_bytes(&self) -> u64 {
-        if self.shell().is_some() {
-            let root = if planted(Canary::ShellChargeOmitsRoot) {
+        let rd = self.range_dels.as_ref().map_or(0, |l| l.memory_bytes());
+        if let Some(sh) = self.shell() {
+            let root = if planted(Canary::ShellChargeOmitsRoot) || sh.root.is_none() {
                 0
             } else {
                 crate::cache::PAGE_CHARGE
             };
-            return root + size_of::<Shell>() as u64;
+            return root + size_of::<Shell>() as u64 + rd;
         }
         self.meta.len() as u64
             + self.level0.memory_bytes()
             + self.fence.index().memory_bytes() as u64
+            + rd
     }
 
     /// Slice 050: whether the table is held as a shell.
@@ -2221,6 +2938,10 @@ impl Table2 {
     /// (every resident plane is probed).
     pub fn may_contain(&self, hash: u64) -> bool {
         let f = &self.footer;
+        // Slice 049a: an entry-free table has no filter, and no key.
+        if f.entries == 0 {
+            return false;
+        }
         let planes = u32::from(f.filter_planes);
         let words = 8 / planes as usize;
         let per = FILTER_SLOTS_PER_PLANE * planes;
@@ -2248,7 +2969,7 @@ impl Table2 {
     /// prefetch is on.
     #[inline]
     pub(crate) fn prefetch_filter(&self, hash: u64) {
-        if !prefetch_on() {
+        if !prefetch_on() || self.footer.entries == 0 {
             return;
         }
         let f = &self.footer;
@@ -2604,6 +3325,10 @@ impl Table2 {
         gap: Option<u8>,
         hash: Option<u64>,
     ) -> Result<Option<Found>> {
+        // Slice 049a: an entry-free table holds no entry; nothing is read.
+        if self.footer.entries == 0 {
+            return Ok(None);
+        }
         if let Some(sh) = self.shell() {
             return self.shell_point(sh, key, snapshot, cache, out, gap, hash);
         }
@@ -3258,7 +3983,11 @@ pub(crate) struct Tail {
     footer: Footer,
     seed: u64,
     cutoffs: Cutoffs,
-    root: Arc<CachedPage>,
+    /// `None` on an entry-free table (slice 049a): it has no index.
+    root: Option<Arc<CachedPage>>,
+    /// Slice 049a: the decoded range-tombstone section, once
+    /// [`Table2::read_section`] (or a demotion) set it.
+    range_dels: Option<Arc<FragList>>,
 }
 
 impl Tail {
@@ -3597,6 +4326,17 @@ impl Table2 {
             usize::from(footer.old_inline_max),
         )
         .map_err(|_| corrupt("footer: (C, O) out of range"))?;
+        // Slice 049a: an entry-free table has no root; only the footer is
+        // verified (the page before it is the section's last).
+        if footer.entries == 0 {
+            return Ok(Tail {
+                footer,
+                seed,
+                cutoffs,
+                root: None,
+                range_dels: None,
+            });
+        }
         // `parse_footer` tiled the index up to the footer: its last page,
         // the root, is the page before.
         if footer.index_root != pages - 2 {
@@ -3607,12 +4347,44 @@ impl Table2 {
             footer,
             seed,
             cutoffs,
-            root: CachedPage::filled(Some(meta), root),
+            root: Some(CachedPage::filled(Some(meta), root)),
+            range_dels: None,
         })
+    }
+
+    /// Slice 049a (decision 1): reads the range-tombstone section of a
+    /// shell whose footer `tail` verified, `[rd_first, index_first)`, in
+    /// one read, and decodes it into `tail` ([`decode_section`]). No read
+    /// when the flag is clear. The caller charges the list's columns
+    /// (`shell_charge` holds them) first.
+    pub(crate) fn read_section(
+        file: &dyn ReadableFile,
+        tail: &mut Tail,
+        k: &Kernels,
+    ) -> Result<()> {
+        let f = &tail.footer;
+        let Some(rd) = &f.rd else {
+            return Ok(());
+        };
+        let first = rd_first(f)?;
+        let block = file.read_block(
+            u64::from(first) * PAGE_SIZE as u64,
+            rd.pages as usize * PAGE_SIZE,
+            None,
+        )?;
+        let (pages, rest) = block.as_chunks::<PAGE_SIZE>();
+        if !rest.is_empty() {
+            return Err(corrupt("range tombstones: a short read of the section"));
+        }
+        let list = decode_section(f, rd, pages, first, tail.seed, k)?;
+        tail.range_dels = Some(Arc::new(list));
+        Ok(())
     }
 
     /// Slice 050 (A): the table of `tail` held as a shell. No I/O.
     /// `wanted` is the charge the table would take Full.
+    /// Slice 049a: a flagged table's `tail` holds its decoded section
+    /// ([`Table2::read_section`]), else `Corruption`.
     pub(crate) fn shell_of(
         tail: Tail,
         file: Arc<dyn ReadableFile>,
@@ -3620,6 +4392,9 @@ impl Table2 {
         stats: Arc<MetaPageStats>,
         wanted: u64,
     ) -> Result<Table2> {
+        if tail.footer.rd.is_some() != tail.range_dels.is_some() {
+            return Err(corrupt("a shell without its range-tombstone section"));
+        }
         let empty = AlignedBuf::zeroed(0, PAGE_SIZE)?;
         Ok(Table2 {
             footer: tail.footer,
@@ -3635,6 +4410,7 @@ impl Table2 {
                 wanted: std::sync::atomic::AtomicU64::new(wanted),
                 promote_failed: std::sync::atomic::AtomicBool::new(false),
             })),
+            range_dels: tail.range_dels,
         })
     }
 
@@ -3653,24 +4429,30 @@ impl Table2 {
             seed,
             cutoffs,
             root,
+            range_dels,
         } = tail;
         drop(root);
-        Self::full_from(footer, seed, cutoffs, file, kernels)
+        Self::full_from(footer, seed, cutoffs, file, kernels, range_dels)
     }
 
-    /// [`Table2::full_of`] from the footer's parts.
+    /// [`Table2::full_of`] from the footer's parts. Slice 049a: `keep` is
+    /// the range-tombstone list a shell already decoded (a promotion keeps
+    /// it); `None` decodes the section from the region.
     fn full_from(
         footer: Footer,
         seed: u64,
         cutoffs: Cutoffs,
         file: Arc<dyn ReadableFile>,
         kernels: &'static Kernels,
+        keep: Option<Arc<FragList>>,
     ) -> Result<(Table2, u64)> {
         let k = kernels;
+        // The footer follows the index (`index_root + 1` when there is
+        // one; slice 049a: the section's end on an entry-free table).
         let footer_no = footer
-            .index_root
-            .checked_add(1)
-            .ok_or_else(|| corrupt("footer: the root at 2^32"))?;
+            .index_first
+            .checked_add(footer.index_pages)
+            .ok_or_else(|| corrupt("footer: the index past 2^32"))?;
         let n = footer_no
             .checked_sub(footer.filter_first)
             .ok_or_else(|| corrupt("footer: filter_first past the footer"))?;
@@ -3684,9 +4466,11 @@ impl Table2 {
         if mp.len() != n as usize || !rest.is_empty() {
             return Err(corrupt("short read of the filter and index"));
         }
-        check_filter(&footer, mp, seed, k)?;
-        let level0 = load_index(&footer, mp, seed, k)?;
-        let fence = FenceIndex::build(&level0);
+        let range_dels = match keep {
+            Some(l) if footer.rd.is_some() => Some(l),
+            _ => section_of_region(&footer, mp, seed, k)?,
+        };
+        let (level0, fence) = index_of_region(&footer, mp, seed, k)?;
         Ok((
             Table2 {
                 footer,
@@ -3697,6 +4481,7 @@ impl Table2 {
                 meta,
                 level0,
                 fence: Fence::Full(fence),
+                range_dels,
             },
             bytes as u64,
         ))
@@ -3714,6 +4499,7 @@ impl Table2 {
             self.cutoffs,
             Arc::clone(&self.file),
             self.kernels,
+            self.range_dels.clone(),
         )
     }
 
@@ -3724,6 +4510,19 @@ impl Table2 {
     pub(crate) fn demoted(&self, stats: Arc<MetaPageStats>, wanted: u64) -> Result<Table2> {
         if self.shell().is_some() {
             return Err(corrupt("demoting a shell"));
+        }
+        let rd = self.range_dels.clone();
+        if self.footer.entries == 0 {
+            // Slice 049a: an entry-free table's shell is its footer and
+            // its list.
+            let tail = Tail {
+                footer: self.footer.clone(),
+                seed: self.seed,
+                cutoffs: self.cutoffs,
+                root: None,
+                range_dels: rd,
+            };
+            return Self::shell_of(tail, Arc::clone(&self.file), self.kernels, stats, wanted);
         }
         let at = self
             .footer
@@ -3739,7 +4538,8 @@ impl Table2 {
             footer: self.footer.clone(),
             seed: self.seed,
             cutoffs: self.cutoffs,
-            root: CachedPage::filled(Some(meta), page),
+            root: Some(CachedPage::filled(Some(meta), page)),
+            range_dels: rd,
         };
         Self::shell_of(tail, Arc::clone(&self.file), self.kernels, stats, wanted)
     }
@@ -3768,6 +4568,7 @@ impl Table2 {
                 self.cutoffs,
                 Arc::clone(&self.file),
                 self.kernels,
+                self.range_dels.clone(),
             )?;
             return full.point(key, snapshot, cache, out, gap, hash);
         }
@@ -3933,12 +4734,17 @@ impl Table2 {
         fresh: &mut Fresh,
     ) -> Result<Option<L0At<'s>>> {
         let k = self.kernels;
+        // Slice 049a: an entry-free table has no index: no entry is `>=`
+        // any key.
+        let Some(root) = sh.root.as_ref() else {
+            return Ok(None);
+        };
         let mut level = self
             .footer
             .index_levels
             .checked_sub(1)
             .ok_or_else(|| corrupt("footer: no index levels"))?;
-        let mut page = Held::Root(&sh.root);
+        let mut page = Held::Root(root);
         // The parent page and its chosen entry: the separator of `page`.
         let mut parent: Option<(Held<'s>, usize)> = None;
         let mut bound = Bound::None;
@@ -4282,6 +5088,55 @@ impl Table2 {
         }
         Ok(true)
     }
+}
+
+/// Slice 049a (decision 1): the range-tombstone section's first page,
+/// `index_first − rd_pages` (`filter_first + planes × ppp`, which
+/// `parse_footer` tiled); 0 pages when the flag is clear.
+fn rd_first(f: &Footer) -> Result<u32> {
+    let pages = f.rd.as_ref().map_or(0, |rd| rd.pages);
+    f.index_first
+        .checked_sub(pages)
+        .ok_or_else(|| corrupt("footer: the section before page 0"))
+}
+
+/// Slice 049a: the range-tombstone section of a region read `mp` (pages
+/// `[filter_first, footer)`), verified and decoded; `None` when the flag
+/// is clear.
+fn section_of_region(
+    f: &Footer,
+    mp: &[PageBuf],
+    seed: u64,
+    k: &Kernels,
+) -> Result<Option<Arc<FragList>>> {
+    let Some(rd) = &f.rd else {
+        return Ok(None);
+    };
+    let first = rd_first(f)?;
+    let at = first
+        .checked_sub(f.filter_first)
+        .ok_or_else(|| corrupt("footer: the section before filter_first"))? as usize;
+    let pages = mp
+        .get(at..at + rd.pages as usize)
+        .ok_or_else(|| corrupt("range tombstones: the section past the read"))?;
+    decode_section(f, rd, pages, first, seed, k).map(|l| Some(Arc::new(l)))
+}
+
+/// The filter, verified, and index level 0 with its fence, from a region
+/// read `mp`. Slice 049a: an entry-free table has neither (empty).
+fn index_of_region(
+    f: &Footer,
+    mp: &[PageBuf],
+    seed: u64,
+    k: &'static Kernels,
+) -> Result<(Level0, FenceIndex)> {
+    if f.entries == 0 {
+        return Ok((Level0::default(), FenceIndex::default()));
+    }
+    check_filter(f, mp, seed, k)?;
+    let level0 = load_index(f, mp, seed, k)?;
+    let fence = FenceIndex::build(&level0);
+    Ok((level0, fence))
 }
 
 /// Verifies every `GF2` page of the footer's planes (design 03 §1.6 "`GF2`
@@ -5802,8 +6657,13 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let last = match key {
             Some(_) => None,
             None => {
-                let v = sh
-                    .root
+                // Slice 049a: an entry-free table ends where it starts.
+                let Some(root) = sh.root.as_ref() else {
+                    c.finish();
+                    self.next_ord = 0;
+                    return Ok(());
+                };
+                let v = root
                     .view(k)
                     .ok_or_else(|| corrupt("an index page with no layout"))?;
                 let n = v
@@ -6097,6 +6957,108 @@ mod tests {
 
         fn finish(&mut self) -> Result<()> {
             Ok(())
+        }
+    }
+
+    /// Slice 049a (implementer's test): every byte of a flagged table's
+    /// range-tombstone section, changed and resealed under the object's
+    /// seed, is never a panic, through the Full open and through the
+    /// shell's section read; an accepted section is canonical and matches
+    /// its footer's totals. With entries and entry-free.
+    #[test]
+    fn every_resealed_section_byte_is_no_panic() {
+        use crate::fs::SimFs;
+        use crate::range_del::FragListBuilder;
+        let id = ObjectIdentity {
+            store_uuid: [7; 16],
+            origin_shard: 0,
+            object_id: 49,
+            nonce: 0xA,
+        };
+        let k = gluon_simd::kernels();
+        // 400 fragments of 20-byte bounds: records cross page boundaries.
+        let mut lb = FragListBuilder::with_capacity(400, 800, 400 * 40);
+        for i in 0..400u64 {
+            let s = format!("r{i:06}.............a");
+            let e = format!("r{i:06}.............b");
+            let end = if i == 399 { None } else { Some(e.as_bytes()) };
+            lb.push(s.as_bytes(), end, &[9_000 + 2 * i, 10 + i])
+                .unwrap();
+        }
+        let list = Arc::new(lb.finish());
+        for entries in [0u64, 30] {
+            let mut b =
+                Table2Builder::new(MemSink::default(), Table2Options::default(), id).unwrap();
+            for i in 0..entries {
+                b.add(format!("k{i:04}").as_bytes(), 5 + i, Kind::Value, b"v")
+                    .unwrap();
+            }
+            b.range_dels(Arc::clone(&list)).unwrap();
+            let (sink, meta) = b.finish().unwrap();
+            let f = meta.footer.clone();
+            let rd = f.rd.expect("flagged");
+            let first = rd_first(&f).unwrap();
+            assert!(rd.pages >= 2, "fixture: the stream crosses pages");
+            let seed = id.seed();
+            let mut flips: Vec<(usize, usize, u8)> = Vec::new();
+            for pg in 0..rd.pages as usize {
+                for at in (0..RD_STREAM + 64).chain(PAYLOAD_END - 64..PAYLOAD_END) {
+                    flips.push((pg, at, 0x01));
+                    flips.push((pg, at, 0x80));
+                }
+                for at in (RD_STREAM..PAYLOAD_END).step_by(7) {
+                    flips.push((pg, at, 0xFF));
+                }
+            }
+            for (pg, at, x) in flips {
+                let mut pages = sink.pages.clone();
+                let no = first + pg as u32;
+                pages[no as usize][at] ^= x;
+                seal(
+                    &mut pages[no as usize],
+                    id.object_id,
+                    no,
+                    PAGE_TYPE_RANGE_DEL,
+                    seed,
+                    k,
+                );
+                let fs = SimFs::new();
+                fs.create_dir_all(Path::new("/d")).unwrap();
+                let path = Path::new("/d/t.gtb");
+                let mut w = fs.create(path).unwrap();
+                for p in &pages {
+                    w.append(p).unwrap();
+                }
+                w.sync().unwrap();
+                drop(w);
+                let dfs: Arc<dyn Fs> = Arc::new(fs.clone());
+                let ctx = format!("entries {entries}: page {pg} byte {at:#x} ^ {x:#x}");
+                let check = |l: &FragList| {
+                    assert!(l.is_canonical(), "{ctx}: a non-canonical list accepted");
+                    assert_eq!(
+                        (l.len() as u64, l.seq_count(), l.key_bytes()),
+                        (u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes),
+                        "{ctx}: totals"
+                    );
+                };
+                match Table2::open(&dfs, path, meta.pages, id) {
+                    Ok(t) => check(t.range_dels().expect("flagged")),
+                    Err(Error::Corruption(_)) => {}
+                    Err(e) => panic!("{ctx}: Full open: {e}"),
+                }
+                let file = fs.open(path).unwrap();
+                let mut tail = Table2::read_tail(&*file, meta.pages, &id, k).unwrap();
+                match Table2::read_section(&*file, &mut tail, k) {
+                    Ok(()) => {
+                        let t =
+                            Table2::shell_of(tail, file, k, Arc::new(MetaPageStats::default()), 0)
+                                .unwrap();
+                        check(t.range_dels().expect("flagged"));
+                    }
+                    Err(Error::Corruption(_)) => {}
+                    Err(e) => panic!("{ctx}: shell section: {e}"),
+                }
+            }
         }
     }
 

@@ -359,6 +359,7 @@ impl Output {
             nonce: id.nonce,
             store_uuid: id.store_uuid,
             origin_shard: id.origin_shard,
+            rd: None,
         })
     }
 }

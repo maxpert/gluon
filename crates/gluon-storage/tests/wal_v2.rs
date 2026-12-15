@@ -83,6 +83,9 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
 enum Op {
     Put(Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
+    /// Slice 049a: op 3 (design 05 §2.1), `[start, end)`; `None` is no
+    /// upper bound (`end_len = 0`).
+    Range(Vec<u8>, Option<Vec<u8>>),
 }
 
 fn put(k: &[u8], v: &[u8]) -> Op {
@@ -112,6 +115,16 @@ fn batch(ops: &[Op]) -> Vec<u8> {
                 put_varint(&mut b, 0);
                 put_varint(&mut b, k.len() as u64);
                 b.extend_from_slice(k);
+            }
+            Op::Range(s, e) => {
+                b.push(3);
+                put_varint(&mut b, 0);
+                put_varint(&mut b, s.len() as u64);
+                put_varint(&mut b, e.as_ref().map_or(0, |e| e.len() as u64));
+                b.extend_from_slice(s);
+                if let Some(e) = e {
+                    b.extend_from_slice(e);
+                }
             }
         }
     }
@@ -2030,4 +2043,202 @@ fn a_misdirected_sector_0_on_the_newest_segment_is_damage() {
         .collect();
     assert_eq!(kept.len(), 1, "N is kept in lost/ byte for byte");
     assert_eq!(db.recovery_report().damaged_wal, kept, "and reported");
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049a: batch op 3 in the WAL (design 05 §2.1). No `RECORD_VERSION`
+// bump: a record holding op 3 is framed as any record; `validate_body`
+// accepts it at append and at recovery.
+// ---------------------------------------------------------------------------
+
+fn range(s: &[u8], e: Option<&[u8]>) -> Op {
+    Op::Range(s.to_vec(), e.map(<[u8]>::to_vec))
+}
+
+/// Segment 7 (prev 6, `prev_end` 0x1234, `first_seq` 200) with one record
+/// at seq 200 whose batch is `put(p, v)`, `delete_range(a, Some(c))` and
+/// `delete_range(x, None)`; `synced_end` 64. Pinned at the red commit from
+/// the reference encoder above (slice 049a §4.6).
+const GOLDEN_RANGE_RECORDS: &str = "\
+    474c554f4e57414c020000000000000007000000000000000600000000000000\
+    3412000000000000c8000000000000000000000000000000d29df7eed41c7f22\
+    1500000002010000c8000000000000004000000016ec42afa66c56e9ea73874c\
+    0300000001000101707603000101616303000100780b5f4f41df524d92";
+
+/// The batch of [`GOLDEN_RANGE_RECORDS`].
+fn golden_range_batch() -> Vec<u8> {
+    batch(&[put(b"p", b"v"), range(b"a", Some(b"c")), range(b"x", None)])
+}
+
+/// Slice 049a §4.6: one record holding op 3, byte for byte, through
+/// `WalWriter`, and each field at its offset; the record's body is the
+/// reference batch, its three ops one sequence each.
+#[test]
+fn golden_v2_range_records() {
+    let body = golden_range_batch();
+    assert_eq!(
+        body,
+        [
+            &3u32.to_le_bytes()[..],
+            &[1, 0, 1, 1, b'p', b'v'],
+            &[3, 0, 1, 1, b'a', b'c'],
+            &[3, 0, 1, 0, b'x'],
+        ]
+        .concat(),
+        "the reference encoding of op 3 (design 05 §2.1)"
+    );
+    let expected = segment_v2(7, 6, 0x1234, 200, &[(200, HDR as u64, body.clone())]);
+    // The reference encoder against the pinned vector first (no engine).
+    assert!(
+        expected == unhex(GOLDEN_RANGE_RECORDS),
+        "range records: the reference encoder drifted from the golden vector: {}",
+        hex(&expected)
+    );
+    let fs = new_fs();
+    let mut w = create(&fs, 7, 6, 0x1234, 200);
+    w.append(200, &body)
+        .unwrap_or_else(|e| panic!("append a record holding op 3: {e}"));
+    w.sync().unwrap();
+    let file = fs.read_all(&segment_path(store(), 7)).unwrap();
+    check_golden("range records", GOLDEN_RANGE_RECORDS, &expected, &file);
+    assert_eq!(
+        fields(&file, HDR),
+        Fields {
+            body_len: body.len() as u32,
+            version: 2,
+            kind: 1,
+            flags: 0,
+            seq: 200,
+            synced_end: HDR as u64,
+        }
+    );
+    let (end, _) = check_record_at("range record", &file, 7, HDR, header_checksum(&file));
+    assert_eq!(end, file.len());
+    // From floor 7: the segment is the chain's first.
+    let r = recover(&dynfs(&fs), store(), 7).unwrap();
+    assert_eq!(r.records, vec![(200, body)], "recovered intact");
+    assert_eq!(r.max_seq, 202, "op 3 takes one sequence per op");
+}
+
+/// Slice 049a §4.1: `wal::recover` returns records holding op 3 intact:
+/// bounded, unbounded, `delete_range("", None)`, 1,024-byte bounds, beside
+/// puts and deletes, across a rollover.
+#[test]
+fn records_holding_op3_recover_intact() {
+    let k1024 = vec![0xFF; 1024];
+    let mut lo = vec![0xFF; 1023];
+    lo.push(0x00);
+    let bodies = [
+        batch(&[range(b"", None)]),
+        batch(&[put(b"k", b"v"), range(b"a", Some(b"b")), del(b"k")]),
+        batch(&[range(&lo, Some(&k1024))]),
+        batch(&[range(&k1024, None), range(b"", Some(b"\x00"))]),
+        batch(&[del(&k1024), range(b"m", Some(b"n")), put(b"", b"")]),
+    ];
+    let fs = new_fs();
+    let mut w = create(&fs, 1, 0, 0, 1);
+    let mut seq = 1;
+    let mut want = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        if i == 3 {
+            w.rollover(2, seq).unwrap();
+        }
+        w.append(seq, b)
+            .unwrap_or_else(|e| panic!("append body {i} holding op 3: {e}"));
+        want.push((seq, b.clone()));
+        seq += op_count(b);
+    }
+    w.sync().unwrap();
+    let r = recover(&dynfs(&fs), store(), 0).unwrap();
+    assert_eq!(
+        r.records, want,
+        "every record holding op 3, intact and in order"
+    );
+    assert_eq!(r.max_seq, seq - 1);
+}
+
+/// Slice 049a §4.1 and §4.5 ("Batch"): `WalWriter::append` refuses a body
+/// that breaks op 3's limits or is malformed (`InvalidArgument`, nothing
+/// written), and recovery treats such a record, with valid checksums, as a
+/// bad record by today's rules (the tail ends before it; on the chain it is
+/// `Corruption`). The control appends.
+#[test]
+fn malformed_or_oversized_op3_is_refused_and_a_bad_record() {
+    let one = |op: &[u8]| {
+        let mut b = 1u32.to_le_bytes().to_vec();
+        b.extend_from_slice(op);
+        b
+    };
+    let k1025 = vec![0x61; 1025];
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("start = end", batch(&[range(b"k", Some(b"k"))])),
+        ("start > end", batch(&[range(b"z", Some(b"a"))])),
+        ("1,025-byte start", batch(&[range(&k1025, None)])),
+        ("1,025-byte end", batch(&[range(b"a", Some(&k1025))])),
+        ("op 4", one(&[4, 0, 1, 1, b'a', b'b'])),
+        (
+            "non-canonical start_len",
+            one(&[3, 0, 0x81, 0x00, 1, b'a', b'b']),
+        ),
+        (
+            "non-canonical end_len",
+            one(&[3, 0, 1, 0x81, 0x00, b'a', b'b']),
+        ),
+        (
+            "non-canonical keyspace",
+            one(&[3, 0x80, 0x00, 1, 1, b'a', b'b']),
+        ),
+        ("keyspace 1", one(&[3, 1, 1, 1, b'a', b'b'])),
+        ("cut inside op 3", one(&[3, 0, 2, 1, b'a'])),
+    ];
+    let fs = new_fs();
+    let mut w = create(&fs, 1, 0, 0, 1);
+    for (what, body) in &cases {
+        let before = w.len();
+        let m = invalid_argument(w.append(1, body), what);
+        assert!(!m.is_empty(), "{what}");
+        assert_eq!(w.len(), before, "{what}: nothing written");
+    }
+    w.append(1, &batch(&[range(b"a", Some(b"b"))]))
+        .unwrap_or_else(|e| panic!("control: a well-formed op 3: {e}"));
+    for (what, body) in cases {
+        bad_at_recovery(what, body, true);
+    }
+}
+
+/// Slice 049a §4.1: a torn record holding op 3 (the tail cut at every
+/// offset of it) recovers the records before it, and a flipped byte in it
+/// ends the tail before it, by today's rules.
+#[test]
+fn torn_or_damaged_op3_record_follows_todays_rules() {
+    let a = batch(&[put(b"a", b"1")]);
+    let r3 = batch(&[put(b"p", b"v"), range(b"a", Some(b"c")), range(b"x", None)]);
+    let end_a = (HDR + RHDR + a.len() + LINK) as u64;
+    let seg = segment_v2(
+        1,
+        0,
+        0,
+        1,
+        &[(1, HDR as u64, a.clone()), (2, HDR as u64, r3.clone())],
+    );
+    let fs = build(&[(1, seg.clone())]);
+    let r = recover(&dynfs(&fs), store(), 0).unwrap();
+    assert_eq!(
+        r.records,
+        vec![(1, a.clone()), (2, r3.clone())],
+        "control: intact"
+    );
+    for cut in end_a as usize..seg.len() {
+        let fs = build(&[(1, seg[..cut].to_vec())]);
+        let r = recover(&dynfs(&fs), store(), 0).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        assert_eq!(r.records, vec![(1, a.clone())], "cut at {cut}");
+        assert_eq!(r.tail, Some((1, end_a)), "cut at {cut}");
+    }
+    for i in end_a as usize..seg.len() {
+        let mut b = seg.clone();
+        b[i] ^= 0x10;
+        let fs = build(&[(1, b)]);
+        let r = recover(&dynfs(&fs), store(), 0).unwrap_or_else(|e| panic!("flip {i}: {e}"));
+        assert_eq!(r.records, vec![(1, a.clone())], "byte {i} flipped");
+    }
 }

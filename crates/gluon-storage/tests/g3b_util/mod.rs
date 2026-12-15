@@ -333,6 +333,7 @@ pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
                         nonce: 0,
                         store_uuid: [0; 16],
                         origin_shard: 0,
+                        rd: None,
                     },
                 )
             }
@@ -379,6 +380,7 @@ pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
                         nonce,
                         store_uuid,
                         origin_shard,
+                        rd: None,
                     },
                 )
             }
@@ -524,6 +526,7 @@ pub fn table(number: u64, pages: u32, nonce: u64) -> TableMeta {
         nonce,
         store_uuid: IDENT.store_uuid,
         origin_shard: IDENT.origin_shard,
+        rd: None,
     }
 }
 

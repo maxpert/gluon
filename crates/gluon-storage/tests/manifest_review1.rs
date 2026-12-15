@@ -131,6 +131,7 @@ fn meta(number: u64, smallest: &[u8], largest: &[u8], min_seq: Seq, max_seq: Seq
         nonce: number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x7265_7669_6577_2d31,
         store_uuid: IDENT.store_uuid,
         origin_shard: IDENT.origin_shard,
+        rd: None,
     }
 }
 
