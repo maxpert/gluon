@@ -468,6 +468,10 @@ impl Ledger {
             self.background_peak
                 .fetch_max(was.saturating_add(bytes), Ordering::Relaxed);
         }
+        #[cfg(test)]
+        if kind == Kind::Metadata {
+            tests::note_metadata(was.saturating_add(bytes));
+        }
     }
 
     /// Adds `bytes` to `kind` only if `kind`'s live bytes, less the bytes
@@ -496,6 +500,10 @@ impl Ledger {
             {
                 if kind == Kind::Background {
                     self.background_peak.fetch_max(next, Ordering::Relaxed);
+                }
+                #[cfg(test)]
+                if kind == Kind::Metadata {
+                    tests::note_metadata(next);
                 }
                 return true;
             }
@@ -628,6 +636,15 @@ pub(crate) fn at_seam(f: impl FnOnce() + 'static) {
     tests::at_seam(f);
 }
 
+/// The most the metadata share's live bytes reached at an addition on this
+/// thread since the last call, which resets it (unit tests only; slice
+/// 050, review T1: a sampler of every moment the share grows, so no window
+/// inside a demotion goes unseen).
+#[cfg(test)]
+pub(crate) fn take_metadata_peak() -> u64 {
+    tests::take_metadata_peak()
+}
+
 impl Drop for Charge {
     fn drop(&mut self) {
         // Release: a reader whose load sees this decrement also sees every
@@ -712,6 +729,19 @@ mod tests {
         if let Some(f) = SEAM.with(|s| s.borrow_mut().take()) {
             f();
         }
+    }
+
+    thread_local! {
+        static META_PEAK: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Records the metadata share's live bytes after an addition.
+    pub(super) fn note_metadata(live: u64) {
+        META_PEAK.with(|p| p.set(p.get().max(live)));
+    }
+
+    pub(super) fn take_metadata_peak() -> u64 {
+        META_PEAK.with(|p| p.replace(0))
     }
 
     fn ledger() -> Arc<Ledger> {

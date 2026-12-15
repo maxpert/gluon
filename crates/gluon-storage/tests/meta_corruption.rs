@@ -17,7 +17,11 @@
 //!   `group_pages`, a level 0 value of 1 byte, `run` or `front`
 //!   disagreeing with the key page, a successor level 0 page out of order,
 //!   and a filter page with the wrong `planes`, `plane`, `n_blocks`,
-//!   `first_block` or `slots`, or a non-zero unused slot.
+//!   `first_block` or `slots`, or a non-zero unused slot;
+//! - review T2 and T3: a level 0 page's first entry before the separator
+//!   carried down from its grandparent (long keys, `index_levels` ≥ 3),
+//!   and a level 0 separator whose seq alone differs from its key page's
+//!   last entry.
 //!
 //! The same cases on a Full table (an unlimited share) still fail at load
 //! (`check_full`), as on `main`.
@@ -36,8 +40,8 @@ mod meta_util;
 mod forge;
 
 use forge::{
-    check_full, check_paged, flips, forged_filters, forged_lower_bounds, forged_pages,
-    forged_separators, forged_successor, judge,
+    check_full, check_paged, flips, forged_carried_bounds, forged_filters, forged_level0_seq,
+    forged_lower_bounds, forged_pages, forged_separators, forged_successor, judge,
 };
 
 #[test]
@@ -53,6 +57,20 @@ fn forged_separators_through_a_shell() {
 #[test]
 fn forged_lower_bounds_through_a_shell() {
     judge(forged_lower_bounds(), check_paged);
+}
+
+/// Review T2: B3 rule 2 with the bound carried from a grandparent page
+/// (`index_levels` ≥ 3).
+#[test]
+fn forged_carried_bounds_through_a_shell() {
+    judge(forged_carried_bounds(), check_paged);
+}
+
+/// Review T3: B3 rule 4, the seq part of "the key page's last entry is its
+/// level 0 separator".
+#[test]
+fn forged_level0_seq_through_a_shell() {
+    judge(forged_level0_seq(), check_paged);
 }
 
 #[test]
@@ -78,5 +96,7 @@ fn every_case_fails_a_full_table_at_load() {
     all.extend(forged_pages());
     all.extend(forged_successor());
     all.extend(forged_filters());
+    all.extend(forged_carried_bounds());
+    all.extend(forged_level0_seq());
     judge(all, check_full);
 }

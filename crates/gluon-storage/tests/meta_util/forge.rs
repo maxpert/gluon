@@ -870,3 +870,85 @@ pub fn forged_filters() -> Vec<Case> {
         })
         .collect()
 }
+
+/// Review T2 (slice 050): B3 rule 2 with the bound carried from a page
+/// above the parent (`Bound::Above` in the shell's descent). In the long
+/// fixture (`index_levels` ≥ 3), a level 1 page `Q` that is not the
+/// leftmost is reached through some ancestor's entry `i > 0`; its entry 0
+/// names level 0 page `P`, whose lower bound is then that ancestor's
+/// separator `i − 1`, which equals the last entry of the level 0 page
+/// before `P`. `P`'s first entry is forged to a key just before that
+/// separator (re-encoded and resealed, so `P` parses on its own; its last
+/// entry, `Q`'s separator, is unchanged, so rule 1 holds). The victim is
+/// `P`'s entry 1, whose key page agrees with its level 0 entry: only the
+/// carried bound catches it.
+pub fn forged_carried_bounds() -> Vec<Case> {
+    let l = long();
+    let lt = &l.tables[l.tables.len() / 2];
+    let bytes = read_file(&l.sim, lt);
+    let lv = levels(lt, &bytes);
+    assert!(
+        lv[1].len() >= 2,
+        "long: fixture: table {}: {} level 1 pages",
+        lt.number,
+        lv[1].len()
+    );
+    // The first level 1 page past the leftmost whose entry 0's level 0
+    // page has at least 2 entries and follows a page whose last key does
+    // not end in 0 (`just_before`).
+    let (p, prev, victim) = (1..lv[1].len())
+        .find_map(|q| {
+            let child = lv[1][q].1.aux();
+            let j = lv[0].iter().position(|(no, _)| *no == child)?;
+            let e = lv[0][j].1.entries();
+            let prev = lv[0][j.checked_sub(1)?].1.entries().last()?.clone();
+            (e.len() >= 2 && *prev.key.last()? > 0 && e[0].key != e[1].key)
+                .then(|| (lv[0][j].0, prev, e[1].key.clone()))
+        })
+        .expect("long: fixture: no level 0 page under a level 1 page's entry 0");
+    vec![case(
+        "carried lower bound: first entry before the grandparent's separator",
+        l,
+        lt,
+        Some(victim.clone()),
+        Some((victim, 1)),
+        |b| {
+            edit_path(lt, b, p, |r| {
+                r.entries[0].key = just_before(&prev.key);
+                r.entries[0].same_key = false;
+            });
+            vec![p]
+        },
+    )]
+}
+
+/// Review T3 (slice 050): B3 rule 4's seq part. A level 0 entry in the
+/// middle of its page (entry 1 of a plain level 0 page) is its key page's
+/// separator; only its seq is forged (re-encoded and resealed; the keys
+/// are distinct, so the page's order holds, and neither its first nor its
+/// last entry changes, so rules 1 and 2 hold). The key page's last entry
+/// then equals the separator in key but not in seq: only the key page
+/// check's seq comparison catches it.
+pub fn forged_level0_seq() -> Vec<Case> {
+    let s = small();
+    let (t, _) = target(s);
+    let bytes = read_file(&s.sim, t);
+    let lv = levels(t, &bytes);
+    let j = plain_level0(&lv);
+    let p = lv[0][j].0;
+    let victim = l0_key(&lv, j, 1);
+    vec![case(
+        "level 0 separator: seq alone differs from its key page's last entry",
+        s,
+        t,
+        Some(victim.clone()),
+        Some((victim, 1)),
+        |b| {
+            edit_path(t, b, p, |r| {
+                let e = &mut r.entries[1];
+                e.seq = if e.seq > 0 { e.seq - 1 } else { e.seq + 1 };
+            });
+            vec![p]
+        },
+    )]
+}

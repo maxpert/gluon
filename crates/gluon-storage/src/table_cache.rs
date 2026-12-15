@@ -2299,4 +2299,82 @@ mod tests {
         assert!(ledger.live().2 <= limit, "the share ends over its limit");
         drop(other);
     }
+
+    /// Review T1 (slice 050): a demotion that makes room must not push the
+    /// metadata share over its limit, not even for a moment, while
+    /// something could be evicted (`Charge::grow_locked`'s rule, 048a's
+    /// merge gate). `demote_locked` charged the new shell
+    /// (`LoadedTable::around`, `MetaCharge::set_raw`) while the Full
+    /// table's charge was still live, released only when the old table
+    /// drops after the swap: for that moment `live` was the Full charge
+    /// plus the shell's, over the limit, with the table itself (a shell)
+    /// still evictable.
+    ///
+    /// The reviewer's reproduction: one table of 5,000 keys loaded Full;
+    /// the limit its estimate plus half a shell; a growth of one shell's
+    /// charge makes room by demoting it. Every addition to the share on
+    /// this thread is sampled (`budget::take_metadata_peak`).
+    #[test]
+    fn demotion_never_shows_the_share_over_its_limit() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, pages, _) = write_table(&fs, 9, 5_000);
+        // A probe at an unlimited share: the Full charge, its estimate,
+        // and what a demotion's shell of it charges.
+        let (est, exact, shell) = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            assert!(!t.table.is_shell(), "fixture: the probe loads Full");
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            (
+                full_estimate(t.table.footer(), pages),
+                t.charged(),
+                metadata_bytes_of(&s),
+            )
+        };
+        let limit = est + shell / 2;
+        assert!(exact <= limit, "fixture: Full fits ({exact} of {limit})");
+        assert!(exact + shell > limit, "fixture: the growth needs room");
+        assert!(2 * shell <= limit, "fixture: a demotion makes the room");
+        let (ledger, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, false);
+        let t = h.table().unwrap();
+        assert!(!t.table.is_shell(), "fixture: loaded Full");
+        assert!(h.pin.get().is_none(), "fixture: not pinned");
+        assert_eq!(t.charged(), exact, "fixture: the Full charge");
+        drop(t);
+        assert_eq!(
+            ledger.live().2,
+            exact,
+            "fixture: the table alone is charged"
+        );
+        let demotions = cache.forms.demotions.load(Ordering::Relaxed);
+        budget::take_metadata_peak();
+        let mut grow = MetaCharge::in_cache(&cache);
+        grow.set(shell);
+        let peak = budget::take_metadata_peak();
+        assert_eq!(
+            cache.forms.demotions.load(Ordering::Relaxed) - demotions,
+            1,
+            "fixture: the growth made room by demoting the table"
+        );
+        assert!(
+            h.table().unwrap().table.is_shell(),
+            "fixture: the table is a shell after the demotion"
+        );
+        assert!(
+            peak <= limit,
+            "the metadata share was {peak} B inside the demotion, {} B over its limit of \
+             {limit} B, with the table (Full {exact} B, shell {shell} B) still evictable: \
+             the shell was charged before the Full charge was released",
+            peak - limit
+        );
+        assert!(ledger.live().2 <= limit, "the share ends over its limit");
+        assert_eq!(ledger.live().2, 2 * shell, "the shell and the growth");
+        drop(grow);
+    }
 }
