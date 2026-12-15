@@ -25,6 +25,8 @@ pub(crate) static KERNELS: Kernels = Kernels {
     wanted_pages: crate::page::neon::wanted_pages,
     order_heads: crate::page::neon::order_heads,
     value_rules: crate::page::neon::value_rules,
+    rank16_u64,
+    first_le_u64,
 };
 
 /// Bit weights 1, 2, 4, ... 128 for each half of a 16-byte mask.
@@ -76,4 +78,90 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
         i += 16;
     }
     i + crate::scalar::mismatch(&a[i..n], &b[i..n])
+}
+
+/// Below this many lanes, [`rank16_u64`] compares them one by one: a
+/// shorter dependency chain than 16 lanes of vectors (no moves between
+/// general and vector registers), which `MemFrags` leaves (16 to 32
+/// fragments, so 0 to 16 in their second half) need. Measured (§5 bench
+/// round 3): 8 keeps NEON at or below scalar on `mem_cover`, 4 did not.
+const RANK_SCALAR_BELOW: usize = 8;
+
+/// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned
+/// 64-bit compares, so no bias is needed. Three paths, by measurement
+/// (§5 bench rounds 3 and 4):
+///
+/// - A full node (16 lanes) takes the portable loop
+///   ([`crate::scalar::rank16_u64`] with a constant count; ruling D2),
+///   which LLVM unrolls into eight 2-lane `cmhi`/`cmhs` per side, `add`
+///   trees and one `addp` (checked by disassembly). It measured within
+///   noise of the hand-written 16-lane path (`uzp1`-narrowed masks, one
+///   `addv`), and up to 2% faster on `cover` at 4,096 fragments.
+/// - 8 to 15 lanes: the first 8 as four 2-lane compares per side, summed
+///   as a tree with one `addv`, then the rest one by one. No lane past `n`
+///   is read: the earlier path loaded and masked all 16, whose extra
+///   cache line in a `MemFrags` leaf's second half put NEON at 1.03 x
+///   scalar on `mem_cover` at 4,096 (0.98 this way).
+/// - Below 8 lanes, a scalar loop ([`RANK_SCALAR_BELOW`]).
+#[target_feature(enable = "neon")]
+unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
+    if n >= 16 {
+        return crate::scalar::rank16_u64(heads, 16, needle);
+    }
+    if n < RANK_SCALAR_BELOW {
+        let (mut lt, mut le) = (0u32, 0u32);
+        for &h in heads.iter().take(n) {
+            lt += u32::from(h < needle);
+            le += u32::from(h <= needle);
+        }
+        return (lt, le);
+    }
+    // 8 to 15 lanes: the first 8 as four 2-lane compares per side, the
+    // rest one by one, so no lane past `n` is read.
+    let nd = vdupq_n_u64(needle);
+    let p = heads.as_ptr();
+    // SAFETY: `heads` is 16 `u64`s, so lanes 2j and 2j + 1 are in bounds
+    // for j < 4; vld1q_u64 needs only `u64` alignment, which the
+    // reference gives.
+    let h: [uint64x2_t; 4] = core::array::from_fn(|j| unsafe { vld1q_u64(p.add(2 * j)) });
+    // A true lane is all ones (-1 as two's complement): the sums are the
+    // counts negated.
+    let sum = |v: [uint64x2_t; 4]| {
+        let s = vaddq_u64(vaddq_u64(v[0], v[1]), vaddq_u64(v[2], v[3]));
+        (vaddvq_u64(s) as u32).wrapping_neg()
+    };
+    let (mut lt, mut le) = (
+        sum(core::array::from_fn(|j| vcltq_u64(h[j], nd))),
+        sum(core::array::from_fn(|j| vcleq_u64(h[j], nd))),
+    );
+    for &x in heads.iter().take(n).skip(8) {
+        lt += u32::from(x < needle);
+        le += u32::from(x <= needle);
+    }
+    (lt, le)
+}
+
+/// Slice 049b: how many of `seqs` are `> snapshot` (unsigned), four lanes
+/// per step in two vectors, then a scalar tail of at most three.
+#[target_feature(enable = "neon")]
+unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
+    let s = vdupq_n_u64(snapshot);
+    let p = seqs.as_ptr();
+    let len = seqs.len();
+    let mut acc0 = vdupq_n_u64(0);
+    let mut acc1 = vdupq_n_u64(0);
+    let mut i = 0;
+    while i + 4 <= len {
+        // SAFETY: i + 4 <= len, so lanes i .. i + 4 are in bounds; vld1q_u64
+        // needs only `u64` alignment, which the slice gives.
+        let (a, b) = unsafe { (vld1q_u64(p.add(i)), vld1q_u64(p.add(i + 2))) };
+        acc0 = vsubq_u64(acc0, vcgtq_u64(a, s));
+        acc1 = vsubq_u64(acc1, vcgtq_u64(b, s));
+        i += 4;
+    }
+    let mut count = vaddvq_u64(vaddq_u64(acc0, acc1)) as usize;
+    for &x in &seqs[i..] {
+        count += usize::from(x > snapshot);
+    }
+    count
 }
