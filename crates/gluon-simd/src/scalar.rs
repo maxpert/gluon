@@ -37,16 +37,19 @@ pub fn mismatch(a: &[u8], b: &[u8]) -> usize {
 /// `<= needle`, compared as unsigned `u64`. Lanes `n..16` are ignored,
 /// whatever they hold. `n <= 16`. Exact for every input, sorted or not.
 pub fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
-    let _ = (heads, n, needle);
-    todo!("slice 049b: rank16_u64")
+    let (mut lt, mut le) = (0u32, 0u32);
+    for &h in heads.iter().take(n) {
+        lt += u32::from(h < needle);
+        le += u32::from(h <= needle);
+    }
+    (lt, le)
 }
 
 /// Slice 049b: how many elements of `seqs` are `> snapshot`. For a strictly
 /// descending list that is the index of the first element `<= snapshot`
 /// (`seqs.len()` if none). Exact for every input, sorted or not.
 pub fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
-    let _ = (seqs, snapshot);
-    todo!("slice 049b: first_le_u64")
+    seqs.iter().map(|&s| usize::from(s > snapshot)).sum()
 }
 
 // `unsafe fn` shims so the scalar code fits the same kernel table as the

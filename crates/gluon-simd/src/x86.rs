@@ -43,9 +43,8 @@ pub(crate) static SSE42: Kernels = Kernels {
     wanted_pages: crate::page::x86::sse42::wanted_pages,
     order_heads: crate::page::x86::sse42::order_heads,
     value_rules: crate::page::x86::sse42::value_rules,
-    // Slice 049b red-commit stubs: the scalar kernels until the x86 ones land.
-    rank16_u64: crate::scalar::rank16_u64_unsafe,
-    first_le_u64: crate::scalar::first_le_u64_unsafe,
+    rank16_u64: sse42::rank16_u64,
+    first_le_u64: sse42::first_le_u64,
 };
 
 pub(crate) static AVX2: Kernels = Kernels {
@@ -65,9 +64,8 @@ pub(crate) static AVX2: Kernels = Kernels {
     wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
-    // Slice 049b red-commit stubs: the scalar kernels until the x86 ones land.
-    rank16_u64: crate::scalar::rank16_u64_unsafe,
-    first_le_u64: crate::scalar::first_le_u64_unsafe,
+    rank16_u64: avx2::rank16_u64,
+    first_le_u64: avx2::first_le_u64,
 };
 
 pub(crate) static AVX512: Kernels = Kernels {
@@ -88,13 +86,66 @@ pub(crate) static AVX512: Kernels = Kernels {
     wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
-    // Slice 049b red-commit stubs: the scalar kernels until the x86 ones land.
-    rank16_u64: crate::scalar::rank16_u64_unsafe,
-    first_le_u64: crate::scalar::first_le_u64_unsafe,
+    rank16_u64: avx512::rank16_u64,
+    first_le_u64: avx512::first_le_u64,
 };
+
+/// Flips the top bit of each `u64` lane: `pcmpgtq` compares signed, and
+/// `x ^ (1 << 63)` maps unsigned order onto signed order.
+const BIAS: i64 = i64::MIN;
+
+/// The low `n` bits set, for `n <= 16`.
+#[inline(always)]
+fn low_bits(n: usize) -> u32 {
+    (1u32 << n.min(16)) - 1
+}
 
 mod sse42 {
     use super::*;
+
+    /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. `pcmpgtq` is
+    /// signed, so both sides are biased by the top bit; the 2-bit masks of
+    /// the eight vectors make one 16-bit mask, cut to the low `n` lanes.
+    #[target_feature(enable = "sse4.2,popcnt")]
+    pub(super) unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
+        let bias = _mm_set1_epi64x(BIAS);
+        let nd = _mm_xor_si128(_mm_set1_epi64x(needle as i64), bias);
+        let p = heads.as_ptr().cast::<__m128i>();
+        let (mut lt, mut gt) = (0u32, 0u32);
+        for i in 0..8 {
+            // SAFETY: `heads` is 128 bytes, so eight unaligned 16-byte loads are in bounds.
+            let h = _mm_xor_si128(unsafe { _mm_loadu_si128(p.add(i)) }, bias);
+            let m = |v: __m128i| _mm_movemask_pd(_mm_castsi128_pd(v)) as u32;
+            lt |= m(_mm_cmpgt_epi64(nd, h)) << (2 * i);
+            gt |= m(_mm_cmpgt_epi64(h, nd)) << (2 * i);
+        }
+        let valid = low_bits(n);
+        let n = valid.count_ones();
+        ((lt & valid).count_ones(), n - (gt & valid).count_ones())
+    }
+
+    /// Slice 049b: how many of `seqs` are `> snapshot` (unsigned, biased as
+    /// in `rank16_u64`), two lanes per step, then a scalar tail of at most one.
+    #[target_feature(enable = "sse4.2,popcnt")]
+    pub(super) unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
+        let bias = _mm_set1_epi64x(BIAS);
+        let s = _mm_xor_si128(_mm_set1_epi64x(snapshot as i64), bias);
+        let p = seqs.as_ptr();
+        let len = seqs.len();
+        let mut count = 0usize;
+        let mut i = 0;
+        while i + 2 <= len {
+            // SAFETY: i + 2 <= len, so lanes i .. i + 2 are in bounds; the load is unaligned.
+            let v = _mm_xor_si128(unsafe { _mm_loadu_si128(p.add(i).cast()) }, bias);
+            count += (_mm_movemask_pd(_mm_castsi128_pd(_mm_cmpgt_epi64(v, s))) as u32).count_ones()
+                as usize;
+            i += 2;
+        }
+        for &x in &seqs[i..] {
+            count += usize::from(x > snapshot);
+        }
+        count
+    }
 
     #[target_feature(enable = "sse4.2,popcnt")]
     pub(super) unsafe fn rank16_i32(group: &[u8; 64], needle: i32) -> (u32, u32) {
@@ -143,6 +194,47 @@ mod sse42 {
 mod avx2 {
     use super::*;
 
+    /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`, as the SSE4.2
+    /// kernel with four 4-lane vectors (`vpcmpgtq` is signed too).
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
+        let bias = _mm256_set1_epi64x(BIAS);
+        let nd = _mm256_xor_si256(_mm256_set1_epi64x(needle as i64), bias);
+        let p = heads.as_ptr().cast::<__m256i>();
+        let (mut lt, mut gt) = (0u32, 0u32);
+        for i in 0..4 {
+            // SAFETY: `heads` is 128 bytes, so four unaligned 32-byte loads are in bounds.
+            let h = _mm256_xor_si256(unsafe { _mm256_loadu_si256(p.add(i)) }, bias);
+            let m = |v: __m256i| _mm256_movemask_pd(_mm256_castsi256_pd(v)) as u32;
+            lt |= m(_mm256_cmpgt_epi64(nd, h)) << (4 * i);
+            gt |= m(_mm256_cmpgt_epi64(h, nd)) << (4 * i);
+        }
+        let valid = low_bits(n);
+        let n = valid.count_ones();
+        ((lt & valid).count_ones(), n - (gt & valid).count_ones())
+    }
+
+    /// Slice 049b: how many of `seqs` are `> snapshot`, four lanes per
+    /// step (biased), then the SSE4.2 kernel on the tail of at most three.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
+        let bias = _mm256_set1_epi64x(BIAS);
+        let s = _mm256_xor_si256(_mm256_set1_epi64x(snapshot as i64), bias);
+        let p = seqs.as_ptr();
+        let len = seqs.len();
+        let mut count = 0usize;
+        let mut i = 0;
+        while i + 4 <= len {
+            // SAFETY: i + 4 <= len, so lanes i .. i + 4 are in bounds; the load is unaligned.
+            let v = _mm256_xor_si256(unsafe { _mm256_loadu_si256(p.add(i).cast()) }, bias);
+            count += (_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(v, s))) as u32)
+                .count_ones() as usize;
+            i += 4;
+        }
+        // SAFETY: SSE4.2 and POPCNT are part of this level.
+        count + unsafe { super::sse42::first_le_u64(&seqs[i..], snapshot) }
+    }
+
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     pub(super) unsafe fn rank16_i32(group: &[u8; 64], needle: i32) -> (u32, u32) {
         let n = _mm256_set1_epi32(needle);
@@ -189,6 +281,50 @@ mod avx2 {
 
 mod avx512 {
     use super::*;
+
+    /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`: AVX-512 has
+    /// unsigned 64-bit compares into mask registers, two 8-lane vectors.
+    #[target_feature(
+        enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512vbmi2,avx2,bmi1,bmi2,lzcnt,popcnt"
+    )]
+    pub(super) unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
+        let nd = _mm512_set1_epi64(needle as i64);
+        let p = heads.as_ptr();
+        // SAFETY: `heads` is 128 bytes, two unaligned 64-byte loads.
+        let (h0, h1) = unsafe {
+            (
+                _mm512_loadu_si512(p.cast()),
+                _mm512_loadu_si512(p.add(8).cast()),
+            )
+        };
+        let lt = u32::from(_mm512_cmplt_epu64_mask(h0, nd))
+            | u32::from(_mm512_cmplt_epu64_mask(h1, nd)) << 8;
+        let le = u32::from(_mm512_cmple_epu64_mask(h0, nd))
+            | u32::from(_mm512_cmple_epu64_mask(h1, nd)) << 8;
+        let valid = low_bits(n);
+        ((lt & valid).count_ones(), (le & valid).count_ones())
+    }
+
+    /// Slice 049b: how many of `seqs` are `> snapshot`, eight lanes per step
+    /// (unsigned mask compares), then the AVX2 kernel on the tail.
+    #[target_feature(
+        enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512vbmi2,avx2,bmi1,bmi2,lzcnt,popcnt"
+    )]
+    pub(super) unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
+        let s = _mm512_set1_epi64(snapshot as i64);
+        let p = seqs.as_ptr();
+        let len = seqs.len();
+        let mut count = 0usize;
+        let mut i = 0;
+        while i + 8 <= len {
+            // SAFETY: i + 8 <= len, so lanes i .. i + 8 are in bounds; the load is unaligned.
+            let v = unsafe { _mm512_loadu_si512(p.add(i).cast()) };
+            count += _mm512_cmpgt_epu64_mask(v, s).count_ones() as usize;
+            i += 8;
+        }
+        // SAFETY: AVX2 is part of this level.
+        count + unsafe { super::avx2::first_le_u64(&seqs[i..], snapshot) }
+    }
 
     #[target_feature(
         enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512vbmi2,avx2,bmi1,bmi2,lzcnt,popcnt"

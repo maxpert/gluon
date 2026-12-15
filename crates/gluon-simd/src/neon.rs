@@ -25,9 +25,8 @@ pub(crate) static KERNELS: Kernels = Kernels {
     wanted_pages: crate::page::neon::wanted_pages,
     order_heads: crate::page::neon::order_heads,
     value_rules: crate::page::neon::value_rules,
-    // Slice 049b red-commit stubs: the scalar kernels until the NEON ones land.
-    rank16_u64: crate::scalar::rank16_u64_unsafe,
-    first_le_u64: crate::scalar::first_le_u64_unsafe,
+    rank16_u64,
+    first_le_u64,
 };
 
 /// Bit weights 1, 2, 4, ... 128 for each half of a 16-byte mask.
@@ -79,4 +78,55 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
         i += 16;
     }
     i + crate::scalar::mismatch(&a[i..n], &b[i..n])
+}
+
+/// Lane indices of the eight 2-lane vectors of a 16-lane `u64` group.
+const LANE_IDX: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned
+/// 64-bit compares, so no bias is needed; lanes `n..16` are masked out by a
+/// compare of their index against `n`.
+#[target_feature(enable = "neon")]
+unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
+    let nd = vdupq_n_u64(needle);
+    let nn = vdupq_n_u64(n as u64);
+    let (p, q) = (heads.as_ptr(), LANE_IDX.as_ptr());
+    let mut lt = vdupq_n_u64(0);
+    let mut le = vdupq_n_u64(0);
+    for i in 0..8 {
+        // SAFETY: both arrays hold 16 `u64`s, so lanes 2*i, 2*i + 1 are in
+        // bounds for i < 8; vld1q_u64 needs only `u64` alignment, which the
+        // references give.
+        let (h, idx) = unsafe { (vld1q_u64(p.add(2 * i)), vld1q_u64(q.add(2 * i))) };
+        let valid = vcltq_u64(idx, nn);
+        // A true lane is all ones (u64::MAX); subtracting it adds 1.
+        lt = vsubq_u64(lt, vandq_u64(vcltq_u64(h, nd), valid));
+        le = vsubq_u64(le, vandq_u64(vcleq_u64(h, nd), valid));
+    }
+    (vaddvq_u64(lt) as u32, vaddvq_u64(le) as u32)
+}
+
+/// Slice 049b: how many of `seqs` are `> snapshot` (unsigned), four lanes
+/// per step in two vectors, then a scalar tail of at most three.
+#[target_feature(enable = "neon")]
+unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
+    let s = vdupq_n_u64(snapshot);
+    let p = seqs.as_ptr();
+    let len = seqs.len();
+    let mut acc0 = vdupq_n_u64(0);
+    let mut acc1 = vdupq_n_u64(0);
+    let mut i = 0;
+    while i + 4 <= len {
+        // SAFETY: i + 4 <= len, so lanes i .. i + 4 are in bounds; vld1q_u64
+        // needs only `u64` alignment, which the slice gives.
+        let (a, b) = unsafe { (vld1q_u64(p.add(i)), vld1q_u64(p.add(i + 2))) };
+        acc0 = vsubq_u64(acc0, vcgtq_u64(a, s));
+        acc1 = vsubq_u64(acc1, vcgtq_u64(b, s));
+        i += 4;
+    }
+    let mut count = vaddvq_u64(vaddq_u64(acc0, acc1)) as usize;
+    for &x in &seqs[i..] {
+        count += usize::from(x > snapshot);
+    }
+    count
 }
