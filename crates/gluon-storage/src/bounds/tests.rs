@@ -844,6 +844,129 @@ fn model_level_overlapping() {
     }
 }
 
+/// An empty query holds no key, so nothing overlaps it. `level_overlapping`
+/// returns `0..0` (its `!hi.admits(lo)` guard: without it a level holding
+/// `[a, z]` queried with `lo = m`, `hi = Exclusive(m)` returns that table),
+/// and no table's `overlaps` holds.
+#[test]
+fn fixed_empty_queries() {
+    let levels: [Vec<Syn>; 4] = [
+        vec![incl(b"a", b"z")],
+        vec![excl(b"a", b"z")],
+        vec![unb(b"a")],
+        vec![
+            incl(b"a", b"f"),
+            excl(b"g", b"m"),
+            excl(b"m", b"q"),
+            unb(b"r"),
+        ],
+    ];
+    // (lo, hi): each is empty because `lo` is not before `hi`'s end.
+    let empties: [(&[u8], QueryEnd<'_>, &str); 8] = [
+        (b"m", QueryEnd::Exclusive(b"m"), "lo = hi, exclusive"),
+        (b"m", QueryEnd::Exclusive(b"l"), "lo > hi, exclusive"),
+        (b"m", QueryEnd::Inclusive(b"l"), "lo > hi, inclusive"),
+        (b"m", QueryEnd::Exclusive(b""), "hi = '', exclusive"),
+        (b"m", QueryEnd::Inclusive(b""), "hi = '', inclusive"),
+        (
+            b"\xff",
+            QueryEnd::Exclusive(b"\xff"),
+            "lo = hi = FF, exclusive",
+        ),
+        (FF3, QueryEnd::Exclusive(b"\xff\xff"), "FF keys, exclusive"),
+        (b"b", QueryEnd::Inclusive(b"a"), "lo > hi, inside a table"),
+    ];
+    for level in &levels {
+        for (lo, hi, what) in &empties {
+            assert_eq!(
+                level_overlapping(level, sb, lo, *hi),
+                0..0,
+                "{what}: query lo={} hi={hi:?} on level {}",
+                hex(lo),
+                show(level)
+            );
+            for (i, t) in level.iter().enumerate() {
+                assert!(
+                    !sb(t).overlaps(lo, *hi),
+                    "{what}: table {i} overlaps empty query lo={} hi={hi:?} on level {}",
+                    hex(lo),
+                    show(level)
+                );
+            }
+        }
+    }
+    // The nearest non-empty neighbours still find the table: the guard is not
+    // a blanket reject.
+    let one = [incl(b"a", b"z")];
+    assert_eq!(
+        level_overlapping(&one, sb, b"m", QueryEnd::Inclusive(b"m")),
+        0..1
+    );
+    assert_eq!(
+        level_overlapping(&one, sb, b"m", QueryEnd::Exclusive(b"m\x00")),
+        0..1
+    );
+    assert_eq!(level_overlapping(&one, sb, b"m", QueryEnd::Unbounded), 0..1);
+}
+
+/// Arbitrary `lo` and `hi` of every end kind, empty and inverted queries
+/// included (`gen_query` makes only non-empty ones), against the oracle
+/// "some key of the universe lies in both the table and the query".
+#[test]
+fn model_level_overlapping_any_query() {
+    let u = universe();
+    for seed in seeds() {
+        let mut rng = SimRng::new(seed ^ SALT_LEVEL ^ 0x0e);
+        let level = gen_level(&mut rng, &u);
+        assert_level_shape(&level, &u, seed);
+        let mut empties = 0u32;
+        for _ in 0..96 {
+            let lo = u[rng.below(u.len() as u64) as usize].clone();
+            let kind = random_kind(&mut rng);
+            let hi = match kind {
+                End::Unbounded => Vec::new(),
+                // Any key, so about half are inverted; sometimes `hi = lo`.
+                _ if rng.chance(1, 6) => lo.clone(),
+                _ => u[rng.below(u.len() as u64) as usize].clone(),
+            };
+            let q = Q { lo, hi, kind };
+            let want: Vec<usize> = (0..level.len())
+                .filter(|&i| u.iter().any(|k| holds(&level[i], k) && in_q(&q, k)))
+                .collect();
+            if !u.iter().any(|k| in_q(&q, k)) {
+                empties += 1;
+                assert!(want.is_empty(), "seed {seed}: model: empty query matched");
+            }
+            let ctx = || {
+                format!(
+                    "seed {seed}: query {} on level {}",
+                    show_q(&q),
+                    show(&level)
+                )
+            };
+            let got = level_overlapping(&level, sb, &q.lo, qe(&q));
+            match (want.first(), want.last()) {
+                (Some(&a), Some(&b)) => {
+                    assert_eq!(b - a + 1, want.len(), "seed {seed}: model: not contiguous");
+                    assert_eq!(got, a..b + 1, "{}", ctx());
+                }
+                _ => assert!(got.is_empty(), "{}: got {got:?}, want none", ctx()),
+            }
+            for (i, t) in level.iter().enumerate() {
+                assert_eq!(
+                    sb(t).overlaps(&q.lo, qe(&q)),
+                    want.contains(&i),
+                    "{}: overlaps of table {i}",
+                    ctx()
+                );
+            }
+        }
+        // 96 draws, about a third empty each: a seed with none means the
+        // generator broke.
+        assert!(empties > 0, "seed {seed}: generator made no empty query");
+    }
+}
+
 fn check_union(members: &[Syn], u: &[Vec<u8>], seed: u64, what: &str) {
     let ctx = || format!("seed {seed}: union of {what} {}", show(members));
     let got = Bounds::union(members.iter().map(sb)).unwrap_or_else(|| panic!("{}: None", ctx()));
