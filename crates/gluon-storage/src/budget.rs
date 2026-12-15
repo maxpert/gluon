@@ -11,10 +11,10 @@
 //!
 //! | Share | Limit | Live bytes | Bounded by |
 //! |---|---|---|---|
-//! | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until the memtable is dropped, sealed and flushed ones included | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
+//! | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until its flush installs (slice 048a: the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
 //! | block cache | `block_cache_bytes` | the cache's own charge | the cache |
 //! | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
-//! | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing | not yet (slice 029): `over` reports an overrun |
+//! | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; slice 048a: reader-held bytes | not yet (slice 029): `over` reports an overrun |
 //!
 //! # The ledger
 //!
@@ -23,13 +23,32 @@
 //! dropped; a table on open and on drop ([`Charge`]); a table builder as
 //! its buffers grow. The counters are atomics, so `memory_usage` takes no
 //! engine lock.
+//!
+//! # Reader-held bytes (slice 048a)
+//!
+//! What a reader holds across calls is charged to the metadata share
+//! (ruling 2: through the table cache's make-room path, as `MetaCharge`
+//! grows, so the cache evicts rather than let the share pass its limit):
+//!
+//! - **retired memtables:** a flushed memtable leaves the memtables share
+//!   when the flush installs the version that drops it
+//!   (`Memtable::retire`), and is charged as reader-held ([`ReaderCharge`])
+//!   until its last holder drops it. So writers never wait on a memtable
+//!   that a reader holds. These bytes are also counted apart
+//!   ([`Ledger::reader_memtables`]);
+//! - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
+//!   buffers, a `MetaCharge` updated when their capacity changes.
+//!
+//! `Db::iter` refuses (`OverBudget`) once the retired memtables readers
+//! hold reach the memtables share's limit ([`Ledger::readers_at_cap`]).
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::db::Options;
 use crate::error::{Error, Result};
+use crate::table_cache::{MetaCharge, TableCache};
 
 const MIB: u64 = 1 << 20;
 
@@ -298,6 +317,9 @@ pub(crate) struct Ledger {
     background: AtomicU64,
     /// The most the background share held at once (slice 031).
     background_peak: AtomicU64,
+    /// Slice 048a: retired memtables readers still hold, also counted in
+    /// `metadata`.
+    reader_memtables: AtomicU64,
     room: Mutex<()>,
     freed: Condvar,
 }
@@ -309,6 +331,7 @@ impl fmt::Debug for Ledger {
             .field("memtables", &self.memtables())
             .field("metadata", &self.metadata.load(Ordering::Relaxed))
             .field("background", &self.background.load(Ordering::Relaxed))
+            .field("reader_memtables", &self.reader_memtables())
             .finish()
     }
 }
@@ -321,6 +344,7 @@ impl Ledger {
             metadata: AtomicU64::new(0),
             background: AtomicU64::new(0),
             background_peak: AtomicU64::new(0),
+            reader_memtables: AtomicU64::new(0),
             room: Mutex::new(()),
             freed: Condvar::new(),
         }
@@ -379,7 +403,8 @@ impl Ledger {
         self.memtables.fetch_add(bytes, Ordering::AcqRel);
     }
 
-    /// A memtable's drop: releases its charge and wakes waiting writers.
+    /// A memtable's drop, or its retirement (slice 048a): releases its
+    /// charge and wakes waiting writers.
     pub(crate) fn release_memtable(&self, bytes: u64) {
         self.memtables.fetch_sub(bytes, Ordering::AcqRel);
         self.wake();
@@ -428,13 +453,60 @@ impl Ledger {
         }
     }
 
+    /// Adds `bytes` to `kind` only if `kind`'s live bytes, less the bytes
+    /// `pending` counts as freed, stay within `limit` after it: one
+    /// compare-and-swap loop, no lock (slice 048a, review P2:
+    /// [`Charge::try_grow`]). Returns whether it added. The count stays
+    /// exact either way.
+    fn add_within(&self, kind: Kind, bytes: u64, limit: u64, pending: &AtomicU64) -> bool {
+        let c = self.counter(kind);
+        loop {
+            // The live count first, then `pending` (as `make_room` reads
+            // them): a charge's drop lowers `pending` before its live
+            // bytes, so bytes freed in between count as live, never as
+            // freed twice (review P2 (b)).
+            let cur = c.load(Ordering::SeqCst);
+            seam();
+            let less = pending.load(Ordering::SeqCst);
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next.saturating_sub(less) > limit {
+                return false;
+            }
+            if c.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                if kind == Kind::Background {
+                    self.background_peak.fetch_max(next, Ordering::Relaxed);
+                }
+                return true;
+            }
+        }
+    }
+
+    /// Slice 048a: the retired memtables readers still hold, part of the
+    /// metadata share's live bytes.
+    pub(crate) fn reader_memtables(&self) -> u64 {
+        self.reader_memtables.load(Ordering::Acquire)
+    }
+
+    /// Slice 048a (P4): whether a new long-lived reader must be refused:
+    /// the retired memtables readers hold are at or above the memtables
+    /// share's limit.
+    pub(crate) fn readers_at_cap(&self) -> bool {
+        self.reader_memtables() >= self.limits.memtables
+    }
+
     /// The live bytes of the shares this ledger counts: (memtables,
-    /// background, metadata).
+    /// background, metadata). Acquire, so a caller that then reads the
+    /// table cache's pending count sees it lowered whenever it sees the
+    /// charge's drop (`TableCache::make_room`; see `Drop for Charge`).
     pub(crate) fn live(&self) -> (u64, u64, u64) {
         (
             self.memtables(),
-            self.background.load(Ordering::Relaxed),
-            self.metadata.load(Ordering::Relaxed),
+            self.background.load(Ordering::Acquire),
+            self.metadata.load(Ordering::Acquire),
         )
     }
 }
@@ -469,12 +541,241 @@ impl Charge {
         }
         self.bytes = bytes;
     }
+
+    /// Grows the charge to `bytes` only if its share's live bytes, less
+    /// the bytes `pending` counts as freed, stay within `limit` after the
+    /// growth (slice 048a, review P2: `MetaCharge`'s growth without the
+    /// cache lock when the share has room). Returns whether it grew; if
+    /// not, nothing changed. A charge at or above `bytes` is set as
+    /// [`Charge::set`] would.
+    pub(crate) fn try_grow(&mut self, bytes: u64, limit: u64, pending: &AtomicU64) -> bool {
+        if bytes <= self.bytes {
+            self.set(bytes);
+            return true;
+        }
+        let grew = self
+            .ledger
+            .add_within(self.kind, bytes - self.bytes, limit, pending);
+        if grew {
+            self.bytes = bytes;
+        }
+        grew
+    }
+
+    /// Grows the charge to `bytes` when the growth needs room made by
+    /// eviction: `make_room(extra)` evicts until `extra` more bytes fit
+    /// the share (`TableCache::make_room`, cache lock held by the
+    /// caller). The charge grows first and room is made after (`extra`
+    /// 0), so a lock-free growth elsewhere ([`Charge::try_grow`]) cannot
+    /// take the room this one made and leave the share over its limit
+    /// while something could still be evicted (slice 048a, review P2
+    /// (a)).
+    pub(crate) fn grow_locked(&mut self, bytes: u64, make_room: impl FnOnce(u64)) {
+        self.set(bytes);
+        seam();
+        make_room(0);
+    }
+}
+
+/// A point where a unit test runs a step of another thread by hand
+/// (slice 048a, review P2: the racy interleavings of the lock-free
+/// growth). Nothing outside unit tests.
+#[inline(always)]
+fn seam() {
+    #[cfg(test)]
+    tests::run_seam();
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        // Release: a reader whose load sees this decrement also sees every
+        // write before it, such as `MetaCharge::drop` lowering the table
+        // cache's pending count, so the freed bytes are never counted
+        // twice (`Ledger::add_within`, `TableCache::make_room`; slice
+        // 048a, P2 re-review).
         self.ledger
             .counter(self.kind)
-            .fetch_sub(self.bytes, Ordering::Relaxed);
+            .fetch_sub(self.bytes, Ordering::Release);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reader-held charges (slice 048a)
+
+/// A retired memtable's charge (see "Reader-held bytes" in the module
+/// docs): a metadata charge whose growth makes room in the table cache
+/// ([`MetaCharge::set`]), also counted in [`Ledger::reader_memtables`].
+/// Released on drop.
+#[derive(Debug)]
+pub(crate) struct ReaderCharge {
+    /// Released as the field drops, after `drop` has lowered the
+    /// reader-held count, so the reader-held bytes never exceed what
+    /// `metadata` counts for them.
+    meta: MetaCharge,
+    ledger: Arc<Ledger>,
+    bytes: u64,
+}
+
+impl ReaderCharge {
+    /// A charge of 0 to `ledger`, whose growth makes room in `room`.
+    pub(crate) fn new(ledger: &Arc<Ledger>, room: Option<&Arc<TableCache>>) -> ReaderCharge {
+        ReaderCharge {
+            meta: MetaCharge::new(ledger, room),
+            ledger: Arc::clone(ledger),
+            bytes: 0,
+        }
+    }
+
+    /// Makes the charge `bytes`: the metadata share first when it grows,
+    /// the reader-held count first when it shrinks.
+    pub(crate) fn set(&mut self, bytes: u64) {
+        let c = &self.ledger.reader_memtables;
+        if bytes >= self.bytes {
+            self.meta.set(bytes);
+            c.fetch_add(bytes - self.bytes, Ordering::AcqRel);
+        } else {
+            c.fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+            self.meta.set(bytes);
+        }
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for ReaderCharge {
+    fn drop(&mut self) {
+        self.ledger
+            .reader_memtables
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+        // `meta` releases the metadata charge as it drops.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use super::*;
+
+    thread_local! {
+        static SEAM: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` at the next [`seam`] this thread reaches, once.
+    fn at_seam(f: impl FnOnce() + 'static) {
+        SEAM.with(|s| *s.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn run_seam() {
+        if let Some(f) = SEAM.with(|s| s.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    fn ledger() -> Arc<Ledger> {
+        Arc::new(Ledger::new(Limits {
+            budget: 1 << 30,
+            memtables: 1 << 20,
+            block_cache: 0,
+            background: 1 << 20,
+            metadata: 1_000,
+        }))
+    }
+
+    /// Slice 048a (review P2): `try_grow` adds growth that fits the limit
+    /// (less the bytes counted as pending) with no lock, refuses growth
+    /// that does not and then changes nothing, and keeps the count exact.
+    #[test]
+    fn try_grow_fits_or_changes_nothing() {
+        let l = ledger();
+        let none = AtomicU64::new(0);
+        let other = Charge::new(&l, Kind::Metadata, 600);
+        let mut c = Charge::new(&l, Kind::Metadata, 0);
+        assert!(c.try_grow(400, 1_000, &none));
+        assert_eq!(l.live().2, 1_000);
+        assert!(!c.try_grow(401, 1_000, &none), "1 B past the limit");
+        assert_eq!(l.live().2, 1_000, "a refused growth changes nothing");
+        assert!(
+            c.try_grow(500, 1_000, &AtomicU64::new(100)),
+            "pending bytes do not count"
+        );
+        assert_eq!(l.live().2, 1_100);
+        assert!(c.try_grow(10, 1_000, &none), "shrinking always succeeds");
+        assert_eq!(l.live().2, 610);
+        drop(c);
+        drop(other);
+        assert_eq!(l.live().2, 0);
+    }
+
+    /// Review P2 (b): a held charge counted as pending (300 B of the 1,000
+    /// B live) is dropped while a lock-free growth reads the counts: its
+    /// drop lowers `pending`, then the live count (`MetaCharge`'s drop
+    /// order). If the growth read `pending` before the live count, it saw
+    /// the freed bytes twice (in the stale `pending` and gone from live)
+    /// and let 301 B in where only 300 fit.
+    #[test]
+    fn try_grow_never_counts_freed_bytes_twice() {
+        let l = ledger();
+        let pending = Arc::new(AtomicU64::new(300));
+        let _rest = Charge::new(&l, Kind::Metadata, 700);
+        let held = Charge::new(&l, Kind::Metadata, 300);
+        let p = Arc::clone(&pending);
+        at_seam(move || {
+            p.fetch_sub(300, Ordering::SeqCst);
+            drop(held);
+        });
+        let mut c = Charge::new(&l, Kind::Metadata, 0);
+        let grew = c.try_grow(301, 1_000, &pending);
+        assert!(
+            !grew,
+            "a growth of 301 B fit a share holding 700 B of 1,000 (live {})",
+            l.live().2
+        );
+        assert_eq!(l.live().2, 700);
+    }
+
+    /// Review P2 (a): a growth that needs eviction makes room under the
+    /// cache lock while another thread's lock-free growth runs. If room
+    /// were made first and the charge set after, the other growth could
+    /// take that room, and the charge would then push the share past its
+    /// limit while evictable bytes remain (`table_cache`: "`metadata.live`
+    /// never passes the limit while something could be evicted").
+    #[test]
+    fn grow_locked_keeps_the_share_within_its_limit() {
+        let l = ledger();
+        let none = Arc::new(AtomicU64::new(0));
+        // Three evictable tables of 200 B: 600 B live.
+        let idle = RefCell::new(vec![
+            Charge::new(&l, Kind::Metadata, 200),
+            Charge::new(&l, Kind::Metadata, 200),
+            Charge::new(&l, Kind::Metadata, 200),
+        ]);
+        // Another thread's charge, grown lock-free at the seam.
+        let other = Rc::new(RefCell::new(Charge::new(&l, Kind::Metadata, 0)));
+        let other_grew = Rc::new(Cell::new(false));
+        let (o2, og, n2) = (Rc::clone(&other), Rc::clone(&other_grew), Arc::clone(&none));
+        let mut c = Charge::new(&l, Kind::Metadata, 0);
+        assert!(!c.try_grow(600, 1_000, &none), "fixture: 600 B do not fit");
+        // Set after the fixture's own lock-free attempt, which reaches the
+        // seam too: the other growth runs inside `grow_locked`.
+        at_seam(move || og.set(o2.borrow_mut().try_grow(200, 1_000, &n2)));
+        // `TableCache::make_room`'s loop, over the idle tables.
+        let make_room = |extra: u64| {
+            while l.live().2.saturating_add(extra) > 1_000 {
+                if idle.borrow_mut().pop().is_none() {
+                    return;
+                }
+            }
+        };
+        c.grow_locked(600, make_room);
+        let left = idle.borrow().len();
+        assert!(
+            l.live().2 <= 1_000 || left == 0,
+            "the share is {} B over its limit of 1,000 B with {left} evictable tables left \
+             (the other growth took the room: {})",
+            l.live().2 - 1_000,
+            other_grew.get()
+        );
+        drop(other);
     }
 }
