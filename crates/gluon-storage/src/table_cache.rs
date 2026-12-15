@@ -1080,19 +1080,6 @@ impl TableCache {
             <= limit
     }
 
-    /// Review F3: with a promotion's exact charge in `live`, whether the
-    /// share less `shell`'s charge (the Full replaces it) leaves `limit /
-    /// 16` free. Lock held.
-    fn exact_fits(&self, shell: &LoadedTable) -> bool {
-        let limit = self.ledger.limits.metadata;
-        self.ledger
-            .live()
-            .2
-            .saturating_sub(shell.charged())
-            .saturating_add(limit / PROMOTION_MARGIN)
-            <= limit
-    }
-
     /// **F2: promotes `shell`, `h`'s shell, to Full** on this thread, if it
     /// may (the store-wide flag taken, the slot still holding `shell`, and
     /// F2's fit decided and charged in one compare-and-swap,
@@ -1128,15 +1115,13 @@ impl TableCache {
                 return None;
             }
         }
-        if !evicts {
-            // F2's fit (`promotion_fits`), decided and charged in one
-            // compare-and-swap (048a merge): `live + wanted ≤ limit −
-            // limit/16 + the shell's charge`, pending counted as freed.
-            let limit = self.ledger.limits.metadata;
-            let within = (limit - limit / PROMOTION_MARGIN).saturating_add(shell.charged());
-            if !charge.try_grow(shell.wanted(), within) {
-                return None;
-            }
+        // F2's fit (`promotion_fits`), decided and charged in one
+        // compare-and-swap (048a merge): `live + wanted ≤ limit − limit/16 +
+        // the shell's charge`, pending counted as freed.
+        let limit = self.ledger.limits.metadata;
+        let within = (limit - limit / PROMOTION_MARGIN).saturating_add(shell.charged());
+        if !evicts && !charge.try_grow(shell.wanted(), within) {
+            return None;
         }
         if evicts {
             // The canary: room is made for the promotion.
@@ -1164,22 +1149,19 @@ impl TableCache {
         let exact = t.metadata_bytes();
         if evicts {
             charge.set(exact);
-        } else {
-            charge.set_raw(exact);
-        }
-        t.charge = Some(charge);
-        let held = self.lock();
-        // Review F3: installed only if the exact charge fits with the
-        // margin (`live` holds it now, and the shell's, which it replaces).
-        // If not, the shell stays, judged from now on by the exact charge.
-        if !evicts && !self.exact_fits(shell) {
-            drop(held);
+        } else if !charge.try_grow(exact, within) {
+            // Review F3: installed only if the exact charge fits as the
+            // estimate had to, in the same compare-and-swap (so a refused
+            // promotion never charges past the limit, even for a moment).
+            // If not, the Full is dropped and the shell stays, judged from
+            // now on by the exact charge.
             if let Some(s) = shell.table.shell() {
                 s.set_wanted(exact);
             }
-            drop(t);
             return None;
         }
+        t.charge = Some(charge);
+        let held = self.lock();
         let t = Arc::new(t);
         let current = h.slot.load_full();
         if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, shell)) {
@@ -1368,9 +1350,9 @@ impl MetaCharge {
     }
 
     /// Makes the charge `bytes` without making room or checking the share
-    /// (slice 050: a demotion's shell under the lock, a promotion's exact
-    /// bytes, checked after and rolled back if they do not fit). A fit
-    /// check charges through [`MetaCharge::try_grow`] instead.
+    /// (slice 050: a demotion's shell, under the lock, which replaces a
+    /// larger Full charge). A fit check charges through
+    /// [`MetaCharge::try_grow`] instead.
     pub(crate) fn set_raw(&mut self, bytes: u64) {
         self.charge.set(bytes);
         self.bytes = bytes;
