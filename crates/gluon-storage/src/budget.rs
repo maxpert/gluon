@@ -453,28 +453,30 @@ impl Ledger {
         }
     }
 
-    /// Adds `bytes` to `kind` only if `kind`'s live bytes, less `less`,
-    /// stay within `limit` after it: one compare-and-swap loop, no lock
-    /// (slice 048a, review P2: [`Charge::try_grow`]). Returns whether it
-    /// added. The count stays exact either way.
-    fn add_within(&self, kind: Kind, bytes: u64, limit: u64, less: u64) -> bool {
+    /// Adds `bytes` to `kind` only if `kind`'s live bytes, less the bytes
+    /// `pending` counts as freed, stay within `limit` after it: one
+    /// compare-and-swap loop, no lock (slice 048a, review P2:
+    /// [`Charge::try_grow`]). Returns whether it added. The count stays
+    /// exact either way.
+    fn add_within(&self, kind: Kind, bytes: u64, limit: u64, pending: &AtomicU64) -> bool {
         let c = self.counter(kind);
-        let mut cur = c.load(Ordering::Relaxed);
         loop {
+            let less = pending.load(Ordering::SeqCst);
+            seam();
+            let cur = c.load(Ordering::SeqCst);
             let Some(next) = cur.checked_add(bytes) else {
                 return false;
             };
             if next.saturating_sub(less) > limit {
                 return false;
             }
-            match c.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => {
-                    if kind == Kind::Background {
-                        self.background_peak.fetch_max(next, Ordering::Relaxed);
-                    }
-                    return true;
+            if c.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                if kind == Kind::Background {
+                    self.background_peak.fetch_max(next, Ordering::Relaxed);
                 }
-                Err(now) => cur = now,
+                return true;
             }
         }
     }
@@ -535,23 +537,43 @@ impl Charge {
     }
 
     /// Grows the charge to `bytes` only if its share's live bytes, less
-    /// `less`, stay within `limit` after the growth (slice 048a, review
-    /// P2: `MetaCharge`'s growth without the cache lock when the share has
-    /// room). Returns whether it grew; if not, nothing changed. A charge
-    /// at or above `bytes` is set as [`Charge::set`] would.
-    pub(crate) fn try_grow(&mut self, bytes: u64, limit: u64, less: u64) -> bool {
+    /// the bytes `pending` counts as freed, stay within `limit` after the
+    /// growth (slice 048a, review P2: `MetaCharge`'s growth without the
+    /// cache lock when the share has room). Returns whether it grew; if
+    /// not, nothing changed. A charge at or above `bytes` is set as
+    /// [`Charge::set`] would.
+    pub(crate) fn try_grow(&mut self, bytes: u64, limit: u64, pending: &AtomicU64) -> bool {
         if bytes <= self.bytes {
             self.set(bytes);
             return true;
         }
         let grew = self
             .ledger
-            .add_within(self.kind, bytes - self.bytes, limit, less);
+            .add_within(self.kind, bytes - self.bytes, limit, pending);
         if grew {
             self.bytes = bytes;
         }
         grew
     }
+
+    /// Grows the charge to `bytes` when the growth needs room made by
+    /// eviction: `make_room(extra)` evicts until `extra` more bytes fit
+    /// the share (`TableCache::make_room`, cache lock held by the
+    /// caller). Slice 048a, review P2.
+    pub(crate) fn grow_locked(&mut self, bytes: u64, make_room: impl FnOnce(u64)) {
+        make_room(bytes.saturating_sub(self.bytes));
+        seam();
+        self.set(bytes);
+    }
+}
+
+/// A point where a unit test runs a step of another thread by hand
+/// (slice 048a, review P2: the racy interleavings of the lock-free
+/// growth). Nothing outside unit tests.
+#[inline(always)]
+fn seam() {
+    #[cfg(test)]
+    tests::run_seam();
 }
 
 impl Drop for Charge {
@@ -615,7 +637,25 @@ impl Drop for ReaderCharge {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
     use super::*;
+
+    thread_local! {
+        static SEAM: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` at the next [`seam`] this thread reaches, once.
+    fn at_seam(f: impl FnOnce() + 'static) {
+        SEAM.with(|s| *s.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn run_seam() {
+        if let Some(f) = SEAM.with(|s| s.borrow_mut().take()) {
+            f();
+        }
+    }
 
     fn ledger() -> Arc<Ledger> {
         Arc::new(Ledger::new(Limits {
@@ -633,18 +673,94 @@ mod tests {
     #[test]
     fn try_grow_fits_or_changes_nothing() {
         let l = ledger();
+        let none = AtomicU64::new(0);
         let other = Charge::new(&l, Kind::Metadata, 600);
         let mut c = Charge::new(&l, Kind::Metadata, 0);
-        assert!(c.try_grow(400, 1_000, 0));
+        assert!(c.try_grow(400, 1_000, &none));
         assert_eq!(l.live().2, 1_000);
-        assert!(!c.try_grow(401, 1_000, 0), "1 B past the limit");
+        assert!(!c.try_grow(401, 1_000, &none), "1 B past the limit");
         assert_eq!(l.live().2, 1_000, "a refused growth changes nothing");
-        assert!(c.try_grow(500, 1_000, 100), "pending bytes do not count");
+        assert!(
+            c.try_grow(500, 1_000, &AtomicU64::new(100)),
+            "pending bytes do not count"
+        );
         assert_eq!(l.live().2, 1_100);
-        assert!(c.try_grow(10, 1_000, 0), "shrinking always succeeds");
+        assert!(c.try_grow(10, 1_000, &none), "shrinking always succeeds");
         assert_eq!(l.live().2, 610);
         drop(c);
         drop(other);
         assert_eq!(l.live().2, 0);
+    }
+
+    /// Review P2 (b): a held charge counted as pending (300 B of the 1,000
+    /// B live) is dropped while a lock-free growth reads the counts: its
+    /// drop lowers `pending`, then the live count (`MetaCharge`'s drop
+    /// order). If the growth read `pending` before the live count, it saw
+    /// the freed bytes twice (in the stale `pending` and gone from live)
+    /// and let 301 B in where only 300 fit.
+    #[test]
+    fn try_grow_never_counts_freed_bytes_twice() {
+        let l = ledger();
+        let pending = Arc::new(AtomicU64::new(300));
+        let _rest = Charge::new(&l, Kind::Metadata, 700);
+        let held = Charge::new(&l, Kind::Metadata, 300);
+        let p = Arc::clone(&pending);
+        at_seam(move || {
+            p.fetch_sub(300, Ordering::SeqCst);
+            drop(held);
+        });
+        let mut c = Charge::new(&l, Kind::Metadata, 0);
+        let grew = c.try_grow(301, 1_000, &pending);
+        assert!(
+            !grew,
+            "a growth of 301 B fit a share holding 700 B of 1,000 (live {})",
+            l.live().2
+        );
+        assert_eq!(l.live().2, 700);
+    }
+
+    /// Review P2 (a): a growth that needs eviction makes room under the
+    /// cache lock while another thread's lock-free growth runs. If room
+    /// were made first and the charge set after, the other growth could
+    /// take that room, and the charge would then push the share past its
+    /// limit while evictable bytes remain (`table_cache`: "`metadata.live`
+    /// never passes the limit while something could be evicted").
+    #[test]
+    fn grow_locked_keeps_the_share_within_its_limit() {
+        let l = ledger();
+        let none = Arc::new(AtomicU64::new(0));
+        // Three evictable tables of 200 B: 600 B live.
+        let idle = RefCell::new(vec![
+            Charge::new(&l, Kind::Metadata, 200),
+            Charge::new(&l, Kind::Metadata, 200),
+            Charge::new(&l, Kind::Metadata, 200),
+        ]);
+        // Another thread's charge, grown lock-free at the seam.
+        let other = Rc::new(RefCell::new(Charge::new(&l, Kind::Metadata, 0)));
+        let other_grew = Rc::new(Cell::new(false));
+        let (o2, og, n2) = (Rc::clone(&other), Rc::clone(&other_grew), Arc::clone(&none));
+        let mut c = Charge::new(&l, Kind::Metadata, 0);
+        assert!(!c.try_grow(600, 1_000, &none), "fixture: 600 B do not fit");
+        // Set after the fixture's own lock-free attempt, which reaches the
+        // seam too: the other growth runs inside `grow_locked`.
+        at_seam(move || og.set(o2.borrow_mut().try_grow(200, 1_000, &n2)));
+        // `TableCache::make_room`'s loop, over the idle tables.
+        let make_room = |extra: u64| {
+            while l.live().2.saturating_add(extra) > 1_000 {
+                if idle.borrow_mut().pop().is_none() {
+                    return;
+                }
+            }
+        };
+        c.grow_locked(600, make_room);
+        let left = idle.borrow().len();
+        assert!(
+            l.live().2 <= 1_000 || left == 0,
+            "the share is {} B over its limit of 1,000 B with {left} evictable tables left \
+             (the other growth took the room: {})",
+            l.live().2 - 1_000,
+            other_grew.get()
+        );
+        drop(other);
     }
 }

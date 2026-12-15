@@ -920,11 +920,10 @@ impl MetaCharge {
         match &self.room {
             Some(cache) if bytes > self.bytes => {
                 let limit = cache.ledger.limits.metadata;
-                let less = cache.pending.load(Ordering::SeqCst);
-                if !self.charge.try_grow(bytes, limit, less) {
+                if !self.charge.try_grow(bytes, limit, &cache.pending) {
                     let mut held = cache.lock();
-                    cache.make_room(&mut held, bytes - self.bytes);
-                    self.charge.set(bytes);
+                    self.charge
+                        .grow_locked(bytes, |extra| cache.make_room(&mut held, extra));
                 }
             }
             _ => self.charge.set(bytes),
