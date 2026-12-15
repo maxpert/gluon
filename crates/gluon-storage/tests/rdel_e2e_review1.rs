@@ -861,3 +861,142 @@ fn l2_clip_pieces_within_background_share() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// Added by the implementer (review 1 fix round; test-author answer 4, "L2
+// extended"): the carry's up-front admission covers the output builder's
+// reserve, so the held list, its pieces and the builder never pass the
+// background share.
+
+/// `n` disjoint single-sequence fragments with 1,000-byte bounds over at
+/// least two L0 tables (`l2_opts`), then a sampled `compact_all`. Returns
+/// its result, the background peak sampled at every table file create,
+/// append and sync during it, the share's limit, the compaction builder's
+/// reserve (`budget::reserve_terms`), whether the refusal counter moved,
+/// and the model.
+fn l2_reserve_case(
+    n_of: impl FnOnce(u64, u64, u64) -> u64,
+    step: &Step,
+    ctx: &str,
+) -> (
+    gluon_storage::Result<()>,
+    u64,
+    u64,
+    u64,
+    bool,
+    Arc<Db>,
+    Model,
+) {
+    let o = l2_opts();
+    let builder = gluon_storage::budget::reserve_terms(&o).1;
+    let fs = SimFs::new();
+    let probe = Arc::new(Probe::default());
+    let db = open_probed(&fs, &probe, &o, ctx);
+    let _opener = Opener(Arc::clone(&probe));
+    let limit = db.memory_usage().background.limit;
+    let per = FragList::column_bytes(1, 1, 2 * L2_KEY as u64);
+    let n = n_of(limit, builder, per);
+    let mut m = Model::default();
+    step.at("writes");
+    put_op(&db, &mut m, b"q", b"v", ctx);
+    let every = (n / 3).max(1);
+    for i in 0..n {
+        let (s, e) = l2_frag(i);
+        range_op(&db, &mut m, &s, Some(&e), ctx);
+        if i % every == every - 1 {
+            db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
+        }
+    }
+    db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
+    let l0 = db.shape().tables.first().copied().unwrap_or(0);
+    assert!(l0 >= 2, "{ctx}: fixture: {l0} L0 tables");
+    let refusals = db.memory_usage().carry_refusals;
+    step.at("compact_all (sampled)");
+    probe.armed.store(true, Ordering::Release);
+    let r = db.compact_all();
+    probe.armed.store(false, Ordering::Release);
+    let peak = probe.peak.load(Ordering::Relaxed);
+    eprintln!(
+        "{ctx}: {n} fragments; background share {limit} B, builder reserve {builder} B; peak \
+         {peak} B over {} samples (at {}); compact_all: {r:?}",
+        probe.samples.load(Ordering::Relaxed),
+        probe.peak_at.lock().unwrap()
+    );
+    let counted = db.memory_usage().carry_refusals > refusals;
+    (r, peak, limit, builder, counted, db, m)
+}
+
+/// A carry whose columns lie between `(limit - builder) / 2` and
+/// `limit / 2`: the list and its largest piece fit the share, but not with
+/// the builder's reserve beside them. Refused up front (decision 3's
+/// `OverBudget`, counted, not poisoned), never written over the share.
+#[test]
+fn l2_carry_refused_when_builder_reserve_does_not_fit() {
+    let name = "L2 extended: list + piece fit, builder reserve does not (Manual)";
+    watch(name, Duration::from_secs(30), move |step| {
+        let ctx = name;
+        let mut cols = 0;
+        let (r, peak, limit, builder, counted, db, mut m) = l2_reserve_case(
+            |limit, builder, per| {
+                // Midway between the two bounds.
+                let n = (limit - builder / 2) / 2 / per;
+                cols = FragList::column_bytes(n, n, n * 2 * L2_KEY as u64);
+                n
+            },
+            step,
+            ctx,
+        );
+        assert!(
+            cols > (limit - builder) / 2 && cols < limit / 2,
+            "{ctx}: fixture: {cols} B of columns, not between ({limit} - {builder}) / 2 and \
+             {limit} / 2"
+        );
+        assert!(
+            is_over_budget(&r),
+            "{ctx}: the carry ({cols} B, twice with its piece) with the builder's reserve \
+             ({builder} B) passes the {limit} B share: refused before any output: {r:?}"
+        );
+        assert!(counted, "{ctx}: the refusal is counted");
+        assert!(
+            peak <= limit,
+            "{ctx}: peak {peak} B over the {limit} B share"
+        );
+        step.at("a write after the refusal (not poisoned)");
+        put_op(&db, &mut m, b"after", b"v", ctx);
+        step.at("checks");
+        check::full(&db, &m, At::latest(&db), &format!("{ctx}: after"));
+    });
+}
+
+/// Control: a carry well below `(limit - builder) / 2` fits with its piece
+/// and the builder's reserve; the job runs, within the share.
+#[test]
+fn l2_carry_fits_with_builder_reserve() {
+    let name = "L2 extended control: list + piece + builder reserve fit (Manual)";
+    watch(name, Duration::from_secs(30), move |step| {
+        let ctx = name;
+        let mut cols = 0;
+        let (r, peak, limit, builder, _, db, m) = l2_reserve_case(
+            |limit, builder, per| {
+                // Half of the room: the list, its piece and both fences.
+                let n = (limit - builder) / 4 / per;
+                cols = FragList::column_bytes(n, n, n * 2 * L2_KEY as u64);
+                n
+            },
+            step,
+            ctx,
+        );
+        assert!(
+            2 * (cols + cols / 8) + 4 * KIB + builder < limit,
+            "{ctx}: fixture: {cols} B of columns do not fit beside the {builder} B reserve in \
+             the {limit} B share"
+        );
+        r.unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
+        assert!(
+            peak <= limit,
+            "{ctx}: peak {peak} B over the {limit} B share"
+        );
+        step.at("checks");
+        check::full(&db, &m, At::latest(&db), &format!("{ctx}: after"));
+    });
+}

@@ -4872,13 +4872,31 @@ impl Core {
         if !inline {
             self.wait_for_l0()?;
         }
+        // Slice 049d (decision 2): the batch's range ops, inserted into a
+        // copy of the memtable's list (path copying, §3.2), under the
+        // writer mutex before the WAL append: a list that cannot be built
+        // is refused with nothing written. Its growth joins the batch's
+        // charge (review 1, L1): the room check below sees it, and a batch
+        // whose growth does not fit beside the current memtable seals it
+        // first, as a point batch over the share would. Swapped in after
+        // the append, before the publish.
+        let mut grown = if ranges > 0 {
+            Some(RangeGrowth::measure(&self.current().mem, batch, first)?)
+        } else {
+            None
+        };
+        let growth = |g: &Option<RangeGrowth>| g.as_ref().map_or(0, |g| g.growth);
         // Slice 049d (design 05 §4.3): a memtable whose range tombstone list
         // reached `memtable_range_del_bytes` is full as well.
         let full = {
             let mem = &self.current().mem;
             mem.approximate_bytes() >= self.opts.memtable_bytes || mem.range_del_bytes() >= rd_cap
         };
-        if full || self.ledger.memtables_over(charge) {
+        if full
+            || self
+                .ledger
+                .memtables_over(charge.saturating_add(growth(&grown)))
+        {
             if inline {
                 // The pre-018 path: flush and compact before the write,
                 // with the writer mutex held. Slice 046: background I/O,
@@ -4895,6 +4913,27 @@ impl Core {
                 // frees memtable bytes.
                 self.seal(&mut w, true)?;
             }
+            // Review 1, L1: the batch lands in the memtable the seal
+            // installed; its list growth is measured there.
+            if let Some(g) = &grown
+                && !Arc::ptr_eq(&g.mem, &self.current().mem)
+            {
+                grown = Some(RangeGrowth::measure(&self.current().mem, batch, first)?);
+            }
+        }
+        // The batch's whole charge: its entries (the range ops' bounds
+        // among them) and its list growth on the memtable it lands in.
+        let admit = charge.saturating_add(growth(&grown));
+        if grown.is_some() {
+            let most = self.ledger.memtables_headroom();
+            if admit > most {
+                return Err(Error::InvalidArgument(format!(
+                    "a batch whose memtable charge with its range tombstone list growth is \
+                     {admit} B, above {most} B: the memtables share {} B plus the metadata \
+                     share's unused bytes",
+                    self.ledger.limits.memtables
+                )));
+            }
         }
         // Threads waits until the batch fits the share, for the flushes it
         // sealed for. Inline flushed every sealed memtable above, and a
@@ -4906,33 +4945,15 @@ impl Core {
         // free them; its live bytes stay within `max_imms + 1` memtables,
         // each sealed once full or once the share was over.
         if self.opts.background == Background::Threads {
-            self.wait_for_memtables(charge)?;
+            self.wait_for_memtables(admit)?;
         }
-        // Slice 049d (decision 2): the batch's range ops, inserted into a
-        // copy of the memtable's list (path copying, §3.2) and its growth
-        // charged, under the writer mutex before the WAL append: a list
-        // that cannot be built is refused with nothing written. Swapped in
-        // after the append, before the publish.
-        let new_list = if ranges > 0 {
-            let mem = Arc::clone(&self.current().mem);
-            let cur = mem.range_dels();
-            let before = cur.as_ref().map_or(0, |f| f.bytes());
-            let list = range_list(cur.as_deref(), batch, first)?;
-            let growth = list.bytes().saturating_sub(before);
-            let mut keys = 0u64;
-            for op in BatchIter::new(batch.body())?.flatten() {
-                if let BatchOp::Range { start, end } = op {
-                    keys = keys.saturating_add(memtable::entry_charge(
-                        start.len(),
-                        end.map_or(0, <[u8]>::len),
-                    ) as u64);
-                }
-            }
-            mem.charge_range_dels(growth.saturating_add(keys));
-            Some((mem, Arc::new(list)))
-        } else {
-            None
-        };
+        // The growth charged to the memtable it lands in, with the range
+        // ops' bounds (their entry charge); the point ops are charged as
+        // they are inserted.
+        let new_list = grown.map(|g| {
+            g.mem.charge_range_dels(g.growth.saturating_add(g.keys));
+            (g.mem, Arc::new(g.list))
+        });
         if w.wal()?.len() >= self.opts.wal_segment_bytes {
             let r = alloc_shared(&self.next_file);
             let r = self.guard(r)?;
@@ -5722,6 +5743,7 @@ impl Core {
             // Slice 046: `P_c`, read once as the job starts.
             read_pages: u64::from(self.gate.compaction_read_pages()),
             table_range_del_bytes: self.opts.table_range_del_bytes,
+            builder_reserve: budget::reserve_terms(&self.opts).1,
         };
 
         // Outputs synced, then their directory entries.
@@ -6276,6 +6298,42 @@ fn range_list(
         }
     }
     Ok(list.unwrap_or(empty))
+}
+
+/// Review 1, L1: a range batch's list on the memtable it would land in,
+/// built before the WAL append (decision 2), with what it adds to the
+/// memtables share.
+struct RangeGrowth {
+    mem: Arc<Memtable>,
+    list: crate::range_del::MemFrags,
+    /// `bytes()` growth of the list.
+    growth: u64,
+    /// The range ops' entry charge (their two bounds as key and value).
+    keys: u64,
+}
+
+impl RangeGrowth {
+    fn measure(mem: &Arc<Memtable>, batch: &WriteBatch, first: Seq) -> Result<RangeGrowth> {
+        let cur = mem.range_dels();
+        let before = cur.as_ref().map_or(0, |f| f.bytes());
+        let list = range_list(cur.as_deref(), batch, first)?;
+        let growth = list.bytes().saturating_sub(before);
+        let mut keys = 0u64;
+        for op in BatchIter::new(batch.body())?.flatten() {
+            if let BatchOp::Range { start, end } = op {
+                keys = keys
+                    .saturating_add(
+                        memtable::entry_charge(start.len(), end.map_or(0, <[u8]>::len)) as u64,
+                    );
+            }
+        }
+        Ok(RangeGrowth {
+            mem: Arc::clone(mem),
+            list,
+            growth,
+            keys,
+        })
+    }
 }
 
 /// The index in `batch` of its last range op (0 if none).

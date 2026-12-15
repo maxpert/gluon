@@ -426,6 +426,10 @@ pub(crate) struct Job<'a> {
     /// Slice 049d (design 05 §6.4): the section cap of an output,
     /// `Options::table_range_del_bytes`, in stream bytes.
     pub table_range_del_bytes: u64,
+    /// Review 1, L2: the output builder's reserve, one compaction's term of
+    /// the background reserve (`budget::reserve_terms`): the carry is
+    /// admitted only if the share also has this much free for the builder.
+    pub builder_reserve: u64,
 }
 
 /// What [`run`] did (slice 049d, decision 3).
@@ -589,11 +593,6 @@ impl Writer<'_, '_> {
             Some(sec) => sec.take(c),
             None => None,
         };
-        if piece.is_none()
-            && let Some(sec) = self.sections.as_mut()
-        {
-            sec.release_piece();
-        }
         let out = self.out.take();
         let mut b = match (out, &piece) {
             (Some((b, _)), _) => b,
@@ -606,9 +605,6 @@ impl Writer<'_, '_> {
             b.range_dels(p)?;
         }
         self.outputs.push(b.finish()?);
-        if let Some(sec) = self.sections.as_mut() {
-            sec.release_piece();
-        }
         Ok(())
     }
 
@@ -621,6 +617,11 @@ impl Writer<'_, '_> {
     /// keeps its section within the cap, or at the next fragment start if
     /// none does (one fragment over the cap alone, written whole). Returns
     /// the pending section bytes then, for the size rule.
+    ///
+    /// Review 1, H1: every iteration advances the open output's lower
+    /// bound strictly (a cut at a key above it, at most `next`; or the
+    /// last cut, open above, at the merge's end) or returns an error. The
+    /// candidates lie in a finite set above that bound, so the loop ends.
     fn section_cap(&mut self, last: Option<&[u8]>, next: Option<&[u8]>) -> Result<u64> {
         loop {
             let Some(sec) = self.sections.as_mut() else {
@@ -635,6 +636,23 @@ impl Writer<'_, '_> {
                 return Ok(bytes);
             }
             let c = sec.choose(last, next);
+            let advances = match (c.as_deref(), sec.lo.as_deref(), next) {
+                // The last cut, open above, only at the merge's end.
+                (None, _, None) => true,
+                (None, _, Some(_)) => false,
+                (Some(c), lo, next) => {
+                    lo.is_none_or(|lo| c > lo)
+                        && last.is_none_or(|l| c > l)
+                        && next.is_none_or(|x| c <= x)
+                }
+            };
+            if !advances {
+                return Err(Error::corruption(format!(
+                    "compaction: the range tombstone section cap made no progress: cut {:?} \
+                     with the output open at {:?}, its last key {:?}, the next key {:?}",
+                    c, sec.lo, last, next
+                )));
+            }
             self.cut(c.as_deref())?;
         }
     }
@@ -679,13 +697,27 @@ pub(crate) fn section_bytes(l: &FragList) -> u64 {
 }
 
 /// The carry's merged fragments and the background charge that holds
-/// them (and each output's piece while it is written).
+/// them and room for the largest piece an output can clip from them
+/// (review 1, L2: admitted up front, with the output builder's reserve, by
+/// [`gather`]; every piece is built within it).
 #[derive(Debug)]
 struct Carry {
     list: Arc<FragList>,
-    charge: Charge,
-    /// Bytes `charge` holds for `list`.
-    held: u64,
+    /// Held until the job ends.
+    _charge: Charge,
+}
+
+/// Review 1, L2: the most any piece `clip(list, lo, c)` takes, with its
+/// fence: every fragment, every sequence and every key byte of `list`,
+/// plus two bounds of at most `MAX_KEY_LEN` (a piece's clipped start and
+/// end are `lo` and `c`, each a user key or a key's successor within
+/// `MAX_KEY_LEN`).
+fn piece_bound(list: &FragList) -> u64 {
+    with_fence(FragList::column_bytes(
+        list.len() as u64,
+        list.seq_count(),
+        list.key_bytes().saturating_add(2 * MAX_KEY_LEN as u64),
+    ))
 }
 
 /// Whether `prune(l, oldest, |_, _| false)` would change `l`: some
@@ -736,7 +768,8 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     let mut held = 0u64;
     let refuse = |what: &str, bytes: u64| {
         Err(format!(
-            "the compaction's range tombstone carry needs {bytes} B for {what}, more than the              background share ({limit} B) has free; the job ends before any output (049e \
+            "the compaction's range tombstone carry needs {bytes} B for {what}, more than the \
+             background share ({limit} B) has free; the job ends before any output (049e \
              replaces this refusal)"
         ))
     };
@@ -816,10 +849,30 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     if fin.is_empty() {
         return Ok(Ok(None));
     }
+    // 4. Review 1, L2: admitted up front, before any output exists: the
+    //    list held, room for its largest clip piece, and the output
+    //    builder's reserve (`Output::create`'s charge, one compaction's
+    //    term of the background reserve). The list and the piece room stay
+    //    charged until the job ends; the builder charges its own buffers
+    //    as it writes, within the room this check saw free.
+    let piece = piece_bound(&fin);
+    let need = held
+        .saturating_add(piece)
+        .saturating_add(job.builder_reserve);
+    if !charge.try_grow(need, limit, &nothing_pending) {
+        return Ok(refuse(
+            &format!(
+                "the carried list ({held} B), its largest output piece ({piece} B) and the \
+                 output builder's reserve ({} B)",
+                job.builder_reserve
+            ),
+            need,
+        ));
+    }
+    charge.set(held.saturating_add(piece));
     Ok(Ok(Some(Carry {
         list: Arc::new(fin),
-        charge,
-        held,
+        _charge: charge,
     })))
 }
 
@@ -839,8 +892,6 @@ struct Sections {
     /// position; their records (starts clipped at `lo`) sum to `sum`.
     b: usize,
     sum: u64,
-    /// The bytes charged for the piece being written.
-    piece: u64,
 }
 
 impl Sections {
@@ -852,7 +903,6 @@ impl Sections {
             a: 0,
             b: 0,
             sum: 0,
-            piece: 0,
         }
     }
 
@@ -892,6 +942,11 @@ impl Sections {
     /// From the state `(b, sum)`, the pending bytes and pieces of the
     /// open output if it ended at `x`, and the state advanced to `x`.
     /// Stops adding whole fragments once past the cap.
+    ///
+    /// Review 1, H1: only pieces that exist are counted. Fragment `b`
+    /// (the first not added) has a piece below `x` only if it starts below
+    /// `x`; it is then either cut by `x` (its clipped record counted) or,
+    /// when the loop stopped at the cap, one more piece at least.
     fn measure(&self, mut b: usize, mut sum: u64, x: Option<&[u8]>) -> (u64, usize, usize, u64) {
         let n = self.list().len();
         while b < n && self.ends_by(b, x) && sum <= self.cap {
@@ -900,11 +955,10 @@ impl Sections {
         }
         let mut bytes = sum;
         let mut pieces = b - self.a;
-        if b < n && x.is_some_and(|x| self.list().start(b) < x) && !self.ends_by(b, x) {
-            bytes = bytes.saturating_add(self.rec(b, x));
-            pieces += 1;
-        } else if b < n && sum > self.cap {
-            // Stopped early: one more piece at least.
+        if b < n && x.is_none_or(|x| self.list().start(b) < x) {
+            if !self.ends_by(b, x) {
+                bytes = bytes.saturating_add(self.rec(b, x));
+            }
             pieces += 1;
         }
         (bytes, pieces, b, sum)
@@ -1000,10 +1054,17 @@ impl Sections {
 
     /// The open output's section, ending at `c`, and the next output's
     /// start: `clip(list, lo, c)` (the `ClipDropsPiece` canary leaves out
-    /// a piece that began before `lo`). Charged before it is built; the
-    /// charge is held until [`Sections::release_piece`].
+    /// a piece that began before `lo`). Review 1, L2: built within the
+    /// room [`gather`] admitted for the largest piece ([`piece_bound`]),
+    /// which the carry's charge holds; nothing is charged here. Once the
+    /// last output (open above) was cut, every later piece is empty.
     fn take(&mut self, c: Option<&[u8]>) -> Option<Arc<FragList>> {
         let list = Arc::clone(&self.carry.list);
+        if self.a >= list.len() {
+            // Every fragment ends at or below `lo`, or the last cut was
+            // taken (`c` was `None`): nothing is left.
+            return None;
+        }
         let lo = match self.lo.as_deref() {
             Some(l) if planted(Canary::ClipDropsPiece) => {
                 let j = match list.locate(l) {
@@ -1018,22 +1079,6 @@ impl Sections {
             }
             l => l.map(<[u8]>::to_vec),
         };
-        // An upper bound of the piece's columns: the fragments it meets,
-        // with both of its bounds counted in full.
-        let first = self.a;
-        let mut last = first;
-        while last < list.len() && c.is_none_or(|c| list.start(last) < c) {
-            last += 1;
-        }
-        let (mut seqs, mut keys) = (0u64, 0u64);
-        for i in first..last {
-            seqs += list.seqs(i).len() as u64;
-            keys += (list.start(i).len() + list.end(i).map_or(0, <[u8]>::len)) as u64;
-        }
-        keys += (lo.as_ref().map_or(0, Vec::len) + c.map_or(0, <[u8]>::len)) as u64;
-        let est = FragList::column_bytes((last - first) as u64, seqs, keys);
-        self.piece = est;
-        self.carry.charge.set(self.carry.held.saturating_add(est));
         let piece = range_del::clip(&list, lo.as_deref(), c);
         // The next output starts at `c`.
         if let Some(c) = c {
@@ -1047,13 +1092,5 @@ impl Sections {
         self.b = self.a;
         self.sum = 0;
         (!piece.is_empty()).then(|| Arc::new(piece))
-    }
-
-    /// The piece just written is dropped: its charge goes.
-    fn release_piece(&mut self) {
-        if self.piece > 0 {
-            self.piece = 0;
-            self.carry.charge.set(self.carry.held);
-        }
     }
 }
