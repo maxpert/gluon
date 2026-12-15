@@ -2,9 +2,12 @@
 //! ones the public API does not show) and the SIMD differential tests of
 //! `cover` (`rdel_diff_*`, the linux-gate filter of §7).
 //!
-//! - `heads[i]` is the first 8 bytes of `start(i)`, big-endian,
-//!   zero-padded; `newest[i] = seqs(i)[0]`;
-//! - a fence exactly when `len() > 16`, over the starts;
+//! - `heads[i]` is the first 8 bytes of `start(i)[c..]`, big-endian,
+//!   zero-padded, and the fence (exactly when `len() > 16`) is over the
+//!   `start(i)[c..]`, where `c` is 0 or `cp`, the common prefix length of
+//!   the first and last start (§5 bench ruling B1 moves both past `cp`;
+//!   the checks accept either layout, and each column on its own);
+//!   `newest[i] = seqs(i)[0]`;
 //! - `column_bytes(len, seq_count, key_bytes) + fence bytes =
 //!   memory_bytes()` for a list built by `FragListBuilder::with_capacity`
 //!   with exact totals (and `memory_bytes()` at least that for every
@@ -15,6 +18,13 @@
 //!   fragments, lists of 1, 2, 4, 5 and 16 sequences, every probe and
 //!   snapshot.
 //! - `rdel_diff_memfrags_every_level`: the same for `MemFrags::cover_with`.
+//! - `rdel_diff_cover_shared_prefix` and `rdel_diff_memfrags_shared_prefix`
+//!   (§5 bench ruling B1, heads and fences past the common prefix): the
+//!   same oracle over lists whose starts share a prefix of 0, 1, 7, 8, 9,
+//!   15, 16, 40 and 1,000 bytes, with probes shorter than it, equal to it,
+//!   diverging inside it in both directions and right after it; and over
+//!   `MemFrags` values whose top-level prefix stays, shrinks and covers a
+//!   single leaf.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --lib range_del::`.
 
@@ -37,19 +47,40 @@ fn scalar() -> &'static Kernels {
     Kernels::for_level(SimdLevel::Scalar).expect("scalar")
 }
 
-/// The starts of a list, as fence keys (seq 0, unused by `search_seek`).
-struct Starts<'a>(&'a FragList);
+/// The starts of a list from byte `.1` on, as fence keys (seq 0, unused
+/// by `search_seek`). `.1` is 0 (the whole starts) or the list's `cp`.
+struct Starts<'a>(&'a FragList, usize);
 
 impl FenceKeys for Starts<'_> {
     fn count(&self) -> usize {
         self.0.len()
     }
     fn key(&self, i: usize) -> &[u8] {
-        self.0.start(i)
+        &self.0.start(i)[self.1..]
     }
     fn seq(&self, _: usize) -> Seq {
         0
     }
+}
+
+/// Length of the common prefix of `a` and `b`.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// `cp` of a list (B1): the common prefix length of its first and last
+/// start, which is that of all its starts (they are sorted); 0 when empty.
+fn list_cp(l: &FragList) -> usize {
+    match l.len() {
+        0 => 0,
+        n => common_prefix(l.start(0), l.start(n - 1)),
+    }
+}
+
+/// The offsets the columns may be built from: 0, and `cp` when it differs.
+fn head_offsets(l: &FragList) -> Vec<usize> {
+    let cp = list_cp(l);
+    if cp == 0 { vec![0] } else { vec![0, cp] }
 }
 
 /// The first 8 bytes of `k`, big-endian, zero-padded.
@@ -96,28 +127,36 @@ fn check_columns(l: &FragList, ctx: &str) {
     let newest = l.test_newest();
     assert_eq!(heads.len(), n, "{ctx}: heads length");
     assert_eq!(newest.len(), n, "{ctx}: newest length");
-    for i in 0..n {
-        assert_eq!(heads[i], head_of(l.start(i)), "{ctx}: heads[{i}]");
-        assert_eq!(Some(&newest[i]), l.seqs(i).first(), "{ctx}: newest[{i}]");
+    for (i, q) in newest.iter().enumerate() {
+        assert_eq!(Some(q), l.seqs(i).first(), "{ctx}: newest[{i}]");
     }
+    // `heads` over `start(i)[c..]` for one `c` in {0, cp} (B1).
+    let offsets = head_offsets(l);
+    assert!(
+        offsets
+            .iter()
+            .any(|&c| (0..n).all(|i| heads[i] == head_of(&l.start(i)[c..]))),
+        "{ctx}: heads {heads:x?} are neither the starts' first 8 bytes nor those past \
+         the common prefix ({} bytes)",
+        list_cp(l)
+    );
     let fence_bytes = match l.test_fence() {
         Some(f) => {
             assert!(n > FENCE_ABOVE, "{ctx}: a fence at {n} fragments");
             assert_eq!(f.len(), n, "{ctx}: fence entries");
             let k = scalar();
-            for i in 0..n {
-                let s = l.start(i);
-                assert_eq!(
-                    f.search_seek(&Starts(l), s, k),
-                    i,
-                    "{ctx}: fence seek of start {i}"
-                );
-            }
-            let rebuilt = FenceIndex::build(&Starts(l));
-            assert_eq!(
-                f.memory_bytes(),
-                rebuilt.memory_bytes(),
-                "{ctx}: fence bytes"
+            // The fence over `start(i)[c..]` for one `c` in {0, cp}: it seeks
+            // every start to its index, and has the bytes of a fresh build.
+            let fits = |c: usize| {
+                let keys = Starts(l, c);
+                FenceIndex::build(&keys).memory_bytes() == f.memory_bytes()
+                    && (0..n).all(|i| f.search_seek(&keys, &l.start(i)[c..], k) == i)
+            };
+            assert!(
+                offsets.iter().any(|&c| fits(c)),
+                "{ctx}: the fence is over neither the starts nor the starts past the common \
+                 prefix ({} bytes)",
+                list_cp(l)
             );
             f.memory_bytes() as u64
         }
@@ -498,5 +537,349 @@ fn rdel_diff_memfrags_every_level() {
                 assert_eq!(m.cover(k, s), want, "MemFrags {n}: cover({k:02x?}, {s})");
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// §5 bench ruling B1: heads and fences past the common prefix
+
+/// The shared-prefix lengths B1's tests use: none, around the 8-byte head,
+/// around two heads, long, and near `MAX_KEY_LEN`.
+const PREFIX_LENS: [usize; 9] = [0, 1, 7, 8, 9, 15, 16, 40, 1000];
+
+/// A prefix of `p` bytes: random edge bytes, all `0xFF`, all `0x00`, or
+/// the bench shape (`k000…`), by `mode`.
+fn prefix_of(rng: &mut SimRng, p: usize, mode: u64) -> Vec<u8> {
+    match mode % 4 {
+        0 => (0..p)
+            .map(|_| [0x00, 0x01, 0x61, 0x7F, 0x80, 0xFE, 0xFF][rng.below(7) as usize])
+            .collect(),
+        1 => vec![0xFF; p],
+        2 => vec![0x00; p],
+        _ => (0..p).map(|i| if i == 0 { b'k' } else { b'0' }).collect(),
+    }
+}
+
+/// `n` sorted distinct starts sharing exactly `prefix` (for `n >= 2`): the
+/// smallest is `prefix` itself or `prefix ‖ 00`, the largest
+/// `prefix ‖ FF FF FF x` (`x < FF`), and those between `prefix ‖ s` with
+/// `s[0] < FF`: short dense suffixes (prefixes of one another), suffixes
+/// that tie on their first 8 bytes past the prefix, and random ones.
+fn prefix_starts(rng: &mut SimRng, prefix: &[u8], n: usize) -> Vec<Vec<u8>> {
+    let with = |s: &[u8]| -> Vec<u8> { prefix.iter().chain(s).copied().collect() };
+    let lo = if rng.chance(1, 2) {
+        prefix.to_vec()
+    } else {
+        with(&[0x00])
+    };
+    let hi = with(&[0xFF, 0xFF, 0xFF, rng.below(0xFF) as u8]);
+    if n == 1 {
+        return vec![if rng.chance(1, 2) { lo } else { hi }];
+    }
+    let tie: [u8; 8] = [0x80, 0x00, 0xFF, 0x00, 0x61, 0x7F, 0x01, 0xFE];
+    let mut mid: Vec<Vec<u8>> = Vec::new();
+    let mut guard = 0;
+    while mid.len() < n - 2 && guard < 100 * n {
+        guard += 1;
+        let first = [0x00, 0x01, 0x61, 0x7F, 0x80, 0xFE][rng.below(6) as usize];
+        let mut s = vec![first];
+        match rng.below(3) {
+            0 => {
+                for _ in 0..rng.below(3) {
+                    s.push([0x00, 0x61, 0xFF][rng.below(3) as usize]);
+                }
+            }
+            1 => {
+                s = tie.to_vec();
+                for _ in 0..1 + rng.below(4) {
+                    s.push(rng.below(256) as u8);
+                }
+            }
+            _ => {
+                for _ in 0..8 + rng.below(8) {
+                    s.push(rng.below(256) as u8);
+                }
+            }
+        }
+        let k = with(&s);
+        if k != lo && !mid.contains(&k) {
+            mid.push(k);
+        }
+    }
+    let mut v = vec![lo];
+    v.extend(mid);
+    v.push(hi);
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A list over `starts`: each fragment ends at the next start, at its own
+/// start `‖ 00`, or (the last one) unbounded, just past its start, at
+/// `prefix ‖ FF × 8`, or above the prefix. Lists of 1 to 8 sequences from
+/// 1..=60.
+fn prefix_list(rng: &mut SimRng, prefix: &[u8], starts: &[Vec<u8>]) -> FragList {
+    let n = starts.len();
+    let mut p: Plain = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = starts[i].clone();
+        let mut tight = s.clone();
+        tight.push(0);
+        let end = if i + 1 < n {
+            if rng.chance(1, 2) {
+                Some(starts[i + 1].clone())
+            } else {
+                Some(tight)
+            }
+        } else {
+            let mut ff = prefix.to_vec();
+            ff.extend([0xFF; 8]);
+            match rng.below(4) {
+                0 => None,
+                1 => Some(tight),
+                2 if ff > s => Some(ff),
+                _ => above_prefix(prefix)
+                    .or(Some(vec![0xFF; 1024]))
+                    .filter(|e| *e > s),
+            }
+        };
+        let len = [1usize, 1, 2, 3, 5, 8][rng.below(6) as usize];
+        let mut q: Vec<Seq> = Vec::with_capacity(len);
+        while q.len() < len {
+            let x = 1 + rng.below(60);
+            if !q.contains(&x) {
+                q.push(x);
+            }
+        }
+        q.sort_unstable_by(|a, b| b.cmp(a));
+        p.push((s, end, q));
+    }
+    build_plain(&p)
+}
+
+/// The smallest key above every key that starts with `prefix`: the prefix
+/// cut after its last byte below `FF`, that byte plus one. `None` when the
+/// prefix is empty or all `FF`.
+fn above_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let j = prefix.iter().rposition(|&b| b < 0xFF)?;
+    let mut k = prefix[..j].to_vec();
+    k.push(prefix[j] + 1);
+    Some(k)
+}
+
+/// The probes B1 needs, for keys sharing `prefix`: shorter than it (each
+/// of its own prefixes), equal to it, diverging inside it below and above
+/// (with and without a tail), right after it, every start and end with
+/// its neighbours, and the extremes.
+fn prefix_probes(rng: &mut SimRng, prefix: &[u8], l: &FragList) -> Vec<Vec<u8>> {
+    let p = prefix.len();
+    let mut v: Vec<Vec<u8>> = vec![Vec::new(), vec![0xFF; 1024], vec![0x00; 1024]];
+    let cuts: Vec<usize> = if p <= 40 {
+        (0..=p).collect()
+    } else {
+        vec![0, 1, p / 2, p - 2, p - 1, p]
+    };
+    for &j in &cuts {
+        v.push(prefix[..j].to_vec());
+        if j < p {
+            let b = prefix[j];
+            for (d, ok) in [(b.wrapping_sub(1), b > 0), (b.wrapping_add(1), b < 0xFF)] {
+                if ok {
+                    let mut k = prefix[..j].to_vec();
+                    k.push(d);
+                    v.push(k.clone());
+                    k.extend([0xFF, 0x00, 0x80]);
+                    v.push(k);
+                }
+            }
+        }
+    }
+    for b in [0x00u8, 0x01, 0x7F, 0x80, 0xFE, 0xFF] {
+        let mut k = prefix.to_vec();
+        k.push(b);
+        v.push(k.clone());
+        k.extend([0xFF; 9]);
+        v.push(k);
+    }
+    v.extend(above_prefix(prefix));
+    v.extend(diff_probes(rng, l));
+    for _ in 0..16 {
+        let mut k = prefix.to_vec();
+        for _ in 0..rng.below(12) {
+            k.push(rng.below(256) as u8);
+        }
+        v.push(k);
+    }
+    v.retain(|k| k.len() <= 1024);
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// B1: `FragList::cover_with` at every level equals the full-key oracle
+/// on lists whose starts share a prefix of each length in [`PREFIX_LENS`],
+/// at 1, 2, 12, 16 (`rank16_u64`), 17, 64 and 300 (fence) fragments.
+#[test]
+fn rdel_diff_cover_shared_prefix() {
+    let snaps: Vec<Seq> = (0..=61).chain([MAX_SEQ]).collect();
+    for (pi, &p) in PREFIX_LENS.iter().enumerate() {
+        for mode in 0..4u64 {
+            for n in [1usize, 2, 12, 16, 17, 64, 300] {
+                let mut rng = SimRng::new(0xB1 << 32 | (pi as u64) << 16 | mode << 12 | n as u64);
+                let prefix = prefix_of(&mut rng, p, mode);
+                let starts = prefix_starts(&mut rng, &prefix, n);
+                let l = prefix_list(&mut rng, &prefix, &starts);
+                let ctx = format!("prefix {p} (mode {mode}), {} fragments", l.len());
+                check_columns(&l, &ctx);
+                if l.len() >= 2 {
+                    assert_eq!(list_cp(&l), p, "{ctx}: the starts' common prefix");
+                }
+                let probes = prefix_probes(&mut rng, &prefix, &l);
+                for k in &probes {
+                    for &s in &snaps {
+                        let want = ref_cover(&l, k, s);
+                        for kern in levels() {
+                            let got = l.cover_with(kern, k, s);
+                            assert_eq!(
+                                got,
+                                want,
+                                "{ctx}: level {} cover({k:02x?}, {s})",
+                                kern.level()
+                            );
+                        }
+                        assert_eq!(l.cover(k, s), want, "{ctx}: cover({k:02x?}, {s})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The leaves' first starts' common prefix: the top level's `cp` (B1).
+fn top_cp(m: &MemFrags) -> usize {
+    let lv = m.leaves();
+    match lv.len() {
+        0 => 0,
+        n => common_prefix(lv[0].start(0), lv[n - 1].start(0)),
+    }
+}
+
+/// B1 at the top level: `MemFrags::cover_with` at every level equals the
+/// full-key oracle over `to_list()` while the leaves' first starts share a
+/// prefix that stays (inserts inside it), shrinks (a range diverging below
+/// it inside the prefix, ranges above it that open a new last leaf, a
+/// range with a different first byte), and with a single leaf.
+#[test]
+fn rdel_diff_memfrags_shared_prefix() {
+    let snaps: Vec<Seq> = (0..=8)
+        .chain([40, 80, 120, 159, 160, 161, 239, 240, 241, MAX_SEQ])
+        .collect();
+    for (pi, &p) in PREFIX_LENS.iter().enumerate() {
+        let mut rng = SimRng::new(0xB1_3E3 ^ (pi as u64) << 20);
+        let prefix = prefix_of(&mut rng, p, pi as u64);
+        let starts = prefix_starts(&mut rng, &prefix, 160);
+        let mut m = MemFrags::new();
+        let mut seq: Seq = 0;
+        let mut cps: Vec<usize> = Vec::new();
+        let check = |m: &MemFrags, rng: &mut SimRng, what: &str| {
+            let flat = m.to_list().expect("to_list");
+            let ctx = format!(
+                "prefix {p}, {what}: {} leaves, top cp {}",
+                m.leaves().len(),
+                top_cp(m)
+            );
+            let mut probes = prefix_probes(rng, &prefix, &flat);
+            for leaf in m.leaves() {
+                probes.push(leaf.start(0).to_vec());
+                if let Some(e) = leaf.end(leaf.len() - 1) {
+                    probes.push(e.to_vec());
+                }
+            }
+            for k in &probes {
+                for &s in &snaps {
+                    let want = ref_cover(&flat, k, s);
+                    for kern in levels() {
+                        let got = m.cover_with(kern, k, s);
+                        assert_eq!(
+                            got,
+                            want,
+                            "{ctx}: level {} cover({k:02x?}, {s})",
+                            kern.level()
+                        );
+                    }
+                }
+            }
+        };
+        // One leaf: single-key ranges on the first starts.
+        for s in starts.iter().take(5) {
+            let mut e = s.clone();
+            e.push(0);
+            seq += 1;
+            m = m.insert(s, Some(&e), seq).expect("insert");
+        }
+        assert_eq!(m.leaves().len(), 1, "prefix {p}: one leaf");
+        cps.push(top_cp(&m));
+        check(&m, &mut rng, "one leaf");
+        // Many leaves inside the prefix: the top cp stays at `p` or above.
+        let mut order: Vec<usize> = (5..starts.len() - 1).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        for &i in &order {
+            seq += 1;
+            m = m
+                .insert(&starts[i], Some(&starts[i + 1]), seq)
+                .expect("insert");
+        }
+        cps.push(top_cp(&m));
+        assert!(m.leaves().len() > 2, "prefix {p}: several leaves");
+        check(&m, &mut rng, "inside the prefix");
+        // An unbounded tail from the last start: the top cp stays, and keys
+        // diverging above the prefix are covered.
+        seq += 1;
+        m = m
+            .insert(&starts[starts.len() - 1], None, seq)
+            .expect("insert tail");
+        assert!(top_cp(&m) >= p, "prefix {p}: the tail keeps the top cp");
+        check(&m, &mut rng, "unbounded tail");
+        // Diverging below inside the prefix, as deep as it can: a new first
+        // start, and the top cp shrinks to where it diverges.
+        if let Some(j) = prefix.iter().rposition(|&b| b > 0) {
+            let mut s = prefix[..j].to_vec();
+            s.push(prefix[j] - 1);
+            s.push(0x80);
+            let mut e = s.clone();
+            e.push(0);
+            seq += 1;
+            m = m.insert(&s, Some(&e), seq).expect("insert below");
+            assert_eq!(top_cp(&m), j, "prefix {p}: the top cp after a range below");
+            cps.push(top_cp(&m));
+            check(&m, &mut rng, "below inside the prefix");
+        }
+        // Above the prefix: enough ranges to open a new last leaf.
+        if let Some(a) = above_prefix(&prefix) {
+            for i in 0..40u8 {
+                let mut s = a.clone();
+                s.extend([i, 0x01]);
+                let mut e = s.clone();
+                e.push(0);
+                seq += 1;
+                m = m.insert(&s, Some(&e), seq).expect("insert above");
+            }
+            cps.push(top_cp(&m));
+            check(&m, &mut rng, "above the prefix");
+        }
+        // A different first byte (below everything) and a wide range.
+        seq += 1;
+        m = m
+            .insert(b"", Some(&[0x00, 0x00]), seq)
+            .expect("insert first byte");
+        cps.push(top_cp(&m));
+        check(&m, &mut rng, "another first byte");
+        seq += 1;
+        m = m.insert(&prefix, None, seq).expect("insert wide");
+        check(&m, &mut rng, "wide");
+        assert_eq!(top_cp(&m), 0, "prefix {p}: the top cp ends at 0 ({cps:?})");
+        assert!(seq <= 240, "the snapshots cover the sequences");
     }
 }

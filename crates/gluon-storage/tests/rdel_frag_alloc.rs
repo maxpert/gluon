@@ -31,6 +31,9 @@
 //!   fragments live** (the fences' own counts grow with their entry count
 //!   by `Vec` growth inside `FenceIndex::build`, which this slice does not
 //!   own: that is the one part allowed to differ).
+//! - Fences are priced over the keys as they are, or (§5 bench ruling B1)
+//!   over the keys past their common prefix when the heap the structure
+//!   holds is that fence's (`fence_cost_of`).
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_frag_alloc`.
 
@@ -170,20 +173,51 @@ fn fence_cost(keys: &[&[u8]]) -> (u64, i64) {
     (n, bytes)
 }
 
-/// A list's fence cost: `fence_cost` of its starts when it has more than
+/// The fence cost over `keys` (`fence_cost`), or, when `held` (the heap
+/// the structure holds beyond everything else) is the bytes of a fence
+/// over the keys past their common prefix, that one's: §5 bench ruling B1
+/// builds fences past the common prefix, and the price follows whichever
+/// layout the code under test holds.
+fn fence_cost_of(keys: &[&[u8]], held: Option<u64>) -> (u64, i64) {
+    let full = fence_cost(keys);
+    let cp = match keys {
+        [] => 0,
+        [first, .., last] => rdel_util::common_prefix(first, last),
+        [only] => only.len(),
+    };
+    if cp == 0 {
+        return full;
+    }
+    let past: Vec<&[u8]> = keys.iter().map(|k| &k[cp..]).collect();
+    let past = fence_cost(&past);
+    if held == Some(past.1 as u64) && held != Some(full.1 as u64) {
+        past
+    } else {
+        full
+    }
+}
+
+/// A list's fence cost: `fence_cost_of` its starts when it has more than
 /// 16 fragments, else nothing.
 fn list_fence_cost(l: &FragList) -> (u64, i64) {
     if l.len() <= range_del::FENCE_ABOVE {
         return (0, 0);
     }
     let starts: Vec<&[u8]> = (0..l.len()).map(|i| l.start(i)).collect();
-    fence_cost(&starts)
+    let cols = FragList::column_bytes(l.len() as u64, l.seq_count(), l.key_bytes());
+    fence_cost_of(&starts, l.memory_bytes().checked_sub(cols))
 }
 
 /// The top fence's cost: over each leaf's first start.
 fn top_fence_cost(m: &MemFrags) -> (u64, i64) {
     let starts: Vec<&[u8]> = m.leaves().iter().map(|l| l.start(0)).collect();
-    fence_cost(&starts)
+    let leaves: u64 = m
+        .leaves()
+        .iter()
+        .map(|l| arc_block() + l.memory_bytes())
+        .sum();
+    let slice = size_of_val(m.leaves()) as u64;
+    fence_cost_of(&starts, m.bytes().checked_sub(leaves + slice))
 }
 
 // ---------------------------------------------------------------------------

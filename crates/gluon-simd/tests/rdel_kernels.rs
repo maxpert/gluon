@@ -221,6 +221,85 @@ fn rdel_diff_rank16_u64_sweep() {
     }
 }
 
+/// §5 bench ruling B2 (`rank16_u64` without the fixed 8-pair loop for
+/// small `n`): every `n` from 0 to 16 at every level, over head sets that
+/// are all equal, that tie in runs, that differ only in the top bit, and
+/// unsorted ones; needles at, around and top-bit-flipped from every head;
+/// lanes `n..16` filled with values that would change the answer if read
+/// (the needle, one below it, 0, `u64::MAX`, the top bit), so an odd `n`
+/// handled as a pair, or a scalar cutoff off by one, shows.
+#[test]
+fn rdel_diff_rank16_u64_every_n() {
+    let mut shapes: Vec<(&str, [u64; 16])> = Vec::new();
+    for v in [0u64, 1, TOP - 1, TOP, TOP + 1, u64::MAX] {
+        shapes.push(("all equal", [v; 16]));
+    }
+    // Sorted lows `c`, then the same values with the top bit set.
+    let mut split = [0u64; 16];
+    for (i, h) in split.iter_mut().enumerate() {
+        let c = (i % 8) as u64 * 3 + 1;
+        *h = if i < 8 { c } else { c | TOP };
+    }
+    shapes.push(("differ in the top bit", split));
+    // Pairs that differ only in the top bit, interleaved (unsorted).
+    let mut pairs = [0u64; 16];
+    for (i, h) in pairs.iter_mut().enumerate() {
+        let c = (i / 2) as u64 * 5 + 2;
+        *h = if i % 2 == 0 { c } else { c | TOP };
+    }
+    shapes.push(("top-bit pairs, unsorted", pairs));
+    // Tie runs of 1, 2, 3, 4 and 6 lanes, straddling the top bit.
+    let mut runs = [0u64; 16];
+    let mut lane = 0;
+    for (r, len) in [1usize, 2, 3, 4, 6].into_iter().enumerate() {
+        let v = [5, TOP - 1, TOP, TOP + 7, u64::MAX - 1][r];
+        for h in &mut runs[lane..lane + len] {
+            *h = v;
+        }
+        lane += len;
+    }
+    shapes.push(("tie runs", runs));
+    // Descending (unsorted for a rank), with the top bit on the first half.
+    let mut desc = [0u64; 16];
+    for (i, h) in desc.iter_mut().enumerate() {
+        *h = u64::MAX - i as u64 * (1 << 60);
+    }
+    shapes.push(("descending", desc));
+    for (name, base) in &shapes {
+        let mut needles: Vec<u64> = vec![0, 1, TOP - 1, TOP, TOP + 1, u64::MAX - 1, u64::MAX];
+        for &h in base {
+            needles.extend([h.wrapping_sub(1), h, h.wrapping_add(1), h ^ TOP]);
+        }
+        needles.sort_unstable();
+        needles.dedup();
+        for n in 0..=16usize {
+            for &needle in &needles {
+                for garbage in [needle, needle.wrapping_sub(1), 0, u64::MAX, TOP] {
+                    let mut heads = *base;
+                    for h in &mut heads[n..] {
+                        *h = garbage;
+                    }
+                    let want = rank_model(&heads, n, needle);
+                    assert_eq!(
+                        scalar::rank16_u64(&heads, n, needle),
+                        want,
+                        "scalar: {name}, n {n}, needle {needle:#x}, garbage {garbage:#x}"
+                    );
+                    for k in backends() {
+                        assert_eq!(
+                            k.rank16_u64(&heads, n, needle),
+                            want,
+                            "level {}: {name}, n {n}, needle {needle:#x}, garbage {garbage:#x}, \
+                             heads {heads:x?}",
+                            k.level()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `first_le_u64` on every length 0 to 64 and every answer position, over
 /// strictly descending lists above and below `1 << 63`.
 #[test]

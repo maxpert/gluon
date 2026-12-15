@@ -14,6 +14,8 @@
 //! | `SingleSeqFragment` | `insert` keeps only the newest sequence of a fragment | `snapshot_reads_nested_tombstones` |
 //! | `PruneInMemtable` | `MemFrags::insert` prunes the lists of the leaves it rewrites to their newest sequence | `old_reader_keeps_its_answer` |
 //! | `InclusiveEnd` | `cover` treats `end` as inclusive | `cover_at_end_is_zero` |
+//! | `PrefixShortKey` | `cover` treats a key shorter than the starts' common prefix, and a prefix of it, as equal to it (§5 bench ruling B1) | `prefix_divergence` |
+//! | `PrefixAboveAsBelow` | `cover` treats a key diverging above the starts' common prefix as below every start (B1) | `prefix_divergence` |
 
 #![cfg(gluon_canary)]
 
@@ -78,5 +80,23 @@ fn inclusive_end() {
         Canary::InclusiveEnd,
         "cover_at_end_is_zero",
         &named::cover_at_end_is_zero,
+    );
+}
+
+#[test]
+fn prefix_short_key() {
+    canary(
+        Canary::PrefixShortKey,
+        "prefix_divergence",
+        &named::prefix_divergence,
+    );
+}
+
+#[test]
+fn prefix_above_as_below() {
+    canary(
+        Canary::PrefixAboveAsBelow,
+        "prefix_divergence",
+        &named::prefix_divergence,
     );
 }

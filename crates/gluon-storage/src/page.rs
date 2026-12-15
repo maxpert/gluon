@@ -517,6 +517,13 @@ pub mod canary {
         PruneInMemtable,
         /// Slice 049b: `cover` treats a fragment's `end` as inclusive.
         InclusiveEnd,
+        /// Slice 049b (§5 bench ruling B1): `cover` treats a key shorter
+        /// than the starts' common prefix, that is a prefix of it, as equal
+        /// to the prefix (it searches the empty rest of the key).
+        PrefixShortKey,
+        /// Slice 049b (§5 bench ruling B1): `cover` treats a key that
+        /// diverges above the starts' common prefix as below every start.
+        PrefixAboveAsBelow,
         /// Slice 049c: `TableBounds` treats an `Exclusive` end as
         /// `Inclusive`.
         ExclusiveAsInclusive,
@@ -637,6 +644,11 @@ mod canary {
         PruneInMemtable,
         #[allow(dead_code)]
         InclusiveEnd,
+        // Slice 049b, §5 bench ruling B1 (red-commit stubs).
+        #[allow(dead_code)]
+        PrefixShortKey,
+        #[allow(dead_code)]
+        PrefixAboveAsBelow,
         // Slice 049c (red-commit stubs; the implementation plants them).
         #[allow(dead_code)]
         ExclusiveAsInclusive,

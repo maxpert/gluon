@@ -412,3 +412,82 @@ pub fn old_reader_keeps_its_answer() {
         m.cover(k, s)
     });
 }
+
+/// §5 bench ruling B1 (heads and fences past the starts' common prefix
+/// `cp`): starts sharing `ab`, the first of them `ab` itself, the last
+/// `abz` and unbounded; 3 fragments (one leaf, `rank16_u64`), 20 (a
+/// fence) and 40 (two `MemFrags` leaves). A key shorter than `cp` that is
+/// a prefix of it (`a`) is below every start; a key equal to it (`ab`) is
+/// in the first fragment; a key diverging inside it below (`aa…`) is
+/// below every start, and above (`ac`, `b`, `FF`) is at or after the last
+/// start, so the unbounded last fragment covers it. Checked on the list
+/// built by `insert`, by the builder and by `MemFrags::insert`, through
+/// `cover` and through `cover_with` at every available level.
+pub fn prefix_divergence() {
+    let ctx = "prefix_divergence";
+    for n in [3u64, 20, 40] {
+        // [ab, ab‖00) @ 1, [abc{i:03}, abc{i:03}‖00) @ i + 1, [abz, ∞) @ n.
+        let mut tombs = vec![tomb(b"ab", Some(b"ab\x00"), 1)];
+        for i in 1..n - 1 {
+            let s = format!("abc{i:03}").into_bytes();
+            let mut e = s.clone();
+            e.push(0);
+            tombs.push(tomb(&s, Some(&e), i + 1));
+        }
+        tombs.push(tomb(b"abz", None, n));
+        let flat = build_by_insert(&tombs);
+        check_list(&flat, ctx);
+        assert_eq!(flat.len() as u64, n, "{ctx}: fragments");
+        let built = build(&frags_of(&flat));
+        let mem = mem_by_insert(&tombs);
+        if n == 40 {
+            assert!(
+                mem.leaves().len() >= 2,
+                "{ctx}: {} leaves",
+                mem.leaves().len()
+            );
+        }
+        let cases: Vec<(&[u8], Seq)> = vec![
+            (b"", 0),
+            (b"a", 0),
+            (b"aa", 0),
+            (b"aa\xFF\xFF", 0),
+            (b"a\x00", 0),
+            (b"ab", 1),
+            (b"ab\x00", 0),
+            (b"abc", 0),
+            (b"abc001", 2),
+            (b"aby", 0),
+            (b"abz", n),
+            (b"abz\x00", n),
+            (b"ac", n),
+            (b"ac\x00", n),
+            (b"b", n),
+            (b"\xFF", n),
+        ];
+        let kernels: Vec<&'static gluon_simd::Kernels> = gluon_simd::SimdLevel::available()
+            .into_iter()
+            .map(|l| gluon_simd::Kernels::for_level(l).expect("available level has a table"))
+            .collect();
+        for &(k, want) in &cases {
+            for (s, w) in [(MAX_SEQ, want), (want, want), (want.saturating_sub(1), 0)] {
+                let tag = format!("{ctx} ({n} fragments): cover({}, {s})", show(k));
+                assert_eq!(flat.cover(k, s), w, "{tag}, insert-built");
+                assert_eq!(built.cover(k, s), w, "{tag}, builder-built");
+                assert_eq!(mem.cover(k, s), w, "{tag}, MemFrags");
+                for kern in &kernels {
+                    let lv = kern.level();
+                    assert_eq!(flat.cover_with(kern, k, s), w, "{tag}, level {lv}");
+                    assert_eq!(mem.cover_with(kern, k, s), w, "{tag}, MemFrags level {lv}");
+                }
+            }
+            let loc = flat.locate(k);
+            assert_eq!(
+                loc,
+                super::locate_brute(&frags_of(&flat), k),
+                "{ctx}: locate({})",
+                show(k)
+            );
+        }
+    }
+}

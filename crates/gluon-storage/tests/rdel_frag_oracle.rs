@@ -1012,15 +1012,16 @@ fn canonical_is_unique() {
 // ---------------------------------------------------------------------------
 // Review 1, M1: `merge` is bounded
 
-/// Fence keys over a list's starts, to price its fence from outside.
-struct Starts<'a>(&'a FragList);
+/// Fence keys over a list's starts from byte `.1` on, to price its fence
+/// from outside.
+struct Starts<'a>(&'a FragList, usize);
 
 impl FenceKeys for Starts<'_> {
     fn count(&self) -> usize {
         self.0.len()
     }
     fn key(&self, i: usize) -> &[u8] {
-        self.0.start(i)
+        &self.0.start(i)[self.1..]
     }
     fn seq(&self, _: usize) -> Seq {
         0
@@ -1028,12 +1029,21 @@ impl FenceKeys for Starts<'_> {
 }
 
 /// Heap bytes of a list's fence: `FenceIndex::build` over its starts when
-/// it has more than 16 fragments, else none.
+/// it has more than 16 fragments, else none. §5 bench ruling B1 builds the
+/// fence over the starts past their common prefix `cp` instead: when the
+/// list's heap beyond its columns is that fence's, that is the price.
 fn fence_bytes(l: &FragList) -> u64 {
-    if l.len() > FENCE_ABOVE {
-        FenceIndex::build(&Starts(l)).memory_bytes() as u64
+    if l.len() <= FENCE_ABOVE {
+        return 0;
+    }
+    let cp = rdel_util::list_cp(l);
+    let full = FenceIndex::build(&Starts(l, 0)).memory_bytes() as u64;
+    let past = FenceIndex::build(&Starts(l, cp)).memory_bytes() as u64;
+    let cols = FragList::column_bytes(l.len() as u64, l.seq_count(), l.key_bytes());
+    if l.memory_bytes().checked_sub(cols) == Some(past) {
+        past
     } else {
-        0
+        full
     }
 }
 

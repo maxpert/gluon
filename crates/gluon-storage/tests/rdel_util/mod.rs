@@ -86,6 +86,21 @@ pub fn frags_of(l: &FragList) -> Vec<Frag> {
         .collect()
 }
 
+/// Length of the common prefix of `a` and `b`.
+pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// The common prefix length of a list's starts (that of its first and
+/// last start, as they are sorted): `cp` of §5 bench ruling B1. 0 when
+/// empty.
+pub fn list_cp(l: &FragList) -> usize {
+    match l.len() {
+        0 => 0,
+        n => common_prefix(l.start(0), l.start(n - 1)),
+    }
+}
+
 /// Totals of a plain list: (fragments, seqs, key bytes).
 pub fn totals(frags: &[Frag]) -> (usize, usize, usize) {
     let seqs = frags.iter().map(|f| f.seqs.len()).sum();
