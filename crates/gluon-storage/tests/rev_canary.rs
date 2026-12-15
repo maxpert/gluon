@@ -22,7 +22,14 @@
 //! | `RevSwitchNoSkip`: a direction switch does not skip the current key | `rev_util::named::switch_moves_one_key` |
 //! | `RevSpanStartsAtGroup`: the reverse span read starts at the needed group | `rev_util/table.rs::reverse_reads_end_at_the_needed_group` |
 //! | `RevSkipsContCheck`: the reverse walk skips the `CONT_NEXT` = `CONT_PREV` check | `rev_util/table.rs::reverse_cont_next_cleared_is_corruption` |
-//! | `MemRevInclusive`: the reverse refill restarts at its position inclusive | `rev_util::named::memtable_reverse_walk_across_refills` here, and `memtable::rev_tests::canary_mem_rev_inclusive` (lib) at the cursor |
+//!
+//! `MemRevInclusive` (the reverse memtable refill restarts at its position
+//! inclusive, so the cursor yields the boundary entry twice) has no case
+//! here: `DbIter`'s saved-entry resolver collapses the duplicate, so no
+//! correct `DbIter` shows it. It is caught at the cursor by the lib test
+//! `memtable::rev_tests::canary_mem_rev_inclusive`;
+//! `rev_util::named::memtable_reverse_walk_across_refills` stays as a plain
+//! correctness test of the walk.
 
 #![cfg(gluon_canary)]
 
@@ -119,14 +126,5 @@ fn rev_skips_cont_check() {
         Canary::RevSkipsContCheck,
         "reverse_cont_next_cleared_is_corruption",
         &rev_table_util::reverse_cont_next_cleared_is_corruption,
-    );
-}
-
-#[test]
-fn mem_rev_inclusive() {
-    canary(
-        Canary::MemRevInclusive,
-        "memtable_reverse_walk_across_refills",
-        &named::memtable_reverse_walk_across_refills,
     );
 }

@@ -28,8 +28,9 @@
 //!   `seek_for_prev(random)` + 99 × `prev`; ns/op; `StdFs::uncached()`.
 //!   Pass: `rev_e` <= 1.3 × `fwd_e`.
 //! - **`iter_e`**: 048a's cell (the same op as `fwd_e`, kept under its
-//!   name for R6). Pass (R6): <= 1.05 × `scan_e` at every reader count,
-//!   and B/A <= 1.02.
+//!   name). Pass: B/A <= 1.02. (R6 dropped the `<= 1.05 × scan_e` pass:
+//!   the gap is read-ahead past the 100 entries a bounded walk takes,
+//!   which only a caller's hint can avoid; the hint is a follow-up.)
 //! - **`scan_e`**: `Db::scan(random, None, 100)`, ns/op. Pass: B/A <= 1.02.
 //! - **`fwd_full`** / **`rev_full`**: a full walk per reader, ns/entry,
 //!   over buffered `StdFs` (cached), after one warm walk. Pass: `rev_full`
