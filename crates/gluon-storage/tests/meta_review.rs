@@ -305,85 +305,63 @@ fn f3_open_installs_full_only_if_the_exact_charge_fits() {
 /// A promotion whose estimate fits with the `limit / 16` margin and whose
 /// exact charge does not: the table stays a shell, within the share.
 ///
-/// The table promoted must be a shell loaded from its file (its `wanted`
-/// is the estimate; a shell demoted from Full knows its exact charge), and
-/// a table loads as a shell only when its estimate does not fit. So: every
-/// Full table is demoted; another table, `O`, is promoted to fill the
-/// share; the target `T` then loads as a shell; `O` is demoted, making
-/// room; gets on `T` promote it.
+/// The limit (from the fixture's measured charges): the first table's
+/// exact charge, every other table's shell charge, and one more shell's
+/// worth. So open loads the first table Full (its exact charge fits with
+/// the reserve) and every other as a plain shell (no estimate fits the
+/// room left), whose `wanted` is its estimate. The first table is demoted;
+/// gets on the target `T` (the other table with the largest exact charge)
+/// promote it: its estimate fits with the margin, its exact charge does
+/// not.
 #[test]
 fn f3_a_promotion_installs_full_only_if_the_exact_charge_fits() {
     let (s, rows) = f3_shape();
+    let r0 = &rows[0];
+    let others: u64 = rows[1..].iter().map(|r| r.shell).sum();
+    let max_shell = rows.iter().map(|r| r.shell).max().unwrap();
+    let limit = r0.exact + others + max_shell;
     let shells: u64 = rows.iter().map(|r| r.shell).sum();
-    let base = shells - rows.iter().map(|r| r.shell).min().unwrap();
-    let est_max = rows.iter().map(|r| r.est).max().unwrap();
-    // Any table's estimate fits with the margin, from any shell's room.
-    let limit = ((base + est_max) * 16).div_ceil(15) + 16;
-    let (db, fs) = s.open(Share::Bytes(limit), Cache::Warm);
-    db.check_table_cache().unwrap();
-    let demote_all = || {
-        for u in &rows {
-            if charges(&db)
-                .get(&u.t.number)
-                .is_some_and(|c| c.form == TableForm::Full)
-            {
-                db.demote_table(u.t.number).unwrap();
-            }
-        }
-    };
-    demote_all();
-    let cs = charges(&db);
-    let fresh =
-        |r: &Row, cs: &std::collections::BTreeMap<u64, gluon_storage::table_cache::TableCharge>| {
-            cs.get(&r.t.number).is_none_or(|c| c.wanted == r.est)
-        };
-    // T: not loaded, or loaded from its file as a shell; the largest miss.
-    let r = rows
-        .iter()
-        .filter(|r| fresh(r, &cs))
-        .max_by_key(|r| r.exact as i64 - r.est as i64)
-        .unwrap_or_else(|| panic!("fixture: every table is a demoted shell: {cs:?}"))
-        .clone();
-    let mut ctx = format!(
-        "table {}: estimate {} B, exact {} B; {} tables, shells {shells} B, limit {limit} B \
-         (limit/16 {} B)",
+    let r = rows[1..].iter().max_by_key(|r| r.exact).unwrap().clone();
+    let ctx = format!(
+        "table {}: estimate {} B, exact {} B; first table {} exact {} B; {} tables, shells \
+         {shells} B, limit {limit} B (limit/16 {} B)",
         r.t.number,
         r.est,
         r.exact,
+        r0.t.number,
+        r0.exact,
         rows.len(),
         limit / 16
     );
+    let room = |charge: u64| shells - r.shell + charge + limit / 16;
     assert!(
-        shells - r.shell + r.exact > limit,
-        "{ctx}: fixture: the exact charge fits, so the case tests nothing"
+        room(r.est) <= limit && room(r.exact) > limit,
+        "{ctx}: fixture: the estimate must fit with the margin ({} B) and the exact charge \
+         not ({} B)",
+        room(r.est),
+        room(r.exact)
     );
-    if !cs.contains_key(&r.t.number) {
-        // O fills the share while T loads, so T loads as a shell.
-        let o = rows
-            .iter()
-            .filter(|o| o.t.number != r.t.number && cs.contains_key(&o.t.number))
-            .min_by_key(|o| o.exact)
-            .unwrap_or_else(|| panic!("{ctx}: fixture: no other table loaded: {cs:?}"));
+    let (db, fs) = s.open(Share::Bytes(limit), Cache::Warm);
+    db.check_table_cache().unwrap();
+    let cs = charges(&db);
+    let first = cs.get(&r0.t.number).copied();
+    assert!(
+        first.is_some_and(|c| c.form == TableForm::Full && !c.pinned),
+        "{ctx}: fixture: the first table after open: {first:?}, want Full and unpinned; {cs:?}"
+    );
+    for u in &rows[1..] {
+        let c = cs.get(&u.t.number).copied();
         assert!(
-            db.promote_table(o.t.number).unwrap(),
-            "{ctx}: fixture: table {} would not promote to fill the share; {:?}",
-            o.t.number,
-            db.memory_usage()
-        );
-        get_ok(s, &db, s.range_of(&r.t).0, &ctx);
-        let c = charges(&db)[&r.t.number];
-        assert!(
-            c.form == TableForm::Shell && c.wanted == r.est,
-            "{ctx}: fixture: with table {} Full, table {} loaded as {c:?}",
-            o.t.number,
-            r.t.number
-        );
-        db.demote_table(o.t.number).unwrap();
-        ctx = format!(
-            "{ctx}; table {} promoted then demoted to make room",
-            o.t.number
+            c.is_some_and(|c| c.form == TableForm::Shell && c.wanted == u.est),
+            "{ctx}: fixture: table {} after open: {c:?}, want a shell wanting its estimate {} B",
+            u.t.number,
+            u.est
         );
     }
+    assert!(
+        db.demote_table(r0.t.number).unwrap(),
+        "{ctx}: fixture: the first table did not demote"
+    );
     let a = db.table_cache_stats();
     let m = fs.mark();
     let (lo, hi) = s.range_of(&r.t);
@@ -406,6 +384,15 @@ fn f3_a_promotion_installs_full_only_if_the_exact_charge_fits() {
         "{ctx}: after the promotion attempt: live {} B, over {} (table {form:?}); {:?}",
         u.metadata.live,
         u.over,
+        delta(&a, &st)
+    );
+    // The exact charge does not fit with the margin: no Full form.
+    assert_eq!(
+        form,
+        Some(TableForm::Shell),
+        "{ctx}: the promotion installed Full though its exact charge does not fit with \
+         the limit/16 margin (it needs {} B); {:?}",
+        room(r.exact),
         delta(&a, &st)
     );
     db.close().unwrap();
