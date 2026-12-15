@@ -12,6 +12,13 @@
 //!   memory_bytes()` for a list built by `FragListBuilder::with_capacity`
 //!   with exact totals (and `memory_bytes()` at least that for every
 //!   list); the exact heap-byte identity is in `tests/rdel_frag_alloc.rs`.
+//! - **§5 bench round 3, ruling D1:** a `MemFrags` leaf carries **no**
+//!   fence at any size (its 17 to 32 starts are ranked by the heads tree's
+//!   two nodes, and a tie across them falls back to the binary search over
+//!   full keys), and its `memory_bytes()` is exactly its `column_bytes`.
+//!   Flat lists (the builder's, `merge`'s, the other fragmenter outputs,
+//!   `to_list`'s) keep the fence exactly above 16 fragments
+//!   (`memtable_leaves_have_no_fence`, and [`Kind`] in every column check).
 //! - `rdel_diff_cover_every_level`: `cover_with` at each available level
 //!   equals `cover_with(scalar)` and the oracle (a binary search over full
 //!   keys, then a linear scan of the list), at 1, 12, 16, 17, 256 and 4,096
@@ -120,8 +127,24 @@ fn build_plain(p: &Plain) -> FragList {
     b.finish()
 }
 
-/// The column invariants of §3.1 / §4.1.
+/// Which fence rule a list follows (§5 bench round 3, ruling D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A flat list (the builder's, the fragmenter's, `merge`'s,
+    /// `to_list`'s): a fence exactly when `len() > FENCE_ABOVE`.
+    Flat,
+    /// A `MemFrags` leaf: no fence at any size, and `memory_bytes()` is
+    /// exactly its `column_bytes` (D1).
+    Leaf,
+}
+
+/// The column invariants of §3.1 / §4.1, for a flat list.
 fn check_columns(l: &FragList, ctx: &str) {
+    check_columns_as(l, ctx, Kind::Flat);
+}
+
+/// The column invariants of §3.1 / §4.1 and the fence rule of `kind`.
+fn check_columns_as(l: &FragList, ctx: &str, kind: Kind) {
     let n = l.len();
     let heads = l.test_heads();
     let newest = l.test_newest();
@@ -140,8 +163,13 @@ fn check_columns(l: &FragList, ctx: &str) {
          the common prefix ({} bytes)",
         list_cp(l)
     );
-    let fence_bytes = match l.test_fence() {
-        Some(f) => {
+    let fence_bytes = match (l.test_fence(), kind) {
+        (Some(f), Kind::Leaf) => panic!(
+            "{ctx}: a MemFrags leaf of {n} fragments has a fence of {} bytes (§5 bench round \
+             3, ruling D1: leaves carry none)",
+            f.memory_bytes()
+        ),
+        (Some(f), Kind::Flat) => {
             assert!(n > FENCE_ABOVE, "{ctx}: a fence at {n} fragments");
             assert_eq!(f.len(), n, "{ctx}: fence entries");
             let k = scalar();
@@ -160,10 +188,11 @@ fn check_columns(l: &FragList, ctx: &str) {
             );
             f.memory_bytes() as u64
         }
-        None => {
+        (None, Kind::Flat) => {
             assert!(n <= FENCE_ABOVE, "{ctx}: no fence at {n} fragments");
             0
         }
+        (None, Kind::Leaf) => 0,
     };
     let cols = FragList::column_bytes(n as u64, l.seq_count(), l.key_bytes());
     assert!(
@@ -171,6 +200,16 @@ fn check_columns(l: &FragList, ctx: &str) {
         "{ctx}: memory_bytes {} below column_bytes {cols} + fence {fence_bytes}",
         l.memory_bytes()
     );
+    if kind == Kind::Leaf {
+        // D1: a leaf is built from its exact totals and holds no fence, so
+        // its charge is its columns.
+        assert_eq!(
+            l.memory_bytes(),
+            cols,
+            "{ctx}: a MemFrags leaf of {n} fragments: memory_bytes vs column_bytes (D1: no \
+             fence)"
+        );
+    }
 }
 
 /// For a list built with exact totals: `column_bytes + fence = memory_bytes`.
@@ -243,7 +282,7 @@ fn columns_after_every_function() {
             check_columns(&l, &format!("{ctx}: insert {i}"));
             m = m.insert(s, e.as_deref(), *r).expect("MemFrags::insert");
             for (j, leaf) in m.leaves().iter().enumerate() {
-                check_columns(leaf, &format!("{ctx}: insert {i}, leaf {j}"));
+                check_columns_as(leaf, &format!("{ctx}: insert {i}, leaf {j}"), Kind::Leaf);
             }
         }
         check_exact(&build_plain(&plain(&l)), &format!("{ctx}: builder"));
@@ -274,8 +313,9 @@ fn columns_after_every_function() {
     }
 }
 
-/// A fence exactly above 16 fragments, at each size around it, for lists
-/// built by the builder (exact) and by `insert`.
+/// A fence exactly above 16 fragments, at each size around it, for flat
+/// lists built by the builder (exact) and by `insert` (D1 keeps it there;
+/// `MemFrags` leaves are in `memtable_leaves_have_no_fence`).
 #[test]
 fn fence_exactly_above_16() {
     for n in [0usize, 1, 15, 16, 17, 18, 32, 33, 100] {
@@ -299,6 +339,95 @@ fn fence_exactly_above_16() {
             n > 16,
             "{n} fragments (insert): fence"
         );
+    }
+}
+
+/// §5 bench round 3, ruling D1: `MemFrags` leaves carry no fence at any
+/// size, and each leaf's `memory_bytes()` is exactly its `column_bytes`.
+/// The flat lists made from the same fragments keep the fence exactly
+/// above 16: `to_list()`, and `merge` of the leaves (inputs without a
+/// fence, so the output's fence is not inherited). Single leaves of 1 to
+/// 32 fragments (inserted in key order, so no split), values of 33, 100
+/// and 1,000 fragments inserted in shuffled order (leaves split at 33),
+/// and a spanning insert that rewrites every leaf.
+#[test]
+fn memtable_leaves_have_no_fence() {
+    let frag = |i: u64| -> (Vec<u8>, Vec<u8>) {
+        (
+            format!("k{:06}", 2 * i).into_bytes(),
+            format!("k{:06}", 2 * i + 1).into_bytes(),
+        )
+    };
+    // Checks every leaf and the flat lists; returns the leaves above 16.
+    let check = |m: &MemFrags, ctx: &str, merge_leaves: bool| -> usize {
+        let mut above = 0;
+        for (j, leaf) in m.leaves().iter().enumerate() {
+            assert!(
+                (1..=LEAF_FRAGMENTS).contains(&leaf.len()),
+                "{ctx}: leaf {j} of {} fragments",
+                leaf.len()
+            );
+            check_columns_as(leaf, &format!("{ctx}: leaf {j}"), Kind::Leaf);
+            above += usize::from(leaf.len() > FENCE_ABOVE);
+        }
+        let flat = m.to_list().expect("to_list");
+        check_columns(&flat, &format!("{ctx}: to_list"));
+        assert_eq!(
+            flat.test_fence().is_some(),
+            flat.len() > FENCE_ABOVE,
+            "{ctx}: to_list of {} fragments: fence",
+            flat.len()
+        );
+        if merge_leaves {
+            // The leaves are disjoint and their sequences unique.
+            let refs: Vec<&FragList> = m.leaves().iter().map(|l| &**l).collect();
+            let merged = merge(&refs, u64::MAX).expect("merge of the leaves");
+            assert_eq!(merged, flat, "{ctx}: merge of the leaves vs to_list");
+            check_columns(&merged, &format!("{ctx}: merge of the leaves"));
+            assert_eq!(
+                merged.test_fence().is_some(),
+                merged.len() > FENCE_ABOVE,
+                "{ctx}: merge of the leaves, {} fragments: fence",
+                merged.len()
+            );
+        }
+        above
+    };
+    // One leaf of each size.
+    for n in 1..=LEAF_FRAGMENTS as u64 {
+        let mut m = MemFrags::new();
+        for i in 0..n {
+            let (s, e) = frag(i);
+            m = m.insert(&s, Some(&e), i + 1).expect("insert");
+        }
+        let ctx = format!("one leaf of {n}");
+        assert_eq!(m.leaves().len(), 1, "{ctx}: leaves");
+        assert_eq!(m.leaves()[0].len() as u64, n, "{ctx}: fragments");
+        check(&m, &ctx, true);
+    }
+    // Many leaves, split as they fill, then one insert over all of them.
+    for n in [33u64, 100, 1000] {
+        let mut rng = SimRng::new(0xD1 ^ n);
+        let mut order: Vec<u64> = (0..n).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        let mut m = MemFrags::new();
+        for (q, &i) in order.iter().enumerate() {
+            let (s, e) = frag(i);
+            m = m.insert(&s, Some(&e), q as Seq + 1).expect("insert");
+        }
+        let ctx = format!("{n} fragments, {} leaves", m.leaves().len());
+        let above = check(&m, &ctx, true);
+        assert!(above > 0, "{ctx}: no leaf above 16 fragments to check");
+        let r = m.max_seq() + 1;
+        let all = m.insert(b"", None, r).expect("spanning insert");
+        let ctx = format!(
+            "{n} fragments, spanning insert, {} leaves",
+            all.leaves().len()
+        );
+        let above = check(&all, &ctx, false);
+        assert!(above > 0, "{ctx}: no leaf above 16 fragments to check");
     }
 }
 

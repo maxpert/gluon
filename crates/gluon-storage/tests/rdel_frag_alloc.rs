@@ -21,16 +21,18 @@
 //!   (the slice leaves it open):** the top's heap bytes include its leaves'
 //!   `Arc` allocations (`ArcInner` header plus the `FragList` struct), since
 //!   the top owns them; without them `bytes()` would not be the heap.
-//! - A narrow `MemFrags::insert` allocates at most `A × new leaves + B`,
-//!   where (from the structure, §4.4) `A = COLUMNS + 1` (the leaf's columns
-//!   and its `Arc`) plus the leaf's fence (what `FenceIndex::build`
-//!   allocates over its starts, when it has more than 16 fragments), and
-//!   `B = 1` (the top's boxed slice of leaves) plus the top's fence (what
-//!   `FenceIndex::build` allocates over the leaves' first starts). The
-//!   count less both fences' allocations is **the same at 100 and at 4,000
-//!   fragments live** (the fences' own counts grow with their entry count
-//!   by `Vec` growth inside `FenceIndex::build`, which this slice does not
-//!   own: that is the one part allowed to differ).
+//! - A narrow `MemFrags::insert` (§5 bench round 3, ruling D1: leaves
+//!   carry no fence) allocates exactly `2 + 4 p` times for `p` new leaves:
+//!   the new slice of leaves and the new top heads column (one each), then
+//!   per new leaf its three blocks (`u64`, `u32`, keys) and its `Arc`. No
+//!   fence term, so the count is the same at 0, 100, 1,000 and 4,000
+//!   fragments live. The inserts are the bench's (`tests/rdel_bench.rs`,
+//!   cell `insert`): a new disjoint range in a gap of the 16-byte key
+//!   shape. `p` is read from the result (the leaves not shared with the
+//!   base): 1, or 2 when the leaf met was full and splits.
+//! - Each `MemFrags` leaf's `memory_bytes()` is exactly its
+//!   `column_bytes` (D1: no fence), and `MemFrags::bytes()` stays the
+//!   exact heap.
 //! - Fences are priced over the keys as they are, or (§5 bench ruling B1)
 //!   over the keys past their common prefix when the heap the structure
 //!   holds is that fence's (`fence_cost_of`).
@@ -206,18 +208,6 @@ fn list_fence_cost(l: &FragList) -> (u64, i64) {
     let starts: Vec<&[u8]> = (0..l.len()).map(|i| l.start(i)).collect();
     let cols = FragList::column_bytes(l.len() as u64, l.seq_count(), l.key_bytes());
     fence_cost_of(&starts, l.memory_bytes().checked_sub(cols))
-}
-
-/// The top fence's cost: over each leaf's first start.
-fn top_fence_cost(m: &MemFrags) -> (u64, i64) {
-    let starts: Vec<&[u8]> = m.leaves().iter().map(|l| l.start(0)).collect();
-    let leaves: u64 = m
-        .leaves()
-        .iter()
-        .map(|l| arc_block() + l.memory_bytes())
-        .sum();
-    let slice = size_of_val(m.leaves()) as u64;
-    fence_cost_of(&starts, m.bytes().checked_sub(leaves + slice))
 }
 
 // ---------------------------------------------------------------------------
@@ -441,69 +431,166 @@ fn memfrags_bytes_is_the_heap() {
     }
 }
 
-/// The new leaves of `next` (not shared with `old`).
-fn new_leaves<'a>(old: &MemFrags, next: &'a MemFrags) -> Vec<&'a Arc<FragList>> {
-    next.leaves()
-        .iter()
-        .filter(|n| !old.leaves().iter().any(|o| Arc::ptr_eq(o, n)))
-        .collect()
+/// Allocations of a `MemFrags::insert` that makes `p` new leaves (§5 bench
+/// round 3, ruling D1): the slice of leaves and the top heads column, then
+/// per new leaf its three blocks (`u64`, `u32`, keys) and its `Arc`. No
+/// fence.
+fn insert_allocations(p: u64) -> u64 {
+    2 + 4 * p
 }
 
-/// One narrow insert (inside the first fragment of a leaf with at most 30
-/// fragments, preferring the fence class `fenced`): (allocations, new
-/// leaves, their fences' allocations, the top fence's allocations).
-fn narrow(m: &MemFrags, fenced: bool, ctx: &str) -> (u64, usize, u64, u64, bool) {
-    let leaves = m.leaves();
-    let pick = leaves
-        .iter()
-        .position(|l| l.len() <= 30 && (l.len() > 16) == fenced)
-        .or_else(|| leaves.iter().position(|l| l.len() <= 30))
-        .unwrap_or_else(|| panic!("{ctx}: no leaf with room"));
-    let leaf = &leaves[pick];
-    let s = leaf.start(0).to_vec();
-    let mut e = s.clone();
-    e.push(0);
-    let r = m.max_seq() + 1;
-    let _ = m.insert(b"warm", None, r).expect("warm-up insert");
-    let (a, next) = allocations(|| m.insert(&s, Some(&e), r).expect("narrow insert"));
-    let fresh = new_leaves(m, &next);
-    let leaf_fences: u64 = fresh.iter().map(|l| list_fence_cost(l).0).sum();
-    let (top, _) = top_fence_cost(&next);
-    (a, fresh.len(), leaf_fences, top, leaf.len() > 16)
+/// A 16-byte key of the 1M bench shape (`tests/rdel_bench.rs`).
+fn key16(i: u64) -> Vec<u8> {
+    format!("k{i:015}").into_bytes()
 }
 
-/// §4.4: a narrow `MemFrags::insert` allocates the same count at 100 and
-/// at 4,000 fragments live (less the fences, see the module docs), and at
-/// most `A × new leaves + B`.
+/// The bench's base value (`tests/rdel_bench.rs`, `mem_frags(n, 1)`): `n`
+/// fragments `[key(8j), key(8j + 4))` inserted in a shuffled order.
+fn bench_base(n: u64) -> MemFrags {
+    let mut rng = SimRng::new(0xBE4C ^ n);
+    let mut order: Vec<u64> = (0..n).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    let tombs: Vec<Tomb> = order
+        .iter()
+        .enumerate()
+        .map(|(s, &j)| Tomb {
+            start: key16(8 * j),
+            end: Some(key16(8 * j + 4)),
+            seq: s as Seq + 1,
+        })
+        .collect();
+    mem_by_insert(&tombs)
+}
+
+/// §4.4 and §5 bench round 3, ruling D1: a narrow `MemFrags::insert`
+/// allocates exactly `2 + 4 p` times, `p` its new leaves, at 0, 100, 1,000
+/// and 4,000 fragments live: the bench's 1,024 disjoint inserts
+/// `[key(8j + 5), key(8j + 7))` into the bench's base (the same seeds).
+/// Leaves carry no fence, so a new leaf above 16 fragments costs what one
+/// below does; the test requires such leaves among the inserts, so the
+/// formula is checked where a fence used to be.
 #[test]
 fn narrow_insert_allocations() {
-    let small = mem_of(100, 0x100);
-    let large = mem_of(4000, 0x4000);
-    for fenced in [false, true] {
-        let (a1, n1, lf1, top1, f1) = narrow(&small, fenced, "100 fragments");
-        let (a2, n2, lf2, top2, f2) = narrow(&large, f1, "4,000 fragments");
-        for (ctx, a, n, lf, top) in [("100", a1, n1, lf1, top1), ("4,000", a2, n2, lf2, top2)] {
-            assert_eq!(
-                n, 1,
-                "{ctx} fragments: a narrow insert into a leaf with room made {n} new leaves"
+    for n in [0u64, 100, 1000, 4000] {
+        let base = bench_base(n);
+        let r = base.max_seq() + 1;
+        let mut rng = SimRng::new(0x1A5E ^ n);
+        let ranges: Vec<(Vec<u8>, Vec<u8>)> = (0..1024)
+            .map(|_| {
+                let j = rng.below(n.max(1));
+                (key16(8 * j + 5), key16(8 * j + 7))
+            })
+            .collect();
+        // Warm-up of anything lazily initialised.
+        let _ = base.insert(b"warm", None, r).expect("warm-up insert");
+        let old: std::collections::HashSet<*const FragList> =
+            base.leaves().iter().map(Arc::as_ptr).collect();
+        let (mut by_p, mut above, mut bad) = ([0u64; 3], 0u64, Vec::new());
+        for (i, (s, e)) in ranges.iter().enumerate() {
+            let (a, next) = allocations(|| base.insert(s, Some(e), r).expect("narrow insert"));
+            let fresh: Vec<&Arc<FragList>> = next
+                .leaves()
+                .iter()
+                .filter(|l| !old.contains(&Arc::as_ptr(l)))
+                .collect();
+            let p = fresh.len() as u64;
+            let sizes: Vec<usize> = fresh.iter().map(|l| l.len()).collect();
+            let ctx = format!(
+                "{n} fragments live, insert {i} [{}, {}): {p} new leaves of {sizes:?}",
+                String::from_utf8_lossy(s),
+                String::from_utf8_lossy(e)
             );
-            let bound = (COLUMNS + 1) * n as u64 + lf + 1 + top;
             assert!(
-                a <= bound,
-                "{ctx} fragments: {a} allocations, at most {bound} ({COLUMNS} columns + Arc per new \
-                 leaf, its fence {lf}, the top's slice and fence {top})"
+                (1..=2).contains(&p),
+                "{ctx}: a disjoint range rewrites one leaf, split in at most two"
+            );
+            by_p[p as usize] += 1;
+            above += fresh
+                .iter()
+                .filter(|l| l.len() > range_del::FENCE_ABOVE)
+                .count() as u64;
+            if a != insert_allocations(p) {
+                bad.push(format!(
+                    "{ctx}: {a} allocations, want 2 + 4 x {p} = {}",
+                    insert_allocations(p)
+                ));
+            }
+        }
+        if n >= 100 {
+            assert!(
+                above > 0,
+                "{n} fragments: no insert made a leaf above 16 fragments (the D1 case)"
             );
         }
-        if f1 == f2 {
-            let rest = |a: u64, lf: u64, top: u64| a as i64 - lf as i64 - top as i64;
-            assert_eq!(
-                rest(a1, lf1, top1),
-                rest(a2, lf2, top2),
-                "allocations less the fences: {a1} - {lf1} - {top1} at 100 fragments, \
-                 {a2} - {lf2} - {top2} at 4,000"
-            );
-        }
+        assert!(
+            bad.is_empty(),
+            "{n} fragments live: {} of 1,024 inserts (by new leaves: {by_p:?}; {above} new \
+             leaves above 16 fragments) allocate other than 2 + 4 p (§5 bench round 3, \
+             ruling D1: no fence on a leaf); the first: {}",
+            bad.len(),
+            bad[0]
+        );
     }
+}
+
+/// §5 bench round 3, ruling D1: every `MemFrags` leaf's `memory_bytes()`
+/// is exactly its `column_bytes` (it is built from its exact totals and
+/// carries no fence), so the memtable's charge, `bytes()`, is the slice of
+/// leaves, the top heads column, and per leaf its `Arc` block and columns.
+/// Over the shuffled-insert values of `memfrags_bytes_is_the_heap`, the
+/// bench's base values, and a spanning insert over 4,000 fragments.
+#[test]
+fn leaf_charge_is_its_columns() {
+    let mut values: Vec<(String, MemFrags)> = Vec::new();
+    for n in [1u64, 17, 32, 33, 100, 1000, 4000] {
+        values.push((format!("{n} shuffled"), mem_of(n, 0xB17E5 ^ n)));
+    }
+    for n in [100u64, 1000, 4000] {
+        values.push((format!("bench base {n}"), bench_base(n)));
+    }
+    let b = bench_base(4000);
+    let r = b.max_seq() + 1;
+    values.push((
+        "spanning insert over 4,000".to_owned(),
+        b.insert(b"", None, r).expect("spanning insert"),
+    ));
+    let mut bad: Vec<String> = Vec::new();
+    let mut above = 0u64;
+    for (what, m) in &values {
+        let mut cols_sum = 0u64;
+        for (j, l) in m.leaves().iter().enumerate() {
+            let cols = FragList::column_bytes(l.len() as u64, l.seq_count(), l.key_bytes());
+            cols_sum += cols;
+            above += u64::from(l.len() > range_del::FENCE_ABOVE);
+            if l.memory_bytes() != cols {
+                bad.push(format!(
+                    "{what}: leaf {j} of {} fragments: memory_bytes {} vs column_bytes {cols}",
+                    l.len(),
+                    l.memory_bytes()
+                ));
+            }
+        }
+        // The charge holds at least the leaves' `Arc` blocks and columns
+        // and the slice of leaves (its exactness is
+        // `memfrags_bytes_is_the_heap`).
+        let floor =
+            m.leaves().len() as u64 * arc_block() + cols_sum + size_of_val(m.leaves()) as u64;
+        assert!(
+            m.bytes() >= floor,
+            "{what}: bytes() {} below the leaves' Arc blocks, columns and slice {floor}",
+            m.bytes()
+        );
+    }
+    assert!(above > 0, "no leaf above 16 fragments (the D1 case)");
+    assert!(
+        bad.is_empty(),
+        "§5 bench round 3, ruling D1: {} leaves hold more than their columns (a fence); the \
+         first: {}",
+        bad.len(),
+        bad[0]
+    );
 }
 
 // ---------------------------------------------------------------------------
