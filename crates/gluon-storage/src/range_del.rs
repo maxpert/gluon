@@ -61,7 +61,7 @@ use crate::page::{Canary, planted};
 mod fragment;
 mod mem;
 
-pub use fragment::{canonical, clip, insert, merge, prune};
+pub use fragment::{Totals, canonical, clip, insert, merge, merged_totals, prune};
 pub use mem::MemFrags;
 
 pub use crate::key::Seq;
@@ -75,6 +75,26 @@ pub const FIRST_LE_ABOVE: usize = 4;
 
 /// Lanes of `rank16_u64`.
 const RANK_LANES: usize = 16;
+
+/// The most key bytes, and the most sequences, one list may hold: its
+/// offsets are `u32`. Every `TooLarge` guard compares against this.
+#[cfg(not(test))]
+#[inline]
+fn offset_max() -> usize {
+    u32::MAX as usize
+}
+
+// Test hook (review 1): unit tests lower the bound on their own thread to
+// reach the `TooLarge` guards without allocating gigabytes.
+#[cfg(test)]
+thread_local! {
+    static OFFSET_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(u32::MAX as usize) };
+}
+
+#[cfg(test)]
+fn offset_max() -> usize {
+    OFFSET_MAX.with(std::cell::Cell::get)
+}
 
 /// The first 8 bytes of `k`, big-endian, zero-padded. Keys with a smaller
 /// head are smaller keys; keys with equal heads need a full compare.
@@ -504,10 +524,8 @@ impl FragListBuilder {
         if seqs.windows(2).any(|w| w[0] <= w[1]) {
             return Err(FragError::SeqsNotDescending);
         }
-        let room = |used: usize, add: usize| {
-            used.checked_add(add)
-                .is_some_and(|t| u32::try_from(t).is_ok())
-        };
+        let room =
+            |used: usize, add: usize| used.checked_add(add).is_some_and(|t| t <= offset_max());
         if !room(self.keys.len(), start.len() + end_len) || !room(self.seqs.len(), seqs.len()) {
             return Err(FragError::TooLarge);
         }
@@ -637,7 +655,7 @@ pub enum FragError {
     /// A sequence of 0 or above `MAX_SEQ`.
     SeqOutOfRange,
     /// The list would pass `u32::MAX` key bytes or sequences (its offsets
-    /// are `u32`).
+    /// are `u32`), or, for [`merge`], the caller's byte limit.
     TooLarge,
 }
 
@@ -694,3 +712,6 @@ mod tests;
 
 #[cfg(test)]
 mod impl_tests;
+
+#[cfg(test)]
+mod guard_tests;

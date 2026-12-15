@@ -14,6 +14,14 @@
 //! (`prune`) are compared after joining touching equal lists on both
 //! sides.
 //!
+//! **Review 1, M1** (`merge` is bounded): `merged_totals` equals the
+//! merged list's totals; `merge` at exactly its limit succeeds and one
+//! byte under returns `TooLarge`; the blow-up case (one fragment of 2,000
+//! sequences merged with 2,000 single-key fragments inside it) is counted
+//! exactly and refused. The `u32`-offset refusal needs the unit-test hook
+//! and is in `src/range_del/guard_tests.rs`; the "allocates nothing" half
+//! is in `tests/rdel_frag_alloc.rs`.
+//!
 //! Seeds: `GLUON_RDEL_SEEDS` (default 50), `GLUON_RDEL_SEED=n` replays one.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_frag_oracle`.
@@ -21,10 +29,12 @@
 mod rdel_util;
 
 use gluon_storage::Error;
+use gluon_storage::fence::{FenceIndex, FenceKeys};
 use gluon_storage::fs::SimRng;
 use gluon_storage::key::MAX_SEQ;
 use gluon_storage::range_del::{
     self, FENCE_ABOVE, FIRST_LE_ABOVE, FragError, FragList, FragListBuilder, LEAF_FRAGMENTS, Seq,
+    Totals,
 };
 
 use rdel_util::oracle::{Frag, Raw, Tomb, canon, contains, show};
@@ -70,8 +80,16 @@ fn empty_list() {
     let b = FragListBuilder::with_capacity(0, 0, 0).finish();
     check_list(&b, "empty builder");
     assert_eq!(b, e, "an empty builder gives the empty list");
-    assert_eq!(range_del::merge(&[]).len(), 0, "merge of nothing");
-    assert_eq!(range_del::merge(&[&e, &e]).len(), 0, "merge of empties");
+    assert_eq!(
+        range_del::merge(&[], u64::MAX).expect("merge").len(),
+        0,
+        "merge of nothing"
+    );
+    assert_eq!(
+        range_del::merge(&[&e, &e], u64::MAX).expect("merge").len(),
+        0,
+        "merge of empties"
+    );
     assert_eq!(range_del::canonical(&e).len(), 0);
     assert_eq!(range_del::clip(&e, Some(b"a"), Some(b"b")).len(), 0);
     assert_eq!(range_del::prune(&e, 5, |_, _| true).len(), 0);
@@ -432,7 +450,7 @@ fn merge_matches_oracle() {
         let before: Vec<Vec<Frag>> = lists.iter().map(frags_of).collect();
         let clones: Vec<FragList> = lists.clone();
         let refs: Vec<&FragList> = lists.iter().collect();
-        let merged = range_del::merge(&refs);
+        let merged = range_del::merge(&refs, u64::MAX).expect("merge");
         for (i, l) in lists.iter().enumerate() {
             assert_frags_eq(
                 &format!("merge: input {i} changed"),
@@ -453,9 +471,9 @@ fn merge_matches_oracle() {
         sweep_raw(&ctx, &raw, &c.probes, &c.snaps, |k, s| merged.cover(k, s));
         // One input, and an empty input beside it.
         let empty = FragList::empty();
-        let one = range_del::merge(&[&full]);
+        let one = range_del::merge(&[&full], u64::MAX).expect("merge");
         assert_frags_eq("merge of one", &frags_of(&one), &frags_of(&full));
-        let two = range_del::merge(&[&empty, &full, &empty]);
+        let two = range_del::merge(&[&empty, &full, &empty], u64::MAX).expect("merge");
         assert_frags_eq("merge with empties", &frags_of(&two), &frags_of(&full));
     });
 }
@@ -488,7 +506,7 @@ fn merge_fixed_overlaps() {
             seq: 9,
         },
     ]);
-    let m = range_del::merge(&[&b, &a]);
+    let m = range_del::merge(&[&b, &a], u64::MAX).expect("merge");
     check_list(&m, "merge_fixed_overlaps");
     let f = |s: &[u8], e: Option<&[u8]>, q: &[Seq]| Frag {
         start: s.to_vec(),
@@ -979,7 +997,7 @@ fn canonical_is_unique() {
             lists[j] = build(&split_plain(&mut rng, &frags_of(&lists[j])));
             shuffle(&mut rng, &mut lists);
             let refs: Vec<&FragList> = lists.iter().collect();
-            let m = range_del::merge(&refs);
+            let m = range_del::merge(&refs, u64::MAX).expect("merge");
             check_list(&m, &format!("way {way}: merge"));
             let y = range_del::canonical(&m);
             check_list(&y, &format!("way {way}: canonical"));
@@ -989,4 +1007,206 @@ fn canonical_is_unique() {
         assert_frags_eq("vs the oracle", &outs[0], &raw.fragments());
         assert!(is_canon(&outs[0]));
     });
+}
+
+// ---------------------------------------------------------------------------
+// Review 1, M1: `merge` is bounded
+
+/// Fence keys over a list's starts, to price its fence from outside.
+struct Starts<'a>(&'a FragList);
+
+impl FenceKeys for Starts<'_> {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn key(&self, i: usize) -> &[u8] {
+        self.0.start(i)
+    }
+    fn seq(&self, _: usize) -> Seq {
+        0
+    }
+}
+
+/// Heap bytes of a list's fence: `FenceIndex::build` over its starts when
+/// it has more than 16 fragments, else none.
+fn fence_bytes(l: &FragList) -> u64 {
+    if l.len() > FENCE_ABOVE {
+        FenceIndex::build(&Starts(l)).memory_bytes() as u64
+    } else {
+        0
+    }
+}
+
+/// A list's own totals.
+fn totals_of(l: &FragList) -> Totals {
+    Totals {
+        frags: l.len(),
+        seqs: l.seq_count() as usize,
+        key_bytes: l.key_bytes() as usize,
+    }
+}
+
+/// What `merge`'s `limit_bytes` is compared with: the output's columns,
+/// without the fence.
+fn column_bytes(t: &Totals) -> u64 {
+    FragList::column_bytes(t.frags as u64, t.seqs as u64, t.key_bytes as u64)
+}
+
+/// The inputs of `merge_matches_oracle` for `seed`: the tombstones split
+/// at random into 1 to 8 lists, shuffled; and the list of all of them.
+fn merge_inputs(seed: u64) -> (Vec<FragList>, FragList) {
+    let c = gens::case(seed);
+    let mut rng = SimRng::new(seed ^ 0x4D45_5247);
+    let full = build_by_insert(&c.tombs);
+    let mut lists: Vec<FragList> = split_groups(&mut rng, &c.tombs)
+        .iter()
+        .map(|g| build_by_insert(g))
+        .collect();
+    shuffle(&mut rng, &mut lists);
+    (lists, full)
+}
+
+/// M1: `merged_totals` is exactly the merged list's totals (fragments,
+/// sequences, key bytes), and its column bytes plus the fence are the
+/// merged list's `memory_bytes`. Also for no input, empty inputs and one
+/// input.
+#[test]
+fn merged_totals_match_merge() {
+    assert_eq!(range_del::merged_totals(&[]), Totals::default(), "no input");
+    let e = FragList::empty();
+    assert_eq!(
+        range_del::merged_totals(&[&e, &e]),
+        Totals::default(),
+        "empty inputs"
+    );
+    for_each_seed("merged_totals_match_merge", &seeds(), |seed| {
+        let (lists, full) = merge_inputs(seed);
+        let refs: Vec<&FragList> = lists.iter().collect();
+        let t = range_del::merged_totals(&refs);
+        let m = range_del::merge(&refs, u64::MAX).expect("merge");
+        let ctx = format!("merged_totals of {} lists", lists.len());
+        assert_eq!(t, totals_of(&m), "{ctx}: vs the merged list");
+        assert!(t.fits(), "{ctx}: {t:?} does not fit");
+        assert_eq!(
+            column_bytes(&t) + fence_bytes(&m),
+            m.memory_bytes(),
+            "{ctx}: column bytes {} + fence {} vs memory_bytes",
+            column_bytes(&t),
+            fence_bytes(&m)
+        );
+        assert_eq!(
+            range_del::merged_totals(&[&full]),
+            totals_of(&full),
+            "merged_totals of one list"
+        );
+        assert_eq!(
+            range_del::merged_totals(&[&e, &full, &e]),
+            totals_of(&full),
+            "merged_totals with empties"
+        );
+    });
+}
+
+/// M1: the limit is exact. `merge` with `limit_bytes` equal to the
+/// output's column bytes succeeds and gives the merged list; one byte
+/// under, it returns `TooLarge` and leaves its inputs as they were. The
+/// same for one input (the output is a copy of it) and for no input (an
+/// empty output fits a limit of 0).
+#[test]
+fn merge_limit_is_exact() {
+    assert_eq!(
+        range_del::merge(&[], 0).map(|l| l.len()),
+        Ok(0),
+        "merge of nothing at limit 0"
+    );
+    let e = FragList::empty();
+    assert_eq!(
+        range_del::merge(&[&e, &e], 0).map(|l| l.len()),
+        Ok(0),
+        "merge of empties at limit 0"
+    );
+    for_each_seed("merge_limit_is_exact", &seeds(), |seed| {
+        let (lists, full) = merge_inputs(seed);
+        let refs: Vec<&FragList> = lists.iter().collect();
+        let before: Vec<Vec<Frag>> = lists.iter().map(frags_of).collect();
+        let cb = column_bytes(&range_del::merged_totals(&refs));
+        let ctx = format!("merge of {} lists, {cb} column bytes", lists.len());
+        let at =
+            range_del::merge(&refs, cb).unwrap_or_else(|e| panic!("{ctx}: at the limit: {e:?}"));
+        assert_eq!(at, full, "{ctx}: at the limit, vs the list built by insert");
+        assert!(cb > 0, "{ctx}: a non-empty merge has columns");
+        assert_eq!(
+            range_del::merge(&refs, cb - 1).map(|l| l.len()),
+            Err(FragError::TooLarge),
+            "{ctx}: one byte under the limit"
+        );
+        assert_eq!(
+            range_del::merge(&refs, 0).map(|l| l.len()),
+            Err(FragError::TooLarge),
+            "{ctx}: limit 0"
+        );
+        for (i, l) in lists.iter().enumerate() {
+            assert_frags_eq(
+                &format!("{ctx}: input {i} after a refusal"),
+                &frags_of(l),
+                &before[i],
+            );
+        }
+        // One input: the output is a copy, bounded the same way.
+        let one = column_bytes(&totals_of(&full));
+        assert_eq!(
+            range_del::merge(&[&e, &full], one).as_ref(),
+            Ok(&full),
+            "one input at the limit"
+        );
+        assert_eq!(
+            range_del::merge(&[&full, &e], one - 1).map(|l| l.len()),
+            Err(FragError::TooLarge),
+            "one input, one byte under the limit"
+        );
+    });
+}
+
+/// M1, the blow-up (measured in review 1): one fragment `[a, z)` holding
+/// 2,000 sequences, merged with 2,000 single-key fragments inside it,
+/// gives 4,001 fragments and 8,004,000 sequences. `merged_totals` counts
+/// them exactly without building them, and `merge` with a limit far below
+/// them (16 times the inputs' heap, or one byte under the output's
+/// columns) returns `TooLarge`.
+#[test]
+fn merge_blowup_is_counted_and_refused() {
+    let (a, b) = rdel_util::blowup(2000, 2000);
+    let (frags, seqs, key_bytes) = rdel_util::blowup_totals(2000, 2000);
+    assert_eq!((frags, seqs, key_bytes), (4001, 8_004_000, 60_002));
+    let t = range_del::merged_totals(&[&a, &b]);
+    assert_eq!(
+        t,
+        Totals {
+            frags: frags as usize,
+            seqs: seqs as usize,
+            key_bytes: key_bytes as usize,
+        },
+        "merged_totals of the blow-up"
+    );
+    assert!(
+        t.fits(),
+        "{t:?} fits u32 offsets: the refusal is the limit's"
+    );
+    assert_eq!(
+        range_del::merged_totals(&[&b, &a]),
+        t,
+        "merged_totals in the other order"
+    );
+    let inputs = a.memory_bytes() + b.memory_bytes();
+    let cb = column_bytes(&t);
+    assert!(cb > 100 * inputs, "columns {cb} vs inputs {inputs}");
+    for limit in [16 * inputs, cb - 1] {
+        assert_eq!(
+            range_del::merge(&[&a, &b], limit).map(|l| l.len()),
+            Err(FragError::TooLarge),
+            "merge of the blow-up at limit {limit} (columns {cb})"
+        );
+    }
+    assert_eq!(a.seq_count(), 2000, "input a unchanged");
+    assert_eq!(b.len(), 2000, "input b unchanged");
 }

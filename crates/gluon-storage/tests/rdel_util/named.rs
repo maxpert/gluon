@@ -64,7 +64,7 @@ pub fn snapshot_reads_nested_tombstones() {
     let mem = mem_by_insert(&tombs);
     assert_frags_eq(
         &format!("{ctx} (MemFrags)"),
-        &frags_of(&mem.to_list()),
+        &frags_of(&mem.to_list().expect("to_list")),
         &want,
     );
     check_covers(
@@ -176,7 +176,7 @@ pub fn touching_lists_stay_apart() {
     let mem = mem_by_insert(&tombs);
     assert_frags_eq(
         &format!("{ctx} (MemFrags)"),
-        &frags_of(&mem.to_list()),
+        &frags_of(&mem.to_list().expect("to_list")),
         &want,
     );
     check_covers(
@@ -347,7 +347,7 @@ pub fn old_reader_keeps_its_answer() {
         }
     }
     let leaves0: Vec<_> = m0.leaves().to_vec();
-    let flat0 = frags_of(&m0.to_list());
+    let flat0 = frags_of(&m0.to_list().expect("to_list"));
     // 100 further inserts, each overlapping fragments of the captured
     // value (so the leaves holding them are rewritten).
     let mut latest: Option<MemFrags> = None;
@@ -393,7 +393,7 @@ pub fn old_reader_keeps_its_answer() {
             "{ctx}: a captured leaf was replaced"
         );
     }
-    assert_frags_eq(ctx, &frags_of(&m0.to_list()), &flat0);
+    assert_frags_eq(ctx, &frags_of(&m0.to_list().expect("to_list")), &flat0);
     for (k, row) in probes.iter().zip(&answers) {
         for (&s, &a) in snaps.iter().zip(row) {
             let got = m0.cover(k, s);

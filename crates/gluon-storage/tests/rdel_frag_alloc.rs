@@ -265,7 +265,7 @@ fn cover_allocates_nothing() {
             std::hint::black_box(sum);
         }
         let m = mem_of(n as u64, 0xA110C ^ n as u64);
-        let frags = frags_of(&m.to_list());
+        let frags = frags_of(&m.to_list().expect("to_list"));
         let probes = probes_of(&frags);
         let snaps = [0, 1, n as Seq / 2, n as Seq, MAX_SEQ];
         let _ = m.cover(b"warm", MAX_SEQ);
@@ -368,7 +368,7 @@ fn memory_bytes_is_the_heap() {
         let half = c.tombs.len() / 2;
         let a = build_by_insert(&c.tombs[..half]);
         let b = build_by_insert(&c.tombs[half..]);
-        let (_, bytes, m) = measure(|| range_del::merge(&[&a, &b]));
+        let (_, bytes, m) = measure(|| range_del::merge(&[&a, &b], u64::MAX).expect("merge"));
         assert_eq!(bytes, m.memory_bytes() as i64, "{ctx}: merge");
         let oldest = c.tombs[c.tombs.len() / 3].seq;
         let (_, bytes, p) = measure(|| range_del::prune(&l, oldest, |s, _| s.len() % 2 == 1));
@@ -380,7 +380,7 @@ fn memory_bytes_is_the_heap() {
         let (_, bytes, z) = measure(|| l.clone());
         assert_eq!(bytes, z.memory_bytes() as i64, "{ctx}: clone");
         let mem = mem_by_insert(&c.tombs);
-        let (_, bytes, t) = measure(|| mem.to_list());
+        let (_, bytes, t) = measure(|| mem.to_list().expect("to_list"));
         assert_eq!(bytes, t.memory_bytes() as i64, "{ctx}: to_list");
     }
 }
@@ -467,6 +467,91 @@ fn narrow_insert_allocations() {
                 rest(a2, lf2, top2),
                 "allocations less the fences: {a1} - {lf1} - {top1} at 100 fragments, \
                  {a2} - {lf2} - {top2} at 4,000"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review 1, M1: `merge` is bounded
+
+/// What `merge`'s `limit_bytes` is compared with: the output's columns.
+fn column_bytes(t: &range_del::Totals) -> u64 {
+    FragList::column_bytes(t.frags as u64, t.seqs as u64, t.key_bytes as u64)
+}
+
+/// The tombstones of `seed` split into `k` lists by sequence (each list in
+/// sequence order).
+fn split_lists(seed: u64, k: usize) -> Vec<FragList> {
+    let c = gens::case(seed);
+    let groups: Vec<Vec<Tomb>> = (0..k)
+        .map(|j| {
+            c.tombs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % k == j)
+                .map(|(_, t)| t.clone())
+                .collect()
+        })
+        .collect();
+    groups.iter().map(|g| build_by_insert(g)).collect()
+}
+
+/// M1: `merged_totals` is a counting pass that allocates nothing: over
+/// the oracle's cases split into 1 to 8 lists, and over the blow-up case.
+#[test]
+fn merged_totals_allocates_nothing() {
+    for seed in 0..8u64 {
+        for k in [1usize, 2, 3, 8] {
+            let lists = split_lists(seed, k);
+            let refs: Vec<&FragList> = lists.iter().collect();
+            let (a, t) = allocations(|| range_del::merged_totals(&refs));
+            assert_eq!(
+                a, 0,
+                "seed {seed}, {k} lists: merged_totals made {a} allocations ({t:?})"
+            );
+        }
+    }
+    let (x, y) = rdel_util::blowup(2000, 2000);
+    let (a, t) = allocations(|| range_del::merged_totals(&[&x, &y]));
+    assert_eq!(a, 0, "blow-up: merged_totals made {a} allocations ({t:?})");
+}
+
+/// M1: `merge` counts before it allocates, so a refusal allocates
+/// nothing: the blow-up at a small limit, and the oracle's cases one byte
+/// under their output's columns (also with one input, whose output is a
+/// copy).
+#[test]
+fn merge_allocates_nothing_when_it_refuses() {
+    let (x, y) = rdel_util::blowup(2000, 2000);
+    let small = 16 * (x.memory_bytes() + y.memory_bytes());
+    let (a, r) = allocations(|| range_del::merge(&[&x, &y], small).map(|l| l.len()));
+    assert_eq!(
+        r,
+        Err(range_del::FragError::TooLarge),
+        "blow-up at {small} bytes"
+    );
+    assert_eq!(a, 0, "blow-up: the refusing merge made {a} allocations");
+    for seed in 0..8u64 {
+        for k in [1usize, 2, 3, 8] {
+            let lists = split_lists(seed, k);
+            let refs: Vec<&FragList> = lists.iter().collect();
+            let cb = column_bytes(&range_del::merged_totals(&refs));
+            let ctx = format!("seed {seed}, {k} lists, {cb} column bytes");
+            let (a, r) = allocations(|| range_del::merge(&refs, cb - 1).map(|l| l.len()));
+            assert_eq!(
+                r,
+                Err(range_del::FragError::TooLarge),
+                "{ctx}: one byte under"
+            );
+            assert_eq!(a, 0, "{ctx}: the refusing merge made {a} allocations");
+            // At the limit it succeeds, and the list holds exactly the
+            // column bytes it was allowed, plus its fence.
+            let (_, bytes, m) = measure(|| range_del::merge(&refs, cb).expect("at the limit"));
+            assert_eq!(
+                bytes,
+                (cb + list_fence_cost(&m).1 as u64) as i64,
+                "{ctx}: the heap of the merged list at the limit"
             );
         }
     }

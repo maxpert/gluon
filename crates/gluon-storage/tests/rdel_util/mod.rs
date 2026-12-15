@@ -16,7 +16,10 @@
 //!
 //! `gluon_storage::range_del::{FragList, FragListBuilder, FragError,
 //! MemFrags, insert, merge, prune, clip, canonical, LEAF_FRAGMENTS,
-//! FENCE_ABOVE, FIRST_LE_ABOVE}`, as in the slice's §2.
+//! FENCE_ABOVE, FIRST_LE_ABOVE}`, as in the slice's §2, with review 1's
+//! changes: `merged_totals(&[&FragList]) -> Totals`, `merge(lists,
+//! limit_bytes) -> Result<FragList, FragError>` and `MemFrags::to_list()
+//! -> Result<FragList, FragError>`.
 
 #![allow(dead_code)]
 
@@ -307,4 +310,43 @@ pub fn assert_frags_eq(ctx: &str, got: &[Frag], want: &[Frag]) {
         got.len(),
         want.len()
     );
+}
+
+/// Review 1, M1: the merge blow-up. List `a` is one fragment `[a, z)` with
+/// the `nested` sequences `nested..=1`; list `b` is `singles` single-key
+/// fragments `[m{i:06}, m{i:06} ‖ 0x00)` inside it, at sequences
+/// `nested + 1 + i`. Their merge holds about `2 × nested × singles`
+/// sequences (see [`blowup_totals`]).
+pub fn blowup(nested: u64, singles: u64) -> (FragList, FragList) {
+    let seqs: Vec<Seq> = (1..=nested).rev().collect();
+    let mut a = FragListBuilder::with_capacity(1, seqs.len(), 2);
+    a.push(b"a", Some(b"z"), &seqs).expect("blowup: push a");
+    let mut b =
+        FragListBuilder::with_capacity(singles as usize, singles as usize, 15 * singles as usize);
+    for i in 0..singles {
+        let k = format!("m{i:06}").into_bytes();
+        let mut e = k.clone();
+        e.push(0);
+        b.push(&k, Some(&e), &[nested + 1 + i])
+            .expect("blowup: push b");
+    }
+    (a.finish(), b.finish())
+}
+
+/// The merged totals of `blowup(nested, singles)` for `singles >= 1`, as
+/// (fragments, sequences, key bytes). The bounds are `a`, then `m_i` and
+/// `m_i ‖ 0x00` for each single, then `z`; every piece between two of them
+/// is inside `[a, z)`:
+///
+/// - `[a, m_0)`: `nested` sequences, 1 + 7 key bytes;
+/// - `[m_i, m_i ‖ 0x00)`, `singles` of them: `nested + 1` sequences,
+///   7 + 8 key bytes;
+/// - `[m_i ‖ 0x00, m_(i+1))`, `singles - 1` of them: `nested` sequences,
+///   8 + 7 key bytes;
+/// - `[m_last ‖ 0x00, z)`: `nested` sequences, 8 + 1 key bytes.
+pub fn blowup_totals(nested: u64, singles: u64) -> (u64, u64, u64) {
+    let frags = 2 * singles + 1;
+    let seqs = nested + singles * (nested + 1) + (singles - 1) * nested + nested;
+    let key_bytes = 8 + 15 * singles + 15 * (singles - 1) + 9;
+    (frags, seqs, key_bytes)
 }

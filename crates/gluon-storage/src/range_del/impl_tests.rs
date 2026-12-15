@@ -96,7 +96,7 @@ fn merge_of_a_list_with_itself() {
     l = insert(&l, b"a", Some(b"m"), 1).expect("insert");
     l = insert(&l, b"c", Some(b"f"), 2).expect("insert");
     l = insert(&l, b"x", None, 3).expect("insert");
-    let m = merge(&[&l, &l, &FragList::empty()]);
+    let m = merge(&[&l, &l, &FragList::empty()], u64::MAX).expect("merge");
     assert_eq!(m, l);
     assert_eq!(m.memory_bytes(), l.memory_bytes());
 }

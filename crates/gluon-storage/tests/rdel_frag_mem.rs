@@ -41,7 +41,7 @@ use rdel_util::{
 /// Leaves: 1 to 32 fragments each, in key order, disjoint; their
 /// concatenation is `to_list()`; totals agree.
 fn check_mem(m: &MemFrags, ctx: &str) -> Vec<Frag> {
-    let flat = m.to_list();
+    let flat = m.to_list().expect("to_list");
     check_list(&flat, &format!("{ctx}: to_list"));
     let leaves = m.leaves();
     let mut concat: Vec<Frag> = Vec::new();
@@ -94,7 +94,7 @@ fn empty_memfrags() {
     assert!(m.leaves().is_empty(), "no leaf in an empty MemFrags");
     assert_eq!(m.min_seq(), 0);
     assert_eq!(m.max_seq(), 0);
-    assert_eq!(m.to_list().len(), 0);
+    assert_eq!(m.to_list().expect("to_list").len(), 0);
     for k in [&b""[..], b"a", &[0xFF; 1024]] {
         for s in [0, 1, MAX_SEQ] {
             assert_eq!(m.cover(k, s), 0);
@@ -115,7 +115,7 @@ fn sequential_matches_oracle() {
         for (i, t) in c.tombs.iter().enumerate() {
             let ctx = format!("insert {i} of {t:?}");
             let old_leaves: Vec<Arc<FragList>> = m.leaves().to_vec();
-            let old_frags = frags_of(&m.to_list());
+            let old_frags = frags_of(&m.to_list().expect("to_list"));
             let next = m
                 .insert(&t.start, t.end.as_deref(), t.seq)
                 .unwrap_or_else(|e| panic!("{ctx}: refused: {e:?}"));
@@ -129,7 +129,7 @@ fn sequential_matches_oracle() {
             }
             assert_frags_eq(
                 &format!("{ctx}: old value"),
-                &frags_of(&m.to_list()),
+                &frags_of(&m.to_list().expect("to_list")),
                 &old_frags,
             );
             raw.t.push(t.clone());
@@ -381,7 +381,7 @@ fn insert_errors_leave_the_value() {
     ];
     let m = rdel_util::mem_by_insert(&tombs);
     let leaves: Vec<Arc<FragList>> = m.leaves().to_vec();
-    let frags = frags_of(&m.to_list());
+    let frags = frags_of(&m.to_list().expect("to_list"));
     let long = vec![b'a'; 1025];
     let cases: Vec<BadInsert<'_>> = vec![
         ("r = max_seq", b"a", Some(b"b"), 20),
@@ -398,14 +398,17 @@ fn insert_errors_leave_the_value() {
         match m.insert(s, e, r) {
             Err(Error::InvalidArgument(_)) => {}
             Err(other) => panic!("{what}: {other:?}, want InvalidArgument"),
-            Ok(x) => panic!("{what}: accepted, gave {:?}", frags_of(&x.to_list())),
+            Ok(x) => panic!(
+                "{what}: accepted, gave {:?}",
+                frags_of(&x.to_list().expect("to_list"))
+            ),
         }
         assert_eq!(m.max_seq(), 20, "{what}: max_seq");
         assert_eq!(m.leaves().len(), leaves.len(), "{what}: leaves");
         for (a, b) in m.leaves().iter().zip(&leaves) {
             assert!(Arc::ptr_eq(a, b), "{what}: a leaf changed");
         }
-        assert_frags_eq(what, &frags_of(&m.to_list()), &frags);
+        assert_frags_eq(what, &frags_of(&m.to_list().expect("to_list")), &frags);
     }
     assert!(matches!(
         MemFrags::new().insert(b"a", None, 0),

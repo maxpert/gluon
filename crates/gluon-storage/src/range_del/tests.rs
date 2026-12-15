@@ -208,7 +208,7 @@ fn columns_after_every_function() {
             }
         }
         check_exact(&build_plain(&plain(&l)), &format!("{ctx}: builder"));
-        check_columns(&m.to_list(), &format!("{ctx}: to_list"));
+        check_columns(&m.to_list().expect("to_list"), &format!("{ctx}: to_list"));
         let half = ts.len() / 2;
         let a = ts[..half].iter().fold(FragList::empty(), |x, (s, e, r)| {
             insert(&x, s, e.as_deref(), *r).expect("insert")
@@ -216,7 +216,10 @@ fn columns_after_every_function() {
         let b = ts[half..].iter().fold(FragList::empty(), |x, (s, e, r)| {
             insert(&x, s, e.as_deref(), *r).expect("insert")
         });
-        check_columns(&merge(&[&a, &b]), &format!("{ctx}: merge"));
+        check_columns(
+            &merge(&[&a, &b], u64::MAX).expect("merge"),
+            &format!("{ctx}: merge"),
+        );
         let p = prune(&l, ts.len() as Seq / 2, |s, _| s.len() % 2 == 0);
         check_columns(&p, &format!("{ctx}: prune"));
         check_columns(&canonical(&p), &format!("{ctx}: canonical"));
@@ -466,7 +469,7 @@ fn rdel_diff_memfrags_every_level() {
                 m = put(&m, &keys[a], Some(&keys[b]));
             }
         }
-        let flat = m.to_list();
+        let flat = m.to_list().expect("to_list");
         check_columns(&flat, &format!("MemFrags {n}: to_list"));
         let mut probes = diff_probes(&mut rng, &flat);
         for leaf in m.leaves() {

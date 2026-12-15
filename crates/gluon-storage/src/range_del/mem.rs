@@ -19,7 +19,7 @@ use std::sync::Arc;
 use gluon_simd::Kernels;
 
 use super::fragment::{InsertGen, Region, Splitter, Totals};
-use super::{Canary, FragList, LEAF_FRAGMENTS, Seq, check_insert, planted};
+use super::{Canary, FragError, FragList, LEAF_FRAGMENTS, Seq, check_insert, planted};
 use crate::error::{Error, Result};
 use crate::fence::{FenceIndex, FenceKeys};
 
@@ -203,7 +203,10 @@ impl MemFrags {
     }
 
     /// The whole list, flat (049d's flush input), copied leaf by leaf.
-    pub fn to_list(&self) -> FragList {
+    /// [`FragError::TooLarge`] when it would pass `u32` offsets
+    /// (`Totals::fits`, review 1, L2).
+    pub fn to_list(&self) -> std::result::Result<FragList, FragError> {
+        // Red stub (review 1, L2): the `fits()` check is the implementer's.
         let mut t = Totals::default();
         for l in self.leaves.iter() {
             t.frags += l.len();
@@ -214,7 +217,7 @@ impl MemFrags {
         for l in self.leaves.iter() {
             b.copy_run(l, 0, l.len());
         }
-        b.finish()
+        Ok(b.finish())
     }
 
     /// Whether the list has no fragment.

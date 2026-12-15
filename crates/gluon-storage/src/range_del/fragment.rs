@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use gluon_simd::Kernels;
 
-use super::{Canary, FragList, FragListBuilder, Seq, check_insert, planted};
+use super::{Canary, FragError, FragList, FragListBuilder, Seq, check_insert, offset_max, planted};
 use crate::error::{Error, Result};
 
 /// Where a fragmenter's output goes: a counter or a builder.
@@ -26,18 +26,22 @@ pub(super) trait Sink {
     fn run(&mut self, src: &FragList, a: usize, b: usize);
 }
 
-/// The totals of an output: what `FragListBuilder::with_capacity` takes.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Totals {
-    pub(super) frags: usize,
-    pub(super) seqs: usize,
-    pub(super) key_bytes: usize,
+/// The totals of a list: what `FragListBuilder::with_capacity` takes, and
+/// (through [`FragList::column_bytes`]) what its columns cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// Fragments.
+    pub frags: usize,
+    /// Σ n_seqs.
+    pub seqs: usize,
+    /// Σ start and end lengths.
+    pub key_bytes: usize,
 }
 
 impl Totals {
     /// Whether a list of these totals fits `u32` offsets.
-    pub(super) fn fits(&self) -> bool {
-        u32::try_from(self.key_bytes).is_ok() && u32::try_from(self.seqs).is_ok()
+    pub fn fits(&self) -> bool {
+        self.key_bytes <= offset_max() && self.seqs <= offset_max()
     }
 
     /// An empty builder sized exactly to these totals.
@@ -507,15 +511,31 @@ pub fn insert(frags: &FragList, start: &[u8], end: Option<&[u8]>, r: Seq) -> Res
 // ---------------------------------------------------------------------------
 // merge, prune, clip, canonical
 
+/// The totals of `merge(lists, _)`'s output, counted without allocating
+/// (review 1, M1): what a caller charges before it merges.
+pub fn merged_totals(lists: &[&FragList]) -> Totals {
+    let _ = lists;
+    todo!("slice 049b review 1 (M1): merged_totals")
+}
+
 /// §3.3: splits at every boundary of every input; each piece's list is the
 /// descending union of the lists that cover it. Inputs may overlap in key
 /// range. Sequences are unique across them in use; a repeated one is kept
 /// once.
-pub fn merge(lists: &[&FragList]) -> FragList {
+///
+/// Bounded (review 1, M1): it counts the output first
+/// ([`merged_totals`]) and returns [`FragError::TooLarge`], before it
+/// allocates anything, when the output's columns
+/// (`FragList::column_bytes` of those totals, the fence not included)
+/// would pass `limit_bytes`, or when the output would pass `u32` offsets.
+pub fn merge(lists: &[&FragList], limit_bytes: u64) -> std::result::Result<FragList, FragError> {
+    // Red stub (review 1, M1): the count and both refusals are the
+    // implementer's; this is the unbounded merge.
+    let _ = limit_bytes;
     let lists: Vec<&FragList> = lists.iter().copied().filter(|l| !l.is_empty()).collect();
     match lists.as_slice() {
-        [] => return FragList::empty(),
-        [one] => return (*one).clone(),
+        [] => return Ok(FragList::empty()),
+        [one] => return Ok((*one).clone()),
         _ => {}
     }
     let mut bounds: Vec<&[u8]> = Vec::with_capacity(lists.iter().map(|l| 2 * l.len()).sum());
@@ -561,11 +581,11 @@ pub fn merge(lists: &[&FragList]) -> FragList {
         pool.truncate(from + w);
         plan.push((j, from, from + w));
     }
-    build_with(|sink| {
+    Ok(build_with(|sink| {
         for &(j, a, b) in &plan {
             sink.piece(bounds[j], bounds.get(j + 1).copied(), None, &pool[a..b]);
         }
-    })
+    }))
 }
 
 /// §3.3: keeps every sequence above `oldest` and the newest at or below it,
