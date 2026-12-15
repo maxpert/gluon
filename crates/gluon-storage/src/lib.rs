@@ -7,6 +7,7 @@
 
 pub mod batch;
 mod block;
+mod bounds;
 pub mod budget;
 #[doc(hidden)]
 pub mod cache;
@@ -30,6 +31,8 @@ pub mod memtable;
 pub mod page;
 #[doc(hidden)]
 pub mod pipeline;
+#[doc(hidden)]
+pub mod range_del;
 mod table;
 pub mod table2;
 pub mod table_cache;
