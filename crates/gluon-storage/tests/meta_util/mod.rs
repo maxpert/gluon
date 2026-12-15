@@ -344,6 +344,12 @@ impl LogFs {
         lock(&self.log.reads).clear();
     }
 
+    /// Room for `n` more logged reads, so that logging them allocates
+    /// nothing (for allocation counts taken around a logged read).
+    pub fn reserve(&self, n: usize) {
+        lock(&self.log.reads).reserve(n);
+    }
+
     /// Table reads so far, logged or not.
     pub fn count(&self) -> u64 {
         self.log.count.load(Ordering::Relaxed)
@@ -1012,10 +1018,11 @@ pub fn small() -> &'static Store {
     })
 }
 
-/// Present keys of the big fixture: 600K (120K in debug builds), or
+/// Present keys of the big fixture: 600K (300K in debug builds: enough
+/// tables that 2x holds at least 4 unpinned Full tables), or
 /// `GLUON_META_KEYS`.
 pub fn big_keys() -> u64 {
-    knob("GLUON_META_KEYS", if RELEASE { 600_000 } else { 120_000 })
+    knob("GLUON_META_KEYS", if RELEASE { 600_000 } else { 300_000 })
 }
 
 /// The big fixture (see the module docs), built once per test binary.

@@ -495,8 +495,8 @@ fn big_cache(sim: &SimFs) -> u64 {
 }
 
 /// `BIG_KEYS` keys in about 40 tables below L0 on `GateFs(SimFs)`, with
-/// the metadata share at its floor: loaded in `Inline` mode, then
-/// reopened in `mode`.
+/// the metadata share below the sum of the shell charges (slice 050):
+/// loaded in `Inline` mode, then reopened in `mode`.
 fn big_store(mode: Background) -> (Db, GateFs) {
     let sim = SimFs::new();
     let cache = big_cache(&sim);
@@ -523,16 +523,42 @@ fn big_store(mode: Background) -> (Db, GateFs) {
     db.flush().expect("flush");
     db.compact().expect("compact");
     db.close().expect("close");
-    let db = open(Arc::new(gate.clone()), big_options(mode, cache)).expect("reopen");
+    // Slice 050: at the floor the tables past the share load as shells
+    // and nothing is evicted. The share is set below the sum of the shell
+    // charges (about half of it), so loads still evict and these tests keep
+    // testing parked loads and scans under eviction.
+    let probe = open(
+        Arc::new(gate.clone()),
+        big_options(Background::Inline, cache),
+    )
+    .expect("probe reopen");
+    probe.check_table_cache().expect("probe load");
+    let charges = probe.table_charges();
+    let shell = charges
+        .iter()
+        .filter(|c| c.form == gluon_storage::table_cache::TableForm::Shell)
+        .map(|c| c.charge)
+        .max()
+        .expect("fixture: no table is a shell at the floor");
+    // About half the shells, off a shell boundary: open charges the
+    // adaptive I/O controller (`CONTROL_CHARGE`, 4,096 B) to metadata after
+    // the tables load, so a limit at an exact multiple of the shell charge
+    // leaves `live` over the share by that charge after open.
+    let limit = shell * (charges.len() as u64 / 2) + shell * 3 / 4;
+    probe.close().expect("probe close");
+    let mut o = big_options(mode, cache);
+    o.metadata_limit = Some(limit);
+    let db = open(Arc::new(gate.clone()), o).expect("reopen");
     let (s, u) = (db.shape(), db.memory_usage());
-    assert_eq!(u.metadata.limit, METADATA_FLOOR, "fixture: {u:?}");
+    assert_eq!(u.metadata.limit, limit, "fixture: {u:?}");
     assert!(
         s.tables.first().copied().unwrap_or(0) == 0 && table_count(&db) >= 30,
         "fixture: {s:?}"
     );
+    let st = db.table_cache_stats();
     assert!(
-        db.table_cache_stats().evicted > 0 && u.metadata.live <= u.metadata.limit,
-        "fixture: the tables' metadata must pass the share: {u:?}"
+        st.evicted + st.shell_evictions > 0 && u.metadata.live <= u.metadata.limit,
+        "fixture: the tables' metadata must pass the share: {u:?}; {st:?}"
     );
     (db, gate)
 }

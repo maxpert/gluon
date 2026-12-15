@@ -156,7 +156,9 @@ fn shares_hold(share: Share) {
     let writer = {
         let db = Arc::clone(&db);
         std::thread::spawn(move || {
-            for j in 0..if RELEASE { 30_000u64 } else { 8_000 } {
+            // Debug: fewer flushes, so L0 (pinned, Full) stays far below the
+            // share below the shells of the smaller debug fixture.
+            for j in 0..if RELEASE { 30_000u64 } else { 2_000 } {
                 let k = format!("w{j:015}").into_bytes();
                 db.put(&k, &value(&k, 9, 100)).unwrap();
             }

@@ -187,6 +187,10 @@ fn cold_shell_gets_allocate_at_most_one_plus_admitted_pages() {
     let mut worst = Vec::new();
     for &i in &hit {
         let k = s.key(i);
+        // The log's own growth is the test's allocation, not the get's:
+        // empty it and keep room for this get's reads.
+        fs.clear();
+        fs.reserve(1024);
         let m = fs.mark();
         let (n, r) = measure(|| db.get(&k));
         r.unwrap();

@@ -34,9 +34,16 @@ fn numbers(fs: &LogFs) -> BTreeSet<u64> {
     tables(&*fs.arc()).iter().map(|t| t.number).collect()
 }
 
-/// F1: the store opens at 2× (open loads every table, in key order): no
-/// eviction, demotion or shell eviction; each Full table fit the room the
-/// tables before it left; each shell's Full charge did not.
+/// F1: the store opens at 2× (open loads every table, in key order).
+/// Ruling (implementer's reserve rule accepted): a non-L0 table loads Full
+/// only if its Full charge fits the free room with no eviction and room
+/// left for every table not loaded yet to load as a shell. So:
+///
+/// - open makes no eviction, demotion or shell eviction;
+/// - `live <= limit` after open;
+/// - no table is a shell whose Full charge would have fit under `limit`
+///   less the reserve for the tables still unloaded at its turn (each at
+///   its shell charge).
 #[test]
 fn f1_full_only_when_it_fits_without_eviction() {
     let s = big();
@@ -45,40 +52,52 @@ fn f1_full_only_when_it_fits_without_eviction() {
     let st = db.table_cache_stats();
     assert!(
         st.evicted == 0 && st.demotions == 0 && st.shell_evictions == 0,
-        "loading at 2x evicted: {st:?}"
+        "loading at 2x evicted or demoted: {st:?}"
+    );
+    let u = db.memory_usage();
+    assert!(
+        u.metadata.live <= limit && u.metadata.live <= u.metadata.limit,
+        "after open: live {} B above the limit {limit} B; {u:?}",
+        u.metadata.live
     );
     let cs = charges(&db);
     let mut order: Vec<&TableInfo> = s.tables.iter().collect();
     order.sort_by(|a, b| a.smallest.cmp(&b.smallest));
+    let n = order.len() as u64;
     let mut live = 0u64;
     let (mut full, mut shell) = (0, 0);
-    for t in order {
+    let mut evidence = Vec::new();
+    for (k, t) in order.into_iter().enumerate() {
         let c = cs
             .get(&t.number)
             .unwrap_or_else(|| panic!("table {} not loaded", t.number));
+        let after = n - k as u64 - 1;
         match c.form {
-            TableForm::Full => {
-                full += 1;
-                assert!(
-                    live + c.charge <= limit,
-                    "table {}: Full at {} B with {live} B live: did not fit {limit} B",
-                    t.number,
-                    c.charge
-                );
-            }
+            TableForm::Full => full += 1,
             TableForm::Shell => {
                 shell += 1;
+                let reserve = after * c.charge;
+                evidence.push(format!(
+                    "table {} (#{k}): shell, Full {} B, {live} B live, reserve {reserve} B \
+                     ({after} unloaded x {} B), limit {limit} B",
+                    t.number, c.wanted, c.charge
+                ));
                 assert!(
-                    live + c.wanted > limit,
-                    "table {}: a shell, but its Full charge {} B fit ({live} B live, limit \
-                     {limit} B)",
+                    live + c.wanted + reserve > limit,
+                    "table {}: a shell, but its Full charge {} B fit ({live} B live, reserve \
+                     {reserve} B for {after} unloaded tables, limit {limit} B)\n{}",
                     t.number,
-                    c.wanted
+                    c.wanted,
+                    evidence.join("\n")
                 );
             }
         }
         live += c.charge;
     }
+    eprintln!(
+        "F1 at 2x: {full} Full, {shell} shells\n{}",
+        evidence.join("\n")
+    );
     assert!(full > 0 && shell > 0, "2x: {full} Full, {shell} shells");
     assert_eq!(st.full, full);
     assert_eq!(st.shells, shell);
