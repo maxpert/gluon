@@ -1922,6 +1922,19 @@ fn missing_is_corruption(e: Error, what: &Path) -> Error {
 
 /// Checks the shape of a recovered version: key ranges are ordered within
 /// each table, and L1+ tables are sorted and do not overlap.
+/// Slice 049a (design 05 §2.4): the newest sequence table `t` holds, of
+/// its point entries (`max_seq`) and of its range tombstones
+/// (`rd_max_seq`): a tombstone-only table can hold the store's last
+/// sequence.
+fn table_last_seq(t: &TableMeta) -> Seq {
+    let rd = match t.rd {
+        Some(_) if planted_page(PageCanary::RdLastSeqPointOnly) => 0,
+        Some(r) => r.max_seq,
+        None => 0,
+    };
+    t.max_seq.max(rd)
+}
+
 fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     for (l, tables) in levels.iter().enumerate() {
         for t in tables {
@@ -2088,7 +2101,14 @@ impl Replay<'_> {
             wal::ReplayEvent::Record(seq, body) => {
                 for (i, op) in BatchIter::new(body)?.enumerate() {
                     let BatchOp::Point { kind, key, value } = op? else {
-                        todo!("slice 049a: replay refuses op 3")
+                        // Slice 049a: refused until 049d replays it. The
+                        // open fails, so the ops inserted before it (in a
+                        // memtable no flush has seen: flushes happen only
+                        // between segments) are dropped with it.
+                        return Err(Error::corruption(format!(
+                            "the WAL record at seq {seq} holds batch op 3 (a range delete), \
+                             which this build does not replay"
+                        )));
                     };
                     self.cur.insert(key, seq + i as u64, kind, value);
                 }
@@ -3025,7 +3045,7 @@ impl Db {
                 .levels
                 .iter()
                 .flatten()
-                .any(|t| t.max_seq >= state.last_seq)
+                .any(|t| table_last_seq(t) >= state.last_seq)
         {
             return Err(Error::corruption(format!(
                 "no WAL segment holds the log from floor {floor}, but the manifest's last seq \
@@ -3086,10 +3106,16 @@ impl Db {
             .into());
         }
         let last_seq = state.last_seq.max(end.max_seq);
-        if let Some(t) = state.levels.iter().flatten().find(|t| t.max_seq > last_seq) {
+        if let Some(t) = state
+            .levels
+            .iter()
+            .flatten()
+            .find(|t| table_last_seq(t) > last_seq)
+        {
             return Err(Error::corruption(format!(
                 "table {} holds seq {}, above the last seq {last_seq}",
-                t.number, t.max_seq
+                t.number,
+                table_last_seq(t)
             ))
             .into());
         }
@@ -4461,7 +4487,11 @@ impl Core {
         let mut charge = 0u64;
         for op in BatchIter::new(batch.body())? {
             let BatchOp::Point { kind, key, value } = op? else {
-                todo!("slice 049a: write refuses op 3")
+                // Slice 049a: refused, nothing written, until 049d.
+                return Err(Error::InvalidArgument(
+                    "a batch holding delete_range (batch op 3): not supported until slice 049d"
+                        .into(),
+                ));
             };
             let value = if kind == Kind::Value { value.len() } else { 0 };
             charge = charge.saturating_add(memtable::entry_charge(key.len(), value) as u64);
@@ -4577,10 +4607,18 @@ impl Core {
         let decoded = BatchIter::new(batch.body());
         let decoded = self.guard(decoded)?;
         for (i, op) in decoded.enumerate() {
-            let BatchOp::Point { kind, key, value } = self.guard(op)? else {
-                todo!("slice 049a: write refuses op 3")
-            };
-            mem.insert(key, first + i as u64, kind, value);
+            match self.guard(op)? {
+                BatchOp::Point { kind, key, value } => {
+                    mem.insert(key, first + i as u64, kind, value);
+                }
+                // Refused above, before the WAL: never reached. Were it
+                // reached, the WAL would be ahead of the memtable.
+                BatchOp::Range { .. } => {
+                    return self.guard(Err(Error::corruption(
+                        "batch op 3 reached the memtable insert",
+                    )));
+                }
+            }
         }
         w.last_seq = last;
         self.visible.store(last, Ordering::Release);

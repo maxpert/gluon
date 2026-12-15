@@ -198,6 +198,7 @@ use crate::fs::{BlockBuf, Fs, ReadableFile};
 use crate::key::{Kind, Seq};
 use crate::manifest::TableMeta;
 use crate::page::{Canary, planted};
+use crate::range_del::FragList;
 use crate::table::{SharedCache, table_path};
 use crate::table2::{MetaPageStats, ObjectIdentity, PAGE_SIZE, Table2, Table2Cache, ValueKind};
 
@@ -1615,11 +1616,73 @@ fn metadata_bytes_of(table: &Table2) -> u64 {
 
 /// What a shell of a table whose footer is `f` charges (slice 050, A):
 /// its root frame, its footer's two keys and `SHELL_OVERHEAD`
-/// ([`TABLE_OVERHEAD`] and the shell's box).
+/// ([`TABLE_OVERHEAD`] and the shell's box). Slice 049a: a flagged footer
+/// adds its range-tombstone list's columns ([`FragList::column_bytes`] of
+/// its totals; the exact charge, once decoded, is the list's
+/// `memory_bytes`).
 pub(crate) fn shell_charge(f: &crate::table2::Footer) -> u64 {
+    let rd = f.rd.as_ref().map_or(0, |rd| {
+        FragList::column_bytes(u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes)
+    });
     crate::cache::PAGE_CHARGE
         + (f.smallest.capacity() + f.largest.capacity()) as u64
         + (TABLE_OVERHEAD + size_of::<crate::table2::Shell>()) as u64
+        + rd
+}
+
+/// Slice 049a, design 05 §2.3 rule 12, before anything is decoded: table
+/// `meta`'s record is tag 8 exactly when its footer `f` is flagged, and
+/// tag 8's `rd_fragments`, `rd_min_seq` and `rd_max_seq` are the footer's
+/// (which the section's decode checks against the stream).
+fn check_record_rd(meta: &TableMeta, f: &crate::table2::Footer) -> Result<()> {
+    let n = meta.number;
+    match (&meta.rd, &f.rd) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(Error::corruption(format!(
+            "table {n}: the manifest records it with range tombstones (tag 8), its footer has none"
+        ))),
+        (None, Some(_)) => Err(Error::corruption(format!(
+            "table {n}: its footer has range tombstones, the manifest records it with tag 7"
+        ))),
+        (Some(_), Some(_)) if planted(Canary::RdSkipsManifestMatch) => Ok(()),
+        (Some(m), Some(t)) => {
+            if (m.fragments, m.min_seq, m.max_seq) != (t.fragments, t.min_seq, t.max_seq) {
+                return Err(Error::corruption(format!(
+                    "table {n}: the manifest's rd_fragments, rd_min_seq, rd_max_seq ({}, {}, {}) \
+                     are not the table's ({}, {}, {})",
+                    m.fragments, m.min_seq, m.max_seq, t.fragments, t.min_seq, t.max_seq
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Slice 049a, design 05 §2.3 rule 12, once the list is decoded: a tag 8
+/// record's `smallest`, `largest` and `bound_flags` are the table's
+/// extended bounds ([`crate::table2::extended_bounds`]).
+fn check_record_bounds(meta: &TableMeta, table: &Table2) -> Result<()> {
+    let Some(rd) = &meta.rd else {
+        return Ok(());
+    };
+    if planted(Canary::RdSkipsManifestMatch) {
+        return Ok(());
+    }
+    let (smallest, largest, flags) =
+        crate::table2::extended_bounds(table.footer(), table.range_dels().map(|l| &**l));
+    if (smallest.as_slice(), largest.as_slice(), flags)
+        != (
+            meta.smallest.as_slice(),
+            meta.largest.as_slice(),
+            rd.bound_flags,
+        )
+    {
+        return Err(Error::corruption(format!(
+            "table {}: the manifest's extended bounds or bound_flags are not the table's",
+            meta.number
+        )));
+    }
+    Ok(())
 }
 
 impl LoadedTable {
@@ -1668,7 +1731,8 @@ impl LoadedTable {
             )));
         }
         let kernels = gluon_simd::kernels();
-        let tail = Table2::read_tail(&*file, pages, &identity(meta), kernels)?;
+        let mut tail = Table2::read_tail(&*file, pages, &identity(meta), kernels)?;
+        check_record_rd(meta, tail.footer())?;
         let est = full_estimate(tail.footer(), pages);
         let mut charge = MetaCharge::in_cache(cache);
         // F1 keeps room for every other table not loaded yet to load as a
@@ -1697,10 +1761,18 @@ impl LoadedTable {
                 shell
             }
         } else {
+            // Slice 049a (decision 1): a flagged shell reads its section,
+            // `[rd_first, index_first)`, in one more read, charged first
+            // (the shell's charge holds the list's columns).
+            if tail.footer().rd.is_some() {
+                charge.set(shell_charge(tail.footer()));
+            }
+            Table2::read_section(&*file, &mut tail, kernels)?;
             let table = Table2::shell_of(tail, file, kernels, Arc::clone(&cache.meta_pages), est)?;
             cache.forms.shell_loads.fetch_add(1, Ordering::Relaxed);
             table
         };
+        check_record_bounds(meta, &table)?;
         let mut t = LoadedTable {
             table,
             used: AtomicBool::new(false),
