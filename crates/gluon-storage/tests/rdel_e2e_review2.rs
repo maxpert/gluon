@@ -1224,60 +1224,113 @@ fn m_a_150k_disjoint_deletes_not_refused_threads() {
     m_a_case(Background::Threads);
 }
 
-/// M-A change 2: `Manual`, a small background share (16 KiB tables, L0
-/// stop trigger 4), no snapshot. Rounds of 400 disjoint deletes with
-/// 1,000-byte bounds (random order over 4,000, seed 49_046), each round
-/// flushed, until L0 holds 4 tables and a carry was refused. The next
-/// write returns `OverBudget`, whose text must not say the fragments are
-/// held by a snapshot: none is held.
+/// M-A change 2: `Manual`, no snapshot. A carry that can neither borrow
+/// nor fall back, so its L0 pick is refused under any of the carry rules
+/// (slice file §10, M-B conflict: (b) borrow first, evicting unpinned
+/// table-cache residents, else the background share less the compaction
+/// term; (c); (d) the borrow capped at one background share less the flush
+/// term's range-delete part; and the rules before it):
+///
+/// - the metadata share is capped at 1 B (`metadata_limit`), so nothing can
+///   be borrowed, even with every table evicted;
+/// - the carried list (`N` disjoint deletes with 1,000-byte bounds, built
+///   by the test) is larger than the background share less the compaction
+///   term plus the whole metadata share.
+///
+/// One round: the deletes in random order (seed 49_046), each its own
+/// write; the memtable seals each time its list reaches the 256 KiB cap
+/// (`max_imms` leaves room for every seal), and one `flush` writes them
+/// all to L0, past the stop trigger (4), then runs the triggered L0 pick
+/// once, over every fragment. That first pick is refused. The next write
+/// returns `OverBudget`, whose text must not say the fragments are held by
+/// a snapshot: none is held.
 #[test]
 fn l0_refusal_without_snapshot_names_its_cause() {
     let name = "M-A message: L0 refusal with no snapshot held (Manual)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
-        const POOL: u64 = 4_000;
-        const ROUND: usize = 400;
+        const N: u64 = 1_200;
+        const BOUND: usize = 1_000;
         const SEED: u64 = 49_046;
+        let bounds = |i: u64| {
+            let mut s = format!("k{i:05}").into_bytes();
+            s.resize(BOUND, b'a');
+            let mut e = s.clone();
+            e[BOUND - 1] = b'b';
+            (s, e)
+        };
         let mut o = rdel_e2e_util::small(Background::Manual);
-        o.memtable_bytes = 8 << 20;
-        o.memtable_range_del_bytes = 1 << 20;
+        o.memtable_bytes = 2 << 20;
+        o.memtable_range_del_bytes = 256 << 10;
         o.wal_segment_bytes = 8 << 20;
+        o.max_imms = 32;
         o.l0_compaction_trigger = 2;
         o.l0_stop_trigger = 4;
         // Everything stays in L1, so each L0 pick carries every fragment.
         o.level_base_bytes = 1 << 40;
+        // Nothing to borrow, even with every table evicted.
+        o.metadata_limit = Some(1);
+        let (_, comp_term) = reserve_terms(&o);
+        step.at("the carried list, built by the test");
+        let list_bytes = {
+            let mut b =
+                FragListBuilder::with_capacity(N as usize, N as usize, 2 * BOUND * N as usize);
+            for i in 0..N {
+                let (s, e) = bounds(i);
+                b.push(&s, Some(&e), &[i + 1])
+                    .unwrap_or_else(|err| panic!("{ctx}: fixture: push {i}: {err:?}"));
+            }
+            b.finish().memory_bytes()
+        };
         let fs = SimFs::new();
         let db = open_ok(&fs, &o, ctx);
-        let order = shuffled(POOL, SEED);
-        let mut rounds = 0;
-        for chunk in order.chunks(ROUND) {
-            step.at(format!("round {rounds}"));
-            for &i in chunk {
-                let mut s = format!("k{i:05}").into_bytes();
-                s.resize(1000, b'a');
-                let mut e = s.clone();
-                e[999] = b'b';
-                db.delete_range(&s, Some(&e))
-                    .unwrap_or_else(|err| panic!("{ctx} (seed {SEED}): round {rounds}: {err}"));
-            }
-            db.flush()
-                .unwrap_or_else(|e| panic!("{ctx}: round {rounds}: flush: {e}"));
-            rounds += 1;
-            let l0 = db.shape().tables.first().copied().unwrap_or(0);
-            if l0 >= 4 && db.memory_usage().carry_refusals > 0 {
-                break;
-            }
+        step.at("one round of range deletes");
+        for (j, &i) in shuffled(N, SEED).iter().enumerate() {
+            let (s, e) = bounds(i);
+            db.delete_range(&s, Some(&e))
+                .unwrap_or_else(|err| panic!("{ctx} (seed {SEED}): delete {j} of {N}: {err}"));
         }
-        let l0 = db.shape().tables.first().copied().unwrap_or(0);
+        let u = db.memory_usage();
+        let sealed = db.shape().imms;
+        let fallback = u.background.limit.saturating_sub(comp_term);
+        eprintln!(
+            "{ctx} (seed {SEED}): carried list {list_bytes} B ({N} fragments); background \
+             share {} B, compaction term {comp_term} B, fallback {fallback} B; metadata share \
+             {} B, {} B live; {sealed} sealed memtables",
+            u.background.limit, u.metadata.limit, u.metadata.live
+        );
+        assert!(
+            u.metadata.limit < list_bytes,
+            "{ctx}: fixture: the whole metadata share ({} B, {} B live) could lend the carried \
+             list's {list_bytes} B once its residents were evicted: the test would not pin \
+             the refusal",
+            u.metadata.limit,
+            u.metadata.live
+        );
+        assert!(
+            list_bytes > fallback.saturating_add(u.metadata.limit),
+            "{ctx}: fixture: the carried list ({list_bytes} B) fits the background share \
+             ({} B) less the compaction term ({comp_term} B) with the whole metadata share \
+             ({} B): the test would not pin the refusal",
+            u.background.limit,
+            u.metadata.limit
+        );
+        step.at("the flush and its L0 pick");
+        db.flush()
+            .unwrap_or_else(|e| panic!("{ctx} (seed {SEED}): flush: {e}"));
+        let shape = db.shape();
+        let l0 = shape.tables.first().copied().unwrap_or(0);
+        let l1 = shape.tables.get(1).copied().unwrap_or(0);
         let refusals = db.memory_usage().carry_refusals;
         assert!(
-            l0 >= 4 && refusals > 0,
-            "{ctx} (seed {SEED}): fixture: after {rounds} rounds L0 holds {l0} tables, {refusals} \
-             carries refused"
+            l0 >= 4 && l1 == 0 && refusals > 0,
+            "{ctx} (seed {SEED}): the first L0 pick (one flush, L0 holds {l0} tables, L1 \
+             {l1}) is refused: {refusals} carries refused; {:?}",
+            db.memory_usage()
         );
         step.at("the write behind the refused pick");
         let r = db.put(b"after", b"v");
-        eprintln!("{ctx} (seed {SEED}): {rounds} rounds, L0 {l0}, refusals {refusals}: {r:?}");
+        eprintln!("{ctx} (seed {SEED}): L0 {l0}, refusals {refusals}: {r:?}");
         assert!(
             is_over_budget(&r),
             "{ctx}: a write behind the refused L0 pick returns OverBudget (decision 3): {r:?}"
