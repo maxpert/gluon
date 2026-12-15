@@ -80,10 +80,6 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
     i + crate::scalar::mismatch(&a[i..n], &b[i..n])
 }
 
-/// Lane numbers 0 to 15, four per `u32` vector: the mask of the lanes
-/// below `n` in [`rank16_u64`].
-const LANE_IDX: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-
 /// Below this many lanes, [`rank16_u64`] compares them one by one: a
 /// shorter dependency chain than 16 lanes of vectors (no moves between
 /// general and vector registers), which `MemFrags` leaves (16 to 32
@@ -92,19 +88,21 @@ const LANE_IDX: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1
 const RANK_SCALAR_BELOW: usize = 8;
 
 /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned
-/// 64-bit compares, so no bias is needed.
+/// 64-bit compares, so no bias is needed. Three paths, by measurement
+/// (§5 bench rounds 3 and 4):
 ///
-/// §5 bench ruling C2: all 16 lanes are compared at once (eight
-/// independent 2-lane compares per side), each pair of 64-bit masks is
-/// narrowed to four 32-bit lanes (`uzp1`), the four are summed as a tree,
-/// and one `addv` per side reduces them: no chain of per-pair adds and no
-/// branch per pair. A node of 8 to 15 real lanes ANDs the narrowed masks
-/// with "lane < n" (the lanes past `n` are read, as the array is 16 long,
-/// but never counted). Below 8 lanes, a scalar loop.
-///
-/// §5 bench round 3, ruling D2: a full node (16 lanes) takes the portable
-/// loop ([`crate::scalar::rank16_u64`] with a constant count), which LLVM
-/// unrolls into NEON compares of its own (checked by disassembly).
+/// - A full node (16 lanes) takes the portable loop
+///   ([`crate::scalar::rank16_u64`] with a constant count; ruling D2),
+///   which LLVM unrolls into eight 2-lane `cmhi`/`cmhs` per side, `add`
+///   trees and one `addp` (checked by disassembly). It measured within
+///   noise of the hand-written 16-lane path (`uzp1`-narrowed masks, one
+///   `addv`), and up to 2% faster on `cover` at 4,096 fragments.
+/// - 8 to 15 lanes: the first 8 as four 2-lane compares per side, summed
+///   as a tree with one `addv`, then the rest one by one. No lane past `n`
+///   is read: the earlier path loaded and masked all 16, whose extra
+///   cache line in a `MemFrags` leaf's second half put NEON at 1.03 x
+///   scalar on `mem_cover` at 4,096 (0.98 this way).
+/// - Below 8 lanes, a scalar loop ([`RANK_SCALAR_BELOW`]).
 #[target_feature(enable = "neon")]
 unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
     if n >= 16 {
@@ -118,38 +116,29 @@ unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
         }
         return (lt, le);
     }
+    // 8 to 15 lanes: the first 8 as four 2-lane compares per side, the
+    // rest one by one, so no lane past `n` is read.
     let nd = vdupq_n_u64(needle);
     let p = heads.as_ptr();
     // SAFETY: `heads` is 16 `u64`s, so lanes 2j and 2j + 1 are in bounds
-    // for j < 8; vld1q_u64 needs only `u64` alignment, which the
+    // for j < 4; vld1q_u64 needs only `u64` alignment, which the
     // reference gives.
-    let h: [uint64x2_t; 8] = core::array::from_fn(|j| unsafe { vld1q_u64(p.add(2 * j)) });
-    // Masks narrowed to 32 bits: lanes 4j..4j+4 of each side, all ones
-    // where true (lane order kept: `uzp1` takes the low halves of `a`'s
-    // two lanes, then of `b`'s).
-    let narrow = |a: uint64x2_t, b: uint64x2_t| {
-        vuzp1q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b))
-    };
-    let mut lt: [uint32x4_t; 4] =
-        core::array::from_fn(|j| narrow(vcltq_u64(h[2 * j], nd), vcltq_u64(h[2 * j + 1], nd)));
-    let mut le: [uint32x4_t; 4] =
-        core::array::from_fn(|j| narrow(vcleq_u64(h[2 * j], nd), vcleq_u64(h[2 * j + 1], nd)));
-    // 8 to 15 real lanes: count only those.
-    let nv = vdupq_n_u32(n as u32);
-    let ix = LANE_IDX.as_ptr();
-    for j in 0..4 {
-        // SAFETY: LANE_IDX is 16 `u32`s; lanes 4j..4j+4 for j < 4.
-        let valid = vcltq_u32(unsafe { vld1q_u32(ix.add(4 * j)) }, nv);
-        lt[j] = vandq_u32(lt[j], valid);
-        le[j] = vandq_u32(le[j], valid);
-    }
+    let h: [uint64x2_t; 4] = core::array::from_fn(|j| unsafe { vld1q_u64(p.add(2 * j)) });
     // A true lane is all ones (-1 as two's complement): the sums are the
     // counts negated.
-    let sum = |v: [uint32x4_t; 4]| {
-        let s = vaddq_u32(vaddq_u32(v[0], v[1]), vaddq_u32(v[2], v[3]));
-        vaddvq_u32(s).wrapping_neg()
+    let sum = |v: [uint64x2_t; 4]| {
+        let s = vaddq_u64(vaddq_u64(v[0], v[1]), vaddq_u64(v[2], v[3]));
+        (vaddvq_u64(s) as u32).wrapping_neg()
     };
-    (sum(lt), sum(le))
+    let (mut lt, mut le) = (
+        sum(core::array::from_fn(|j| vcltq_u64(h[j], nd))),
+        sum(core::array::from_fn(|j| vcleq_u64(h[j], nd))),
+    );
+    for &x in heads.iter().take(n).skip(8) {
+        lt += u32::from(x < needle);
+        le += u32::from(x <= needle);
+    }
+    (lt, le)
 }
 
 /// Slice 049b: how many of `seqs` are `> snapshot` (unsigned), four lanes
