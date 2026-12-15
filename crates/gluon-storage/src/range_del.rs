@@ -15,8 +15,8 @@
 //!   be far larger than its inputs (review 1, M1): [`merged_totals`]
 //!   counts it without allocating, and `merge` takes a byte limit.
 //! - [`MemFrags`] (§3.2): the memtable's list as leaves of 1 to 32
-//!   fragments behind `Arc`s, with a fence over the leaves; an insert
-//!   shares every leaf it does not meet.
+//!   fragments behind `Arc`s, with a heads tree over the leaves' first
+//!   starts; an insert shares every leaf it does not meet.
 //!
 //! # Layout (§3.1)
 //!
@@ -26,11 +26,20 @@
 //! `start_off` holds `n + 1` offsets and `end_off` `n` (the spec's `n + 1`th
 //! end offset would repeat `start_off[n]`). Its list is
 //! `seqs[seq_off[i]..seq_off[i + 1]]`, strictly descending, and
-//! `newest[i]` is its first element. `heads[i]` is the first 8 bytes of
-//! the start, big-endian, zero-padded. A list of 1 to 16 fragments pads
-//! `heads` with zeros to 16 lanes, so `rank16_u64` reads it in place; the
-//! padding is part of the column (and of [`FragList::column_bytes`]). An
-//! empty list allocates nothing. Offsets are `u32`, so a list holds less
+//! `newest[i]` is its first element.
+//!
+//! **Heads past the common prefix (§5 bench ruling B1).** A list keeps
+//! `cp`, the common prefix length of its starts (that of the first and
+//! the last, as they are sorted); the prefix itself is the first `cp`
+//! bytes of the first start, so it costs no column. `heads[i]` is the
+//! first 8 bytes of `start(i)[cp..]`, big-endian, zero-padded: keys like
+//! the bench's `k000…` share their first 8 bytes, and heads taken from
+//! byte 0 would all tie. The `heads` column is a static 16-ary tree
+//! ([`build_levels`]): the `n` heads, then for each level above, the last
+//! head of every 16 below, up to a root of at most 16, padded to 16 lanes
+//! (a list of 1 to 16 fragments is just its 16 padded lanes). The upper
+//! levels add about `n / 15` lanes; all of it is part of the column (and
+//! of [`FragList::column_bytes`]). An empty list allocates nothing. Offsets are `u32`, so a list holds less
 //! than 4 GiB of key bytes and fewer than 2^32 sequences. Every builder
 //! of a list checks this ([`Totals::fits`]) before it writes an offset:
 //! `push`, `insert` and `MemFrags::insert` refuse, `MemFrags::to_list`
@@ -41,16 +50,25 @@
 //!
 //! [`FragList::memory_bytes`] is the exact heap a list holds: its column
 //! capacities plus its fence. [`MemFrags::bytes`] is the exact heap of a
-//! `MemFrags`: its slice of leaves, its fence, and for each leaf the `Arc`
+//! `MemFrags`: its slice of leaves, its top heads column, and for each leaf the `Arc`
 //! block (counters plus the `FragList` struct) and the leaf's
 //! `memory_bytes`. A leaf shared by two values is counted by each.
 //!
 //! # SIMD (rule 8)
 //!
-//! `cover`'s fragment search is the fence (`FenceIndex::search_seek`) above
-//! 16 fragments and one `rank16_u64` over `heads` at 16 or fewer; its list
-//! scan is `first_le_u64` for lists longer than 4. The scalar kernels are
-//! the oracles (`tests.rs`, `rdel_diff_*`). The fragmenter runs once per
+//! `cover`'s fragment search (B1) is one compare of the key with the
+//! starts' prefix (below it: before every start; above it: at or after
+//! the last), then one `rank16_u64` per level of the heads tree, and full
+//! compares only among starts whose head ties the key's. A tie that runs
+//! across tree nodes (starts that share 8 bytes past `cp` over more than
+//! one node) goes to the fence (`FenceIndex::search_seek`, over the starts
+//! past `cp`, built above 16 fragments), whose second head column settles
+//! long runs. Its list scan is `first_le_u64` for lists longer than 4.
+//! Key compares are inline word compares up to 32 bytes and the
+//! `mismatch` kernel above. `MemFrags` searches its leaves the same way
+//! (`mem.rs`). The scalar kernels are the oracles (`tests.rs`,
+//! `rdel_diff_*`; the scalar `cover` oracle there is a full-key binary
+//! search). The fragmenter runs once per
 //! range delete, flush or compaction and is scalar by reason (§8), but it
 //! copies runs of untouched fragments column by column.
 
@@ -73,7 +91,8 @@ pub use crate::key::Seq;
 
 /// Fragments per `MemFrags` leaf, at most (design 05 §8, in-memory constant).
 pub const LEAF_FRAGMENTS: usize = 32;
-/// A `FragList` has a fence when `len() > FENCE_ABOVE`; else `rank16_u64`.
+/// A `FragList` has a fence when `len() > FENCE_ABOVE` (it settles head
+/// ties that span nodes of the heads tree; see the module docs).
 pub const FENCE_ABOVE: usize = 16;
 /// `cover` uses `first_le_u64` for lists longer than `FIRST_LE_ABOVE`.
 pub const FIRST_LE_ABOVE: usize = 4;
@@ -105,21 +124,253 @@ fn offset_max() -> usize {
 /// head are smaller keys; keys with equal heads need a full compare.
 #[inline]
 fn head_of(k: &[u8]) -> u64 {
-    let mut b = [0u8; 8];
-    let n = k.len().min(8);
-    b[..n].copy_from_slice(&k[..n]);
-    u64::from_be_bytes(b)
+    if let Some(c) = k.first_chunk::<8>() {
+        return u64::from_be_bytes(*c);
+    }
+    // Shorter than 8 bytes: a byte loop, not a variable-length copy.
+    let mut v = 0u64;
+    for (i, &b) in k.iter().enumerate() {
+        v |= u64::from(b) << (56 - 8 * i);
+    }
+    v
 }
 
-/// Lanes the `heads` column holds for `n` fragments: none when empty, 16
-/// (padded) up to 16 fragments, else `n`.
+/// Byte order of `a` against `b`. Up to 32 shared bytes are compared as
+/// big-endian words inline (no call for the short keys `cover` sees past
+/// the common prefix); longer ones by the SIMD `mismatch` kernel.
+#[inline]
+fn cmp_keys(k: &Kernels, a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    if n > 32 {
+        let m = k.mismatch(a, b);
+        return match (a.get(m), b.get(m)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            _ => a.len().cmp(&b.len()),
+        };
+    }
+    let mut i = 0;
+    while let (Some(x), Some(y)) = (
+        a.get(i..n).and_then(<[u8]>::first_chunk::<8>),
+        b.get(i..n).and_then(<[u8]>::first_chunk::<8>),
+    ) {
+        if x != y {
+            return u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
+        }
+        i += 8;
+    }
+    // Fewer than 8 shared bytes left, the same count on both sides, so
+    // their zero-padded heads order them exactly.
+    let x = head_of(a.get(i..n).unwrap_or_default());
+    let y = head_of(b.get(i..n).unwrap_or_default());
+    x.cmp(&y).then(a.len().cmp(&b.len()))
+}
+
+/// [`cmp_keys`] of `a` and `b` known to share their first `off` bytes: it
+/// compares from there (or the whole keys, if either is shorter).
+#[inline]
+fn cmp_from(k: &Kernels, a: &[u8], b: &[u8], off: usize) -> Ordering {
+    match (a.get(off..), b.get(off..)) {
+        (Some(x), Some(y)) => cmp_keys(k, x, y),
+        _ => cmp_keys(k, a, b),
+    }
+}
+
+/// Common prefix length of `a` and `b`.
+#[inline]
+fn common_prefix(k: &Kernels, a: &[u8], b: &[u8]) -> usize {
+    k.mismatch(a, b).min(a.len()).min(b.len())
+}
+
+/// Where `key` falls against `prefix`, the bytes every start shares (§5
+/// bench ruling B1): `Less`, below every key that starts with it (it
+/// diverges below, or is a proper prefix of it); `Greater`, above every
+/// such key; `Equal`, it starts with it.
+#[inline]
+fn prefix_side(k: &Kernels, key: &[u8], prefix: &[u8]) -> Ordering {
+    let m = key.len().min(prefix.len());
+    let head = key.get(..m).unwrap_or_default();
+    match cmp_keys(k, head, prefix.get(..m).unwrap_or_default()) {
+        Ordering::Equal if key.len() < prefix.len() && !planted(Canary::PrefixShortKey) => {
+            Ordering::Less
+        }
+        Ordering::Greater if planted(Canary::PrefixAboveAsBelow) => Ordering::Less,
+        o => o,
+    }
+}
+
+/// Lanes the `heads` column holds for `n` entries: none when empty, 16
+/// (padded) up to 16, else the `n` heads, then each upper level of the
+/// heads tree, then the root's 16 lanes (see [`build_levels`]).
 #[inline]
 fn head_lanes(n: usize) -> usize {
+    usize::try_from(head_lanes_u64(n as u64)).unwrap_or(usize::MAX)
+}
+
+/// [`head_lanes`] over `u64`, saturating (hostile totals).
+fn head_lanes_u64(n: u64) -> u64 {
+    let lanes = RANK_LANES as u64;
     match n {
         0 => 0,
-        1..=RANK_LANES => RANK_LANES,
-        _ => n,
+        _ if n <= lanes => lanes,
+        _ => {
+            let (mut sum, mut m) = (0u64, n);
+            while m > lanes {
+                sum = sum.saturating_add(m);
+                m = m.div_ceil(lanes);
+            }
+            sum.saturating_add(lanes)
+        }
     }
+}
+
+/// Completes a heads column whose first `n` lanes are the heads (level 0)
+/// into the static 16-ary tree [`rank_tree`] searches, `head_lanes(n)`
+/// lanes in all. Level `l + 1` holds the last (largest) head of each run
+/// of 16 of level `l`, the levels follow one another, and the root (the
+/// first level of at most 16) is padded to 16 lanes; up to 16 heads,
+/// level 0 is the root. So 16 lanes from any node's start are in bounds;
+/// lanes past a node's real entries are never counted (`rank16_u64` takes
+/// the count).
+fn build_levels(heads: &mut Vec<u64>, n: usize) {
+    heads.truncate(n);
+    if n == 0 {
+        return;
+    }
+    let (mut start, mut m) = (0usize, n);
+    while m > RANK_LANES {
+        let up = m.div_ceil(RANK_LANES);
+        for b in 0..up {
+            let last = (RANK_LANES * b + RANK_LANES - 1).min(m - 1);
+            let h = heads.get(start + last).copied().unwrap_or(0);
+            heads.push(h);
+        }
+        start += m;
+        m = up;
+    }
+    heads.resize(start + RANK_LANES, 0);
+}
+
+/// Levels of a heads tree, at most: 16^16 entries is more than a `usize`.
+const MAX_LEVELS: usize = 16;
+
+/// Where `h` falls among the `n` sorted heads of the tree in `heads`
+/// ([`build_levels`]): `(lt, le, open)`, the heads below `h` and at or
+/// below it, and whether the run of heads equal to `h` may go on past
+/// `le` (into the next node, which this search did not rank). One
+/// `rank16_u64` per level. `None` when the column does not have the
+/// tree's shape (never, for a column `build_levels` made).
+#[inline]
+fn rank_tree(k: &Kernels, heads: &[u64], n: usize, h: u64) -> Option<(usize, usize, bool)> {
+    if n == 0 {
+        return Some((0, 0, false));
+    }
+    if n <= RANK_LANES {
+        let (lt, le) = k.rank16_u64(heads.first_chunk::<RANK_LANES>()?, n, h);
+        return Some(((lt as usize).min(n), (le as usize).min(n), false));
+    }
+    // Level offsets and entry counts, leaves first.
+    let mut off = [0usize; MAX_LEVELS];
+    let mut cnt = [0usize; MAX_LEVELS];
+    let (mut top, mut o, mut m) = (0usize, 0usize, n);
+    loop {
+        *off.get_mut(top)? = o;
+        *cnt.get_mut(top)? = m;
+        if m <= RANK_LANES {
+            break;
+        }
+        o += m;
+        m = m.div_ceil(RANK_LANES);
+        top += 1;
+    }
+    // `x`: the node's index within its level.
+    let mut x = 0usize;
+    for l in (0..=top).rev() {
+        let base = RANK_LANES * x;
+        let real = cnt[l].checked_sub(base)?.min(RANK_LANES);
+        let node = heads.get(off[l] + base..)?.first_chunk::<RANK_LANES>()?;
+        let (lt, le) = k.rank16_u64(node, real, h);
+        let (lt, le) = ((lt as usize).min(real), (le as usize).min(real));
+        if l == 0 {
+            return Some((base + lt, base + le, le == real && base + real < n));
+        }
+        if lt >= real {
+            // Every node's largest head is below `h` (the root only).
+            return Some((n, n, false));
+        }
+        // The first child whose largest head is `>= h`.
+        x = base + lt;
+    }
+    None
+}
+
+/// Sorted starts searched through a heads tree: a list's fragments, or
+/// `MemFrags`'s leaves by their first start.
+trait StartAt {
+    /// Start `i`, for `i` below the count.
+    fn start_at(&self, i: usize) -> &[u8];
+}
+
+/// How many of the starts `lo..hi` are `<= prefix ‖ rest`, where every
+/// start begins with the `cp`-byte prefix: a binary search comparing the
+/// starts past `cp` with `rest`, given that the starts are sorted.
+#[inline]
+fn count_le_in<S: StartAt + ?Sized>(
+    k: &Kernels,
+    starts: &S,
+    cp: usize,
+    rest: &[u8],
+    mut lo: usize,
+    mut hi: usize,
+) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let s = starts.start_at(mid).get(cp..).unwrap_or_default();
+        if cmp_keys(k, s, rest) == Ordering::Greater {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// How many of the `n` sorted starts, all sharing `prefix`, are `<= key`,
+/// through the heads tree over their bytes past it (§5 bench ruling B1):
+/// one compare with the prefix, one `rank16_u64` per tree level, and full
+/// compares only among starts whose head ties the key's. `Err(lo)`: those
+/// ties run on past one node; every start before `lo` is below the key,
+/// and the caller settles the rest.
+#[inline]
+fn count_le_heads<S: StartAt + ?Sized>(
+    k: &Kernels,
+    starts: &S,
+    heads: &[u64],
+    n: usize,
+    prefix: &[u8],
+    key: &[u8],
+) -> std::result::Result<usize, usize> {
+    if n == 0 {
+        return Ok(0);
+    }
+    let cp = prefix.len();
+    match prefix_side(k, key, prefix) {
+        Ordering::Less => return Ok(0),
+        Ordering::Greater => return Ok(n),
+        Ordering::Equal => {}
+    }
+    // The key starts with the prefix: search on the rest.
+    let rest = key.get(cp..).unwrap_or_default();
+    let Some((lt, le, open)) = rank_tree(k, heads, n, head_of(rest)) else {
+        return Ok(count_le_in(k, starts, cp, rest, 0, n));
+    };
+    if lt == le {
+        // No start's head ties the key's: the ranks decided it.
+        return Ok(lt);
+    }
+    if open {
+        return Err(lt);
+    }
+    Ok(count_le_in(k, starts, cp, rest, lt, le))
 }
 
 /// Immutable; Send + Sync. A table's decoded section, or one memtable leaf
@@ -137,22 +388,34 @@ pub struct FragList {
     newest: Vec<Seq>,
     min_seq: Seq,
     max_seq: Seq,
-    /// Over the starts, exactly when `len() > FENCE_ABOVE`.
+    /// `cp`, the common prefix length of the starts (of the first and the
+    /// last, as they are sorted); 0 when empty. `heads` and the fence are
+    /// over the starts past it (§5 bench ruling B1).
+    cp: usize,
+    /// Over the starts past `cp`, exactly when `len() > FENCE_ABOVE`.
     fence: Option<FenceIndex>,
 }
 
-/// The starts of a list, as fence keys (`search_seek` reads no seq).
-struct Starts<'a>(&'a FragList);
+/// The starts of a list past their common prefix, as fence keys
+/// (`search_seek` reads no seq).
+struct Suffixes<'a>(&'a FragList);
 
-impl FenceKeys for Starts<'_> {
+impl FenceKeys for Suffixes<'_> {
     fn count(&self) -> usize {
         self.0.len()
     }
     fn key(&self, i: usize) -> &[u8] {
-        self.0.start(i)
+        self.0.start(i).get(self.0.cp..).unwrap_or_default()
     }
     fn seq(&self, _: usize) -> Seq {
         0
+    }
+}
+
+impl StartAt for FragList {
+    #[inline]
+    fn start_at(&self, i: usize) -> &[u8] {
+        self.start(i)
     }
 }
 
@@ -169,6 +432,7 @@ impl FragList {
             newest: Vec::new(),
             min_seq: 0,
             max_seq: 0,
+            cp: 0,
             fence: None,
         }
     }
@@ -253,12 +517,16 @@ impl FragList {
         let Some(i) = self.count_start_le(k, key).checked_sub(1) else {
             return 0;
         };
-        // Step 3: a key at or past the end is in the gap after it.
+        // Step 3: a key at or past the end is in the gap after it. Below
+        // the last fragment the key lies between two starts, so it shares
+        // their prefix, as does the end between them: compare past it.
         if let Some(e) = self.end(i) {
+            let off = if i + 1 < self.len() { self.cp } else { 0 };
+            let o = cmp_from(k, key, e, off);
             let past = if planted(Canary::InclusiveEnd) {
-                key > e
+                o == Ordering::Greater
             } else {
-                key >= e
+                o != Ordering::Less
             };
             if past {
                 return 0;
@@ -280,34 +548,47 @@ impl FragList {
         }
     }
 
-    /// How many fragments start at or below `key`: the fence above 16
-    /// fragments, else `rank16_u64` over `heads` and full compares on the
-    /// fragments whose head ties the key's.
+    /// The prefix every start shares: `cp` bytes (§5 bench ruling B1).
+    #[inline]
+    fn prefix(&self) -> &[u8] {
+        match self.len() {
+            0 => &[],
+            _ => self.start(0).get(..self.cp).unwrap_or_default(),
+        }
+    }
+
+    /// How many fragments start at or below `key` (§3.1 step 2, §5 bench
+    /// ruling B1): one compare with the starts' common prefix, then the
+    /// heads tree over the bytes past it (`rank16_u64` per level), and
+    /// full compares only on a head tie. A tie that runs past one node of
+    /// the tree (starts sharing 8 bytes past the prefix, across more than
+    /// a node) goes to the fence, whose second head column settles it.
     #[inline]
     fn count_start_le(&self, k: &Kernels, key: &[u8]) -> usize {
         let n = self.len();
-        if let Some(f) = &self.fence {
-            let p = f.search_seek(&Starts(self), key, k);
-            return if p < n && self.start(p) == key {
-                p + 1
-            } else {
-                p
-            };
+        match count_le_heads(k, self, &self.heads, n, self.prefix(), key) {
+            Ok(c) => c,
+            Err(lo) => self.count_le_tied(k, key, lo),
         }
-        let h = head_of(key);
-        let (lt, le) = match <&[u64; RANK_LANES]>::try_from(self.heads.as_slice()) {
-            Ok(heads) => k.rank16_u64(heads, n, h),
-            // Unreachable: a list of 1 to 16 fragments has 16 head lanes.
-            Err(_) => gluon_simd::scalar::rank16_u64(&[0; RANK_LANES], 0, h),
+    }
+
+    /// [`FragList::count_start_le`] for a key whose head ties those of a
+    /// run of starts from `lo` on that spans tree nodes; the key starts
+    /// with the prefix, and every start before `lo` is below it.
+    #[cold]
+    fn count_le_tied(&self, k: &Kernels, key: &[u8], lo: usize) -> usize {
+        let n = self.len();
+        let cp = self.cp;
+        let rest = key.get(cp..).unwrap_or_default();
+        let Some(f) = &self.fence else {
+            return count_le_in(k, self, cp, rest, lo, n);
         };
-        // Heads below the key's are smaller keys, heads above it larger
-        // ones; the ties `lt..le` are settled in key order.
-        let mut c = lt as usize;
-        let le = (le as usize).min(n);
-        while c < le && self.start(c) <= key {
-            c += 1;
+        let p = f.search_seek(&Suffixes(self), rest, k);
+        if p < n && self.start(p).get(cp..) == Some(rest) {
+            p + 1
+        } else {
+            p
         }
-        c
     }
 
     /// How many fragments start below `key`.
@@ -380,7 +661,7 @@ impl FragList {
             // could be, by a caller that asked for room it did not use).
             return seqs.saturating_mul(8).saturating_add(key_bytes);
         }
-        let heads = fragments.max(RANK_LANES as u64);
+        let heads = head_lanes_u64(fragments);
         let offsets = fragments.saturating_mul(3).saturating_add(2);
         heads
             .saturating_mul(8)
@@ -390,7 +671,8 @@ impl FragList {
             .saturating_add(fragments.saturating_mul(8))
     }
 
-    /// Test hook: the `heads` column (§3.1), without the padding lanes.
+    /// Test hook: the `heads` column (§3.1), level 0 of the heads tree
+    /// (without its padding and upper levels).
     #[cfg(test)]
     pub(crate) fn test_heads(&self) -> &[u64] {
         &self.heads[..self.len()]
@@ -424,10 +706,11 @@ impl Clone for FragList {
             newest: self.newest.clone(),
             min_seq: self.min_seq,
             max_seq: self.max_seq,
+            cp: self.cp,
             fence: None,
         };
         if self.fence.is_some() {
-            l.fence = Some(FenceIndex::build(&Starts(&l)));
+            l.fence = Some(FenceIndex::build(&Suffixes(&l)));
         }
         l
     }
@@ -571,7 +854,6 @@ impl FragListBuilder {
             self.keys.extend_from_slice(e);
         }
         self.start_off.push(self.keys.len() as u32);
-        self.heads.push(head_of(start));
         self.unbounded = end.is_none();
     }
 
@@ -614,7 +896,6 @@ impl FragListBuilder {
         let newest = src.newest[a..b].iter().copied().max().unwrap_or(0);
         let oldest = run.iter().copied().min().unwrap_or(0);
         self.note_seqs(newest, oldest);
-        self.heads.extend_from_slice(&src.heads[a..b]);
         self.newest.extend_from_slice(&src.newest[a..b]);
         self.unbounded = src.end(b - 1).is_none();
     }
@@ -633,15 +914,26 @@ impl FragListBuilder {
         }
     }
 
-    /// The list. Pads `heads` to 16 lanes for 1 to 16 fragments (within
-    /// the capacity `with_capacity` reserved) and builds the fence above 16.
+    /// The list. Takes `cp`, the starts' common prefix length, and fills
+    /// `heads` (within the capacity `with_capacity` reserved) with the
+    /// heads past it and the levels of the heads tree (B1); builds the
+    /// fence over the starts past `cp` above 16 fragments.
     pub fn finish(mut self) -> FragList {
         let n = self.newest.len();
-        if (1..=RANK_LANES).contains(&n) {
-            self.heads.resize(RANK_LANES, 0);
-        }
+        let start = |i: usize| -> &[u8] {
+            let (a, b) = (self.start_off[i] as usize, self.end_off[i] as usize);
+            self.keys.get(a..b).unwrap_or_default()
+        };
+        let cp = match n {
+            0 => 0,
+            _ => common_prefix(gluon_simd::kernels(), start(0), start(n - 1)),
+        };
+        let mut heads = std::mem::take(&mut self.heads);
+        heads.clear();
+        heads.extend((0..n).map(|i| head_of(start(i).get(cp..).unwrap_or_default())));
+        build_levels(&mut heads, n);
         let mut l = FragList {
-            heads: self.heads,
+            heads,
             start_off: self.start_off,
             end_off: self.end_off,
             keys: self.keys,
@@ -650,10 +942,11 @@ impl FragListBuilder {
             newest: self.newest,
             min_seq: self.min_seq,
             max_seq: self.max_seq,
+            cp,
             fence: None,
         };
         if n > FENCE_ABOVE {
-            l.fence = Some(FenceIndex::build(&Starts(&l)));
+            l.fence = Some(FenceIndex::build(&Suffixes(&l)));
         }
         l
     }
@@ -737,3 +1030,6 @@ mod impl_tests;
 
 #[cfg(test)]
 mod guard_tests;
+
+#[cfg(test)]
+mod tree_tests;

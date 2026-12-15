@@ -576,7 +576,7 @@ impl Cursors for Walk {
     }
 }
 
-/// No state: each input's fragment found by its fence or `rank16_u64`.
+/// No state: each input's fragment found by its heads tree.
 pub(super) struct Search(pub(super) &'static Kernels);
 
 impl Cursors for Search {

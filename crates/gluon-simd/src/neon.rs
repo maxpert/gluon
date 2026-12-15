@@ -80,30 +80,33 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
     i + crate::scalar::mismatch(&a[i..n], &b[i..n])
 }
 
-/// Lane indices of the eight 2-lane vectors of a 16-lane `u64` group.
-const LANE_IDX: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-
 /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned
-/// 64-bit compares, so no bias is needed; lanes `n..16` are masked out by a
-/// compare of their index against `n`.
+/// 64-bit compares, so no bias is needed. Only the `n / 2` whole pairs
+/// below `n` are loaded (§5 bench ruling B2: a short list pays for its
+/// own lanes, not 16), and an odd last lane is compared on its own, so
+/// lanes `n..16` are never read.
 #[target_feature(enable = "neon")]
 unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
+    let n = n.min(16);
     let nd = vdupq_n_u64(needle);
-    let nn = vdupq_n_u64(n as u64);
-    let (p, q) = (heads.as_ptr(), LANE_IDX.as_ptr());
+    let p = heads.as_ptr();
     let mut lt = vdupq_n_u64(0);
     let mut le = vdupq_n_u64(0);
-    for i in 0..8 {
-        // SAFETY: both arrays hold 16 `u64`s, so lanes 2*i, 2*i + 1 are in
-        // bounds for i < 8; vld1q_u64 needs only `u64` alignment, which the
-        // references give.
-        let (h, idx) = unsafe { (vld1q_u64(p.add(2 * i)), vld1q_u64(q.add(2 * i))) };
-        let valid = vcltq_u64(idx, nn);
+    for i in 0..n / 2 {
+        // SAFETY: 2 * i + 1 < n <= 16, so both lanes are in bounds;
+        // vld1q_u64 needs only `u64` alignment, which the reference gives.
+        let h = unsafe { vld1q_u64(p.add(2 * i)) };
         // A true lane is all ones (u64::MAX); subtracting it adds 1.
-        lt = vsubq_u64(lt, vandq_u64(vcltq_u64(h, nd), valid));
-        le = vsubq_u64(le, vandq_u64(vcleq_u64(h, nd), valid));
+        lt = vsubq_u64(lt, vcltq_u64(h, nd));
+        le = vsubq_u64(le, vcleq_u64(h, nd));
     }
-    (vaddvq_u64(lt) as u32, vaddvq_u64(le) as u32)
+    let (mut lt, mut le) = (vaddvq_u64(lt) as u32, vaddvq_u64(le) as u32);
+    if n % 2 == 1 {
+        let h = heads[n - 1];
+        lt += u32::from(h < needle);
+        le += u32::from(h <= needle);
+    }
+    (lt, le)
 }
 
 /// Slice 049b: how many of `seqs` are `> snapshot` (unsigned), four lanes

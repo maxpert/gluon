@@ -105,14 +105,16 @@ mod sse42 {
 
     /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. `pcmpgtq` is
     /// signed, so both sides are biased by the top bit; the 2-bit masks of
-    /// the eight vectors make one 16-bit mask, cut to the low `n` lanes.
+    /// the vectors make one 16-bit mask, cut to the low `n` lanes. Only the
+    /// `ceil(n / 2)` vectors that hold a lane below `n` are loaded (§5
+    /// bench ruling B2).
     #[target_feature(enable = "sse4.2,popcnt")]
     pub(super) unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
         let bias = _mm_set1_epi64x(BIAS);
         let nd = _mm_xor_si128(_mm_set1_epi64x(needle as i64), bias);
         let p = heads.as_ptr().cast::<__m128i>();
         let (mut lt, mut gt) = (0u32, 0u32);
-        for i in 0..8 {
+        for i in 0..n.min(16).div_ceil(2) {
             // SAFETY: `heads` is 128 bytes, so eight unaligned 16-byte loads are in bounds.
             let h = _mm_xor_si128(unsafe { _mm_loadu_si128(p.add(i)) }, bias);
             let m = |v: __m128i| _mm_movemask_pd(_mm_castsi128_pd(v)) as u32;
@@ -195,14 +197,15 @@ mod avx2 {
     use super::*;
 
     /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`, as the SSE4.2
-    /// kernel with four 4-lane vectors (`vpcmpgtq` is signed too).
+    /// kernel with 4-lane vectors (`vpcmpgtq` is signed too), loading only
+    /// the `ceil(n / 4)` that hold a lane below `n` (B2).
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     pub(super) unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
         let bias = _mm256_set1_epi64x(BIAS);
         let nd = _mm256_xor_si256(_mm256_set1_epi64x(needle as i64), bias);
         let p = heads.as_ptr().cast::<__m256i>();
         let (mut lt, mut gt) = (0u32, 0u32);
-        for i in 0..4 {
+        for i in 0..n.min(16).div_ceil(4) {
             // SAFETY: `heads` is 128 bytes, so four unaligned 32-byte loads are in bounds.
             let h = _mm256_xor_si256(unsafe { _mm256_loadu_si256(p.add(i)) }, bias);
             let m = |v: __m256i| _mm256_movemask_pd(_mm256_castsi256_pd(v)) as u32;
