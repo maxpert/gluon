@@ -412,6 +412,28 @@ pub struct S3fifoStats {
     pub ghost_bytes: u64,
 }
 
+/// Slice 055: one shard's charge by the class each entry is held as now
+/// (a diagnostic, [`BlockCache::shard_charges`]). An entry demoted from
+/// `Protected` or `Meta` counts as `Normal`; a `Low` entry hit is still
+/// `Low`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShardCharges {
+    /// Entries held.
+    pub entries: u64,
+    /// Their charge (`len + ENTRY_OVERHEAD` each): the shard's part of
+    /// `usage()`.
+    pub usage: u64,
+    /// The charge of the entries held `Protected`.
+    pub protected: u64,
+    /// Held `Normal`.
+    pub normal: u64,
+    /// Held `Low`.
+    pub low: u64,
+    /// Held `Meta`.
+    pub meta: u64,
+}
+
 /// The recorder behind [`BlockCache::trace_start`].
 #[derive(Default)]
 struct Tracer {
@@ -1209,6 +1231,15 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         todo!("slice 055: s3fifo_stats")
     }
 
+    /// Slice 055: shard `shard`'s charge by class (`0..shards()`), read
+    /// under its read lock in one snapshot. A diagnostic: the unit tests'
+    /// charge checks, which no longer walk CLOCK's lists.
+    #[doc(hidden)]
+    pub fn shard_charges(&self, shard: usize) -> ShardCharges {
+        let _ = shard;
+        todo!("slice 055: shard_charges")
+    }
+
     /// Slice 055: how many times any shard's write lock has been taken
     /// since the cache was made (the test seam for "a hit takes no write
     /// lock"). A diagnostic.
@@ -1665,13 +1696,24 @@ mod tests {
         assert_eq!(hint, NO_HINT);
     }
 
+    /// [`ENTRY_OVERHEAD`] is derived: twice the ring slot, and the map
+    /// bucket at its lowest load. Slice 055 (ruling 5 on its red tests):
+    /// the slot's size is whatever the S3-FIFO slot is (CLOCK's was 32
+    /// bytes, so 158 in all); the bucket's derivation and its 64-bit
+    /// figures are unchanged.
     #[test]
     fn entry_overhead_matches_its_derivation_on_64_bit() {
+        let bucket = ((size_of::<((u64, u64), MapEntry<CachedBlock>)>() + 1) * 16).div_ceil(7);
+        assert_eq!(ENTRY_OVERHEAD, (2 * size_of::<Slot>() + bucket) as u64);
         if size_of::<usize>() == 8 {
-            assert_eq!(size_of::<Slot>(), 32);
             assert_eq!(size_of::<CachedBlock>(), 16);
             assert_eq!(size_of::<((u64, u64), MapEntry<CachedBlock>)>(), 40);
-            assert_eq!(ENTRY_OVERHEAD, 158, "update the derivation comment");
+            assert_eq!(bucket, 94, "update the derivation comment");
+            assert_eq!(
+                ENTRY_OVERHEAD,
+                2 * size_of::<Slot>() as u64 + 94,
+                "update the derivation comment"
+            );
         }
         assert!(ENTRY_OVERHEAD >= (size_of::<Slot>() + size_of::<MapEntry<CachedBlock>>()) as u64);
     }
@@ -1755,54 +1797,94 @@ mod tests {
         }
     }
 
-    /// Walks every list of every shard and checks the structure: links
-    /// both ways, each used slot on exactly the list it names, list bytes
-    /// and `usage` the sums of their charges, the map and free list
-    /// matching the ring, and the protected charge within `protect`.
-    fn check_lists<V: ?Sized, H: Clone + Send + Sync>(c: &BlockCache<V, H>) {
-        for (s, shard) in c.shards.iter().enumerate() {
-            let g = shard.read();
-            let mut on = 0usize;
-            let mut total = 0u64;
-            for l in [PROTECTED, NORMAL, LOW] {
-                let list = g.lists[l as usize];
-                let (mut i, mut prev, mut bytes) = (list.head, NIL, 0u64);
-                while i != NIL {
-                    let slot = &g.ring[i as usize];
-                    assert_eq!(slot.list, l, "shard {s}: slot {i} on list {l}");
-                    assert_eq!(slot.prev, prev, "shard {s}: slot {i}'s prev");
-                    assert!(g.map.get(&slot.key).is_some_and(|e| e.slot == i));
-                    bytes += u64::from(slot.charge);
-                    prev = i;
-                    i = slot.next;
-                    on += 1;
-                    assert!(on <= g.ring.len(), "shard {s}: a cycle");
-                }
-                assert_eq!(list.tail, prev, "shard {s}: list {l}'s tail");
-                assert_eq!(list.bytes, bytes, "shard {s}: list {l}'s bytes");
-                total += bytes;
-            }
-            assert_eq!(on, g.map.len(), "shard {s}: entries on lists");
-            assert_eq!(g.map.len() + g.free.len(), g.ring.len());
-            for &f in &g.free {
-                assert_eq!(g.ring[f].list, FREE);
-            }
-            assert_eq!(total, g.usage, "shard {s}: usage");
-            assert_eq!(g.usage, shard.usage.load(Ordering::Relaxed));
-            assert!(g.usage <= shard.capacity);
-            assert!(g.lists[PROTECTED as usize].bytes <= shard.protect);
+    /// Slice 055 (ruling 5 on its red tests): `check_lists` walked CLOCK's
+    /// lists; this checks the contract they kept through diagnostics only,
+    /// whatever S3-FIFO's internals are. Every shard ([`check_shard`],
+    /// `quiet`), then the totals: the shards' entries, charges and
+    /// protected charges are `entries()`, `usage()` and
+    /// `protected_usage()`. Not under concurrent inserts (the totals are
+    /// read shard by shard). `share` is the cache's `key_page_share`.
+    fn check_charges<V: ?Sized, H: Clone + Send + Sync>(c: &BlockCache<V, H>, share: u8) {
+        let (mut entries, mut usage, mut protected) = (0, 0, 0);
+        let meta = c.meta_usage();
+        for (s, &m) in meta.iter().enumerate() {
+            let ch = check_shard(c, s, share, true);
+            assert_eq!(ch.meta, m, "shard {s}: Meta charge: {ch:?}");
+            entries += ch.entries;
+            usage += ch.usage;
+            protected += ch.protected;
         }
+        assert_eq!(entries, c.entries(), "the shards' entries");
+        assert_eq!(usage, c.usage(), "the shards' charges");
+        assert_eq!(
+            protected,
+            c.protected_usage(),
+            "the shards' protected charges"
+        );
     }
 
-    /// The priority each held entry is on, by key.
-    fn list_of<V: ?Sized, H>(c: &BlockCache<V, H>, file: u64, index: u64) -> Option<u8>
-    where
-        H: Clone + Send + Sync,
-    {
-        let g = c.shard(file, index).read();
-        g.map
-            .get(&(file, index))
-            .map(|e| g.ring[e.slot as usize].list)
+    /// Shard `s`'s contract, from one snapshot of each diagnostic: its
+    /// classes' charges add up to its charge, which is within its
+    /// capacity; the protected charge is within `share` percent of the
+    /// shard, the `Meta` charge within its cap; the S3-FIFO queues and the
+    /// ghost fit the shard. With `quiet` (no concurrent insert, so the two
+    /// snapshots agree), also: the queues hold at most the shard's entries
+    /// and charge, and the entries plus the ghost's charge fit the shard
+    /// (slice 055, ruling 3).
+    fn check_shard<V: ?Sized, H: Clone + Send + Sync>(
+        c: &BlockCache<V, H>,
+        s: usize,
+        share: u8,
+        quiet: bool,
+    ) -> ShardCharges {
+        let cap = c.shard_capacity();
+        let protect = (u128::from(cap) * u128::from(share.min(100)) / 100) as u64;
+        let ch = c.shard_charges(s);
+        let st = c.s3fifo_stats(s);
+        assert_eq!(
+            ch.usage,
+            ch.protected + ch.normal + ch.low + ch.meta,
+            "shard {s}: the classes' charges: {ch:?}"
+        );
+        assert!(ch.usage <= cap, "shard {s}: past its {cap} B: {ch:?}");
+        assert!(
+            ch.protected <= protect,
+            "shard {s}: protected past {protect} B: {ch:?}"
+        );
+        assert!(
+            ch.meta <= c.meta_caps()[s],
+            "shard {s}: Meta past its cap: {ch:?}"
+        );
+        assert!(
+            ch.entries * ENTRY_OVERHEAD <= ch.usage,
+            "shard {s}: entries charged less than their overhead: {ch:?}"
+        );
+        assert!(
+            st.small_bytes + st.main_bytes + st.ghost_bytes <= cap,
+            "shard {s}: the queues and the ghost past {cap} B: {st:?}"
+        );
+        if quiet {
+            assert!(
+                st.small_entries + st.main_entries <= ch.entries
+                    && st.small_bytes + st.main_bytes <= ch.usage,
+                "shard {s}: the queues hold more than the shard: {st:?}, {ch:?}"
+            );
+            assert!(
+                ch.usage + st.ghost_bytes <= cap,
+                "shard {s}: entries {} B and ghost {} B past {cap} B",
+                ch.usage,
+                st.ghost_bytes
+            );
+        }
+        ch
+    }
+
+    /// Whether `(file, 0)`, the one entry of `file`, is held, read without
+    /// counting as a hit.
+    fn holds<V: ?Sized, H: Clone + Send + Sync>(c: &BlockCache<V, H>, file: u64) -> bool {
+        let (n, _) = c.file_usage(file);
+        assert!(n <= 1, "file {file} holds {n} entries");
+        n == 1
     }
 
     const E: u64 = 100;
@@ -1810,12 +1892,14 @@ mod tests {
 
     /// Slice 043: protected entries are never evicted by a stream of
     /// `Normal` and `Low` entries while they fit the share; unused
-    /// protection is ordinary room.
+    /// protection is ordinary room. Slice 055 (ruling 5): the ghost's
+    /// charge takes room, so once the cache is full it holds its capacity
+    /// less the ghost's charge, in whole entries.
     #[test]
     fn protected_entries_outlive_a_stream_of_other_entries() {
         let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * C, 1, 100);
-        for i in 0..3 {
-            c.insert_with(1, i, Arc::new(i), E, Priority::Protected);
+        for f in 10..13 {
+            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
         }
         for i in 0..1_000 {
             let p = if i % 3 == 0 {
@@ -1824,102 +1908,167 @@ mod tests {
                 Priority::Normal
             };
             c.insert_with(2, i, Arc::new(i), E, p);
-            check_lists(&c);
-            assert_eq!(c.entries(), (i + 4).min(10));
+            check_charges(&c, 100);
+            let ghost = c.s3fifo_stats(0).ghost_bytes;
+            let room = (10 * C - ghost) / C;
+            assert_eq!(
+                c.entries(),
+                (i + 4).min(room),
+                "insert {i}: {room} entries fit beside a ghost of {ghost} B"
+            );
+            assert_eq!(c.usage(), c.entries() * C);
         }
-        for i in 0..3 {
-            assert_eq!(list_of(&c, 1, i), Some(PROTECTED));
+        for f in 10..13 {
+            assert_eq!(c.file_usage(f), (1, C), "protected entry {f}");
         }
     }
 
-    /// Slice 043: at a share of 0 a `Protected` insert is `Normal`.
+    /// Slice 043: at a share of 0 a `Protected` insert is `Normal`. Slice
+    /// 055 (ruling 5): it is a new entry on S3-FIFO's small queue, and,
+    /// never hit, the first to go, its key to the ghost.
     #[test]
     fn share_zero_protects_nothing() {
         let c: BlockCache<u64> = BlockCache::with_key_page_share(4 * C, 1, 0);
         c.insert_with(1, 0, Arc::new(0), E, Priority::Protected);
-        assert_eq!(list_of(&c, 1, 0), Some(NORMAL));
+        assert_eq!(c.file_usage(1), (1, 0), "held, and not protected");
+        assert_eq!(
+            c.s3fifo_place(1, 0),
+            Some((S3Queue::Small, 0)),
+            "admitted Normal: a new entry on the small queue"
+        );
         for i in 0..4 {
             c.insert_with(2, i, Arc::new(i), E, Priority::Normal);
         }
-        assert!(c.get(1, 0).is_none(), "CLOCK as before: the oldest goes");
-        check_lists(&c);
+        assert!(
+            c.s3fifo_ghost_holds(1, 0),
+            "the oldest entry on the small queue, never hit, goes first, its key to the ghost"
+        );
+        assert!(c.get(1, 0).is_none());
+        check_charges(&c, 0);
     }
 
-    /// Slice 043: past the share, the protected entry CLOCK picks is
-    /// demoted to `Normal`; a referenced one gets its second chance first.
+    /// Slice 043: past the share, a protected entry is demoted to
+    /// `Normal`, and then competes as `Normal`. Slice 055 (ruling 5): "the
+    /// share demotes the oldest first" (none was hit; CLOCK's second
+    /// chance for a hit one is no longer pinned). Each entry has a file of
+    /// its own, so `file_usage` tells whether it is held and protected
+    /// without counting as a hit.
     #[test]
-    fn past_the_share_protected_entries_are_demoted_in_clock_order() {
+    fn past_the_share_the_oldest_protected_entry_is_demoted() {
         // 10 entries, 4 of them protected at most (40%).
         let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * C, 1, 40);
-        for i in 0..4 {
-            c.insert_with(1, i, Arc::new(i), E, Priority::Protected);
+        for f in 10..14 {
+            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
         }
-        assert!(c.get(1, 0).is_some());
-        c.insert_with(1, 4, Arc::new(4), E, Priority::Protected);
-        check_lists(&c);
-        assert_eq!(list_of(&c, 1, 0), Some(PROTECTED), "hit: a second chance");
-        assert_eq!(list_of(&c, 1, 1), Some(NORMAL), "the oldest not hit");
-        assert_eq!(list_of(&c, 1, 4), Some(PROTECTED));
-        // The demoted entry competes as `Normal`.
-        for i in 0..20 {
+        c.insert_with(14, 0, Arc::new(14), E, Priority::Protected);
+        check_charges(&c, 40);
+        assert_eq!(c.file_usage(10), (1, 0), "the oldest demoted, still held");
+        for f in 11..15 {
+            assert_eq!(c.file_usage(f), (1, C), "entry {f} protected");
+        }
+        assert_eq!(c.entries(), 5, "a demotion evicts nothing");
+        c.insert_with(15, 0, Arc::new(15), E, Priority::Protected);
+        check_charges(&c, 40);
+        assert_eq!(c.file_usage(11), (1, 0), "the next oldest demoted");
+        for f in 12..16 {
+            assert_eq!(c.file_usage(f), (1, C), "entry {f} protected");
+        }
+        assert_eq!(c.entries(), 6, "a demotion evicts nothing");
+        // The demoted entries compete as `Normal`: a stream of `Normal`
+        // entries, each hit twice (so they reach S3-FIFO's main queue and
+        // churn it), evicts them, and never a protected one.
+        for i in 0..200 {
             c.insert_with(2, i, Arc::new(i), E, Priority::Normal);
+            for _ in 0..2 {
+                let _ = c.get(2, i);
+            }
+            check_charges(&c, 40);
+            for f in 12..16 {
+                assert_eq!(c.file_usage(f), (1, C), "after Normal {i}: entry {f}");
+            }
         }
-        assert!(c.get(1, 1).is_none());
-        for i in [0, 2, 3, 4] {
-            assert_eq!(list_of(&c, 1, i), Some(PROTECTED));
-        }
-        check_lists(&c);
+        assert!(
+            !holds(&c, 10) && !holds(&c, 11),
+            "a demoted entry outlived 200 Normal entries, each hit twice"
+        );
     }
 
     /// Slice 043, ruling 3: `Low` entries go before `Normal` entries read
-    /// once; a hit gives a `Low` entry a second chance within `Low`.
+    /// once, and a hit does not make a `Low` entry `Normal`. Slice 055
+    /// (ruling 5): restated as that contract, with no order among `Low`
+    /// entries (CLOCK's second chance within `Low` is no longer pinned).
+    /// Entries of 4,000 B, so that the ghost's keys take at most one
+    /// entry's room.
     #[test]
     fn low_entries_go_before_normal_ones() {
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(6 * C, 1, 100);
-        for i in 0..3 {
-            c.insert_with(1, i, Arc::new(i), E, Priority::Normal);
+        const BIG: u64 = 4_000;
+        const CB: u64 = BIG + ENTRY_OVERHEAD;
+        let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * CB, 1, 100);
+        let low: Vec<u64> = (200..206).collect();
+        let mut normal: Vec<u64> = (100..104).collect();
+        for &f in &normal {
+            c.insert_with(f, 0, Arc::new(f), BIG, Priority::Normal);
         }
-        for i in 0..3 {
-            c.insert_with(2, i, Arc::new(i), E, Priority::Low);
+        for &f in &low {
+            c.insert_with(f, 0, Arc::new(f), BIG, Priority::Low);
         }
-        assert!(c.get(2, 0).is_some());
-        c.insert_with(3, 0, Arc::new(0), E, Priority::Normal);
-        assert!(c.get(2, 1).is_none(), "the oldest Low entry not hit goes");
-        assert_eq!(list_of(&c, 2, 0), Some(LOW), "a hit Low entry stays Low");
-        c.insert_with(3, 1, Arc::new(1), E, Priority::Normal);
-        c.insert_with(3, 2, Arc::new(2), E, Priority::Normal);
-        assert!(c.get(2, 0).is_none() && c.get(2, 2).is_none());
-        for i in 0..3 {
-            assert_eq!(list_of(&c, 1, i), Some(NORMAL), "Normal entry {i} kept");
+        for _ in 0..2 {
+            assert!(c.get(200, 0).is_some(), "a Low entry hit");
         }
-        check_lists(&c);
+        check_charges(&c, 100);
+        for f in 300..312u64 {
+            c.insert_with(f, 0, Arc::new(f), BIG, Priority::Normal);
+            normal.push(f);
+            check_charges(&c, 100);
+            assert!(holds(&c, f), "Normal entry {f} was not admitted");
+            let lows = low.iter().filter(|&&l| holds(&c, l)).count();
+            let kept = normal.iter().filter(|&&n| holds(&c, n)).count();
+            assert!(
+                lows == 0 || kept == normal.len(),
+                "after Normal entry {f}: {} Normal entries were evicted while {lows} Low ones \
+                 were held",
+                normal.len() - kept
+            );
+        }
+        assert!(
+            low.iter().all(|&l| !holds(&c, l)),
+            "a Low entry (200 was hit twice) outlived 12 Normal inserts into 10 entries"
+        );
+        assert_eq!(c.usage(), c.entries() * CB);
     }
 
     /// Slice 043: a shard full of protected entries bypasses `Normal` and
     /// `Low` inserts (no hang, nothing past the capacity), and a new
-    /// protected entry demotes one.
+    /// protected entry demotes one, the oldest (slice 055, ruling 5).
     #[test]
     fn a_shard_full_of_protected_entries_bypasses_others() {
         let c: BlockCache<u64> = BlockCache::with_key_page_share(3 * C + C / 2, 1, 100);
-        for i in 0..3 {
-            c.insert_with(1, i, Arc::new(i), E, Priority::Protected);
+        for f in 10..13 {
+            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
         }
         for p in [Priority::Normal, Priority::Low] {
             c.insert_with(2, 0, Arc::new(0), E, p);
             assert!(c.get(2, 0).is_none(), "{p:?} bypassed");
-            check_lists(&c);
+            check_charges(&c, 100);
         }
-        c.insert_with(1, 3, Arc::new(3), E, Priority::Protected);
+        c.insert_with(13, 0, Arc::new(13), E, Priority::Protected);
         assert_eq!(c.entries(), 3);
-        assert_eq!(list_of(&c, 1, 3), Some(PROTECTED));
-        check_lists(&c);
+        assert_eq!(c.file_usage(13), (1, C), "the new entry protected");
+        assert_eq!(c.file_usage(10), (0, 0), "the oldest demoted, then evicted");
+        for f in 11..13 {
+            assert_eq!(c.file_usage(f), (1, C), "entry {f} protected");
+        }
+        check_charges(&c, 100);
     }
 
     /// Slice 043: random inserts and hits of every priority, several
-    /// shares, shard counts and entry sizes; the lists stay well formed
-    /// and the charge exact after every step.
+    /// shares, shard counts and entry sizes; the charge stays exact after
+    /// every step. Slice 055 (ruling 5): checked against a model of what
+    /// each held entry is charged (its last insert's length plus
+    /// `ENTRY_OVERHEAD`) instead of CLOCK's lists. Each key is the one
+    /// entry of its file, so `file_usage` reads it without a hit.
     #[test]
-    fn lists_stay_consistent_under_random_priorities() {
+    fn the_charge_stays_exact_under_random_priorities() {
         let mut x = 0x0043_0043_u64;
         let mut next = move || {
             x ^= x << 13;
@@ -1934,22 +2083,44 @@ mod tests {
             (1, 4, 64 * C),
             (73, 1, 3 * C),
         ] {
+            let ctx = format!("share {share}, {shards} shards, {cap} B");
             let c: BlockCache<u64> = BlockCache::with_key_page_share(cap, shards, share);
-            for _ in 0..5_000 {
+            // The last length each file was inserted with, by file.
+            let mut len_of = [0u64; 181];
+            for step in 0..5_000 {
                 let r = next();
-                let (f, i) = (r % 3, (r >> 8) % 60);
+                let file = 1 + (r % 3) * 60 + (r >> 8) % 60;
                 match (r >> 20) % 5 {
                     0 => {
-                        let _ = c.get(f, i);
+                        let _ = c.get(file, 0);
                     }
                     k => {
                         let p = [Priority::Protected, Priority::Normal, Priority::Low]
                             [(k - 1) as usize % 3];
                         let len = if (r >> 30) % 8 == 0 { 3 * E } else { E };
-                        c.insert_with(f, i, Arc::new(i), len, p);
+                        c.insert_with(file, 0, Arc::new(file), len, p);
+                        len_of[file as usize] = len;
                     }
                 }
-                check_lists(&c);
+                check_charges(&c, share);
+                if step % 10 == 0 || step == 4_999 {
+                    let (mut entries, mut usage) = (0, 0);
+                    for (f, &len) in len_of.iter().enumerate().skip(1) {
+                        let (n, protected) = c.file_usage(f as u64);
+                        let charge = len + ENTRY_OVERHEAD;
+                        assert!(n <= 1, "{ctx}: step {step}: file {f} holds {n}");
+                        assert!(
+                            protected == 0 || (n == 1 && protected == charge),
+                            "{ctx}: step {step}: file {f}: protected {protected} B"
+                        );
+                        if n == 1 {
+                            entries += 1;
+                            usage += charge;
+                        }
+                    }
+                    assert_eq!(c.entries(), entries, "{ctx}: step {step}");
+                    assert_eq!(c.usage(), usage, "{ctx}: step {step}: the charge");
+                }
             }
         }
     }
@@ -1965,13 +2136,13 @@ mod tests {
                 c.insert_with(f, i, Arc::new(i), E, prios[(i % 3) as usize]);
             }
         }
-        check_lists(&c);
+        check_charges(&c, 50);
         let (e2, _) = c.file_usage(2);
         assert_eq!(c.erase_files(&[2, 9]), e2);
         assert_eq!(c.file_usage(2), (0, 0));
         assert_eq!(c.erase_files(&[2]), 0);
         assert_eq!(c.erase_files(&[]), 0);
-        check_lists(&c);
+        check_charges(&c, 50);
         let (e1, p1) = c.file_usage(1);
         let (e3, p3) = c.file_usage(3);
         assert_eq!(c.entries(), e1 + e3);
@@ -1985,15 +2156,25 @@ mod tests {
             c.insert_with(4, i, Arc::new(i), E, Priority::Normal);
         }
         assert_eq!(ring(&c), before);
-        check_lists(&c);
+        check_charges(&c, 50);
     }
 
     /// Slice 043 (ruling 2): an erase racing inserts and hits of the same
     /// file (a reader that read a page before its table was dropped) may
-    /// leave entries, but the lists and the charge stay exact.
+    /// leave entries, but the charge stays exact. Slice 055 (ruling 5):
+    /// during the race each shard is checked from its own snapshots
+    /// ([`check_shard`]), after it the totals too.
     #[test]
-    fn erase_racing_inserts_keeps_the_lists_and_the_charge() {
+    fn erase_racing_inserts_keeps_the_charge() {
         use std::sync::atomic::AtomicBool;
+        /// Stops the inserting threads when dropped: a failed check in the
+        /// scope then fails the test instead of waiting on them forever.
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let c: BlockCache<u64> = BlockCache::with_key_page_share(30 * C, 2, 60);
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -2016,19 +2197,21 @@ mod tests {
                     }
                 });
             }
+            let _stop = StopOnDrop(&stop);
             for round in 0..2_000u64 {
                 c.erase_files(&[round % 4, (round + 1) % 4]);
                 if round % 100 == 0 {
-                    check_lists(&c);
+                    for sh in 0..c.shards() {
+                        check_shard(&c, sh, 60, false);
+                    }
                 }
             }
-            stop.store(true, Ordering::Relaxed);
         });
-        check_lists(&c);
+        check_charges(&c, 60);
         assert_eq!(c.usage(), c.entries() * C);
         c.erase_files(&[0, 1, 2, 3]);
         assert_eq!((c.entries(), c.usage(), c.protected_usage()), (0, 0, 0));
-        check_lists(&c);
+        check_charges(&c, 60);
     }
 
     /// Slice 043: a sized cache does not grow while it churns with every
@@ -2054,7 +2237,7 @@ mod tests {
                 let _ = c.get(i / 977, (i * 7) % 977);
             }
         }
-        check_lists(&c);
+        check_charges(&c, 50);
         for (now, was) in caps(&c).iter().zip(&before) {
             assert!(now.0 <= was.0 && now.1 == was.1 && now.2 == was.2);
         }
