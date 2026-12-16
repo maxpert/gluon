@@ -352,14 +352,15 @@ fn hit_allocates_only_the_value() {
 /// oversized buffers, what stays allocated is about the payloads plus
 /// `ENTRY_OVERHEAD` each, not the read buffers, and the charge matches it.
 ///
-/// Slice 054 (§9 rulings): two cases. Boxed frames (`wire_frames =
-/// false`): today's assertions, unchanged. Wired (the default options):
-/// the pages' frames come from the frame arena the open allocates, so the
-/// heap held is measured from the open to the end of the window, less
-/// what an open of the same store without the arena leaves live: at most
-/// the right-sized bound plus the arena region (`arena_frames × 4096` +
-/// [`ARENA_ALIGN`]), and at least the arena's frames, which really are
-/// heap. No read buffer is retained beyond the arena.
+/// Slice 054: two cases. Boxed frames (`wire_frames = false`): today's
+/// assertions, unchanged. Wired (the default options), §10 rulings R1, R2
+/// and 4: the frame arena holds heap lazily, one slab at a time, so the
+/// heap held is measured from the open through the warm-up and the window,
+/// less what an open of the same store without the arena leaves live. It
+/// covers the frames handed out (`FrameStats::frames_out` × 4096, less
+/// the slabs opened before the measured warm-up), and stays within the
+/// right-sized bound plus the slabs in use, each at most [`SLAB_HEAP`]. No
+/// read buffer is retained beyond the slabs.
 #[test]
 fn cache_does_not_retain_the_read_buffers() {
     let m = model(21, 3000, 100, true, false);
@@ -370,11 +371,14 @@ fn cache_does_not_retain_the_read_buffers() {
     }
 }
 
-/// The alignment slack of the arena region on top of its frames: the
-/// region is allocated one 16 KiB VM page larger, to start on one.
-const ARENA_ALIGN: u64 = 16 << 10;
 /// Bytes per arena frame.
 const ARENA_FRAME: u64 = 4096;
+/// Frames of a whole slab (slice 054: a slab is at most 1 MiB of frames).
+const SLAB_FRAMES: u64 = (1 << 20) / ARENA_FRAME;
+/// The most heap one slab of the arena may hold (slice 054, rulings R1
+/// and R2): its 1 MiB of frames, its side table (4 bytes per frame), and
+/// one 16 KiB VM page of alignment slack (as the region of §9 had).
+const SLAB_HEAP: u64 = (1 << 20) + 4 * SLAB_FRAMES + (16 << 10);
 /// The block cache of [`retained_case`].
 const RETAIN_CACHE: u64 = 64 << 20;
 
@@ -420,14 +424,21 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
     let open0 = unwired_open_net(mode);
     let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
     let (opened, db) = load_measured(fs.arc(), m, wire);
-    let frames = db.frame_stats();
+    // The slabs the load opened (unmeasured): the frames they hold are not
+    // in what is measured.
+    let loaded = db.frame_stats();
     let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
     assert!(blocks.len() > 60, "{ctx}: {} blocks", blocks.len());
     // Warm the thread (epoch and version pins) and the cache's first
-    // entry, unmeasured.
-    black_box(db.get(&blocks[0].last_key).unwrap());
-    black_box(db.get(b"absent").unwrap());
+    // entry: measured for the wired case only (it may open the arena's
+    // first slab).
+    let (warm, ()) = measure(|| {
+        black_box(db.get(&blocks[0].last_key).unwrap());
+        black_box(db.get(b"absent").unwrap());
+    });
     let rest = &blocks[1..];
+    // The arena before the window (slice 054).
+    let warmed = db.frame_stats();
     let usage0 = db.cache_usage();
     let reads = fs.ctl.reads();
     let (a, ()) = measure(|| {
@@ -435,6 +446,7 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
             black_box(db.get(&b.last_key).unwrap());
         }
     });
+    let frames = db.frame_stats();
     assert_eq!(
         fs.ctl.reads() - reads,
         pages(rest),
@@ -474,45 +486,74 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
         );
         return;
     }
-    // Wired: the frames are the arena's, allocated at open.
+    // Wired: the frames are the arena's, its slabs allocated as the cache
+    // fills (ruling R1).
     assert!(
         frames.arena_frames > 0,
         "{ctx}: premise: the default options give the cache a frame arena: {frames:?}"
     );
-    let arena_frames_bytes = frames.arena_frames * ARENA_FRAME;
-    let arena = arena_frames_bytes + ARENA_ALIGN;
+    assert_eq!(
+        frames.fallbacks, 0,
+        "{ctx}: premise: every frame came from the arena: {frames:?}"
+    );
     // What the open allocated beyond an open without the arena, plus what
-    // the window left.
-    let held = opened.net - open0 + a.net;
+    // the warm-up and the window left.
+    let held = opened.net - open0 + warm.net + a.net;
+    // Frames of slabs the unmeasured load opened are not in `held`.
+    let covered = frames.frames_out.saturating_sub(loaded.slabs * SLAB_FRAMES) * ARENA_FRAME;
+    let slabs = frames.slabs * SLAB_HEAP;
     eprintln!(
         "{ctx}: {} blocks, payload {payload} B, open {} B (without the arena {open0} B), \
-         window {} B, held {held} B, arena region {arena} B ({frames:?}), charged {charged} B",
+         warm-up {} B, window {} B, held {held} B, frames handed out {covered} B, slabs {} \
+         ({slabs} B at most; {frames:?}, after the load {loaded:?}), charged {charged} B",
         rest.len(),
         opened.net,
-        a.net
-    );
-    assert!(
-        held >= arena_frames_bytes as i64,
-        "{ctx}: only {held} B held from the open on; the arena's {} frames are \
-         {arena_frames_bytes} B of heap",
-        frames.arena_frames
+        warm.net,
+        a.net,
+        frames.slabs
     );
     assert!(
         held >= payload as i64,
         "{ctx}: only {held} B stay allocated for {payload} B of cached payload"
     );
     assert!(
-        held <= (bound + arena) as i64,
+        held <= (bound + slabs) as i64,
         "{ctx}: {held} B stay allocated from the open on after caching {} blocks of \
-         {payload} B payload; right-sized plus the arena region ({arena} B) is at most {} B: \
-         the cache keeps read buffers beyond the arena",
+         {payload} B payload; right-sized plus the {} slabs in use ({slabs} B) is at most {} B: \
+         the arena holds heap beyond its slabs in use, or the cache keeps read buffers",
         rest.len(),
-        bound + arena
+        frames.slabs,
+        bound + slabs
     );
     assert!(
-        charged + 4096 >= a.net as u64,
-        "{ctx}: the charge {charged} B is below what the window holds ({} B)",
-        a.net
+        frames.frames_out >= rest.len() as u64,
+        "{ctx}: {} frames of the arena handed out after caching {} blocks: each cached page \
+         holds one ({frames:?})",
+        frames.frames_out,
+        rest.len()
+    );
+    assert!(
+        frames.slabs * SLAB_FRAMES >= frames.frames_out,
+        "{ctx}: {} slabs cannot hold the {} frames handed out ({frames:?})",
+        frames.slabs,
+        frames.frames_out
+    );
+    assert!(
+        held >= covered as i64,
+        "{ctx}: only {held} B held from the open on; the {} frames handed out are \
+         {covered} B of heap ({frames:?})",
+        frames.frames_out
+    );
+    // The charge covers the window's heap but for the slabs it opened, of
+    // which only the frames handed out are charged (ruling R1).
+    let opened_slabs = frames.slabs.saturating_sub(warmed.slabs);
+    assert!(
+        charged + 4096 + opened_slabs * SLAB_HEAP >= a.net as u64,
+        "{ctx}: the charge {charged} B is below what the window holds ({} B), less the {} \
+         slabs it opened ({} B at most)",
+        a.net,
+        opened_slabs,
+        opened_slabs * SLAB_HEAP
     );
 }
 

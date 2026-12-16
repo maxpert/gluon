@@ -266,30 +266,40 @@ fn steady_db(opts: Options) -> (SimFs, Db) {
     (fs, db)
 }
 
-/// The alignment slack of a frame arena region on top of its frames
-/// (slice 054): the region is allocated one 16 KiB VM page larger.
-const ARENA_ALIGN: u64 = 16 << 10;
-/// Bytes per frame arena frame (slice 054).
-const ARENA_FRAME: u64 = 4096;
+/// Frames of a whole slab of the block cache's frame arena (slice 054: a
+/// slab is at most 1 MiB of 4 KiB frames).
+const SLAB_FRAMES: u64 = (1 << 20) / 4096;
+/// The most heap one slab of the frame arena may hold (slice 054, rulings
+/// R1 and R2): its 1 MiB of frames, its side table (4 bytes per frame),
+/// and one 16 KiB VM page of alignment slack.
+const SLAB_HEAP: u64 = (1 << 20) + 4 * SLAB_FRAMES + (16 << 10);
 
-/// Slice 054 (§9 rulings): the open allocates the block cache's frame
-/// arena, which is not the entry cache's. Its region, `arena_frames ×
-/// 4096` + [`ARENA_ALIGN`], is subtracted from what the open leaves live;
-/// the entry-cache bound stays `STAMP_TABLE_BYTES`.
+/// Slice 054 (§10, ruling 4): the block cache's frame arena, which is not
+/// the entry cache's, holds heap lazily, one slab at a time (ruling R1),
+/// so the open leaves at most one slab of it live. One slab
+/// ([`SLAB_HEAP`]) is subtracted from what the open leaves live; the
+/// entry-cache bound stays `STAMP_TABLE_BYTES`.
 #[test]
 fn off_open_allocates_nothing_of_the_cache() {
     let ((_fs, db), n) = measure(|| steady_db(off(Background::Inline)));
     let frames = db.frame_stats();
+    assert!(
+        frames.slabs <= 1,
+        "open with the cache off left {} slabs of the block cache's arena: at most one \
+         ({frames:?})",
+        frames.slabs
+    );
     let arena = if frames.arena_frames > 0 {
-        frames.arena_frames * ARENA_FRAME + ARENA_ALIGN
+        SLAB_HEAP
     } else {
         0
     };
     let live = n.live() - arena as i64;
     assert!(
         live < STAMP_TABLE_BYTES as i64,
-        "open with the cache off left {live} bytes live beyond the block cache's arena region \
-         ({arena} B, {frames:?}; {} B in all): the stamp table alone is {STAMP_TABLE_BYTES}",
+        "open with the cache off left {live} bytes live beyond one slab of the block cache's \
+         arena ({arena} B, {frames:?}; {} B in all): the stamp table alone is \
+         {STAMP_TABLE_BYTES}",
         n.live()
     );
     drop(db);

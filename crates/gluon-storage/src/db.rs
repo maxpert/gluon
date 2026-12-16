@@ -417,6 +417,14 @@ pub struct FrameStats {
     /// Frames that were plain boxed frames instead, since the open: an
     /// `mlock` failure or an exhausted arena.
     pub fallbacks: u64,
+    /// Slice 054 §10 (ruling R1): the arena's slabs allocated now. The
+    /// arena holds heap lazily, one slab (at most 1 MiB of frames, with its
+    /// side table, ruling R2) at a time, so this grows with the frames
+    /// handed out. 0 with no arena.
+    pub slabs: u64,
+    /// Slice 054 §10 (ruling R1): the arena's frames handed out now (held
+    /// by the cache, a spare pool or a reader) and not given back.
+    pub frames_out: u64,
 }
 
 /// Slice 049d (test hook, [`Db::range_del_stats`]): the range tombstones
@@ -4454,6 +4462,10 @@ impl Db {
             arena_frames,
             wired_bytes,
             fallbacks,
+            // Stubs (slice 054 fix-round red tests): the implementer reports
+            // the arena's slabs allocated and frames handed out.
+            slabs: 0,
+            frames_out: 0,
         }
     }
 
