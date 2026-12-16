@@ -9,7 +9,7 @@
 //! filter page ([`Pages`], [`CacheRef`]). Each entry is
 //! charged [`PAGE_CHARGE`] (the page's one allocation: its bytes, the
 //! layout its verification derived and the `Arc` counts) plus
-//! [`ENTRY_OVERHEAD`]; charging, CLOCK and sharding are as below. A hit
+//! [`ENTRY_OVERHEAD`]; charging, S3-FIFO and sharding are as below. A hit
 //! verifies nothing (the table verified the page before inserting it), and
 //! the cache's locks are never held across I/O: `Table2` takes a page with
 //! `get` (read lock), reads and verifies on a miss with no lock, then
@@ -36,108 +36,145 @@
 //!   given (maintainer ruling: RocksDB's rule, so small caches still
 //!   cache); a lookup on one shard does not block lookups on other shards.
 //!
-//! # Algorithm: sharded CLOCK
+//! # Algorithm: sharded S3-FIFO (slice 055)
 //!
-//! Each shard is CLOCK (second chance, an approximation of LRU) under its
-//! own `RwLock`, with a hash map from key to the entry: its value and its
-//! ring slot. The value lives in the map, not the ring (slice 024), so a
-//! hit reads the map's bucket and then, independently, the slot's
-//! reference bit and the block: no load waits on the slot. RocksDB's
-//! default is sharded LRU under a per-shard mutex, and its newer
-//! `HyperClockCache` is CLOCK; CLOCK is chosen here because a hit only sets
-//! the slot's reference bit, an atomic store, so it needs no exclusive
-//! lock and moves nothing:
+//! Each shard is under its own `RwLock`, with a hash map from key to the
+//! entry: its value and its ring slot. The value lives in the map, not the
+//! ring (slice 024), so a hit reads the map's bucket and then,
+//! independently, the slot's frequency and the block: no load waits on
+//! the slot. The entries the policy orders live in FIFO lists linked
+//! through the ring's slots (`prev`, `next`), so a move between lists is
+//! O(1) with no allocation.
 //!
-//! - `get` takes the shard's read lock, finds the entry in the map, sets
-//!   its slot's reference bit and clones its handle. It never allocates, and hits on one shard
-//!   run in parallel. The writer thread's compaction iterators probe the
-//!   cache through `get` only, so the writer never allocates while it holds
-//!   a shard lock (requirement 2; `tests/pin_nolock.rs` stalls the writer
+//! Entries admitted `Normal` are under S3-FIFO (Yang et al., SOSP 2023),
+//! as the replay tool's `s3fifo-1` model (`gluon-bench`'s `cache_replay`,
+//! promotion at frequency > 0) runs it:
+//!
+//! - **Queues.** A small FIFO (about 10% of the shard's room), a main
+//!   FIFO (the rest), and a ghost FIFO of the keys the small FIFO evicted
+//!   (keys only, no values), holding about main's entry count of them.
+//! - **Frequency.** Each slot has a 2-bit frequency (0 to 3) in an
+//!   `AtomicU8`. `get` takes the shard's read lock, finds the entry in the
+//!   map, raises its frequency (a relaxed load, and a relaxed store only
+//!   below 3, so a hot slot's line stays shared between readers; two hits
+//!   racing may count once, which the policy tolerates) and clones its
+//!   handle. It never allocates, never takes the write lock, and hits on
+//!   one shard run in parallel. The writer thread's compaction iterators
+//!   probe the cache through `get` only, so the writer never allocates
+//!   while it holds a shard lock (`tests/pin_nolock.rs` stalls the writer
 //!   at every allocation).
-//! - `insert` takes the write lock. It evicts first, CLOCK's way: the
-//!   oldest entry whose bit is set has it cleared and goes behind the
-//!   newest (a second chance), the oldest whose bit is clear is evicted.
-//!   Then the entry takes a freed slot (or a new one), bit clear, as the
-//!   newest. Only readers insert (point reads and user scans fill the
-//!   cache; flush and compaction do not), so the map and ring growth that
-//!   `insert` may allocate under the lock never happens on the writer's
-//!   path.
+//! - **Insert** (write lock). A key the ghost holds is taken out of the
+//!   ghost first (so the evictions below see the ghost without it), and
+//!   the entry goes to main's tail; any other goes to small's tail; either
+//!   way with frequency 0. Room is made first:
+//!   - while small holds no room for one more entry of the insert's
+//!     charge (or main is empty), small's head is evicted: an entry with
+//!     frequency > 0 moves to main's tail with its frequency (and if main
+//!     then has no room for one more, main evicts one), one with frequency
+//!     0 is evicted and its key goes to the ghost's tail, which ends the
+//!     step;
+//!   - otherwise main's head is evicted: an entry with frequency > 0 goes
+//!     back to main's tail with its frequency less 1, one with 0 is evicted
+//!     (its key does not go to the ghost).
 //!
-//! Slice 043 keeps CLOCK's order in lists linked through the ring's slots
-//! (`prev`, `next`: a FIFO with second chances is CLOCK, the hand being
-//! the list's head) instead of a hand over the ring, so that each priority
-//! below has its own order and a move between them is O(1) with no
-//! allocation.
+//!   Only readers insert (point reads and user scans fill the cache; flush
+//!   and compaction do not), so the map and ring growth that `insert` may
+//!   allocate under the lock never happens on the writer's path.
+//! - **The ghost** ([`Ghost`]) is a FIFO ring of 64-bit key fingerprints
+//!   with an open-addressed index of ring positions: lookup, removal from
+//!   the middle and eviction of the oldest are O(1), about 16 bytes a key.
+//!   It holds at most main's target bytes over the charge of the entry
+//!   whose key it takes (main's entry count, for a shard of like
+//!   entries); past that its oldest key is dropped. What it has allocated
+//!   is charged against the shard: a shard's entries plus its ghost never
+//!   exceed its capacity, so the ghost takes data room (`usage()` stays
+//!   the entries' charge; [`S3fifoStats::ghost_bytes`] reports the
+//!   ghost's). A sized cache ([`BlockCache::for_pages`]) sizes each ghost
+//!   at creation for its pages, so its ghost allocates nothing per insert
+//!   either, and its data room is fixed: the h2h shard (512 KiB) still
+//!   holds 121 pages.
 //!
-//! Eviction happens before the new entry is counted, so a shard's charge
-//! never exceeds its share of the capacity, even during an insert; that is
-//! tighter than the bound the slice allows. An entry whose charge exceeds
-//! the shard's share (or `u32::MAX`) is not kept.
+//! An entry whose charge exceeds the shard's share (or `u32::MAX`) is not
+//! kept. Eviction happens before the new entry is counted, so a shard's
+//! charge never exceeds its share of the capacity, even during an insert.
 //!
-//! # Priorities (slice 043, design 04 §2.4)
+//! # Classes (slice 043, design 04 §2.4) on the queues
 //!
 //! [`BlockCache::insert_with`] admits an entry as a [`Priority`]; `insert`
-//! is `Normal`. Each shard keeps one CLOCK list per priority, and its
-//! `protect` bound: `key_page_share` percent of the shard's capacity.
-//! The share is applied **per shard**, as the capacity is: a shard's
-//! protected charge never exceeds its `protect`, so the cache's never
-//! exceeds the share of its capacity.
+//! is `Normal`. The shares are applied **per shard**, as the capacity is.
+//! The mapping onto the queues:
+//!
+//! | Class | Where it is held | How it leaves |
+//! |---|---|---|
+//! | `Meta` | its own FIFO, outside S3-FIFO | demoted to main past `meta_page_share` |
+//! | `Protected` | its own FIFO, outside S3-FIFO | demoted to main past `key_page_share` |
+//! | `Normal` | S3-FIFO: small, main, ghost | S3-FIFO's evictions |
+//! | `Low` | its own FIFO, outside S3-FIFO | evicted before any S3-FIFO entry |
+//! | demoted `Protected` or `Meta` | main's tail, frequency 0 | main's evictions |
+//!
+//! The `Protected`, `Meta` and `Low` FIFOs pick their victim with second
+//! chances by frequency, as main does: an entry with frequency > 0 at the
+//! head goes back to the tail with it less 1, and the first with 0 is the
+//! victim (so the oldest goes first among entries not hit).
 //!
 //! - **`Protected`** (a key page with runs): admitted while the shard's
-//!   protected charge plus the entry stays within `protect`. Past it, the
-//!   protected entry CLOCK picks (its own list, second chances) is demoted
-//!   to `Normal` until the new one fits, as the newest `Normal` entry with
-//!   its bit set (SLRU demotes to the most recent end of its probation
-//!   segment; with the bit clear, a demoted key page was the next victim
-//!   whenever the `Normal` entries ahead of it had been hit, and a run of
-//!   key-page misses evicted the key pages it demoted one by one): protected
-//!   entries evict each other from protection, and above the share key
-//!   pages compete as `Normal`. An entry larger than `protect` (a share of
-//!   0, or a shard smaller than a page at its share) is admitted `Normal`.
+//!   protected charge plus the entry stays within `protect`
+//!   (`key_page_share` percent of the shard). Past it, the protected
+//!   victim is demoted to `Normal`, at main's tail (S3-FIFO's newest
+//!   main entry, as SLRU demotes to the most recent end of probation, so
+//!   the insert that demoted it does not evict it at once), until the new
+//!   one fits: protected entries evict each other from protection, and
+//!   above the share key pages compete as `Normal`. An entry larger than
+//!   `protect` (a share of 0, or a shard smaller than a page at its share)
+//!   is admitted `Normal` (S3-FIFO's small queue, or main from the ghost).
 //!   Protected entries are never evicted: room for any insert is made from
-//!   `Low` and `Normal` entries only, so a protected entry leaves the
-//!   cache only after it is demoted. Unused protection is ordinary room:
-//!   `Normal` and `Low` entries use whatever protected entries leave.
+//!   `Low` and S3-FIFO entries (and the ghost's keys) only, so a protected
+//!   entry leaves the cache only after it is demoted. Unused protection is
+//!   ordinary room.
 //! - **`Normal`** (a run page a `get` needed, a key page with no run):
-//!   CLOCK as before.
-//! - **`Low`** (a run page a scan read): evicted before any `Normal` entry,
-//!   in CLOCK order among `Low` entries. A hit sets its bit (a second
-//!   chance within `Low`) but does not move it to `Normal`: ruling 3 of
-//!   slice 043, `Low` entries go before `Normal` entries read once.
+//!   S3-FIFO as above. Its targets are of the shard's room for it, the
+//!   capacity less the `Protected` and `Meta` charges: small is a tenth of
+//!   that room, main the rest.
+//! - **`Low`** (a run page a scan read): evicted before any S3-FIFO entry
+//!   (ruling 3 of slice 043: `Low` entries go before `Normal` entries read
+//!   once). A hit raises its frequency (a second chance within `Low`) but
+//!   does not move it to `Normal`. Its key does not go to the ghost: a
+//!   scan's pages say nothing of what point reads reuse.
 //! - **Bypass:** a `Normal` or `Low` entry that would fit only by evicting
-//!   protected entries (the shard's capacity less its protected charge is
+//!   protected or `Meta` entries (the shard's capacity less their charge is
 //!   below the entry's charge) is not kept; the caller still has its page.
 //!   So a shard full of protected entries serves every read, admitting
-//!   nothing but key pages, and no insert loops: every eviction loop takes
-//!   an entry off a list that the bounds above show is not empty, and is
-//!   also stopped (bypassing) if that list is empty.
-//!
+//!   nothing but key pages, and no insert loops: every pass of the
+//!   eviction loop evicts an entry, demotes one or drops a ghost key, or
+//!   the loop stops (and the insert bypasses).
 //! - **`Meta`** (slice 050: an index or filter page of a table held as a
 //!   shell): above `Protected`. Admitted while the shard's `Meta` charge
 //!   plus the entry stays within `meta_page_share` percent of the shard;
-//!   past it, the `Meta` entry CLOCK picks is demoted to `Normal` with its
-//!   bit set, as a protected one is. `Protected`, `Normal` and `Low`
-//!   inserts never evict a `Meta` entry: the bypass counts it as
-//!   protected, and a `Protected` insert's share is capped at the shard
-//!   less its `Meta` charge. A `Meta` insert that finds no unprotected
-//!   entry to evict demotes protected ones to make room. An entry larger
-//!   than the `Meta` share (a share of 0 included) is admitted `Normal`.
+//!   past it, the `Meta` victim is demoted to main's tail, as a protected
+//!   one is. `Protected`, `Normal` and `Low` inserts never evict a `Meta`
+//!   entry: the bypass counts it as protected, and a `Protected` insert's
+//!   share is capped at the shard less its `Meta` charge. A `Meta` insert
+//!   that finds nothing else to evict demotes protected ones to make room.
+//!   An entry larger than the `Meta` share (a share of 0 included) is
+//!   admitted `Normal`.
 //! - **Deleted tables** ([`BlockCache::erase_files`]): once a compaction's
 //!   synced edit has dropped its inputs and no reader holds them, their
-//!   pages are erased and their charges released. Without it, protected
-//!   key pages of dead tables kept their protection until other key pages
-//!   displaced them; at a share of 100 they could fill the cache, and then
-//!   every run page was bypassed.
+//!   pages are erased and their charges released. Their keys left in the
+//!   ghost (fingerprints, not filterable by file) age out of it.
+//! - **Room:** each class is admitted against the shard's capacity less
+//!   its ghost's bytes (a sized cache's ghost is allocated at creation, so
+//!   that is fixed).
 //!
-//! The charge stays exact (`PAGE_CHARGE + ENTRY_OVERHEAD` per entry, the
-//! slot's size unchanged at 32 bytes), and an insert into a sized cache
-//! ([`BlockCache::for_pages`]) still allocates nothing beyond the page: the
-//! lists live in the preallocated ring.
+//! The charge stays exact (`len + ENTRY_OVERHEAD` per entry, the slot's
+//! size unchanged at 32 bytes: the frequency took CLOCK's reference bit's
+//! byte), and an insert into a sized cache still allocates nothing beyond
+//! the page: the lists live in the preallocated ring, the ghost in its
+//! preallocated slab and index.
 //!
 //! No crate: `quick_cache` and `moka` fit the interface, but neither states
 //! that a hit takes no lock in which it allocates, which requirement 2
-//! needs on the writer's path. CLOCK over std is about 200 lines and the
-//! property is visible in `get`.
+//! needs on the writer's path. S3-FIFO over std is a few hundred lines and
+//! the property is visible in `get`.
 //!
 //! The map's hasher is a fixed mix of the two key words, not
 //! `RandomState`: the engine uses no ambient randomness, and the keys are
@@ -148,7 +185,7 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::pipeline::point::FrameArena;
@@ -164,7 +201,8 @@ use crate::table2::{CachedPage, MetaClass, PAGE_SIZE, PageClass, Table2Cache};
 /// 64 + 94 = 158 bytes:
 ///
 /// - **Ring slot**, `2 × size_of::<Slot>()` = 2 × 32: key, charge (a
-///   `u32`), its list's two links, reference bit and list (slice 043);
+///   `u32`), its list's two links, frequency (slice 055; CLOCK's reference
+///   bit before) and list (slice 043);
 ///   doubled because the ring `Vec` grows by doubling, so up
 ///   to half its slots can be spare at the high-water mark.
 /// - **Map bucket**, `ceil((b + 1) × 16/7)` = ceil(41 × 16/7) = 94, where
@@ -236,6 +274,7 @@ fn mix(file: u64, index: u64, seed: u64) -> u64 {
 
 const SHARD_SEED: u64 = 0x5348_4152_4453_4545;
 const MAP_SEED: u64 = 0x4D41_5048_4153_4845;
+const GHOST_SEED: u64 = 0x4748_4F53_5446_5053;
 
 /// The map's hasher: `(u64, u64)` keys hash as two `write_u64` calls.
 #[derive(Default)]
@@ -286,15 +325,15 @@ pub enum Priority {
     /// Kept against `Normal` and `Low` inserts while the protected entries
     /// hold at most the cache's `key_page_share`: a key page with runs.
     Protected,
-    /// CLOCK as before slice 043: a run page a `get` needed, a key page
-    /// with no run, and every entry of [`BlockCache::insert`].
+    /// S3-FIFO (slice 055): a run page a `get` needed, a key page with no
+    /// run, and every entry of [`BlockCache::insert`].
     Normal,
     /// The first to go: a run page a scan read.
     Low,
     /// Slice 050 (E): an index or filter page of a table held as a shell,
     /// above `Protected`: admitted while the shard's `Meta` charge plus the
     /// entry stays within `meta_page_share` percent of the shard; past it,
-    /// the `Meta` entry CLOCK picks is demoted to `Normal` with its bit set.
+    /// the oldest `Meta` entry not hit is demoted to `Normal` (main's tail).
     /// Never evicted by `Protected`, `Normal` or `Low` inserts. An entry
     /// larger than the whole `Meta` share is admitted `Normal`.
     Meta,
@@ -303,30 +342,42 @@ pub enum Priority {
 /// No slot: the end of a list.
 const NIL: u32 = u32::MAX;
 
-/// The list a slot is on: one per [`Priority`], and `FREE`.
+/// The list a slot is on: `PROTECTED`, `LOW` and `META` (one per
+/// [`Priority`] but `Normal`), S3-FIFO's `SMALL` and `MAIN` (`Normal`), and
+/// `FREE`.
 const PROTECTED: u8 = 0;
-const NORMAL: u8 = 1;
+const SMALL: u8 = 1;
 const LOW: u8 = 2;
 const META: u8 = 3;
-const FREE: u8 = 4;
+const MAIN: u8 = 4;
+const FREE: u8 = 5;
+
+/// The lists, `FREE` aside.
+const LISTS: usize = 5;
+
+/// The highest frequency (2 bits).
+const MAX_FREQ: u8 = 3;
 
 /// The `Meta` share of a cache made without one (slice 050): the
 /// `Options::meta_page_share` default.
 pub const DEFAULT_META_PAGE_SHARE: u8 = 50;
 
 impl Priority {
+    /// The list an entry of this priority is admitted to (`Normal`: the
+    /// small FIFO, or main when the ghost holds its key).
     #[inline]
     fn list(self) -> u8 {
         match self {
             Priority::Protected => PROTECTED,
-            Priority::Normal => NORMAL,
+            Priority::Normal => SMALL,
             Priority::Low => LOW,
             Priority::Meta => META,
         }
     }
 }
 
-/// The priority whose list is `l` (`FREE` reads as `Normal`).
+/// The priority whose list is `l` (`SMALL`, `MAIN` and `FREE` read as
+/// `Normal`).
 #[inline]
 fn list_priority(l: u8) -> Priority {
     match l {
@@ -457,28 +508,317 @@ struct Slot {
     /// The slot's neighbours on its list, `NIL` at the ends.
     prev: u32,
     next: u32,
-    /// CLOCK's reference bit: set by a hit (under the read lock), cleared
-    /// when the slot reaches its list's head and is passed over.
-    referenced: AtomicBool,
-    /// The list the slot is on: `PROTECTED`, `NORMAL`, `LOW`, `META`, or
-    /// `FREE`.
+    /// The entry's frequency, 0 to [`MAX_FREQ`]: raised by a hit (under the
+    /// read lock), lowered when the slot reaches its list's head and is
+    /// passed over (under the write lock).
+    freq: AtomicU8,
+    /// The list the slot is on: `PROTECTED`, `SMALL`, `LOW`, `META`,
+    /// `MAIN`, or `FREE`.
     list: u8,
 }
 
-/// A FIFO of used slots, doubly linked through the ring, and the charge it
-/// holds.
+/// A FIFO of used slots, doubly linked through the ring, and the entries
+/// and charge it holds.
 #[derive(Debug, Clone, Copy)]
 struct List {
     head: u32,
     tail: u32,
+    len: u64,
     bytes: u64,
 }
 
 const EMPTY: List = List {
     head: NIL,
     tail: NIL,
+    len: 0,
     bytes: 0,
 };
+
+/// No key in a ghost ring slot (a fingerprint is never 0, [`ghost_fp`]).
+const HOLE: u64 = 0;
+
+/// S3-FIFO's ghost FIFO (slice 055): the keys the small FIFO evicted,
+/// oldest first, as 64-bit fingerprints ([`ghost_fp`]). Two keys share a
+/// fingerprint with probability about 2⁻⁶³ per pair; the ghost would then
+/// answer for both, which only sends an insert to main instead of small.
+///
+/// - **`ring`**: the fingerprints in FIFO order from `head`, `used` slots
+///   of it in use. A key taken out from the middle (a readmission) leaves
+///   a [`HOLE`]; holes at the head are skipped at once, so the oldest slot
+///   in use always holds a key. When the ring is full of keys and holes,
+///   it is compacted in place (the holes squeezed out, O(slots), no
+///   allocation), so the ghost holds exactly the keys the model's ghost
+///   holds: holes take no key's place.
+/// - **`index`**: an open-addressed table of ring positions by
+///   fingerprint (linear probing, deletion by backward shift: no
+///   tombstones), so a lookup and a removal are O(1).
+///
+/// Sized for `keys` keys, the ring has `keys + keys / 4 + 1` slots (8
+/// bytes each) and the index `keys + keys / 2 + 2` (4 bytes each, at most
+/// two thirds full, and always longer than the ring, so a probe always
+/// meets an empty slot): about 16 bytes a key and never less, "keys only,
+/// about 16 B each" (slice §2.3). The ghost is charged against its shard what it has
+/// allocated ([`Ghost::bytes`]), so a sized cache's ghost, allocated once
+/// at creation for the most keys it holds, takes a fixed part of the data
+/// room (1,756 bytes of the h2h shard's 524,288, which still holds 121
+/// pages); an unsized cache's ghost grows by doubling, as its ring does.
+/// Nothing allocates while the ghost holds at most the keys it was sized
+/// for.
+struct Ghost {
+    /// The keys the ghost is sized for: it holds at most this many.
+    keys: usize,
+    ring: Vec<u64>,
+    /// The oldest slot in use (a key, when `used > 0`).
+    head: usize,
+    /// Slots in use from `head`: keys and holes.
+    used: usize,
+    /// Keys held.
+    len: u32,
+    /// Ring positions by fingerprint, `NIL` for an empty slot.
+    index: Vec<u32>,
+}
+
+impl Ghost {
+    /// A ghost with room for `keys` keys before it allocates (none for 0).
+    fn with_capacity(keys: usize) -> Ghost {
+        let mut g = Ghost {
+            keys: 0,
+            ring: Vec::new(),
+            head: 0,
+            used: 0,
+            len: 0,
+            index: Vec::new(),
+        };
+        if keys > 0 {
+            g.resize(keys);
+        }
+        g
+    }
+
+    /// The bytes the ghost is charged: its ring and index as allocated.
+    #[inline]
+    fn bytes(&self) -> u64 {
+        (self.ring.len() * size_of::<u64>() + self.index.len() * size_of::<u32>()) as u64
+    }
+
+    /// The index slot `fp`'s probe sequence starts at (`fp`'s high bits
+    /// scaled to the index's length; `fp` is a finalised hash).
+    #[inline]
+    fn home(&self, fp: u64) -> usize {
+        ((u128::from(fp) * self.index.len() as u128) >> 64) as usize
+    }
+
+    /// The index slot after `i`.
+    #[inline]
+    fn after(&self, i: usize) -> usize {
+        if i + 1 == self.index.len() { 0 } else { i + 1 }
+    }
+
+    /// The index slot holding `fp`, if the ghost holds it. Ends: the index
+    /// is longer than the ring, so a probe meets an empty slot.
+    fn find(&self, fp: u64) -> Option<usize> {
+        if self.index.is_empty() || fp == HOLE {
+            return None;
+        }
+        let mut i = self.home(fp);
+        loop {
+            let p = self.index[i];
+            if p == NIL {
+                return None;
+            }
+            if self.ring.get(p as usize) == Some(&fp) {
+                return Some(i);
+            }
+            i = self.after(i);
+        }
+    }
+
+    fn contains(&self, fp: u64) -> bool {
+        self.find(fp).is_some()
+    }
+
+    /// Takes `fp` out of the ghost; `false` if it did not hold it.
+    fn remove(&mut self, fp: u64) -> bool {
+        match self.find(fp) {
+            Some(at) => {
+                self.remove_at(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drops the oldest key; `false` when the ghost is empty.
+    fn pop_oldest(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        // The head slot holds a key (holes at the head are skipped).
+        let fp = self.ring[self.head];
+        self.remove(fp)
+    }
+
+    /// Takes the key at index slot `at` out: a hole in the ring (and the
+    /// holes at the head skipped), its index slot emptied by backward
+    /// shift.
+    fn remove_at(&mut self, at: usize) {
+        let p = self.index[at] as usize;
+        self.ring[p] = HOLE;
+        self.len -= 1;
+        while self.used > 0 && self.ring[self.head] == HOLE {
+            self.head = (self.head + 1) % self.ring.len();
+            self.used -= 1;
+        }
+        // Backward-shift deletion: move each later member of the probe run
+        // into the hole unless its home is cyclically in (hole, j].
+        let mut hole = at;
+        let mut j = at;
+        loop {
+            j = self.after(j);
+            let m = self.index[j];
+            if m == NIL {
+                break;
+            }
+            let home = self.home(self.ring[m as usize]);
+            let stays = if hole <= j {
+                hole < home && home <= j
+            } else {
+                hole < home || home <= j
+            };
+            if !stays {
+                self.index[hole] = m;
+                hole = j;
+            }
+        }
+        self.index[hole] = NIL;
+    }
+
+    /// Puts ring position `p` (holding a key) into the index.
+    fn index_insert(&mut self, p: usize) {
+        let mut i = self.home(self.ring[p]);
+        while self.index[i] != NIL {
+            i = self.after(i);
+        }
+        // Below `NIL` (`resize` caps the ring).
+        self.index[i] = p as u32;
+    }
+
+    /// Puts `fp` at the newest end: first dropping the oldest keys while
+    /// the ghost holds `most` or more (and `fp` itself if it held it).
+    /// Holds nothing when `most` is 0.
+    fn push(&mut self, fp: u64, most: u64) {
+        self.remove(fp);
+        while u64::from(self.len) >= most && self.pop_oldest() {}
+        if most == 0 || fp == HOLE {
+            return;
+        }
+        let len = self.len as usize;
+        if len + 1 > self.keys {
+            // More keys than it was sized for (an unsized cache's ghost
+            // filling, or smaller entries than a sized one's): double, up
+            // to `most`.
+            let most = usize::try_from(most).unwrap_or(usize::MAX);
+            self.resize((2 * self.keys).max(4).min(most).max(len + 1));
+        } else if self.used == self.ring.len() {
+            // Full of keys and holes: at most `keys - 1` keys, so at least
+            // `keys / 4 + 2` holes to squeeze out (amortised O(1)).
+            self.compact();
+        }
+        let p = (self.head + self.used) % self.ring.len();
+        self.ring[p] = fp;
+        self.used += 1;
+        self.len += 1;
+        self.index_insert(p);
+    }
+
+    /// Squeezes the ring's holes out in place, from the head on, and
+    /// rebuilds the index.
+    fn compact(&mut self) {
+        let n = self.ring.len();
+        let mut w = 0;
+        for r in 0..self.used {
+            let fp = self.ring[(self.head + r) % n];
+            if fp != HOLE {
+                // `w <= r`: the slot written was read already.
+                self.ring[(self.head + w) % n] = fp;
+                w += 1;
+            }
+        }
+        for r in w..self.used {
+            self.ring[(self.head + r) % n] = HOLE;
+        }
+        self.used = w;
+        self.rebuild_index();
+    }
+
+    /// Empties the index and puts every key's position back in.
+    fn rebuild_index(&mut self) {
+        self.index.fill(NIL);
+        let n = self.ring.len();
+        for r in 0..self.used {
+            let p = (self.head + r) % n;
+            if self.ring[p] != HOLE {
+                self.index_insert(p);
+            }
+        }
+    }
+
+    /// Reallocates for `keys` keys (at least the keys held), keeping them
+    /// in order: an allocation, only when the ghost holds more keys than
+    /// it was sized for.
+    fn resize(&mut self, keys: usize) {
+        let keys = keys.max(self.len as usize).min(NIL as usize / 2);
+        let slots = keys + keys / 4 + 1;
+        let n = self.ring.len();
+        let mut ring = vec![HOLE; slots];
+        let mut w = 0;
+        for r in 0..self.used {
+            let fp = self.ring[(self.head + r) % n];
+            if fp != HOLE {
+                ring[w] = fp;
+                w += 1;
+            }
+        }
+        self.keys = keys;
+        self.ring = ring;
+        self.head = 0;
+        self.used = w;
+        self.index = vec![NIL; keys + keys / 2 + 2];
+        self.rebuild_index();
+    }
+}
+
+/// The ghost's fingerprint of `(file, index)`: never [`HOLE`].
+#[inline]
+fn ghost_fp(file: u64, index: u64) -> u64 {
+    mix(file, index, GHOST_SEED) | 1
+}
+
+/// Where an evicted value goes: the first is kept for the caller (slice
+/// 045: the reader reuses its frame), the others are dropped under the
+/// lock (a free or a count decrement, never an allocation).
+struct Evicted<H> {
+    first: Option<H>,
+}
+
+impl<H> Evicted<H> {
+    #[inline]
+    fn take(&mut self, v: Option<H>) {
+        if self.first.is_none() {
+            self.first = v;
+        } else {
+            drop(v);
+        }
+    }
+}
+
+/// S3-FIFO's targets for one insert: the bytes small and main hold before
+/// they evict, of the shard's room for `Normal` entries.
+#[derive(Debug, Clone, Copy)]
+struct Targets {
+    small: u64,
+    main: u64,
+}
 
 struct ShardInner<H> {
     map: Map<H>,
@@ -486,8 +826,11 @@ struct ShardInner<H> {
     ring: Vec<Slot>,
     /// Ring slots that are free.
     free: Vec<usize>,
-    /// The `PROTECTED`, `NORMAL`, `LOW` and `META` lists, oldest first.
-    lists: [List; 4],
+    /// The `PROTECTED`, `SMALL`, `LOW`, `META` and `MAIN` lists, oldest
+    /// first.
+    lists: [List; LISTS],
+    /// S3-FIFO's ghost.
+    ghost: Ghost,
     /// The charge held; mirrored into `Shard::usage`.
     usage: u64,
 }
@@ -498,6 +841,10 @@ struct Shard<H> {
     inner: RwLock<ShardInner<H>>,
     /// The charge held, stored under the write lock, read with no lock.
     usage: AtomicU64,
+    /// The times the write lock was taken (slice 055's seam for "a hit
+    /// takes no write lock", [`BlockCache::write_locks`]): counted by the
+    /// writer, on the line the lock's own write already holds.
+    write_locks: AtomicU64,
     /// This shard's share of the capacity.
     capacity: u64,
     /// The most charge `Protected` entries hold: `key_page_share` percent
@@ -516,7 +863,20 @@ impl<H> Shard<H> {
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, ShardInner<H>> {
-        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+        let g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        self.write_locks.fetch_add(1, Ordering::Relaxed);
+        g
+    }
+
+    /// S3-FIFO's targets with `kept` bytes held `Protected` or `Meta`.
+    #[inline]
+    fn targets(&self, kept: u64) -> Targets {
+        let room = self.capacity.saturating_sub(kept);
+        let small = room / 10;
+        Targets {
+            small,
+            main: room - small,
+        }
     }
 }
 
@@ -538,6 +898,7 @@ impl<H> ShardInner<H> {
         }
         let list = &mut self.lists[l as usize];
         list.tail = iu;
+        list.len += 1;
         list.bytes += charge;
     }
 
@@ -555,7 +916,15 @@ impl<H> ShardInner<H> {
             NIL => self.lists[l].tail = prev,
             n => self.ring[n as usize].prev = prev,
         }
+        self.lists[l].len -= 1;
         self.lists[l].bytes -= charge;
+    }
+
+    /// Moves used slot `i` to the tail of list `l`.
+    #[inline]
+    fn move_tail(&mut self, i: usize, l: u8) {
+        self.unlink(i);
+        self.push_tail(i, l);
     }
 
     /// Frees slot `i`, which holds an entry, and returns its value so the
@@ -572,11 +941,12 @@ impl<H> ShardInner<H> {
         value
     }
 
-    /// The oldest slot of list `l` after CLOCK's second chances: a head
-    /// whose reference bit is set has it cleared and goes to the tail; the
-    /// first head whose bit is clear is returned, still on the list. `None`
-    /// when the list is empty. Ends: hits cannot set bits meanwhile (the
-    /// write lock is held), so one pass clears them all.
+    /// The oldest slot of list `l` after second chances by frequency: a
+    /// head whose frequency is above 0 has it lowered by 1 and goes to the
+    /// tail; the first head at 0 is returned, still on the list. `None`
+    /// when the list is empty. Ends: hits cannot raise frequencies
+    /// meanwhile (the write lock is held), so at most [`MAX_FREQ`] + 1
+    /// passes.
     fn victim(&mut self, l: u8) -> Option<usize> {
         loop {
             let h = self.lists[l as usize].head;
@@ -584,46 +954,117 @@ impl<H> ShardInner<H> {
                 return None;
             }
             let i = h as usize;
-            let referenced = self.ring[i].referenced.get_mut();
-            if !*referenced {
+            let freq = self.ring[i].freq.get_mut();
+            if *freq == 0 {
                 return Some(i);
             }
-            *referenced = false;
-            self.unlink(i);
-            self.push_tail(i, l);
+            *freq -= 1;
+            self.move_tail(i, l);
         }
     }
 
-    /// Evicts one entry that is not protected, `LOW` before `NORMAL`, and
-    /// returns its value (slice 045: the caller may hand one back for
-    /// reuse). `None` when neither list holds one.
-    fn evict_unprotected_value(&mut self) -> Option<Option<H>> {
-        for l in [LOW, NORMAL] {
-            if let Some(i) = self.victim(l) {
-                return Some(self.remove_slot(i));
+    /// Evicts the `Low` victim into `out`; `false` when `Low` is empty.
+    fn evict_low(&mut self, out: &mut Evicted<H>) -> bool {
+        match self.victim(LOW) {
+            Some(i) => {
+                out.take(self.remove_slot(i));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// S3-FIFO's main eviction: main's victim ([`ShardInner::victim`]:
+    /// reinsertion with frequency − 1) is evicted, its key not going to
+    /// the ghost. `false` when main is empty.
+    fn evict_main(&mut self, out: &mut Evicted<H>) -> bool {
+        match self.victim(MAIN) {
+            Some(i) => {
+                out.take(self.remove_slot(i));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// S3-FIFO's small eviction (the paper's `evictS`): small's head moves
+    /// to main's tail when its frequency is above 0 (and main, then without
+    /// room for one more entry of `charge`, evicts one), until a head at 0
+    /// is evicted, its key to the ghost. Returns whether an entry was
+    /// evicted; `false` only when small emptied into main.
+    ///
+    /// Unlike the paper (and the replay tool's model), it stops at the
+    /// first eviction, from main or small: an insert evicts only the
+    /// entries it needs room for (slice 012's contract,
+    /// `tests/cache_unit.rs`), where the paper's loop would go on promoting
+    /// and evict a second entry. The small entries it did not reach are
+    /// reached by the next eviction. `never_promote` is the canary
+    /// `S3fifoNeverPromotes`.
+    fn evict_small(
+        &mut self,
+        t: Targets,
+        charge: u64,
+        never_promote: bool,
+        out: &mut Evicted<H>,
+    ) -> bool {
+        loop {
+            let h = self.lists[SMALL as usize].head;
+            if h == NIL {
+                return false;
+            }
+            let i = h as usize;
+            if *self.ring[i].freq.get_mut() > 0 && !never_promote {
+                self.move_tail(i, MAIN);
+                if self.lists[MAIN as usize].bytes + charge > t.main && self.evict_main(out) {
+                    return true;
+                }
+            } else {
+                let (key, c) = (self.ring[i].key, u64::from(self.ring[i].charge));
+                out.take(self.remove_slot(i));
+                // About main's entry count of keys: main's target over the
+                // charge of this entry (at least 1: an entry is charged at
+                // least `ENTRY_OVERHEAD`).
+                self.ghost.push(ghost_fp(key.0, key.1), t.main / c.max(1));
+                return true;
             }
         }
-        None
     }
 
-    /// Moves the protected entry CLOCK picks to the tail of `NORMAL` with
-    /// its bit set: from now on it competes as `Normal`, entering as the
-    /// most recent (SLRU's demotion to the MRU end of probation), so the
-    /// insert that demoted it does not evict it at once. `false` when none
-    /// is protected.
-    fn demote_protected(&mut self) -> bool {
-        self.demote(PROTECTED)
+    /// One S3-FIFO eviction for an insert of `charge` (the paper's
+    /// `evict`): from small while small has no room for the entry (or main
+    /// is empty), else from main. `false` when neither holds an entry.
+    fn evict_s3fifo(
+        &mut self,
+        t: Targets,
+        charge: u64,
+        never_promote: bool,
+        out: &mut Evicted<H>,
+    ) -> bool {
+        loop {
+            let (small, main) = (self.lists[SMALL as usize], self.lists[MAIN as usize]);
+            if small.len == 0 && main.len == 0 {
+                return false;
+            }
+            if small.len > 0 && (small.bytes + charge > t.small || main.len == 0) {
+                if self.evict_small(t, charge, never_promote, out) {
+                    return true;
+                }
+                // Small emptied into main: main is not empty now.
+            } else {
+                return self.evict_main(out);
+            }
+        }
     }
 
-    /// Moves the entry of list `l` CLOCK picks to the tail of `NORMAL`
-    /// with its bit set (043's demotion rule; slice 050 applies it to
-    /// `Meta` too). `false` when `l` is empty.
+    /// Moves the victim of list `l` (`PROTECTED` or `META`) to main's tail,
+    /// frequency 0: from now on it competes as `Normal`, entering as main's
+    /// newest (SLRU's demotion to the most recent end of probation), so
+    /// the insert that demoted it does not evict it at once. `false` when
+    /// `l` is empty.
     fn demote(&mut self, l: u8) -> bool {
         match self.victim(l) {
             Some(i) => {
-                self.unlink(i);
-                self.push_tail(i, NORMAL);
-                *self.ring[i].referenced.get_mut() = true;
+                self.move_tail(i, MAIN);
                 true
             }
             None => false,
@@ -701,6 +1142,22 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         Self::sized(capacity, shards, 0, key_page_share, meta_page_share)
     }
 
+    /// As [`BlockCache::with_shares`], sized at creation for entries of
+    /// `entry_len` bytes as the engine's page cache is
+    /// ([`BlockCache::for_pages`]: map, ring and S3-FIFO ghost), over
+    /// `shards` shards. A diagnostic: the page-cache policy replay makes
+    /// the engine's cache with it, ghost and all, without its pages.
+    #[doc(hidden)]
+    pub fn sized_for(
+        capacity: u64,
+        shards: usize,
+        entry_len: u64,
+        key_page_share: u8,
+        meta_page_share: u8,
+    ) -> Self {
+        Self::sized(capacity, shards, entry_len, key_page_share, meta_page_share)
+    }
+
     /// Slice 050 (E): the charge of the `Meta` entries held, per shard. A
     /// diagnostic: takes each shard's read lock in turn.
     pub fn meta_usage(&self) -> Vec<u64> {
@@ -750,11 +1207,18 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         let pct = |p: u8| (u128::from(share) * u128::from(p.min(100)) / 100) as u64;
         let protect = pct(key_page_share);
         let meta_cap = pct(meta_page_share);
-        let most = if entry_len == 0 {
-            0
+        let (most, ghost) = if entry_len == 0 {
+            (0, 0)
         } else {
-            let n = share / entry_len.saturating_add(ENTRY_OVERHEAD);
-            usize::try_from(n).unwrap_or(usize::MAX)
+            let charge = entry_len.saturating_add(ENTRY_OVERHEAD);
+            let n = share / charge;
+            // The most keys the ghost holds: main's largest target (no
+            // `Protected` or `Meta` entry) over the entry's charge.
+            let g = (share - share / 10) / charge;
+            (
+                usize::try_from(n).unwrap_or(usize::MAX),
+                usize::try_from(g).unwrap_or(usize::MAX),
+            )
         };
         let shards: Box<[Shard<H>]> = (0..shards)
             .map(|_| Shard {
@@ -765,10 +1229,12 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     ),
                     ring: Vec::with_capacity(most),
                     free: Vec::with_capacity(most),
-                    lists: [EMPTY; 4],
+                    lists: [EMPTY; LISTS],
+                    ghost: Ghost::with_capacity(ghost),
                     usage: 0,
                 }),
                 usage: AtomicU64::new(0),
+                write_locks: AtomicU64::new(0),
                 capacity: share,
                 protect,
                 meta_cap,
@@ -894,12 +1360,15 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         // touched only for its reference bit, which nothing waits on.
         before(&e.value, e.hint);
         let value = e.value.clone();
-        if let Some(slot) = g.ring.get(e.slot as usize)
-            // Load first: a hot slot's bit is usually set already, and a
-            // plain load leaves its cache line shared between readers.
-            && !slot.referenced.load(Ordering::Relaxed)
-        {
-            slot.referenced.store(true, Ordering::Relaxed);
+        if let Some(slot) = g.ring.get(e.slot as usize) {
+            // Load first: a hot slot's frequency is usually saturated
+            // already, and a plain load leaves its cache line shared
+            // between readers. Two hits racing may raise it once: S3-FIFO
+            // needs only "hit or not, and about how often".
+            let f = slot.freq.load(Ordering::Relaxed);
+            if f < MAX_FREQ {
+                slot.freq.store(f + 1, Ordering::Relaxed);
+            }
         }
         Some(value)
     }
@@ -917,11 +1386,11 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     }
 
     /// As [`BlockCache::insert`], admitted as `priority` (slice 043; the
-    /// module documentation, "Priorities"). A `Normal` or `Low` entry that
+    /// module documentation, "Classes"). A `Normal` or `Low` entry that
     /// only evicting protected entries would make room for is not kept
     /// (bypassed); a `Protected` one past the share is admitted after the
-    /// protected entry CLOCK picks is demoted to `Normal`, or as `Normal`
-    /// when it alone is larger than the share.
+    /// oldest protected entry not hit is demoted to `Normal`, or as
+    /// `Normal` when it alone is larger than the share.
     pub fn insert_with(&self, file: u64, index: u64, value: H, len: u64, priority: Priority) {
         drop(self.insert_evicting(file, index, value, len, priority));
     }
@@ -968,8 +1437,11 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         // ones are dropped under it (a free or a count decrement, never an
         // allocation), but for the first, which is returned.
         let mut old: Option<H> = None;
-        let mut evicted: Option<H> = None;
+        let mut evicted = Evicted { first: None };
         let mut bypassed: Option<H> = None;
+        // Slice 055's canary, read once per insert (on the inserting
+        // thread, where it is planted).
+        let never_promote = crate::page::planted(crate::page::Canary::S3fifoNeverPromotes);
         {
             let mut g = shard.write();
             let g = &mut *g;
@@ -983,7 +1455,9 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             if let Some(i) = held {
                 let slot = &mut g.ring[i];
                 if u64::from(slot.charge) == charge {
-                    *slot.referenced.get_mut() = true;
+                    // A hit (S3-FIFO's access of a held key).
+                    let f = slot.freq.get_mut();
+                    *f = (*f + 1).min(MAX_FREQ);
                     self.traced(
                         file,
                         index,
@@ -993,20 +1467,23 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                 }
                 old = g.remove_slot(i);
             }
+            // The shard's room for entries: its capacity less what its
+            // ghost has allocated (slice 055: the ghost is charged).
+            let room = shard.capacity.saturating_sub(g.ghost.bytes());
             let mut list = priority.list();
             if list == PROTECTED && charge > shard.protect {
-                list = NORMAL;
+                list = SMALL;
             }
             // Slice 050: a `Meta` entry larger than the whole `Meta` share
             // (a share of 0 included) is admitted `Normal`, as 043 admits
             // such a `Protected` one.
             if list == META && charge > shard.meta_cap {
-                list = NORMAL;
+                list = SMALL;
             }
             let mut admit = match list {
                 META => {
                     // Room within the `Meta` share: `Meta` entries demoted
-                    // to `Normal`, in CLOCK order. Ends: while the `Meta`
+                    // to main, oldest not hit first. Ends: while the `Meta`
                     // charge is above `meta_cap - charge >= 0` the list is
                     // not empty.
                     while g.lists[META as usize].bytes + charge > shard.meta_cap {
@@ -1019,13 +1496,13 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                 PROTECTED => {
                     // Room within the share, and beside the `Meta` entries
                     // (which a `Protected` insert never evicts): protected
-                    // entries demoted, in CLOCK order. Ends: the list
+                    // entries demoted, oldest not hit first. Ends: the list
                     // empties at the latest.
                     let bound = shard
                         .protect
-                        .min(shard.capacity - g.lists[META as usize].bytes);
+                        .min(room.saturating_sub(g.lists[META as usize].bytes));
                     while g.lists[PROTECTED as usize].bytes + charge > bound {
-                        if !g.demote_protected() {
+                        if !g.demote(PROTECTED) {
                             break;
                         }
                     }
@@ -1033,26 +1510,43 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                 }
                 // Bypass when only protected or `Meta` entries could make
                 // room.
-                _ => shard.capacity - g.kept() >= charge,
+                _ => room.saturating_sub(g.kept()) >= charge,
             };
+            // S3-FIFO: a key the ghost holds goes straight to main. It
+            // leaves the ghost before the evictions below (ruling R6), so
+            // they see the ghost's charge without it.
+            if admit && list == SMALL && g.ghost.remove(ghost_fp(file, index)) {
+                list = MAIN;
+            }
             if admit {
-                // Room in the shard, from unprotected entries: the kept
-                // charge plus `charge` fits the capacity (above), so
-                // evicting every unprotected entry makes room, and this
-                // ends. A `Meta` insert, above `Protected`, may also demote
-                // protected entries to make room (each demotion moves one
-                // entry to `Normal`, where the next pass evicts it).
-                while shard.capacity - g.usage < charge {
-                    match g.evict_unprotected_value() {
-                        None if list == META && g.demote_protected() => {}
-                        None => break,
-                        Some(v) if evicted.is_none() => evicted = v,
-                        Some(v) => drop(v),
+                // Room in the shard for the entry beside the ghost: `Low`
+                // entries first, then S3-FIFO's; then (a `Meta` insert, above
+                // `Protected`) protected entries demoted to main, where the
+                // next pass evicts them. Each pass evicts or demotes an
+                // entry, or the loop stops, so this ends; the kept charge
+                // plus `charge` fits the room (above), so it ends with room,
+                // unless an unsized cache's ghost grew meanwhile (then the
+                // insert bypasses).
+                loop {
+                    if g.usage + g.ghost.bytes() + charge <= shard.capacity {
+                        break;
                     }
+                    if g.evict_low(&mut evicted) {
+                        continue;
+                    }
+                    let t = shard.targets(g.kept());
+                    if g.evict_s3fifo(t, charge, never_promote, &mut evicted) {
+                        continue;
+                    }
+                    if list == META && g.demote(PROTECTED) {
+                        continue;
+                    }
+                    break;
                 }
-                // Always true (see above); kept total, so that a broken
-                // invariant bypasses instead of overfilling or hanging.
-                admit = shard.capacity - g.usage >= charge
+                // True but for a grown ghost (see above); kept total, so
+                // that a broken invariant bypasses instead of overfilling
+                // or hanging.
+                admit = g.usage + g.ghost.bytes() + charge <= shard.capacity
                     && (!g.free.is_empty() || g.ring.len() < NIL as usize);
             }
             if admit {
@@ -1062,7 +1556,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     charge: charge as u32,
                     prev: NIL,
                     next: NIL,
-                    referenced: AtomicBool::new(false),
+                    freq: AtomicU8::new(0),
                     list: FREE,
                 };
                 let i = match g.free.pop() {
@@ -1102,7 +1596,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             shard.usage.store(g.usage, Ordering::Relaxed);
         }
         drop(old);
-        evicted.or(bypassed)
+        evicted.first.or(bypassed)
     }
 
     /// Removes every entry whose first key word is one of `files` (slice
@@ -1211,33 +1705,66 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// takes the shard's read lock.
     #[doc(hidden)]
     pub fn s3fifo_place(&self, file: u64, index: u64) -> Option<(S3Queue, u8)> {
-        let _ = (file, index);
-        todo!("slice 055: s3fifo_place")
+        let shard = self.shard(file, index);
+        let g = shard.read();
+        let e = g.map.get(&(file, index))?;
+        let slot = g.ring.get(e.slot as usize)?;
+        let queue = match slot.list {
+            SMALL => S3Queue::Small,
+            MAIN => S3Queue::Main,
+            _ => return None,
+        };
+        Some((queue, slot.freq.load(Ordering::Relaxed)))
     }
 
     /// Slice 055: whether the ghost FIFO of `(file, index)`'s shard holds
     /// the key. A diagnostic: takes the shard's read lock.
     #[doc(hidden)]
     pub fn s3fifo_ghost_holds(&self, file: u64, index: u64) -> bool {
-        let _ = (file, index);
-        todo!("slice 055: s3fifo_ghost_holds")
+        self.shard(file, index)
+            .read()
+            .ghost
+            .contains(ghost_fp(file, index))
     }
 
-    /// Slice 055: shard `shard`'s S3-FIFO state (`0..shards()`). A
-    /// diagnostic: takes the shard's read lock.
+    /// Slice 055: shard `shard`'s S3-FIFO state (`0..shards()`; another
+    /// index reads as empty). A diagnostic: takes the shard's read lock.
     #[doc(hidden)]
     pub fn s3fifo_stats(&self, shard: usize) -> S3fifoStats {
-        let _ = shard;
-        todo!("slice 055: s3fifo_stats")
+        let Some(s) = self.shards.get(shard) else {
+            return S3fifoStats::default();
+        };
+        let g = s.read();
+        let (small, main) = (g.lists[SMALL as usize], g.lists[MAIN as usize]);
+        S3fifoStats {
+            small_entries: small.len,
+            small_bytes: small.bytes,
+            main_entries: main.len,
+            main_bytes: main.bytes,
+            ghost_entries: u64::from(g.ghost.len),
+            ghost_bytes: g.ghost.bytes(),
+        }
     }
 
-    /// Slice 055: shard `shard`'s charge by class (`0..shards()`), read
-    /// under its read lock in one snapshot. A diagnostic: the unit tests'
-    /// charge checks, which no longer walk CLOCK's lists.
+    /// Slice 055: shard `shard`'s charge by class (`0..shards()`; another
+    /// index reads as empty), read under its read lock in one snapshot. A
+    /// diagnostic: the unit tests' charge checks, which no longer walk
+    /// CLOCK's lists.
     #[doc(hidden)]
     pub fn shard_charges(&self, shard: usize) -> ShardCharges {
-        let _ = shard;
-        todo!("slice 055: shard_charges")
+        let Some(s) = self.shards.get(shard) else {
+            return ShardCharges::default();
+        };
+        let g = s.read();
+        let bytes = |l: u8| g.lists[l as usize].bytes;
+        ShardCharges {
+            entries: g.map.len() as u64,
+            usage: g.usage,
+            protected: bytes(PROTECTED),
+            normal: bytes(SMALL) + bytes(MAIN),
+            low: bytes(LOW),
+            meta: bytes(META),
+        }
     }
 
     /// Slice 055: how many times any shard's write lock has been taken
@@ -1245,7 +1772,10 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// lock"). A diagnostic.
     #[doc(hidden)]
     pub fn write_locks(&self) -> u64 {
-        todo!("slice 055: write_locks")
+        self.shards
+            .iter()
+            .map(|s| s.write_locks.load(Ordering::Relaxed))
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -2342,6 +2872,178 @@ mod tests {
             "presized_get_hit_bench: median sized/grown {:.3}",
             ratios[2]
         );
+    }
+
+    /// Slice 055: the ghost against a model FIFO (a `VecDeque` of
+    /// fingerprints): random pushes under random bounds, removals from the
+    /// middle and drops of the oldest, over a small key space so that
+    /// pushes of held keys, probe runs, backward shifts, compactions and
+    /// growth all happen. After every step the ghost holds exactly the
+    /// model's keys, in its order, its index holds one slot per key, and
+    /// its charge is its allocation, at least 16 bytes a key.
+    #[test]
+    fn the_ghost_matches_a_fifo_model() {
+        use std::collections::VecDeque;
+        let mut x = 0x0055_6405_u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for sized in [0usize, 7, 40] {
+            let mut g = Ghost::with_capacity(sized);
+            let mut m: VecDeque<u64> = VecDeque::new();
+            for step in 0..20_000 {
+                let r = next();
+                // Nonzero fingerprints whose high bits collide: long probe
+                // runs.
+                let fp = (((r >> 8) % 48) << 58) | ((r >> 60) << 1) | 1;
+                match r % 4 {
+                    0 | 1 => {
+                        let most = 1 + (r >> 20) % 30;
+                        g.push(fp, most);
+                        if let Some(at) = m.iter().position(|&k| k == fp) {
+                            m.remove(at);
+                        }
+                        while m.len() as u64 >= most {
+                            m.pop_front();
+                        }
+                        m.push_back(fp);
+                    }
+                    2 => {
+                        let had = m.iter().position(|&k| k == fp).map(|at| m.remove(at));
+                        assert_eq!(g.remove(fp), had.is_some(), "step {step}: remove {fp}");
+                    }
+                    _ => {
+                        assert_eq!(g.pop_oldest(), m.pop_front().is_some(), "step {step}");
+                    }
+                }
+                assert_eq!(g.len as usize, m.len(), "step {step}");
+                assert_eq!(
+                    g.bytes(),
+                    (8 * g.ring.len() + 4 * g.index.len()) as u64,
+                    "step {step}"
+                );
+                assert!(g.bytes() >= 16 * m.len() as u64, "step {step}");
+                let order: Vec<u64> = (0..g.used)
+                    .map(|r| g.ring[(g.head + r) % g.ring.len()])
+                    .filter(|&fp| fp != HOLE)
+                    .collect();
+                assert_eq!(order, Vec::from(m.clone()), "step {step}: the FIFO order");
+                assert!(
+                    g.used == 0 || g.ring[g.head] != HOLE,
+                    "step {step}: a hole at the head"
+                );
+                for hi in 0..48u64 {
+                    for lo in 0..16u64 {
+                        let k = (hi << 58) | (lo << 1) | 1;
+                        assert_eq!(g.contains(k), m.contains(&k), "step {step}: key {k:#x}");
+                    }
+                }
+                let used = g.index.iter().filter(|&&n| n != NIL).count();
+                assert_eq!(used, m.len(), "step {step}: index slots");
+            }
+        }
+    }
+
+    /// Slice 055: a sized cache's ghost is sized at creation for its
+    /// entries, and neither its slab nor its index grows while the cache
+    /// churns with hits and ghost readmissions, however long after it
+    /// filled; the ghost does fill.
+    #[test]
+    fn a_sized_cache_ghost_does_not_grow_while_it_churns() {
+        let len = PAGE_CHARGE;
+        for (cap, shards) in [(8u64 << 20, 16usize), (512 << 10, 1), (2 << 20, 4)] {
+            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 100, 50);
+            let sizes = |c: &BlockCache<u64>| -> Vec<(usize, usize)> {
+                c.shards
+                    .iter()
+                    .map(|s| {
+                        let g = s.read();
+                        (g.ghost.ring.len(), g.ghost.index.len())
+                    })
+                    .collect()
+            };
+            let before = sizes(&c);
+            let most = cap / shards as u64 / (len + ENTRY_OVERHEAD);
+            let keys = 4 * most * shards as u64;
+            let mut x = 0x0055_A110_u64;
+            for _ in 0..40 * most * shards as u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Skewed: the smaller of two draws.
+                let k = (x % keys).min((x >> 32) % keys);
+                if c.get(k / 977, k % 977).is_none() {
+                    c.insert(k / 977, k % 977, Arc::new(k), len);
+                }
+            }
+            assert_eq!(
+                sizes(&c),
+                before,
+                "cap {cap}, {shards} shards: a ghost grew"
+            );
+            // About 16 bytes a key: the h2h shard (512 KiB) still holds
+            // its 121 pages beside its ghost.
+            if cap / shards as u64 == 512 << 10 {
+                let st = c.s3fifo_stats(0);
+                assert_eq!(st.ghost_bytes, 1_756, "{st:?}");
+                assert_eq!(
+                    (c.shard_capacity() - st.ghost_bytes) / (len + ENTRY_OVERHEAD),
+                    121
+                );
+            }
+            for s in 0..shards {
+                let st = c.s3fifo_stats(s);
+                assert!(st.ghost_entries > 0, "cap {cap}: shard {s}: {st:?}");
+                assert!(
+                    st.small_bytes + st.main_bytes + st.ghost_bytes <= c.shard_capacity(),
+                    "cap {cap}: shard {s}: {st:?}"
+                );
+            }
+        }
+    }
+
+    /// Slice 055, the class mapping: a demoted `Protected` or `Meta` entry
+    /// goes to main's tail with frequency 0; a `Low` entry is on no
+    /// S3-FIFO queue and its key never goes to the ghost; an entry the
+    /// small queue evicts does.
+    #[test]
+    fn demoted_entries_go_to_main_and_low_keys_skip_the_ghost() {
+        let c: BlockCache<u64> = BlockCache::with_shares(10 * C, 1, 20, 20);
+        // Protected share 2C: a third protected insert demotes the oldest.
+        for f in 10..13 {
+            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
+        }
+        assert_eq!(c.s3fifo_place(10, 0), Some((S3Queue::Main, 0)));
+        assert_eq!(c.s3fifo_place(11, 0), None, "protected: on no queue");
+        for f in 20..23 {
+            c.insert_with(f, 0, Arc::new(f), E, Priority::Meta);
+        }
+        assert_eq!(c.s3fifo_place(20, 0), Some((S3Queue::Main, 0)));
+        assert_eq!(c.meta_usage(), vec![2 * C]);
+        c.insert_with(30, 0, Arc::new(30), E, Priority::Low);
+        assert_eq!(c.s3fifo_place(30, 0), None, "Low: on no queue");
+        // Fill and churn with Normal entries: the Low entry goes first,
+        // and not to the ghost; small's evictions do go there.
+        let mut first_gone = false;
+        for i in 0..40 {
+            c.insert_with(2, i, Arc::new(i), E, Priority::Normal);
+            check_charges(&c, 20);
+            if !first_gone && c.s3fifo_place(2, 0).is_none() {
+                first_gone = true;
+                assert!(!holds(&c, 30), "Normal (2, 0) evicted before the Low entry");
+                assert!(
+                    c.s3fifo_ghost_holds(2, 0),
+                    "small's eviction of (2, 0) is not in the ghost"
+                );
+            }
+        }
+        assert!(first_gone, "(2, 0) outlived 40 Normal inserts");
+        assert!(!c.s3fifo_ghost_holds(30, 0), "a Low key went to the ghost");
+        assert_eq!(c.protected_usage(), 2 * C);
+        assert_eq!(c.meta_usage(), vec![2 * C]);
     }
 
     /// The access recorder: off by default (nothing recorded), then every

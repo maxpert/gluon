@@ -29,12 +29,22 @@
 //!
 //! # Policies
 //!
-//! - `today`: the engine's own `BlockCache` (CLOCK lists by priority,
-//!   slice 043 admission), driven with the recorded gets and inserts in
-//!   order; every get's hit or miss and every insert's outcome are compared
-//!   with the record (the trace's validation).
+//! - `today`: the engine's own `BlockCache` (slice 055: S3-FIFO for
+//!   `Normal` pages, slice 043 and 050 classes beside it; CLOCK lists by
+//!   priority before), driven with the recorded gets and inserts in order;
+//!   every get's hit or miss and every insert's outcome are compared with
+//!   the record (the trace's validation). A trace recorded by a build
+//!   replays with 0 mismatches only through that build's policy: a trace
+//!   recorded before slice 055 replayed here mismatches where CLOCK and
+//!   S3-FIFO differ. The engine's ghost (about 16 bytes a key, charged
+//!   against its shard) takes data room the models below do not charge;
+//!   at the h2h shard the room it leaves still holds 121 pages. The
+//!   replay's cache is sized as the engine's (`BlockCache::sized_for`),
+//!   ghost and all.
 //! - `lru`: least recently used.
-//! - `s3fifo`, `s3fifo-1`: S3-FIFO (Yang et al., SOSP 2023): a 10% small
+//! - `s3fifo`, `s3fifo-1`: S3-FIFO (Yang et al., SOSP 2023), the model
+//!   (the engine's `today` is `s3fifo-1` with its ghost charged, and stops
+//!   an eviction at the first entry it evicts): a 10% small
 //!   FIFO, a 90% main FIFO with up to 3 reinsertions, and a ghost FIFO the
 //!   size of main; a page leaves small for main when its count is above 1
 //!   (`s3fifo`, the paper's Algorithm 1) or above 0 (`s3fifo-1`).
@@ -729,9 +739,13 @@ fn ev_of(e: &TraceEvent) -> Ev {
 /// recorded gets and inserts in order, recording it as the engine's was
 /// recorded, and compares the two records event by event.
 fn replay_today(events: &[Ev], head: &Head, key_page_share: u8, meta_page_share: u8) -> TodayCheck {
-    let cache: BlockCache<(), Arc<()>> = BlockCache::with_shares(
+    // Sized for the engine's pages, as `BlockCache::for_pages` sizes the
+    // engine's (slice 055: its S3-FIFO ghost is allocated, and charged, at
+    // creation).
+    let cache: BlockCache<(), Arc<()>> = BlockCache::sized_for(
         head.capacity,
         head.shards as usize,
+        head.page_charge,
         key_page_share,
         meta_page_share,
     );
