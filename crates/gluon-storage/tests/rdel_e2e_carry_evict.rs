@@ -7,8 +7,10 @@
 //! metadata share. L1 holds 3,000,000 small keys, whose tables' Full
 //! metadata (about 20 MiB) is twice the share; gets load and promote them
 //! until the share is full, mostly of unpinned residents nobody holds. L0
-//! then holds `N` disjoint range deletes (their own key range, so the L0
-//! pick takes no L1 table). The merged list alone is more than the
+//! then holds one fragment of `Q` sequences, under a snapshot (slice 049e,
+//! §5.10: a fragment is never split, so a streaming merge holds its list
+//! whole; 049d had `N` disjoint deletes), in its own key range, so the L0
+//! pick takes no L1 table. The merged list alone is more than the
 //! background share less the compaction's term (the fallback) plus the
 //! metadata share's unused bytes, so without eviction the carry is
 //! refused. `compact()` must succeed with no refusal and with residents
@@ -32,7 +34,7 @@ use gluon_storage::budget::{MemoryUsage, reserve_terms};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{FileLock, Fs, IoClock, ReadableFile, SimFs, WritableFile};
 use gluon_storage::range_del::FragListBuilder;
-use gluon_storage::{Db, Options};
+use gluon_storage::{Db, Options, WriteBatch};
 
 use rdel_e2e_util::check::{self, At};
 use rdel_e2e_util::model::{Model, Op};
@@ -227,24 +229,11 @@ fn dkey(i: u64, c: u8) -> Vec<u8> {
     k
 }
 
-/// `0..n` interleaved from both ends (a fixed order that is not sorted,
-/// so every L0 table spans the deletes' key range).
-fn interleaved(n: u64) -> Vec<u64> {
-    let mut v = Vec::with_capacity(n as usize);
-    let (mut lo, mut hi) = (0u64, n);
-    while lo < hi {
-        v.push(lo);
-        lo += 1;
-        if lo < hi {
-            hi -= 1;
-            v.push(hi);
-        }
-    }
-    v
-}
-
 const L1_KEYS: u64 = 3_000_000;
+/// Every 100th of `N` keys is put beside the fragment (049d's spot keys).
 const N: u64 = 40_000;
+/// The fragment's sequences (about 2.7 MiB of list).
+const Q: u64 = 340_000;
 const META_LIMIT: u64 = 10 * MIB;
 
 fn opts() -> Options {
@@ -330,18 +319,28 @@ fn carry_borrow_evicts_idle_residents() {
                 ctx,
             );
         }
-        for (j, i) in interleaved(N).into_iter().enumerate() {
-            write(
-                &db,
-                &mut m,
-                &[Op::Range(dkey(i, b'a'), Some(dkey(i, b'b')))],
-                false,
-                ctx,
-            );
-            if j % 3_000 == 2_999 {
+        // Slice 049e (§5.10, ruling 1): one fragment `[d0a, d0b)` of `Q`
+        // sequences (identical deletes) under a snapshot: a fragment is
+        // never split, so even a streaming merge holds its list whole (049d's
+        // `N` disjoint deletes are carried a piece at a time, and with no
+        // snapshot GC drops them). The model records the newest delete
+        // alone: reads at the latest sequence see only it.
+        let _snap = db.snapshot();
+        let mut b = WriteBatch::new();
+        for _ in 0..1_000 {
+            b.delete_range(&dkey(0, b'a'), Some(&dkey(0, b'b')));
+        }
+        let mut last = 0;
+        for j in 0..Q / 1_000 {
+            last = db
+                .write(&b, false)
+                .unwrap_or_else(|e| panic!("{ctx}: delete batch {j}: {e}"));
+            // 30,000 sequences a memtable, below its 256 KiB list cap.
+            if j % 30 == 29 {
                 db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
             }
         }
+        m.apply(&Op::Range(dkey(0, b'a'), Some(dkey(0, b'b'))), last);
         db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
         // Fill the room the flushes left with residents again.
         for i in (0..L1_KEYS).step_by(53) {
@@ -350,11 +349,10 @@ fn carry_borrow_evicts_idle_residents() {
 
         // Preconditions.
         let merged = {
-            let mut b = FragListBuilder::with_capacity(N as usize, N as usize, 20 * N as usize);
-            for i in 0..N {
-                b.push(&dkey(i, b'a'), Some(&dkey(i, b'b')), &[i + 1])
-                    .unwrap_or_else(|e| panic!("{ctx}: fixture: push {i}: {e:?}"));
-            }
+            let mut b = FragListBuilder::with_capacity(1, Q as usize, 20);
+            let seqs: Vec<u64> = (0..Q).rev().map(|i| last - (Q - 1) + i).collect();
+            b.push(&dkey(0, b'a'), Some(&dkey(0, b'b')), &seqs)
+                .unwrap_or_else(|e| panic!("{ctx}: fixture: push: {e:?}"));
             b.finish().memory_bytes()
         };
         let shape = db.shape();
@@ -396,18 +394,19 @@ fn carry_borrow_evicts_idle_residents() {
             .range_del_stats()
             .tables
             .iter()
-            .map(|t| u64::from(t.rd_fragments))
-            .sum();
+            .map(|t| t.rd_max_seq - t.rd_min_seq + 1)
+            .max()
+            .unwrap_or(0);
         eprintln!(
             "{ctx}: compact: {r:?}; peaks {p:?}; after {after:?}; {stats1:?}; {carried} \
-             fragments carried; shape {:?}",
+             sequences carried; shape {:?}",
             db.shape().tables
         );
         r.unwrap_or_else(|e| panic!("{ctx}: compact: {e}"));
         assert_eq!(after.carry_refusals, 0, "{ctx}: the carry was refused");
         assert!(
-            carried >= N,
-            "{ctx}: {carried} fragments carried, fewer than {N}"
+            carried >= Q,
+            "{ctx}: the fragment's sequences span {carried}, fewer than its {Q}"
         );
         assert_eq!(
             db.shape().tables.first().copied().unwrap_or(0),

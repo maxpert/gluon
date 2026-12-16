@@ -57,6 +57,15 @@
 //!   release snapshots; with one held it says `release old snapshots` and
 //!   not `no snapshot held`.
 //!
+//! **Slice 049e (§5.10, ruling 2)** rewrote, keeping each intent: M1
+//! holds a snapshot below the deletes and asserts that no refusal arises
+//! while the readers hold their residents (a streaming merge holds one
+//! piece, ruling 1); gap 1 carries one fragment of many sequences under a
+//! snapshot (a fragment is never split, so its list is held whole and the
+//! borrow cap still binds); gap 3's fixture is one fragment whose list
+//! passes the room: with no snapshot no refusal arises (GC), with one the
+//! text asks to release old snapshots and no longer names 049e.
+//!
 //! Every body runs under a watchdog (a spawned thread and a channel's
 //! `recv_timeout`, no sleeps). Deterministic: fixed seeds for the delete
 //! orders, printed.
@@ -74,7 +83,7 @@ use std::time::{Duration, Instant};
 
 use gluon_storage::budget::{MemoryUsage, range_del_flush_bytes, reserve_terms};
 use gluon_storage::db::{Background, IterOptions};
-use gluon_storage::fs::{FileLock, Fs, IoClock, ReadableFile, SimFs, SimRng, WritableFile};
+use gluon_storage::fs::{FileLock, Fs, IoClock, ReadableFile, SimFs, WritableFile};
 use gluon_storage::range_del::{FragList, FragListBuilder};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
@@ -142,17 +151,6 @@ fn bkey(i: u64) -> Vec<u8> {
     format!("b{i:010}").into_bytes()
 }
 
-/// `0..n` in an order drawn from `seed`.
-fn shuffled(n: u64, seed: u64) -> Vec<u64> {
-    let mut v: Vec<u64> = (0..n).collect();
-    let mut rng = SimRng::new(seed);
-    for i in (1..v.len()).rev() {
-        let j = rng.below(i as u64 + 1) as usize;
-        v.swap(i, j);
-    }
-    v
-}
-
 /// The disjoint delete `[d{i}a, d{i}b)`.
 fn ddel(db: &Db, i: u64) -> gluon_storage::Result<u64> {
     db.delete_range(&dkey(i, b'a'), Some(&dkey(i, b'b')))
@@ -176,11 +174,6 @@ fn disjoint_list(ids: impl IntoIterator<Item = u64>) -> FragList {
 fn is_over_budget<T: std::fmt::Debug>(r: &gluon_storage::Result<T>) -> bool {
     matches!(r, Err(Error::OverBudget(_)))
 }
-
-/// What the no-snapshot refusal text said on `e1dba8f`: the fragments
-/// themselves are too many. M1: a shortage the readers' residents cause
-/// is not that.
-const TOO_MANY_FRAGMENTS: &str = "more range tombstone fragments than one compaction can carry";
 
 // ---------------------------------------------------------------------------
 // A wrapper file system: the store sampled at the first table create
@@ -321,7 +314,7 @@ const M1_L1: u64 = 3_000_000;
 /// retried pick with `run_background_once` (the worker's step, not a
 /// `compact()`); `Threads` leaves it to the stalled writer's notification.
 fn m1_case(mode: Background) {
-    let name = format!("M1: a transient refusal ends when the readers drop ({mode:?})");
+    let name = format!("M1 (049e): no refusal while the readers hold residents ({mode:?})");
     let ctx_name = name.clone();
     watch(&name, Duration::from_secs(90), move |step| {
         let ctx = ctx_name.as_str();
@@ -374,45 +367,38 @@ fn m1_case(mode: Background) {
             its.len(),
             db.table_cache_stats()
         );
-        step.at("disjoint range deletes until a write is refused");
-        let mut refused = None;
+        // Slice 049e (§5.10, ruling 1): a snapshot below every delete keeps
+        // the carry at its full size (with none, GC drops it at the bottom);
+        // under a streaming merge the carry holds one piece at a time, so no
+        // refusal arises while the readers hold their residents.
+        let snap = db.snapshot();
+        step.at("disjoint range deletes with the readers held (no refusal arises)");
         for j in 0..60_000u64 {
             let i = if j % 2 == 0 { j / 2 } else { 1_000_000 - j / 2 };
-            if let Err(e) = ddel(&db, i) {
-                refused = Some((j, "delete_range", e));
-                break;
-            }
-            if j % 3_000 == 2_999
-                && let Err(e) = db.flush()
-            {
-                refused = Some((j, "flush", e));
-                break;
+            ddel(&db, i).unwrap_or_else(|e| {
+                panic!(
+                    "{ctx}: delete {j} refused while the readers are held (049e: no refusal \
+                     arises): {e}; {:?}; L0 {:?}",
+                    db.memory_usage(),
+                    db.shape().tables
+                )
+            });
+            if j % 3_000 == 2_999 {
+                db.flush().unwrap_or_else(|e| {
+                    panic!("{ctx}: flush after delete {j} refused while the readers are held: {e}")
+                });
+                let u = db.memory_usage();
+                assert_eq!(
+                    u.carry_refusals, 0,
+                    "{ctx}: after delete {j}: a carry was refused while the readers are held \
+                     (049e: a streaming merge holds one piece); {u:?}"
+                );
             }
         }
-        let at_refusal = db.memory_usage();
-        let l0 = db.shape().tables.first().copied().unwrap_or(0);
-        eprintln!("{ctx}: while held: {refused:?}; L0 {l0}; {at_refusal:?}");
-        let Some((j, what, Error::OverBudget(msg))) = refused else {
-            panic!("{ctx}: fixture: no refusal while the readers are held: {refused:?}");
-        };
-        assert!(
-            at_refusal.carry_refusals >= 1 && l0 >= 8,
-            "{ctx}: fixture: the refusal at delete {j} ({what}) is the L0 pick's: {} carries \
-             refused, L0 {l0}",
-            at_refusal.carry_refusals
-        );
+        let held = db.memory_usage();
+        eprintln!("{ctx}: after the deletes, the readers held: {held:?}");
         step.at("the readers drop");
         drop(its);
-        let gone = db.memory_usage();
-        eprintln!(
-            "{ctx}: readers gone: {gone:?}; {:?}",
-            db.table_cache_stats()
-        );
-        assert!(
-            gone.metadata.live < gone.metadata.limit,
-            "{ctx}: fixture: the metadata share has room once the readers are gone: {gone:?}"
-        );
-
         step.at("a write after the readers left, with no compact() call");
         let w =
             match mode {
@@ -457,20 +443,16 @@ fn m1_case(mode: Background) {
         );
         assert!(
             w.is_ok(),
-            "{ctx}: M1: a write after the readers left is still refused (the refusal for lack \
-             of room the readers held stays latched on the version and `oldest`): {w:?}"
+            "{ctx}: M1: a write after the readers left: {w:?}"
         );
         let l0 = db.shape().tables.first().copied().unwrap_or(0);
         assert!(l0 < 8, "{ctx}: L0 still at its stop trigger: {l0} tables");
-        // Checked after the latch, so a store that still latches fails on
-        // the write first.
-        assert!(
-            !msg.contains(TOO_MANY_FRAGMENTS),
-            "{ctx}: M1: the pick (delete {j}, {what}) was refused for lack of room the \
-             readers' residents held (they could not be evicted while held, and the write \
-             after they dropped succeeded), not because the store holds too many fragments; \
-             the refusal must name the shortage as transient: {msg:?}"
+        assert_eq!(
+            db.memory_usage().carry_refusals,
+            0,
+            "{ctx}: no carry refused at all (049e)"
         );
+        drop(snap);
         assert_eq!(
             db.get(b"after")
                 .unwrap_or_else(|e| panic!("{ctx}: get: {e}"))
@@ -522,10 +504,6 @@ fn gap1_opts() -> Options {
     o
 }
 
-/// Disjoint deletes in L0.
-const GAP1_N: u64 = 61_000;
-const GAP1_SEED: u64 = 49_051;
-
 /// Gap 1 (see the module docs).
 #[test]
 fn gap1_carry_borrow_capped_with_explicit_list_cap() {
@@ -540,10 +518,30 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
-        step.at("L0 tables of disjoint deletes");
-        for (j, &i) in shuffled(GAP1_N, GAP1_SEED).iter().enumerate() {
-            ddel(&db, i).unwrap_or_else(|e| panic!("{ctx} (seed {GAP1_SEED}): delete {j}: {e}"));
-            if j % 3_000 == 2_999 {
+        // Slice 049e (§5.10): one fragment `[g, h)` of `q` sequences under a
+        // snapshot. A fragment is never split, so a streaming merge holds
+        // its list whole, as 049d's carry held the merged list; with no
+        // snapshot GC would drop it at the bottom.
+        db.put(b"g5", b"dead")
+            .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
+        let snap = db.snapshot();
+        let limit0 = db.memory_usage().background.limit;
+        let cap0 = limit0 - rd;
+        let fallback0 = limit0 - comp_term - rd;
+        // Between the cap and the cap plus the fallback: 8 bytes a sequence.
+        let q = (cap0 + fallback0 / 2) / 8;
+        step.at("L0 tables of one fragment's sequences");
+        let mut b = WriteBatch::new();
+        for _ in 0..1_000 {
+            b.delete_range(b"g", Some(b"h"));
+        }
+        let mut done = 0u64;
+        while done < q {
+            db.write(&b, false)
+                .unwrap_or_else(|e| panic!("{ctx}: write after {done} sequences: {e}"));
+            done += 1_000;
+            // 100,000 sequences (800 KB) a memtable, below its 1 MiB cap.
+            if done.is_multiple_of(100_000) {
                 db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
             }
         }
@@ -564,9 +562,15 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
         );
         let cap = limit - rd;
         let fallback = limit - comp_term - rd;
-        let list = disjoint_list(0..GAP1_N).memory_bytes();
+        let list = {
+            let mut lb = FragListBuilder::with_capacity(1, done as usize, 2);
+            let seqs: Vec<u64> = (0..done).rev().map(|i| i + 2).collect();
+            lb.push(b"g", Some(b"h"), &seqs)
+                .unwrap_or_else(|e| panic!("{ctx}: fixture: push: {e:?}"));
+            lb.finish().memory_bytes()
+        };
         eprintln!(
-            "{ctx} (seed {GAP1_SEED}): L0 {l0}; background share {limit} B (flush term \
+            "{ctx}: one fragment of {done} sequences; L0 {l0}; background share {limit} B (flush term \
              {flush_term} B with its range tombstone part {rd} B, compaction term {comp_term} \
              B): borrow cap {cap} B, fallback {fallback} B; the carried list {list} B; \
              metadata {} B of {} B",
@@ -618,11 +622,20 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
              ({limit} B less the compaction term {comp_term} B and the range tombstone part \
              {rd} B = {fallback} B)"
         );
-        // Spot reads: under a delete, and beside one.
-        for i in (0..GAP1_N).step_by(997) {
-            let ctx = format!("{ctx}: d{i:08}");
-            assert_eq!(db.get(&dkey(i, b'a')).unwrap(), None, "{ctx}a");
-        }
+        assert!(
+            list <= cap + fallback,
+            "{ctx}: fixture: the fragment's list ({list} B) passes the cap plus the fallback"
+        );
+        assert_eq!(
+            db.get(b"g5").unwrap(),
+            None,
+            "{ctx}: g5 is under the fragment"
+        );
+        assert_eq!(
+            db.get_at(&snap, b"g5").unwrap().as_deref(),
+            Some(&b"dead"[..]),
+            "{ctx}: g5 at the snapshot"
+        );
     });
 }
 
@@ -693,23 +706,17 @@ fn gap2_flush_charges_range_delete_work_up_front() {
 // ---------------------------------------------------------------------------
 // Gap 3: the refusal message, each branch its own text
 
-/// Review 2's refusal fixture (`l0_refusal_without_snapshot_names_its_cause`):
-/// a carry that can neither borrow (a 1-byte metadata share) nor fall back
-/// (1,200 fragments with 1,000-byte bounds), so the first L0 pick at the
-/// stop trigger is refused under any carry rule; with `snapshot`, one
+/// Slice 049e (§5.10): review 2's refusal fixture (a 1-byte metadata
+/// share, nothing to borrow), with one fragment `[a, z)` whose list grows
+/// past the room instead of 1,200 disjoint fragments (a streaming merge
+/// carries those a piece at a time, ruling 1). Identical deletes in
+/// batches of 1,000 ops, a flush every 25,000 (each flush's triggered L0
+/// pick merges into L1), until a write is refused. With `snapshot`, one
 /// snapshot is held from before the first delete to after the refused
-/// write. Returns the refused write's text.
-fn refusal_text(snapshot: bool, ctx: &str) -> String {
-    const N: u64 = 1_200;
-    const BOUND: usize = 1_000;
-    const SEED: u64 = 49_046;
-    let bounds = |i: u64| {
-        let mut s = format!("k{i:05}").into_bytes();
-        s.resize(BOUND, b'a');
-        let mut e = s.clone();
-        e[BOUND - 1] = b'b';
-        (s, e)
-    };
+/// write. Returns the refused write's text, or `None` if none was refused
+/// after `MAX` sequences.
+fn refusal_text(snapshot: bool, ctx: &str) -> Option<String> {
+    const MAX: u64 = 600_000;
     let mut o = rdel_e2e_util::small(Background::Manual);
     o.memtable_bytes = 2 << 20;
     o.memtable_range_del_bytes = 256 << 10;
@@ -722,57 +729,67 @@ fn refusal_text(snapshot: bool, ctx: &str) -> String {
     let fs = SimFs::new();
     let db = open_ok(&fs, &o, ctx);
     let snap = snapshot.then(|| db.snapshot());
-    for (j, &i) in shuffled(N, SEED).iter().enumerate() {
-        let (s, e) = bounds(i);
-        db.delete_range(&s, Some(&e))
-            .unwrap_or_else(|err| panic!("{ctx} (seed {SEED}): delete {j} of {N}: {err}"));
+    let mut b = WriteBatch::new();
+    for _ in 0..1_000 {
+        b.delete_range(b"a", Some(b"z"));
     }
-    db.flush()
-        .unwrap_or_else(|e| panic!("{ctx} (seed {SEED}): flush: {e}"));
-    let shape = db.shape();
-    let l0 = shape.tables.first().copied().unwrap_or(0);
+    let mut done = 0;
+    let mut refused = None;
+    while done < MAX {
+        match db.write(&b, false) {
+            Ok(_) => done += 1_000,
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+        }
+        if done % 25_000 == 0 {
+            let r = db.flush();
+            assert!(
+                r.is_ok() || is_over_budget(&r),
+                "{ctx}: flush after {done} sequences: {r:?}"
+            );
+        }
+    }
+    let l0 = db.shape().tables.first().copied().unwrap_or(0);
     let refusals = db.memory_usage().carry_refusals;
-    assert!(
-        l0 >= 4 && refusals > 0,
-        "{ctx} (seed {SEED}): fixture: the first L0 pick is refused: L0 {l0}, {refusals} \
-         carries refused"
-    );
-    let r = db.put(b"after", b"v");
-    eprintln!("{ctx} (seed {SEED}): L0 {l0}, refusals {refusals}: {r:?}");
-    assert!(
-        is_over_budget(&r),
-        "{ctx}: a write behind the refused L0 pick returns OverBudget (decision 3): {r:?}"
-    );
+    eprintln!("{ctx}: {done} sequences, L0 {l0}, refusals {refusals}: {refused:?}");
     drop(snap);
-    let Err(Error::OverBudget(msg)) = r else {
-        unreachable!()
+    let e = refused?;
+    assert!(
+        refusals > 0,
+        "{ctx}: a write was refused with no carry refused: {e}"
+    );
+    let Error::OverBudget(msg) = e else {
+        panic!("{ctx}: a write behind the refused L0 pick returns OverBudget (decision 3): {e}")
     };
-    msg
+    Some(msg)
 }
 
-/// No snapshot held: the text says so, and does not ask to release one.
+/// Slice 049e (§5.10): with no snapshot held, no refusal arises: every
+/// sequence of the fragment is at or below `oldest`, and with nothing
+/// beneath (L1 is the bottom) its floor is dropped (§2.2, §2.3).
 #[test]
 fn gap3_l0_refusal_message_without_snapshot() {
-    let name = "gap 3: the L0 refusal's text with no snapshot held";
+    let name = "gap 3 (049e): no L0 refusal with no snapshot held";
     watch(name, Duration::from_secs(60), move |_| {
         let msg = refusal_text(false, name);
         assert!(
-            msg.contains("no snapshot held"),
-            "{name}: M-A: no snapshot is held, and the text must say so: {msg:?}"
-        );
-        assert!(
-            !msg.contains("release old snapshots"),
-            "{name}: M-A: no snapshot is held, yet the text asks to release them: {msg:?}"
+            msg.is_none(),
+            "{name}: no snapshot is held, so GC keeps the fragment's list short and no write \
+             is refused: {msg:?}"
         );
     });
 }
 
-/// A snapshot held: the text names it and asks to release old snapshots.
+/// A snapshot held: the refused write's text names it and asks to release
+/// old snapshots, does not say none is held, and no longer names 049e.
 #[test]
 fn gap3_l0_refusal_message_with_snapshot() {
     let name = "gap 3: the L0 refusal's text with a snapshot held";
     watch(name, Duration::from_secs(60), move |_| {
-        let msg = refusal_text(true, name);
+        let msg = refusal_text(true, name)
+            .unwrap_or_else(|| panic!("{name}: fixture: no write was refused"));
         assert!(
             msg.contains("release old snapshots"),
             "{name}: a snapshot is held, and the text must ask to release old snapshots: \
@@ -781,6 +798,10 @@ fn gap3_l0_refusal_message_with_snapshot() {
         assert!(
             !msg.contains("no snapshot held"),
             "{name}: a snapshot is held, yet the text says none is: {msg:?}"
+        );
+        assert!(
+            !msg.contains("049e"),
+            "{name}: the refusal's text no longer names 049e: {msg:?}"
         );
     });
 }

@@ -19,6 +19,21 @@
 //! [`clip`] cuts at the outputs' cuts. Pruning composes with merging and
 //! clipping with canonical joining, so a chain of compactions that ends
 //! in one level gives the same union as one merge.
+//!
+//! **Slice 049e (§5.10, ruling 2).** A compaction into the bottom now
+//! drops every floor (nothing lies beneath) and every covered version
+//! (design 05 §6.3, §6.4). [`expected_bottom`] is the GC-aware list at the
+//! bottom: per fragment, only the sequences above `oldest`. The cases
+//! keep their intent: `carry_case` compares with [`expected_bottom`] (the
+//! snapshot half carries the deletes written above it);
+//! `outputs_are_tag8_with_extended_bounds` and `section_cap` hold a
+//! snapshot from the open, so every sequence is above `oldest`;
+//! `entry_free_outputs` writes its fragments through the engine above a
+//! snapshot. `no_gc` is retired (replaced by 049e's
+//! `gc_drops_covered_versions`). Under ruling 1 (option A, a streaming
+//! merge) the only carry refusal left is a single fragment whose own list
+//! passes the room: the refusal store ([`refusal_fixture`]) is now one
+//! fragment of [`TABLES`] x [`PER_TABLE`] sequences under a snapshot.
 
 #![allow(dead_code)]
 
@@ -124,6 +139,19 @@ pub fn expected(tombs: &[Tomb], oldest: Seq) -> Vec<Frag> {
         f.seqs.dedup();
     }
     canon(prune(&merged, oldest))
+}
+
+/// Slice 049e: `canonical(prune(merge(tombs), oldest))` at the bottom,
+/// where nothing lies beneath any fragment (§2.2, §2.3): per fragment,
+/// only the sequences above `oldest`; a fragment left with none goes.
+pub fn expected_bottom(tombs: &[Tomb], oldest: Seq) -> Vec<Frag> {
+    let mut merged = Raw::new(tombs.to_vec()).fragments();
+    for f in &mut merged {
+        f.seqs.dedup();
+        f.seqs.retain(|&q| q > oldest);
+    }
+    merged.retain(|f| !f.seqs.is_empty());
+    canon(merged)
 }
 
 fn plain(d: Vec<disk::Frag>) -> Vec<Frag> {
@@ -459,7 +487,8 @@ pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bo
     // reads come after the sections are checked.
     db.compact_all()
         .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
-    let want = expected(&tombs, oldest);
+    // Slice 049e: the bottom, nothing beneath: every floor goes.
+    let want = expected_bottom(&tombs, oldest);
     let outs = check_outputs(&fs, 1, &want, &format!("{ctx} (oldest {oldest})"));
     assert!(!outs.is_empty(), "{ctx}: no output");
     check::full(
@@ -485,7 +514,8 @@ pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bo
 /// §4.6 049a low 1 (`compaction_carries_fragments`): test-made tag 8
 /// tables at L0 and L1, compacted (`compact_all`, outputs cut at 4 KiB);
 /// each output section is `clip(canonical(prune(merge(inputs), oldest)),
-/// cut[i-1], cut[i])`, and the union equals the inputs' (structurally,
+/// cut[i-1], cut[i])` with every floor dropped at the bottom (049e's
+/// [`expected_bottom`]), and the union equals the inputs' (structurally,
 /// hence `cover` at every key and `S >= oldest`). The fixed store, then
 /// seeded ones (`GLUON_RDEL_SEEDS`, default 20), half of them with a
 /// snapshot held and range deletes written above it. Fails on `main`:
@@ -524,6 +554,9 @@ pub fn outputs_are_tag8_with_extended_bounds() {
     o.memtable_bytes = 1 << 20;
     let fs = SimFs::new();
     let db = open_ok(&fs, &o, "open");
+    // Slice 049e: a snapshot from the open keeps every sequence above
+    // `oldest`, so the outputs carry every fragment.
+    let snap = db.snapshot();
     let mut m = Model::default();
     let mut rng = SimRng::new(0x049d_0b0b);
     for round in 0..3u64 {
@@ -565,7 +598,7 @@ pub fn outputs_are_tag8_with_extended_bounds() {
         );
     }
     db.compact_all().unwrap();
-    let want = expected(&model_tombs(&m, 0), m.last);
+    let want = expected(&model_tombs(&m, 0), snap.seq());
     let outs = check_outputs(&fs, 1, &want, "engine-made");
     assert!(
         outs.len() >= 2,
@@ -578,21 +611,30 @@ pub fn outputs_are_tag8_with_extended_bounds() {
         "the last output's largest is the fragment's end"
     );
     check::full(&db, &m, At::latest(&db), "after compact_all");
+    check::full(
+        &db,
+        &m,
+        At::snap(&snap),
+        "after compact_all, at the snapshot",
+    );
+    drop(snap);
     drop(db);
     let db = open_ok(&fs, &o, "reopen");
     check::full(&db, &m, At::latest(&db), "reopened");
 }
 
 /// §4.6 entry-free outputs: (1) when every entry is dropped (point
-/// deletes over older versions, at the bottom, no snapshot) the one
-/// fragment left is an entry-free tag 8 output; (2) when nothing at all
-/// is left, no output is written; (3) a run of fragments between two
+/// deletes over older versions, at the bottom, below the snapshot) the
+/// one fragment left is an entry-free tag 8 output; (2) when nothing at
+/// all is left, no output is written; (3) a run of fragments between two
 /// point keys passing `table_range_del_bytes` is written as entry-free
-/// outputs.
+/// outputs. Slice 049e: the fragments of (1) and (3) are written through
+/// the engine above a snapshot taken at the open, so they stay at the
+/// bottom (a floor at or below `oldest` would go).
 pub fn entry_free_outputs() {
     // (1)
     let mut l1 = spec(1, 10);
-    let mut l0 = spec(0, 50).frag(b"x", Some(b"y"), &[100]);
+    let mut l0 = spec(0, 50);
     for i in 0..10u64 {
         l1 = l1.put(&kk(i), 1 + i, b"old");
         l0 = l0.del(&kk(i), 20 + i);
@@ -600,11 +642,20 @@ pub fn entry_free_outputs() {
     let specs = [l1.clone(), l0];
     let (fs, _) = built::store(&specs, 120);
     let db = store::open(&fs, carry_opts(4096)).unwrap();
+    let mut m = built::model(&specs);
+    let snap = db.snapshot();
+    write(
+        &db,
+        &mut m,
+        &[Op::Range(b"x".to_vec(), Some(b"y".to_vec()))],
+        false,
+        "every entry dropped",
+    );
     db.compact_all().unwrap();
     let outs = check_outputs(
         &fs,
         1,
-        &expected(&tombs_of(&specs), 120),
+        &expected(&model_tombs(&m, 0), snap.seq()),
         "every entry dropped",
     );
     assert_eq!(outs.len(), 1, "every entry dropped: one output");
@@ -612,12 +663,14 @@ pub fn entry_free_outputs() {
         outs[0].meta.entries, 0,
         "every entry dropped: the output is entry-free"
     );
+    check::full(&db, &m, At::latest(&db), "every entry dropped");
     check::full(
         &db,
-        &built::model(&specs),
-        At::latest(&db),
-        "every entry dropped",
+        &m,
+        At::snap(&snap),
+        "every entry dropped, at the snapshot",
     );
+    drop(snap);
     drop(db);
     // (2)
     let mut l0 = spec(0, 50);
@@ -635,23 +688,29 @@ pub fn entry_free_outputs() {
     );
     drop(db);
     // (3)
-    let mut l0 = spec(0, 50).put(b"a", 1, b"a").put(b"z", 2, b"z");
-    let mut tombs = Vec::new();
-    for i in 0..400u64 {
-        tombs.push(Tomb {
-            start: format!("m{i:04}a").into_bytes(),
-            end: Some(format!("m{i:04}b").into_bytes()),
-            seq: 10 + i,
-        });
-    }
-    l0.frags = frags(&tombs);
+    let l0 = spec(0, 50).put(b"a", 1, b"a").put(b"z", 2, b"z");
     let specs = [l0];
     let (fs, _) = built::store(&specs, 1000);
     let mut o = carry_opts(4096);
     o.table_range_del_bytes = 4096;
     let db = store::open(&fs, o).unwrap();
+    let mut m = built::model(&specs);
+    let snap = db.snapshot();
+    for i in 0..400u64 {
+        write(
+            &db,
+            &mut m,
+            &[Op::Range(
+                format!("m{i:04}a").into_bytes(),
+                Some(format!("m{i:04}b").into_bytes()),
+            )],
+            false,
+            "a run past the cap",
+        );
+    }
+    let tombs = model_tombs(&m, 0);
     db.compact_all().unwrap();
-    let outs = check_outputs(&fs, 1, &expected(&tombs, 1000), "a run past the cap");
+    let outs = check_outputs(&fs, 1, &expected(&tombs, snap.seq()), "a run past the cap");
     assert!(
         outs.iter()
             .any(|o| o.meta.entries == 0 && !o.frags.is_empty()),
@@ -660,18 +719,20 @@ pub fn entry_free_outputs() {
             .map(|o| (o.meta.number, o.meta.entries, o.frags.len()))
             .collect::<Vec<_>>()
     );
+    check::full(&db, &m, At::latest(&db), "a run past the cap");
     check::full(
         &db,
-        &built::model(&specs),
-        At::latest(&db),
-        "a run past the cap",
+        &m,
+        At::snap(&snap),
+        "a run past the cap, at the snapshot",
     );
 }
 
 /// §4.6 section cap: with `table_range_del_bytes = 4 KiB`, no output
 /// section's stream passes it, except one holding a single fragment whose
 /// own record does (here a fragment of two 1,024-byte bounds and 300
-/// sequences kept by a snapshot; reported, not split). `range_del_stats`
+/// sequences kept by a snapshot; reported, not split). The snapshot is
+/// held from the open (slice 049e: every sequence above `oldest`). `range_del_stats`
 /// reports each table's section bytes as on disk.
 pub fn section_cap() {
     let mut o = carry_opts(64 << 10);
@@ -679,6 +740,9 @@ pub fn section_cap() {
     o.memtable_bytes = 1 << 20;
     let fs = SimFs::new();
     let db = open_ok(&fs, &o, "open");
+    // Slice 049e: the snapshot from the open, so every fragment stays at
+    // the bottom (a floor at or below `oldest` would go).
+    let snap = db.snapshot();
     let mut m = Model::default();
     let mut rng = SimRng::new(0x049d_cab0);
     for i in 0..300u64 {
@@ -697,7 +761,6 @@ pub fn section_cap() {
             "range",
         );
     }
-    let snap = db.snapshot();
     let big_s = vec![b'q'; 1024];
     let mut big_e = vec![b'q'; 1024];
     big_e[1023] = b'r';
@@ -851,51 +914,8 @@ pub fn snapshots_keep_lists() {
     drop(db);
 }
 
-/// §4.6 no GC: after `compact_all` with no snapshot, every covered
-/// version is still there (049e drops it): the outputs' `entries`
-/// (manifest) equal what `DropRule` alone keeps, counted from the model;
-/// and the model has covered versions to drop. Seeds as
-/// `compaction_carries_fragments`.
-pub fn no_gc() {
-    crate::rdel_e2e_util::for_each_seed(
-        "no_gc",
-        "GLUON_RDEL_SEED",
-        &crate::rdel_e2e_util::seeds_or(10),
-        |seed| {
-            let mut rng = SimRng::new(seed ^ 0x049d_06c0);
-            let mut o = carry_opts(8192);
-            o.memtable_bytes = 64 << 10;
-            o.l0_stop_trigger = 1000;
-            o.l0_compaction_trigger = 1000;
-            let fs = SimFs::new();
-            let db = open_ok(&fs, &o, &format!("seed {seed}"));
-            let mut m = Model::default();
-            let u: Vec<Vec<u8>> = (0..200).map(kk).collect();
-            for i in 0..600u64 {
-                let b = crate::rdel_e2e_util::ops::batch(&mut rng, &u, &m, 10, 3, i);
-                write(&db, &mut m, &b, false, &format!("seed {seed} op {i}"));
-                if i % 150 == 149 {
-                    db.flush().unwrap();
-                }
-            }
-            assert!(
-                m.covered_versions() > 0,
-                "seed {seed}: fixture: no covered version"
-            );
-            db.compact_all().unwrap();
-            let entries: u64 = disk::tables(&fs).iter().map(|(_, t)| t.entries).sum();
-            let want = m.kept_by_drop_rule(m.last, true);
-            assert_eq!(
-                entries,
-                want,
-                "seed {seed}: entries after compact_all, against DropRule alone ({} covered \
-                 versions in the model, which 049e drops)",
-                m.covered_versions()
-            );
-            check::full(&db, &m, At::latest(&db), &format!("seed {seed}"));
-        },
-    );
-}
+// Slice 049e (§5.10, ruling 2): `no_gc` is retired, replaced by
+// `rdel_gc_drop::gc_drops_covered_versions` (same fixture).
 
 // ---------------------------------------------------------------------------
 // Decision 3: the carry's TooLarge
@@ -926,23 +946,30 @@ pub fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'sta
     }
 }
 
-/// The refusal's store: a snapshot held; `F` identical deletes of
-/// `[a, z)` flushed to one L0 table (one fragment of `F` sequences);
-/// `M` single-key deletes inside it flushed to a second. Their merge is
-/// about `2·F·M` sequences (36 MB at 1,500 each), far above the
-/// background share (`budget::background_reserve`, a few MiB), and the
-/// pruning keeps them all (the snapshot is below every one).
-pub const F: u64 = 1500;
-pub const M: u64 = 1500;
+/// The refusal's store (slice 049e, ruling 1: under a streaming merge
+/// the only carry refusal left is a single fragment whose own list passes
+/// the room): a snapshot held; [`TABLES`] L0 tables, each of
+/// [`PER_TABLE`] identical deletes of `[a, z)`, so their merge is one
+/// fragment of `TABLES x PER_TABLE` sequences (about 2.4 MB of sequences),
+/// all above `oldest`. The metadata share is capped at 1 byte, so nothing
+/// can be borrowed, and the list cap is the derived one (no flush term
+/// for range tombstones): the room is the background share less the
+/// compaction's term (about 1.5 MiB), far below the fragment. L0's
+/// trigger is [`TABLES`], so the last flush's triggered pick takes them
+/// all. (049d's store, `F` deletes of `[a, z)` and `M` single-key deletes
+/// inside it, merges into small pieces a streaming merge carries.)
+pub const TABLES: u64 = 16;
+pub const PER_TABLE: u64 = 19_000;
 
 pub fn refusal_opts(mode: Background) -> Options {
     let mut o = small(mode);
     o.memtable_bytes = 8 << 20;
-    o.memtable_range_del_bytes = 1 << 20;
+    o.memtable_range_del_bytes = 256 << 10;
     o.wal_segment_bytes = 8 << 20;
-    o.l0_compaction_trigger = 2;
-    o.l0_stop_trigger = 4;
+    o.l0_compaction_trigger = TABLES as usize;
+    o.l0_stop_trigger = TABLES as usize + 2;
     o.max_imms = 2;
+    o.metadata_limit = Some(1);
     o
 }
 
@@ -950,8 +977,9 @@ pub fn is_over_budget<T: std::fmt::Debug>(r: &gluon_storage::Result<T>) -> bool 
     matches!(r, Err(Error::OverBudget(_)))
 }
 
-/// Builds the refusal's two L0 tables; the second `flush` may already be
-/// refused (its triggered compaction). Returns the snapshot.
+/// Builds the refusal's [`TABLES`] L0 tables; the last `flush` may already
+/// be refused (its triggered compaction). Returns the snapshot. The
+/// deletes go in batches of 1,000 ops (each op its own sequence).
 pub fn refusal_fixture(db: &Arc<Db>, m: &mut Model, ctx: &str) -> gluon_storage::Snapshot {
     for i in 0..20u64 {
         write(
@@ -963,30 +991,20 @@ pub fn refusal_fixture(db: &Arc<Db>, m: &mut Model, ctx: &str) -> gluon_storage:
         );
     }
     let snap = db.snapshot();
-    for _ in 0..F {
-        write(
-            db,
-            m,
-            &[Op::Range(b"a".to_vec(), Some(b"z".to_vec()))],
-            false,
-            ctx,
+    let ops: Vec<Op> = (0..1_000)
+        .map(|_| Op::Range(b"a".to_vec(), Some(b"z".to_vec())))
+        .collect();
+    for t in 0..TABLES {
+        for _ in 0..PER_TABLE / 1_000 {
+            write(db, m, &ops, false, ctx);
+        }
+        let d = Arc::clone(db);
+        let r = within(&format!("{ctx}: flush {t}"), move || d.flush());
+        assert!(
+            r.is_ok() || (t + 1 == TABLES && is_over_budget(&r)),
+            "{ctx}: flush {t} (the last one's triggered compaction may be refused): {r:?}"
         );
     }
-    let d = Arc::clone(db);
-    let r = within(&format!("{ctx}: first flush"), move || d.flush());
-    r.unwrap_or_else(|e| panic!("{ctx}: first flush: {e}"));
-    for i in 0..M {
-        let k = format!("b{i:05}").into_bytes();
-        let mut e = k.clone();
-        e.push(0);
-        write(db, m, &[Op::Range(k, Some(e))], false, ctx);
-    }
-    let d = Arc::clone(db);
-    let r = within(&format!("{ctx}: second flush"), move || d.flush());
-    assert!(
-        r.is_ok() || is_over_budget(&r),
-        "{ctx}: the second flush (its triggered compaction refused): {r:?}"
-    );
     snap
 }
 
@@ -999,8 +1017,8 @@ fn gtb_files(fs: &SimFs) -> Vec<String> {
         .collect()
 }
 
-/// Decision 3: the carry's `TooLarge` (a merged charge that does not fit
-/// the background share) ends the job before any output, with
+/// Decision 3: the carry's `TooLarge` (slice 049e: a single fragment
+/// whose list does not fit the room) ends the job before any output, with
 /// `OverBudget`, and does not poison: `compact()` and `compact_all()`
 /// return it; no table file is written; writes and reads go on; the
 /// refusal counter (`memory_usage().carry_refusals`) counts it. The
@@ -1017,8 +1035,8 @@ pub fn carry_refusal_does_not_poison_or_loop() {
     let snap = refusal_fixture(&db, &mut m, ctx);
     assert_eq!(
         db.shape().tables.first().copied(),
-        Some(2),
-        "{ctx}: two L0 tables"
+        Some(TABLES as usize),
+        "{ctx}: the fixture's L0 tables"
     );
     let files = gtb_files(&fs);
     let d = Arc::clone(&db);
@@ -1040,7 +1058,7 @@ pub fn carry_refusal_does_not_poison_or_loop() {
     );
     assert_eq!(
         db.shape().tables.first().copied(),
-        Some(2),
+        Some(TABLES as usize),
         "{ctx}: L0 unchanged"
     );
     let refusals = db.memory_usage().carry_refusals;
@@ -1110,7 +1128,7 @@ pub fn carry_refusal_does_not_poison_or_loop() {
 }
 
 /// Decision 3, writes never hang: the refused pick is L0's, and L0 reaches
-/// its stop threshold (`l0_stop_trigger` 4); a write then returns
+/// its stop threshold (`l0_stop_trigger`, [`TABLES`] + 2); a write then returns
 /// `OverBudget` instead of waiting, in `Manual` and in `Threads` (every
 /// call under a watchdog). Reads go on; the store is not poisoned: once
 /// the snapshot drops, `compact()` succeeds and writes go in again.
@@ -1142,7 +1160,7 @@ pub fn refused_l0_pick_write_returns_over_budget() {
         }
         assert_eq!(
             db.shape().tables.first().copied(),
-            Some(4),
+            Some(TABLES as usize + 2),
             "{ctx}: L0 at its stop threshold"
         );
         let d = Arc::clone(&db);

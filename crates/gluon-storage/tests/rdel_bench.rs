@@ -60,6 +60,29 @@
 //!   or section above its cap) are pinned by `rdel_e2e_write`'s queue test
 //!   through `Db::range_del_stats`, which A lacks.
 //!
+//! Slice 049e (§6) adds the compaction cells. They too use only APIs that
+//! exist at A (`Db::compact_all`, `Db::shape`, `Db::snapshot`, the `Fs`
+//! trait), so this file builds unchanged on A. They work on copies of a
+//! second base, `$GLUON_BENCH_DIR/rdel-<keys>-l0`: the same 1M keys and
+//! values written through `StdFs::uncached()` with `Background::Manual`
+//! and an L0 trigger of 1,000, flushed per memtable and never compacted
+//! (L0 tables only), built once on the first compaction cell (row
+//! `load_l0`). The cell's `Fs` wraps `StdFs::uncached()` and counts the
+//! bytes read (`read_exact_at`, `read_block`) while `compact_all` runs.
+//!
+//! - **`compact_none`** (A/B): ns per merged entry (the tables' entries
+//!   before, `Db::shape().entries`) for `compact_all` of a fresh copy with
+//!   no range delete. Pass: B/A <= 1.02.
+//! - **`compact_gc`** (B only; runs on A too, where nothing is dropped):
+//!   4,096 disjoint range deletes over the copy, each over `keys/8,192`
+//!   keys at `key(j * keys/4,096)`: half the keys. Two variants, each on
+//!   its own fresh copy: `snapshot=none` (no snapshot: GC drops, §2.1 to
+//!   §2.4) and `snapshot=held` (a snapshot taken before the deletes and
+//!   held through `compact_all`: GC off, no skip). ns per merged entry,
+//!   entries before and after, and bytes read are reported: the held
+//!   variant's bytes read are those without §2.4's skip, the other's
+//!   those with it. Gate (question 7): held <= 1.02 x `compact_none`.
+//!
 //! Every row reports allocations per op (a counting `GlobalAlloc`; 0 for
 //! both `cover` cells) and the SIMD level (`GLUON_SIMD`).
 //!
@@ -95,6 +118,7 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use gluon_storage::db::Background;
+use gluon_storage::fs::{BlockBuf, FileLock, Fs, IoClock, ReadableFile, WritableFile};
 use gluon_storage::fs::{SimRng, StdFs};
 use gluon_storage::key::MAX_SEQ;
 use gluon_storage::range_del::{FragList, FragListBuilder, MemFrags, Seq};
@@ -417,9 +441,11 @@ fn rdel_bench_cells() {
             "get_dead" => store::get_dead(&cfg),
             "write" => store::write(&cfg),
             "queue" => store::queue(&cfg),
+            "compact_none" => compact::compact_none(&cfg),
+            "compact_gc" => compact::compact_gc(&cfg),
             other => panic!(
                 "unknown cell {other:?} (cover, mem_cover, insert, load, get_none_ec, get_live, \
-                 get_live0, get_dead, write, queue)"
+                 get_live0, get_dead, write, queue, compact_none, compact_gc)"
             ),
         }
     }
@@ -770,6 +796,229 @@ mod store {
                     rss_kib()
                 ),
             );
+            db.close().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049e §6: the compaction cells (module docs). APIs of A only.
+
+mod compact {
+    use super::*;
+    use std::io;
+
+    /// Bytes read through the file system.
+    #[derive(Debug, Default)]
+    struct ReadBytes(AtomicU64);
+
+    /// `StdFs::uncached()` counting the bytes it reads.
+    #[derive(Debug, Clone)]
+    struct ByteFs {
+        inner: Arc<dyn Fs>,
+        read: Arc<ReadBytes>,
+    }
+
+    #[derive(Debug)]
+    struct ByteRead {
+        inner: Arc<dyn ReadableFile>,
+        read: Arc<ReadBytes>,
+    }
+
+    impl ReadableFile for ByteRead {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.read.0.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            self.inner.read_exact_at(offset, buf)
+        }
+        fn read_block(
+            &self,
+            offset: u64,
+            len: usize,
+            spare: Option<BlockBuf>,
+        ) -> io::Result<BlockBuf> {
+            self.read.0.fetch_add(len as u64, Ordering::Relaxed);
+            self.inner.read_block(offset, len, spare)
+        }
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+    }
+
+    impl Fs for ByteFs {
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.inner.create_dir_all(path)
+        }
+        fn create_dir(&self, path: &Path) -> io::Result<()> {
+            self.inner.create_dir(path)
+        }
+        fn remove_dir(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove_dir(path)
+        }
+        fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+            self.inner.create(path)
+        }
+        fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>> {
+            Ok(Arc::new(ByteRead {
+                inner: self.inner.open(path)?,
+                read: Arc::clone(&self.read),
+            }))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+        fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn sync_file(&self, path: &Path) -> io::Result<()> {
+            self.inner.sync_file(path)
+        }
+        fn nonce(&self) -> u64 {
+            self.inner.nonce()
+        }
+        fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+            self.inner.lock(path)
+        }
+        fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
+            self.inner.lock_existing(path)
+        }
+        fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
+            self.inner.io_clock()
+        }
+    }
+
+    fn options() -> Options {
+        let mut o = store::options(0);
+        o.background = Background::Manual;
+        o.l0_compaction_trigger = 1000;
+        o.l0_stop_trigger = 1000;
+        o
+    }
+
+    fn root() -> PathBuf {
+        store::base().with_file_name(format!("rdel-{}-l0", store::keys()))
+    }
+
+    /// The L0-only base, built once (row `load_l0`).
+    fn base(cfg: &Cfg) -> PathBuf {
+        let dir = root();
+        if dir.join("LOADED").exists() {
+            return dir;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(StdFs::uncached(), &dir, options()).unwrap();
+        let mut b = WriteBatch::new();
+        for i in 0..store::keys() {
+            b.put(&key(i), &store::value(i));
+            if b.len() >= 1000 {
+                db.write(&b, false).unwrap();
+                b = WriteBatch::new();
+            }
+        }
+        if !b.is_empty() {
+            db.write(&b, false).unwrap();
+        }
+        db.flush().unwrap();
+        let shape = db.shape();
+        db.close().unwrap();
+        std::fs::write(dir.join("LOADED"), b"").unwrap();
+        cfg.row(
+            "load_l0",
+            &format!("keys={} tables={:?}", store::keys(), shape.tables),
+        );
+        dir
+    }
+
+    /// A fresh copy of the L0 base, opened on a byte-counting `StdFs`.
+    fn open_copy(cfg: &Cfg, cell: &str) -> (Db, Arc<ReadBytes>, PathBuf) {
+        let from = base(cfg);
+        let to = from.with_file_name(format!("rdel-{}-l0-{cell}", store::keys()));
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::create_dir_all(&to).unwrap();
+        for e in std::fs::read_dir(&from).unwrap() {
+            let e = e.unwrap();
+            assert!(
+                e.file_type().unwrap().is_file(),
+                "{}: a flat store",
+                from.display()
+            );
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+        let read = Arc::new(ReadBytes::default());
+        let fs = ByteFs {
+            inner: StdFs::uncached(),
+            read: Arc::clone(&read),
+        };
+        let db = Db::open(Arc::new(fs), &to, options()).unwrap();
+        (db, read, to)
+    }
+
+    /// Times `compact_all` of `db`: one row.
+    fn timed(cfg: &Cfg, cell: &str, what: &str, db: &Db, read: &ReadBytes) {
+        db.flush().unwrap();
+        let before: u64 = db.shape().entries.iter().sum();
+        let r0 = read.0.load(Ordering::Relaxed);
+        let a0 = ALLOCS.load(Ordering::Relaxed);
+        let t = Instant::now();
+        db.compact_all().unwrap();
+        let ns = t.elapsed().as_nanos() as f64;
+        let allocs = (ALLOCS.load(Ordering::Relaxed) - a0) as f64;
+        let bytes = read.0.load(Ordering::Relaxed) - r0;
+        let after: u64 = db.shape().entries.iter().sum();
+        let per = before.max(1) as f64;
+        cfg.row(
+            cell,
+            &format!(
+                "{what} entries_before={before} entries_after={after} ops={before} \
+                 ns_per_op={:.1} allocs_per_op={:.3} bytes_read={bytes}",
+                ns / per,
+                allocs / per
+            ),
+        );
+    }
+
+    /// `compact_none`: no range delete.
+    pub fn compact_none(cfg: &Cfg) {
+        let (db, read, dir) = open_copy(cfg, "compact_none");
+        timed(cfg, "compact_none", "snapshot=none deletes=0", &db, &read);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `compact_gc`: 4,096 disjoint deletes over half the keys; no
+    /// snapshot, then a snapshot held below them.
+    pub fn compact_gc(cfg: &Cfg) {
+        const DELETES: u64 = 4096;
+        for held in [false, true] {
+            let cell = if held {
+                "compact_gc-held"
+            } else {
+                "compact_gc-none"
+            };
+            let (db, read, dir) = open_copy(cfg, cell);
+            let snap = held.then(|| db.snapshot());
+            let span = store::keys() / DELETES;
+            for j in 0..DELETES {
+                let mut b = WriteBatch::new();
+                b.delete_range(&key(j * span), Some(&key(j * span + span / 2)));
+                db.write(&b, false).unwrap();
+            }
+            let what = format!(
+                "snapshot={} deletes={DELETES}",
+                if held { "held" } else { "none" }
+            );
+            timed(cfg, "compact_gc", &what, &db, &read);
+            drop(snap);
             db.close().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }

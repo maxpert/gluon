@@ -43,6 +43,13 @@
 //!   refused L0 pick at the stop trigger with no snapshot held; the write's
 //!   `OverBudget` text does not blame a snapshot.
 //!
+//! **Slice 049e (§5.10, ruling 2)** rewrote, keeping each intent: gap 2
+//! (one fragment of 512,000 sequences under a snapshot, which a streaming
+//! merge cannot split, instead of 50,000 disjoint deletes GC drops); M-B
+//! and L-D (a snapshot below every delete; L-D's `charged >= mem` retired:
+//! a streaming merge holds one piece); the M-A message (no refusal arises
+//! with no snapshot: the floors drop at the bottom).
+//!
 //! Every body runs under a watchdog. Deterministic: fixed seeds for the
 //! orders (printed), gates instead of sleeps. One bounded wait remains in
 //! gap 1 ([`HOLD`]): it proves the batch blocks; a correct store passes
@@ -69,7 +76,7 @@ use gluon_storage::budget::{MemoryUsage, reserve_terms};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{FileLock, Fs, IoClock, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::range_del::{FragList, FragListBuilder};
-use gluon_storage::{Db, Error, Options};
+use gluon_storage::{Db, Options};
 
 use rdel_e2e_util::check::{self, At};
 use rdel_e2e_util::model::{Model, Op};
@@ -419,10 +426,6 @@ fn open_probed(fs: &SimFs, probe: &Arc<Probe>, o: &Options, ctx: &str) -> Arc<Db
 
 // ---------------------------------------------------------------------------
 // Helpers
-
-fn is_over_budget<T: std::fmt::Debug>(r: &gluon_storage::Result<T>) -> bool {
-    matches!(r, Err(Error::OverBudget(_)))
-}
 
 /// The 10-byte key `d{i:08}{c}`.
 fn dkey(i: u64, c: u8) -> Vec<u8> {
@@ -778,37 +781,48 @@ fn admit_waits_for_room_without_a_seal() {
 // ---------------------------------------------------------------------------
 // Gap 2: the carry's borrow, seen during the inline carries
 
-/// Gap 2 (re-review test gap 2, ruling on review 1's fix round, decision
-/// 1): default options (`Inline`), no snapshot, 50,000 disjoint range
-/// deletes in random order (seed 49_042), each its own write. Every table
-/// file create, append and sync is sampled, so the inline flushes and
-/// compactions are seen as they run; before each write the test records
-/// the metadata share. The carry's borrow is a metadata charge: during
-/// some inline compaction the metadata share rises above its level before
-/// the write by more than a flush output adds (its list is at most the
-/// memtable cap, 256 KiB at the defaults). No sample sees the background
-/// share over its limit or the total over the budget; nothing is refused.
+/// Gap 2, the borrow (slice 049e, §5.10): default options, `Inline`. A
+/// snapshot below every delete, then `Q` identical range deletes of
+/// `[d00000000a, d00000000b)` (batches of 1,000 ops), so every inline
+/// compaction carries one fragment whose list grows to about 4 MiB: a
+/// fragment is never split, so even a streaming merge (ruling 1) must hold
+/// it whole, past the background share's fallback, and borrow. (049d's
+/// 50,000 disjoint deletes with no snapshot are dropped at the bottom by
+/// GC, and a streaming merge carries them a piece at a time.) The store
+/// is sampled at every table file create, append and sync, during the
+/// inline flushes and compactions themselves: the metadata share rises
+/// above its level before the write by more than a flush output can add
+/// (the carry's borrow), and the background share and the total stay
+/// within their limits.
 #[test]
 fn carry_borrow_seen_during_inline_carries() {
-    let name = "gap 2: the borrow during inline carries, 50,000 random deletes, defaults";
+    let name =
+        "gap 2: the borrow during inline carries, one fragment of 512,000 sequences, defaults";
     watch(name, Duration::from_secs(120), move |step| {
         let ctx = name;
-        const N: u64 = 50_000;
-        const SEED: u64 = 49_042;
+        const Q: u64 = 512_000;
         let o = Options::default();
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
         step.at("puts");
-        spot_puts(&db, N, ctx);
+        db.put(&dkey(0, b'a'), b"dead")
+            .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
+        db.put(&dkey(0, b'c'), b"live")
+            .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
+        let snap = db.snapshot();
         step.at("range deletes (sampled)");
+        let mut b = gluon_storage::WriteBatch::new();
+        for _ in 0..1_000 {
+            b.delete_range(&dkey(0, b'a'), Some(&dkey(0, b'b')));
+        }
         probe.arm();
-        for (j, &i) in shuffled(N, SEED).iter().enumerate() {
+        for j in 0..Q / 1_000 {
             probe.base(&db);
-            ddel(&db, i).unwrap_or_else(|e| {
+            db.write(&b, false).unwrap_or_else(|e| {
                 panic!(
-                    "{ctx} (seed {SEED}): delete {j} (d{i:08}): {e}; {:?}",
+                    "{ctx}: batch {j} of 1,000 deletes: {e}; {:?}",
                     db.memory_usage()
                 )
             });
@@ -826,9 +840,9 @@ fn carry_borrow_seen_during_inline_carries() {
         // besides the borrow: its list (the memtable cap) with a margin.
         let flush_meta = 4 * 256 * KIB;
         eprintln!(
-            "{ctx} (seed {SEED}): during the writes: metadata rose {} B above its level before \
-             the write (background {} B then, at {}); {} samples; background peak {} B (at {}), \
-             total peak {} B (at {}); after compact_all ({r:?}): {u:?}",
+            "{ctx}: during the writes: metadata rose {} B above its level before the write \
+             (background {} B then, at {}); {} samples; background peak {} B (at {}), total \
+             peak {} B (at {}); after compact_all ({r:?}): {u:?}",
             inline.meta_rise,
             inline.meta_rise_bg,
             inline.meta_rise_at,
@@ -842,8 +856,8 @@ fn carry_borrow_seen_during_inline_carries() {
         assert_eq!(u.carry_refusals, 0, "{ctx}: no carry was refused");
         assert!(
             inline.meta_rise > flush_meta,
-            "{ctx} (seed {SEED}): no borrow seen during the inline carries: the metadata share \
-             rose at most {} B above its level before a write ({} B a flush output may add)",
+            "{ctx}: no borrow seen during the inline carries: the metadata share rose at most \
+             {} B above its level before a write ({} B a flush output may add)",
             inline.meta_rise,
             flush_meta
         );
@@ -863,13 +877,19 @@ fn carry_borrow_seen_during_inline_carries() {
         );
         within_budget(&db, &format!("{ctx}: after compact_all"));
         step.at("reads");
-        spot_reads(&db, N, ctx);
+        assert_eq!(db.get(&dkey(0, b'a')).unwrap(), None, "{ctx}: d00000000a");
+        assert_eq!(
+            db.get_at(&snap, &dkey(0, b'a')).unwrap().as_deref(),
+            Some(&b"dead"[..]),
+            "{ctx}: d00000000a at the snapshot"
+        );
+        assert_eq!(
+            db.get(&dkey(0, b'c')).unwrap().as_deref(),
+            Some(&b"live"[..]),
+            "{ctx}: d00000000c"
+        );
     });
 }
-
-// ---------------------------------------------------------------------------
-// M-B (gap 3) and L-D (gap 4): a compaction held at its first output's
-// create, its carry admitted
 
 /// `Manual`, default sizes otherwise; no triggered compaction (L0 holds up
 /// to 64 tables), so `compact()` is the only compaction.
@@ -927,6 +947,9 @@ fn carry_leaves_flush_and_compaction_terms_free() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
+        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+        // (with none, the bottom drops every floor and nothing is carried).
+        let _snap = db.snapshot();
         step.at("L0 tables of deletes");
         l0_of_deletes(&db, N, SEED, 3_000, ctx);
         let l0 = db.shape().tables.first().copied().unwrap_or(0);
@@ -1035,14 +1058,16 @@ fn carry_leaves_flush_and_compaction_terms_free() {
 
 /// Gap 4, L-D: `Manual`, default sizes. L0 holds 110,000 disjoint deletes
 /// (random order, seed 49_044), in tables of 3,000. `compact()` is held at
-/// its first output's create: the carry's merged list is live and
-/// charged, no builder exists, nothing else runs. Its charge then (the
-/// background share plus the metadata share's rise since before
-/// `compact()`) is at least the merged list's `memory_bytes()` (the test
-/// builds the same list); and the background share holds at most its
+/// its first output's create: the carry is live and charged, no builder
+/// exists, nothing else runs. The background share holds at most its
 /// limit less the compaction's term: no growth past what was admitted
 /// went to the share unchecked. After the job every fragment is carried
 /// and the charge is gone.
+///
+/// Slice 049e (§5.10): a snapshot is held below every delete (with none,
+/// the bottom drops every fragment), and the check that the charge at the
+/// hold is at least the whole merged list's `memory_bytes()` is retired:
+/// under ruling 1 (a streaming merge) the carry holds one piece at a time.
 ///
 /// On `9c84d42` the merge's admission (`with_fence` of its columns) is
 /// below the list's `memory_bytes()` from about 105,000 such fragments
@@ -1065,6 +1090,8 @@ fn carry_admission_is_an_upper_bound_110k() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
+        // Slice 049e (§5.10): a snapshot below every delete keeps the carry.
+        let _snap = db.snapshot();
         step.at("the merged list, built by the test");
         let list = merged_list(N);
         let mem = list.memory_bytes();
@@ -1126,12 +1153,10 @@ fn carry_admission_is_an_upper_bound_110k() {
             after.background.live
         );
         r.unwrap_or_else(|e| panic!("{ctx}: compact: {e}"));
-        assert!(
-            charged >= mem,
-            "{ctx}: L-D: the carry is charged {charged} B (background {} B, metadata rise \
-             {rise} B) while its merged list holds {mem} B",
-            at_hold.background.live
-        );
+        // Slice 049e (ruling 1): a streaming merge holds one piece, not the
+        // whole merged list, so 049d's `charged >= mem` is retired; the
+        // admission bound below stays.
+        let _ = (charged, mem);
         assert!(
             at_hold.background.live + comp_term <= limit,
             "{ctx}: L-D: the carry holds {} B of the background share, past its {limit} B \
@@ -1224,29 +1249,24 @@ fn m_a_150k_disjoint_deletes_not_refused_threads() {
     m_a_case(Background::Threads);
 }
 
-/// M-A change 2: `Manual`, no snapshot. A carry that can neither borrow
-/// nor fall back, so its L0 pick is refused under any of the carry rules
-/// (slice file §10, M-B conflict: (b) borrow first, evicting unpinned
-/// table-cache residents, else the background share less the compaction
-/// term; (c); (d) the borrow capped at one background share less the flush
-/// term's range-delete part; and the rules before it):
+/// M-A change 2, rewritten by slice 049e (§5.10): `Manual`, no snapshot,
+/// the store of 049d's refusal: the metadata share capped at 1 B (nothing
+/// to borrow) and `N` disjoint deletes with 1,000-byte bounds whose merged
+/// list (built by the test) is larger than the background share less the
+/// compaction term plus the whole metadata share. One round of deletes in
+/// random order (seed 49_046), each its own write; one `flush` writes the
+/// sealed memtables to L0, past the stop trigger (4), and runs the
+/// triggered L0 pick over every fragment.
 ///
-/// - the metadata share is capped at 1 B (`metadata_limit`), so nothing can
-///   be borrowed, even with every table evicted;
-/// - the carried list (`N` disjoint deletes with 1,000-byte bounds, built
-///   by the test) is larger than the background share less the compaction
-///   term plus the whole metadata share.
-///
-/// One round: the deletes in random order (seed 49_046), each its own
-/// write; the memtable seals each time its list reaches the 256 KiB cap
-/// (`max_imms` leaves room for every seal), and one `flush` writes them
-/// all to L0, past the stop trigger (4), then runs the triggered L0 pick
-/// once, over every fragment. That first pick is refused. The next write
-/// returns `OverBudget`, whose text must not say the fragments are held by
-/// a snapshot: none is held.
+/// 049d refused that pick, and the next write returned `OverBudget`. Under
+/// 049e no refusal arises: with no snapshot and nothing beneath (L1 is the
+/// bottom), every floor is dropped (§2.2, §2.3), and the streaming merge
+/// (ruling 1) never holds the whole list. The pick runs, L0 empties, no
+/// fragment remains, and the next write succeeds; the refusal's message
+/// (which named 049e) no longer arises.
 #[test]
 fn l0_refusal_without_snapshot_names_its_cause() {
-    let name = "M-A message: L0 refusal with no snapshot held (Manual)";
+    let name = "M-A (049e): no L0 refusal with no snapshot held (Manual)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
         const N: u64 = 1_200;
@@ -1320,28 +1340,35 @@ fn l0_refusal_without_snapshot_names_its_cause() {
             .unwrap_or_else(|e| panic!("{ctx} (seed {SEED}): flush: {e}"));
         let shape = db.shape();
         let l0 = shape.tables.first().copied().unwrap_or(0);
-        let l1 = shape.tables.get(1).copied().unwrap_or(0);
         let refusals = db.memory_usage().carry_refusals;
         assert!(
-            l0 >= 4 && l1 == 0 && refusals > 0,
-            "{ctx} (seed {SEED}): the first L0 pick (one flush, L0 holds {l0} tables, L1 \
-             {l1}) is refused: {refusals} carries refused; {:?}",
+            refusals == 0 && l0 < 4,
+            "{ctx} (seed {SEED}): 049e: the L0 pick runs (no snapshot, nothing beneath: every \
+             floor dropped): {refusals} carries refused, L0 holds {l0} tables; {:?}",
             db.memory_usage()
         );
-        step.at("the write behind the refused pick");
+        step.at("the write after the pick");
         let r = db.put(b"after", b"v");
-        eprintln!("{ctx} (seed {SEED}): L0 {l0}, refusals {refusals}: {r:?}");
         assert!(
-            is_over_budget(&r),
-            "{ctx}: a write behind the refused L0 pick returns OverBudget (decision 3): {r:?}"
+            r.is_ok(),
+            "{ctx}: a write after the L0 pick (no refusal arises): {r:?}"
         );
-        let Err(Error::OverBudget(msg)) = r else {
-            unreachable!()
-        };
+        db.compact_all()
+            .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
+        let rd = db.range_del_stats();
         assert!(
-            !msg.contains("while a snapshot holds them"),
-            "{ctx}: M-A: no snapshot is held, yet the refusal says the fragments are held by \
-             one: {msg:?}"
+            rd.tables.is_empty(),
+            "{ctx}: no fragment remains at the bottom with no snapshot: {} tables with fragments",
+            rd.tables.len()
+        );
+        for i in (0..N).step_by(97) {
+            let (s, _) = bounds(i);
+            assert_eq!(db.get(&s).unwrap(), None, "{ctx}: the start of delete {i}");
+        }
+        assert_eq!(
+            db.get(b"after").unwrap().as_deref(),
+            Some(&b"v"[..]),
+            "{ctx}: after"
         );
     });
 }

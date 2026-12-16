@@ -890,3 +890,17 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
 fn range_deletes_snapshot_across_range_delete() {
     rdel_e2e_util::crash_cases::snapshot_across_range_delete();
 }
+
+// ---------------------------------------------------------------------------
+// Slice 049e §5.7: compaction GC (new functions only; the cases live in
+// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+#[path = "rdel_gc_util/crash_cases.rs"]
+mod rdel_gc_crash;
+
+/// Slice 049e §5.7 `flush_drop_crash`: a snapshot across a range delete keeps its versions through GC; released, a cut lands inside the compaction that drops them.
+#[test]
+fn range_deletes_gc_snapshot_then_release_gc() {
+    rdel_gc_crash::snapshot_then_release_gc();
+}

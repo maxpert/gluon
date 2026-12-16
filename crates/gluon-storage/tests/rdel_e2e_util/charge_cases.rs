@@ -334,9 +334,16 @@ fn newest(fs: &SimFs, level: usize) -> gluon_storage::manifest::TableMeta {
 ///    `main`);
 /// 4. a shell load (that store's L1 table, after the table cache is
 ///    emptied, read by a `get`).
+///
+/// A snapshot is held from the open (slice 049e): with none, the
+/// compaction into the bottom would drop every fragment.
 pub fn engine_charges_before_section_decode() {
     for (case, limit) in [("roomy", None), ("capped", Some(1u64))] {
         let (fs, probe, db) = open_probed(limit);
+        // Slice 049e (§5.10): a snapshot from the open keeps every fragment
+        // above `oldest`, so the compaction's output (the bottom) still has
+        // a section to load.
+        let snap = db.snapshot();
         let mut m = Model::default();
         // The empty store's metadata (no table loaded).
         let base = db.memory_usage().metadata.live;
@@ -402,5 +409,6 @@ pub fn engine_charges_before_section_decode() {
             charged_before_decode(&ev, t.number, tot, &format!("{case}: 4. a shell load"));
             metadata_is_the_tables(&db, &fs, base, &format!("{case}: after the shell load"));
         }
+        drop(snap);
     }
 }
