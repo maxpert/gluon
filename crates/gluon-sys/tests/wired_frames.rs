@@ -1,7 +1,9 @@
 //! Slice 054, acceptance 1 (the arena's unit tests) and acceptance 2 (the
-//! wired state, in `gluon-sys`): [`WiredFrames`], a region of 4 KiB frames,
-//! 16 KiB-aligned, wired with `mlock` slab by slab (a slab at most 1 MiB,
-//! or the whole region if smaller) on macOS, unwired only when dropped.
+//! wired state, in `gluon-sys`): [`WiredFrames`], an arena of 4 KiB frames
+//! in slabs of at most 1 MiB (256 frames), each 16 KiB-aligned, allocated
+//! one at a time as frames are first handed out (§10 ruling R1) and wired
+//! with `mlock` slab by slab on macOS, unwired only when dropped. The tests
+//! read the slabs through `slab_regions()`; a slot is (slab, index).
 //!
 //! - [`slots_are_distinct_aligned_and_inside_the_region`]
 //! - [`frames_given_back_are_handed_out_again`]
@@ -27,7 +29,7 @@ use std::collections::BTreeSet;
 
 use gluon_sys::{WiredFrame, WiredFrames};
 
-use wired_util::{FRAME, REGION_ALIGN, SLAB, check_stamp, seeds, slot_of, stamp};
+use wired_util::{FRAME, REGION_ALIGN, SLAB, SLAB_FRAMES, check_stamp, seeds, slot_of, stamp};
 
 /// The arena sizes the unit tests use: one frame, a few, around a 16 KiB
 /// VM page (4 frames) and a 1 MiB slab (256 frames), and past it.
@@ -67,18 +69,45 @@ fn slots_are_distinct_aligned_and_inside_the_region() {
             let a = arena(n, wire, &ctx);
             assert_eq!(a.capacity(), n, "{ctx}: capacity");
             assert_eq!(a.available(), n, "{ctx}: available before any take");
-            let r = a.region();
-            assert!(
-                r.start.is_multiple_of(REGION_ALIGN),
-                "{ctx}: the region starts at {:#x}, not 16 KiB-aligned",
-                r.start
-            );
-            assert_eq!(r.end - r.start, n * FRAME, "{ctx}: the region's length");
             let mut frames = take_all(&a, &ctx);
+            // The slabs, once every frame is out: 16 KiB-aligned, 256
+            // frames each but the last, n frames in all, none overlapping.
+            let regions = a.slab_regions();
+            assert_eq!(
+                regions.len(),
+                n.div_ceil(SLAB_FRAMES),
+                "{ctx}: slabs with every frame out: {regions:x?}"
+            );
+            for (k, r) in regions.iter().enumerate() {
+                assert!(
+                    r.start.is_multiple_of(REGION_ALIGN),
+                    "{ctx}: slab {k} starts at {:#x}, not 16 KiB-aligned",
+                    r.start
+                );
+                let want = (n - k * SLAB_FRAMES).min(SLAB_FRAMES) * FRAME;
+                assert_eq!(r.end - r.start, want, "{ctx}: slab {k}'s length");
+                for (j, s) in regions.iter().enumerate().skip(k + 1) {
+                    assert!(
+                        r.end <= s.start || s.end <= r.start,
+                        "{ctx}: slabs {k} {r:x?} and {j} {s:x?} overlap"
+                    );
+                }
+            }
+            assert_eq!(
+                regions.iter().map(|r| r.end - r.start).sum::<usize>(),
+                n * FRAME,
+                "{ctx}: the slabs' length in all"
+            );
             let mut slots = BTreeSet::new();
             for f in &frames {
+                // Inside exactly one slab, 4 KiB-aligned; (slab, index).
                 let s = slot_of(&a, f, &ctx);
-                assert!(slots.insert(s), "{ctx}: slot {s} handed out twice");
+                assert!(
+                    slots.insert(s),
+                    "{ctx}: slot {s} (slab {}, index {}) handed out twice",
+                    s / SLAB_FRAMES,
+                    s % SLAB_FRAMES
+                );
             }
             assert_eq!(a.available(), 0, "{ctx}: available with every frame out");
             // Every frame is 4,096 bytes of its own: a stamp per frame,
@@ -228,7 +257,10 @@ fn concurrent_take_and_return_from_8_threads_loses_and_duplicates_nothing() {
             // 48 frames for 8 threads holding up to 8: takes meet an
             // exhausted arena under contention.
             wired_util::concurrency_case(seed, 48, wire, 8, 8, 10_000, &|_| {});
-            // More frames than the threads can hold: no exhaustion.
+            // More frames than the threads can hold: no exhaustion. Two
+            // slabs (256 + 44 frames): the check after the run takes every
+            // frame, so the second slab opens and its slots are checked as
+            // (slab, index) too.
             wired_util::concurrency_case(seed, 300, wire, 8, 8, 10_000, &|_| {});
         }
     }
@@ -327,11 +359,21 @@ fn frames_handed_out_are_wired_slab_by_slab() {
         n * FRAME,
         "{ctx}: wired bytes with every frame out"
     );
-    let r = a.region();
-    assert!(
-        wired(r.start, r.end - r.start, &ctx),
-        "{ctx}: the whole region is not wired"
+    // Every slab, whole, is wired: not only the first.
+    let regions = a.slab_regions();
+    assert_eq!(
+        regions.len(),
+        n / SLAB_FRAMES,
+        "{ctx}: slabs with every frame out"
     );
+    for (k, r) in regions.iter().enumerate() {
+        assert!(
+            wired(r.start, r.end - r.start, &ctx),
+            "{ctx}: slab {k} at {:#x}..{:#x} is not all wired",
+            r.start,
+            r.end
+        );
+    }
     // Frames given back stay wired (no per-frame unlock).
     let f = out.pop().expect("a frame");
     let addr = f.addr();
@@ -379,31 +421,41 @@ fn a_small_arena_is_one_slab() {
 fn dropping_the_arena_unwires_its_region() {
     let _serial = serial();
     for frames_last in [false, true] {
+        // 512 frames: two slabs of 256.
         let ctx = format!("512 frames, wired, frames dropped last: {frames_last}");
         let a = arena(512, true, &ctx);
         let frames = take_all(&a, &ctx);
-        let r = a.region();
-        assert!(
-            wired(r.start, r.end - r.start, &ctx),
-            "{ctx}: not wired with every frame out"
-        );
+        let regions = a.slab_regions();
+        assert_eq!(regions.len(), 2, "{ctx}: slabs with every frame out");
+        for (k, r) in regions.iter().enumerate() {
+            assert!(
+                wired(r.start, r.end - r.start, &ctx),
+                "{ctx}: slab {k} not wired with every frame out"
+            );
+        }
         if frames_last {
             drop(a);
-            assert!(
-                wired(frames[0].addr(), FRAME, &ctx),
-                "{ctx}: a frame still held was unwired when the arena handle went"
-            );
+            // Every slab's frames are still held: none may be unwired yet.
+            for (k, r) in regions.iter().enumerate() {
+                assert!(
+                    wired(r.start, r.end - r.start, &ctx),
+                    "{ctx}: slab {k}, whose frames are still held, was unwired when \
+                     the arena handle went"
+                );
+            }
             drop(frames);
         } else {
             drop(frames);
             drop(a);
         }
-        // The region is gone; no byte of it may stay wired.
-        for at in (r.start..r.end).step_by(REGION_ALIGN) {
-            assert!(
-                !wired(at, REGION_ALIGN, &ctx),
-                "{ctx}: {at:#x} of the dropped region is still wired"
-            );
+        // Every slab is gone; no byte of any may stay wired.
+        for (k, r) in regions.iter().enumerate() {
+            for at in (r.start..r.end).step_by(REGION_ALIGN) {
+                assert!(
+                    !wired(at, REGION_ALIGN, &ctx),
+                    "{ctx}: {at:#x} of the dropped slab {k} is still wired"
+                );
+            }
         }
     }
 }

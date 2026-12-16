@@ -344,9 +344,9 @@ pub(crate) fn spares() -> usize {
 /// Frames the arena holds past the cache's own ([`FrameArena::for_cache`]):
 /// [`SPARE_PAGES`] for each of 16 threads, and 64 frames of headroom for
 /// pages readers and iterators hold after the cache let them go: 512 KiB.
-/// Kept small because the arena is heap from the open (its pages become
-/// resident only when used): the cache's frames and this headroom are all
-/// it adds to the live heap, against the cache's share of the budget.
+/// The arena holds heap only for the slabs it has opened (one 1 MiB slab
+/// at a time as frames are first handed out, §10 ruling R1), so the
+/// headroom costs heap only once used.
 const ARENA_EXTRA_FRAMES: usize = 16 * SPARE_PAGES + 64;
 
 /// The block cache's page frames (slice 054): a [`WiredFrames`] arena sized
@@ -356,8 +356,8 @@ const ARENA_EXTRA_FRAMES: usize = 16 * SPARE_PAGES + 64;
 /// cache's charge (`PAGE_CHARGE` per page) is unchanged.
 #[doc(hidden)]
 pub struct FrameArena {
-    /// `None`: the region could not be allocated (every frame is boxed,
-    /// counted as a fallback).
+    /// `None`: the arena could not be made (every frame is boxed, counted
+    /// as a fallback).
     frames: Option<WiredFrames>,
     /// Frames boxed because the arena was exhausted or could not be wired.
     fallbacks: AtomicU64,
@@ -412,8 +412,9 @@ impl std::fmt::Debug for FrameArena {
 impl FrameArena {
     /// The arena of a page cache of `capacity` bytes: `capacity /
     /// PAGE_CHARGE` frames (the most pages it holds) plus
-    /// [`ARENA_EXTRA_FRAMES`]. `wire`: wire it (macOS). Never fails: a
-    /// region that cannot be allocated leaves every frame boxed.
+    /// [`ARENA_EXTRA_FRAMES`]. `wire`: wire it (macOS). Allocates no slab
+    /// (§10 ruling R1). Never fails: an arena that cannot be made leaves
+    /// every frame boxed.
     pub(crate) fn for_cache(capacity: u64, wire: bool) -> FrameArena {
         let cached = usize::try_from(capacity / crate::cache::PAGE_CHARGE).unwrap_or(usize::MAX);
         let n = cached.saturating_add(ARENA_EXTRA_FRAMES);
@@ -454,8 +455,7 @@ impl FrameArena {
     /// Whether `page`'s frame is one of this arena's.
     #[inline]
     fn owns(&self, page: &CachedPage) -> bool {
-        let f = page.frame();
-        f.is_arena() && self.frames.as_ref().is_some_and(|a| a.contains(f.addr()))
+        self.frames.as_ref().is_some_and(|a| a.owns(page.frame()))
     }
 
     /// Canary `ArenaDoubleHandout`: planted (or not) on the arena as on
@@ -479,6 +479,14 @@ impl FrameArena {
             ),
             None => (false, 0, 0, fallbacks),
         }
+    }
+
+    /// The arena's slabs: `(slabs opened, frames handed out)` (§10 ruling
+    /// R1).
+    pub(crate) fn slab_stats(&self) -> (u64, u64) {
+        self.frames
+            .as_ref()
+            .map_or((0, 0), |a| (a.slab_count() as u64, a.frames_out() as u64))
     }
 }
 

@@ -398,8 +398,8 @@ pub struct Options {
     /// slice (for A/B runs on one binary). An `mlock` failure or an
     /// exhausted arena falls back to a plain boxed frame, counted in
     /// [`Db::frame_stats`]; it never fails a read or the open. The arena
-    /// is heap (charged as the cache's pages are: `PAGE_CHARGE` each), but
-    /// a page of it becomes resident only when used.
+    /// is heap (charged as the cache's pages are: `PAGE_CHARGE` each),
+    /// allocated one 1 MiB slab at a time as frames are first handed out.
     pub wire_frames: bool,
 }
 
@@ -417,6 +417,14 @@ pub struct FrameStats {
     /// Frames that were plain boxed frames instead, since the open: an
     /// `mlock` failure or an exhausted arena.
     pub fallbacks: u64,
+    /// Slice 054 §10 (ruling R1): the arena's slabs allocated now. The
+    /// arena holds heap lazily, one slab (at most 1 MiB of frames, with its
+    /// side table, ruling R2) at a time, so this grows with the frames
+    /// handed out. 0 with no arena.
+    pub slabs: u64,
+    /// Slice 054 §10 (ruling R1): the arena's frames handed out now (held
+    /// by the cache, a spare pool or a reader) and not given back.
+    pub frames_out: u64,
 }
 
 /// Slice 049d (test hook, [`Db::range_del_stats`]): the range tombstones
@@ -4449,11 +4457,14 @@ impl Db {
             return FrameStats::default();
         };
         let (wired, arena_frames, wired_bytes, fallbacks) = a.stats();
+        let (slabs, frames_out) = a.slab_stats();
         FrameStats {
             wired,
             arena_frames,
             wired_bytes,
             fallbacks,
+            slabs,
+            frames_out,
         }
     }
 

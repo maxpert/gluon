@@ -5,15 +5,21 @@
 //!
 //! ```text
 //! WiredFrames::new(frames, wire) -> io::Result<WiredFrames>
-//!                                   frames of 4 KiB in one 16 KiB-aligned region;
-//!                                   wire: mlock slab by slab as frames are first
-//!                                   handed out (macOS only; a slab <= 1 MiB)
-//! WiredFrames::capacity(), available()
+//!                                   frames of 4 KiB in slabs of at most 1 MiB
+//!                                   (256 frames), each 16 KiB-aligned and
+//!                                   allocated by the take that first needs it
+//!                                   (§10 ruling R1: no slab at `new`);
+//!                                   wire: mlock each slab as it opens (macOS only)
+//! WiredFrames::capacity(), available(), frames_out()
 //! WiredFrames::take() -> Option<WiredFrame>
 //!                                   None: exhausted, or the slab could not be wired
 //! drop(WiredFrame)                  gives the frame back to its arena
 //! WiredFrame: Deref/DerefMut<Target = [u8; 4096]>, addr()
-//! WiredFrames::is_wired(), wired_bytes(), region()
+//! WiredFrames::is_wired(), wired_bytes()
+//! WiredFrames::slab_count(), slab_regions()
+//!                                   the opened slabs' frames, in slot order:
+//!                                   slab k holds slots 256k .. 256k + len/4096
+//! WiredFrames::region()             the first slab's frames (0..0 before any take)
 //! WiredFrames::fail_mlock(on)       test hook: every mlock fails (process-wide)
 //! WiredFrames::plant_double_handout(on)
 //!                                   canary ArenaDoubleHandout (--cfg gluon_canary)
@@ -38,6 +44,8 @@ pub const FRAME: usize = 4096;
 pub const REGION_ALIGN: usize = 16 << 10;
 /// The largest slab the arena wires at once.
 pub const SLAB: usize = 1 << 20;
+/// Frames per (full) slab.
+pub const SLAB_FRAMES: usize = SLAB / FRAME;
 
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().map(|s| {
@@ -77,28 +85,39 @@ impl Rng {
     }
 }
 
-/// The slot index of `f` in `a`'s region, after checking that it is
-/// 4 KiB-aligned and lies wholly inside the region, and that its bytes are
-/// at its address.
+/// The slot of `f` in `a`: (slab `k`, index `i` in the slab) as one
+/// number, `k × 256 + i`. Checks first that the frame is 4 KiB-aligned,
+/// lies wholly inside exactly one of `a`'s opened slabs
+/// ([`WiredFrames::slab_regions`], in slot order), and that its bytes are
+/// at its address. A frame handed out lies in a slab opened before the
+/// take returned, so the slabs read after it hold it, also while other
+/// threads open more.
 pub fn slot_of(a: &WiredFrames, f: &WiredFrame, ctx: &str) -> usize {
-    let r = a.region();
+    let regions = a.slab_regions();
     let addr = f.addr();
     assert!(
         addr.is_multiple_of(FRAME),
         "{ctx}: frame at {addr:#x} is not 4 KiB-aligned"
     );
-    assert!(
-        addr >= r.start && addr + FRAME <= r.end,
-        "{ctx}: frame at {addr:#x} is outside the region {:#x}..{:#x}",
-        r.start,
-        r.end
+    let hits: Vec<usize> = regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| addr >= r.start && addr + FRAME <= r.end)
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "{ctx}: frame at {addr:#x} lies in slabs {hits:?} of the opened slabs {regions:x?} \
+         (want exactly one)"
     );
+    let k = hits[0];
     assert_eq!(
         f.as_ptr().addr(),
         addr,
         "{ctx}: the frame's bytes are not at its address"
     );
-    (addr - r.start) / FRAME
+    k * SLAB_FRAMES + (addr - regions[k].start) / FRAME
 }
 
 /// Fills `f` with `stamp`.
@@ -130,7 +149,8 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 /// `seed`. Each thread holds up to `hold` frames at once; `frames` below
 /// `threads × hold` makes takes meet an exhausted arena under contention.
 ///
-/// A frame handed out is marked held (an atomic flag per slot): a slot
+/// A frame handed out is marked held (an atomic flag per slot, the slot
+/// being (slab, index) by [`slot_of`]): a slot
 /// handed out while marked is a duplicate. Each holder fills its frame
 /// with a stamp of its own and checks it is intact before returning it
 /// (clearing the flag first, then dropping the frame): another holder of

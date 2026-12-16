@@ -1,7 +1,8 @@
 //! Slice 054, acceptance 3 (fallback), at the arena: with the test hook
 //! `WiredFrames::fail_mlock(true)` every `mlock` an arena attempts fails.
 //! The arena is still made (an `mlock` failure never fails the open), it
-//! wires nothing, and it hands out no frame whose slab could not be wired:
+//! wires nothing and keeps no slab open (§10 ruling R1: a slab that could
+//! not be wired is freed), and it hands out no frame whose slab could not be wired:
 //! `take` returns `None`, and the engine then uses a plain boxed frame
 //! (spec §2.3: "the frame is a plain boxed frame, as today").
 //!
@@ -60,10 +61,25 @@ fn an_mlock_failure_wires_nothing_and_hands_out_nothing() {
         }
         assert!(!a.is_wired(), "{ctx}: the arena reports itself wired");
         assert_eq!(a.wired_bytes(), 0, "{ctx}: wired bytes");
-        let r = a.region();
+        // Slab by slab: none wired, and none opened (a slab that could not
+        // be wired is freed, §10 ruling R1).
+        let regions = a.slab_regions();
+        for (k, r) in regions.iter().enumerate() {
+            assert!(
+                !gluon_sys::vm_wired(r.start, r.end - r.start).expect("vm_wired"),
+                "{ctx}: slab {k} at {:#x}..{:#x} is wired",
+                r.start,
+                r.end
+            );
+        }
         assert!(
-            !gluon_sys::vm_wired(r.start, r.end - r.start).expect("vm_wired"),
-            "{ctx}: the region is wired"
+            regions.is_empty(),
+            "{ctx}: no slab opened when mlock fails, yet slabs {regions:x?} are open"
+        );
+        assert_eq!(
+            a.slab_count(),
+            0,
+            "{ctx}: no slab opened when mlock fails, yet the slab count is not 0"
         );
     }
 }
