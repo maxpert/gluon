@@ -198,9 +198,13 @@ fn below_the_shells_counts_shell_loads_and_evictions() {
     assert_eq!(b.shells as usize, shells(&db).len(), "{b:?}");
     gauges_balance(&b, "below the shells");
     let u = db.memory_usage();
+    // Slice 058: `metadata_wanted` is the tables'; the limit holds the
+    // staging slots on top of them.
+    let staging = Cache::Warm.staging();
     assert!(
-        u.metadata_wanted > u.metadata.limit,
-        "metadata_wanted {} B is not above the limit {} B while paging",
+        u.metadata_wanted > u.metadata.limit - staging,
+        "metadata_wanted {} B is not above the limit {} B less the staging slots {staging} B \
+         while paging",
         u.metadata_wanted,
         u.metadata.limit
     );

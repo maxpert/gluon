@@ -470,18 +470,22 @@ pub fn diff_check(run: &DiffRun, seed: u64, ctx: &str) {
 /// The metadata limits of the differential shares for data `shape` at
 /// `seed`: `(M, the largest shell charge, the table count)`, from a store built at an unlimited
 /// share (checked against the model as the resident reference) and a fork
-/// of it opened at `M / 2`.
+/// of it opened at `M / 2`. `M` excludes the staging slots (slice 058);
+/// a share built from it adds `cache.staging()`.
 pub fn diff_reference(seed: u64, shape: DiffShape, cache: Cache) -> (u64, u64, u64) {
     let run = diff_build(seed, shape, options(None, cache));
     diff_check(&run, seed, &format!("seed {seed}: the resident reference"));
     run.db.check_table_cache().unwrap();
-    let m = run.db.memory_usage().metadata.live;
+    let m = m_of(&run.db, cache, &format!("seed {seed}"));
     let fork_fs: Arc<dyn Fs> = run.fs.arc();
     let n_tables = tables(&*fork_fs).len() as u64;
     let DiffRun { db, fs, snaps, .. } = run;
     drop(snaps);
     db.close().unwrap();
-    let db = open(fs.arc(), options(Some(m / 2), Cache::Warm));
+    let db = open(
+        fs.arc(),
+        options(Some(Cache::Warm.staging() + m / 2), Cache::Warm),
+    );
     db.check_table_cache().unwrap();
     let shells: Vec<u64> = db
         .table_charges()
@@ -509,11 +513,12 @@ pub fn differential(seed: u64, shape: DiffShape, share: Share, cache: Cache) {
     if share == Share::Unlimited {
         return;
     }
-    // The table count is the reference's: the data is the same.
+    // The table count is the reference's: the data is the same. A named
+    // share holds the staging slots on top (slice 058).
     let limit = match share {
-        Share::TwoX => m / 2,
-        Share::ShellsOnly => n * shell + 64 * KIB,
-        Share::BelowShells => n * shell / 2,
+        Share::TwoX => cache.staging() + m / 2,
+        Share::ShellsOnly => cache.staging() + n * shell + 64 * KIB,
+        Share::BelowShells => cache.staging() + n * shell / 2,
         Share::Bytes(b) => b,
         Share::Unlimited => unreachable!(),
     };
@@ -539,19 +544,23 @@ pub fn differential_2x_cache_off() {
 // ---------------------------------------------------------------------------
 // Acceptance 4: charges
 
-/// At quiescence: every loaded table's charge, the sum, and the shells'
+/// At quiescence: every loaded table's charge, the sum (plus the staging
+/// slots of a store opened with `cache`, slice 058), and the shells'
 /// exact charge. A shell charges `SHELL_OVERHEAD + PAGE_CHARGE` (the root
 /// frame) + its footer's two keys; `SHELL_OVERHEAD` is the same for every
 /// shell and is more than 0 and below 2 KiB. A Full table charges what it
 /// did at an unlimited share. `metadata_wanted` is the sum of the tables'
 /// `wanted`, which is their charge when Full.
-pub fn assert_charges_exact(s: &Store, db: &Db, ctx: &str) {
+pub fn assert_charges_exact(s: &Store, db: &Db, cache: Cache, ctx: &str) {
     let cs = db.table_charges();
     let u = db.memory_usage();
     let sum: u64 = cs.iter().map(|c| c.charge).sum();
+    let staging = cache.staging();
     assert_eq!(
-        sum, u.metadata.live,
-        "{ctx}: the tables' charges add up to {sum} B, metadata.live is {} B",
+        sum + staging,
+        u.metadata.live,
+        "{ctx}: the tables' charges add up to {sum} B (+ {staging} B of staging slots), \
+         metadata.live is {} B",
         u.metadata.live
     );
     let wanted: u64 = cs.iter().map(|c| c.wanted).sum();
@@ -624,7 +633,7 @@ pub fn charges_exact_2x() {
             && cs.iter().any(|c| c.form == TableForm::Full),
         "2x: fixture: want both forms: {cs:?}"
     );
-    assert_charges_exact(s, &db, "2x, all loaded");
+    assert_charges_exact(s, &db, Cache::Warm, "2x, all loaded");
     let u = db.memory_usage();
     assert!(
         u.metadata.live <= u.metadata.limit && !u.over,

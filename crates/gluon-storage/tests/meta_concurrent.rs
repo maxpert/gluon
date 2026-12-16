@@ -208,10 +208,10 @@ fn a_demotion_and_a_promotion_while_readers_hold_each_form() {
     get_ok(s, &db, key_in(s, b), "after the promotion");
     let u = db.memory_usage();
     assert!(u.metadata.live <= u.metadata.limit && !u.over, "{u:?}");
-    named_charges_settle(s, &db);
+    named_charges_settle(s, &db, Cache::Off);
 }
 
 /// Once the parked readers are gone, the charges add up again.
-fn named_charges_settle(s: &Store, db: &Db) {
-    meta_util::named::assert_charges_exact(s, db, "after the forced transitions");
+fn named_charges_settle(s: &Store, db: &Db, cache: Cache) {
+    meta_util::named::assert_charges_exact(s, db, cache, "after the forced transitions");
 }

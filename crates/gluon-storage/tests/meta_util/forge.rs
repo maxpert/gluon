@@ -303,7 +303,7 @@ pub fn chain() -> &'static Store {
         m.m_full = {
             let db: Db = open(Arc::new(m.fork()), options(None, Cache::Warm));
             db.check_table_cache().unwrap();
-            db.memory_usage().metadata.live
+            m_of(&db, Cache::Warm, "chain")
         };
         m
     })

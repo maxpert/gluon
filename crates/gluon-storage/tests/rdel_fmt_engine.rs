@@ -35,6 +35,7 @@ use gluon_storage::manifest::{TableMeta, recover};
 use gluon_storage::range_del::FragList;
 use gluon_storage::table_cache::{TableCharge, TableForm};
 use gluon_storage::{Db, IterOptions};
+use gluon_sys::StagingSlots;
 
 use g3a_util::*;
 use rdel_fmt_util::section::{RdTable, rd_table};
@@ -290,14 +291,26 @@ fn loaded(db: &Db) -> TableCharge {
 /// is). The limit is 4 × `T`'s Full charge less 1 (measured on a fork):
 /// `T`'s own charge passes a quarter of it, and the pin reserve's
 /// hundreds of MiB pass the rest; every table of the fixture still loads
-/// Full, with room for `T`'s promotion and its `limit / 16`.
+/// Full, with room for `T`'s promotion and its `limit / 16`. Slice 058:
+/// plus the page cache's staging slots (`StagingSlots`, `SLOTS` x
+/// `SLOT_BYTES`), charged to metadata at open while the cache has a frame
+/// arena (`block_cache_bytes > 0` and `wire_frames`), and their part of
+/// the promotion margin: `limit / 16` is of the whole share, staging slots
+/// included, so `ceil(staging / 15)` more leaves the promotion the room
+/// `4 x charge - 1` left it before slice 058 (`L - L / 16 - staging >=
+/// 15 (4c - 1) / 16`).
 fn unpinned_opts(f: &Fixture) -> gluon_storage::Options {
     let db = store::open(&f.fs.fork(), store::opts()).unwrap();
     let c = loaded(&db);
     assert_eq!(c.form, TableForm::Full, "fixture: T loads Full by default");
     drop(db);
     let mut o = store::opts();
-    o.metadata_limit = Some(4 * c.charge - 1);
+    let staging = if o.block_cache_bytes > 0 && o.wire_frames {
+        (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
+    } else {
+        0
+    };
+    o.metadata_limit = Some(staging + staging.div_ceil(15) + 4 * c.charge - 1);
     o
 }
 

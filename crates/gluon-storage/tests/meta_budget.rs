@@ -187,7 +187,7 @@ fn shares_hold(share: Share) {
     db.flush().unwrap();
     db.compact().unwrap();
     check_usage(&db, &format!("{ctx}, quiescent"));
-    named::assert_charges_exact(s, &db, &format!("{ctx}, quiescent"));
+    named::assert_charges_exact(s, &db, Cache::Warm, &format!("{ctx}, quiescent"));
     ARMED.store(false, Ordering::Relaxed);
     let peak = PEAK.load(Ordering::Relaxed) - base;
     assert!(

@@ -61,7 +61,7 @@ fn staging_charge(cache: Cache) -> u64 {
 fn f1_full_only_when_it_fits_without_eviction() {
     let s = big();
     let (db, _fs) = s.open(Share::TwoX, Cache::Warm);
-    let limit = s.limit(Share::TwoX).unwrap();
+    let limit = s.limit(Share::TwoX, Cache::Warm).unwrap();
     let st = db.table_cache_stats();
     assert!(
         st.evicted == 0 && st.demotions == 0 && st.shell_evictions == 0,
