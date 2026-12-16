@@ -32,6 +32,10 @@
 //!   table reads. [`record_preads`] records the calls the current thread
 //!   makes through it (offset, length and buffer address): that is how the
 //!   tests observe that every uncached read reaching the OS is aligned.
+//!
+//! Slice 054 adds [`WiredFrames`], an arena of 4 KiB cache frames wired
+//! with `mlock` slab by slab (macOS), and [`vm_wired`], the test oracle
+//! that reads a range's wired state from `mach_vm_region` (macOS).
 
 use std::alloc::Layout;
 use std::cell::RefCell;
@@ -1167,4 +1171,214 @@ pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
     let restore = Restore { prev: Some(prev) };
     let out = f();
     (out, restore.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Slice 054: the wired frame arena
+
+/// A region of 4 KiB cache frames, 16 KiB-aligned, wired with `mlock` slab
+/// by slab as frames are first handed out (slice 054). A slab is at most
+/// 1 MiB, or the whole region if that is smaller; the region is unwired
+/// (`munlock`) only when it is dropped. `Send` and `Sync`: any thread
+/// takes and returns frames.
+///
+/// - [`WiredFrames::take`] hands out a free frame, or `None` when every
+///   frame is out (exhausted) or the slab it needs could not be wired (an
+///   `mlock` failure): the caller then uses a plain boxed frame.
+/// - Dropping a [`WiredFrame`] gives it back to the arena it came from.
+///   A frame keeps the region's memory alive, so it may outlive its
+///   `WiredFrames`.
+/// - Wiring happens only when asked (`wire`) and only on macOS; elsewhere
+///   the region is allocated but never wired.
+///
+/// Red-commit stub: every body is `todo!()`.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WiredFrames {
+    _stub: (),
+}
+
+/// One frame of a [`WiredFrames`] arena: 4,096 bytes at a 4 KiB-aligned
+/// address inside the arena's region. Dropping it gives it back.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WiredFrame {
+    _stub: (),
+}
+
+impl WiredFrames {
+    /// An arena of `frames` frames of 4 KiB. `wire`: wire each slab as it
+    /// is first used (macOS only). Allocates the region but wires nothing
+    /// it does not hand out. An `mlock` failure is never an error here.
+    pub fn new(frames: usize, wire: bool) -> io::Result<WiredFrames> {
+        let _ = (frames, wire);
+        todo!("slice 054: WiredFrames::new")
+    }
+
+    /// The number of frames the arena holds.
+    pub fn capacity(&self) -> usize {
+        todo!("slice 054: WiredFrames::capacity")
+    }
+
+    /// The number of frames not handed out now.
+    pub fn available(&self) -> usize {
+        todo!("slice 054: WiredFrames::available")
+    }
+
+    /// A free frame (its bytes are whatever its last holder left), or
+    /// `None`: the arena is exhausted, or the slab the frame lies in could
+    /// not be wired.
+    pub fn take(&self) -> Option<WiredFrame> {
+        todo!("slice 054: WiredFrames::take")
+    }
+
+    /// Whether the arena wires its frames: asked to, on macOS, and no
+    /// `mlock` of it has failed.
+    pub fn is_wired(&self) -> bool {
+        todo!("slice 054: WiredFrames::is_wired")
+    }
+
+    /// The bytes of the region wired now (whole slabs).
+    pub fn wired_bytes(&self) -> usize {
+        todo!("slice 054: WiredFrames::wired_bytes")
+    }
+
+    /// The region's addresses: `capacity() × 4,096` bytes from a
+    /// 16 KiB-aligned start.
+    pub fn region(&self) -> std::ops::Range<usize> {
+        todo!("slice 054: WiredFrames::region")
+    }
+
+    /// Test hook: while `on`, every `mlock` any arena of this process
+    /// attempts fails (as if the wired limit were reached).
+    pub fn fail_mlock(on: bool) {
+        let _ = on;
+        todo!("slice 054: WiredFrames::fail_mlock")
+    }
+
+    /// Canary `ArenaDoubleHandout` (`--cfg gluon_canary` only): while `on`,
+    /// a frame given back to this arena goes onto its free list twice, so
+    /// it can be handed out to two holders at once.
+    #[cfg(gluon_canary)]
+    pub fn plant_double_handout(&self, on: bool) {
+        let _ = on;
+        todo!("slice 054: WiredFrames::plant_double_handout")
+    }
+}
+
+impl Drop for WiredFrames {
+    /// Lets the region go once no frame of it is out; unwires it then.
+    /// (Red-commit stub: does nothing, so a test's panic never aborts.)
+    fn drop(&mut self) {}
+}
+
+impl Drop for WiredFrame {
+    /// Gives the frame back to its arena. (Red-commit stub: does nothing.)
+    fn drop(&mut self) {}
+}
+
+impl WiredFrame {
+    /// The frame's address.
+    pub fn addr(&self) -> usize {
+        todo!("slice 054: WiredFrame::addr")
+    }
+}
+
+impl Deref for WiredFrame {
+    type Target = [u8; 4096];
+    fn deref(&self) -> &[u8; 4096] {
+        todo!("slice 054: WiredFrame::deref")
+    }
+}
+
+impl DerefMut for WiredFrame {
+    fn deref_mut(&mut self) -> &mut [u8; 4096] {
+        todo!("slice 054: WiredFrame::deref_mut")
+    }
+}
+
+/// `vm_region_basic_info_data_64_t` (`<mach/vm_region.h>`, packed to 4).
+#[cfg(target_os = "macos")]
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default)]
+struct VmRegionBasicInfo64 {
+    protection: libc::c_int,
+    max_protection: libc::c_int,
+    inheritance: libc::c_uint,
+    shared: libc::c_int,
+    reserved: libc::c_int,
+    offset: u64,
+    behavior: libc::c_int,
+    user_wired_count: u16,
+}
+
+/// `VM_REGION_BASIC_INFO_64`.
+#[cfg(target_os = "macos")]
+const VM_REGION_BASIC_INFO_64: libc::c_int = 9;
+
+#[cfg(target_os = "macos")]
+// SAFETY: these are the declarations of `<mach/mach_vm.h>` and
+// `<mach/mach_init.h>` (libsystem_kernel), with the types `libc` gives for
+// `mach_port_t` and `kern_return_t`.
+unsafe extern "C" {
+    static mach_task_self_: libc::mach_port_t;
+    fn mach_vm_region(
+        target_task: libc::mach_port_t,
+        address: *mut u64,
+        size: *mut u64,
+        flavor: libc::c_int,
+        info: *mut libc::c_int,
+        info_cnt: *mut libc::mach_msg_type_number_t,
+        object_name: *mut libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
+
+/// Slice 054, a test oracle: whether every byte of `[addr, addr + len)`
+/// lies in VM regions of this process that are wired by the user
+/// (`user_wired_count > 0`, what `mlock` raises), through
+/// `mach_vm_region(VM_REGION_BASIC_INFO_64)`. An address in no region is
+/// not wired. Only queries: `addr` is never dereferenced. `len = 0` or a
+/// range past the address space is `InvalidInput`.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn vm_wired(addr: usize, len: usize) -> io::Result<bool> {
+    let end = addr
+        .checked_add(len)
+        .filter(|_| len > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty or wrapping range"))?;
+    let end = end as u64;
+    let mut at = addr as u64;
+    while at < end {
+        let mut region = at;
+        let mut size = 0u64;
+        let mut info = VmRegionBasicInfo64::default();
+        let mut count = (std::mem::size_of::<VmRegionBasicInfo64>() / 4) as libc::c_uint;
+        let mut object: libc::mach_port_t = 0;
+        // SAFETY: `mach_task_self_` is the task port libsystem initialises
+        // before `main`; reading it is a plain load. Every pointer passed
+        // points at a live local of the type the call writes (`info` is
+        // `count` 4-byte words, the size of the basic info flavour), and
+        // the kernel keeps none of them after the call.
+        let kr = unsafe {
+            mach_vm_region(
+                mach_task_self_,
+                &raw mut region,
+                &raw mut size,
+                VM_REGION_BASIC_INFO_64,
+                (&raw mut info).cast(),
+                &raw mut count,
+                &raw mut object,
+            )
+        };
+        if kr != 0 || region > at || size == 0 {
+            // No region at `at` (the next one starts later, or none does).
+            return Ok(false);
+        }
+        let wired = info.user_wired_count;
+        if wired == 0 {
+            return Ok(false);
+        }
+        at = region.saturating_add(size);
+    }
+    Ok(true)
 }
