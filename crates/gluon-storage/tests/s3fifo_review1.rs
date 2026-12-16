@@ -13,6 +13,10 @@
 //!   key found in the ghost leaves it before the insert's evictions, so
 //!   the key the small queue evicts for that insert does not push the
 //!   ghost's oldest other key out of a ghost at its bound.
+//! - **Re-review, ruling §10.1** (`protected_insert_beside_full_meta_is_bypassed`):
+//!   with `Meta` holding all the room beside the ghost, a `Protected`
+//!   insert finds nothing to evict and is bypassed: `admit`'s room check
+//!   is what keeps the entries plus the ghost within the shard.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test s3fifo_review1`.
 
@@ -150,4 +154,71 @@ fn ghost_readmission_leaves_before_evictions() {
         c.s3fifo_stats(0)
     );
     assert_eq!(c.s3fifo_stats(0).ghost_entries, bound, "ghost keys");
+}
+
+/// Ruling §10.1 (the re-review's case). One shard sized for pages,
+/// `key_page_share` and `meta_page_share` 100, capacity 64·C + 500.
+/// `Meta` inserts of distinct keys fill `Meta` to its bound,
+/// `floor(min(meta_cap, cap - ghost) / C)·C`. A `Protected` insert then
+/// has nothing it may evict (no `Low`, no small or main entry, and only a
+/// `Meta` insert demotes), so the room check in `admit` must bypass it:
+/// it is not held, and the entries plus the ghost still fit the shard.
+#[test]
+fn protected_insert_beside_full_meta_is_bypassed() {
+    let cap = 64 * C + 500;
+    let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 100, 100);
+    assert_eq!(c.shards(), 1);
+    let shard_cap = c.shard_capacity();
+    assert_eq!(shard_cap, cap, "one shard holds it all");
+    let meta_cap = c.meta_caps()[0];
+    let ghost = c.s3fifo_stats(0).ghost_bytes;
+    assert!(ghost > 0, "a sized cache's ghost is charged from creation");
+    let bound = (meta_cap.min(shard_cap - ghost) / C) * C;
+    assert!(bound >= C, "Meta holds at least one page: bound {bound}");
+
+    // Far more distinct `Meta` pages than the shard holds.
+    let meta_file = 100u64;
+    for i in 0..200u64 {
+        c.insert_with(meta_file, i, Arc::new(i), PAGE_CHARGE, Priority::Meta);
+    }
+    let before = c.shard_charges(0);
+    let st = c.s3fifo_stats(0);
+    assert_eq!(
+        st.ghost_bytes, ghost,
+        "the ghost's charge is fixed at creation: {st:?}"
+    );
+    assert_eq!(
+        before.meta, bound,
+        "Meta fills to floor(min(meta_cap {meta_cap}, cap {shard_cap} - ghost {ghost}) / C)·C: \
+         {before:?}"
+    );
+    assert_eq!(before.usage, before.meta, "only Meta is held: {before:?}");
+    assert!(
+        before.usage + st.ghost_bytes + C > shard_cap,
+        "no room for one more page beside Meta and the ghost: {before:?} {st:?}"
+    );
+    assert!(
+        c.get(meta_file, 199).is_some(),
+        "the newest Meta page is held"
+    );
+
+    // One `Protected` page: nothing it may evict, so it is bypassed.
+    c.insert_with(1, 0, Arc::new(u64::MAX), PAGE_CHARGE, Priority::Protected);
+    let after = c.shard_charges(0);
+    let st = c.s3fifo_stats(0);
+    assert!(
+        after.usage + st.ghost_bytes <= shard_cap,
+        "Protected insert beside full Meta: entries {} B + ghost {} B past the shard's \
+         {shard_cap} B: {after:?} {st:?}",
+        after.usage,
+        st.ghost_bytes
+    );
+    assert_eq!(
+        c.file_usage(1),
+        (0, 0),
+        "the Protected page is bypassed, not held: {after:?}"
+    );
+    assert!(c.get(1, 0).is_none(), "the Protected page is not held");
+    assert_eq!(after.protected, 0, "nothing held Protected: {after:?}");
+    assert_eq!(after, before, "the bypass changed nothing held");
 }
