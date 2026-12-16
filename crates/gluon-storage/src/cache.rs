@@ -151,6 +151,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::pipeline::point::FrameArena;
 use crate::table::CachedBlock;
 use crate::table2::{CachedPage, MetaClass, PAGE_SIZE, PageClass, Table2Cache};
 
@@ -524,6 +525,9 @@ pub struct BlockCache<V: ?Sized, H = Arc<V>> {
     /// `log2(shards.len())`.
     shard_bits: u32,
     capacity: u64,
+    /// Slice 054: the frame arena of a page cache ([`Pages`]) whose frames
+    /// come from one (`Options::wire_frames`); `None` for any other cache.
+    frames: Option<FrameArena>,
     _value: PhantomData<fn(&V)>,
 }
 
@@ -650,6 +654,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             shard_bits: shards.len().trailing_zeros(),
             shards,
             capacity,
+            frames: None,
             _value: PhantomData,
         }
     }
@@ -1007,6 +1012,20 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
         Self::for_pages_with_shares(capacity, key_page_share, DEFAULT_META_PAGE_SHARE)
     }
 
+    /// Slice 054: this page cache with its frames from a frame arena sized
+    /// to its capacity ([`FrameArena::for_cache`]), wired slab by slab as
+    /// it fills when `wire` (macOS). The charge per page is unchanged.
+    pub(crate) fn with_frame_arena(mut self, wire: bool) -> Pages {
+        self.frames = Some(FrameArena::for_cache(self.capacity, wire));
+        self
+    }
+
+    /// Slice 054: the frame arena, if the cache has one.
+    #[inline]
+    pub(crate) fn frame_arena(&self) -> Option<&FrameArena> {
+        self.frames.as_ref()
+    }
+
     /// As [`BlockCache::for_pages_with_share`], with `Meta` pages (a
     /// shell's index and filter pages) kept within `meta_page_share`
     /// percent of each shard (slice 050, `Options::meta_page_share`).
@@ -1145,6 +1164,11 @@ impl<'a> CacheRef<'a> {
 
 impl Table2Cache for CacheRef<'_> {
     #[inline]
+    fn frames(&self) -> Option<&FrameArena> {
+        self.pages?.frame_arena()
+    }
+
+    #[inline]
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
         self.pages?.get(object_id, page_key(page, class))
     }
@@ -1253,6 +1277,11 @@ impl<'a> BatchCache<'a> {
 }
 
 impl Table2Cache for BatchCache<'_> {
+    #[inline]
+    fn frames(&self) -> Option<&FrameArena> {
+        self.shared.frames()
+    }
+
     #[inline]
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
         self.get_at(object_id, page, class, 0, 0)
