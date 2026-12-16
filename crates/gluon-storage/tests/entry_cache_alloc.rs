@@ -266,12 +266,30 @@ fn steady_db(opts: Options) -> (SimFs, Db) {
     (fs, db)
 }
 
+/// The alignment slack of a frame arena region on top of its frames
+/// (slice 054): the region is allocated one 16 KiB VM page larger.
+const ARENA_ALIGN: u64 = 16 << 10;
+/// Bytes per frame arena frame (slice 054).
+const ARENA_FRAME: u64 = 4096;
+
+/// Slice 054 (§9 rulings): the open allocates the block cache's frame
+/// arena, which is not the entry cache's. Its region, `arena_frames ×
+/// 4096` + [`ARENA_ALIGN`], is subtracted from what the open leaves live;
+/// the entry-cache bound stays `STAMP_TABLE_BYTES`.
 #[test]
 fn off_open_allocates_nothing_of_the_cache() {
     let ((_fs, db), n) = measure(|| steady_db(off(Background::Inline)));
+    let frames = db.frame_stats();
+    let arena = if frames.arena_frames > 0 {
+        frames.arena_frames * ARENA_FRAME + ARENA_ALIGN
+    } else {
+        0
+    };
+    let live = n.live() - arena as i64;
     assert!(
-        (n.live() as u64) < STAMP_TABLE_BYTES,
-        "open with the cache off left {} bytes live: the stamp table alone is {STAMP_TABLE_BYTES}",
+        live < STAMP_TABLE_BYTES as i64,
+        "open with the cache off left {live} bytes live beyond the block cache's arena region \
+         ({arena} B, {frames:?}; {} B in all): the stamp table alone is {STAMP_TABLE_BYTES}",
         n.live()
     );
     drop(db);
