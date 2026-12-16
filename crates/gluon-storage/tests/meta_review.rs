@@ -231,8 +231,10 @@ struct Row {
 
 fn f3_shape() -> (&'static Store, Vec<Row>) {
     let s = f3_store();
-    // Every table a shell: 1 KiB above the shells, below any estimate.
-    let (db, _fs) = s.open(Share::Bytes(s.shell_sum_each() + KIB), Cache::Warm);
+    // Every table a shell: 1 KiB above the shells, below any estimate (plus
+    // the staging slots, slice 058, charged at open before the tables).
+    let limit = Cache::Warm.staging() + s.shell_sum_each() + KIB;
+    let (db, _fs) = s.open(Share::Bytes(limit), Cache::Warm);
     db.check_table_cache().unwrap();
     let cs = charges(&db);
     db.close().unwrap();
@@ -279,9 +281,12 @@ fn f3_open_installs_full_only_if_the_exact_charge_fits() {
         r0.exact,
         r0.est
     );
-    let limit = r0.est + (n - 1) * r0.shell + (r0.exact - r0.est) / 2;
+    // Slice 058: the share holds the staging slots on top.
+    let staging = Cache::Warm.staging();
+    let limit = staging + r0.est + (n - 1) * r0.shell + (r0.exact - r0.est) / 2;
     let ctx = format!(
-        "table {} (first): estimate {} B, exact {} B; {n} tables, shell {} B, limit {limit} B",
+        "table {} (first): estimate {} B, exact {} B; {n} tables, shell {} B, staging \
+         {staging} B, limit {limit} B",
         r0.t.number, r0.est, r0.exact, r0.shell
     );
     let (db, _fs) = s.open(Share::Bytes(limit), Cache::Warm);
@@ -319,12 +324,15 @@ fn f3_a_promotion_installs_full_only_if_the_exact_charge_fits() {
     let r0 = &rows[0];
     let others: u64 = rows[1..].iter().map(|r| r.shell).sum();
     let max_shell = rows.iter().map(|r| r.shell).max().unwrap();
-    let limit = r0.exact + others + max_shell;
+    // Slice 058: the share holds the staging slots on top; they are live
+    // through the promotion, so they count in its room.
+    let staging = Cache::Warm.staging();
+    let limit = staging + r0.exact + others + max_shell;
     let shells: u64 = rows.iter().map(|r| r.shell).sum();
     let r = rows[1..].iter().max_by_key(|r| r.exact).unwrap().clone();
     let ctx = format!(
         "table {}: estimate {} B, exact {} B; first table {} exact {} B; {} tables, shells \
-         {shells} B, limit {limit} B (limit/16 {} B)",
+         {shells} B, staging {staging} B, limit {limit} B (limit/16 {} B)",
         r.t.number,
         r.est,
         r.exact,
@@ -333,7 +341,7 @@ fn f3_a_promotion_installs_full_only_if_the_exact_charge_fits() {
         rows.len(),
         limit / 16
     );
-    let room = |charge: u64| shells - r.shell + charge + limit / 16;
+    let room = |charge: u64| staging + shells - r.shell + charge + limit / 16;
     assert!(
         room(r.est) <= limit && room(r.exact) > limit,
         "{ctx}: fixture: the estimate must fit with the margin ({} B) and the exact charge \

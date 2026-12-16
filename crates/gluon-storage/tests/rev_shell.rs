@@ -184,10 +184,11 @@ fn check(run: &named::DiffRun, seed: u64, ctx: &str) {
 fn case(seed: u64, shape: DiffShape, share: Share, cache: Cache) {
     let ctx = format!("seed {seed}, {share:?}, cache {cache:?}");
     let (m, shell, n) = diff_reference(seed, shape, cache);
+    // Slice 058: a named share holds the staging slots on top.
     let limit = match share {
-        Share::TwoX => m / 2,
-        Share::ShellsOnly => n * shell + 64 * KIB,
-        Share::BelowShells => n * shell / 2,
+        Share::TwoX => cache.staging() + m / 2,
+        Share::ShellsOnly => cache.staging() + n * shell + 64 * KIB,
+        Share::BelowShells => cache.staging() + n * shell / 2,
         other => panic!("test bug: {other:?}"),
     };
     let run = diff_build(seed, shape, options(Some(limit), cache));

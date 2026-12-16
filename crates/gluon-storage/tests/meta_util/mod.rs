@@ -31,10 +31,13 @@
 //!   keeps about 40 tables and gives the two levels the slice asks for.)
 //! - [`long`]: the long-key variant, 1 KiB keys, `index_levels` at least 3.
 //! - `M`, [`Store::m_full`]: `metadata.live` with an unlimited share once
-//!   every table is loaded, which is the sum of the Full charges.
+//!   every table is loaded, less the page cache's staging slots
+//!   ([`STAGING`], slice 058), which is the sum of the Full charges.
 //! - Shares ([`Share`]): `TwoX` (`M / 2`), `ShellsOnly` (the sum of the
 //!   shell charges + 64 KiB) and `BelowShells` (the sum of the shell
-//!   charges / 2). A shell's charge is read once from `Db::table_charges`
+//!   charges / 2), each plus the staging slots where the store has them
+//!   ([`staging`]: slice 058 charges them to metadata at open, before any
+//!   table loads, so the tables' room is the share as named). A shell's charge is read once from `Db::table_charges`
 //!   of a store at `TwoX` ([`shell_charge`]); every shell of one fixture
 //!   has the same charge (equal key lengths), which is asserted.
 //! - Block caches ([`Cache`]): 8 MiB (warm), 64 pages (cold) and off.
@@ -77,6 +80,7 @@ use gluon_storage::key::key_hash;
 use gluon_storage::table_cache::{TableCacheStats, TableCharge, TableForm};
 use gluon_storage::table2::{ObjectIdentity, PAGE_SIZE};
 use gluon_storage::{Db, Error, Options, WriteBatch};
+use gluon_sys::StagingSlots;
 
 pub const KIB: u64 = 1 << 10;
 pub const MIB: u64 = 1 << 20;
@@ -887,6 +891,29 @@ impl Cache {
     }
 }
 
+impl Cache {
+    /// The staging slots a store with this cache and [`base_options`]
+    /// holds ([`staging`]).
+    pub fn staging(self) -> u64 {
+        staging(&options(None, self))
+    }
+}
+
+/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
+/// `SLOTS` x `SLOT_BYTES`, 256 KiB), charged to metadata at open.
+pub const STAGING: u64 = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
+
+/// The staging slots a store opened with `o` charges to metadata:
+/// [`STAGING`] while the page cache has a frame arena (`block_cache_bytes
+/// > 0` and `wire_frames`), else 0.
+pub fn staging(o: &Options) -> u64 {
+    if o.block_cache_bytes > 0 && o.wire_frames {
+        STAGING
+    } else {
+        0
+    }
+}
+
 pub const SHARES: [Share; 3] = [Share::TwoX, Share::ShellsOnly, Share::BelowShells];
 pub const CACHES: [Cache; 3] = [Cache::Off, Cache::Cold, Cache::Warm];
 
@@ -931,7 +958,7 @@ pub struct Store {
     pub deletes: bool,
     pub tables: Vec<TableInfo>,
     /// `M`: the sum of the Full charges, `metadata.live` at an unlimited
-    /// share with every table loaded.
+    /// share with every table loaded, less the staging slots ([`STAGING`]).
     pub m_full: u64,
     /// Each table's Full charge at an unlimited share, by number, measured
     /// lazily ([`full_charges`]).
@@ -989,18 +1016,26 @@ impl Store {
         edit: impl FnOnce(&mut Options),
     ) -> (Db, LogFs) {
         let fs = LogFs::over(Arc::new(self.fork()));
-        let mut o = options(self.limit(share), cache);
+        let mut o = options(self.limit(share, cache), cache);
         edit(&mut o);
+        assert_eq!(
+            staging(&o),
+            cache.staging(),
+            "test bug: `edit` changed the staging slots the share counts"
+        );
         (open(fs.arc(), o), fs)
     }
 
-    /// The metadata limit of `share`.
-    pub fn limit(&self, share: Share) -> Option<u64> {
+    /// The metadata limit of `share` with cache `cache`: a named share
+    /// plus the staging slots the store holds with `cache` (slice 058);
+    /// `Bytes` as given.
+    pub fn limit(&self, share: Share, cache: Cache) -> Option<u64> {
+        let staging = cache.staging();
         match share {
             Share::Unlimited => None,
-            Share::TwoX => Some(self.m_full / 2),
-            Share::ShellsOnly => Some(self.shell_sum() + 64 * KIB),
-            Share::BelowShells => Some(self.shell_sum() / 2),
+            Share::TwoX => Some(staging + self.m_full / 2),
+            Share::ShellsOnly => Some(staging + self.shell_sum() + 64 * KIB),
+            Share::BelowShells => Some(staging + self.shell_sum() / 2),
             Share::Bytes(b) => Some(b),
         }
     }
@@ -1109,10 +1144,10 @@ pub fn build(
         1,
         "{name}: fixture: not one level: {shape:?}"
     );
-    // M: every table loaded at an unlimited share.
+    // M: every table loaded at an unlimited share, less the staging slots.
     let db = open(Arc::new(sim.fork()), options(None, Cache::Warm));
     assert_eq!(db.check_table_cache().unwrap(), tables.len() as u64);
-    let m_full = db.memory_usage().metadata.live;
+    let m_full = m_of(&db, Cache::Warm, name);
     db.close().unwrap();
     Store {
         name,
@@ -1126,6 +1161,18 @@ pub fn build(
         full: OnceLock::new(),
         shell: OnceLock::new(),
     }
+}
+
+/// `M` of an open store with cache `cache` and every table loaded at an
+/// unlimited share: `metadata.live` less the staging slots (slice 058).
+pub fn m_of(db: &Db, cache: Cache, name: &str) -> u64 {
+    let live = db.memory_usage().metadata.live;
+    live.checked_sub(cache.staging()).unwrap_or_else(|| {
+        panic!(
+            "{name}: metadata.live {live} B is below the staging slots {} B",
+            cache.staging()
+        )
+    })
 }
 
 /// The keys a fixture with deletes deletes: `i % 10 == 3`.
