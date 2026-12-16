@@ -349,6 +349,11 @@ pub(crate) fn spares() -> usize {
 /// headroom costs heap only once used.
 const ARENA_EXTRA_FRAMES: usize = 16 * SPARE_PAGES + 64;
 
+/// Slice 058: the bytes of a page cache's staging slots
+/// ([`StagingSlots`], 64 × 4 KiB), charged to the metadata share while the
+/// store is open (`Db::open`), as the I/O controller's state is.
+pub(crate) const STAGING_CHARGE: u64 = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
+
 /// The block cache's page frames (slice 054): a [`WiredFrames`] arena sized
 /// to the cache, wired slab by slab as it fills (macOS), and a count of the
 /// frames that had to be boxed instead. Held by the store's page cache

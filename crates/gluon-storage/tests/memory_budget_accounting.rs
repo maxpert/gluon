@@ -62,6 +62,7 @@ use gluon_storage::fs::control::CONTROL_CHARGE;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::Kind;
 use gluon_storage::{Db, Options, WriteBatch};
+use gluon_sys::StagingSlots;
 use memory_budget_util::*;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -257,11 +258,23 @@ fn control_charge(o: &Options) -> u64 {
     }
 }
 
+/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
+/// `SLOTS` x `SLOT_BYTES`), charged to metadata at open while the cache
+/// has a frame arena: `block_cache_bytes > 0` and `wire_frames`.
+fn staging_charge(o: &Options) -> u64 {
+    if o.block_cache_bytes > 0 && o.wire_frames {
+        (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
+    } else {
+        0
+    }
+}
+
 /// Whether `metadata.live` matches the tables' charges plus the
 /// controller's, or why not.
 fn metadata_matches(u: &MemoryUsage, fs: &SimFs, o: &Options) -> Result<(), String> {
     let (n, tables, slack) = table_charges(fs);
-    let control = control_charge(o);
+    // Slice 058: the controller's charge plus the staging slots'.
+    let control = control_charge(o) + staging_charge(o);
     let sum = tables + control;
     let live = u.metadata.live;
     if n == 0 && live != control {

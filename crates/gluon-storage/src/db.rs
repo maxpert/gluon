@@ -148,6 +148,7 @@ use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
 use crate::page::{Canary as PageCanary, planted as planted_page};
+use crate::pipeline::point::STAGING_CHARGE;
 use crate::range_del::{MemHeld, SpanCursor};
 use crate::table::{self, table_path};
 use crate::table_cache::{self, DeferredTables, LoadedTable, TableCache};
@@ -1251,6 +1252,9 @@ struct Core {
     /// The controller's state, charged to the metadata share while
     /// `adaptive_io` is on (slice 046, ruling 9).
     _control: Option<budget::Charge>,
+    /// Slice 058: the page cache's staging slots, charged to the metadata
+    /// share while the store is open.
+    _staging: Option<budget::Charge>,
     dir: PathBuf,
     opts: Options,
     /// The table v2 writer numbers, from `opts` (slice 040).
@@ -2504,6 +2508,9 @@ struct Recovered {
     /// The I/O controller's metadata charge, taken before the tables load
     /// (slice 050); `None` when `adaptive_io` is off.
     control: Option<budget::Charge>,
+    /// Slice 058: the page cache's staging slots' metadata charge, taken
+    /// with the cache, before the tables load; `None` without them.
+    staging: Option<budget::Charge>,
 }
 
 /// The error of a failed store lock: `Busy` if another holder has it.
@@ -3229,6 +3236,14 @@ impl Db {
                 pages
             })
         });
+        // Slice 058: the page cache's staging slots (beside its frame
+        // arena) are a fixed structure of the store, charged to metadata
+        // as the controller's state is, before any table loads.
+        let staging = cache
+            .as_ref()
+            .and_then(|c| c.frame_arena())
+            .and_then(|a| a.staging())
+            .map(|_| budget::Charge::new(&ledger, budget::Kind::Metadata, STAGING_CHARGE));
         let tables = TableCache::new(
             Arc::clone(fs),
             dir.clone(),
@@ -3465,6 +3480,7 @@ impl Db {
             unreferenced.sort();
             return Ok(Recovered {
                 control,
+                staging,
                 ledger,
                 cache,
                 tables,
@@ -3636,6 +3652,7 @@ impl Db {
         lost_files.dedup();
         Ok(Recovered {
             control,
+            staging,
             ledger,
             cache,
             tables,
@@ -3669,6 +3686,7 @@ impl Db {
     ) -> Result<Db> {
         let Recovered {
             control,
+            staging,
             ledger,
             cache,
             tables,
@@ -3703,6 +3721,7 @@ impl Db {
             fs,
             gate,
             _control: control,
+            _staging: staging,
             dir,
             opts,
             table_opts,

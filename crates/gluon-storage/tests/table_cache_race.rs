@@ -38,6 +38,7 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, SimRng, WritableFile};
 use gluon_storage::table2::PAGE_SIZE;
 use gluon_storage::{Db, Options, WriteBatch};
+use gluon_sys::StagingSlots;
 use table_cache_util::*;
 
 const MAX_OPEN: usize = 4;
@@ -544,9 +545,18 @@ fn big_store(mode: Background) -> (Db, GateFs) {
     // adaptive I/O controller (`CONTROL_CHARGE`, 4,096 B) to metadata after
     // the tables load, so a limit at an exact multiple of the shell charge
     // leaves `live` over the share by that charge after open.
-    let limit = shell * (charges.len() as u64 / 2) + shell * 3 / 4;
+    // Slice 058: open also charges the page cache's staging slots
+    // (`StagingSlots`, `SLOTS` x `SLOT_BYTES`) to metadata while the cache
+    // has a frame arena; the share holds them on top of the shells.
+    let o = big_options(mode, cache);
+    let staging = if o.block_cache_bytes > 0 && o.wire_frames {
+        (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
+    } else {
+        0
+    };
+    let limit = staging + shell * (charges.len() as u64 / 2) + shell * 3 / 4;
     probe.close().expect("probe close");
-    let mut o = big_options(mode, cache);
+    let mut o = o;
     o.metadata_limit = Some(limit);
     let db = open(Arc::new(gate.clone()), o).expect("reopen");
     let (s, u) = (db.shape(), db.memory_usage());

@@ -36,6 +36,7 @@ use gluon_storage::fs::control::CONTROL_CHARGE;
 use gluon_storage::fs::{FileLock, Fs, ReadableFile, SimFs, WritableFile};
 use gluon_storage::table2::PAGE_SIZE;
 use gluon_storage::{Db, Options};
+use gluon_sys::StagingSlots;
 
 /// Bytes per table the metadata share may count past `resident_bytes()`
 /// and the footer's keys.
@@ -101,6 +102,17 @@ fn control_charge(o: &Options) -> u64 {
     }
 }
 
+/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
+/// `SLOTS` x `SLOT_BYTES`), charged to metadata at open while the cache
+/// has a frame arena: `block_cache_bytes > 0` and `wire_frames`.
+fn staging_charge(o: &Options) -> u64 {
+    if o.block_cache_bytes > 0 && o.wire_frames {
+        (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
+    } else {
+        0
+    }
+}
+
 /// The metadata share's live bytes against the live tables' resident bytes
 /// plus the controller's charge (`control`).
 fn check_metadata(db: &Db, fs: &Arc<dyn Fs>, control: u64, ctx: &str) {
@@ -158,14 +170,15 @@ fn every_open_tables_resident_bytes_are_charged() {
 fn charged_with(adaptive: bool) {
     let mut o = opts();
     o.adaptive_io = adaptive;
-    let control = control_charge(&o);
+    // Slice 058: plus the page cache's staging slots.
+    let control = control_charge(&o) + staging_charge(&o);
     let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
     let mut m = Model::new();
     let db = Db::open(Arc::clone(&fs), dir(), o.clone()).unwrap();
     assert_eq!(
         db.memory_usage().metadata.live,
         control,
-        "adaptive_io {adaptive}: a new store holds no table, only its controller"
+        "adaptive_io {adaptive}: a new store holds no table, only its controller and staging slots"
     );
     for round in 0..4u64 {
         put_range(
@@ -454,6 +467,11 @@ fn the_large_region_charge_is_visible_during_flush_and_compaction_and_released()
     let large = new_large_bytes(&fs, &before, ctx);
     check_large_charge(&samples, &large, &db, ctx);
     check_all(&db, &m, &m.keys().cloned().collect::<Vec<_>>(), ctx);
-    check_metadata(&db, &fs, control_charge(&opts()), ctx);
+    check_metadata(
+        &db,
+        &fs,
+        control_charge(&opts()) + staging_charge(&opts()),
+        ctx,
+    );
     db.close().unwrap();
 }

@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use gluon_storage::Db;
 use gluon_storage::table_cache::TableForm;
+use gluon_sys::StagingSlots;
 
 use meta_util::named::{self, key_in, measured_gets, shells, unpinned_full};
 use meta_util::*;
@@ -32,6 +33,18 @@ use meta_util::*;
 /// The table numbers in the store now.
 fn numbers(fs: &LogFs) -> BTreeSet<u64> {
     tables(&*fs.arc()).iter().map(|t| t.number).collect()
+}
+
+/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
+/// `SLOTS` x `SLOT_BYTES`), charged to metadata at open, before the tables
+/// load, while the cache has a frame arena (`block_cache_bytes > 0` and
+/// `wire_frames`).
+fn staging_charge(cache: Cache) -> u64 {
+    if cache.bytes() > 0 && base_options().wire_frames {
+        (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
+    } else {
+        0
+    }
 }
 
 /// F1: the store opens at 2× (open loads every table, in key order).
@@ -64,7 +77,8 @@ fn f1_full_only_when_it_fits_without_eviction() {
     let mut order: Vec<&TableInfo> = s.tables.iter().collect();
     order.sort_by(|a, b| a.smallest.cmp(&b.smallest));
     let n = order.len() as u64;
-    let mut live = 0u64;
+    // Slice 058: the staging slots are live before the first table loads.
+    let mut live = staging_charge(Cache::Warm);
     let (mut full, mut shell) = (0, 0);
     let mut evidence = Vec::new();
     for (k, t) in order.into_iter().enumerate() {
@@ -334,15 +348,19 @@ fn a_scan_never_promotes() {
 /// Ruling (slice 050 bug): `Db::open` takes the adaptive I/O controller's
 /// metadata charge (`CONTROL_CHARGE`, 4,096 B) before the tables load, so
 /// F1 and the evictions at open account for it and an idle store is never
-/// `over` after open. `adaptive_io` on; the share an exact multiple of the
-/// shell charge (half the tables' shells), so every table loads as a
-/// shell and the shells alone would fill the share exactly.
+/// `over` after open. `adaptive_io` on; the share the staging slots (slice
+/// 058, charged at open too) plus an exact multiple of the shell charge
+/// (half the tables' shells), so every table loads as a shell and the
+/// staging slots and the shells alone would fill the share exactly.
 #[test]
 fn open_charges_the_io_controller_before_the_tables() {
     let s = big();
     let shell = shell_charge(s);
     let n = s.tables.len() as u64;
-    let limit = shell * (n / 2);
+    // Slice 058: the staging slots are charged at open too, before the
+    // tables; the share holds them on top of the shells.
+    let staging = staging_charge(Cache::Warm);
+    let limit = staging + shell * (n / 2);
     let control = gluon_storage::fs::control::CONTROL_CHARGE as u64;
     assert!(
         control < shell,
@@ -352,7 +370,8 @@ fn open_charges_the_io_controller_before_the_tables() {
     let u = db.memory_usage();
     let st = db.table_cache_stats();
     let ctx = format!(
-        "{n} tables, shell {shell} B, limit {limit} B, controller {control} B; {u:?}; {st:?}"
+        "{n} tables, shell {shell} B, limit {limit} B, controller {control} B, staging \
+         {staging} B; {u:?}; {st:?}"
     );
     assert_eq!(u.metadata.limit, limit, "{ctx}");
     assert!(
@@ -363,10 +382,11 @@ fn open_charges_the_io_controller_before_the_tables() {
     );
     assert_eq!(st.demotions, 0, "{ctx}");
     assert_eq!(st.full, 0, "a table loaded Full: {ctx}");
-    // F1 needs room for the controller and as many shells as fit after it.
+    // F1 needs room for the controller (and the staging slots) and as many
+    // shells as fit after them.
     // A shell eviction counts in `evicted` too (`shell_evictions` is a
     // subset), so `evicted` alone is every eviction.
-    let fit = (limit - control) / shell;
+    let fit = (limit - control - staging) / shell;
     assert!(
         st.evicted <= n - fit,
         "open evicted more than F1 needs ({} of {n}, {fit} fit): {ctx}",
