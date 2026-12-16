@@ -380,6 +380,38 @@ pub enum InsertOutcome {
     TooLarge,
 }
 
+/// Slice 055: the S3-FIFO queue an entry admitted `Normal` is on (a
+/// diagnostic, [`BlockCache::s3fifo_place`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3Queue {
+    /// The small FIFO, about 10% of the shard: where a new entry starts.
+    Small,
+    /// The main FIFO: entries hit while on the small FIFO, and entries
+    /// whose key the ghost held when they were inserted.
+    Main,
+}
+
+/// Slice 055: one shard's S3-FIFO state (a diagnostic,
+/// [`BlockCache::s3fifo_stats`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct S3fifoStats {
+    /// Entries on the small FIFO.
+    pub small_entries: u64,
+    /// Their charge (`len + ENTRY_OVERHEAD` each).
+    pub small_bytes: u64,
+    /// Entries on the main FIFO.
+    pub main_entries: u64,
+    /// Their charge.
+    pub main_bytes: u64,
+    /// Keys the ghost FIFO holds.
+    pub ghost_entries: u64,
+    /// The bytes the ghost is charged against the shard's capacity: the
+    /// shard's entries are charged at most its capacity less this.
+    pub ghost_bytes: u64,
+}
+
 /// The recorder behind [`BlockCache::trace_start`].
 #[derive(Default)]
 struct Tracer {
@@ -1148,6 +1180,41 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             .iter()
             .map(|s| s.usage.load(Ordering::Relaxed))
             .fold(0u64, u64::saturating_add)
+    }
+
+    /// Slice 055: where `(file, index)` is held: its S3-FIFO queue and its
+    /// frequency (0 to 3). `None` when the key is not held, or is held
+    /// outside the S3-FIFO queues (a class the implementation keeps
+    /// apart; entries admitted `Normal` are always on them). A diagnostic:
+    /// takes the shard's read lock.
+    #[doc(hidden)]
+    pub fn s3fifo_place(&self, file: u64, index: u64) -> Option<(S3Queue, u8)> {
+        let _ = (file, index);
+        todo!("slice 055: s3fifo_place")
+    }
+
+    /// Slice 055: whether the ghost FIFO of `(file, index)`'s shard holds
+    /// the key. A diagnostic: takes the shard's read lock.
+    #[doc(hidden)]
+    pub fn s3fifo_ghost_holds(&self, file: u64, index: u64) -> bool {
+        let _ = (file, index);
+        todo!("slice 055: s3fifo_ghost_holds")
+    }
+
+    /// Slice 055: shard `shard`'s S3-FIFO state (`0..shards()`). A
+    /// diagnostic: takes the shard's read lock.
+    #[doc(hidden)]
+    pub fn s3fifo_stats(&self, shard: usize) -> S3fifoStats {
+        let _ = shard;
+        todo!("slice 055: s3fifo_stats")
+    }
+
+    /// Slice 055: how many times any shard's write lock has been taken
+    /// since the cache was made (the test seam for "a hit takes no write
+    /// lock"). A diagnostic.
+    #[doc(hidden)]
+    pub fn write_locks(&self) -> u64 {
+        todo!("slice 055: write_locks")
     }
 }
 

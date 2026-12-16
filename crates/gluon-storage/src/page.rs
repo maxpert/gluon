@@ -580,6 +580,11 @@ pub mod canary {
         /// thread, through `gluon_sys::WiredFrames::plant_double_handout`),
         /// so one slot can be handed out to two pages at once.
         ArenaDoubleHandout,
+        /// Slice 055: the block cache's S3-FIFO never moves an entry from
+        /// the small FIFO to the main FIFO: every entry the small FIFO
+        /// evicts goes to the ghost, whatever its frequency. Planted on the
+        /// thread that inserts.
+        S3fifoNeverPromotes,
     }
 
     thread_local! {
@@ -736,6 +741,9 @@ mod canary {
         // Slice 054 (red-commit stub; the implementation plants it).
         #[allow(dead_code)]
         ArenaDoubleHandout,
+        // Slice 055 (red-commit stub; the implementation plants it).
+        #[allow(dead_code)]
+        S3fifoNeverPromotes,
     }
 
     #[inline(always)]
