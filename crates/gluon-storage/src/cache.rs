@@ -410,7 +410,9 @@ pub enum TraceKind {
     Miss,
     /// An insert as the given priority, and what became of it.
     Insert(Priority, InsertOutcome),
-    /// `erase_files` of `file` (index 0).
+    /// `erase_files` of `file` (index 0). Recorded before the erase takes
+    /// the shard locks: see [`BlockCache::trace_start`] for the replay
+    /// mismatch this allows when an erase races inserts of the same file.
     EraseFile,
     /// A phase boundary ([`BlockCache::trace_mark`]); key `(0, 0)`.
     Mark,
@@ -1289,6 +1291,15 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// default) each call pays one relaxed load of a flag in this struct
     /// and a branch not taken; while it is on, each event takes a mutex and
     /// may grow a `Vec`, under the shard's lock.
+    ///
+    /// One exception to that order: `erase_files` records its
+    /// [`TraceKind::EraseFile`] events before it takes any shard lock (it
+    /// takes them one at a time, after). An insert of the same file that
+    /// races the erase can be recorded after the `EraseFile` yet land in
+    /// its shard before the erase walks it: the live cache erases the
+    /// entry, a replay of the record keeps it. So a replay can mismatch the
+    /// live cache when an erase races inserts of the same file; a record
+    /// with no such race replays in order.
     #[doc(hidden)]
     pub fn trace_start(&self) {
         self.trace.lock().clear();
@@ -1482,11 +1493,15 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             }
             let mut admit = match list {
                 META => {
-                    // Room within the `Meta` share: `Meta` entries demoted
-                    // to main, oldest not hit first. Ends: while the `Meta`
-                    // charge is above `meta_cap - charge >= 0` the list is
-                    // not empty.
-                    while g.lists[META as usize].bytes + charge > shard.meta_cap {
+                    // Room within the `Meta` share and beside the ghost:
+                    // `Meta` entries demoted to main, oldest not hit first.
+                    // The bound is also capped by `room` (ruling F1): at a
+                    // share of 100 a full shard's `Meta` list could
+                    // otherwise hold the whole capacity, leaving no room
+                    // for the ghost's bytes, and every later insert would
+                    // bypass. Ends: the list empties at the latest.
+                    let bound = shard.meta_cap.min(room);
+                    while g.lists[META as usize].bytes + charge > bound {
                         if !g.demote(META) {
                             break;
                         }
