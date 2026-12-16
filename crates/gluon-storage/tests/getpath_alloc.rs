@@ -486,10 +486,40 @@ fn only_results(gate: Gate, cache_bytes: u64, memtable: bool, name: &str) {
         let s = AllocStore::new(gate, cache_bytes, memtable, name);
         s.warm(if gate == Gate::Adaptive { 10 } else { 1 });
         if cache_bytes > 0 {
+            // Slice 055 (ruling 8.3): the ghost's keys are charged against
+            // the shard, so a full cache holds its capacity less the
+            // ghost's charge, in whole pages.
+            let pages = s.db().page_cache().expect("a block cache");
+            assert_eq!(
+                pages.shards(),
+                1,
+                "{}: test bug: more than one shard",
+                s.name
+            );
+            assert_eq!(
+                pages.shard_capacity(),
+                cache_bytes,
+                "{}: test bug: shard capacity",
+                s.name
+            );
+            let ghost = pages.s3fifo_stats(0).ghost_bytes;
+            assert!(
+                ghost <= cache_bytes,
+                "{}: the ghost is charged {ghost} B of {cache_bytes} B",
+                s.name
+            );
+            let want = (cache_bytes - ghost) / (PAGE_CHARGE + ENTRY_OVERHEAD);
+            assert!(
+                want > CACHE_PAGES / 2,
+                "{}: test bug: the ghost ({ghost} B) leaves room for {want} of {CACHE_PAGES} \
+                 pages",
+                s.name
+            );
             assert_eq!(
                 s.db().cache_entries(),
-                CACHE_PAGES,
-                "{}: test bug: the cache is not full after the warm-up",
+                want,
+                "{}: test bug: the cache is not full after the warm-up: {want} pages fit in \
+                 {cache_bytes} B beside a ghost charged {ghost} B",
                 s.name
             );
         }

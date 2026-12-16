@@ -295,10 +295,30 @@ fn engine_a_bad_key_page_on_a_full_cache_fails_and_admits_nothing() {
         }
         let entries = db.cache_entries();
         let usage = db.cache_usage();
+        // Slice 055 (ruling 8.3): the ghost's keys are charged against the
+        // shard, so a full cache holds its capacity less the ghost's
+        // charge, in whole pages.
+        let pages = db.page_cache().expect("a block cache");
+        assert_eq!(pages.shards(), 1, "{ctx}: test bug: more than one shard");
         assert_eq!(
-            entries,
-            g4_util::capacity_pages(cache),
-            "{ctx}: test bug: the cache is not full"
+            pages.shard_capacity(),
+            cache,
+            "{ctx}: test bug: shard capacity"
+        );
+        let ghost = pages.s3fifo_stats(0).ghost_bytes;
+        assert!(
+            ghost <= cache,
+            "{ctx}: the ghost is charged {ghost} B of {cache} B"
+        );
+        let want = (cache - ghost) / PAGE_COST;
+        assert!(
+            want > 8,
+            "{ctx}: test bug: the ghost ({ghost} B) leaves room for {want} of 16 pages"
+        );
+        assert_eq!(
+            entries, want,
+            "{ctx}: test bug: the cache is not full: {want} pages of {PAGE_COST} B fit in \
+             {cache} B beside a ghost charged {ghost} B"
         );
         let bad = &s.keys_of(o)[0];
         for pass in 0..2 {
