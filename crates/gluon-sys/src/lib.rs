@@ -49,8 +49,8 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 // Other unix targets have no call here yet.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
@@ -1178,100 +1178,125 @@ pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
 // ---------------------------------------------------------------------------
 // Slice 054: the wired frame arena
 //
-// Design:
+// Design (§10 rulings R1 and R2: lazy slabs):
 //
-// - The region is one zeroed allocation of the global allocator (`calloc`:
-//   fresh zero pages, never touched at `new`, so it costs no resident
-//   memory until used, and a counting allocator sees it), its start rounded
-//   up to a 16 KiB VM page, its length `frames × 4 KiB` rounded up to one.
+// - The arena holds heap only for the slabs it has opened: one allocation
+//   of the global allocator per slab, made by the first take that needs it
+//   (so a counting allocator sees every slab as the heap it is, and the
+//   arena holds the frames handed out plus at most one partly used slab).
+//   A slab is 1 MiB of frames (256); the last one holds fewer if the
+//   arena does.
+// - A slab's allocation is its 1 MiB of frames, then its head: the
+//   arena's address, the slab's first slot and the slab's side table (one
+//   `AtomicU32` per frame, ruling R2), 1,088 bytes. So a slab is one
+//   allocation, its side table charged with it. The allocation is aligned
+//   to `SLAB_ALIGN` (2 MiB, more than its length), so a frame's slab
+//   starts at the frame's address rounded down to it, and the head lies a
+//   fixed 1 MiB further: a dropped frame finds its arena and slot with no
+//   lookup and no process-wide lock (the registry of live regions is
+//   gone). A short last slab is allocated at full length all the same;
+//   only its frames and head are ever written, so the gap costs no
+//   resident memory.
+// - The arena keeps a directory of its slabs (one pointer per slab of its
+//   capacity, allocated at `new`: 8 bytes per MiB of capacity). A slab is
+//   published once (under the `grow` mutex): zeroed, wired (`mlock`, when
+//   wiring), its head written, its directory entry stored (`Release`),
+//   then `ready`, the slots in the slabs opened so far, raised (`Release`).
+//   Slabs are freed (after `munlock`) only when the arena itself goes.
 // - Frames are handed out from a free list first, then from a bump index
-//   (`fresh`) over the frames never handed out. The bump index never passes
-//   `ready`, the end of the slabs wired so far: the first take past it wires
-//   the next slab (`mlock` of at most 1 MiB, under a mutex taken only then),
-//   so the wired bytes grow with the frames handed out, slab by slab. An
-//   `mlock` failure marks the arena failed: no slab is wired after it, and a
-//   take that needs a new slab returns `None` (frames of the slabs already
-//   wired are still handed out).
-// - The free list is a lock-free stack (Treiber) of slot indices, its head
-//   a 64-bit word holding the top slot (plus one; 0 is empty) and a 32-bit
-//   tag bumped on every change, so a pop that read a stale `next` fails its
-//   compare-exchange (no ABA). `next` is a side table of one `AtomicU32` per
-//   slot: a frame's 4,096 bytes are all its holder's.
+//   (`fresh`) over the slots never handed out, which never passes `ready`:
+//   the first take past it opens the next slab. An `mlock` failure frees
+//   the slab it could not wire and marks the arena failed: no slab is
+//   opened after it, and a take that needs a new slab returns `None`
+//   (frames of the slabs already open are still handed out). A slab that
+//   cannot be allocated (out of memory) also makes that take `None`.
+// - The free list is a lock-free stack (Treiber) of slot indices (slot =
+//   slab × 256 + frame), its head a 64-bit word holding the top slot (plus
+//   one; 0 is empty) and a 32-bit tag bumped on every change, so a pop that
+//   read a stale `next` fails its compare-exchange (no ABA). A slot's
+//   `next` lies in its slab's side table: a frame's 4,096 bytes are all its
+//   holder's.
 // - A frame is a bare pointer (8 bytes, so the engine's page handle keeps
-//   its size). Dropping it finds its arena by address in a process-wide
-//   registry of live regions, gives the slot back, and releases the strong
-//   count of the arena it held: a frame keeps its region alive, and the
-//   region is unwired (`munlock`) and freed only when the last frame and
-//   the `WiredFrames` handle are gone.
+//   its size), derived from its slab's allocation. Dropping it reads its
+//   slab's head, gives the slot back, then releases the strong count of the
+//   arena it held: a frame keeps its arena, and so its slabs, alive, and
+//   the slabs are unwired and freed only when the last frame and the
+//   `WiredFrames` handle are gone.
 
 /// Bytes of an arena frame.
 const ARENA_FRAME: usize = 4096;
-/// The region's alignment, and the unit its length and wired bytes are
-/// rounded to: a 16 KiB VM page (Apple silicon's; a multiple of the 4 KiB
-/// page elsewhere).
+/// The alignment of a slab's frames, and the unit its length and wired
+/// bytes are rounded to: a 16 KiB VM page (Apple silicon's; a multiple of
+/// the 4 KiB page elsewhere).
 const ARENA_VM_PAGE: usize = 16 << 10;
-/// The most bytes one `mlock` wires: a slab.
+/// The most frame bytes a slab holds (and one `mlock` wires): 1 MiB.
 const ARENA_SLAB: usize = 1 << 20;
 /// Frames per slab.
 const SLAB_FRAMES: usize = ARENA_SLAB / ARENA_FRAME;
+/// Where a slab's [`SlabHead`] lies in its allocation: after its frames.
+const SLAB_HEAD_AT: usize = ARENA_SLAB;
+/// A slab's allocation: its frames and its head.
+const SLAB_ALLOC: usize = SLAB_HEAD_AT + std::mem::size_of::<SlabHead>();
+/// A slab allocation's alignment: a power of two no smaller than
+/// [`SLAB_ALLOC`], so that a frame's address rounded down to it is its
+/// slab's start.
+const SLAB_ALIGN: usize = SLAB_ALLOC.next_power_of_two();
 /// The low bit of a [`PageFrame`]'s pointer: set for an arena frame (frames
 /// are 4 KiB-aligned, so the bit is free).
 const ARENA_TAG: usize = 1;
 
+/// Every slab's allocation (a short last slab's too).
+const SLAB_LAYOUT: Layout = match Layout::from_size_align(SLAB_ALLOC, SLAB_ALIGN) {
+    Ok(l) => l,
+    Err(_) => panic!("a slab is a layout"),
+};
+
+const _: () = assert!(SLAB_HEAD_AT.is_multiple_of(std::mem::align_of::<SlabHead>()));
+const _: () = assert!(SLAB_ALLOC <= SLAB_ALIGN && SLAB_ALIGN == 2 << 20);
+
 /// The test hook [`WiredFrames::fail_mlock`].
 static FAIL_MLOCK: AtomicBool = AtomicBool::new(false);
 
-/// A live arena's region in the registry.
-struct Registered {
-    start: usize,
-    end: usize,
-    arena: ArenaPtr,
+/// The head of a slab, after its frames in its allocation. Written once,
+/// before the slab is published; only the side table changes after.
+#[repr(C)]
+struct SlabHead {
+    /// The arena (`Arc::as_ptr` of its `Arc`).
+    arena: *const ArenaInner,
+    /// The slab's first slot: its number × [`SLAB_FRAMES`].
+    first: usize,
+    /// The side table (ruling R2): each free frame's successor on the free
+    /// list (`slot + 1`, 0 none). On cache lines of its own, so a push
+    /// does not share one with the fields every frame's drop reads.
+    next: SideTable,
 }
 
-/// A registered arena's address.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ArenaPtr(*const ArenaInner);
-
-// SAFETY: the registry only stores and compares the pointer; it is
-// dereferenced only by `give_back`, for a frame that holds a strong count of
-// that arena (so it is alive), and `ArenaInner` is `Sync`.
-unsafe impl Send for ArenaPtr {}
-// SAFETY: as above.
-unsafe impl Sync for ArenaPtr {}
-
-/// Every live arena's region, by address: how a dropped frame finds the
-/// arena it goes back to. An arena adds itself when made and removes itself
-/// when its last reference goes, before its region is freed.
-static ARENAS: RwLock<Vec<Registered>> = RwLock::new(Vec::new());
+/// A slab's side table, cache-line aligned.
+#[repr(C, align(64))]
+struct SideTable([AtomicU32; SLAB_FRAMES]);
 
 /// The shared state of a [`WiredFrames`] arena: owned by an `Arc` that the
 /// handle and every frame handed out hold a strong count of.
 struct ArenaInner {
-    /// The region's first frame: 16 KiB-aligned, with provenance over the
-    /// whole region.
-    start: NonNull<u8>,
-    /// The region's length: `frames × 4 KiB` rounded up to a VM page.
-    len: usize,
-    /// The allocation the region lies in, and its length (what is freed).
-    map: NonNull<u8>,
-    map_len: usize,
     frames: usize,
     /// Asked to wire, on macOS.
     wire: bool,
     /// The free list's head: `tag << 32 | (slot + 1)`, 0 in the low half
     /// for empty.
     head: AtomicU64,
-    /// Each free slot's successor on the free list (`slot + 1`, 0 none).
-    next: Box<[AtomicU32]>,
+    /// Each slab's allocation (its head), by slab number; null until the
+    /// slab is opened. Stored once, under `grow`.
+    slabs: Box<[AtomicPtr<u8>]>,
     /// The first slot never handed out.
     fresh: AtomicUsize,
-    /// The end of the wired slabs (in slots): `fresh` never passes it.
-    /// `frames` from the start for an arena that does not wire.
+    /// The slots of the slabs opened so far: `fresh` never passes it.
     ready: AtomicUsize,
-    /// Held while a slab is wired.
+    /// Held while a slab is opened.
     grow: Mutex<()>,
     /// An `mlock` of this arena failed.
     failed: AtomicBool,
+    /// Slabs opened.
+    opened: AtomicUsize,
     /// Bytes wired (whole slabs, the last rounded to a VM page).
     wired: AtomicUsize,
     /// Frames handed out and not given back.
@@ -1281,10 +1306,12 @@ struct ArenaInner {
     double: AtomicBool,
 }
 
-// SAFETY: the raw pointers name the region this value owns outright; the
-// region's bytes are reached only through frames, each slot by one holder
-// at a time (the free list hands a slot to one taker, and only its frame's
-// drop gives it back). Every other field is an atomic or a mutex.
+// SAFETY: the slab pointers name allocations this value owns outright (it
+// frees them when dropped); their frames' bytes are reached only through
+// frames, each slot by one holder at a time (the free list hands a slot to
+// one taker, and only its frame's drop gives it back), and their heads
+// only through shared references to immutable fields and atomics. Every
+// other field is an atomic or a mutex.
 unsafe impl Send for ArenaInner {}
 // SAFETY: as above; `&ArenaInner` touches only atomics and the mutex.
 unsafe impl Sync for ArenaInner {}
@@ -1301,7 +1328,68 @@ fn head_with(h: u64, slot_plus_1: u32) -> u64 {
     ((h >> 32).wrapping_add(1) << 32) | u64::from(slot_plus_1)
 }
 
+/// The start of the slab the frame at `frame` lies in (with the frame's
+/// provenance, which covers the slab's allocation), and its head.
+///
+/// # Safety
+///
+/// `frame` must be a frame pointer an arena handed out (derived from its
+/// slab's allocation), whose holder keeps the arena, and so the slab,
+/// alive for `'a`.
+#[inline]
+unsafe fn slab_of<'a>(frame: *mut u8) -> (*mut u8, &'a SlabHead) {
+    let base = frame.map_addr(|a| a & !(SLAB_ALIGN - 1));
+    // SAFETY: by the contract, `frame` lies in a live slab allocation,
+    // aligned to `SLAB_ALIGN` and shorter than it, so rounding it down gives
+    // the allocation's start; the head lies `SLAB_HEAD_AT` into it, written
+    // before the frame was handed out, and its fields other than the
+    // atomics never change after.
+    let head = unsafe { &*base.wrapping_add(SLAB_HEAD_AT).cast::<SlabHead>() };
+    (base, head)
+}
+
 impl ArenaInner {
+    /// The frames of slab `k`.
+    #[inline]
+    fn slab_frames(&self, k: usize) -> usize {
+        self.frames.saturating_sub(k * SLAB_FRAMES).min(SLAB_FRAMES)
+    }
+
+    /// The frame bytes of slab `k`, rounded up to a VM page: what is wired.
+    #[inline]
+    fn slab_bytes(&self, k: usize) -> usize {
+        (self.slab_frames(k) * ARENA_FRAME).next_multiple_of(ARENA_VM_PAGE)
+    }
+
+    /// The start of an opened slab `k`, and its head.
+    #[inline]
+    fn slab(&self, k: usize) -> Option<(NonNull<u8>, &SlabHead)> {
+        let base = NonNull::new(self.slabs.get(k)?.load(Ordering::Acquire))?;
+        // SAFETY: a non-null directory entry is a slab's allocation of
+        // `SLAB_ALLOC` bytes, its head written at `SLAB_HEAD_AT` before the
+        // entry was stored (`Release`, read with `Acquire` above), freed
+        // only when this arena drops, which `&self` rules out.
+        let head = unsafe { &*base.as_ptr().add(SLAB_HEAD_AT).cast::<SlabHead>() };
+        Some((base, head))
+    }
+
+    /// The side-table entry of `slot`.
+    #[inline]
+    fn link(&self, slot: usize) -> Option<&AtomicU32> {
+        let (_, head) = self.slab(slot / SLAB_FRAMES)?;
+        head.next.0.get(slot % SLAB_FRAMES)
+    }
+
+    /// Slot `slot`'s frame: in its slab's allocation, after the head.
+    #[inline]
+    fn frame(&self, slot: usize) -> Option<NonNull<u8>> {
+        let (base, _) = self.slab(slot / SLAB_FRAMES)?;
+        // SAFETY: `slot % SLAB_FRAMES < SLAB_FRAMES`, so the frame's 4,096
+        // bytes lie in the slab's first 1 MiB, inside its allocation, which
+        // `base` has provenance over; the result is not null.
+        Some(unsafe { base.add((slot % SLAB_FRAMES) * ARENA_FRAME) })
+    }
+
     /// Pops a free slot.
     fn pop(&self) -> Option<usize> {
         let mut h = self.head.load(Ordering::Acquire);
@@ -1309,8 +1397,9 @@ impl ArenaInner {
             let top = head_slot(h);
             let slot = top.checked_sub(1)? as usize;
             // A stale read when another thread popped `slot` meanwhile: the
-            // tag has changed, so the compare-exchange below fails.
-            let next = self.next.get(slot).map_or(0, |n| n.load(Ordering::Relaxed));
+            // tag has changed, so the compare-exchange below fails. The
+            // slot's slab stays open while the arena lives.
+            let next = self.link(slot).map_or(0, |n| n.load(Ordering::Relaxed));
             match self.head.compare_exchange_weak(
                 h,
                 head_with(h, next),
@@ -1325,7 +1414,7 @@ impl ArenaInner {
 
     /// Pushes `slot` onto the free list.
     fn push(&self, slot: usize) {
-        let Some(link) = self.next.get(slot) else {
+        let Some(link) = self.link(slot) else {
             return;
         };
         // `slot < frames <= u32::MAX - 1` (checked at `new`).
@@ -1347,10 +1436,10 @@ impl ArenaInner {
         }
     }
 
-    /// A slot to hand out: a free one, else a fresh one (wiring its slab
+    /// A slot to hand out: a free one, else a fresh one (opening its slab
     /// first if needed); `None` when the arena is exhausted or the slab
-    /// could not be wired.
-    fn take_slot(&self) -> Option<usize> {
+    /// could not be opened. `me` is `Arc::as_ptr` of this arena.
+    fn take_slot(&self, me: *const ArenaInner) -> Option<usize> {
         loop {
             if let Some(s) = self.pop() {
                 return Some(s);
@@ -1369,41 +1458,75 @@ impl ArenaInner {
                 }
                 continue;
             }
-            // A failed arena wires no more slabs: no lock to find that out.
-            if self.failed.load(Ordering::Relaxed) || !self.grow(f) {
+            // A failed arena opens no more slabs: no lock to find that out.
+            if self.failed.load(Ordering::Relaxed) || !self.grow(f, me) {
                 return None;
             }
         }
     }
 
-    /// Wires the slab after the wired ones, unless another thread already
-    /// did (`ready` is past `f`). False: the arena could not be wired (now
-    /// or before).
+    /// Opens the slab after the open ones, unless another thread already
+    /// did (`ready` is past `f`): allocates it, zeroes its frames, wires
+    /// them when wiring, writes its head and publishes it. False: it could
+    /// not be opened (out of memory, or an `mlock` failure, now or before).
     #[cold]
-    fn grow(&self, f: usize) -> bool {
+    fn grow(&self, f: usize, me: *const ArenaInner) -> bool {
         let _g = self.grow.lock().unwrap_or_else(PoisonError::into_inner);
         let ready = self.ready.load(Ordering::Acquire);
         if ready > f {
             return true;
         }
-        if !self.wire || self.failed.load(Ordering::Relaxed) || ready >= self.frames {
+        if self.failed.load(Ordering::Relaxed) || ready >= self.frames {
             return false;
         }
         // `ready` is a whole number of slabs here (it grows a slab at a
         // time, and only the last can be short).
-        let off = ready * ARENA_FRAME;
-        let bytes = ARENA_SLAB.min(self.len - off);
-        // `off < len`: the offset lies inside the region.
-        let at = self.start.as_ptr().wrapping_add(off);
-        if wire_range(at, bytes) {
+        let k = ready / SLAB_FRAMES;
+        let Some(entry) = self.slabs.get(k) else {
+            return false;
+        };
+        // SAFETY: `SLAB_LAYOUT` has a non-zero size and a power-of-two
+        // alignment.
+        let Some(base) = NonNull::new(unsafe { std::alloc::alloc(SLAB_LAYOUT) }) else {
+            return false;
+        };
+        let bytes = self.slab_bytes(k);
+        // SAFETY: `bytes <= ARENA_SLAB = SLAB_HEAD_AT`: the slab's frames lie
+        // in its allocation, just made and seen by no one else. Zeroed, they
+        // are initialised (the bytes past them, up to the head, are never
+        // read).
+        unsafe { base.as_ptr().write_bytes(0, bytes) };
+        if self.wire {
+            if !wire_range(base.as_ptr(), bytes) {
+                self.failed.store(true, Ordering::Relaxed);
+                // SAFETY: `base` was allocated just above with `SLAB_LAYOUT`,
+                // and nothing else has seen it.
+                unsafe { std::alloc::dealloc(base.as_ptr(), SLAB_LAYOUT) };
+                return false;
+            }
             self.wired.fetch_add(bytes, Ordering::Relaxed);
-            self.ready
-                .store((ready + SLAB_FRAMES).min(self.frames), Ordering::Release);
-            true
-        } else {
-            self.failed.store(true, Ordering::Relaxed);
-            false
         }
+        // SAFETY: `base` is a fresh allocation of `SLAB_ALLOC` bytes,
+        // aligned to `SLAB_ALIGN`, so `SLAB_HEAD_AT` into it (a multiple of
+        // `SlabHead`'s alignment) lies a whole `SlabHead`, inside it; no one
+        // else sees it until the directory entry is stored below.
+        unsafe {
+            base.as_ptr()
+                .add(SLAB_HEAD_AT)
+                .cast::<SlabHead>()
+                .write(SlabHead {
+                    arena: me,
+                    first: ready,
+                    next: SideTable([const { AtomicU32::new(0) }; SLAB_FRAMES]),
+                });
+        }
+        // Release: a taker that sees `ready` (or the entry) past this slab
+        // sees its head and zeroed frames.
+        entry.store(base.as_ptr(), Ordering::Release);
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        self.ready
+            .store(ready + self.slab_frames(k), Ordering::Release);
+        true
     }
 
     /// Takes `slot` back from a frame.
@@ -1419,17 +1542,23 @@ impl ArenaInner {
 
 impl Drop for ArenaInner {
     fn drop(&mut self) {
-        let me = ArenaPtr(std::ptr::from_ref::<ArenaInner>(self));
-        ARENAS
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|r| r.arena != me);
-        let wired = *self.wired.get_mut();
-        unwire_range(self.start, wired);
-        // SAFETY: `map` and `map_len` are what `map_region` returned for
-        // this arena; no frame of it is left (each held a strong count of
-        // this value), so nothing reaches the region after this.
-        unsafe { unmap_region(self.map, self.map_len) };
+        for (k, entry) in self.slabs.iter().enumerate() {
+            // `&mut self`: every other holder is gone (the `Arc`'s last
+            // release synchronised with them).
+            let Some(base) = NonNull::new(entry.load(Ordering::Relaxed)) else {
+                continue;
+            };
+            // Every slab opened by an arena that wires was wired (a slab
+            // that could not be is freed before it is published).
+            if self.wire {
+                unwire_range(base.as_ptr(), self.slab_bytes(k));
+            }
+            // SAFETY: `base` is slab `k`'s allocation, made with
+            // `SLAB_LAYOUT` by `grow`; no frame of it is left (each held a
+            // strong count of this value), so nothing reaches it after this,
+            // its only free.
+            unsafe { std::alloc::dealloc(base.as_ptr(), SLAB_LAYOUT) };
+        }
     }
 }
 
@@ -1441,9 +1570,9 @@ fn wire_range(at: *mut u8, len: usize) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: `[at, at + len)` lies inside an arena's region, which its
-        // arena maps for as long as it lives; `mlock` only wires the pages
-        // (faulting them in) and changes none of their bytes.
+        // SAFETY: `[at, at + len)` is a slab's frames, inside its live
+        // allocation; `mlock` only wires the pages (faulting them in) and
+        // changes none of their bytes.
         unsafe { libc::mlock(at.cast_const().cast(), len) == 0 }
     }
     #[cfg(not(target_os = "macos"))]
@@ -1453,109 +1582,62 @@ fn wire_range(at: *mut u8, len: usize) -> bool {
     }
 }
 
-/// `munlock`s the first `len` bytes at `start` (macOS); nothing for 0.
-fn unwire_range(start: NonNull<u8>, len: usize) {
+/// `munlock`s `len` bytes at `at` (macOS); nothing for 0.
+fn unwire_range(at: *mut u8, len: usize) {
     if len == 0 {
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: `[start, start + len)` is the wired prefix of an arena's
-        // region, still mapped; `munlock` only unwires it. A failure leaves
-        // the pages wired until the free that follows returns them.
-        let _ = unsafe { libc::munlock(start.as_ptr().cast_const().cast(), len) };
+        // SAFETY: `[at, at + len)` is a slab's wired frames, still
+        // allocated; `munlock` only unwires them. A failure leaves the pages
+        // wired until the free that follows returns them.
+        let _ = unsafe { libc::munlock(at.cast_const().cast(), len) };
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = start;
+    let _ = at;
 }
 
-/// The alignment the region's allocation asks for: at most the system
-/// allocator's minimum, so that `alloc_zeroed` is `calloc`, which hands a
-/// large allocation fresh zero pages without touching them (no resident
-/// memory until used). The start is then rounded up to a VM page inside it.
-const ARENA_ALLOC_ALIGN: usize = 16;
-
-/// A zero-filled region of `len` bytes (a multiple of [`ARENA_VM_PAGE`])
-/// at a 16 KiB-aligned start: `(map, map_len, start)`, where `map` and
-/// `map_len` are what [`unmap_region`] frees. From the global allocator,
-/// so a counting allocator sees the arena as the heap it is; untouched
-/// pages cost no resident memory.
-fn map_region(len: usize) -> io::Result<(NonNull<u8>, usize, NonNull<u8>)> {
-    let too_large = || io::Error::new(io::ErrorKind::InvalidInput, "an arena too large");
-    let map_len = len.checked_add(ARENA_VM_PAGE).ok_or_else(too_large)?;
-    let layout = Layout::from_size_align(map_len, ARENA_ALLOC_ALIGN).map_err(|_| too_large())?;
-    // SAFETY: `layout` has a non-zero size and a valid alignment.
-    let p = unsafe { std::alloc::alloc_zeroed(layout) };
-    let map = NonNull::new(p).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("a frame arena of {len} B"),
+/// Gives the arena frame at `frame` back to its arena and releases the
+/// strong count of the arena it held. `frame` is the frame's untagged
+/// pointer, as its arena handed it out.
+fn give_back(frame: *mut u8) {
+    let (arena, slot) = {
+        // SAFETY: `frame` is an arena frame being dropped, which holds a
+        // strong count of its arena (taken by `WiredFrames::take`), so its
+        // slab is alive here; the head is not used past this block.
+        let (base, head) = unsafe { slab_of(frame) };
+        (
+            head.arena,
+            head.first + (frame.addr() - base.addr()) / ARENA_FRAME,
         )
-    })?;
-    let skip = map.as_ptr().addr().next_multiple_of(ARENA_VM_PAGE) - map.as_ptr().addr();
-    // `skip < ARENA_VM_PAGE`, so `[start, start + len)` lies in the
-    // allocation, and `start` is not null.
-    let start = NonNull::new(map.as_ptr().wrapping_add(skip))
-        .ok_or_else(|| io::Error::other("an arena at null"))?;
-    Ok((map, map_len, start))
-}
-
-/// Frees what [`map_region`] returned.
-///
-/// # Safety
-///
-/// `map` and `map_len` must come from one `map_region` call, and nothing
-/// may reach the region afterwards.
-unsafe fn unmap_region(map: NonNull<u8>, map_len: usize) {
-    // SAFETY: by the contract, `map` was allocated with exactly this layout
-    // (`map_region` checked it), and this is its only free.
-    unsafe {
-        std::alloc::dealloc(
-            map.as_ptr(),
-            Layout::from_size_align_unchecked(map_len, ARENA_ALLOC_ALIGN),
-        );
-    }
-}
-
-/// Gives the arena frame at `addr` back to its arena and releases the
-/// strong count of the arena it held.
-fn give_back(addr: usize) {
-    let found = ARENAS
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|r| r.start <= addr && addr < r.end)
-        .map(|r| (r.arena, r.start));
-    // Every frame's arena is registered while the frame lives (it holds a
-    // strong count); none found would be a bug, and leaks the slot.
-    let Some((arena, start)) = found else {
-        debug_assert!(false, "an arena frame at {addr:#x} in no arena");
-        return;
     };
-    // SAFETY: the frame being given back holds a strong count of `arena`
-    // (taken by `WiredFrames::hand_out`), so the value is alive; the
-    // registry lock is released, so its drop below may take it.
-    let inner = unsafe { &*arena.0 };
-    inner.give((addr - start) / ARENA_FRAME);
-    // SAFETY: `arena.0` is `Arc::as_ptr` of the arena's `Arc`, and this
-    // releases the one strong count the frame held (`hand_out` leaked it).
-    unsafe { Arc::decrement_strong_count(arena.0) };
+    // SAFETY: the frame holds a strong count of `arena`, so it is alive.
+    let inner = unsafe { &*arena };
+    inner.give(slot);
+    // SAFETY: `arena` is `Arc::as_ptr` of the arena's `Arc`, and this
+    // releases the one strong count the frame held (`take` leaked it). The
+    // slot was given back first, so the arena's drop, if this is its last
+    // count, sees every frame home.
+    unsafe { Arc::decrement_strong_count(arena) };
 }
 
-/// A region of 4 KiB cache frames, 16 KiB-aligned, wired with `mlock` slab
-/// by slab as frames are first handed out (slice 054). A slab is at most
-/// 1 MiB, or the whole region if that is smaller; the region is unwired
-/// (`munlock`) only when it is dropped. `Send` and `Sync`: any thread
-/// takes and returns frames.
+/// An arena of 4 KiB cache frames, held in slabs allocated as frames are
+/// first handed out (slice 054, ruling R1) and wired with `mlock` slab by
+/// slab. A slab holds at most 1 MiB of frames (the last one may hold
+/// fewer), 16 KiB-aligned; slabs are unwired (`munlock`) and freed only
+/// when the arena is dropped. `Send` and `Sync`: any thread takes and
+/// returns frames.
 ///
 /// - [`WiredFrames::take`] hands out a free frame, or `None` when every
-///   frame is out (exhausted) or the slab it needs could not be wired (an
-///   `mlock` failure): the caller then uses a plain boxed frame.
+///   frame is out (exhausted) or the slab it needs could not be opened (an
+///   `mlock` failure, or out of memory): the caller then uses a plain boxed
+///   frame.
 /// - Dropping a [`WiredFrame`] gives it back to the arena it came from.
-///   A frame keeps the region's memory alive, so it may outlive its
+///   A frame keeps its arena's slabs alive, so it may outlive its
 ///   `WiredFrames`.
 /// - Wiring happens only when asked (`wire`) and only on macOS; elsewhere
-///   the region is allocated but never wired.
+///   the slabs are allocated but never wired.
 #[doc(hidden)]
 pub struct WiredFrames {
     inner: Arc<ArenaInner>,
@@ -1566,15 +1648,16 @@ impl std::fmt::Debug for WiredFrames {
         f.debug_struct("WiredFrames")
             .field("capacity", &self.capacity())
             .field("available", &self.available())
+            .field("slabs", &self.slab_count())
             .field("wired", &self.is_wired())
             .field("wired_bytes", &self.wired_bytes())
             .finish()
     }
 }
 
-/// One frame of a [`WiredFrames`] arena: 4,096 bytes at a 4 KiB-aligned
-/// address inside the arena's region. Dropping it gives it back. A bare
-/// pointer (8 bytes).
+/// One frame of a [`WiredFrames`] arena: 4,096 bytes at a 16 KiB-aligned
+/// slab's 4 KiB-aligned address. Dropping it gives it back. A bare pointer
+/// (8 bytes).
 #[doc(hidden)]
 pub struct WiredFrame {
     ptr: NonNull<u8>,
@@ -1596,10 +1679,10 @@ impl std::fmt::Debug for WiredFrame {
 
 impl WiredFrames {
     /// An arena of `frames` frames of 4 KiB. `wire`: wire each slab as it
-    /// is first used (macOS only). Allocates the region but wires nothing
-    /// it does not hand out. An `mlock` failure is never an error here.
-    /// `frames = 0`, or a region past the address space, is
-    /// `InvalidInput`; a failed allocation is the OS's error.
+    /// is opened (macOS only). Allocates no slab: only the directory of its
+    /// slabs (8 bytes per MiB of frames). An `mlock` failure is never an
+    /// error here. `frames = 0`, or more than the address space holds, is
+    /// `InvalidInput`.
     pub fn new(frames: usize, wire: bool) -> io::Result<WiredFrames> {
         let invalid = || {
             io::Error::new(
@@ -1610,40 +1693,32 @@ impl WiredFrames {
         if frames == 0 || frames >= u32::MAX as usize {
             return Err(invalid());
         }
-        let len = frames
+        frames
             .checked_mul(ARENA_FRAME)
-            .and_then(|b| b.checked_next_multiple_of(ARENA_VM_PAGE))
             .filter(|&b| b <= isize::MAX as usize / 2)
             .ok_or_else(invalid)?;
-        let (map, map_len, start) = map_region(len)?;
         let wire = wire && cfg!(target_os = "macos");
         let inner = Arc::new(ArenaInner {
-            start,
-            len,
-            map,
-            map_len,
             frames,
             wire,
             head: AtomicU64::new(0),
-            next: (0..frames).map(|_| AtomicU32::new(0)).collect(),
+            slabs: (0..frames.div_ceil(SLAB_FRAMES))
+                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .collect(),
             fresh: AtomicUsize::new(0),
-            ready: AtomicUsize::new(if wire { 0 } else { frames }),
+            ready: AtomicUsize::new(0),
             grow: Mutex::new(()),
             failed: AtomicBool::new(false),
+            opened: AtomicUsize::new(0),
             wired: AtomicUsize::new(0),
             out: AtomicUsize::new(0),
             #[cfg(gluon_canary)]
             double: AtomicBool::new(false),
         });
-        let start = start.as_ptr().addr();
-        ARENAS
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Registered {
-                start,
-                end: start + len,
-                arena: ArenaPtr(Arc::as_ptr(&inner)),
-            });
+        // Where the platform's mutex is allocated on first use, that happens
+        // here rather than in the take that opens the first slab, so that
+        // take allocates the slab alone (§10 ruling R3).
+        drop(inner.grow.lock().unwrap_or_else(PoisonError::into_inner));
         Ok(WiredFrames { inner })
     }
 
@@ -1654,28 +1729,35 @@ impl WiredFrames {
 
     /// The number of frames not handed out now.
     pub fn available(&self) -> usize {
-        self.inner
-            .frames
-            .saturating_sub(self.inner.out.load(Ordering::Relaxed))
+        self.inner.frames.saturating_sub(self.frames_out())
     }
 
-    /// A free frame (its bytes are whatever its last holder left), or
-    /// `None`: the arena is exhausted, or the slab the frame lies in could
-    /// not be wired.
+    /// The number of frames handed out now and not given back.
+    pub fn frames_out(&self) -> usize {
+        self.inner.out.load(Ordering::Relaxed)
+    }
+
+    /// The number of slabs opened (allocated) so far.
+    pub fn slab_count(&self) -> usize {
+        self.inner.opened.load(Ordering::Relaxed)
+    }
+
+    /// A free frame (its bytes are whatever its last holder left, zero if
+    /// none), or `None`: the arena is exhausted, or the slab the frame lies
+    /// in could not be opened.
     pub fn take(&self) -> Option<WiredFrame> {
-        let slot = self.inner.take_slot()?;
-        Some(self.hand_out(slot))
-    }
-
-    /// Slot `slot` as a frame, holding a strong count of the arena.
-    fn hand_out(&self, slot: usize) -> WiredFrame {
+        let inner = &*self.inner;
+        let slot = inner.take_slot(Arc::as_ptr(&self.inner))?;
+        let Some(ptr) = inner.frame(slot) else {
+            // A slot handed out lies in an opened slab; not so would be a
+            // bug, and leaks the slot.
+            debug_assert!(false, "arena slot {slot} in no open slab");
+            return None;
+        };
         // Leaked here, released by `give_back` when the frame is dropped.
         std::mem::forget(Arc::clone(&self.inner));
-        self.inner.out.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: `slot < frames`, so the offset lies inside the region,
-        // which `start` has provenance over; the result is not null.
-        let ptr = unsafe { self.inner.start.add(slot * ARENA_FRAME) };
-        WiredFrame { ptr }
+        inner.out.fetch_add(1, Ordering::Relaxed);
+        Some(WiredFrame { ptr })
     }
 
     /// Whether the arena wires its frames: asked to, on macOS, and no
@@ -1684,22 +1766,42 @@ impl WiredFrames {
         self.inner.wire && !self.inner.failed.load(Ordering::Relaxed)
     }
 
-    /// The bytes of the region wired now (whole slabs).
+    /// The bytes of the slabs wired now (whole slabs).
     pub fn wired_bytes(&self) -> usize {
         self.inner.wired.load(Ordering::Relaxed)
     }
 
-    /// The region's addresses: `capacity() × 4,096` bytes from a
-    /// 16 KiB-aligned start.
+    /// The frames of the first slab: `min(capacity, 256) × 4,096` bytes
+    /// from a 16 KiB-aligned start, the whole arena's when it is one slab;
+    /// empty (`0..0`) until the first frame is taken. Since the slabs are
+    /// allocated one at a time (§10 ruling R1), an arena of several slabs
+    /// is not one range: see [`WiredFrames::slab_regions`].
     pub fn region(&self) -> std::ops::Range<usize> {
-        let start = self.inner.start.as_ptr().addr();
-        start..start + self.inner.frames * ARENA_FRAME
+        self.slab_regions().into_iter().next().unwrap_or(0..0)
     }
 
-    /// Whether `addr` lies in this arena's region.
+    /// Each opened slab's frames, in slot order: a slab's range is
+    /// 16 KiB-aligned and holds `min(256, capacity - 256 × k)` frames.
+    pub fn slab_regions(&self) -> Vec<std::ops::Range<usize>> {
+        (0..self.inner.slabs.len())
+            .map_while(|k| {
+                let (base, _) = self.inner.slab(k)?;
+                let start = base.as_ptr().addr();
+                Some(start..start + self.inner.slab_frames(k) * ARENA_FRAME)
+            })
+            .collect()
+    }
+
+    /// Whether `frame` is one of this arena's frames.
     #[inline]
-    pub fn contains(&self, addr: usize) -> bool {
-        self.region().contains(&addr)
+    pub fn owns(&self, frame: &PageFrame) -> bool {
+        if !frame.is_arena() {
+            return false;
+        }
+        // SAFETY: an arena `PageFrame` is a frame some arena handed out,
+        // which it keeps alive while `frame` is borrowed.
+        let (_, head) = unsafe { slab_of(frame.frame().cast()) };
+        std::ptr::eq(head.arena, Arc::as_ptr(&self.inner))
     }
 
     /// Test hook: while `on`, every `mlock` any arena of this process
@@ -1720,7 +1822,7 @@ impl WiredFrames {
 impl Drop for WiredFrame {
     /// Gives the frame back to its arena.
     fn drop(&mut self) {
-        give_back(self.ptr.as_ptr().addr());
+        give_back(self.ptr.as_ptr());
     }
 }
 
@@ -1734,9 +1836,9 @@ impl WiredFrame {
 impl Deref for WiredFrame {
     type Target = [u8; 4096];
     fn deref(&self) -> &[u8; 4096] {
-        // SAFETY: `ptr` is 4,096 bytes inside a live region (the frame holds
-        // a strong count of its arena), initialised (the mapping is
-        // zero-filled and only ever written whole bytes), and held by this
+        // SAFETY: `ptr` is 4,096 bytes inside a live slab (the frame holds
+        // a strong count of its arena), initialised (the slab is zeroed when
+        // allocated and only ever written whole bytes), and held by this
         // frame alone; the borrow is tied to `&self`.
         unsafe { &*self.ptr.as_ptr().cast::<[u8; 4096]>() }
     }
@@ -1825,7 +1927,7 @@ impl Clone for PageFrame {
 impl Drop for PageFrame {
     fn drop(&mut self) {
         if self.is_arena() {
-            give_back(self.addr());
+            give_back(self.frame().cast());
         } else {
             // SAFETY: an untagged pointer came from `zeroed`'s
             // `alloc_zeroed(HEAP_FRAME)`, freed only here.
