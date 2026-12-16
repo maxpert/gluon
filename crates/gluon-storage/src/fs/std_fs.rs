@@ -43,15 +43,12 @@
 //!
 //! The WAL, the manifest and every other file are opened as by [`StdFs`].
 
-use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use gluon_sys::{AlignedBuf, Alignment};
 
@@ -556,11 +553,17 @@ impl Fs for StdFs {
     }
 
     fn nonce(&self) -> u64 {
-        // `RandomState` keys are seeded from the OS once per thread and
-        // stepped for each new instance; the process-wide counter makes two
-        // draws differ even if two instances ever shared keys.
-        static DRAWS: AtomicU64 = AtomicU64::new(0);
-        RandomState::new().hash_one(DRAWS.fetch_add(1, Ordering::Relaxed))
+        // Slice 057: drawn from the OS random source (`getrandom`). Zero is
+        // what an unwritten header reads as, so a zero draw (probability
+        // 2^-64) is drawn again. `Fs::nonce` is infallible, and a store must
+        // not get a predictable identity, so an unavailable OS source panics.
+        loop {
+            match getrandom::u64() {
+                Ok(0) => continue,
+                Ok(n) => return n,
+                Err(e) => panic!("StdFs::nonce: the OS random source failed: {e}"),
+            }
+        }
     }
 
     /// Slice 026: an exclusive `File::try_lock` (`flock(LOCK_EX | LOCK_NB)`

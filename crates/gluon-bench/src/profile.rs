@@ -14,29 +14,41 @@
 //!   samples, most first, ties by frame name ascending, with
 //!   `self_fraction = self_samples / total samples`.
 //! - [`lock_wait`] classifies each stack by the frame nearest its leaf whose
-//!   name contains a mutex-wait or rwlock-wait marker ([`MUTEX_WAIT`],
-//!   [`RWLOCK_WAIT`]); a stack with no such frame is not a wait. Time per op
+//!   name, with its generic arguments removed, contains a mutex-wait or
+//!   rwlock-wait marker ([`MUTEX_WAIT`], [`RWLOCK_WAIT`]); a stack with no
+//!   such frame is not a wait. Time per op
 //!   is `samples × sample_interval_ns / ops`, and 0 when `ops == 0`.
 //! - [`fold_sample_output`] converts macOS `sample` text to this form.
 //! - Malformed input (a line without a count, a count that is not a `u64`,
 //!   an empty stack, a total that overflows `u64`) is `Err`, never a panic.
 
 /// Substrings that mark a frame as a mutex wait. The first two are the
-/// POSIX names; `Mutex::lock_contended` is Rust's `std::sync::Mutex` slow
-/// path, which is what the engine's `Mutex`es call (on macOS it parks in
-/// `__ulock_wait`, which shows no mutex name of its own).
+/// POSIX names; the others are Rust's `std::sync::Mutex` slow path, which
+/// is what the engine's `Mutex`es call (on macOS it parks in
+/// `__ulock_wait`, which shows no mutex name of its own), as the demangler
+/// prints it: v0 `<std::sys::sync::mutex::futex::Mutex>::lock_contended` and
+/// legacy `std::sys::sync::mutex::futex::Mutex::lock_contended`.
+///
+/// Markers are matched against a frame with its generic arguments removed
+/// (see [`lock_wait`]), so a frame that merely names a lock type in its
+/// generics, such as `MutexGuard` drop glue, matches none of them.
 pub const MUTEX_WAIT: &[&str] = &[
     "pthread_mutex_lock",
     "psynch_mutexwait",
+    "Mutex>::lock_contended",
     "Mutex::lock_contended",
 ];
 
-/// Substrings that mark a frame as a rwlock wait.
+/// Substrings that mark a frame as a rwlock wait: the POSIX names, and
+/// std's `RwLock` slow paths in their v0 (`<..::RwLock>::read_contended`)
+/// and legacy (`..::RwLock::read_contended`) demangled forms.
 pub const RWLOCK_WAIT: &[&str] = &[
     "pthread_rwlock_rdlock",
     "pthread_rwlock_wrlock",
     "psynch_rw_rdlock",
     "psynch_rw_wrlock",
+    "RwLock>::read_contended",
+    "RwLock>::write_contended",
     "RwLock::read_contended",
     "RwLock::write_contended",
 ];
@@ -49,7 +61,10 @@ pub const SEMAPHORE_WAIT: &[&str] = &["_dispatch_semaphore_wait"];
 
 /// Frames that, anywhere above a [`SEMAPHORE_WAIT`] frame, make it a rwlock
 /// wait: Rust's `RwLock` itself, or the engine's memtable, the one user of
-/// an `RwLock` in M0, whose slow path is inlined into its own frames.
+/// an `RwLock` in M0, whose slow path is inlined into its own frames
+/// (demangled `<gluon_storage::memtable::Memtable>::insert`). Matched, like
+/// the wait markers, with generic arguments removed, so `Arc<RwLock<T>>`
+/// is not a context.
 pub const RWLOCK_CONTEXT: &[&str] = &["RwLock", "rwlock::queue", "memtable::Memtable"];
 
 use std::collections::BTreeMap;
@@ -151,8 +166,38 @@ enum Wait {
     RwLock,
 }
 
+/// `frame` without its generic arguments: every `<...>` that follows an
+/// identifier or a `::` (`Vec<u8>`, `drop_glue::<T>`) is dropped, nested
+/// ones included, while a `<` that opens a qualified path (`<T>::f`,
+/// `<T as Trait>::f`) is kept. The `>` of a `->` does not close a group.
+/// Unbalanced input drops whatever follows the unclosed `<`.
+fn without_generics(frame: &str) -> String {
+    let mut out = String::with_capacity(frame.len());
+    let mut depth = 0usize;
+    let mut prev: Option<char> = None;
+    for c in frame.chars() {
+        if depth > 0 {
+            match c {
+                '<' => depth += 1,
+                '>' if prev != Some('-') => depth -= 1,
+                _ => {}
+            }
+        } else if c == '<' && prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == ':') {
+            depth = 1;
+            // A turbofish leaves `drop_glue::`; drop the `::` too.
+            if out.ends_with("::") {
+                out.truncate(out.len() - 2);
+            }
+        } else {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
 fn classify(stack: &FoldedStack) -> Option<Wait> {
-    let frames = &stack.frames;
+    let frames: Vec<String> = stack.frames.iter().map(|f| without_generics(f)).collect();
     (0..frames.len()).rev().find_map(|i| {
         let f = &frames[i];
         if MUTEX_WAIT.iter().any(|m| f.contains(m)) {
@@ -207,54 +252,12 @@ pub fn lock_wait(text: &str, sample_interval_ns: u64, ops: u64) -> Result<LockWa
 /// `nanosleep` while it is ahead of the readers.
 const IDLE_FRAMES: &[&str] = &["_pthread_join", "nanosleep"];
 
-/// A readable name for a Rust v0-mangled symbol (`_R...`): its path
-/// identifiers joined by `::`. Not a full demangler (no generics, no
-/// types); anything else is returned unchanged.
+/// A readable name for a Rust symbol, legacy (`_ZN...E`) or v0 (`_R...`):
+/// `rustc_demangle`'s alternate form (`{:#}`), which keeps generics and
+/// drops the legacy hash and the v0 crate disambiguators. Anything that is
+/// not a valid Rust symbol is returned unchanged. Never panics.
 pub fn demangle(sym: &str) -> String {
-    let Some(rest) = sym.strip_prefix("_R") else {
-        return sym.to_string();
-    };
-    let b = rest.as_bytes();
-    let mut idents: Vec<&str> = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            // A decimal length, an optional `_`, then that many bytes.
-            b'0'..=b'9' => {
-                let mut n = 0usize;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    n = n
-                        .saturating_mul(10)
-                        .saturating_add(usize::from(b[i] - b'0'));
-                    i += 1;
-                }
-                if i < b.len() && b[i] == b'_' {
-                    i += 1;
-                }
-                let Some(end) = i.checked_add(n).filter(|&e| e <= b.len()) else {
-                    break;
-                };
-                if let Some(id) = rest.get(i..end).filter(|id| !id.is_empty()) {
-                    idents.push(id);
-                }
-                i = end;
-            }
-            // A disambiguator (`s<base62>_`), a back-reference
-            // (`B<base62>_`) or a lifetime (`L<base62>_`).
-            b's' | b'B' | b'L' => {
-                while i < b.len() && b[i] != b'_' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    if idents.is_empty() {
-        sym.to_string()
-    } else {
-        idents.join("::")
-    }
+    format!("{:#}", rustc_demangle::demangle(sym))
 }
 
 /// Converts the call graph of `/usr/bin/sample` output to folded stacks.
@@ -374,4 +377,45 @@ pub fn fold_sample_output(text: &str) -> Result<String, String> {
         out.push('\n');
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_generics;
+
+    #[test]
+    fn without_generics_keeps_paths_and_drops_arguments() {
+        for (frame, want) in [
+            (
+                "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+                "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+            ),
+            (
+                "<std::sync::poison::rwlock::RwLock<u8>>::read",
+                "<std::sync::poison::rwlock::RwLock>::read",
+            ),
+            (
+                "<alloc::sync::Arc<std::sync::poison::rwlock::RwLock<u8>>>::clone",
+                "<alloc::sync::Arc>::clone",
+            ),
+            (
+                "core::ptr::drop_glue::<std::sync::poison::mutex::MutexGuard<u8>>",
+                "core::ptr::drop_glue",
+            ),
+            (
+                "core::ptr::drop_in_place<std::sync::poison::mutex::MutexGuard<u8>>",
+                "core::ptr::drop_in_place",
+            ),
+            (
+                "<a::B as core::iter::Iterator>::next",
+                "<a::B as core::iter::Iterator>::next",
+            ),
+            ("f::<fn() -> u8>::g", "f::g"),
+            ("x::<unclosed", "x"),
+            ("pread", "pread"),
+            ("", ""),
+        ] {
+            assert_eq!(without_generics(frame), want, "{frame:?}");
+        }
+    }
 }

@@ -14,9 +14,11 @@
 //!
 //! # Systems
 //!
-//! - `new-simd`: `Ingest` with `SealSort::Simd(best level)`.
-//! - `new-simd-scalar`: `SealSort::Simd(Scalar)`: the same prefix sort with
-//!   the scalar kernels.
+//! - `new-simd`: `Ingest` with `SealSort::Simd(best level)`, the prefix sort.
+//!   Since slice 057 its column sort is `sort_unstable` at every level (the
+//!   `gluon-simd` sort kernel was deleted); the names stay so saved results
+//!   keep theirs.
+//! - `new-simd-scalar`: `SealSort::Simd(Scalar)`: the same prefix sort.
 //! - `new-fullsort`: `SealSort::Scalar`, a comparison sort on full keys.
 //! - `*-onefile` variants of the three: a flush writes all its frozen runs
 //!   into one file (`flush_many`: pages back to back plus a run directory),
@@ -673,7 +675,6 @@ fn time_median(budget_ms: u64, mut f: impl FnMut()) -> f64 {
 
 fn sortbench(args: &[String]) -> Result<(), String> {
     let ms = opt_num(args, "--ms", 300)?;
-    let best = SimdLevel::detect();
     println!(
         "| workload | buffer | records | user MiB | sort | seal ns/rec | sort-only ns/rec | seal ms/MiB |"
     );
@@ -701,11 +702,6 @@ fn sortbench(args: &[String]) -> Result<(), String> {
             let mib = user as f64 / f64::from(1u32 << 20);
             let sorts = [
                 ("full-key comparison (Scalar)", SealSort::Scalar),
-                (
-                    "prefix + gluon-simd scalar",
-                    SealSort::Simd(SimdLevel::Scalar),
-                ),
-                ("prefix + gluon-simd best", SealSort::Simd(best)),
                 ("prefix + sort_unstable", SealSort::PrefixStd),
                 ("prefix + LSD radix", SealSort::PrefixRadix),
             ];
@@ -729,23 +725,13 @@ fn sortbench(args: &[String]) -> Result<(), String> {
             }
             // The column sort alone.
             let col = buf.prefix_column();
-            let mut scratch = Vec::new();
-            let names = [
-                "sort_u64 scalar",
-                "sort_u64 best",
-                "sort_unstable",
-                "LSD radix",
-            ];
+            let names = ["sort_unstable", "LSD radix"];
             for (which, name) in names.into_iter().enumerate() {
                 let mut c = col.clone();
                 let t = time_median(ms, || {
                     c.copy_from_slice(&col);
                     match which {
-                        0 => gluon_simd::sort::sort_u64(SimdLevel::Scalar, &mut c, &mut scratch)
-                            .expect("scalar is available"),
-                        1 => gluon_simd::sort::sort_u64(best, &mut c, &mut scratch)
-                            .expect("best is available"),
-                        2 => c.sort_unstable(),
+                        0 => c.sort_unstable(),
                         _ => radix_sort_u64(&mut c),
                     }
                     black_box(&c);

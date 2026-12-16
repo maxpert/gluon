@@ -1,6 +1,6 @@
 //! The seal's sort: record offsets in `(key ascending, seq descending)`.
 //!
-//! # The prefix sort ([`SealSort::Simd`])
+//! # The prefix sort ([`SealSort::Simd`], [`SealSort::PrefixStd`])
 //!
 //! 1. **Column.** One `u64` per record: the 8 key bytes after the buffer's
 //!    common prefix, big-endian and zero-padded, with the low `b` bits
@@ -9,8 +9,10 @@
 //!    the **fixed-width prefix**; the index makes every value distinct, so
 //!    the column sorts as plain integers, and among equal prefixes it puts
 //!    later records (higher seqs) first.
-//! 2. **Sort** the column with `gluon_simd::sort::sort_u64` at the chosen
-//!    level: sorting networks on blocks of 16, then merge passes.
+//! 2. **Sort** the column with `slice::sort_unstable`. Slice 057 deleted
+//!    the `gluon_simd::sort` kernel, which measured slower than
+//!    `sort_unstable` (spike P2); the level of [`SealSort::Simd`] no longer
+//!    selects a column sort, so `Simd(_)` and `PrefixStd` are the same sort.
 //! 3. **Fallback.** Records whose prefixes tie are re-sorted by full key,
 //!    then seq descending. A tie run of one record is already placed.
 //!
@@ -18,11 +20,9 @@
 //! fallback fixes every tie, so the result equals the full comparison sort
 //! exactly: [`SealSort::Scalar`] and every level build the same bytes.
 //!
-//! [`SealSort::PrefixOnlyCanary`] skips step 3. Benchmark comparators
-//! ([`SealSort::PrefixStd`], [`SealSort::PrefixRadix`]) replace step 2 with
-//! `sort_unstable` or an LSD radix sort and keep steps 1 and 3.
-
-use gluon_simd::SimdLevel;
+//! [`SealSort::PrefixOnlyCanary`] skips step 3. The benchmark comparator
+//! [`SealSort::PrefixRadix`] replaces step 2 with an LSD radix sort and
+//! keeps steps 1 and 3.
 
 use super::SealSort;
 use super::buffer::ActiveBuffer;
@@ -38,16 +38,14 @@ pub(super) fn seal_order(buf: &ActiveBuffer, sort: SealSort) -> Vec<u32> {
             });
             offs
         }
-        SealSort::Simd(level) => prefix_order(buf, &offs, Sorter::Simd(level), true),
-        SealSort::PrefixOnlyCanary(level) => prefix_order(buf, &offs, Sorter::Simd(level), false),
-        SealSort::PrefixStd => prefix_order(buf, &offs, Sorter::Std, true),
+        SealSort::Simd(_) | SealSort::PrefixStd => prefix_order(buf, &offs, Sorter::Std, true),
+        SealSort::PrefixOnlyCanary(_) => prefix_order(buf, &offs, Sorter::Std, false),
         SealSort::PrefixRadix => prefix_order(buf, &offs, Sorter::Radix, true),
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Sorter {
-    Simd(SimdLevel),
     Std,
     Radix,
 }
@@ -90,11 +88,6 @@ fn prefix_order(buf: &ActiveBuffer, offs: &[u32], sorter: Sorter, fallback: bool
 
     // 2. The sort.
     match sorter {
-        Sorter::Simd(level) => {
-            let mut scratch = Vec::new();
-            gluon_simd::sort::sort_u64(level, &mut col, &mut scratch)
-                .unwrap_or_else(|e| panic!("SealSort::Simd: {e}"));
-        }
         Sorter::Std => col.sort_unstable(),
         Sorter::Radix => radix_sort_u64(&mut col),
     }
