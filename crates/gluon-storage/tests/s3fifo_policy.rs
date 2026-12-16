@@ -328,7 +328,8 @@ fn the_small_fifo_holds_about_10_percent_and_the_ghost_about_main() {
                 c.capacity()
             );
         }
-        false
+        // Stop after the 1,000th fresh key: the stream is all the test wants.
+        step == 1_000
     });
     let st = c.s3fifo_stats(0);
     assert!(
