@@ -141,12 +141,12 @@ use crate::page::{
     count_check, planted, read_large,
 };
 use crate::pipeline::point::{
-    DEFAULT_READ_GAP_PAGES, MAX_READ_GAP_PAGES, MAX_VALUE_PAGES, Point, ReadScratch,
+    DEFAULT_READ_GAP_PAGES, FrameArena, MAX_READ_GAP_PAGES, MAX_VALUE_PAGES, Point, ReadScratch,
     VALUE_PREFETCH_BYTES, burst_cap, count_copy, next_cluster, prefetch_lines, prefetch_on,
-    recycle, take_frame, whole_group,
+    recycle, recycle_into, take_frame, whole_group,
 };
 use crate::range_del::{FragList, FragListBuilder};
-use gluon_sys::AlignedBuf;
+use gluon_sys::{AlignedBuf, PageFrame};
 
 pub use crate::page::{
     BuilderConfig, Cutoffs, GroupRef, LargeRef, ObjectIdentity, PAGE_SIZE, PageBuf, TableContext,
@@ -2170,13 +2170,6 @@ impl MetaClass {
     }
 }
 
-/// A cache frame (slice 045): one page, aligned to 4 KiB, so that the
-/// uncached `StdFs` reads a page straight into it (one OS read, no bounce
-/// buffer, no copy). Held by an 8-byte `Box`.
-#[derive(Clone)]
-#[repr(C, align(4096))]
-struct Frame(PageBuf);
-
 /// A verified page as a [`Table2Cache`] holds it: its bytes, in a 4 KiB
 /// frame of their own, and, for a key page, the layout its verification
 /// derived, so a hit reads no header and derives nothing. Only a table
@@ -2187,35 +2180,55 @@ struct Frame(PageBuf);
 /// did not keep, go back to the reading thread as spares
 /// ([`crate::pipeline::SPARE_PAGES`]) when no one else holds them. The
 /// handle is the layout (40 bytes, its `Option` niche-packed) and the
-/// frame's 8-byte box: `PAGE_CHARGE` is the frame, the handle and the
+/// frame's 8-byte pointer: `PAGE_CHARGE` is the frame, the handle and the
 /// `Arc`'s two counts.
+///
+/// The frame (slice 045: one page, aligned to 4 KiB, so that the uncached
+/// `StdFs` reads a page straight into it: one OS read, no bounce buffer, no
+/// copy) is a [`PageFrame`]: since slice 054 a frame of the cache's wired
+/// frame arena ([`FrameArena`]), or a boxed frame of its own (no arena, or
+/// the arena's fallback). A clone's frame is boxed.
 #[derive(Clone)]
 pub struct CachedPage {
     meta: Option<ViewMeta>,
-    frame: Box<Frame>,
+    frame: PageFrame,
 }
 
 impl CachedPage {
-    /// A new, zeroed frame with no layout: two allocations, the `Arc` and
-    /// the frame, of `PAGE_CHARGE` bytes together.
+    /// A new, zeroed, boxed frame with no layout: two allocations, the
+    /// `Arc` and the frame, of `PAGE_CHARGE` bytes together.
     #[inline(never)]
     pub(crate) fn blank() -> Arc<CachedPage> {
-        Arc::new(CachedPage {
-            meta: None,
-            frame: Box::new(Frame([0; PAGE_SIZE])),
-        })
+        CachedPage::in_frame(PageFrame::zeroed())
+    }
+
+    /// `frame`, its bytes as they are, with no layout (slice 054).
+    #[inline]
+    pub(crate) fn in_frame(frame: PageFrame) -> Arc<CachedPage> {
+        Arc::new(CachedPage { meta: None, frame })
+    }
+
+    /// The page's frame (slice 054: whose arena it came from).
+    #[inline]
+    pub(crate) fn frame(&self) -> &PageFrame {
+        &self.frame
     }
 
     /// A page of `bytes` with `meta`, copied once into a frame: a spare
     /// frame of this thread's, else a new one (slice 045: a multi-page
-    /// read's admitted pages, and a scan's).
+    /// read's admitted pages, and a scan's), through the cache's `arena`
+    /// (slice 054, [`take_frame`]).
     #[inline]
-    fn copied(meta: Option<ViewMeta>, bytes: &PageBuf) -> Arc<CachedPage> {
-        let (mut p, _) = take_frame();
+    fn copied(
+        meta: Option<ViewMeta>,
+        bytes: &PageBuf,
+        arena: Option<&FrameArena>,
+    ) -> Arc<CachedPage> {
+        let (mut p, _) = take_frame(arena);
         // A spare or a new frame is unique, so this never clones.
         let m = Arc::make_mut(&mut p);
         m.meta = meta;
-        m.frame.0.copy_from_slice(bytes);
+        m.frame.copy_from_slice(bytes);
         count_copy();
         p
     }
@@ -2224,10 +2237,10 @@ impl CachedPage {
     /// thread's, else a new one) without counting a copy: slice 050's tail
     /// and demotion, which copy a shell's root once, at load.
     fn filled(meta: Option<ViewMeta>, bytes: &PageBuf) -> Arc<CachedPage> {
-        let (mut p, _) = take_frame();
+        let (mut p, _) = take_frame(None);
         let m = Arc::make_mut(&mut p);
         m.meta = meta;
-        m.frame.0.copy_from_slice(bytes);
+        m.frame.copy_from_slice(bytes);
         p
     }
 
@@ -2240,13 +2253,13 @@ impl CachedPage {
     /// The frame's bytes, to read into.
     #[inline]
     pub(crate) fn frame_mut(&mut self) -> &mut PageBuf {
-        &mut self.frame.0
+        &mut self.frame
     }
 
     /// The page's 4,096 bytes.
     #[inline]
     pub fn bytes(&self) -> &PageBuf {
-        &self.frame.0
+        &self.frame
     }
 
     /// The page's class.
@@ -2282,6 +2295,13 @@ impl std::fmt::Debug for CachedPage {
 pub trait Table2Cache {
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>>;
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>);
+
+    /// Slice 054: the frame arena the cache's pages are read or copied
+    /// into ([`FrameArena`]); `None` (the default): boxed frames, as before.
+    #[inline]
+    fn frames(&self) -> Option<&FrameArena> {
+        None
+    }
 
     /// [`Table2Cache::get`] by a reader that will next touch the page's
     /// bytes `[from, from + len)`: a cache that can may start fetching them
@@ -2373,7 +2393,7 @@ fn admit<C: Table2Cache + ?Sized>(
     priority: Priority,
 ) {
     if let Some(old) = cache.insert_recycling(object_id, page, class, value, priority) {
-        recycle(old);
+        recycle_into(old, cache.frames());
     }
 }
 
@@ -3139,7 +3159,7 @@ impl Table2 {
         sc: &mut ReadScratch,
         sep: Option<&Sep<'_>>,
     ) -> Result<Arc<CachedPage>> {
-        let mut f = sc.read_frame(&*self.file, g.page)?;
+        let mut f = sc.read_frame(&*self.file, g.page, cache.frames())?;
         if planted(Canary::AdmitBeforeVerify) {
             let id = self.footer.object_id;
             cache.insert_with(id, g.page, PageClass::Key, Arc::clone(&f), key_priority(g));
@@ -3537,7 +3557,7 @@ impl Table2 {
         // Everything the operation needs from the read verified: admit,
         // each admitted page copied once into a frame of its own (slice
         // 045); read-through pages stay in the scratch.
-        let key = CachedPage::copied(Some(v.detach()), kp);
+        let key = CachedPage::copied(Some(v.detach()), kp, cache.frames());
         admit(
             cache,
             id,
@@ -3553,7 +3573,7 @@ impl Table2 {
                 let rp = pages
                     .get(1 + j as usize)
                     .ok_or_else(|| corrupt("a short group read"))?;
-                let rp = CachedPage::copied(None, rp);
+                let rp = CachedPage::copied(None, rp, cache.frames());
                 admit(
                     cache,
                     id,
@@ -3857,7 +3877,7 @@ impl Table2 {
             if a == b {
                 // One missing page: read straight into a frame, verified
                 // there and admitted as read (slice 045).
-                let mut rp = sc.read_frame(&*self.file, first + a)?;
+                let mut rp = sc.read_frame(&*self.file, first + a, cache.frames())?;
                 if let Err(e) = v.verify_run_page(s.j0 + a, rp.bytes()) {
                     recycle(rp);
                     return Err(e);
@@ -3898,7 +3918,7 @@ impl Table2 {
                         rp.get(lo..hi)
                             .ok_or_else(|| corrupt("a run range past its page"))?,
                     );
-                    let rp = CachedPage::copied(None, rp);
+                    let rp = CachedPage::copied(None, rp, cache.frames());
                     // A run page a point read needed (slice 043).
                     admit(
                         cache,
@@ -4164,7 +4184,7 @@ impl Fresh {
                 && let Some(old) =
                     cache.insert_meta(id, no, MetaClass::Index, page, meta_priority())
             {
-                recycle(old);
+                recycle_into(old, cache.frames());
             }
         }
         self.n = 0;
@@ -5003,7 +5023,7 @@ impl Table2 {
             sh.stats.hits.fetch_add(1, AtomicOrdering::Relaxed);
             return Ok(p);
         }
-        let mut f = sc.read_frame(&*self.file, no)?;
+        let mut f = sc.read_frame(&*self.file, no, cache.frames())?;
         let meta =
             match verify_index_page(&self.footer, self.seed, self.kernels, f.bytes(), no, level) {
                 Ok(m) => m,
@@ -5058,7 +5078,7 @@ impl Table2 {
                     if planted(Canary::FilterMissIsAbsent) {
                         return Ok(false);
                     }
-                    let mut pg = sc.read_frame(&*self.file, no)?;
+                    let mut pg = sc.read_frame(&*self.file, no, cache.frames())?;
                     if let Err(e) = check_filter_page(f, pg.bytes(), p, q, self.seed, self.kernels)
                     {
                         recycle(pg);
@@ -5073,7 +5093,7 @@ impl Table2 {
                         Arc::clone(&pg),
                         meta_priority(),
                     ) {
-                        recycle(old);
+                        recycle_into(old, cache.frames());
                     }
                     pg
                 }
@@ -6093,6 +6113,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         o: u32,
         runs: &mut Vec<Arc<CachedPage>>,
     ) -> Result<(GroupLoc, Arc<CachedPage>)> {
+        // Slice 054: the frames come through the cache's arena.
+        let arena = self
+            .cache
+            .as_ref()
+            .and_then(|m| <M as std::borrow::Borrow<C>>::borrow(m).frames());
         let g = self.loc(o)?;
         let (v, at) = self.verify_from_span(&g)?;
         let buf = self.span.as_deref().unwrap_or_default();
@@ -6102,9 +6127,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             count_check();
             // Copied once into a frame: a spare of this thread's, else a
             // new one (slice 045).
-            runs.push(CachedPage::copied(None, rp));
+            runs.push(CachedPage::copied(None, rp, arena));
         }
-        let key = CachedPage::copied(Some(v.detach()), v.page_bytes());
+        let key = CachedPage::copied(Some(v.detach()), v.page_bytes(), arena);
         Ok((g, key))
     }
 

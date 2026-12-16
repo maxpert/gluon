@@ -78,6 +78,8 @@ ENGINE (sizes take K/M/G suffixes):
   --adaptive-io on|off      Gluon: the adaptive I/O controller (default on; slice 046). The
                             meta line's io object holds io_stats at the end of the warm-up
                             and of the run; stderr gets one adaptive-io: line per run
+  --wire-frames on|off      Gluon: block cache frames from a frame arena wired slab by slab
+                            (default on; slice 054); off boxes each frame, as before
   --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 512)
   --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0)
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
@@ -359,6 +361,9 @@ struct EngineSel {
     /// `--adaptive-io on|off`: Gluon's `Options::adaptive_io` (slice 046);
     /// `None` for its default (on).
     adaptive_io: Option<bool>,
+    /// `--wire-frames on|off`: Gluon's `Options::wire_frames` (slice 054);
+    /// `None` for its default (on).
+    wire_frames: Option<bool>,
     /// `--inline-value-max`: Gluon's `Options::inline_value_max` (`C`).
     inline_value_max: Option<u32>,
     /// `--old-inline-max`: Gluon's `Options::old_version_inline_max` (`O`).
@@ -451,6 +456,12 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             Some("off") => Some(false),
             Some(v) => return Err(format!("--adaptive-io: {v:?} is not on or off")),
         },
+        wire_frames: match a.take("wire-frames").as_deref() {
+            None => None,
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            Some(v) => return Err(format!("--wire-frames: {v:?} is not on or off")),
+        },
         inline_value_max: a
             .num("inline-value-max")?
             .map(|v| u32::try_from(v).map_err(|_| format!("--inline-value-max: {v} too large")))
@@ -488,6 +499,9 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
     }
     if sel.rocksdb && sel.adaptive_io.is_some() {
         return Err("--adaptive-io is Gluon's".to_string());
+    }
+    if sel.rocksdb && sel.wire_frames.is_some() {
+        return Err("--wire-frames is Gluon's".to_string());
     }
     if sel.rocksdb
         && (sel.read_gap.is_some()
@@ -654,6 +668,9 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     if let Some(on) = sel.adaptive_io {
         opts.adaptive_io = on;
     }
+    if let Some(on) = sel.wire_frames {
+        opts.wire_frames = on;
+    }
     if let Some(c) = sel.inline_value_max {
         opts.inline_value_max = c;
     }
@@ -734,6 +751,7 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         ),
         ("read_gap_pages", o.read_gap_pages.to_string()),
         ("adaptive_io", o.adaptive_io.to_string()),
+        ("wire_frames", o.wire_frames.to_string()),
         ("inline_value_max", o.inline_value_max.to_string()),
         (
             "old_version_inline_max",

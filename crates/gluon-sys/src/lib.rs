@@ -34,8 +34,9 @@
 //!   tests observe that every uncached read reaching the OS is aligned.
 //!
 //! Slice 054 adds [`WiredFrames`], an arena of 4 KiB cache frames wired
-//! with `mlock` slab by slab (macOS), and [`vm_wired`], the test oracle
-//! that reads a range's wired state from `mach_vm_region` (macOS).
+//! with `mlock` slab by slab (macOS), [`PageFrame`], the engine's 8-byte
+//! cache frame (an arena frame or a boxed one), and [`vm_wired`], the test
+//! oracle that reads a range's wired state from `mach_vm_region` (macOS).
 
 use std::alloc::Layout;
 use std::cell::RefCell;
@@ -48,7 +49,8 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 // Other unix targets have no call here yet.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
@@ -1175,6 +1177,370 @@ pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
 
 // ---------------------------------------------------------------------------
 // Slice 054: the wired frame arena
+//
+// Design:
+//
+// - The region is one zeroed allocation of the global allocator (`calloc`:
+//   fresh zero pages, never touched at `new`, so it costs no resident
+//   memory until used, and a counting allocator sees it), its start rounded
+//   up to a 16 KiB VM page, its length `frames × 4 KiB` rounded up to one.
+// - Frames are handed out from a free list first, then from a bump index
+//   (`fresh`) over the frames never handed out. The bump index never passes
+//   `ready`, the end of the slabs wired so far: the first take past it wires
+//   the next slab (`mlock` of at most 1 MiB, under a mutex taken only then),
+//   so the wired bytes grow with the frames handed out, slab by slab. An
+//   `mlock` failure marks the arena failed: no slab is wired after it, and a
+//   take that needs a new slab returns `None` (frames of the slabs already
+//   wired are still handed out).
+// - The free list is a lock-free stack (Treiber) of slot indices, its head
+//   a 64-bit word holding the top slot (plus one; 0 is empty) and a 32-bit
+//   tag bumped on every change, so a pop that read a stale `next` fails its
+//   compare-exchange (no ABA). `next` is a side table of one `AtomicU32` per
+//   slot: a frame's 4,096 bytes are all its holder's.
+// - A frame is a bare pointer (8 bytes, so the engine's page handle keeps
+//   its size). Dropping it finds its arena by address in a process-wide
+//   registry of live regions, gives the slot back, and releases the strong
+//   count of the arena it held: a frame keeps its region alive, and the
+//   region is unwired (`munlock`) and freed only when the last frame and
+//   the `WiredFrames` handle are gone.
+
+/// Bytes of an arena frame.
+const ARENA_FRAME: usize = 4096;
+/// The region's alignment, and the unit its length and wired bytes are
+/// rounded to: a 16 KiB VM page (Apple silicon's; a multiple of the 4 KiB
+/// page elsewhere).
+const ARENA_VM_PAGE: usize = 16 << 10;
+/// The most bytes one `mlock` wires: a slab.
+const ARENA_SLAB: usize = 1 << 20;
+/// Frames per slab.
+const SLAB_FRAMES: usize = ARENA_SLAB / ARENA_FRAME;
+/// The low bit of a [`PageFrame`]'s pointer: set for an arena frame (frames
+/// are 4 KiB-aligned, so the bit is free).
+const ARENA_TAG: usize = 1;
+
+/// The test hook [`WiredFrames::fail_mlock`].
+static FAIL_MLOCK: AtomicBool = AtomicBool::new(false);
+
+/// A live arena's region in the registry.
+struct Registered {
+    start: usize,
+    end: usize,
+    arena: ArenaPtr,
+}
+
+/// A registered arena's address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArenaPtr(*const ArenaInner);
+
+// SAFETY: the registry only stores and compares the pointer; it is
+// dereferenced only by `give_back`, for a frame that holds a strong count of
+// that arena (so it is alive), and `ArenaInner` is `Sync`.
+unsafe impl Send for ArenaPtr {}
+// SAFETY: as above.
+unsafe impl Sync for ArenaPtr {}
+
+/// Every live arena's region, by address: how a dropped frame finds the
+/// arena it goes back to. An arena adds itself when made and removes itself
+/// when its last reference goes, before its region is freed.
+static ARENAS: RwLock<Vec<Registered>> = RwLock::new(Vec::new());
+
+/// The shared state of a [`WiredFrames`] arena: owned by an `Arc` that the
+/// handle and every frame handed out hold a strong count of.
+struct ArenaInner {
+    /// The region's first frame: 16 KiB-aligned, with provenance over the
+    /// whole region.
+    start: NonNull<u8>,
+    /// The region's length: `frames × 4 KiB` rounded up to a VM page.
+    len: usize,
+    /// The allocation the region lies in, and its length (what is freed).
+    map: NonNull<u8>,
+    map_len: usize,
+    frames: usize,
+    /// Asked to wire, on macOS.
+    wire: bool,
+    /// The free list's head: `tag << 32 | (slot + 1)`, 0 in the low half
+    /// for empty.
+    head: AtomicU64,
+    /// Each free slot's successor on the free list (`slot + 1`, 0 none).
+    next: Box<[AtomicU32]>,
+    /// The first slot never handed out.
+    fresh: AtomicUsize,
+    /// The end of the wired slabs (in slots): `fresh` never passes it.
+    /// `frames` from the start for an arena that does not wire.
+    ready: AtomicUsize,
+    /// Held while a slab is wired.
+    grow: Mutex<()>,
+    /// An `mlock` of this arena failed.
+    failed: AtomicBool,
+    /// Bytes wired (whole slabs, the last rounded to a VM page).
+    wired: AtomicUsize,
+    /// Frames handed out and not given back.
+    out: AtomicUsize,
+    /// Canary `ArenaDoubleHandout`: a slot given back is pushed twice.
+    #[cfg(gluon_canary)]
+    double: AtomicBool,
+}
+
+// SAFETY: the raw pointers name the region this value owns outright; the
+// region's bytes are reached only through frames, each slot by one holder
+// at a time (the free list hands a slot to one taker, and only its frame's
+// drop gives it back). Every other field is an atomic or a mutex.
+unsafe impl Send for ArenaInner {}
+// SAFETY: as above; `&ArenaInner` touches only atomics and the mutex.
+unsafe impl Sync for ArenaInner {}
+
+/// The low half of a free-list head: the top slot plus one, 0 for empty.
+#[inline]
+fn head_slot(h: u64) -> u32 {
+    h as u32
+}
+
+/// A head after `h` with top `slot_plus_1`: the tag bumped.
+#[inline]
+fn head_with(h: u64, slot_plus_1: u32) -> u64 {
+    ((h >> 32).wrapping_add(1) << 32) | u64::from(slot_plus_1)
+}
+
+impl ArenaInner {
+    /// Pops a free slot.
+    fn pop(&self) -> Option<usize> {
+        let mut h = self.head.load(Ordering::Acquire);
+        loop {
+            let top = head_slot(h);
+            let slot = top.checked_sub(1)? as usize;
+            // A stale read when another thread popped `slot` meanwhile: the
+            // tag has changed, so the compare-exchange below fails.
+            let next = self.next.get(slot).map_or(0, |n| n.load(Ordering::Relaxed));
+            match self.head.compare_exchange_weak(
+                h,
+                head_with(h, next),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(slot),
+                Err(now) => h = now,
+            }
+        }
+    }
+
+    /// Pushes `slot` onto the free list.
+    fn push(&self, slot: usize) {
+        let Some(link) = self.next.get(slot) else {
+            return;
+        };
+        // `slot < frames <= u32::MAX - 1` (checked at `new`).
+        let me = slot as u32 + 1;
+        let mut h = self.head.load(Ordering::Relaxed);
+        loop {
+            link.store(head_slot(h), Ordering::Relaxed);
+            // Release: the frame's bytes, and `link`, are seen by the next
+            // taker of `slot`, whose pop acquires this head.
+            match self.head.compare_exchange_weak(
+                h,
+                head_with(h, me),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(now) => h = now,
+            }
+        }
+    }
+
+    /// A slot to hand out: a free one, else a fresh one (wiring its slab
+    /// first if needed); `None` when the arena is exhausted or the slab
+    /// could not be wired.
+    fn take_slot(&self) -> Option<usize> {
+        loop {
+            if let Some(s) = self.pop() {
+                return Some(s);
+            }
+            let f = self.fresh.load(Ordering::Acquire);
+            if f >= self.frames {
+                return None;
+            }
+            if f < self.ready.load(Ordering::Acquire) {
+                if self
+                    .fresh
+                    .compare_exchange_weak(f, f + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(f);
+                }
+                continue;
+            }
+            // A failed arena wires no more slabs: no lock to find that out.
+            if self.failed.load(Ordering::Relaxed) || !self.grow(f) {
+                return None;
+            }
+        }
+    }
+
+    /// Wires the slab after the wired ones, unless another thread already
+    /// did (`ready` is past `f`). False: the arena could not be wired (now
+    /// or before).
+    #[cold]
+    fn grow(&self, f: usize) -> bool {
+        let _g = self.grow.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = self.ready.load(Ordering::Acquire);
+        if ready > f {
+            return true;
+        }
+        if !self.wire || self.failed.load(Ordering::Relaxed) || ready >= self.frames {
+            return false;
+        }
+        // `ready` is a whole number of slabs here (it grows a slab at a
+        // time, and only the last can be short).
+        let off = ready * ARENA_FRAME;
+        let bytes = ARENA_SLAB.min(self.len - off);
+        // `off < len`: the offset lies inside the region.
+        let at = self.start.as_ptr().wrapping_add(off);
+        if wire_range(at, bytes) {
+            self.wired.fetch_add(bytes, Ordering::Relaxed);
+            self.ready
+                .store((ready + SLAB_FRAMES).min(self.frames), Ordering::Release);
+            true
+        } else {
+            self.failed.store(true, Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// Takes `slot` back from a frame.
+    fn give(&self, slot: usize) {
+        self.push(slot);
+        #[cfg(gluon_canary)]
+        if self.double.load(Ordering::Relaxed) {
+            self.push(slot);
+        }
+        self.out.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ArenaInner {
+    fn drop(&mut self) {
+        let me = ArenaPtr(std::ptr::from_ref::<ArenaInner>(self));
+        ARENAS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|r| r.arena != me);
+        let wired = *self.wired.get_mut();
+        unwire_range(self.start, wired);
+        // SAFETY: `map` and `map_len` are what `map_region` returned for
+        // this arena; no frame of it is left (each held a strong count of
+        // this value), so nothing reaches the region after this.
+        unsafe { unmap_region(self.map, self.map_len) };
+    }
+}
+
+/// `mlock`s `len` bytes at `at` (macOS); false on failure, under the
+/// [`WiredFrames::fail_mlock`] hook, and off macOS.
+fn wire_range(at: *mut u8, len: usize) -> bool {
+    if FAIL_MLOCK.load(Ordering::Relaxed) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `[at, at + len)` lies inside an arena's region, which its
+        // arena maps for as long as it lives; `mlock` only wires the pages
+        // (faulting them in) and changes none of their bytes.
+        unsafe { libc::mlock(at.cast_const().cast(), len) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (at, len);
+        false
+    }
+}
+
+/// `munlock`s the first `len` bytes at `start` (macOS); nothing for 0.
+fn unwire_range(start: NonNull<u8>, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `[start, start + len)` is the wired prefix of an arena's
+        // region, still mapped; `munlock` only unwires it. A failure leaves
+        // the pages wired until the free that follows returns them.
+        let _ = unsafe { libc::munlock(start.as_ptr().cast_const().cast(), len) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = start;
+}
+
+/// The alignment the region's allocation asks for: at most the system
+/// allocator's minimum, so that `alloc_zeroed` is `calloc`, which hands a
+/// large allocation fresh zero pages without touching them (no resident
+/// memory until used). The start is then rounded up to a VM page inside it.
+const ARENA_ALLOC_ALIGN: usize = 16;
+
+/// A zero-filled region of `len` bytes (a multiple of [`ARENA_VM_PAGE`])
+/// at a 16 KiB-aligned start: `(map, map_len, start)`, where `map` and
+/// `map_len` are what [`unmap_region`] frees. From the global allocator,
+/// so a counting allocator sees the arena as the heap it is; untouched
+/// pages cost no resident memory.
+fn map_region(len: usize) -> io::Result<(NonNull<u8>, usize, NonNull<u8>)> {
+    let too_large = || io::Error::new(io::ErrorKind::InvalidInput, "an arena too large");
+    let map_len = len.checked_add(ARENA_VM_PAGE).ok_or_else(too_large)?;
+    let layout = Layout::from_size_align(map_len, ARENA_ALLOC_ALIGN).map_err(|_| too_large())?;
+    // SAFETY: `layout` has a non-zero size and a valid alignment.
+    let p = unsafe { std::alloc::alloc_zeroed(layout) };
+    let map = NonNull::new(p).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("a frame arena of {len} B"),
+        )
+    })?;
+    let skip = map.as_ptr().addr().next_multiple_of(ARENA_VM_PAGE) - map.as_ptr().addr();
+    // `skip < ARENA_VM_PAGE`, so `[start, start + len)` lies in the
+    // allocation, and `start` is not null.
+    let start = NonNull::new(map.as_ptr().wrapping_add(skip))
+        .ok_or_else(|| io::Error::other("an arena at null"))?;
+    Ok((map, map_len, start))
+}
+
+/// Frees what [`map_region`] returned.
+///
+/// # Safety
+///
+/// `map` and `map_len` must come from one `map_region` call, and nothing
+/// may reach the region afterwards.
+unsafe fn unmap_region(map: NonNull<u8>, map_len: usize) {
+    // SAFETY: by the contract, `map` was allocated with exactly this layout
+    // (`map_region` checked it), and this is its only free.
+    unsafe {
+        std::alloc::dealloc(
+            map.as_ptr(),
+            Layout::from_size_align_unchecked(map_len, ARENA_ALLOC_ALIGN),
+        );
+    }
+}
+
+/// Gives the arena frame at `addr` back to its arena and releases the
+/// strong count of the arena it held.
+fn give_back(addr: usize) {
+    let found = ARENAS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|r| r.start <= addr && addr < r.end)
+        .map(|r| (r.arena, r.start));
+    // Every frame's arena is registered while the frame lives (it holds a
+    // strong count); none found would be a bug, and leaks the slot.
+    let Some((arena, start)) = found else {
+        debug_assert!(false, "an arena frame at {addr:#x} in no arena");
+        return;
+    };
+    // SAFETY: the frame being given back holds a strong count of `arena`
+    // (taken by `WiredFrames::hand_out`), so the value is alive; the
+    // registry lock is released, so its drop below may take it.
+    let inner = unsafe { &*arena.0 };
+    inner.give((addr - start) / ARENA_FRAME);
+    // SAFETY: `arena.0` is `Arc::as_ptr` of the arena's `Arc`, and this
+    // releases the one strong count the frame held (`hand_out` leaked it).
+    unsafe { Arc::decrement_strong_count(arena.0) };
+}
 
 /// A region of 4 KiB cache frames, 16 KiB-aligned, wired with `mlock` slab
 /// by slab as frames are first handed out (slice 054). A slab is at most
@@ -1190,70 +1556,156 @@ pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
 ///   `WiredFrames`.
 /// - Wiring happens only when asked (`wire`) and only on macOS; elsewhere
 ///   the region is allocated but never wired.
-///
-/// Red-commit stub: every body is `todo!()`.
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct WiredFrames {
-    _stub: (),
+    inner: Arc<ArenaInner>,
+}
+
+impl std::fmt::Debug for WiredFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WiredFrames")
+            .field("capacity", &self.capacity())
+            .field("available", &self.available())
+            .field("wired", &self.is_wired())
+            .field("wired_bytes", &self.wired_bytes())
+            .finish()
+    }
 }
 
 /// One frame of a [`WiredFrames`] arena: 4,096 bytes at a 4 KiB-aligned
-/// address inside the arena's region. Dropping it gives it back.
+/// address inside the arena's region. Dropping it gives it back. A bare
+/// pointer (8 bytes).
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct WiredFrame {
-    _stub: (),
+    ptr: NonNull<u8>,
+}
+
+// SAFETY: a `WiredFrame` is the only holder of its 4,096 bytes (its arena
+// hands a slot to one frame at a time, and takes it back only from its
+// drop), like a `Box<[u8; 4096]>`; giving it back from another thread goes
+// through the arena's atomics.
+unsafe impl Send for WiredFrame {}
+// SAFETY: as above; `&WiredFrame` gives shared access to the bytes only.
+unsafe impl Sync for WiredFrame {}
+
+impl std::fmt::Debug for WiredFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WiredFrame({:#x})", self.addr())
+    }
 }
 
 impl WiredFrames {
     /// An arena of `frames` frames of 4 KiB. `wire`: wire each slab as it
     /// is first used (macOS only). Allocates the region but wires nothing
     /// it does not hand out. An `mlock` failure is never an error here.
+    /// `frames = 0`, or a region past the address space, is
+    /// `InvalidInput`; a failed allocation is the OS's error.
     pub fn new(frames: usize, wire: bool) -> io::Result<WiredFrames> {
-        let _ = (frames, wire);
-        todo!("slice 054: WiredFrames::new")
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a frame arena of {frames} frames"),
+            )
+        };
+        if frames == 0 || frames >= u32::MAX as usize {
+            return Err(invalid());
+        }
+        let len = frames
+            .checked_mul(ARENA_FRAME)
+            .and_then(|b| b.checked_next_multiple_of(ARENA_VM_PAGE))
+            .filter(|&b| b <= isize::MAX as usize / 2)
+            .ok_or_else(invalid)?;
+        let (map, map_len, start) = map_region(len)?;
+        let wire = wire && cfg!(target_os = "macos");
+        let inner = Arc::new(ArenaInner {
+            start,
+            len,
+            map,
+            map_len,
+            frames,
+            wire,
+            head: AtomicU64::new(0),
+            next: (0..frames).map(|_| AtomicU32::new(0)).collect(),
+            fresh: AtomicUsize::new(0),
+            ready: AtomicUsize::new(if wire { 0 } else { frames }),
+            grow: Mutex::new(()),
+            failed: AtomicBool::new(false),
+            wired: AtomicUsize::new(0),
+            out: AtomicUsize::new(0),
+            #[cfg(gluon_canary)]
+            double: AtomicBool::new(false),
+        });
+        let start = start.as_ptr().addr();
+        ARENAS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Registered {
+                start,
+                end: start + len,
+                arena: ArenaPtr(Arc::as_ptr(&inner)),
+            });
+        Ok(WiredFrames { inner })
     }
 
     /// The number of frames the arena holds.
     pub fn capacity(&self) -> usize {
-        todo!("slice 054: WiredFrames::capacity")
+        self.inner.frames
     }
 
     /// The number of frames not handed out now.
     pub fn available(&self) -> usize {
-        todo!("slice 054: WiredFrames::available")
+        self.inner
+            .frames
+            .saturating_sub(self.inner.out.load(Ordering::Relaxed))
     }
 
     /// A free frame (its bytes are whatever its last holder left), or
     /// `None`: the arena is exhausted, or the slab the frame lies in could
     /// not be wired.
     pub fn take(&self) -> Option<WiredFrame> {
-        todo!("slice 054: WiredFrames::take")
+        let slot = self.inner.take_slot()?;
+        Some(self.hand_out(slot))
+    }
+
+    /// Slot `slot` as a frame, holding a strong count of the arena.
+    fn hand_out(&self, slot: usize) -> WiredFrame {
+        // Leaked here, released by `give_back` when the frame is dropped.
+        std::mem::forget(Arc::clone(&self.inner));
+        self.inner.out.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `slot < frames`, so the offset lies inside the region,
+        // which `start` has provenance over; the result is not null.
+        let ptr = unsafe { self.inner.start.add(slot * ARENA_FRAME) };
+        WiredFrame { ptr }
     }
 
     /// Whether the arena wires its frames: asked to, on macOS, and no
     /// `mlock` of it has failed.
     pub fn is_wired(&self) -> bool {
-        todo!("slice 054: WiredFrames::is_wired")
+        self.inner.wire && !self.inner.failed.load(Ordering::Relaxed)
     }
 
     /// The bytes of the region wired now (whole slabs).
     pub fn wired_bytes(&self) -> usize {
-        todo!("slice 054: WiredFrames::wired_bytes")
+        self.inner.wired.load(Ordering::Relaxed)
     }
 
     /// The region's addresses: `capacity() × 4,096` bytes from a
     /// 16 KiB-aligned start.
     pub fn region(&self) -> std::ops::Range<usize> {
-        todo!("slice 054: WiredFrames::region")
+        let start = self.inner.start.as_ptr().addr();
+        start..start + self.inner.frames * ARENA_FRAME
+    }
+
+    /// Whether `addr` lies in this arena's region.
+    #[inline]
+    pub fn contains(&self, addr: usize) -> bool {
+        self.region().contains(&addr)
     }
 
     /// Test hook: while `on`, every `mlock` any arena of this process
     /// attempts fails (as if the wired limit were reached).
     pub fn fail_mlock(on: bool) {
-        let _ = on;
-        todo!("slice 054: WiredFrames::fail_mlock")
+        FAIL_MLOCK.store(on, Ordering::Relaxed);
     }
 
     /// Canary `ArenaDoubleHandout` (`--cfg gluon_canary` only): while `on`,
@@ -1261,39 +1713,155 @@ impl WiredFrames {
     /// it can be handed out to two holders at once.
     #[cfg(gluon_canary)]
     pub fn plant_double_handout(&self, on: bool) {
-        let _ = on;
-        todo!("slice 054: WiredFrames::plant_double_handout")
+        self.inner.double.store(on, Ordering::Relaxed);
     }
 }
 
-impl Drop for WiredFrames {
-    /// Lets the region go once no frame of it is out; unwires it then.
-    /// (Red-commit stub: does nothing, so a test's panic never aborts.)
-    fn drop(&mut self) {}
-}
-
 impl Drop for WiredFrame {
-    /// Gives the frame back to its arena. (Red-commit stub: does nothing.)
-    fn drop(&mut self) {}
+    /// Gives the frame back to its arena.
+    fn drop(&mut self) {
+        give_back(self.ptr.as_ptr().addr());
+    }
 }
 
 impl WiredFrame {
     /// The frame's address.
     pub fn addr(&self) -> usize {
-        todo!("slice 054: WiredFrame::addr")
+        self.ptr.as_ptr().addr()
     }
 }
 
 impl Deref for WiredFrame {
     type Target = [u8; 4096];
     fn deref(&self) -> &[u8; 4096] {
-        todo!("slice 054: WiredFrame::deref")
+        // SAFETY: `ptr` is 4,096 bytes inside a live region (the frame holds
+        // a strong count of its arena), initialised (the mapping is
+        // zero-filled and only ever written whole bytes), and held by this
+        // frame alone; the borrow is tied to `&self`.
+        unsafe { &*self.ptr.as_ptr().cast::<[u8; 4096]>() }
     }
 }
 
 impl DerefMut for WiredFrame {
     fn deref_mut(&mut self) -> &mut [u8; 4096] {
-        todo!("slice 054: WiredFrame::deref_mut")
+        // SAFETY: as in `deref`; `&mut self` makes the borrow unique.
+        unsafe { &mut *self.ptr.as_ptr().cast::<[u8; 4096]>() }
+    }
+}
+
+/// A 4 KiB-aligned page frame of the engine's cache (slice 054): an arena
+/// frame ([`WiredFrame`], converted with `From`) or a frame of its own on
+/// the heap ([`PageFrame::zeroed`]). One pointer (8 bytes), its low bit
+/// telling the two apart. Derefs to the frame's 4,096 bytes; dropping it
+/// gives an arena frame back and frees a heap one. A clone is a heap frame
+/// with the same bytes.
+#[doc(hidden)]
+pub struct PageFrame {
+    /// The frame's address, `| ARENA_TAG` for an arena frame.
+    ptr: NonNull<u8>,
+}
+
+// SAFETY: as for `WiredFrame`: a `PageFrame` is the only holder of its
+// bytes, whether from an arena or the heap.
+unsafe impl Send for PageFrame {}
+// SAFETY: as above.
+unsafe impl Sync for PageFrame {}
+
+/// A heap frame's layout.
+const HEAP_FRAME: Layout = match Layout::from_size_align(ARENA_FRAME, ARENA_FRAME) {
+    Ok(l) => l,
+    Err(_) => panic!("4 KiB at 4 KiB is a layout"),
+};
+
+impl PageFrame {
+    /// A zeroed frame on the heap. Aborts on allocation failure, as
+    /// `Box::new` does.
+    pub fn zeroed() -> PageFrame {
+        // SAFETY: `HEAP_FRAME` has a non-zero size and a power-of-two
+        // alignment.
+        let p = unsafe { std::alloc::alloc_zeroed(HEAP_FRAME) };
+        let Some(ptr) = NonNull::new(p) else {
+            std::alloc::handle_alloc_error(HEAP_FRAME)
+        };
+        PageFrame { ptr }
+    }
+
+    /// Whether the frame came from an arena.
+    #[inline]
+    pub fn is_arena(&self) -> bool {
+        self.ptr.as_ptr().addr() & ARENA_TAG != 0
+    }
+
+    /// The frame's address.
+    #[inline]
+    pub fn addr(&self) -> usize {
+        self.ptr.as_ptr().addr() & !ARENA_TAG
+    }
+
+    #[inline(always)]
+    fn frame(&self) -> *mut [u8; 4096] {
+        self.ptr.as_ptr().map_addr(|a| a & !ARENA_TAG).cast()
+    }
+}
+
+impl From<WiredFrame> for PageFrame {
+    #[inline]
+    fn from(f: WiredFrame) -> PageFrame {
+        let f = std::mem::ManuallyDrop::new(f);
+        PageFrame {
+            ptr: f.ptr.map_addr(|a| a | ARENA_TAG),
+        }
+    }
+}
+
+impl Clone for PageFrame {
+    fn clone(&self) -> PageFrame {
+        let mut c = PageFrame::zeroed();
+        c.copy_from_slice(&self[..]);
+        c
+    }
+}
+
+impl Drop for PageFrame {
+    fn drop(&mut self) {
+        if self.is_arena() {
+            give_back(self.addr());
+        } else {
+            // SAFETY: an untagged pointer came from `zeroed`'s
+            // `alloc_zeroed(HEAP_FRAME)`, freed only here.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), HEAP_FRAME) };
+        }
+    }
+}
+
+impl std::fmt::Debug for PageFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PageFrame({:#x}, {})",
+            self.addr(),
+            if self.is_arena() { "arena" } else { "heap" }
+        )
+    }
+}
+
+impl Deref for PageFrame {
+    type Target = [u8; 4096];
+    #[inline(always)]
+    fn deref(&self) -> &[u8; 4096] {
+        // SAFETY: the untagged pointer is a live, initialised 4,096-byte
+        // frame (an arena frame, whose arena the frame keeps alive, or a
+        // zeroed heap frame) held by this value alone; the borrow is tied
+        // to `&self`.
+        unsafe { &*self.frame() }
+    }
+}
+
+impl DerefMut for PageFrame {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8; 4096] {
+        // SAFETY: as in `deref`; `&mut self` makes the borrow unique.
+        unsafe { &mut *self.frame() }
     }
 }
 

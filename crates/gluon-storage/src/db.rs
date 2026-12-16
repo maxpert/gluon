@@ -394,9 +394,12 @@ pub struct Options {
     /// plus the readers' spare frames and a small headroom, and wired with
     /// `mlock` slab by slab as the cache fills (macOS only; elsewhere the
     /// arena is allocated but not wired). True, the default: wired. False:
-    /// the arena is not wired (for A/B runs on one binary). An `mlock`
-    /// failure or an exhausted arena falls back to a plain boxed frame,
-    /// counted in [`Db::frame_stats`]; it never fails a read or the open.
+    /// no arena; every frame is a boxed frame of its own, as before the
+    /// slice (for A/B runs on one binary). An `mlock` failure or an
+    /// exhausted arena falls back to a plain boxed frame, counted in
+    /// [`Db::frame_stats`]; it never fails a read or the open. The arena
+    /// is heap (charged as the cache's pages are: `PAGE_CHARGE` each), but
+    /// a page of it becomes resident only when used.
     pub wire_frames: bool,
 }
 
@@ -3196,12 +3199,21 @@ impl Db {
         //    the footer, filter and index pages only, so the block cache
         //    starts empty.
         //    Slice 025: the entry cache's share is carved out of it.
+        //    Slice 054: with `wire_frames`, the pages' frames come from a
+        //    frame arena sized to the cache, wired slab by slab as it fills
+        //    (macOS; elsewhere allocated, not wired). Without, every frame
+        //    is boxed, as before the slice.
         let cache: Option<SharedPages> = (opts.block_cache_bytes > 0).then(|| {
-            Arc::new(Pages::for_pages_with_shares(
+            let pages = Pages::for_pages_with_shares(
                 opts.block_cache_bytes - opts.entry_cache_bytes(),
                 opts.key_page_share,
                 opts.meta_page_share,
-            ))
+            );
+            Arc::new(if opts.wire_frames {
+                pages.with_frame_arena(true)
+            } else {
+                pages
+            })
         });
         let tables = TableCache::new(
             Arc::clone(fs),
@@ -4433,7 +4445,16 @@ impl Db {
     /// fallbacks to boxed frames since the open (see [`FrameStats`]).
     #[doc(hidden)]
     pub fn frame_stats(&self) -> FrameStats {
-        todo!("slice 054: Db::frame_stats")
+        let Some(a) = self.core.cache.as_ref().and_then(|c| c.frame_arena()) else {
+            return FrameStats::default();
+        };
+        let (wired, arena_frames, wired_bytes, fallbacks) = a.stats();
+        FrameStats {
+            wired,
+            arena_frames,
+            wired_bytes,
+            fallbacks,
+        }
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
