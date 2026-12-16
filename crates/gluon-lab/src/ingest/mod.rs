@@ -77,9 +77,11 @@ pub enum SealSort {
     /// A plain comparison sort on full keys, then seq descending. No SIMD,
     /// no prefixes: the oracle.
     Scalar,
-    /// The SIMD-assisted sort on fixed-width key prefixes, run with the
-    /// kernels of this level (scalar included), falling back to a
-    /// full-key comparison on prefix ties.
+    /// The sort on fixed-width key prefixes, falling back to a full-key
+    /// comparison on prefix ties. Since slice 057 the column is sorted by
+    /// `slice::sort_unstable` at every level (the `gluon-simd` sort kernel
+    /// was deleted), so this is [`SealSort::PrefixStd`]; the level is kept
+    /// so existing callers and saved spike results keep their names.
     Simd(SimdLevel),
     /// **Canary only** (acceptance 3). Exactly [`SealSort::Simd`] with the
     /// full-key fallback removed: records whose prefixes tie stay in
@@ -89,8 +91,8 @@ pub enum SealSort {
     #[doc(hidden)]
     PrefixOnlyCanary(SimdLevel),
     /// **Benchmark comparator.** The prefix sort with the column sorted by
-    /// `slice::sort_unstable` instead of the `gluon-simd` kernel; the
-    /// full-key fallback is kept, so the run is byte-identical.
+    /// `slice::sort_unstable`; the full-key fallback is kept, so the run is
+    /// byte-identical.
     #[doc(hidden)]
     PrefixStd,
     /// **Benchmark comparator.** The prefix sort with the column sorted by

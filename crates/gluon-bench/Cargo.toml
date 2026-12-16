@@ -13,6 +13,7 @@ gluon-storage = { path = "../gluon-storage" }
 gluon-sys = { path = "../gluon-sys" }
 # getrusage, and proc_pid_rusage on macOS (slice 007 requirement 3).
 libc = "0.2"
+rustc-demangle = "0.1"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a record's f64 fields must parse back bit-exactly.
 serde_json = { version = "1", features = ["float_roundtrip"] }
