@@ -8,10 +8,16 @@
 //! - **Default and validation:** `Options::default().key_page_share` is
 //!   100; an open with 101, 150 or 255 is `InvalidArgument`; 0, 1, 50, 99
 //!   and 100 open.
-//! - **At 0% nothing is protected** (CLOCK as today): the workload of
-//!   `g4_priority.rs` (key pages of 20% of the cache, then a stream of run
-//!   pages of over 4x the cache, each needed by a `get`) loses at least
-//!   95% of the key pages, as `main` does.
+//! - **At 0% nothing is protected:** no protected charge, and the
+//!   workload of `g4_priority.rs` (key pages of 20% of the cache, then a
+//!   stream of run pages of over 4x the cache, each needed by a `get`)
+//!   loses at least 95% of the key pages. Slice 055: that stream's run
+//!   pages are each read by about 2.7 consecutive `get`s, so they are hit
+//!   and churn S3-FIFO's main queue; the replay tool's `s3fifo-1` model,
+//!   ghost charged, keeps 0 of 48 (see `g4_priority.rs`). Over a one-hit
+//!   stream (`g4_stream_util::Stream::OneHit`) the same pages, hit twice,
+//!   are all kept (ruling 5: "hit pages now survive a one-hit stream"; the
+//!   model keeps 48 of 48, CLOCK none).
 //! - **At 100% key pages are never evicted by run pages while they fit:**
 //!   the same workload keeps every one.
 //! - **At 50%:** key pages of about 15% of the cache (with the stream's
@@ -20,9 +26,19 @@
 //!   at least the share's pages less the stream's own key pages (which may
 //!   take protected room: "within the protected set, `Key` frames evict
 //!   each other") less 8 pages of slack, and at most the share's pages
-//!   plus 8 ("above the share, key pages compete as `Normal`", and a
-//!   `Normal` page that is not hit does not outlive a stream of over 4x
-//!   the cache).
+//!   plus 8 ("above the share, key pages compete as `Normal`"), with no
+//!   more than the share's charge protected. Slice 055 (ruling 5): the
+//!   upper bound follows the S3-FIFO rule. The pages above the share were
+//!   hit (frequency 2) and so reach the main queue, but this stream's run
+//!   pages are hit too and churn main: the `s3fifo-1` model, ghost
+//!   charged, keeps 103 or 104 (the share's 120 pages less the stream's
+//!   17 key pages, and at most one page above it), so the bound stays the
+//!   share plus 8. The probe reads the keys in reverse
+//!   (`g4_stream_util::Probe::Reversed`): in order, its own misses demote
+//!   protected pages it has yet to read, and whether those survive until
+//!   it reaches them depends on where a demoted page goes, which the slice
+//!   leaves to the implementer (the model: 0 to 103 kept in order, 103 or
+//!   104 in reverse; CLOCK 103 in order, 104 in reverse).
 //! - **Every read is correct at every share** (0, 1, 50, 100), on a cache
 //!   of 1 MiB and one of 64 KiB, with the charge and capacity invariants
 //!   after each step.
@@ -34,10 +50,12 @@
 
 mod g3c_util;
 mod g3d_util;
+mod g4_stream_util;
 mod g4_util;
 
 use gluon_storage::{Error, Options};
 
+use g4_stream_util::*;
 use g4_util::*;
 
 const CACHE: u64 = 1 << 20;
@@ -94,30 +112,73 @@ fn k_keys(s: &Store, frac_percent: u64, ctx: &str) -> Vec<Vec<u8>> {
 }
 
 fn run_stream(share: u8, frac_percent: u64, k_region: usize) -> StreamResult {
-    let ctx = format!("share {share}%, key pages of {frac_percent}% of the cache");
+    run_stream_with(
+        share,
+        frac_percent,
+        k_region,
+        Stream::EveryKey,
+        Probe::InOrder,
+    )
+    .0
+}
+
+/// The workload with the stream and probe given; also the protected
+/// charge after the probe.
+fn run_stream_with(
+    share: u8,
+    frac_percent: u64,
+    k_region: usize,
+    stream: Stream,
+    probe: Probe,
+) -> (StreamResult, u64) {
+    let ctx = format!(
+        "share {share}%, key pages of {frac_percent}% of the cache, {stream:?} stream, \
+         {probe:?} probe"
+    );
     let s = share_store(&ctx, k_region, 1_700, 3_000);
     let keys = k_keys(&s, frac_percent, &ctx);
     let (db, log) = s.open(with_share(CACHE, share), &ctx);
-    let r = key_pages_against_a_run_stream(&db, &log, &s, &keys, CACHE, &ctx);
+    let r = key_pages_against(&db, &log, &s, &keys, CACHE, stream, probe, &ctx);
     assert!(
         r.stream_pages >= 4 * r.capacity_pages,
         "{ctx}: test bug: a stream of {} run pages for {} cache pages",
         r.stream_pages,
         r.capacity_pages
     );
-    r
+    let protected = db.cache_protected_usage();
+    (r, protected)
 }
 
 #[test]
 fn at_share_0_nothing_is_protected() {
-    let r = run_stream(0, 20, 2_100);
+    let (r, protected) = run_stream_with(0, 20, 2_100, Stream::EveryKey, Probe::InOrder);
+    assert_eq!(protected, 0, "share 0%: {r:?}: {protected} B protected");
     assert!(
         r.kept * 20 <= r.loaded,
         "share 0%: {r:?}: {} of {} key pages survived a stream of run pages of {:.1}x the \
-         cache; at 0% nothing is protected (CLOCK as today)",
+         cache, each page hit by the gets after the one that read it; at 0% nothing is \
+         protected",
         r.kept,
         r.loaded,
         r.stream_pages as f64 / r.capacity_pages as f64
+    );
+}
+
+/// Slice 055 (ruling 5): at 0% the key pages are `Normal`, and those hit
+/// twice survive a one-hit stream of run pages of over 4x the cache.
+#[test]
+fn at_share_0_key_pages_that_were_hit_survive_a_one_hit_run_stream() {
+    let (r, protected) = run_stream_with(0, 20, 2_100, Stream::OneHit, Probe::InOrder);
+    assert_eq!(protected, 0, "share 0%: {r:?}: {protected} B protected");
+    assert_eq!(
+        r.kept,
+        r.loaded,
+        "share 0%: {r:?}: a one-hit stream of {:.1}x the cache evicted {} of the {} key \
+         pages, each hit twice before it: a page hit on the small queue moves to main, and \
+         a one-hit stream leaves main alone",
+        r.stream_pages as f64 / r.capacity_pages as f64,
+        r.loaded - r.kept,
+        r.loaded
     );
 }
 
@@ -151,7 +212,12 @@ fn at_share_50_key_pages_within_the_share_are_kept() {
 
 #[test]
 fn at_share_50_key_pages_above_the_share_compete() {
-    let r = run_stream(50, 80, 8_600);
+    let (r, protected) = run_stream_with(50, 80, 8_600, Stream::EveryKey, Probe::Reversed);
+    assert!(
+        protected <= CACHE * 50 / 100,
+        "share 50%: {r:?}: {protected} B protected, past the share of {} B",
+        CACHE * 50 / 100
+    );
     let share_pages = r.capacity_pages * 50 / 100;
     let lo = share_pages - r.stream_key_pages - 8;
     let hi = share_pages + 8;

@@ -4076,6 +4076,14 @@ impl Db {
         self.core.cache.as_ref().map_or(0, |c| c.entries())
     }
 
+    /// The block cache itself, for diagnostics (the page-cache policy
+    /// replay records its accesses with `trace_start`). `None` when
+    /// `block_cache_bytes` is 0.
+    #[doc(hidden)]
+    pub fn page_cache(&self) -> Option<&crate::cache::Pages> {
+        self.core.cache.as_deref()
+    }
+
     /// Slice 043: the charge of the protected pages the block cache holds
     /// (key pages with runs, within `key_page_share`). A diagnostic: takes
     /// each cache shard's read lock in turn.
