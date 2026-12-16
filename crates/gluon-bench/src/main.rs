@@ -4,6 +4,8 @@
 //! to turn a `sample` capture into folded stacks and into the top frames
 //! and lock-wait time per op.
 
+mod helper;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -970,6 +972,18 @@ struct MetaLine {
     /// Share of the readers' window the writers were active in.
     writer_coverage: Option<f64>,
     reader_span_ns: Option<[u64; 2]>,
+    /// Each reader's `[start_ns, end_ns]`, same clock as `reader_span_ns`.
+    #[serde(default)]
+    reader_spans_ns: Vec<[u64; 2]>,
+    /// Each reader's op count.
+    #[serde(default)]
+    reader_ops_each: Vec<u64>,
+    /// `Db::frame_stats()` after the timed run; null for RocksDB.
+    #[serde(default)]
+    frame_stats: Option<serde_json::Value>,
+    /// The RAM disk helper's CPU over the timed run; null with none.
+    #[serde(default)]
+    helper: Option<serde_json::Value>,
     writer_span_ns: Option<[u64; 2]>,
     // Slice 013. Defaults keep older meta lines readable by `report`.
     /// The record's `engine` (the variant).
@@ -1343,6 +1357,10 @@ impl MetaLine {
             background_read_ops: 0,
             writer_coverage: None,
             reader_span_ns: None,
+            reader_spans_ns: Vec::new(),
+            reader_ops_each: Vec::new(),
+            frame_stats: None,
+            helper: None,
             writer_span_ns: None,
             engine: String::new(),
             io_mode: String::new(),
@@ -1677,12 +1695,15 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     if let Some(n) = write_ops {
         writes.truncate(to_usize(n, "--write-ops")?);
     }
+    let helper_window = helper::HelperWindow::start(&dir);
     let (t, cpu0) = (Instant::now(), process::cpu_time_ns());
     let (result, threads_peak) =
         sample_threads(|| run_threaded_engine_detailed(db, reads, writes, threads, io));
     let (r, detail) = result.map_err(|e| format!("run: {e}"))?;
     let cpu_ns = process::cpu_time_ns().saturating_sub(cpu0);
-    let run_cores = cores(cpu_ns, t.elapsed().as_nanos() as u64);
+    let wall_ns = t.elapsed().as_nanos() as u64;
+    let run_cores = cores(cpu_ns, wall_ns);
+    let helper_json = helper_window.map(|w| w.finish(wall_ns, detail.query_read_ops));
 
     let mut rec = threaded_record(workload, &spec, &r, cpu_ns, dir_str);
     rec.engine.clone_from(&store.name);
@@ -1717,6 +1738,24 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     };
     meta.reader_span_ns = span(&detail.reader_spans);
     meta.writer_span_ns = span(&detail.writer_spans);
+    meta.reader_spans_ns = detail
+        .reader_spans
+        .iter()
+        .map(|s| [s.start_ns, s.end_ns])
+        .collect();
+    meta.reader_ops_each = r.reader_ops.clone();
+    meta.frame_stats = store.gluon_db.as_ref().map(|d| {
+        let f = d.frame_stats();
+        serde_json::json!({
+            "wired": f.wired,
+            "arena_frames": f.arena_frames,
+            "wired_bytes": f.wired_bytes,
+            "fallbacks": f.fallbacks,
+            "slabs": f.slabs,
+            "frames_out": f.frames_out,
+        })
+    });
+    meta.helper = helper_json;
     meta.io = io_report(store.gluon_db.as_ref());
     meta.table_cache = table_cache(store.gluon_db.as_ref());
     out.json(&meta.json()?)?;
