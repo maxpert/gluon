@@ -83,6 +83,21 @@
 //!   that has run a while evicts them (the plain `fifo` hands out frames
 //!   in allocation order, adjacent ones to concurrent readers).
 //!
+//! Staged modes ([`STAGED_MODES`], not in the default list; pass them in
+//! `GLUON_RAWREAD_BUFS`): does reading into a packed shared staging area
+//! and copying into the real frame on the reader recover `packed`'s rate
+//! while the frames stay scattered?
+//!
+//! - `packedcopy<N>[mlock]`: `ring<N>`'s frames and wiring, but each read
+//!   goes into the thread's 4 KiB slot of `packed`'s one shared allocation
+//!   (slots adjacent, four per 16 KiB VM page, never wired), then the
+//!   reader copies the 4 KiB into its next ring frame; the verify step
+//!   reads that frame. `mlock` wires the ring regions only.
+//! - `fifo<N>shufpackedcopy`: the same staging, the copy going into the
+//!   `fifo<N>shuf` frames (the engine's steady state: an evicted frame at
+//!   a random address). The `packedcopy` suffix also takes `mlock`,
+//!   `touch…`, as `fifo` does; it replaces `copy`.
+//!
 //! `GLUON_RAWREAD_PROBE=1` (with `frame`): after the passes, one more pass
 //! of every mode with the destination probe on, printed as group `probe`
 //! (the probe's atomics are in the read path, so those cells are not the
@@ -172,6 +187,13 @@ const FRAME_MODES: &[&str] = &[
     "ring2048copy",
     "fifo2048copy",
     "fifo2048touch",
+];
+
+/// The staged modes (see the module notes), opt-in via `GLUON_RAWREAD_BUFS`.
+const STAGED_MODES: &[&str] = &[
+    "packedcopy2048",
+    "packedcopy2048mlock",
+    "fifo2048shufpackedcopy",
 ];
 
 /// The property modes (see the module notes) and the references each is
@@ -269,6 +291,9 @@ struct BufSpec {
     touch: Touch,
     mlock: bool,
     copy: bool,
+    /// Read into the shared `packed` staging slot, then copy into the frame
+    /// (`packedcopy`).
+    staged: bool,
     alloc: Alloc,
     /// Wire the last 4 KiB of each frame's 16 KiB stride (`ring…s16pin`).
     pin: bool,
@@ -290,6 +315,7 @@ impl BufSpec {
             touch: Touch::None,
             mlock: false,
             copy: false,
+            staged: false,
             alloc: Alloc::Region,
             pin: false,
             shuffle: false,
@@ -304,10 +330,17 @@ impl BufSpec {
             ("ring", Kind::Ring),
             ("fifo", Kind::Fifo),
         ];
-        let (kind, rest) = kinds
-            .iter()
-            .find_map(|&(k, kind)| name.strip_prefix(k).map(|r| (kind, r)))
-            .unwrap_or_else(|| panic!("unknown buffer mode {name:?}"));
+        // `packedcopy<N>` is a ring staged through `packed`; it must be
+        // tried before `packed`.
+        let (kind, rest, staged) = if let Some(r) = name.strip_prefix("packedcopy") {
+            (Kind::Ring, r, true)
+        } else {
+            let (kind, rest) = kinds
+                .iter()
+                .find_map(|&(k, kind)| name.strip_prefix(k).map(|r| (kind, r)))
+                .unwrap_or_else(|| panic!("unknown buffer mode {name:?}"));
+            (kind, rest, false)
+        };
         let counted = matches!(kind, Kind::Ring | Kind::Fifo);
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         let frames: usize = if counted {
@@ -323,17 +356,19 @@ impl BufSpec {
         let mut spec = BufSpec {
             kind,
             frames,
+            staged,
             ..base
         };
         let mut rest = &rest[digits.len()..];
         // Longest first: `touch1` before `touch`.
-        let tokens: [(&str, SetSuffix); 10] = [
+        let tokens: [(&str, SetSuffix); 11] = [
             ("s16", |s| s.stride = VM_PAGE),
             ("touch1", |s| s.touch = Touch::Byte),
             ("touch", |s| s.touch = Touch::Full),
             ("pfw", |s| s.touch = Touch::PrefetchW),
             ("mlock", |s| s.mlock = true),
             ("mmap", |s| s.alloc = Alloc::Mmap),
+            ("packedcopy", |s| s.staged = true),
             ("copy", |s| s.copy = true),
             ("box", |s| s.alloc = Alloc::Boxes),
             ("pin", |s| s.pin = true),
@@ -364,6 +399,10 @@ impl BufSpec {
         fits(
             !spec.copy || matches!(k, Kind::Ring | Kind::Fifo),
             "copy is a ring or fifo suffix",
+        );
+        fits(
+            !spec.staged || (matches!(k, Kind::Ring | Kind::Fifo) && spec.stride == PAGE),
+            "packedcopy is a ring or fifo mode without s16",
         );
         fits(
             spec.alloc == Alloc::Region || k == Kind::Ring,
@@ -1064,11 +1103,11 @@ fn run_threads(
     };
     // `packed`: one allocation, the threads' buffers adjacent (`s16`: each
     // at the start of a 16 KiB stride of its own).
-    let mut packed = AlignedBuf::zeroed(threads * spec.stride, VM_PAGE).unwrap();
-    let mut packed_parts: Vec<&mut [u8]> = packed
-        .chunks_mut(spec.stride)
-        .map(|c| &mut c[..PAGE])
-        .collect();
+    // (`packedcopy`: the staging slots, always adjacent.)
+    let pstride = if spec.staged { PAGE } else { spec.stride };
+    let mut packed = AlignedBuf::zeroed(threads * pstride, VM_PAGE).unwrap();
+    let mut packed_parts: Vec<&mut [u8]> =
+        packed.chunks_mut(pstride).map(|c| &mut c[..PAGE]).collect();
     // `ring…box`: each thread's boxes, allocated here one thread after
     // another, so that two threads' frames do not interleave on a VM page.
     let per = (spec.frames / threads).max(1);
@@ -1091,7 +1130,7 @@ fn run_threads(
         let mut hs = Vec::new();
         for (t, set) in sets.iter().enumerate() {
             let (stop, barrier, pool, fifo, raw) = (&stop, &barrier, &pool, &fifo, &raw);
-            let part = if spec.kind == Kind::Packed {
+            let part = if spec.kind == Kind::Packed || spec.staged {
                 Some(std::mem::take(&mut packed_parts[t]))
             } else {
                 None
@@ -1122,6 +1161,9 @@ fn run_threads(
                 };
                 // The thread's hot scratch page (`isolated`, and `copy`).
                 let mut scratch = AlignedBuf::zeroed(PAGE, VM_PAGE).unwrap();
+                // The thread's staging slot (`packedcopy`).
+                let mut part = part;
+                let mut stage = if spec.staged { part.take() } else { None };
                 match spec.kind {
                     Kind::Isolated => {
                         barrier.wait();
@@ -1188,7 +1230,10 @@ fn run_threads(
                             let fr = mem.frame(i, spec.stride);
                             i = if i + 1 == per { 0 } else { i + 1 };
                             touch(fr, spec.touch);
-                            if spec.copy {
+                            if let Some(st) = stage.as_deref_mut() {
+                                read(f, off, st);
+                                fr.copy_from_slice(st);
+                            } else if spec.copy {
                                 read(f, off, &mut scratch);
                                 fr.copy_from_slice(&scratch);
                             } else {
@@ -1205,7 +1250,10 @@ fn run_threads(
                         read_loop(files, pages_per_file, seed, max, stop, |_, f, off| {
                             let mut fr = fifo.lock().unwrap().pop_front().unwrap();
                             touch(&mut fr.0, spec.touch);
-                            if spec.copy {
+                            if let Some(st) = stage.as_deref_mut() {
+                                read(f, off, st);
+                                fr.0.copy_from_slice(st);
+                            } else if spec.copy {
                                 read(f, off, &mut scratch);
                                 fr.0.copy_from_slice(&scratch);
                             } else {
@@ -1752,6 +1800,7 @@ fn raw_read_smoke() {
             modes: FRAME_MODES
                 .iter()
                 .chain(PROPERTY_MODES)
+                .chain(STAGED_MODES)
                 .map(|s| s.to_string())
                 .collect(),
             passes: 1,
@@ -1772,7 +1821,7 @@ fn raw_read_smoke() {
 /// Buffer mode names parse to what the module notes say.
 #[test]
 fn buf_modes_parse() {
-    for n in FRAME_MODES.iter().chain(PROPERTY_MODES) {
+    for n in FRAME_MODES.iter().chain(PROPERTY_MODES).chain(STAGED_MODES) {
         assert_eq!(BufSpec::parse(n).name, *n);
     }
     let s = BufSpec::parse("ring2048s16pin");
@@ -1793,4 +1842,12 @@ fn buf_modes_parse() {
     let s = BufSpec::parse("fifo64touch");
     assert_eq!((s.kind, s.frames, s.touch), (Kind::Fifo, 64, Touch::Full));
     assert_eq!(BufSpec::parse("pool").kind, Kind::Pool);
+    let s = BufSpec::parse("packedcopy2048mlock");
+    assert_eq!(
+        (s.kind, s.frames, s.staged, s.mlock),
+        (Kind::Ring, 2048, true, true)
+    );
+    let s = BufSpec::parse("fifo2048shufpackedcopy");
+    assert_eq!((s.kind, s.shuffle, s.staged), (Kind::Fifo, true, true));
+    assert_eq!(BufSpec::parse("packeds16").kind, Kind::Packed);
 }
