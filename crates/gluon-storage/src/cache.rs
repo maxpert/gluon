@@ -149,7 +149,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::pipeline::point::FrameArena;
 use crate::table::CachedBlock;
@@ -323,6 +323,73 @@ impl Priority {
             Priority::Low => LOW,
             Priority::Meta => META,
         }
+    }
+}
+
+/// The priority whose list is `l` (`FREE` reads as `Normal`).
+#[inline]
+fn list_priority(l: u8) -> Priority {
+    match l {
+        PROTECTED => Priority::Protected,
+        LOW => Priority::Low,
+        META => Priority::Meta,
+        _ => Priority::Normal,
+    }
+}
+
+/// One event of a cache's access record ([`BlockCache::trace_start`]), a
+/// diagnostic for the page-cache policy replay: the key `(file, index)`,
+/// the shard it lives on and what happened.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceEvent {
+    pub file: u64,
+    pub index: u64,
+    pub shard: u16,
+    pub kind: TraceKind,
+}
+
+/// What a [`TraceEvent`] records.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceKind {
+    /// A `get` that found the key.
+    Hit,
+    /// A `get` that did not.
+    Miss,
+    /// An insert as the given priority, and what became of it.
+    Insert(Priority, InsertOutcome),
+    /// `erase_files` of `file` (index 0).
+    EraseFile,
+    /// A phase boundary ([`BlockCache::trace_mark`]); key `(0, 0)`.
+    Mark,
+}
+
+/// What became of a recorded insert.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    /// Kept, on the list of the given priority (a `Protected` or `Meta`
+    /// insert larger than its share is kept `Normal`).
+    Admitted(Priority),
+    /// The key was already held with that charge: it got a hit.
+    Held,
+    /// Not kept: only protected or `Meta` entries could have made room.
+    Bypassed,
+    /// Not kept: larger than a shard (or `u32::MAX`).
+    TooLarge,
+}
+
+/// The recorder behind [`BlockCache::trace_start`].
+#[derive(Default)]
+struct Tracer {
+    on: AtomicBool,
+    events: Mutex<Vec<TraceEvent>>,
+}
+
+impl Tracer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<TraceEvent>> {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -528,6 +595,9 @@ pub struct BlockCache<V: ?Sized, H = Arc<V>> {
     /// Slice 054: the frame arena of a page cache ([`Pages`]) whose frames
     /// come from one (`Options::wire_frames`); `None` for any other cache.
     frames: Option<FrameArena>,
+    /// The access recorder ([`BlockCache::trace_start`]); off unless a
+    /// diagnostic turns it on.
+    trace: Tracer,
     _value: PhantomData<fn(&V)>,
 }
 
@@ -655,6 +725,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             shards,
             capacity,
             frames: None,
+            trace: Tracer::default(),
             _value: PhantomData,
         }
     }
@@ -670,12 +741,77 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     }
 
     fn shard(&self, file: u64, index: u64) -> &Shard<H> {
-        let i = if self.shard_bits == 0 {
+        &self.shards[self.shard_of(file, index)]
+    }
+
+    /// The shard `(file, index)` lives on, `0..shards()`. A diagnostic
+    /// (the policy replay shards its simulated caches the same way).
+    #[doc(hidden)]
+    pub fn shard_of(&self, file: u64, index: u64) -> usize {
+        if self.shard_bits == 0 {
             0
         } else {
             (mix(file, index, SHARD_SEED) >> (64 - self.shard_bits)) as usize
+        }
+    }
+
+    /// Each shard's capacity in bytes (the capacity over the shard count,
+    /// rounded down). A diagnostic.
+    #[doc(hidden)]
+    pub fn shard_capacity(&self) -> u64 {
+        self.shards.first().map_or(0, |s| s.capacity)
+    }
+
+    /// Starts recording every `get` (hit or miss), `insert` (its priority
+    /// and what became of it) and `erase_files` of this cache, in the
+    /// order the shard locks were taken, dropping any earlier record. A
+    /// diagnostic for the page-cache policy replay: while it is off (the
+    /// default) each call pays one relaxed load of a flag in this struct
+    /// and a branch not taken; while it is on, each event takes a mutex and
+    /// may grow a `Vec`, under the shard's lock.
+    #[doc(hidden)]
+    pub fn trace_start(&self) {
+        self.trace.lock().clear();
+        self.trace.on.store(true, Ordering::Relaxed);
+    }
+
+    /// Records a [`TraceKind::Mark`] (a phase boundary, such as the end of
+    /// a warm-up), if recording.
+    #[doc(hidden)]
+    pub fn trace_mark(&self) {
+        self.traced(0, 0, TraceKind::Mark);
+    }
+
+    /// Stops recording and returns the events recorded since
+    /// [`BlockCache::trace_start`].
+    #[doc(hidden)]
+    pub fn trace_take(&self) -> Vec<TraceEvent> {
+        self.trace.on.store(false, Ordering::Relaxed);
+        std::mem::take(&mut *self.trace.lock())
+    }
+
+    /// Records `kind` for `(file, index)` if recording.
+    #[inline(always)]
+    fn traced(&self, file: u64, index: u64, kind: TraceKind) {
+        if self.trace.on.load(Ordering::Relaxed) {
+            self.trace_push(file, index, kind);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_push(&self, file: u64, index: u64, kind: TraceKind) {
+        let shard = if kind == TraceKind::Mark {
+            0
+        } else {
+            self.shard_of(file, index) as u16
         };
-        &self.shards[i]
+        self.trace.lock().push(TraceEvent {
+            file,
+            index,
+            shard,
+            kind,
+        });
     }
 
     /// The cached block at `(file, index)`, if any: a clone of the handle
@@ -695,7 +831,11 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             return None;
         }
         let g = shard.read();
-        let e = g.map.get(&(file, index))?;
+        let Some(e) = g.map.get(&(file, index)) else {
+            self.traced(file, index, TraceKind::Miss);
+            return None;
+        };
+        self.traced(file, index, TraceKind::Hit);
         // The value is cloned from the map's bucket; the slot's line is
         // touched only for its reference bit, which nothing waits on.
         before(&e.value, e.hint);
@@ -762,6 +902,11 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         let shard = self.shard(file, index);
         let charge = len.saturating_add(ENTRY_OVERHEAD);
         if charge > shard.capacity || charge > u64::from(u32::MAX) {
+            self.traced(
+                file,
+                index,
+                TraceKind::Insert(priority, InsertOutcome::TooLarge),
+            );
             return Some(value);
         }
         let key = (file, index);
@@ -785,6 +930,11 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                 let slot = &mut g.ring[i];
                 if u64::from(slot.charge) == charge {
                     *slot.referenced.get_mut() = true;
+                    self.traced(
+                        file,
+                        index,
+                        TraceKind::Insert(priority, InsertOutcome::Held),
+                    );
                     return Some(value);
                 }
                 old = g.remove_slot(i);
@@ -882,7 +1032,17 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     },
                 );
                 g.usage += charge;
+                self.traced(
+                    file,
+                    index,
+                    TraceKind::Insert(priority, InsertOutcome::Admitted(list_priority(list))),
+                );
             } else {
+                self.traced(
+                    file,
+                    index,
+                    TraceKind::Insert(priority, InsertOutcome::Bypassed),
+                );
                 bypassed = Some(value);
             }
             shard.usage.store(g.usage, Ordering::Relaxed);
@@ -910,6 +1070,9 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             return 0;
         }
         let mut n = 0;
+        for &f in files {
+            self.traced(f, 0, TraceKind::EraseFile);
+        }
         for shard in self.shards.iter() {
             if shard.capacity == 0 {
                 continue;
@@ -1929,5 +2092,43 @@ mod tests {
             "presized_get_hit_bench: median sized/grown {:.3}",
             ratios[2]
         );
+    }
+
+    /// The access recorder: off by default (nothing recorded), then every
+    /// get, insert, erase and mark in order, with the key's shard; taking
+    /// the record turns it off.
+    #[test]
+    fn the_trace_records_gets_inserts_and_marks_in_order() {
+        let c: BlockCache<(), Arc<()>> = BlockCache::with_shares(1 << 20, 2, 100, 50);
+        let v = Arc::new(());
+        assert!(c.get(1, 4).is_none());
+        c.insert(1, 4, Arc::clone(&v), 4000);
+        assert!(c.trace_take().is_empty());
+        c.trace_start();
+        assert!(c.get(1, 4).is_some());
+        assert!(c.get(1, 8).is_none());
+        c.trace_mark();
+        c.insert_with(1, 8, Arc::clone(&v), 4000, Priority::Low);
+        c.insert(1, 4, Arc::clone(&v), 4000);
+        c.insert(1, 12, Arc::clone(&v), 1 << 30);
+        c.erase_files(&[1]);
+        let t = c.trace_take();
+        let kinds: Vec<_> = t.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                TraceKind::Hit,
+                TraceKind::Miss,
+                TraceKind::Mark,
+                TraceKind::Insert(Priority::Low, InsertOutcome::Admitted(Priority::Low)),
+                TraceKind::Insert(Priority::Normal, InsertOutcome::Held),
+                TraceKind::Insert(Priority::Normal, InsertOutcome::TooLarge),
+                TraceKind::EraseFile,
+            ]
+        );
+        assert_eq!(t[1].shard as usize, c.shard_of(1, 8));
+        assert_eq!((t[3].file, t[3].index), (1, 8));
+        assert!(c.get(2, 0).is_none());
+        assert!(c.trace_take().is_empty());
     }
 }

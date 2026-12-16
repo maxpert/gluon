@@ -91,6 +91,10 @@ ENGINE (sizes take K/M/G suffixes):
                             from the same workload with its own seed (0 turns it off)
   --warmup-scan             warm up with one full user scan of the key space instead
                             (both engines' user scans fill their block cache)
+  --cache-trace FILE        Gluon: record every block cache get (hit or miss) and insert
+                            from the warm-up to the end of the run into FILE (24 bytes an
+                            event, a mark between warm-up and run) and FILE.json (the run's
+                            counts); for `cache_replay`
 ENGINE SELECTION:
   --engine gluon|rocksdb    (gluon) rocksdb needs a build with --features rocksdb
   --block-cache SIZE        (8M) block cache capacity, either engine
@@ -1546,6 +1550,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
             "--warmup-pct must be at most 100, got {warmup_pct}"
         ));
     }
+    let cache_trace = a.take("cache-trace").map(PathBuf::from);
     let opts = engine_options(&mut a)?;
     let sel = engine_sel(&mut a)?;
     let mut out = Out::new(a.take("out"))?;
@@ -1554,6 +1559,19 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     let (store, opened) = open_measured(&dir, opts, &sel)?;
     if sel.settle != Settle::None {
         (store.flush)()?;
+    }
+    let traced = match &cache_trace {
+        None => None,
+        Some(_) => Some(
+            store
+                .gluon_db
+                .as_deref()
+                .and_then(Db::page_cache)
+                .ok_or("--cache-trace needs Gluon with a block cache")?,
+        ),
+    };
+    if let Some(c) = traced {
+        c.trace_start();
     }
     let (db, io) = (&*store.engine, &*store.probe);
     let dir_str = dir.display().to_string();
@@ -1566,6 +1584,9 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         (warmup(db, io, workload, &spec, warmup_pct, warm_writes)?, 0)
     };
     let warmup_ns = t_warm.elapsed().as_nanos() as u64;
+    if let Some(c) = traced {
+        c.trace_mark();
+    }
     let cache_after_warmup = Some((store.cache)());
     // Slice 050: the table cache before the timed phase.
     let tc_before = store.gluon_db.as_deref().map(TableCacheCounts::of);
@@ -1628,6 +1649,14 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         print!("{}", format_table(&[rec]));
         if let Some(io) = &meta.io {
             print!("{}", format_io(io));
+        }
+        if let (Some(path), Some(c)) = (&cache_trace, traced) {
+            let queries = report.counts.reads + report.counts.scans;
+            write_cache_trace(
+                path,
+                c,
+                &trace_head(workload, &spec, queries, report.query_read_ops, 1),
+            )?;
         }
         return store.close();
     }
@@ -1695,7 +1724,119 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     if let Some(io) = &meta.io {
         print!("{}", format_io(io));
     }
+    if let (Some(path), Some(c)) = (&cache_trace, traced) {
+        let head = trace_head(
+            workload,
+            &spec,
+            queries,
+            detail.query_read_ops,
+            r.readers as u64,
+        );
+        write_cache_trace(path, c, &head)?;
+    }
     store.close()
+}
+
+/// `--cache-trace`'s `FILE.json`: what the run measured, for the replay to
+/// check its misses against.
+#[derive(Serialize)]
+struct TraceHead {
+    workload: String,
+    ops: u64,
+    /// Reads and scans: the queries `query_read_ops` is spread over.
+    queries: u64,
+    /// Reads the queries made (the `CountingFs` thread tally).
+    query_read_ops: u64,
+    readers: u64,
+    key_count: u64,
+    seed: u64,
+    /// Filled in by `write_cache_trace`.
+    capacity: u64,
+    shards: u64,
+    shard_capacity: u64,
+    page_charge: u64,
+    entry_overhead: u64,
+    events: u64,
+}
+
+fn trace_head(
+    workload: Workload,
+    spec: &WorkloadSpec,
+    queries: u64,
+    query_read_ops: u64,
+    readers: u64,
+) -> TraceHead {
+    TraceHead {
+        workload: workload.to_string(),
+        ops: spec.op_count,
+        queries,
+        query_read_ops,
+        readers,
+        key_count: spec.key_count,
+        seed: spec.seed,
+        capacity: 0,
+        shards: 0,
+        shard_capacity: 0,
+        page_charge: gluon_storage::cache::PAGE_CHARGE,
+        entry_overhead: gluon_storage::cache::ENTRY_OVERHEAD,
+        events: 0,
+    }
+}
+
+/// Writes the events `cache` recorded to `path` (24 bytes each, little
+/// endian: file u64, index u64, shard u16, kind u8, priority u8, outcome
+/// u8, admitted-as u8, 2 zero bytes; codes in `cache_replay`) and `head`
+/// to `path.json`.
+fn write_cache_trace(
+    path: &Path,
+    cache: &gluon_storage::cache::Pages,
+    head: &TraceHead,
+) -> Result<(), Failure> {
+    use gluon_storage::cache::{InsertOutcome, Priority, TraceKind};
+    let prio = |p: Priority| match p {
+        Priority::Protected => 0u8,
+        Priority::Normal => 1,
+        Priority::Low => 2,
+        Priority::Meta => 3,
+    };
+    let events = cache.trace_take();
+    let mut buf = Vec::with_capacity(events.len() * 24);
+    for e in &events {
+        let (kind, p, outcome, admitted) = match e.kind {
+            TraceKind::Hit => (0u8, 0u8, 0u8, 0u8),
+            TraceKind::Miss => (1, 0, 0, 0),
+            TraceKind::Insert(p, o) => {
+                let (o, a) = match o {
+                    InsertOutcome::Admitted(a) => (0, prio(a)),
+                    InsertOutcome::Held => (1, 0),
+                    InsertOutcome::Bypassed => (2, 0),
+                    InsertOutcome::TooLarge => (3, 0),
+                };
+                (2, prio(p), o, a)
+            }
+            TraceKind::EraseFile => (3, 0, 0, 0),
+            TraceKind::Mark => (4, 0, 0, 0),
+        };
+        buf.extend_from_slice(&e.file.to_le_bytes());
+        buf.extend_from_slice(&e.index.to_le_bytes());
+        buf.extend_from_slice(&e.shard.to_le_bytes());
+        buf.extend_from_slice(&[kind, p, outcome, admitted, 0, 0]);
+    }
+    fs::write(path, &buf).map_err(|e| format!("write {}: {e}", path.display()))?;
+    let head = TraceHead {
+        workload: head.workload.clone(),
+        capacity: cache.capacity(),
+        shards: cache.shards() as u64,
+        shard_capacity: cache.shard_capacity(),
+        events: events.len() as u64,
+        ..*head
+    };
+    let json = serde_json::to_vec(&head).map_err(|e| e.to_string())?;
+    let mut jpath = path.as_os_str().to_owned();
+    jpath.push(".json");
+    fs::write(&jpath, json).map_err(|e| format!("write trace head: {e}"))?;
+    eprintln!("cache-trace: {} events to {}", events.len(), path.display());
+    Ok(())
 }
 
 /// The warm-up's share of `--ops` by default (slice 013: 10%, the same
