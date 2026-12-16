@@ -4472,6 +4472,7 @@ impl Db {
         };
         let (wired, arena_frames, wired_bytes, fallbacks) = a.stats();
         let (slabs, frames_out) = a.slab_stats();
+        let (staged, staging_full) = a.staging_stats();
         FrameStats {
             wired,
             arena_frames,
@@ -4479,9 +4480,8 @@ impl Db {
             fallbacks,
             slabs,
             frames_out,
-            // Slice 058 (red stub): the staging counters.
-            staged: 0,
-            staging_full: 0,
+            staged,
+            staging_full,
         }
     }
 
@@ -4490,7 +4490,11 @@ impl Db {
     /// slots through it (`StagingSlots::claim`) and count the free ones.
     #[doc(hidden)]
     pub fn staging_slots(&self) -> Option<&gluon_sys::StagingSlots> {
-        todo!("slice 058: Db::staging_slots")
+        self.core
+            .cache
+            .as_ref()
+            .and_then(|c| c.frame_arena())
+            .and_then(|a| a.staging())
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.

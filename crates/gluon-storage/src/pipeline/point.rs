@@ -100,7 +100,7 @@ use crate::fs::ReadableFile;
 use crate::page::Canary;
 use crate::page::{PAGE_SIZE, PageBuf, planted};
 use crate::table2::CachedPage;
-use gluon_sys::{AlignedBuf, PageFrame, WiredFrames};
+use gluon_sys::{AlignedBuf, PageFrame, SlotGuard, StagingSlots, WiredFrames};
 
 /// `Options::read_gap_pages` by default: 1, so `R` = 2, the writer's run
 /// cap before the gap existed (bytes unchanged at the default).
@@ -361,6 +361,15 @@ pub struct FrameArena {
     frames: Option<WiredFrames>,
     /// Frames boxed because the arena was exhausted or could not be wired.
     fallbacks: AtomicU64,
+    /// Slice 058: the packed staging slots every reader's single-page miss
+    /// reads through ([`ReadScratch::read_frame`]), wired as the arena is;
+    /// `None` when they could not be allocated (reads go direct).
+    staging: Option<StagingSlots>,
+    /// Slice 058: single-page reads staged through a slot.
+    staged: AtomicU64,
+    /// Slice 058: single-page reads that found every slot held and read
+    /// straight into the frame.
+    staging_full: AtomicU64,
     /// Spare pages whose frames are the arena's ([`recycle_into`]): one
     /// shard per thread slot ([`pool_shard`]), each at most
     /// [`SPARE_PAGES`], uncharged as the threads' spares are. Dropped with
@@ -421,6 +430,9 @@ impl FrameArena {
         FrameArena {
             frames: WiredFrames::new(n, wire).ok(),
             fallbacks: AtomicU64::new(0),
+            staging: StagingSlots::new(wire).ok(),
+            staged: AtomicU64::new(0),
+            staging_full: AtomicU64::new(0),
             pools: std::array::from_fn(|_| PoolShard(Mutex::new(Spares::new()))),
         }
     }
@@ -479,6 +491,38 @@ impl FrameArena {
             ),
             None => (false, 0, 0, fallbacks),
         }
+    }
+
+    /// Slice 058: the staging slots, if allocated.
+    #[inline]
+    pub(crate) fn staging(&self) -> Option<&StagingSlots> {
+        self.staging.as_ref()
+    }
+
+    /// Slice 058: a free staging slot, claimed and counted as `staged`;
+    /// `None` (counted as `staging_full` when every slot is held) when the
+    /// read must go straight into the frame.
+    #[inline]
+    fn stage(&self) -> Option<SlotGuard<'_>> {
+        let slots = self.staging.as_ref()?;
+        match slots.claim() {
+            Some(g) => {
+                self.staged.fetch_add(1, Ordering::Relaxed);
+                Some(g)
+            }
+            None => {
+                self.staging_full.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Slice 058: `(staged, staging_full)` since the open.
+    pub(crate) fn staging_stats(&self) -> (u64, u64) {
+        (
+            self.staged.load(Ordering::Relaxed),
+            self.staging_full.load(Ordering::Relaxed),
+        )
     }
 
     /// The arena's slabs: `(slabs opened, frames handed out)` (§10 ruling
@@ -565,6 +609,12 @@ impl ReadScratch {
     /// the caller verifies it in place, then admits it or, if it fails,
     /// [`recycle`]s it. A failed read recycles it here. Slice 054: the
     /// frame comes through `arena`, the cache's (see [`take_frame`]).
+    ///
+    /// Slice 058: with the arena's staging slots, the page is read into a
+    /// claimed slot (packed with the other readers' in the same VM pages)
+    /// and copied into the frame; the slot is freed before this returns,
+    /// whether the read failed or not. With every slot held, or no slots,
+    /// the read goes straight into the frame.
     pub(crate) fn read_frame(
         &mut self,
         file: &dyn ReadableFile,
@@ -578,7 +628,18 @@ impl ReadScratch {
         if spare && planted(Canary::SpareSkipsUniqueness) {
             self.stale = Some(Box::new(*m.bytes()));
         }
-        match file.read_exact_at(u64::from(page) * PAGE_SIZE as u64, m.frame_mut()) {
+        let at = u64::from(page) * PAGE_SIZE as u64;
+        let read = match arena.and_then(FrameArena::stage) {
+            Some(mut slot) => {
+                let r = file.read_exact_at(at, &mut slot[..]);
+                if r.is_ok() {
+                    m.frame_mut().copy_from_slice(&slot[..]);
+                }
+                r
+            }
+            None => file.read_exact_at(at, m.frame_mut()),
+        };
+        match read {
             Ok(()) => Ok(f),
             Err(e) => {
                 recycle(f);

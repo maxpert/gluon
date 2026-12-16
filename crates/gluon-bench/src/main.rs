@@ -1753,6 +1753,8 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
             "fallbacks": f.fallbacks,
             "slabs": f.slabs,
             "frames_out": f.frames_out,
+            "staged": f.staged,
+            "staging_full": f.staging_full,
         })
     });
     meta.helper = helper_json;

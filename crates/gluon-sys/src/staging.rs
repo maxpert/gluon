@@ -26,32 +26,80 @@
 //! SlotGuard: Deref/DerefMut<Target = [u8; 4096]>, Drop frees the slot
 //! SlotGuard::index(&self) -> usize, SlotGuard::addr(&self) -> usize
 //! ```
+//!
+//! # Design
+//!
+//! - The bitmap `held` has bit `i` set while slot `i` is claimed. A claim
+//!   picks the lowest clear bit of a fresh load and sets it with one
+//!   compare-exchange (`Acquire` on success: it sees every byte the slot's
+//!   last holder wrote before its release); a drop clears the bit with
+//!   `fetch_and` (`Release`). A slot is so handed to one holder at a time,
+//!   and its bytes are reached only through that holder's guard.
+//! - The allocation is zeroed at `new`, so every byte a guard exposes is
+//!   initialised. It is freed (after `munlock`, when wired) only when the
+//!   `StagingSlots` drops, which no guard outlives (each borrows it).
 
+use std::alloc::Layout;
 use std::io;
-use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, Range};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A 16 KiB VM page (Apple silicon's): the allocation's alignment.
+const VM_PAGE: usize = 16 << 10;
+
+/// The allocation: every slot, 16 KiB-aligned.
+const LAYOUT: Layout =
+    match Layout::from_size_align(StagingSlots::SLOTS * StagingSlots::SLOT_BYTES, VM_PAGE) {
+        Ok(l) => l,
+        Err(_) => panic!("the staging slots are a layout"),
+    };
+
+// One bit per slot in the bitmap.
+const _: () = assert!(StagingSlots::SLOTS == u64::BITS as usize);
 
 /// Packed 4 KiB staging slots shared by every reader of a store (slice
 /// 058). `Send` and `Sync`: any thread claims and frees slots.
 pub struct StagingSlots {
-    _todo: (),
+    /// The allocation (`LAYOUT`), zeroed at `new`.
+    base: NonNull<u8>,
+    /// Bit `i` set: slot `i` is claimed.
+    held: AtomicU64,
+    /// The allocation was wired (`mlock` succeeded): unwired before free.
+    wired: bool,
 }
+
+// SAFETY: `base` names an allocation this value owns outright (freed only
+// by its drop). Its bytes are reached only through `SlotGuard`s, each
+// slot by one guard at a time (the bitmap hands a slot to one claimant,
+// and only that guard's drop frees it); `held` is an atomic.
+unsafe impl Send for StagingSlots {}
+// SAFETY: as above; `&StagingSlots` touches only the atomic bitmap and
+// immutable fields, and a slot's bytes only through its one guard.
+unsafe impl Sync for StagingSlots {}
 
 impl std::fmt::Debug for StagingSlots {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StagingSlots").finish_non_exhaustive()
+        f.debug_struct("StagingSlots")
+            .field("region", &self.region())
+            .field("available", &self.available())
+            .field("wired", &self.wired)
+            .finish()
     }
 }
 
 /// One claimed slot of a [`StagingSlots`]: its 4,096 bytes, held by this
 /// guard alone. Dropping it frees the slot.
 pub struct SlotGuard<'a> {
-    _slots: PhantomData<&'a StagingSlots>,
+    slots: &'a StagingSlots,
+    index: usize,
 }
 
 impl std::fmt::Debug for SlotGuard<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SlotGuard").finish_non_exhaustive()
+        f.debug_struct("SlotGuard")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
     }
 }
 
@@ -65,55 +113,149 @@ impl StagingSlots {
     /// aligned, every slot free. `wire`: wire it with `mlock` (macOS); a
     /// failure to wire is ignored. Out of memory is an error.
     pub fn new(wire: bool) -> io::Result<StagingSlots> {
-        let _ = wire;
-        todo!("slice 058: StagingSlots::new")
+        // SAFETY: `LAYOUT` has a non-zero size and a power-of-two alignment.
+        let base = NonNull::new(unsafe { std::alloc::alloc_zeroed(LAYOUT) }).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "the staging slots' allocation")
+        })?;
+        let wired = wire && wire_range(base);
+        Ok(StagingSlots {
+            base,
+            held: AtomicU64::new(0),
+            wired,
+        })
     }
 
     /// The lowest free slot, claimed; `None` when every slot is held.
+    #[inline]
     pub fn claim(&self) -> Option<SlotGuard<'_>> {
-        todo!("slice 058: StagingSlots::claim")
+        let mut h = self.held.load(Ordering::Relaxed);
+        loop {
+            if h == u64::MAX {
+                return None;
+            }
+            let index = (!h).trailing_zeros() as usize;
+            // Acquire: the slot's bytes as its last holder left them (its
+            // drop released the bit) happen before this holder's use.
+            match self.held.compare_exchange_weak(
+                h,
+                h | (1 << index),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(SlotGuard { slots: self, index }),
+                Err(now) => h = now,
+            }
+        }
     }
 
     /// The number of slots free now.
     pub fn available(&self) -> usize {
-        todo!("slice 058: StagingSlots::available")
+        self.held.load(Ordering::Relaxed).count_zeros() as usize
     }
 
     /// The addresses of the slots: `SLOTS × SLOT_BYTES` bytes from a
     /// 16 KiB-aligned start; slot `i` is at `start + i × SLOT_BYTES`.
     pub fn region(&self) -> Range<usize> {
-        todo!("slice 058: StagingSlots::region")
+        let start = self.base.as_ptr().addr();
+        start..start + LAYOUT.size()
+    }
+
+    /// Slot `index`'s first byte, with the allocation's provenance.
+    #[inline]
+    fn slot_ptr(&self, index: usize) -> *mut u8 {
+        debug_assert!(index < Self::SLOTS);
+        self.base
+            .as_ptr()
+            .wrapping_add((index % Self::SLOTS) * Self::SLOT_BYTES)
+    }
+}
+
+impl Drop for StagingSlots {
+    fn drop(&mut self) {
+        if self.wired {
+            unwire_range(self.base);
+        }
+        // SAFETY: `base` was allocated by `new` with `LAYOUT`; every guard
+        // borrowed `self`, so none is left, and this is its only free.
+        unsafe { std::alloc::dealloc(self.base.as_ptr(), LAYOUT) };
     }
 }
 
 impl SlotGuard<'_> {
     /// The slot's index, `0..SLOTS`.
+    #[inline]
     pub fn index(&self) -> usize {
-        todo!("slice 058: SlotGuard::index")
+        self.index
     }
 
     /// The slot's address.
+    #[inline]
     pub fn addr(&self) -> usize {
-        todo!("slice 058: SlotGuard::addr")
+        self.slots.slot_ptr(self.index).addr()
     }
 }
 
 impl Deref for SlotGuard<'_> {
     type Target = [u8; 4096];
+    #[inline]
     fn deref(&self) -> &[u8; 4096] {
-        todo!("slice 058: SlotGuard::deref")
+        // SAFETY: the slot's 4,096 bytes lie inside the live allocation
+        // (`index < SLOTS`), zeroed at `new` so initialised, and aligned for
+        // `u8`; this guard alone holds the slot (its bit stays set until
+        // its drop), so no `&mut` to them exists elsewhere while the shared
+        // borrow of `self` lasts.
+        unsafe { &*self.slots.slot_ptr(self.index).cast::<[u8; 4096]>() }
     }
 }
 
 impl DerefMut for SlotGuard<'_> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [u8; 4096] {
-        todo!("slice 058: SlotGuard::deref_mut")
+        // SAFETY: as in `deref`; the exclusive borrow of this guard, the
+        // slot's only holder, makes the returned reference unique.
+        unsafe { &mut *self.slots.slot_ptr(self.index).cast::<[u8; 4096]>() }
     }
 }
 
 impl Drop for SlotGuard<'_> {
     /// Frees the slot.
-    fn drop(&mut self) {}
+    #[inline]
+    fn drop(&mut self) {
+        // Release: this holder's writes to the slot happen before the next
+        // claimant's (whose compare-exchange acquires the bit).
+        self.slots
+            .held
+            .fetch_and(!(1u64 << self.index), Ordering::Release);
+    }
+}
+
+/// `mlock`s the allocation at `base` (macOS); false on failure and
+/// elsewhere.
+fn wire_range(base: NonNull<u8>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `[base, base + LAYOUT.size())` is the live allocation just
+        // made; `mlock` only wires its pages and changes none of its bytes.
+        unsafe { libc::mlock(base.as_ptr().cast_const().cast(), LAYOUT.size()) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = base;
+        false
+    }
+}
+
+/// `munlock`s the allocation at `base` (macOS); a failure leaves the pages
+/// wired until the free that follows returns them.
+fn unwire_range(base: NonNull<u8>) {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `[base, base + LAYOUT.size())` is the live, wired
+        // allocation; `munlock` only unwires its pages.
+        let _ = unsafe { libc::munlock(base.as_ptr().cast_const().cast(), LAYOUT.size()) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = base;
 }
 
 #[cfg(test)]
