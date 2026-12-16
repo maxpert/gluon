@@ -8,7 +8,10 @@
 //!   bytes, `shells` = `shell_loads` = 0, `opened` = logged tail reads.
 //! - **Open at 2×:** `full + shells` = tables; `full_loads` = logged
 //!   region reads, `region_bytes` = their bytes; `shell_loads` = `shells`;
-//!   `opened` = `full_loads + shell_loads` = logged tail reads.
+//!   `opened` = `full_loads + shell_loads` = logged tail reads. (Slice
+//!   058: the share is the 2x share raised to give the hooks' promotion
+//!   its `limit / 16` margin, staging slots included; the open takes the
+//!   2x share's forms: `two_x_with_promotion_room`.)
 //! - **Gets** of present keys (8 MiB cache): `meta_page_reads` = logged
 //!   4 KiB metadata page reads; `meta_page_reads + meta_page_hits` = the
 //!   pages the walks probe (`index_levels - 1 + planes` a get on a shell,
@@ -64,12 +67,51 @@ fn open_unlimited_counts_full_loads() {
     gauges_balance(&st, "unlimited");
 }
 
+/// The share of [`scripted_scenario_at_two_x`] (slice 058), and the forms
+/// the tables take at the 2x share (`M / 2` plus the staging slots `S`):
+/// the 2x share, raised if need be to the smallest limit `L` that leaves
+/// the promotion of a demoted Full table its margin.
+///
+/// F2 promotes a shell when `live + wanted <= L - L/16 + shell`, the
+/// shell's charge counted as free. After the scenario's demotion `live`
+/// is `S`, plus `P` (the tables' charges at the open), less the victim's
+/// Full charge plus its shell charge, and `wanted` is the victim's Full
+/// charge: so the promotion fits when `L - L/16 >= S + P`, which
+/// `L = ceil(16 (S + P) / 15)` meets. The margin is of the whole share,
+/// the staging slots included, so at the plain 2x share it is `S / 16`
+/// (16 KiB) larger than before slice 058 and the promotion does not fit.
+/// (Raising the share by `ceil(S / 15)` instead, which gives the
+/// promotion the room it had before slice 058, gives the open that much
+/// more room too, and another table loads Full there.) The scenario
+/// asserts that its open takes these forms.
+fn two_x_with_promotion_room(s: &Store) -> (u64, Vec<(u64, TableForm)>) {
+    let (db, _fs) = s.open(Share::TwoX, Cache::Warm);
+    db.check_table_cache().unwrap();
+    let cs = db.table_charges();
+    db.close().unwrap();
+    let p: u64 = cs.iter().map(|c| c.charge).sum();
+    let staging = Cache::Warm.staging();
+    let two_x = s.limit(Share::TwoX, Cache::Warm).unwrap();
+    let limit = two_x.max((16 * (staging + p)).div_ceil(15));
+    (limit, cs.iter().map(|c| (c.number, c.form)).collect())
+}
+
 #[test]
 fn scripted_scenario_at_two_x() {
     let s = small();
-    let (db, fs) = s.open(Share::TwoX, Cache::Warm);
+    let (limit, forms) = two_x_with_promotion_room(s);
+    let (db, fs) = s.open(Share::Bytes(limit), Cache::Warm);
     db.check_table_cache().unwrap();
     let n = s.tables.len() as u64;
+    let at_open: Vec<(u64, TableForm)> = db
+        .table_charges()
+        .iter()
+        .map(|c| (c.number, c.form))
+        .collect();
+    assert_eq!(
+        at_open, forms,
+        "fixture: the open at {limit} B does not take the forms of the 2x share"
+    );
 
     // Open.
     let st = db.table_cache_stats();
