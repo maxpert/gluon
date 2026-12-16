@@ -52,6 +52,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub mod staging;
+pub use staging::{SlotGuard, StagingSlots};
+
 // Other unix targets have no call here yet.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 use libc as _;

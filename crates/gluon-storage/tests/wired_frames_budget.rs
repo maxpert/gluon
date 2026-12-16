@@ -33,7 +33,8 @@
 //!   get, the wired run's net heap is at most the boxed run's plus one slab
 //!   of frames (1 MiB, the one partly used) plus, per slab allocated, its
 //!   side table (4 bytes per frame, ruling R2) and one 16 KiB VM page of
-//!   alignment slack, plus [`SLACK`]. The same bound holds for the peak
+//!   alignment slack, plus the staging slots allocated with the arena
+//!   ([`STAGING`], slice 058), plus [`SLACK`]. The same bound holds for the peak
 //!   over the whole open and fill.
 //!
 //! The eager arena of 4599bda allocates the cache's whole capacity at open
@@ -47,6 +48,7 @@ use std::sync::Arc;
 use gluon_storage::db::{Background, FrameStats};
 use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Options, WriteBatch};
+use gluon_sys::StagingSlots;
 
 // ---------------------------------------------------------------------------
 // Counting allocator
@@ -151,6 +153,10 @@ const ONE_SLAB: i64 = 1 << 20;
 /// Per slab allocated: its side table (4 bytes per frame, ruling R2) and
 /// one 16 KiB VM page of alignment slack.
 const PER_SLAB: i64 = 4 * SLAB_FRAMES as i64 + (16 << 10);
+/// Slice 058: the arena's packed staging slots, allocated with it (only
+/// with `wire_frames`): `SLOTS` x `SLOT_BYTES` (256 KiB) in one allocation,
+/// plus one 16 KiB VM page of alignment slack (16 KiB aligned).
+const STAGING: i64 = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as i64 + (16 << 10);
 /// What the two runs may differ by beyond the arena: the arena's own small
 /// structures (its spare pools' shards, a slab directory) and noise.
 const SLACK: i64 = 64 << 10;
@@ -289,7 +295,7 @@ fn arena_heap_tracks_the_frames_in_use_through_a_fill() {
 
     let st = on.stats[last];
     // The bound, after every get.
-    let bound = |s: &FrameStats| ONE_SLAB + s.slabs.max(1) as i64 * PER_SLAB + SLACK;
+    let bound = |s: &FrameStats| ONE_SLAB + s.slabs.max(1) as i64 * PER_SLAB + STAGING + SLACK;
     let mut worst: Option<(usize, i64, i64)> = None;
     for j in 0..gets {
         let over = on.nets[j] - off.nets[j];
@@ -308,18 +314,19 @@ fn arena_heap_tracks_the_frames_in_use_through_a_fill() {
         panic!(
             "after get {j} ({} pages cached, {:?}), the wired run holds {over} B more heap than \
              the boxed run ({} B against {} B): the arena holds more than the frames in use \
-             plus one slab ({ONE_SLAB} B) and the slabs' side tables and alignment \
-             ({PER_SLAB} B each), bound {b} B",
+             plus one slab ({ONE_SLAB} B), the slabs' side tables and alignment \
+             ({PER_SLAB} B each) and the staging slots ({STAGING} B), bound {b} B",
             on.entries[j], on.stats[j], on.nets[j], off.nets[j]
         );
     }
 
     // The bound, at the peak over the open and the fill.
-    let peak_bound = ONE_SLAB + most_slabs.max(1) as i64 * PER_SLAB + SLACK;
+    let peak_bound = ONE_SLAB + most_slabs.max(1) as i64 * PER_SLAB + STAGING + SLACK;
     assert!(
         on.peak - off.peak <= peak_bound,
         "peak live heap over the open and the fill: wired {} B ({} MiB), boxed {} B; the arena \
-         may add at most one slab and the side tables ({peak_bound} B with {most_slabs} slabs), \
+         may add at most one slab, the side tables and the staging slots ({peak_bound} B with \
+         {most_slabs} slabs), \
          it added {} B",
         on.peak,
         on.peak >> 20,

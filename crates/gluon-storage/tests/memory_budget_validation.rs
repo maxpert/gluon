@@ -21,6 +21,7 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::SimFs;
 use gluon_storage::fs::control::CONTROL_CHARGE;
 use gluon_storage::{Error, Options};
+use gluon_sys::StagingSlots;
 use memory_budget_util::*;
 
 #[test]
@@ -62,10 +63,15 @@ fn exactly_256_mib_opens() {
 /// new store holds nothing, so every share's live bytes are 0, but for the
 /// I/O controller's state, charged to metadata at open while
 /// `adaptive_io` is on (slice 046, ruling 9): `CONTROL_CHARGE`, and 0 with
-/// `adaptive_io` off.
+/// `adaptive_io` off. Slice 058: metadata also holds the page cache's
+/// staging slots (`StagingSlots`, `SLOTS` x `SLOT_BYTES`), charged at open
+/// while the cache has a frame arena (the defaults: an 8 MiB cache and
+/// `wire_frames`), with `adaptive_io` on or off.
 #[test]
 fn the_defaults_open() {
+    let staging = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
     let o = Options::default();
+    assert!(o.wire_frames && o.block_cache_bytes > 0, "fixture: {o:?}");
     let fs = SimFs::new();
     let db = open_sim(&fs, o.clone()).unwrap_or_else(|e| panic!("defaults: {e}"));
     let u = db.memory_usage();
@@ -84,8 +90,8 @@ fn the_defaults_open() {
             u.background.live,
             u.metadata.live
         ),
-        (0, 0, 0, CONTROL_CHARGE as u64),
-        "a new store holds nothing but its controller: {u:?}"
+        (0, 0, 0, CONTROL_CHARGE as u64 + staging),
+        "a new store holds nothing but its controller and staging slots: {u:?}"
     );
     assert!(!u.over, "{u:?}");
     db.close().unwrap();
@@ -103,8 +109,8 @@ fn the_defaults_open() {
             u.background.live,
             u.metadata.live
         ),
-        (0, 0, 0, 0),
-        "adaptive_io off: a new store holds nothing: {u:?}"
+        (0, 0, 0, staging),
+        "adaptive_io off: a new store holds nothing but its staging slots: {u:?}"
     );
     db.close().unwrap();
 }

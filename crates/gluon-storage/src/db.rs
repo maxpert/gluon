@@ -148,6 +148,7 @@ use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
 use crate::page::{Canary as PageCanary, planted as planted_page};
+use crate::pipeline::point::STAGING_CHARGE;
 use crate::range_del::{MemHeld, SpanCursor};
 use crate::table::{self, table_path};
 use crate::table_cache::{self, DeferredTables, LoadedTable, TableCache};
@@ -425,6 +426,12 @@ pub struct FrameStats {
     /// Slice 054 §10 (ruling R1): the arena's frames handed out now (held
     /// by the cache, a spare pool or a reader) and not given back.
     pub frames_out: u64,
+    /// Slice 058: single-page reads staged through a packed staging slot
+    /// (read into the slot, then copied into the frame) since the open.
+    pub staged: u64,
+    /// Slice 058: single-page reads that found no free staging slot and
+    /// read straight into the frame since the open.
+    pub staging_full: u64,
 }
 
 /// Slice 049d (test hook, [`Db::range_del_stats`]): the range tombstones
@@ -1245,6 +1252,9 @@ struct Core {
     /// The controller's state, charged to the metadata share while
     /// `adaptive_io` is on (slice 046, ruling 9).
     _control: Option<budget::Charge>,
+    /// Slice 058: the page cache's staging slots, charged to the metadata
+    /// share while the store is open.
+    _staging: Option<budget::Charge>,
     dir: PathBuf,
     opts: Options,
     /// The table v2 writer numbers, from `opts` (slice 040).
@@ -2498,6 +2508,9 @@ struct Recovered {
     /// The I/O controller's metadata charge, taken before the tables load
     /// (slice 050); `None` when `adaptive_io` is off.
     control: Option<budget::Charge>,
+    /// Slice 058: the page cache's staging slots' metadata charge, taken
+    /// with the cache, before the tables load; `None` without them.
+    staging: Option<budget::Charge>,
 }
 
 /// The error of a failed store lock: `Busy` if another holder has it.
@@ -3223,6 +3236,14 @@ impl Db {
                 pages
             })
         });
+        // Slice 058: the page cache's staging slots (beside its frame
+        // arena) are a fixed structure of the store, charged to metadata
+        // as the controller's state is, before any table loads.
+        let staging = cache
+            .as_ref()
+            .and_then(|c| c.frame_arena())
+            .and_then(|a| a.staging())
+            .map(|_| budget::Charge::new(&ledger, budget::Kind::Metadata, STAGING_CHARGE));
         let tables = TableCache::new(
             Arc::clone(fs),
             dir.clone(),
@@ -3459,6 +3480,7 @@ impl Db {
             unreferenced.sort();
             return Ok(Recovered {
                 control,
+                staging,
                 ledger,
                 cache,
                 tables,
@@ -3630,6 +3652,7 @@ impl Db {
         lost_files.dedup();
         Ok(Recovered {
             control,
+            staging,
             ledger,
             cache,
             tables,
@@ -3663,6 +3686,7 @@ impl Db {
     ) -> Result<Db> {
         let Recovered {
             control,
+            staging,
             ledger,
             cache,
             tables,
@@ -3697,6 +3721,7 @@ impl Db {
             fs,
             gate,
             _control: control,
+            _staging: staging,
             dir,
             opts,
             table_opts,
@@ -4466,6 +4491,7 @@ impl Db {
         };
         let (wired, arena_frames, wired_bytes, fallbacks) = a.stats();
         let (slabs, frames_out) = a.slab_stats();
+        let (staged, staging_full) = a.staging_stats();
         FrameStats {
             wired,
             arena_frames,
@@ -4473,7 +4499,21 @@ impl Db {
             fallbacks,
             slabs,
             frames_out,
+            staged,
+            staging_full,
         }
+    }
+
+    /// Slice 058 (test hook): the page cache's packed staging slots, shared
+    /// by every reader of the store; `None` with no page cache. Tests hold
+    /// slots through it (`StagingSlots::claim`) and count the free ones.
+    #[doc(hidden)]
+    pub fn staging_slots(&self) -> Option<&gluon_sys::StagingSlots> {
+        self.core
+            .cache
+            .as_ref()
+            .and_then(|c| c.frame_arena())
+            .and_then(|a| a.staging())
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
