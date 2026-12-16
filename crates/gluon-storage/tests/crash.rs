@@ -130,6 +130,7 @@ use gluon_storage::key::Seq;
 use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 
 mod audit_util;
+mod rdel_e2e_util;
 
 use audit_util::{
     FaultPlan, Knobs, ReserveTolerance, check_failed_open, current_rename_rejections, disk_filled,
@@ -2045,4 +2046,15 @@ fn failed_sync_then_same_boot_reopen_then_power_loss() {
             assert_state(&db, &m, &format!("{ctx}, second power loss"));
         },
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `crash`: range ops (bounded and unbounded) in the random mix; `get`, scans both ways and `get_at` on live snapshots.
+#[test]
+fn range_deletes_in_the_random_mix() {
+    rdel_e2e_util::crash_cases::random_mix();
 }

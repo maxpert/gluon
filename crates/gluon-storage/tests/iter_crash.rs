@@ -42,6 +42,7 @@
 
 mod bg_util;
 mod iter_util;
+mod rdel_e2e_util;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -387,4 +388,15 @@ fn every_cut_point_of_a_deferred_purge_version_pin() {
 #[test]
 fn every_cut_point_of_a_deferred_purge_iterator() {
     named::every_cut_point_of_a_deferred_purge(PinKind::Iter);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `iter_crash`: iterators across compactions whose inputs carry fragments.
+#[test]
+fn range_deletes_iterators_across_carrying_compactions() {
+    rdel_e2e_util::crash_cases::iterators_across_carrying_compactions();
 }

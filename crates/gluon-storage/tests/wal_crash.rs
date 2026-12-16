@@ -64,6 +64,7 @@
 #![allow(clippy::needless_range_loop)]
 
 mod audit_util;
+mod rdel_e2e_util;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -1790,4 +1791,15 @@ fn range_records_torn_or_flipped() {
             seqs(&r.records)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d §4.8: range deletes (new functions only; the cases live in
+// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+/// Slice 049d §4.8 `wal_crash`: torn and damaged records holding op 3, now replayed by `Db::open`.
+#[test]
+fn range_deletes_op3_records_torn_or_damaged_replay() {
+    rdel_e2e_util::crash_cases::op3_records_torn_or_damaged();
 }

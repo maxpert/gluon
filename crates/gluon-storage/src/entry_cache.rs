@@ -1108,12 +1108,22 @@ fn plan(share: u64, stripes: u32) -> Result<(Layout, Plan, u64)> {
 
 /// One entry cache: buckets, rings, ghost set and stamp table, all inside
 /// its share (§4.2, §4.6). `Send + Sync`.
+///
+/// `repr(C)` (slice 049d, speed proof P1): the fields every probe reads
+/// come first, together, so a probe touches one line of the struct.
+#[repr(C)]
 pub struct EntryCache {
     stripes: Box<[StripeSlot]>,
     stripe_mask: u64,
-    stamps: Box<[AtomicU64]>,
-    stamp_stores: AtomicU64,
     kernels: &'static Kernels,
+    /// Slice 049d (design 05 §4.2): the largest sequence of the last range
+    /// delete, stored before it is published. An entry filled before it
+    /// (`as_of < range_epoch`) is not used, and a fill below it dies.
+    /// Beside the fields every probe reads (speed proof, P1): only range
+    /// deletes write it, so the line stays shared in every reader's cache
+    /// and the probe's load costs no extra line.
+    range_epoch: AtomicU64,
+    stamps: Box<[AtomicU64]>,
     max_entry_bytes: u32,
     /// Ring S's bytes per stripe: the largest entry that can pass
     /// probation.
@@ -1123,6 +1133,8 @@ pub struct EntryCache {
     allocated: u64,
     hooked: AtomicBool,
     hook: Mutex<Option<Hook>>,
+    /// Written by every stamp store: last, away from the probe's fields.
+    stamp_stores: AtomicU64,
 }
 
 impl std::fmt::Debug for EntryCache {
@@ -1154,6 +1166,21 @@ fn default_stripes(share_bytes: u64) -> u32 {
 /// open does any work.
 pub(crate) fn check_share(share_bytes: u64) -> Result<()> {
     plan(share_bytes, default_stripes(share_bytes)).map(|_| ())
+}
+
+/// [`EntryCache::get`]'s miss for an entry filled before the last range
+/// delete (design 05 §4.2). Rare, and `#[cold]` says so (slice 049d, speed
+/// proof P1): as a plain `return None` the extra branch halved the hit
+/// path's static frequency, and LLVM then left the hit's
+/// `RawVecInner::try_allocate_in` (the `to_vec`) and the stripe's
+/// `RwLockReadGuard` drop out of line in `Db::get`, two calls per hit that
+/// `main` inlines. `inline(never)` keeps the call, and so the hint, until
+/// the branch weights are set. (`std::hint::cold_path` needs Rust 1.95;
+/// the MSRV is 1.91.)
+#[cold]
+#[inline(never)]
+fn refused_by_epoch() -> Option<Option<Vec<u8>>> {
+    None
 }
 
 impl EntryCache {
@@ -1197,7 +1224,40 @@ impl EntryCache {
             allocated,
             hooked: AtomicBool::new(false),
             hook: Mutex::new(None),
+            range_epoch: AtomicU64::new(0),
         })
+    }
+
+    /// Slice 049d (design 05 §4.2), the writer's store: `r` is the largest
+    /// sequence of a range delete batch, stored (sequentially consistent)
+    /// before the batch is published. Monotonic: writes are serialised and
+    /// sequences rise.
+    #[inline]
+    pub(crate) fn store_range_epoch(&self, r: Seq) {
+        self.range_epoch.store(r, Ordering::SeqCst);
+    }
+
+    /// The range epoch (design 05 §4.2), for a fill: sequentially
+    /// consistent, with the stamp loads beside it.
+    #[inline]
+    fn range_epoch(&self) -> Seq {
+        self.range_epoch.load(Ordering::SeqCst)
+    }
+
+    /// The range epoch for a probe (speed proof, P1): an acquire load
+    /// (`ldapr` on arm64, a plain load on x86), not a sequentially
+    /// consistent one (`ldar`, which waits for the thread's earlier
+    /// release stores, such as the last probe's stripe unlock, to drain).
+    ///
+    /// Enough for D2: the writer stores the epoch before it publishes
+    /// `visible` (a release store), and the reader loaded its `s` from
+    /// `visible` with acquire before this load, in program order. So a
+    /// reader whose `s` includes a range delete sees its epoch here, and
+    /// refuses an entry filled before it. A reader whose `s` is below the
+    /// delete may see either epoch; both answers are right at `s`.
+    #[inline]
+    fn range_epoch_probe(&self) -> Seq {
+        self.range_epoch.load(Ordering::Acquire)
     }
 
     pub fn layout(&self) -> Layout {
@@ -1270,6 +1330,14 @@ impl EntryCache {
         let h = header(buf, off);
         if h.state != LIVE || !h.usable(s) {
             return None;
+        }
+        // Slice 049d (design 05 §4.2): an entry filled before the last
+        // range delete may be covered by it; the writer names no key, so
+        // the epoch refuses it.
+        if h.as_of < self.range_epoch_probe()
+            && !crate::page::planted(crate::page::Canary::ProbeIgnoresEpoch)
+        {
+            return refused_by_epoch();
         }
         let meta = &st.buckets[w.bucket].meta[w.way];
         let x = meta.load(Ordering::Relaxed);
@@ -1426,7 +1494,9 @@ impl EntryCache {
         if link_late {
             linked.fetch_add(1, Ordering::SeqCst);
         }
-        if stamp > as_of {
+        // Slice 049d (design 05 §4.2): or a range delete the fill did not
+        // see.
+        if stamp.max(self.range_epoch()) > as_of {
             st.unlink(me, linked);
             st.c.killed_fills += 1;
             return Fill::Killed;
@@ -1459,7 +1529,10 @@ impl EntryCache {
     ) -> Fill {
         drop(st);
         self.hook(Point::FillInserted);
-        let stale = self.stamps[stamp_slot(hash)].load(Ordering::SeqCst) > as_of;
+        let stale = self.stamps[stamp_slot(hash)]
+            .load(Ordering::SeqCst)
+            .max(self.range_epoch())
+            > as_of;
         let mut st = write(slot);
         let mut from = 0;
         while let Some(w) = st.find_from(self.kernels, hash, key, from) {

@@ -498,6 +498,10 @@ pub(crate) struct TableCache {
     pinned_files: AtomicU64,
     /// Openers waiting for a file to go idle (see [`TableCache::read_done`]).
     waiters: AtomicU64,
+    /// Slice 049d (test hook, `Db::table_load_counts`): per table number,
+    /// the loads of either form (`LoadedTable::load`) since the cache was
+    /// made. Bumped once per successful load, off the hot path.
+    loads: Mutex<std::collections::BTreeMap<u64, u64>>,
     rings: Mutex<Rings>,
     /// Signalled when a file closes, a load or open ends, a handle drops,
     /// or a read ends while an opener waits.
@@ -543,6 +547,7 @@ impl TableCache {
                 crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
             )),
             waiters: AtomicU64::new(0),
+            loads: Mutex::new(std::collections::BTreeMap::new()),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
@@ -743,6 +748,12 @@ impl TableCache {
             h.loaded_once(self);
             // Ruling 14: a load of either form.
             self.opened.fetch_add(1, Ordering::Relaxed);
+            *self
+                .loads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(h.meta.number)
+                .or_insert(0) += 1;
             // Pinned: L0's, and any that leaves the metadata share roomy
             // (see "Pinned tables" in the module docs). The charge for `t`
             // is already in `live`.
@@ -1048,6 +1059,56 @@ impl TableCache {
         true
     }
 
+    /// Slice 049d, M-B ruling (c): grows `charge`, a metadata [`Charge`]
+    /// that holds `held` bytes (a compaction's range tombstone carry, its
+    /// borrow), by up to `want` bytes within `limit` (the share's limit,
+    /// less what the memtables borrowed from it). Room is made the way any
+    /// metadata growth makes it ([`TableCache::make_room`]'s steps: demote
+    /// the least recently used Full table to a shell, then evict a shell),
+    /// with two differences: only tables nobody holds are touched (never a
+    /// pinned table, never one a read or compaction holds), and no pending
+    /// bytes count as freed, so the share's live bytes stay within `limit`
+    /// at every moment, the evicted tables' bytes released before the
+    /// borrow is charged. Returns the bytes added: `want` if they fit, or
+    /// fit once room was made; else as many as fit once nothing idle is
+    /// left to evict (0 included).
+    ///
+    /// Lock order: the cache lock alone, a leaf (see "Locks" in the module
+    /// docs); under it only the ledger's atomic counters and the drops of
+    /// evicted tables, which never take it again.
+    pub(crate) fn borrow_evicting(
+        self: &Arc<Self>,
+        charge: &mut Charge,
+        held: u64,
+        want: u64,
+        limit: u64,
+    ) -> u64 {
+        let none = AtomicU64::new(0);
+        if want == 0 || charge.try_grow(held.saturating_add(want), limit, &none) {
+            return want;
+        }
+        let mut guard = self.lock();
+        // A lock-free growth elsewhere may take the room between the fit
+        // and the charge: then room is made again, a bounded number of
+        // times (each round evicts or finds nothing left to evict).
+        for _ in 0..64 {
+            while self.ledger.live().2.saturating_add(want) > limit {
+                if !self.demote_one(&mut guard, false) && !self.evict_shell(&mut guard, false) {
+                    break;
+                }
+            }
+            budget::seam();
+            let take = limit.saturating_sub(self.ledger.live().2).min(want);
+            if take == 0 {
+                return 0;
+            }
+            if charge.try_grow(held.saturating_add(take), limit, &none) {
+                return take;
+            }
+        }
+        0
+    }
+
     /// Whether `extra` more bytes would pass the share, pending bytes
     /// counted as freed.
     fn over_by(&self, extra: u64) -> bool {
@@ -1220,6 +1281,40 @@ impl TableCache {
             }
             _ => false,
         }
+    }
+
+    /// Slice 049d (test hook, `Db::empty_table_cache`): unloads `h`'s
+    /// table if it is loaded, not pinned and held by nothing but its slot,
+    /// as eviction would (its charge released, its file closed), with no
+    /// I/O. Returns whether it did.
+    pub(crate) fn unload(self: &Arc<Self>, h: &TableHandle) -> bool {
+        let _held = self.lock();
+        if h.pin.get().is_some() {
+            return false;
+        }
+        let Some(t) = h.slot.load_full() else {
+            return false;
+        };
+        // `t` and the slot: 2. A third is a holder.
+        if Arc::strong_count(&t) > 2 {
+            return false;
+        }
+        drop(t);
+        h.in_ring.store(false, Ordering::Relaxed);
+        if let Some(old) = h.slot.swap(None) {
+            self.count_out(&old);
+        }
+        self.evicted.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Slice 049d (test hook): the loads per table number
+    /// ([`TableCache::loads`]).
+    pub(crate) fn load_counts(&self) -> std::collections::BTreeMap<u64, u64> {
+        self.loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Waits until every handle of `handles` is gone: no version and no
@@ -1746,8 +1841,24 @@ impl LoadedTable {
         } else {
             cache.charge_if_fits(&mut charge, est, reserve)
         };
+        // 049a low 2 (slice 049d): a load that reads the region although
+        // its estimate did not fit (`whole`) charges the section's columns
+        // first, as a shell does: the list is never decoded uncharged.
+        if !fits && whole && tail.footer().rd.is_some() {
+            charge.set(shell_charge(tail.footer()));
+        }
+        // The `RdEngineChargeAfterDecode` canary: the charge is dropped
+        // before the decode, on every path, and taken again after it.
+        let planted_after = planted(Canary::RdEngineChargeAfterDecode);
+        let held_before = charge.bytes();
+        if planted_after {
+            charge.set_raw(0);
+        }
         let table = if fits || whole {
             let (table, bytes) = Table2::full_of(tail, file, kernels)?;
+            if planted_after {
+                charge.set_raw(held_before);
+            }
             cache.forms.full_loads.fetch_add(1, Ordering::Relaxed);
             cache.forms.region_bytes.fetch_add(bytes, Ordering::Relaxed);
             let exact = metadata_bytes_of(&table);
@@ -1764,7 +1875,7 @@ impl LoadedTable {
             // Slice 049a (decision 1): a flagged shell reads its section,
             // `[rd_first, index_first)`, in one more read, charged first
             // (the shell's charge holds the list's columns).
-            if tail.footer().rd.is_some() {
+            if tail.footer().rd.is_some() && !planted_after {
                 charge.set(shell_charge(tail.footer()));
             }
             Table2::read_section(&*file, &mut tail, kernels)?;
@@ -2156,6 +2267,31 @@ impl TableHandle {
             return false;
         };
         t.table.is_shell() && c.promote(self, &t).is_some()
+    }
+
+    /// Slice 049d: the table's range-tombstone list, loading the table if
+    /// it is not loaded; `None` for a table without one. The list is
+    /// resident once the table is loaded, in either form (design 05 §8),
+    /// so this does no I/O beyond the load. The `Arc` keeps the list alive
+    /// if the table is then evicted.
+    #[inline]
+    pub(crate) fn range_dels(self: &Arc<Self>) -> Result<Option<Arc<FragList>>> {
+        if self.meta.rd.is_none() {
+            return Ok(None);
+        }
+        if let Some(t) = self.pin.get() {
+            return Ok(t.table.range_dels().cloned());
+        }
+        // A loaded table is read under its slot's guard: the list's count
+        // is the only shared count written (speed proof, P4), not the
+        // table's too.
+        if let Some(t) = self.slot.load().as_ref() {
+            t.touch();
+            return Ok(t.table.range_dels().cloned());
+        }
+        // Loaded as `table` loads (no promotion: a compaction's input or a
+        // scan's level source takes only the list).
+        Ok(self.table()?.table.range_dels().cloned())
     }
 
     /// [`LoadedTable::get`] through [`TableHandle::with`].
@@ -2584,5 +2720,178 @@ mod tests {
         assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
         assert_eq!(ledger.live().2, 2 * shell, "the shell and the growth");
         drop(grow);
+    }
+    /// Slice 049d, M-B conflict ruling (c) (added by the implementer): a
+    /// carry's borrow makes room by demoting an idle unpinned table, the
+    /// share never over its limit at any addition; a table a reader holds
+    /// and a pinned (L0) table are left alone, and the borrow then takes
+    /// only what fits, counting nothing pending as freed.
+    #[test]
+    fn carry_borrow_evicts_only_idle_unpinned_tables() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, pages, _) = write_table(&fs, 15, 5_000);
+        let (est, exact, shell) = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            (
+                full_estimate(t.table.footer(), pages),
+                t.charged(),
+                metadata_bytes_of(&s),
+            )
+        };
+        let limit = est + shell / 2;
+        assert!(exact <= limit, "fixture: Full fits ({exact} of {limit})");
+        assert!(exact + shell > limit, "fixture: the borrow needs room");
+        assert!(2 * shell <= limit, "fixture: a demotion makes the room");
+
+        // Idle and unpinned: demoted, the whole borrow charged.
+        let (ledger, cache) = cache_on(Arc::clone(&fs), limit);
+        let h = cache.handle(meta.clone(), false);
+        let t = h.table().unwrap();
+        assert!(!t.table.is_shell(), "fixture: loaded Full");
+        assert!(h.pin.get().is_none(), "fixture: not pinned");
+        drop(t);
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        budget::take_metadata_peak();
+        let got = cache.borrow_evicting(&mut c, 0, shell, limit);
+        let peak = budget::take_metadata_peak();
+        assert_eq!(got, shell, "the borrow fits once the table is demoted");
+        assert_eq!(cache.forms.demotions.load(Ordering::Relaxed), 1);
+        assert!(h.table().unwrap().table.is_shell(), "demoted to a shell");
+        assert!(peak <= limit, "the share reached {peak} B of {limit} B");
+        assert_eq!(ledger.live().2, 2 * shell, "the shell and the borrow");
+        drop(c);
+        drop(h);
+
+        // Held by a reader: left alone; the borrow takes what fits.
+        let (ledger, cache) = cache_on(Arc::clone(&fs), limit);
+        let h = cache.handle(meta.clone(), false);
+        let held = h.table().unwrap();
+        assert!(!held.table.is_shell() && h.pin.get().is_none(), "fixture");
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        let got = cache.borrow_evicting(&mut c, 0, shell, limit);
+        assert_eq!(got, limit - exact, "only the unused bytes");
+        assert_eq!(cache.forms.demotions.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
+        assert!(ledger.live().2 <= limit);
+        drop(c);
+        drop(held);
+        drop(h);
+
+        // Pinned (an L0 table): left alone.
+        let (ledger, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, true);
+        let t = h.table().unwrap();
+        assert!(h.pin.get().is_some(), "fixture: pinned");
+        drop(t);
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        let got = cache.borrow_evicting(&mut c, 0, shell, limit);
+        assert_eq!(got, limit - exact, "only the unused bytes");
+        assert_eq!(cache.forms.demotions.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.forms.shell_evictions.load(Ordering::Relaxed), 0);
+        assert!(ledger.live().2 <= limit);
+    }
+
+    /// Narrow re-review, gap 4 (added by the test-author): with pending
+    /// bytes in the share (a held Full table demoted, its bytes freed only
+    /// when its holder drops it), `borrow_evicting` never counts them as
+    /// freed. The share has `x` unused bytes and nothing idle to evict (the
+    /// shell is held too); the borrow wants `2x`. Between its fit and its
+    /// charge a lock-free growth elsewhere takes the `x` bytes: the
+    /// borrow's checked growth must then fail and the borrow take nothing,
+    /// the share never over its limit. Counting the pending bytes as freed
+    /// would charge `x` on top, `x` past the limit.
+    #[test]
+    fn carry_borrow_never_counts_pending_as_freed() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, _, _) = write_table(&fs, 17, 5_000);
+        let (exact, shell) = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            (t.charged(), metadata_bytes_of(&s))
+        };
+        let x = shell;
+        assert!(
+            x > 0 && x < exact,
+            "fixture: {x} B of room, {exact} B pending"
+        );
+        let limit = exact + shell + x;
+        let (ledger, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, false);
+        let held = h.table().unwrap();
+        assert!(!held.table.is_shell() && h.pin.get().is_none(), "fixture");
+        assert_eq!(held.charged(), exact, "fixture: the Full charge");
+        // A growth past the room demotes the held table: its bytes pending.
+        let mut grow = MetaCharge::in_cache(&cache);
+        grow.set(shell + x + 1);
+        let sh = h.table().unwrap();
+        assert!(sh.table.is_shell(), "fixture: the held table was demoted");
+        assert_eq!(
+            cache.pending.load(Ordering::SeqCst),
+            exact,
+            "fixture: the held Full table's bytes are pending"
+        );
+        drop(grow);
+        assert_eq!(
+            ledger.live().2,
+            limit - x,
+            "fixture: the held Full table and the held shell; {x} B unused"
+        );
+
+        // The lock-free growth runs at the third seam: the first fit's,
+        // then the one before the room is measured, then the charge's.
+        let ran = Rc::new(Cell::new(false));
+        let other = Rc::new(std::cell::RefCell::new(Charge::new(
+            &ledger,
+            budget::Kind::Metadata,
+            0,
+        )));
+        let (r, o) = (Rc::clone(&ran), Rc::clone(&other));
+        budget::at_seam(move || {
+            budget::at_seam(move || {
+                budget::at_seam(move || {
+                    let none = AtomicU64::new(0);
+                    r.set(o.borrow_mut().try_grow(x, limit, &none));
+                });
+            });
+        });
+        let mut c = Charge::new(&ledger, budget::Kind::Metadata, 0);
+        budget::take_metadata_peak();
+        let got = cache.borrow_evicting(&mut c, 0, 2 * x, limit);
+        let peak = budget::take_metadata_peak();
+        let live = ledger.live().2;
+        assert!(
+            ran.get(),
+            "fixture: the lock-free growth took the room between the fit and the charge"
+        );
+        assert_eq!(
+            got, 0,
+            "the room went to the lock-free growth; the {exact} B pending are not freed yet, \
+             so the borrow takes nothing (it took {got} B, the share {live} B of {limit} B)"
+        );
+        assert!(
+            live <= limit && peak <= limit,
+            "the share holds {live} B (peak {peak} B), over its {limit} B limit"
+        );
+        assert_eq!(cache.pending.load(Ordering::SeqCst), exact, "still pending");
+        assert_eq!(cache.forms.shell_evictions.load(Ordering::Relaxed), 0);
+        drop(c);
+        drop(other);
+        drop(sh);
+        drop(held);
+        assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
+        drop(h);
     }
 }

@@ -58,15 +58,18 @@ use std::sync::atomic::AtomicU64;
 use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};
 use crate::db::{TableHandle, Version, alloc_shared};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::fs::Fs;
 use crate::iter::{MergingIter, ReadSet};
-use crate::key::{Kind, Seq};
-use crate::manifest::{Identity, TableMeta};
+use crate::key::{Kind, MAX_KEY_LEN, Seq};
+use crate::manifest::{Identity, TableMeta, TableRd};
+use crate::page::{Canary, planted};
+use crate::range_del::{self, FragError, FragList};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
 use crate::table2::{
-    BuildCharge, FileSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Meta, Table2Options,
+    self, BuildCharge, FileSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Meta,
+    Table2Options,
 };
 
 /// Levels L0 to L(MAX_LEVELS - 1). Level numbers are a `u8` in the
@@ -317,6 +320,12 @@ impl Output {
         self.keys
     }
 
+    /// Slice 049d: the table's range tombstones (canonical; an empty list
+    /// means none), written as its section at `finish`.
+    pub(crate) fn range_dels(&mut self, frags: Arc<FragList>) -> Result<()> {
+        self.builder.range_dels(frags)
+    }
+
     /// Writes the large region, filter, index and footer, syncs the file
     /// (not its directory entry: the caller's `sync_dir`) and closes it.
     /// Returns the table's manifest record: its size in whole pages, its
@@ -344,22 +353,49 @@ impl Output {
         Output::record(id, builder.finish_with_key_hashes(key_hashes)?)
     }
 
-    /// The manifest record of the finished table.
+    /// The manifest record of the finished table. Slice 049d (design 05
+    /// §2.4, §6.4): a table with a section is recorded by tag 8, with its
+    /// extended bounds (`table2::extended_bounds`), its `rd_*` values from
+    /// the footer and `rd_covered = 0` (049f computes it); one without, by
+    /// tag 7 with its point bounds, as before.
     fn record(id: ObjectIdentity, (sink, meta): (FileSink, Table2Meta)) -> Result<TableMeta> {
         drop(sink);
-        let f = meta.footer;
+        let Table2Meta {
+            pages,
+            footer: f,
+            range_dels,
+            ..
+        } = meta;
+        let (smallest, largest, rd) = match (&f.rd, range_dels.as_deref()) {
+            (Some(frd), Some(list)) if !list.is_empty() => {
+                let (smallest, largest, bound_flags) = if planted(Canary::BoundsIgnoreFragments) {
+                    (f.smallest.clone(), f.largest.clone(), 0)
+                } else {
+                    table2::extended_bounds(&f, Some(list))
+                };
+                let rd = TableRd {
+                    bound_flags,
+                    fragments: frd.fragments,
+                    min_seq: frd.min_seq,
+                    max_seq: frd.max_seq,
+                    covered: 0,
+                };
+                (smallest, largest, Some(rd))
+            }
+            _ => (f.smallest.clone(), f.largest.clone(), None),
+        };
         Ok(TableMeta {
             number: id.object_id,
-            size: u64::from(meta.pages) * PAGE_SIZE as u64,
-            smallest: f.smallest,
-            largest: f.largest,
+            size: u64::from(pages) * PAGE_SIZE as u64,
+            smallest,
+            largest,
             min_seq: f.min_seq,
             max_seq: f.max_seq,
             entries: f.entries,
             nonce: id.nonce,
             store_uuid: id.store_uuid,
             origin_shard: id.origin_shard,
-            rd: None,
+            rd,
         })
     }
 }
@@ -387,6 +423,59 @@ pub(crate) struct Job<'a> {
     /// Slice 046: the inputs' read size in pages (`P_c`, at most
     /// `READAHEAD_PAGES`), the I/O controller's when the job started.
     pub read_pages: u64,
+    /// Slice 049d (design 05 §6.4): the section cap of an output,
+    /// `Options::table_range_del_bytes`, in stream bytes.
+    pub table_range_del_bytes: u64,
+    /// Review 1, L2: the output builder's reserve, one compaction's term of
+    /// the background reserve (`budget::reserve_terms`): a carry that falls
+    /// back on the background share leaves this much free for the builder.
+    pub builder_reserve: u64,
+    /// The M-B conflict ruling, (d): the flush term's range tombstone part
+    /// ([`flush_rd_part`]): the carry borrows at most one background share
+    /// less it, and its fallback leaves it free.
+    pub flush_rd_part: u64,
+}
+
+/// What [`run`] did (slice 049d, decision 3).
+#[derive(Debug)]
+pub(crate) enum Ran {
+    /// The outputs' manifest records, in key order; empty if every entry
+    /// was dropped and no fragment was carried.
+    Outputs(Vec<TableMeta>),
+    /// The carry's merged fragments did not fit the background share (or
+    /// `merge` returned `TooLarge`): the job ended before it created any
+    /// output. The message names the totals.
+    Refused(Refused),
+}
+
+/// Narrow re-review, M1: a refusal at the carry, with what it was short
+/// of. A refusal whose `need` is at most `most` is a transient shortage:
+/// others held the room (table-cache residents readers hold, pending
+/// bytes, the memtables' borrow, a running flush's charge), and the store
+/// retries the pick once [`carry_room`] reaches `need` again.
+#[derive(Debug, Clone)]
+pub(crate) struct Refused {
+    /// The message; it names the totals.
+    pub why: String,
+    /// The carry's whole charge at the step refused (`u64::MAX` when no
+    /// room can do: the merge's totals pass `FragList`'s limits, or
+    /// `merge` returned `TooLarge`).
+    pub need: u64,
+    /// The room the carry had at the refusal ([`CarryCharge::room`]:
+    /// borrowable plus fallback, its own charge included), measured after
+    /// the borrow evicted what it could.
+    pub room: u64,
+    /// The most room a carry can ever have: the borrow cap within the
+    /// metadata share's limit, plus the fallback ([`carry_most`]).
+    pub most: u64,
+}
+
+impl Refused {
+    /// Whether the shortage was transient (others held the room), not the
+    /// carry itself larger than any room a carry can have.
+    pub(crate) fn transient(&self) -> bool {
+        self.need <= self.most
+    }
 }
 
 /// Merges the inputs of `pick` and writes the outputs (table v2, slice
@@ -394,11 +483,23 @@ pub(crate) struct Job<'a> {
 /// store's shared counter `next_file`; this runs under no engine lock
 /// (slice 018). Returns the outputs' manifest records in key order, each
 /// with its nonce (slice 039: one `Fs::nonce` draw per output, taken when
-/// the output is created); empty if every entry was dropped.
+/// the output is created); empty if every entry was dropped and no
+/// fragment is carried.
+///
+/// Slice 049d: the inputs' range tombstones are carried ([`gather`]):
+/// merged, pruned against `oldest` and made canonical, then clipped at the
+/// output cuts ([`Sections`]). No version is dropped for being covered
+/// (049e). If the carry does not fit the background share the job ends
+/// before it creates any output: [`Ran::Refused`] (decision 3).
 ///
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
-pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Vec<TableMeta>> {
+pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
+    // The carry first: a refusal must come before any output exists.
+    let carry = match gather(job, pick)? {
+        Ok(c) => c,
+        Err(refused) => return Ok(Ran::Refused(refused)),
+    };
     // Slice 040: the inputs are read straight from their files (read
     // ahead, every group verified when reached), never through the block
     // cache: a compaction reads each page once, and its inputs are about
@@ -425,9 +526,13 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     }
     let mut it = MergingIter::new(set.sources(std::iter::empty()), None)?;
 
-    let mut outputs = Vec::new();
-    // The output being written and its estimated size.
-    let mut out: Option<(Output, u64)> = None;
+    let mut w = Writer {
+        job,
+        next_file,
+        outputs: Vec::new(),
+        out: None,
+        sections: carry.map(|c| Sections::new(c, job.table_range_del_bytes)),
+    };
     // The current user key, in a buffer reused from key to key: the merge
     // lends each entry, and only kept ones are copied (into the output).
     let mut cur_key: Vec<u8> = Vec::new();
@@ -436,17 +541,19 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
     let mut new_key = true;
     let mut rule = DropRule::new(job.oldest, job.bottom);
     let key_limit = budget::output_key_limit(job.table_bytes);
-    while let Some(w) = it.current() {
-        let s = it.source(w);
+    while let Some(wi) = it.current() {
+        let s = it.source(wi);
         let (key, seq, kind, value) = (s.key(), s.seq(), s.kind(), s.value());
         if !started || cur_key.as_slice() != key {
-            // A user-key boundary: the only place an output may be cut.
-            if out
-                .as_ref()
-                .is_some_and(|(b, size)| *size >= job.table_bytes || b.keys() >= key_limit)
-                && let Some((b, _)) = out.take()
-            {
-                outputs.push(b.finish()?);
+            // A user-key boundary: the only place an output with entries
+            // may be cut. The section cap first (it may cut before `key`),
+            // then the size rule, which counts the pending section bytes.
+            let last = started.then_some(cur_key.as_slice());
+            let pending = w.section_cap(last, Some(key))?;
+            if w.out.as_ref().is_some_and(|(b, size)| {
+                size.saturating_add(pending) >= job.table_bytes || b.keys() >= key_limit
+            }) {
+                w.cut(Some(key))?;
             }
             cur_key.clear();
             cur_key.extend_from_slice(key);
@@ -455,22 +562,10 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
             rule.next_key();
         }
         if rule.keep(seq, kind) {
-            let (b, size) = match out.as_mut() {
-                Some(o) => o,
-                None => {
-                    let n = alloc_shared(next_file)?;
-                    let b = Output::create(
-                        job.fs,
-                        job.dir,
-                        n,
-                        &job.identity,
-                        job.table_opts,
-                        job.tables.ledger(),
-                    )?;
-                    new_key = true;
-                    out.insert((b, 0))
-                }
-            };
+            let (b, size) = w.open()?;
+            if b.keys() == 0 && *size == 0 {
+                new_key = true;
+            }
             b.add(key, seq, kind, value, new_key)?;
             new_key = false;
             *size = size
@@ -480,8 +575,1670 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<V
         }
         it.advance()?;
     }
-    if let Some((b, _)) = out {
-        outputs.push(b.finish()?);
+    let last = started.then_some(cur_key.as_slice());
+    w.section_cap(last, None)?;
+    w.cut(None)?;
+    Ok(Ran::Outputs(w.outputs))
+}
+
+/// The outputs of one [`run`] as they are written.
+struct Writer<'j, 'a> {
+    job: &'j Job<'a>,
+    next_file: &'j AtomicU64,
+    outputs: Vec<TableMeta>,
+    /// The output being written and its estimated entry bytes.
+    out: Option<(Output, u64)>,
+    /// The carried fragments, if any input had some.
+    sections: Option<Sections>,
+}
+
+impl Writer<'_, '_> {
+    /// The open output, created if there is none.
+    fn open(&mut self) -> Result<&mut (Output, u64)> {
+        if self.out.is_none() {
+            let b = self.create()?;
+            self.out = Some((b, 0));
+        }
+        match self.out.as_mut() {
+            Some(o) => Ok(o),
+            None => Err(Error::corruption("compaction: no open output")),
+        }
     }
-    Ok(outputs)
+
+    fn create(&self) -> Result<Output> {
+        let n = alloc_shared(self.next_file)?;
+        Output::create(
+            self.job.fs,
+            self.job.dir,
+            n,
+            &self.job.identity,
+            self.job.table_opts,
+            self.job.tables.ledger(),
+        )
+    }
+
+    /// Ends the open output at `c` (the first key of the next output;
+    /// `None`: the last output): its section is the carried fragments in
+    /// `[lo, c)`. An output with entries is finished whatever its
+    /// section; one with no entries only if its section is not empty
+    /// (an entry-free table); none is written with neither.
+    fn cut(&mut self, c: Option<&[u8]>) -> Result<()> {
+        let piece = match self.sections.as_mut() {
+            Some(sec) => sec.take(c)?,
+            None => None,
+        };
+        let out = self.out.take();
+        let mut b = match (out, &piece) {
+            (Some((b, _)), _) => b,
+            (None, Some(_)) => self.create()?,
+            (None, None) => return Ok(()),
+        };
+        if let Some(p) = piece
+            && !planted(Canary::CarryDropsFragments)
+        {
+            b.range_dels(p)?;
+        }
+        self.outputs.push(b.finish()?);
+        Ok(())
+    }
+
+    /// The section cap at a user-key boundary (design 05 §6.4): `last` is
+    /// the user key the open output (if any) holds last, `next` the key
+    /// about to be read (`None`: the merge's end). While the fragments
+    /// pending for the open output up to just past `next` pass the cap
+    /// with more than one piece, the output is cut at the largest point in
+    /// `(last, next]` (just past `last`, a fragment start, or `next`) that
+    /// keeps its section within the cap, or at the next fragment start if
+    /// none does (one fragment over the cap alone, written whole). Returns
+    /// the pending section bytes then, for the size rule.
+    ///
+    /// Review 1, H1: every iteration advances the open output's lower
+    /// bound strictly (a cut at a key above it, at most `next`; or the
+    /// last cut, open above, at the merge's end) or returns an error. The
+    /// candidates lie in a finite set above that bound, so the loop ends.
+    fn section_cap(&mut self, last: Option<&[u8]>, next: Option<&[u8]>) -> Result<u64> {
+        loop {
+            let Some(sec) = self.sections.as_mut() else {
+                return Ok(0);
+            };
+            // `last` belongs to the open output only while it is open.
+            let last = if self.out.is_some() { last } else { None };
+            match sec.step(last, next)? {
+                Step::Done(bytes) => return Ok(bytes),
+                Step::Cut(c) => self.cut(c.as_deref())?,
+            }
+        }
+    }
+}
+
+/// One step of [`Writer::section_cap`].
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// The pending section, up to just past `next`, is committed: its
+    /// bytes.
+    Done(u64),
+    /// Cut the open output here first (`None`: the last cut, open above).
+    Cut(Option<Vec<u8>>),
+}
+
+/// The successor of `k` in key order: `k` followed by a zero byte.
+fn succ(k: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(k.len() + 1);
+    v.extend_from_slice(k);
+    v.push(0);
+    v
+}
+
+/// LEB128 length of `v`.
+fn varint_len(mut v: u64) -> u64 {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// A fragment's record bytes in the section stream (design 05 §2.2):
+/// three varints, its bounds and its sequences.
+fn record_bytes(start: &[u8], end: Option<&[u8]>, seqs: usize) -> u64 {
+    let el = end.map_or(0, <[u8]>::len) as u64;
+    varint_len(start.len() as u64)
+        + varint_len(el)
+        + varint_len(seqs as u64)
+        + start.len() as u64
+        + el
+        + 8 * seqs as u64
+}
+
+/// Slice 049d: a list's section stream bytes, what
+/// `table_range_del_bytes` caps.
+pub(crate) fn section_bytes(l: &FragList) -> u64 {
+    (0..l.len())
+        .map(|i| record_bytes(l.start(i), l.end(i), l.seqs(i).len()))
+        .sum()
+}
+
+/// The carry's merged fragments and the charge that holds them and room
+/// for the largest piece an output can clip from them (review 1, L2:
+/// admitted up front, beside the output builder's reserve, by [`gather`];
+/// every piece is built within it; fix 4: [`CarryCharge`]).
+#[derive(Debug)]
+struct Carry {
+    list: Arc<FragList>,
+    /// Held until the job ends: the list's bytes plus `piece_room`.
+    charge: CarryCharge,
+    /// Re-review, M-A: the room admitted for one clip piece
+    /// ([`piece_bound`]); one piece is alive at a time.
+    piece_room: u64,
+}
+
+/// The carry's charge (ruling on review 1's fix round, decision 1; fix 4;
+/// re-review, M-B; the M-B conflict ruling, (b) + (c) + (d)):
+///
+/// - **(b) Borrow first.** Each growth is borrowed from the metadata
+///   share as far as it can be, as `Ledger::memtables_headroom` lets the
+///   memtables borrow its unused bytes; what the borrow cannot cover falls
+///   back to the background share, up to its limit less the output
+///   builder's reserve (one compaction's term, `budget::reserve_terms`)
+///   and less the flush term's range tombstone part, checked: the rule
+///   before M-B (`3d69e48`), in bytes, since that commit added the range
+///   tombstone part to the flush term (0 at every derived list cap, so
+///   the fallback is exactly the share less the compaction term there).
+///   When the borrow covers everything, the carry takes nothing from the
+///   background share, so a flush beside the compaction and the
+///   compaction's own builder both have their terms free (M-B). Only a
+///   store whose metadata share cannot lend (held or pinned tables fill
+///   it) falls back.
+/// - **(c) The borrow evicts.** With a table cache, the borrow makes room
+///   by demoting and evicting unpinned table-cache residents that nobody
+///   holds ([`TableCache::borrow_evicting`]), the steps any metadata
+///   growth takes, and never counts pending bytes as freed: the metadata
+///   share stays within its limit throughout.
+/// - **(d) The borrow cap** is one background share less the flush term's
+///   range tombstone part ([`flush_rd_part`]).
+///
+/// The borrow is a metadata charge, so the table cache (which keeps the
+/// share within its limit) and `memtables_headroom` both see it, and it
+/// is admitted only within what the memtables have not borrowed already:
+/// no byte is lent twice, no share passes its limit, and the live bytes
+/// stay within the budget. Both parts are [`Charge`]s, so the whole
+/// charge is released when the job ends, whether it wrote its outputs,
+/// was refused or failed.
+///
+/// Re-review, L-D: the charge only grows through
+/// [`CarryCharge::try_grow`] (checked; a refusal changes nothing, though
+/// residents it evicted stay evicted);
+/// [`CarryCharge::shrink_to`] only shrinks it.
+#[derive(Debug)]
+struct CarryCharge {
+    ledger: Arc<Ledger>,
+    /// The store's table cache, whose idle residents the borrow may evict
+    /// (`None` in unit tests: no eviction).
+    room: Option<Arc<TableCache>>,
+    bg: Charge,
+    bg_bytes: u64,
+    meta: Charge,
+    meta_bytes: u64,
+    /// The most the background share may hold with the carry's part in
+    /// it: its limit less the builder's reserve and the flush term's range
+    /// tombstone part (the fallback).
+    bg_limit: u64,
+    /// (d): the most the carry borrows.
+    borrow_cap: u64,
+}
+
+/// The M-B conflict ruling, (d): the flush term's range tombstone part,
+/// `range_del_flush_bytes(rd_cap) − range_del_flush_bytes(derived_max)`
+/// for the configured list cap `rd_cap` and the largest derived one
+/// (256 KiB): 0 for every derived cap. The carry borrows at most one
+/// background share less it, and its fallback leaves it free.
+pub(crate) fn flush_rd_part(rd_cap: u64, derived_max: u64) -> u64 {
+    budget::range_del_flush_bytes(rd_cap).saturating_sub(budget::range_del_flush_bytes(derived_max))
+}
+
+/// Narrow re-review, M1: the `(keep, borrow_cap)` [`gather`] builds its
+/// [`CarryCharge`] with, for a background share of `background` bytes, the
+/// output builder's reserve `builder` and the flush term's range
+/// tombstone part `rd`: the fallback leaves `builder + rd` free, and the
+/// borrow takes at most one background share less `rd` (d).
+fn carry_terms(background: u64, builder: u64, rd: u64) -> (u64, u64) {
+    (builder.saturating_add(rd), background.saturating_sub(rd))
+}
+
+/// Narrow re-review, M1: the room a carry has, read from the ledger's
+/// atomic counters alone (no lock, no list): what it could borrow from
+/// the metadata share's unused bytes (its limit less the memtables'
+/// borrow, less the live bytes, pending ones included: they are never
+/// counted as freed), capped at `borrow_cap`, plus the background share's
+/// unused bytes below `bg_limit`; `meta_bytes` and `bg_bytes` are the
+/// carry's own charge (0 with none), which counts as its room. Idle
+/// table-cache residents the borrow could evict are not counted: the
+/// counters do not tell them from held ones (see `Core::refusal_holds`).
+fn room_of(ledger: &Ledger, bg_limit: u64, borrow_cap: u64, meta_bytes: u64, bg_bytes: u64) -> u64 {
+    let (memtables, bg_live, meta_live) = ledger.live();
+    let lent = memtables.saturating_sub(ledger.limits.memtables);
+    let meta_limit = ledger.limits.metadata.saturating_sub(lent);
+    let borrowable = meta_bytes
+        .saturating_add(meta_limit.saturating_sub(meta_live))
+        .min(borrow_cap);
+    let fallback = bg_bytes.saturating_add(bg_limit.saturating_sub(bg_live));
+    borrowable.saturating_add(fallback)
+}
+
+/// Narrow re-review, M1: the room a carry would have now, with no carry
+/// charged ([`room_of`] at [`carry_terms`]); a job's `builder_reserve`
+/// and `flush_rd_part`. Lock-free: the ledger's atomic counters only.
+pub(crate) fn carry_room(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
+    let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
+    room_of(
+        ledger,
+        ledger.limits.background.saturating_sub(keep),
+        cap,
+        0,
+        0,
+    )
+}
+
+/// Narrow re-review, M1: the most room a carry can ever have: the borrow
+/// cap within the metadata share's limit, plus the background share less
+/// what the fallback leaves free. A carry that needs more is refused
+/// whatever readers, flushes or the memtables release.
+pub(crate) fn carry_most(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
+    let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
+    cap.min(ledger.limits.metadata)
+        .saturating_add(ledger.limits.background.saturating_sub(keep))
+}
+
+impl CarryCharge {
+    /// Narrow re-review, M1: the room this carry has now, its own charge
+    /// included ([`room_of`]).
+    fn room(&self) -> u64 {
+        room_of(
+            &self.ledger,
+            self.bg_limit,
+            self.borrow_cap,
+            self.meta_bytes,
+            self.bg_bytes,
+        )
+    }
+
+    /// `keep`: the background bytes the fallback leaves free (one
+    /// compaction's term and the flush term's range tombstone part);
+    /// `borrow_cap`: (d). `room`: the table cache the borrow may evict
+    /// from (c).
+    fn new(
+        ledger: &Arc<Ledger>,
+        room: Option<&Arc<TableCache>>,
+        keep: u64,
+        borrow_cap: u64,
+    ) -> CarryCharge {
+        CarryCharge {
+            ledger: Arc::clone(ledger),
+            room: room.cloned(),
+            bg: Charge::new(ledger, budget::Kind::Background, 0),
+            bg_bytes: 0,
+            meta: Charge::new(ledger, budget::Kind::Metadata, 0),
+            meta_bytes: 0,
+            bg_limit: ledger.limits.background.saturating_sub(keep),
+            borrow_cap,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bg_bytes.saturating_add(self.meta_bytes)
+    }
+
+    /// (d): the most the carry borrows from the metadata share. Per carry,
+    /// which is the whole borrow: one compaction runs at a time (`Core`'s
+    /// `compacting`).
+    fn borrow_cap(&self) -> u64 {
+        self.borrow_cap
+    }
+
+    /// The most the metadata share's counter may hold with the borrow in
+    /// it: its limit less what the memtables borrowed from it already
+    /// (their bytes over their own share, `Ledger::memtables_headroom`).
+    fn meta_limit(&self) -> u64 {
+        let (memtables, _, _) = self.ledger.live();
+        let lent = memtables.saturating_sub(self.ledger.limits.memtables);
+        self.ledger.limits.metadata.saturating_sub(lent)
+    }
+
+    /// Borrows up to `want` more bytes (c): with a table cache, evicting
+    /// its idle unpinned residents as needed; without, only what the share
+    /// has unused. Returns the bytes added to `meta` (not yet to
+    /// `meta_bytes`).
+    fn borrow(&mut self, want: u64) -> u64 {
+        if want == 0 {
+            return 0;
+        }
+        let limit = self.meta_limit();
+        if let Some(cache) = &self.room {
+            return cache.borrow_evicting(&mut self.meta, self.meta_bytes, want, limit);
+        }
+        let none = AtomicU64::new(0);
+        loop {
+            let (_, _, live) = self.ledger.live();
+            let take = limit.saturating_sub(live).min(want);
+            if take == 0 {
+                return 0;
+            }
+            if self.meta.try_grow(self.meta_bytes + take, limit, &none) {
+                return take;
+            }
+        }
+    }
+
+    /// Grows the charge to `total` only if it fits (b): borrowed first, up
+    /// to [`CarryCharge::borrow_cap`] (c: evicting idle residents), the
+    /// rest from the background share within its limit less the builder's
+    /// reserve and the flush term's range tombstone part. If not, nothing
+    /// is charged. A charge at or above `total` is
+    /// shrunk to it.
+    fn try_grow(&mut self, total: u64) -> bool {
+        let cur = self.bytes();
+        if total <= cur {
+            self.shrink_to(total);
+            return true;
+        }
+        let extra = total - cur;
+        let want = extra.min(self.borrow_cap.saturating_sub(self.meta_bytes));
+        let lent = self.borrow(want);
+        let rest = extra - lent;
+        let nothing_pending = AtomicU64::new(0);
+        if rest > 0
+            && !self
+                .bg
+                .try_grow(self.bg_bytes + rest, self.bg_limit, &nothing_pending)
+        {
+            // Nothing charged: the borrow goes back.
+            self.meta.set(self.meta_bytes);
+            return false;
+        }
+        self.meta_bytes += lent;
+        self.bg_bytes += rest;
+        true
+    }
+
+    /// Shrinks the charge to `total`; a `total` above the charge changes
+    /// nothing (re-review, L-D: growth goes through
+    /// [`CarryCharge::try_grow`] only). The background part, the fallback,
+    /// is returned first (M-B conflict ruling: the carry holds the
+    /// background share only for what it could not borrow).
+    fn shrink_to(&mut self, total: u64) {
+        let cur = self.bytes();
+        if total >= cur {
+            return;
+        }
+        let less = cur - total;
+        let from_bg = less.min(self.bg_bytes);
+        self.bg_bytes -= from_bg;
+        self.meta_bytes -= less - from_bg;
+        self.bg.set(self.bg_bytes);
+        self.meta.set(self.meta_bytes);
+    }
+
+    /// Makes the charge exactly `total`: a shrink, or a checked growth
+    /// (re-review, L-D). `false` (nothing changed) when the growth does
+    /// not fit.
+    fn settle(&mut self, total: u64) -> bool {
+        if total <= self.bytes() {
+            self.shrink_to(total);
+            true
+        } else {
+            self.try_grow(total)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upper bounds on a list's heap (re-review, L-D and M-A)
+
+/// `FenceIndex`'s buffer elements, at their 64-bit sizes (at most these on
+/// any target): a tree node (16 `i32` lanes, one cache line), a level
+/// (two `usize`), a long run's record (six `usize`), a leaf's run slot
+/// (one `usize`). `fence_bound_covers_fence_index` checks the bound
+/// against `FenceIndex::memory_bytes`, so a layout change there fails it.
+const FENCE_NODE: u64 = 64;
+const FENCE_LEVEL: u64 = 16;
+const FENCE_RUN: u64 = 48;
+const FENCE_SLOT: u64 = 8;
+/// The most a long run of `m >= 17` entries costs a fence per entry: its
+/// record, tree and levels (see [`fence_bound`]; `run_cost_per_entry`
+/// checks it).
+const FENCE_PER_RUN_ENTRY: u64 = 16;
+// The tight case, a run of 17: two leaf nodes and a root, two levels.
+const _: () = assert!(3 * FENCE_NODE + 2 * FENCE_LEVEL + FENCE_RUN <= 17 * FENCE_PER_RUN_ENTRY);
+/// What `FenceIndex::build` allocates for a while besides what it keeps:
+/// the head-A column, one `i32` per entry.
+const FENCE_TRANSIENT: u64 = 4;
+/// Fan-out of the fence's trees.
+const FENCE_FANOUT: u64 = 16;
+
+/// `(levels, nodes)` of a 16-ary tree over `m` heads, as `fence.rs`
+/// shapes it: one level of `ceil(m/16)` nodes, then one over those, up to
+/// a level of one node.
+fn tree_shape(m: u64) -> (u64, u64) {
+    let (mut levels, mut nodes, mut entries) = (0u64, 0u64, m);
+    loop {
+        let here = entries.div_ceil(FENCE_FANOUT);
+        levels += 1;
+        nodes = nodes.saturating_add(here);
+        if here <= 1 {
+            return (levels, nodes);
+        }
+        entries = here;
+    }
+}
+
+/// Re-review, L-D: an upper bound on the heap of the fence a flat list of
+/// `n` fragments whose bounds take `key_bytes` bytes builds (0 at 16 or
+/// fewer: no fence), plus the head-A column its build holds for a while.
+/// Monotone in both arguments. From `FenceIndex::build`'s buffers:
+///
+/// - the head-A tree, `tree_shape(n)` exactly: nodes and levels;
+/// - `leaf_run`, one slot per leaf node: `ceil(n/16)`;
+/// - per long run (more than 16 equal heads A, so `m >= 17` entries) its
+///   record, its tree (`tree_shape(m)`) and its levels: at most `16·m`
+///   bytes. For `17 <= m <= 256` the tree has 2 levels and
+///   `ceil(m/16) + 1` nodes: `64·ceil(m/16) + 144 <= 4m + 204 <= 16m`.
+///   Above 256, with `L <= 1 + log16 m` levels and at most `m/15 + L`
+///   nodes: `64m/15 + 80L + 48 <= 4.3m + 1.25m + 0.5m <= 16m`. The runs
+///   are disjoint, so all of them take at most `16·n`;
+/// - the prefixes: the common prefix (at most `MAX_KEY_LEN`), then per
+///   run its prefix past it. A run's keys all share its prefix (they are
+///   sorted between its first and last), so its `m >= 17` starts hold at
+///   least `17·rcp` bytes: all runs' prefixes take at most
+///   `key_bytes / 17`;
+/// - the transient head-A column, 4 bytes an entry.
+pub(crate) fn fence_bound(n: u64, key_bytes: u64) -> u64 {
+    if n <= range_del::FENCE_ABOVE as u64 {
+        return 0;
+    }
+    let (levels, nodes) = tree_shape(n);
+    nodes
+        .saturating_mul(FENCE_NODE)
+        .saturating_add(levels.saturating_mul(FENCE_LEVEL))
+        .saturating_add(n.div_ceil(FENCE_FANOUT).saturating_mul(FENCE_SLOT))
+        .saturating_add(n.saturating_mul(FENCE_PER_RUN_ENTRY))
+        .saturating_add(MAX_KEY_LEN as u64)
+        .saturating_add(key_bytes / 17)
+        .saturating_add(n.saturating_mul(FENCE_TRANSIENT))
+}
+
+/// Re-review, L-D: an upper bound on the heap a flat list of these totals
+/// takes while it is built and after: its columns, exactly
+/// ([`FragList::column_bytes`]: a builder sizes its blocks to the
+/// totals), plus [`fence_bound`]. Every list `merge`, `prune`, `clip`,
+/// `canonical` and `MemFrags::to_list` build is sized so. Monotone in each
+/// argument.
+pub(crate) fn list_bound(fragments: u64, seqs: u64, key_bytes: u64) -> u64 {
+    FragList::column_bytes(fragments, seqs, key_bytes)
+        .saturating_add(fence_bound(fragments, key_bytes))
+}
+
+/// [`list_bound`] of `l`'s totals: what a list derived from `l` by
+/// `prune`, `clip` without new bounds, or `canonical` takes at most (each
+/// keeps a subset of its fragments, sequences and bound bytes).
+fn bound_of(l: &FragList) -> u64 {
+    list_bound(l.len() as u64, l.seq_count(), l.key_bytes())
+}
+
+/// What `prune(l, ..)` allocates at most: its output, within
+/// [`bound_of`]`(l)`, and its per-fragment decision column (one `usize`
+/// per fragment of `l`) while it builds.
+pub(crate) fn prune_bound(fragments: u64, seqs: u64, key_bytes: u64) -> u64 {
+    list_bound(fragments, seqs, key_bytes).saturating_add(fragments.saturating_mul(8))
+}
+
+/// Slice 049d, re-review ruling on the flush term: what a flush's range
+/// tombstone work holds at most for a memtable list of these totals
+/// (`db::flush_range_dels`): the flat copy ([`list_bound`]) while `prune`
+/// builds from it ([`prune_bound`]), then the pruned list while
+/// `canonical` builds (at most [`list_bound`] again). Two lists at once,
+/// and prune's column.
+pub(crate) fn flush_list_bound(fragments: u64, seqs: u64, key_bytes: u64) -> u64 {
+    list_bound(fragments, seqs, key_bytes).saturating_add(prune_bound(fragments, seqs, key_bytes))
+}
+
+/// The fewest bytes a fragment's record takes in a section stream
+/// ([`record_bytes`]): three varints of at least one byte, and at least
+/// one 8-byte sequence.
+const MIN_RECORD: u64 = 11;
+
+/// Re-review, M-A: an upper bound on the heap of any piece [`Sections`]
+/// takes from `list` with section cap `cap`: one section's worth of
+/// records plus one more fragment (the largest), and never more than the
+/// whole list with two new bounds.
+///
+/// **What a piece is.** Every piece is `clip(list, lo, c)` at a cut `c`
+/// made in one of three places, and in each it holds a fragment `X` (or
+/// none) such that the records ([`record_bytes`], bounds clipped) of its
+/// other fragments sum to at most `cap`:
+///
+/// 1. *[`Writer::section_cap`]'s cut, `choose` found a candidate within
+///    the cap:* `measure` at `c` gave at most `cap`. Below the cap
+///    `measure` adds every fragment ending by `c` whole and the one `c`
+///    splits clipped, and no other fragment starts below `c`, so that sum
+///    is the piece's records exactly: no `X` needed.
+/// 2. *`choose`'s fallback (none fits):* the first pending fragment `a`
+///    is alone over the cap. Cut past its end, the piece holds `a` and
+///    only fragments starting at or below `last` (any start between
+///    `a`'s end and `c` above `last` would be an earlier candidate);
+///    those were committed at `succ(last)` with two or more pieces, so
+///    within the cap, with the one `succ(last)` split as `X`. Cut at the
+///    smallest candidate inside `a` (or with no candidate at all), the
+///    piece is `a` alone, or `a` and the fragments committed at
+///    `succ(last)` as above.
+/// 3. *The size rule's cut at `key`, and the last cut:* `section_cap`
+///    just committed at `succ(key)` (or the merge's end) with the pending
+///    bytes within the cap or at most one piece. Cutting at `key <=
+///    succ(key)` only shortens or drops fragments, and records grow with
+///    their bounds, so the piece is within the cap, or is one fragment.
+///
+/// **From records to heap.** A record takes at least [`MIN_RECORD`] bytes
+/// plus its bound bytes plus 8 per further sequence, so the other `o`
+/// fragments number at most `cap / 11`, and their sequences `q` and bound
+/// bytes `k` satisfy `8q + k <= cap`. A list's columns are `g(n) + 8q +
+/// k` ([`FragList::column_bytes`]), so the piece's are at most
+/// `column_bytes(o + 1, q_X, cap + k_X)`, where `X` holds at most the
+/// list's longest sequence list and at most two bounds of `MAX_KEY_LEN`
+/// (`lo` and `c` are user keys, successors of keys shorter than
+/// `MAX_KEY_LEN`, or fragment starts). Its fence is within
+/// [`fence_bound`] of `o + 1` fragments and `cap + k_X` bound bytes. Both
+/// are monotone, so [`list_bound`] of those totals bounds the piece.
+/// [`Sections::take`] still checks each piece against the room.
+fn piece_bound(list: &FragList, cap: u64) -> u64 {
+    let edges = 2 * MAX_KEY_LEN as u64;
+    let whole = list_bound(
+        list.len() as u64,
+        list.seq_count(),
+        list.key_bytes().saturating_add(edges),
+    );
+    let longest = (0..list.len())
+        .map(|i| list.seqs(i).len() as u64)
+        .max()
+        .unwrap_or(0);
+    let section = list_bound(
+        (cap / MIN_RECORD).saturating_add(1),
+        longest,
+        cap.saturating_add(edges),
+    );
+    whole.min(section)
+}
+
+/// Whether `prune(l, oldest, |_, _| false)` would change `l`: some
+/// fragment holds two sequences at or below `oldest`.
+fn needs_prune(l: &FragList, oldest: Seq) -> bool {
+    (0..l.len()).any(|i| {
+        let q = l.seqs(i);
+        q.len() - q.partition_point(|&s| s > oldest) >= 2
+    })
+}
+
+/// The carry (design 05 §6.2 step 1, §6.3 without the drop; slice 049d
+/// §1 steps 1 and 2): every input's list, pruned against `oldest` (with no
+/// floor dropped: every reader reads at `S >= oldest`), merged, pruned
+/// again and made canonical. Each list is charged before it is built, at
+/// an upper bound on its heap ([`list_bound`], re-review L-D), and the
+/// charge settles to the list's exact bytes after (a shrink; a growth
+/// would be checked); `merge` takes the charge as its limit. `Ok(Err)` is
+/// decision 3's refusal, before any output: a charge that does not fit, or
+/// `merge`'s `TooLarge`. `Ok(Ok(None)`: no input has fragments.
+fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry>, Refused>> {
+    let mut lists: Vec<Arc<FragList>> = Vec::new();
+    for t in pick.upper.iter().chain(&pick.lower) {
+        if let Some(l) = t.range_dels()?
+            && !l.is_empty()
+        {
+            lists.push(l);
+        }
+    }
+    if lists.is_empty() {
+        return Ok(Ok(None));
+    }
+    let ledger = job.tables.ledger();
+    let limit = ledger.limits.background;
+    let meta_limit = ledger.limits.metadata;
+    let builder = job.builder_reserve;
+    let rd = job.flush_rd_part;
+    let (keep, cap) = carry_terms(limit, builder, rd);
+    let mut charge = CarryCharge::new(ledger, Some(job.tables), keep, cap);
+    let borrow = charge.borrow_cap();
+    let most = carry_most(ledger, builder, rd);
+    let mut held = 0u64;
+    // Narrow re-review, M1: a refusal records the carry's whole charge at
+    // the step refused (`need`) and the room it had then (`room`, its own
+    // charge included, measured after the failed growth's borrow evicted
+    // what it could), so the store can retry once the room is back.
+    let refuse = |charge: &CarryCharge, what: &str, bytes: u64, need: u64| -> Refused {
+        let room = charge.room();
+        let short = if need <= most {
+            format!(
+                "; a transient shortage: {room} B of room at the refusal, of the {most} B a \
+                 carry can have, the rest held by others (table-cache residents readers hold, \
+                 the memtables' borrow, a flush), so the pick is retried once the room is back"
+            )
+        } else {
+            String::new()
+        };
+        Refused {
+            why: format!(
+                "the compaction's range tombstone carry needs {bytes} B for {what}, more than \
+                 the metadata share can lend ({meta_limit} B share, idle table-cache \
+                 residents evicted; at most {borrow} B borrowed) with what the background \
+                 share ({limit} B, less the output builder's reserve of {builder} B and the \
+                 flush term's range tombstone part of {rd} B) has free{short}; the job ends \
+                 before any output (049e replaces this refusal)"
+            ),
+            need,
+            room,
+            most,
+        }
+    };
+    // Re-review, L-D: settles the charge at a list's exact bytes once it
+    // is built: a shrink from its bound; a growth only if it fits.
+    let settle = |charge: &mut CarryCharge, bytes: u64, what: &str| {
+        if charge.settle(bytes) {
+            Ok(())
+        } else {
+            Err(refuse(charge, what, bytes, bytes))
+        }
+    };
+    // 1. Each input pruned against `oldest`.
+    let oldest = job.oldest;
+    let mut inputs: Vec<Arc<FragList>> = Vec::with_capacity(lists.len());
+    for l in lists {
+        if !needs_prune(&l, oldest) {
+            inputs.push(l);
+            continue;
+        }
+        let est = prune_bound(l.len() as u64, l.seq_count(), l.key_bytes());
+        if !charge.try_grow(held.saturating_add(est)) {
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(&charge, "an input's pruned list", est, need)));
+        }
+        let p = range_del::prune(&l, oldest, |_, _| false);
+        held = held.saturating_add(p.memory_bytes());
+        if let Err(why) = settle(&mut charge, held, "the inputs' pruned lists") {
+            return Ok(Err(why));
+        }
+        inputs.push(Arc::new(p));
+    }
+    // 2. The merge, charged at its totals before it allocates.
+    let refs: Vec<&FragList> = inputs.iter().map(|a| &**a).collect();
+    let t = range_del::merged_totals(&refs);
+    let want = list_bound(t.frags as u64, t.seqs as u64, t.key_bytes as u64);
+    let totals = format!(
+        "the merge of {} lists ({} fragments, {} sequences, {} key bytes)",
+        refs.len(),
+        t.frags,
+        t.seqs,
+        t.key_bytes
+    );
+    // No room can do for totals past `FragList`'s limits, or for a merge
+    // that finds its bound too small: `need` is then `u64::MAX`.
+    if !t.fits() {
+        return Ok(Err(refuse(&charge, &totals, want, u64::MAX)));
+    }
+    if !charge.try_grow(held.saturating_add(want)) {
+        let need = held.saturating_add(want);
+        return Ok(Err(refuse(&charge, &totals, want, need)));
+    }
+    let merged = match range_del::merge(&refs, want) {
+        Ok(m) => m,
+        Err(FragError::TooLarge) => return Ok(Err(refuse(&charge, &totals, want, u64::MAX))),
+        Err(e) => {
+            return Err(Error::corruption(format!(
+                "compaction: the inputs' range tombstones do not merge: {e}"
+            )));
+        }
+    };
+    drop(refs);
+    drop(inputs);
+    held = merged.memory_bytes();
+    if let Err(why) = settle(&mut charge, held, &totals) {
+        return Ok(Err(why));
+    }
+    // 3. Pruned again (the union of the inputs' lists can hold several
+    //    sequences at or below `oldest`), then canonical.
+    let merged = if needs_prune(&merged, oldest) {
+        let est = prune_bound(merged.len() as u64, merged.seq_count(), merged.key_bytes());
+        if !charge.try_grow(held.saturating_add(est)) {
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(&charge, "the merge's pruned list", est, need)));
+        }
+        let p = range_del::prune(&merged, oldest, |_, _| false);
+        drop(merged);
+        held = p.memory_bytes();
+        if let Err(why) = settle(&mut charge, held, "the merge's pruned list") {
+            return Ok(Err(why));
+        }
+        p
+    } else {
+        merged
+    };
+    let fin = if merged.is_canonical() {
+        merged
+    } else {
+        let est = bound_of(&merged);
+        if !charge.try_grow(held.saturating_add(est)) {
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(
+                &charge,
+                "the merge's canonical list",
+                est,
+                need,
+            )));
+        }
+        let c = range_del::canonical(&merged);
+        drop(merged);
+        held = c.memory_bytes();
+        if let Err(why) = settle(&mut charge, held, "the merge's canonical list") {
+            return Ok(Err(why));
+        }
+        c
+    };
+    if fin.is_empty() {
+        return Ok(Ok(None));
+    }
+    // 4. Review 1, L2: admitted up front, before any output exists: the
+    //    list held and room for its largest clip piece (re-review M-A:
+    //    [`piece_bound`], one section's worth plus one fragment), beside
+    //    the output builder's reserve (`Output::create`'s charge). The
+    //    list and the piece room stay charged until the job ends; the
+    //    builder charges its own buffers as it writes. M-B conflict
+    //    ruling: borrowed from the metadata share first (evicting idle
+    //    table-cache residents), the rest from the background share less
+    //    the builder's reserve and the flush term's range tombstone part
+    //    ([`CarryCharge`]).
+    let piece = piece_bound(&fin, job.table_range_del_bytes);
+    let need = held.saturating_add(piece);
+    if !charge.try_grow(need) {
+        return Ok(Err(refuse(
+            &charge,
+            &format!("the carried list ({held} B) and its largest output piece ({piece} B)"),
+            need,
+            need,
+        )));
+    }
+    Ok(Ok(Some(Carry {
+        list: Arc::new(fin),
+        charge,
+        piece_room: piece,
+    })))
+}
+
+/// The carried fragments' assignment to outputs (design 05 §6.4): output
+/// `i` gets `clip(list, cut[i-1], cut[i])`, the first open below and the
+/// last open above. The open output's pending section is measured as the
+/// merge moves, from where it was (`b`, `sum`), not from its start.
+#[derive(Debug)]
+struct Sections {
+    carry: Carry,
+    cap: u64,
+    /// The open output's lower bound (`None`: the first output).
+    lo: Option<Vec<u8>>,
+    /// The first fragment whose end is above `lo`.
+    a: usize,
+    /// The fragments in `[a, b)` end at or before the last committed
+    /// position; their records (starts clipped at `lo`) sum to `sum`.
+    b: usize,
+    sum: u64,
+}
+
+impl Sections {
+    fn new(carry: Carry, cap: u64) -> Sections {
+        Sections {
+            carry,
+            cap,
+            lo: None,
+            a: 0,
+            b: 0,
+            sum: 0,
+        }
+    }
+
+    fn list(&self) -> &FragList {
+        &self.carry.list
+    }
+
+    /// Fragment `i`'s start clipped at `lo`.
+    fn start(&self, i: usize) -> &[u8] {
+        let s = self.list().start(i);
+        match self.lo.as_deref() {
+            Some(l) if l > s => l,
+            _ => s,
+        }
+    }
+
+    /// Whether fragment `i` ends at or before `x` (`None`: no bound).
+    fn ends_by(&self, i: usize, x: Option<&[u8]>) -> bool {
+        match (self.list().end(i), x) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(e), Some(x)) => e <= x,
+        }
+    }
+
+    /// Fragment `i`'s record clipped to `[lo, hi)`.
+    fn rec(&self, i: usize, hi: Option<&[u8]>) -> u64 {
+        let l = self.list();
+        let end = match (l.end(i), hi) {
+            (Some(e), Some(h)) => Some(if h < e { h } else { e }),
+            (e, None) => e,
+            (None, h) => h,
+        };
+        record_bytes(self.start(i), end, l.seqs(i).len())
+    }
+
+    /// From the state `(b, sum)`, the pending bytes and pieces of the
+    /// open output if it ended at `x`, and the state advanced to `x`.
+    /// Stops adding whole fragments once past the cap.
+    ///
+    /// Review 1, H1: only pieces that exist are counted. Fragment `b`
+    /// (the first not added) has a piece below `x` only if it starts below
+    /// `x`; it is then either cut by `x` (its clipped record counted) or,
+    /// when the loop stopped at the cap, one more piece at least.
+    fn measure(&self, mut b: usize, mut sum: u64, x: Option<&[u8]>) -> (u64, usize, usize, u64) {
+        let n = self.list().len();
+        while b < n && self.ends_by(b, x) && sum <= self.cap {
+            sum = sum.saturating_add(self.rec(b, None));
+            b += 1;
+        }
+        let mut bytes = sum;
+        let mut pieces = b - self.a;
+        if b < n && x.is_none_or(|x| self.list().start(b) < x) {
+            if !self.ends_by(b, x) {
+                bytes = bytes.saturating_add(self.rec(b, x));
+            }
+            pieces += 1;
+        }
+        (bytes, pieces, b, sum)
+    }
+
+    /// The pending bytes and pieces if the open output ended at `x`.
+    fn peek(&self, x: Option<&[u8]>) -> (u64, usize) {
+        let (bytes, pieces, _, _) = self.measure(self.b, self.sum, x);
+        (bytes, pieces)
+    }
+
+    /// Advances the committed state to `x` (every later query is at or
+    /// past it).
+    fn commit(&mut self, x: Option<&[u8]>) {
+        let (_, _, b, sum) = self.measure(self.b, self.sum, x);
+        self.b = b;
+        self.sum = sum;
+    }
+
+    /// One step of [`Writer::section_cap`] with the open output's last key
+    /// `last` (`None` when no output is open) and the next key `next`:
+    /// commit up to just past `next` if the pending section is within the
+    /// cap or one piece, else the cut [`Sections::choose`] makes, which
+    /// must advance (review 1, H1) or this is an error.
+    fn step(&mut self, last: Option<&[u8]>, next: Option<&[u8]>) -> Result<Step> {
+        let succ_next = next.map(succ);
+        let (bytes, pieces) = self.peek(succ_next.as_deref());
+        if bytes <= self.cap || pieces <= 1 {
+            self.commit(succ_next.as_deref());
+            return Ok(Step::Done(bytes));
+        }
+        let c = self.choose(last, next);
+        let advances = match (c.as_deref(), self.lo.as_deref(), next) {
+            // The last cut, open above, only at the merge's end.
+            (None, _, None) => true,
+            (None, _, Some(_)) => false,
+            (Some(c), lo, next) => {
+                lo.is_none_or(|lo| c > lo)
+                    && last.is_none_or(|l| c > l)
+                    && next.is_none_or(|x| c <= x)
+            }
+        };
+        if !advances {
+            return Err(Error::corruption(format!(
+                "compaction: the range tombstone section cap made no progress: cut {:?} with \
+                 the output open at {:?}, its last key {:?}, the next key {:?}",
+                c, self.lo, last, next
+            )));
+        }
+        Ok(Step::Cut(c))
+    }
+
+    /// The first fragment whose start is above `x`.
+    fn first_start_above(&self, x: &[u8]) -> usize {
+        match self.list().locate(x) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        }
+    }
+
+    /// The cut for [`Writer::section_cap`]: the largest candidate in
+    /// `(last, next]`, above `lo`, whose section stays within the cap, or
+    /// the smallest candidate if none does. Candidates, ascending: just
+    /// past `last` (if the output holds entries and the bound stays a
+    /// valid key), each fragment start, then `next`.
+    fn choose(&self, last: Option<&[u8]>, next: Option<&[u8]>) -> Option<Vec<u8>> {
+        let floor: Option<&[u8]> = match (last, self.lo.as_deref()) {
+            (Some(l), Some(lo)) => Some(if l > lo { l } else { lo }),
+            (l, lo) => l.or(lo),
+        };
+        let mut cands: Vec<Vec<u8>> = Vec::new();
+        if self.a >= self.list().len() {
+            return next.map(<[u8]>::to_vec);
+        }
+        if let Some(l) = last
+            && l.len() < MAX_KEY_LEN
+        {
+            cands.push(succ(l));
+        }
+        let n = self.list().len();
+        let mut j = floor.map_or(
+            // The first output with nothing before: every start above the
+            // first fragment's.
+            1,
+            |f| self.first_start_above(f),
+        );
+        while j < n {
+            let s = self.list().start(j);
+            if next.is_some_and(|x| s >= x) {
+                break;
+            }
+            if cands.last().is_none_or(|c| c.as_slice() < s) {
+                cands.push(s.to_vec());
+            }
+            j += 1;
+        }
+        if let Some(x) = next
+            && cands.last().is_none_or(|c| c.as_slice() < x)
+        {
+            cands.push(x.to_vec());
+        }
+        let (mut b, mut sum) = (self.b, self.sum);
+        let mut best: Option<Vec<u8>> = None;
+        for c in cands.iter() {
+            let (bytes, _, nb, ns) = self.measure(b, sum, Some(c));
+            if bytes > self.cap {
+                break;
+            }
+            (b, sum) = (nb, ns);
+            best = Some(c.clone());
+        }
+        // None fits: the first fragment pending is over the cap alone. Cut
+        // at the first candidate past its end, so it is written whole in
+        // one output, not split in two over-cap pieces; else the smallest.
+        best.or_else(|| {
+            let whole = match self.list().end(self.a) {
+                Some(e) => cands.iter().position(|c| c.as_slice() >= e),
+                None => None,
+            };
+            match whole {
+                Some(i) => Some(cands.swap_remove(i)),
+                None => cands.into_iter().next(),
+            }
+        })
+    }
+
+    /// The open output's section, ending at `c`, and the next output's
+    /// start: `clip(list, lo, c)` (the `ClipDropsPiece` canary leaves out
+    /// a piece that began before `lo`). Review 1, L2: built within the
+    /// room [`gather`] admitted for the largest piece ([`piece_bound`]),
+    /// which the carry's charge holds. Re-review, L-D: the piece's totals
+    /// are counted first, and a piece whose [`list_bound`] passes the room
+    /// (none can, by [`piece_bound`]'s argument) grows the charge only if
+    /// it fits, before the piece is built; if not, the job fails. Once
+    /// the last output (open above) was cut, every later piece is empty.
+    fn take(&mut self, c: Option<&[u8]>) -> Result<Option<Arc<FragList>>> {
+        let list = Arc::clone(&self.carry.list);
+        if self.a >= list.len() {
+            // Every fragment ends at or below `lo`, or the last cut was
+            // taken (`c` was `None`): nothing is left.
+            return Ok(None);
+        }
+        let lo = match self.lo.as_deref() {
+            Some(l) if planted(Canary::ClipDropsPiece) => {
+                let j = match list.locate(l) {
+                    Ok(i) if list.start(i) < l => i + 1,
+                    Ok(i) | Err(i) => i,
+                };
+                Some(if j < list.len() {
+                    list.start(j).to_vec()
+                } else {
+                    l.to_vec()
+                })
+            }
+            l => l.map(<[u8]>::to_vec),
+        };
+        let need = clip_bound(&list, self.a, lo.as_deref(), c);
+        debug_assert!(
+            need <= self.carry.piece_room,
+            "a piece's bound {need} B passes piece_bound's {} B",
+            self.carry.piece_room
+        );
+        if need > self.carry.piece_room {
+            let more = need - self.carry.piece_room;
+            let total = self.carry.charge.bytes().saturating_add(more);
+            if !self.carry.charge.try_grow(total) {
+                return Err(Error::corruption(format!(
+                    "compaction: a range tombstone piece takes up to {need} B, above the \
+                     {} B admitted for one piece, and the budget has no room for the rest",
+                    self.carry.piece_room
+                )));
+            }
+            self.carry.piece_room = need;
+        }
+        let piece = range_del::clip(&list, lo.as_deref(), c);
+        // The next output starts at `c`.
+        if let Some(c) = c {
+            self.lo = Some(c.to_vec());
+            self.a = match list.locate(c) {
+                Ok(i) | Err(i) => i,
+            };
+        } else {
+            self.a = list.len();
+        }
+        self.b = self.a;
+        self.sum = 0;
+        Ok((!piece.is_empty()).then(|| Arc::new(piece)))
+    }
+}
+
+/// [`list_bound`] of `clip(list, lo, hi)`'s totals, counted as `clip`
+/// counts them, without building it. Fragments below `from` end at or
+/// below `lo`, so `clip` keeps none of them.
+fn clip_bound(list: &FragList, from: usize, lo: Option<&[u8]>, hi: Option<&[u8]>) -> u64 {
+    let (mut frags, mut seqs, mut keys) = (0u64, 0u64, 0u64);
+    for i in from..list.len() {
+        let start = list.start(i);
+        if hi.is_some_and(|h| start >= h) {
+            break;
+        }
+        let s = match lo {
+            Some(l) if l > start => l,
+            _ => start,
+        };
+        let e = match (list.end(i), hi) {
+            (None, x) | (x, None) => x,
+            (Some(x), Some(y)) => Some(x.min(y)),
+        };
+        if e.is_none_or(|e| s < e) {
+            frags += 1;
+            seqs += list.seqs(i).len() as u64;
+            keys += (s.len() + e.map_or(0, <[u8]>::len)) as u64;
+        }
+    }
+    list_bound(frags, seqs, keys)
+}
+
+#[cfg(test)]
+mod carry_charge_tests {
+    //! Fix 4: the carry's charge borrows the metadata share's unused bytes
+    //! (added by the implementer).
+    use super::*;
+    use crate::budget::Limits;
+
+    const MB: u64 = 1 << 20;
+
+    fn ledger() -> Arc<Ledger> {
+        Arc::new(Ledger::new(Limits {
+            budget: 100 * MB,
+            memtables: 20 * MB,
+            block_cache: 40 * MB,
+            background: 10 * MB,
+            metadata: 30 * MB,
+        }))
+    }
+
+    /// (background live, metadata live).
+    fn live(l: &Ledger) -> (u64, u64) {
+        let (_, bg, meta) = l.live();
+        (bg, meta)
+    }
+
+    /// The M-B conflict ruling's charge with no table cache: a 2 MiB
+    /// builder reserve, a 10 MiB borrow cap.
+    fn charge(l: &Arc<Ledger>) -> CarryCharge {
+        CarryCharge::new(l, None, 2 * MB, 10 * MB)
+    }
+
+    #[test]
+    fn borrow_first_then_fall_back_keeps_builder_reserve_free() {
+        let l = ledger();
+        let mut c = charge(&l);
+        // (b): borrowed first, nothing from the background share.
+        assert!(c.try_grow(5 * MB));
+        assert_eq!(live(&l), (0, 5 * MB));
+        // The 10 MiB cap (d), then the fallback.
+        assert!(c.try_grow(12 * MB));
+        assert_eq!(live(&l), (2 * MB, 10 * MB));
+        // 8 MiB of background (10 less the 2 MiB reserve) at most.
+        assert!(c.try_grow(18 * MB));
+        assert_eq!(live(&l), (8 * MB, 10 * MB));
+        assert!(!c.try_grow(18 * MB + 1));
+        assert_eq!(live(&l), (8 * MB, 10 * MB), "a refusal changes nothing");
+        // A shrink returns the fallback first.
+        c.try_grow(9 * MB);
+        assert_eq!(live(&l), (0, 9 * MB));
+        c.try_grow(3 * MB);
+        assert_eq!(live(&l), (0, 3 * MB));
+        drop(c);
+        assert_eq!(live(&l), (0, 0));
+    }
+
+    #[test]
+    fn refusal_gives_the_borrow_back() {
+        let l = ledger();
+        let mut d = charge(&l);
+        assert!(!d.try_grow(18 * MB + 1));
+        assert_eq!(live(&l), (0, 0));
+        // A background share another job holds: the fallback is checked
+        // against the share's live bytes.
+        let other = Charge::new(&l, budget::Kind::Background, 7 * MB);
+        assert!(!d.try_grow(11 * MB + 1));
+        assert_eq!(live(&l), (7 * MB, 0));
+        assert!(d.try_grow(11 * MB));
+        assert_eq!(live(&l), (8 * MB, 10 * MB));
+        drop(d);
+        drop(other);
+        assert_eq!(live(&l), (0, 0));
+    }
+
+    #[test]
+    fn borrow_sees_the_table_cache_and_the_memtables() {
+        let l = ledger();
+        // The table cache holds 25 MiB: 5 unused.
+        let tc = Charge::new(&l, budget::Kind::Metadata, 25 * MB);
+        let mut c = charge(&l);
+        assert!(!c.try_grow(8 * MB + 5 * MB + 1));
+        assert_eq!(live(&l), (0, 25 * MB));
+        assert!(c.try_grow(8 * MB + 5 * MB));
+        assert_eq!(live(&l), (8 * MB, 30 * MB));
+        // `memtables_headroom` sees the borrow: nothing left to lend.
+        assert_eq!(l.memtables_headroom(), 20 * MB);
+        c.try_grow(0);
+        drop(tc);
+        // The memtables borrowed 3 MiB of the metadata share already.
+        l.charge_memtable(23 * MB);
+        assert!(!c.try_grow(8 * MB + 27 * MB + 1));
+        assert!(!c.try_grow(8 * MB + 10 * MB + 1));
+        let mut tight = Charge::new(&l, budget::Kind::Metadata, 20 * MB);
+        assert!(!c.try_grow(8 * MB + 7 * MB + 1));
+        assert!(c.try_grow(8 * MB + 7 * MB));
+        assert_eq!(live(&l), (8 * MB, 27 * MB));
+        tight.set(0);
+        l.release_memtable(23 * MB);
+        drop(c);
+        assert_eq!(live(&l), (0, 0));
+    }
+
+    /// (d): the flush term's range tombstone part, 0 at every derived
+    /// cap.
+    #[test]
+    fn flush_rd_part_is_zero_at_derived_caps() {
+        let k = 256 << 10;
+        assert_eq!(flush_rd_part(k, k), 0);
+        assert_eq!(flush_rd_part(64 << 10, k), 0);
+        let part = budget::range_del_flush_bytes(MB) - budget::range_del_flush_bytes(k);
+        assert!(part > 0);
+        assert_eq!(flush_rd_part(MB, k), part);
+    }
+
+    /// Narrow re-review, M1 (added by the implementer): the room a carry
+    /// has is exactly the most `try_grow` reaches, its own charge
+    /// included, and a refused growth's need is above it; the same
+    /// measure with no carry charged ([`carry_room`]) sees what others
+    /// release, and nothing else moves it.
+    #[test]
+    fn room_is_what_try_grow_reaches() {
+        let l = ledger();
+        // `carry_terms` at a 2 MiB builder reserve and no rd part: the
+        // borrow cap is the whole 10 MiB background share.
+        let (keep, cap) = carry_terms(10 * MB, 2 * MB, 0);
+        assert_eq!((keep, cap), (2 * MB, 10 * MB));
+        assert_eq!(carry_most(&l, 2 * MB, 0), 10 * MB + 8 * MB);
+        // Others hold 27 MiB of the metadata share and 5 MiB of the
+        // background share: 3 MiB to borrow, 3 MiB to fall back on.
+        let mut residents = Charge::new(&l, budget::Kind::Metadata, 27 * MB);
+        let mut flush = Charge::new(&l, budget::Kind::Background, 5 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 6 * MB);
+        let mut c = charge(&l);
+        assert!(c.try_grow(4 * MB));
+        assert_eq!(c.room(), 6 * MB, "its own charge counts as its room");
+        let need = 6 * MB + 1;
+        assert!(!c.try_grow(need));
+        assert!(c.room() < need);
+        assert!(c.try_grow(c.room()), "the room is reachable");
+        drop(c);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 6 * MB, "a released carry");
+        // Readers drop residents (their pending bytes leave the share).
+        residents.set(20 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 10 * MB + 3 * MB, "capped");
+        // The memtables' borrow is not room.
+        l.charge_memtable(25 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 5 * MB + 3 * MB);
+        l.release_memtable(25 * MB);
+        flush.set(0);
+        assert_eq!(carry_room(&l, 2 * MB, 0), 10 * MB + 8 * MB);
+        assert_eq!(carry_room(&l, 2 * MB, 0), carry_most(&l, 2 * MB, 0));
+        // The rd part leaves the fallback and the cap (d).
+        assert_eq!(carry_most(&l, 2 * MB, MB), 9 * MB + 7 * MB);
+        residents.set(0);
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    //! Re-review (M-A, L-D, the flush term): the heap bounds and the
+    //! section pieces (added by the implementer).
+    use super::*;
+    use crate::budget::Limits;
+    use crate::fs::SimRng;
+    use crate::range_del::{FragListBuilder, MemFrags};
+
+    const MB: u64 = 1 << 20;
+
+    fn ledger() -> Arc<Ledger> {
+        Arc::new(Ledger::new(Limits {
+            budget: 1 << 40,
+            memtables: 1 << 38,
+            block_cache: 1 << 38,
+            background: 1 << 38,
+            metadata: 1 << 38,
+        }))
+    }
+
+    /// The fence's share of `l`'s heap.
+    fn fence_of(l: &FragList) -> u64 {
+        l.memory_bytes() - FragList::column_bytes(l.len() as u64, l.seq_count(), l.key_bytes())
+    }
+
+    fn check_list(l: &FragList, ctx: &str) {
+        let n = l.len() as u64;
+        let fence = fence_of(l);
+        let bound = fence_bound(n, l.key_bytes());
+        assert!(
+            fence + FENCE_TRANSIENT * n <= bound || (n <= 16 && fence == 0),
+            "{ctx}: {n} fragments, {} key bytes: fence {fence} B (+{} transient) above its \
+             bound {bound} B",
+            l.key_bytes(),
+            FENCE_TRANSIENT * n
+        );
+        assert!(
+            l.memory_bytes() <= list_bound(n, l.seq_count(), l.key_bytes()),
+            "{ctx}: list_bound"
+        );
+    }
+
+    /// `len` fragments `[k, k\0)` whose starts come in runs of `run` equal
+    /// 4-byte heads (`cp` 0: the last start begins with 0xff), each start
+    /// `head4 ‖ pad ‖ j` (`j` two bytes).
+    fn runs_list(len: usize, run: usize, pad: usize) -> FragList {
+        // Exactly sized: `memory_bytes` counts capacities.
+        let keys = (len - 1) * (2 * pad + 13) + 3;
+        let mut b = FragListBuilder::with_capacity(len, len, keys);
+        for i in 0..len - 1 {
+            let g = (i / run) as u32;
+            let mut k = g.to_be_bytes().to_vec();
+            k.extend(std::iter::repeat_n(b'p', pad));
+            k.extend_from_slice(&((i % run) as u16).to_be_bytes());
+            let mut e = k.clone();
+            e.push(0);
+            b.push(&k, Some(&e), &[i as u64 + 1]).unwrap();
+        }
+        b.push(&[0xff], Some(&[0xff, 0]), &[len as u64]).unwrap();
+        b.finish()
+    }
+
+    #[test]
+    fn run_cost_per_entry() {
+        for m in 17..=300_000u64 {
+            let (levels, nodes) = tree_shape(m);
+            let cost = FENCE_NODE * nodes + FENCE_LEVEL * levels + FENCE_RUN;
+            assert!(cost <= FENCE_PER_RUN_ENTRY * m, "a run of {m}: {cost} B");
+        }
+    }
+
+    #[test]
+    fn fence_bound_covers_fence_index() {
+        for &(len, run, pad) in &[
+            (17, 17, 0),
+            (18, 17, 0),
+            (35, 17, 0),
+            (100, 17, 0),
+            (17 * 400 + 1, 17, 0),
+            (17 * 4000 + 1, 17, 0),
+            (17 * 300 + 1, 17, 1000),
+            (5000, 100, 3),
+            (70_000, 1, 0),
+            (70_000, 257, 0),
+            (70_000, 4097, 0),
+        ] {
+            let l = runs_list(len, run, pad);
+            check_list(&l, &format!("runs of {run}, {len} fragments, pad {pad}"));
+        }
+        // What the carry builds: a merge, a prune, a clip, a canonical.
+        let a = runs_list(3000, 17, 2);
+        let b = runs_list(2000, 33, 5);
+        let m = range_del::merge(&[&a, &b], u64::MAX).unwrap();
+        check_list(&m, "merge");
+        check_list(&range_del::prune(&m, 10, |_, _| false), "prune");
+        check_list(&range_del::canonical(&m), "canonical");
+        check_list(
+            &range_del::clip(&m, Some(&[0, 0, 0, 9]), Some(&[0, 0, 0, 90])),
+            "clip",
+        );
+    }
+
+    /// A memtable list from `ops` (`(start, end)` inserted in order, each
+    /// at the next sequence).
+    fn mem_of(ops: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>) -> MemFrags {
+        let mut m = MemFrags::new();
+        for (i, (s, e)) in ops.into_iter().enumerate() {
+            m = m.insert(&s, e.as_deref(), i as u64 + 1).unwrap();
+        }
+        m
+    }
+
+    /// `budget::range_del_flush_bytes` of a list's `bytes()` covers what a
+    /// flush charges for it (`flush_list_bound` of its totals), and that
+    /// covers the flat list.
+    #[test]
+    fn range_del_flush_bound_covers_lists() {
+        let tiny = mem_of((0..20_000u32).map(|i| {
+            let k = i.to_be_bytes()[1..].to_vec();
+            let mut e = k.clone();
+            e.push(0);
+            (k, Some(e))
+        }));
+        let nested = mem_of((0..3000).map(|_| (b"a".to_vec(), Some(b"b".to_vec()))));
+        let long = mem_of((0..300u32).map(|i| {
+            let mut k = format!("{i:05}").into_bytes();
+            k.resize(MAX_KEY_LEN, b'x');
+            let mut e = k.clone();
+            e[MAX_KEY_LEN - 1] = b'y';
+            (k, Some(e))
+        }));
+        let mut spanned = mem_of((0..5000u32).map(|i| {
+            let k = i.to_be_bytes().to_vec();
+            let mut e = k.clone();
+            e.push(0);
+            (k, Some(e))
+        }));
+        for s in 0..20 {
+            spanned = spanned.insert(b"", None, 10_000 + s).unwrap();
+        }
+        let single = mem_of([(b"k".to_vec(), Some(b"l".to_vec()))]);
+        for (name, m) in [
+            ("tiny", tiny),
+            ("nested", nested),
+            ("long", long),
+            ("spanned", spanned),
+            ("single", single),
+        ] {
+            let (mut f, mut q, mut k) = (0u64, 0u64, 0u64);
+            for l in m.leaves() {
+                f += l.len() as u64;
+                q += l.seq_count();
+                k += l.key_bytes();
+            }
+            let charge = flush_list_bound(f, q, k);
+            let bound = budget::range_del_flush_bytes(m.bytes());
+            assert!(
+                charge <= bound,
+                "{name}: {f} fragments, {q} seqs, {k} key bytes in {} B: the flush charges \
+                 {charge} B, above the term's bound {bound} B",
+                m.bytes()
+            );
+            let flat = m.to_list().unwrap();
+            assert!(flat.memory_bytes() <= list_bound(f, q, k), "{name}: flat");
+        }
+    }
+
+    #[test]
+    fn carry_charge_grows_only_when_checked() {
+        let l = Arc::new(Ledger::new(Limits {
+            budget: 100 * MB,
+            memtables: 20 * MB,
+            block_cache: 40 * MB,
+            background: 10 * MB,
+            metadata: 30 * MB,
+        }));
+        let mut c = CarryCharge::new(&l, None, 10 * MB, 10 * MB);
+        assert!(c.try_grow(4 * MB));
+        assert_eq!(
+            l.live(),
+            (0, 0, 4 * MB),
+            "M-B: nothing from the background share"
+        );
+        c.shrink_to(5 * MB);
+        assert_eq!(c.bytes(), 4 * MB, "shrink_to never grows");
+        assert!(c.settle(3 * MB));
+        assert_eq!(c.bytes(), 3 * MB);
+        assert!(!c.settle(10 * MB + 1), "past the borrow cap");
+        assert_eq!(c.bytes(), 3 * MB, "a refused settle changes nothing");
+        assert!(c.settle(10 * MB));
+        drop(c);
+        assert_eq!(l.live(), (0, 0, 0));
+    }
+
+    /// Narrow re-review, gap 5 (added by the test-author): [`Sections::take`]
+    /// with its piece room below the piece's need grows the carry's charge
+    /// only through the checked growth. With no room in the budget (no
+    /// borrow, no fallback) it returns an error before building the piece
+    /// and charges nothing; with room it charges the difference first and
+    /// raises the room to the need. In debug builds the bound's
+    /// `debug_assert` fires first (`piece_bound`'s argument says no piece
+    /// passes it), so the test expects that panic there.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "passes piece_bound"))]
+    fn take_past_piece_room_is_checked() {
+        let l = Arc::new(Ledger::new(Limits {
+            budget: 100 * MB,
+            memtables: 20 * MB,
+            block_cache: 40 * MB,
+            background: 10 * MB,
+            metadata: 30 * MB,
+        }));
+        let mut b = FragListBuilder::with_capacity(200, 200, 200 * 8);
+        for i in 0..200u32 {
+            let s = (2 * i).to_be_bytes();
+            let e = (2 * i + 1).to_be_bytes();
+            b.push(&s, Some(&e), &[u64::from(i) + 1]).unwrap();
+        }
+        let list = Arc::new(b.finish());
+        let need = clip_bound(&list, 0, None, None);
+        assert!(need > 0, "fixture");
+        let cap = 1 << 20;
+
+        // No room: no borrow (cap 0), no fallback (the whole background
+        // share kept). The room starts at 0, below the piece's need.
+        let carry = Carry {
+            list: Arc::clone(&list),
+            charge: CarryCharge::new(&l, None, 10 * MB, 0),
+            piece_room: 0,
+        };
+        let mut sec = Sections::new(carry, cap);
+        let r = sec.take(None);
+        assert!(
+            r.is_err(),
+            "a piece of up to {need} B past its 0 B room, with no room in the budget, must \
+             fail the job before it is built, not be charged unchecked: {:?}",
+            r.map(|p| p.map(|p| p.memory_bytes()))
+        );
+        assert_eq!(sec.carry.piece_room, 0, "a refused growth leaves the room");
+        assert_eq!(
+            sec.carry.charge.bytes(),
+            0,
+            "a refused growth charges nothing"
+        );
+        assert_eq!(l.live(), (0, 0, 0), "nothing charged to any share");
+        drop(sec);
+
+        // Room to borrow: the difference is charged first, then the piece
+        // is built.
+        let carry = Carry {
+            list: Arc::clone(&list),
+            charge: CarryCharge::new(&l, None, 0, u64::MAX),
+            piece_room: 0,
+        };
+        let mut sec = Sections::new(carry, cap);
+        let piece = sec
+            .take(None)
+            .unwrap()
+            .expect("the whole list as one piece");
+        assert_eq!(piece.len(), list.len());
+        assert_eq!(sec.carry.piece_room, need, "the room grew to the need");
+        assert_eq!(
+            sec.carry.charge.bytes(),
+            need,
+            "charged before it was built"
+        );
+        assert!(piece.memory_bytes() <= need);
+        assert_eq!(l.live(), (0, 0, need), "borrowed from the metadata share");
+        drop(sec);
+        assert_eq!(l.live(), (0, 0, 0));
+    }
+
+    /// A random list: sorted disjoint fragments (some touching, some with
+    /// an empty first start or an unbounded last), bounds of 1 to 24
+    /// bytes over a small alphabet (or `MAX_KEY_LEN`), 1 to 4 sequences.
+    fn random_list(rng: &mut SimRng) -> FragList {
+        let n = 1 + rng.below(120) as usize;
+        let mut keys: Vec<Vec<u8>> = (0..2 * n)
+            .map(|_| {
+                let len = if rng.chance(1, 40) {
+                    MAX_KEY_LEN
+                } else {
+                    1 + rng.below(24) as usize
+                };
+                (0..len).map(|_| b'a' + rng.below(4) as u8).collect()
+            })
+            .collect();
+        keys.sort();
+        keys.dedup();
+        if rng.chance(1, 5) {
+            keys.insert(0, Vec::new());
+        }
+        let mut b =
+            FragListBuilder::with_capacity(keys.len(), 4 * keys.len(), 2 * 1100 * keys.len());
+        let mut i = 0;
+        let mut seq = 1_000_000u64;
+        while i + 1 < keys.len() {
+            let unbounded = i + 2 >= keys.len() && rng.chance(1, 3);
+            let q: Vec<u64> = (0..1 + rng.below(4)).map(|j| seq - j).collect();
+            seq -= 10;
+            let end = (!unbounded).then(|| keys[i + 1].clone());
+            b.push(&keys[i], end.as_deref(), &q).unwrap();
+            // Touching (the end is the next start) or a gap.
+            i += if rng.chance(1, 2) { 1 } else { 2 };
+        }
+        b.finish()
+    }
+
+    /// The largest record of `l`.
+    fn max_record(l: &FragList) -> u64 {
+        (0..l.len())
+            .map(|i| record_bytes(l.start(i), l.end(i), l.seqs(i).len()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Re-review, M-A: [`Sections`] driven as [`run`] drives it, over
+    /// random lists, user keys and section caps: every piece is within
+    /// [`piece_bound`] (no growth past the room), and its records less its
+    /// largest are within the cap.
+    #[test]
+    fn every_piece_within_piece_bound() {
+        let ledger = ledger();
+        for seed in 0..3000u64 {
+            let mut rng = SimRng::new(seed);
+            let list = Arc::new(random_list(&mut rng));
+            let cap = 12 + rng.below(400);
+            let mut keys: Vec<Vec<u8>> = (0..rng.below(60))
+                .map(|_| {
+                    if rng.chance(1, 4) && !list.is_empty() {
+                        let i = rng.below(list.len() as u64) as usize;
+                        list.start(i).to_vec()
+                    } else if rng.chance(1, 10) {
+                        (0..MAX_KEY_LEN)
+                            .map(|_| b'a' + rng.below(4) as u8)
+                            .collect()
+                    } else {
+                        let len = 1 + rng.below(24) as usize;
+                        (0..len).map(|_| b'a' + rng.below(4) as u8).collect()
+                    }
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let room = piece_bound(&list, cap);
+            let carry = Carry {
+                list: Arc::clone(&list),
+                charge: CarryCharge::new(&ledger, None, 0, u64::MAX),
+                piece_room: room,
+            };
+            let mut sec = Sections::new(carry, cap);
+            let ctx = format!("seed {seed}, cap {cap}, {} fragments", list.len());
+            let mut pieces: Vec<Arc<FragList>> = Vec::new();
+            let mut take = |sec: &mut Sections, c: Option<&[u8]>| {
+                let p = sec.take(c).unwrap_or_else(|e| panic!("{ctx}: take: {e}"));
+                assert_eq!(
+                    sec.carry.piece_room, room,
+                    "{ctx}: a piece passed piece_bound"
+                );
+                if let Some(p) = p {
+                    assert!(p.memory_bytes() <= room, "{ctx}: piece heap");
+                    let rec = section_bytes(&p);
+                    assert!(
+                        rec - max_record(&p) <= cap,
+                        "{ctx}: a piece of {rec} B of records, its largest {} B",
+                        max_record(&p)
+                    );
+                    pieces.push(p);
+                }
+            };
+            // Whether an output holds entries (a key was kept since the
+            // last cut), and its last key.
+            let mut open = false;
+            let mut last: Option<Vec<u8>> = None;
+            for k in &keys {
+                loop {
+                    let l = if open { last.as_deref() } else { None };
+                    match sec
+                        .step(l, Some(k))
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"))
+                    {
+                        Step::Done(_) => break,
+                        Step::Cut(c) => {
+                            take(&mut sec, c.as_deref());
+                            open = false;
+                        }
+                    }
+                }
+                if open && rng.chance(1, 6) {
+                    // The size rule's cut at `k`.
+                    take(&mut sec, Some(k));
+                    open = false;
+                }
+                if rng.chance(3, 4) {
+                    open = true;
+                }
+                last = Some(k.clone());
+            }
+            loop {
+                let l = if open { last.as_deref() } else { None };
+                match sec.step(l, None).unwrap_or_else(|e| panic!("{ctx}: {e}")) {
+                    Step::Done(_) => break,
+                    Step::Cut(c) => {
+                        take(&mut sec, c.as_deref());
+                        open = false;
+                    }
+                }
+            }
+            take(&mut sec, None);
+            // Every fragment is carried: the pieces' union is the list.
+            let frags: usize = pieces.iter().map(|p| p.len()).sum();
+            assert!(frags >= list.len(), "{ctx}: {frags} pieces' fragments");
+        }
+    }
 }

@@ -543,6 +543,38 @@ pub mod canary {
         /// Slice 049a: the section is decoded before its charge is taken
         /// (before `open_charged`'s `before_meta`).
         RdChargeAfterDecode,
+        /// Slice 049d: the writer stores the entry cache's `range_epoch`
+        /// after it publishes `visible`. Planted on the writing thread; with
+        /// it, the writer reaches `entry_cache::Point::CanaryPublished`
+        /// between the publish and the epoch store.
+        EpochAfterPublish,
+        /// Slice 049d: the entry cache's probe skips the epoch test
+        /// (`as_of < range_epoch`). Planted on the reading thread.
+        ProbeIgnoresEpoch,
+        /// Slice 049d: a get skips a source's tombstones when its filter
+        /// rejects the key.
+        CoverAfterFilter,
+        /// Slice 049d: a get returns a point version without comparing it
+        /// with the cover of its own source.
+        NoEarlyStopCompare,
+        /// Slice 049d: a scan takes a level's fragments from its point
+        /// cursor's table (design 05 §5.7's trap).
+        LevelFragsFromCursor,
+        /// Slice 049d: a tag 8 record written by flush or compaction
+        /// carries the table's point bounds, not its extended bounds.
+        BoundsIgnoreFragments,
+        /// Slice 049d: a fragment spanning an output cut goes only to the
+        /// first output.
+        ClipDropsPiece,
+        /// Slice 049d (049a low 1): `Output::record` writes `rd: None` and
+        /// the output no section.
+        CarryDropsFragments,
+        /// Slice 049d: a flush prunes every list to its newest sequence,
+        /// ignoring live snapshots.
+        FlushPruneIgnoresSnapshot,
+        /// Slice 049d (049a low 2, G2): `LoadedTable::load` decodes the
+        /// section before it charges it, on every path.
+        RdEngineChargeAfterDecode,
     }
 
     thread_local! {
@@ -675,6 +707,27 @@ mod canary {
         RdLastSeqPointOnly,
         #[allow(dead_code)]
         RdChargeAfterDecode,
+        // Slice 049d (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        EpochAfterPublish,
+        #[allow(dead_code)]
+        ProbeIgnoresEpoch,
+        #[allow(dead_code)]
+        CoverAfterFilter,
+        #[allow(dead_code)]
+        NoEarlyStopCompare,
+        #[allow(dead_code)]
+        LevelFragsFromCursor,
+        #[allow(dead_code)]
+        BoundsIgnoreFragments,
+        #[allow(dead_code)]
+        ClipDropsPiece,
+        #[allow(dead_code)]
+        CarryDropsFragments,
+        #[allow(dead_code)]
+        FlushPruneIgnoresSnapshot,
+        #[allow(dead_code)]
+        RdEngineChargeAfterDecode,
     }
 
     #[inline(always)]

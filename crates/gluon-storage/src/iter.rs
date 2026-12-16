@@ -56,6 +56,7 @@ use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
 use crate::page::{Canary, planted};
+use crate::range_del::SpanCursor;
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
 use crate::table2::{EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
@@ -1476,7 +1477,29 @@ pub(crate) fn scan(
     end: Option<&[u8]>,
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    scan_with(sources, snapshot, start, end, limit, gluon_simd::kernels())
+    scan_spanned(sources, snapshot, start, end, limit, None)
+}
+
+/// [`scan`] with range tombstones (slice 049d, design 05 §5.4): `span`, if
+/// any, is asked each key's newest covering sequence; a key whose newest
+/// visible version is below it is dropped.
+pub(crate) fn scan_spanned(
+    sources: Vec<Source<'_>>,
+    snapshot: Seq,
+    start: &[u8],
+    end: Option<&[u8]>,
+    limit: usize,
+    span: Option<&mut SpanCursor>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    scan_with(
+        sources,
+        snapshot,
+        start,
+        end,
+        limit,
+        gluon_simd::kernels(),
+        span,
+    )
 }
 
 /// What a scan does with the merge's current entry.
@@ -1503,6 +1526,7 @@ fn scan_with(
     end: Option<&[u8]>,
     limit: usize,
     kernels: &'static Kernels,
+    mut span: Option<&mut SpanCursor>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     if limit == 0 || end.is_some_and(|e| e <= start) {
@@ -1518,6 +1542,11 @@ fn scan_with(
         }
         let step = if s.seq() > snapshot || out.last().is_some_and(|(k, _)| k.as_slice() == key) {
             Step::Pass
+        } else if let Some(sp) = span.as_deref_mut()
+            && sp.seq_at(key)?.0 > s.seq()
+        {
+            // Slice 049d: the newest visible version is covered.
+            Step::Drop
         } else {
             match s.kind() {
                 Kind::Value => {
@@ -1579,7 +1608,7 @@ pub fn scan_sources(
         }
     }
     let sources = out;
-    scan_with(sources, snapshot, start, end, limit, kernels)
+    scan_with(sources, snapshot, start, end, limit, kernels, None)
 }
 
 /// Slice 048b's red tests for the reverse merge (acceptance §4.6).
