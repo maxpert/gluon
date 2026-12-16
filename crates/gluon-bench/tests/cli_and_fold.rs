@@ -515,7 +515,10 @@ fn sample_with_mangled_std_lock_frames_folds_and_counts_waits() {
 fn a_frame_that_only_mentions_a_lock_type_is_not_a_wait() {
     // Real drop glue for a `MutexGuard`, as a leaf (self time) and as a
     // frame above real work, is not a wait. Neither is a frame generic over
-    // a `Mutex`, a `RwLock` or a lock module's path.
+    // a `Mutex`, a `RwLock` or a lock module's path, even above a
+    // semaphore park: `RwLock` inside generic arguments is not a rwlock
+    // context (slice 057 review, Low 1: `classify` matches frames with
+    // their generics removed).
     let generic_over_mutex =
         "<gluon_storage::cache::Shard<std::sync::poison::mutex::Mutex<u8>>>::get";
     let generic_over_rwlock = "<alloc::sync::Arc<std::sync::poison::rwlock::RwLock<u8>>>::clone";
@@ -526,10 +529,11 @@ fn a_frame_that_only_mentions_a_lock_type_is_not_a_wait() {
          Thread;work;{DB_GET};{DROP_GLUE_MUTEX_GUARD};pread 3\n\
          Thread;work;{DB_GET};{generic_over_mutex} 2\n\
          Thread;work;{DB_GET};{generic_over_rwlock} 2\n\
-         Thread;work;{DB_GET};{drop_in_place} 1\n"
+         Thread;work;{DB_GET};{drop_in_place} 1\n\
+         Thread;{generic_over_rwlock};_dispatch_semaphore_wait 5\n"
     );
     let lw = lock_wait(&folded, 1_000_000, 1).expect("lock wait");
-    assert_eq!(lw.total_samples, 13);
+    assert_eq!(lw.total_samples, 18);
     assert_eq!(lw.mutex_samples, 0, "{lw:?}");
     assert_eq!(lw.rwlock_samples, 0, "{lw:?}");
     assert_eq!(lw.mutex_ns_per_op, 0.0);
