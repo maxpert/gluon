@@ -63,6 +63,46 @@
 //!   state at an all-miss workload: a miss reads into the frame the cache
 //!   just evicted, the least recently filled, whichever thread filled it.
 //!
+//! Property modes (the frame-read property bench, 2026-12-15;
+//! [`PROPERTY_MODES`]): each changes one thing of a mode above.
+//!
+//! - `packeds16`: `packed`'s one allocation, but each thread's buffer at
+//!   the start of a 16 KiB VM page of its own: no two threads' buffers
+//!   share a VM page.
+//! - `ring…mmap`, `ring…box`: the ring's frames from an anonymous `mmap`
+//!   region, or as individual `Box<Frame>`s the thread allocates (the
+//!   malloc small zone, as the engine's frames), instead of one
+//!   `AlignedBuf` (malloc's large zone at these sizes).
+//! - `ring…boxmlock`: each box wired by its own `mlock`; `pool…mlock`,
+//!   `fifo…mlock`: every frame wired the same way, for the cell.
+//! - `ring…s16pin`: each frame at the start of a 16 KiB VM page of its
+//!   own, and the page's last 4 KiB (never read into) wired: `mlock`
+//!   wires whole VM pages, so the frame's page is wired, its bytes untouched
+//!   by the wiring (on 4 KiB-page systems the pin wires a different page).
+//! - `fifo…shuf`: the FIFO's frames in a random address order, as a cache
+//!   that has run a while evicts them (the plain `fifo` hands out frames
+//!   in allocation order, adjacent ones to concurrent readers).
+//!
+//! `GLUON_RAWREAD_PROBE=1` (with `frame`): after the passes, one more pass
+//! of every mode with the destination probe on, printed as group `probe`
+//! (the probe's atomics are in the read path, so those cells are not the
+//! measurement). Per read, it notes the destination's VM page in a table of
+//! in-flight counts: `probe_shared` is the fraction of reads that started
+//! while another read into the same VM page was in flight, `probe_pages`
+//! the distinct VM pages read into. For each thread's first destination
+//! it reads `mach_vm_region_recurse` (macOS): `vm_tag` (the malloc zone:
+//! 7 tiny, 2 small, 12 medium, 3 large, 11 nano; 0 an untagged `mmap`),
+//! `vm_share` (`share_mode`: 1 COW, 2 private, 3 empty, 4 shared),
+//! `vm_wired` (the map entry's `user_wired_count`), `vm_refs` (the VM
+//! object's `ref_count`) and `vm_kib` (the map entry's size), as thread
+//! 0's value, then `/` and the count of threads whose entry is wired.
+//!
+//! `GLUON_RAWREAD_MAX_LOAD=<x>` (with `frame`): before each cell, wait
+//! (polling each second, at most `GLUON_RAWREAD_LOAD_WAIT_S`, default 300)
+//! until the 1-minute load average is below `x`; `load1_pre` is the load
+//! the cell started at, `load_wait_s` the wait (a cell that hit the cap
+//! starts at `load1_pre >= x`).
+//!
 //! Each cell runs `GLUON_RAWREAD_SECS` (default 2) after a common start.
 //! Output: one CSV line per cell with reads/s, p50/p99/mean latency, the
 //! process CPU cores (user + system) over the cell, the CPU cores of the
@@ -89,12 +129,13 @@
 //! `GLUON_RAWREAD_FILES=1,2,16`, `GLUON_RAWREAD_THREADS=1,4,8` restrict
 //! the matrix.
 
+use std::cell::Cell as StdCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,6 +172,28 @@ const FRAME_MODES: &[&str] = &[
     "ring2048copy",
     "fifo2048copy",
     "fifo2048touch",
+];
+
+/// The property modes (see the module notes) and the references each is
+/// compared with: the plan's default list.
+const PROPERTY_MODES: &[&str] = &[
+    "isolated",
+    "packed",
+    "packeds16",
+    "fresh",
+    "uninit",
+    "pool",
+    "poolmlock",
+    "fifo2048",
+    "fifo2048shuf",
+    "fifo2048shufmlock",
+    "ring2048",
+    "ring2048mmap",
+    "ring2048box",
+    "ring2048mlock",
+    "ring2048boxmlock",
+    "ring2048s16",
+    "ring2048s16pin",
 ];
 
 #[repr(align(4096))]
@@ -180,6 +243,17 @@ enum Touch {
     PrefetchW,
 }
 
+/// Where a ring's frames live (`ring` modes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Alloc {
+    /// One `AlignedBuf` per thread.
+    Region,
+    /// One anonymous `mmap` per thread.
+    Mmap,
+    /// One `Box<Frame>` per frame.
+    Boxes,
+}
+
 /// Applies one name suffix to a [`BufSpec`].
 type SetSuffix = fn(&mut BufSpec);
 
@@ -195,6 +269,11 @@ struct BufSpec {
     touch: Touch,
     mlock: bool,
     copy: bool,
+    alloc: Alloc,
+    /// Wire the last 4 KiB of each frame's 16 KiB stride (`ring…s16pin`).
+    pin: bool,
+    /// Shuffle the FIFO's frames (`fifo…shuf`).
+    shuffle: bool,
     /// Read every byte of the frame after the read (`GLUON_RAWREAD_VERIFY`,
     /// `frame` group only): the engine verifies each page it reads, so
     /// the page's lines come to the reader's core either way.
@@ -211,32 +290,36 @@ impl BufSpec {
             touch: Touch::None,
             mlock: false,
             copy: false,
+            alloc: Alloc::Region,
+            pin: false,
+            shuffle: false,
             verify: false,
         };
-        let simple = |kind| BufSpec {
-            kind,
-            ..base.clone()
-        };
-        match name {
-            "isolated" => return simple(Kind::Isolated),
-            "packed" => return simple(Kind::Packed),
-            "pool" => return simple(Kind::Pool),
-            "fresh" => return simple(Kind::Fresh),
-            "uninit" => return simple(Kind::Uninit),
-            _ => {}
-        }
-        let (kind, rest) = if let Some(r) = name.strip_prefix("ring") {
-            (Kind::Ring, r)
-        } else if let Some(r) = name.strip_prefix("fifo") {
-            (Kind::Fifo, r)
-        } else {
-            panic!("unknown buffer mode {name:?}");
-        };
+        let kinds = [
+            ("isolated", Kind::Isolated),
+            ("packed", Kind::Packed),
+            ("pool", Kind::Pool),
+            ("fresh", Kind::Fresh),
+            ("uninit", Kind::Uninit),
+            ("ring", Kind::Ring),
+            ("fifo", Kind::Fifo),
+        ];
+        let (kind, rest) = kinds
+            .iter()
+            .find_map(|&(k, kind)| name.strip_prefix(k).map(|r| (kind, r)))
+            .unwrap_or_else(|| panic!("unknown buffer mode {name:?}"));
+        let counted = matches!(kind, Kind::Ring | Kind::Fifo);
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        let frames: usize = digits
-            .parse()
-            .unwrap_or_else(|_| panic!("buffer mode {name:?}: no frame count"));
-        assert!(frames > 0, "buffer mode {name:?}: no frames");
+        let frames: usize = if counted {
+            let n = digits
+                .parse()
+                .unwrap_or_else(|_| panic!("buffer mode {name:?}: no frame count"));
+            assert!(n > 0, "buffer mode {name:?}: no frames");
+            n
+        } else {
+            assert!(digits.is_empty(), "buffer mode {name:?}: a count");
+            0
+        };
         let mut spec = BufSpec {
             kind,
             frames,
@@ -244,13 +327,17 @@ impl BufSpec {
         };
         let mut rest = &rest[digits.len()..];
         // Longest first: `touch1` before `touch`.
-        let tokens: [(&str, SetSuffix); 6] = [
+        let tokens: [(&str, SetSuffix); 10] = [
             ("s16", |s| s.stride = VM_PAGE),
             ("touch1", |s| s.touch = Touch::Byte),
             ("touch", |s| s.touch = Touch::Full),
             ("pfw", |s| s.touch = Touch::PrefetchW),
             ("mlock", |s| s.mlock = true),
+            ("mmap", |s| s.alloc = Alloc::Mmap),
             ("copy", |s| s.copy = true),
+            ("box", |s| s.alloc = Alloc::Boxes),
+            ("pin", |s| s.pin = true),
+            ("shuf", |s| s.shuffle = true),
         ];
         while !rest.is_empty() {
             let (t, set) = tokens
@@ -260,12 +347,307 @@ impl BufSpec {
             set(&mut spec);
             rest = &rest[t.len()..];
         }
-        assert!(
-            spec.kind == Kind::Ring || (spec.stride == PAGE && !spec.mlock),
-            "buffer mode {name:?}: s16 and mlock are ring suffixes"
+        let k = spec.kind;
+        let fits = |ok: bool, what: &str| assert!(ok, "buffer mode {name:?}: {what}");
+        fits(
+            spec.stride == PAGE || matches!(k, Kind::Ring | Kind::Packed),
+            "s16 is a ring or packed suffix",
         );
+        fits(
+            !spec.mlock || matches!(k, Kind::Ring | Kind::Pool | Kind::Fifo),
+            "mlock is a ring, pool or fifo suffix",
+        );
+        fits(
+            spec.touch == Touch::None || matches!(k, Kind::Ring | Kind::Pool | Kind::Fifo),
+            "touch and pfw are ring, pool or fifo suffixes",
+        );
+        fits(
+            !spec.copy || matches!(k, Kind::Ring | Kind::Fifo),
+            "copy is a ring or fifo suffix",
+        );
+        fits(
+            spec.alloc == Alloc::Region || k == Kind::Ring,
+            "mmap and box are ring suffixes",
+        );
+        fits(
+            !spec.pin || (k == Kind::Ring && spec.stride == VM_PAGE && spec.alloc != Alloc::Boxes),
+            "pin needs a ring with s16 and no box",
+        );
+        fits(!spec.shuffle || k == Kind::Fifo, "shuf is a fifo suffix");
         spec
     }
+}
+
+/// A ring thread's frames ([`Alloc`]).
+enum RingMem {
+    Region(AlignedBuf),
+    Mmap(Mapped),
+    Boxes(Vec<Box<Frame>>),
+}
+
+impl RingMem {
+    /// `per` frames `stride` bytes apart (a box per frame for `Boxes`),
+    /// every byte written (resident before the cell).
+    fn new(alloc: Alloc, per: usize, stride: usize) -> RingMem {
+        let mut m = match alloc {
+            Alloc::Region => RingMem::Region(AlignedBuf::zeroed(per * stride, VM_PAGE).unwrap()),
+            Alloc::Mmap => RingMem::Mmap(Mapped::new(per * stride)),
+            Alloc::Boxes => RingMem::Boxes((0..per).map(|_| new_frame()).collect()),
+        };
+        match &mut m {
+            RingMem::Region(b) => b.fill(0xA5),
+            RingMem::Mmap(b) => b.as_mut().fill(0xA5),
+            RingMem::Boxes(v) => v.iter_mut().for_each(|f| f.0.fill(0xA5)),
+        }
+        m
+    }
+
+    /// Frame `i`.
+    fn frame(&mut self, i: usize, stride: usize) -> &mut [u8] {
+        match self {
+            RingMem::Region(b) => &mut b[i * stride..i * stride + PAGE],
+            RingMem::Mmap(b) => &mut b.as_mut()[i * stride..i * stride + PAGE],
+            RingMem::Boxes(v) => &mut v[i].0,
+        }
+    }
+
+    /// The wiring `spec` asks for, held until the guards drop: the region
+    /// at once, each box, or (`pin`) each frame's stride's last 4 KiB.
+    fn wire(&mut self, spec: &BufSpec, per: usize) -> Vec<Wired> {
+        let mut out = Vec::new();
+        if spec.pin {
+            for i in 0..per {
+                let end = (i + 1) * spec.stride;
+                let whole: &[u8] = match self {
+                    RingMem::Region(b) => b,
+                    RingMem::Mmap(b) => b.as_mut(),
+                    RingMem::Boxes(_) => unreachable!("pin with box"),
+                };
+                out.push(Wired::new(&whole[end - PAGE..end]));
+            }
+        } else if spec.mlock {
+            match self {
+                RingMem::Region(b) => out.push(Wired::new(b)),
+                RingMem::Mmap(b) => out.push(Wired::new(b.as_mut())),
+                RingMem::Boxes(v) => out.extend(v.iter().map(|f| Wired::new(&f.0))),
+            }
+        }
+        out
+    }
+}
+
+/// An anonymous private `mmap` region, unmapped on drop.
+struct Mapped {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Mapped {
+    fn new(len: usize) -> Mapped {
+        // SAFETY: a fresh anonymous private mapping: no address hint, no
+        // file; it aliases no Rust object.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert!(p != libc::MAP_FAILED, "mmap of {len} B failed");
+        Mapped { ptr: p.cast(), len }
+    }
+
+    fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `[ptr, ptr + len)` is a live read-write mapping this value
+        // owns (unmapped only on drop), so the borrow of `self` bounds it.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `new` made, of `len` bytes; no borrow of it
+        // outlives `self`.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+/// What the probe learnt of one destination's VM map entry.
+#[derive(Clone, Copy, Debug, Default)]
+struct RegionInfo {
+    tag: u32,
+    share: u8,
+    wired: u16,
+    refs: u32,
+    kib: u64,
+}
+
+/// `vm_region_submap_info_64` (`<mach/vm_region.h>`, `#pragma pack(4)`).
+#[cfg(target_os = "macos")]
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default)]
+struct SubmapInfo64 {
+    protection: i32,
+    max_protection: i32,
+    inheritance: u32,
+    offset: u64,
+    user_tag: u32,
+    pages_resident: u32,
+    pages_shared_now_private: u32,
+    pages_swapped_out: u32,
+    pages_dirtied: u32,
+    ref_count: u32,
+    shadow_depth: u16,
+    external_pager: u8,
+    share_mode: u8,
+    is_submap: i32,
+    behavior: i32,
+    object_id: u32,
+    user_wired_count: u16,
+    pages_reusable: u32,
+    object_id_full: u64,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<SubmapInfo64>() == 19 * 4);
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mach_vm_region_recurse(
+        target_task: libc::vm_map_t,
+        address: *mut libc::mach_vm_address_t,
+        size: *mut libc::mach_vm_size_t,
+        nesting_depth: *mut u32,
+        info: *mut i32,
+        info_count: *mut u32,
+    ) -> libc::kern_return_t;
+}
+
+/// The VM map entry holding `p` (macOS; `None` elsewhere or on failure).
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn region_info(p: *const u8) -> Option<RegionInfo> {
+    let mut depth = 0u32;
+    for _ in 0..4 {
+        let mut addr = p.addr() as u64;
+        let mut size = 0u64;
+        let mut info = SubmapInfo64::default();
+        let mut count = (std::mem::size_of::<SubmapInfo64>() / 4) as u32;
+        // SAFETY: every out-pointer is a live local of the type the call
+        // writes; `count` is `info`'s size in `int`s, so the kernel writes
+        // at most that much of it.
+        let kr = unsafe {
+            mach_vm_region_recurse(
+                libc::mach_task_self(),
+                &mut addr,
+                &mut size,
+                &mut depth,
+                (&raw mut info).cast(),
+                &mut count,
+            )
+        };
+        if kr != 0 || addr > p.addr() as u64 || p.addr() as u64 >= addr + size {
+            return None;
+        }
+        if info.is_submap != 0 {
+            depth += 1;
+            continue;
+        }
+        return Some(RegionInfo {
+            tag: info.user_tag,
+            share: info.share_mode,
+            wired: info.user_wired_count,
+            refs: info.ref_count,
+            kib: size / 1024,
+        });
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn region_info(_p: *const u8) -> Option<RegionInfo> {
+    None
+}
+
+/// Slots of [`Probe`]'s tables: VM pages are told apart by their number
+/// modulo this, exact for destinations within one 1 GiB (16 KiB pages).
+const PROBE_SLOTS: usize = 1 << 16;
+
+/// The destination probe (`GLUON_RAWREAD_PROBE`, see the module notes).
+struct Probe {
+    vm_page: usize,
+    inflight: Vec<AtomicU32>,
+    seen: Vec<AtomicBool>,
+    reads: AtomicU64,
+    shared: AtomicU64,
+    distinct: AtomicU64,
+    /// Each thread's first destination's map entry.
+    regions: Mutex<Vec<(usize, RegionInfo)>>,
+}
+
+impl Probe {
+    fn new() -> Probe {
+        Probe {
+            vm_page: vm_page_size(),
+            inflight: (0..PROBE_SLOTS).map(|_| AtomicU32::new(0)).collect(),
+            seen: (0..PROBE_SLOTS).map(|_| AtomicBool::new(false)).collect(),
+            reads: AtomicU64::new(0),
+            shared: AtomicU64::new(0),
+            distinct: AtomicU64::new(0),
+            regions: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A read into `p` starts; returns its slot for [`Probe::exit`].
+    fn enter(&self, p: *const u8) -> usize {
+        let s = (p.addr() / self.vm_page) % PROBE_SLOTS;
+        if self.inflight[s].fetch_add(1, Ordering::Relaxed) > 0 {
+            self.shared.fetch_add(1, Ordering::Relaxed);
+        }
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if !self.seen[s].swap(true, Ordering::Relaxed) {
+            self.distinct.fetch_add(1, Ordering::Relaxed);
+        }
+        s
+    }
+
+    fn exit(&self, s: usize) {
+        self.inflight[s].fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn note_region(&self, thread: usize, p: *const u8) {
+        if let Some(r) = region_info(p) {
+            self.regions.lock().unwrap().push((thread, r));
+        }
+    }
+
+    /// The CSV fields: shared fraction, pages, then thread 0's entry and
+    /// the count of threads whose entry is wired.
+    fn fields(&self) -> String {
+        let reads = self.reads.load(Ordering::Relaxed).max(1) as f64;
+        let regs = self.regions.lock().unwrap();
+        let wired = regs.iter().filter(|(_, r)| r.wired > 0).count();
+        let r0 = regs.iter().find(|(t, _)| *t == 0).map(|(_, r)| *r);
+        format!(
+            "{:.3},{},{}",
+            self.shared.load(Ordering::Relaxed) as f64 / reads,
+            self.distinct.load(Ordering::Relaxed),
+            r0.map_or(",,,,".to_string(), |r| format!(
+                "{},{},{}/{wired},{},{}",
+                r.tag, r.share, r.wired, r.refs, r.kib
+            )),
+        )
+    }
+}
+
+/// The VM page size (`sysconf`), 4 KiB if it fails.
+fn vm_page_size() -> usize {
+    // SAFETY: `sysconf` reads a configuration value; no memory is passed.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(n).ok().filter(|&n| n > 0).unwrap_or(PAGE)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -282,6 +664,40 @@ struct Params {
     max_reads: Option<u64>,
     /// The RAM disk's `diskimages-helper` ([`ram_helper`]), if any.
     helper: Option<u32>,
+    /// The `frame` group's modes, passes, probe pass and load gate.
+    frame: FrameParams,
+}
+
+/// The `frame` group's settings (see the module notes).
+struct FrameParams {
+    modes: Vec<String>,
+    passes: usize,
+    verify: bool,
+    probe: bool,
+    /// Wait before each cell until the 1-minute load is below this.
+    max_load: Option<f64>,
+    load_wait_s: f64,
+}
+
+impl FrameParams {
+    fn from_env() -> FrameParams {
+        let f = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        };
+        FrameParams {
+            modes: env_names("GLUON_RAWREAD_BUFS", FRAME_MODES),
+            passes: env_list("GLUON_RAWREAD_PASSES", &[3])
+                .first()
+                .copied()
+                .unwrap_or(3),
+            verify: env_list("GLUON_RAWREAD_VERIFY", &[1]).first() != Some(&0),
+            probe: env_list("GLUON_RAWREAD_PROBE", &[0]).first() == Some(&1),
+            max_load: f("GLUON_RAWREAD_MAX_LOAD"),
+            load_wait_s: f("GLUON_RAWREAD_LOAD_WAIT_S").unwrap_or(300.0),
+        }
+    }
 }
 
 fn env_list(name: &str, default: &[usize]) -> Vec<usize> {
@@ -442,6 +858,11 @@ struct Cell {
     p50: u64,
     p99: u64,
     mean: f64,
+    /// The probe's CSV fields ([`Probe::fields`]), for a probed cell.
+    probe: Option<String>,
+    /// The load average the cell started at, and the wait for it.
+    load_pre: f64,
+    load_wait_s: f64,
 }
 
 fn summarize(mut all: Vec<u32>, wall_s: f64, cpu_ns: u64) -> Cell {
@@ -458,6 +879,9 @@ fn summarize(mut all: Vec<u32>, wall_s: f64, cpu_ns: u64) -> Cell {
         p50: all.get(all.len() / 2).copied().unwrap_or(0).into(),
         p99: all.get(all.len() * 99 / 100).copied().unwrap_or(0).into(),
         mean,
+        probe: None,
+        load_pre: f64::NAN,
+        load_wait_s: 0.0,
     }
 }
 
@@ -577,7 +1001,10 @@ fn run_threads(
     threads: usize,
     fd: FdMode,
     spec: &BufSpec,
+    probe: bool,
 ) -> Cell {
+    let probe = probe.then(Probe::new);
+    let probe = probe.as_ref();
     let pages_per_file = ((p.total_mib << 20) / files as u64) / PAGE as u64;
     let shared = open_set(fs, &p.dir, files);
     let sets: Vec<Vec<Arc<dyn ReadableFile>>> = (0..threads)
@@ -603,19 +1030,61 @@ fn run_threads(
         Vec::new()
     };
     let fifo: Mutex<VecDeque<Box<Frame>>> = Mutex::new(if spec.kind == Kind::Fifo {
-        (0..spec.frames.max(threads))
+        let mut v: Vec<Box<Frame>> = (0..spec.frames.max(threads))
             .map(|_| {
                 let mut f = new_frame();
                 f.0.fill(0xA5);
                 f
             })
-            .collect()
+            .collect();
+        if spec.shuffle {
+            let mut rng = Rng::new(7);
+            for i in (1..v.len()).rev() {
+                v.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+            }
+        }
+        v.into()
     } else {
         VecDeque::new()
     });
-    // `packed`: one allocation, the threads' buffers adjacent.
-    let mut packed = AlignedBuf::zeroed(threads * PAGE, VM_PAGE).unwrap();
-    let mut packed_parts: Vec<&mut [u8]> = packed.chunks_mut(PAGE).collect();
+    // `pool…mlock`, `fifo…mlock`: every frame wired, for the cell (the
+    // guards drop before the frames: declared after them).
+    let frame_wires: Vec<Wired> = if spec.mlock && spec.kind == Kind::Pool {
+        pool.iter()
+            .map(|m| Wired::new(&m.lock().unwrap().0))
+            .collect()
+    } else if spec.mlock && spec.kind == Kind::Fifo {
+        fifo.lock()
+            .unwrap()
+            .iter()
+            .map(|f| Wired::new(&f.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // `packed`: one allocation, the threads' buffers adjacent (`s16`: each
+    // at the start of a 16 KiB stride of its own).
+    let mut packed = AlignedBuf::zeroed(threads * spec.stride, VM_PAGE).unwrap();
+    let mut packed_parts: Vec<&mut [u8]> = packed
+        .chunks_mut(spec.stride)
+        .map(|c| &mut c[..PAGE])
+        .collect();
+    // `ring…box`: each thread's boxes, allocated here one thread after
+    // another, so that two threads' frames do not interleave on a VM page.
+    let per = (spec.frames / threads).max(1);
+    let mut ring_boxes: Vec<Option<Vec<Box<Frame>>>> = (0..threads)
+        .map(|_| {
+            (spec.kind == Kind::Ring && spec.alloc == Alloc::Boxes).then(|| {
+                (0..per)
+                    .map(|_| {
+                        let mut f = new_frame();
+                        f.0.fill(0xA5);
+                        f
+                    })
+                    .collect()
+            })
+        })
+        .collect();
     let stop = AtomicBool::new(false);
     let barrier = Barrier::new(threads + 1);
     let (lats, wall_s, cpu_ns, r0, r1) = std::thread::scope(|s| {
@@ -627,10 +1096,30 @@ fn run_threads(
             } else {
                 None
             };
+            let boxes = ring_boxes[t].take();
             let max = p.max_reads;
             hs.push(s.spawn(move || {
                 let seed = 0x1234_5678 + t as u64 * 7919;
-                let read = |f: usize, off: u64, b: &mut [u8]| set[f].read_exact_at(off, b).unwrap();
+                // The probe's hooks around each OS read (nothing without it).
+                let first = StdCell::new(true);
+                let enter = |b: *const u8| {
+                    probe.map(|pr| {
+                        if first.replace(false) {
+                            pr.note_region(t, b);
+                        }
+                        pr.enter(b)
+                    })
+                };
+                let exit = |slot: Option<usize>| {
+                    if let (Some(pr), Some(slot)) = (probe, slot) {
+                        pr.exit(slot);
+                    }
+                };
+                let read = |f: usize, off: u64, b: &mut [u8]| {
+                    let slot = enter(b.as_ptr());
+                    set[f].read_exact_at(off, b).unwrap();
+                    exit(slot);
+                };
                 // The thread's hot scratch page (`isolated`, and `copy`).
                 let mut scratch = AlignedBuf::zeroed(PAGE, VM_PAGE).unwrap();
                 match spec.kind {
@@ -662,7 +1151,9 @@ fn run_threads(
                         barrier.wait();
                         read_loop(files, pages_per_file, seed, max, stop, |_, f, off| {
                             let mut rb = AlignedBuf::for_read(PAGE, PAGE).unwrap();
+                            let slot = enter(rb.as_ptr());
                             let n = rb.pread(std::os::fd::AsFd::as_fd(&raw[f]), off).unwrap();
+                            exit(slot);
                             assert_eq!(n, PAGE, "short read");
                             let b = rb.finish(PAGE).unwrap();
                             fold(&b, spec.verify);
@@ -684,18 +1175,18 @@ fn run_threads(
                         })
                     }
                     Kind::Ring => {
-                        let per = (spec.frames / threads).max(1);
-                        let mut region = AlignedBuf::zeroed(per * spec.stride, VM_PAGE).unwrap();
                         // Resident before the cell (`zeroed` may map
-                        // untouched zero pages).
-                        region.fill(0xA5);
-                        let wired = spec.mlock.then(|| Wired::new(&region));
+                        // untouched zero pages): every byte written.
+                        let mut mem = match boxes {
+                            Some(v) => RingMem::Boxes(v),
+                            None => RingMem::new(spec.alloc, per, spec.stride),
+                        };
+                        let wired = mem.wire(spec, per);
                         let mut i = 0;
                         barrier.wait();
                         let lat = read_loop(files, pages_per_file, seed, max, stop, |_, f, off| {
-                            let at = i * spec.stride;
+                            let fr = mem.frame(i, spec.stride);
                             i = if i + 1 == per { 0 } else { i + 1 };
-                            let fr = &mut region[at..at + PAGE];
                             touch(fr, spec.touch);
                             if spec.copy {
                                 read(f, off, &mut scratch);
@@ -743,10 +1234,12 @@ fn run_threads(
         let r1 = (p.helper.and_then(rusage_of), rusage_of(me));
         (lats, t0.elapsed().as_secs_f64(), cpu_time_ns() - c0, r0, r1)
     });
+    drop(frame_wires);
     let all: Vec<u32> = lats.into_iter().flat_map(|l| l.lat).collect();
     let mut c = summarize(all, wall_s, cpu_ns);
     c.helper_ru = r0.0.zip(r1.0).map(|(b, a)| a.since(b));
     c.self_ru = r0.1.zip(r1.1).map(|(b, a)| a.since(b));
+    c.probe = probe.map(Probe::fields);
     c
 }
 
@@ -945,7 +1438,8 @@ fn with_helper(helper: Option<u32>, f: impl FnOnce() -> Cell) -> Cell {
 fn print_header() {
     println!(
         "group,pass,io,files,threads,procs,fd,buf,reads,wall_s,reads_per_s,p50_ns,p99_ns,mean_ns,cpu_cores,helper_cores,load1,\
-         helper_ru_cores,helper_user_ns_rd,helper_sys_ns_rd,helper_instr_rd,helper_cyc_rd,proc_cpu_ns_rd,proc_instr_rd,proc_cyc_rd"
+         helper_ru_cores,helper_user_ns_rd,helper_sys_ns_rd,helper_instr_rd,helper_cyc_rd,proc_cpu_ns_rd,proc_instr_rd,proc_cyc_rd,\
+         load1_pre,load_wait_s,probe_shared,probe_pages,vm_tag,vm_share,vm_wired,vm_refs,vm_kib"
     );
 }
 
@@ -973,7 +1467,7 @@ fn print_cell(
     // A cell whose own CPU is counted in its children has none here.
     let s = c.self_ru.filter(|_| procs == 1);
     println!(
-        "{group},{pass},{io:?},{files},{threads},{procs},{fd},{buf},{},{:.3},{:.0},{},{},{:.0},{:.2},{:.2},{load1:.2},{},{},{},{},{},{},{},{}",
+        "{group},{pass},{io:?},{files},{threads},{procs},{fd},{buf},{},{:.3},{:.0},{},{},{:.0},{:.2},{:.2},{load1:.2},{},{},{},{},{},{},{},{},{},{:.0},{}",
         c.reads,
         c.wall_s,
         c.reads as f64 / c.wall_s,
@@ -993,30 +1487,62 @@ fn print_cell(
         opt(s.map(|s| (s.user_ns + s.sys_ns) / rd)),
         opt(s.map(|s| s.instr as f64 / rd)),
         opt(s.map(|s| s.cycles as f64 / rd)),
+        opt(Some(c.load_pre)),
+        c.load_wait_s,
+        c.probe.as_deref().unwrap_or(",,,,,,"),
     );
+}
+
+/// Waits (polling each second, at most `cap_s`) until the 1-minute load
+/// average is below `max`; returns the load the cell starts at and the
+/// seconds waited. No `max`: no wait.
+fn wait_for_load(max: Option<f64>, cap_s: f64) -> (f64, f64) {
+    let load = || load_average().map_or(f64::NAN, |l| l[0]);
+    let t0 = Instant::now();
+    let mut l = load();
+    if let Some(max) = max {
+        // A timed bench's gate on an outside condition, not a test's sync.
+        while l >= max && t0.elapsed().as_secs_f64() < cap_s {
+            std::thread::sleep(Duration::from_secs(1));
+            l = load();
+        }
+    }
+    (l, t0.elapsed().as_secs_f64())
 }
 
 /// The `frame` group (see the module notes).
 fn frame_group(p: &Params, fs: &Arc<dyn Fs>, files: usize, threads: &[usize], helper: Option<u32>) {
-    let verify = env_list("GLUON_RAWREAD_VERIFY", &[1]).first() != Some(&0);
-    let modes: Vec<BufSpec> = env_names("GLUON_RAWREAD_BUFS", FRAME_MODES)
+    let fp = &p.frame;
+    let verify = fp.verify;
+    let modes: Vec<BufSpec> = fp
+        .modes
         .iter()
         .map(|n| BufSpec {
             verify,
             ..BufSpec::parse(n)
         })
         .collect();
-    let passes = env_list("GLUON_RAWREAD_PASSES", &[3])
-        .first()
-        .copied()
-        .unwrap_or(3);
-    for pass in 0..passes {
+    // The timed passes, then (`probe`) one probed pass.
+    let probe_pass = fp.probe.then_some(fp.passes);
+    for pass in (0..fp.passes).chain(probe_pass) {
+        let probed = Some(pass) == probe_pass;
         for &t in threads {
             for k in 0..modes.len() {
                 let m = &modes[(k + pass) % modes.len()];
-                let c = with_helper(helper, || run_threads(p, fs, files, t, FdMode::Shared, m));
+                let (load_pre, waited) = wait_for_load(fp.max_load, fp.load_wait_s);
+                let mut c = with_helper(helper, || {
+                    run_threads(p, fs, files, t, FdMode::Shared, m, probed)
+                });
+                c.load_pre = load_pre;
+                c.load_wait_s = waited;
+                let group = match (probed, verify) {
+                    (true, true) => "probe",
+                    (true, false) => "probe_noverify",
+                    (false, true) => "frame",
+                    (false, false) => "frame_noverify",
+                };
                 print_cell(
-                    if verify { "frame" } else { "frame_noverify" },
+                    group,
                     pass,
                     IoMode::Uncached,
                     files,
@@ -1061,7 +1587,9 @@ fn frame_group(p: &Params, fs: &Arc<dyn Fs>, files: usize, threads: &[usize], he
                 .stderr(Stdio::inherit())
                 .spawn()
                 .unwrap();
-            let c = with_helper(helper, || run_threads(p, fs, files, t, FdMode::Shared, &m));
+            let c = with_helper(helper, || {
+                run_threads(p, fs, files, t, FdMode::Shared, &m, false)
+            });
             let st = sampler.wait().unwrap();
             print_cell(
                 "sampled",
@@ -1098,7 +1626,9 @@ fn matrix(p: &Params, file_counts: &[usize], thread_counts: &[usize], groups: &[
                     (FdMode::Shared, "shared"),
                     (FdMode::PerThread, "per_thread"),
                 ] {
-                    let c = with_helper(helper, || run_threads(p, &unc, files, t, fd, &isolated));
+                    let c = with_helper(helper, || {
+                        run_threads(p, &unc, files, t, fd, &isolated, false)
+                    });
                     print_cell("fd", 0, IoMode::Uncached, files, t, 1, name, "isolated", &c);
                 }
             }
@@ -1115,7 +1645,9 @@ fn matrix(p: &Params, file_counts: &[usize], thread_counts: &[usize], groups: &[
         for &t in ts.iter().rev().take(2) {
             for name in ["packed", "pool", "fresh"] {
                 let b = BufSpec::parse(name);
-                let c = with_helper(helper, || run_threads(p, &unc, two, t, FdMode::Shared, &b));
+                let c = with_helper(helper, || {
+                    run_threads(p, &unc, two, t, FdMode::Shared, &b, false)
+                });
                 print_cell("buf", 0, IoMode::Uncached, two, t, 1, "shared", name, &c);
             }
         }
@@ -1153,7 +1685,7 @@ fn matrix(p: &Params, file_counts: &[usize], thread_counts: &[usize], groups: &[
         }
         for &t in thread_counts {
             let c = with_helper(helper, || {
-                run_threads(p, &cached, two, t, FdMode::Shared, &isolated)
+                run_threads(p, &cached, two, t, FdMode::Shared, &isolated, false)
             });
             print_cell(
                 "cached",
@@ -1187,6 +1719,7 @@ fn raw_read_matrix() {
             .unwrap_or(2.0),
         max_reads: None,
         helper: ram_helper(&dir),
+        frame: FrameParams::from_env(),
     };
     let groups: Vec<String> = env_names("GLUON_RAWREAD_GROUPS", &["fd", "buf", "proc", "cached"]);
     let files = env_list("GLUON_RAWREAD_FILES", &[1, 2, 16]);
@@ -1201,9 +1734,9 @@ fn raw_read_matrix() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every group and every `frame` mode once, on 2 MiB split in 1 and 2
-/// files, 50 reads per thread: the matrix's machinery works (Small; not a
-/// measurement).
+/// Every group, and every `frame` and property mode in one pass and one
+/// probed pass, on 2 MiB split in 1 and 2 files, 50 reads per thread: the
+/// matrix's machinery works (Small; not a measurement).
 #[test]
 fn raw_read_smoke() {
     let dir = std::env::temp_dir().join(format!("gluon-rawread-smoke-{}", std::process::id()));
@@ -1214,6 +1747,19 @@ fn raw_read_smoke() {
         secs: 0.0,
         max_reads: Some(50),
         helper: ram_helper(&dir),
+        // Every mode, probed, no load gate.
+        frame: FrameParams {
+            modes: FRAME_MODES
+                .iter()
+                .chain(PROPERTY_MODES)
+                .map(|s| s.to_string())
+                .collect(),
+            passes: 1,
+            verify: true,
+            probe: true,
+            max_load: None,
+            load_wait_s: 0.0,
+        },
     };
     let groups: Vec<String> = ["fd", "buf", "frame", "proc", "cached"]
         .iter()
@@ -1226,9 +1772,19 @@ fn raw_read_smoke() {
 /// Buffer mode names parse to what the module notes say.
 #[test]
 fn buf_modes_parse() {
-    for n in FRAME_MODES {
+    for n in FRAME_MODES.iter().chain(PROPERTY_MODES) {
         assert_eq!(BufSpec::parse(n).name, *n);
     }
+    let s = BufSpec::parse("ring2048s16pin");
+    assert_eq!((s.stride, s.pin, s.alloc), (VM_PAGE, true, Alloc::Region));
+    let s = BufSpec::parse("ring2048boxmlock");
+    assert_eq!((s.alloc, s.mlock), (Alloc::Boxes, true));
+    let s = BufSpec::parse("fifo2048shufmlock");
+    assert_eq!((s.kind, s.shuffle, s.mlock), (Kind::Fifo, true, true));
+    let s = BufSpec::parse("packeds16");
+    assert_eq!((s.kind, s.stride), (Kind::Packed, VM_PAGE));
+    assert_eq!(BufSpec::parse("ring2048mmap").alloc, Alloc::Mmap);
+    assert!(BufSpec::parse("poolmlock").mlock);
     let s = BufSpec::parse("ring2048s16touch1mlockcopy");
     assert_eq!(
         (s.kind, s.frames, s.stride, s.touch, s.mlock, s.copy),
