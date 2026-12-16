@@ -3,9 +3,11 @@
 //! - **Admission:** a `Meta` entry is held as `Meta` while the shard's
 //!   `Meta` charge plus the entry stays within `meta_page_share` percent of
 //!   the shard.
-//! - **Above the share:** the oldest `Meta` entry (CLOCK) is demoted to
-//!   `Normal` with its bit set: it survives the next CLOCK pass over the
-//!   `Normal` list, which evicts an entry behind it whose bit is clear.
+//! - **Above the share:** the oldest `Meta` entry is demoted to `Normal`,
+//!   evicting nothing, and then competes as `Normal`. Slice 055 (ruling 5
+//!   on its red tests): CLOCK's reference bit on the demoted entry is no
+//!   longer pinned; where it goes on the S3-FIFO queues is the
+//!   implementer's choice.
 //! - **Protection:** `Protected`, `Normal` and `Low` inserts never evict
 //!   `Meta` entries.
 //! - **Carried over:** charges are `len + ENTRY_OVERHEAD`; `erase_files`
@@ -64,37 +66,72 @@ fn meta_is_admitted_within_its_share_and_charged_exactly() {
     assert!(held(&c, 1, 0) && held(&c, 1, 1));
 }
 
+/// Slice 055 (ruling 5 on its red tests): "above the share, the oldest
+/// `Meta` entry is demoted", restated without CLOCK's reference bit
+/// (where a demoted entry goes on the S3-FIFO queues is the
+/// implementer's choice). Each entry has a file of its own and a charge
+/// of its own, so `meta_usage` names the entry demoted and `file_usage`
+/// tells whether an entry is held without counting as a hit:
+///
+/// - past the share, the oldest `Meta` entry (none was hit) is demoted,
+///   and a demotion evicts nothing;
+/// - a second insert past the share demotes the next oldest;
+/// - the demoted entries compete as `Normal`: a stream of `Normal` entries,
+///   each hit twice (so they reach S3-FIFO's main queue and churn it),
+///   evicts them, and never a `Meta` entry.
 #[test]
-fn above_the_share_the_oldest_meta_is_demoted_with_its_bit_set() {
+fn above_the_share_the_oldest_meta_is_demoted() {
+    const D: u64 = 11;
+    const M1: u64 = 12;
+    const M2: u64 = 13;
+    const M3: u64 = 14;
+    let held = |c: &BlockCache<u32>, f: u64| -> bool {
+        let (n, _) = c.file_usage(f);
+        assert!(n <= 1, "file {f} holds {n} entries");
+        n == 1
+    };
     let c = cache();
-    put(&c, 1, 0, C, Priority::Meta); // D: the oldest
-    put(&c, 1, 1, C, Priority::Meta);
-    put(&c, 1, 2, C, Priority::Meta); // past 2C: D demoted to Normal
+    put(&c, D, 0, C, Priority::Meta); // the oldest
+    put(&c, M1, 0, 600, Priority::Meta);
+    assert_eq!(c.meta_usage(), vec![1_600]);
+    // 1,600 + 700 past the share of 2C: D (1,000) demoted, so 1,300.
+    put(&c, M2, 0, 700, Priority::Meta);
     assert_eq!(
         c.meta_usage(),
-        vec![2 * C],
-        "the Meta charge past its share"
+        vec![1_300],
+        "past the share, the oldest Meta entry (1,000 B) is demoted: 1,700 if M1 (600 B) was"
     );
-    assert_eq!(c.usage(), 3 * C, "a demotion evicts nothing");
-    assert!(held(&c, 1, 0) && held(&c, 1, 1) && held(&c, 1, 2));
-    // Full: [Meta 1/1, 1/2], Normal [D, X].
-    put(&c, 2, 0, C, Priority::Normal); // X, bit clear
-    assert_eq!(c.usage(), 4 * C);
-    // Y needs C: CLOCK on Normal passes D (bit set) and evicts X.
-    put(&c, 3, 0, C, Priority::Normal);
+    assert_eq!(c.usage(), 2_300, "a demotion evicts nothing");
+    assert!(held(&c, D) && held(&c, M1) && held(&c, M2));
+    // 1,300 + 800 past 2,000: M1 (600), now the oldest, demoted.
+    put(&c, M3, 0, 800, Priority::Meta);
+    assert_eq!(
+        c.meta_usage(),
+        vec![1_500],
+        "the next oldest Meta entry (M1, 600 B) is demoted: 1,400 if M2 (700 B) was"
+    );
+    assert_eq!(c.usage(), 3_100, "a demotion evicts nothing");
+    assert!(held(&c, D) && held(&c, M1) && held(&c, M2) && held(&c, M3));
+    // The demoted entries compete as Normal.
+    for f in 100..300u64 {
+        put(&c, f, 0, 500, Priority::Normal);
+        for _ in 0..2 {
+            let _ = c.get(f, 0);
+        }
+        assert!(
+            held(&c, M2) && held(&c, M3),
+            "a Normal insert (file {f}) evicted a Meta entry"
+        );
+        assert_eq!(c.meta_usage(), vec![1_500], "after Normal file {f}");
+        assert!(c.usage() <= 4 * C, "after Normal file {f}: {} B", c.usage());
+    }
     assert!(
-        held(&c, 1, 0),
-        "the demoted Meta entry was evicted first: it was demoted with its bit clear"
+        !held(&c, D) && !held(&c, M1),
+        "a demoted Meta entry outlived 200 Normal entries, each hit twice: it was not demoted \
+         to Normal (D held: {}, M1 held: {})",
+        held(&c, D),
+        held(&c, M1)
     );
-    assert!(
-        !held(&c, 2, 0),
-        "X (bit clear, behind the demoted entry) was kept"
-    );
-    assert!(
-        held(&c, 1, 1) && held(&c, 1, 2),
-        "a Meta entry was evicted by a Normal insert"
-    );
-    assert_eq!(c.meta_usage(), vec![2 * C]);
 }
 
 #[test]

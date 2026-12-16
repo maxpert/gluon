@@ -16,6 +16,12 @@
 //! Caches of exactly 1, 2 and 3 pages, 64 KiB and 512 KiB, and one a byte
 //! short of a page (it caches nothing).
 //!
+//! Slice 055 (S3-FIFO, ruling 5 on its red tests): the ghost's keys are
+//! charged against the shard, so a full cache holds its capacity less the
+//! ghost's charge, in whole pages: `(capacity - ghost_bytes) / PAGE_COST`
+//! (`BlockCache::s3fifo_stats`), and no longer the capacity's pages. Every
+//! cache here is one shard (under 1 MiB).
+//!
 //! A guard on `main` (every page is CLOCK's, and reads are correct): it
 //! fails if a change lets protected key pages starve a read of the run
 //! page it needs, or charge pages it did not admit.
@@ -63,11 +69,24 @@ fn full_of_key_pages(s: &Store, cache: u64) {
                 get_logged(&db, &log, s, k, &ctx);
             }
         }
-        let want = capacity_pages(cache).min(keys.len() as u64);
+        let pages = db.page_cache().expect("a block cache");
+        assert_eq!(pages.shards(), 1, "{ctx}: test bug: more than one shard");
+        assert_eq!(
+            pages.shard_capacity(),
+            cache,
+            "{ctx}: test bug: shard capacity"
+        );
+        let ghost = pages.s3fifo_stats(0).ghost_bytes;
+        assert!(
+            ghost <= cache,
+            "{ctx}: the ghost is charged {ghost} B of {cache} B"
+        );
+        let want = ((cache - ghost) / PAGE_COST).min(keys.len() as u64);
         assert_eq!(
             db.cache_entries(),
             want,
-            "{ctx}: the cache is not full of key pages after reading {} of them",
+            "{ctx}: the cache is not full of key pages after reading {} of them: {want} pages \
+             of {PAGE_COST} B fit in {cache} B beside a ghost charged {ghost} B",
             keys.len()
         );
         assert_charge(&db, cache, &ctx);
