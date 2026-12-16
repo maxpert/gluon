@@ -389,6 +389,31 @@ pub struct Options {
     /// its pending fragments pass it. Default 256 KiB; 4 KiB..=16 MiB, else
     /// `InvalidArgument` at open.
     pub table_range_del_bytes: u64,
+    /// Slice 054: the block cache's page frames come from a wired frame
+    /// arena (`gluon_sys::WiredFrames`), sized to the cache's capacity
+    /// plus the readers' spare frames and a small headroom, and wired with
+    /// `mlock` slab by slab as the cache fills (macOS only; elsewhere the
+    /// arena is allocated but not wired). True, the default: wired. False:
+    /// the arena is not wired (for A/B runs on one binary). An `mlock`
+    /// failure or an exhausted arena falls back to a plain boxed frame,
+    /// counted in [`Db::frame_stats`]; it never fails a read or the open.
+    pub wire_frames: bool,
+}
+
+/// Slice 054 (test hook, [`Db::frame_stats`]): the store's frame arena.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// The arena wires its frames: `wire_frames`, on macOS, and no `mlock`
+    /// of it has failed.
+    pub wired: bool,
+    /// Frames the arena holds (its capacity).
+    pub arena_frames: u64,
+    /// Bytes of the arena wired now (whole slabs).
+    pub wired_bytes: u64,
+    /// Frames that were plain boxed frames instead, since the open: an
+    /// `mlock` failure or an exhausted arena.
+    pub fallbacks: u64,
 }
 
 /// Slice 049d (test hook, [`Db::range_del_stats`]): the range tombstones
@@ -493,6 +518,7 @@ impl Default for Options {
             metadata_limit: None,
             memtable_range_del_bytes: 0,
             table_range_del_bytes: DEFAULT_TABLE_RANGE_DEL_BYTES,
+            wire_frames: true,
         }
     }
 }
@@ -4401,6 +4427,13 @@ impl Db {
     /// `lower_bound >= upper_bound`, both set.
     pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
         DbIter::new(&self.core, opts)
+    }
+
+    /// Slice 054 (test hook, read-only): the frame arena's state and the
+    /// fallbacks to boxed frames since the open (see [`FrameStats`]).
+    #[doc(hidden)]
+    pub fn frame_stats(&self) -> FrameStats {
+        todo!("slice 054: Db::frame_stats")
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.

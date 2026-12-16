@@ -575,6 +575,11 @@ pub mod canary {
         /// Slice 049d (049a low 2, G2): `LoadedTable::load` decodes the
         /// section before it charges it, on every path.
         RdEngineChargeAfterDecode,
+        /// Slice 054: a frame the engine gives back to its wired frame
+        /// arena goes onto the free list twice (planted on the giving
+        /// thread, through `gluon_sys::WiredFrames::plant_double_handout`),
+        /// so one slot can be handed out to two pages at once.
+        ArenaDoubleHandout,
     }
 
     thread_local! {
@@ -728,6 +733,9 @@ mod canary {
         FlushPruneIgnoresSnapshot,
         #[allow(dead_code)]
         RdEngineChargeAfterDecode,
+        // Slice 054 (red-commit stub; the implementation plants it).
+        #[allow(dead_code)]
+        ArenaDoubleHandout,
     }
 
     #[inline(always)]
