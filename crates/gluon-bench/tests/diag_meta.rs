@@ -85,6 +85,9 @@ fn threaded_meta_carries_diagnosis_fields() {
         "fallbacks",
         "slabs",
         "frames_out",
+        // Slice 058 (§2.3): the staging counters.
+        "staged",
+        "staging_full",
     ] {
         assert!(f.get(k).is_some(), "frame_stats.{k}: {m}");
     }

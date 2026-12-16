@@ -425,6 +425,12 @@ pub struct FrameStats {
     /// Slice 054 §10 (ruling R1): the arena's frames handed out now (held
     /// by the cache, a spare pool or a reader) and not given back.
     pub frames_out: u64,
+    /// Slice 058: single-page reads staged through a packed staging slot
+    /// (read into the slot, then copied into the frame) since the open.
+    pub staged: u64,
+    /// Slice 058: single-page reads that found no free staging slot and
+    /// read straight into the frame since the open.
+    pub staging_full: u64,
 }
 
 /// Slice 049d (test hook, [`Db::range_del_stats`]): the range tombstones
@@ -4473,7 +4479,18 @@ impl Db {
             fallbacks,
             slabs,
             frames_out,
+            // Slice 058 (red stub): the staging counters.
+            staged: 0,
+            staging_full: 0,
         }
+    }
+
+    /// Slice 058 (test hook): the page cache's packed staging slots, shared
+    /// by every reader of the store; `None` with no page cache. Tests hold
+    /// slots through it (`StagingSlots::claim`) and count the free ones.
+    #[doc(hidden)]
+    pub fn staging_slots(&self) -> Option<&gluon_sys::StagingSlots> {
+        todo!("slice 058: Db::staging_slots")
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
