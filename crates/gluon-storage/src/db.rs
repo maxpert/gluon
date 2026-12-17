@@ -1087,6 +1087,11 @@ struct BgState {
     flushing: bool,
     /// A compaction step is running (one at a time).
     compacting: bool,
+    /// Slice 059b review 1, L2: the running compaction step (`compacting`)
+    /// takes its upper inputs from L0, so its install shrinks L0. A writer
+    /// at L0's stop trigger waits for it rather than report an isolated
+    /// table. Set and cleared with `compacting`.
+    compacting_l0: bool,
     /// While a `Db::compact_all` runs: the level its next step compacts.
     /// Any other compaction may start only if its output level is at most
     /// this (`Core::begin_compaction`), so none removes a table from a
@@ -3861,6 +3866,7 @@ impl Db {
                 compact_pointers: Vec::new(),
                 flushing: false,
                 compacting: false,
+                compacting_l0: false,
                 manual_floor: None,
                 sealed: 0,
                 flushed: 0,
@@ -3970,7 +3976,10 @@ impl Db {
     /// end such a wait. Slice 059b: if L0's compaction is refused because
     /// its inputs include a table isolated as corrupt ([`Db::bad_tables`]),
     /// nothing will free L0, and the write returns `Corruption` naming the
-    /// table and `gluon-fsck --repair` instead of waiting.
+    /// table and `gluon-fsck --repair` instead of waiting (once no L0
+    /// compaction that could free L0 runs). Review 1: in `Inline` mode too,
+    /// which otherwise never waits on L0, so L0 stays at most at the stop
+    /// trigger behind an isolated table.
     ///
     /// The memtables share (slice 028): a write whose memtable charge
     /// would take the live memtable bytes (active and sealed memtables,
@@ -5242,7 +5251,13 @@ impl Core {
         // 028, room for the batch's charge in the memtables share, whose
         // live bytes count every memtable until it is dropped.
         let inline = self.opts.background == Background::Inline;
-        if !inline {
+        if inline {
+            // Slice 059b review 1, M1: `Inline` compacts on the writer's
+            // thread, so there is nothing to wait for; it refuses the write
+            // behind an isolated table as `wait_for_l0` does, so L0 stays
+            // bounded.
+            self.refuse_at_l0_stop()?;
+        } else {
             self.wait_for_l0()?;
         }
         // Slice 049d (decision 2): the batch's range ops, inserted into a
@@ -5466,23 +5481,52 @@ impl Core {
             // frees L0, and every one includes that table, so none will:
             // the write is refused, naming the table. The job that isolates
             // a table signals `progress` once it is in the bad set, so a
-            // writer waiting here sees it.
-            if !st.bad.is_empty() {
-                let version = Arc::clone(&self.current().version);
-                if let Some(n) =
-                    compaction::pick_l0(&version).and_then(|p| compaction::first_bad(&p, &st.bad))
-                {
-                    let what = format!(
-                        "L0 holds {} tables, at its stop trigger, and its compaction was refused",
-                        self.l0_tables()
-                    );
-                    return Err(bad_refusal(&st, n, &what));
-                }
+            // writer waiting here sees it. Review 1, L2: not while an L0
+            // compaction claimed before (one whose inputs excluded the
+            // table) runs: its install shrinks L0 and signals `progress`,
+            // and the write waits for it, the stall still raised.
+            if let Some(e) = self.l0_bad_refusal(&st) {
+                return Err(e);
             }
             st = wait(&self.progress, st);
         }
         drop(st);
         self.check()
+    }
+
+    /// Slice 059b review 1, M1: the `Inline` writer's stop trigger. With L0
+    /// at `l0_stop()` and an L0 pick that includes an isolated table, the
+    /// write is refused with the §2.4 `Corruption` before its append, as
+    /// `wait_for_l0` refuses it in the other modes; otherwise it goes on
+    /// (L0 at the trigger for another reason is left to the inline
+    /// compaction, as before). Writer mutex held, so no inline compaction
+    /// runs meanwhile. With L0 below the trigger, one atomic load.
+    fn refuse_at_l0_stop(&self) -> Result<()> {
+        if self.l0_tables() < self.opts.l0_stop() {
+            return Ok(());
+        }
+        let st = self.state();
+        match self.l0_bad_refusal(&st) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Slice 059b (§2.4): the error for a write at L0's stop trigger when
+    /// the L0 pick of the current version includes an isolated table and
+    /// no L0 compaction is running (review 1, L2); `None` otherwise. State
+    /// lock held.
+    fn l0_bad_refusal(&self, st: &BgState) -> Option<Error> {
+        if st.bad.is_empty() || st.compacting_l0 {
+            return None;
+        }
+        let version = Arc::clone(&self.current().version);
+        let n = compaction::pick_l0(&version).and_then(|p| compaction::first_bad(&p, &st.bad))?;
+        let what = format!(
+            "L0 holds {} tables, at its stop trigger, and its compaction was refused",
+            version.levels.first().map_or(0, Vec::len)
+        );
+        Some(bad_refusal(st, n, &what))
     }
 
     /// Waits while `bytes` more would take the memtables over their share
@@ -5773,7 +5817,10 @@ impl Core {
         let mut st = self.state();
         match kind {
             StepKind::Flush => st.flushing = false,
-            StepKind::Compaction => st.compacting = false,
+            StepKind::Compaction => {
+                st.compacting = false;
+                st.compacting_l0 = false;
+            }
         }
         if failed {
             self.poisoned.store(true, Ordering::Release);
@@ -6052,6 +6099,7 @@ impl Core {
             deeper_tables(&version, &pick)
         };
         st.compacting = true;
+        st.compacting_l0 = pick.level == 0;
         Some(Ok(CompactionJob {
             pick,
             version: Arc::downgrade(&version),
