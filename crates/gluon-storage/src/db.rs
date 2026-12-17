@@ -4113,6 +4113,14 @@ impl Db {
         }
     }
 
+    /// Slice 059 (OPS-1): checks every byte of the store's live files
+    /// without changing one, and reports what it finds
+    /// (`the design notes` §2.1). Red-commit stub: an
+    /// empty report.
+    pub fn verify(&self) -> Result<crate::verify::VerifyReport> {
+        Ok(crate::verify::VerifyReport::default())
+    }
+
     /// The shape of the current version.
     #[doc(hidden)]
     pub fn shape(&self) -> LsmShape {
