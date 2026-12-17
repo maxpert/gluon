@@ -465,6 +465,24 @@ pub struct RangeDelStats {
     pub inputs_skipped: u64,
 }
 
+/// Slice 059b (OPS-1 / DUR-5, `the design notes`
+/// §2.2): a table a compaction found corrupt while it read it as an input,
+/// and has isolated: kept as it is, reported, and kept out of compaction.
+/// In memory only, empty at open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadTable {
+    /// The table's file number (`{number:016x}.gtb`).
+    pub number: u64,
+    /// The level the table was in when it was found bad.
+    pub level: usize,
+    /// The text of the `Corruption` its read returned.
+    pub error: String,
+    /// When it was first found bad, as a stamp of the store's own (no
+    /// wall clock in the engine): it does not change while the table stays
+    /// bad.
+    pub first_seen: u64,
+}
+
 /// Slice 049d: one table's range tombstones, for [`RangeDelStats`].
 #[doc(hidden)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -4311,7 +4329,17 @@ impl Db {
             // Slice 049d (decision 3): the implementer counts the carry's
             // refusals.
             carry_refusals: self.core.carry_refusals.load(Ordering::Relaxed),
+            // Slice 059b (red-commit stub; the implementation counts them).
+            corrupt_refusals: 0,
         }
+    }
+
+    /// Slice 059b (§2.5): the tables the store has isolated (found corrupt
+    /// while a compaction read them as inputs), by file number. Empty at
+    /// open.
+    pub fn bad_tables(&self) -> Vec<BadTable> {
+        // Red-commit stub: the implementation keeps the bad set.
+        Vec::new()
     }
 
     /// Slice 050 (tests): every table the table cache holds loaded now,

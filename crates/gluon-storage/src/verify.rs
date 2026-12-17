@@ -131,6 +131,9 @@ pub struct VerifyReport {
     pub problems: Vec<Problem>,
     /// Every problem found, listed or not.
     pub problems_total: u64,
+    /// Slice 059b (§2.5): the tables the store has isolated
+    /// (`Db::bad_tables`), by file name.
+    pub bad: Vec<String>,
 }
 
 impl VerifyReport {
