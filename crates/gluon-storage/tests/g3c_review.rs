@@ -30,11 +30,13 @@
 //! - **M5: compaction rejects a corrupt run page.**
 //!   [`compaction_rejects_a_corrupt_run_page_and_installs_nothing`]: one
 //!   byte of a run page of an L0 table flipped (on a process-crash image,
-//!   as `g3c_cache.rs` does); `compact_all` is `Corruption`, the store is
-//!   poisoned, the manifest still names only the input, no table file on
-//!   disk holds the flipped bytes, and after a reopen the key whose value
-//!   is on that page still reads as `Corruption` while the others read
-//!   their values.
+//!   as `g3c_cache.rs` does); `compact_all` is `Corruption` naming the
+//!   input table (`{n:016x}`), which `bad_tables()` then lists, alone, at
+//!   level 0 (slice 059b: the store isolates it and is not poisoned, so a
+//!   write after the failure succeeds and reads back); the manifest still
+//!   names only the input, no table file on disk holds the flipped bytes,
+//!   and after a reopen the key whose value is on that page still reads as
+//!   `Corruption` while the others read their values.
 //! - **L2: `lost/`'s compare masks exactly the identity bytes.** Through
 //!   the public behaviour (the mask is private to `db.rs`): an
 //!   unreferenced table whose bytes, the masked ones left out, equal a
@@ -550,10 +552,33 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
         matches!(r, Err(Error::Corruption(_))),
         "{ctx}: compact_all over a corrupt run page returned {r:?}, not Corruption"
     );
+    // Slice 059b: the input is isolated, not the store poisoned.
+    let msg = r.unwrap_err().to_string();
+    assert!(
+        msg.contains(&format!("{:016x}", input.number)),
+        "{ctx}: the compaction's error does not name table {:016x}: {msg}",
+        input.number
+    );
+    let bad: Vec<(u64, usize)> = db
+        .bad_tables()
+        .iter()
+        .map(|b| (b.number, b.level))
+        .collect();
+    assert_eq!(
+        bad,
+        vec![(input.number, 0)],
+        "{ctx}: bad_tables() after the failed compaction"
+    );
     let w = db.put(b"after the failure", b"x");
     assert!(
-        matches!(w, Err(Error::Poisoned)),
-        "{ctx}: a write after the failed compaction returned {w:?}, not Poisoned"
+        w.is_ok(),
+        "{ctx}: a write after the failed compaction returned {w:?}, not Ok"
+    );
+    assert_eq!(
+        db.get(b"after the failure")
+            .unwrap_or_else(|e| panic!("{ctx}: get after the failure: {e}")),
+        Some(b"x".to_vec()),
+        "{ctx}: the write after the failed compaction reads back"
     );
     // Nothing installed: the manifest names only the input, in L0.
     let now = live_tables(&ifs).unwrap();
