@@ -6974,6 +6974,177 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     }
 }
 
+// ───────────────────────────── salvage (slice 059c) ─────────────────────────────
+
+/// Slice 059c (repair): the identity footer page `b` names in its own
+/// bytes (store uuid, shard, object id, nonce), unverified. A manifest-lost
+/// repair seals-checks the footer under it ([`parse_footer`]).
+pub(crate) fn footer_identity(b: &PageBuf) -> ObjectIdentity {
+    let mut store_uuid = [0u8; 16];
+    store_uuid.copy_from_slice(&b[F_UUID..F_UUID + 16]);
+    ObjectIdentity {
+        store_uuid,
+        origin_shard: le32(b, F_SHARD),
+        object_id: le64(b, F_OBJECT_ID),
+        nonce: le64(b, F_NONCE),
+    }
+}
+
+/// Slice 059c: whether `b` is a sealed page of type `page_type`, page
+/// `page_no` of the object `(object_id, seed)`: the trailer rule every
+/// sealed page passes (checksum, object id, page number, type, zero codec
+/// and reserved bytes).
+pub(crate) fn sealed_as(
+    b: &PageBuf,
+    seed: u64,
+    object_id: u64,
+    page_no: u32,
+    page_type: u8,
+    k: &Kernels,
+) -> bool {
+    check_trailer(b, seed, object_id, page_no, page_type, "page", k).is_ok()
+}
+
+/// Slice 059c: the page type of `b` if it is a sealed page `page_no` of the
+/// object `(object_id, seed)`, whatever its type.
+pub(crate) fn sealed_type(
+    b: &PageBuf,
+    seed: u64,
+    object_id: u64,
+    page_no: u32,
+    k: &Kernels,
+) -> Option<u8> {
+    let t = b[T_PAGE_TYPE];
+    sealed_as(b, seed, object_id, page_no, t, k).then_some(t)
+}
+
+/// Slice 059c: one range tombstone a repair salvaged: `[start, end)`
+/// (`None`: unbounded) and the newest sequence of its fragment, the only
+/// one a repair needs (every version below it in the range is deleted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SalvagedFrag {
+    pub start: Vec<u8>,
+    pub end: Option<Vec<u8>>,
+    pub seq: Seq,
+}
+
+/// Slice 059c: the range-tombstone section `pages` (logical pages
+/// `first..`) of the table with footer `f` (its `rd` set), salvaged.
+/// Returns the fragments and whether the section was read whole: when
+/// every page verifies and the section decodes under every rule of the
+/// read path ([`decode_section`]), all of them and `true`; otherwise the
+/// records of the pages before the first page that does not verify, as far
+/// as they decode ([`salvage_section_prefix`]), and `false`.
+pub(crate) fn salvage_section(
+    f: &Footer,
+    pages: &[PageBuf],
+    first: u32,
+    seed: u64,
+    k: &Kernels,
+) -> (Vec<SalvagedFrag>, bool) {
+    if let Some(rd) = &f.rd
+        && let Ok(l) = decode_section(f, rd, pages, first, seed, k)
+    {
+        let frags = (0..l.len())
+            .map(|i| SalvagedFrag {
+                start: l.start(i).to_vec(),
+                end: l.end(i).map(<[u8]>::to_vec),
+                seq: l.seqs(i).iter().copied().max().unwrap_or(0),
+            })
+            .collect();
+        return (frags, true);
+    }
+    let (frags, _) = salvage_section_prefix(pages, first, seed, f.object_id, k);
+    (frags, false)
+}
+
+/// Slice 059c: the records of a range-tombstone section read up to its
+/// first page that does not verify as a section page (type 9, page
+/// `first + i` of `(object_id, seed)`), each page's stream bytes being its
+/// first `used` bytes (at most 4,064), and decoded up to the first record
+/// that does not decode whole (a record a lost page cut is dropped).
+/// Returns them, and whether every page verified and the stream ended on a
+/// record boundary. Every read is bounds-checked: no panic on any bytes.
+pub(crate) fn salvage_section_prefix(
+    pages: &[PageBuf],
+    first: u32,
+    seed: u64,
+    object_id: u64,
+    k: &Kernels,
+) -> (Vec<SalvagedFrag>, bool) {
+    let mut stream = Vec::new();
+    let mut whole = true;
+    for (i, b) in pages.iter().enumerate() {
+        let Some(no) = u32::try_from(i).ok().and_then(|i| first.checked_add(i)) else {
+            whole = false;
+            break;
+        };
+        if !sealed_as(b, seed, object_id, no, PAGE_TYPE_RANGE_DEL, k) {
+            whole = false;
+            break;
+        }
+        let used = (le32(b, RD_USED) as usize).min(RD_USED_MAX);
+        stream.extend_from_slice(&b[RD_STREAM..RD_STREAM + used]);
+    }
+    fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let x = *b.get(*at)?;
+            *at += 1;
+            if i == 9 && x > 1 {
+                return None;
+            }
+            v |= u64::from(x & 0x7F) << (7 * i);
+            if x & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    fn record(b: &[u8], at: &mut usize) -> Option<SalvagedFrag> {
+        let sl = usize::try_from(varint(b, at)?).ok()?;
+        let el = usize::try_from(varint(b, at)?).ok()?;
+        let n = usize::try_from(varint(b, at)?).ok()?;
+        if sl > MAX_KEY_LEN || el > MAX_KEY_LEN || n == 0 {
+            return None;
+        }
+        let start = b.get(*at..at.checked_add(sl)?)?.to_vec();
+        *at += sl;
+        let end = b.get(*at..at.checked_add(el)?)?.to_vec();
+        *at += el;
+        let bytes = n.checked_mul(8)?;
+        let seqs = b.get(*at..at.checked_add(bytes)?)?;
+        *at += bytes;
+        let seq = seqs
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .max()
+            .unwrap_or(0);
+        if el > 0 && start.as_slice() >= end.as_slice() {
+            return None;
+        }
+        Some(SalvagedFrag {
+            start,
+            end: (el > 0).then_some(end),
+            seq,
+        })
+    }
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < stream.len() {
+        match record(&stream, &mut at) {
+            Some(f) => out.push(f),
+            None => {
+                whole = false;
+                break;
+            }
+        }
+    }
+    (out, whole)
+}
+
 // ───────────────────────────── verify (slice 059) ─────────────────────────────
 
 /// Slice 059: the most pages [`verify_table`] reads at once from the group

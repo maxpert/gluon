@@ -165,7 +165,7 @@ use open_fs::OpenFs;
 
 const CURRENT: &str = "CURRENT";
 const CURRENT_TMP: &str = "CURRENT.tmp";
-const WAL_DIR: &str = "wal";
+pub(crate) const WAL_DIR: &str = "wal";
 /// The lock file, under the store directory (slice 026).
 const LOCK_FILE: &str = "LOCK";
 /// The lost-files directory: where open moves unreferenced tables it cannot
@@ -173,7 +173,7 @@ const LOCK_FILE: &str = "LOCK";
 /// RocksDB's `RepairDB`. Not `lost+found`: on an ext4 mount root that one
 /// belongs to `fsck` (`root:root 0700`), and the engine never touches it
 /// (review 1, F1).
-const LOST_DIR: &str = "lost";
+pub(crate) const LOST_DIR: &str = "lost";
 /// The file a copy into `lost/` is written through (slice 032 follow-up):
 /// written in full and synced, its entry synced, then renamed into `lost/`,
 /// so that `lost/` never holds a partial copy. A leftover one is a crash's:
@@ -703,7 +703,7 @@ impl Options {
         }
     }
 
-    fn check(&self) -> Result<Limits> {
+    pub(crate) fn check(&self) -> Result<Limits> {
         let bad = |m: String| Err(Error::InvalidArgument(m));
         if self.block_bytes > table::MAX_BLOCK_BYTES {
             return bad(format!(
@@ -1563,15 +1563,15 @@ fn parse_suffixed(name: &str, suffix: &str) -> Option<u64> {
     parse_hex16(name.strip_suffix(suffix)?)
 }
 
-fn parse_table_name(name: &str) -> Option<u64> {
+pub(crate) fn parse_table_name(name: &str) -> Option<u64> {
     parse_suffixed(name, ".gtb")
 }
 
-fn parse_manifest_name(name: &str) -> Option<u64> {
+pub(crate) fn parse_manifest_name(name: &str) -> Option<u64> {
     parse_hex16(name.strip_prefix("MANIFEST-")?)
 }
 
-fn parse_log_name(name: &str) -> Option<u64> {
+pub(crate) fn parse_log_name(name: &str) -> Option<u64> {
     parse_suffixed(name, ".log")
 }
 
@@ -1601,6 +1601,28 @@ fn lost_table_number(name: &str) -> Option<u64> {
         return None;
     }
     parse_table_name(stem)
+}
+
+/// The largest number of any store file present: tables and manifests in
+/// the store directory (`top`), segments and seals in `wal/`, and tables in
+/// `lost/` unless their number is at or above `LOST_NUMBER_LIMIT`. Open
+/// sets `next_file` above it; slice 059c's repair numbers its files above
+/// it too.
+pub(crate) fn present_max(
+    top: &[String],
+    wal_names: &[String],
+    lost_names: &[String],
+) -> Option<u64> {
+    top.iter()
+        .filter_map(|n| top_number(n))
+        .chain(wal_names.iter().filter_map(|n| wal_number(n)))
+        .chain(
+            lost_names
+                .iter()
+                .filter_map(|n| lost_table_number(n))
+                .filter(|&n| n < LOST_NUMBER_LIMIT),
+        )
+        .max()
 }
 
 /// `name` if `taken` does not hold it, else `name.{k}` for the smallest
@@ -1866,7 +1888,7 @@ fn stat_readable(fs: &dyn Fs, path: &Path) -> Result<()> {
 /// 030, the WAL segments it found damaged (F3). Nothing in it is ever
 /// deleted or changed; no file there is overwritten ([`free_name`]). Since
 /// slice 030 (F6) open reads its files to find a table it already holds.
-struct LostDir<'a> {
+pub(crate) struct LostDir<'a> {
     fs: &'a dyn Fs,
     /// The store directory.
     dir: &'a Path,
@@ -1885,7 +1907,7 @@ struct LostDir<'a> {
 }
 
 impl<'a> LostDir<'a> {
-    fn new(
+    pub(crate) fn new(
         fs: &'a dyn Fs,
         dir: &'a Path,
         ledger: &'a Arc<Ledger>,
@@ -2043,6 +2065,73 @@ impl<'a> LostDir<'a> {
         }
         self.fs.sync_dir(src)?;
         Ok(())
+    }
+
+    /// Slice 059c (repair): [`LostDir::move_in`] of the files `names` of
+    /// `src`, the same steps in the same order, returning for each name its
+    /// name in `lost/`: the name it was moved to, or, for a table a file
+    /// already there holds ([`Mask::Table`]), that file's name (the source
+    /// is then deleted, as `move_in` deletes it).
+    ///
+    /// With `dry`, nothing is created, synced, moved or deleted: it returns
+    /// the names a real call would (it only reads `lost/` to compare). One
+    /// difference: a table that matches only another file of `names`, moved
+    /// earlier in the same call, is matched by the real call and not by
+    /// the dry one (no such pair exists in a store: two tables never hold
+    /// the same entries).
+    pub(crate) fn move_named(
+        &mut self,
+        src: &Path,
+        names: &[String],
+        tables: bool,
+        dry: bool,
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(names.len());
+        if names.is_empty() {
+            return Ok(out);
+        }
+        if !dry {
+            self.ready()?;
+        }
+        let mut dups = Vec::new();
+        for name in names {
+            let from = src.join(name);
+            let len = if tables {
+                let f = self.fs.open(&from)?;
+                let len = f.len();
+                if let Some(same) = self.find_same(&*f, len, Mask::Table)? {
+                    dups.push(from);
+                    out.push(same);
+                    continue;
+                }
+                Some(len)
+            } else {
+                None
+            };
+            let to = free_name(&self.taken, name);
+            if !dry {
+                // As `move_in`: the data durable, the file readable, then
+                // the rename.
+                self.fs.sync_file(&from)?;
+                stat_readable(self.fs, &from)?;
+                self.fs.rename(&from, &self.path.join(&to))?;
+            }
+            match len {
+                Some(len) if !dry => self.added(to.clone(), len),
+                _ => {
+                    self.taken.insert(to.clone());
+                }
+            }
+            out.push(to);
+        }
+        if !dry {
+            self.fs.sync_dir(&self.path)?;
+            for from in &dups {
+                self.fs.remove(from)?;
+            }
+            self.fs.sync_dir(src)?;
+        }
+        Ok(out)
     }
 
     /// Copies the file `src` into it under `name` (a free variant of it)
@@ -2647,6 +2736,29 @@ fn lock_error(dir: &Path, e: io::Error) -> Error {
     }
 }
 
+/// Slice 059c (repair): takes the store lock `<dir>/LOCK` as `Db::open`
+/// does ([`Fs::lock`], creating the file if missing); a held lock is
+/// [`Error::Busy`]. With `existing`, through [`Fs::lock_existing`], which
+/// creates nothing: a missing `LOCK` (no `Db` ever opened the directory)
+/// gives `Ok(None)`.
+pub(crate) fn lock_store(
+    fs: &dyn Fs,
+    dir: &Path,
+    existing: bool,
+) -> Result<Option<Box<dyn FileLock>>> {
+    let path = dir.join(LOCK_FILE);
+    let r = if existing {
+        fs.lock_existing(&path)
+    } else {
+        fs.lock(&path)
+    };
+    match r {
+        Ok(l) => Ok(Some(l)),
+        Err(e) if existing && e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(lock_error(dir, e)),
+    }
+}
+
 /// Slice 032 (review round 1, finding 7): the names in `lost/` that the
 /// attempts of one read-write open set aside, kept across a rerun, so that
 /// the final [`RecoveryReport`] names what a failed first attempt copied or
@@ -3220,17 +3332,7 @@ impl Db {
         };
         // The largest number of any store file present, tables in lost/
         // included (ruling on reading 9 (ii)) unless their number is huge.
-        let present_max = top
-            .iter()
-            .filter_map(|n| top_number(n))
-            .chain(wal_names.iter().filter_map(|n| wal_number(n)))
-            .chain(
-                lost_names
-                    .iter()
-                    .filter_map(|n| lost_table_number(n))
-                    .filter(|&n| n < LOST_NUMBER_LIMIT),
-            )
-            .max();
+        let present_max = present_max(&top, &wal_names, &lost_names);
 
         // 2. The manifest, or a new store (reading 7).
         let (state, dead) = if top.iter().any(|n| n == CURRENT) {

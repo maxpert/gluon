@@ -4,6 +4,13 @@
 //! 0 clean, 1 problems, 2 the store cannot be opened (the open error is
 //! printed to stderr, and with `--json` as `{"error": ...}` on stdout).
 //!
+//! `gluon-fsck <dir> --repair [--dry-run] [--rebuild-manifest] [--json]`
+//! (slice 059c, spec §2.8) calls `gluon_storage::repair::repair` on the
+//! closed store and prints its report (`RepairReport::to_json` with
+//! `--json`). Exit codes: 0 nothing was lost, 1 the repair succeeded with
+//! losses, 2 it failed (the error printed as above). `--memory-budget` and
+//! `--memtable-bytes` set the options the repair runs with.
+//!
 //! A read-only open cannot flush, so it refuses a WAL tail whose replay
 //! needs more memory than the options give. `--memory-budget` and
 //! `--memtable-bytes` set `Options::memory_budget` and
@@ -19,11 +26,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use gluon_storage::fs::StdFs;
+use gluon_storage::repair::{KeyRange, LeftOutReason, RepairOptions, RepairReport, repair};
 use gluon_storage::verify::{ProblemKind, VerifyReport};
 use gluon_storage::{Db, Error, Options};
 
-const USAGE: &str =
-    "usage: gluon-fsck <dir> [--json] [--memory-budget <bytes>] [--memtable-bytes <bytes>]";
+const USAGE: &str = "usage: gluon-fsck <dir> [--json] [--memory-budget <bytes>] [--memtable-bytes \
+     <bytes>] [--repair [--dry-run] [--rebuild-manifest]]";
 
 /// What the fsck adds to an open error that an over-budget replay causes
 /// (the engine's text names `memory_budget` and `memtable_bytes`).
@@ -46,10 +54,17 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut memory_budget: Option<u64> = None;
     let mut memtable_bytes: Option<u64> = None;
+    let (mut do_repair, mut dry_run, mut rebuild) = (false, false, false);
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         if a == "--json" {
             json = true;
+        } else if a == "--repair" {
+            do_repair = true;
+        } else if a == "--dry-run" {
+            dry_run = true;
+        } else if a == "--rebuild-manifest" {
+            rebuild = true;
         } else if a == "--memory-budget" {
             match bytes_arg("--memory-budget", args.next()) {
                 Some(n) => memory_budget = Some(n),
@@ -74,8 +89,12 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    if (dry_run || rebuild) && !do_repair {
+        eprintln!("gluon-fsck: --dry-run and --rebuild-manifest go with --repair\n{USAGE}");
+        return ExitCode::from(2);
+    }
     let mut opts = Options::default();
-    opts.read_only = true;
+    opts.read_only = !do_repair;
     if let Some(n) = memory_budget {
         opts.memory_budget = n;
     }
@@ -85,6 +104,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         };
         opts.memtable_bytes = n;
+    }
+    if do_repair {
+        let mut ro = RepairOptions::new(opts);
+        ro.dry_run = dry_run;
+        ro.rebuild_manifest = rebuild;
+        return run_repair(&dir, &ro, json);
     }
     let db = match Db::open(Arc::new(StdFs), &dir, opts) {
         Ok(db) => db,
@@ -124,6 +149,136 @@ fn over_budget_replay(e: &Error) -> bool {
         }
         _ => false,
     }
+}
+
+/// `--repair`: runs the repair and prints its report; exit 0 when nothing
+/// was lost, 1 when something was, 2 when the repair failed.
+fn run_repair(dir: &std::path::Path, ro: &RepairOptions, json: bool) -> ExitCode {
+    match repair(Arc::new(StdFs), dir, ro) {
+        Ok(r) => {
+            if json {
+                println!("{}", r.to_json());
+            } else {
+                print!("{}", repair_text(dir, &r));
+            }
+            if r.lost() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("gluon-fsck: {}: repair failed: {e}", dir.display());
+            if json {
+                let mut s = String::from("{\"dir\":");
+                push_str(&mut s, &dir.display().to_string());
+                s.push_str(",\"error\":");
+                push_str(&mut s, &e.to_string());
+                s.push('}');
+                println!("{s}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// A key bound for the text report: the bytes when printable, else hex.
+fn show_key(k: Option<&[u8]>) -> String {
+    match k {
+        None => "-".to_string(),
+        Some(k) if k.iter().all(|b| b.is_ascii_graphic()) => String::from_utf8_lossy(k).into(),
+        Some(k) => k.iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
+fn show_range(r: &KeyRange) -> String {
+    format!(
+        "[{}, {}]",
+        show_key(r.lower.as_deref()),
+        show_key(r.upper.as_deref())
+    )
+}
+
+fn repair_text(dir: &std::path::Path, r: &RepairReport) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "gluon-fsck --repair {}{}",
+        dir.display(),
+        if r.dry_run {
+            " (dry run: nothing written)"
+        } else {
+            ""
+        }
+    );
+    if r.manifest_rebuilt {
+        let _ = writeln!(s, "manifest rebuilt from the tables' footers");
+    }
+    for t in &r.tables {
+        let level = t.level.map_or("-".to_string(), |l| format!("L{l}"));
+        let _ = writeln!(
+            s,
+            "table {:016x} {level}: {} entries recovered, {} values lost{}{}",
+            t.number,
+            t.entries_recovered,
+            t.values_lost,
+            if t.range_dels_lost {
+                ", range tombstones lost"
+            } else {
+                ""
+            },
+            t.lost_name
+                .as_ref()
+                .map_or(String::new(), |n| format!(", moved to lost/{n}"))
+        );
+        for kr in &t.lost_ranges {
+            let _ = writeln!(s, "  key range lost: {}", show_range(kr));
+        }
+    }
+    let _ = writeln!(
+        s,
+        "wal: {} records merged, {} bytes lost",
+        r.wal.records_merged, r.wal.bytes_lost
+    );
+    for t in &r.left_out {
+        let why = match t.reason {
+            LeftOutReason::ForeignStore => "another store's table",
+            LeftOutReason::UnreadableIdentity => "its identity does not read",
+        };
+        let _ = writeln!(
+            s,
+            "left out: {} ({why}){}",
+            t.name,
+            t.lost_name
+                .as_ref()
+                .map_or(String::new(), |n| format!(", moved to lost/{n}"))
+        );
+    }
+    for kr in &r.possible_resurrection {
+        let _ = writeln!(s, "possible resurrection: {}", show_range(kr));
+    }
+    if r.leftover_risk {
+        let _ = writeln!(
+            s,
+            "leftover risk: an obsolete table left on disk may bring deleted keys back"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "outputs: {} tables, last_seq {}",
+        r.output_tables.len(),
+        r.last_seq
+    );
+    let _ = writeln!(
+        s,
+        "{}",
+        if r.lost() {
+            "lost: yes"
+        } else {
+            "lost: nothing"
+        }
+    );
+    s
 }
 
 /// Exit 2: the store cannot be opened (or verified).

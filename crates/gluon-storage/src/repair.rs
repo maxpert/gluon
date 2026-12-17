@@ -7,8 +7,7 @@
 //! manifest and moves the originals to `lost/`. Originals are never
 //! deleted.
 //!
-//! Red commit: the types below are the interface the tests
-//! (`tests/repair_*.rs`) pin; [`repair`] is not implemented yet.
+//! The types below are the interface the tests (`tests/repair_*.rs`) pin.
 //!
 //! # Decisions the red commit fixed (see the slice's test report)
 //!
@@ -28,12 +27,30 @@
 //!   moved to (in a dry run, would be moved to), so a dry run's report
 //!   equals a real run's except for [`RepairReport::dry_run`].
 
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::fmt::Write as _;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::db::Options;
+use gluon_simd::Kernels;
+
+use crate::batch::{BatchIter, BatchOp};
+use crate::budget::{self, Ledger};
+use crate::compaction::{self, DropRule, ENTRY_OVERHEAD, MAX_LEVELS, Output};
+use crate::db::{self, LostDir, Options};
 use crate::error::{Error, Result};
-use crate::fs::Fs;
+use crate::fs::{BlockBuf, Fs, ReadableFile};
+use crate::key::{Kind, Seq};
+use crate::manifest::{self, Identity, ManifestWriter, TableMeta, VersionState};
+use crate::page::{
+    self, Canary, Cutoffs, KeyPageView, LargePages, LargeRef, MAX_RUN_PAGES, ObjectIdentity,
+    PAGE_SIZE, PAGE_TYPE_DATA, PageBuf, PageEntry, TableContext, ValueKind, ValueLoc, planted,
+};
+use crate::table::table_path;
+use crate::table2::{self, Footer, PAGE_TYPE_RANGE_DEL, SalvagedFrag};
+use crate::wal::{self, ReplayEvent, WalWriter};
 
 /// What [`repair`] does.
 #[derive(Debug, Clone)]
@@ -168,7 +185,14 @@ impl RepairReport {
     /// because its identity was unreadable. A table of another store left
     /// out is not this store's data and does not count.
     pub fn lost(&self) -> bool {
-        todo!("slice 059c: RepairReport::lost")
+        self.tables
+            .iter()
+            .any(|t| t.values_lost > 0 || !t.lost_ranges.is_empty() || t.range_dels_lost)
+            || self.wal.bytes_lost > 0
+            || self
+                .left_out
+                .iter()
+                .any(|t| t.reason == LeftOutReason::UnreadableIdentity)
     }
 
     /// The report as one JSON object (for `gluon-fsck --repair --json`):
@@ -176,8 +200,136 @@ impl RepairReport {
     /// [`KeyRange`] as lowercase hex strings (`null` when unbounded),
     /// `LeftOutReason` as `"foreign_store"` or `"unreadable_identity"`.
     pub fn to_json(&self) -> String {
-        todo!("slice 059c: RepairReport::to_json")
+        let mut s = String::new();
+        let _ = write!(
+            s,
+            "{{\"manifest_rebuilt\":{},\"dry_run\":{},\"tables\":[",
+            self.manifest_rebuilt, self.dry_run
+        );
+        for (i, t) in self.tables.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{{\"number\":{},\"level\":", t.number);
+            match t.level {
+                Some(l) => {
+                    let _ = write!(s, "{l}");
+                }
+                None => s.push_str("null"),
+            }
+            let _ = write!(
+                s,
+                ",\"entries_recovered\":{},\"values_lost\":{},\"lost_ranges\":",
+                t.entries_recovered, t.values_lost
+            );
+            json_ranges(&mut s, &t.lost_ranges);
+            let _ = write!(
+                s,
+                ",\"range_dels_lost\":{},\"lost_name\":",
+                t.range_dels_lost
+            );
+            json_opt_str(&mut s, t.lost_name.as_deref());
+            s.push('}');
+        }
+        let _ = write!(
+            s,
+            "],\"wal\":{{\"records_merged\":{},\"bytes_lost\":{}}},\"left_out\":[",
+            self.wal.records_merged, self.wal.bytes_lost
+        );
+        for (i, t) in self.left_out.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"name\":");
+            json_str(&mut s, &t.name);
+            s.push_str(",\"reason\":");
+            json_str(
+                &mut s,
+                match t.reason {
+                    LeftOutReason::ForeignStore => "foreign_store",
+                    LeftOutReason::UnreadableIdentity => "unreadable_identity",
+                },
+            );
+            s.push_str(",\"lost_name\":");
+            json_opt_str(&mut s, t.lost_name.as_deref());
+            s.push('}');
+        }
+        s.push_str("],\"possible_resurrection\":");
+        json_ranges(&mut s, &self.possible_resurrection);
+        let _ = write!(
+            s,
+            ",\"leftover_risk\":{},\"output_tables\":[",
+            self.leftover_risk
+        );
+        for (i, n) in self.output_tables.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{n}");
+        }
+        let _ = write!(
+            s,
+            "],\"last_seq\":{},\"lost\":{}}}",
+            self.last_seq,
+            self.lost()
+        );
+        s
     }
+}
+
+/// `v` as a JSON string, escaped (RFC 8259 §7).
+fn json_str(s: &mut String, v: &str) {
+    s.push('"');
+    for c in v.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(s, "\\u{:04x}", c as u32);
+            }
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+}
+
+fn json_opt_str(s: &mut String, v: Option<&str>) {
+    match v {
+        Some(v) => json_str(s, v),
+        None => s.push_str("null"),
+    }
+}
+
+/// A key bound as lowercase hex, `null` when unbounded.
+fn json_key(s: &mut String, k: Option<&[u8]>) {
+    match k {
+        Some(k) => {
+            s.push('"');
+            for b in k {
+                let _ = write!(s, "{b:02x}");
+            }
+            s.push('"');
+        }
+        None => s.push_str("null"),
+    }
+}
+
+fn json_ranges(s: &mut String, rs: &[KeyRange]) {
+    s.push('[');
+    for (i, r) in rs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"lower\":");
+        json_key(s, r.lower.as_deref());
+        s.push_str(",\"upper\":");
+        json_key(s, r.upper.as_deref());
+        s.push('}');
+    }
+    s.push(']');
 }
 
 /// Repairs the closed store in `dir` (see the module docs and the slice
@@ -185,9 +337,1870 @@ impl RepairReport {
 /// ([`Error::Busy`]), no table or WAL can be identified, the merge cannot
 /// fit the budget ([`Error::OverBudget`]), or an I/O error. A failed repair
 /// leaves the old store as it was.
+///
+/// The steps, on the caller's thread, in a fixed order (the crash tests
+/// cut it at each of its file-system operations):
+///
+/// 1. The store lock, as `Db::open` takes it (a dry run only tries an
+///    existing `LOCK`, and creates nothing).
+/// 2. The inputs (spec §2.2): the manifest's version, or every table's
+///    footer. Each table's footer and range-tombstone section are read
+///    first ([`probe`]): the merge needs every range tombstone before its
+///    first key. Then the WAL, from the manifest's floor (or the lowest
+///    segment present), as open replays it.
+/// 3. The budget: the cursors' group windows (and the salvaged range
+///    tombstones) against the background share; `OverBudget` before
+///    anything is written.
+/// 4. The merge ([`merge`]): one streaming pass over every table's group
+///    region, salvaged page by page, and the WAL, writing the newest
+///    visible version of each key into output tables of one level (in a
+///    dry run, only counting them).
+/// 5. The install (§2.6): outputs synced, `sync_dir`; the new WAL floor
+///    segment and the new manifest synced, `sync_dir`; `CURRENT` switched,
+///    `sync_dir` (the commit); then every input table, the old WAL
+///    segments and the old manifests are moved to `lost/`.
 pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<RepairReport> {
-    let _ = (fs, dir, opts);
-    Err(Error::InvalidArgument(
-        "repair: not implemented (slice 059c red commit)".into(),
-    ))
+    let limits = opts.open.check()?;
+    let dry = opts.dry_run;
+    // 1. The lock, held to the end.
+    let _lock = db::lock_store(&*fs, dir, dry)?;
+    let ledger = Arc::new(Ledger::new(limits));
+    let k = gluon_simd::kernels();
+    let wal_dir = dir.join(db::WAL_DIR);
+    let top = list_or_empty(&*fs, dir)?;
+    let wal_names = list_or_empty(&*fs, &wal_dir)?;
+    let lost_names = list_or_empty(&*fs, &dir.join(db::LOST_DIR))?;
+
+    // 2. The inputs.
+    let manifest = if opts.rebuild_manifest {
+        None
+    } else {
+        read_manifest(&fs, dir)?
+    };
+    let rebuilt = manifest.is_none();
+    let mut plan = match &manifest {
+        Some(st) => plan_from_manifest(&fs, dir, st, &opts.open, k)?,
+        None => plan_from_footers(&fs, dir, &top, &opts.open, k)?,
+    };
+    let table_seq_max = plan.inputs.iter().map(|t| t.max_seq).max().unwrap_or(0);
+    let wal_floor = match &manifest {
+        Some(st) => WalFloor::Manifest(st.log_number),
+        None => WalFloor::Lowest(table_seq_max),
+    };
+    let walr = read_wal(&fs, dir, &wal_names, wal_floor)?;
+    if rebuilt && plan.inputs.is_empty() && walr.segments == 0 {
+        return Err(Error::InvalidArgument(format!(
+            "repair: {}: no table and no WAL segment can be identified",
+            dir.display()
+        )));
+    }
+    let identity = match &manifest {
+        Some(st) => st.identity,
+        None => plan.identity.unwrap_or_else(|| Identity::generate(&*fs)),
+    };
+    let last_seq = manifest
+        .as_ref()
+        .map_or(0, |st| st.last_seq)
+        .max(table_seq_max)
+        .max(walr.max_seq);
+
+    // 3. The budget.
+    let share = budget::background_reserve(&opts.open);
+    let windows: u64 = plan
+        .cursors
+        .iter()
+        .map(|c| {
+            c.iter()
+                .map(|&i| u64::from(plan.inputs[i].window))
+                .max()
+                .unwrap_or(0)
+                * PAGE_SIZE as u64
+        })
+        .sum();
+    let frag_bytes: u64 = plan
+        .frags
+        .iter()
+        .map(|f| (f.start.len() + f.end.as_ref().map_or(0, Vec::len) + 64) as u64)
+        .sum();
+    let need = windows.saturating_add(frag_bytes);
+    if need > share {
+        return Err(Error::OverBudget(format!(
+            "repair: {} cursors need {windows} B of group windows and the range tombstones \
+             {frag_bytes} B, above the background share of {share} B",
+            plan.cursors.len()
+        )));
+    }
+
+    // Numbers above every one in use or present.
+    let base = db::present_max(&top, &wal_names, &lost_names)
+        .unwrap_or(0)
+        .max(
+            manifest
+                .as_ref()
+                .map_or(0, |st| st.next_file.saturating_sub(1)),
+        )
+        .checked_add(1)
+        .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
+
+    // 4. The merge.
+    let mut sink = Sink {
+        fs: &fs,
+        dir,
+        dry,
+        identity,
+        table_opts: opts.open.table_options(),
+        ledger: &ledger,
+        table_bytes: opts.open.table_bytes.max(1),
+        key_limit: budget::output_key_limit(opts.open.table_bytes),
+        next: base,
+        numbers: Vec::new(),
+        metas: Vec::new(),
+        cur: None,
+    };
+    plan.frags.extend(walr.frags);
+    let merged = merge(&fs, dir, k, &mut plan, walr.ops, last_seq, &mut sink);
+    if let Err(e) = merged {
+        sink.discard();
+        return Err(e);
+    }
+    let output_tables = sink.numbers.clone();
+    let metas = std::mem::take(&mut sink.metas);
+    let next_after_outputs = sink.next;
+
+    // The files that go to lost/, and their names there.
+    let table_moves: Vec<String> = plan
+        .inputs
+        .iter()
+        .filter(|t| !t.missing)
+        .map(|t| t.name.clone())
+        .chain(
+            plan.left_out
+                .iter()
+                .filter(|t| t.reason == LeftOutReason::UnreadableIdentity)
+                .map(|t| t.name.clone()),
+        )
+        .collect();
+    let wal_moves: Vec<String> = wal_names
+        .iter()
+        .filter(|n| db::parse_log_name(n).is_some())
+        .cloned()
+        .collect();
+    let manifest_moves: Vec<String> = top
+        .iter()
+        .filter(|n| db::parse_manifest_name(n).is_some())
+        .cloned()
+        .collect();
+    let mut lost = LostDir::new(&*fs, dir, &ledger, &lost_names);
+
+    let table_lost_names = if dry {
+        let names = lost.move_named(dir, &table_moves, true, true)?;
+        lost.move_named(&wal_dir, &wal_moves, false, true)?;
+        lost.move_named(dir, &manifest_moves, false, true)?;
+        names
+    } else {
+        // 5.1 The outputs are synced (each by its `finish`); their entries.
+        fs.sync_dir(dir)?;
+        let early = planted(Canary::RepairMovesBeforeCommit);
+        let mut moved = None;
+        if early {
+            moved = Some(lost.move_named(dir, &table_moves, true, false)?);
+        }
+        // 5.2 The new WAL floor segment, then the new manifest; 5.3 CURRENT.
+        let w = next_after_outputs;
+        let m = w
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
+        let next_file = m
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
+        if !fs.exists(&wal_dir) {
+            fs.create_dir_all(&wal_dir)?;
+            fs.sync_dir(dir)?;
+        }
+        // The floor segment continues the old chain when it can (its tail,
+        // where its records end, and the seq after them): a crash before
+        // the commit then leaves the old store's chain whole, the new
+        // segment only an empty successor of its tail. The tail's bytes are
+        // made durable first (a crashed process may have left some only in
+        // the page cache).
+        let (prev, prev_end) = match walr.tail {
+            Some((t, end, next_seq)) if next_seq == last_seq.saturating_add(1) => {
+                fs.sync_file(&wal::segment_path(dir, t))?;
+                (t, end)
+            }
+            _ => (0, 0),
+        };
+        drop(WalWriter::create(
+            &fs,
+            dir,
+            w,
+            prev,
+            prev_end,
+            last_seq.saturating_add(1),
+        )?);
+        let level = output_level(&opts.open, &metas);
+        let mut levels = vec![Vec::new(); level + 1];
+        levels[level] = metas;
+        let snapshot = VersionState {
+            levels,
+            log_number: w,
+            next_file,
+            last_seq,
+            identity,
+        };
+        drop(ManifestWriter::create(&fs, dir, m, &snapshot)?);
+        // 5.4 The originals to lost/.
+        let names = match moved {
+            Some(n) => n,
+            None => lost.move_named(dir, &table_moves, true, false)?,
+        };
+        lost.move_named(&wal_dir, &wal_moves, false, false)?;
+        lost.move_named(dir, &manifest_moves, false, false)?;
+        names
+    };
+
+    // The report.
+    let mut lost_of: BTreeMap<String, String> =
+        table_moves.iter().cloned().zip(table_lost_names).collect();
+    let mut tables: Vec<TableRepair> = Vec::with_capacity(plan.inputs.len());
+    let mut resurrection: Vec<KeyRange> = Vec::new();
+    for t in &mut plan.inputs {
+        let mut r = std::mem::replace(&mut t.rep, TableRepair::empty(t.number, t.level));
+        if !t.missing {
+            r.lost_name = lost_of.remove(&t.name);
+        }
+        resurrection.extend(r.lost_ranges.iter().cloned());
+        if r.range_dels_lost
+            && let Some(span) = &t.rd_span
+        {
+            resurrection.push(span.clone());
+        }
+        tables.push(r);
+    }
+    tables.sort_by_key(|t| t.number);
+    resurrection.sort();
+    resurrection.dedup();
+    let left_out = plan
+        .left_out
+        .into_iter()
+        .map(|mut t| {
+            if t.reason == LeftOutReason::UnreadableIdentity {
+                t.lost_name = lost_of.remove(&t.name);
+            }
+            t
+        })
+        .collect();
+    Ok(RepairReport {
+        manifest_rebuilt: rebuilt,
+        dry_run: dry,
+        tables,
+        wal: WalRepair {
+            records_merged: walr.records,
+            bytes_lost: walr.bytes_lost,
+        },
+        left_out,
+        possible_resurrection: resurrection,
+        leftover_risk: rebuilt,
+        output_tables,
+        last_seq,
+    })
+}
+
+impl TableRepair {
+    fn empty(number: u64, level: Option<usize>) -> TableRepair {
+        TableRepair {
+            number,
+            level,
+            entries_recovered: 0,
+            values_lost: 0,
+            lost_ranges: Vec::new(),
+            range_dels_lost: false,
+            lost_name: None,
+        }
+    }
+}
+
+/// The names in `dir`, none if it does not exist.
+fn list_or_empty(fs: &dyn Fs, dir: &Path) -> Result<Vec<String>> {
+    match fs.list(dir) {
+        Ok(v) => Ok(v),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The manifest's version, or `None` when it does not read (`CURRENT` or
+/// the manifest missing or damaged). An I/O error other than a missing or
+/// short file is returned.
+fn read_manifest(fs: &Arc<dyn Fs>, dir: &Path) -> Result<Option<VersionState>> {
+    match manifest::recover(fs, dir) {
+        Ok(st) => Ok(Some(st)),
+        Err(Error::Io(e))
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Err(Error::Io(e))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// The level the outputs go to: the shallowest level at least 1 whose
+/// target (`level_base_bytes × level_multiplier^(level - 1)`) holds them,
+/// so that the repaired store needs no compaction to settle; the deepest
+/// level if none does.
+fn output_level(o: &Options, metas: &[TableMeta]) -> usize {
+    let total = metas.iter().fold(0u64, |acc, m| acc.saturating_add(m.size));
+    (1..MAX_LEVELS)
+        .find(|&l| compaction::level_target(o.level_base_bytes, o.level_multiplier, l) >= total)
+        .unwrap_or(MAX_LEVELS - 1)
+}
+
+// ───────────────────────────── inputs ─────────────────────────────
+
+/// One input table.
+#[derive(Debug)]
+struct Input {
+    number: u64,
+    /// Its file name in the store directory.
+    name: String,
+    level: Option<usize>,
+    /// Its manifest record (the manifest path).
+    meta: Option<TableMeta>,
+    id: ObjectIdentity,
+    seed: u64,
+    /// Whole pages of the file.
+    pages: u32,
+    /// The footer, when it verified.
+    footer: Option<Footer>,
+    /// The file is missing or holds no page: nothing of it can be read.
+    missing: bool,
+    /// The group region's end: the footer's `group_pages`, else found by
+    /// walking the key pages ([`group_end_by_walk`]).
+    group_end: u32,
+    /// The large region: its first page and its pages (without the footer,
+    /// everything from the group region's end to the last page).
+    large_first: u32,
+    large_pages: u32,
+    /// `(C, O)` to parse key pages with: the footer's, else candidates.
+    cutoffs: Vec<Cutoffs>,
+    /// Pages a cursor reads at once: at least one group (a key page and
+    /// its run, at most 1 + `MAX_RUN_PAGES`).
+    window: u32,
+    /// The table's point key range (footer, else manifest), the outer
+    /// bounds of a lost range that reaches the table's first or last page.
+    smallest: Option<Vec<u8>>,
+    largest: Option<Vec<u8>>,
+    /// The span of the range tombstones, reported when any were lost.
+    rd_span: Option<KeyRange>,
+    /// The largest seq the table holds (footer and salvaged fragments).
+    max_seq: Seq,
+    /// Canary `RepairTrustsIndex`: the index did not verify, and the
+    /// planted salvage found no key page through it.
+    index_lost: bool,
+    rep: TableRepair,
+}
+
+/// What the merge reads.
+#[derive(Debug, Default)]
+struct Plan {
+    inputs: Vec<Input>,
+    /// The merge's table sources: each a list of inputs (by index) whose
+    /// point ranges are sorted and disjoint, read one after another.
+    cursors: Vec<Vec<usize>>,
+    /// Every salvaged range tombstone (tables'; the WAL's are added).
+    frags: Vec<SalvagedFrag>,
+    left_out: Vec<LeftOutTable>,
+    /// The store identity the footers agree on (manifest-lost path).
+    identity: Option<Identity>,
+}
+
+/// The cutoffs to try on a key page whose table's footer did not read: the
+/// options', then every other one a footer of the store records.
+fn cutoff_candidates(o: &Options, seen: &[Cutoffs]) -> Vec<Cutoffs> {
+    let mut out = Vec::new();
+    if let Ok(c) = Cutoffs::new(
+        o.inline_value_max as usize,
+        o.old_version_inline_max as usize,
+    ) {
+        out.push(c);
+    }
+    for c in seen {
+        if !out.contains(c) {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+fn footer_cutoffs(f: &Footer) -> Option<Cutoffs> {
+    Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max)).ok()
+}
+
+/// The manifest path (§2.2): the version's tables, identity and level from
+/// the manifest; one cursor per L0 table (newest first, as the version
+/// lists them), one per deeper level.
+fn plan_from_manifest(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    st: &VersionState,
+    o: &Options,
+    k: &'static Kernels,
+) -> Result<Plan> {
+    let mut plan = Plan::default();
+    let mut probes = Vec::new();
+    for (level, metas) in st.levels.iter().enumerate() {
+        let mut cursor = Vec::new();
+        for m in metas {
+            let id = ObjectIdentity {
+                store_uuid: m.store_uuid,
+                origin_shard: m.origin_shard,
+                object_id: m.number,
+                nonce: m.nonce,
+            };
+            let name = table_name(m.number);
+            let f = open_table(fs, &dir.join(&name))?;
+            let footer = f.as_ref().and_then(|(f, pages)| {
+                let last = read_page(&**f, pages.checked_sub(1)?).ok()?;
+                table2::parse_footer(&last, *pages, &id).ok()
+            });
+            probes.push((m.number, name, Some(level), Some(m.clone()), id, f, footer));
+            if level == 0 {
+                plan.cursors.push(vec![probes.len() - 1]);
+            } else {
+                cursor.push(probes.len() - 1);
+            }
+        }
+        if !cursor.is_empty() {
+            plan.cursors.push(cursor);
+        }
+    }
+    let seen: Vec<Cutoffs> = probes
+        .iter()
+        .filter_map(|p| p.6.as_ref().and_then(footer_cutoffs))
+        .collect();
+    let cands = cutoff_candidates(o, &seen);
+    for (number, name, level, meta, id, f, footer) in probes {
+        let input = probe(
+            number,
+            name,
+            level,
+            meta,
+            id,
+            f,
+            footer,
+            &cands,
+            k,
+            &mut plan.frags,
+        )?;
+        plan.inputs.push(input);
+    }
+    Ok(plan)
+}
+
+/// The manifest-lost path (§2.2): every `*.gtb` of the directory, identity
+/// from its own footer. The store is the UUID most tables carry (ties: the
+/// smallest); a table of another is left out where it is, and a table
+/// whose footer does not verify under its own identity is left out and
+/// moved to `lost/`. Tables are sorted by smallest key and packed into
+/// non-overlapping virtual levels, one cursor each.
+fn plan_from_footers(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    top: &[String],
+    o: &Options,
+    k: &'static Kernels,
+) -> Result<Plan> {
+    let mut plan = Plan::default();
+    let mut found = Vec::new();
+    for name in top {
+        let Some(number) = db::parse_table_name(name) else {
+            continue;
+        };
+        let f = open_table(fs, &dir.join(name))?;
+        let footer = f.as_ref().and_then(|(f, pages)| {
+            let last = read_page(&**f, pages.checked_sub(1)?).ok()?;
+            let id = table2::footer_identity(&last);
+            table2::parse_footer(&last, *pages, &id)
+                .ok()
+                .map(|footer| (id, footer))
+        });
+        match footer {
+            Some((id, footer)) => found.push((number, name.clone(), id, f, footer)),
+            None => plan.left_out.push(LeftOutTable {
+                name: name.clone(),
+                reason: LeftOutReason::UnreadableIdentity,
+                lost_name: None,
+            }),
+        }
+    }
+    // The store: the UUID most tables carry, then its most common shard.
+    let mut counts: BTreeMap<([u8; 16], u32), u64> = BTreeMap::new();
+    for (_, _, id, _, _) in &found {
+        *counts.entry((id.store_uuid, id.origin_shard)).or_default() += 1;
+    }
+    let mut by_uuid: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+    for ((u, _), n) in &counts {
+        *by_uuid.entry(*u).or_default() += n;
+    }
+    let uuid = by_uuid
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(u, _)| *u);
+    if let Some(uuid) = uuid {
+        let shard = counts
+            .iter()
+            .filter(|((u, _), _)| *u == uuid)
+            .max_by(|a, b| a.1.cmp(b.1).then((b.0).1.cmp(&(a.0).1)))
+            .map_or(0, |((_, s), _)| *s);
+        plan.identity = Some(Identity {
+            store_uuid: uuid,
+            origin_shard: shard,
+            writer_epoch: 0,
+        });
+    }
+    let seen: Vec<Cutoffs> = found
+        .iter()
+        .filter_map(|(_, _, _, _, f)| footer_cutoffs(f))
+        .collect();
+    let cands = cutoff_candidates(o, &seen);
+    for (number, name, id, f, footer) in found {
+        if Some(id.store_uuid) != uuid {
+            plan.left_out.push(LeftOutTable {
+                name,
+                reason: LeftOutReason::ForeignStore,
+                lost_name: None,
+            });
+            continue;
+        }
+        let input = probe(
+            number,
+            name,
+            None,
+            None,
+            id,
+            f,
+            Some(footer),
+            &cands,
+            k,
+            &mut plan.frags,
+        )?;
+        plan.inputs.push(input);
+    }
+    plan.left_out.sort_by(|a, b| a.name.cmp(&b.name));
+    // Virtual levels: by smallest point key, each table into the first
+    // level whose last table ends below it.
+    let mut order: Vec<usize> = (0..plan.inputs.len())
+        .filter(|&i| plan.inputs[i].smallest.is_some())
+        .collect();
+    order.sort_by(|&a, &b| {
+        let (x, y) = (&plan.inputs[a], &plan.inputs[b]);
+        x.smallest.cmp(&y.smallest).then(x.number.cmp(&y.number))
+    });
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        let lo = plan.inputs[i].smallest.clone();
+        let slot = levels.iter().position(|l| {
+            l.last()
+                .is_some_and(|&j| plan.inputs[j].largest.as_ref() < lo.as_ref())
+        });
+        match slot {
+            Some(s) => levels[s].push(i),
+            None => levels.push(vec![i]),
+        }
+    }
+    plan.cursors = levels;
+    Ok(plan)
+}
+
+fn table_name(number: u64) -> String {
+    format!("{number:016x}.gtb")
+}
+
+/// Opens a table file: the file and its whole pages; `None` when it is
+/// missing or holds no whole page.
+fn open_table(fs: &Arc<dyn Fs>, path: &Path) -> Result<Option<(Arc<dyn ReadableFile>, u32)>> {
+    let f = match fs.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let pages = u32::try_from(f.len() / PAGE_SIZE as u64).unwrap_or(u32::MAX);
+    Ok((pages > 0).then_some((f, pages)))
+}
+
+fn read_page(f: &dyn ReadableFile, p: u32) -> Result<PageBuf> {
+    let mut b = [0u8; PAGE_SIZE];
+    f.read_exact_at(u64::from(p) * PAGE_SIZE as u64, &mut b)?;
+    Ok(b)
+}
+
+/// Reads `n` pages from page `p` into fresh page buffers.
+fn read_pages(f: &dyn ReadableFile, p: u32, n: u32) -> Result<Vec<PageBuf>> {
+    let mut out = vec![[0u8; PAGE_SIZE]; n as usize];
+    f.read_exact_at(u64::from(p) * PAGE_SIZE as u64, out.as_flattened_mut())?;
+    Ok(out)
+}
+
+/// What [`repair`] learns of one table before the merge: its regions,
+/// its range tombstones (salvaged up to the section's first bad page, into
+/// `frags`), and, without a footer, where its group region ends. Reads
+/// the footer (done by the caller), the section, and, only without a
+/// footer, the key pages' headers.
+#[allow(clippy::too_many_arguments)]
+fn probe(
+    number: u64,
+    name: String,
+    level: Option<usize>,
+    meta: Option<TableMeta>,
+    id: ObjectIdentity,
+    file: Option<(Arc<dyn ReadableFile>, u32)>,
+    footer: Option<Footer>,
+    cands: &[Cutoffs],
+    k: &'static Kernels,
+    frags: &mut Vec<SalvagedFrag>,
+) -> Result<Input> {
+    let seed = id.seed();
+    let (meta_lo, meta_hi) = match &meta {
+        Some(m) => (Some(m.smallest.clone()), Some(m.largest.clone())),
+        None => (None, None),
+    };
+    let mut input = Input {
+        number,
+        name,
+        level,
+        meta,
+        id,
+        seed,
+        pages: 0,
+        footer: None,
+        missing: true,
+        group_end: 0,
+        large_first: 0,
+        large_pages: 0,
+        cutoffs: Vec::new(),
+        window: 1,
+        smallest: meta_lo,
+        largest: meta_hi,
+        rd_span: None,
+        max_seq: 0,
+        index_lost: false,
+        rep: TableRepair::empty(number, level),
+    };
+    let Some((f, pages)) = file else {
+        // Nothing of it can be read: its whole range is lost, and its range
+        // tombstones if the manifest says it had any.
+        input.rep.lost_ranges.push(KeyRange {
+            lower: input.smallest.clone(),
+            upper: input.largest.clone(),
+        });
+        if let Some(m) = &input.meta {
+            input.max_seq = m.max_seq;
+            if let Some(rd) = &m.rd {
+                input.rep.range_dels_lost = true;
+                input.max_seq = input.max_seq.max(rd.max_seq);
+                input.rd_span = Some(meta_span(m));
+            }
+        }
+        return Ok(input);
+    };
+    input.missing = false;
+    input.pages = pages;
+    let last = pages - 1;
+    // Index pages and the section: what a manifest record or footer says.
+    let rd_expected = input.meta.as_ref().map(|m| m.rd.is_some());
+    match footer {
+        Some(ft) => {
+            input.group_end = ft.group_pages.min(last);
+            input.large_first = ft.large_first;
+            input.large_pages = ft.large_pages;
+            input.cutoffs = footer_cutoffs(&ft).into_iter().collect();
+            input.max_seq = ft.max_seq;
+            if ft.entries > 0 {
+                input.smallest = Some(ft.smallest.clone());
+                input.largest = Some(ft.largest.clone());
+            }
+            let runs = ft.group_pages.saturating_sub(ft.key_pages);
+            input.window = window_pages(runs, ft.group_pages);
+            if planted(Canary::RepairTrustsIndex) && ft.entries > 0 {
+                // The planted bug: key pages found through the index (root
+                // and level 0), which must verify for any to be found.
+                let ok = (ft.index_first..ft.index_first.saturating_add(ft.index_pages)).all(|q| {
+                    read_page(&*f, q)
+                        .is_ok_and(|b| table2::sealed_type(&b, seed, id.object_id, q, k).is_some())
+                });
+                input.index_lost = !ok;
+            }
+            if let Some(rd) = ft.rd {
+                let first = ft.index_first.checked_sub(rd.pages);
+                let section = match first {
+                    Some(first) if first.checked_add(rd.pages).is_some_and(|e| e <= last) => {
+                        read_pages(&*f, first, rd.pages)
+                            .ok()
+                            .map(|pages| table2::salvage_section(&ft, &pages, first, seed, k))
+                    }
+                    _ => None,
+                };
+                let (got, whole) = section.unwrap_or_default();
+                if !whole {
+                    input.rep.range_dels_lost = true;
+                    input.rd_span = Some(match &input.meta {
+                        Some(m) if m.rd.is_some() => meta_span(m),
+                        _ => partial_span(&got, true),
+                    });
+                }
+                input.max_seq = input.max_seq.max(rd.max_seq);
+                frags.extend(got);
+            }
+            input.footer = Some(ft);
+        }
+        None => {
+            // No footer (the manifest path only: its record gives the
+            // identity). Every candidate `(C, O)`, the group region's end
+            // found by walking, the large region up to the last page.
+            input.cutoffs = cands.to_vec();
+            input.window = window_pages(MAX_RUN_PAGES as u32, last);
+            let ctx = |c: Cutoffs| TableContext {
+                object_id: id.object_id,
+                seed,
+                cutoffs: c,
+                group_pages: last,
+                large_pages: last,
+            };
+            let ctxs: Vec<TableContext> = cands.iter().map(|&c| ctx(c)).collect();
+            input.group_end = group_end_by_walk(&*f, last, &ctxs, input.window, k)?;
+            input.large_first = input.group_end;
+            input.large_pages = last - input.group_end;
+            if let Some(m) = &input.meta {
+                input.max_seq = m.max_seq.max(m.rd.as_ref().map_or(0, |r| r.max_seq));
+            }
+            // The section: the section pages that verify after the group
+            // region, from the first, as long as they follow each other.
+            let mut first = None;
+            let mut pages_rd: Vec<PageBuf> = Vec::new();
+            let mut gap = false;
+            for q in input.group_end..last {
+                let b = read_page(&*f, q)?;
+                let is_rd = table2::sealed_as(&b, seed, id.object_id, q, PAGE_TYPE_RANGE_DEL, k);
+                match (is_rd, first) {
+                    (true, None) => {
+                        first = Some(q);
+                        pages_rd.push(b);
+                    }
+                    (true, Some(s)) if !gap && q == s + pages_rd.len() as u32 => pages_rd.push(b),
+                    (true, Some(_)) => gap = true,
+                    (false, Some(_)) => gap = true,
+                    (false, None) => {}
+                }
+            }
+            let (got, whole) = match first {
+                Some(s) => table2::salvage_section_prefix(&pages_rd, s, seed, id.object_id, k),
+                None => (Vec::new(), true),
+            };
+            let want = input
+                .meta
+                .as_ref()
+                .and_then(|m| m.rd.as_ref())
+                .map(|r| r.fragments as usize);
+            // Complete when the record says there are none and none was
+            // found, or every page found verified and the fragments are as
+            // many as the record says (a page lost after the last one
+            // found is not seen otherwise).
+            let complete = match want {
+                Some(n) => whole && !gap && got.len() == n,
+                None => first.is_none() && rd_expected != Some(true),
+            };
+            if !complete {
+                input.rep.range_dels_lost = true;
+                input.rd_span = Some(match &input.meta {
+                    Some(m) if m.rd.is_some() => meta_span(m),
+                    _ => partial_span(&got, true),
+                });
+            }
+            input.max_seq = got.iter().map(|f| f.seq).fold(input.max_seq, Seq::max);
+            frags.extend(got);
+        }
+    }
+    Ok(input)
+}
+
+/// A cursor's window: one group at least (1 + its table's run pages, at
+/// most `MAX_RUN_PAGES`), 16 pages at least for the read size, and no
+/// more than the group region.
+fn window_pages(runs: u32, group_pages: u32) -> u32 {
+    let group = 1 + runs.min(MAX_RUN_PAGES as u32);
+    group.max(16).min(group_pages.max(group))
+}
+
+/// The span a manifest record gives a table with range tombstones: its
+/// extended bounds (`bound_flags` 2: unbounded above).
+fn meta_span(m: &TableMeta) -> KeyRange {
+    let upper = match &m.rd {
+        Some(rd) if rd.bound_flags == 2 => None,
+        _ => Some(m.largest.clone()),
+    };
+    KeyRange {
+        lower: Some(m.smallest.clone()),
+        upper,
+    }
+}
+
+/// The span of a section salvaged in part, with no record of its bounds:
+/// from its first fragment's start when the section's start was read
+/// (`first_read`), unbounded above (what was lost may reach anywhere).
+fn partial_span(got: &[SalvagedFrag], first_read: bool) -> KeyRange {
+    KeyRange {
+        lower: if first_read {
+            got.first().map(|f| f.start.clone())
+        } else {
+            None
+        },
+        upper: None,
+    }
+}
+
+/// Without a footer: where the group region ends. Walks from page 0 as the
+/// cursor will (a key page that verifies: on past its run; a page that
+/// does not: the next page), and stops at the first page that is a sealed
+/// page of another type (a large directory, filter, section or index
+/// page): the regions after the group region.
+fn group_end_by_walk(
+    f: &dyn ReadableFile,
+    last: u32,
+    ctxs: &[TableContext],
+    window: u32,
+    k: &'static Kernels,
+) -> Result<u32> {
+    let mut w = Window::new(window);
+    let mut p = 0u32;
+    while p < last {
+        w.ensure(f, p, 1, last)?;
+        let Some(b) = w.page(p) else {
+            return Err(Error::corruption("repair: a page not read"));
+        };
+        if let Some(v) = ctxs
+            .iter()
+            .find_map(|c| KeyPageView::parse_with_kernels(b, p, c, k).ok())
+        {
+            p = p.saturating_add(1 + v.run_pages());
+            continue;
+        }
+        let seed = ctxs.first().map_or(0, |c| c.seed);
+        let obj = ctxs.first().map_or(0, |c| c.object_id);
+        if table2::sealed_type(b, seed, obj, p, k).is_some_and(|t| t != PAGE_TYPE_DATA) {
+            return Ok(p);
+        }
+        p += 1;
+    }
+    Ok(p.min(last))
+}
+
+// ───────────────────────────── the WAL ─────────────────────────────
+
+/// Where the WAL is read from.
+#[derive(Debug, Clone, Copy)]
+enum WalFloor {
+    /// The manifest's `log_number`: every record, as open replays them.
+    Manifest(u64),
+    /// The lowest segment that starts a chain (the manifest lost): only
+    /// ops above every table's seq (older ones are in a table already, or
+    /// were dropped by a compaction).
+    Lowest(Seq),
+}
+
+/// The WAL's ops in key order, in one arena.
+#[derive(Debug, Default)]
+struct WalOps {
+    arena: Vec<u8>,
+    ops: Vec<WalOp>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WalOp {
+    at: usize,
+    key_len: usize,
+    value_len: usize,
+    seq: Seq,
+    kind: Kind,
+}
+
+impl WalOps {
+    fn key(&self, o: &WalOp) -> &[u8] {
+        &self.arena[o.at..o.at + o.key_len]
+    }
+
+    fn value(&self, o: &WalOp) -> &[u8] {
+        let v = o.at + o.key_len;
+        &self.arena[v..v + o.value_len]
+    }
+}
+
+/// What [`read_wal`] read.
+#[derive(Debug, Default)]
+struct WalRead {
+    ops: WalOps,
+    /// The WAL's range deletes.
+    frags: Vec<SalvagedFrag>,
+    records: u64,
+    bytes_lost: u64,
+    /// The largest seq recovered (open's `ChainEnd::max_seq`).
+    max_seq: Seq,
+    /// The chain's tail: its number, where its records end, the seq after
+    /// them.
+    tail: Option<(u64, u64, Seq)>,
+    /// Segments in `wal/`.
+    segments: u64,
+}
+
+/// Bytes of a record's frame around its body: its header and its link.
+const WAL_RECORD_FRAME: u64 = 32 + 8;
+/// A WAL segment's header.
+const WAL_HEADER: u64 = 64;
+
+/// Reads the WAL from `floor` as recovery does: records up to the first bad
+/// one; the rest of the chain from there is counted as bytes lost.
+fn read_wal(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    wal_names: &[String],
+    floor: WalFloor,
+) -> Result<WalRead> {
+    let mut segs: Vec<u64> = wal_names
+        .iter()
+        .filter_map(|n| db::parse_log_name(n))
+        .collect();
+    segs.sort_unstable();
+    let mut out = WalRead {
+        segments: segs.len() as u64,
+        ..WalRead::default()
+    };
+    let seg_len = |n: u64| -> Result<u64> {
+        match fs.open(&wal::segment_path(dir, n)) {
+            Ok(f) => Ok(f.len()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let (floors, above): (Vec<u64>, Seq) = match floor {
+        WalFloor::Manifest(f) => (vec![f], 0),
+        WalFloor::Lowest(s) => (segs.clone(), s),
+    };
+    let mut chain = None;
+    for &f in &floors {
+        match wal::find_chain(fs, dir, f) {
+            Ok(c) if c.tail().is_some() => {
+                chain = Some(c);
+                break;
+            }
+            Ok(_) => {}
+            Err(Error::Corruption(_) | Error::InvalidArgument(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(mut chain) = chain else {
+        // No chain reads: every segment at or above the floor is lost
+        // (nothing at all when there is none).
+        let from = match floor {
+            WalFloor::Manifest(f) => f,
+            WalFloor::Lowest(_) => 0,
+        };
+        for &n in segs.iter().filter(|&&n| n >= from) {
+            out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
+        }
+        return Ok(out);
+    };
+    let numbers = chain.chain.clone();
+    // Where the replay is: the segment (by its place on the chain), its
+    // length, and the offset where its last good record ends.
+    let mut at_seg: Option<usize> = None;
+    let mut seg_bytes = 0u64;
+    let mut off = WAL_HEADER;
+    let mut own_error: Option<Error> = None;
+    let (arena, ops) = (&mut out.ops.arena, &mut out.ops.ops);
+    let frags = &mut out.frags;
+    let mut records = 0u64;
+    let res = chain.replay(|ev| {
+        match ev {
+            ReplayEvent::Held(n) if n > 0 => {
+                at_seg = Some(at_seg.map_or(0, |i| i + 1));
+                seg_bytes = n;
+                off = WAL_HEADER;
+            }
+            ReplayEvent::Held(_) | ReplayEvent::SegmentEnd { .. } => {}
+            ReplayEvent::Record(seq, body) => {
+                off = off.saturating_add(WAL_RECORD_FRAME + body.len() as u64);
+                let mut merged = false;
+                let iter = match BatchIter::new(body) {
+                    Ok(it) => it,
+                    Err(e) => {
+                        own_error = Some(e);
+                        return Err(Error::corruption("repair: a WAL body"));
+                    }
+                };
+                for (i, op) in iter.enumerate() {
+                    let op = match op {
+                        Ok(op) => op,
+                        Err(e) => {
+                            own_error = Some(e);
+                            return Err(Error::corruption("repair: a WAL body"));
+                        }
+                    };
+                    let s = seq + i as u64;
+                    if s <= above {
+                        continue;
+                    }
+                    merged = true;
+                    match op {
+                        BatchOp::Point { kind, key, value } => {
+                            let at = arena.len();
+                            arena.extend_from_slice(key);
+                            arena.extend_from_slice(value);
+                            ops.push(WalOp {
+                                at,
+                                key_len: key.len(),
+                                value_len: value.len(),
+                                seq: s,
+                                kind,
+                            });
+                        }
+                        BatchOp::Range { start, end } => frags.push(SalvagedFrag {
+                            start: start.to_vec(),
+                            end: end.map(<[u8]>::to_vec),
+                            seq: s,
+                        }),
+                    }
+                }
+                records += u64::from(merged);
+            }
+        }
+        Ok(())
+    });
+    if let Some(e) = own_error {
+        return Err(e);
+    }
+    out.records = records;
+    let cur = at_seg.unwrap_or(0);
+    match res {
+        Ok(end) => {
+            out.max_seq = end.max_seq;
+            if let Some((t, e)) = end.tail {
+                out.bytes_lost = seg_bytes.saturating_sub(e);
+                out.tail = Some((t, e, end.max_seq.saturating_add(1)));
+            }
+        }
+        Err(Error::Corruption(_)) => {
+            // A segment before the tail stopped short: the rest of it and
+            // every later segment of the chain.
+            let mut lost = seg_bytes.saturating_sub(off);
+            for &n in numbers.iter().skip(cur + 1) {
+                lost = lost.saturating_add(seg_len(n)?);
+            }
+            out.bytes_lost = lost;
+            out.max_seq = out
+                .ops
+                .ops
+                .iter()
+                .map(|o| o.seq)
+                .chain(out.frags.iter().map(|f| f.seq))
+                .max()
+                .unwrap_or(0);
+        }
+        Err(e) => return Err(e),
+    }
+    // Key order: key ascending, seq descending (the arena stays in log
+    // order; only the op records move).
+    let WalOps { arena, ops } = &mut out.ops;
+    ops.sort_unstable_by(|a, b| {
+        arena[a.at..a.at + a.key_len]
+            .cmp(&arena[b.at..b.at + b.key_len])
+            .then(b.seq.cmp(&a.seq))
+    });
+    Ok(out)
+}
+
+// ───────────────────────────── salvage cursors ─────────────────────────────
+
+/// Pages of one table read at once: one reused buffer of at most `cap`
+/// pages.
+#[derive(Debug)]
+struct Window {
+    buf: Option<BlockBuf>,
+    /// The buffer holds pages `first..first + n`.
+    first: u32,
+    n: u32,
+    cap: u32,
+}
+
+impl Window {
+    fn new(cap: u32) -> Window {
+        Window {
+            buf: None,
+            first: 0,
+            n: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    /// Makes pages `start..start + need` resident, reading from `start` up
+    /// to `end` (at most `cap` pages, or `need`).
+    fn ensure(&mut self, f: &dyn ReadableFile, start: u32, need: u32, end: u32) -> Result<()> {
+        let (s, e) = (u64::from(start), u64::from(start) + u64::from(need));
+        if self.buf.is_some()
+            && s >= u64::from(self.first)
+            && e <= u64::from(self.first) + u64::from(self.n)
+        {
+            return Ok(());
+        }
+        let n = end.saturating_sub(start).min(self.cap).max(need);
+        let spare = self.buf.take();
+        let len = n as usize * PAGE_SIZE;
+        let b = f.read_block(s * PAGE_SIZE as u64, len, spare)?;
+        if b.len() != len {
+            return Err(Error::corruption("repair: a short read of a table"));
+        }
+        self.buf = Some(b);
+        self.first = start;
+        self.n = n;
+        Ok(())
+    }
+
+    /// Resident page `p`.
+    fn page(&self, p: u32) -> Option<&PageBuf> {
+        let i = p.checked_sub(self.first).filter(|&i| i < self.n)? as usize;
+        self.buf.as_deref()?.as_chunks::<PAGE_SIZE>().0.get(i)
+    }
+
+    /// Bytes `from..to` counted from resident page `p`'s first byte.
+    fn bytes(&self, p: u32, from: usize, to: usize) -> Option<&[u8]> {
+        let i = p.checked_sub(self.first).filter(|&i| i < self.n)? as usize;
+        let at = i.checked_mul(PAGE_SIZE)?;
+        self.buf
+            .as_deref()?
+            .get(at.checked_add(from)?..at.checked_add(to)?)
+    }
+}
+
+/// What a salvaged entry's value is.
+#[derive(Debug, Clone, Copy)]
+enum Class {
+    Tomb,
+    /// Bytes `start..end` of the key page.
+    Inline(usize, usize),
+    /// Bytes `start..end` of the group's run, every run page of it
+    /// verified.
+    Run(usize, usize),
+    /// A large extent, checked when the merge consumes the entry.
+    Large(LargeRef),
+    /// Key and seq verified, the value not (a run page that does not match
+    /// its `rhash`): a point tombstone at its seq.
+    Lost,
+}
+
+/// A large extent's pages, read from the table file a segment (at most 16
+/// pages) at a time.
+struct FileLarge<'f> {
+    file: &'f dyn ReadableFile,
+    /// The large region: logical pages `base..end`.
+    base: u32,
+    end: u32,
+    buf: Vec<PageBuf>,
+    /// An I/O error other than a short file: returned, not taken for a
+    /// lost value.
+    io: Option<Error>,
+}
+
+impl LargePages for FileLarge<'_> {
+    fn pages(&mut self, rel: usize, n: usize) -> Result<&[PageBuf]> {
+        let p = u32::try_from(rel)
+            .ok()
+            .and_then(|r| self.base.checked_add(r))
+            .filter(|&p| u64::from(p) + n as u64 <= u64::from(self.end))
+            .ok_or_else(|| Error::corruption("repair: a large extent past the large region"))?;
+        self.buf.clear();
+        self.buf.resize(n, [0u8; PAGE_SIZE]);
+        let at = u64::from(p) * PAGE_SIZE as u64;
+        if let Err(e) = self.file.read_exact_at(at, self.buf.as_flattened_mut()) {
+            if e.kind() != io::ErrorKind::UnexpectedEof {
+                self.io = Some(Error::Io(io::Error::new(e.kind(), e.to_string())));
+            }
+            return Err(e.into());
+        }
+        Ok(&self.buf)
+    }
+}
+
+/// One table's salvage (spec §2.3): its group region walked from page 0 by
+/// `p + 1 + run_pages`, each key page verified on its own (checksum and
+/// every page rule), its run pages by their `rhash`. A page that does not
+/// verify starts a lost range; the walk goes on to the next page that
+/// verifies as a key page. The index and the filter are never read.
+struct TableReader {
+    input: usize,
+    file: Arc<dyn ReadableFile>,
+    win: Window,
+    k: &'static Kernels,
+    /// The parse context: `group_pages` is the walk's bound.
+    ctx: TableContext,
+    cands: Vec<Cutoffs>,
+    bound: u32,
+    /// The large region's context (`group_pages` = its first page) and end.
+    large_ctx: TableContext,
+    large_end: u32,
+    /// The next page to try as a key page, once the group is done.
+    p: u32,
+    in_group: bool,
+    g_page: u32,
+    g_n: usize,
+    g_i: usize,
+    g_run: u32,
+    /// Bit `j`: run page `j` of the group verified.
+    g_ok: u64,
+    entry: PageEntry,
+    class: Class,
+    /// The last key of the last key page that verified.
+    prev_last: Option<Vec<u8>>,
+    /// The lower bound of the lost range being walked, if any.
+    lost_lower: Option<Option<Vec<u8>>>,
+    smallest: Option<Vec<u8>>,
+    largest: Option<Vec<u8>>,
+}
+
+impl TableReader {
+    fn open(
+        input: usize,
+        t: &Input,
+        fs: &Arc<dyn Fs>,
+        dir: &Path,
+        k: &'static Kernels,
+    ) -> Result<TableReader> {
+        let file = fs.open(&dir.join(&t.name))?;
+        let cutoffs = t
+            .cutoffs
+            .first()
+            .copied()
+            .map_or_else(|| Cutoffs::new(0, 0), Ok)?;
+        let bound = if t.index_lost { 0 } else { t.group_end };
+        let large_end = t
+            .large_first
+            .saturating_add(t.large_pages)
+            .min(t.pages.saturating_sub(1));
+        Ok(TableReader {
+            input,
+            file,
+            win: Window::new(t.window),
+            k,
+            ctx: TableContext {
+                object_id: t.id.object_id,
+                seed: t.seed,
+                cutoffs,
+                group_pages: bound,
+                large_pages: t.large_pages,
+            },
+            cands: t.cutoffs.clone(),
+            bound,
+            large_ctx: TableContext {
+                object_id: t.id.object_id,
+                seed: t.seed,
+                cutoffs,
+                group_pages: t.large_first,
+                large_pages: large_end.saturating_sub(t.large_first),
+            },
+            large_end,
+            p: 0,
+            in_group: false,
+            g_page: 0,
+            g_n: 0,
+            g_i: 0,
+            g_run: 0,
+            g_ok: 0,
+            entry: PageEntry {
+                key: Vec::new(),
+                seq: 0,
+                kind: ValueKind::Tombstone,
+                same_key: false,
+                value: ValueLoc::None,
+            },
+            class: Class::Tomb,
+            prev_last: None,
+            // The planted `RepairTrustsIndex` with a bad index finds no key
+            // page: the whole table is one lost range.
+            lost_lower: t.index_lost.then(|| t.smallest.clone()),
+            smallest: t.smallest.clone(),
+            largest: t.largest.clone(),
+        })
+    }
+
+    /// Whether page `p` (resident) verifies as a key page under one of the
+    /// candidate cutoffs; its run pages if so.
+    fn parse_at(&mut self, p: u32) -> Option<u32> {
+        let b = self.win.page(p)?;
+        for c in &self.cands {
+            self.ctx.cutoffs = *c;
+            if let Ok(v) = KeyPageView::parse_with_kernels(b, p, &self.ctx, self.k) {
+                return Some(v.run_pages());
+            }
+        }
+        None
+    }
+
+    /// Decodes entry `g_i` of the current group.
+    fn decode(&mut self) -> Result<()> {
+        let page = self
+            .win
+            .page(self.g_page)
+            .ok_or_else(|| Error::corruption("repair: a key page not read"))?;
+        let v = KeyPageView::trusted(page, self.g_page, self.k);
+        if self.g_i >= v.len() {
+            return Err(Error::corruption("repair: an entry past its key page"));
+        }
+        v.entry_into(self.g_i, &mut self.entry);
+        self.class = match self.entry.value {
+            ValueLoc::None => Class::Tomb,
+            ValueLoc::Inline { start, end } => Class::Inline(start, end),
+            ValueLoc::Run { start, end } => {
+                let (a, b) = (start as usize, end as usize);
+                let ok = (a / PAGE_SIZE..b.div_ceil(PAGE_SIZE))
+                    .all(|j| j < 64 && self.g_ok & (1u64 << j) != 0);
+                if ok { Class::Run(a, b) } else { Class::Lost }
+            }
+            ValueLoc::Large(r) => Class::Large(r),
+        };
+        Ok(())
+    }
+
+    /// Moves to the next entry; `false` at the table's end. Lost ranges
+    /// go to `rep` as the walk closes them.
+    fn next(&mut self, rep: &mut TableRepair) -> Result<bool> {
+        loop {
+            if self.in_group {
+                if self.g_i + 1 < self.g_n {
+                    self.g_i += 1;
+                    self.decode()?;
+                    return Ok(true);
+                }
+                self.prev_last = Some(self.entry.key.clone());
+                self.p = self.g_page.saturating_add(1 + self.g_run);
+                self.in_group = false;
+            }
+            if self.p >= self.bound {
+                if let Some(lower) = self.lost_lower.take() {
+                    rep.lost_ranges.push(KeyRange {
+                        lower,
+                        upper: self.largest.clone(),
+                    });
+                }
+                return Ok(false);
+            }
+            let p = self.p;
+            self.win.ensure(&*self.file, p, 1, self.bound)?;
+            if let Some(run) = self.parse_at(p) {
+                self.win.ensure(&*self.file, p, 1 + run, self.bound)?;
+                let page = self
+                    .win
+                    .page(p)
+                    .ok_or_else(|| Error::corruption("repair: a key page not read"))?;
+                let v = KeyPageView::trusted(page, p, self.k);
+                let mut ok = 0u64;
+                for j in 0..run.min(64) {
+                    if let Some(rp) = self.win.page(p + 1 + j)
+                        && v.verify_run_page(j, rp).is_ok()
+                    {
+                        ok |= 1 << j;
+                    }
+                }
+                self.g_page = p;
+                self.g_n = v.len();
+                self.g_i = 0;
+                self.g_run = run;
+                self.g_ok = ok;
+                self.in_group = true;
+                self.decode()?;
+                if let Some(lower) = self.lost_lower.take() {
+                    rep.lost_ranges.push(KeyRange {
+                        lower,
+                        upper: Some(self.entry.key.clone()),
+                    });
+                }
+                return Ok(true);
+            }
+            if self.lost_lower.is_none() {
+                self.lost_lower = Some(self.prev_last.clone().or_else(|| self.smallest.clone()));
+            }
+            self.p = p + 1;
+        }
+    }
+
+    /// The current entry's value bytes (inline or run).
+    fn value(&self) -> &[u8] {
+        match self.class {
+            Class::Inline(a, b) => self
+                .win
+                .page(self.g_page)
+                .and_then(|pg| pg.get(a..b))
+                .unwrap_or(&[]),
+            Class::Run(a, b) => self
+                .win
+                .bytes(self.g_page.saturating_add(1), a, b)
+                .unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    /// Checks the large extent `r`, reading the value into `out` when
+    /// given. `false` when it does not verify; an I/O error is `Err`.
+    fn large(&self, r: &LargeRef, out: Option<&mut Vec<u8>>) -> Result<bool> {
+        let mut src = FileLarge {
+            file: &*self.file,
+            base: self.large_ctx.group_pages,
+            end: self.large_end,
+            buf: Vec::new(),
+            io: None,
+        };
+        match page::check_large(r, &self.large_ctx, &mut src, out) {
+            Ok(()) => Ok(true),
+            Err(_) => match src.io.take() {
+                Some(e) => Err(e),
+                None => Ok(false),
+            },
+        }
+    }
+}
+
+/// One source of the merge.
+enum Src {
+    /// Tables whose point ranges are sorted and disjoint, read one at a
+    /// time.
+    Tables {
+        list: Vec<usize>,
+        at: usize,
+        cur: Option<Box<TableReader>>,
+    },
+    /// The WAL's ops in key order.
+    Wal { ops: WalOps, pos: Option<usize> },
+}
+
+impl Src {
+    /// Moves to the next entry (the first, on the first call); `false` at
+    /// the end.
+    fn advance(
+        &mut self,
+        inputs: &mut [Input],
+        fs: &Arc<dyn Fs>,
+        dir: &Path,
+        k: &'static Kernels,
+    ) -> Result<bool> {
+        match self {
+            Src::Wal { ops, pos } => {
+                let p = pos.map_or(0, |p| p + 1);
+                *pos = Some(p);
+                Ok(p < ops.ops.len())
+            }
+            Src::Tables { list, at, cur } => loop {
+                if let Some(r) = cur {
+                    let rep = &mut inputs[r.input].rep;
+                    if r.next(rep)? {
+                        return Ok(true);
+                    }
+                    *cur = None;
+                }
+                let Some(&i) = list.get(*at) else {
+                    return Ok(false);
+                };
+                *at += 1;
+                if !inputs[i].missing {
+                    *cur = Some(Box::new(TableReader::open(i, &inputs[i], fs, dir, k)?));
+                }
+            },
+        }
+    }
+
+    fn wal_op(ops: &WalOps, pos: Option<usize>) -> Option<&WalOp> {
+        ops.ops.get(pos?)
+    }
+
+    fn key(&self) -> &[u8] {
+        match self {
+            Src::Wal { ops, pos } => Self::wal_op(ops, *pos).map_or(&[], |o| ops.key(o)),
+            Src::Tables { cur, .. } => cur.as_ref().map_or(&[], |r| &r.entry.key),
+        }
+    }
+
+    fn seq(&self) -> Seq {
+        match self {
+            Src::Wal { ops, pos } => Self::wal_op(ops, *pos).map_or(0, |o| o.seq),
+            Src::Tables { cur, .. } => cur.as_ref().map_or(0, |r| r.entry.seq),
+        }
+    }
+
+    fn class(&self) -> Class {
+        match self {
+            Src::Wal { ops, pos } => match Self::wal_op(ops, *pos) {
+                Some(o) if o.kind == Kind::Value => Class::Inline(0, o.value_len),
+                _ => Class::Tomb,
+            },
+            Src::Tables { cur, .. } => cur.as_ref().map_or(Class::Tomb, |r| r.class),
+        }
+    }
+
+    /// The input table of the current entry (none for the WAL).
+    fn input(&self) -> Option<usize> {
+        match self {
+            Src::Wal { .. } => None,
+            Src::Tables { cur, .. } => cur.as_ref().map(|r| r.input),
+        }
+    }
+
+    fn value(&self) -> &[u8] {
+        match self {
+            Src::Wal { ops, pos } => Self::wal_op(ops, *pos).map_or(&[], |o| ops.value(o)),
+            Src::Tables { cur, .. } => cur.as_ref().map_or(&[], |r| r.value()),
+        }
+    }
+
+    fn large(&self, r: &LargeRef, out: Option<&mut Vec<u8>>) -> Result<bool> {
+        match self {
+            Src::Tables { cur: Some(t), .. } => t.large(r, out),
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Internal order of two sources' current entries: key ascending, seq
+/// descending, then the earlier source.
+fn src_less(srcs: &[Src], a: usize, b: usize) -> bool {
+    match srcs[a].key().cmp(srcs[b].key()) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => match srcs[a].seq().cmp(&srcs[b].seq()) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => a < b,
+        },
+    }
+}
+
+fn sift_down(heap: &mut [usize], srcs: &[Src], mut i: usize) {
+    let n = heap.len();
+    loop {
+        let (l, r) = (2 * i + 1, 2 * i + 2);
+        let mut m = i;
+        if l < n && src_less(srcs, heap[l], heap[m]) {
+            m = l;
+        }
+        if r < n && src_less(srcs, heap[r], heap[m]) {
+            m = r;
+        }
+        if m == i {
+            return;
+        }
+        heap.swap(i, m);
+        i = m;
+    }
+}
+
+/// The range tombstones, asked in ascending key order: the newest seq of
+/// those that hold a key.
+struct Cover {
+    frags: Vec<SalvagedFrag>,
+    next: usize,
+    /// `(seq, index)` of every fragment started at or before the last key
+    /// asked; those that ended before it are dropped as they surface.
+    live: BinaryHeap<(Seq, usize)>,
+}
+
+impl Cover {
+    fn new(mut frags: Vec<SalvagedFrag>) -> Cover {
+        frags.sort_by(|a, b| a.start.cmp(&b.start));
+        Cover {
+            frags,
+            next: 0,
+            live: BinaryHeap::new(),
+        }
+    }
+
+    /// The newest seq of a range tombstone holding `key` (0: none). Keys
+    /// must come in ascending order.
+    fn at(&mut self, key: &[u8]) -> Seq {
+        while let Some(f) = self.frags.get(self.next)
+            && f.start.as_slice() <= key
+        {
+            self.live.push((f.seq, self.next));
+            self.next += 1;
+        }
+        while let Some(&(s, i)) = self.live.peek() {
+            if self.frags[i].end.as_deref().is_some_and(|e| e <= key) {
+                self.live.pop();
+            } else {
+                return s;
+            }
+        }
+        0
+    }
+}
+
+// ───────────────────────────── the merge ─────────────────────────────
+
+/// The output tables, written (or, in a dry run, only counted) one after
+/// another, cut as compaction cuts its outputs: at `table_bytes` of
+/// estimated entry bytes or at `output_key_limit` keys.
+struct Sink<'a> {
+    fs: &'a Arc<dyn Fs>,
+    dir: &'a Path,
+    dry: bool,
+    identity: Identity,
+    table_opts: table2::Table2Options,
+    ledger: &'a Arc<Ledger>,
+    table_bytes: u64,
+    key_limit: u64,
+    /// The next file number.
+    next: u64,
+    /// Every output's number, in key order.
+    numbers: Vec<u64>,
+    /// The finished outputs' records.
+    metas: Vec<TableMeta>,
+    cur: Option<OpenOut>,
+}
+
+struct OpenOut {
+    out: Option<Output>,
+    size: u64,
+    keys: u64,
+}
+
+impl Sink<'_> {
+    fn add(&mut self, key: &[u8], seq: Seq, value: &[u8]) -> Result<()> {
+        if self
+            .cur
+            .as_ref()
+            .is_some_and(|c| c.size >= self.table_bytes || c.keys >= self.key_limit)
+        {
+            self.cut()?;
+        }
+        if self.cur.is_none() {
+            let number = self.next;
+            self.next = number
+                .checked_add(1)
+                .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
+            self.numbers.push(number);
+            let out = if self.dry {
+                None
+            } else {
+                Some(Output::create(
+                    self.fs,
+                    self.dir,
+                    number,
+                    &self.identity,
+                    self.table_opts,
+                    self.ledger,
+                )?)
+            };
+            self.cur = Some(OpenOut {
+                out,
+                size: 0,
+                keys: 0,
+            });
+        }
+        if let Some(c) = self.cur.as_mut() {
+            if let Some(o) = c.out.as_mut() {
+                o.add(key, seq, Kind::Value, value, true)?;
+            }
+            c.size = c
+                .size
+                .saturating_add(key.len() as u64)
+                .saturating_add(value.len() as u64)
+                .saturating_add(ENTRY_OVERHEAD);
+            c.keys += 1;
+        }
+        Ok(())
+    }
+
+    /// Finishes the open output (synced, by `Output::finish`).
+    fn cut(&mut self) -> Result<()> {
+        if let Some(c) = self.cur.take()
+            && let Some(o) = c.out
+        {
+            self.metas.push(o.finish()?);
+        }
+        Ok(())
+    }
+
+    /// A failed merge: every output it created is removed (best effort:
+    /// no manifest names them, and open moves any left to `lost/`).
+    fn discard(&mut self) {
+        self.cur = None;
+        if self.dry || self.numbers.is_empty() {
+            return;
+        }
+        for &n in &self.numbers {
+            let _ = self.fs.remove(&table_path(self.dir, n));
+        }
+        let _ = self.fs.sync_dir(self.dir);
+    }
+}
+
+/// The streaming k-way merge (§2.4): the WAL's ops and one cursor per
+/// table source, in internal order. Per user key, its versions newest
+/// first: one a range tombstone with a newer seq holds is dropped (as
+/// compaction's GC drops it); the rest go through compaction's
+/// [`DropRule`] at `oldest = last_seq`, bottom level (no snapshot is live
+/// offline), which keeps the newest version unless it is a tombstone. A
+/// lost value (key and seq verified) is a point tombstone at its seq. A
+/// large value is read (one at a time) only for the version that is kept,
+/// and only checked otherwise. Counts each table entry as recovered or as
+/// a lost value.
+fn merge(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    k: &'static Kernels,
+    plan: &mut Plan,
+    wal: WalOps,
+    last_seq: Seq,
+    sink: &mut Sink<'_>,
+) -> Result<()> {
+    let mut srcs: Vec<Src> = Vec::with_capacity(plan.cursors.len() + 1);
+    if !wal.ops.is_empty() {
+        srcs.push(Src::Wal {
+            ops: wal,
+            pos: None,
+        });
+    }
+    for c in &plan.cursors {
+        srcs.push(Src::Tables {
+            list: c.clone(),
+            at: 0,
+            cur: None,
+        });
+    }
+    let mut heap = Vec::with_capacity(srcs.len());
+    for (i, s) in srcs.iter_mut().enumerate() {
+        if s.advance(&mut plan.inputs, fs, dir, k)? {
+            heap.push(i);
+        }
+    }
+    for i in (0..heap.len() / 2).rev() {
+        sift_down(&mut heap, &srcs, i);
+    }
+    let mut cover = Cover::new(std::mem::take(&mut plan.frags));
+    let mut rule = DropRule::new(last_seq, true);
+    let skip_lost = planted(Canary::RepairSkipsTombstone);
+    let mut cur_key: Vec<u8> = Vec::new();
+    let mut started = false;
+    // No version of the current key went through the rule yet.
+    let mut first = true;
+    let mut key_cover: Seq = 0;
+    // The one large value held at a time.
+    let mut large: Vec<u8> = Vec::new();
+    while let Some(&w) = heap.first() {
+        let s = &srcs[w];
+        let seq = s.seq();
+        if !started || cur_key.as_slice() != s.key() {
+            cur_key.clear();
+            cur_key.extend_from_slice(s.key());
+            started = true;
+            rule.next_key();
+            first = true;
+            key_cover = cover.at(&cur_key);
+        }
+        let covered = seq < key_cover;
+        let (kind, recovered) = match s.class() {
+            Class::Tomb => (Kind::Tombstone, true),
+            Class::Inline(..) | Class::Run(..) => (Kind::Value, true),
+            Class::Lost => (Kind::Tombstone, false),
+            Class::Large(r) => {
+                large.clear();
+                let want = !covered && first;
+                let ok = s.large(&r, want.then_some(&mut large))?;
+                if ok {
+                    (Kind::Value, true)
+                } else {
+                    (Kind::Tombstone, false)
+                }
+            }
+        };
+        if let Some(i) = s.input() {
+            let rep = &mut plan.inputs[i].rep;
+            if recovered {
+                rep.entries_recovered += 1;
+            } else {
+                rep.values_lost += 1;
+            }
+        }
+        // The planted `RepairSkipsTombstone` drops a lost value instead of
+        // passing its tombstone to the rule.
+        if !covered && (recovered || !skip_lost) {
+            let keep = rule.keep(seq, kind);
+            first = false;
+            if keep && kind == Kind::Value {
+                let value = match s.class() {
+                    Class::Large(_) => large.as_slice(),
+                    _ => s.value(),
+                };
+                sink.add(&cur_key, seq, value)?;
+            }
+        }
+        if srcs[w].advance(&mut plan.inputs, fs, dir, k)? {
+            sift_down(&mut heap, &srcs, 0);
+        } else {
+            heap.swap_remove(0);
+            sift_down(&mut heap, &srcs, 0);
+        }
+    }
+    sink.cut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frag(s: &str, e: Option<&str>, seq: Seq) -> SalvagedFrag {
+        SalvagedFrag {
+            start: s.as_bytes().to_vec(),
+            end: e.map(|e| e.as_bytes().to_vec()),
+            seq,
+        }
+    }
+
+    #[test]
+    fn cover_is_the_newest_holding_fragment() {
+        let mut c = Cover::new(vec![
+            frag("c", Some("f"), 5),
+            frag("a", Some("d"), 9),
+            frag("e", None, 3),
+        ]);
+        assert_eq!(c.at(b"0"), 0);
+        assert_eq!(c.at(b"a"), 9);
+        assert_eq!(c.at(b"c"), 9);
+        assert_eq!(c.at(b"d"), 5, "[a, d) ends before d");
+        assert_eq!(c.at(b"e"), 5);
+        assert_eq!(c.at(b"f"), 3, "[c, f) ends before f; [e, inf) holds");
+        assert_eq!(c.at(b"zzz"), 3);
+    }
+
+    #[test]
+    fn json_strings_and_keys_escape() {
+        let mut s = String::new();
+        json_str(&mut s, "a\"b\\c\n\u{1}");
+        assert_eq!(s, "\"a\\\"b\\\\c\\n\\u0001\"");
+        let mut s = String::new();
+        json_ranges(
+            &mut s,
+            &[KeyRange {
+                lower: Some(vec![0x00, 0xab]),
+                upper: None,
+            }],
+        );
+        assert_eq!(s, "[{\"lower\":\"00ab\",\"upper\":null}]");
+    }
+
+    #[test]
+    fn window_holds_one_group_at_least() {
+        assert_eq!(window_pages(0, 1), 1);
+        assert_eq!(window_pages(0, 100), 16);
+        assert_eq!(window_pages(2, 3), 3);
+        assert_eq!(window_pages(64, 1000), 65);
+        assert_eq!(window_pages(500, 1000), 65);
+        assert_eq!(window_pages(64, 10), 65, "a group is never cut");
+    }
 }
