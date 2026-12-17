@@ -605,6 +605,16 @@ pub mod canary {
         /// Slice 049e (§11 question 6): the input skip compares the run's
         /// `gc_seq` with `L.max_seq` only, not with `L.rd_max_seq`.
         SkipIgnoresRdSeq,
+        /// Slice 059b: a `Corruption` a compaction reads from an input
+        /// table poisons the store (the behaviour before the slice).
+        IsolatePoisons,
+        /// Slice 059b: the compaction worker retries a pick refused for an
+        /// isolated table at once, counting each refusal, while nothing
+        /// changes.
+        RefusalBusyLoops,
+        /// Slice 059b: a job that failed on a corrupt input leaves its
+        /// outputs on disk.
+        KeepsFailedOutputs,
     }
 
     thread_local! {
@@ -775,6 +785,10 @@ mod canary {
         GcAfterFloorDrop,
         #[allow(dead_code)]
         SkipIgnoresRdSeq,
+        // Slice 059b.
+        IsolatePoisons,
+        RefusalBusyLoops,
+        KeepsFailedOutputs,
     }
 
     #[inline(always)]
