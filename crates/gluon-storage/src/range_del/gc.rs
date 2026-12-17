@@ -374,4 +374,190 @@ mod tests {
         assert_eq!(GcCursor::new(&l, 6, false).gc(b"c"), 5);
         assert_eq!(GcCursor::new(&l, 6, true).gc(b"c"), 9);
     }
+
+    // -----------------------------------------------------------------------
+    // Speed proof (slice 049e §6; §12 red-test answer 4; gate §12.7)
+
+    /// The bench's keys: `k{i:015}`, 16 bytes, as `getpath_bench` and
+    /// `rdel_bench` build them.
+    fn bench_key(i: u64) -> Vec<u8> {
+        format!("k{i:015}").into_bytes()
+    }
+
+    fn bench_env(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// `n` fragments over `keys` keys of stride `keys / n`, each of one
+    /// sequence (`j + 1`): `dense`, each fragment covers its whole stride
+    /// (touching: every key is inside one); else 1 key in 64 of its stride
+    /// is inside one (the first `stride / 64`).
+    fn bench_list(n: u64, keys: u64, dense: bool) -> FragList {
+        let mut b = FragListBuilder::with_capacity(n as usize, n as usize, 32 * n as usize);
+        if n == 0 {
+            return b.finish();
+        }
+        let stride = keys / n;
+        let width = if dense { stride } else { (stride / 64).max(1) };
+        for j in 0..n {
+            let (s, e) = (bench_key(j * stride), bench_key(j * stride + width));
+            b.push(&s, Some(&e), &[j + 1]).unwrap();
+        }
+        b.finish()
+    }
+
+    /// Best of `reps` timings of `f`, in ns per op over `ops` ops.
+    fn best_ns(reps: u32, ops: u64, mut f: impl FnMut() -> u64) -> f64 {
+        let mut best = f64::MAX;
+        let mut sink = 0u64;
+        for _ in 0..reps {
+            let t = std::time::Instant::now();
+            sink = sink.wrapping_add(f());
+            let ns = t.elapsed().as_nanos() as f64 / ops as f64;
+            best = best.min(ns);
+        }
+        std::hint::black_box(sink);
+        best
+    }
+
+    /// Slice 049e §6, cell `gc_cursor` (lib-level, B only; ignored: runs
+    /// with the maintainer's approval token). Rows
+    /// `gc_bench row: label=.. pass=.. level=.. cell=.. ..`:
+    ///
+    /// - `gc_cursor`: ns per user key for `GcCursor::gc` as the merge key
+    ///   advances over `GLUON_GC_BENCH_KEYS` (default 1,048,576) ascending
+    ///   keys, at 0, 16, 256 and 4,096 fragments of `M`, keys `dense`
+    ///   (every key inside a fragment) and `sparse` (1 in 64).
+    /// - `cover_seq`: `FragList::cover` on the same list and key stream
+    ///   (the same pass, the same binary).
+    /// - `cover_rand`: `FragList::cover` on the same list with the keys in
+    ///   a random order (P2's `cover` shape: no locality). Gate (§12.7):
+    ///   `gc_cursor` <= 1.10 x `cover` at the same fragment count, per user
+    ///   key; both references are reported, `cover_rand` being P2's.
+    /// - `beneath`: ns per fragment for `Beneath::nothing` over 4,096
+    ///   sparse fragments, against 1, 16 and 256 deeper tables of one
+    ///   level (disjoint, tiling the keys), all fragments asked in order.
+    ///
+    /// Allocations: none per op (the cursor and `Beneath` hold indices);
+    /// the `beneath` row's time includes one `Beneath::new` (its per-level
+    /// vector) per round of 4,096 fragments, as a job makes one.
+    ///
+    /// ```sh
+    /// GLUON_SIMD=neon GLUON_GC_BENCH_PASS=1 $LIB_BIN --ignored --nocapture --exact \
+    ///   range_del::gc::tests::gc_cursor_bench
+    /// ```
+    #[test]
+    #[ignore = "benchmark: run with the maintainer's approval token"]
+    fn gc_cursor_bench() {
+        use crate::budget::{Ledger, Limits};
+        use crate::fs::{Fs, SimFs, SimRng};
+        use crate::key::MAX_SEQ;
+        use crate::manifest::TableMeta;
+        use crate::table_cache::TableCache;
+
+        let keys = bench_env("GLUON_GC_BENCH_KEYS", 1 << 20);
+        let reps = bench_env("GLUON_GC_BENCH_REPS", 5) as u32;
+        let pass = std::env::var("GLUON_GC_BENCH_PASS").unwrap_or_else(|_| "0".into());
+        let label = std::env::var("GLUON_GC_BENCH_LABEL").unwrap_or_else(|_| "B".into());
+        let level = gluon_simd::kernels().level().name();
+        let row = |cell: &str, rest: &str| {
+            println!("gc_bench row: label={label} pass={pass} level={level} cell={cell} {rest}");
+        };
+        // The keys, flat: 16 bytes each, ascending.
+        let flat: Vec<u8> = (0..keys).flat_map(bench_key).collect();
+        let key = |i: u64| &flat[(i * 16) as usize..(i * 16 + 16) as usize];
+        let mut order: Vec<u64> = (0..keys).collect();
+        let mut rng = SimRng::new(49_046);
+        for i in (1..order.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            order.swap(i, j);
+        }
+        for dense in [true, false] {
+            let shape = if dense { "dense" } else { "sparse" };
+            for n in [0u64, 16, 256, 4_096] {
+                let l = bench_list(n, keys, dense);
+                let rest = format!("fragments={n} keys={shape} ops={keys}");
+                let gc = best_ns(reps, keys, || {
+                    let mut c = GcCursor::new(&l, MAX_SEQ, false);
+                    (0..keys).map(|i| c.gc(key(i))).fold(0, u64::wrapping_add)
+                });
+                row("gc_cursor", &format!("{rest} ns_per_op={gc:.2}"));
+                let seq = best_ns(reps, keys, || {
+                    (0..keys)
+                        .map(|i| l.cover(key(i), MAX_SEQ))
+                        .fold(0, u64::wrapping_add)
+                });
+                row("cover_seq", &format!("{rest} ns_per_op={seq:.2}"));
+                let rand = best_ns(reps, keys, || {
+                    order
+                        .iter()
+                        .map(|&i| l.cover(key(i), MAX_SEQ))
+                        .fold(0, u64::wrapping_add)
+                });
+                row("cover_rand", &format!("{rest} ns_per_op={rand:.2}"));
+                row(
+                    "gc_ratio",
+                    &format!(
+                        "{rest} gc_over_cover_seq={:.3} gc_over_cover_rand={:.3}",
+                        gc / seq,
+                        gc / rand
+                    ),
+                );
+            }
+        }
+        // `Beneath`: deeper tables of one level, tiling the keys.
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let ledger = Arc::new(Ledger::new(Limits {
+            budget: 1 << 40,
+            memtables: 1 << 30,
+            block_cache: 1 << 30,
+            background: 1 << 30,
+            metadata: 1 << 30,
+        }));
+        let cache = TableCache::new(fs, "/bench".into(), None, ledger, 1 << 10);
+        let frags = bench_list(4_096, keys, false);
+        let rounds = bench_env("GLUON_GC_BENCH_BENEATH_ROUNDS", 256);
+        for t in [1u64, 16, 256] {
+            let span = keys / t;
+            let level: Vec<Arc<TableHandle>> = (0..t)
+                .map(|i| {
+                    cache.handle(
+                        TableMeta {
+                            number: i + 1,
+                            size: 4096,
+                            smallest: bench_key(i * span),
+                            largest: bench_key((i + 1) * span - 1),
+                            min_seq: 1,
+                            max_seq: 1,
+                            entries: span,
+                            nonce: 0,
+                            store_uuid: [0; 16],
+                            origin_shard: 0,
+                            rd: None,
+                        },
+                        false,
+                    )
+                })
+                .collect();
+            let levels = vec![level];
+            let ops = rounds * frags.len() as u64;
+            let ns = best_ns(reps, ops, || {
+                let mut met = 0u64;
+                for _ in 0..rounds {
+                    let mut b = Beneath::new(&levels);
+                    for i in 0..frags.len() {
+                        met += u64::from(!b.nothing(frags.start(i), frags.end(i)));
+                    }
+                }
+                met
+            });
+            row(
+                "beneath",
+                &format!("fragments=4096 tables={t} ops={ops} ns_per_op={ns:.2}"),
+            );
+        }
+    }
 }

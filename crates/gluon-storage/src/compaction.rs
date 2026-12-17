@@ -2607,7 +2607,7 @@ mod bound_tests {
             };
             let mut sec = Sections::new(carry, cap);
             let ctx = format!("seed {seed}, cap {cap}, {} fragments", list.len());
-            let mut take = |sec: &mut Sections, c: Option<&[u8]>| {
+            let take = |sec: &mut Sections, c: Option<&[u8]>| {
                 let p = sec.take(c).unwrap_or_else(|e| panic!("{ctx}: take: {e}"));
                 if let Some(p) = p {
                     let pages = section_bytes(&p).div_ceil(SECTION_PAGE_STREAM) * PAGE_SIZE as u64;
