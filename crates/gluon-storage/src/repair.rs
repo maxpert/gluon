@@ -60,6 +60,49 @@
 //!   segment that lost nothing is moved after the commit; a crash before
 //!   that lets open delete it, which loses nothing (its records are in the
 //!   outputs).
+//!
+//! # Decisions of the re-review's fixes (§11)
+//!
+//! - **Segments open would refuse are moved before the commit (M-A).**
+//!   Every old segment is off the new chain and below the new floor
+//!   segment, so `Db::open` with `paranoid_checks` refuses the repaired
+//!   store while one of them with a bad header that holds a record is in
+//!   `wal/` (open's `below_damaged`). Each such segment (see
+//!   [`set_aside`]: a damaged one newer than the old tail, the floor
+//!   segment when no chain reads from it, one below the chain found on the
+//!   manifest-lost path, one below the old floor) is moved into `lost/`
+//!   before the commit, as open's `move_in` moves a file (synced, renamed,
+//!   `lost/` synced, then `wal/`), before the old tail is sealed and the
+//!   new floor segment created. It is not copied first, nor touched after
+//!   the commit. A crash before the commit leaves the old store as open
+//!   itself would leave it with that segment set aside: open (without
+//!   `paranoid_checks`) treats a damaged segment that is missing as it
+//!   treats one it copies aside, and reads the same. When the segment is
+//!   the floor (no chain reads) the old store did not open before the
+//!   repair, and does not after such a crash either ("floor segment
+//!   missing" instead of "bad header"); a rerun repairs it.
+//! - **Below the chain found on the manifest-lost path (L-4)**, a segment
+//!   that holds a record counts whole in [`WalRepair::bytes_lost`]: without
+//!   a chain to it its records' seqs cannot be checked against the tables'.
+//!   This only arises when a segment's header is damaged or its link to the
+//!   chain is broken; a store whose chain reads from its lowest segment has
+//!   none.
+//! - **No source sync after a failed `lost/` sync (L-2).** A failed sync of
+//!   `lost/` before the commit fails the repair at once. After the commit,
+//!   once one has failed, no later step syncs `lost/` or a source
+//!   directory (the store directory, `wal/`), so a file renamed into
+//!   `lost/` is never left under neither name; every file renamed or
+//!   removed from then on is listed in [`RepairReport::not_moved`].
+//! - **A failed directory sync inside the commit.** The commit is
+//!   `ManifestWriter::create`'s rename of `CURRENT.tmp` onto `CURRENT`,
+//!   then its `sync_dir` of the store directory. If that `sync_dir` fails,
+//!   [`repair`] returns `Err` although the live store is already the
+//!   repaired one (the rename has happened; a power loss may or may not
+//!   undo it). Nothing is lost either way: `Db::open` succeeds on the store
+//!   as it is (repaired, the originals not yet moved, which open deals
+//!   with as after a crash past the commit), and a rerun of [`repair`]
+//!   succeeds too, losing nothing more. Only `gluon-fsck --repair`'s exit
+//!   code (2, "failed") is misleading in that case.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -422,7 +465,15 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 ///    input table, the old WAL segments and the old manifests are moved to
 ///    `lost/` (those copied there are removed instead). Nothing after the
 ///    commit fails the repair: a file not moved is reported in
-///    [`RepairReport::not_moved`].
+///    [`RepairReport::not_moved`]. Re-review M-A: before the seal, the WAL
+///    segments open would refuse once the new floor is above them (a bad
+///    header, a record in them) are moved into `lost/`, not copied.
+///
+/// One exception to "a failed repair leaves the old store": a failed
+/// `sync_dir` inside `ManifestWriter::create`, after its rename onto
+/// `CURRENT`, returns `Err` while the live store is already the repaired
+/// one. `Db::open` and a rerun both succeed with no loss; only
+/// `gluon-fsck`'s exit code (2) is misleading (see the module docs).
 pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<RepairReport> {
     let limits = opts.open.check()?;
     let dry = opts.dry_run;
@@ -563,9 +614,18 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .iter()
         .filter_map(|n| db::parse_log_name(n).map(|s| (n.clone(), s)))
         .collect();
+    // Re-review M-A: the segments open would refuse once the new floor
+    // segment is above them are moved into lost/ before the commit (as
+    // open itself sets them aside), neither copied nor touched after it.
+    let aside = |s: &u64| walr.set_aside.contains(s);
+    let wal_aside: Vec<String> = wal_all
+        .iter()
+        .filter(|(_, s)| aside(s))
+        .map(|(n, _)| n.clone())
+        .collect();
     let wal_copies: Vec<String> = wal_all
         .iter()
-        .filter(|(_, s)| walr.lost_segs.contains(s))
+        .filter(|(_, s)| walr.lost_segs.contains(s) && !aside(s))
         .map(|(n, _)| n.clone())
         .collect();
     // Moved: every segment not copied, and the sealed tail (no longer the
@@ -573,12 +633,12 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let moved_seg = |s: u64| !walr.lost_segs.contains(&s) || seal.is_some_and(|(t, _)| t == s);
     let wal_moves: Vec<String> = wal_all
         .iter()
-        .filter(|(_, s)| moved_seg(*s))
+        .filter(|(_, s)| !aside(s) && moved_seg(*s))
         .map(|(n, _)| n.clone())
         .collect();
     let wal_removes: Vec<String> = wal_all
         .iter()
-        .filter(|(_, s)| !moved_seg(*s))
+        .filter(|(_, s)| !aside(s) && !moved_seg(*s))
         .map(|(n, _)| n.clone())
         .collect();
     let manifests: Vec<String> = top
@@ -598,7 +658,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // exists and its entry is durable, and every file to be renamed
         // into it is synced (its bytes durable before its name moves, as
         // open's `move_in`).
-        let wal_wanted = !wal_moves.is_empty() || !wal_copies.is_empty();
+        let wal_wanted = !wal_moves.is_empty() || !wal_copies.is_empty() || !wal_aside.is_empty();
         if !table_moves.is_empty() || wal_wanted || !manifests.is_empty() {
             lost.prepare()?;
         }
@@ -614,6 +674,21 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         }
         for n in &wal_copies {
             lost.copy_in(&wal_dir.join(n), n)?;
+        }
+        // Re-review M-A: the segments open would refuse, moved (as open's
+        // `move_in`: each synced, renamed, then `lost/` synced before
+        // `wal/`). Before the seal and the new floor segment, so that a
+        // crash leaves the old store as open would leave it, with them set
+        // aside; any failure here fails the repair before the commit.
+        if !wal_aside.is_empty() {
+            let to = lost.reserve(&wal_aside);
+            let lost_dir = dir.join(db::LOST_DIR);
+            for (n, t) in wal_aside.iter().zip(&to) {
+                fs.sync_file(&wal_dir.join(n))?;
+                fs.rename(&wal_dir.join(n), &lost_dir.join(t))?;
+            }
+            fs.sync_dir(&lost_dir)?;
+            fs.sync_dir(&wal_dir)?;
         }
         let table_pairs: Vec<(String, String)> = table_moves
             .iter()
@@ -678,15 +753,16 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
                 not_moved.push(format!("{}/{n}", db::WAL_DIR));
             }
         }
-        for (n, m) in wal_removes
-            .iter()
-            .zip(remove_copied(&*fs, &wal_dir, &wal_removes))
-        {
+        // Re-review L-2: once a sync of lost/ has failed, no source
+        // directory is synced any more.
+        let removed = remove_copied(&*fs, &wal_dir, &wal_removes, lost.sync_failed());
+        for (n, m) in wal_removes.iter().zip(removed) {
             if m != Moved::Durably {
                 not_moved.push(format!("{}/{n}", db::WAL_DIR));
             }
         }
-        for (n, m) in manifests.iter().zip(remove_copied(&*fs, dir, &manifests)) {
+        let removed = remove_copied(&*fs, dir, &manifests, lost.sync_failed());
+        for (n, m) in manifests.iter().zip(removed) {
             if m != Moved::Durably {
                 not_moved.push(n.clone());
             }
@@ -776,9 +852,11 @@ fn list_or_empty(fs: &dyn Fs, dir: &Path) -> Result<Vec<String>> {
 }
 
 /// After the commit: removes the files `names` of `src`, each already
-/// copied into `lost/` before the commit (review 1, M3), then syncs `src`.
-/// Never fails: returns, per file, whether it is gone durably.
-fn remove_copied(fs: &dyn Fs, src: &Path, names: &[String]) -> Vec<Moved> {
+/// copied into `lost/` before the commit (review 1, M3), then syncs `src`
+/// unless `no_sync` (re-review L-2: a sync of `lost/` failed, so no source
+/// directory is synced again; each removal is then not durable). Never
+/// fails: returns, per file, whether it is gone durably.
+fn remove_copied(fs: &dyn Fs, src: &Path, names: &[String], no_sync: bool) -> Vec<Moved> {
     let mut out: Vec<Moved> = names
         .iter()
         .map(|n| match fs.remove(&src.join(n)) {
@@ -786,7 +864,7 @@ fn remove_copied(fs: &dyn Fs, src: &Path, names: &[String]) -> Vec<Moved> {
             Err(_) => Moved::Not,
         })
         .collect();
-    if out.contains(&Moved::Durably) && fs.sync_dir(src).is_err() {
+    if out.contains(&Moved::Durably) && (no_sync || fs.sync_dir(src).is_err()) {
         for m in &mut out {
             if *m == Moved::Durably {
                 *m = Moved::NotDurably;
@@ -1446,6 +1524,12 @@ struct WalRead {
     /// The segments whose bytes count in `bytes_lost` (review 1, M3: copied
     /// into `lost/` before the commit), ascending.
     lost_segs: Vec<u64>,
+    /// Re-review M-A: the segments whose header is bad but which hold a
+    /// record and which will not be on the new chain, so that `Db::open`
+    /// with `paranoid_checks` would refuse the repaired store while one is
+    /// in `wal/`. Moved (not copied) into `lost/` before the commit, as
+    /// open sets them aside. Ascending. See [`set_aside`].
+    set_aside: Vec<u64>,
 }
 
 /// Bytes of a record's frame around its body: its header and its link.
@@ -1504,9 +1588,25 @@ fn read_wal(
             out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
             out.lost_segs.push(n);
         }
+        out.set_aside = set_aside(fs, dir, &segs, &[], &out.lost_segs, from)?;
         return Ok(out);
     };
     let numbers = chain.chain.clone();
+    // Re-review L-4: on the manifest-lost path a chain found from a floor
+    // above the lowest segment leaves the segments below it off the chain:
+    // one that holds a record (its header damaged, or its link to the
+    // chain broken) is counted lost. Its records' seqs cannot be checked
+    // against the tables' without a chain, so it counts whole.
+    let mut below_lost: Vec<u64> = Vec::new();
+    if matches!(floor, WalFloor::Lowest(_))
+        && let Some(&first) = numbers.first()
+    {
+        for &n in segs.iter().filter(|&&n| n < first) {
+            if wal_holds_record(fs, dir, n)? {
+                below_lost.push(n);
+            }
+        }
+    }
     // Review 1, H2: segments newer than the tail whose header is bad
     // although a record in them proves them synced. Their records are not
     // salvaged (a follow-up): every byte of them is lost.
@@ -1621,8 +1721,14 @@ fn read_wal(
         out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
         out.lost_segs.push(n);
     }
+    for n in below_lost {
+        out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
+        out.lost_segs.push(n);
+    }
     out.lost_segs.sort_unstable();
     out.lost_segs.dedup();
+    let tail = numbers.last().copied().unwrap_or(0);
+    out.set_aside = set_aside(fs, dir, &segs, &numbers, &out.lost_segs, tail)?;
     // Key order: key ascending, seq descending (the arena stays in log
     // order; only the op records move).
     let WalOps { arena, ops } = &mut out.ops;
@@ -1631,6 +1737,60 @@ fn read_wal(
             .cmp(&arena[b.at..b.at + b.key_len])
             .then(b.seq.cmp(&a.seq))
     });
+    Ok(out)
+}
+
+/// Whether segment `n` holds a record (`wal::holds_record`); a segment
+/// gone, or with a WAL version 1 header, holds none here.
+fn wal_holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
+    match wal::holds_record(fs, dir, n, &mut |_| {}) {
+        Ok(b) => Ok(b),
+        Err(Error::InvalidArgument(_)) => Ok(false),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Re-review M-A: the segments of `segs` that `Db::open` with
+/// `paranoid_checks` would refuse once the new floor segment is above them
+/// (its `below_damaged`: off the chain, below the tail, header bad, holding
+/// a record), ascending. Every old segment is off the new chain, so each
+/// such one is set aside before the commit. Two kinds, by place:
+///
+/// - one counted lost (`lost`): a segment newer than the old tail that the
+///   chain marks damaged (review 1, H2), the floor segment when no chain
+///   reads from it, one below the chain on the manifest-lost path (L-4);
+/// - one below `limit` (the old tail, or the floor when no chain reads)
+///   and off the old chain (`chain`), not counted: below the manifest's
+///   floor its records are in the tables already (open sets such a segment
+///   aside too, and counts nothing lost).
+///
+/// A segment above `limit` that is not counted (a torn one newer than the
+/// tail, with no record) is left to the moves after the commit. Reads
+/// each candidate's header, and a bad-headed one whole.
+fn set_aside(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    segs: &[u64],
+    chain: &[u64],
+    lost: &[u64],
+    limit: u64,
+) -> Result<Vec<u64>> {
+    let mut out = Vec::new();
+    for &n in segs {
+        if chain.contains(&n) || (n >= limit && !lost.contains(&n)) {
+            continue;
+        }
+        let bad = match wal::header_valid(fs, dir, n) {
+            Ok(valid) => !valid,
+            Err(Error::InvalidArgument(_)) => false,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if bad && wal_holds_record(fs, dir, n)? {
+            out.push(n);
+        }
+    }
     Ok(out)
 }
 

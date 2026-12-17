@@ -1916,6 +1916,12 @@ pub(crate) struct LostDir<'a> {
     lens: Option<Vec<(String, u64)>>,
     /// This open created it (if missing) and synced its entry.
     ready: bool,
+    /// Slice 059c (repair, re-review L-2): a sync of it in
+    /// [`LostDir::rename_reserved`] failed. From then on no source directory
+    /// is synced (a source synced while a file's new name here is not
+    /// durable could leave the file under neither name after a power loss),
+    /// nor is it synced again.
+    sync_failed: bool,
 }
 
 impl<'a> LostDir<'a> {
@@ -1933,6 +1939,7 @@ impl<'a> LostDir<'a> {
             taken: present.iter().cloned().collect(),
             lens: None,
             ready: false,
+            sync_failed: false,
         }
     }
 
@@ -2107,6 +2114,10 @@ impl<'a> LostDir<'a> {
     /// syncs its inputs before the commit, and has read every byte of them
     /// it could; a damaged input may not read at all). It never fails: it
     /// returns, per file, what happened (see [`Moved`]).
+    ///
+    /// Re-review L-2: once a sync of `lost/` here has failed
+    /// ([`LostDir::sync_failed`]), this and every later call sync nothing,
+    /// and report each file renamed as [`Moved::NotDurably`].
     pub(crate) fn rename_reserved(&mut self, src: &Path, moves: &[(String, String)]) -> Vec<Moved> {
         let mut out: Vec<Moved> = moves
             .iter()
@@ -2123,7 +2134,10 @@ impl<'a> LostDir<'a> {
             // The destination first; the source only once it is synced
             // (a source synced alone could leave a file under neither name
             // after a power loss).
-            let lost_synced = self.fs.sync_dir(&self.path).is_ok();
+            let lost_synced = !self.sync_failed && self.fs.sync_dir(&self.path).is_ok();
+            if !lost_synced {
+                self.sync_failed = true;
+            }
             let src_synced = lost_synced && self.fs.sync_dir(src).is_ok();
             if !(lost_synced && src_synced) {
                 for m in &mut out {
@@ -2134,6 +2148,13 @@ impl<'a> LostDir<'a> {
             }
         }
         out
+    }
+
+    /// Slice 059c (repair, re-review L-2): whether a sync of it in
+    /// [`LostDir::rename_reserved`] has failed; the caller then syncs no
+    /// source directory either.
+    pub(crate) fn sync_failed(&self) -> bool {
+        self.sync_failed
     }
 
     /// Copies the file `src` into it under `name` (a free variant of it)
