@@ -615,6 +615,16 @@ pub mod canary {
         /// Slice 059b: a job that failed on a corrupt input leaves its
         /// outputs on disk.
         KeepsFailedOutputs,
+        /// Slice 059c: repair's salvage finds a table's key pages through
+        /// its index (root and level 0) instead of walking the group
+        /// region by `p + 1 + run_pages`.
+        RepairTrustsIndex,
+        /// Slice 059c: repair drops a lost value whose key and seq are
+        /// known instead of making it a point tombstone at that seq.
+        RepairSkipsTombstone,
+        /// Slice 059c: repair moves its inputs to `lost/` before `CURRENT`
+        /// switches to the new manifest.
+        RepairMovesBeforeCommit,
     }
 
     thread_local! {
@@ -789,6 +799,10 @@ mod canary {
         IsolatePoisons,
         RefusalBusyLoops,
         KeepsFailedOutputs,
+        // Slice 059c (red-commit stubs; the implementation plants them).
+        RepairTrustsIndex,
+        RepairSkipsTombstone,
+        RepairMovesBeforeCommit,
     }
 
     #[inline(always)]
