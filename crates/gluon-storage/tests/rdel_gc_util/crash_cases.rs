@@ -47,6 +47,10 @@ use crate::rdel_e2e_util::{disk, small};
 
 const DEFAULT_SEEDS: u64 = 20;
 
+/// The key `compact_all_gc` puts before each `compact_all` whose space it
+/// checks (outside `k000..k199`; an unbounded range op may cover it).
+const MARKER: &[u8] = b"zz-marker";
+
 fn key(rng: &mut SimRng) -> Vec<u8> {
     format!("k{:03}", rng.below(200)).into_bytes()
 }
@@ -156,7 +160,8 @@ fn walk_whole(it: &mut gluon_storage::DbIter<'_>, m: &Model, s: u64, ctx: &str) 
 /// `Ok` with no snapshot held: no fragment remains (`range_del_stats`),
 /// and the tables' entries (`shape().entries`) equal the live view's
 /// keys, one version each (no covered version, no shadowed one, no point
-/// tombstone). After each reopen the harness checks that no covered
+/// tombstone). Each such `compact_all` follows a [`MARKER`] put, so it
+/// rewrites every table (round 1 ruling 1). After each reopen the harness checks that no covered
 /// version is visible and every answer equals the model.
 pub fn compact_all_gc() {
     let mut o = small(Background::Inline);
@@ -179,6 +184,18 @@ pub fn compact_all_gc() {
                     t.snaps.clear();
                 }
                 let none = t.snaps.is_empty();
+                if none {
+                    // Round 1 ruling 1: a marker put, which `compact_all`
+                    // seals and flushes to L0 under its floor, so its first
+                    // step takes every table of the level below (and so on
+                    // down): with the store already in one level, a
+                    // `compact_all` with nothing in L0 runs no job and the
+                    // GC a dropped snapshot allows waits (out of scope,
+                    // §9). No `flush()` first: its triggered compactions
+                    // could move the marker's table out of L0 alone. The
+                    // marker is a live key of the model like any other.
+                    t.write(db, &[Op::Put(MARKER.to_vec(), b"m".to_vec())], false)?;
+                }
                 counted(db, &seen, || aimed(fs, t, rng, 80, |t| t.compact_all(db)))?;
                 if none && !fs.is_powered_off() {
                     let ctx = format!("step {i}: after compact_all with no snapshot");

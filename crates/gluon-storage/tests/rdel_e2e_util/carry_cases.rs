@@ -1112,10 +1112,13 @@ pub fn carry_refusal_does_not_poison_or_loop() {
         matches!(r, Ok(true)),
         "{ctx}: the pick runs once oldest rose: {r:?}"
     );
+    // Round 1 ruling 2: the GC may leave no table at all (an empty
+    // `tables`), which also means L0 is empty.
     assert_eq!(
-        db.shape().tables.first().copied(),
-        Some(0),
-        "{ctx}: L0 compacted"
+        db.shape().tables.first().copied().unwrap_or(0),
+        0,
+        "{ctx}: L0 compacted: {:?}",
+        db.shape()
     );
     assert_eq!(
         db.memory_usage().carry_refusals,
