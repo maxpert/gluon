@@ -30,6 +30,15 @@
 //!   limit: the job either fits or is refused before any output (decision
 //!   3's `OverBudget`, store not poisoned).
 //!
+//! **Slice 049e (§5.10 and §13, ruling 2 amended)** added a snapshot below
+//! every delete to the L2 cases (`l2_clip_pieces_within_background_share`,
+//! `l2_reserve_case_with`, and so the two L2 extended cases) and to
+//! `carry_borrows_unused_headroom_at_defaults`: with none, the compaction
+//! into the bottom drops every floor (nothing lies beneath) and the carry
+//! these tests measure is gone. Under option B (049d's whole-list carry
+//! and its refusal kept) every other case, the refusal ones included, is
+//! unchanged: their snapshot is below every delete already.
+//!
 //! Every test body runs under a watchdog (a spawned thread and a channel's
 //! `recv_timeout`, no sleeps) that names the step that hung. A hung body's
 //! thread keeps its `Arc<Db>`, so the store is never dropped (joined)
@@ -532,10 +541,9 @@ fn h1_wide_fragment_over_cap_threads() {
 // Test gap: the refusal ends by a snapshot drop; the stalled writer wakes
 // the worker
 
-/// `Threads`, decision 3's store (`carry_cases::refusal_fixture`; slice
-/// 049e: one fragment over the room, `TABLES` L0 tables): L0's pick
-/// refused while the snapshot holds, L0 at its stop trigger
-/// (`TABLES` + 2), a write returns `OverBudget`. The snapshot drops: nothing else runs (no
+/// `Threads`, decision 3's store (`carry_cases::refusal_fixture`): L0's
+/// pick refused while the snapshot holds, L0 at its stop trigger (4), a
+/// write returns `OverBudget`. The snapshot drops: nothing else runs (no
 /// `compact()`, `compact_all()` or `run_background_once()` from here; a
 /// snapshot's drop wakes no worker). The next write finds L0 at the stop
 /// trigger and the refusal no longer holding (`oldest` rose), so it must
@@ -570,10 +578,9 @@ fn refusal_ended_by_snapshot_drop_wakes_worker() {
                 "{ctx}: flush {j}: {r:?}"
             );
         }
-        let stop = carry_cases::TABLES as usize + 2;
         assert_eq!(
             db.shape().tables.first().copied(),
-            Some(stop),
+            Some(4),
             "{ctx}: fixture: L0 at its stop trigger"
         );
         step.at("a write behind the refused pick");
@@ -592,7 +599,7 @@ fn refusal_ended_by_snapshot_drop_wakes_worker() {
         put_op(&db, &mut m, b"after", b"v", ctx);
         let l0 = db.shape().tables.first().copied().unwrap_or(0);
         assert!(
-            l0 < stop,
+            l0 < 4,
             "{ctx}: L0 below its stop trigger after the write: {l0}"
         );
         step.at("checks");
@@ -783,8 +790,7 @@ fn l2_opts() -> Options {
 }
 
 /// L2: about 60% of the background share in single-sequence disjoint
-/// fragments over several L0 tables (under a snapshot, slice 049e), then
-/// `compact_all`. The carry's
+/// fragments over several L0 tables, then `compact_all`. The carry's
 /// merged list is admitted (it fits); writing its one output piece takes
 /// a second charge of about the list's size (`Sections::take`'s `set`,
 /// red on `4811241`). Sampled at every create, append and sync of a table
@@ -876,8 +882,7 @@ fn l2_clip_pieces_within_background_share() {
 
 /// `n` disjoint single-sequence fragments with 1,000-byte bounds over at
 /// least two L0 tables (`l2_opts`), then a sampled `compact_all`. Returns
-/// its result (a snapshot held below the deletes until it ends, slice
-/// 049e), the background peak sampled at every table file create,
+/// its result, the background peak sampled at every table file create,
 /// append and sync during it, the share's limit, the compaction builder's
 /// reserve (`budget::reserve_terms`), whether the refusal counter moved,
 /// and the model.
@@ -919,7 +924,9 @@ fn l2_reserve_case_with(
     let probe = Arc::new(Probe::default());
     let db = open_probed(&fs, &probe, &o, ctx);
     let _opener = Opener(Arc::clone(&probe));
-    // Slice 049e (§5.10): a snapshot below every delete keeps the carry.
+    // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+    // (with none, the bottom drops every floor). Held until `compact_all`
+    // has returned.
     let snap = db.snapshot();
     let limit = db.memory_usage().background.limit;
     let per = FragList::column_bytes(1, 1, 2 * L2_KEY as u64);
@@ -956,77 +963,66 @@ fn l2_reserve_case_with(
     (r, peak, limit, builder, counted, db, m)
 }
 
-/// Slice 049e (§5.10, ruling 1): under a streaming merge the carry holds
-/// one piece at a time, so 049d's window (a list and its piece that fit
-/// the share, but not beside the builder's reserve) no longer refuses.
-/// What is refused is a single fragment whose own list does not fit:
-/// here one fragment `[a, z)` of `Q` sequences (identical deletes under a
-/// snapshot, over several L0 tables), its list's columns between the
-/// share less the builder's reserve and the whole share, with the
-/// metadata share capped at 1 B (nothing to borrow). Refused up front
-/// (decision 3's `OverBudget`, counted, not poisoned), never written over
-/// the share.
+/// A carry whose columns lie between `(limit - builder) / 2` and
+/// `limit / 2`: the list and its largest piece fit the share, but not with
+/// the builder's reserve beside them. The metadata share is capped at 1 B
+/// (`metadata_limit`), so it has no unused bytes the carry could borrow
+/// (ruling "Fix 4": the borrow comes from the metadata share's unused
+/// bytes). Refused up front (decision 3's `OverBudget`, counted, not
+/// poisoned), never written over the share.
 #[test]
 fn l2_carry_refused_when_builder_reserve_does_not_fit() {
-    let name = "L2 extended (049e): one fragment fits the share, not beside the builder reserve \
-                (Manual)";
+    let name = "L2 extended: list + piece fit, builder reserve does not, no headroom (Manual)";
     watch(name, Duration::from_secs(30), move |step| {
         let ctx = name;
         let mut o = l2_opts();
         o.metadata_limit = Some(1);
-        let builder = gluon_storage::budget::reserve_terms(&o).1;
-        let fs = SimFs::new();
-        let probe = Arc::new(Probe::default());
-        let db = open_probed(&fs, &probe, &o, ctx);
-        let _opener = Opener(Arc::clone(&probe));
-        let snap = db.snapshot();
-        let limit = db.memory_usage().background.limit;
-        // Midway between `limit - builder` and `limit`, 8 bytes a sequence.
-        let q = (limit - builder / 2) / 8;
-        let cols = FragList::column_bytes(1, q, 2);
-        assert!(
-            cols > limit - builder && cols < limit,
-            "{ctx}: fixture: {cols} B of columns for {q} sequences, not between {limit} - \
-             {builder} and {limit}"
+        let mut cols = 0;
+        let mut usage = None;
+        let (r, peak, limit, builder, counted, db, mut m) = l2_reserve_case_with(
+            o,
+            |limit, builder, per| {
+                // Midway between the two bounds.
+                let n = (limit - builder / 2) / 2 / per;
+                cols = FragList::column_bytes(n, n, n * 2 * L2_KEY as u64);
+                n
+            },
+            |db| usage = Some(db.memory_usage()),
+            step,
+            ctx,
         );
-        let mut m = Model::default();
-        step.at("writes");
-        put_op(&db, &mut m, b"q", b"v", ctx);
-        let ops: Vec<Op> = (0..1_000)
-            .map(|_| Op::Range(b"a".to_vec(), Some(b"z".to_vec())))
-            .collect();
-        let mut done = 0;
-        while done < q {
-            let n = (q - done).min(1_000) as usize;
-            rdel_e2e_util::write(&db, &mut m, &ops[..n], false, ctx);
-            done += n as u64;
-            // 100,000 sequences (800 KB) a memtable, below its 1 MiB cap.
-            if done % 100_000 == 0 {
-                db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
-            }
-        }
-        db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
-        let l0 = db.shape().tables.first().copied().unwrap_or(0);
-        assert!(l0 >= 2, "{ctx}: fixture: {l0} L0 tables");
-        let refusals = db.memory_usage().carry_refusals;
-        step.at("compact_all (sampled)");
-        probe.armed.store(true, Ordering::Release);
-        let r = db.compact_all();
-        probe.armed.store(false, Ordering::Release);
-        let peak = probe.peak.load(Ordering::Relaxed);
+        assert!(
+            cols > (limit - builder) / 2 && cols < limit / 2,
+            "{ctx}: fixture: {cols} B of columns, not between ({limit} - {builder}) / 2 and \
+             {limit} / 2"
+        );
+        // No headroom to borrow: the list and its piece (at least twice the
+        // columns) beside the builder's reserve pass the background share
+        // by `short` bytes; the metadata share's unused bytes before
+        // `compact_all`, and its whole limit (so at no moment during it),
+        // are below that.
+        let u = usage.expect("the hook ran");
+        let short = 2 * cols + builder - limit;
+        let headroom = u.metadata.limit.saturating_sub(u.metadata.live);
         eprintln!(
-            "{ctx}: one fragment of {q} sequences ({cols} B of columns); background share \
-             {limit} B, builder reserve {builder} B; peak {peak} B; compact_all: {r:?}"
+            "{ctx}: background share {limit} B, builder reserve {builder} B, {cols} B of \
+             columns, shortfall {short} B; metadata share {} B, {} B live, headroom \
+             {headroom} B",
+            u.metadata.limit, u.metadata.live
+        );
+        assert!(
+            headroom < short && u.metadata.limit < short,
+            "{ctx}: fixture: the metadata share ({} B, {} B live, {headroom} B unused) could \
+             lend the {short} B the carry lacks: the test would not pin the refusal",
+            u.metadata.limit,
+            u.metadata.live
         );
         assert!(
             is_over_budget(&r),
-            "{ctx}: the fragment ({cols} B) with the builder's reserve ({builder} B) passes \
-             the {limit} B share: refused before any output: {r:?}"
+            "{ctx}: the carry ({cols} B, twice with its piece) with the builder's reserve \
+             ({builder} B) passes the {limit} B share: refused before any output: {r:?}"
         );
-        assert!(
-            db.memory_usage().carry_refusals > refusals,
-            "{ctx}: the refusal is counted"
-        );
+        assert!(counted, "{ctx}: the refusal is counted");
         assert!(
             peak <= limit,
             "{ctx}: peak {peak} B over the {limit} B share"
@@ -1035,7 +1031,6 @@ fn l2_carry_refused_when_builder_reserve_does_not_fit() {
         put_op(&db, &mut m, b"after", b"v", ctx);
         step.at("checks");
         check::full(&db, &m, At::latest(&db), &format!("{ctx}: after"));
-        check::full(&db, &m, At::snap(&snap), &format!("{ctx}: at the snapshot"));
     });
 }
 
@@ -1105,8 +1100,8 @@ fn within_budget(db: &Db, at: &str) {
 
 /// Default options (`Inline`), a snapshot taken after the puts and held
 /// below every delete (slice 049e, §5.10: with none, the bottom would drop
-/// every fragment): 50,000 disjoint range deletes,
-/// each its own write, flushed as their lists reach the cap and compacted
+/// every fragment and the carry would stay small): 50,000 disjoint range
+/// deletes, each its own write, flushed as their lists reach the cap and compacted
 /// inline as L0 fills, then `flush` and `compact_all`. The carried list
 /// (no fragment is ever dropped in 049d) grows past what the background
 /// share holds beside the builder's reserve (about 0.7 MiB at the
@@ -1140,6 +1135,7 @@ fn carry_borrows_unused_headroom_at_defaults() {
             db.put(format!("d{i:08}c").as_bytes(), b"live")
                 .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
         }
+        // Slice 049e (§5.10): held to the end of the case.
         let _snap = db.snapshot();
         step.at("range deletes");
         for i in 0..N {

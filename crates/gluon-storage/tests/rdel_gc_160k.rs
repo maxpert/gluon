@@ -22,6 +22,21 @@
 //!   none; the model is computed directly, not through 160,000 range ops);
 //!   every 100th delete's key reads absent, the key beside it live.
 //!
+//! **The phase 0 trigger (§13.1), a measurement, ignored:**
+//! `phase0_trigger_160k_under_snapshot_{inline,threads}`: the same
+//! fixture with a snapshot taken after the puts and held across the
+//! 160,000 deletes, so GC can drop nothing and the carried lists grow as
+//! in 049d. Under option B a refusal may fire that GC cannot clear; that
+//! is the measurement that decides whether phase 0 (the streaming merge)
+//! returns. It reports `carry_refusals`, the writes refused (count, first
+//! index and text), L0's peak and the shape, and asserts nothing about
+//! them; it asserts only what holds either way: no write hangs past the
+//! watchdog, a refused write is `OverBudget` (decision 3, no poison), and
+//! every acknowledged delete's key reads absent. Run it only with the
+//! maintainer's approval (ignored tests are above Small):
+//! `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_160k -- --ignored
+//! phase0_trigger`.
+//!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_160k`.
 
 mod rdel_e2e_util;
@@ -148,6 +163,93 @@ fn case(mode: Background) {
     });
 }
 
+/// §13.1's phase 0 trigger: [`case`]'s fixture with a snapshot held
+/// across the deletes (see the module docs). A measurement: reports, and
+/// asserts only what holds whatever the carry does.
+fn snapshot_case(mode: Background) {
+    let name =
+        format!("phase 0 trigger: 160,000 random disjoint deletes, snapshot held ({mode:?})");
+    watch(&name.clone(), Duration::from_secs(300), move |step| {
+        let ctx = name.as_str();
+        let mut o = Options::default();
+        o.background = mode;
+        let fs = SimFs::new();
+        let db = open_ok(&fs, &o, ctx);
+        step.at("puts");
+        spot_puts(&db, ctx);
+        let snap = db.snapshot();
+        step.at("range deletes");
+        let t0 = Instant::now();
+        let mut acked = vec![false; N as usize];
+        let mut refused = 0u64;
+        let mut first: Option<(usize, String)> = None;
+        let mut l0_peak = 0usize;
+        let mut refusals_at = Vec::new();
+        for (j, &i) in shuffled(N, SEED).iter().enumerate() {
+            step.at(format!("range delete {j}"));
+            match db.delete_range(&dkey(i, b'a'), Some(&dkey(i, b'b'))) {
+                Ok(_) => acked[i as usize] = true,
+                Err(e) => {
+                    assert!(
+                        matches!(e, gluon_storage::Error::OverBudget(_)),
+                        "{ctx} (seed {SEED}): delete {j} (d{i:08}): a refused write is \
+                         OverBudget (decision 3): {e}"
+                    );
+                    refused += 1;
+                    if first.is_none() {
+                        first = Some((j, e.to_string()));
+                    }
+                }
+            }
+            if j % 1_000 == 999 {
+                let l0 = db.shape().tables.first().copied().unwrap_or(0);
+                l0_peak = l0_peak.max(l0);
+                let r = db.memory_usage().carry_refusals;
+                if refusals_at.last().map_or(r > 0, |&(_, last)| r > last) {
+                    refusals_at.push((j, r));
+                }
+            }
+        }
+        let u = db.memory_usage();
+        eprintln!(
+            "{ctx} (seed {SEED}): MEASUREMENT: {N} deletes in {:?}; carry_refusals {}; writes \
+             refused {refused} (first {first:?}); L0 peak {l0_peak}; refusals rose at (delete, \
+             count) {refusals_at:?}; shape {:?}; {u:?}",
+            t0.elapsed(),
+            u.carry_refusals,
+            db.shape()
+        );
+        step.at("the snapshot drops; flush and compact_all");
+        drop(snap);
+        let f = db.flush();
+        let c = db.compact_all();
+        eprintln!(
+            "{ctx}: MEASUREMENT: after the snapshot dropped: flush {f:?}, compact_all {c:?}; \
+             carry_refusals {}; shape {:?}",
+            db.memory_usage().carry_refusals,
+            db.shape()
+        );
+        step.at("reads");
+        for i in (0..N).step_by(100) {
+            if acked[i as usize] {
+                assert_eq!(
+                    db.get(&dkey(i, b'a'))
+                        .unwrap_or_else(|e| panic!("{ctx}: get: {e}")),
+                    None,
+                    "{ctx}: d{i:08}a is under an acknowledged range delete"
+                );
+            }
+            assert_eq!(
+                db.get(&dkey(i, b'c'))
+                    .unwrap_or_else(|e| panic!("{ctx}: get: {e}"))
+                    .as_deref(),
+                Some(&b"live"[..]),
+                "{ctx}: d{i:08}c"
+            );
+        }
+    });
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore)]
 fn gc_160k_random_disjoint_inline() {
@@ -158,4 +260,18 @@ fn gc_160k_random_disjoint_inline() {
 #[cfg_attr(debug_assertions, ignore)]
 fn gc_160k_random_disjoint_threads() {
     case(Background::Threads);
+}
+
+/// §13.1 (measurement; ignored, run only with the maintainer's token).
+#[test]
+#[ignore = "measurement for the phase 0 decision (§13.1); above Small"]
+fn phase0_trigger_160k_under_snapshot_inline() {
+    snapshot_case(Background::Inline);
+}
+
+/// §13.1 (measurement; ignored, run only with the maintainer's token).
+#[test]
+#[ignore = "measurement for the phase 0 decision (§13.1); above Small"]
+fn phase0_trigger_160k_under_snapshot_threads() {
+    snapshot_case(Background::Threads);
 }

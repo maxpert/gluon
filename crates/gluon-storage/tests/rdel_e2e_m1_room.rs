@@ -5,11 +5,13 @@
 //!
 //! The fixture is `rdel_e2e_review3`'s M1 case (the reviewer's latch
 //! case): L1 holds 3,000,000 small keys, an iterator is positioned in
-//! every L1 table, and range deletes fill L0 to its stop trigger, where
-//! the L0 pick is refused for lack of the room the readers hold. Slice
-//! 049e (§5.10) rewrote the deletes: identical ones under a snapshot (one
-//! fragment of many sequences, which a streaming merge cannot split),
-//! since 049d's disjoint deletes no longer refuse (ruling 1).
+//! every L1 table, and disjoint range deletes fill L0 to its stop trigger,
+//! where the L0 pick is refused for lack of the room the readers hold.
+//! Slice 049e (§5.10 and §13, option B): a snapshot is held below every
+//! delete, to the end of the case. With none, the compaction into the
+//! bottom drops every floor (nothing lies beneath), the carry stays small
+//! and the refusal this file pins would not arise; with one, GC drops
+//! nothing and the carry is 049d's.
 //!
 //! - `room_short_*`: while the readers are held, every write returns
 //!   `OverBudget` naming the shortage as transient, the pick is not run
@@ -123,24 +125,16 @@ fn case(mode: Background) {
                 .unwrap_or_else(|e| panic!("{ctx}: seek: {e}"));
             its.push(it);
         }
-        // Slice 049e (§5.10, ruling 1): under a streaming merge only a
-        // single fragment whose list passes the room is refused, so the
-        // deletes are identical (one fragment of many sequences), under a
-        // snapshot (with none, GC keeps the list at one sequence). The
-        // snapshot stays to the end.
-        let _snap = db.snapshot();
-        let mut b = WriteBatch::new();
-        for _ in 0..1_000 {
-            b.delete_range(&dkey(0, b'a'), Some(&dkey(0, b'b')));
-        }
+        // Slice 049e (§5.10): held to the end of the case.
+        let snap = db.snapshot();
         let mut refused = None;
-        for j in 0..400u64 {
-            if let Err(e) = db.write(&b, false) {
+        for j in 0..60_000u64 {
+            let i = if j % 2 == 0 { j / 2 } else { 1_000_000 - j / 2 };
+            if let Err(e) = db.delete_range(&dkey(i, b'a'), Some(&dkey(i, b'b'))) {
                 refused = Some(e);
                 break;
             }
-            // 30,000 sequences a memtable, below its 256 KiB list cap.
-            if j % 30 == 29
+            if j % 3_000 == 2_999
                 && let Err(e) = db.flush()
             {
                 refused = Some(e);
@@ -206,6 +200,7 @@ fn case(mode: Background) {
             refusals,
             "{ctx}: the retry was refused again"
         );
+        drop(snap);
     });
 }
 

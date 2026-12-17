@@ -981,8 +981,17 @@ pub fn floor_above_oldest_never_dropped() {
 /// half, so the floor stays on the whole fragment, every output gets its
 /// piece with the whole list, and `k720` stays hidden in the output that
 /// covers it.
+///
+/// A second fragment `[k950, k960) @ 500`, with L2's `k955 @ 2` beneath it
+/// (so its floor stays too), follows the first: `ClipDropsPiece` starts a
+/// later output's piece at the next fragment that begins at or after the
+/// output's start, so with a single fragment in the list it would leave
+/// out nothing and the canary could not fail this test.
 pub fn clip_keeps_both_pieces_over_data_beneath() {
-    let mut l0 = spec(0, 50).frag(&kk(100), Some(&kk(900)), &[500]);
+    let mut l0 =
+        spec(0, 50)
+            .frag(&kk(100), Some(&kk(900)), &[500])
+            .frag(&kk(950), Some(&kk(960)), &[500]);
     let mut q = 501;
     for n in 100..900 {
         if (700..750).contains(&n) {
@@ -991,7 +1000,12 @@ pub fn clip_keeps_both_pieces_over_data_beneath() {
         l0 = l0.put(&kk(n), q, &vv(n));
         q += 1;
     }
-    let specs = vec![l0, spec(2, 30).put(&kk(720), 1, b"deep")];
+    let specs = vec![
+        l0,
+        spec(2, 30)
+            .put(&kk(720), 1, b"deep")
+            .put(&kk(955), 2, b"deep"),
+    ];
     let mut o = pick_opts();
     o.table_bytes = 4096;
     let name = "clip_keeps_both_pieces_over_data_beneath";
@@ -1023,6 +1037,11 @@ pub fn clip_keeps_both_pieces_over_data_beneath() {
         p.db.get(&kk(720)).unwrap(),
         None,
         "{name}: L2's k720 stays hidden"
+    );
+    assert_eq!(
+        p.db.get(&kk(955)).unwrap(),
+        None,
+        "{name}: L2's k955 stays hidden"
     );
 }
 

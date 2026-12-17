@@ -22,7 +22,7 @@
 //!
 //! **Slice 049e (§5.10, ruling 2).** A compaction into the bottom now
 //! drops every floor (nothing lies beneath) and every covered version
-//! (design 05 §6.3, §6.4). [`expected_bottom`] is the GC-aware list at the
+//! (design 05 §6.2, §6.3). [`expected_bottom`] is the GC-aware list at the
 //! bottom: per fragment, only the sequences above `oldest`. The cases
 //! keep their intent: `carry_case` compares with [`expected_bottom`] (the
 //! snapshot half carries the deletes written above it);
@@ -30,10 +30,11 @@
 //! snapshot from the open, so every sequence is above `oldest`;
 //! `entry_free_outputs` writes its fragments through the engine above a
 //! snapshot. `no_gc` is retired (replaced by 049e's
-//! `gc_drops_covered_versions`). Under ruling 1 (option A, a streaming
-//! merge) the only carry refusal left is a single fragment whose own list
-//! passes the room: the refusal store ([`refusal_fixture`]) is now one
-//! fragment of [`TABLES`] x [`PER_TABLE`] sequences under a snapshot.
+//! `gc_drops_covered_versions`). Decision 3's refusal store
+//! ([`refusal_fixture`]) is unchanged: under the amended ruling 1 (option
+//! B, 049d's whole-list carry and its refusal kept) its snapshot is below
+//! every delete, so GC drops nothing there and the carry is refused as in
+//! 049d.
 
 #![allow(dead_code)]
 
@@ -946,30 +947,23 @@ pub fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'sta
     }
 }
 
-/// The refusal's store (slice 049e, ruling 1: under a streaming merge
-/// the only carry refusal left is a single fragment whose own list passes
-/// the room): a snapshot held; [`TABLES`] L0 tables, each of
-/// [`PER_TABLE`] identical deletes of `[a, z)`, so their merge is one
-/// fragment of `TABLES x PER_TABLE` sequences (about 2.4 MB of sequences),
-/// all above `oldest`. The metadata share is capped at 1 byte, so nothing
-/// can be borrowed, and the list cap is the derived one (no flush term
-/// for range tombstones): the room is the background share less the
-/// compaction's term (about 1.5 MiB), far below the fragment. L0's
-/// trigger is [`TABLES`], so the last flush's triggered pick takes them
-/// all. (049d's store, `F` deletes of `[a, z)` and `M` single-key deletes
-/// inside it, merges into small pieces a streaming merge carries.)
-pub const TABLES: u64 = 16;
-pub const PER_TABLE: u64 = 19_000;
+/// The refusal's store: a snapshot held; `F` identical deletes of
+/// `[a, z)` flushed to one L0 table (one fragment of `F` sequences);
+/// `M` single-key deletes inside it flushed to a second. Their merge is
+/// about `2·F·M` sequences (36 MB at 1,500 each), far above the
+/// background share (`budget::background_reserve`, a few MiB), and the
+/// pruning keeps them all (the snapshot is below every one).
+pub const F: u64 = 1500;
+pub const M: u64 = 1500;
 
 pub fn refusal_opts(mode: Background) -> Options {
     let mut o = small(mode);
     o.memtable_bytes = 8 << 20;
-    o.memtable_range_del_bytes = 256 << 10;
+    o.memtable_range_del_bytes = 1 << 20;
     o.wal_segment_bytes = 8 << 20;
-    o.l0_compaction_trigger = TABLES as usize;
-    o.l0_stop_trigger = TABLES as usize + 2;
+    o.l0_compaction_trigger = 2;
+    o.l0_stop_trigger = 4;
     o.max_imms = 2;
-    o.metadata_limit = Some(1);
     o
 }
 
@@ -977,9 +971,8 @@ pub fn is_over_budget<T: std::fmt::Debug>(r: &gluon_storage::Result<T>) -> bool 
     matches!(r, Err(Error::OverBudget(_)))
 }
 
-/// Builds the refusal's [`TABLES`] L0 tables; the last `flush` may already
-/// be refused (its triggered compaction). Returns the snapshot. The
-/// deletes go in batches of 1,000 ops (each op its own sequence).
+/// Builds the refusal's two L0 tables; the second `flush` may already be
+/// refused (its triggered compaction). Returns the snapshot.
 pub fn refusal_fixture(db: &Arc<Db>, m: &mut Model, ctx: &str) -> gluon_storage::Snapshot {
     for i in 0..20u64 {
         write(
@@ -991,20 +984,30 @@ pub fn refusal_fixture(db: &Arc<Db>, m: &mut Model, ctx: &str) -> gluon_storage:
         );
     }
     let snap = db.snapshot();
-    let ops: Vec<Op> = (0..1_000)
-        .map(|_| Op::Range(b"a".to_vec(), Some(b"z".to_vec())))
-        .collect();
-    for t in 0..TABLES {
-        for _ in 0..PER_TABLE / 1_000 {
-            write(db, m, &ops, false, ctx);
-        }
-        let d = Arc::clone(db);
-        let r = within(&format!("{ctx}: flush {t}"), move || d.flush());
-        assert!(
-            r.is_ok() || (t + 1 == TABLES && is_over_budget(&r)),
-            "{ctx}: flush {t} (the last one's triggered compaction may be refused): {r:?}"
+    for _ in 0..F {
+        write(
+            db,
+            m,
+            &[Op::Range(b"a".to_vec(), Some(b"z".to_vec()))],
+            false,
+            ctx,
         );
     }
+    let d = Arc::clone(db);
+    let r = within(&format!("{ctx}: first flush"), move || d.flush());
+    r.unwrap_or_else(|e| panic!("{ctx}: first flush: {e}"));
+    for i in 0..M {
+        let k = format!("b{i:05}").into_bytes();
+        let mut e = k.clone();
+        e.push(0);
+        write(db, m, &[Op::Range(k, Some(e))], false, ctx);
+    }
+    let d = Arc::clone(db);
+    let r = within(&format!("{ctx}: second flush"), move || d.flush());
+    assert!(
+        r.is_ok() || is_over_budget(&r),
+        "{ctx}: the second flush (its triggered compaction refused): {r:?}"
+    );
     snap
 }
 
@@ -1017,8 +1020,8 @@ fn gtb_files(fs: &SimFs) -> Vec<String> {
         .collect()
 }
 
-/// Decision 3: the carry's `TooLarge` (slice 049e: a single fragment
-/// whose list does not fit the room) ends the job before any output, with
+/// Decision 3: the carry's `TooLarge` (a merged charge that does not fit
+/// the background share) ends the job before any output, with
 /// `OverBudget`, and does not poison: `compact()` and `compact_all()`
 /// return it; no table file is written; writes and reads go on; the
 /// refusal counter (`memory_usage().carry_refusals`) counts it. The
@@ -1035,8 +1038,8 @@ pub fn carry_refusal_does_not_poison_or_loop() {
     let snap = refusal_fixture(&db, &mut m, ctx);
     assert_eq!(
         db.shape().tables.first().copied(),
-        Some(TABLES as usize),
-        "{ctx}: the fixture's L0 tables"
+        Some(2),
+        "{ctx}: two L0 tables"
     );
     let files = gtb_files(&fs);
     let d = Arc::clone(&db);
@@ -1058,7 +1061,7 @@ pub fn carry_refusal_does_not_poison_or_loop() {
     );
     assert_eq!(
         db.shape().tables.first().copied(),
-        Some(TABLES as usize),
+        Some(2),
         "{ctx}: L0 unchanged"
     );
     let refusals = db.memory_usage().carry_refusals;
@@ -1128,7 +1131,7 @@ pub fn carry_refusal_does_not_poison_or_loop() {
 }
 
 /// Decision 3, writes never hang: the refused pick is L0's, and L0 reaches
-/// its stop threshold (`l0_stop_trigger`, [`TABLES`] + 2); a write then returns
+/// its stop threshold (`l0_stop_trigger` 4); a write then returns
 /// `OverBudget` instead of waiting, in `Manual` and in `Threads` (every
 /// call under a watchdog). Reads go on; the store is not poisoned: once
 /// the snapshot drops, `compact()` succeeds and writes go in again.
@@ -1160,7 +1163,7 @@ pub fn refused_l0_pick_write_returns_over_budget() {
         }
         assert_eq!(
             db.shape().tables.first().copied(),
-            Some(TABLES as usize + 2),
+            Some(4),
             "{ctx}: L0 at its stop threshold"
         );
         let d = Arc::clone(&db);
