@@ -905,15 +905,23 @@ fn carry_terms(background: u64, builder: u64, rd: u64) -> (u64, u64) {
 /// borrow, less the live bytes, pending ones included: they are never
 /// counted as freed), capped at `borrow_cap`, plus the background share's
 /// unused bytes below `bg_limit`; `meta_bytes` and `bg_bytes` are the
-/// carry's own charge (0 with none), which counts as its room. Idle
-/// table-cache residents the borrow could evict are not counted: the
-/// counters do not tell them from held ones (see `Core::refusal_holds`).
-fn room_of(ledger: &Ledger, bg_limit: u64, borrow_cap: u64, meta_bytes: u64, bg_bytes: u64) -> u64 {
+/// carry's own charge (0 with none), which counts as its room. `idle`:
+/// the table-cache residents' bytes the borrow could evict
+/// (`TableCache::idle_bytes`, slice 049e limit 2), counted as freed; 0
+/// where the counters alone are read.
+fn room_of(
+    ledger: &Ledger,
+    bg_limit: u64,
+    borrow_cap: u64,
+    meta_bytes: u64,
+    bg_bytes: u64,
+    idle: u64,
+) -> u64 {
     let (memtables, bg_live, meta_live) = ledger.live();
     let lent = memtables.saturating_sub(ledger.limits.memtables);
     let meta_limit = ledger.limits.metadata.saturating_sub(lent);
     let borrowable = meta_bytes
-        .saturating_add(meta_limit.saturating_sub(meta_live))
+        .saturating_add(meta_limit.saturating_add(idle).saturating_sub(meta_live))
         .min(borrow_cap);
     let fallback = bg_bytes.saturating_add(bg_limit.saturating_sub(bg_live));
     borrowable.saturating_add(fallback)
@@ -923,6 +931,13 @@ fn room_of(ledger: &Ledger, bg_limit: u64, borrow_cap: u64, meta_bytes: u64, bg_
 /// charged ([`room_of`] at [`carry_terms`]); a job's `builder_reserve`
 /// and `flush_rd_part`. Lock-free: the ledger's atomic counters only.
 pub(crate) fn carry_room(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
+    carry_room_with(ledger, builder, rd, 0)
+}
+
+/// Slice 049e §5.6, limit 2: [`carry_room`] with `idle` bytes of
+/// table-cache residents nobody holds counted as room: the carry's borrow
+/// evicts them ([`TableCache::borrow_evicting`]).
+pub(crate) fn carry_room_with(ledger: &Ledger, builder: u64, rd: u64, idle: u64) -> u64 {
     let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
     room_of(
         ledger,
@@ -930,6 +945,7 @@ pub(crate) fn carry_room(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
         cap,
         0,
         0,
+        idle,
     )
 }
 
@@ -953,6 +969,7 @@ impl CarryCharge {
             self.borrow_cap,
             self.meta_bytes,
             self.bg_bytes,
+            0,
         )
     }
 

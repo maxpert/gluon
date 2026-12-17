@@ -1109,6 +1109,45 @@ impl TableCache {
         0
     }
 
+    /// Slice 049e §5.6, limit 2 (049d's held-resident limit, `42c3965`):
+    /// the metadata bytes of the residents nobody holds, which the carry's
+    /// borrow ([`TableCache::borrow_evicting`]) could free now: the charges
+    /// of the unpinned tables in their slots that no read or compaction
+    /// holds (demoted to a shell, then evicted, each releases its whole
+    /// charge at once). Counted up to `enough`, then the walk stops.
+    ///
+    /// The ledger's counters cannot tell these from the residents readers
+    /// hold (both are live bytes); this count can, from each table's
+    /// holders (the `Arc`'s count, as [`TableCache::make_room`]'s steps
+    /// read it): a resident counts once its last reader lets go, with no
+    /// demotion or eviction needed first. The walk is over the metadata
+    /// ring under the cache lock (a leaf); `Core::refusal_holds` takes it
+    /// only while a carry refusal is recorded and the counters alone show
+    /// too little room.
+    pub(crate) fn idle_bytes(&self, enough: u64) -> u64 {
+        let held = self.lock();
+        let mut idle = 0u64;
+        for w in &held.rings.meta {
+            if idle >= enough {
+                break;
+            }
+            let Some(h) = w.upgrade() else {
+                continue;
+            };
+            if h.pin.get().is_some() {
+                continue;
+            }
+            let Some(t) = h.slot.load_full() else {
+                continue;
+            };
+            // `t` and the slot: 2. A third is a holder.
+            if Arc::strong_count(&t) <= 2 {
+                idle = idle.saturating_add(t.charged());
+            }
+        }
+        idle
+    }
+
     /// Whether `extra` more bytes would pass the share, pending bytes
     /// counted as freed.
     fn over_by(&self, extra: u64) -> bool {
@@ -2796,6 +2835,54 @@ mod tests {
         assert_eq!(cache.forms.demotions.load(Ordering::Relaxed), 0);
         assert_eq!(cache.forms.shell_evictions.load(Ordering::Relaxed), 0);
         assert!(ledger.live().2 <= limit);
+    }
+
+    /// Slice 049e §5.6, limit 2 (added by the implementer): `idle_bytes`
+    /// counts an unpinned resident only while nobody holds it: 0 while a
+    /// reader holds it, its whole charge once the reader lets go (no
+    /// demotion or eviction needed), and never a pinned table; the walk
+    /// stops once it reaches `enough`.
+    #[test]
+    fn idle_bytes_counts_a_resident_once_its_reader_lets_go() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, pages, _) = write_table(&fs, 19, 5_000);
+        // A share the table loads into Full but not pinned (as in
+        // `carry_borrow_evicts_only_idle_unpinned_tables`).
+        let limit = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+            let h = probe.handle(meta.clone(), false);
+            let t = h.table().unwrap();
+            let s = t
+                .table
+                .demoted(Arc::clone(&probe.meta_pages), t.charged())
+                .unwrap();
+            full_estimate(t.table.footer(), pages) + metadata_bytes_of(&s) / 2
+        };
+        let (_, cache) = cache_on(Arc::clone(&fs), limit);
+        let h = cache.handle(meta.clone(), false);
+        let held = h.table().unwrap();
+        assert!(h.pin.get().is_none(), "fixture: not pinned");
+        let charge = held.charged();
+        assert!(charge > 0, "fixture: charged");
+        assert_eq!(cache.idle_bytes(u64::MAX), 0, "held by a reader");
+        let demotions = cache.forms.demotions.load(Ordering::Relaxed);
+        drop(held);
+        assert_eq!(cache.idle_bytes(u64::MAX), charge, "the reader let go");
+        assert_eq!(cache.idle_bytes(0), 0, "enough reached at once");
+        assert_eq!(
+            cache.forms.demotions.load(Ordering::Relaxed),
+            demotions,
+            "counted with no demotion"
+        );
+        drop(h);
+
+        // Pinned (an L0 table): never idle room.
+        let (_, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, true);
+        drop(h.table().unwrap());
+        assert!(h.pin.get().is_some(), "fixture: pinned");
+        assert_eq!(cache.idle_bytes(u64::MAX), 0, "a pinned table");
     }
 
     /// Narrow re-review, gap 4 (added by the test-author): with pending

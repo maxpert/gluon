@@ -5827,20 +5827,36 @@ impl Core {
     /// a refusal never repeats on an unchanged ledger.
     ///
     /// The counters do not tell idle table-cache residents (which the
-    /// carry's borrow evicts) from held ones: a resident a reader held at
-    /// the refusal, never demoted, stays charged after the reader drops
-    /// it, and is not seen as room. Residents that were demoted or evicted
-    /// while held are (their pending bytes leave the share when the reader
-    /// drops them), as is anything a flush, the memtables or the block
-    /// cache release.
+    /// carry's borrow evicts) from held ones. Slice 049e §5.6, limit 2:
+    /// when the counters alone show too little room, the residents nobody
+    /// holds are counted as room too (`TableCache::idle_bytes`, up to what
+    /// the retry needs): a resident a reader held at the refusal, never
+    /// demoted, counts once the reader drops it. Residents that were
+    /// demoted or evicted while held are counted by the ledger (their
+    /// pending bytes leave the share when the reader drops them), as is
+    /// anything a flush, the memtables or the block cache release.
     fn refusal_holds(&self, st: &BgState, version: &Arc<Version>) -> bool {
         st.refused.as_ref().is_some_and(|r| {
+            let want = r.need.max(r.room.saturating_add(1));
             r.version
                 .upgrade()
                 .is_some_and(|v| Arc::ptr_eq(&v, version))
                 && r.oldest >= self.compaction_oldest()
-                && self.carry_room() < r.need.max(r.room.saturating_add(1))
+                && self.carry_room() < want
+                && self.carry_room_evicting(want) < want
         })
+    }
+
+    /// Slice 049e §5.6, limit 2: [`Core::carry_room`] with the table-cache
+    /// residents nobody holds counted as room (the carry's borrow evicts
+    /// them), counted up to `want`.
+    fn carry_room_evicting(&self, want: u64) -> u64 {
+        compaction::carry_room_with(
+            &self.ledger,
+            budget::reserve_terms(&self.opts).1,
+            compaction::flush_rd_part(self.opts.memtable_range_del_cap(), DERIVED_RANGE_DEL_MAX),
+            self.tables.idle_bytes(want),
+        )
     }
 
     /// Narrow re-review, M1: the room a carry would have now
