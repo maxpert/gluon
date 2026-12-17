@@ -43,6 +43,5 @@ pub mod wal;
 pub use batch::WriteBatch;
 pub use db::{Db, DbIter, IterOptions, Options, Snapshot};
 pub use error::{Error, Result};
-pub use verify::{Problem, ProblemKind, VerifyReport};
 #[doc(hidden)]
 pub use table::testing;
