@@ -5843,7 +5843,9 @@ impl Core {
                 .is_some_and(|v| Arc::ptr_eq(&v, version))
                 && r.oldest >= self.compaction_oldest()
                 && self.carry_room() < want
-                && self.carry_room_evicting(want) < want
+                // A refusal past the most room a carry can have (not
+                // transient) holds whatever is idle: no walk.
+                && (!r.transient || self.carry_room_evicting(want) < want)
         })
     }
 
