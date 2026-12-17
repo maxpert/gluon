@@ -947,11 +947,16 @@ mod compact {
         std::fs::create_dir_all(&to).unwrap();
         for e in std::fs::read_dir(&from).unwrap() {
             let e = e.unwrap();
-            assert!(
-                e.file_type().unwrap().is_file(),
-                "{}: a flat store",
-                from.display()
-            );
+            if e.file_type().unwrap().is_dir() {
+                // The store's `wal/` directory (one level).
+                let sub = to.join(e.file_name());
+                std::fs::create_dir_all(&sub).unwrap();
+                for f in std::fs::read_dir(e.path()).unwrap() {
+                    let f = f.unwrap();
+                    std::fs::copy(f.path(), sub.join(f.file_name())).unwrap();
+                }
+                continue;
+            }
             std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
         }
         let read = Arc::new(ReadBytes::default());
