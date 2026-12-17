@@ -1883,6 +1883,18 @@ fn stat_readable(fs: &dyn Fs, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Slice 059c (repair): what [`LostDir::rename_reserved`] did with one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// Renamed into `lost/`, and both directories synced.
+    Durably,
+    /// Renamed into `lost/`, but a directory sync after it failed: a power
+    /// loss may bring it back under its old name.
+    NotDurably,
+    /// The rename failed: the file is where it was.
+    Not,
+}
+
 /// The lost-files directory `<dir>/lost/` as one open sees it (slice 026):
 /// where it moves the unreferenced tables it cannot prove dead and, slice
 /// 030, the WAL segments it found damaged (F3). Nothing in it is ever
@@ -2067,71 +2079,61 @@ impl<'a> LostDir<'a> {
         Ok(())
     }
 
-    /// Slice 059c (repair): [`LostDir::move_in`] of the files `names` of
-    /// `src`, the same steps in the same order, returning for each name its
-    /// name in `lost/`: the name it was moved to, or, for a table a file
-    /// already there holds ([`Mask::Table`]), that file's name (the source
-    /// is then deleted, as `move_in` deletes it).
-    ///
-    /// With `dry`, nothing is created, synced, moved or deleted: it returns
-    /// the names a real call would (it only reads `lost/` to compare). One
-    /// difference: a table that matches only another file of `names`, moved
-    /// earlier in the same call, is matched by the real call and not by
-    /// the dry one (no such pair exists in a store: two tables never hold
-    /// the same entries).
-    pub(crate) fn move_named(
-        &mut self,
-        src: &Path,
-        names: &[String],
-        tables: bool,
-        dry: bool,
-    ) -> Result<Vec<String>> {
-        let mut out = Vec::with_capacity(names.len());
-        if names.is_empty() {
-            return Ok(out);
-        }
-        if !dry {
-            self.ready()?;
-        }
-        let mut dups = Vec::new();
-        for name in names {
-            let from = src.join(name);
-            let len = if tables {
-                let f = self.fs.open(&from)?;
-                let len = f.len();
-                if let Some(same) = self.find_same(&*f, len, Mask::Table)? {
-                    dups.push(from);
-                    out.push(same);
-                    continue;
-                }
-                Some(len)
-            } else {
-                None
-            };
-            let to = free_name(&self.taken, name);
-            if !dry {
-                // As `move_in`: the data durable, the file readable, then
-                // the rename.
-                self.fs.sync_file(&from)?;
-                stat_readable(self.fs, &from)?;
-                self.fs.rename(&from, &self.path.join(&to))?;
-            }
-            match len {
-                Some(len) if !dry => self.added(to.clone(), len),
-                _ => {
-                    self.taken.insert(to.clone());
+    /// Slice 059c (repair), before its commit point: creates `lost/` and
+    /// syncs its entry in the store directory, as [`LostDir::move_in`]'s
+    /// step 1, so that nothing after the commit has to (review 1, H1).
+    pub(crate) fn prepare(&mut self) -> Result<()> {
+        self.ready()
+    }
+
+    /// Slice 059c (repair): reserves, for each of `names` in turn, the name
+    /// in `lost/` it will be moved to (a free variant of it) and returns
+    /// them. Reads nothing: a dry run and a real run reserve the same names.
+    pub(crate) fn reserve(&mut self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .map(|n| {
+                let to = free_name(&self.taken, n);
+                self.taken.insert(to.clone());
+                to
+            })
+            .collect()
+    }
+
+    /// Slice 059c (repair), after its commit point: renames each
+    /// `src/<from>` to `lost/<to>` (names from [`LostDir::reserve`]), then
+    /// syncs `lost/` and `src`, as [`LostDir::move_in`]'s steps 2 and 3,
+    /// without the sync and the read of each file (review 1, H1: repair
+    /// syncs its inputs before the commit, and has read every byte of them
+    /// it could; a damaged input may not read at all). It never fails: it
+    /// returns, per file, what happened (see [`Moved`]).
+    pub(crate) fn rename_reserved(&mut self, src: &Path, moves: &[(String, String)]) -> Vec<Moved> {
+        let mut out: Vec<Moved> = moves
+            .iter()
+            .map(
+                |(from, to)| match self.fs.rename(&src.join(from), &self.path.join(to)) {
+                    Ok(()) => Moved::Durably,
+                    Err(_) => Moved::Not,
+                },
+            )
+            .collect();
+        // Lengths are read again on the next comparison.
+        self.lens = None;
+        if out.contains(&Moved::Durably) {
+            // The destination first; the source only once it is synced
+            // (a source synced alone could leave a file under neither name
+            // after a power loss).
+            let lost_synced = self.fs.sync_dir(&self.path).is_ok();
+            let src_synced = lost_synced && self.fs.sync_dir(src).is_ok();
+            if !(lost_synced && src_synced) {
+                for m in &mut out {
+                    if *m == Moved::Durably {
+                        *m = Moved::NotDurably;
+                    }
                 }
             }
-            out.push(to);
         }
-        if !dry {
-            self.fs.sync_dir(&self.path)?;
-            for from in &dups {
-                self.fs.remove(from)?;
-            }
-            self.fs.sync_dir(src)?;
-        }
-        Ok(out)
+        out
     }
 
     /// Copies the file `src` into it under `name` (a free variant of it)
@@ -2140,7 +2142,9 @@ impl<'a> LostDir<'a> {
     /// its name returned instead (F6): `lost/` holds one copy. Slice 030
     /// (F3): the original of a damaged WAL tail, kept before the seal
     /// rewrites it; slice 032 follow-up: a damaged WAL segment, kept before
-    /// the new segment is created.
+    /// the new segment is created; slice 059c (repair, review 1 M3): the
+    /// old manifests and the WAL segments that lost bytes, kept before
+    /// repair's commit.
     ///
     /// The copy (slice 032 follow-up) is written through `<dir>/LOST.tmp`,
     /// so that `lost/` never holds a partial one:
@@ -2155,7 +2159,7 @@ impl<'a> LostDir<'a> {
     /// A power loss leaves `lost/<to>` whole, or `LOST.tmp` (which the next
     /// open removes), or both names of the one file. On an error the
     /// partial `LOST.tmp` is removed (best effort; ruling 4: not evidence).
-    fn copy_in(&mut self, src: &Path, name: &str) -> Result<String> {
+    pub(crate) fn copy_in(&mut self, src: &Path, name: &str) -> Result<String> {
         self.ready()?;
         let f = self.fs.open(src)?;
         let len = f.len();
@@ -8365,5 +8369,49 @@ mod tests {
         assert_eq!(ledger.background_peak(), manifest.len() as u64 + 1);
         assert_eq!(ledger.live().1, 0, "released");
         assert_eq!(ofs.take_partial().len(), 2, "not committed");
+    }
+
+    /// Slice 059c (repair, review 1 H1): after repair's commit,
+    /// `rename_reserved` never fails; it reports per file a rename that
+    /// failed (the file stays) and one whose directory sync failed.
+    #[test]
+    fn rename_reserved_reports_each_file() {
+        let sim = SimFs::new();
+        let dir = Path::new(DIR);
+        sim.create_dir_all(dir).unwrap();
+        for n in ["a", "b", "c"] {
+            put_file(&sim, &dir.join(n), n.as_bytes());
+        }
+        sim.sync_dir(dir).unwrap();
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let mut lost = LostDir::new(&sim, dir, &ledger, &["a".to_string()]);
+        lost.prepare().unwrap();
+        let names = vec!["a".to_string(), "b".to_string()];
+        let to = lost.reserve(&names);
+        assert_eq!(to, ["a.1", "b"], "a free variant of a taken name");
+        let pairs: Vec<(String, String)> = names.into_iter().zip(to).collect();
+        sim.fail_next(SimOp::Rename, |p| p.ends_with("b"), io::ErrorKind::Other, 1);
+        assert_eq!(
+            lost.rename_reserved(dir, &pairs),
+            [Moved::Durably, Moved::Not]
+        );
+        assert!(sim.exists(&dir.join(LOST_DIR).join("a.1")));
+        assert!(
+            sim.exists(&dir.join("b")),
+            "a failed rename leaves the file"
+        );
+
+        let to = lost.reserve(&["c".to_string()]);
+        sim.fail_next(
+            SimOp::SyncDir,
+            |p| p.ends_with(LOST_DIR),
+            io::ErrorKind::Other,
+            1,
+        );
+        assert_eq!(
+            lost.rename_reserved(dir, &[("c".to_string(), to[0].clone())]),
+            [Moved::NotDurably]
+        );
+        assert!(sim.exists(&dir.join(LOST_DIR).join("c")));
     }
 }

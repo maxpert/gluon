@@ -26,6 +26,40 @@
 //! - **`lost_name`:** the file name under `<dir>/lost/` an original was
 //!   moved to (in a dry run, would be moved to), so a dry run's report
 //!   equals a real run's except for [`RepairReport::dry_run`].
+//!
+//! # Decisions of review 1's fixes (`the design notes` §9)
+//!
+//! - **No read of an input when it moves (H1).** Open's `move_in` reads
+//!   the last page of a file through a new descriptor before it renames it
+//!   (slice 030, F8): under Linux errseq a sync through a new descriptor
+//!   can miss a writeback error, so a stray table it never read could land
+//!   in `lost/` incomplete, and the read is its only check. That reason
+//!   does not apply to repair's inputs: repair has read every page of each
+//!   one it could, and salvaged what verified into synced outputs; the
+//!   original in `lost/` is evidence, not the store's data. A damaged
+//!   input may not read at all (EIO on its footer), so repair's moves do
+//!   not read: they sync each file before the commit (a failed sync fails
+//!   the repair, the old store intact) and only rename after it. Nor do
+//!   they compare an input with the files already in `lost/` (open's F6
+//!   dedupe, which reads both): an input of the manifest's version is not
+//!   a copy of a file there, and on the manifest-lost path a leftover
+//!   that is one only costs a second copy in `lost/`.
+//! - **After the commit (H1)** a failed rename, removal or directory sync
+//!   is listed in [`RepairReport::not_moved`] and the repair goes on. A
+//!   rename that returned but whose directory sync failed is listed too
+//!   (its table keeps its `lost_name`): a power loss may bring the file
+//!   back under its old name, where open deals with it.
+//! - **Copies before the commit (M3).** The old manifests and every WAL
+//!   segment that lost bytes (the tail's bytes past its last good record,
+//!   a segment the chain stops in and every one after it, a damaged
+//!   segment newer than the tail) are copied into `lost/` through open's
+//!   `copy_in` (synced, entry synced, a copy already there reused). After
+//!   the commit each such original is removed rather than moved, its copy
+//!   standing for it (as open's F6 deletes a table `lost/` already holds),
+//!   except the sealed tail, which the seal rewrote: it is moved. A
+//!   segment that lost nothing is moved after the commit; a crash before
+//!   that lets open delete it, which loses nothing (its records are in the
+//!   outputs).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -39,7 +73,7 @@ use gluon_simd::Kernels;
 use crate::batch::{BatchIter, BatchOp};
 use crate::budget::{self, Ledger};
 use crate::compaction::{self, DropRule, ENTRY_OVERHEAD, MAX_LEVELS, Output};
-use crate::db::{self, LostDir, Options};
+use crate::db::{self, LostDir, Moved, Options};
 use crate::error::{Error, Result};
 use crate::fs::{BlockBuf, Fs, ReadableFile};
 use crate::key::{Kind, Seq};
@@ -121,7 +155,8 @@ pub struct TableRepair {
     /// Whether any of the table's range tombstones were lost.
     pub range_dels_lost: bool,
     /// The file name under `<dir>/lost/` the original was moved to (in a
-    /// dry run: would be moved to).
+    /// dry run: would be moved to); `None` when its move failed (it is in
+    /// [`RepairReport::not_moved`]) or the file was missing.
     pub lost_name: Option<String>,
 }
 
@@ -130,7 +165,10 @@ pub struct TableRepair {
 pub struct WalRepair {
     /// WAL records merged into the output.
     pub records_merged: u64,
-    /// Bytes of the WAL chain from the first bad record to its end.
+    /// Bytes of the WAL chain from the first bad record to its end, and
+    /// (review 1, H2) every byte of a segment newer than the chain's tail
+    /// whose header is bad although a record in it proves it was synced
+    /// (its records are not salvaged).
     pub bytes_lost: u64,
 }
 
@@ -182,20 +220,31 @@ pub struct RepairReport {
     /// `{n:016x}.gtb`, a WAL segment `wal/{n:016x}.log`, a manifest
     /// `MANIFEST-…`), ascending. A failed move does not fail the repair:
     /// the file stays where it was (the next `Db::open` moves an
-    /// unreferenced one), and [`RepairReport::lost`] is true.
+    /// unreferenced table to `lost/`, and deletes an old segment or
+    /// manifest, whose bytes repair merged or copied into `lost/` before
+    /// the commit), and [`RepairReport::lost`] is true. A table so listed
+    /// has no `lost_name`.
+    ///
+    /// Also listed: a file whose rename into `lost/` (or, for one copied
+    /// there before the commit, whose removal) returned but whose directory
+    /// sync after it failed. It is where the rename put it (a table keeps
+    /// its `lost_name`), but a power loss may bring it back under its old
+    /// name, where the next `Db::open` deals with it as above.
     pub not_moved: Vec<String>,
 }
 
 impl RepairReport {
     /// Whether anything at all of this store was lost: an entry or a key
     /// page, a value, a range tombstone, WAL bytes, or a table left out
-    /// because its identity was unreadable. A table of another store left
+    /// because its identity was unreadable; or an original not moved to
+    /// `lost/` ([`RepairReport::not_moved`]). A table of another store left
     /// out is not this store's data and does not count.
     pub fn lost(&self) -> bool {
         self.tables
             .iter()
             .any(|t| t.values_lost > 0 || !t.lost_ranges.is_empty() || t.range_dels_lost)
             || self.wal.bytes_lost > 0
+            || !self.not_moved.is_empty()
             || self
                 .left_out
                 .iter()
@@ -364,10 +413,16 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 ///    region, salvaged page by page, and the WAL, writing the newest
 ///    visible version of each key into output tables of one level (in a
 ///    dry run, only counting them).
-/// 5. The install (§2.6): outputs synced, `sync_dir`; the new WAL floor
-///    segment and the new manifest synced, `sync_dir`; `CURRENT` switched,
-///    `sync_dir` (the commit); then every input table, the old WAL
-///    segments and the old manifests are moved to `lost/`.
+/// 5. The install (§2.6): outputs synced, `sync_dir`; `lost/` created and
+///    its entry synced, every file to be moved synced, and the old
+///    manifests and every WAL segment that lost bytes copied into `lost/`
+///    (review 1, H1 and M3); the old WAL tail sealed (`wal::seal_recovered`,
+///    L2); the new WAL floor segment and the new manifest synced,
+///    `sync_dir`; `CURRENT` switched, `sync_dir` (the commit); then every
+///    input table, the old WAL segments and the old manifests are moved to
+///    `lost/` (those copied there are removed instead). Nothing after the
+///    commit fails the repair: a file not moved is reported in
+///    [`RepairReport::not_moved`].
 pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<RepairReport> {
     let limits = opts.open.check()?;
     let dry = opts.dry_run;
@@ -426,9 +481,12 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
                 * PAGE_SIZE as u64
         })
         .sum();
+    // Every range tombstone the merge holds: the tables' and (review 1, M4)
+    // the WAL's.
     let frag_bytes: u64 = plan
         .frags
         .iter()
+        .chain(&walr.frags)
         .map(|f| (f.start.len() + f.end.as_ref().map_or(0, Vec::len) + 64) as u64)
         .sum();
     let need = windows.saturating_add(frag_bytes);
@@ -476,7 +534,8 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let metas = std::mem::take(&mut sink.metas);
     let next_after_outputs = sink.next;
 
-    // The files that go to lost/, and their names there.
+    // The files that go to lost/, and their names there (reserved before
+    // anything else takes one, so that a dry run reports the same names).
     let table_moves: Vec<String> = plan
         .inputs
         .iter()
@@ -489,31 +548,80 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
                 .map(|t| t.name.clone()),
         )
         .collect();
-    let wal_moves: Vec<String> = wal_names
+    let mut lost = LostDir::new(&*fs, dir, &ledger, &lost_names);
+    let table_to = lost.reserve(&table_moves);
+    // Review 1, M3: the old manifests and every WAL segment that lost bytes
+    // are copied into lost/ before the commit (a crash after it lets open
+    // delete the originals); after the commit those originals are removed,
+    // their copies standing for them. The chain's tail, sealed before the
+    // commit (L2), is moved after it like every other segment.
+    let seal = match walr.tail {
+        Some((t, end, next_seq)) if next_seq == last_seq.saturating_add(1) => Some((t, end)),
+        _ => None,
+    };
+    let wal_all: Vec<(String, u64)> = wal_names
         .iter()
-        .filter(|n| db::parse_log_name(n).is_some())
-        .cloned()
+        .filter_map(|n| db::parse_log_name(n).map(|s| (n.clone(), s)))
         .collect();
-    let manifest_moves: Vec<String> = top
+    let wal_copies: Vec<String> = wal_all
+        .iter()
+        .filter(|(_, s)| walr.lost_segs.contains(s))
+        .map(|(n, _)| n.clone())
+        .collect();
+    // Moved: every segment not copied, and the sealed tail (no longer the
+    // bytes of its copy). Removed: the other copied ones.
+    let moved_seg = |s: u64| !walr.lost_segs.contains(&s) || seal.is_some_and(|(t, _)| t == s);
+    let wal_moves: Vec<String> = wal_all
+        .iter()
+        .filter(|(_, s)| moved_seg(*s))
+        .map(|(n, _)| n.clone())
+        .collect();
+    let wal_removes: Vec<String> = wal_all
+        .iter()
+        .filter(|(_, s)| !moved_seg(*s))
+        .map(|(n, _)| n.clone())
+        .collect();
+    let manifests: Vec<String> = top
         .iter()
         .filter(|n| db::parse_manifest_name(n).is_some())
         .cloned()
         .collect();
-    let mut lost = LostDir::new(&*fs, dir, &ledger, &lost_names);
 
-    let table_lost_names = if dry {
-        let names = lost.move_named(dir, &table_moves, true, true)?;
-        lost.move_named(&wal_dir, &wal_moves, false, true)?;
-        lost.move_named(dir, &manifest_moves, false, true)?;
-        names
+    let mut not_moved: Vec<String> = Vec::new();
+    let table_moved: Vec<Option<String>> = if dry {
+        table_to.into_iter().map(Some).collect()
     } else {
         // 5.1 The outputs are synced (each by its `finish`); their entries.
         fs.sync_dir(dir)?;
-        let early = planted(Canary::RepairMovesBeforeCommit);
-        let mut moved = None;
-        if early {
-            moved = Some(lost.move_named(dir, &table_moves, true, false)?);
+        // Review 1, H1: every precondition of the moves is met before the
+        // commit, so that nothing after it can fail the repair: `lost/`
+        // exists and its entry is durable, and every file to be renamed
+        // into it is synced (its bytes durable before its name moves, as
+        // open's `move_in`).
+        let wal_wanted = !wal_moves.is_empty() || !wal_copies.is_empty();
+        if !table_moves.is_empty() || wal_wanted || !manifests.is_empty() {
+            lost.prepare()?;
         }
+        for n in &table_moves {
+            fs.sync_file(&dir.join(n))?;
+        }
+        for n in &wal_moves {
+            fs.sync_file(&wal_dir.join(n))?;
+        }
+        // M3: the copies, each synced and its entry synced.
+        for n in &manifests {
+            lost.copy_in(&dir.join(n), n)?;
+        }
+        for n in &wal_copies {
+            lost.copy_in(&wal_dir.join(n), n)?;
+        }
+        let table_pairs: Vec<(String, String)> = table_moves
+            .iter()
+            .cloned()
+            .zip(table_to.iter().cloned())
+            .collect();
+        let early = planted(Canary::RepairMovesBeforeCommit)
+            .then(|| lost.rename_reserved(dir, &table_pairs));
         // 5.2 The new WAL floor segment, then the new manifest; 5.3 CURRENT.
         let w = next_after_outputs;
         let m = w
@@ -529,15 +637,13 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // The floor segment continues the old chain when it can (its tail,
         // where its records end, and the seq after them): a crash before
         // the commit then leaves the old store's chain whole, the new
-        // segment only an empty successor of its tail. The tail's bytes are
-        // made durable first (a crashed process may have left some only in
-        // the page cache).
-        let (prev, prev_end) = match walr.tail {
-            Some((t, end, next_seq)) if next_seq == last_seq.saturating_add(1) => {
-                fs.sync_file(&wal::segment_path(dir, t))?;
-                (t, end)
-            }
-            _ => (0, 0),
+        // segment only an empty successor of its tail. The tail is sealed
+        // first, as open seals it (review 1, L2; wal.rs decision 14): a
+        // crashed process, or a failed sync, may have left bytes of it
+        // that read but are not durable, which a sync would not persist.
+        let (prev, prev_end) = match seal {
+            Some((t, end)) => (t, wal::seal_recovered(&fs, dir, (t, end))?),
+            None => (0, 0),
         };
         drop(WalWriter::create(
             &fs,
@@ -558,25 +664,55 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
             identity,
         };
         drop(ManifestWriter::create(&fs, dir, m, &snapshot)?);
-        // 5.4 The originals to lost/.
-        let names = match moved {
-            Some(n) => n,
-            None => lost.move_named(dir, &table_moves, true, false)?,
+        // 5.4 The originals to lost/. Past the commit nothing fails the
+        // repair (review 1, H1): a file not moved, or not durably, is
+        // listed in `not_moved`.
+        let tables = early.unwrap_or_else(|| lost.rename_reserved(dir, &table_pairs));
+        let wal_pairs: Vec<(String, String)> = {
+            let to = lost.reserve(&wal_moves);
+            wal_moves.iter().cloned().zip(to).collect()
         };
-        lost.move_named(&wal_dir, &wal_moves, false, false)?;
-        lost.move_named(dir, &manifest_moves, false, false)?;
-        names
+        let wal_done = lost.rename_reserved(&wal_dir, &wal_pairs);
+        for ((n, _), m) in wal_pairs.iter().zip(&wal_done) {
+            if *m != Moved::Durably {
+                not_moved.push(format!("{}/{n}", db::WAL_DIR));
+            }
+        }
+        for (n, m) in wal_removes
+            .iter()
+            .zip(remove_copied(&*fs, &wal_dir, &wal_removes))
+        {
+            if m != Moved::Durably {
+                not_moved.push(format!("{}/{n}", db::WAL_DIR));
+            }
+        }
+        for (n, m) in manifests.iter().zip(remove_copied(&*fs, dir, &manifests)) {
+            if m != Moved::Durably {
+                not_moved.push(n.clone());
+            }
+        }
+        table_pairs
+            .into_iter()
+            .zip(tables)
+            .map(|((from, to), m)| {
+                if m != Moved::Durably {
+                    not_moved.push(from);
+                }
+                (m != Moved::Not).then_some(to)
+            })
+            .collect()
     };
+    not_moved.sort();
 
     // The report.
-    let mut lost_of: BTreeMap<String, String> =
-        table_moves.iter().cloned().zip(table_lost_names).collect();
+    let mut lost_of: BTreeMap<String, Option<String>> =
+        table_moves.iter().cloned().zip(table_moved).collect();
     let mut tables: Vec<TableRepair> = Vec::with_capacity(plan.inputs.len());
     let mut resurrection: Vec<KeyRange> = Vec::new();
     for t in &mut plan.inputs {
         let mut r = std::mem::replace(&mut t.rep, TableRepair::empty(t.number, t.level));
         if !t.missing {
-            r.lost_name = lost_of.remove(&t.name);
+            r.lost_name = lost_of.remove(&t.name).flatten();
         }
         resurrection.extend(r.lost_ranges.iter().cloned());
         if r.range_dels_lost
@@ -594,7 +730,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .into_iter()
         .map(|mut t| {
             if t.reason == LeftOutReason::UnreadableIdentity {
-                t.lost_name = lost_of.remove(&t.name);
+                t.lost_name = lost_of.remove(&t.name).flatten();
             }
             t
         })
@@ -612,7 +748,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         leftover_risk: rebuilt,
         output_tables,
         last_seq,
-        not_moved: Vec::new(),
+        not_moved,
     })
 }
 
@@ -637,6 +773,27 @@ fn list_or_empty(fs: &dyn Fs, dir: &Path) -> Result<Vec<String>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// After the commit: removes the files `names` of `src`, each already
+/// copied into `lost/` before the commit (review 1, M3), then syncs `src`.
+/// Never fails: returns, per file, whether it is gone durably.
+fn remove_copied(fs: &dyn Fs, src: &Path, names: &[String]) -> Vec<Moved> {
+    let mut out: Vec<Moved> = names
+        .iter()
+        .map(|n| match fs.remove(&src.join(n)) {
+            Ok(()) => Moved::Durably,
+            Err(_) => Moved::Not,
+        })
+        .collect();
+    if out.contains(&Moved::Durably) && fs.sync_dir(src).is_err() {
+        for m in &mut out {
+            if *m == Moved::Durably {
+                *m = Moved::NotDurably;
+            }
+        }
+    }
+    out
 }
 
 /// The manifest's version, or `None` when it does not read (`CURRENT` or
@@ -760,6 +917,9 @@ fn plan_from_manifest(
     k: &'static Kernels,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
+    // Review 1, M2: one table file open at a time. A first pass reads each
+    // footer (the cutoff candidates come from all of them); a second
+    // probes each table, opening it again.
     let mut probes = Vec::new();
     for (level, metas) in st.levels.iter().enumerate() {
         let mut cursor = Vec::new();
@@ -771,12 +931,11 @@ fn plan_from_manifest(
                 nonce: m.nonce,
             };
             let name = table_name(m.number);
-            let f = open_table(fs, &dir.join(&name))?;
-            let footer = f.as_ref().and_then(|(f, pages)| {
-                let last = read_page(&**f, pages.checked_sub(1)?).ok()?;
-                table2::parse_footer(&last, *pages, &id).ok()
-            });
-            probes.push((m.number, name, Some(level), Some(m.clone()), id, f, footer));
+            let footer = match open_table(fs, &dir.join(&name))? {
+                Some((f, pages)) => read_footer(&*f, pages, Some(&id)).map(|(_, ft)| ft),
+                None => None,
+            };
+            probes.push((m.number, name, Some(level), Some(m.clone()), id, footer));
             if level == 0 {
                 plan.cursors.push(vec![probes.len() - 1]);
             } else {
@@ -789,10 +948,11 @@ fn plan_from_manifest(
     }
     let seen: Vec<Cutoffs> = probes
         .iter()
-        .filter_map(|p| p.6.as_ref().and_then(footer_cutoffs))
+        .filter_map(|p| p.5.as_ref().and_then(footer_cutoffs))
         .collect();
     let cands = cutoff_candidates(o, &seen);
-    for (number, name, level, meta, id, f, footer) in probes {
+    for (number, name, level, meta, id, footer) in probes {
+        let f = open_table(fs, &dir.join(&name))?;
         let input = probe(
             number,
             name,
@@ -824,21 +984,19 @@ fn plan_from_footers(
     k: &'static Kernels,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
+    // Review 1, M2: one table file open at a time (see
+    // `plan_from_manifest`).
     let mut found = Vec::new();
     for name in top {
         let Some(number) = db::parse_table_name(name) else {
             continue;
         };
-        let f = open_table(fs, &dir.join(name))?;
-        let footer = f.as_ref().and_then(|(f, pages)| {
-            let last = read_page(&**f, pages.checked_sub(1)?).ok()?;
-            let id = table2::footer_identity(&last);
-            table2::parse_footer(&last, *pages, &id)
-                .ok()
-                .map(|footer| (id, footer))
-        });
+        let footer = match open_table(fs, &dir.join(name))? {
+            Some((f, pages)) => read_footer(&*f, pages, None),
+            None => None,
+        };
         match footer {
-            Some((id, footer)) => found.push((number, name.clone(), id, f, footer)),
+            Some((id, footer)) => found.push((number, name.clone(), id, footer)),
             None => plan.left_out.push(LeftOutTable {
                 name: name.clone(),
                 reason: LeftOutReason::UnreadableIdentity,
@@ -848,7 +1006,7 @@ fn plan_from_footers(
     }
     // The store: the UUID most tables carry, then its most common shard.
     let mut counts: BTreeMap<([u8; 16], u32), u64> = BTreeMap::new();
-    for (_, _, id, _, _) in &found {
+    for (_, _, id, _) in &found {
         *counts.entry((id.store_uuid, id.origin_shard)).or_default() += 1;
     }
     let mut by_uuid: BTreeMap<[u8; 16], u64> = BTreeMap::new();
@@ -873,10 +1031,10 @@ fn plan_from_footers(
     }
     let seen: Vec<Cutoffs> = found
         .iter()
-        .filter_map(|(_, _, _, _, f)| footer_cutoffs(f))
+        .filter_map(|(_, _, _, f)| footer_cutoffs(f))
         .collect();
     let cands = cutoff_candidates(o, &seen);
-    for (number, name, id, f, footer) in found {
+    for (number, name, id, footer) in found {
         if Some(id.store_uuid) != uuid {
             plan.left_out.push(LeftOutTable {
                 name,
@@ -885,6 +1043,7 @@ fn plan_from_footers(
             });
             continue;
         }
+        let f = open_table(fs, &dir.join(&name))?;
         let input = probe(
             number,
             name,
@@ -939,6 +1098,22 @@ fn open_table(fs: &Arc<dyn Fs>, path: &Path) -> Result<Option<(Arc<dyn ReadableF
     };
     let pages = u32::try_from(f.len() / PAGE_SIZE as u64).unwrap_or(u32::MAX);
     Ok((pages > 0).then_some((f, pages)))
+}
+
+/// The footer of a table file of `pages` whole pages, verified under `id`
+/// (the manifest's record), or under the identity it names itself; `None`
+/// when it does not read or verify.
+fn read_footer(
+    f: &dyn ReadableFile,
+    pages: u32,
+    id: Option<&ObjectIdentity>,
+) -> Option<(ObjectIdentity, Footer)> {
+    let last = read_page(f, pages.checked_sub(1)?).ok()?;
+    let id = id
+        .copied()
+        .unwrap_or_else(|| table2::footer_identity(&last));
+    let footer = table2::parse_footer(&last, pages, &id).ok()?;
+    Some((id, footer))
 }
 
 fn read_page(f: &dyn ReadableFile, p: u32) -> Result<PageBuf> {
@@ -1087,9 +1262,15 @@ fn probe(
                 input.max_seq = m.max_seq.max(m.rd.as_ref().map_or(0, |r| r.max_seq));
             }
             // The section: the section pages that verify after the group
-            // region, from the first, as long as they follow each other.
+            // region, from the first, as long as they follow each other. A
+            // page that is not one after the run (an index page, or a bad
+            // section page) ends it; only a section page after that end is
+            // a gap (review 1, M1: the index pages that follow a whole
+            // section are not one). A bad last section page shows as fewer
+            // fragments than the record says.
             let mut first = None;
             let mut pages_rd: Vec<PageBuf> = Vec::new();
+            let mut ended = false;
             let mut gap = false;
             for q in input.group_end..last {
                 let b = read_page(&*f, q)?;
@@ -1099,9 +1280,9 @@ fn probe(
                         first = Some(q);
                         pages_rd.push(b);
                     }
-                    (true, Some(s)) if !gap && q == s + pages_rd.len() as u32 => pages_rd.push(b),
+                    (true, Some(_)) if !ended => pages_rd.push(b),
                     (true, Some(_)) => gap = true,
-                    (false, Some(_)) => gap = true,
+                    (false, Some(_)) => ended = true,
                     (false, None) => {}
                 }
             }
@@ -1262,6 +1443,9 @@ struct WalRead {
     tail: Option<(u64, u64, Seq)>,
     /// Segments in `wal/`.
     segments: u64,
+    /// The segments whose bytes count in `bytes_lost` (review 1, M3: copied
+    /// into `lost/` before the commit), ascending.
+    lost_segs: Vec<u64>,
 }
 
 /// Bytes of a record's frame around its body: its header and its link.
@@ -1318,10 +1502,15 @@ fn read_wal(
         };
         for &n in segs.iter().filter(|&&n| n >= from) {
             out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
+            out.lost_segs.push(n);
         }
         return Ok(out);
     };
     let numbers = chain.chain.clone();
+    // Review 1, H2: segments newer than the tail whose header is bad
+    // although a record in them proves them synced. Their records are not
+    // salvaged (a follow-up): every byte of them is lost.
+    let damaged = chain.damaged.clone();
     // Where the replay is: the segment (by its place on the chain), its
     // length, and the offset where its last good record ends.
     let mut at_seg: Option<usize> = None;
@@ -1397,6 +1586,9 @@ fn read_wal(
             out.max_seq = end.max_seq;
             if let Some((t, e)) = end.tail {
                 out.bytes_lost = seg_bytes.saturating_sub(e);
+                if out.bytes_lost > 0 {
+                    out.lost_segs.push(t);
+                }
                 out.tail = Some((t, e, end.max_seq.saturating_add(1)));
             }
         }
@@ -1404,8 +1596,14 @@ fn read_wal(
             // A segment before the tail stopped short: the rest of it and
             // every later segment of the chain.
             let mut lost = seg_bytes.saturating_sub(off);
+            if lost > 0
+                && let Some(&n) = numbers.get(cur)
+            {
+                out.lost_segs.push(n);
+            }
             for &n in numbers.iter().skip(cur + 1) {
                 lost = lost.saturating_add(seg_len(n)?);
+                out.lost_segs.push(n);
             }
             out.bytes_lost = lost;
             out.max_seq = out
@@ -1419,6 +1617,12 @@ fn read_wal(
         }
         Err(e) => return Err(e),
     }
+    for n in damaged {
+        out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
+        out.lost_segs.push(n);
+    }
+    out.lost_segs.sort_unstable();
+    out.lost_segs.dedup();
     // Key order: key ascending, seq descending (the arena stays in log
     // order; only the op records move).
     let WalOps { arena, ops } = &mut out.ops;
@@ -1910,6 +2114,16 @@ fn sift_down(heap: &mut [usize], srcs: &[Src], mut i: usize) {
     }
 }
 
+/// Whether a source other than the heap's top (`heap[0]`) is at `(key,
+/// seq)` with a value that may be intact (anything but a known lost
+/// value; a large extent is checked only when it is consumed).
+fn intact_twin(heap: &[usize], srcs: &[Src], key: &[u8], seq: Seq) -> bool {
+    heap.iter().skip(1).any(|&j| {
+        let s = &srcs[j];
+        s.seq() == seq && s.key() == key && !matches!(s.class(), Class::Lost)
+    })
+}
+
 /// The range tombstones, asked in ascending key order: the newest seq of
 /// those that hold a key.
 struct Cover {
@@ -2137,9 +2351,15 @@ fn merge(
                 rep.values_lost += 1;
             }
         }
+        // Review 1, L3: a lost copy of a (key, seq) another source still
+        // holds, maybe intact (an obsolete leftover on the manifest-lost
+        // path), steps aside for it: it would otherwise become a tombstone
+        // that drops the intact value. The last copy left, if lost too, is
+        // the tombstone.
+        let twin = !recovered && !covered && intact_twin(&heap, &srcs, &cur_key, seq);
         // The planted `RepairSkipsTombstone` drops a lost value instead of
         // passing its tombstone to the rule.
-        if !covered && (recovered || !skip_lost) {
+        if !covered && !twin && (recovered || !skip_lost) {
             let keep = rule.keep(seq, kind);
             first = false;
             if keep && kind == Kind::Value {

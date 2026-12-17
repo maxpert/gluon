@@ -257,6 +257,9 @@ fn repair_text(dir: &std::path::Path, r: &RepairReport) -> String {
     for kr in &r.possible_resurrection {
         let _ = writeln!(s, "possible resurrection: {}", show_range(kr));
     }
+    for n in &r.not_moved {
+        let _ = writeln!(s, "not moved to lost/: {n}");
+    }
     if r.leftover_risk {
         let _ = writeln!(
             s,
