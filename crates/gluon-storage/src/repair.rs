@@ -114,15 +114,15 @@
 //!   ([`lost_still_lost`]): one not in `wal/` that may hold a record and is
 //!   numbered at or above the live manifest's WAL floor, or, on the
 //!   manifest-lost path, any. A segment still in `wal/` is counted from
-//!   there, never also from a copy of it in `lost/` (M3's copies). After a
-//!   commit the new floor lies above every old segment, so nothing is
-//!   counted twice; the new floor is also numbered above every segment
-//!   counted this way (a crash right after M-A may have left the
-//!   manifest's `next_file` below the moved segment). A segment open set
-//!   aside that meets the rule counts too (conservative), and so does
-//!   every old segment in `lost/` if the manifest is lost after a
-//!   committed repair. Several files in `lost/` of one segment number
-//!   count once, the longest.
+//!   there, and from a copy of it in `lost/` (M3's) only by how much the
+//!   copy is longer (re-review 3, below). After a commit the new floor
+//!   lies above every old segment, so nothing is counted twice; the new
+//!   floor is also numbered above every segment counted this way (a crash
+//!   right after M-A may have left the manifest's `next_file` below the
+//!   moved segment). A segment open set aside that meets the rule counts
+//!   too (conservative), and so does every old segment in `lost/` if the
+//!   manifest is lost after a committed repair. Several files in `lost/`
+//!   of one segment number count once, the longest.
 //! - **A segment with no record loses nothing (§14.3)**, on every path:
 //!   the "no chain reads" count of each segment at or above the floor
 //!   (for example the header-only floor segment a failed repair created),
@@ -131,6 +131,27 @@
 //!   found to hold none; a segment that does not read, or that has a WAL
 //!   version 1 header, counts ([`may_hold_record`]). These reads are
 //!   uncharged and bounded to one segment at a time, as the L-4 check.
+//!
+//! # Decisions of re-review 3's fixes (§15, §16)
+//!
+//! - **A trimmed tail's lost bytes are counted from its `lost/` copy.**
+//!   Before the commit, repair copies the damaged tail whole into `lost/`
+//!   (M3) and then trims `wal/<tail>` to its records (the seal). A rerun
+//!   after a repair that failed or crashed after the seal and before the
+//!   commit reads a clean tail, so [`lost_still_lost`] counts, for each
+//!   segment number still in `wal/`, how much the longest `lost/` copy of
+//!   it is longer than `wal/n`. An untrimmed copy differs by 0, so nothing
+//!   the rerun counts from `wal/n` itself is counted twice. This replaces
+//!   re-review 2's rule that a `lost/` copy of a segment still in `wal/`
+//!   never counts. The floor rule is unchanged (only numbers at or above
+//!   the live manifest's WAL floor, or any on the manifest-lost path), so
+//!   a rerun after a committed repair still reports no WAL loss. The
+//!   difference counts without a record check, as the first run's count
+//!   of the tail (`segment length - end of the records`) does, so the two
+//!   agree exactly. A `wal/n` whose length cannot be read counts as 0 B
+//!   long (conservative). Only numbers counted whole (not in `wal/`) raise
+//!   `lost_aside_max`; the new numbers lie above one still in `wal/`
+//!   already, through the names in `wal/`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -1830,21 +1851,32 @@ fn lost_log_number(name: &str) -> Option<u64> {
     db::parse_log_name(stem)
 }
 
-/// Re-review 2, M1: the WAL segments in `lost/` (`lost_names`) that a
-/// repair which never committed set aside (M-A), still lost: their bytes,
-/// to add to `bytes_lost`, and the largest of their numbers. `lost/` is the
-/// durable record of such a move, so a rerun counts the segment as the
-/// first run did (whole) and does not move it again.
+/// Re-review 2, M1, and re-review 3 (§15): the WAL bytes in `lost/`
+/// (`lost_names`) that a repair which never committed set aside or trimmed
+/// away, still lost: their bytes, to add to `bytes_lost`, and the largest
+/// number of a segment counted whole. `lost/` is the durable record of
+/// such a change to `wal/`, so a rerun counts the bytes as the first run
+/// did and does not move them again.
 ///
-/// Such a segment is one not in `wal/` (`segs`; one still there is counted
-/// from there, and a copy of it in `lost/` is not counted again) that may
-/// hold a record ([`may_hold_record`]) and is numbered at or above the
-/// manifest's WAL floor, or, on the manifest-lost path, any. After a
-/// commit the new floor lies above every old segment, so nothing is
-/// counted twice. A segment open set aside that meets these is counted
-/// too: an over-report, conservative. Several files in `lost/` of one
-/// number count once, the longest. Reads each candidate whole, uncharged,
-/// one at a time.
+/// Only segments numbered at or above the manifest's WAL floor count, or,
+/// on the manifest-lost path, any; after a commit the new floor lies above
+/// every old segment, so nothing is counted twice. Of several files in
+/// `lost/` of one number, the longest is the copy. Then, by whether the
+/// number is still in `wal/` (`segs`):
+///
+/// - **Not in `wal/` (M-A's move, §13 M1):** the copy counts whole, if it
+///   may hold a record ([`may_hold_record`]). A segment open set aside that
+///   meets the floor rule counts too: an over-report, conservative.
+/// - **In `wal/` (M3's copy, §15):** the copy counts by how much it is
+///   longer than `wal/n`: the bytes the seal before the commit trimmed
+///   away, which the rerun's own read of `wal/n` no longer sees. A copy
+///   that was not trimmed has a difference of 0, so the bytes the rerun
+///   counts from `wal/n` itself are not counted twice. The difference
+///   counts as the first run's count of the tail did, without a record
+///   check. A `wal/n` that cannot be opened for its length counts as 0 B
+///   long (conservative).
+///
+/// Reads each whole-count candidate whole, uncharged, one at a time.
 fn lost_still_lost(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1853,7 +1885,10 @@ fn lost_still_lost(
     floor: WalFloor,
 ) -> (u64, Option<u64>) {
     let lost_dir = dir.join(db::LOST_DIR);
-    let mut found: BTreeMap<u64, u64> = BTreeMap::new();
+    // Segments not in wal/: the longest copy that may hold a record.
+    let mut whole: BTreeMap<u64, u64> = BTreeMap::new();
+    // Segments still in wal/: the longest copy.
+    let mut copies: BTreeMap<u64, u64> = BTreeMap::new();
     for name in lost_names {
         let Some(n) = lost_log_number(name) else {
             continue;
@@ -1862,21 +1897,28 @@ fn lost_still_lost(
             WalFloor::Manifest(f) => n >= f,
             WalFloor::Lowest(_) => true,
         };
-        if !wanted || segs.binary_search(&n).is_ok() {
+        if !wanted {
             continue;
         }
         let path = lost_dir.join(name);
-        if !may_hold_record(fs, &path, n) {
+        let in_wal = segs.binary_search(&n).is_ok();
+        if !in_wal && !may_hold_record(fs, &path, n) {
             continue;
         }
         // A file that cannot be opened for its length counts nothing more
         // (it may not exist any more).
         let len = fs.open(&path).map_or(0, |f| f.len());
-        let e = found.entry(n).or_insert(0);
+        let e = if in_wal { &mut copies } else { &mut whole }
+            .entry(n)
+            .or_insert(0);
         *e = (*e).max(len);
     }
-    let bytes = found.values().fold(0u64, |a, &b| a.saturating_add(b));
-    let max = found
+    let mut bytes = whole.values().fold(0u64, |a, &b| a.saturating_add(b));
+    for (&n, &len) in &copies {
+        let now = fs.open(&wal::segment_path(dir, n)).map_or(0, |f| f.len());
+        bytes = bytes.saturating_add(len.saturating_sub(now));
+    }
+    let max = whole
         .keys()
         .copied()
         .filter(|&n| n < db::LOST_NUMBER_LIMIT)
