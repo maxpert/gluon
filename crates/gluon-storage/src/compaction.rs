@@ -40,6 +40,13 @@
 //! [`DropRule`] is the rule. Since slice 022 a flush applies it too
 //! (`Core::build_l0`), always with `bottom = false`.
 //!
+//! Slice 049e (design 05 §6.2, §6.3), compactions only: before the rule, a
+//! version a range tombstone at or below `oldest` covers is dropped (the
+//! inputs' merged fragments `M`, [`range_del::GcCursor`]); and a fragment's
+//! newest sequence at or below `oldest` is dropped from the outputs when no
+//! table deeper than the output level meets its range
+//! ([`range_del::Beneath`]). Sequences above `oldest` always stay.
+//!
 //! # Outputs
 //!
 //! An output is cut once its estimated size reaches `table_bytes`, or once
@@ -434,6 +441,13 @@ pub(crate) struct Job<'a> {
     /// ([`flush_rd_part`]): the carry borrows at most one background share
     /// less it, and its fallback leaves it free.
     pub flush_rd_part: u64,
+    /// Slice 049e §2.2 ("nothing beneath"): per level deeper than the
+    /// output, from the shallowest, the tables of the picked version whose
+    /// extended bounds meet the inputs' range (each level sorted and
+    /// disjoint). Empty when `bottom` holds, or no input has fragments.
+    /// Only compactions change levels 1 and deeper, and one runs at a
+    /// time, so they do not change while the job runs.
+    pub deeper: &'a [Vec<Arc<TableHandle>>],
 }
 
 /// Slice 049e §3: what one [`run`]'s GC dropped, for the store's
@@ -1225,10 +1239,13 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
     })
 }
 
-/// The carry (design 05 §6.2 step 1, §6.3 without the drop; slice 049d
-/// §1 steps 1 and 2): every input's list, pruned against `oldest` (with no
-/// floor dropped: every reader reads at `S >= oldest`), merged, pruned
-/// again and made canonical. Each list is charged before it is built, at
+/// The carry (design 05 §6.2 step 1, §6.3; slice 049d §1 steps 1 and 2;
+/// slice 049e §2.2): every input's list, pruned against `oldest` (with no
+/// floor dropped: every reader reads at `S >= oldest`), merged and pruned
+/// again: `M`, kept for the version drop while some fragment has `gc > 0`.
+/// Then `M` pruned with the floor dropped where nothing lies beneath
+/// ([`range_del::Beneath`] over [`Job::deeper`]) and made canonical: the
+/// output list. Each list is charged before it is built, at
 /// an upper bound on its heap ([`list_bound`], re-review L-D), and the
 /// charge settles to the list's exact bytes after (a shrink; a growth
 /// would be checked); `merge` takes the charge as its limit. `Ok(Err)` is
@@ -1278,7 +1295,8 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
                  residents evicted; at most {borrow} B borrowed) with what the background \
                  share ({limit} B, less the output builder's reserve of {builder} B and the \
                  flush term's range tombstone part of {rd} B) has free{short}; the job ends \
-                 before any output (049e replaces this refusal)"
+                 before any output (the inputs' merged fragments are admitted whole, before GC \
+                 drops any of them)"
             ),
             need,
             room,
@@ -1374,13 +1392,57 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     // dropped and only the output list is kept.
     let m = Arc::new(m);
     let has_gc = !m.is_empty() && (m.min_seq() <= oldest || planted(Canary::GcIgnoresOldest));
-    let m_bytes = m.memory_bytes();
-    let floors = 0;
+    // `M`'s bytes while `gc` holds it, else 0.
+    let kept_m = if has_gc { m.memory_bytes() } else { 0 };
     let gc = has_gc.then(|| Arc::clone(&m));
-    let fin = if m.is_canonical() {
+    // 4. Slice 049e §2.2 and §2.3 (design 05 §6.3): the output list is
+    //    `canonical(prune(M, oldest, nothing_beneath))`. A fragment's floor
+    //    (its `gc`) is dropped when no table deeper than the output level
+    //    meets its range; sequences above `oldest` always stay. Decided per
+    //    fragment of `M`, before any clip. The drops are counted first, so
+    //    that a job that drops none builds no copy of `M`.
+    let drop_all = planted(Canary::DropWithDataBeneath);
+    let floors = if !m.is_empty() && m.min_seq() <= oldest {
+        let mut below = range_del::Beneath::new(job.deeper);
+        (0..m.len())
+            .filter(|&i| {
+                m.seqs(i).last().is_some_and(|&q| q <= oldest)
+                    && (drop_all || below.nothing(m.start(i), m.end(i)))
+            })
+            .count() as u64
+    } else {
+        0
+    };
+    let pruned = if floors == 0 {
         m
     } else {
-        let est = bound_of(&m);
+        let est = prune_bound(m.len() as u64, m.seq_count(), m.key_bytes());
+        if !charge.try_grow(held.saturating_add(est)) {
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(
+                &charge,
+                "the merge's list with its floors dropped",
+                est,
+                need,
+            )));
+        }
+        let mut below = range_del::Beneath::new(job.deeper);
+        let p = range_del::prune(&m, oldest, |s, e| drop_all || below.nothing(s, e));
+        drop(m);
+        held = kept_m.saturating_add(p.memory_bytes());
+        if let Err(why) = settle(
+            &mut charge,
+            held,
+            "the merge's list with its floors dropped",
+        ) {
+            return Ok(Err(why));
+        }
+        Arc::new(p)
+    };
+    let fin = if pruned.is_canonical() {
+        pruned
+    } else {
+        let est = bound_of(&pruned);
         if !charge.try_grow(held.saturating_add(est)) {
             let need = held.saturating_add(est);
             return Ok(Err(refuse(
@@ -1390,21 +1452,24 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
                 need,
             )));
         }
-        let c = range_del::canonical(&m);
-        drop(m);
-        held = c.memory_bytes();
-        if gc.is_some() {
-            held = held.saturating_add(m_bytes);
-        }
+        let c = range_del::canonical(&pruned);
+        drop(pruned);
+        held = kept_m.saturating_add(c.memory_bytes());
         if let Err(why) = settle(&mut charge, held, "the merge's canonical list") {
             return Ok(Err(why));
         }
         Arc::new(c)
     };
+    // The `GcAfterFloorDrop` canary: the version drop reads the output
+    // list, after the floor drop, not `M`.
+    let gc = match gc {
+        Some(_) if planted(Canary::GcAfterFloorDrop) => Some(Arc::clone(&fin)),
+        g => g,
+    };
     if fin.is_empty() && gc.is_none() {
         return Ok(Ok(None));
     }
-    // 4. Review 1, L2: admitted up front, before any output exists: the
+    // 5. Review 1, L2: admitted up front, before any output exists: the
     //    list held and room for its largest clip piece (re-review M-A:
     //    [`piece_bound`], one section's worth plus one fragment), beside
     //    the output builder's reserve (`Output::create`'s charge). The

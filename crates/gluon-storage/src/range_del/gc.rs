@@ -13,6 +13,10 @@
 //!   sorted and disjoint and the fragments come in key order, so each
 //!   cursor only moves forward.
 
+use std::sync::Arc;
+
+use crate::bounds::{QueryEnd, handle_bounds};
+use crate::db::TableHandle;
 use crate::key::Seq;
 
 use super::FragList;
@@ -123,6 +127,47 @@ impl<'a> GcCursor<'a> {
             Err(i) => self.gap(i),
         }
         self.cur
+    }
+}
+
+/// "Nothing beneath" (module docs): the deeper levels' tables, each level
+/// sorted and disjoint, as the job took them from the picked version.
+#[derive(Debug)]
+pub(crate) struct Beneath<'a> {
+    levels: &'a [Vec<Arc<TableHandle>>],
+    /// Per level, the first table that does not end before the last
+    /// fragment asked.
+    at: Vec<usize>,
+}
+
+impl<'a> Beneath<'a> {
+    pub(crate) fn new(levels: &'a [Vec<Arc<TableHandle>>]) -> Beneath<'a> {
+        Beneath {
+            levels,
+            at: vec![0; levels.len()],
+        }
+    }
+
+    /// Whether no deeper table's extended bounds meet `[start, end)`
+    /// (`end = None`: unbounded). Fragments are asked in key order.
+    pub(crate) fn nothing(&mut self, start: &[u8], end: Option<&[u8]>) -> bool {
+        let hi = match end {
+            Some(e) => QueryEnd::Exclusive(e),
+            None => QueryEnd::Unbounded,
+        };
+        for (level, at) in self.levels.iter().zip(self.at.iter_mut()) {
+            // A table that ends before `start` meets no later fragment.
+            while *at < level.len() && handle_bounds(&level[*at]).ends_before(start) {
+                *at += 1;
+            }
+            if level
+                .get(*at)
+                .is_some_and(|t| handle_bounds(t).overlaps(start, hi))
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
