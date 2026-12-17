@@ -70,7 +70,7 @@ use crate::fs::Fs;
 use crate::iter::{MergingIter, ReadSet};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
-use crate::page::{Canary, planted};
+use crate::page::{Canary, PAYLOAD_END, planted};
 use crate::range_del::{self, FragError, FragList};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
@@ -1089,6 +1089,23 @@ impl CarryCharge {
         self.meta.set(self.meta_bytes);
     }
 
+    /// Slice 049e, limit 4 (ruling 4(b)): [`CarryCharge::try_grow`] with
+    /// the background part leaving `free` more bytes below its limit: the
+    /// output section's page buffer, which the output builder charges to
+    /// the background share beside its reserve while it writes the
+    /// section. On success the lowered limit stays, so every later growth
+    /// (a piece past its room) leaves those bytes free too; on failure
+    /// nothing changes.
+    fn try_grow_leaving(&mut self, total: u64, free: u64) -> bool {
+        let full = self.bg_limit;
+        self.bg_limit = full.saturating_sub(free);
+        if self.bg_bytes <= self.bg_limit && self.try_grow(total) {
+            return true;
+        }
+        self.bg_limit = full;
+        false
+    }
+
     /// Makes the charge exactly `total`: a shrink, or a checked growth
     /// (re-review, L-D). `false` (nothing changed) when the growth does
     /// not fit.
@@ -1276,6 +1293,42 @@ fn piece_bound(list: &FragList, cap: u64) -> u64 {
         cap.saturating_add(edges),
     );
     whole.min(section)
+}
+
+/// Slice 049e, limit 4: stream bytes per range-tombstone section page
+/// (design 05 §2.2: the page's payload less its `used` and reserved
+/// words; table2's `RD_USED_MAX`, fixed by the format and its goldens).
+const SECTION_PAGE_STREAM: u64 = (PAYLOAD_END - 8) as u64;
+
+/// Slice 049e, limit 4 (ruling 4(b)): an upper bound on the page buffer
+/// (`table2::write_section`: whole pages, built at once, charged to the
+/// builder's background charge) of any output section [`Sections`] takes
+/// from `list` with section cap `cap`. A piece's stream is at most:
+///
+/// - the whole list's ([`section_bytes`]) with its two outer bounds
+///   replaced by cut keys: each record grows by at most a bound of
+///   `MAX_KEY_LEN` bytes and its length varint (10 bytes at most); or
+/// - per [`piece_bound`], records of at most `cap` bytes plus one more
+///   fragment `X`: three varints, two bounds of `MAX_KEY_LEN` and the
+///   list's longest sequence list.
+///
+/// The pages are that stream over [`SECTION_PAGE_STREAM`] bytes a page,
+/// rounded up, of `PAGE_SIZE` bytes each.
+fn section_pages_bound(list: &FragList, cap: u64) -> u64 {
+    if list.is_empty() {
+        return 0;
+    }
+    let bound = MAX_KEY_LEN as u64 + 10;
+    let whole = section_bytes(list).saturating_add(2 * bound);
+    let longest = (0..list.len())
+        .map(|i| list.seqs(i).len() as u64)
+        .max()
+        .unwrap_or(0);
+    let x = (3 * 10 + 2 * MAX_KEY_LEN as u64).saturating_add(longest.saturating_mul(8));
+    let stream = whole.min(cap.saturating_add(x));
+    stream
+        .div_ceil(SECTION_PAGE_STREAM)
+        .saturating_mul(PAGE_SIZE as u64)
 }
 
 /// Whether `prune(l, oldest, |_, _| false)` would change `l`: some
@@ -1594,18 +1647,34 @@ fn gather(
     //    table-cache residents), the rest from the background share less
     //    the builder's reserve and the flush term's range tombstone part
     //    ([`CarryCharge`]).
-    let piece = if fin.is_empty() {
-        0
+    //
+    //    Slice 049e, limit 4 (ruling 4(b)): the admission also covers the
+    //    output section's page buffer ([`section_pages_bound`]), which the
+    //    builder charges to the background share beside its reserve while
+    //    it writes the section: the carry's background part leaves it free
+    //    ([`CarryCharge::try_grow_leaving`]). A refusal names it, and its
+    //    need counts it (the room a carry has, borrow plus fallback, must
+    //    cover the list, the piece and the pages for this to fit).
+    let (piece, pages) = if fin.is_empty() {
+        (0, 0)
     } else {
-        piece_bound(&fin, job.table_range_del_bytes)
+        (
+            piece_bound(&fin, job.table_range_del_bytes),
+            section_pages_bound(&fin, job.table_range_del_bytes),
+        )
     };
     let need = held.saturating_add(piece);
-    if !charge.try_grow(need) {
+    if !charge.try_grow_leaving(need, pages) {
+        let all = need.saturating_add(pages);
         return Ok(Err(refuse(
             &charge,
-            &format!("the carried list ({held} B) and its largest output piece ({piece} B)"),
-            need,
-            need,
+            &format!(
+                "the carried list ({held} B), its largest output piece ({piece} B) and that \
+                 piece's section pages ({pages} B, charged by the output builder to the \
+                 background share beside its reserve)"
+            ),
+            all,
+            all,
         )));
     }
     Ok(Ok(Some(Carry {
@@ -2493,5 +2562,120 @@ mod bound_tests {
             let frags: usize = pieces.iter().map(|p| p.len()).sum();
             assert!(frags >= list.len(), "{ctx}: {frags} pieces' fragments");
         }
+    }
+
+    /// Slice 049e, limit 4 (added by the implementer): every piece
+    /// [`Sections`] takes, at random cuts (user keys, list starts, keys of
+    /// `MAX_KEY_LEN`) and caps (tiny, and past the whole list), writes a
+    /// section whose pages are within [`section_pages_bound`]: the page
+    /// buffer the carry's admission leaves free.
+    #[test]
+    fn every_section_within_section_pages_bound() {
+        let ledger = ledger();
+        for seed in 0..2000u64 {
+            let mut rng = SimRng::new(seed);
+            let list = Arc::new(random_list(&mut rng));
+            let cap = if rng.chance(1, 2) {
+                12 + rng.below(400)
+            } else {
+                1 << 30
+            };
+            let mut keys: Vec<Vec<u8>> = (0..rng.below(40))
+                .map(|_| {
+                    if rng.chance(1, 4) && !list.is_empty() {
+                        let i = rng.below(list.len() as u64) as usize;
+                        list.start(i).to_vec()
+                    } else if rng.chance(1, 5) {
+                        (0..MAX_KEY_LEN)
+                            .map(|_| b'a' + rng.below(4) as u8)
+                            .collect()
+                    } else {
+                        let len = 1 + rng.below(24) as usize;
+                        (0..len).map(|_| b'a' + rng.below(4) as u8).collect()
+                    }
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let bound = section_pages_bound(&list, cap);
+            let carry = Carry {
+                list: Arc::clone(&list),
+                gc: None,
+                floors: 0,
+                charge: CarryCharge::new(&ledger, None, 0, u64::MAX),
+                piece_room: piece_bound(&list, cap),
+            };
+            let mut sec = Sections::new(carry, cap);
+            let ctx = format!("seed {seed}, cap {cap}, {} fragments", list.len());
+            let mut take = |sec: &mut Sections, c: Option<&[u8]>| {
+                let p = sec.take(c).unwrap_or_else(|e| panic!("{ctx}: take: {e}"));
+                if let Some(p) = p {
+                    let pages = section_bytes(&p).div_ceil(SECTION_PAGE_STREAM) * PAGE_SIZE as u64;
+                    assert!(
+                        pages <= bound,
+                        "{ctx}: a section of {pages} B of pages, past its bound {bound} B"
+                    );
+                }
+            };
+            let mut open = false;
+            let mut last: Option<Vec<u8>> = None;
+            for k in &keys {
+                loop {
+                    let l = if open { last.as_deref() } else { None };
+                    match sec
+                        .step(l, Some(k))
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"))
+                    {
+                        Step::Done(_) => break,
+                        Step::Cut(c) => {
+                            take(&mut sec, c.as_deref());
+                            open = false;
+                        }
+                    }
+                }
+                if open && rng.chance(1, 6) {
+                    take(&mut sec, Some(k));
+                    open = false;
+                }
+                if rng.chance(3, 4) {
+                    open = true;
+                }
+                last = Some(k.clone());
+            }
+            loop {
+                let l = if open { last.as_deref() } else { None };
+                match sec.step(l, None).unwrap_or_else(|e| panic!("{ctx}: {e}")) {
+                    Step::Done(_) => break,
+                    Step::Cut(c) => {
+                        take(&mut sec, c.as_deref());
+                        open = false;
+                    }
+                }
+            }
+            take(&mut sec, None);
+        }
+    }
+
+    /// Slice 049e, limit 4 (added by the implementer): a growth that
+    /// leaves `free` bytes is refused when the background part would not
+    /// leave them, and changes nothing then; on success the lowered limit
+    /// stays for later growths.
+    #[test]
+    fn try_grow_leaving_keeps_the_page_buffer_free() {
+        let l = Arc::new(Ledger::new(Limits {
+            budget: 1 << 40,
+            memtables: 1 << 30,
+            block_cache: 1 << 30,
+            background: 10 * MB,
+            metadata: 1 << 30,
+        }));
+        // No borrow: everything from the background share, 8 MB usable.
+        let mut c = CarryCharge::new(&l, None, 2 * MB, 0);
+        assert!(!c.try_grow_leaving(5 * MB, 4 * MB), "5 + 4 > 8");
+        assert_eq!((c.bytes(), c.bg_limit), (0, 8 * MB), "nothing changed");
+        assert!(c.try_grow_leaving(4 * MB, 4 * MB), "4 + 4 <= 8");
+        assert_eq!(c.bg_limit, 4 * MB, "the pages stay free");
+        assert!(!c.try_grow(5 * MB), "a later growth leaves them too");
+        assert_eq!(c.bytes(), 4 * MB);
     }
 }
