@@ -452,6 +452,16 @@ pub struct RangeDelStats {
     /// Every table of the current version with fragments (`rd` set),
     /// level by level, in the version's order.
     pub tables: Vec<TableRangeDels>,
+    /// Slice 049e §3: point versions (values and point tombstones) that
+    /// compactions dropped because a fragment of `M` with `gc > p`
+    /// covered them (§2.1), since open.
+    pub gc_versions_dropped: u64,
+    /// Slice 049e §3: fragments of `M` whose floor (`gc`) compactions
+    /// dropped because nothing lay beneath them (§2.2), since open.
+    pub gc_floors_dropped: u64,
+    /// Slice 049e §3: lower inputs that compactions skipped without
+    /// reading them (§2.4), since open.
+    pub inputs_skipped: u64,
 }
 
 /// Slice 049d: one table's range tombstones, for [`RangeDelStats`].
@@ -4232,6 +4242,10 @@ impl Db {
             mem_flag: sv.mem.has_range_dels(),
             memtables,
             tables,
+            // Slice 049e (red-commit stubs): the implementer counts them.
+            gc_versions_dropped: 0,
+            gc_floors_dropped: 0,
+            inputs_skipped: 0,
         }
     }
 

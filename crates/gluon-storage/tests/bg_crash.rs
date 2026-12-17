@@ -1334,3 +1334,17 @@ fn flush_cut_before_its_edit_with_a_newer_sealed_memtable_loses_nothing_synced()
 fn range_deletes_cut_inside_flush_and_compaction() {
     rdel_e2e_util::crash_cases::cut_inside_flush_and_compaction();
 }
+
+// ---------------------------------------------------------------------------
+// Slice 049e §5.7: compaction GC (new functions only; the cases live in
+// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+#[path = "rdel_gc_util/crash_cases.rs"]
+mod rdel_gc_crash;
+
+/// Slice 049e §5.7 `bg_crash`: cuts inside triggered compactions that drop versions and floors at a non-bottom level, with data beneath part of the range.
+#[test]
+fn range_deletes_gc_cut_inside_gc_compaction() {
+    rdel_gc_crash::cut_inside_gc_compaction();
+}

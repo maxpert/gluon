@@ -1060,3 +1060,17 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
 fn range_deletes_compact_all_carry() {
     rdel_e2e_util::crash_cases::compact_all_carry();
 }
+
+// ---------------------------------------------------------------------------
+// Slice 049e §5.7: compaction GC (new functions only; the cases live in
+// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+#[path = "rdel_gc_util/crash_cases.rs"]
+mod rdel_gc_crash;
+
+/// Slice 049e §5.7 `compact_all_crash`: `compact_all` that drops covered versions and floors, cut at every step; space checked after each `compact_all` with no snapshot.
+#[test]
+fn range_deletes_gc_compact_all_gc() {
+    rdel_gc_crash::compact_all_gc();
+}
