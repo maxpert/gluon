@@ -177,6 +177,13 @@ pub struct RepairReport {
     pub output_tables: Vec<u64>,
     /// The highest seq seen anywhere: the new manifest's `last_seq`.
     pub last_seq: u64,
+    /// Review 1 (H1): the originals repair could not move to `lost/` after
+    /// the commit point, as paths relative to the store directory (a table
+    /// `{n:016x}.gtb`, a WAL segment `wal/{n:016x}.log`, a manifest
+    /// `MANIFEST-…`), ascending. A failed move does not fail the repair:
+    /// the file stays where it was (the next `Db::open` moves an
+    /// unreferenced one), and [`RepairReport::lost`] is true.
+    pub not_moved: Vec<String>,
 }
 
 impl RepairReport {
@@ -267,12 +274,14 @@ impl RepairReport {
             }
             let _ = write!(s, "{n}");
         }
-        let _ = write!(
-            s,
-            "],\"last_seq\":{},\"lost\":{}}}",
-            self.last_seq,
-            self.lost()
-        );
+        let _ = write!(s, "],\"last_seq\":{},\"not_moved\":[", self.last_seq);
+        for (i, n) in self.not_moved.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            json_str(&mut s, n);
+        }
+        let _ = write!(s, "],\"lost\":{}}}", self.lost());
         s
     }
 }
@@ -603,6 +612,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         leftover_risk: rebuilt,
         output_tables,
         last_seq,
+        not_moved: Vec::new(),
     })
 }
 
