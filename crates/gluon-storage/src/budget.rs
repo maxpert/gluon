@@ -104,6 +104,10 @@ pub struct MemoryUsage {
     /// ended before it created an output, with `OverBudget`, and did not
     /// poison the store.
     pub carry_refusals: u64,
+    /// Slice 059b (§2.3): compaction picks refused since the store opened
+    /// because their inputs include a table the store has isolated as
+    /// corrupt (`Db::bad_tables`). None poisoned the store.
+    pub corrupt_refusals: u64,
 }
 
 // ---------------------------------------------------------------------------
