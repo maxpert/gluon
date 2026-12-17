@@ -560,6 +560,13 @@ impl WalWriter {
         self.len
     }
 
+    /// Slice 059: the offset through which a completed sync made the
+    /// current segment durable ([`HEADER_LEN`] before its first one): the
+    /// synced end `Db::verify` reads the segment up to.
+    pub fn synced_end(&self) -> u64 {
+        self.synced_end
+    }
+
     /// Whether a failed write, flush or sync poisoned the writer (slice
     /// 030, F5: `close` and `sync_wal` still sync a healthy WAL on a store
     /// that a background step poisoned).
@@ -1450,6 +1457,133 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
         garbage: chain.garbage,
         max_seq: end.max_seq,
     })
+}
+
+/// Slice 059 (`Db::verify`): reads the live chain `segs` (ascending) as
+/// recovery does, without changing a byte: each segment whole (its bytes
+/// told to `held` while held, then 0), its header, its link to the segment
+/// before, and its records ([`read_records`]) up to its successor's
+/// `prev_end`, the last one up to `tail_end` (the synced end when the
+/// verify started); a successor's `first_seq` continues the seqs. Each
+/// problem goes to `problem` as `(segment, offset, why)`, and the walk
+/// goes on with the next segment. A segment that cannot be opened is
+/// skipped silently if `live` says the chain no longer holds it (a flush
+/// deleted it). Returns the segments and the records read.
+pub(crate) fn verify_chain(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    segs: &[u64],
+    tail_end: u64,
+    held: &mut dyn FnMut(u64),
+    live: &dyn Fn(u64) -> bool,
+    problem: &mut dyn FnMut(u64, Option<u64>, String),
+) -> (u64, u64) {
+    let (mut segments, mut records) = (0u64, 0u64);
+    for (i, &n) in segs.iter().enumerate() {
+        let path = segment_path(dir, n);
+        let f = match fs.open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                if live(n) {
+                    problem(n, None, format!("cannot open a live segment: {e}"));
+                }
+                continue;
+            }
+        };
+        held(f.len());
+        let bytes = match read_whole(&*f) {
+            Ok(b) => b,
+            Err(e) => {
+                held(0);
+                problem(n, None, format!("cannot read the segment: {e}"));
+                continue;
+            }
+        };
+        drop(f);
+        segments += 1;
+        let Some(header) = decode_header(&bytes, n) else {
+            held(0);
+            problem(n, Some(0), "the segment header does not verify".into());
+            continue;
+        };
+        if let Some(&p) = i.checked_sub(1).and_then(|j| segs.get(j))
+            && header.prev != p
+        {
+            problem(
+                n,
+                Some(0),
+                format!(
+                    "the header names segment {} before it, not {p}",
+                    header.prev
+                ),
+            );
+        }
+        // The successor's header: where this segment ends, and its first seq.
+        let next = match segs.get(i + 1) {
+            Some(&m) => match read_header(fs, dir, m, false) {
+                Ok((Some(h), _)) => Some(h),
+                // The successor's own read reports it.
+                _ => None,
+            },
+            None => None,
+        };
+        let (limit, why_short) = match (segs.get(i + 1), &next) {
+            (Some(_), Some(h)) => (h.prev_end, "its successor's prev_end"),
+            (Some(_), None) => (bytes.len() as u64, "its length"),
+            (None, _) => (tail_end, "the synced end"),
+        };
+        let limit = match usize::try_from(limit)
+            .ok()
+            .filter(|&l| l >= HEADER_LEN && l <= bytes.len())
+        {
+            Some(l) => l,
+            None => {
+                problem(
+                    n,
+                    None,
+                    format!(
+                        "the segment is {} bytes, {why_short} is {limit}",
+                        bytes.len()
+                    ),
+                );
+                // The header verified, so the segment holds at least it.
+                usize::try_from(limit)
+                    .unwrap_or(usize::MAX)
+                    .max(HEADER_LEN)
+                    .min(bytes.len())
+            }
+        };
+        let seg = Segment { header, bytes };
+        match read_records(&seg, limit, |_, _| {
+            records += 1;
+            Ok(())
+        }) {
+            Ok(end) => {
+                if let Some(why) = end.why {
+                    problem(
+                        n,
+                        Some(end.at as u64),
+                        format!("{why} at offset {}, before the synced end {limit}", end.at),
+                    );
+                } else if let Some(h) = &next
+                    && h.first_seq != end.next_seq
+                {
+                    problem(
+                        n,
+                        None,
+                        format!(
+                            "segment {} starts at seq {}, this one continues at {}",
+                            h.number, h.first_seq, end.next_seq
+                        ),
+                    );
+                }
+            }
+            Err(e) => problem(n, None, e.to_string()),
+        }
+        drop(seg);
+        held(0);
+    }
+    (segments, records)
 }
 
 /// Path of segment `n`: `wal/{n:016x}.log` under the store directory `dir`.

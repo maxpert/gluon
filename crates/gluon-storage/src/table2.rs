@@ -5227,17 +5227,20 @@ fn check_level_links(views: &[KeyPageView<'_>], scratch: &mut PageEntry) -> Resu
 }
 
 /// Verifies the index pages `lo..hi` (logical pages; `mp` starts at
-/// `filter_first`) as pages of `level`.
+/// logical page `base`: `filter_first` for a region read) as pages of
+/// `level`.
+#[allow(clippy::too_many_arguments)]
 fn parse_index_pages<'a>(
     f: &Footer,
     mp: &'a [PageBuf],
+    base: u32,
     seed: u64,
     k: &'static Kernels,
     lo: u64,
     hi: u64,
     level: u8,
 ) -> Result<Vec<KeyPageView<'a>>> {
-    let filter_first = u64::from(f.filter_first);
+    let filter_first = u64::from(base);
     (lo..hi)
         .map(|no| {
             let b = no
@@ -5254,17 +5257,19 @@ fn parse_index_pages<'a>(
 /// `run` and `front` columns from the verification pass: each key as K4
 /// stitches it (by K13), each `[run, front]` from the value heap (every
 /// level 0 value is exactly those 2 bytes). `pages` is filled by the
-/// caller's tiling pass.
+/// caller's tiling pass. `mp` starts at logical page `base`.
+#[allow(clippy::too_many_arguments)]
 fn parse_level0_pages<'a>(
     f: &Footer,
     mp: &'a [PageBuf],
+    base: u32,
     seed: u64,
     k: &'static Kernels,
     lo: u64,
     hi: u64,
     l0: &mut Level0,
 ) -> Result<Vec<KeyPageView<'a>>> {
-    let filter_first = u64::from(f.filter_first);
+    let filter_first = u64::from(base);
     let mut views = Vec::with_capacity(hi.saturating_sub(lo) as usize);
     for no in lo..hi {
         let b = no
@@ -5296,6 +5301,19 @@ fn parse_level0_pages<'a>(
 /// Verifies the whole index tree, top down (see the module's "Choices"),
 /// and returns index level 0, built from the verification of its pages.
 fn load_index(f: &Footer, mp: &[PageBuf], seed: u64, k: &'static Kernels) -> Result<Level0> {
+    load_index_at(f, mp, f.filter_first, seed, k)
+}
+
+/// [`load_index`] over pages `mp` that start at logical page `base`
+/// (slice 059: `Db::verify` reads the section and index without the
+/// filter before them).
+fn load_index_at(
+    f: &Footer,
+    mp: &[PageBuf],
+    base: u32,
+    seed: u64,
+    k: &'static Kernels,
+) -> Result<Level0> {
     let index_first = u64::from(f.index_first);
     let kp = f.key_pages as usize;
     let mut l0 = Level0::default();
@@ -5306,9 +5324,9 @@ fn load_index(f: &Footer, mp: &[PageBuf], seed: u64, k: &'static Kernels) -> Res
     l0.fronts.reserve(kp);
     let parse_level = |lo: u64, hi: u64, level: u8, l0: &mut Level0| {
         if level == 0 {
-            parse_level0_pages(f, mp, seed, k, lo, hi, l0)
+            parse_level0_pages(f, mp, base, seed, k, lo, hi, l0)
         } else {
-            parse_index_pages(f, mp, seed, k, lo, hi, level)
+            parse_index_pages(f, mp, base, seed, k, lo, hi, level)
         }
     };
     let mut scratch = PageEntry {
@@ -6954,6 +6972,635 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         self.yielded = self.yielded.saturating_add(1);
         self.entry_at(meta, i)
     }
+}
+
+// ───────────────────────────── verify (slice 059) ─────────────────────────────
+
+/// Slice 059: the most pages [`verify_table`] reads at once from the group
+/// and large regions and the filter (1 MiB: `verify::SCRATCH_BYTES`).
+pub(crate) const VERIFY_CHUNK_PAGES: u32 = 256;
+
+/// Slice 059: where [`verify_table`] reports.
+pub(crate) trait VerifySink {
+    /// One problem, `offset` bytes into the table when there is one.
+    fn problem(&mut self, kind: crate::verify::ProblemKind, offset: Option<u64>, detail: String);
+    /// `bytes` more read from the table.
+    fn read(&mut self, bytes: u64);
+    /// The range-tombstone section and the index, `bytes` long, are about
+    /// to be read whole: the caller charges them.
+    fn charge_meta(&mut self, bytes: u64);
+}
+
+/// Slice 059: what [`verify_table`] learned from the table's own bytes.
+#[derive(Debug, Default)]
+pub(crate) struct TableFacts {
+    /// Distinct pages read and checked.
+    pub pages: u64,
+    /// The footer, when it verified.
+    pub footer: Option<Footer>,
+    /// The range-tombstone list, when the footer has a section and it
+    /// decoded.
+    pub frags: Option<Arc<FragList>>,
+}
+
+/// Logical page `p`'s byte offset.
+fn page_off(p: u32) -> Option<u64> {
+    Some(u64::from(p) * PAGE_SIZE as u64)
+}
+
+/// Whether sealed page `b`'s trailer checksum verifies under `seed` (K1).
+fn sealed_ok(b: &PageBuf, seed: u64, k: &Kernels) -> bool {
+    b.first_chunk::<T_CHECKSUM>()
+        .is_some_and(|c| k.xxh3_4088(c, seed) == le64(b, T_CHECKSUM))
+}
+
+/// The pages a verify reads: one reused buffer of at most
+/// [`VERIFY_CHUNK_PAGES`] pages, and which pages were read.
+struct VerifyReader<'f> {
+    file: &'f dyn ReadableFile,
+    buf: Option<BlockBuf>,
+    /// The buffer holds logical pages `first..first + n`.
+    first: u32,
+    n: u32,
+    /// One bit per page of the table: read at least once.
+    seen: Vec<u64>,
+    bytes: u64,
+}
+
+impl VerifyReader<'_> {
+    /// Makes pages `start..start + need` resident, reading from `start` up
+    /// to `end` (at most [`VERIFY_CHUNK_PAGES`] pages, or `need`).
+    fn ensure(&mut self, start: u32, need: u32, end: u32) -> Result<()> {
+        let (s, e) = (u64::from(start), u64::from(start) + u64::from(need));
+        if self.buf.is_some()
+            && s >= u64::from(self.first)
+            && e <= u64::from(self.first) + u64::from(self.n)
+        {
+            return Ok(());
+        }
+        let n = end.saturating_sub(start).min(VERIFY_CHUNK_PAGES).max(need);
+        let spare = self.buf.take();
+        let b = self
+            .file
+            .read_block(s * PAGE_SIZE as u64, n as usize * PAGE_SIZE, spare)?;
+        if b.len() != n as usize * PAGE_SIZE {
+            return Err(corrupt("a short read"));
+        }
+        self.buf = Some(b);
+        self.first = start;
+        self.n = n;
+        self.bytes += u64::from(n) * PAGE_SIZE as u64;
+        for p in s..s + u64::from(n) {
+            if let Some(w) = self.seen.get_mut((p / 64) as usize) {
+                *w |= 1 << (p % 64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resident page `p`.
+    fn page(&self, p: u32) -> Option<&PageBuf> {
+        let i = p.checked_sub(self.first).filter(|&i| i < self.n)? as usize;
+        self.buf.as_deref()?.as_chunks::<PAGE_SIZE>().0.get(i)
+    }
+
+    /// Resident pages `p..p + n`.
+    fn pages(&self, p: u32, n: usize) -> Option<&[PageBuf]> {
+        let i = p.checked_sub(self.first)? as usize;
+        self.buf
+            .as_deref()?
+            .as_chunks::<PAGE_SIZE>()
+            .0
+            .get(i..i.checked_add(n)?)
+    }
+
+    fn pages_seen(&self) -> u64 {
+        self.seen.iter().map(|w| u64::from(w.count_ones())).sum()
+    }
+}
+
+/// The large region as [`crate::page::check_large`] reads it, through the
+/// verify's buffer.
+struct LargeSrc<'r, 'f> {
+    rd: &'r mut VerifyReader<'f>,
+    /// The large region: logical pages `base..end`.
+    base: u32,
+    end: u32,
+}
+
+impl crate::page::LargePages for LargeSrc<'_, '_> {
+    fn pages(&mut self, rel: usize, n: usize) -> Result<&[PageBuf]> {
+        let p = u32::try_from(rel)
+            .ok()
+            .and_then(|r| self.base.checked_add(r))
+            .filter(|&p| u64::from(p) + n as u64 <= u64::from(self.end))
+            .ok_or_else(|| corrupt("a large extent past the large region"))?;
+        let need = u32::try_from(n).map_err(|_| corrupt("a large read past 2^32 pages"))?;
+        self.rd.ensure(p, need, self.end)?;
+        self.rd
+            .pages(p, n)
+            .ok_or_else(|| corrupt("large pages not read"))
+    }
+}
+
+/// The table's checks went as far as they could: the reason they stopped
+/// was reported.
+struct Stop;
+
+/// Slice 059 (`Db::verify`): checks every byte of table `file` (`pages`
+/// pages, its length checked by the caller) under the manifest's
+/// `identity`, reporting each problem to `sink` and going on past it where
+/// the format lets it. Reads through `scratch` (taken and given back), at
+/// most [`VERIFY_CHUNK_PAGES`] pages at a time, but for the section and
+/// index, read whole ([`VerifySink::charge_meta`] first). Every check is
+/// the open or read path's own:
+///
+/// - **Footer:** `parse_footer` under `identity`; a footer that verifies
+///   only under the identity its own bytes name is `Mismatch`.
+/// - **Filter, section, index:** each page's trailer checksum
+///   (`Checksum`), then [`check_filter_page`], [`decode_section`] and
+///   [`load_index`] (`Structure`).
+/// - **Key pages:** each found through index level 0 when the index
+///   verified (else by walking the headers): K1 (`Checksum`), then the
+///   full check against level 0 ([`Table2::full_key_check`]: every page
+///   rule; `Structure`), then the order across the page before (`Order`).
+///   Key page 0's first key is the footer's `smallest`, and the key pages
+///   hold `entries` entries.
+/// - **Run pages:** [`KeyPageView::verify_run_page`] (`Checksum` when the
+///   `rhash` does not match, else `Structure`).
+/// - **Large region:** every extent a key page names,
+///   [`crate::page::check_large`]; when every key page verified, the
+///   extents tile the region.
+pub(crate) fn verify_table(
+    file: &Arc<dyn ReadableFile>,
+    pages: u32,
+    identity: &ObjectIdentity,
+    k: &'static Kernels,
+    scratch: &mut Option<BlockBuf>,
+    sink: &mut dyn VerifySink,
+) -> TableFacts {
+    let mut rd = VerifyReader {
+        file: &**file,
+        buf: scratch.take(),
+        first: 0,
+        n: 0,
+        seen: vec![0u64; (pages as usize).div_ceil(64)],
+        bytes: 0,
+    };
+    let mut facts = TableFacts::default();
+    let _ = verify_inner(file, pages, identity, k, &mut rd, sink, &mut facts);
+    sink.read(rd.bytes);
+    facts.pages = rd.pages_seen();
+    *scratch = rd.buf.take();
+    facts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_inner(
+    file: &Arc<dyn ReadableFile>,
+    pages: u32,
+    identity: &ObjectIdentity,
+    k: &'static Kernels,
+    rd: &mut VerifyReader<'_>,
+    sink: &mut dyn VerifySink,
+    facts: &mut TableFacts,
+) -> std::result::Result<(), Stop> {
+    use crate::verify::{Canary as V, ProblemKind as P, planted as vplanted};
+
+    // The footer.
+    let Some(footer_no) = pages.checked_sub(1) else {
+        sink.problem(P::Mismatch, None, "an empty table".into());
+        return Err(Stop);
+    };
+    rd.ensure(footer_no, 1, pages)
+        .map_err(|e| io_stop(sink, &e, page_off(footer_no)))?;
+    let fp = *rd.page(footer_no).ok_or(Stop)?;
+    let seed = identity.seed();
+    if !sealed_ok(&fp, seed, k) {
+        // Its own identity: the footer's object_id, nonce, uuid and shard.
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&fp[F_UUID..F_UUID + 16]);
+        let own = ObjectIdentity {
+            store_uuid: uuid,
+            origin_shard: le32(&fp, F_SHARD),
+            object_id: le64(&fp, F_OBJECT_ID),
+            nonce: le64(&fp, F_NONCE),
+        };
+        if own != *identity && sealed_ok(&fp, own.seed(), k) {
+            sink.problem(
+                P::Mismatch,
+                page_off(footer_no),
+                format!(
+                    "the footer is sealed for object {} nonce {:#x}, the manifest records \
+                     object {} nonce {:#x} (or another store or shard)",
+                    own.object_id, own.nonce, identity.object_id, identity.nonce
+                ),
+            );
+        } else {
+            sink.problem(
+                P::Checksum,
+                page_off(footer_no),
+                format!("footer at {footer_no}: checksum mismatch"),
+            );
+        }
+        return Err(Stop);
+    }
+    let f = match parse_footer_with(&fp, pages, identity, k) {
+        Ok(f) => f,
+        Err(e) => {
+            sink.problem(P::Structure, page_off(footer_no), e.to_string());
+            return Err(Stop);
+        }
+    };
+    facts.footer = Some(f.clone());
+    let cutoffs = match Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max)) {
+        Ok(c) => c,
+        Err(_) => {
+            sink.problem(
+                P::Structure,
+                page_off(footer_no),
+                "footer: (C, O) out of range".into(),
+            );
+            return Err(Stop);
+        }
+    };
+    let ctx = TableContext {
+        object_id: f.object_id,
+        seed,
+        cutoffs,
+        group_pages: f.group_pages,
+        large_pages: f.large_pages,
+    };
+
+    // The filter, page by page.
+    if f.entries > 0 && !vplanted(V::SkipsFilterPages) {
+        let ppp = f.filter_pages_per_plane;
+        let end = f.filter_first + u32::from(f.filter_planes) * ppp;
+        for p in 0..u32::from(f.filter_planes) {
+            for q in 0..ppp {
+                let no = f.filter_first + p * ppp + q;
+                rd.ensure(no, 1, end)
+                    .map_err(|e| io_stop(sink, &e, page_off(no)))?;
+                let b = rd.page(no).ok_or(Stop)?;
+                if !sealed_ok(b, seed, k) {
+                    sink.problem(
+                        P::Checksum,
+                        page_off(no),
+                        format!("filter page at {no}: checksum mismatch"),
+                    );
+                } else if let Err(e) = check_filter_page(&f, b, p, q, seed, k) {
+                    sink.problem(P::Structure, page_off(no), e.to_string());
+                }
+            }
+        }
+    }
+
+    // The section and the index, read whole.
+    let rd_first = rd_first(&f).map_err(|e| {
+        sink.problem(P::Structure, page_off(footer_no), e.to_string());
+        Stop
+    })?;
+    let n_meta = footer_no.saturating_sub(rd_first);
+    let mut level0 = None;
+    if n_meta > 0 {
+        let bytes = u64::from(n_meta) * PAGE_SIZE as u64;
+        sink.charge_meta(bytes);
+        let meta = file
+            .read_block(u64::from(rd_first) * PAGE_SIZE as u64, bytes as usize, None)
+            .map_err(|e| io_stop(sink, &Error::from(e), page_off(rd_first)))?;
+        rd.bytes += bytes;
+        let (mp, rest) = meta.as_chunks::<PAGE_SIZE>();
+        if mp.len() != n_meta as usize || !rest.is_empty() {
+            sink.problem(
+                P::Mismatch,
+                page_off(rd_first),
+                "a short read of the index".into(),
+            );
+            return Err(Stop);
+        }
+        let skip_rd = vplanted(V::SkipsRangeDelPages);
+        let skip_index = vplanted(V::SkipsIndexPages);
+        let (mut rd_bad, mut index_bad) = (false, false);
+        for (i, b) in mp.iter().enumerate() {
+            let no = rd_first + i as u32;
+            let in_section = no < f.index_first;
+            // The planted `SkipsIndexPages` checks index level 0's first
+            // page only, and never the tree.
+            if (in_section && skip_rd) || (!in_section && skip_index && no != f.index_first) {
+                continue;
+            }
+            if let Some(w) = rd.seen.get_mut((no / 64) as usize) {
+                *w |= 1 << (no % 64);
+            }
+            if !sealed_ok(b, seed, k) {
+                let what = if in_section {
+                    rd_bad = true;
+                    "range tombstone page"
+                } else {
+                    index_bad = true;
+                    "index page"
+                };
+                sink.problem(
+                    P::Checksum,
+                    page_off(no),
+                    format!("{what} at {no}: checksum mismatch"),
+                );
+            }
+        }
+        if let Some(rdf) = &f.rd
+            && !skip_rd
+            && !rd_bad
+        {
+            let sect = mp.get(..rdf.pages as usize).unwrap_or_default();
+            match decode_section(&f, rdf, sect, rd_first, seed, k) {
+                Ok(l) => facts.frags = Some(Arc::new(l)),
+                Err(e) => sink.problem(P::Structure, page_off(rd_first), e.to_string()),
+            }
+        }
+        if f.entries > 0 && !skip_index && !index_bad {
+            match load_index_at(&f, mp, rd_first, seed, k) {
+                Ok(l0) => level0 = Some(l0),
+                Err(e) => sink.problem(P::Structure, page_off(f.index_first), e.to_string()),
+            }
+        }
+    }
+    if f.entries == 0 {
+        return Ok(());
+    }
+
+    // The group region: through index level 0 when it verified.
+    let empty = AlignedBuf::zeroed(0, PAGE_SIZE)
+        .and_then(|b| BlockBuf::new(b, 0, 0))
+        .ok();
+    let full = match (level0, empty) {
+        // Verify-only: no filter or index pages and no fence; only `loc`,
+        // `group_last` and `full_key_check` are called on it.
+        (Some(level0), Some(meta)) => Some(Table2 {
+            footer: f.clone(),
+            seed,
+            cutoffs,
+            file: Arc::clone(file),
+            kernels: k,
+            meta,
+            level0,
+            fence: Fence::Full(FenceIndex::default()),
+            range_dels: None,
+        }),
+        _ => None,
+    };
+    let mut large: Vec<LargeRef> = Vec::new();
+    let all_ok = verify_groups(&f, &ctx, k, full.as_ref(), rd, sink, &mut large)?;
+
+    // The large region: every extent a key page names.
+    if f.large_pages > 0 && !vplanted(V::SkipsValuePages) {
+        large.sort_by_key(|r| r.first_page);
+        large.dedup();
+        let end = f.large_first + f.large_pages;
+        let mut next = 0u64;
+        let mut tiled = true;
+        for r in &large {
+            if u64::from(r.first_page) != next {
+                tiled = false;
+            }
+            next = u64::from(r.first_page) + r.extent_pages();
+            let mut src = LargeSrc {
+                rd: &mut *rd,
+                base: f.large_first,
+                end,
+            };
+            if let Err(fault) = crate::page::check_large(r, &ctx, &mut src, None) {
+                let kind = if fault.checksum {
+                    P::Checksum
+                } else {
+                    P::Structure
+                };
+                let at = fault
+                    .page
+                    .or(Some(u64::from(f.large_first) + u64::from(r.first_page)))
+                    .map(|p| p * PAGE_SIZE as u64);
+                sink.problem(kind, at, fault.error.to_string());
+            }
+        }
+        if all_ok && (!tiled || next != u64::from(f.large_pages)) {
+            sink.problem(
+                P::Structure,
+                page_off(f.large_first),
+                "the large extents the key pages name do not tile the large region".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Reports an I/O error reading the table (`Missing` for `NotFound`,
+/// `Mismatch` for a short file, else `Structure`) and stops its checks.
+fn io_stop(sink: &mut dyn VerifySink, e: &Error, at: Option<u64>) -> Stop {
+    use crate::verify::ProblemKind as P;
+    let kind = match e {
+        Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => P::Mismatch,
+        Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => P::Missing,
+        _ => P::Structure,
+    };
+    sink.problem(kind, at, format!("reading the table: {e}"));
+    Stop
+}
+
+/// [`verify_table`]'s walk of the group region: each key page through
+/// index level 0 (`full`, when the index verified), else by walking the
+/// headers from page 0 (after a page that fails, on to the next page that
+/// is a valid key page, silently). Collects the large references of the
+/// key pages that verified into `large`. Returns whether every key page
+/// verified.
+#[allow(clippy::too_many_arguments)]
+fn verify_groups(
+    f: &Footer,
+    ctx: &TableContext,
+    k: &'static Kernels,
+    full: Option<&Table2>,
+    rd: &mut VerifyReader<'_>,
+    sink: &mut dyn VerifySink,
+    large: &mut Vec<LargeRef>,
+) -> std::result::Result<bool, Stop> {
+    use crate::verify::{Canary as V, ProblemKind as P, planted as vplanted};
+    let gp = f.group_pages;
+    let skip_runs = vplanted(V::SkipsRunPages);
+    let mut all_ok = true;
+    let mut entries = 0u64;
+    let mut key_pages = 0u64;
+    // The key page before, when it verified: its CONT_NEXT, and (walking
+    // the headers) its last entry.
+    let mut prev_next: Option<bool> = None;
+    let mut last = scratch_entry();
+    let mut have_last = false;
+    let (mut o, mut p) = (0u32, 0u32);
+    let mut resync = false;
+    loop {
+        let (g, span) = match full {
+            Some(t) => {
+                if o >= f.key_pages {
+                    break;
+                }
+                let g = t.loc(o).map_err(|e| {
+                    sink.problem(P::Structure, None, e.to_string());
+                    Stop
+                })?;
+                (Some(g), 1 + u32::from(g.run))
+            }
+            None => {
+                if p >= gp {
+                    break;
+                }
+                (None, (gp - p).min(1 + MAX_RUN_PAGES as u32))
+            }
+        };
+        let at = g.map_or(p, |g| g.page);
+        rd.ensure(at, span, gp)
+            .map_err(|e| io_stop(sink, &e, page_off(at)))?;
+        let page = rd.page(at).ok_or(Stop)?;
+        let sum = page
+            .first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
+            .map(|c| k.xxh3_4088(c, ctx.seed));
+        let checked = if sum != Some(le64(page, T_CHECKSUM)) {
+            if !resync {
+                sink.problem(
+                    P::Checksum,
+                    page_off(at),
+                    format!("key page at {at}: checksum mismatch"),
+                );
+            }
+            None
+        } else {
+            let r = match (full, &g) {
+                (Some(t), Some(g)) => t.full_key_check(page, g, sum, None),
+                _ => KeyPageView::parse_summed(page, at, ctx, k, sum),
+            };
+            match r {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    if !resync {
+                        sink.problem(P::Structure, page_off(at), e.to_string());
+                    }
+                    None
+                }
+            }
+        };
+        let Some(v) = checked else {
+            all_ok = false;
+            prev_next = None;
+            have_last = false;
+            match full {
+                Some(_) => o += 1,
+                None => {
+                    resync = true;
+                    p = at + 1;
+                }
+            }
+            continue;
+        };
+        resync = false;
+        key_pages += 1;
+        entries += v.len() as u64;
+
+        // Across the key page before.
+        if at == 0 {
+            if v.cont_prev() {
+                sink.problem(
+                    P::Structure,
+                    page_off(at),
+                    format!("key page at {at}: CONT_PREV on key page 0"),
+                );
+            }
+            if v.cmp_key(0, &f.smallest) != Ordering::Equal {
+                sink.problem(
+                    P::Structure,
+                    page_off(at),
+                    "key page 0's first key is not the footer's smallest".into(),
+                );
+            }
+        } else {
+            if prev_next.is_some_and(|n| n != v.cont_prev()) {
+                sink.problem(
+                    P::Structure,
+                    page_off(at),
+                    format!("key page at {at}: CONT_PREV disagrees with the previous CONT_NEXT"),
+                );
+            }
+            let before = match full {
+                Some(t) => o.checked_sub(1).and_then(|q| t.group_last(q)),
+                None => have_last.then_some((last.key.as_slice(), last.seq)),
+            };
+            if let Some((pk, ps)) = before
+                && !order_across(v.cmp_key(0, pk), ps, v.seq_at(0), v.cont_prev())
+            {
+                sink.problem(
+                    P::Order,
+                    page_off(at),
+                    format!("key page at {at}: out of internal order with the previous key page"),
+                );
+            }
+        }
+        let next = at + 1 + v.run_pages();
+        if full.is_none() && next >= gp && v.cont_next() {
+            sink.problem(
+                P::Structure,
+                page_off(at),
+                format!("key page at {at}: CONT_NEXT on the last key page"),
+            );
+        }
+
+        // Its run pages.
+        if !skip_runs {
+            for j in 0..v.run_pages() {
+                let no = at + 1 + j;
+                let Some(rp) = rd.page(no) else {
+                    sink.problem(
+                        P::Structure,
+                        page_off(no),
+                        format!("group at {at}: run page {j} not read"),
+                    );
+                    break;
+                };
+                if let Err(e) = v.verify_run_page(j, rp) {
+                    let kind = if v.run_page_hash_ok(j, rp) {
+                        P::Structure
+                    } else {
+                        P::Checksum
+                    };
+                    sink.problem(kind, page_off(no), e.to_string());
+                }
+            }
+        }
+
+        // Its large references.
+        for i in 0..v.len() {
+            if v.kind_at(i) == ValueKind::Large
+                && let ValueLoc::Large(r) = v.value(i)
+            {
+                large.push(r);
+            }
+        }
+        prev_next = Some(v.cont_next());
+        if full.is_none() {
+            v.entry_into(v.len() - 1, &mut last);
+            have_last = true;
+        }
+        match full {
+            Some(_) => o += 1,
+            None => p = next,
+        }
+    }
+    if all_ok && (key_pages != u64::from(f.key_pages) || entries != f.entries) {
+        sink.problem(
+            P::Structure,
+            None,
+            format!(
+                "the key pages are {key_pages} holding {entries} entries; the footer says {} \
+                 holding {}",
+                f.key_pages, f.entries
+            ),
+        );
+    }
+    Ok(all_ok)
 }
 
 #[cfg(test)]

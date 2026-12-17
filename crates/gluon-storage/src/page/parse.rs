@@ -628,6 +628,64 @@ pub fn read_large(r: &LargeRef, large_region: &[PageBuf], ctx: &TableContext) ->
     // against the pages actually given, before anything is sized from it.
     let region = (large_region.len() as u64).min(u64::from(ctx.large_pages));
     check_large_bounds(r, region).map_err(|m| corrupt(format!("large reference: {m}")))?;
+    let mut value = Vec::with_capacity(r.len as usize);
+    let mut pages = large_region;
+    check_large(r, ctx, &mut pages, Some(&mut value)).map_err(|f| f.error)?;
+    Ok(value)
+}
+
+/// Slice 059: where [`check_large`] reads an extent's pages from:
+/// `pages(rel, n)` returns pages `rel..rel + n` of the large region (`rel`
+/// relative to its first page), or an error.
+pub(crate) trait LargePages {
+    fn pages(&mut self, rel: usize, n: usize) -> Result<&[PageBuf]>;
+}
+
+/// The large region held in memory ([`read_large`]): no copy.
+impl LargePages for &[PageBuf] {
+    fn pages(&mut self, rel: usize, n: usize) -> Result<&[PageBuf]> {
+        rel.checked_add(n)
+            .and_then(|end| self.get(rel..end))
+            .ok_or_else(|| corrupt("large extent: pages past the region given"))
+    }
+}
+
+/// Slice 059: why [`check_large`] failed. `page` is the logical page of
+/// the page that failed, when one did; `checksum` says the failure is a
+/// directory page's trailer checksum or a segment's hash (the bytes do not
+/// match what sealed them), not another rule.
+#[derive(Debug)]
+pub(crate) struct LargeFault {
+    pub page: Option<u64>,
+    pub checksum: bool,
+    pub error: Error,
+}
+
+impl From<Error> for LargeFault {
+    fn from(error: Error) -> Self {
+        LargeFault {
+            page: None,
+            checksum: false,
+            error,
+        }
+    }
+}
+
+/// The checks of [`read_large`], one directory page or one segment (at most
+/// 16 pages) at a time from `src`: the directory pages' trailers and zero
+/// unused payload, `r.check`, each padded segment against its entry, and the
+/// padding. Appends the value to `out` when given. `r`'s bounds are checked
+/// against `ctx.large_pages` first. Slice 059: `Db::verify` streams an
+/// extent through a bounded buffer with it; `read_large` is this over the
+/// region in memory.
+pub(crate) fn check_large(
+    r: &LargeRef,
+    ctx: &TableContext,
+    src: &mut dyn LargePages,
+    mut out: Option<&mut Vec<u8>>,
+) -> std::result::Result<(), LargeFault> {
+    check_large_bounds(r, u64::from(ctx.large_pages))
+        .map_err(|m| corrupt(format!("large reference: {m}")))?;
     let segments = r.segments() as usize;
     let first = r.first_page as usize;
     let dir_pages = r.dir_pages() as usize;
@@ -635,48 +693,85 @@ pub fn read_large(r: &LargeRef, large_region: &[PageBuf], ctx: &TableContext) ->
     for d in 0..dir_pages {
         let rel = first + d;
         let no = u64::from(ctx.group_pages) + rel as u64;
-        let b = &large_region[rel];
-        check_trailer(
+        let b = src
+            .pages(rel, 1)?
+            .first()
+            .ok_or_else(|| corrupt(format!("large directory at {no}: not read")))?;
+        if let Err(error) = check_trailer(
             b,
             ctx.seed,
             ctx.object_id,
             no,
             PAGE_TYPE_LARGE_DIR,
             "large directory",
-        )?;
+        ) {
+            let checksum = xxh3(&b[..T_CHECKSUM], ctx.seed) != rd64(b, T_CHECKSUM);
+            return Err(LargeFault {
+                page: Some(no),
+                checksum,
+                error,
+            });
+        }
         let count = (segments - DIR_ENTRIES * d).min(DIR_ENTRIES);
         dir.extend((0..count).map(|j| rd64(b, 8 * j)));
         if !all_zero(&b[8 * count..PAYLOAD_END]) {
-            return Err(corrupt(format!(
-                "large directory at {no}: payload past its entries is not zero"
-            )));
+            return Err(LargeFault {
+                page: Some(no),
+                checksum: false,
+                error: corrupt(format!(
+                    "large directory at {no}: payload past its entries is not zero"
+                )),
+            });
         }
     }
     let bytes: Vec<u8> = dir.iter().flat_map(|h| h.to_le_bytes()).collect();
     if xxh3(&bytes, SEED_FILE) != r.check {
-        return Err(corrupt(
-            "large reference: check does not match the directory",
-        ));
+        return Err(LargeFault {
+            page: Some(u64::from(ctx.group_pages) + first as u64),
+            checksum: false,
+            error: corrupt("large reference: check does not match the directory"),
+        });
     }
     let len = r.len as usize;
-    let mut value = Vec::with_capacity(len);
     let mut page = first + dir_pages;
     for (j, &want) in dir.iter().enumerate() {
         let seg_len = (len - SEGMENT_SIZE * j).min(SEGMENT_SIZE);
         let np = seg_len.div_ceil(PAGE_SIZE);
-        let padded = large_region[page..page + np].as_flattened();
+        let no = u64::from(ctx.group_pages) + page as u64;
+        let padded = src.pages(page, np)?.as_flattened();
         page += np;
+        if padded.len() != np * PAGE_SIZE {
+            return Err(corrupt(format!("large segment {j}: not read whole")).into());
+        }
         if xxh3(padded, SEED_FILE) != want {
-            return Err(corrupt(format!(
-                "large segment {j}: does not match its directory entry"
-            )));
+            return Err(LargeFault {
+                page: Some(no),
+                checksum: true,
+                error: corrupt(format!(
+                    "large segment {j}: does not match its directory entry"
+                )),
+            });
         }
         if !all_zero(&padded[seg_len..]) {
-            return Err(corrupt(format!("large segment {j}: padding not zero")));
+            return Err(LargeFault {
+                page: Some(no),
+                checksum: false,
+                error: corrupt(format!("large segment {j}: padding not zero")),
+            });
         }
-        value.extend_from_slice(&padded[..seg_len]);
+        if let Some(v) = out.as_deref_mut() {
+            v.extend_from_slice(&padded[..seg_len]);
+        }
     }
-    Ok(value)
+    Ok(())
+}
+
+impl LargeRef {
+    /// Slice 059: the extent's pages (directory pages and padded
+    /// segments), for a caller that walks the large region.
+    pub(crate) fn extent_pages(&self) -> u64 {
+        self.pages()
+    }
 }
 
 #[cfg(test)]
@@ -772,5 +867,67 @@ mod tests {
         ] {
             assert!(is_corruption(&read_large(&bad, large, &ctx)), "{bad:?}");
         }
+    }
+
+    /// Slice 059: `check_large` through a source that holds one read at a
+    /// time (one directory page, or one segment of at most 16 pages) reads
+    /// what `read_large` reads, and names the page a hash or a checksum
+    /// failed on.
+    #[test]
+    fn check_large_streams_and_names_the_failing_page() {
+        struct OneRead<'a> {
+            region: &'a [PageBuf],
+            buf: Vec<PageBuf>,
+            reads: usize,
+        }
+        impl LargePages for OneRead<'_> {
+            fn pages(&mut self, rel: usize, n: usize) -> Result<&[PageBuf]> {
+                assert!(n <= SEGMENT_SIZE / PAGE_SIZE, "a read of {n} pages");
+                self.reads += 1;
+                let p = self
+                    .region
+                    .get(rel..rel + n)
+                    .ok_or_else(|| corrupt("past the region"))?;
+                self.buf.clear();
+                self.buf.extend_from_slice(p);
+                Ok(&self.buf)
+            }
+        }
+        let (r, ctx) = region(&[10, 200_000]);
+        let kp = parse_key_page(&r.pages[0], 0, &ctx).unwrap();
+        let ValueLoc::Large(lr) = kp.entries()[1].value else {
+            panic!("entry 1 is large");
+        };
+        let large = &r.pages[r.group_pages as usize..];
+        let want = read_large(&lr, large, &ctx).unwrap();
+        let mut src = OneRead {
+            region: large,
+            buf: Vec::new(),
+            reads: 0,
+        };
+        let mut got = Vec::new();
+        check_large(&lr, &ctx, &mut src, Some(&mut got)).unwrap();
+        assert_eq!(got, want);
+        // One directory page, then 4 segments.
+        assert_eq!(src.reads, 5);
+
+        let base = u64::from(ctx.group_pages);
+        let dir = lr.first_page as usize;
+        let seg1 = dir + 1 + SEGMENT_SIZE / PAGE_SIZE;
+        for (page, at) in [(dir, 8), (seg1, 100)] {
+            let mut bad = large.to_vec();
+            bad[page][at] ^= 0x01;
+            let f = check_large(&lr, &ctx, &mut &bad[..], None).unwrap_err();
+            assert!(f.checksum, "page {page}: {f:?}");
+            assert_eq!(f.page, Some(base + page as u64), "{f:?}");
+            assert!(is_corruption(&read_large(&lr, &bad, &ctx)));
+        }
+        // A reference whose check is wrong: not a checksum of the bytes.
+        let wrong = LargeRef {
+            check: lr.check ^ 1,
+            ..lr
+        };
+        let f = check_large(&wrong, &ctx, &mut &large[..], None).unwrap_err();
+        assert!(!f.checksum, "{f:?}");
     }
 }
