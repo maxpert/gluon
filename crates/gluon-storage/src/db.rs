@@ -1318,6 +1318,12 @@ struct Core {
     /// Slice 049d (decision 3): compactions refused at the range
     /// tombstone carry since open (`MemoryUsage::carry_refusals`).
     carry_refusals: AtomicU64,
+    /// Slice 049e §3: point versions compactions dropped as covered at or
+    /// below `oldest` (§2.1), and fragments of `M` whose floor they
+    /// dropped (§2.2), since open (`RangeDelStats`). Counted once the
+    /// job's edit is durable.
+    gc_versions_dropped: AtomicU64,
+    gc_floors_dropped: AtomicU64,
     /// Compactions' inputs whose deletion a long-lived pin deferred.
     deferred: DeferredTables,
     snapshots: Arc<Snapshots>,
@@ -3767,6 +3773,8 @@ impl Db {
             compaction_waits: AtomicBool::new(false),
             purge_due: AtomicBool::new(false),
             carry_refusals: AtomicU64::new(0),
+            gc_versions_dropped: AtomicU64::new(0),
+            gc_floors_dropped: AtomicU64::new(0),
             deferred: DeferredTables::default(),
             snapshots: Arc::new(Snapshots::default()),
             cache,
@@ -4242,9 +4250,9 @@ impl Db {
             mem_flag: sv.mem.has_range_dels(),
             memtables,
             tables,
-            // Slice 049e (red-commit stubs): the implementer counts them.
-            gc_versions_dropped: 0,
-            gc_floors_dropped: 0,
+            gc_versions_dropped: self.core.gc_versions_dropped.load(Ordering::Relaxed),
+            gc_floors_dropped: self.core.gc_floors_dropped.load(Ordering::Relaxed),
+            // Slice 049e §2.4 (phase 3).
             inputs_skipped: 0,
         }
     }
@@ -5959,8 +5967,8 @@ impl Core {
         };
 
         // Outputs synced, then their directory entries.
-        let outputs = match compaction::run(&cjob, &pick, &self.next_file)? {
-            compaction::Ran::Outputs(o) => o,
+        let (outputs, gc) = match compaction::run(&cjob, &pick, &self.next_file)? {
+            compaction::Ran::Outputs(o, gc) => (o, gc),
             compaction::Ran::Refused(refused) => return Ok(Some((refused, cjob.oldest))),
         };
         if !outputs.is_empty() {
@@ -6053,6 +6061,11 @@ impl Core {
             let manifest = st.manifest_mut()?;
             manifest.append(&edit)?;
             manifest.awaiting_deletion(awaiting);
+            // Slice 049e §3: counted once the edit that drops them is durable.
+            self.gc_versions_dropped
+                .fetch_add(gc.versions, Ordering::Relaxed);
+            self.gc_floors_dropped
+                .fetch_add(gc.floors, Ordering::Relaxed);
             if !early {
                 self.install(&mut st, compacted);
             }

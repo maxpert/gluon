@@ -111,10 +111,12 @@ use crate::key::{MAX_KEY_LEN, MAX_SEQ};
 use crate::page::{Canary, planted};
 
 mod fragment;
+mod gc;
 mod mem;
 mod span;
 
 pub use fragment::{Totals, canonical, clip, insert, merge, merged_totals, prune};
+pub(crate) use gc::GcCursor;
 pub use mem::MemFrags;
 pub(crate) use span::{MemHeld, SpanCursor};
 
