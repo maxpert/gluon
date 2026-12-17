@@ -33,6 +33,7 @@ pub mod page;
 pub mod pipeline;
 #[doc(hidden)]
 pub mod range_del;
+pub mod repair;
 mod table;
 pub mod table2;
 pub mod table_cache;
