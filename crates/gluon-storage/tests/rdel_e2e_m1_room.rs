@@ -7,6 +7,11 @@
 //! case): L1 holds 3,000,000 small keys, an iterator is positioned in
 //! every L1 table, and disjoint range deletes fill L0 to its stop trigger,
 //! where the L0 pick is refused for lack of the room the readers hold.
+//! Slice 049e (§5.10 and §13, option B): a snapshot is held below every
+//! delete, to the end of the case. With none, the compaction into the
+//! bottom drops every floor (nothing lies beneath), the carry stays small
+//! and the refusal this file pins would not arise; with one, GC drops
+//! nothing and the carry is 049d's.
 //!
 //! - `room_short_*`: while the readers are held, every write returns
 //!   `OverBudget` naming the shortage as transient, the pick is not run
@@ -120,6 +125,8 @@ fn case(mode: Background) {
                 .unwrap_or_else(|e| panic!("{ctx}: seek: {e}"));
             its.push(it);
         }
+        // Slice 049e (§5.10): held to the end of the case.
+        let snap = db.snapshot();
         let mut refused = None;
         for j in 0..60_000u64 {
             let i = if j % 2 == 0 { j / 2 } else { 1_000_000 - j / 2 };
@@ -193,6 +200,7 @@ fn case(mode: Background) {
             refusals,
             "{ctx}: the retry was refused again"
         );
+        drop(snap);
     });
 }
 

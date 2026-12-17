@@ -30,6 +30,15 @@
 //!   limit: the job either fits or is refused before any output (decision
 //!   3's `OverBudget`, store not poisoned).
 //!
+//! **Slice 049e (§5.10 and §13, ruling 2 amended)** added a snapshot below
+//! every delete to the L2 cases (`l2_clip_pieces_within_background_share`,
+//! `l2_reserve_case_with`, and so the two L2 extended cases) and to
+//! `carry_borrows_unused_headroom_at_defaults`: with none, the compaction
+//! into the bottom drops every floor (nothing lies beneath) and the carry
+//! these tests measure is gone. Under option B (049d's whole-list carry
+//! and its refusal kept) every other case, the refusal ones included, is
+//! unchanged: their snapshot is below every delete already.
+//!
 //! Every test body runs under a watchdog (a spawned thread and a channel's
 //! `recv_timeout`, no sleeps) that names the step that hung. A hung body's
 //! thread keeps its `Arc<Db>`, so the store is never dropped (joined)
@@ -798,6 +807,9 @@ fn l2_clip_pieces_within_background_share() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
+        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+        // (with none, the bottom drops every floor).
+        let _snap = db.snapshot();
         let limit = db.memory_usage().background.limit;
         // Fragments whose list columns are about 60% of the share.
         let per = FragList::column_bytes(1, 1, 2 * L2_KEY as u64);
@@ -912,6 +924,10 @@ fn l2_reserve_case_with(
     let probe = Arc::new(Probe::default());
     let db = open_probed(&fs, &probe, &o, ctx);
     let _opener = Opener(Arc::clone(&probe));
+    // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+    // (with none, the bottom drops every floor). Held until `compact_all`
+    // has returned.
+    let snap = db.snapshot();
     let limit = db.memory_usage().background.limit;
     let per = FragList::column_bytes(1, 1, 2 * L2_KEY as u64);
     let n = n_of(limit, builder, per);
@@ -943,6 +959,7 @@ fn l2_reserve_case_with(
         probe.peak_at.lock().unwrap()
     );
     let counted = db.memory_usage().carry_refusals > refusals;
+    drop(snap);
     (r, peak, limit, builder, counted, db, m)
 }
 
@@ -1081,8 +1098,10 @@ fn within_budget(db: &Db, at: &str) {
     );
 }
 
-/// Default options (`Inline`), no snapshot: 50,000 disjoint range deletes,
-/// each its own write, flushed as their lists reach the cap and compacted
+/// Default options (`Inline`), a snapshot taken after the puts and held
+/// below every delete (slice 049e, §5.10: with none, the bottom would drop
+/// every fragment and the carry would stay small): 50,000 disjoint range
+/// deletes, each its own write, flushed as their lists reach the cap and compacted
 /// inline as L0 fills, then `flush` and `compact_all`. The carried list
 /// (no fragment is ever dropped in 049d) grows past what the background
 /// share holds beside the builder's reserve (about 0.7 MiB at the
@@ -1116,6 +1135,8 @@ fn carry_borrows_unused_headroom_at_defaults() {
             db.put(format!("d{i:08}c").as_bytes(), b"live")
                 .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
         }
+        // Slice 049e (§5.10): held to the end of the case.
+        let _snap = db.snapshot();
         step.at("range deletes");
         for i in 0..N {
             let (s, e) = del(i);

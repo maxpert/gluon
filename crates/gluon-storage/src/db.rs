@@ -452,6 +452,16 @@ pub struct RangeDelStats {
     /// Every table of the current version with fragments (`rd` set),
     /// level by level, in the version's order.
     pub tables: Vec<TableRangeDels>,
+    /// Slice 049e §3: point versions (values and point tombstones) that
+    /// compactions dropped because a fragment of `M` with `gc > p`
+    /// covered them (§2.1), since open.
+    pub gc_versions_dropped: u64,
+    /// Slice 049e §3: fragments of `M` whose floor (`gc`) compactions
+    /// dropped because nothing lay beneath them (§2.2), since open.
+    pub gc_floors_dropped: u64,
+    /// Slice 049e §3: lower inputs that compactions skipped without
+    /// reading them (§2.4), since open.
+    pub inputs_skipped: u64,
 }
 
 /// Slice 049d: one table's range tombstones, for [`RangeDelStats`].
@@ -1111,6 +1121,12 @@ struct CompactionJob {
     /// compactions change the levels below L0, and one runs at a time, so
     /// this stays true until the job commits.
     bottom: bool,
+    /// Slice 049e §2.2: the tables deeper than the output level that meet
+    /// the inputs' extended range, per level, taken from the picked version
+    /// under the state lock (handles, never the version: holding it would
+    /// hold the inputs). Empty with `bottom`, or when no input has
+    /// fragments (a store with no range delete takes today's path).
+    deeper: Vec<Vec<Arc<TableHandle>>>,
 }
 
 /// Which compaction `Core::begin_compaction` claims.
@@ -1125,6 +1141,34 @@ enum Want {
     /// non-empty (one step of `Db::compact_all`, the only caller, so
     /// `BgState::manual_floor` never declines it).
     Level(usize),
+}
+
+/// Slice 049e §2.2: the tables of `version` at levels deeper than `pick`'s
+/// output that meet the inputs' extended range, per level from the
+/// shallowest (each level sorted and disjoint, as in the version). Empty
+/// when no input has fragments: then no floor is ever asked about.
+fn deeper_tables(version: &Version, pick: &Pick) -> Vec<Vec<Arc<TableHandle>>> {
+    let inputs = || pick.upper.iter().chain(&pick.lower);
+    if !inputs().any(|t| t.meta.rd.is_some()) {
+        return Vec::new();
+    }
+    let Some(range) = Bounds::union(inputs().map(handle_bounds)) else {
+        return Vec::new();
+    };
+    version
+        .levels
+        .iter()
+        .skip(pick.output_level() + 1)
+        .map(|level| {
+            level[bounds::level_overlapping(
+                level,
+                handle_bounds,
+                &range.smallest,
+                range.query_end(),
+            )]
+            .to_vec()
+        })
+        .collect()
 }
 
 /// Takes the next number from a file-number counter held by one thread.
@@ -1308,6 +1352,12 @@ struct Core {
     /// Slice 049d (decision 3): compactions refused at the range
     /// tombstone carry since open (`MemoryUsage::carry_refusals`).
     carry_refusals: AtomicU64,
+    /// Slice 049e §3: point versions compactions dropped as covered at or
+    /// below `oldest` (§2.1), and fragments of `M` whose floor they
+    /// dropped (§2.2), since open (`RangeDelStats`). Counted once the
+    /// job's edit is durable.
+    gc_versions_dropped: AtomicU64,
+    gc_floors_dropped: AtomicU64,
     /// Compactions' inputs whose deletion a long-lived pin deferred.
     deferred: DeferredTables,
     snapshots: Arc<Snapshots>,
@@ -3757,6 +3807,8 @@ impl Db {
             compaction_waits: AtomicBool::new(false),
             purge_due: AtomicBool::new(false),
             carry_refusals: AtomicU64::new(0),
+            gc_versions_dropped: AtomicU64::new(0),
+            gc_floors_dropped: AtomicU64::new(0),
             deferred: DeferredTables::default(),
             snapshots: Arc::new(Snapshots::default()),
             cache,
@@ -4232,6 +4284,10 @@ impl Db {
             mem_flag: sv.mem.has_range_dels(),
             memtables,
             tables,
+            gc_versions_dropped: self.core.gc_versions_dropped.load(Ordering::Relaxed),
+            gc_floors_dropped: self.core.gc_floors_dropped.load(Ordering::Relaxed),
+            // Slice 049e §2.4 (phase 3).
+            inputs_skipped: 0,
         }
     }
 
@@ -5739,11 +5795,17 @@ impl Core {
             return None;
         }
         let bottom = version.is_bottom(pick.output_level());
+        let deeper = if bottom {
+            Vec::new()
+        } else {
+            deeper_tables(&version, &pick)
+        };
         st.compacting = true;
         Some(CompactionJob {
             pick,
             version: Arc::downgrade(&version),
             bottom,
+            deeper,
         })
     }
 
@@ -5792,8 +5854,8 @@ impl Core {
     /// writes never hang behind it).
     /// Re-review, M-A: the cause is named as it is now: with a snapshot
     /// live, the snapshot keeps sequences the carry could prune; with
-    /// none, the fragments themselves are too many, as no fragment is
-    /// dropped before 049e's GC.
+    /// none, the fragments themselves are too many: the carry admits the
+    /// inputs' merged set whole before GC drops any (slice 049e, option B).
     /// Narrow re-review, M1: a `transient` refusal (the carry needs no more
     /// than the most room a carry can have) is named as a shortage of
     /// room others hold, which the write after it frees retries.
@@ -5812,8 +5874,9 @@ impl Core {
             )
         } else {
             "do not fit the background share and the metadata share's unused bytes, with no \
-             snapshot held: the store holds more range tombstone fragments than one \
-             compaction can carry, and none is dropped until range tombstone GC (049e)"
+             snapshot held: the pick's inputs hold more range tombstone fragments than one \
+             compaction can merge, and GC drops them only in a compaction that admits them \
+             whole"
                 .to_string()
         };
         Error::OverBudget(format!(
@@ -5917,7 +5980,12 @@ impl Core {
     /// Slice 049d: `Ok(Some((refused, oldest)))` is decision 3's refusal at
     /// the carry, before step 1 wrote anything.
     fn compaction_body(&self, job: CompactionJob) -> Result<Option<(compaction::Refused, Seq)>> {
-        let CompactionJob { pick, bottom, .. } = job;
+        let CompactionJob {
+            pick,
+            bottom,
+            deeper,
+            ..
+        } = job;
         let out_level = pick.output_level();
         let out_level_u8 = u8::try_from(out_level)
             .ok()
@@ -5942,13 +6010,16 @@ impl Core {
                 self.opts.memtable_range_del_cap(),
                 DERIVED_RANGE_DEL_MAX,
             ),
+            deeper: &deeper,
         };
 
         // Outputs synced, then their directory entries.
-        let outputs = match compaction::run(&cjob, &pick, &self.next_file)? {
-            compaction::Ran::Outputs(o) => o,
+        let (outputs, gc) = match compaction::run(&cjob, &pick, &self.next_file)? {
+            compaction::Ran::Outputs(o, gc) => (o, gc),
             compaction::Ran::Refused(refused) => return Ok(Some((refused, cjob.oldest))),
         };
+        // Slice 049e: the deeper tables served the floor drop only.
+        drop(deeper);
         if !outputs.is_empty() {
             self.fs.sync_dir(&self.dir)?;
         }
@@ -6039,6 +6110,11 @@ impl Core {
             let manifest = st.manifest_mut()?;
             manifest.append(&edit)?;
             manifest.awaiting_deletion(awaiting);
+            // Slice 049e §3: counted once the edit that drops them is durable.
+            self.gc_versions_dropped
+                .fetch_add(gc.versions, Ordering::Relaxed);
+            self.gc_floors_dropped
+                .fetch_add(gc.floors, Ordering::Relaxed);
             if !early {
                 self.install(&mut st, compacted);
             }

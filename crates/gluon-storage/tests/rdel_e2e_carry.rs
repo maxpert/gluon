@@ -14,7 +14,8 @@
 //! - `section_cap`: `table_range_del_bytes = 4 KiB`.
 //! - `snapshots_keep_lists`: a snapshot below a range delete, at flush and
 //!   at compaction.
-//! - `no_gc`: the outputs' entries equal what `DropRule` alone keeps.
+//! - `no_gc` is retired by slice 049e (§5.10, ruling 2), replaced by
+//!   `rdel_gc_drop::gc_drops_covered_versions`.
 //! - Decision 3: `carry_refusal_does_not_poison_or_loop` and
 //!   `refused_l0_pick_write_returns_over_budget` (every call under a
 //!   watchdog; no sleeps).
@@ -63,11 +64,6 @@ fn section_cap() {
 #[test]
 fn snapshots_keep_lists() {
     carry_cases::snapshots_keep_lists();
-}
-
-#[test]
-fn no_gc() {
-    carry_cases::no_gc();
 }
 
 #[test]
