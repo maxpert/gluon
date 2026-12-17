@@ -103,6 +103,34 @@
 //!   with as after a crash past the commit), and a rerun of [`repair`]
 //!   succeeds too, losing nothing more. Only `gluon-fsck --repair`'s exit
 //!   code (2, "failed") is misleading in that case.
+//!
+//! # Decisions of re-review 2's fixes (§13, §14)
+//!
+//! - **`lost/` is the durable record of a set-aside segment (M1).** A
+//!   repair that fails or crashes after M-A's moves and before the commit
+//!   leaves the damaged segments in `lost/` and the old store live. A rerun
+//!   counts each WAL segment in `lost/` that such a repair set aside as
+//!   still lost, whole, as the first run did, and does not move it again
+//!   ([`lost_still_lost`]): one not in `wal/` that may hold a record and is
+//!   numbered at or above the live manifest's WAL floor, or, on the
+//!   manifest-lost path, any. A segment still in `wal/` is counted from
+//!   there, never also from a copy of it in `lost/` (M3's copies). After a
+//!   commit the new floor lies above every old segment, so nothing is
+//!   counted twice; the new floor is also numbered above every segment
+//!   counted this way (a crash right after M-A may have left the
+//!   manifest's `next_file` below the moved segment). A segment open set
+//!   aside that meets the rule counts too (conservative), and so does
+//!   every old segment in `lost/` if the manifest is lost after a
+//!   committed repair. Several files in `lost/` of one segment number
+//!   count once, the longest.
+//! - **A segment with no record loses nothing (§14.3)**, on every path:
+//!   the "no chain reads" count of each segment at or above the floor
+//!   (for example the header-only floor segment a failed repair created),
+//!   the segments after the one a chain stops in, the L-4 segments below
+//!   the chain, and the `lost/` count. "No record" means read whole and
+//!   found to hold none; a segment that does not read, or that has a WAL
+//!   version 1 header, counts ([`may_hold_record`]). These reads are
+//!   uncharged and bounded to one segment at a time, as the L-4 check.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -502,7 +530,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         Some(st) => WalFloor::Manifest(st.log_number),
         None => WalFloor::Lowest(table_seq_max),
     };
-    let walr = read_wal(&fs, dir, &wal_names, wal_floor)?;
+    let walr = read_wal(&fs, dir, &wal_names, &lost_names, wal_floor)?;
     if rebuilt && plan.inputs.is_empty() && walr.segments == 0 {
         return Err(Error::InvalidArgument(format!(
             "repair: {}: no table and no WAL segment can be identified",
@@ -557,6 +585,10 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
                 .as_ref()
                 .map_or(0, |st| st.next_file.saturating_sub(1)),
         )
+        // Re-review 2, M1: above the segments a failed run set aside in
+        // lost/ and counted again here, so that after this commit the new
+        // floor lies above them and no later run counts them a third time.
+        .max(walr.lost_aside_max.unwrap_or(0))
         .checked_add(1)
         .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
 
@@ -1530,6 +1562,10 @@ struct WalRead {
     /// in `wal/`. Moved (not copied) into `lost/` before the commit, as
     /// open sets them aside. Ascending. See [`set_aside`].
     set_aside: Vec<u64>,
+    /// Re-review 2, M1: the largest number of a segment in `lost/` that a
+    /// repair which never committed set aside, counted again in
+    /// `bytes_lost` (see [`lost_still_lost`]).
+    lost_aside_max: Option<u64>,
 }
 
 /// Bytes of a record's frame around its body: its header and its link.
@@ -1543,6 +1579,7 @@ fn read_wal(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     wal_names: &[String],
+    lost_names: &[String],
     floor: WalFloor,
 ) -> Result<WalRead> {
     let mut segs: Vec<u64> = wal_names
@@ -1584,11 +1621,18 @@ fn read_wal(
             WalFloor::Manifest(f) => f,
             WalFloor::Lowest(_) => 0,
         };
+        // Re-review 2, M1 (§14.3): one that holds no record (the header-only
+        // floor segment a failed repair created) loses nothing.
         for &n in segs.iter().filter(|&&n| n >= from) {
-            out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
-            out.lost_segs.push(n);
+            if may_hold_record(fs, &wal::segment_path(dir, n), n) {
+                out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
+                out.lost_segs.push(n);
+            }
         }
         out.set_aside = set_aside(fs, dir, &segs, &[], &out.lost_segs, from)?;
+        let (bytes, max) = lost_still_lost(fs, dir, &segs, lost_names, floor);
+        out.bytes_lost = out.bytes_lost.saturating_add(bytes);
+        out.lost_aside_max = max;
         return Ok(out);
     };
     let numbers = chain.chain.clone();
@@ -1702,8 +1746,11 @@ fn read_wal(
                 out.lost_segs.push(n);
             }
             for &n in numbers.iter().skip(cur + 1) {
-                lost = lost.saturating_add(seg_len(n)?);
-                out.lost_segs.push(n);
+                // Re-review 2 (§14.3): one with no record loses nothing.
+                if may_hold_record(fs, &wal::segment_path(dir, n), n) {
+                    lost = lost.saturating_add(seg_len(n)?);
+                    out.lost_segs.push(n);
+                }
             }
             out.bytes_lost = lost;
             out.max_seq = out
@@ -1729,6 +1776,9 @@ fn read_wal(
     out.lost_segs.dedup();
     let tail = numbers.last().copied().unwrap_or(0);
     out.set_aside = set_aside(fs, dir, &segs, &numbers, &out.lost_segs, tail)?;
+    let (bytes, max) = lost_still_lost(fs, dir, &segs, lost_names, floor);
+    out.bytes_lost = out.bytes_lost.saturating_add(bytes);
+    out.lost_aside_max = max;
     // Key order: key ascending, seq descending (the arena stays in log
     // order; only the op records move).
     let WalOps { arena, ops } = &mut out.ops;
@@ -1749,6 +1799,89 @@ fn wal_holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Re-review 2, M1 (§14.3): whether WAL segment `n`, stored at `path`, may
+/// hold a record, so that its bytes count as lost. Only a segment read
+/// whole and found to hold none (a header-only one) loses nothing; one gone
+/// holds none. Any other outcome counts it, conservatively: a read error
+/// (it cannot be shown empty, and counting does not fail the repair) or a
+/// WAL version 1 header. Reads the whole segment, uncharged (as the L-4
+/// check below the chain does), one at a time.
+fn may_hold_record(fs: &Arc<dyn Fs>, path: &Path, n: u64) -> bool {
+    match wal::file_holds_record(fs, path, n, &mut |_| {}) {
+        Ok(b) => b,
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// The segment number of a WAL name in `lost/`: `{n:016x}.log`, or that
+/// with the `.{k}` suffix (decimal digits) a move or copy added to avoid an
+/// existing name.
+fn lost_log_number(name: &str) -> Option<u64> {
+    if let Some(n) = db::parse_log_name(name) {
+        return Some(n);
+    }
+    let (stem, k) = name.rsplit_once('.')?;
+    if k.is_empty() || !k.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    db::parse_log_name(stem)
+}
+
+/// Re-review 2, M1: the WAL segments in `lost/` (`lost_names`) that a
+/// repair which never committed set aside (M-A), still lost: their bytes,
+/// to add to `bytes_lost`, and the largest of their numbers. `lost/` is the
+/// durable record of such a move, so a rerun counts the segment as the
+/// first run did (whole) and does not move it again.
+///
+/// Such a segment is one not in `wal/` (`segs`; one still there is counted
+/// from there, and a copy of it in `lost/` is not counted again) that may
+/// hold a record ([`may_hold_record`]) and is numbered at or above the
+/// manifest's WAL floor, or, on the manifest-lost path, any. After a
+/// commit the new floor lies above every old segment, so nothing is
+/// counted twice. A segment open set aside that meets these is counted
+/// too: an over-report, conservative. Several files in `lost/` of one
+/// number count once, the longest. Reads each candidate whole, uncharged,
+/// one at a time.
+fn lost_still_lost(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    segs: &[u64],
+    lost_names: &[String],
+    floor: WalFloor,
+) -> (u64, Option<u64>) {
+    let lost_dir = dir.join(db::LOST_DIR);
+    let mut found: BTreeMap<u64, u64> = BTreeMap::new();
+    for name in lost_names {
+        let Some(n) = lost_log_number(name) else {
+            continue;
+        };
+        let wanted = match floor {
+            WalFloor::Manifest(f) => n >= f,
+            WalFloor::Lowest(_) => true,
+        };
+        if !wanted || segs.binary_search(&n).is_ok() {
+            continue;
+        }
+        let path = lost_dir.join(name);
+        if !may_hold_record(fs, &path, n) {
+            continue;
+        }
+        // A file that cannot be opened for its length counts nothing more
+        // (it may not exist any more).
+        let len = fs.open(&path).map_or(0, |f| f.len());
+        let e = found.entry(n).or_insert(0);
+        *e = (*e).max(len);
+    }
+    let bytes = found.values().fold(0u64, |a, &b| a.saturating_add(b));
+    let max = found
+        .keys()
+        .copied()
+        .filter(|&n| n < db::LOST_NUMBER_LIMIT)
+        .max();
+    (bytes, max)
 }
 
 /// Re-review M-A: the segments of `segs` that `Db::open` with

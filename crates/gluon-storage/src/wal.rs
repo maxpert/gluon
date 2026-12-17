@@ -1061,7 +1061,19 @@ pub fn holds_record(
     n: u64,
     held: &mut dyn FnMut(u64),
 ) -> Result<bool> {
-    let f = fs.open(&segment_path(dir, n))?;
+    file_holds_record(fs, &segment_path(dir, n), n, held)
+}
+
+/// [`holds_record`] for segment `n` stored at `path`: slice 059c (repair,
+/// re-review 2 M1) reads a segment a failed repair set aside in `lost/`,
+/// where its name may carry a `.{k}` suffix.
+pub(crate) fn file_holds_record(
+    fs: &Arc<dyn Fs>,
+    path: &Path,
+    n: u64,
+    held: &mut dyn FnMut(u64),
+) -> Result<bool> {
+    let f = fs.open(path)?;
     let len = f.len();
     if len < HEADER_LEN as u64 {
         return Ok(false);

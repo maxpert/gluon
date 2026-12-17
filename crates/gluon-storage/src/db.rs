@@ -194,7 +194,7 @@ const RESERVE_CHUNK: u64 = 1 << 20;
 /// Table numbers in `lost/` at or above this do not count toward
 /// `next_file`: allocation never reaches them, so they stay inert instead
 /// of overflowing the counter (review 1, F5).
-const LOST_NUMBER_LIMIT: u64 = u64::MAX / 2;
+pub(crate) const LOST_NUMBER_LIMIT: u64 = u64::MAX / 2;
 
 /// Bound on the compactions one call runs back to back. Triggered
 /// compaction ends on its own (levels are bounded and each step moves data
