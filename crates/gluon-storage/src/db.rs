@@ -1106,6 +1106,17 @@ struct BgState {
     /// from, `compaction_oldest()` has not risen, and (narrow re-review,
     /// M1) the carry's room is still below its need.
     refused: Option<Refusal>,
+    /// Slice 059b (§2.2): the tables a compaction found corrupt while it
+    /// read them as inputs, by file number: isolated (kept as they are,
+    /// reported, kept out of compaction). In memory only, empty at open;
+    /// a few bytes a table, at most the version's table count, so not
+    /// charged.
+    bad: BTreeMap<u64, BadTable>,
+    /// Slice 059b (§2.3): the version whose refused picks were last
+    /// counted (`MemoryUsage::corrupt_refusals`): a pick refused again on
+    /// the same version is refused, not counted, so a refusal is counted
+    /// once per version change.
+    bad_counted: Option<std::sync::Weak<Version>>,
 }
 
 /// Slice 049d (decision 3): a compaction refused at the carry: the version
@@ -1164,6 +1175,32 @@ enum Want {
     /// non-empty (one step of `Db::compact_all`, the only caller, so
     /// `BgState::manual_floor` never declines it).
     Level(usize),
+}
+
+/// Why a compaction step ended without its edit, the store not poisoned.
+#[derive(Debug)]
+enum Stopped {
+    /// Slice 049d (decision 3): refused at the range tombstone carry, with
+    /// the `oldest` it ran with.
+    Carry(compaction::Refused, Seq),
+    /// Slice 059b (§2.1): an input read raised `Corruption`.
+    Corrupt(compaction::CorruptInput),
+}
+
+/// Slice 059b (§2.3, §2.4): the error of a pick refused because its inputs
+/// include the isolated table `n`: a `Corruption` that says `what`, names
+/// the table (`{n:016x}.gtb`, its level and the error it was found with)
+/// and says to run `gluon-fsck --repair`. State lock held.
+fn bad_refusal(st: &BgState, n: u64, what: &str) -> Error {
+    let (level, why) = st
+        .bad
+        .get(&n)
+        .map_or((0, ""), |b| (b.level, b.error.as_str()));
+    Error::Corruption(format!(
+        "{what}: its inputs include table {n:016x}.gtb (L{level}), isolated as corrupt ({why}); \
+         the store keeps the table as it is and compacts around it where it can: run \
+         gluon-fsck --repair"
+    ))
 }
 
 /// Slice 049e §2.2: the tables of `version` at levels deeper than `pick`'s
@@ -1375,6 +1412,10 @@ struct Core {
     /// Slice 049d (decision 3): compactions refused at the range
     /// tombstone carry since open (`MemoryUsage::carry_refusals`).
     carry_refusals: AtomicU64,
+    /// Slice 059b (§2.3): compaction picks refused since open because
+    /// their inputs include an isolated table (`BgState::bad`;
+    /// `MemoryUsage::corrupt_refusals`).
+    corrupt_refusals: AtomicU64,
     /// Slice 049e §3: point versions compactions dropped as covered at or
     /// below `oldest` (§2.1), and fragments of `M` whose floor they
     /// dropped (§2.2), and lower inputs they skipped (§2.4), since open
@@ -3826,6 +3867,8 @@ impl Db {
                 shutdown: false,
                 error: None,
                 refused: None,
+                bad: BTreeMap::new(),
+                bad_counted: None,
             }),
             work: Condvar::new(),
             progress: Condvar::new(),
@@ -3839,6 +3882,7 @@ impl Db {
             compaction_waits: AtomicBool::new(false),
             purge_due: AtomicBool::new(false),
             carry_refusals: AtomicU64::new(0),
+            corrupt_refusals: AtomicU64::new(0),
             gc_versions_dropped: AtomicU64::new(0),
             gc_floors_dropped: AtomicU64::new(0),
             inputs_skipped: AtomicU64::new(0),
@@ -3866,11 +3910,18 @@ impl Db {
 
     /// Starts a worker thread the `Db` owns. A panic in it poisons the
     /// store, so that no waiter is left waiting for a step that died.
+    ///
+    /// With the cfg `gluon_canary`, the worker takes the canary planted on
+    /// the thread that opens the store (slice 059b, ruling 1).
     fn spawn(&mut self, name: &str, f: fn(&Core)) -> Result<()> {
         let core = Arc::clone(&self.core);
+        #[cfg(gluon_canary)]
+        let planted = crate::page::canary::planted();
         let h = thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
+                #[cfg(gluon_canary)]
+                crate::page::canary::plant(planted);
                 if catch_unwind(AssertUnwindSafe(|| f(&core))).is_err() {
                     core.poison();
                 }
@@ -3916,7 +3967,10 @@ impl Db {
     /// the effective `l0_stop_trigger` tables, and, if it must seal the
     /// memtable, while `max_imms` sealed memtables await their flush. In
     /// `Manual` mode only another thread's [`Db::run_background_once`] can
-    /// end such a wait.
+    /// end such a wait. Slice 059b: if L0's compaction is refused because
+    /// its inputs include a table isolated as corrupt ([`Db::bad_tables`]),
+    /// nothing will free L0, and the write returns `Corruption` naming the
+    /// table and `gluon-fsck --repair` instead of waiting.
     ///
     /// The memtables share (slice 028): a write whose memtable charge
     /// would take the live memtable bytes (active and sealed memtables,
@@ -4046,7 +4100,12 @@ impl Db {
     /// - A writer stalled on L0's stop trigger before the first step waits
     ///   for that step.
     ///
-    /// A failed step poisons the store, as any compaction does.
+    /// A failed step poisons the store, as any compaction does, except
+    /// (slice 059b) a step that read a corrupt input table: that table is
+    /// isolated ([`Db::bad_tables`]), the step's outputs are removed, and
+    /// the call returns `Corruption` naming the table, the store not
+    /// poisoned. A step whose inputs include an isolated table is refused
+    /// with the same error.
     pub fn compact_all(&self) -> Result<()> {
         self.core.writable()?;
         self.core.compact_all()
@@ -4058,6 +4117,10 @@ impl Db {
     /// running [`Db::compact_all`] holds back counts as none. A failed step
     /// poisons the store and returns its error; on a poisoned store this is
     /// `Poisoned`. For `Background::Manual`; harmless in the other modes.
+    ///
+    /// Slice 059b: a compaction that read a corrupt input, or whose pick
+    /// is refused because its inputs include an isolated table, returns
+    /// `Corruption` naming the table, without poisoning.
     pub fn run_background_once(&self) -> Result<bool> {
         self.core.writable()?;
         // Slice 046: the step's I/O is background.
@@ -4207,7 +4270,16 @@ impl Db {
             seal_number: parse_seal_name,
         });
         drop(pin);
-        report
+        // Slice 059b (§2.5): the tables the store has isolated, by file
+        // name (verify itself isolates nothing).
+        report.map(|mut r| {
+            r.bad = lock(&core.state)
+                .bad
+                .keys()
+                .map(|n| format!("{n:016x}.gtb"))
+                .collect();
+            r
+        })
     }
 
     /// The shape of the current version.
@@ -4329,8 +4401,7 @@ impl Db {
             // Slice 049d (decision 3): the implementer counts the carry's
             // refusals.
             carry_refusals: self.core.carry_refusals.load(Ordering::Relaxed),
-            // Slice 059b (red-commit stub; the implementation counts them).
-            corrupt_refusals: 0,
+            corrupt_refusals: self.core.corrupt_refusals.load(Ordering::Relaxed),
         }
     }
 
@@ -4338,8 +4409,7 @@ impl Db {
     /// while a compaction read them as inputs), by file number. Empty at
     /// open.
     pub fn bad_tables(&self) -> Vec<BadTable> {
-        // Red-commit stub: the implementation keeps the bad set.
-        Vec::new()
+        self.core.state().bad.values().cloned().collect()
     }
 
     /// Slice 050 (tests): every table the table cache holds loaded now,
@@ -4769,16 +4839,29 @@ fn compaction_loop(core: &Core) {
             continue;
         }
         match core.begin_compaction(&mut st, Want::Triggered) {
-            Some(job) => {
+            Some(Ok(job)) => {
                 drop(st);
                 // Slice 049d (decision 3): a refusal is not an error; the
                 // pick waits for a new version or a higher `oldest`.
+                // Slice 059b: nor is a job that found a corrupt input
+                // (`Ok(Some(_))`): the table is isolated.
                 if let Err(e) = core.run_compaction(job) {
                     core.record(e);
                 }
                 st = core.state();
             }
-            None => st = wait(&core.work, st),
+            // The `RefusalBusyLoops` canary: a pick refused for an isolated
+            // table is retried at once.
+            Some(Err(_)) if planted_page(PageCanary::RefusalBusyLoops) => {
+                drop(st);
+                thread::yield_now();
+                st = core.state();
+            }
+            // Slice 059b (§2.3): a pick refused for an isolated table waits
+            // for the next change, as one with nothing to do: every change
+            // that could alter the pick (a flush, a compaction) signals
+            // `work`.
+            Some(Err(_)) | None => st = wait(&core.work, st),
         }
     }
 }
@@ -5378,6 +5461,24 @@ impl Core {
                 st.refused = None;
                 self.work.notify_all();
             }
+            // Slice 059b (§2.4): nor behind an L0 pick refused because its
+            // inputs include an isolated table. Only a compaction of L0
+            // frees L0, and every one includes that table, so none will:
+            // the write is refused, naming the table. The job that isolates
+            // a table signals `progress` once it is in the bad set, so a
+            // writer waiting here sees it.
+            if !st.bad.is_empty() {
+                let version = Arc::clone(&self.current().version);
+                if let Some(n) =
+                    compaction::pick_l0(&version).and_then(|p| compaction::first_bad(&p, &st.bad))
+                {
+                    let what = format!(
+                        "L0 holds {} tables, at its stop trigger, and its compaction was refused",
+                        self.l0_tables()
+                    );
+                    return Err(bad_refusal(&st, n, &what));
+                }
+            }
             st = wait(&self.progress, st);
         }
         drop(st);
@@ -5795,11 +5896,19 @@ impl Core {
                 }
                 deepest = Some(d + 1);
             }
-            if let Some(job) = self.begin_compaction(&mut st, Want::Level(level)) {
-                drop(st);
-                if let Some(refused) = self.run_compaction(job)? {
-                    return Err(refused);
+            match self.begin_compaction(&mut st, Want::Level(level)) {
+                Some(Ok(job)) => {
+                    drop(st);
+                    if let Some(refused) = self.run_compaction(job)? {
+                        return Err(refused);
+                    }
                 }
+                // Slice 059b: the step's inputs include an isolated table.
+                Some(Err(e)) => {
+                    drop(st);
+                    return Err(e);
+                }
+                None => {}
             }
             level += 1;
         }
@@ -5843,18 +5952,21 @@ impl Core {
             let manual = std::mem::take(&mut l0);
             let want = if manual { Want::L0 } else { Want::Triggered };
             match self.begin_compaction(&mut st, want) {
-                Some(job) => {
+                Some(Ok(job)) => {
                     drop(st);
                     if let Some(refused) = self.run_compaction(job)? {
                         // Slice 049d (decision 3): `Db::compact`'s L0 pick
                         // returns the refusal; a triggered one (after a
                         // flush, or a write's room in `Inline`) ends the
                         // steps: it is not retried until the version
-                        // changes or `oldest` rises.
+                        // changes or `oldest` rises. Slice 059b: the same
+                        // for a job that isolated a corrupt input.
                         return if manual { Err(refused) } else { Ok(()) };
                     }
                     st = self.state();
                 }
+                // Slice 059b: refused for an isolated table, as above.
+                Some(Err(e)) => return if manual { Err(e) } else { Ok(()) },
                 None if manual => {}
                 None => return Ok(()),
             }
@@ -5876,22 +5988,51 @@ impl Core {
     /// data flushed after the call started, and removes a table of the
     /// floor's level only to add its outputs there; while the floor is
     /// above D, `bottom` is false for it, so those outputs are never none.
-    fn begin_compaction(&self, st: &mut BgState, want: Want) -> Option<CompactionJob> {
+    ///
+    /// Slice 059b (§2.3): a pick whose inputs include an isolated table
+    /// (`BgState::bad`) is refused: `Some(Err(Corruption))`, naming the
+    /// table and `gluon-fsck --repair`, and the store is not poisoned. A
+    /// triggered pick passes over such a candidate to the next one
+    /// (`compaction::pick_triggered`), so other picks still run, and is
+    /// refused only when none is left. A refusal is counted
+    /// (`MemoryUsage::corrupt_refusals`) once per version
+    /// ([`Core::count_refusal`]): the pick is made again only when the
+    /// version changes, and the caller (the worker) waits for that.
+    fn begin_compaction(&self, st: &mut BgState, want: Want) -> Option<Result<CompactionJob>> {
         if st.compacting || self.is_poisoned() {
             return None;
         }
         let version = Arc::clone(&self.current().version);
-        let pick = match want {
-            Want::L0 => compaction::pick_l0(&version),
-            Want::Level(level) => compaction::pick_level(&version, level),
-            Want::Triggered => compaction::pick_triggered(
-                &version,
-                self.opts.l0_compaction_trigger,
-                self.opts.level_base_bytes,
-                self.opts.level_multiplier,
-                &st.compact_pointers,
-            ),
-        }?;
+        let mut refused: Option<u64> = None;
+        let pick = {
+            let bad = &st.bad;
+            let mut skip = |p: &Pick| match compaction::first_bad(p, bad) {
+                Some(n) => {
+                    refused.get_or_insert(n);
+                    true
+                }
+                None => false,
+            };
+            match want {
+                Want::L0 => compaction::pick_l0(&version).filter(|p| !skip(p)),
+                Want::Level(level) => compaction::pick_level(&version, level).filter(|p| !skip(p)),
+                Want::Triggered => compaction::pick_triggered(
+                    &version,
+                    self.opts.l0_compaction_trigger,
+                    self.opts.level_base_bytes,
+                    self.opts.level_multiplier,
+                    &st.compact_pointers,
+                    &mut skip,
+                ),
+            }
+        };
+        if let Some(n) = refused {
+            self.count_refusal(st, &version);
+            if pick.is_none() {
+                return Some(Err(bad_refusal(st, n, "compaction refused")));
+            }
+        }
+        let pick = pick?;
         if !matches!(want, Want::Level(_))
             && st.manual_floor.is_some_and(|f| pick.output_level() > f)
         {
@@ -5911,12 +6052,59 @@ impl Core {
             deeper_tables(&version, &pick)
         };
         st.compacting = true;
-        Some(CompactionJob {
+        Some(Ok(CompactionJob {
             pick,
             version: Arc::downgrade(&version),
             bottom,
             deeper,
-        })
+        }))
+    }
+
+    /// Slice 059b (§2.3, ruling 6): counts a pick refused for an isolated
+    /// table on `version`, unless one was counted on it already: a refusal
+    /// repeats only once the version changes (the count stays bounded
+    /// while nothing changes). The `RefusalBusyLoops` canary counts each.
+    /// State lock held.
+    fn count_refusal(&self, st: &mut BgState, version: &Arc<Version>) {
+        let same = st
+            .bad_counted
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|v| Arc::ptr_eq(&v, version));
+        if !same || planted_page(PageCanary::RefusalBusyLoops) {
+            self.corrupt_refusals.fetch_add(1, Ordering::Relaxed);
+            st.bad_counted = Some(Arc::downgrade(version));
+        }
+    }
+
+    /// Slice 059b (§2.1, §2.2): puts the input a job found corrupt in the
+    /// bad set, if it is not there (its `first_seen` stays), and returns
+    /// the job's error: a `Corruption` naming the table and
+    /// `gluon-fsck --repair`. `first_seen` is the store's visible sequence
+    /// when the table was found bad: a stamp of the store's own, no wall
+    /// clock. Takes the state lock.
+    fn isolate(&self, c: compaction::CorruptInput) -> Error {
+        let compaction::CorruptInput {
+            number,
+            level,
+            error,
+        } = c;
+        let why = match &error {
+            Error::Corruption(m) => m.clone(),
+            e => e.to_string(),
+        };
+        let first_seen = self.visible.load(Ordering::Acquire);
+        self.state().bad.entry(number).or_insert_with(|| BadTable {
+            number,
+            level,
+            error: error.to_string(),
+            first_seen,
+        });
+        Error::Corruption(format!(
+            "compaction read a corrupt input, table {number:016x}.gtb (L{level}): {why}; the \
+             table is isolated (kept as it is and out of compaction; the store is not \
+             poisoned): run gluon-fsck --repair"
+        ))
     }
 
     /// Slice 049d (decision 3): whether the last carry refusal still
@@ -6021,6 +6209,11 @@ impl Core {
     /// (`e` is `OverBudget`): the job ended before any output, the store
     /// is not poisoned, the refusal is recorded (`BgState::refused`) and
     /// counted (`MemoryUsage::carry_refusals`).
+    ///
+    /// Slice 059b (§2.1): `Ok(Some(e))` too when the job read a corrupt
+    /// input it could name: the job removed its outputs, the table is put
+    /// in the bad set ([`Core::isolate`]) and `e` is a `Corruption` naming
+    /// it; the store is not poisoned. Every other error poisons, as before.
     fn run_compaction(&self, job: CompactionJob) -> Result<Option<Error>> {
         let guard = ClaimGuard {
             core: self,
@@ -6032,7 +6225,20 @@ impl Core {
                 guard.release(None);
                 Ok(None)
             }
-            Ok(Some((refused, oldest))) => {
+            Ok(Some(Stopped::Corrupt(c))) => {
+                // The `IsolatePoisons` canary: the behaviour before the
+                // slice, a failed step that poisons.
+                if planted_page(PageCanary::IsolatePoisons) {
+                    guard.release(Some(&c.error));
+                    return Err(c.error);
+                }
+                // Isolated before the claim's release signals `progress`:
+                // a writer stalled on L0 then sees the table bad.
+                let e = self.isolate(c);
+                guard.release(None);
+                Ok(Some(e))
+            }
+            Ok(Some(Stopped::Carry(refused, oldest))) => {
                 self.state().refused = Some(Refusal {
                     version,
                     oldest,
@@ -6105,9 +6311,12 @@ impl Core {
     ///    no handle of theirs is alive.
     /// 4. Slice 048a: the purge of earlier deferred inputs.
     ///
-    /// Slice 049d: `Ok(Some((refused, oldest)))` is decision 3's refusal at
-    /// the carry, before step 1 wrote anything.
-    fn compaction_body(&self, job: CompactionJob) -> Result<Option<(compaction::Refused, Seq)>> {
+    /// Slice 049d: `Ok(Some(Stopped::Carry(refused, oldest)))` is decision
+    /// 3's refusal at the carry, before step 1 wrote anything.
+    ///
+    /// Slice 059b: `Ok(Some(Stopped::Corrupt(_)))` is a corrupt input read
+    /// in step 1: its outputs removed, nothing else done.
+    fn compaction_body(&self, job: CompactionJob) -> Result<Option<Stopped>> {
         let CompactionJob {
             pick,
             bottom,
@@ -6144,7 +6353,10 @@ impl Core {
         // Outputs synced, then their directory entries.
         let (outputs, gc) = match compaction::run(&cjob, &pick, &self.next_file)? {
             compaction::Ran::Outputs(o, gc) => (o, gc),
-            compaction::Ran::Refused(refused) => return Ok(Some((refused, cjob.oldest))),
+            compaction::Ran::Refused(refused) => {
+                return Ok(Some(Stopped::Carry(refused, cjob.oldest)));
+            }
+            compaction::Ran::Corrupt(c) => return Ok(Some(Stopped::Corrupt(c))),
         };
         // Slice 049e: the deeper tables served the floor drop only.
         drop(deeper);
@@ -6421,13 +6633,17 @@ impl Core {
             return Ok(true);
         }
         let job = self.begin_compaction(&mut self.state(), Want::Triggered);
-        if let Some(job) = job {
-            if let Some(refused) = self.run_compaction(job)? {
-                return Err(refused);
+        match job {
+            Some(Ok(job)) => {
+                if let Some(refused) = self.run_compaction(job)? {
+                    return Err(refused);
+                }
+                Ok(true)
             }
-            return Ok(true);
+            // Slice 059b (ruling 8): refused for an isolated table.
+            Some(Err(e)) => Err(e),
+            None => Ok(false),
         }
-        Ok(false)
     }
 }
 

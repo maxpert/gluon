@@ -114,7 +114,37 @@ impl fmt::Debug for Source<'_> {
     }
 }
 
+/// Slice 059b: where a merge's step failed: the source's index (newest
+/// first, as the merge lists them) and, for a level source, the file
+/// number of the table it was reading, or loading, when the step failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fault {
+    pub source: usize,
+    pub table: Option<u64>,
+}
+
 impl<'a> Source<'a> {
+    /// Slice 059b: the [`Fault`] of a step of this source (source `i`) that
+    /// just failed. A level source's table is the one it reads (`next - 1`
+    /// while `live`: a step within it failed) or the one it was loading
+    /// (`next`: `LevelIter::open` failed before it moved `next` on). Read
+    /// only on an error path.
+    pub(crate) fn fault(&self, i: usize) -> Fault {
+        let table = match self {
+            Source::Level(l) => {
+                let at = if l.live {
+                    l.next.checked_sub(1)
+                } else {
+                    Some(l.next)
+                };
+                at.and_then(|at| l.tables.get().get(at))
+                    .map(|h| h.meta.number)
+            }
+            Source::Mem(_) | Source::Table(_) | Source::V1(_) => None,
+        };
+        Fault { source: i, table }
+    }
+
     /// A memtable source, positioned before the memtable's first entry. It
     /// reads nothing until the first step, so a seek right after costs
     /// only the seek.
@@ -1038,18 +1068,41 @@ impl<'a> MergingIter<'a> {
     /// As [`MergingIter::with_kernels`], with the selection structure
     /// forced: the loser tree if `tree`, else the linear pass.
     fn with_selection(
-        mut sources: Vec<Source<'a>>,
+        sources: Vec<Source<'a>>,
         start: Option<&[u8]>,
         kernels: &'static Kernels,
         tree: bool,
     ) -> Result<Self> {
+        Self::selection(sources, start, kernels, tree).map_err(|(e, _)| e)
+    }
+
+    /// Slice 059b: as [`MergingIter::new`] from the first entry, for a
+    /// compaction: an error names the source whose first step raised it
+    /// ([`Fault`]), so the job can tell which input table it read.
+    pub(crate) fn new_attributed(
+        sources: Vec<Source<'a>>,
+    ) -> std::result::Result<Self, (Error, Fault)> {
+        let tree = sources.len() > LINEAR_MAX_SOURCES;
+        Self::selection(sources, None, gluon_simd::kernels(), tree)
+    }
+
+    /// [`MergingIter::with_selection`], an error with its [`Fault`].
+    fn selection(
+        mut sources: Vec<Source<'a>>,
+        start: Option<&[u8]>,
+        kernels: &'static Kernels,
+        tree: bool,
+    ) -> std::result::Result<Self, (Error, Fault)> {
         let mut heads = Vec::with_capacity(sources.len());
-        for s in &mut sources {
-            if let Some(k) = start {
-                s.seek(k)?;
+        for (i, s) in sources.iter_mut().enumerate() {
+            let step = match start {
+                Some(k) => s.seek(k).and_then(|()| s.advance()),
+                None => s.advance(),
+            };
+            match step {
+                Ok(live) => heads.push(Head::of(s, live)),
+                Err(e) => return Err((e, s.fault(i))),
             }
-            let live = s.advance()?;
-            heads.push(Head::of(s, live));
         }
         let k = sources.len();
         let mut it = MergingIter {

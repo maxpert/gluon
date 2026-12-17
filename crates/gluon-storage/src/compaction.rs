@@ -26,6 +26,10 @@
 //!   non-empty level, and on down while the level it reached is over its
 //!   target.
 //!
+//! Slice 059b: a pick whose inputs include a table the store has isolated
+//! as corrupt is refused ([`pick_triggered`] passes over it to the next
+//! candidate; the engine refuses the others).
+//!
 //! # Dropping
 //!
 //! The merge sees each user key's versions newest first. With `oldest` the
@@ -67,7 +71,7 @@ use crate::budget::{self, Charge, Ledger};
 use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::{Error, Result};
 use crate::fs::Fs;
-use crate::iter::{MergingIter, ReadSet};
+use crate::iter::{Fault, MergingIter, ReadSet};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
 use crate::page::{Canary, PAYLOAD_END, planted};
@@ -175,39 +179,70 @@ pub(crate) fn pick_level(v: &Version, level: usize) -> Option<Pick> {
 /// the last table compacted out of level n (`None` if none was); the next
 /// pick at that level is the first table its end is before, wrapping
 /// around (`bounds::next_after`), and table 0 for a level never picked.
+///
+/// Slice 059b (§2.3): a candidate `refused` returns true for (its inputs
+/// include a table isolated as corrupt) is passed over: L0's pick for the
+/// levels' picks, a level's pointer table for the level's next table
+/// (wrapping), a level whose every table is refused for the next level.
+/// Any one table of a level with the tables of the next it overlaps is a
+/// valid compaction; the pointer only spreads the picks. With no table
+/// isolated `refused` is never true, and the pick is the one it always was.
 pub(crate) fn pick_triggered(
     v: &Version,
     l0_trigger: usize,
     base: u64,
     multiplier: u64,
     pointers: &[Option<Bounds>],
+    refused: &mut dyn FnMut(&Pick) -> bool,
 ) -> Option<Pick> {
-    if v.levels.first().is_some_and(|l0| l0.len() >= l0_trigger) {
-        return pick_l0(v);
+    if v.levels.first().is_some_and(|l0| l0.len() >= l0_trigger)
+        && let Some(p) = pick_l0(v)
+        && !refused(&p)
+    {
+        return Some(p);
     }
     for level in 1..v.levels.len().min(MAX_LEVELS - 1) {
         let tables = &v.levels[level];
         if tables.is_empty() || level_bytes(tables) <= level_target(base, multiplier, level) {
             continue;
         }
-        let i = match pointers.get(level) {
+        let first = match pointers.get(level) {
             Some(Some(p)) => bounds::next_after(tables, handle_bounds, p),
             _ => 0,
         };
-        let upper = vec![Arc::clone(&tables[i])];
-        let range = handle_bounds(&tables[i]);
-        let lower = v
-            .levels
-            .get(level + 1)
-            .map(|l| overlapping(l, range.smallest, range.query_end()))
-            .unwrap_or_default();
-        return Some(Pick {
-            level,
-            upper,
-            lower,
-        });
+        for k in 0..tables.len() {
+            let i = (first + k) % tables.len();
+            let upper = vec![Arc::clone(&tables[i])];
+            let range = handle_bounds(&tables[i]);
+            let lower = v
+                .levels
+                .get(level + 1)
+                .map(|l| overlapping(l, range.smallest, range.query_end()))
+                .unwrap_or_default();
+            let p = Pick {
+                level,
+                upper,
+                lower,
+            };
+            if !refused(&p) {
+                return Some(p);
+            }
+        }
     }
     None
+}
+
+/// Slice 059b: the first table of `pick`'s inputs (upper, then lower)
+/// that `bad` holds, by file number.
+pub(crate) fn first_bad<V>(pick: &Pick, bad: &std::collections::BTreeMap<u64, V>) -> Option<u64> {
+    if bad.is_empty() {
+        return None;
+    }
+    pick.upper
+        .iter()
+        .chain(&pick.lower)
+        .map(|t| t.meta.number)
+        .find(|n| bad.contains_key(n))
 }
 
 /// The drop rule (see the module docs), fed one user key's versions at a
@@ -474,6 +509,78 @@ pub(crate) enum Ran {
     /// `merge` returned `TooLarge`): the job ended before it created any
     /// output. The message names the totals.
     Refused(Refused),
+    /// Slice 059b (§2.1): reading one input table raised `Corruption`. The
+    /// job ended there, and every output it had created was removed
+    /// (through `Fs`, then a directory sync): no edit names them.
+    Corrupt(CorruptInput),
+}
+
+/// Slice 059b (§2.1): a `Corruption` a compaction raised while it read one
+/// of its input tables, attributed to that table.
+#[derive(Debug)]
+pub(crate) struct CorruptInput {
+    /// The table's file number.
+    pub number: u64,
+    /// Its level: the pick's level for an upper input, the output level
+    /// for a lower one.
+    pub level: usize,
+    /// The read's error, a `Corruption`.
+    pub error: Error,
+}
+
+/// Slice 059b: how [`merge`] failed. `Input` only for a `Corruption` read
+/// from one input table it can name; every other error (an output's
+/// write or sync, an I/O error on an input, a `Corruption` it cannot
+/// attribute) is `Other`, and the engine poisons the store on it, as
+/// before.
+enum Fail {
+    Input(CorruptInput),
+    Other(Error),
+}
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Fail {
+        Fail::Other(e)
+    }
+}
+
+/// Slice 059b: `e`, raised reading input table `number` (`None`: not
+/// known) of `pick`, as a [`Fail`]: `Input` if it is a `Corruption` and
+/// `number` is one of `pick`'s inputs.
+fn input_error(pick: &Pick, e: Error, number: Option<u64>) -> Fail {
+    if !matches!(e, Error::Corruption(_)) {
+        return Fail::Other(e);
+    }
+    let has = |ts: &[Arc<TableHandle>], n: u64| ts.iter().any(|t| t.meta.number == n);
+    let level = number.and_then(|n| {
+        if has(&pick.upper, n) {
+            Some(pick.level)
+        } else if has(&pick.lower, n) {
+            Some(pick.output_level())
+        } else {
+            None
+        }
+    });
+    match (number, level) {
+        (Some(number), Some(level)) => Fail::Input(CorruptInput {
+            number,
+            level,
+            error: e,
+        }),
+        _ => Fail::Other(e),
+    }
+}
+
+/// Slice 059b: the input table a merge step's [`Fault`] names. The merge's
+/// sources are, in order, one per L0 upper input (`ReadSet::table`, in
+/// `pick.upper`'s order), then one per level (`ReadSet::level`), which
+/// names its own table.
+fn fault_table(pick: &Pick, f: Fault) -> Option<u64> {
+    f.table.or_else(|| {
+        (pick.level == 0)
+            .then(|| pick.upper.get(f.source).map(|t| t.meta.number))
+            .flatten()
+    })
 }
 
 /// Narrow re-review, M1: a refusal at the carry, with what it was short
@@ -532,13 +639,37 @@ impl Refused {
 ///
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
+///
+/// Slice 059b (§2.1): a `Corruption` raised while reading one input table
+/// that the job can name ([`input_error`]) ends the job with
+/// [`Ran::Corrupt`] instead, once every output it created is removed. A
+/// failure to remove one is returned as `Err`.
 pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
+    let mut w = Writer {
+        job,
+        next_file,
+        outputs: Vec::new(),
+        out: None,
+        sections: None,
+    };
+    match merge(job, pick, &mut w) {
+        Ok(ran) => Ok(ran),
+        Err(Fail::Other(e)) => Err(e),
+        Err(Fail::Input(c)) => {
+            w.discard()?;
+            Ok(Ran::Corrupt(c))
+        }
+    }
+}
+
+/// The body of [`run`], writing through `w`.
+fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Result<Ran, Fail> {
     // Slice 049e §2.4 (invariant I3): the upper inputs' lists first; the
     // skip is decided from them and the lower inputs' manifest fields,
     // before any lower list is loaded. A skipped input is neither loaded
     // nor read; the caller's edit removes it with the others.
     let mut lists = Vec::new();
-    lists_of(&pick.upper, &mut lists)?;
+    lists_of(&pick.upper, &mut lists).map_err(|(e, n)| input_error(pick, e, Some(n)))?;
     let skip = skips(job, pick, &lists);
     let lower: Vec<Arc<TableHandle>> = pick
         .lower
@@ -547,7 +678,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
         .filter(|&(_, &s)| !s)
         .map(|(t, _)| Arc::clone(t))
         .collect();
-    lists_of(&lower, &mut lists)?;
+    lists_of(&lower, &mut lists).map_err(|(e, n)| input_error(pick, e, Some(n)))?;
     // The carry first: a refusal must come before any output exists.
     let mut carry = match gather(job, lists)? {
         Ok(c) => c,
@@ -592,7 +723,8 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     let mut set = ReadSet::compaction(job.read_pages);
     if pick.level == 0 {
         for t in &pick.upper {
-            set.table(t)?;
+            set.table(t)
+                .map_err(|e| input_error(pick, e, Some(t.meta.number)))?;
         }
     } else {
         set.level(&pick.upper);
@@ -600,15 +732,10 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     if !lower.is_empty() {
         set.level(&lower);
     }
-    let mut it = MergingIter::new(set.sources(std::iter::empty()), None)?;
+    let mut it = MergingIter::new_attributed(set.sources(std::iter::empty()))
+        .map_err(|(e, f)| input_error(pick, e, fault_table(pick, f)))?;
 
-    let mut w = Writer {
-        job,
-        next_file,
-        outputs: Vec::new(),
-        out: None,
-        sections: carry.map(|c| Sections::new(c, job.table_range_del_bytes)),
-    };
+    w.sections = carry.map(|c| Sections::new(c, job.table_range_del_bytes));
     // The current user key, in a buffer reused from key to key: the merge
     // lends each entry, and only kept ones are copied (into the output).
     let mut cur_key: Vec<u8> = Vec::new();
@@ -657,12 +784,16 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
                 .saturating_add(value.len() as u64)
                 .saturating_add(ENTRY_OVERHEAD);
         }
-        it.advance()?;
+        // Slice 059b: the step reads only the winner, `wi`.
+        if let Err(e) = it.advance() {
+            let f = it.source(wi).fault(wi);
+            return Err(input_error(pick, e, fault_table(pick, f)));
+        }
     }
     let last = started.then_some(cur_key.as_slice());
     w.section_cap(last, None)?;
     w.cut(None)?;
-    Ok(Ran::Outputs(w.outputs, dropped))
+    Ok(Ran::Outputs(std::mem::take(&mut w.outputs), dropped))
 }
 
 /// The outputs of one [`run`] as they are written.
@@ -687,6 +818,28 @@ impl Writer<'_, '_> {
             Some(o) => Ok(o),
             None => Err(Error::corruption("compaction: no open output")),
         }
+    }
+
+    /// Slice 059b (§2.1): the job failed on a corrupt input: every output
+    /// it created, finished or open, is removed through `Fs`, then the
+    /// directory is synced. No edit named any of them, so nothing else
+    /// refers to them. An error here is returned (the engine poisons).
+    fn discard(&mut self) -> Result<()> {
+        let mut numbers: Vec<u64> = self.outputs.iter().map(|m| m.number).collect();
+        self.outputs.clear();
+        if let Some((o, _)) = self.out.take() {
+            numbers.push(o.id.object_id);
+            // Closes the file (its builder and charge go with it).
+            drop(o);
+        }
+        if numbers.is_empty() || planted(Canary::KeepsFailedOutputs) {
+            return Ok(());
+        }
+        for n in numbers {
+            self.job.fs.remove(&table_path(self.job.dir, n))?;
+        }
+        self.job.fs.sync_dir(self.job.dir)?;
+        Ok(())
     }
 
     fn create(&self) -> Result<Output> {
@@ -1341,10 +1494,14 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
 }
 
 /// Pushes the non-empty range tombstone lists of `tables`, loading each
-/// table that is not loaded.
-fn lists_of(tables: &[Arc<TableHandle>], into: &mut Vec<Arc<FragList>>) -> Result<()> {
+/// table that is not loaded. An error comes with the number of the table
+/// that raised it (slice 059b).
+fn lists_of(
+    tables: &[Arc<TableHandle>],
+    into: &mut Vec<Arc<FragList>>,
+) -> std::result::Result<(), (Error, u64)> {
     for t in tables {
-        if let Some(l) = t.range_dels()?
+        if let Some(l) = t.range_dels().map_err(|e| (e, t.meta.number))?
             && !l.is_empty()
         {
             into.push(l);
