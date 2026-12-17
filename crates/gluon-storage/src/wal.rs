@@ -560,6 +560,13 @@ impl WalWriter {
         self.len
     }
 
+    /// Slice 059: the offset through which a completed sync made the
+    /// current segment durable ([`HEADER_LEN`] before its first one): the
+    /// synced end `Db::verify` reads the segment up to.
+    pub fn synced_end(&self) -> u64 {
+        self.synced_end
+    }
+
     /// Whether a failed write, flush or sync poisoned the writer (slice
     /// 030, F5: `close` and `sync_wal` still sync a healthy WAL on a store
     /// that a background step poisoned).
@@ -721,22 +728,28 @@ struct RecordAt {
 /// previous record's `synced_end` ([`HEADER_LEN`] for the first record).
 /// `Err` says why the record is bad.
 ///
+/// `seg` holds the segment's bytes from offset `base` on (0 for a whole
+/// segment; slice 059's verify passes a window of it): `at` and the
+/// offsets returned are the segment's, as the `synced_end` rule needs.
+///
 /// The `head_check` is checked before anything else, so that a header that
 /// fails it costs no checksum (slice 033, rule 4): its stored length is not
 /// trusted.
 fn parse_record(
     seg: &[u8],
+    base: usize,
     n: u64,
     at: usize,
     link: u64,
     expected: Seq,
     synced: usize,
 ) -> std::result::Result<RecordAt, &'static str> {
-    let body_start = at
+    let rel = at.checked_sub(base).ok_or("record before the bytes read")?;
+    let body_start = rel
         .checked_add(RECORD_HEADER_LEN)
         .filter(|&e| e <= seg.len())
         .ok_or("truncated record header")?;
-    let h = &seg[at..body_start];
+    let h = &seg[rel..body_start];
     if !head_ok(h, n) {
         return Err("record head_check mismatch");
     }
@@ -782,12 +795,13 @@ fn parse_record(
         return Err("batch with no ops");
     }
     let last_seq = last_seq(seq, count).ok_or("record seq out of range")?;
+    // `base + seg.len()` is an offset in the segment: no overflow.
     Ok(RecordAt {
         seq,
         last_seq,
-        body_start,
-        body_end,
-        end,
+        body_start: base + body_start,
+        body_end: base + body_end,
+        end: base + end,
         link: next,
         synced_end,
     })
@@ -820,7 +834,7 @@ fn read_records(
     let mut next_seq = seg.header.first_seq;
     let mut synced = HEADER_LEN;
     while at < limit {
-        match parse_record(bytes, seg.header.file, at, link, next_seq, synced) {
+        match parse_record(bytes, 0, seg.header.file, at, link, next_seq, synced) {
             Ok(r) => {
                 on_record(r.seq, &bytes[r.body_start..r.body_end])?;
                 link = r.link;
@@ -1449,6 +1463,305 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
         chain: chain.chain,
         garbage: chain.garbage,
         max_seq: end.max_seq,
+    })
+}
+
+/// What [`verify_chain`] read.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ChainCheck {
+    /// Segments whose header was read.
+    pub segments: u64,
+    /// Records that verified.
+    pub records: u64,
+    /// Bytes read from the segments.
+    pub bytes: u64,
+}
+
+/// Slice 059 (`Db::verify`): reads the live chain `segs` (ascending) as
+/// recovery does, without changing a byte: each segment's header, its link
+/// to the segment before, and its records ([`parse_record`], in order, with
+/// the links and seqs [`read_records`] checks) up to its successor's
+/// `prev_end`, the last one up to `tail_end` (the synced end when the
+/// verify started); a successor's `first_seq` continues the seqs. Each
+/// problem goes to `problem` as `(segment, offset, why)`, and the walk
+/// goes on with the next segment. A segment that cannot be opened is
+/// skipped silently if `live` says the chain no longer holds it (a flush
+/// deleted it).
+///
+/// Memory (slice 059 review 1, M1): only `[0, limit)` of a segment is
+/// read, and only through a window of at most `scratch` bytes, which the
+/// caller has charged. A record longer than the window is read alone:
+/// `held` is told its length before it is allocated, and 0 once it is let
+/// go. So the walk holds at most `scratch` plus the longest record (at
+/// most [`MAX_BODY_LEN`] plus its framing), whatever the segments' sizes;
+/// a tail with nothing synced costs one header read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_chain(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    segs: &[u64],
+    tail_end: u64,
+    scratch: usize,
+    held: &mut dyn FnMut(u64),
+    live: &dyn Fn(u64) -> bool,
+    problem: &mut dyn FnMut(u64, Option<u64>, String),
+) -> ChainCheck {
+    let mut out = ChainCheck::default();
+    let mut win = Window {
+        buf: Vec::new(),
+        base: 0,
+        filled: 0,
+        scratch: scratch.max(RECORD_HEADER_LEN + LINK_LEN),
+        alone: false,
+        bytes: 0,
+    };
+    for (i, &n) in segs.iter().enumerate() {
+        win.reset(held);
+        let path = segment_path(dir, n);
+        let f = match fs.open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                if live(n) {
+                    problem(n, None, format!("cannot open a live segment: {e}"));
+                }
+                continue;
+            }
+        };
+        let len = f.len();
+        let mut h = [0u8; HEADER_LEN];
+        if len >= HEADER_LEN as u64 {
+            if let Err(e) = f.read_exact_at(0, &mut h) {
+                problem(n, None, format!("cannot read the segment: {e}"));
+                continue;
+            }
+            win.bytes += HEADER_LEN as u64;
+        }
+        out.segments += 1;
+        let header = match decode_header(&h, n) {
+            Some(header) if len >= HEADER_LEN as u64 => header,
+            _ => {
+                problem(n, Some(0), "the segment header does not verify".into());
+                continue;
+            }
+        };
+        if let Some(&p) = i.checked_sub(1).and_then(|j| segs.get(j))
+            && header.prev != p
+        {
+            problem(
+                n,
+                Some(0),
+                format!(
+                    "the header names segment {} before it, not {p}",
+                    header.prev
+                ),
+            );
+        }
+        // The successor's header: where this segment ends, and its first seq.
+        let next = match segs.get(i + 1) {
+            Some(&m) => match read_header(fs, dir, m, false) {
+                Ok((Some(h), _)) => {
+                    win.bytes += HEADER_LEN as u64;
+                    Some(h)
+                }
+                // The successor's own read reports it.
+                _ => None,
+            },
+            None => None,
+        };
+        let (limit, why_short) = match (segs.get(i + 1), &next) {
+            (Some(_), Some(h)) => (h.prev_end, "its successor's prev_end"),
+            (Some(_), None) => (len, "its length"),
+            (None, _) => (tail_end, "the synced end"),
+        };
+        let file_len = usize::try_from(len).unwrap_or(usize::MAX);
+        let limit = match usize::try_from(limit)
+            .ok()
+            .filter(|&l| l >= HEADER_LEN && l <= file_len)
+        {
+            Some(l) => l,
+            None => {
+                problem(
+                    n,
+                    None,
+                    format!("the segment is {len} bytes, {why_short} is {limit}"),
+                );
+                // The header verified, so the segment holds at least it.
+                usize::try_from(limit)
+                    .unwrap_or(usize::MAX)
+                    .max(HEADER_LEN)
+                    .min(file_len)
+            }
+        };
+        match stream_records(&*f, &header, limit, &mut win, held, &mut out.records) {
+            Ok(end) => {
+                if let Some(why) = end.why {
+                    problem(
+                        n,
+                        Some(end.at as u64),
+                        format!("{why} at offset {}, before the synced end {limit}", end.at),
+                    );
+                } else if let Some(h) = &next
+                    && h.first_seq != end.next_seq
+                {
+                    problem(
+                        n,
+                        None,
+                        format!(
+                            "segment {} starts at seq {}, this one continues at {}",
+                            h.number, h.first_seq, end.next_seq
+                        ),
+                    );
+                }
+            }
+            Err((at, e)) => problem(n, Some(at as u64), format!("cannot read the segment: {e}")),
+        }
+    }
+    win.reset(held);
+    out.bytes = win.bytes;
+    out
+}
+
+/// [`verify_chain`]'s window on one segment: segment bytes
+/// `base..base + filled` in `buf`.
+struct Window {
+    buf: Vec<u8>,
+    base: usize,
+    filled: usize,
+    /// The most a window read holds (the caller's charged scratch).
+    scratch: usize,
+    /// `buf` holds one record longer than `scratch`, read alone and told
+    /// to `held`.
+    alone: bool,
+    /// Bytes read.
+    bytes: u64,
+}
+
+impl Window {
+    /// Forgets what the window holds, and lets go of a record read alone.
+    fn reset(&mut self, held: &mut dyn FnMut(u64)) {
+        self.filled = 0;
+        self.base = 0;
+        if self.alone {
+            self.buf = Vec::new();
+            self.alone = false;
+            held(0);
+        }
+    }
+
+    /// Segment bytes `at..at + need`, if the window holds them.
+    fn get(&self, at: usize, need: usize) -> Option<&[u8]> {
+        let rel = at.checked_sub(self.base)?;
+        let end = rel.checked_add(need).filter(|&e| e <= self.filled)?;
+        self.buf.get(rel..end)
+    }
+
+    /// The bytes held: segment bytes from `base` on.
+    fn held(&self) -> &[u8] {
+        self.buf.get(..self.filled).unwrap_or_default()
+    }
+
+    /// Makes segment bytes `at..at + need` resident (`at + need <= limit`):
+    /// a window read of up to `scratch` bytes from `at`, never past `limit`,
+    /// or, when `need` is above `scratch`, the `need` bytes alone.
+    fn ensure(
+        &mut self,
+        f: &dyn ReadableFile,
+        at: usize,
+        need: usize,
+        limit: usize,
+        held: &mut dyn FnMut(u64),
+    ) -> std::io::Result<()> {
+        if self.get(at, need).is_some() {
+            return Ok(());
+        }
+        let n = if need <= self.scratch {
+            self.reset(held);
+            let n = limit.saturating_sub(at).min(self.scratch).max(need);
+            if self.buf.len() < n {
+                self.buf.resize(n, 0);
+            }
+            n
+        } else {
+            self.reset(held);
+            // Charged before it is allocated.
+            held(need as u64);
+            self.alone = true;
+            self.buf = vec![0u8; need];
+            need
+        };
+        let buf = self
+            .buf
+            .get_mut(..n)
+            .ok_or_else(|| std::io::Error::other("verify: a WAL window larger than its buffer"))?;
+        f.read_exact_at(at as u64, buf)?;
+        self.base = at;
+        self.filled = n;
+        self.bytes += n as u64;
+        Ok(())
+    }
+}
+
+/// [`read_records`] for [`verify_chain`]: the records of segment `header`
+/// up to `limit`, through `win`; counts each good one in `records`. `Err`
+/// is a failed read, with the offset it was at.
+fn stream_records(
+    f: &dyn ReadableFile,
+    header: &SegmentHeader,
+    limit: usize,
+    win: &mut Window,
+    held: &mut dyn FnMut(u64),
+    records: &mut u64,
+) -> std::result::Result<ReadEnd, (usize, std::io::Error)> {
+    let mut at = HEADER_LEN;
+    let mut link = header.checksum;
+    let mut next_seq = header.first_seq;
+    let mut synced = HEADER_LEN;
+    while at < limit {
+        let avail = limit - at;
+        // The record header first; then, when its `head_check` verifies (its
+        // length is trusted only then, as in `parse_record`), all of it.
+        let mut need = avail.min(RECORD_HEADER_LEN);
+        win.ensure(f, at, need, limit, held).map_err(|e| (at, e))?;
+        if let Some(h) = win.get(at, RECORD_HEADER_LEN)
+            && head_ok(h, header.file)
+        {
+            let body_len = get_u32(h, 0) as usize;
+            if body_len <= MAX_BODY_LEN {
+                need = (RECORD_HEADER_LEN + body_len + LINK_LEN).min(avail);
+            }
+        }
+        win.ensure(f, at, need, limit, held).map_err(|e| (at, e))?;
+        match parse_record(
+            win.held(),
+            win.base,
+            header.file,
+            at,
+            link,
+            next_seq,
+            synced,
+        ) {
+            Ok(r) => {
+                *records += 1;
+                link = r.link;
+                at = r.end;
+                next_seq = r.last_seq + 1;
+                synced = r.synced_end;
+            }
+            Err(why) => {
+                return Ok(ReadEnd {
+                    at,
+                    next_seq,
+                    link,
+                    why: Some(why),
+                });
+            }
+        }
+    }
+    Ok(ReadEnd {
+        at,
+        next_seq,
+        link,
+        why: None,
     })
 }
 
@@ -2360,5 +2673,97 @@ mod tests {
         let chain = find_chain(&fs, dir, 0).expect("find_chain");
         let damaged = chain.tail_damaged(|_| {}).expect("tail_damaged");
         assert!(!damaged, "nothing proves D synced: a tear, not damage");
+    }
+
+    /// Slice 059 review 1, M1: [`verify_chain`] reads a segment through a
+    /// window of `scratch` bytes (a record longer than it alone, told to
+    /// `held` and let go), and finds what [`read_records`] over the whole
+    /// segment finds: the same records and the same first bad record, for
+    /// the clean segment and for one flipped bit at each of a spread of
+    /// offsets, whatever the window's size.
+    #[test]
+    fn verify_chain_window_matches_whole_segment_read() {
+        let sim = SimFs::new();
+        let dir = Path::new("/db");
+        let fs: Arc<dyn Fs> = Arc::new(sim);
+        fs.create_dir_all(&wal_dir(dir)).unwrap();
+        let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+        let lens = [10usize, 200, 3, 900, 50, 2000, 7, 120, 120, 120];
+        let mut longest = 0u64;
+        for (i, len) in lens.iter().enumerate() {
+            let body = one_put(format!("k{i}").as_bytes(), &vec![i as u8; *len]);
+            longest = longest.max((RECORD_HEADER_LEN + body.len() + LINK_LEN) as u64);
+            w.append(i as u64 + 1, &body).unwrap();
+        }
+        w.sync().unwrap();
+        let end = w.synced_end();
+        drop(w);
+        let path = segment_path(dir, 1);
+        let clean = read_whole(&*fs.open(&path).unwrap()).unwrap();
+        assert_eq!(end, clean.len() as u64, "test bug: every record synced");
+        let mut flips: Vec<Option<usize>> = vec![None];
+        flips.extend((HEADER_LEN..clean.len()).step_by(37).map(Some));
+        for flip in flips {
+            let mut bytes = clean.clone();
+            if let Some(p) = flip {
+                bytes[p] ^= 0x10;
+            }
+            fs.remove(&path).unwrap();
+            fs.create(&path).unwrap().append(&bytes).unwrap();
+            // The oracle: the whole segment, as recovery reads it.
+            let header = decode_header(&bytes, 1).expect("the header is never flipped");
+            let seg = Segment {
+                header,
+                bytes: bytes.clone(),
+            };
+            let mut want_records = 0u64;
+            let want = read_records(&seg, end as usize, |_, _| {
+                want_records += 1;
+                Ok(())
+            })
+            .unwrap();
+            let want_problems: Vec<(u64, Option<u64>, String)> = want
+                .why
+                .map(|why| {
+                    let at = want.at;
+                    (
+                        1,
+                        Some(at as u64),
+                        format!("{why} at offset {at}, before the synced end {end}"),
+                    )
+                })
+                .into_iter()
+                .collect();
+            if flip.is_none() {
+                assert_eq!(want_records, lens.len() as u64);
+            }
+            for scratch in [64usize, 256, 1 << 20] {
+                let (mut now, mut most) = (0u64, 0u64);
+                let mut problems = Vec::new();
+                let c = verify_chain(
+                    &fs,
+                    dir,
+                    &[1],
+                    end,
+                    scratch,
+                    &mut |b| {
+                        now = b;
+                        most = most.max(b);
+                    },
+                    &|_| true,
+                    &mut |n, at, why| problems.push((n, at, why)),
+                );
+                let what = format!("flip {flip:?}, scratch {scratch}");
+                assert_eq!(c.segments, 1, "{what}");
+                assert_eq!(c.records, want_records, "{what}");
+                assert_eq!(problems, want_problems, "{what}");
+                assert_eq!(now, 0, "{what}: a record read alone is let go");
+                assert!(most <= longest, "{what}: held {most} B alone");
+                if scratch >= clean.len() {
+                    assert_eq!(most, 0, "{what}: nothing read alone");
+                    assert_eq!(c.bytes, end, "{what}: the segment read once");
+                }
+            }
+        }
     }
 }

@@ -1056,8 +1056,12 @@ struct BgState {
     /// super version's `imms` holds the same memtables, newest first.
     pending: VecDeque<Sealed>,
     /// Live WAL segments, ascending: the recovered chain, then every
-    /// segment this session created.
+    /// segment this session created. Slice 059: on a read-only store, the
+    /// chain its open replayed.
     wal_segments: Vec<u64>,
+    /// Slice 059: on a read-only store, where its open's replay of the
+    /// tail stopped (`Db::verify` reads it up to there); 0 otherwise.
+    wal_tail_end: u64,
     /// Per level, the bounds of the last table compacted out of it (slice
     /// 049c: its end with its kind); `None` for a level never picked.
     compact_pointers: Vec<Option<Bounds>>,
@@ -2552,7 +2556,11 @@ struct Recovered {
     wal: Option<WalWriter>,
     /// `None` for a read-only open.
     manifest: Option<ManifestWriter>,
+    /// Slice 059: a read-only open's too, the chain it replayed.
     wal_segments: Vec<u64>,
+    /// Slice 059: a read-only open's tail end, where its replay stopped
+    /// (0 for a read-write open, whose WAL writer knows its synced end).
+    wal_tail_end: u64,
     lost_files: Vec<String>,
     damaged_wal: Vec<String>,
     unreferenced: Vec<String>,
@@ -3543,7 +3551,8 @@ impl Db {
                 identity,
                 wal: None,
                 manifest: None,
-                wal_segments: Vec::new(),
+                wal_segments: chain.chain.clone(),
+                wal_tail_end: end.tail.map_or(0, |(_, e)| e),
                 lost_files: Vec::new(),
                 damaged_wal: Vec::new(),
                 unreferenced,
@@ -3716,6 +3725,7 @@ impl Db {
             wal: Some(wal),
             manifest: Some(manifest),
             wal_segments,
+            wal_tail_end: 0,
             lost_files,
             damaged_wal,
             unreferenced: Vec::new(),
@@ -3750,6 +3760,7 @@ impl Db {
             wal,
             manifest,
             wal_segments,
+            wal_tail_end,
             lost_files,
             ..
         } = rec;
@@ -3787,6 +3798,7 @@ impl Db {
                 manifest,
                 pending: VecDeque::new(),
                 wal_segments,
+                wal_tail_end,
                 compact_pointers: Vec::new(),
                 flushing: false,
                 compacting: false,
@@ -4115,10 +4127,69 @@ impl Db {
 
     /// Slice 059 (OPS-1): checks every byte of the store's live files
     /// without changing one, and reports what it finds
-    /// (`the design notes` §2.1). Red-commit stub: an
-    /// empty report.
+    /// (`the design notes` §2.1; the checks are in
+    /// [`crate::verify`]).
+    ///
+    /// It pins the current version as a long-lived reader does (its tables
+    /// stay until it returns; compactions defer their deletion), and takes
+    /// the live WAL chain and the synced end of its last segment under the
+    /// writer mutex and the state lock (in the lock order), held only for
+    /// that copy. Reads, writes, flushes and compactions go on meanwhile.
+    /// Every read goes through the store's `Fs` as background I/O and
+    /// bypasses the block cache.
+    ///
+    /// A problem is reported, never returned: `verify` never poisons the
+    /// store, writes, deletes or moves a file. `Err` only on a store an
+    /// earlier failure poisoned (`Poisoned`).
     pub fn verify(&self) -> Result<crate::verify::VerifyReport> {
-        Ok(crate::verify::VerifyReport::default())
+        let core = &self.core;
+        core.check()?;
+        let pin = self.pin_version();
+        let Some(sv) = pin.sv.as_ref() else {
+            return Err(Error::corruption("verify: no pinned version"));
+        };
+        let levels: Vec<Vec<TableMeta>> = sv
+            .version
+            .levels
+            .iter()
+            .map(|l| l.iter().map(|t| t.meta.clone()).collect())
+            .collect();
+        // The lock order: the writer mutex, then the state lock. Neither
+        // poisons the store on a poisoned mutex here.
+        let (wal_segments, wal_tail_end) = {
+            let w = lock(&core.writer);
+            let st = lock(&core.state);
+            let end = match &w.wal {
+                Some(wal) => wal.synced_end(),
+                None => st.wal_tail_end,
+            };
+            (st.wal_segments.clone(), end)
+        };
+        let wal_live = |n: u64| lock(&core.state).wal_segments.contains(&n);
+        let tables_now = || {
+            core.current()
+                .version
+                .levels
+                .iter()
+                .flatten()
+                .map(|t| t.meta.number)
+                .collect()
+        };
+        let report = crate::verify::run(crate::verify::Inputs {
+            fs: &core.fs,
+            dir: &core.dir,
+            ledger: &core.ledger,
+            levels,
+            wal_segments,
+            wal_tail_end,
+            wal_live: &wal_live,
+            tables_now: &tables_now,
+            table_number: parse_table_name,
+            log_number: parse_log_name,
+            seal_number: parse_seal_name,
+        });
+        drop(pin);
+        report
     }
 
     /// The shape of the current version.

@@ -1639,6 +1639,16 @@ impl<'a> KeyPageView<'a> {
         self.kernels.wanted_pages(select, col)
     }
 
+    /// Slice 059: whether run page `j` (`j < run_pages`) hashes to
+    /// `rhash[j]`: the checksum part of [`KeyPageView::verify_run_page`]
+    /// alone, which `Db::verify` asks after that check fails, to tell a
+    /// checksum mismatch from a padding error. `false` past `run_pages`.
+    pub(crate) fn run_page_hash_ok(&self, j: u32, run_page: &PageBuf) -> bool {
+        j < self.l.run_pages
+            && self.kernels.xxh3_4096(run_page, SEED_FILE)
+                == rd64(self.page, self.l.rhash_off + 8 * j as usize)
+    }
+
     /// As [`super::KeyPage::verify_run_page`], with K1 at 4,096 bytes:
     /// XXH3-64 of run page `j` with `SEED_FILE` equals `rhash[j]`, and the
     /// last run page is zero past the run. `Corruption` otherwise, or when

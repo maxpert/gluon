@@ -1,6 +1,75 @@
 //! Slice 059: `Db::verify` and `gluon-fsck` (OPS-1, read-only part).
-//! See `the design notes`. The test-author adds the
-//! report types' skeleton; the implementer owns this file.
+//! See `the design notes`.
+//!
+//! [`crate::Db::verify`] pins the current version and the live WAL chain,
+//! then [`run`] checks, without writing a byte or touching the block
+//! cache, and with every read through the store's `Fs` as
+//! [`IoClass::Background`]:
+//!
+//! 1. **Each table of the version, by name:** that the file exists
+//!    (`Missing`) and is the manifest's length (`Mismatch`); then every
+//!    byte of it, re-read ([`crate::table2::verify_table`]): the footer
+//!    (bound to the manifest's identity: a footer that verifies only under
+//!    its own identity is `Mismatch`), the filter, the range-tombstone
+//!    section and the index tree (the checks `Table2::open` runs), every
+//!    key page against index level 0 and its neighbour (the read path's
+//!    checks), every run page against its `rhash`, and every large extent
+//!    the key pages name ([`crate::page::check_large`]). A page whose
+//!    checksum fails is `Checksum`; any other rule `Structure`, or `Order`
+//!    for keys out of order across key pages.
+//! 2. **Against the manifest:** the table's entry count, sequence range,
+//!    extended bounds and range-tombstone fields, as flush and compaction
+//!    record them (`Bounds`).
+//! 3. **Levels:** L1 and deeper sorted and disjoint on the tables' real
+//!    (extended) bounds (`LevelOverlap`).
+//! 4. **WAL:** every live segment up to the synced end at the start
+//!    ([`crate::wal::verify_chain`]), record by record as recovery reads it
+//!    (`Wal`).
+//! 5. **Files:** the names in `lost/`, and the table and WAL names in the
+//!    store that neither the pinned version nor the live chain names
+//!    (orphans: listed, not problems).
+//!
+//! # Memory
+//!
+//! The group and large regions and the filter stream through one scratch
+//! of at most [`SCRATCH_BYTES`] (1 MiB), charged to the background share
+//! for the whole verify, as a compaction charges its buffers. A table's
+//! range-tombstone section and index are read whole, as `Table2::open`
+//! reads them (the index is checked as one tree), and charged beside the
+//! scratch while that table is checked (review 1, M2): before the read,
+//! their pages plus what the footer implies the decoded index level 0 and
+//! range-tombstone list hold (`Table2::implied_bytes`, as the open charges
+//! before its second read); once built, before any later read, the pages
+//! plus the exact bytes of both (`Level0::memory_bytes`,
+//! `FragList::memory_bytes`); then, the pages let go, those bytes alone.
+//!
+//! The WAL (review 1, M1) is read record by record through the same
+//! scratch charge, only up to each segment's limit (its successor's
+//! `prev_end`, or the synced end for the tail): a record longer than the
+//! scratch is read alone and charged at its length beside it. So the WAL
+//! check holds at most the scratch plus the longest record.
+//!
+//! # Decisions the spec left open
+//!
+//! - An I/O error reading a file is a problem of that file (`Missing` for
+//!   `NotFound`, `Mismatch` for a short read, else `Structure`), not an
+//!   `Err`: the verify goes on.
+//! - A WAL segment of the live chain that is gone when the verify reads it
+//!   is skipped if the chain no longer holds it (a flush deleted it under
+//!   the verify), else `Wal`.
+//! - The store's directories are listed when the verify starts, so a
+//!   flush or compaction output created under the verify is not an
+//!   orphan, nor is a table of the version current at the end; an output
+//!   in flight across the whole verify, or a compaction input whose
+//!   deletion another long-lived reader defers, may still be listed.
+//! - `problems` keeps the first [`MAX_PROBLEMS`] in the order found:
+//!   tables by level (L0 newest first), then levels, then the WAL, then
+//!   the store's directories.
+//! - A directory listing that fails with anything but `NotFound` (the top
+//!   directory, `wal/` or `lost/`) is one `Structure` problem, its `file`
+//!   the directory's name in the store (`.` for the top) and its `detail`
+//!   the path and the error (review 1, L3). `NotFound` lists nothing.
+//! - `bytes_read` counts the WAL bytes read too.
 
 /// The most problems a [`VerifyReport`] lists; [`VerifyReport::problems_total`]
 /// counts every one (spec §2.1).
@@ -75,7 +144,7 @@ impl VerifyReport {
 /// Planted bugs for the slice 059 canary tests (`tests/verify_canary.rs`),
 /// compiled only with `RUSTFLAGS='--cfg gluon_canary'`. A planted bug
 /// applies to the calling thread only: the thread that calls
-/// [`crate::Db::verify`]. Red-commit stubs; the implementation plants them.
+/// [`crate::Db::verify`].
 #[cfg(gluon_canary)]
 pub mod canary {
     use std::cell::Cell;
@@ -97,6 +166,12 @@ pub mod canary {
         SkipsWal,
         /// The checker stops at the first problem.
         StopsAtFirst,
+        /// Review 1, L2: the checker reads in the foreground class (no
+        /// `with_class(IoClass::Background, ..)`).
+        ReadsForeground,
+        /// Review 1, L2: the checker charges nothing to the background
+        /// share (neither its scratch nor what it holds beside it).
+        ChargesNothing,
     }
 
     thread_local! {
@@ -113,3 +188,473 @@ pub mod canary {
         PLANTED.with(|p| p.get())
     }
 }
+
+/// Without `--cfg gluon_canary` nothing is ever planted, and every check
+/// below folds to `false`.
+#[cfg(not(gluon_canary))]
+mod canary_off {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Canary {
+        SkipsRunPages,
+        SkipsValuePages,
+        SkipsFilterPages,
+        SkipsIndexPages,
+        SkipsRangeDelPages,
+        SkipsWal,
+        StopsAtFirst,
+        ReadsForeground,
+        ChargesNothing,
+    }
+}
+
+#[cfg(gluon_canary)]
+pub(crate) use canary::Canary;
+#[cfg(not(gluon_canary))]
+pub(crate) use canary_off::Canary;
+
+/// Whether the verify canary `c` is planted on this thread.
+#[inline(always)]
+pub(crate) fn planted(c: Canary) -> bool {
+    #[cfg(gluon_canary)]
+    {
+        canary::planted() == Some(c)
+    }
+    #[cfg(not(gluon_canary))]
+    {
+        let _ = c;
+        false
+    }
+}
+
+// ───────────────────────────── the checker ─────────────────────────────
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::bounds::{Bounds, End};
+use crate::budget::{self, Charge, Ledger};
+use crate::error::Result;
+use crate::fs::control::IoClass;
+use crate::fs::gate::with_class;
+use crate::fs::{BlockBuf, Fs};
+use crate::manifest::TableMeta;
+use crate::page::{ObjectIdentity, PAGE_SIZE};
+use crate::table2::{self, TableFacts, VerifySink};
+
+/// The streaming scratch's size: 1 MiB (spec §2.1).
+pub const SCRATCH_BYTES: u64 = table2::VERIFY_CHUNK_PAGES as u64 * PAGE_SIZE as u64;
+
+/// What [`run`] needs of the store: the pinned version and live chain, and
+/// two views of the store as it is now (for the races with background
+/// work; see the module docs).
+pub(crate) struct Inputs<'a> {
+    /// The store's file system (the I/O gate over it).
+    pub fs: &'a Arc<dyn Fs>,
+    pub dir: &'a Path,
+    pub ledger: &'a Arc<Ledger>,
+    /// The pinned version's tables, per level (L0 newest first).
+    pub levels: Vec<Vec<TableMeta>>,
+    /// The live WAL segments at the start, ascending.
+    pub wal_segments: Vec<u64>,
+    /// The synced end of the last of them at the start.
+    pub wal_tail_end: u64,
+    /// Whether segment `n` is still on the live chain.
+    pub wal_live: &'a dyn Fn(u64) -> bool,
+    /// The table numbers of the version current now.
+    pub tables_now: &'a dyn Fn() -> BTreeSet<u64>,
+    /// Table, log and seal file names to numbers (`db.rs`'s parsers).
+    pub table_number: fn(&str) -> Option<u64>,
+    pub log_number: fn(&str) -> Option<u64>,
+    pub seal_number: fn(&str) -> Option<u64>,
+}
+
+/// The report being built: the cap on `problems` and the planted
+/// `StopsAtFirst`.
+struct Collector {
+    r: VerifyReport,
+}
+
+impl Collector {
+    fn push(&mut self, file: &str, kind: ProblemKind, offset: Option<u64>, detail: String) {
+        self.r.problems_total = self.r.problems_total.saturating_add(1);
+        if self.r.problems.len() < MAX_PROBLEMS {
+            self.r.problems.push(Problem {
+                file: file.to_owned(),
+                kind,
+                offset,
+                detail,
+            });
+        }
+    }
+
+    /// The planted `StopsAtFirst`: stop once a problem is found.
+    fn stop(&self) -> bool {
+        planted(Canary::StopsAtFirst) && self.r.problems_total > 0
+    }
+}
+
+/// One table's [`VerifySink`]: problems under its file name, bytes read,
+/// and the charge for its section and index.
+struct TableSink<'c> {
+    out: &'c mut Collector,
+    file: &'c str,
+    charge: &'c mut Charge,
+}
+
+impl VerifySink for TableSink<'_> {
+    fn problem(&mut self, kind: ProblemKind, offset: Option<u64>, detail: String) {
+        self.out.push(self.file, kind, offset, detail);
+    }
+
+    fn read(&mut self, bytes: u64) {
+        self.out.r.bytes_read = self.out.r.bytes_read.saturating_add(bytes);
+    }
+
+    fn charge_meta(&mut self, bytes: u64) {
+        set_charge(self.charge, SCRATCH_BYTES.saturating_add(bytes));
+    }
+}
+
+/// Makes the verify's charge `bytes` (nothing under the planted
+/// `ChargesNothing`).
+fn set_charge(charge: &mut Charge, bytes: u64) {
+    if !planted(Canary::ChargesNothing) {
+        charge.set(bytes);
+    }
+}
+
+/// The kind of a problem an I/O error reading a file is.
+fn io_kind(e: &io::Error) -> ProblemKind {
+    match e.kind() {
+        io::ErrorKind::NotFound => ProblemKind::Missing,
+        io::ErrorKind::UnexpectedEof => ProblemKind::Mismatch,
+        _ => ProblemKind::Structure,
+    }
+}
+
+/// `{n:016x}.gtb`.
+fn table_file(n: u64) -> String {
+    format!("{n:016x}.gtb")
+}
+
+/// A table's real bounds, as a manifest record would give them: the
+/// extended bounds and their end kind (`bound_flags` 0, 1, 2).
+fn end_of(flags: u8) -> End {
+    match flags {
+        1 => End::Exclusive,
+        2 => End::Unbounded,
+        _ => End::Inclusive,
+    }
+}
+
+/// What the table's own bytes say its manifest record is (as
+/// `compaction::Output::record` and the flush write it): `None` when the
+/// section did not decode, so its extended bounds are unknown.
+fn real_bounds(f: &table2::Footer, facts: &TableFacts) -> Option<(Vec<u8>, Vec<u8>, u8)> {
+    match (&f.rd, &facts.frags) {
+        (None, _) => Some((f.smallest.clone(), f.largest.clone(), 0)),
+        (Some(_), Some(l)) if !l.is_empty() => Some(table2::extended_bounds(f, Some(l))),
+        (Some(_), Some(_)) => Some((f.smallest.clone(), f.largest.clone(), 0)),
+        (Some(_), None) => None,
+    }
+}
+
+/// Compares table `m`'s manifest record with its footer (`Bounds`).
+fn check_record(
+    out: &mut Collector,
+    name: &str,
+    m: &TableMeta,
+    f: &table2::Footer,
+    real: Option<&(Vec<u8>, Vec<u8>, u8)>,
+) {
+    let mut bad = |detail: String| out.push(name, ProblemKind::Bounds, None, detail);
+    if m.entries != f.entries {
+        bad(format!(
+            "the manifest records {} entries, the table holds {}",
+            m.entries, f.entries
+        ));
+    }
+    if (m.min_seq, m.max_seq) != (f.min_seq, f.max_seq) {
+        bad(format!(
+            "the manifest's seqs {}..={} are not the table's {}..={}",
+            m.min_seq, m.max_seq, f.min_seq, f.max_seq
+        ));
+    }
+    match (&m.rd, &f.rd) {
+        (None, None) => {}
+        (Some(_), None) => {
+            bad("the manifest records range tombstones (tag 8), the table has none".into())
+        }
+        (None, Some(_)) => bad("the table has range tombstones, the manifest records tag 7".into()),
+        (Some(mr), Some(fr)) => {
+            if (mr.fragments, mr.min_seq, mr.max_seq) != (fr.fragments, fr.min_seq, fr.max_seq) {
+                bad(format!(
+                    "the manifest's rd_fragments, rd_min_seq, rd_max_seq ({}, {}, {}) are not \
+                     the table's ({}, {}, {})",
+                    mr.fragments, mr.min_seq, mr.max_seq, fr.fragments, fr.min_seq, fr.max_seq
+                ));
+            }
+        }
+    }
+    if let Some((smallest, largest, flags)) = real {
+        let m_flags = m.rd.map_or(0, |r| r.bound_flags);
+        if (&m.smallest, &m.largest, m_flags) != (smallest, largest, *flags) {
+            bad(format!(
+                "the manifest's bounds {:?}..{:?} (flags {m_flags}) are not the table's \
+                 {:?}..{:?} (flags {flags})",
+                String::from_utf8_lossy(&m.smallest),
+                String::from_utf8_lossy(&m.largest),
+                String::from_utf8_lossy(smallest),
+                String::from_utf8_lossy(largest),
+            ));
+        }
+    }
+}
+
+/// The checks of the module docs, in order; see [`crate::Db::verify`].
+pub(crate) fn run(inp: Inputs<'_>) -> Result<VerifyReport> {
+    let mut out = Collector {
+        r: VerifyReport::default(),
+    };
+    // The listings first: a file a flush or compaction creates under the
+    // verify is in neither.
+    let fs = &**inp.fs;
+    let mut failed = Vec::new();
+    let mut list = |name: &'static str, path: &Path| match fs.list(path) {
+        Ok(names) => names,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            failed.push((name, format!("cannot list {}: {e}", path.display())));
+            Vec::new()
+        }
+    };
+    let top = list(".", inp.dir);
+    let wal = list(WAL_DIR, &inp.dir.join(WAL_DIR));
+    let lost = list(LOST_DIR, &inp.dir.join(LOST_DIR));
+    let listed = Listed {
+        top,
+        wal,
+        lost,
+        failed,
+    };
+    let scratch = if planted(Canary::ChargesNothing) {
+        0
+    } else {
+        SCRATCH_BYTES
+    };
+    let mut charge = Charge::new(inp.ledger, budget::Kind::Background, scratch);
+    if planted(Canary::ReadsForeground) {
+        check_all(&inp, &mut out, &mut charge, listed);
+    } else {
+        with_class(IoClass::Background, || {
+            check_all(&inp, &mut out, &mut charge, listed)
+        });
+    }
+    drop(charge);
+    out.r.lost.sort();
+    out.r.orphans.sort();
+    Ok(out.r)
+}
+
+/// The store's file names when the verify started.
+struct Listed {
+    top: Vec<String>,
+    wal: Vec<String>,
+    lost: Vec<String>,
+    /// The listings that failed (not `NotFound`): the directory's name in
+    /// the store, and the detail.
+    failed: Vec<(&'static str, String)>,
+}
+
+fn check_all(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge, listed: Listed) {
+    let k = gluon_simd::kernels();
+    let mut scratch: Option<BlockBuf> = None;
+    // Per level, each table's real bounds (when known), in level order.
+    let mut real: Vec<Vec<(String, Option<Bounds>)>> = Vec::new();
+    for metas in &inp.levels {
+        let mut lvl = Vec::with_capacity(metas.len());
+        for m in metas {
+            let name = table_file(m.number);
+            let b = check_table(inp, out, charge, &mut scratch, k, m, &name);
+            set_charge(charge, SCRATCH_BYTES);
+            lvl.push((name, b));
+            if out.stop() {
+                return;
+            }
+        }
+        real.push(lvl);
+    }
+    drop(scratch);
+    check_levels(out, &real);
+    if out.stop() {
+        return;
+    }
+    if !planted(Canary::SkipsWal) {
+        check_wal(inp, out, charge);
+    }
+    if out.stop() {
+        return;
+    }
+    check_files(inp, out, listed);
+}
+
+/// Table `m`: by name, then every byte; returns its real bounds when known.
+fn check_table(
+    inp: &Inputs<'_>,
+    out: &mut Collector,
+    charge: &mut Charge,
+    scratch: &mut Option<BlockBuf>,
+    k: &'static gluon_simd::Kernels,
+    m: &TableMeta,
+    name: &str,
+) -> Option<Bounds> {
+    let path = inp.dir.join(name);
+    let file = match inp.fs.open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            let kind = io_kind(&e);
+            let detail = if kind == ProblemKind::Missing {
+                "the version names the table; the file does not exist".to_owned()
+            } else {
+                format!("cannot open the table: {e}")
+            };
+            out.push(name, kind, None, detail);
+            return None;
+        }
+    };
+    let len = file.len();
+    let page = PAGE_SIZE as u64;
+    if len != m.size || len == 0 || !len.is_multiple_of(page) {
+        out.push(
+            name,
+            ProblemKind::Mismatch,
+            None,
+            format!(
+                "the file holds {len} bytes, the manifest records {}",
+                m.size
+            ),
+        );
+        return None;
+    }
+    let Ok(pages) = u32::try_from(len / page) else {
+        out.push(
+            name,
+            ProblemKind::Mismatch,
+            None,
+            format!("{len} bytes: more pages than a table has"),
+        );
+        return None;
+    };
+    out.r.tables += 1;
+    let identity = ObjectIdentity {
+        store_uuid: m.store_uuid,
+        origin_shard: m.origin_shard,
+        object_id: m.number,
+        nonce: m.nonce,
+    };
+    let facts = {
+        let mut sink = TableSink {
+            out: &mut *out,
+            file: name,
+            charge,
+        };
+        table2::verify_table(&file, pages, &identity, k, scratch, &mut sink)
+    };
+    out.r.pages = out.r.pages.saturating_add(facts.pages);
+    let f = facts.footer.as_ref()?;
+    let real = real_bounds(f, &facts);
+    check_record(out, name, m, f, real.as_ref());
+    real.map(|(smallest, largest, flags)| Bounds {
+        smallest,
+        largest,
+        end: end_of(flags),
+    })
+}
+
+/// L1 and deeper: each table valid and before the next, on real bounds.
+fn check_levels(out: &mut Collector, real: &[Vec<(String, Option<Bounds>)>]) {
+    for (l, tables) in real.iter().enumerate().skip(1) {
+        let mut prev: Option<(&str, &Bounds)> = None;
+        for (name, b) in tables {
+            let Some(b) = b else { continue };
+            if !b.as_bounds().is_valid() {
+                out.push(
+                    name,
+                    ProblemKind::LevelOverlap,
+                    None,
+                    format!("L{l}: its smallest key is above its largest"),
+                );
+                continue;
+            }
+            if let Some((pn, pb)) = prev
+                && !pb.as_bounds().before(&b.as_bounds())
+            {
+                out.push(
+                    name,
+                    ProblemKind::LevelOverlap,
+                    None,
+                    format!("L{l}: its keys overlap or precede those of {pn}, the table before it"),
+                );
+            }
+            prev = Some((name, b));
+        }
+    }
+}
+
+/// The live chain, up to the synced end at the start, through the
+/// scratch `charge` holds (the table scratch is let go by then): a record
+/// longer than it is charged beside it while held.
+fn check_wal(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge) {
+    let mut problems: Vec<(u64, Option<u64>, String)> = Vec::new();
+    let scratch = usize::try_from(SCRATCH_BYTES).unwrap_or(usize::MAX);
+    let c = crate::wal::verify_chain(
+        inp.fs,
+        inp.dir,
+        &inp.wal_segments,
+        inp.wal_tail_end,
+        scratch,
+        &mut |b| set_charge(charge, SCRATCH_BYTES.saturating_add(b)),
+        inp.wal_live,
+        &mut |n, at, why| problems.push((n, at, why)),
+    );
+    set_charge(charge, SCRATCH_BYTES);
+    out.r.wal_segments = c.segments;
+    out.r.wal_records = c.records;
+    out.r.bytes_read = out.r.bytes_read.saturating_add(c.bytes);
+    for (n, at, why) in problems {
+        out.push(&format!("wal/{n:016x}.log"), ProblemKind::Wal, at, why);
+    }
+}
+
+/// `lost/` and the orphans, from the listings taken at the start.
+fn check_files(inp: &Inputs<'_>, out: &mut Collector, listed: Listed) {
+    for (name, detail) in listed.failed {
+        out.push(name, ProblemKind::Structure, None, detail);
+    }
+    out.r.lost = listed.lost;
+    let pinned: BTreeSet<u64> = inp.levels.iter().flatten().map(|m| m.number).collect();
+    let now = (inp.tables_now)();
+    for name in listed.top {
+        if let Some(n) = (inp.table_number)(&name)
+            && !pinned.contains(&n)
+            && !now.contains(&n)
+        {
+            out.r.orphans.push(name);
+        }
+    }
+    for name in listed.wal {
+        let orphan = if let Some(n) = (inp.log_number)(&name) {
+            !inp.wal_segments.contains(&n) && !(inp.wal_live)(n)
+        } else {
+            (inp.seal_number)(&name).is_some()
+        };
+        if orphan {
+            out.r.orphans.push(format!("{WAL_DIR}/{name}"));
+        }
+    }
+}
+
+const LOST_DIR: &str = "lost";
+const WAL_DIR: &str = "wal";
