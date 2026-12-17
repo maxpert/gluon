@@ -3,7 +3,7 @@
 //! way any metadata growth makes room, and the carry succeeds where it
 //! fits only by evicting.
 //!
-//! `carry_borrow_evicts_idle_residents`: `Manual`, no snapshot, a 10 MiB
+//! `carry_borrow_evicts_idle_residents`: `Manual`, a snapshot (below), a 10 MiB
 //! metadata share. L1 holds 3,000,000 small keys, whose tables' Full
 //! metadata (about 20 MiB) is twice the share; gets load and promote them
 //! until the share is full, mostly of unpinned residents nobody holds. L0
@@ -16,6 +16,12 @@
 //! samples the store: the metadata share within its limit, the background
 //! share within its limit and the total within the budget. Every read path
 //! then matches the model.
+//!
+//! Slice 049e (§5.10 and §13, option B): a snapshot is held below every
+//! delete (taken after the puts). With none, the compaction into the
+//! bottom drops every floor (nothing lies beneath), and `carried >= N`
+//! would no longer hold; with one, GC drops nothing and the carry is
+//! 049d's.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_carry_evict`.
 
@@ -330,6 +336,8 @@ fn carry_borrow_evicts_idle_residents() {
                 ctx,
             );
         }
+        // Slice 049e (§5.10): held to the end of the case.
+        let _snap = db.snapshot();
         for (j, i) in interleaved(N).into_iter().enumerate() {
             write(
                 &db,

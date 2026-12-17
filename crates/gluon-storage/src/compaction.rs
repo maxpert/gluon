@@ -40,6 +40,13 @@
 //! [`DropRule`] is the rule. Since slice 022 a flush applies it too
 //! (`Core::build_l0`), always with `bottom = false`.
 //!
+//! Slice 049e (design 05 §6.2, §6.3), compactions only: before the rule, a
+//! version a range tombstone at or below `oldest` covers is dropped (the
+//! inputs' merged fragments `M`, [`range_del::GcCursor`]); and a fragment's
+//! newest sequence at or below `oldest` is dropped from the outputs when no
+//! table deeper than the output level meets its range
+//! ([`range_del::Beneath`]). Sequences above `oldest` always stay.
+//!
 //! # Outputs
 //!
 //! An output is cut once its estimated size reaches `table_bytes`, or once
@@ -63,7 +70,7 @@ use crate::fs::Fs;
 use crate::iter::{MergingIter, ReadSet};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
-use crate::page::{Canary, planted};
+use crate::page::{Canary, PAYLOAD_END, planted};
 use crate::range_del::{self, FragError, FragList};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
@@ -434,14 +441,35 @@ pub(crate) struct Job<'a> {
     /// ([`flush_rd_part`]): the carry borrows at most one background share
     /// less it, and its fallback leaves it free.
     pub flush_rd_part: u64,
+    /// Slice 049e §2.2 ("nothing beneath"): per level deeper than the
+    /// output, from the shallowest, the tables of the picked version whose
+    /// extended bounds meet the inputs' range (each level sorted and
+    /// disjoint). Empty when `bottom` holds, or no input has fragments.
+    /// Only compactions change levels 1 and deeper, and one runs at a
+    /// time, so they do not change while the job runs.
+    pub deeper: &'a [Vec<Arc<TableHandle>>],
+}
+
+/// Slice 049e §3: what one [`run`]'s GC dropped, for the store's
+/// counters (`RangeDelStats`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GcDropped {
+    /// Point versions dropped as covered by a fragment of `M` with
+    /// `gc > p` (§2.1), and the versions of the skipped inputs (§2.4: all
+    /// covered by a `gc` above them).
+    pub versions: u64,
+    /// Fragments of `M` whose floor was dropped (§2.2).
+    pub floors: u64,
+    /// Lower inputs skipped, never loaded or read (§2.4).
+    pub skipped: u64,
 }
 
 /// What [`run`] did (slice 049d, decision 3).
 #[derive(Debug)]
 pub(crate) enum Ran {
     /// The outputs' manifest records, in key order; empty if every entry
-    /// was dropped and no fragment was carried.
-    Outputs(Vec<TableMeta>),
+    /// was dropped and no fragment was carried. And what GC dropped.
+    Outputs(Vec<TableMeta>, GcDropped),
     /// The carry's merged fragments did not fit the background share (or
     /// `merge` returned `TooLarge`): the job ended before it created any
     /// output. The message names the totals.
@@ -488,17 +516,65 @@ impl Refused {
 ///
 /// Slice 049d: the inputs' range tombstones are carried ([`gather`]):
 /// merged, pruned against `oldest` and made canonical, then clipped at the
-/// output cuts ([`Sections`]). No version is dropped for being covered
-/// (049e). If the carry does not fit the background share the job ends
-/// before it creates any output: [`Ran::Refused`] (decision 3).
+/// output cuts ([`Sections`]). If the carry does not fit the background
+/// share the job ends before it creates any output: [`Ran::Refused`]
+/// (decision 3).
+///
+/// Slice 049e §2.1 (design 05 §6.2 steps 2 to 4): before [`DropRule`], a
+/// version `(k, p)` is dropped when `gc(k) > p`, where `gc(k)` is the
+/// newest sequence at or below `oldest` of the fragment of `M` (the merged
+/// set before any floor drop) that holds `k` ([`range_del::GcCursor`]).
+/// Every reader of the outputs reads at `S >= oldest >= gc(k)`, so each
+/// honours that tombstone and none could see the version. A dropped
+/// version is not passed to `DropRule`: a key's versions come newest
+/// first, and every version below a covered one is covered too, so the
+/// rule's state would not change what it keeps.
 ///
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
 pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
+    // Slice 049e §2.4 (invariant I3): the upper inputs' lists first; the
+    // skip is decided from them and the lower inputs' manifest fields,
+    // before any lower list is loaded. A skipped input is neither loaded
+    // nor read; the caller's edit removes it with the others.
+    let mut lists = Vec::new();
+    lists_of(&pick.upper, &mut lists)?;
+    let skip = skips(job, pick, &lists);
+    let lower: Vec<Arc<TableHandle>> = pick
+        .lower
+        .iter()
+        .zip(&skip)
+        .filter(|&(_, &s)| !s)
+        .map(|(t, _)| Arc::clone(t))
+        .collect();
+    lists_of(&lower, &mut lists)?;
     // The carry first: a refusal must come before any output exists.
-    let carry = match gather(job, pick)? {
+    let mut carry = match gather(job, lists)? {
         Ok(c) => c,
         Err(refused) => return Ok(Ran::Refused(refused)),
+    };
+    // Slice 049e §2.1: `M`, when some fragment of it has `gc > 0` (it is
+    // charged with the carry, which holds it until the job ends).
+    let m = carry.as_mut().and_then(|c| c.gc.take());
+    let mut gc = m
+        .as_deref()
+        .map(|l| range_del::GcCursor::new(l, job.oldest, planted(Canary::GcIgnoresOldest)));
+    // A skipped input's versions are all covered by a `gc` above them
+    // (§2.4): each is a version GC drops, counted as §2.1 counts the
+    // merged ones (`entries`, its manifest field), so the counter does not
+    // depend on whether the input was merged or skipped.
+    let (skipped, skipped_versions) = pick
+        .lower
+        .iter()
+        .zip(&skip)
+        .filter(|&(_, &s)| s)
+        .fold((0u64, 0u64), |(n, v), (t, _)| {
+            (n + 1, v.saturating_add(t.meta.entries))
+        });
+    let mut dropped = GcDropped {
+        versions: skipped_versions,
+        floors: carry.as_ref().map_or(0, |c| c.floors),
+        skipped,
     };
     // Slice 040: the inputs are read straight from their files (read
     // ahead, every group verified when reached), never through the block
@@ -521,8 +597,8 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     } else {
         set.level(&pick.upper);
     }
-    if !pick.lower.is_empty() {
-        set.level(&pick.lower);
+    if !lower.is_empty() {
+        set.level(&lower);
     }
     let mut it = MergingIter::new(set.sources(std::iter::empty()), None)?;
 
@@ -540,6 +616,8 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     // Whether the current user key has no version in `out` yet.
     let mut new_key = true;
     let mut rule = DropRule::new(job.oldest, job.bottom);
+    // `gc` of the current user key (0 with no cursor: nothing dropped).
+    let mut key_gc: Seq = 0;
     let key_limit = budget::output_key_limit(job.table_bytes);
     while let Some(wi) = it.current() {
         let s = it.source(wi);
@@ -560,8 +638,14 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
             started = true;
             new_key = true;
             rule.next_key();
+            if let Some(c) = gc.as_mut() {
+                key_gc = c.gc(key);
+            }
         }
-        if rule.keep(seq, kind) {
+        if seq < key_gc {
+            // §2.1: covered at or below `oldest`; not passed to the rule.
+            dropped.versions += 1;
+        } else if rule.keep(seq, kind) {
             let (b, size) = w.open()?;
             if b.keys() == 0 && *size == 0 {
                 new_key = true;
@@ -578,7 +662,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     let last = started.then_some(cur_key.as_slice());
     w.section_cap(last, None)?;
     w.cut(None)?;
-    Ok(Ran::Outputs(w.outputs))
+    Ok(Ran::Outputs(w.outputs, dropped))
 }
 
 /// The outputs of one [`run`] as they are written.
@@ -725,8 +809,17 @@ pub(crate) fn section_bytes(l: &FragList) -> u64 {
 /// every piece is built within it; fix 4: [`CarryCharge`]).
 #[derive(Debug)]
 struct Carry {
+    /// The output list `O` (slice 049e §2.2), clipped at the cuts; may be
+    /// empty when `gc` is set.
     list: Arc<FragList>,
-    /// Held until the job ends: the list's bytes plus `piece_room`.
+    /// Slice 049e §2.1: `M`, the merged set before any floor drop, for the
+    /// version drop's cursor; `None` when no fragment of it has `gc > 0`.
+    /// May be `list` itself.
+    gc: Option<Arc<FragList>>,
+    /// Slice 049e §2.2: fragments of `M` whose floor was dropped.
+    floors: u64,
+    /// Held until the job ends: the lists' bytes (`M` and `O`) plus
+    /// `piece_room`.
     charge: CarryCharge,
     /// Re-review, M-A: the room admitted for one clip piece
     /// ([`piece_bound`]); one piece is alive at a time.
@@ -812,15 +905,23 @@ fn carry_terms(background: u64, builder: u64, rd: u64) -> (u64, u64) {
 /// borrow, less the live bytes, pending ones included: they are never
 /// counted as freed), capped at `borrow_cap`, plus the background share's
 /// unused bytes below `bg_limit`; `meta_bytes` and `bg_bytes` are the
-/// carry's own charge (0 with none), which counts as its room. Idle
-/// table-cache residents the borrow could evict are not counted: the
-/// counters do not tell them from held ones (see `Core::refusal_holds`).
-fn room_of(ledger: &Ledger, bg_limit: u64, borrow_cap: u64, meta_bytes: u64, bg_bytes: u64) -> u64 {
+/// carry's own charge (0 with none), which counts as its room. `idle`:
+/// the table-cache residents' bytes the borrow could evict
+/// (`TableCache::idle_bytes`, slice 049e limit 2), counted as freed; 0
+/// where the counters alone are read.
+fn room_of(
+    ledger: &Ledger,
+    bg_limit: u64,
+    borrow_cap: u64,
+    meta_bytes: u64,
+    bg_bytes: u64,
+    idle: u64,
+) -> u64 {
     let (memtables, bg_live, meta_live) = ledger.live();
     let lent = memtables.saturating_sub(ledger.limits.memtables);
     let meta_limit = ledger.limits.metadata.saturating_sub(lent);
     let borrowable = meta_bytes
-        .saturating_add(meta_limit.saturating_sub(meta_live))
+        .saturating_add(meta_limit.saturating_add(idle).saturating_sub(meta_live))
         .min(borrow_cap);
     let fallback = bg_bytes.saturating_add(bg_limit.saturating_sub(bg_live));
     borrowable.saturating_add(fallback)
@@ -830,6 +931,13 @@ fn room_of(ledger: &Ledger, bg_limit: u64, borrow_cap: u64, meta_bytes: u64, bg_
 /// charged ([`room_of`] at [`carry_terms`]); a job's `builder_reserve`
 /// and `flush_rd_part`. Lock-free: the ledger's atomic counters only.
 pub(crate) fn carry_room(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
+    carry_room_with(ledger, builder, rd, 0)
+}
+
+/// Slice 049e §5.6, limit 2: [`carry_room`] with `idle` bytes of
+/// table-cache residents nobody holds counted as room: the carry's borrow
+/// evicts them ([`TableCache::borrow_evicting`]).
+pub(crate) fn carry_room_with(ledger: &Ledger, builder: u64, rd: u64, idle: u64) -> u64 {
     let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
     room_of(
         ledger,
@@ -837,6 +945,7 @@ pub(crate) fn carry_room(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
         cap,
         0,
         0,
+        idle,
     )
 }
 
@@ -860,6 +969,7 @@ impl CarryCharge {
             self.borrow_cap,
             self.meta_bytes,
             self.bg_bytes,
+            0,
         )
     }
 
@@ -977,6 +1087,23 @@ impl CarryCharge {
         self.meta_bytes -= less - from_bg;
         self.bg.set(self.bg_bytes);
         self.meta.set(self.meta_bytes);
+    }
+
+    /// Slice 049e, limit 4 (ruling 4(b)): [`CarryCharge::try_grow`] with
+    /// the background part leaving `free` more bytes below its limit: the
+    /// output section's page buffer, which the output builder charges to
+    /// the background share beside its reserve while it writes the
+    /// section. On success the lowered limit stays, so every later growth
+    /// (a piece past its room) leaves those bytes free too; on failure
+    /// nothing changes.
+    fn try_grow_leaving(&mut self, total: u64, free: u64) -> bool {
+        let full = self.bg_limit;
+        self.bg_limit = full.saturating_sub(free);
+        if self.bg_bytes <= self.bg_limit && self.try_grow(total) {
+            return true;
+        }
+        self.bg_limit = full;
+        false
     }
 
     /// Makes the charge exactly `total`: a shrink, or a checked growth
@@ -1168,6 +1295,42 @@ fn piece_bound(list: &FragList, cap: u64) -> u64 {
     whole.min(section)
 }
 
+/// Slice 049e, limit 4: stream bytes per range-tombstone section page
+/// (design 05 §2.2: the page's payload less its `used` and reserved
+/// words; table2's `RD_USED_MAX`, fixed by the format and its goldens).
+const SECTION_PAGE_STREAM: u64 = (PAYLOAD_END - 8) as u64;
+
+/// Slice 049e, limit 4 (ruling 4(b)): an upper bound on the page buffer
+/// (`table2::write_section`: whole pages, built at once, charged to the
+/// builder's background charge) of any output section [`Sections`] takes
+/// from `list` with section cap `cap`. A piece's stream is at most:
+///
+/// - the whole list's ([`section_bytes`]) with its two outer bounds
+///   replaced by cut keys: each record grows by at most a bound of
+///   `MAX_KEY_LEN` bytes and its length varint (10 bytes at most); or
+/// - per [`piece_bound`], records of at most `cap` bytes plus one more
+///   fragment `X`: three varints, two bounds of `MAX_KEY_LEN` and the
+///   list's longest sequence list.
+///
+/// The pages are that stream over [`SECTION_PAGE_STREAM`] bytes a page,
+/// rounded up, of `PAGE_SIZE` bytes each.
+fn section_pages_bound(list: &FragList, cap: u64) -> u64 {
+    if list.is_empty() {
+        return 0;
+    }
+    let bound = MAX_KEY_LEN as u64 + 10;
+    let whole = section_bytes(list).saturating_add(2 * bound);
+    let longest = (0..list.len())
+        .map(|i| list.seqs(i).len() as u64)
+        .max()
+        .unwrap_or(0);
+    let x = (3 * 10 + 2 * MAX_KEY_LEN as u64).saturating_add(longest.saturating_mul(8));
+    let stream = whole.min(cap.saturating_add(x));
+    stream
+        .div_ceil(SECTION_PAGE_STREAM)
+        .saturating_mul(PAGE_SIZE as u64)
+}
+
 /// Whether `prune(l, oldest, |_, _| false)` would change `l`: some
 /// fragment holds two sequences at or below `oldest`.
 fn needs_prune(l: &FragList, oldest: Seq) -> bool {
@@ -1177,24 +1340,94 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
     })
 }
 
-/// The carry (design 05 §6.2 step 1, §6.3 without the drop; slice 049d
-/// §1 steps 1 and 2): every input's list, pruned against `oldest` (with no
-/// floor dropped: every reader reads at `S >= oldest`), merged, pruned
-/// again and made canonical. Each list is charged before it is built, at
+/// Pushes the non-empty range tombstone lists of `tables`, loading each
+/// table that is not loaded.
+fn lists_of(tables: &[Arc<TableHandle>], into: &mut Vec<Arc<FragList>>) -> Result<()> {
+    for t in tables {
+        if let Some(l) = t.range_dels()?
+            && !l.is_empty()
+        {
+            into.push(l);
+        }
+    }
+    Ok(())
+}
+
+/// Slice 049e §2.4 (design 05 §6.5, invariant I3): per lower input of
+/// `pick`, whether it is skipped: its extended bounds
+/// (`TableBounds::of`) lie inside one run of touching fragments of `U`,
+/// the upper inputs' merged lists (`uppers`), whose every fragment has
+/// `gc` above both its `max_seq` and its `rd_max_seq`
+/// ([`range_del::run_covers`]). Decided from the lower inputs' manifest
+/// fields and `U` alone: no lower list is loaded, no lower file read.
+///
+/// - `gc` is never a fragment's newest sequence, only its newest at or
+///   below `oldest`: a tombstone above `oldest` (a snapshot below it)
+///   never justifies a skip.
+/// - Only upper fragments count, so two inputs never justify skipping one
+///   another.
+/// - A skipped input's versions are all below a `gc` that covers them,
+///   so §2.1 would drop each one; its own fragments are below that `gc`
+///   over their whole range, which `U`'s run, carried in `M`, covers
+///   (and keeps, while anything lies beneath).
+///
+/// A quick bound first: every `gc` of `U` is at most the largest of the
+/// uppers' `min(max_seq, oldest)`, so a lower input whose sequences reach
+/// it is not walked.
+fn skips(job: &Job<'_>, pick: &Pick, uppers: &[Arc<FragList>]) -> Vec<bool> {
+    let mut skip = vec![false; pick.lower.len()];
+    if uppers.is_empty() || pick.lower.is_empty() {
+        return skip;
+    }
+    // The canaries: `SkipIgnoresSnapshot` reads each fragment's newest
+    // sequence, not `gc`; `SkipIgnoresRdSeq` compares only `max_seq`.
+    let newest = planted(Canary::SkipIgnoresSnapshot);
+    let rd_seq = !planted(Canary::SkipIgnoresRdSeq);
+    let top = uppers
+        .iter()
+        .map(|l| {
+            if newest {
+                l.max_seq()
+            } else {
+                l.max_seq().min(job.oldest)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let refs: Vec<&FragList> = uppers.iter().map(|a| &**a).collect();
+    for (t, s) in pick.lower.iter().zip(&mut skip) {
+        let rd = if rd_seq {
+            t.meta.rd.map_or(0, |r| r.max_seq)
+        } else {
+            0
+        };
+        let above = t.meta.max_seq.max(rd);
+        *s = above < top
+            && range_del::run_covers(&refs, job.oldest, newest, above, handle_bounds(t));
+    }
+    skip
+}
+
+/// The carry (design 05 §6.2 step 1, §6.3; slice 049d §1 steps 1 and 2;
+/// slice 049e §2.2): every input's list, pruned against `oldest` (with no
+/// floor dropped: every reader reads at `S >= oldest`), merged and pruned
+/// again: `M`, kept for the version drop while some fragment has `gc > 0`.
+/// Then `M` pruned with the floor dropped where nothing lies beneath
+/// ([`range_del::Beneath`] over [`Job::deeper`]) and made canonical: the
+/// output list. Each list is charged before it is built, at
 /// an upper bound on its heap ([`list_bound`], re-review L-D), and the
 /// charge settles to the list's exact bytes after (a shrink; a growth
 /// would be checked); `merge` takes the charge as its limit. `Ok(Err)` is
 /// decision 3's refusal, before any output: a charge that does not fit, or
 /// `merge`'s `TooLarge`. `Ok(Ok(None)`: no input has fragments.
-fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry>, Refused>> {
-    let mut lists: Vec<Arc<FragList>> = Vec::new();
-    for t in pick.upper.iter().chain(&pick.lower) {
-        if let Some(l) = t.range_dels()?
-            && !l.is_empty()
-        {
-            lists.push(l);
-        }
-    }
+///
+/// `lists` are the inputs' non-empty lists: the upper inputs', then those
+/// of the lower inputs not skipped (slice 049e §2.4: a skipped input's
+/// list is not in `M`).
+fn gather(
+    job: &Job<'_>,
+    lists: Vec<Arc<FragList>>,
+) -> Result<std::result::Result<Option<Carry>, Refused>> {
     if lists.is_empty() {
         return Ok(Ok(None));
     }
@@ -1230,7 +1463,8 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
                  residents evicted; at most {borrow} B borrowed) with what the background \
                  share ({limit} B, less the output builder's reserve of {builder} B and the \
                  flush term's range tombstone part of {rd} B) has free{short}; the job ends \
-                 before any output (049e replaces this refusal)"
+                 before any output (the inputs' merged fragments are admitted whole, before GC \
+                 drops any of them)"
             ),
             need,
             room,
@@ -1302,8 +1536,9 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
         return Ok(Err(why));
     }
     // 3. Pruned again (the union of the inputs' lists can hold several
-    //    sequences at or below `oldest`), then canonical.
-    let merged = if needs_prune(&merged, oldest) {
+    //    sequences at or below `oldest`): `M` of slice 049e §2, each
+    //    fragment with at most one sequence at or below `oldest`, its `gc`.
+    let m = if needs_prune(&merged, oldest) {
         let est = prune_bound(merged.len() as u64, merged.seq_count(), merged.key_bytes());
         if !charge.try_grow(held.saturating_add(est)) {
             let need = held.saturating_add(est);
@@ -1319,10 +1554,63 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     } else {
         merged
     };
-    let fin = if merged.is_canonical() {
-        merged
+    // Slice 049e §2.1 (realigned answer 1: the admission covers `M`): `M`
+    // is kept, charged, for the version drop while some fragment holds a
+    // sequence at or below `oldest` (a `gc > 0`); else no version can be
+    // dropped and only the output list is kept.
+    let m = Arc::new(m);
+    let has_gc = !m.is_empty() && (m.min_seq() <= oldest || planted(Canary::GcIgnoresOldest));
+    // `M`'s bytes while `gc` holds it, else 0.
+    let kept_m = if has_gc { m.memory_bytes() } else { 0 };
+    let gc = has_gc.then(|| Arc::clone(&m));
+    // 4. Slice 049e §2.2 and §2.3 (design 05 §6.3): the output list is
+    //    `canonical(prune(M, oldest, nothing_beneath))`. A fragment's floor
+    //    (its `gc`) is dropped when no table deeper than the output level
+    //    meets its range; sequences above `oldest` always stay. Decided per
+    //    fragment of `M`, before any clip. The drops are counted first, so
+    //    that a job that drops none builds no copy of `M`.
+    let drop_all = planted(Canary::DropWithDataBeneath);
+    let floors = if !m.is_empty() && m.min_seq() <= oldest {
+        let mut below = range_del::Beneath::new(job.deeper);
+        (0..m.len())
+            .filter(|&i| {
+                m.seqs(i).last().is_some_and(|&q| q <= oldest)
+                    && (drop_all || below.nothing(m.start(i), m.end(i)))
+            })
+            .count() as u64
     } else {
-        let est = bound_of(&merged);
+        0
+    };
+    let pruned = if floors == 0 {
+        m
+    } else {
+        let est = prune_bound(m.len() as u64, m.seq_count(), m.key_bytes());
+        if !charge.try_grow(held.saturating_add(est)) {
+            let need = held.saturating_add(est);
+            return Ok(Err(refuse(
+                &charge,
+                "the merge's list with its floors dropped",
+                est,
+                need,
+            )));
+        }
+        let mut below = range_del::Beneath::new(job.deeper);
+        let p = range_del::prune(&m, oldest, |s, e| drop_all || below.nothing(s, e));
+        drop(m);
+        held = kept_m.saturating_add(p.memory_bytes());
+        if let Err(why) = settle(
+            &mut charge,
+            held,
+            "the merge's list with its floors dropped",
+        ) {
+            return Ok(Err(why));
+        }
+        Arc::new(p)
+    };
+    let fin = if pruned.is_canonical() {
+        pruned
+    } else {
+        let est = bound_of(&pruned);
         if !charge.try_grow(held.saturating_add(est)) {
             let need = held.saturating_add(est);
             return Ok(Err(refuse(
@@ -1332,18 +1620,24 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
                 need,
             )));
         }
-        let c = range_del::canonical(&merged);
-        drop(merged);
-        held = c.memory_bytes();
+        let c = range_del::canonical(&pruned);
+        drop(pruned);
+        held = kept_m.saturating_add(c.memory_bytes());
         if let Err(why) = settle(&mut charge, held, "the merge's canonical list") {
             return Ok(Err(why));
         }
-        c
+        Arc::new(c)
     };
-    if fin.is_empty() {
+    // The `GcAfterFloorDrop` canary: the version drop reads the output
+    // list, after the floor drop, not `M`.
+    let gc = match gc {
+        Some(_) if planted(Canary::GcAfterFloorDrop) => Some(Arc::clone(&fin)),
+        g => g,
+    };
+    if fin.is_empty() && gc.is_none() {
         return Ok(Ok(None));
     }
-    // 4. Review 1, L2: admitted up front, before any output exists: the
+    // 5. Review 1, L2: admitted up front, before any output exists: the
     //    list held and room for its largest clip piece (re-review M-A:
     //    [`piece_bound`], one section's worth plus one fragment), beside
     //    the output builder's reserve (`Output::create`'s charge). The
@@ -1353,18 +1647,40 @@ fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry
     //    table-cache residents), the rest from the background share less
     //    the builder's reserve and the flush term's range tombstone part
     //    ([`CarryCharge`]).
-    let piece = piece_bound(&fin, job.table_range_del_bytes);
+    //
+    //    Slice 049e, limit 4 (ruling 4(b)): the admission also covers the
+    //    output section's page buffer ([`section_pages_bound`]), which the
+    //    builder charges to the background share beside its reserve while
+    //    it writes the section: the carry's background part leaves it free
+    //    ([`CarryCharge::try_grow_leaving`]). A refusal names it, and its
+    //    need counts it (the room a carry has, borrow plus fallback, must
+    //    cover the list, the piece and the pages for this to fit).
+    let (piece, pages) = if fin.is_empty() {
+        (0, 0)
+    } else {
+        (
+            piece_bound(&fin, job.table_range_del_bytes),
+            section_pages_bound(&fin, job.table_range_del_bytes),
+        )
+    };
     let need = held.saturating_add(piece);
-    if !charge.try_grow(need) {
+    if !charge.try_grow_leaving(need, pages) {
+        let all = need.saturating_add(pages);
         return Ok(Err(refuse(
             &charge,
-            &format!("the carried list ({held} B) and its largest output piece ({piece} B)"),
-            need,
-            need,
+            &format!(
+                "the carried list ({held} B), its largest output piece ({piece} B) and that \
+                 piece's section pages ({pages} B, charged by the output builder to the \
+                 background share beside its reserve)"
+            ),
+            all,
+            all,
         )));
     }
     Ok(Ok(Some(Carry {
-        list: Arc::new(fin),
+        list: fin,
+        gc,
+        floors,
         charge,
         piece_room: piece,
     })))
@@ -2054,6 +2370,8 @@ mod bound_tests {
         // share kept). The room starts at 0, below the piece's need.
         let carry = Carry {
             list: Arc::clone(&list),
+            gc: None,
+            floors: 0,
             charge: CarryCharge::new(&l, None, 10 * MB, 0),
             piece_room: 0,
         };
@@ -2078,6 +2396,8 @@ mod bound_tests {
         // is built.
         let carry = Carry {
             list: Arc::clone(&list),
+            gc: None,
+            floors: 0,
             charge: CarryCharge::new(&l, None, 0, u64::MAX),
             piece_room: 0,
         };
@@ -2174,6 +2494,8 @@ mod bound_tests {
             let room = piece_bound(&list, cap);
             let carry = Carry {
                 list: Arc::clone(&list),
+                gc: None,
+                floors: 0,
                 charge: CarryCharge::new(&ledger, None, 0, u64::MAX),
                 piece_room: room,
             };
@@ -2240,5 +2562,120 @@ mod bound_tests {
             let frags: usize = pieces.iter().map(|p| p.len()).sum();
             assert!(frags >= list.len(), "{ctx}: {frags} pieces' fragments");
         }
+    }
+
+    /// Slice 049e, limit 4 (added by the implementer): every piece
+    /// [`Sections`] takes, at random cuts (user keys, list starts, keys of
+    /// `MAX_KEY_LEN`) and caps (tiny, and past the whole list), writes a
+    /// section whose pages are within [`section_pages_bound`]: the page
+    /// buffer the carry's admission leaves free.
+    #[test]
+    fn every_section_within_section_pages_bound() {
+        let ledger = ledger();
+        for seed in 0..2000u64 {
+            let mut rng = SimRng::new(seed);
+            let list = Arc::new(random_list(&mut rng));
+            let cap = if rng.chance(1, 2) {
+                12 + rng.below(400)
+            } else {
+                1 << 30
+            };
+            let mut keys: Vec<Vec<u8>> = (0..rng.below(40))
+                .map(|_| {
+                    if rng.chance(1, 4) && !list.is_empty() {
+                        let i = rng.below(list.len() as u64) as usize;
+                        list.start(i).to_vec()
+                    } else if rng.chance(1, 5) {
+                        (0..MAX_KEY_LEN)
+                            .map(|_| b'a' + rng.below(4) as u8)
+                            .collect()
+                    } else {
+                        let len = 1 + rng.below(24) as usize;
+                        (0..len).map(|_| b'a' + rng.below(4) as u8).collect()
+                    }
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let bound = section_pages_bound(&list, cap);
+            let carry = Carry {
+                list: Arc::clone(&list),
+                gc: None,
+                floors: 0,
+                charge: CarryCharge::new(&ledger, None, 0, u64::MAX),
+                piece_room: piece_bound(&list, cap),
+            };
+            let mut sec = Sections::new(carry, cap);
+            let ctx = format!("seed {seed}, cap {cap}, {} fragments", list.len());
+            let take = |sec: &mut Sections, c: Option<&[u8]>| {
+                let p = sec.take(c).unwrap_or_else(|e| panic!("{ctx}: take: {e}"));
+                if let Some(p) = p {
+                    let pages = section_bytes(&p).div_ceil(SECTION_PAGE_STREAM) * PAGE_SIZE as u64;
+                    assert!(
+                        pages <= bound,
+                        "{ctx}: a section of {pages} B of pages, past its bound {bound} B"
+                    );
+                }
+            };
+            let mut open = false;
+            let mut last: Option<Vec<u8>> = None;
+            for k in &keys {
+                loop {
+                    let l = if open { last.as_deref() } else { None };
+                    match sec
+                        .step(l, Some(k))
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"))
+                    {
+                        Step::Done(_) => break,
+                        Step::Cut(c) => {
+                            take(&mut sec, c.as_deref());
+                            open = false;
+                        }
+                    }
+                }
+                if open && rng.chance(1, 6) {
+                    take(&mut sec, Some(k));
+                    open = false;
+                }
+                if rng.chance(3, 4) {
+                    open = true;
+                }
+                last = Some(k.clone());
+            }
+            loop {
+                let l = if open { last.as_deref() } else { None };
+                match sec.step(l, None).unwrap_or_else(|e| panic!("{ctx}: {e}")) {
+                    Step::Done(_) => break,
+                    Step::Cut(c) => {
+                        take(&mut sec, c.as_deref());
+                        open = false;
+                    }
+                }
+            }
+            take(&mut sec, None);
+        }
+    }
+
+    /// Slice 049e, limit 4 (added by the implementer): a growth that
+    /// leaves `free` bytes is refused when the background part would not
+    /// leave them, and changes nothing then; on success the lowered limit
+    /// stays for later growths.
+    #[test]
+    fn try_grow_leaving_keeps_the_page_buffer_free() {
+        let l = Arc::new(Ledger::new(Limits {
+            budget: 1 << 40,
+            memtables: 1 << 30,
+            block_cache: 1 << 30,
+            background: 10 * MB,
+            metadata: 1 << 30,
+        }));
+        // No borrow: everything from the background share, 8 MB usable.
+        let mut c = CarryCharge::new(&l, None, 2 * MB, 0);
+        assert!(!c.try_grow_leaving(5 * MB, 4 * MB), "5 + 4 > 8");
+        assert_eq!((c.bytes(), c.bg_limit), (0, 8 * MB), "nothing changed");
+        assert!(c.try_grow_leaving(4 * MB, 4 * MB), "4 + 4 <= 8");
+        assert_eq!(c.bg_limit, 4 * MB, "the pages stay free");
+        assert!(!c.try_grow(5 * MB), "a later growth leaves them too");
+        assert_eq!(c.bytes(), 4 * MB);
     }
 }

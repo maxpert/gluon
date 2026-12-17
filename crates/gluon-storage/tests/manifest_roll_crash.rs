@@ -785,3 +785,17 @@ fn roll_while_inputs_are_removed_keeps_their_proof() {
 fn range_deletes_roll_with_tag8_tables() {
     rdel_e2e_util::crash_cases::roll_with_tag8_tables();
 }
+
+// ---------------------------------------------------------------------------
+// Slice 049e §5.7: compaction GC (new functions only; the cases live in
+// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
+// `GLUON_CRASH_SEED=n`.
+
+#[path = "rdel_gc_util/crash_cases.rs"]
+mod rdel_gc_crash;
+
+/// Slice 049e §5.7 `manifest_roll_crash`: rolls while a job whose outputs are all empty waits to delete its inputs.
+#[test]
+fn range_deletes_gc_roll_while_gc_job_waits() {
+    rdel_gc_crash::roll_while_gc_job_waits();
+}

@@ -57,6 +57,15 @@
 //!   release snapshots; with one held it says `release old snapshots` and
 //!   not `no snapshot held`.
 //!
+//! **Slice 049e (§5.10 and §13, ruling 2 amended: option B keeps 049d's
+//! whole-list carry and its refusal)** changed, keeping each intent: M1
+//! and gap 1 hold a snapshot below every delete (with none, the compaction
+//! into the bottom drops every floor, so the carry stays small: M1's
+//! refusal would not arise and gap 1's compaction would write no output);
+//! M1's refused text must name the shortage as transient (with a snapshot
+//! held, "not too many fragments" alone no longer tells the branches
+//! apart); gap 3's texts must not name 049e (§13.1).
+//!
 //! Every body runs under a watchdog (a spawned thread and a channel's
 //! `recv_timeout`, no sleeps). Deterministic: fixed seeds for the delete
 //! orders, printed.
@@ -374,6 +383,10 @@ fn m1_case(mode: Background) {
             its.len(),
             db.table_cache_stats()
         );
+        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+        // at 049d's size (with none, GC drops the floors at the bottom and
+        // no refusal arises). Held to the end of the case.
+        let snap = db.snapshot();
         step.at("disjoint range deletes until a write is refused");
         let mut refused = None;
         for j in 0..60_000u64 {
@@ -471,6 +484,13 @@ fn m1_case(mode: Background) {
              after they dropped succeeded), not because the store holds too many fragments; \
              the refusal must name the shortage as transient: {msg:?}"
         );
+        // Slice 049e: with the snapshot held, the other branch's text
+        // ("release old snapshots") would pass the check above too.
+        assert!(
+            msg.contains("transient"),
+            "{ctx}: M1: the refusal (delete {j}, {what}) must name the shortage as transient: \
+             {msg:?}"
+        );
         assert_eq!(
             db.get(b"after")
                 .unwrap_or_else(|e| panic!("{ctx}: get: {e}"))
@@ -488,6 +508,7 @@ fn m1_case(mode: Background) {
                 "{ctx}: b{i:010}"
             );
         }
+        drop(snap);
     });
 }
 
@@ -540,6 +561,10 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
+        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+        // (with none, the bottom drops every floor and `compact()` writes
+        // no output). Held to the end of the case.
+        let _snap = db.snapshot();
         step.at("L0 tables of disjoint deletes");
         for (j, &i) in shuffled(GAP1_N, GAP1_SEED).iter().enumerate() {
             ddel(&db, i).unwrap_or_else(|e| panic!("{ctx} (seed {GAP1_SEED}): delete {j}: {e}"));
@@ -764,6 +789,12 @@ fn gap3_l0_refusal_message_without_snapshot() {
             !msg.contains("release old snapshots"),
             "{name}: M-A: no snapshot is held, yet the text asks to release them: {msg:?}"
         );
+        // Slice 049e (§13.1): the refusal stays under option B, and its
+        // text no longer names 049e.
+        assert!(
+            !msg.contains("049e"),
+            "{name}: the refusal's text still names 049e: {msg:?}"
+        );
     });
 }
 
@@ -781,6 +812,10 @@ fn gap3_l0_refusal_message_with_snapshot() {
         assert!(
             !msg.contains("no snapshot held"),
             "{name}: a snapshot is held, yet the text says none is: {msg:?}"
+        );
+        assert!(
+            !msg.contains("049e"),
+            "{name}: the refusal's text names 049e: {msg:?}"
         );
     });
 }

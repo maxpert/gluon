@@ -585,6 +585,25 @@ pub mod canary {
         /// evicts goes to the ghost, whatever its frequency. Planted on the
         /// thread that inserts.
         S3fifoNeverPromotes,
+        /// Slice 049e (design 05 §6.3): the floor drop drops `gc_seq`
+        /// although a table deeper than the output level meets the
+        /// fragment's range.
+        DropWithDataBeneath,
+        /// Slice 049e (design 05 §6.2): the version drop tests a version
+        /// against the newest covering sequence, not against `gc_seq` (the
+        /// newest at or below `oldest`), so it drops versions a snapshot
+        /// still reads.
+        GcIgnoresOldest,
+        /// Slice 049e (design 05 §6.5): the input skip uses the run's
+        /// newest sequences, not `gc_seq`.
+        SkipIgnoresSnapshot,
+        /// Slice 049e (§11 question 6): the version drop reads the list
+        /// after the floor drop, not `M`, so versions a dropped floor
+        /// covered come back.
+        GcAfterFloorDrop,
+        /// Slice 049e (§11 question 6): the input skip compares the run's
+        /// `gc_seq` with `L.max_seq` only, not with `L.rd_max_seq`.
+        SkipIgnoresRdSeq,
     }
 
     thread_local! {
@@ -744,6 +763,17 @@ mod canary {
         // Slice 055 (red-commit stub; the implementation plants it).
         #[allow(dead_code)]
         S3fifoNeverPromotes,
+        // Slice 049e (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        DropWithDataBeneath,
+        #[allow(dead_code)]
+        GcIgnoresOldest,
+        #[allow(dead_code)]
+        SkipIgnoresSnapshot,
+        #[allow(dead_code)]
+        GcAfterFloorDrop,
+        #[allow(dead_code)]
+        SkipIgnoresRdSeq,
     }
 
     #[inline(always)]

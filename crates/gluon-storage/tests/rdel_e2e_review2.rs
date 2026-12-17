@@ -43,6 +43,13 @@
 //!   refused L0 pick at the stop trigger with no snapshot held; the write's
 //!   `OverBudget` text does not blame a snapshot.
 //!
+//! **Slice 049e (§5.10 and §13, ruling 2 amended: option B keeps 049d's
+//! whole-list carry and its refusal)** changed, keeping each intent: gap 2,
+//! M-B and L-D hold a snapshot below every delete (with none, the
+//! compaction into the bottom drops every floor and the carry these tests
+//! measure is gone); the M-A message also must not name 049e (§13.1). The
+//! M-A guard is unchanged: GC can only shorten its lists.
+//!
 //! Every body runs under a watchdog. Deterministic: fixed seeds for the
 //! orders (printed), gates instead of sleeps. One bounded wait remains in
 //! gap 1 ([`HOLD`]): it proves the batch blocks; a correct store passes
@@ -779,8 +786,11 @@ fn admit_waits_for_room_without_a_seal() {
 // Gap 2: the carry's borrow, seen during the inline carries
 
 /// Gap 2 (re-review test gap 2, ruling on review 1's fix round, decision
-/// 1): default options (`Inline`), no snapshot, 50,000 disjoint range
-/// deletes in random order (seed 49_042), each its own write. Every table
+/// 1): default options (`Inline`), a snapshot taken after the puts and
+/// held below every delete (slice 049e, §5.10: with none, GC drops every
+/// floor at the bottom and the carry never needs to borrow), 50,000
+/// disjoint range deletes in random order (seed 49_042), each its own
+/// write. Every table
 /// file create, append and sync is sampled, so the inline flushes and
 /// compactions are seen as they run; before each write the test records
 /// the metadata share. The carry's borrow is a metadata charge: during
@@ -802,6 +812,8 @@ fn carry_borrow_seen_during_inline_carries() {
         let _opener = Opener(Arc::clone(&probe));
         step.at("puts");
         spot_puts(&db, N, ctx);
+        // Slice 049e (§5.10): held to the end of the case.
+        let _snap = db.snapshot();
         step.at("range deletes (sampled)");
         probe.arm();
         for (j, &i) in shuffled(N, SEED).iter().enumerate() {
@@ -927,6 +939,9 @@ fn carry_leaves_flush_and_compaction_terms_free() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
+        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+        // (with none, the bottom drops every floor and nothing is carried).
+        let _snap = db.snapshot();
         step.at("L0 tables of deletes");
         l0_of_deletes(&db, N, SEED, 3_000, ctx);
         let l0 = db.shape().tables.first().copied().unwrap_or(0);
@@ -1065,6 +1080,9 @@ fn carry_admission_is_an_upper_bound_110k() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
+        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
+        // whole (with none, the bottom drops every floor).
+        let _snap = db.snapshot();
         step.at("the merged list, built by the test");
         let list = merged_list(N);
         let mem = list.memory_bytes();
@@ -1342,6 +1360,12 @@ fn l0_refusal_without_snapshot_names_its_cause() {
             !msg.contains("while a snapshot holds them"),
             "{ctx}: M-A: no snapshot is held, yet the refusal says the fragments are held by \
              one: {msg:?}"
+        );
+        // Slice 049e (§13.1): the refusal stays under option B, and its
+        // text no longer names 049e.
+        assert!(
+            !msg.contains("049e"),
+            "{ctx}: the refusal's text still names 049e: {msg:?}"
         );
     });
 }
