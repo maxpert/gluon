@@ -36,11 +36,13 @@ pub mod range_del;
 mod table;
 pub mod table2;
 pub mod table_cache;
+pub mod verify;
 #[doc(hidden)]
 pub mod wal;
 
 pub use batch::WriteBatch;
 pub use db::{Db, DbIter, IterOptions, Options, Snapshot};
 pub use error::{Error, Result};
+pub use verify::{Problem, ProblemKind, VerifyReport};
 #[doc(hidden)]
 pub use table::testing;
