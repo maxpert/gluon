@@ -7,7 +7,7 @@ A SIMD-first key-value storage engine in Rust. The storage engine (`crates/gluon
 
 ## Performance vs RocksDB
 
-Gluon is faster than RocksDB 11.8.1 in every head-to-head cell recorded below. Most cells are device-bound or WAL-bound, so some ratios are thin; the notes say which.
+Gluon is faster than RocksDB 11.8.1 in every head-to-head cell recorded below except one tie: 10M YCSB C at 8 readers (-0.5%, inside the 2.7% pass spread). Slice 058's A/B later measured that cell at 656K against RocksDB's 628.3K. Several cells are device-bound or WAL-bound, so their ratios are thin; the notes say which.
 
 **Setup and fairness**
 - **Mac runs:** Apple M3 Pro, 36 GiB, macOS, an 8G RAM disk (1 GiB for the 1M runs). The machine was shared, with a 1-minute load average of about 2.4-4.3 across the runs.
@@ -66,7 +66,7 @@ Gluon at `017e7c2` (slices 054 and 055), median of 3 passes. RocksDB is one stor
 | YCSB F single | 164.6 | 135.1 | 0.82 |
 | readmissing single | 2,797.9 | 1,486.0 | 0.53 |
 
-The thin cells are `readrandom` r4/r8 and YCSB C r4/r8. YCSB C r8 is a tie: 0.5% slower than RocksDB, inside the 2.7% pass spread. These cells are compulsory misses on both engines, with equal reads per op (0.360 against 0.361 for YCSB C). The device runs at 98-99% of raw `pread` (`staff-review-2026-12-16`), so the floor is the device, not the engine. Slice 058 (packed read staging) later measured YCSB C r8 at 656K against RocksDB's 628.3K and r4 at 652K in an A/B (`staging-058-ab-2026-12-16`); the table above predates it. Source: `the design notes`.
+The thin cells are `readrandom` r4/r8 and YCSB C r4/r8. YCSB C r8 is a tie: 0.5% slower than RocksDB, inside the 2.7% pass spread. These cells are compulsory misses on both engines, with equal reads per op (0.360 against 0.361 for YCSB C). The device runs at 98-99% of raw `pread` (`the design notes`, PERF-9/10 closure; `staff-review-2026-12-16`), so the floor is the device, not the engine. Slice 058 (packed read staging) later measured YCSB C r8 at 656K against RocksDB's 628.3K and r4 at 652K in an A/B (`staging-058-ab-2026-12-16`); the table above predates it. Source: `the design notes`.
 
 ### amd64 Linux (1M, real SATA SSD)
 
