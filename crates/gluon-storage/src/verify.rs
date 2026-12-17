@@ -151,6 +151,14 @@ pub mod canary {
         SkipsWal,
         /// The checker stops at the first problem.
         StopsAtFirst,
+        /// Review 1, L2: the checker reads in the foreground class (no
+        /// `with_class(IoClass::Background, ..)`). Red-commit stub of the
+        /// review 1 regression tests; the fix round plants it.
+        ReadsForeground,
+        /// Review 1, L2: the checker charges nothing to the background
+        /// share (neither its scratch nor what it holds beside it).
+        /// Red-commit stub; the fix round plants it.
+        ChargesNothing,
     }
 
     thread_local! {
@@ -181,6 +189,12 @@ mod canary_off {
         SkipsRangeDelPages,
         SkipsWal,
         StopsAtFirst,
+        // Review 1 red-commit stubs: the fix round plants them (and drops
+        // the `allow`).
+        #[allow(dead_code)]
+        ReadsForeground,
+        #[allow(dead_code)]
+        ChargesNothing,
     }
 }
 
