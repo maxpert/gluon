@@ -455,10 +455,13 @@ pub(crate) struct Job<'a> {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GcDropped {
     /// Point versions dropped as covered by a fragment of `M` with
-    /// `gc > p` (§2.1).
+    /// `gc > p` (§2.1), and the versions of the skipped inputs (§2.4: all
+    /// covered by a `gc` above them).
     pub versions: u64,
     /// Fragments of `M` whose floor was dropped (§2.2).
     pub floors: u64,
+    /// Lower inputs skipped, never loaded or read (§2.4).
+    pub skipped: u64,
 }
 
 /// What [`run`] did (slice 049d, decision 3).
@@ -530,8 +533,23 @@ impl Refused {
 /// On `Err` some outputs may exist on disk; no manifest references them,
 /// so the next open deletes them.
 pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
+    // Slice 049e §2.4 (invariant I3): the upper inputs' lists first; the
+    // skip is decided from them and the lower inputs' manifest fields,
+    // before any lower list is loaded. A skipped input is neither loaded
+    // nor read; the caller's edit removes it with the others.
+    let mut lists = Vec::new();
+    lists_of(&pick.upper, &mut lists)?;
+    let skip = skips(job, pick, &lists);
+    let lower: Vec<Arc<TableHandle>> = pick
+        .lower
+        .iter()
+        .zip(&skip)
+        .filter(|&(_, &s)| !s)
+        .map(|(t, _)| Arc::clone(t))
+        .collect();
+    lists_of(&lower, &mut lists)?;
     // The carry first: a refusal must come before any output exists.
-    let mut carry = match gather(job, pick)? {
+    let mut carry = match gather(job, lists)? {
         Ok(c) => c,
         Err(refused) => return Ok(Ran::Refused(refused)),
     };
@@ -541,9 +559,22 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     let mut gc = m
         .as_deref()
         .map(|l| range_del::GcCursor::new(l, job.oldest, planted(Canary::GcIgnoresOldest)));
+    // A skipped input's versions are all covered by a `gc` above them
+    // (§2.4): each is a version GC drops, counted as §2.1 counts the
+    // merged ones (`entries`, its manifest field), so the counter does not
+    // depend on whether the input was merged or skipped.
+    let (skipped, skipped_versions) = pick
+        .lower
+        .iter()
+        .zip(&skip)
+        .filter(|&(_, &s)| s)
+        .fold((0u64, 0u64), |(n, v), (t, _)| {
+            (n + 1, v.saturating_add(t.meta.entries))
+        });
     let mut dropped = GcDropped {
-        versions: 0,
+        versions: skipped_versions,
         floors: carry.as_ref().map_or(0, |c| c.floors),
+        skipped,
     };
     // Slice 040: the inputs are read straight from their files (read
     // ahead, every group verified when reached), never through the block
@@ -566,8 +597,8 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
     } else {
         set.level(&pick.upper);
     }
-    if !pick.lower.is_empty() {
-        set.level(&pick.lower);
+    if !lower.is_empty() {
+        set.level(&lower);
     }
     let mut it = MergingIter::new(set.sources(std::iter::empty()), None)?;
 
@@ -1239,6 +1270,74 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
     })
 }
 
+/// Pushes the non-empty range tombstone lists of `tables`, loading each
+/// table that is not loaded.
+fn lists_of(tables: &[Arc<TableHandle>], into: &mut Vec<Arc<FragList>>) -> Result<()> {
+    for t in tables {
+        if let Some(l) = t.range_dels()?
+            && !l.is_empty()
+        {
+            into.push(l);
+        }
+    }
+    Ok(())
+}
+
+/// Slice 049e §2.4 (design 05 §6.5, invariant I3): per lower input of
+/// `pick`, whether it is skipped: its extended bounds
+/// (`TableBounds::of`) lie inside one run of touching fragments of `U`,
+/// the upper inputs' merged lists (`uppers`), whose every fragment has
+/// `gc` above both its `max_seq` and its `rd_max_seq`
+/// ([`range_del::run_covers`]). Decided from the lower inputs' manifest
+/// fields and `U` alone: no lower list is loaded, no lower file read.
+///
+/// - `gc` is never a fragment's newest sequence, only its newest at or
+///   below `oldest`: a tombstone above `oldest` (a snapshot below it)
+///   never justifies a skip.
+/// - Only upper fragments count, so two inputs never justify skipping one
+///   another.
+/// - A skipped input's versions are all below a `gc` that covers them,
+///   so §2.1 would drop each one; its own fragments are below that `gc`
+///   over their whole range, which `U`'s run, carried in `M`, covers
+///   (and keeps, while anything lies beneath).
+///
+/// A quick bound first: every `gc` of `U` is at most the largest of the
+/// uppers' `min(max_seq, oldest)`, so a lower input whose sequences reach
+/// it is not walked.
+fn skips(job: &Job<'_>, pick: &Pick, uppers: &[Arc<FragList>]) -> Vec<bool> {
+    let mut skip = vec![false; pick.lower.len()];
+    if uppers.is_empty() || pick.lower.is_empty() {
+        return skip;
+    }
+    // The canaries: `SkipIgnoresSnapshot` reads each fragment's newest
+    // sequence, not `gc`; `SkipIgnoresRdSeq` compares only `max_seq`.
+    let newest = planted(Canary::SkipIgnoresSnapshot);
+    let rd_seq = !planted(Canary::SkipIgnoresRdSeq);
+    let top = uppers
+        .iter()
+        .map(|l| {
+            if newest {
+                l.max_seq()
+            } else {
+                l.max_seq().min(job.oldest)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let refs: Vec<&FragList> = uppers.iter().map(|a| &**a).collect();
+    for (t, s) in pick.lower.iter().zip(&mut skip) {
+        let rd = if rd_seq {
+            t.meta.rd.map_or(0, |r| r.max_seq)
+        } else {
+            0
+        };
+        let above = t.meta.max_seq.max(rd);
+        *s = above < top
+            && range_del::run_covers(&refs, job.oldest, newest, above, handle_bounds(t));
+    }
+    skip
+}
+
 /// The carry (design 05 §6.2 step 1, §6.3; slice 049d §1 steps 1 and 2;
 /// slice 049e §2.2): every input's list, pruned against `oldest` (with no
 /// floor dropped: every reader reads at `S >= oldest`), merged and pruned
@@ -1251,15 +1350,14 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
 /// would be checked); `merge` takes the charge as its limit. `Ok(Err)` is
 /// decision 3's refusal, before any output: a charge that does not fit, or
 /// `merge`'s `TooLarge`. `Ok(Ok(None)`: no input has fragments.
-fn gather(job: &Job<'_>, pick: &Pick) -> Result<std::result::Result<Option<Carry>, Refused>> {
-    let mut lists: Vec<Arc<FragList>> = Vec::new();
-    for t in pick.upper.iter().chain(&pick.lower) {
-        if let Some(l) = t.range_dels()?
-            && !l.is_empty()
-        {
-            lists.push(l);
-        }
-    }
+///
+/// `lists` are the inputs' non-empty lists: the upper inputs', then those
+/// of the lower inputs not skipped (slice 049e §2.4: a skipped input's
+/// list is not in `M`).
+fn gather(
+    job: &Job<'_>,
+    lists: Vec<Arc<FragList>>,
+) -> Result<std::result::Result<Option<Carry>, Refused>> {
     if lists.is_empty() {
         return Ok(Ok(None));
     }

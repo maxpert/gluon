@@ -116,7 +116,7 @@ mod mem;
 mod span;
 
 pub use fragment::{Totals, canonical, clip, insert, merge, merged_totals, prune};
-pub(crate) use gc::{Beneath, GcCursor};
+pub(crate) use gc::{Beneath, GcCursor, run_covers};
 pub use mem::MemFrags;
 pub(crate) use span::{MemHeld, SpanCursor};
 

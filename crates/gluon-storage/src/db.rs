@@ -454,7 +454,8 @@ pub struct RangeDelStats {
     pub tables: Vec<TableRangeDels>,
     /// Slice 049e §3: point versions (values and point tombstones) that
     /// compactions dropped because a fragment of `M` with `gc > p`
-    /// covered them (§2.1), since open.
+    /// covered them (§2.1), or because they were in a lower input skipped
+    /// whole (§2.4: covered by a `gc` above every one), since open.
     pub gc_versions_dropped: u64,
     /// Slice 049e §3: fragments of `M` whose floor (`gc`) compactions
     /// dropped because nothing lay beneath them (§2.2), since open.
@@ -1354,10 +1355,11 @@ struct Core {
     carry_refusals: AtomicU64,
     /// Slice 049e §3: point versions compactions dropped as covered at or
     /// below `oldest` (§2.1), and fragments of `M` whose floor they
-    /// dropped (§2.2), since open (`RangeDelStats`). Counted once the
-    /// job's edit is durable.
+    /// dropped (§2.2), and lower inputs they skipped (§2.4), since open
+    /// (`RangeDelStats`). Counted once the job's edit is durable.
     gc_versions_dropped: AtomicU64,
     gc_floors_dropped: AtomicU64,
+    inputs_skipped: AtomicU64,
     /// Compactions' inputs whose deletion a long-lived pin deferred.
     deferred: DeferredTables,
     snapshots: Arc<Snapshots>,
@@ -3809,6 +3811,7 @@ impl Db {
             carry_refusals: AtomicU64::new(0),
             gc_versions_dropped: AtomicU64::new(0),
             gc_floors_dropped: AtomicU64::new(0),
+            inputs_skipped: AtomicU64::new(0),
             deferred: DeferredTables::default(),
             snapshots: Arc::new(Snapshots::default()),
             cache,
@@ -4287,7 +4290,7 @@ impl Db {
             gc_versions_dropped: self.core.gc_versions_dropped.load(Ordering::Relaxed),
             gc_floors_dropped: self.core.gc_floors_dropped.load(Ordering::Relaxed),
             // Slice 049e §2.4 (phase 3).
-            inputs_skipped: 0,
+            inputs_skipped: self.core.inputs_skipped.load(Ordering::Relaxed),
         }
     }
 
@@ -6030,7 +6033,10 @@ impl Core {
             handles.push(self.tables.register(m, false)?);
         }
 
-        // One edit removes the inputs and adds the outputs.
+        // One edit removes the inputs and adds the outputs. Slice 049e
+        // §2.4: the lower inputs `run` skipped (never loaded or read) are
+        // inputs like the others: removed here, then deleted after the
+        // synced edit or deferred (048a).
         let mut edit = VersionEdit::new();
         for t in &pick.upper {
             edit.remove_table(level_u8, t.meta.number);
@@ -6115,6 +6121,7 @@ impl Core {
                 .fetch_add(gc.versions, Ordering::Relaxed);
             self.gc_floors_dropped
                 .fetch_add(gc.floors, Ordering::Relaxed);
+            self.inputs_skipped.fetch_add(gc.skipped, Ordering::Relaxed);
             if !early {
                 self.install(&mut st, compacted);
             }

@@ -12,10 +12,13 @@
 //!   with their end kinds). One cursor per deeper level; the levels are
 //!   sorted and disjoint and the fragments come in key order, so each
 //!   cursor only moves forward.
+//! - [`run_covers`]: the input skip's test of §2.4 (design 05 §6.5),
+//!   whether a lower input lies inside one run of touching upper
+//!   fragments whose `gc` is above its sequences.
 
 use std::sync::Arc;
 
-use crate::bounds::{QueryEnd, handle_bounds};
+use crate::bounds::{QueryEnd, TableBounds, handle_bounds};
 use crate::db::TableHandle;
 use crate::key::Seq;
 
@@ -130,6 +133,55 @@ impl<'a> GcCursor<'a> {
     }
 }
 
+/// Slice 049e §2.4 (design 05 §6.5): whether the table bounds `t` lie
+/// inside one run of touching fragments of `U`, the merge of `uppers`
+/// (each sorted and disjoint; they may overlap one another), whose every
+/// fragment has `gc > above`. `gc` of a fragment of `U` is the largest of
+/// the uppers' `gc` there (the merge unions the lists), so a key is in
+/// such a run exactly when some upper fragment holding it has `gc >
+/// above`; and a run of touching fragments is a gap-free union. The walk
+/// starts at `t.smallest` and moves to the furthest end of the qualifying
+/// fragments that hold the position, until it passes `t`'s end by its
+/// kind ([`TableBounds::ends_before`]: an inclusive `largest < end`, an
+/// exclusive `largest <= end`, an unbounded `t` only past an unbounded
+/// fragment). Each step moves strictly forward. `newest`: the
+/// `SkipIgnoresSnapshot` canary (a fragment's newest sequence, not `gc`).
+pub(crate) fn run_covers(
+    uppers: &[&FragList],
+    oldest: Seq,
+    newest: bool,
+    above: Seq,
+    t: TableBounds<'_>,
+) -> bool {
+    let mut pos: &[u8] = t.smallest;
+    loop {
+        // The furthest end of a qualifying fragment that holds `pos`.
+        let mut reach: Option<&[u8]> = None;
+        for l in uppers {
+            let Ok(i) = l.locate(pos) else { continue };
+            if floor_of(l.seqs(i), oldest, newest) <= above {
+                continue;
+            }
+            match l.end(i) {
+                // Unbounded: every key from `pos` on is covered.
+                None => return true,
+                Some(e) => {
+                    if reach.is_none_or(|r| e > r) {
+                        reach = Some(e);
+                    }
+                }
+            }
+        }
+        let Some(e) = reach else {
+            return false;
+        };
+        if t.ends_before(e) {
+            return true;
+        }
+        pos = e;
+    }
+}
+
 /// "Nothing beneath" (module docs): the deeper levels' tables, each level
 /// sorted and disjoint, as the job took them from the picked version.
 #[derive(Debug)]
@@ -227,6 +279,93 @@ mod tests {
         let mut c = GcCursor::new(&l, 10, false);
         assert_eq!(c.gc(b"a"), 0);
         assert_eq!(c.gc(b"z"), 0);
+    }
+
+    /// `run_covers`'s oracle: every key of `t` that could start an
+    /// uncovered stretch (its smallest, and every fragment bound inside it)
+    /// has some upper fragment with `gc > above` holding it. A gap in the
+    /// union is `[e, s)` for a bound `e` (or `t.smallest`), so checking
+    /// those keys is enough.
+    fn covers_oracle(uppers: &[&FragList], oldest: Seq, above: Seq, t: TableBounds<'_>) -> bool {
+        let mut keys: Vec<&[u8]> = vec![t.smallest];
+        for l in uppers {
+            for i in 0..l.len() {
+                keys.push(l.start(i));
+                if let Some(e) = l.end(i) {
+                    keys.push(e);
+                }
+            }
+        }
+        keys.into_iter()
+            .filter(|k| t.contains(k))
+            .all(|k| uppers.iter().any(|l| oracle(l, k, oldest) > above))
+    }
+
+    #[test]
+    fn run_covers_matches_the_oracle() {
+        use crate::bounds::End;
+        // A deterministic generator (no ambient randomness).
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let key = |i: u64| format!("k{i:02}").into_bytes();
+        for _ in 0..3_000 {
+            // 1 to 3 upper lists over keys k00..k20, each sorted and
+            // disjoint, some touching.
+            let lists: Vec<FragList> = (0..1 + next(3))
+                .map(|_| {
+                    let mut b = FragListBuilder::with_capacity(8, 16, 64);
+                    let mut at = next(4);
+                    while at < 20 {
+                        let len = 1 + next(5);
+                        let end = at + len;
+                        let seqs: Vec<Seq> = {
+                            let mut q: Vec<Seq> = (0..1 + next(3)).map(|_| 1 + next(30)).collect();
+                            q.sort_unstable_by(|a, b| b.cmp(a));
+                            q.dedup();
+                            q
+                        };
+                        let e = if end >= 20 && next(3) == 0 {
+                            None
+                        } else {
+                            Some(key(end))
+                        };
+                        let unbounded = e.is_none();
+                        b.push(&key(at), e.as_deref(), &seqs).unwrap();
+                        if unbounded {
+                            break;
+                        }
+                        at = end + next(2);
+                    }
+                    b.finish()
+                })
+                .collect();
+            let refs: Vec<&FragList> = lists.iter().collect();
+            let lo = next(22);
+            let hi = lo + next(6);
+            let (largest, end) = match next(3) {
+                0 => (key(hi), End::Inclusive),
+                1 => (key(hi + 1), End::Exclusive),
+                _ => (Vec::new(), End::Unbounded),
+            };
+            let smallest = key(lo);
+            let t = TableBounds {
+                smallest: &smallest,
+                largest: &largest,
+                end,
+            };
+            let oldest = 1 + next(32);
+            let above = next(32);
+            assert_eq!(
+                run_covers(&refs, oldest, false, above, t),
+                covers_oracle(&refs, oldest, above, t),
+                "{t:?}, oldest {oldest}, above {above}, lists {lists:?}"
+            );
+        }
     }
 
     #[test]
