@@ -152,6 +152,59 @@
 //!   long (conservative). Only numbers counted whole (not in `wal/`) raise
 //!   `lost_aside_max`; the new numbers lie above one still in `wal/`
 //!   already, through the names in `wal/`.
+//!
+//! # Decisions of re-review 4's fix (§17 H)
+//!
+//! - **The new floor segment always links to the old chain when one was
+//!   found.** Before, it had `prev = 0` unless the old tail was sealed.
+//!   When the chain stopped before its tail (a bad record in a middle
+//!   segment), a failure or crash before the commit left it in `wal/`,
+//!   numbered above every other segment, as a chain head. Open and a
+//!   rerun's `find_chain` then took it for the tail and failed ("no
+//!   predecessor"), so the rerun merged no WAL record. Now its `prev` is the
+//!   chain's last segment `T` ([`WalRead`]'s `link`), and its `prev_end` is
+//!   one of two values:
+//!   - **The chain stops before `T`:** `T`'s whole length. `T` was never
+//!     read, so this claims no end the log does not have. If anything ever
+//!     replayed past the stop, a torn `T` or the seq gap at the new segment
+//!     would fail loudly rather than drop records silently.
+//!   - **The chain reaches `T` but its seq does not continue to
+//!     `last_seq`, so it is not sealed:** where `T`'s records end.
+//!
+//!   Before the commit, a lenient open and a rerun find the old chain with
+//!   one empty segment after it. The replay reports errors segment by
+//!   segment, in order, and every segment before `T` keeps its successor.
+//!   So both stop exactly where they stopped before, with the same error
+//!   text. The rerun counts the new segment as holding no record (§14.3).
+//!   After the commit the segment is the manifest's floor. `find_chain`
+//!   stops at the floor without following its `prev`, and a one-segment
+//!   chain's replay never reads `prev_end`. So the repaired store opens as
+//!   before.
+//!
+//!   **Open is unchanged.** Two other mechanisms were rejected:
+//!   - **Creating the segment under a temporary name and renaming it into
+//!     place.** If the rename runs before the switch of `CURRENT`, a crash
+//!     between the two leaves the same chain head. If it runs after, a crash
+//!     between the two leaves the new manifest's floor missing, and open
+//!     refuses it unless it learns the temporary name. That is a change to
+//!     open.
+//!   - **Open and repair ignoring a header-only, unlinked, highest
+//!     segment.** This changes how open finds the chain for every store,
+//!     including stores that never ran repair.
+//!
+//!   The "no chain reads" branch still creates the segment with `prev = 0`:
+//!   there is no chain to link to. The old store did not open there before
+//!   the repair either, and a rerun counts the header-only segment as 0 B
+//!   (§14.3).
+//! - **The manifest-lost path benefits too.** There, a rerun used to find
+//!   the leftover segment's one-segment chain and count every old segment
+//!   as lost (an over-report). The test is `repair_review5_lowest.rs`. Its
+//!   leftover output tables hold the WAL records, so no key was lost there.
+//! - **After a committed repair whose originals were not all moved, if the
+//!   manifest is then lost**, the manifest-lost path can follow the new
+//!   floor segment's link back into the old segments and count their lost
+//!   bytes again. That is an over-report and conservative. It takes two
+//!   faults, and the sealed-tail case already linked this way.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -769,9 +822,22 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // first, as open seals it (review 1, L2; wal.rs decision 14): a
         // crashed process, or a failed sync, may have left bytes of it
         // that read but are not durable, which a sync would not persist.
-        let (prev, prev_end) = match seal {
-            Some((t, end)) => (t, wal::seal_recovered(&fs, dir, (t, end))?),
-            None => (0, 0),
+        //
+        // Re-review 4 (§17 H): when there is no tail to seal but a chain
+        // was found (it stops before its tail, or the tail's seq does not
+        // continue to `last_seq`), the floor segment still links to the
+        // chain's last segment (`WalRead::link`), so that it is never a
+        // chain head with `prev = 0` above the old floor: a crash or a
+        // failure before the commit leaves open's chain, and a rerun's,
+        // the old one with an empty segment after it. Open and the rerun
+        // then stop where they stopped before; with `prev = 0` both took
+        // the new segment for the tail and found no chain at all ("no
+        // predecessor"), and the rerun merged nothing. After the commit the
+        // segment is the floor, whose `prev` nothing follows.
+        let (prev, prev_end) = match (seal, walr.link) {
+            (Some((t, end)), _) => (t, wal::seal_recovered(&fs, dir, (t, end))?),
+            (None, Some(link)) => link,
+            (None, None) => (0, 0),
         };
         drop(WalWriter::create(
             &fs,
@@ -1572,6 +1638,12 @@ struct WalRead {
     /// The chain's tail: its number, where its records end, the seq after
     /// them.
     tail: Option<(u64, u64, Seq)>,
+    /// Re-review 4 (§17 H): the old chain's last segment and the
+    /// `prev_end` the new floor segment names when it is not the sealed
+    /// tail's successor: where the tail's records end, or, when the chain
+    /// stops before its tail, the tail's whole length. `None` when no chain
+    /// reads. See [`repair`]'s floor segment.
+    link: Option<(u64, u64)>,
     /// Segments in `wal/`.
     segments: u64,
     /// The segments whose bytes count in `bytes_lost` (review 1, M3: copied
@@ -1755,6 +1827,7 @@ fn read_wal(
                     out.lost_segs.push(t);
                 }
                 out.tail = Some((t, e, end.max_seq.saturating_add(1)));
+                out.link = Some((t, e));
             }
         }
         Err(Error::Corruption(_)) => {
@@ -1774,6 +1847,11 @@ fn read_wal(
                 }
             }
             out.bytes_lost = lost;
+            // Re-review 4 (§17 H): the new floor segment links to the
+            // chain's tail, never read, claiming its whole length.
+            if let Some(&t) = numbers.last() {
+                out.link = Some((t, seg_len(t)?.max(WAL_HEADER)));
+            }
             out.max_seq = out
                 .ops
                 .ops
