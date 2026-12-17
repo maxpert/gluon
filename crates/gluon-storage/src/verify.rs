@@ -36,9 +36,18 @@
 //! for the whole verify, as a compaction charges its buffers. A table's
 //! range-tombstone section and index are read whole, as `Table2::open`
 //! reads them (the index is checked as one tree), and charged beside the
-//! scratch (twice their bytes: the pages, and index level 0 built from
-//! them) while that table is checked. A WAL segment is read whole, as
-//! recovery reads it, and charged while it is held.
+//! scratch while that table is checked (review 1, M2): before the read,
+//! their pages plus what the footer implies the decoded index level 0 and
+//! range-tombstone list hold (`Table2::implied_bytes`, as the open charges
+//! before its second read); once built, before any later read, the pages
+//! plus the exact bytes of both (`Level0::memory_bytes`,
+//! `FragList::memory_bytes`); then, the pages let go, those bytes alone.
+//!
+//! The WAL (review 1, M1) is read record by record through the same
+//! scratch charge, only up to each segment's limit (its successor's
+//! `prev_end`, or the synced end for the tail): a record longer than the
+//! scratch is read alone and charged at its length beside it. So the WAL
+//! check holds at most the scratch plus the longest record.
 //!
 //! # Decisions the spec left open
 //!
@@ -54,7 +63,13 @@
 //!   in flight across the whole verify, or a compaction input whose
 //!   deletion another long-lived reader defers, may still be listed.
 //! - `problems` keeps the first [`MAX_PROBLEMS`] in the order found:
-//!   tables by level (L0 newest first), then levels, then the WAL.
+//!   tables by level (L0 newest first), then levels, then the WAL, then
+//!   the store's directories.
+//! - A directory listing that fails with anything but `NotFound` (the top
+//!   directory, `wal/` or `lost/`) is one `Structure` problem, its `file`
+//!   the directory's name in the store (`.` for the top) and its `detail`
+//!   the path and the error (review 1, L3). `NotFound` lists nothing.
+//! - `bytes_read` counts the WAL bytes read too.
 
 /// The most problems a [`VerifyReport`] lists; [`VerifyReport::problems_total`]
 /// counts every one (spec §2.1).
@@ -129,7 +144,7 @@ impl VerifyReport {
 /// Planted bugs for the slice 059 canary tests (`tests/verify_canary.rs`),
 /// compiled only with `RUSTFLAGS='--cfg gluon_canary'`. A planted bug
 /// applies to the calling thread only: the thread that calls
-/// [`crate::Db::verify`]. Red-commit stubs; the implementation plants them.
+/// [`crate::Db::verify`].
 #[cfg(gluon_canary)]
 pub mod canary {
     use std::cell::Cell;
@@ -152,12 +167,10 @@ pub mod canary {
         /// The checker stops at the first problem.
         StopsAtFirst,
         /// Review 1, L2: the checker reads in the foreground class (no
-        /// `with_class(IoClass::Background, ..)`). Red-commit stub of the
-        /// review 1 regression tests; the fix round plants it.
+        /// `with_class(IoClass::Background, ..)`).
         ReadsForeground,
         /// Review 1, L2: the checker charges nothing to the background
         /// share (neither its scratch nor what it holds beside it).
-        /// Red-commit stub; the fix round plants it.
         ChargesNothing,
     }
 
@@ -189,11 +202,7 @@ mod canary_off {
         SkipsRangeDelPages,
         SkipsWal,
         StopsAtFirst,
-        // Review 1 red-commit stubs: the fix round plants them (and drops
-        // the `allow`).
-        #[allow(dead_code)]
         ReadsForeground,
-        #[allow(dead_code)]
         ChargesNothing,
     }
 }
@@ -304,8 +313,15 @@ impl VerifySink for TableSink<'_> {
     }
 
     fn charge_meta(&mut self, bytes: u64) {
-        self.charge
-            .set(SCRATCH_BYTES.saturating_add(bytes.saturating_mul(2)));
+        set_charge(self.charge, SCRATCH_BYTES.saturating_add(bytes));
+    }
+}
+
+/// Makes the verify's charge `bytes` (nothing under the planted
+/// `ChargesNothing`).
+fn set_charge(charge: &mut Charge, bytes: u64) {
+    if !planted(Canary::ChargesNothing) {
+        charge.set(bytes);
     }
 }
 
@@ -405,15 +421,37 @@ pub(crate) fn run(inp: Inputs<'_>) -> Result<VerifyReport> {
     // The listings first: a file a flush or compaction creates under the
     // verify is in neither.
     let fs = &**inp.fs;
-    let listed = Listed {
-        top: fs.list(inp.dir).unwrap_or_default(),
-        wal: fs.list(&inp.dir.join(WAL_DIR)).unwrap_or_default(),
-        lost: fs.list(&inp.dir.join(LOST_DIR)).unwrap_or_default(),
+    let mut failed = Vec::new();
+    let mut list = |name: &'static str, path: &Path| match fs.list(path) {
+        Ok(names) => names,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            failed.push((name, format!("cannot list {}: {e}", path.display())));
+            Vec::new()
+        }
     };
-    let mut charge = Charge::new(inp.ledger, budget::Kind::Background, SCRATCH_BYTES);
-    with_class(IoClass::Background, || {
-        check_all(&inp, &mut out, &mut charge, listed)
-    });
+    let top = list(".", inp.dir);
+    let wal = list(WAL_DIR, &inp.dir.join(WAL_DIR));
+    let lost = list(LOST_DIR, &inp.dir.join(LOST_DIR));
+    let listed = Listed {
+        top,
+        wal,
+        lost,
+        failed,
+    };
+    let scratch = if planted(Canary::ChargesNothing) {
+        0
+    } else {
+        SCRATCH_BYTES
+    };
+    let mut charge = Charge::new(inp.ledger, budget::Kind::Background, scratch);
+    if planted(Canary::ReadsForeground) {
+        check_all(&inp, &mut out, &mut charge, listed);
+    } else {
+        with_class(IoClass::Background, || {
+            check_all(&inp, &mut out, &mut charge, listed)
+        });
+    }
     drop(charge);
     out.r.lost.sort();
     out.r.orphans.sort();
@@ -425,6 +463,9 @@ struct Listed {
     top: Vec<String>,
     wal: Vec<String>,
     lost: Vec<String>,
+    /// The listings that failed (not `NotFound`): the directory's name in
+    /// the store, and the detail.
+    failed: Vec<(&'static str, String)>,
 }
 
 fn check_all(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge, listed: Listed) {
@@ -437,7 +478,7 @@ fn check_all(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge, listed:
         for m in metas {
             let name = table_file(m.number);
             let b = check_table(inp, out, charge, &mut scratch, k, m, &name);
-            charge.set(SCRATCH_BYTES);
+            set_charge(charge, SCRATCH_BYTES);
             lvl.push((name, b));
             if out.stop() {
                 return;
@@ -451,7 +492,7 @@ fn check_all(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge, listed:
         return;
     }
     if !planted(Canary::SkipsWal) {
-        check_wal(inp, out);
+        check_wal(inp, out, charge);
     }
     if out.stop() {
         return;
@@ -562,22 +603,26 @@ fn check_levels(out: &mut Collector, real: &[Vec<(String, Option<Bounds>)>]) {
     }
 }
 
-/// The live chain, up to the synced end at the start.
-fn check_wal(inp: &Inputs<'_>, out: &mut Collector) {
-    let mut held = Charge::new(inp.ledger, budget::Kind::Background, 0);
+/// The live chain, up to the synced end at the start, through the
+/// scratch `charge` holds (the table scratch is let go by then): a record
+/// longer than it is charged beside it while held.
+fn check_wal(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge) {
     let mut problems: Vec<(u64, Option<u64>, String)> = Vec::new();
-    let (segments, records) = crate::wal::verify_chain(
+    let scratch = usize::try_from(SCRATCH_BYTES).unwrap_or(usize::MAX);
+    let c = crate::wal::verify_chain(
         inp.fs,
         inp.dir,
         &inp.wal_segments,
         inp.wal_tail_end,
-        &mut |b| held.set(b),
+        scratch,
+        &mut |b| set_charge(charge, SCRATCH_BYTES.saturating_add(b)),
         inp.wal_live,
         &mut |n, at, why| problems.push((n, at, why)),
     );
-    drop(held);
-    out.r.wal_segments = segments;
-    out.r.wal_records = records;
+    set_charge(charge, SCRATCH_BYTES);
+    out.r.wal_segments = c.segments;
+    out.r.wal_records = c.records;
+    out.r.bytes_read = out.r.bytes_read.saturating_add(c.bytes);
     for (n, at, why) in problems {
         out.push(&format!("wal/{n:016x}.log"), ProblemKind::Wal, at, why);
     }
@@ -585,6 +630,9 @@ fn check_wal(inp: &Inputs<'_>, out: &mut Collector) {
 
 /// `lost/` and the orphans, from the listings taken at the start.
 fn check_files(inp: &Inputs<'_>, out: &mut Collector, listed: Listed) {
+    for (name, detail) in listed.failed {
+        out.push(name, ProblemKind::Structure, None, detail);
+    }
     out.r.lost = listed.lost;
     let pinned: BTreeSet<u64> = inp.levels.iter().flatten().map(|m| m.number).collect();
     let now = (inp.tables_now)();

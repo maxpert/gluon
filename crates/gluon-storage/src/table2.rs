@@ -6986,8 +6986,10 @@ pub(crate) trait VerifySink {
     fn problem(&mut self, kind: crate::verify::ProblemKind, offset: Option<u64>, detail: String);
     /// `bytes` more read from the table.
     fn read(&mut self, bytes: u64);
-    /// The range-tombstone section and the index, `bytes` long, are about
-    /// to be read whole: the caller charges them.
+    /// From now on, the table's checks hold `bytes` beside the scratch
+    /// (the range-tombstone section and index pages read whole, and the
+    /// structures decoded from them): the caller charges them, until the
+    /// next call or the table's end.
     fn charge_meta(&mut self, bytes: u64);
 }
 
@@ -7112,8 +7114,16 @@ struct Stop;
 /// `identity`, reporting each problem to `sink` and going on past it where
 /// the format lets it. Reads through `scratch` (taken and given back), at
 /// most [`VERIFY_CHUNK_PAGES`] pages at a time, but for the section and
-/// index, read whole ([`VerifySink::charge_meta`] first). Every check is
-/// the open or read path's own:
+/// index, read whole. Every check is the open or read path's own.
+///
+/// What the section and index cost is told to [`VerifySink::charge_meta`]
+/// (review 1, M2): before they are read, their pages plus the decoded
+/// bytes the footer implies ([`Table2::implied_bytes`] less the pages it
+/// counts, as `Table2::open` charges before its second read: index level
+/// 0's columns and the range-tombstone list's); once index level 0 and the
+/// list are built, before any later read, the pages plus their exact bytes
+/// ([`Level0::memory_bytes`], [`FragList::memory_bytes`]); and after the
+/// pages are let go, those bytes alone. The checks:
 ///
 /// - **Footer:** `parse_footer` under `identity`; a footer that verifies
 ///   only under the identity its own bytes name is `Mismatch`.
@@ -7261,10 +7271,17 @@ fn verify_inner(
         Stop
     })?;
     let n_meta = footer_no.saturating_sub(rd_first);
-    let mut level0 = None;
+    let mut level0: Option<Level0> = None;
+    // The bytes of index level 0 and the range-tombstone list, once built.
+    let mut decoded = 0u64;
     if n_meta > 0 {
         let bytes = u64::from(n_meta) * PAGE_SIZE as u64;
-        sink.charge_meta(bytes);
+        // What the footer implies the builds hold: `implied_bytes` counts
+        // the pages from the filter's first to the footer, but the filter
+        // streams through the scratch and the pages are counted here.
+        let implied_pages = u64::from(footer_no.saturating_sub(f.filter_first)) * PAGE_SIZE as u64;
+        let implied = Table2::implied_bytes(&f, pages).saturating_sub(implied_pages);
+        sink.charge_meta(bytes.saturating_add(implied));
         let meta = file
             .read_block(u64::from(rd_first) * PAGE_SIZE as u64, bytes as usize, None)
             .map_err(|e| io_stop(sink, &Error::from(e), page_off(rd_first)))?;
@@ -7323,7 +7340,12 @@ fn verify_inner(
                 Err(e) => sink.problem(P::Structure, page_off(f.index_first), e.to_string()),
             }
         }
+        decoded = level0.as_ref().map_or(0, Level0::memory_bytes)
+            + facts.frags.as_ref().map_or(0, |l| l.memory_bytes());
+        sink.charge_meta(bytes.saturating_add(decoded));
     }
+    // The pages are let go; what was built from them stays.
+    sink.charge_meta(decoded);
     if f.entries == 0 {
         return Ok(());
     }
