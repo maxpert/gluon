@@ -77,10 +77,16 @@ fn options() -> Options {
     let mut o = Options::default();
     o.background = Background::Manual;
     o.memory_budget = 1 << 30;
-    o.memtable_bytes = 8 << 20;
-    // Nothing compacts during the load; L0 may hold every flushed table.
-    o.l0_compaction_trigger = 1 << 20;
-    o.l0_stop_trigger = 1 << 20;
+    o.memtable_bytes = 16 << 20;
+    // Nothing compacts during the load; L0 holds every flushed table. The
+    // background share grows with the L0 stop trigger: (stop + max_imms + 1)
+    // x (block_bytes + 8.5 KiB) = (64 + 2 + 1) x 12.5 KiB = 0.8 MiB, so 64
+    // fits the 1 GiB budget (a trigger of 1 << 20 needed 13 GB). 1M keys x
+    // 116 B = 116 MB, about 150 MB with memtable overhead: ~10 tables of 16
+    // MiB, far below 64, so no compaction is due and no write stalls. The
+    // memtables share is 16 MiB x 3 = 48 MiB.
+    o.l0_compaction_trigger = 64;
+    o.l0_stop_trigger = 64;
     o
 }
 
