@@ -15,7 +15,7 @@ Gluon is faster than RocksDB 11.8.1 in every head-to-head cell recorded below. M
 - **I/O:** direct I/O on both engines (`--uncached`: `F_NOCACHE` on macOS, `O_DIRECT` on Linux), readahead off. Per-process RSS is recorded.
 - **Cache:** the same mechanism at equal capacity. RocksDB uses HyperClockCache. Gluon's page cache is the same size. At 1M the cache is 8 MiB (or 256 MiB where the cell says so), with the entry cache off. At 10M the total is 80 MiB: Gluon uses 40 MiB of page cache and 40 MiB of entry cache, and RocksDB uses 40 MiB of block cache and 40 MiB of row cache.
 - **Cells:** readers 1, 4 and 8 for `readrandom`, YCSB C and YCSB E; single-threaded YCSB A, B, D, F, `readmissing`. 600K ops per cell (300K for YCSB E at 10M).
-- **Method:** runs are interleaved per cell, and every timed run has a profiled run. RocksDB numbers are stored runs; the 1M Gluon column was rerun on the current `main` and compared with them (see the notes under each table).
+- **Method:** runs are interleaved per cell, and every timed run has a profiled run. The Mac tables run Gluon only and compare it with stored RocksDB runs (see the notes under each table); the carbon and range-delete tables ran both engines in the same session.
 - **Ratio direction:** in the Mac tables `R/G` is RocksDB / Gluon throughput, so below 1.00 means Gluon is faster. The Linux table uses G/R, where above 1.00 means Gluon is faster. The range-delete table uses R/G on ns/op, so above 1 means Gluon is faster.
 
 ### 1M keys (Mac, RAM disk), K ops/s
