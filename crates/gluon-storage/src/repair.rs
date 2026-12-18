@@ -181,8 +181,11 @@
 //!   chain's replay never reads `prev_end`. So the repaired store opens as
 //!   before. That holds while the manifest reads. The manifest-lost path
 //!   tries every segment as a floor and does follow the link, into the old
-//!   segments still in `wal/`; re-review 5's fix (below) is what keeps it
-//!   from replaying past a damaged record there.
+//!   segments still in `wal/`; the replay-boundary rule (re-review 7,
+//!   below) is what keeps it from replaying past a damaged record there.
+//!   (Re-review 7: when the chain stops before `T`, `prev_end` is one byte
+//!   past `T`'s end rather than its whole length, so that the link can
+//!   never be crossed.)
 //!
 //!   **Open is unchanged.** Two other mechanisms were rejected:
 //!   - **Creating the segment under a temporary name and renaming it into
@@ -212,111 +215,165 @@
 //!   segment `j` followed by a failed or cut removal of a later one left
 //!   `w → T → … → j + 1`, a chain from the floor `j + 1`: the replay
 //!   merged the records past the damaged one, a state that never existed
-//!   (a hole, then present keys). Re-review 5's fix makes that state
-//!   unreachable.
+//!   (a hole, then present keys). The replay-boundary rule (re-review 7,
+//!   below) keeps such a state from being merged, whatever was removed.
 //!
-//! # Decisions of re-review 5's fix (§19 M1)
+//! # Decisions of re-review 5's and 6's fixes (§19 M1, §21): defence in depth
 //!
-//! **The invariant:** once the commit is done, no sequence of later faults
-//! lets a repair or an open replay a WAL record that lies past a damaged
-//! record of the old chain.
+//! These order the removals of the old segments. Since re-review 7 the
+//! invariant no longer rests on them (see the replay-boundary rule below);
+//! they stay so that, in the common case, the old segments left in `wal/`
+//! are the lowest ones, and a later rebuild meets the damaged record itself
+//! and keeps the records before it rather than discarding the chain.
 //!
-//! **The mechanism (fix (a)).** After the commit, the old segments leave
-//! `wal/` in one pass in descending number order, moves and removals
-//! together, and the first failed rename or removal stops the pass
-//! ([`retire_old_wal`]). Re-review 6 (§21 finding 1): each of them is made
-//! durable (`wal/` synced) before the next one is issued, and one that
-//! cannot be made durable stops the pass too. The repair still returns `Ok`
-//! (review 1, H1): the failed segment and every one not attempted are
-//! listed in [`RepairReport::not_moved`]. Two decisions go beyond the
-//! ruling:
-//! - **Open's step 9 also removes in descending order** (`db.rs`; it
-//!   already stopped at its first failure, returning it). The leftovers of
-//!   a stopped pass are below the next open's floor, and that open removes
-//!   them. In listing order (ascending) it removed `j` first, so a cut
-//!   there recreated the state above. Fix (a) alone does not cover that,
-//!   and neither does fix (b), because after an open the highest segment
-//!   is the open's new one, not `w`. The test is
-//!   `repair_review6_later.rs`, test 1, red before the change to `db.rs`.
+//! **The pass.** After the commit, the old segments leave `wal/` in one
+//! pass in descending number order, moves and removals together, and the
+//! first failed rename or removal stops the pass ([`retire_old_wal`]).
+//! Re-review 6 (§21 finding 1): each of them is made durable (`wal/`
+//! synced) before the next one is issued, and one that cannot be made
+//! durable (a removal whose sync cannot run or fails, a move
+//! [`LostDir::rename_reserved`] reports [`Moved::NotDurably`]) stops the
+//! pass too. The repair still returns `Ok` (review 1, H1): the failed
+//! segment and every one not attempted are listed in
+//! [`RepairReport::not_moved`]. Two decisions went beyond the ruling:
+//! - **Open's step 9 also removes in descending order** (`db.rs`, with a
+//!   sync of `wal/` after each removal; it already stopped at its first
+//!   failure, returning it). The leftovers of a stopped pass are below the
+//!   next open's floor, and that open removes them. The test is
+//!   `repair_review6_later.rs`, test 1.
 //! - **The segments that lost nothing are in the same pass**, moved, not
-//!   only the removed ones. They lie below `j` (or are the sealed tail, or
-//!   garbage above it), so their order alone would not matter, but one pass
-//!   keeps the argument below uniform. A rerun moves the leftovers with
-//!   this same pass (`repair_review6_later.rs`, test 2, red with the pass
-//!   in ascending order). The cost: a move is one
+//!   only the removed ones. A rerun moves the leftovers with this same pass
+//!   (`repair_review6_later.rs`, test 2). The cost: a move is one
 //!   [`LostDir::rename_reserved`] per segment, so `lost/` and `wal/` are
-//!   synced once per moved segment rather than once in all, and (re-review
-//!   6) `wal/` once per removed segment. Repair runs offline; open's step 9
-//!   syncs `wal/` once per segment it removes, which is none or a few on an
-//!   open that follows no repair.
+//!   synced once per moved segment rather than once in all, and `wal/`
+//!   once per removed segment. Repair runs offline; open's step 9 syncs
+//!   `wal/` once per segment it removes, which is none or a few on an open
+//!   that follows no repair.
 //!
-//! **Why every prefix of that order keeps the invariant.** Let `O` be the
-//! old segments the commit leaves for the pass, every one below the new
-//! floor segment `w`. Let the old chain be `c_1 < … < c_k = T`, its
-//! damaged record in `j = c_i`.
+//! # The replay-boundary rule (re-review 7, §23)
 //!
-//! 1. **The way in.** Every chain walk (`wal::find_chain`) starts at the
-//!    newest segment with a valid header, which is `w` or a segment
-//!    created after it (an open's new segment, a rerun's floor segment).
-//!    It then follows `prev` links. The segments from `w` up link to one
-//!    another, and the only link from them into `O` is `w`'s, to `T`.
-//!    Inside `O` a walk follows the old chain's links. A segment of `O`
-//!    with a bad header ends any walk that reaches it, whether present or
-//!    not, so its removal never opens a new floor: such segments do not
-//!    matter below.
-//! 2. **What stays is a lower set.** Each pass removes or moves, in
-//!    descending order, segments that include every segment of `O` it
-//!    finds in `wal/`. When it takes out `s`, it has already taken out
-//!    every one of them above `s`, and it stops at its first failure. So
-//!    after any prefix of any pass, the segments of `O` still in `wal/`
-//!    form a lower set: if one is gone, so is every one above it. That
-//!    holds pass after pass, because each starts from the lower set the
-//!    last one left. The passes are the committing repair's, a rerun's and
-//!    open's step 9.
-//! 3. **Crash images.** Every pass issues a removal or rename away only
-//!    once the one before it is durable: `wal/` was synced after it, with
-//!    success (re-review 6, §21 finding 1). In the repair's pass a removal
-//!    is followed by a sync of `wal/`, and a move by syncs of `lost/` and
-//!    `wal/` ([`LostDir::rename_reserved`]); a step whose sync cannot run
-//!    or fails stops the pass. In open's step 9 each removal is followed by
-//!    a sync of `wal/` whose failure fails the open. A sync of `wal/` that
-//!    returns success makes every operation issued on it before durable.
-//!    So when a crash comes, of any kind and whatever subset or order of
-//!    `wal/`'s pending directory operations it keeps (G3), at most one of
-//!    the pass's operations is not durable: the last one issued (for a
-//!    step that stopped the pass, the one whose sync could not run or
-//!    failed). Every operation before it is in the image, and that one is
-//!    or is not. Either way the image is the state after a prefix of the
-//!    sequence. This uses no ordering property of the power loss. It holds
-//!    across passes too: before its first removal or move, every pass has
-//!    already synced `wal/` with success, when it created its new segment
-//!    (the repair's floor segment `w`, before the commit; an open's new
-//!    segment, before its new manifest), and that sync made a stopped
-//!    pass's last operation durable. Until then that operation is the only
-//!    one pending.
-//! 4. **`T` is still present.** Then every segment of `O` below `T` is
-//!    present (step 2), including every old chain segment from `j` down
-//!    that the commit left. A walk through `w` goes `T → c_{k-1} → …` and
-//!    passes `j`. On the manifest path the floor is `w` or above, so the
-//!    walk never enters `O`. On the manifest-lost path the floors are tried
-//!    in ascending order, and a floor succeeds only if the walk reaches it
-//!    exactly. So the first floor that succeeds is the lowest segment the
-//!    walk visits, which is at or below `j`. The replay then stops at `j`'s
-//!    damaged record, as it did before the repair, and replays nothing
-//!    after it. Any floor above `j` would come later and is never tried.
-//! 5. **`T` is gone.** `w`'s `prev` is missing, so every walk through `w`
-//!    fails ("missing from the chain") whatever its floor below `w`. The
-//!    chain is `w` (or the segments above it) alone. No segment of `O` is
-//!    replayed: one that holds a record is off the chain below it, counted
-//!    whole as lost (L-4), an over-report.
+//! **The invariant:** once a repair has committed, no sequence of later
+//! faults lets a repair or an open replay a WAL record that lies past a
+//! damaged record of the old chain. It rests on this rule, not on which
+//! removals or moves of the old segments survived (four rounds of ordering
+//! fixes each left a fault sequence open; re-review 7's was a failed sync
+//! of `wal/` that dropped a removal for good, fsyncgate).
 //!
-//! **Decision 2's unsealed-tail link** (`w → (T, end of T's records)`,
-//! the chain reaching `T`): the only damage on the old chain is in `T`
-//! itself, past `e`. In case 4 the replay of `T` stops at its first bad
-//! record, at `e`, which is where `w`'s `prev_end` says `T` ends, and `w`
-//! holds no record. Case 5 is as above. When `T` is sealed, it was trimmed
-//! to its records before the commit, and no byte past a damaged record is
-//! left on the chain at all.
+//! **The rule.** On the manifest-lost path ([`WalFloor::Lowest`]), a chain
+//! replay whose first error is at a segment boundary
+//! ([`wal::ReplayStop::Boundary`]: a successor's `prev_end` outside the
+//! segment; its `first_seq` not the seq after the segment's records up to
+//! that `prev_end`; or a header that changed after the chain was found)
+//! merges none of the chain's records. Every record it read with an op
+//! above the tables' max seq counts in [`WalRepair::bytes_lost`], beside
+//! the rest of the chain from the stop (counted as for any stop), and the
+//! segments holding them are copied into `lost/` before the commit like
+//! every segment that lost bytes (§9 M3). `lost()` follows from
+//! `bytes_lost`: a discarded chain with no record above the tables' max
+//! seq lost nothing a table does not hold, so it is not forced (§20 test 3
+//! needs that). A replay that stops at a damaged record inside a segment
+//! ([`wal::ReplayStop::Record`]) keeps its records up to that record, as
+//! before (§2.3, §17 H).
+//!
+//! A missing segment inside a walk is not a replay at all: `find_chain`
+//! refuses that floor and the next one up is tried, so a chain is replayed
+//! only from a floor its walk reaches exactly, and the segments below it
+//! are never replayed (L-4: counted whole when they hold a record). The
+//! first segment of a chain whose own `prev` is missing is normal (its
+//! predecessor was flushed and deleted), not a boundary error.
+//!
+//! **Decisions the ruling left to the implementer.**
+//! - **Any boundary, not only one before a repair-created floor segment.**
+//!   A repair's floor segment cannot be told from the engine's by its bytes
+//!   (a header-only segment also follows a rollover and a crash). The
+//!   engine never writes a link that fails: a rollover's `prev_end` is the
+//!   segment's end, and its `first_seq` the seq after its records. So a
+//!   boundary error is a repair's link or damage to a link, and in neither
+//!   case are the records before it known to continue into the ones after
+//!   it. The cost is an over-report at most.
+//! - **Decision 2's unsealed-tail link** (`w → (T, e)`: the chain reaches
+//!   `T`, but its seq does not continue to `last_seq`) **is a boundary
+//!   error.** The link is made exactly when `T`'s next seq is not
+//!   `last_seq + 1`, and `w`'s `first_seq` is `last_seq + 1`, so a replay
+//!   across it always fails the seq check, having read `T` only up to `e`.
+//!   On the manifest-lost path that chain then merges nothing. That loses
+//!   no record a table does not hold: `last_seq` is above every seq of the
+//!   chain there, and the engine's manifests never name a `last_seq` above
+//!   their own chain's (a flush's edit names its memtable's last seq, below
+//!   the first seq of its floor segment), so a table holds a seq above
+//!   every record of the chain, and the manifest-lost path merges only
+//!   records above the tables' max seq. After the commit the outputs hold
+//!   what the first run merged; a later count of those records is an
+//!   over-report. §20 test 3 (`unsealed_tail_rerun…`) is this case: the
+//!   rerun merges and counts no record, as the reference does, and counts
+//!   `T`'s bytes past `e` as the reference counts its tail's.
+//! - **The chain-stop link names one byte past `T`'s end** (it named `T`'s
+//!   length). With `T`'s length, a replay across `w → T` read every record
+//!   of `T` and then relied on the seq check, which passes when `last_seq`
+//!   is `T`'s last seq (possible on the manifest-lost path, where
+//!   `last_seq` may be the tables' max seq). One byte past the end fails
+//!   the `prev_end` check before any record of `T` is read, whatever the
+//!   seqs. Nothing else reads that `prev_end`: before the commit every walk
+//!   through `w` stops at the old chain's first error, below `T`; after it
+//!   `w` is the manifest's floor, whose `prev` neither `find_chain` nor
+//!   `verify_chain` follows.
+//! - **Buffering, not two passes.** [`read_wal`] already gathers the
+//!   chain's ops into its arena ([`WalOps`]), and the merge reads them only
+//!   after it returns, so no record reaches the merge before the replay has
+//!   ended. A boundary stop clears the arena. No memory is added: the arena
+//!   is the one there was, held outside the budget as open's replay holds
+//!   its memtable (§9 M4, a follow-up).
+//! - **The manifest path, and open, are unchanged.** There the floor is the
+//!   manifest's `log_number` and every record is replayed as open replays
+//!   it. `db.rs` is not touched by this round.
+//!
+//! **Why the invariant holds.** Let `O` be the old segments a committed
+//! repair leaves to its pass, all below its new floor segment `w`; the old
+//! chain `c_1 < … < c_k = T`, its first damaged record in `j = c_i`.
+//!
+//! 1. **The only way in.** Every walk (`wal::find_chain`) starts at the
+//!    newest segment with a valid header and follows `prev` links. The
+//!    segments from `w` up were created by this repair or later (an open's
+//!    new segment, a rollover, a rerun's floor segment), and each links to
+//!    one at or above `w`, except `w` itself, whose `prev` is `T` (or 0).
+//!    So a walk that starts at or above `w` enters `O` only through
+//!    `w → T`, and its replay, which goes up the chain, crosses that link
+//!    after every segment of `O` on the walk.
+//! 2. **What the link is.** `w`'s link is one of: none (`prev = 0`, no
+//!    chain read); the sealed tail's (the chain read cleanly from its floor
+//!    to `T`, and `T` was trimmed to its records before the commit, so no
+//!    damaged record lies on it at all); decision 2's or the chain-stop
+//!    one, each a boundary error on every replay that reaches it (above).
+//! 3. **A walk across a chain-stop or decision-2 link.** The replay stops
+//!    at its first error. If that is a damaged record inside a segment of
+//!    `O`, every record kept precedes it on the walk. Otherwise it reaches
+//!    `w → T`, a boundary error, and nothing of the chain is merged. So if
+//!    `j` is on the walk the replay stops there, keeping what the first run
+//!    kept; if `j` is gone (removed, moved, or a removal of a later segment
+//!    lost by a crash or a failed sync) the replay meets no damage before
+//!    the link and merges nothing. This holds for any subset of `O` left in
+//!    `wal/`, whatever order the removals ran or survived in.
+//! 4. **A walk that does not cross `w → T`.** Either its floor is at or
+//!    above `w` (every manifest-path walk after the commit; a manifest-lost
+//!    walk once `T`, or a segment between the floor and `T`, is gone, since
+//!    `find_chain` then refuses every floor below `w`): no segment of `O`
+//!    is replayed, and one holding a record is counted whole (L-4), an
+//!    over-report. Or the walk starts inside `O`, which needs every segment
+//!    from `w` up gone or with a bad header. The engine never removes its
+//!    newest segment, so only damage to those headers gets there (below).
+//! 5. **Before the commit** the manifest's floor is the old one, below `j`,
+//!    and `w`, if created, links to `T` as above: the replay stops at the
+//!    old chain's first error exactly where it stopped before (re-review 4).
+//!
+//! **Residuals**, each needing damage beyond the removals and crashes:
+//! - a second damaged record inside `O` after the commit (bit rot), with
+//!   `j` gone: the replay stops there, before the link, and keeps the
+//!   records between `j`'s place and it;
+//! - every segment from `w` up losing its header: a walk can start inside
+//!   `O`, and with `j` gone `T` is a clean tail;
+//! - the sealed link with old segments left over is 059d's leftover risk
+//!   ([`RepairReport::leftover_risk`]): their records are real, but the
+//!   outputs may have dropped a tombstone that shadowed them.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -976,8 +1033,9 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         let tables = early.unwrap_or_else(|| lost.rename_reserved(dir, &table_pairs));
         // Re-review 5 (§19 M1): the old segments, moved or removed, leave
         // wal/ in one pass in descending number order, and the first
-        // failure stops it (see the module docs: every prefix of this order
-        // keeps the chain from reaching past a damaged record).
+        // failure stops it. Defence in depth (re-review 7): the replay-
+        // boundary rule, not this order, keeps a later rebuild from replaying
+        // past a damaged record (see the module docs).
         let mut wal_retire: Vec<(u64, String, Option<String>)> = {
             let to = lost.reserve(&wal_moves);
             let moves = wal_moves.iter().cloned().zip(to.into_iter().map(Some));
@@ -1113,7 +1171,8 @@ fn remove_copied(fs: &dyn Fs, src: &Path, names: &[String], no_sync: bool) -> Ve
 /// `wal_dir` in the order given, which is descending by number. The first
 /// rename or removal that fails stops the pass: it and every later one are
 /// [`Moved::Not`], so the segments still in `wal_dir` are always the lowest
-/// ones of `ops` (see the module docs, "Decisions of re-review 5's fix").
+/// ones of `ops` (see the module docs, "Decisions of re-review 5's and
+/// 6's fixes": defence in depth since the replay-boundary rule).
 ///
 /// Re-review 6 (§21 finding 1): each step is durable before the next one
 /// is issued, so that the pass never depends on a power loss keeping its
@@ -1915,6 +1974,11 @@ fn read_wal(
     let (arena, ops) = (&mut out.ops.arena, &mut out.ops.ops);
     let frags = &mut out.frags;
     let mut records = 0u64;
+    // Re-review 7 (§23): the bytes of the records read that hold an op
+    // above `above` (those a boundary stop discards), and the places on the
+    // chain of the segments holding them.
+    let mut above_bytes = 0u64;
+    let mut above_segs: Vec<usize> = Vec::new();
     let res = chain.replay(|ev| {
         match ev {
             ReplayEvent::Held(n) if n > 0 => {
@@ -1924,7 +1988,8 @@ fn read_wal(
             }
             ReplayEvent::Held(_) | ReplayEvent::SegmentEnd { .. } => {}
             ReplayEvent::Record(seq, body) => {
-                off = off.saturating_add(WAL_RECORD_FRAME + body.len() as u64);
+                let frame = WAL_RECORD_FRAME + body.len() as u64;
+                off = off.saturating_add(frame);
                 let mut merged = false;
                 let iter = match BatchIter::new(body) {
                     Ok(it) => it,
@@ -1967,6 +2032,13 @@ fn read_wal(
                     }
                 }
                 records += u64::from(merged);
+                if merged {
+                    above_bytes = above_bytes.saturating_add(frame);
+                    let i = at_seg.unwrap_or(0);
+                    if above_segs.last() != Some(&i) {
+                        above_segs.push(i);
+                    }
+                }
             }
         }
         Ok(())
@@ -1976,6 +2048,17 @@ fn read_wal(
     }
     out.records = records;
     let cur = at_seg.unwrap_or(0);
+    // Re-review 7 (§23), the replay-boundary rule: on the manifest-lost
+    // path, a replay whose first error is at a segment boundary merges none
+    // of its records (see the module docs, "The replay-boundary rule").
+    let boundary = matches!(floor, WalFloor::Lowest(_))
+        && matches!(res, Err(Error::Corruption(_)))
+        && chain.replay_stop() == Some(wal::ReplayStop::Boundary);
+    if boundary {
+        out.ops = WalOps::default();
+        out.frags = Vec::new();
+        out.records = 0;
+    }
     match res {
         Ok(end) => {
             out.max_seq = end.max_seq;
@@ -1997,6 +2080,13 @@ fn read_wal(
             {
                 out.lost_segs.push(n);
             }
+            // §23: a boundary stop on the manifest-lost path also loses
+            // every record it read above the tables' max seq (none merged).
+            if boundary {
+                lost = lost.saturating_add(above_bytes);
+                out.lost_segs
+                    .extend(above_segs.iter().filter_map(|&i| numbers.get(i)));
+            }
             for &n in numbers.iter().skip(cur + 1) {
                 // Re-review 2 (§14.3): one with no record loses nothing.
                 if may_hold_record(fs, &wal::segment_path(dir, n), n) {
@@ -2006,9 +2096,11 @@ fn read_wal(
             }
             out.bytes_lost = lost;
             // Re-review 4 (§17 H): the new floor segment links to the
-            // chain's tail, never read, claiming its whole length.
+            // chain's tail, never read. Re-review 7 (§23): its `prev_end`
+            // lies one byte past the tail's end, so that no replay can ever
+            // cross this link (a boundary stop, whatever the seqs).
             if let Some(&t) = numbers.last() {
-                out.link = Some((t, seg_len(t)?.max(WAL_HEADER)));
+                out.link = Some((t, seg_len(t)?.max(WAL_HEADER).saturating_add(1)));
             }
             out.max_seq = out
                 .ops

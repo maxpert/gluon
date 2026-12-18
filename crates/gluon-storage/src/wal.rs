@@ -1167,6 +1167,24 @@ pub struct Chain {
     /// a record (see `segment_holds_record`): damaged after their header
     /// was synced, not torn by a crash. Ascending.
     pub damaged: Vec<u64>,
+    /// Slice 059c (§23): where [`Chain::replay`]'s `Corruption` came from,
+    /// once it has returned one; see [`Chain::replay_stop`].
+    stop: Option<ReplayStop>,
+}
+
+/// Where a [`Chain::replay`] that returned `Corruption` stopped (slice
+/// 059c §23, the replay-boundary rule of offline repair).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayStop {
+    /// A record inside a segment, before its successor's `prev_end`, did
+    /// not read: every record before it was read and is sound.
+    Record,
+    /// The link between two segments did not hold: the successor's
+    /// `prev_end` lies outside the segment, or its `first_seq` is not the
+    /// seq after the segment's records up to that `prev_end`; or a header
+    /// changed after [`find_chain`] read it. The records already passed on
+    /// came from a chain whose continuity is broken.
+    Boundary,
 }
 
 /// What [`Chain::replay`] found at the end of the chain.
@@ -1248,6 +1266,7 @@ fn find_chain_inner(
             chain: Vec::new(),
             garbage: numbers,
             damaged,
+            stop: None,
         });
     };
 
@@ -1300,6 +1319,7 @@ fn find_chain_inner(
         chain,
         garbage,
         damaged,
+        stop: None,
     })
 }
 
@@ -1317,6 +1337,14 @@ impl Chain {
     /// The tail segment's number, if the chain has one.
     pub fn tail(&self) -> Option<u64> {
         self.headers.last().map(|h| h.0.number)
+    }
+
+    /// Slice 059c (§23): after [`Chain::replay`] returned `Corruption` of
+    /// its own (not one from its callback, nor an I/O error), whether it
+    /// stopped at a damaged record inside a segment or at a segment
+    /// boundary; `None` otherwise. Read-side only: recovery ignores it.
+    pub(crate) fn replay_stop(&self) -> Option<ReplayStop> {
+        self.stop
     }
 
     /// Slice 030 (F3): reads the tail, as [`Chain::replay`] will, and
@@ -1387,6 +1415,7 @@ impl Chain {
         let tail = *tail;
         let mut tail_end = (HEADER_LEN, tail.first_seq);
         let mut damaged = false;
+        self.stop = None;
         for i in 0..self.headers.len() {
             let header = self.headers[i].0;
             let number = header.number;
@@ -1395,6 +1424,7 @@ impl Chain {
                 None => read_whole(&*self.fs.open(&segment_path(&self.dir, number))?)?,
             };
             if decode_header(&bytes, number) != Some(header) {
+                self.stop = Some(ReplayStop::Boundary);
                 return Err(Error::corruption(format!(
                     "WAL segment {number}: its header changed during recovery"
                 )));
@@ -1405,18 +1435,20 @@ impl Chain {
             match self.headers.get(i + 1).map(|h| h.0) {
                 Some(next) => {
                     let prev_end = next.prev_end;
-                    let limit = usize::try_from(prev_end)
+                    let Some(limit) = usize::try_from(prev_end)
                         .ok()
                         .filter(|&e| e >= HEADER_LEN && e <= seg.bytes.len())
-                        .ok_or_else(|| {
-                            Error::corruption(format!(
-                                "WAL segment {number} is {} bytes but segment {} says it ends at {prev_end}",
-                                seg.bytes.len(),
-                                next.number
-                            ))
-                        })?;
+                    else {
+                        self.stop = Some(ReplayStop::Boundary);
+                        return Err(Error::corruption(format!(
+                            "WAL segment {number} is {} bytes but segment {} says it ends at {prev_end}",
+                            seg.bytes.len(),
+                            next.number
+                        )));
+                    };
                     let end = read_records(&seg, limit, &mut record)?;
                     if let Some(why) = end.why {
+                        self.stop = Some(ReplayStop::Record);
                         return Err(Error::corruption(format!(
                             "WAL segment {number}: {why} at offset {}, before its successor's \
                              prev_end {prev_end}",
@@ -1424,6 +1456,7 @@ impl Chain {
                         )));
                     }
                     if next.first_seq != end.next_seq {
+                        self.stop = Some(ReplayStop::Boundary);
                         return Err(Error::corruption(format!(
                             "WAL segment {} starts at seq {}, but segment {number} continues \
                              at {} by its prev_end {prev_end}",
@@ -2122,6 +2155,90 @@ mod tests {
         let mut h = held(&log);
         seal_recovered_charged(&fs, dir, 1, &mut h).unwrap();
         check("seal_recovered_charged");
+    }
+
+    /// Slice 059c (§23): [`Chain::replay_stop`] tells a damaged record
+    /// inside a segment from a broken link between two segments: a
+    /// successor's `first_seq` that does not continue the records, or its
+    /// `prev_end` past the segment's end, is `Boundary`; a bad record before
+    /// `prev_end` is `Record`; a clean replay is `None`.
+    #[test]
+    fn replay_stop_tells_a_record_from_a_boundary() {
+        // Segment 1 with three records (seqs 1..=3), then segment 2 after
+        // it with the given `prev_end` and `first_seq`; `flip` damages a
+        // byte of segment 1's second record.
+        let run = |prev_end: Option<u64>, first_seq: Seq, flip: bool| -> Option<ReplayStop> {
+            let sim = SimFs::new();
+            let dir = Path::new("/db");
+            let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+            fs.create_dir_all(&wal_dir(dir)).unwrap();
+            let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+            let mut ends = Vec::new();
+            for i in 0..3u64 {
+                let mut b = WriteBatch::new();
+                b.put(format!("k{i}").as_bytes(), &[b'v'; 40]);
+                w.append(i + 1, b.body()).unwrap();
+                ends.push(w.len());
+            }
+            w.sync().unwrap();
+            let len = w.len();
+            drop(w);
+            if flip {
+                let path = segment_path(dir, 1);
+                let mut bytes = sim.read_all(&path).unwrap();
+                let at = usize::try_from((ends[0] + ends[1]) / 2).unwrap();
+                bytes[at] ^= 0x10;
+                fs.remove(&path).unwrap();
+                let mut f = fs.create(&path).unwrap();
+                f.append(&bytes).unwrap();
+                f.sync().unwrap();
+            }
+            drop(WalWriter::create(&fs, dir, 2, 1, prev_end.unwrap_or(len), first_seq).unwrap());
+            let mut chain = find_chain(&fs, dir, 1).unwrap();
+            assert_eq!(chain.chain, vec![1, 2]);
+            let res = chain.replay(|_| Ok(()));
+            match chain.replay_stop() {
+                None => assert!(res.is_ok(), "no stop, but {res:?}"),
+                Some(_) => assert!(matches!(res, Err(Error::Corruption(_))), "{res:?}"),
+            }
+            chain.replay_stop()
+        };
+        assert_eq!(run(None, 4, false), None, "a clean link");
+        assert_eq!(
+            run(None, 10, false),
+            Some(ReplayStop::Boundary),
+            "first_seq does not continue the records"
+        );
+        assert_eq!(
+            run(None, 3, false),
+            Some(ReplayStop::Boundary),
+            "first_seq below the records' next seq"
+        );
+        // One byte past the segment's end: the link repair names after a
+        // chain stop (re-review 7).
+        let len_plus_one = {
+            let sim = SimFs::new();
+            let dir = Path::new("/db");
+            let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+            fs.create_dir_all(&wal_dir(dir)).unwrap();
+            let mut w = WalWriter::create(&fs, dir, 1, 0, 0, 1).unwrap();
+            for i in 0..3u64 {
+                let mut b = WriteBatch::new();
+                b.put(format!("k{i}").as_bytes(), &[b'v'; 40]);
+                w.append(i + 1, b.body()).unwrap();
+            }
+            w.len() + 1
+        };
+        assert_eq!(
+            run(Some(len_plus_one), 4, false),
+            Some(ReplayStop::Boundary),
+            "prev_end past the segment's end"
+        );
+        assert_eq!(
+            run(None, 4, true),
+            Some(ReplayStop::Record),
+            "a damaged record before prev_end"
+        );
     }
 
     /// Review round 2, L1: a segment whose header, when replay reopens it,
