@@ -185,7 +185,17 @@
 //!   below) is what keeps it from replaying past a damaged record there.
 //!   (Re-review 7: when the chain stops before `T`, `prev_end` is one byte
 //!   past `T`'s end rather than its whole length, so that the link can
-//!   never be crossed.)
+//!   never be crossed. Re-review 8: unless open's walk of the old store
+//!   reaches `T`, where the link is the one a rollover would have made and
+//!   a marker keeps the manifest-lost path from crossing it; see below.)
+//!
+//!   The paragraph above, "before the commit, a lenient open and a rerun
+//!   ... stop exactly where they stopped before", holds when their walk
+//!   starts at or below the stop. Re-review 8 (§25 M1) found the case where
+//!   it does not: a `rebuild_manifest` repair whose chain, from the lowest
+//!   segment, stops in an obsolete segment below the live manifest's
+//!   floor. Open walks from that floor, reads `T` whole and crossed into
+//!   `w`, where the one byte past `T`'s end failed it.
 //!
 //!   **Open is unchanged.** Two other mechanisms were rejected:
 //!   - **Creating the segment under a temporary name and renaming it into
@@ -263,17 +273,24 @@
 //! replay whose first error is at a segment boundary
 //! ([`wal::ReplayStop::Boundary`]: a successor's `prev_end` outside the
 //! segment; its `first_seq` not the seq after the segment's records up to
-//! that `prev_end`; or a header that changed after the chain was found)
-//! merges none of the chain's records. Every record it read with an op
-//! above the tables' max seq counts in [`WalRepair::bytes_lost`], beside
-//! the rest of the chain from the stop (counted as for any stop), and the
-//! segments holding them are copied into `lost/` before the commit like
-//! every segment that lost bytes (§9 M3). `lost()` follows from
-//! `bytes_lost`: a discarded chain with no record above the tables' max
-//! seq lost nothing a table does not hold, so it is not forced (§20 test 3
-//! needs that). A replay that stops at a damaged record inside a segment
-//! ([`wal::ReplayStop::Record`]) keeps its records up to that record, as
-//! before (§2.3, §17 H).
+//! that `prev_end`; or a header that changed after the chain was found;
+//! and, since re-review 8, a link into a marked floor segment, below)
+//! merges none of the records it read before the boundary. Every one of
+//! them with an op above the tables' max seq counts in
+//! [`WalRepair::bytes_lost`], beside the rest of the segment it stopped in,
+//! and the segments holding them are copied into `lost/` before the commit
+//! like every segment that lost bytes (§9 M3). Re-review 8 (§25 M2): the
+//! replay is then retried with the segment after the boundary as its floor
+//! (`find_chain` from it walks the same chain, from there), and again at
+//! each later boundary; each retry's floor lies above the last one's, so
+//! this ends. Only the replay that does not stop at a boundary keeps its
+//! records. `lost()` follows from `bytes_lost`: a discarded part with no
+//! record above the tables' max seq lost nothing a table does not hold, so
+//! it is not forced (§20 test 3 needs that). A replay that stops at a
+//! damaged record inside a segment ([`wal::ReplayStop::Record`]) keeps its
+//! records up to that record and loses the rest of its chain, as before
+//! (§2.3, §17 H): it is never retried, since every record after it lies
+//! past a damaged record.
 //!
 //! A missing segment inside a walk is not a replay at all: `find_chain`
 //! refuses that floor and the next one up is tried, so a chain is replayed
@@ -290,7 +307,15 @@
 //!   segment's end, and its `first_seq` the seq after its records. So a
 //!   boundary error is a repair's link or damage to a link, and in neither
 //!   case are the records before it known to continue into the ones after
-//!   it. The cost is an over-report at most.
+//!   it. The cost is not only an over-report (re-review 8 corrects this):
+//!   at a boundary made by damage (a truncated segment, say) the records
+//!   before it are intact, acknowledged writes, and they are dropped:
+//!   counted in `bytes_lost`, copied into `lost/` (never deleted), but not
+//!   merged. Since re-review 8 only the part before the boundary is
+//!   dropped; the records after it are merged by the retry. At a repair's
+//!   link the records before it are the old chain's, which that repair
+//!   merged into its outputs or counted lost, so dropping them again loses
+//!   nothing and counts them a second time (an over-report).
 //! - **Decision 2's unsealed-tail link** (`w → (T, e)`: the chain reaches
 //!   `T`, but its seq does not continue to `last_seq`) **is a boundary
 //!   error.** The link is made exactly when `T`'s next seq is not
@@ -313,23 +338,70 @@
 //!   is `T`'s last seq (possible on the manifest-lost path, where
 //!   `last_seq` may be the tables' max seq). One byte past the end fails
 //!   the `prev_end` check before any record of `T` is read, whatever the
-//!   seqs. Nothing else reads that `prev_end`: before the commit every walk
-//!   through `w` stops at the old chain's first error, below `T`; after it
-//!   `w` is the manifest's floor, whose `prev` neither `find_chain` nor
-//!   `verify_chain` follows.
-//! - **Buffering, not two passes.** [`read_wal`] already gathers the
-//!   chain's ops into its arena ([`WalOps`]), and the merge reads them only
-//!   after it returns, so no record reaches the merge before the replay has
-//!   ended. A boundary stop clears the arena. No memory is added: the arena
-//!   is the one there was, held outside the budget as open's replay holds
-//!   its memtable (§9 M4, a follow-up).
+//!   seqs. Re-review 8 (§25 M1) restricts it to the stores where nothing
+//!   else reads that `prev_end`: open's walk from the live manifest's
+//!   floor `F` stops at or before the chain's stop, which is so when `F`
+//!   is at or below the segment the chain stopped in (always on the
+//!   manifest path, where the chain starts at `F`), and when no manifest
+//!   reads (open fails before its walk). After the commit `w` is the
+//!   manifest's floor, whose `prev` neither `find_chain` nor
+//!   `verify_chain` follows. Otherwise, see "the link open crosses" below.
+//! - **Buffering, not two passes.** [`read_wal`] gathers each replay's ops
+//!   into an arena ([`WalOps`], one per attempt), and the merge reads only
+//!   the last attempt's, after it returns, so no record reaches the merge
+//!   before the replay has ended. A boundary stop drops its attempt's
+//!   arena before the retry builds the next. No memory is added: one arena
+//!   is held at a time, outside the budget as open's replay holds its
+//!   memtable (§9 M4, a follow-up).
 //! - **The manifest path, and open, are unchanged.** There the floor is the
 //!   manifest's `log_number` and every record is replayed as open replays
-//!   it. `db.rs` is not touched by this round.
+//!   it. `db.rs` is not touched by this round, nor by re-review 8's.
+//!
+//! # Decisions of re-review 8's fixes (§25)
+//!
+//! - **The link open crosses (M1).** When the chain stops before its tail
+//!   `T` in a segment below the live manifest's floor `F` (a
+//!   `rebuild_manifest` repair, which walks from the lowest segment, of a
+//!   store whose damage is in an obsolete segment), open's walk of the old
+//!   store starts above the stop and reaches `T`. The new floor segment `w`
+//!   then links to `T` as a rollover would: `prev_end` where `T`'s records
+//!   end, read now as open reads a tail ([`tail_end`]), and `first_seq` the
+//!   seq after them. Repair's `last_seq` is raised to that seq minus one
+//!   when below (those seqs were used, by records it lost), so `w`'s
+//!   `first_seq` stays `last_seq + 1`, as the repaired store's open needs.
+//!   Open of the old store after a failed run then reads `T` to where it
+//!   read it as its tail, then an empty tail `w` with the same seq: it
+//!   reads what it read before (`repair_review9_floor` tests 1 and 2,
+//!   `repair_review9_marker` test 1 with live records in `T`). `F` comes
+//!   from the live manifest, read on the `rebuild_manifest` path for this
+//!   alone; one that does not read is no floor (open fails before its
+//!   walk), and the link stays one byte past `T`'s end.
+//! - **The floor marker (M1).** Such a link is crossable by its bytes, so
+//!   it no longer gives the guarantee the extra byte gave. Repair marks `w`
+//!   instead: an empty file `lost/<w:016x>.repair-floor`, created and
+//!   synced, and `lost/` synced, after `w` (so that it never names a free
+//!   number) and before the manifest. Only repair reads it: on the
+//!   manifest-lost path a replay that reaches a link into a marked segment
+//!   stops there, as at a boundary ([`replay_attempt`]), drops what it read
+//!   and is retried from `w`. Nothing removes a marker once the commit may
+//!   have happened: a failed install removes it only when the live
+//!   manifest still names the old floor afterwards. `lost/` is the place
+//!   because nothing there is deleted (§1), and the name parses as no
+//!   store file, so open, verify and [`lost_still_lost`] pass over it.
+//!   New numbers lie above every marked one. Rejected: a flag in `w`'s
+//!   header (its reserved field must be 0, or open refuses the header, a
+//!   format change), and keeping the extra byte with open learning to
+//!   cross it (a change to open).
+//! - **The retry (M2)**, above in "the rule". `repair_review9_floor` test 3
+//!   and `repair_review9_marker` test 3 pin it.
+//! - **L1** (the segments a boundary stop drops are copied into `lost/`
+//!   before the commit) is kept per attempt; `repair_review9_floor` test 4
+//!   pins it.
 //!
 //! **Why the invariant holds.** Let `O` be the old segments a committed
 //! repair leaves to its pass, all below its new floor segment `w`; the old
-//! chain `c_1 < … < c_k = T`, its first damaged record in `j = c_i`.
+//! chain `c_1 < … < c_k = T` (the one the repair read), its first damaged
+//! record in `j = c_i`.
 //!
 //! 1. **The only way in.** Every walk (`wal::find_chain`) starts at the
 //!    newest segment with a valid header and follows `prev` links. The
@@ -343,16 +415,26 @@
 //!    chain read); the sealed tail's (the chain read cleanly from its floor
 //!    to `T`, and `T` was trimmed to its records before the commit, so no
 //!    damaged record lies on it at all); decision 2's or the chain-stop
-//!    one, each a boundary error on every replay that reaches it (above).
-//! 3. **A walk across a chain-stop or decision-2 link.** The replay stops
-//!    at its first error. If that is a damaged record inside a segment of
-//!    `O`, every record kept precedes it on the walk. Otherwise it reaches
-//!    `w → T`, a boundary error, and nothing of the chain is merged. So if
-//!    `j` is on the walk the replay stops there, keeping what the first run
-//!    kept; if `j` is gone (removed, moved, or a removal of a later segment
-//!    lost by a crash or a failed sync) the replay meets no damage before
-//!    the link and merges nothing. This holds for any subset of `O` left in
-//!    `wal/`, whatever order the removals ran or survived in.
+//!    one, each a boundary error on every replay that reaches it (above);
+//!    or the link open crosses (re-review 8), whose `w` is marked, durably,
+//!    before the commit, so that on the manifest-lost path every replay
+//!    that reaches it stops there as at a boundary. No marker of a
+//!    committed repair is ever removed.
+//! 3. **A walk across a chain-stop, decision-2 or marked link.** The
+//!    replay stops at its first error. If that is a damaged record inside
+//!    a segment of `O`, every record kept precedes it on the walk, and a
+//!    stop at a damaged record is never retried. If it is a boundary inside
+//!    `O` (damage to a link), the retry is a walk of a part of `O` from the
+//!    segment after it, to which this step applies again. Otherwise the
+//!    replay reaches `w → T`, a boundary: it drops every record it read
+//!    (all in `O`) and is retried from `w`, whose chain holds no segment of
+//!    `O`, so it merges the records from `w` up (written after the commit)
+//!    and none of `O` (re-review 8, M2). So if `j` is on the walk the
+//!    replay stops there, keeping what the first run kept; if `j` is gone
+//!    (removed, moved, or a removal of a later segment lost by a crash or a
+//!    failed sync) no replay merges a record of `O` after `j`'s place. This
+//!    holds for any subset of `O` left in `wal/`, whatever order the
+//!    removals ran or survived in.
 //! 4. **A walk that does not cross `w → T`.** Either its floor is at or
 //!    above `w` (every manifest-path walk after the commit; a manifest-lost
 //!    walk once `T`, or a segment between the floor and `T`, is gone, since
@@ -361,11 +443,18 @@
 //!    over-report. Or the walk starts inside `O`, which needs every segment
 //!    from `w` up gone or with a bad header. The engine never removes its
 //!    newest segment, so only damage to those headers gets there (below).
-//! 5. **Before the commit** the manifest's floor is the old one, below `j`,
-//!    and `w`, if created, links to `T` as above: the replay stops at the
-//!    old chain's first error exactly where it stopped before (re-review 4).
+//! 5. **Before the commit** the manifest's floor `F` is the old one. When
+//!    `F` is at or below the segment the chain stopped in (always on the
+//!    manifest path), open's replay, and a rerun's, stops at the old
+//!    chain's first error exactly where it stopped before (re-review 4),
+//!    never reaching the extra byte. When `F` lies above it, `w`'s link is
+//!    the one a rollover makes, so open reads `T` and then an empty tail
+//!    with the seq it read before, and a manifest-path rerun merges what
+//!    the reference merges (re-review 8). A manifest-lost rerun walks from
+//!    the lowest segment again and stops where the first run stopped, below
+//!    the link.
 //!
-//! **Residuals**, each needing damage beyond the removals and crashes:
+//! **Residuals**, each needing faults beyond one removal or crash:
 //! - a second damaged record inside `O` after the commit (bit rot), with
 //!   `j` gone: the replay stops there, before the link, and keeps the
 //!   records between `j`'s place and it;
@@ -373,7 +462,31 @@
 //!   `O`, and with `j` gone `T` is a clean tail;
 //! - the sealed link with old segments left over is 059d's leftover risk
 //!   ([`RepairReport::leftover_risk`]): their records are real, but the
-//!   outputs may have dropped a tombstone that shadowed them.
+//!   outputs may have dropped a tombstone that shadowed them;
+//! - the old chain from `j` up all left in `wal/` (the pass and each later
+//!   open's step 9 failing at each removal from `T` down, the manifest then
+//!   lost) with records written from `w` up: the replay stops at `j` and
+//!   loses them (counted, copied into `lost/`); it merges nothing past `j`
+//!   (`repair_review9_marker` test 2, last case);
+//! - the marker cannot tell a committed repair from one that crashed
+//!   between the marker and the commit (on the manifest-lost path nothing
+//!   says which manifest was live). If an open of the old store then
+//!   removes the segments below its floor (`j` among them), and the
+//!   manifest is lost before a flush moves the floor past `w`, a rebuild
+//!   reaches the marked link and drops the old store's records from `F` to
+//!   `T` (counted, copied into `lost/`) while keeping those from `w` up.
+//!   It merges nothing past a damaged record; dropping is the side the
+//!   rule takes;
+//! - the link open crosses ignores damage in `T` past its records: a
+//!   strict open of the old store after a failed run reads `T` to where its
+//!   records end and opens, as a lenient open does, where a strict open
+//!   before the run refused `T`'s proven damage. `T`'s bytes are in `lost/`
+//!   (copied before the commit, as every segment after a stop that holds a
+//!   record);
+//! - when `T`'s next seq is not above the repair's `last_seq` (a table
+//!   above the WAL's tail, as §19 L1), `w`'s `first_seq` stays
+//!   `last_seq + 1` and the old store does not open after a failed run, as
+//!   with decision 2's link.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -773,7 +886,19 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         Some(st) => WalFloor::Manifest(st.log_number),
         None => WalFloor::Lowest(table_seq_max),
     };
-    let walr = read_wal(&fs, dir, &wal_names, &lost_names, wal_floor)?;
+    // Re-review 8 (§25 M1): where open walks the old store from, read even
+    // when `rebuild_manifest` forces the manifest-lost path (only the new
+    // floor segment's link depends on it). A manifest that does not read
+    // is none: open fails on it before its walk.
+    let live_floor = match &manifest {
+        Some(st) => Some(st.log_number),
+        None if opts.rebuild_manifest => read_manifest(&fs, dir)
+            .ok()
+            .flatten()
+            .map(|st| st.log_number),
+        None => None,
+    };
+    let walr = read_wal(&fs, dir, &wal_names, &lost_names, wal_floor, live_floor)?;
     if rebuilt && plan.inputs.is_empty() && walr.segments == 0 {
         return Err(Error::InvalidArgument(format!(
             "repair: {}: no table and no WAL segment can be identified",
@@ -788,7 +913,9 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .as_ref()
         .map_or(0, |st| st.last_seq)
         .max(table_seq_max)
-        .max(walr.max_seq);
+        .max(walr.max_seq)
+        // §25 M1: a link open crosses continues the old tail's seqs.
+        .max(walr.compat.map_or(0, |next| next.saturating_sub(1)));
 
     // 3. The budget.
     let share = budget::background_reserve(&opts.open);
@@ -832,6 +959,16 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // lost/ and counted again here, so that after this commit the new
         // floor lies above them and no later run counts them a third time.
         .max(walr.lost_aside_max.unwrap_or(0))
+        // §25 M1: above every segment a floor marker names, so that a
+        // marker never names a segment of a later run.
+        .max(
+            lost_names
+                .iter()
+                .filter_map(|n| parse_floor_marker(n))
+                .filter(|&n| n < db::LOST_NUMBER_LIMIT)
+                .max()
+                .unwrap_or(0),
+        )
         .checked_add(1)
         .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
 
@@ -1016,6 +1153,19 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
             prev_end,
             last_seq.saturating_add(1),
         )?);
+        // Re-review 8 (§25 M1): a link open crosses is marked, durably,
+        // before the commit, so that the manifest-lost path never merges a
+        // record across it (see the module docs). After the segment, so
+        // that the marker never names a number not yet taken.
+        let marked = seal.is_none() && walr.compat.is_some();
+        if marked {
+            lost.prepare()?;
+            let lost_dir = dir.join(db::LOST_DIR);
+            let mut f = fs.create(&lost_dir.join(floor_marker_name(w)))?;
+            f.sync()?;
+            drop(f);
+            fs.sync_dir(&lost_dir)?;
+        }
         let level = output_level(&opts.open, &metas);
         let mut levels = vec![Vec::new(); level + 1];
         levels[level] = metas;
@@ -1026,7 +1176,26 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
             last_seq,
             identity,
         };
-        drop(ManifestWriter::create(&fs, dir, m, &snapshot)?);
+        match ManifestWriter::create(&fs, dir, m, &snapshot) {
+            Ok(mw) => drop(mw),
+            Err(e) => {
+                // §25 M1: a marker of a repair that did not commit would
+                // keep a later manifest-lost repair from crossing a link
+                // the live store still uses; it goes when the live
+                // manifest is shown to be the old one (best effort: a
+                // crash, or a failure here, leaves it; see the module docs).
+                if marked
+                    && let Ok(Some(st)) = read_manifest(&fs, dir)
+                    && st.log_number != w
+                {
+                    let lost_dir = dir.join(db::LOST_DIR);
+                    if fs.remove(&lost_dir.join(floor_marker_name(w))).is_ok() {
+                        let _ = fs.sync_dir(&lost_dir);
+                    }
+                }
+                return Err(e);
+            }
+        }
         // 5.4 The originals to lost/. Past the commit nothing fails the
         // repair (review 1, H1): a file not moved, or not durably, is
         // listed in `not_moved`.
@@ -1857,10 +2026,22 @@ struct WalRead {
     tail: Option<(u64, u64, Seq)>,
     /// Re-review 4 (§17 H): the old chain's last segment and the
     /// `prev_end` the new floor segment names when it is not the sealed
-    /// tail's successor: where the tail's records end, or, when the chain
-    /// stops before its tail, the tail's whole length. `None` when no chain
-    /// reads. See [`repair`]'s floor segment.
+    /// tail's successor: where the tail's records end; or, when the chain
+    /// stops before its tail, one byte past the tail's length (re-review 7)
+    /// or, when open's walk would cross the link ([`WalRead::compat`]),
+    /// where the tail's records end. `None` when no chain reads. See
+    /// [`repair`]'s floor segment.
     link: Option<(u64, u64)>,
+    /// Re-review 8 (§25 M1): when the chain stops before its tail `T` but
+    /// the live manifest's floor lies above the stop (a `rebuild_manifest`
+    /// repair of a store whose damage is in an obsolete segment), open's
+    /// walk of the old store reaches `T`, so the link names where `T`'s
+    /// records end, and this is the seq after them: the new floor
+    /// segment's `first_seq` when it is above `last_seq + 1`, so that open
+    /// crosses the link exactly as it reads `T` as its tail. The new
+    /// segment is then marked in `lost/` ([`floor_marker_name`]) so that
+    /// the manifest-lost path never merges a record across the link.
+    compat: Option<Seq>,
     /// Segments in `wal/`.
     segments: u64,
     /// The segments whose bytes count in `bytes_lost` (review 1, M3: copied
@@ -1883,14 +2064,173 @@ const WAL_RECORD_FRAME: u64 = 32 + 8;
 /// A WAL segment's header.
 const WAL_HEADER: u64 = 64;
 
+/// Re-review 8 (§25 M1): the name in `lost/` of the marker a repair writes,
+/// before its commit, for its new floor segment `w` when `w`'s link to the
+/// old chain is one open crosses ([`WalRead::compat`]). Only repair reads
+/// it: on the manifest-lost path a replay never merges a record across a
+/// link into a marked segment. It does not parse as a table, a manifest or
+/// a WAL segment, so open, verify and [`lost_still_lost`] pass over it.
+fn floor_marker_name(w: u64) -> String {
+    format!("{w:016x}{FLOOR_MARKER_SUFFIX}")
+}
+
+const FLOOR_MARKER_SUFFIX: &str = ".repair-floor";
+
+/// The segment number a [`floor_marker_name`] names, exactly as written.
+fn parse_floor_marker(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(FLOOR_MARKER_SUFFIX)?;
+    if stem.len() != 16 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u64::from_str_radix(stem, 16).ok()
+}
+
+/// Re-review 8 (§25 M1): segment `t` read as open reads a chain's tail:
+/// where its records end and the seq after them. `None` when `t` is not
+/// the newest segment with a valid header, or no longer reads as one.
+/// Reads `t` whole, uncharged, as the other reads of one segment here.
+fn tail_end(fs: &Arc<dyn Fs>, dir: &Path, t: u64) -> Result<Option<(u64, Seq)>> {
+    let mut c = match wal::find_chain(fs, dir, t) {
+        Ok(c) => c,
+        Err(Error::Corruption(_) | Error::InvalidArgument(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if c.chain != [t] {
+        return Ok(None);
+    }
+    match c.replay(|_| Ok(())) {
+        Ok(end) => Ok(end
+            .tail
+            .filter(|&(n, _)| n == t)
+            .map(|(_, e)| (e, end.max_seq.saturating_add(1)))),
+        Err(Error::Corruption(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What one replay of a chain read ([`replay_attempt`]).
+#[derive(Debug, Default)]
+struct Attempt {
+    /// The ops above the floor's seq, in log order.
+    ops: WalOps,
+    frags: Vec<SalvagedFrag>,
+    /// Records holding an op above the floor's seq.
+    records: u64,
+    /// Re-review 7 (§23): the bytes of those records, and the places on the
+    /// chain of the segments holding them (what a boundary stop loses).
+    above_bytes: u64,
+    above_segs: Vec<usize>,
+    /// The segment the replay is in (by its place on the chain), its
+    /// length, and the offset where its last good record ends.
+    at_seg: Option<usize>,
+    seg_bytes: u64,
+    off: u64,
+    /// Re-review 8 (§25 M1): the replay was stopped at a link into a marked
+    /// floor segment ([`floor_marker_name`]).
+    marker_stop: bool,
+}
+
+/// Replays `chain`, gathering every op above `above`. A link into a segment
+/// of `marked` stops it (`Corruption`, [`Attempt::marker_stop`]). The outer
+/// `Err` is a record body that does not decode.
+fn replay_attempt(
+    chain: &mut wal::Chain,
+    above: Seq,
+    marked: &[u64],
+) -> Result<(Result<wal::ChainEnd>, Attempt)> {
+    let mut a = Attempt {
+        off: WAL_HEADER,
+        ..Attempt::default()
+    };
+    let mut own_error: Option<Error> = None;
+    let res = chain.replay(|ev| {
+        match ev {
+            ReplayEvent::Held(n) if n > 0 => {
+                a.at_seg = Some(a.at_seg.map_or(0, |i| i + 1));
+                a.seg_bytes = n;
+                a.off = WAL_HEADER;
+            }
+            ReplayEvent::SegmentEnd { next, .. } if marked.contains(&next) => {
+                a.marker_stop = true;
+                return Err(Error::corruption(format!(
+                    "repair: WAL segment {next} is a repair's floor segment"
+                )));
+            }
+            ReplayEvent::Held(_) | ReplayEvent::SegmentEnd { .. } => {}
+            ReplayEvent::Record(seq, body) => {
+                let frame = WAL_RECORD_FRAME + body.len() as u64;
+                a.off = a.off.saturating_add(frame);
+                let mut merged = false;
+                let iter = match BatchIter::new(body) {
+                    Ok(it) => it,
+                    Err(e) => {
+                        own_error = Some(e);
+                        return Err(Error::corruption("repair: a WAL body"));
+                    }
+                };
+                for (i, op) in iter.enumerate() {
+                    let op = match op {
+                        Ok(op) => op,
+                        Err(e) => {
+                            own_error = Some(e);
+                            return Err(Error::corruption("repair: a WAL body"));
+                        }
+                    };
+                    let s = seq + i as u64;
+                    if s <= above {
+                        continue;
+                    }
+                    merged = true;
+                    match op {
+                        BatchOp::Point { kind, key, value } => {
+                            let at = a.ops.arena.len();
+                            a.ops.arena.extend_from_slice(key);
+                            a.ops.arena.extend_from_slice(value);
+                            a.ops.ops.push(WalOp {
+                                at,
+                                key_len: key.len(),
+                                value_len: value.len(),
+                                seq: s,
+                                kind,
+                            });
+                        }
+                        BatchOp::Range { start, end } => a.frags.push(SalvagedFrag {
+                            start: start.to_vec(),
+                            end: end.map(<[u8]>::to_vec),
+                            seq: s,
+                        }),
+                    }
+                }
+                if merged {
+                    a.records += 1;
+                    a.above_bytes = a.above_bytes.saturating_add(frame);
+                    let i = a.at_seg.unwrap_or(0);
+                    if a.above_segs.last() != Some(&i) {
+                        a.above_segs.push(i);
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    if let Some(e) = own_error {
+        return Err(e);
+    }
+    Ok((res, a))
+}
+
 /// Reads the WAL from `floor` as recovery does: records up to the first bad
 /// one; the rest of the chain from there is counted as bytes lost.
+/// `live_floor` is the floor of the live manifest when one reads (on the
+/// manifest-lost path too, when `rebuild_manifest` forced it): where open
+/// would walk the old store from (§25 M1).
 fn read_wal(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     wal_names: &[String],
     lost_names: &[String],
     floor: WalFloor,
+    live_floor: Option<u64>,
 ) -> Result<WalRead> {
     let mut segs: Vec<u64> = wal_names
         .iter()
@@ -1945,7 +2285,7 @@ fn read_wal(
         out.lost_aside_max = max;
         return Ok(out);
     };
-    let numbers = chain.chain.clone();
+    let first_chain = chain.chain.clone();
     // Re-review L-4: on the manifest-lost path a chain found from a floor
     // above the lowest segment leaves the segments below it off the chain:
     // one that holds a record (its header damaged, or its link to the
@@ -1953,7 +2293,7 @@ fn read_wal(
     // against the tables' without a chain, so it counts whole.
     let mut below_lost: Vec<u64> = Vec::new();
     if matches!(floor, WalFloor::Lowest(_))
-        && let Some(&first) = numbers.first()
+        && let Some(&first) = first_chain.first()
     {
         for &n in segs.iter().filter(|&&n| n < first) {
             if wal_holds_record(fs, dir, n)? {
@@ -1965,106 +2305,99 @@ fn read_wal(
     // although a record in them proves them synced. Their records are not
     // salvaged (a follow-up): every byte of them is lost.
     let damaged = chain.damaged.clone();
-    // Where the replay is: the segment (by its place on the chain), its
-    // length, and the offset where its last good record ends.
-    let mut at_seg: Option<usize> = None;
-    let mut seg_bytes = 0u64;
-    let mut off = WAL_HEADER;
-    let mut own_error: Option<Error> = None;
-    let (arena, ops) = (&mut out.ops.arena, &mut out.ops.ops);
-    let frags = &mut out.frags;
-    let mut records = 0u64;
-    // Re-review 7 (§23): the bytes of the records read that hold an op
-    // above `above` (those a boundary stop discards), and the places on the
-    // chain of the segments holding them.
-    let mut above_bytes = 0u64;
-    let mut above_segs: Vec<usize> = Vec::new();
-    let res = chain.replay(|ev| {
-        match ev {
-            ReplayEvent::Held(n) if n > 0 => {
-                at_seg = Some(at_seg.map_or(0, |i| i + 1));
-                seg_bytes = n;
-                off = WAL_HEADER;
+    // Re-review 8 (§25 M1): the floor segments of repairs that made a link
+    // open crosses; on the manifest-lost path a replay never merges across
+    // one (see the module docs).
+    let marked: Vec<u64> = match floor {
+        WalFloor::Lowest(_) => lost_names
+            .iter()
+            .filter_map(|n| parse_floor_marker(n))
+            .collect(),
+        WalFloor::Manifest(_) => Vec::new(),
+    };
+    // Re-review 8 (§25 M2): on the manifest-lost path a replay that stops
+    // at a boundary loses the records it read (the replay-boundary rule)
+    // and is retried with the segment after the boundary as its floor, so
+    // that the records on the segments after the boundary are kept. Each
+    // retry's floor lies above the last one's, so this ends.
+    let mut lost = 0u64;
+    let (numbers, cur, res, att) = loop {
+        let numbers = chain.chain.clone();
+        let (res, att) = replay_attempt(&mut chain, above, &marked)?;
+        let cur = att.at_seg.unwrap_or(0);
+        let boundary = matches!(floor, WalFloor::Lowest(_))
+            && matches!(res, Err(Error::Corruption(_)))
+            && (att.marker_stop || chain.replay_stop() == Some(wal::ReplayStop::Boundary));
+        if !boundary {
+            break (numbers, cur, res, att);
+        }
+        // §23: the rest of the segment it stopped in, and every record it
+        // read with an op above the tables' max seq (none merged); the
+        // segments holding them are copied into lost/ before the commit.
+        let rest = att.seg_bytes.saturating_sub(att.off);
+        if rest > 0
+            && let Some(&n) = numbers.get(cur)
+        {
+            out.lost_segs.push(n);
+        }
+        lost = lost.saturating_add(rest).saturating_add(att.above_bytes);
+        out.lost_segs
+            .extend(att.above_segs.iter().filter_map(|&i| numbers.get(i)));
+        // The segment after the boundary. With no segment held yet, the
+        // header of the chain's first segment changed (a boundary too):
+        // that segment counts whole and the next one is the floor.
+        let next_i = match att.at_seg {
+            Some(i) => i + 1,
+            None => {
+                if let Some(&n) = numbers.first()
+                    && may_hold_record(fs, &wal::segment_path(dir, n), n)
+                {
+                    lost = lost.saturating_add(seg_len(n)?);
+                    out.lost_segs.push(n);
+                }
+                1
             }
-            ReplayEvent::Held(_) | ReplayEvent::SegmentEnd { .. } => {}
-            ReplayEvent::Record(seq, body) => {
-                let frame = WAL_RECORD_FRAME + body.len() as u64;
-                off = off.saturating_add(frame);
-                let mut merged = false;
-                let iter = match BatchIter::new(body) {
-                    Ok(it) => it,
-                    Err(e) => {
-                        own_error = Some(e);
-                        return Err(Error::corruption("repair: a WAL body"));
-                    }
-                };
-                for (i, op) in iter.enumerate() {
-                    let op = match op {
-                        Ok(op) => op,
-                        Err(e) => {
-                            own_error = Some(e);
-                            return Err(Error::corruption("repair: a WAL body"));
-                        }
-                    };
-                    let s = seq + i as u64;
-                    if s <= above {
-                        continue;
-                    }
-                    merged = true;
-                    match op {
-                        BatchOp::Point { kind, key, value } => {
-                            let at = arena.len();
-                            arena.extend_from_slice(key);
-                            arena.extend_from_slice(value);
-                            ops.push(WalOp {
-                                at,
-                                key_len: key.len(),
-                                value_len: value.len(),
-                                seq: s,
-                                kind,
-                            });
-                        }
-                        BatchOp::Range { start, end } => frags.push(SalvagedFrag {
-                            start: start.to_vec(),
-                            end: end.map(<[u8]>::to_vec),
-                            seq: s,
-                        }),
-                    }
-                }
-                records += u64::from(merged);
-                if merged {
-                    above_bytes = above_bytes.saturating_add(frame);
-                    let i = at_seg.unwrap_or(0);
-                    if above_segs.last() != Some(&i) {
-                        above_segs.push(i);
-                    }
-                }
+        };
+        let retry = match numbers.get(next_i) {
+            Some(&next) => match wal::find_chain(fs, dir, next) {
+                Ok(c) if c.tail().is_some() && c.chain.first() == Some(&next) => Some(c),
+                Ok(_) | Err(Error::Corruption(_) | Error::InvalidArgument(_)) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        match retry {
+            Some(c) => chain = c,
+            None => {
+                // No chain reads from there (the directory changed): every
+                // later segment of this chain counts as for a stop, none
+                // of this attempt's records is merged.
+                let mut att = att;
+                att.ops = WalOps::default();
+                att.frags.clear();
+                att.records = 0;
+                att.seg_bytes = 0;
+                att.off = WAL_HEADER;
+                let cur = next_i.saturating_sub(1);
+                break (
+                    numbers,
+                    cur,
+                    Err(Error::corruption("repair: a WAL retry")),
+                    att,
+                );
             }
         }
-        Ok(())
-    });
-    if let Some(e) = own_error {
-        return Err(e);
-    }
-    out.records = records;
-    let cur = at_seg.unwrap_or(0);
-    // Re-review 7 (§23), the replay-boundary rule: on the manifest-lost
-    // path, a replay whose first error is at a segment boundary merges none
-    // of its records (see the module docs, "The replay-boundary rule").
-    let boundary = matches!(floor, WalFloor::Lowest(_))
-        && matches!(res, Err(Error::Corruption(_)))
-        && chain.replay_stop() == Some(wal::ReplayStop::Boundary);
-    if boundary {
-        out.ops = WalOps::default();
-        out.frags = Vec::new();
-        out.records = 0;
-    }
+    };
+    out.ops = att.ops;
+    out.frags = att.frags;
+    out.records = att.records;
     match res {
         Ok(end) => {
             out.max_seq = end.max_seq;
             if let Some((t, e)) = end.tail {
-                out.bytes_lost = seg_bytes.saturating_sub(e);
-                if out.bytes_lost > 0 {
+                let tail_lost = att.seg_bytes.saturating_sub(e);
+                lost = lost.saturating_add(tail_lost);
+                if tail_lost > 0 {
                     out.lost_segs.push(t);
                 }
                 out.tail = Some((t, e, end.max_seq.saturating_add(1)));
@@ -2074,19 +2407,13 @@ fn read_wal(
         Err(Error::Corruption(_)) => {
             // A segment before the tail stopped short: the rest of it and
             // every later segment of the chain.
-            let mut lost = seg_bytes.saturating_sub(off);
-            if lost > 0
+            let rest = att.seg_bytes.saturating_sub(att.off);
+            if rest > 0
                 && let Some(&n) = numbers.get(cur)
             {
                 out.lost_segs.push(n);
             }
-            // §23: a boundary stop on the manifest-lost path also loses
-            // every record it read above the tables' max seq (none merged).
-            if boundary {
-                lost = lost.saturating_add(above_bytes);
-                out.lost_segs
-                    .extend(above_segs.iter().filter_map(|&i| numbers.get(i)));
-            }
+            lost = lost.saturating_add(rest);
             for &n in numbers.iter().skip(cur + 1) {
                 // Re-review 2 (§14.3): one with no record loses nothing.
                 if may_hold_record(fs, &wal::segment_path(dir, n), n) {
@@ -2094,13 +2421,27 @@ fn read_wal(
                     out.lost_segs.push(n);
                 }
             }
-            out.bytes_lost = lost;
             // Re-review 4 (§17 H): the new floor segment links to the
-            // chain's tail, never read. Re-review 7 (§23): its `prev_end`
-            // lies one byte past the tail's end, so that no replay can ever
-            // cross this link (a boundary stop, whatever the seqs).
+            // chain's tail. Re-review 7 (§23): its `prev_end` lies one byte
+            // past the tail's end, so that no replay can ever cross this
+            // link (a boundary stop, whatever the seqs). Re-review 8 (§25
+            // M1): unless open's walk of the old store crosses it (the live
+            // manifest's floor lies above the stop): then the link is the
+            // one a rollover would have made, and a marker keeps the
+            // manifest-lost path from crossing it.
             if let Some(&t) = numbers.last() {
-                out.link = Some((t, seg_len(t)?.max(WAL_HEADER).saturating_add(1)));
+                let stop = numbers.get(cur).copied().unwrap_or(t);
+                let compat = match live_floor {
+                    Some(f) if f > stop => tail_end(fs, dir, t)?,
+                    _ => None,
+                };
+                out.link = Some(match compat {
+                    Some((e, next)) => {
+                        out.compat = Some(next);
+                        (t, e)
+                    }
+                    None => (t, seg_len(t)?.max(WAL_HEADER).saturating_add(1)),
+                });
             }
             out.max_seq = out
                 .ops
@@ -2113,6 +2454,7 @@ fn read_wal(
         }
         Err(e) => return Err(e),
     }
+    out.bytes_lost = lost;
     for n in damaged {
         out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
         out.lost_segs.push(n);
@@ -2123,8 +2465,9 @@ fn read_wal(
     }
     out.lost_segs.sort_unstable();
     out.lost_segs.dedup();
+    // Every retry's chain is a part of the first one, with the same tail.
     let tail = numbers.last().copied().unwrap_or(0);
-    out.set_aside = set_aside(fs, dir, &segs, &numbers, &out.lost_segs, tail)?;
+    out.set_aside = set_aside(fs, dir, &segs, &first_chain, &out.lost_segs, tail)?;
     let (bytes, max) = lost_still_lost(fs, dir, &segs, lost_names, floor);
     out.bytes_lost = out.bytes_lost.saturating_add(bytes);
     out.lost_aside_max = max;
