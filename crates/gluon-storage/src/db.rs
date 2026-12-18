@@ -3895,12 +3895,13 @@ impl Db {
                 dead_wal.push((s, name));
             }
         }
+        //    Re-review 6 (§21 finding 1): each removal is made durable
+        //    before the next one is issued, so that a power loss that
+        //    reorders wal/'s directory operations (G3) still leaves the
+        //    lowest ones.
         dead_wal.sort_unstable_by(|a, b| b.cmp(a));
-        let removed_wal = !dead_wal.is_empty();
         for (_, name) in &dead_wal {
             wfs.remove(&wal_dir.join(name))?;
-        }
-        if removed_wal {
             wfs.sync_dir(&wal_dir)?;
         }
         // Slice 032 (review round 1, finding 7): with what an earlier,

@@ -224,9 +224,12 @@
 //! **The mechanism (fix (a)).** After the commit, the old segments leave
 //! `wal/` in one pass in descending number order, moves and removals
 //! together, and the first failed rename or removal stops the pass
-//! ([`retire_old_wal`]). The repair still returns `Ok` (review 1, H1): the
-//! failed segment and every one not attempted are listed in
-//! [`RepairReport::not_moved`]. Two decisions go beyond the ruling:
+//! ([`retire_old_wal`]). Re-review 6 (§21 finding 1): each of them is made
+//! durable (`wal/` synced) before the next one is issued, and one that
+//! cannot be made durable stops the pass too. The repair still returns `Ok`
+//! (review 1, H1): the failed segment and every one not attempted are
+//! listed in [`RepairReport::not_moved`]. Two decisions go beyond the
+//! ruling:
 //! - **Open's step 9 also removes in descending order** (`db.rs`; it
 //!   already stopped at its first failure, returning it). The leftovers of
 //!   a stopped pass are below the next open's floor, and that open removes
@@ -242,8 +245,10 @@
 //!   this same pass (`repair_review6_later.rs`, test 2, red with the pass
 //!   in ascending order). The cost: a move is one
 //!   [`LostDir::rename_reserved`] per segment, so `lost/` and `wal/` are
-//!   synced once per moved segment rather than once in all. Repair runs
-//!   offline.
+//!   synced once per moved segment rather than once in all, and (re-review
+//!   6) `wal/` once per removed segment. Repair runs offline; open's step 9
+//!   syncs `wal/` once per segment it removes, which is none or a few on an
+//!   open that follows no repair.
 //!
 //! **Why every prefix of that order keeps the invariant.** Let `O` be the
 //! old segments the commit leaves for the pass, every one below the new
@@ -268,13 +273,27 @@
 //!    holds pass after pass, because each starts from the lower set the
 //!    last one left. The passes are the committing repair's, a rerun's and
 //!    open's step 9.
-//! 3. **Crash images.** A Process crash keeps the operations issued so
-//!    far: a prefix. `SimFs`'s power loss keeps a prefix of each
-//!    directory's pending operations. Every pass's removals and renames
-//!    away are operations on `wal/`, issued in that order, one pass after
-//!    another, so a power loss's image is also the state after a prefix of
-//!    the sequence. A failed operation that took effect anyway is the same
-//!    as a prefix that includes it.
+//! 3. **Crash images.** Every pass issues a removal or rename away only
+//!    once the one before it is durable: `wal/` was synced after it, with
+//!    success (re-review 6, §21 finding 1). In the repair's pass a removal
+//!    is followed by a sync of `wal/`, and a move by syncs of `lost/` and
+//!    `wal/` ([`LostDir::rename_reserved`]); a step whose sync cannot run
+//!    or fails stops the pass. In open's step 9 each removal is followed by
+//!    a sync of `wal/` whose failure fails the open. A sync of `wal/` that
+//!    returns success makes every operation issued on it before durable.
+//!    So when a crash comes, of any kind and whatever subset or order of
+//!    `wal/`'s pending directory operations it keeps (G3), at most one of
+//!    the pass's operations is not durable: the last one issued (for a
+//!    step that stopped the pass, the one whose sync could not run or
+//!    failed). Every operation before it is in the image, and that one is
+//!    or is not. Either way the image is the state after a prefix of the
+//!    sequence. This uses no ordering property of the power loss. It holds
+//!    across passes too: before its first removal or move, every pass has
+//!    already synced `wal/` with success, when it created its new segment
+//!    (the repair's floor segment `w`, before the commit; an open's new
+//!    segment, before its new manifest), and that sync made a stopped
+//!    pass's last operation durable. Until then that operation is the only
+//!    one pending.
 //! 4. **`T` is still present.** Then every segment of `O` below `T` is
 //!    present (step 2), including every old chain segment from `j` down
 //!    that the commit left. A walk through `w` goes `T → c_{k-1} → …` and
@@ -1096,10 +1115,15 @@ fn remove_copied(fs: &dyn Fs, src: &Path, names: &[String], no_sync: bool) -> Ve
 /// [`Moved::Not`], so the segments still in `wal_dir` are always the lowest
 /// ones of `ops` (see the module docs, "Decisions of re-review 5's fix").
 ///
-/// A move is [`LostDir::rename_reserved`] on one file (`lost/` synced, then
-/// `wal_dir`). The removals are made durable by a sync of `wal_dir` at the
-/// end, skipped once a sync of `lost/` has failed (re-review L-2), when each
-/// is reported [`Moved::NotDurably`]. Never fails.
+/// Re-review 6 (§21 finding 1): each step is durable before the next one
+/// is issued, so that the pass never depends on a power loss keeping its
+/// directory operations in order (G3). A move is
+/// [`LostDir::rename_reserved`] on one file (`lost/` synced, then
+/// `wal_dir`). A removal is followed at once by a sync of `wal_dir`. A step
+/// that is not durable stops the pass too: a removal whose sync cannot run
+/// (a sync of `lost/` has failed, re-review L-2) or fails, and a move that
+/// [`LostDir::rename_reserved`] reports [`Moved::NotDurably`]. That step is
+/// [`Moved::NotDurably`], every later one [`Moved::Not`]. Never fails.
 fn retire_old_wal(
     fs: &dyn Fs,
     lost: &mut LostDir<'_>,
@@ -1107,7 +1131,6 @@ fn retire_old_wal(
     ops: &[(u64, String, Option<String>)],
 ) -> Vec<Moved> {
     let mut out = vec![Moved::Not; ops.len()];
-    let mut removed = false;
     for ((_, name, to), m) in ops.iter().zip(&mut out) {
         *m = match to {
             Some(to) => lost
@@ -1116,22 +1139,13 @@ fn retire_old_wal(
                 .copied()
                 .unwrap_or(Moved::Not),
             None => match fs.remove(&wal_dir.join(name)) {
-                Ok(()) => {
-                    removed = true;
-                    Moved::Durably
-                }
+                Ok(()) if !lost.sync_failed() && fs.sync_dir(wal_dir).is_ok() => Moved::Durably,
+                Ok(()) => Moved::NotDurably,
                 Err(_) => Moved::Not,
             },
         };
-        if *m == Moved::Not {
+        if *m != Moved::Durably {
             break;
-        }
-    }
-    if removed && (lost.sync_failed() || fs.sync_dir(wal_dir).is_err()) {
-        for ((_, _, to), m) in ops.iter().zip(&mut out) {
-            if to.is_none() && *m == Moved::Durably {
-                *m = Moved::NotDurably;
-            }
         }
     }
     out
