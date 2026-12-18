@@ -179,7 +179,10 @@
 //!   After the commit the segment is the manifest's floor. `find_chain`
 //!   stops at the floor without following its `prev`, and a one-segment
 //!   chain's replay never reads `prev_end`. So the repaired store opens as
-//!   before.
+//!   before. That holds while the manifest reads. The manifest-lost path
+//!   tries every segment as a floor and does follow the link, into the old
+//!   segments still in `wal/`; re-review 5's fix (below) is what keeps it
+//!   from replaying past a damaged record there.
 //!
 //!   **Open is unchanged.** Two other mechanisms were rejected:
 //!   - **Creating the segment under a temporary name and renaming it into
@@ -202,9 +205,99 @@
 //!   leftover output tables hold the WAL records, so no key was lost there.
 //! - **After a committed repair whose originals were not all moved, if the
 //!   manifest is then lost**, the manifest-lost path can follow the new
-//!   floor segment's link back into the old segments and count their lost
-//!   bytes again. That is an over-report and conservative. It takes two
-//!   faults, and the sealed-tail case already linked this way.
+//!   floor segment's link back into the old segments. With every old
+//!   segment still there, it counts their lost bytes again: an
+//!   over-report. But this is not only an over-report (re-review 5, §19
+//!   M1). With the removals in ascending order, a removal of the damaged
+//!   segment `j` followed by a failed or cut removal of a later one left
+//!   `w → T → … → j + 1`, a chain from the floor `j + 1`: the replay
+//!   merged the records past the damaged one, a state that never existed
+//!   (a hole, then present keys). Re-review 5's fix makes that state
+//!   unreachable.
+//!
+//! # Decisions of re-review 5's fix (§19 M1)
+//!
+//! **The invariant:** once the commit is done, no sequence of later faults
+//! lets a repair or an open replay a WAL record that lies past a damaged
+//! record of the old chain.
+//!
+//! **The mechanism (fix (a)).** After the commit, the old segments leave
+//! `wal/` in one pass in descending number order, moves and removals
+//! together, and the first failed rename or removal stops the pass
+//! ([`retire_old_wal`]). The repair still returns `Ok` (review 1, H1): the
+//! failed segment and every one not attempted are listed in
+//! [`RepairReport::not_moved`]. Two decisions go beyond the ruling:
+//! - **Open's step 9 also removes in descending order** (`db.rs`; it
+//!   already stopped at its first failure, returning it). The leftovers of
+//!   a stopped pass are below the next open's floor, and that open removes
+//!   them. In listing order (ascending) it removed `j` first, so a cut
+//!   there recreated the state above. Fix (a) alone does not cover that,
+//!   and neither does fix (b), because after an open the highest segment
+//!   is the open's new one, not `w`. The test is
+//!   `repair_review6_later.rs`, test 1, red before the change to `db.rs`.
+//! - **The segments that lost nothing are in the same pass**, moved, not
+//!   only the removed ones. They lie below `j` (or are the sealed tail, or
+//!   garbage above it), so their order alone would not matter, but one pass
+//!   keeps the argument below uniform. A rerun moves the leftovers with
+//!   this same pass (`repair_review6_later.rs`, test 2, red with the pass
+//!   in ascending order). The cost: a move is one
+//!   [`LostDir::rename_reserved`] per segment, so `lost/` and `wal/` are
+//!   synced once per moved segment rather than once in all. Repair runs
+//!   offline.
+//!
+//! **Why every prefix of that order keeps the invariant.** Let `O` be the
+//! old segments the commit leaves for the pass, every one below the new
+//! floor segment `w`. Let the old chain be `c_1 < … < c_k = T`, its
+//! damaged record in `j = c_i`.
+//!
+//! 1. **The way in.** Every chain walk (`wal::find_chain`) starts at the
+//!    newest segment with a valid header, which is `w` or a segment
+//!    created after it (an open's new segment, a rerun's floor segment).
+//!    It then follows `prev` links. The segments from `w` up link to one
+//!    another, and the only link from them into `O` is `w`'s, to `T`.
+//!    Inside `O` a walk follows the old chain's links. A segment of `O`
+//!    with a bad header ends any walk that reaches it, whether present or
+//!    not, so its removal never opens a new floor: such segments do not
+//!    matter below.
+//! 2. **What stays is a lower set.** Each pass removes or moves, in
+//!    descending order, segments that include every segment of `O` it
+//!    finds in `wal/`. When it takes out `s`, it has already taken out
+//!    every one of them above `s`, and it stops at its first failure. So
+//!    after any prefix of any pass, the segments of `O` still in `wal/`
+//!    form a lower set: if one is gone, so is every one above it. That
+//!    holds pass after pass, because each starts from the lower set the
+//!    last one left. The passes are the committing repair's, a rerun's and
+//!    open's step 9.
+//! 3. **Crash images.** A Process crash keeps the operations issued so
+//!    far: a prefix. `SimFs`'s power loss keeps a prefix of each
+//!    directory's pending operations. Every pass's removals and renames
+//!    away are operations on `wal/`, issued in that order, one pass after
+//!    another, so a power loss's image is also the state after a prefix of
+//!    the sequence. A failed operation that took effect anyway is the same
+//!    as a prefix that includes it.
+//! 4. **`T` is still present.** Then every segment of `O` below `T` is
+//!    present (step 2), including every old chain segment from `j` down
+//!    that the commit left. A walk through `w` goes `T → c_{k-1} → …` and
+//!    passes `j`. On the manifest path the floor is `w` or above, so the
+//!    walk never enters `O`. On the manifest-lost path the floors are tried
+//!    in ascending order, and a floor succeeds only if the walk reaches it
+//!    exactly. So the first floor that succeeds is the lowest segment the
+//!    walk visits, which is at or below `j`. The replay then stops at `j`'s
+//!    damaged record, as it did before the repair, and replays nothing
+//!    after it. Any floor above `j` would come later and is never tried.
+//! 5. **`T` is gone.** `w`'s `prev` is missing, so every walk through `w`
+//!    fails ("missing from the chain") whatever its floor below `w`. The
+//!    chain is `w` (or the segments above it) alone. No segment of `O` is
+//!    replayed: one that holds a record is off the chain below it, counted
+//!    whole as lost (L-4), an over-report.
+//!
+//! **Decision 2's unsealed-tail link** (`w → (T, end of T's records)`,
+//! the chain reaching `T`): the only damage on the old chain is in `T`
+//! itself, past `e`. In case 4 the replay of `T` stops at its first bad
+//! record, at `e`, which is where `w`'s `prev_end` says `T` ends, and `w`
+//! holds no record. Case 5 is as above. When `T` is sealed, it was trimmed
+//! to its records before the commit, and no byte past a damaged record is
+//! left on the chain at all.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -862,21 +955,23 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // repair (review 1, H1): a file not moved, or not durably, is
         // listed in `not_moved`.
         let tables = early.unwrap_or_else(|| lost.rename_reserved(dir, &table_pairs));
-        let wal_pairs: Vec<(String, String)> = {
+        // Re-review 5 (§19 M1): the old segments, moved or removed, leave
+        // wal/ in one pass in descending number order, and the first
+        // failure stops it (see the module docs: every prefix of this order
+        // keeps the chain from reaching past a damaged record).
+        let mut wal_retire: Vec<(u64, String, Option<String>)> = {
             let to = lost.reserve(&wal_moves);
-            wal_moves.iter().cloned().zip(to).collect()
+            let moves = wal_moves.iter().cloned().zip(to.into_iter().map(Some));
+            let removes = wal_removes.iter().cloned().map(|n| (n, None));
+            moves
+                .chain(removes)
+                .filter_map(|(n, to)| db::parse_log_name(&n).map(|s| (s, n, to)))
+                .collect()
         };
-        let wal_done = lost.rename_reserved(&wal_dir, &wal_pairs);
-        for ((n, _), m) in wal_pairs.iter().zip(&wal_done) {
+        wal_retire.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let wal_done = retire_old_wal(&*fs, &mut lost, &wal_dir, &wal_retire);
+        for ((_, n, _), m) in wal_retire.iter().zip(&wal_done) {
             if *m != Moved::Durably {
-                not_moved.push(format!("{}/{n}", db::WAL_DIR));
-            }
-        }
-        // Re-review L-2: once a sync of lost/ has failed, no source
-        // directory is synced any more.
-        let removed = remove_copied(&*fs, &wal_dir, &wal_removes, lost.sync_failed());
-        for (n, m) in wal_removes.iter().zip(removed) {
-            if m != Moved::Durably {
                 not_moved.push(format!("{}/{n}", db::WAL_DIR));
             }
         }
@@ -986,6 +1081,55 @@ fn remove_copied(fs: &dyn Fs, src: &Path, names: &[String], no_sync: bool) -> Ve
     if out.contains(&Moved::Durably) && (no_sync || fs.sync_dir(src).is_err()) {
         for m in &mut out {
             if *m == Moved::Durably {
+                *m = Moved::NotDurably;
+            }
+        }
+    }
+    out
+}
+
+/// After the commit (re-review 5, §19 M1): takes the old WAL segments
+/// `ops` (number, name in `wal_dir`, and the reserved name in `lost/` for
+/// one moved, `None` for one removed because `lost/` holds its copy) out of
+/// `wal_dir` in the order given, which is descending by number. The first
+/// rename or removal that fails stops the pass: it and every later one are
+/// [`Moved::Not`], so the segments still in `wal_dir` are always the lowest
+/// ones of `ops` (see the module docs, "Decisions of re-review 5's fix").
+///
+/// A move is [`LostDir::rename_reserved`] on one file (`lost/` synced, then
+/// `wal_dir`). The removals are made durable by a sync of `wal_dir` at the
+/// end, skipped once a sync of `lost/` has failed (re-review L-2), when each
+/// is reported [`Moved::NotDurably`]. Never fails.
+fn retire_old_wal(
+    fs: &dyn Fs,
+    lost: &mut LostDir<'_>,
+    wal_dir: &Path,
+    ops: &[(u64, String, Option<String>)],
+) -> Vec<Moved> {
+    let mut out = vec![Moved::Not; ops.len()];
+    let mut removed = false;
+    for ((_, name, to), m) in ops.iter().zip(&mut out) {
+        *m = match to {
+            Some(to) => lost
+                .rename_reserved(wal_dir, &[(name.clone(), to.clone())])
+                .first()
+                .copied()
+                .unwrap_or(Moved::Not),
+            None => match fs.remove(&wal_dir.join(name)) {
+                Ok(()) => {
+                    removed = true;
+                    Moved::Durably
+                }
+                Err(_) => Moved::Not,
+            },
+        };
+        if *m == Moved::Not {
+            break;
+        }
+    }
+    if removed && (lost.sync_failed() || fs.sync_dir(wal_dir).is_err()) {
+        for ((_, _, to), m) in ops.iter().zip(&mut out) {
+            if to.is_none() && *m == Moved::Durably {
                 *m = Moved::NotDurably;
             }
         }

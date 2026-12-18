@@ -3878,17 +3878,27 @@ impl Db {
         drop(lost);
         //    The damaged segments' originals (copied into lost/ in step 6)
         //    are removed below with the other segments off the chain.
-        let mut removed_wal = false;
+        //    Slice 059c (repair, re-review 5 §19 M1): in descending number
+        //    order, the first failure stopping them, so that the segments
+        //    left are always the lowest. A repair's new floor segment links
+        //    to the old chain's tail, which may stop at a damaged record
+        //    further down: removed lowest first, a crash could leave the
+        //    upper part of that chain linked to the live one, which a
+        //    manifest-lost repair would replay past the damage.
+        let mut dead_wal: Vec<(u64, String)> = Vec::new();
         for name in fs.list(&wal_dir)? {
-            let dead = if let Some(s) = parse_log_name(&name) {
-                s < next_file && !wal_segments.contains(&s)
-            } else {
-                parse_seal_name(&name).is_some()
-            };
-            if dead {
-                wfs.remove(&wal_dir.join(&name))?;
-                removed_wal = true;
+            if let Some(s) = parse_log_name(&name) {
+                if s < next_file && !wal_segments.contains(&s) {
+                    dead_wal.push((s, name));
+                }
+            } else if let Some(s) = parse_seal_name(&name) {
+                dead_wal.push((s, name));
             }
+        }
+        dead_wal.sort_unstable_by(|a, b| b.cmp(a));
+        let removed_wal = !dead_wal.is_empty();
+        for (_, name) in &dead_wal {
+            wfs.remove(&wal_dir.join(name))?;
         }
         if removed_wal {
             wfs.sync_dir(&wal_dir)?;
