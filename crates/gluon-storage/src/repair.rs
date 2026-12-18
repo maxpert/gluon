@@ -384,8 +384,15 @@
 //!   manifest-lost path a replay that reaches a link into a marked segment
 //!   stops there, as at a boundary ([`replay_attempt`]), drops what it read
 //!   and is retried from `w`. Nothing removes a marker once the commit may
-//!   have happened: a failed install removes it only when the live
-//!   manifest still names the old floor afterwards. `lost/` is the place
+//!   have happened. Re-review 9 (§27): every error after the marker's
+//!   creation and before the commit removes it (best effort): an error in
+//!   creating or syncing it always (the manifest is untouched), a failed
+//!   install only when the live manifest still names the old floor
+//!   afterwards (one with `log_number == w` is the repair's, and the
+//!   marker stays). A marker left anyway (a crash in that window, or the
+//!   removal failing) is ignored while a live manifest reads with its
+//!   `log_number` below `w`: a committed repair leaves the floor at `w` or
+//!   above, so that repair never committed. `lost/` is the place
 //!   because nothing there is deleted (§1), and the name parses as no
 //!   store file, so open, verify and [`lost_still_lost`] pass over it.
 //!   New numbers lie above every marked one. Rejected: a flag in `w`'s
@@ -468,15 +475,18 @@
 //!   lost) with records written from `w` up: the replay stops at `j` and
 //!   loses them (counted, copied into `lost/`); it merges nothing past `j`
 //!   (`repair_review9_marker` test 2, last case);
-//! - the marker cannot tell a committed repair from one that crashed
-//!   between the marker and the commit (on the manifest-lost path nothing
-//!   says which manifest was live). If an open of the old store then
-//!   removes the segments below its floor (`j` among them), and the
-//!   manifest is lost before a flush moves the floor past `w`, a rebuild
-//!   reaches the marked link and drops the old store's records from `F` to
-//!   `T` (counted, copied into `lost/`) while keeping those from `w` up.
-//!   It merges nothing past a damaged record; dropping is the side the
-//!   rule takes;
+//! - a marker left by a repair that never committed (a crash between the
+//!   marker and the commit, or its removal failing) is told apart from a
+//!   committed repair's only while a live manifest reads (§27 (b)). It
+//!   takes a crash in that window plus the real loss of the manifest (no
+//!   manifest reads, not `rebuild_manifest` forcing the path): if an open
+//!   of the old store removed the segments below its floor (`j` among
+//!   them) before the loss, and no flush moved the floor past `w`, a
+//!   rebuild reaches the marked link and drops the old store's records
+//!   from `F` to `T` (counted, copied into `lost/`) while keeping those
+//!   from `w` up. It merges nothing past a damaged record; dropping is the
+//!   side the rule takes (`repair_review9_marker` test 2 pins that a
+//!   marker counts when no manifest reads);
 //! - the link open crosses ignores damage in `T` past its records: a
 //!   strict open of the old store after a failed run reads `T` to where its
 //!   records end and opens, as a lenient open does, where a strict open
@@ -1161,10 +1171,21 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         if marked {
             lost.prepare()?;
             let lost_dir = dir.join(db::LOST_DIR);
-            let mut f = fs.create(&lost_dir.join(floor_marker_name(w)))?;
-            f.sync()?;
-            drop(f);
-            fs.sync_dir(&lost_dir)?;
+            let made = (|| -> Result<()> {
+                let mut f = fs.create(&lost_dir.join(floor_marker_name(w)))?;
+                f.sync()?;
+                drop(f);
+                fs.sync_dir(&lost_dir)?;
+                Ok(())
+            })();
+            if let Err(e) = made {
+                // Re-review 9 (§27 (a)): the manifest is untouched, so the
+                // live one is the old one; a marker left here would keep a
+                // later manifest-lost repair from crossing a link the live
+                // store still uses.
+                remove_floor_marker(&*fs, dir, w);
+                return Err(e);
+            }
         }
         let level = output_level(&opts.open, &metas);
         let mut levels = vec![Vec::new(); level + 1];
@@ -1183,15 +1204,16 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
                 // keep a later manifest-lost repair from crossing a link
                 // the live store still uses; it goes when the live
                 // manifest is shown to be the old one (best effort: a
-                // crash, or a failure here, leaves it; see the module docs).
+                // crash, or a failure here, leaves it, and §27 (b) then
+                // ignores it while a live manifest reads; see the module
+                // docs). The install may have renamed onto CURRENT before
+                // it failed: a live manifest with `log_number == w` is the
+                // repair's, and its marker stays (§27 L2).
                 if marked
                     && let Ok(Some(st)) = read_manifest(&fs, dir)
                     && st.log_number != w
                 {
-                    let lost_dir = dir.join(db::LOST_DIR);
-                    if fs.remove(&lost_dir.join(floor_marker_name(w))).is_ok() {
-                        let _ = fs.sync_dir(&lost_dir);
-                    }
+                    remove_floor_marker(&*fs, dir, w);
                 }
                 return Err(e);
             }
@@ -2076,6 +2098,17 @@ fn floor_marker_name(w: u64) -> String {
 
 const FLOOR_MARKER_SUFFIX: &str = ".repair-floor";
 
+/// Re-review 9 (§27 (a)): removes the floor marker of `w` written by a
+/// repair that is failing before its commit, and syncs `lost/` after it.
+/// Best effort: any failure (the marker never made, a removal or a sync
+/// failing) leaves it, which §27 (b) covers while a live manifest reads.
+fn remove_floor_marker(fs: &dyn Fs, dir: &Path, w: u64) {
+    let lost_dir = dir.join(db::LOST_DIR);
+    if fs.remove(&lost_dir.join(floor_marker_name(w))).is_ok() {
+        let _ = fs.sync_dir(&lost_dir);
+    }
+}
+
 /// The segment number a [`floor_marker_name`] names, exactly as written.
 fn parse_floor_marker(name: &str) -> Option<u64> {
     let stem = name.strip_suffix(FLOOR_MARKER_SUFFIX)?;
@@ -2307,11 +2340,17 @@ fn read_wal(
     let damaged = chain.damaged.clone();
     // Re-review 8 (§25 M1): the floor segments of repairs that made a link
     // open crosses; on the manifest-lost path a replay never merges across
-    // one (see the module docs).
+    // one (see the module docs). Re-review 9 (§27 (b)): a marker for `w`
+    // above a live manifest's floor is ignored. A committed repair leaves
+    // the floor at `w` or above (floors only rise, and a later repair's
+    // floor lies above every marked number), so that repair never
+    // committed and the link into `w` is one the live store still uses.
+    // With no manifest that reads, every marker counts.
     let marked: Vec<u64> = match floor {
         WalFloor::Lowest(_) => lost_names
             .iter()
             .filter_map(|n| parse_floor_marker(n))
+            .filter(|&w| live_floor.is_none_or(|f| w <= f))
             .collect(),
         WalFloor::Manifest(_) => Vec::new(),
     };
