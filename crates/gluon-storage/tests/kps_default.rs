@@ -24,9 +24,10 @@
 //!   `Db::scan` or scans of 100, inline and run-valued hot keys.
 //! - **A pressured scan at the default** (review round 1, a margin guard):
 //!   a scan of about 600 key pages with runs (2.5x the protected cap at
-//!   50) keeps every hot key page. Survival of such scans does depend on
-//!   the share (measured cliff: 844 key pages at 50, 1,266 at 100); see
-//!   the test.
+//!   50) keeps every hot key page. Before slice 062 survival of such
+//!   scans depended on the share (measured cliff: 844 key pages at 50,
+//!   1,266 at 100); since 062 a scan's key pages are `Normal` and the
+//!   longer scans are `scan_key_normal.rs`'s. See the test.
 //!
 //! Deterministic: one fixture per test, no randomness, no clock.
 
@@ -456,14 +457,14 @@ fn pressured_scan_store() -> Store {
 /// `Db::scan` of the `s` and `t` regions: about 600 key pages with runs
 /// (2.5x the protected cap of about 240 pages), over 10x the cache.
 ///
-/// Scan-read key pages with runs are `Protected` inserts, so a scan of
-/// enough of them overflows the protected class and the hot key pages go.
-/// Measured in review round 1 (2 MiB cache, these hot keys): all 32
-/// survive up to 844 scanned key pages with runs at 50 (loss begins by
-/// 867), and up to 1,266 at 100; past that, both lose every hot page. So
-/// the window depends on the share; this guard sits about 30% below the
-/// cliff at 50. Slice 061 accepts that limit; a follow-up is to make
-/// scan-read key pages non-protected.
+/// Until slice 062, scan-read key pages with runs were `Protected`
+/// inserts, so a scan of enough of them overflowed the protected class and
+/// the hot key pages went. Measured in review round 1 (2 MiB cache, these
+/// hot keys): all 32 survived up to 844 scanned key pages with runs at 50
+/// (loss began by 867), and up to 1,266 at 100; past that, both lost every
+/// hot page. This guard sits about 30% below that cliff at 50, so it
+/// passes before and after slice 062, which admits a scan's key pages
+/// `Normal` (`scan_key_normal.rs` holds the longer scans).
 ///
 /// It catches a `victim()` that ignores frequency for the `Main` and
 /// `Protected` classes (0 of 32 kept at 703 pages, 9 of 32 at 469). It

@@ -7,10 +7,12 @@
 //!    stream of run pages (each needed by a `get`, over 4x the cache) must
 //!    leave every one resident. Fails if `multi_get`'s batch view of the
 //!    cache admits its key pages as `Normal`.
-//! 2. **Key pages first read by a scan are `Protected`**: key pages of
-//!    groups with runs, loaded by a scan over their groups, survive the
-//!    same stream at a share of 100. Fails if the scan's fill admits its
-//!    key pages as `Normal`.
+//! 2. **Key pages first read by a scan are `Normal`** (slice 062, which
+//!    reverses 043's rule here: a scan's key pages no longer take
+//!    protection, so a long scan cannot push point reads' key pages out of
+//!    it): key pages of groups with runs, loaded by a scan over their
+//!    groups at a share of 100, are all resident and none is protected.
+//!    Fails if the scan's fill admits its key pages as `Protected`.
 //! 3. **The bypass pre-check** (`cache.rs`, "Bypass"): on one shard of
 //!    4C at a share of 50, holding two `Protected` entries of C and one
 //!    `Normal` entry of C, a `Normal` insert charged 2.5C could fit only
@@ -136,10 +138,10 @@ fn multi_get_key_pages_are_protected() {
     );
 }
 
-/// Gap 2: key pages (of groups with runs) first read by a scan stay cached
-/// through a stream of run pages at a share of 100.
+/// Gap 2 (slice 062): key pages (of groups with runs) first read by a scan
+/// are cached `Normal`, not `Protected`, at a share of 100.
 #[test]
-fn scan_key_pages_are_protected() {
+fn scan_key_pages_are_normal() {
     let ctx = "share 100, Key pages first read by a scan";
     let s = share_store(ctx, 2_100, 1_700, 3_000);
     let keys = key_set(&s, ctx);
@@ -170,31 +172,28 @@ fn scan_key_pages_are_protected() {
         !scan_reads.is_empty(),
         "{ctx}: test bug: the scan read nothing (the pages were cached already)"
     );
-    let before = resident(&db, &log, &s, &keys, ctx);
-    assert_eq!(
-        before,
-        keys.len() as u64,
-        "{ctx}: test bug: only {before} of {} key pages the scan read are resident",
-        keys.len()
-    );
     let protected = db.cache_protected_usage();
     assert_charge(&db, CACHE, &format!("{ctx}: after the scan"));
-
-    let stream = run_stream(&db, &log, &s, ctx);
-    assert_charge(&db, CACHE, &format!("{ctx}: after the stream"));
-
-    let kept = resident(&db, &log, &s, &keys, ctx);
-    assert_charge(&db, CACHE, &format!("{ctx}: after the probe"));
     assert_eq!(
-        kept,
+        protected,
+        0,
+        "{ctx}: {protected} B protected ({} pages) after a scan of {} key pages with runs into \
+         a fresh cache: slice 062 admits a scan's key pages Normal",
+        protected / PAGE_COST,
+        keys.len()
+    );
+    let resident_after = resident(&db, &log, &s, &keys, ctx);
+    assert_eq!(
+        resident_after,
         keys.len() as u64,
-        "{ctx}: a stream of {stream} run pages ({} cache pages) evicted {} of the {} key \
-         pages the scan read (protected charge after the scan: {protected} B, at least {} B \
-         wanted)",
-        capacity_pages(CACHE),
-        keys.len() as u64 - kept,
-        keys.len(),
-        keys.len() as u64 * PAGE_COST
+        "{ctx}: only {resident_after} of {} key pages the scan read are resident (admitted \
+         Normal, they must still be cached)",
+        keys.len()
+    );
+    assert_eq!(
+        db.cache_protected_usage(),
+        0,
+        "{ctx}: gets that hit the scan's key pages made them protected (a hit promotes nothing)"
     );
 }
 
