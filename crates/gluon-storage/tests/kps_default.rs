@@ -17,10 +17,16 @@
 //!   ycsb-c cell of I6d/I7 (reads/op 0.83 at 100, 0.54 at 50). A guard at
 //!   an explicit share of 50 runs the same workload and passes today.
 //! - **Scan survival at the default** (acceptance 4, a guard: passes today
-//!   at 100 and, per POC I7 step 1, at every share 0..=100): the setup of
-//!   `g4_scan_hot.rs` (2 MiB cache, 32 hot key pages of groups with runs)
-//!   at the default options; every hot key page survives a scan of 10x the
-//!   cache, one `Db::scan` or scans of 100, inline and run-valued hot keys.
+//!   at 100 and, per POC I7 step 1, at every share 0..=100 for scans that
+//!   do not overflow the protected class): the setup of `g4_scan_hot.rs`
+//!   (2 MiB cache, 32 hot key pages of groups with runs) at the default
+//!   options; every hot key page survives a scan of 10x the cache, one
+//!   `Db::scan` or scans of 100, inline and run-valued hot keys.
+//! - **A pressured scan at the default** (review round 1, a margin guard):
+//!   a scan of about 600 key pages with runs (2.5x the protected cap at
+//!   50) keeps every hot key page. Survival of such scans does depend on
+//!   the share (measured cliff: 844 key pages at 50, 1,266 at 100); see
+//!   the test.
 //!
 //! Deterministic: one fixture per test, no randomness, no clock.
 
@@ -417,4 +423,110 @@ fn inline_hot_key_pages_survive_short_scans_at_the_default_share() {
 #[test]
 fn run_valued_hot_key_pages_survive_a_whole_scan_at_the_default_share() {
     hot_set_through_a_scan_at_the_default(false, Scan::Whole);
+}
+
+// ---------------------------------------------------------------------------
+// Review round 1 (a margin guard): hot key pages through a scan that
+// pressures the protected class, at the default
+
+/// Key pages with runs the pressured scan reads: about 2.5x the protected
+/// cap of [`SCAN_CACHE`] at the default share (485 pages, about 240
+/// protected at 50).
+const PRESSURED_WITH_RUNS: std::ops::RangeInclusive<u64> = 580..=630;
+
+/// A store of `g4_scan_hot.rs`'s `h` region and a scanned region of 23,000
+/// keys of [`quarter_runs`] (`s`: 700 B run values every fourth key, so
+/// many key pages with runs) then 12,000 keys of 1,500 B values (`t`: long runs, the bulk of
+/// the bytes). The scan reads about 607 key pages with runs (538 + 69)
+/// and about 11.9x the cache.
+fn pressured_scan_store() -> Store {
+    Store::build(
+        "kps-pressured-scan",
+        &[
+            Region::new("h", 2_000, alternating),
+            Region::new("s", 23_000, quarter_runs),
+            Region::new("t", 12_000, all_run),
+        ],
+    )
+}
+
+/// **A margin guard, not a proof of share independence.** At the default
+/// share, the 32 inline hot key pages of [`hot_keys`], warmed as
+/// [`hot_set_through_a_scan_at_the_default`] does, all survive one
+/// `Db::scan` of the `s` and `t` regions: about 600 key pages with runs
+/// (2.5x the protected cap of about 240 pages), over 10x the cache.
+///
+/// Scan-read key pages with runs are `Protected` inserts, so a scan of
+/// enough of them overflows the protected class and the hot key pages go.
+/// Measured in review round 1 (2 MiB cache, these hot keys): all 32
+/// survive up to 844 scanned key pages with runs at 50 (loss begins by
+/// 867), and up to 1,266 at 100; past that, both lose every hot page. So
+/// the window depends on the share; this guard sits about 30% below the
+/// cliff at 50. Slice 061 accepts that limit; a follow-up is to make
+/// scan-read key pages non-protected.
+///
+/// It catches a `victim()` that ignores frequency for the `Main` and
+/// `Protected` classes (0 of 32 kept at 703 pages, 9 of 32 at 469). It
+/// asserts nothing on run pages, which a scan may evict by design, so a
+/// mutation that only drops the hot run pages goes uncaught.
+#[test]
+fn hot_key_pages_survive_a_scan_of_2_5x_the_protected_cap_at_the_default() {
+    let ctx = "default options, pressured scan (about 600 key pages with runs)";
+    let s = pressured_scan_store();
+    let scanned: Vec<u32> = s
+        .groups_of("s")
+        .into_iter()
+        .chain(s.groups_of("t"))
+        .collect();
+    let with_runs = scanned.iter().filter(|&&o| s.run_pages(o) > 0).count() as u64;
+    assert!(
+        PRESSURED_WITH_RUNS.contains(&with_runs),
+        "{ctx}: test bug: the scan reads {with_runs} key pages with runs, want \
+         {PRESSURED_WITH_RUNS:?}"
+    );
+    let cap = capacity_pages(SCAN_CACHE) * 50 / 100;
+    assert!(
+        with_runs * 10 >= cap * 24,
+        "{ctx}: test bug: {with_runs} key pages with runs, under 2.4x the protected cap {cap}"
+    );
+    let bytes = s.region_bytes("s") + s.region_bytes("t");
+    assert!(
+        bytes >= 10 * SCAN_CACHE,
+        "{ctx}: test bug: the scanned region is {bytes} B, under 10x the cache"
+    );
+
+    let (db, log) = s.open(read_opts(SCAN_CACHE), ctx);
+    let hot = hot_keys(&s, true);
+    assert_eq!(
+        hot.len(),
+        HOT_GROUPS,
+        "{ctx}: test bug: {} hot keys",
+        hot.len()
+    );
+    for _ in 0..2 {
+        for (k, _) in &hot {
+            get_logged(&db, &log, &s, k, ctx);
+        }
+    }
+    let before = hits(&db, &log, &s, &hot, ctx);
+    assert_eq!(
+        before,
+        hot.len() as u64,
+        "{ctx}: test bug: the hot set does not fit the cache before the scan"
+    );
+    assert_charge(&db, SCAN_CACHE, &format!("{ctx}: before the scan"));
+
+    g3c_util::check_scan(&db, &s.model, b"s", None, usize::MAX, ctx);
+    log.take();
+    assert_charge(&db, SCAN_CACHE, &format!("{ctx}: after the scan"));
+
+    let after = hits(&db, &log, &s, &hot, ctx);
+    assert_eq!(
+        after,
+        before,
+        "{ctx}: {after} of {before} hot key pages survived a scan of {with_runs} key pages \
+         with runs ({:.1}x the cache); measured: all survive up to 844 at 50",
+        bytes as f64 / SCAN_CACHE as f64
+    );
+    db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
