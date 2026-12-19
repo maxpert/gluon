@@ -337,7 +337,10 @@ pub struct Options {
     /// percent, that key pages with run pages may hold protected from
     /// eviction by other pages. A cap, not a reservation: room they leave
     /// is for any page, and above the cap key pages compete as any other.
-    /// Applied per cache shard. `0..=100`, default 100; 0 protects nothing.
+    /// Applied per cache shard. `0..=100`, default 50; 0 protects nothing.
+    /// Slice 061: 50, not 100, as at 100 key pages with runs that exceed a
+    /// small cache starve run pages; scan resistance comes from S3-FIFO and
+    /// the `Low` scan priority, not the share (POC I7).
     pub key_page_share: u8,
     /// Slice 025 (design 04 §4.6): the entry cache's share of
     /// `block_cache_bytes`, in percent, rounded down to the byte
@@ -556,7 +559,7 @@ impl Default for Options {
             inline_value_max: crate::page::BuilderConfig::DEFAULT_INLINE_MAX as u32,
             old_version_inline_max: crate::page::BuilderConfig::DEFAULT_OLD_INLINE_MAX as u32,
             tie_min_fill: crate::page::BuilderConfig::DEFAULT_TIE_MIN_FILL,
-            key_page_share: 100,
+            key_page_share: 50,
             entry_cache_share: 0,
             entry_cache_max_entry_bytes: crate::entry_cache::DEFAULT_MAX_ENTRY_BYTES,
             read_gap_pages: crate::pipeline::point::DEFAULT_READ_GAP_PAGES,

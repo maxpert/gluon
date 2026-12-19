@@ -67,7 +67,7 @@ ENGINE (sizes take K/M/G suffixes):
                             always uses background threads
   --max-imms N (2)  --l0-stop-trigger N (12)   Gluon write-stall limits
   --key-page-share P        Gluon: the percent of the block cache key pages with runs may
-                            hold protected (default 100; slice 043)
+                            hold protected (default 50; slices 043, 061)
   --meta-page-share P       Gluon: the percent of each block cache shard paged index and
                             filter pages may hold at the Meta priority (default 50; slice 050)
   --metadata-limit B        Gluon: caps the metadata share at B bytes (a test and bench knob,

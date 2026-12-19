@@ -1110,6 +1110,8 @@ impl<V: ?Sized, H> fmt::Debug for BlockCache<V, H> {
 impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// A cache of `capacity` bytes, with [`shard_count`] of the machine's
     /// available parallelism and `capacity` as its shard count.
+    /// Its `key_page_share` is 100; the engine's default is 50, set via
+    /// `Options::key_page_share` (slice 061).
     pub fn new(capacity: u64) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self::with_shards(capacity, shard_count(cores, capacity))
@@ -1121,6 +1123,9 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// Another count is rounded up to a power of two. Each shard holds
     /// `capacity / shards` bytes, so the shares never add up to more than
     /// `capacity`.
+    ///
+    /// Its `key_page_share` is 100; the engine's default is 50, set via
+    /// `Options::key_page_share` (slice 061).
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
         Self::sized(capacity, shards, 0, 100, DEFAULT_META_PAGE_SHARE)
     }
@@ -1807,6 +1812,8 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
     /// [`BlockCache::new`], with each shard's map and ring sized at
     /// creation for the most pages its share holds (slice 041): inserting
     /// a page never allocates beyond the page itself.
+    /// Its `key_page_share` is 100; the engine's default is 50, set via
+    /// `Options::key_page_share` (slice 061).
     pub fn for_pages(capacity: u64) -> Pages {
         Self::for_pages_with_share(capacity, 100)
     }

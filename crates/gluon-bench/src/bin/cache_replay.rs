@@ -841,7 +841,8 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         files: Vec::new(),
         device_rate: 243_000.0,
-        key_page_share: 100,
+        // Slice 061: follow the engine's default (50).
+        key_page_share: gluon_storage::Options::default().key_page_share,
         meta_page_share: 50,
         one_shard: false,
     };
