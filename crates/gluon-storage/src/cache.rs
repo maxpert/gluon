@@ -117,7 +117,7 @@
 //! head goes back to the tail with it less 1, and the first with 0 is the
 //! victim (so the oldest goes first among entries not hit).
 //!
-//! - **`Protected`** (a key page with runs): admitted while the shard's
+//! - **`Protected`** (a key page with runs a point read loaded): admitted while the shard's
 //!   protected charge plus the entry stays within `protect`
 //!   (`key_page_share` percent of the shard). Past it, the protected
 //!   victim is demoted to `Normal`, at main's tail (S3-FIFO's newest
@@ -131,7 +131,8 @@
 //!   `Low` and S3-FIFO entries (and the ghost's keys) only, so a protected
 //!   entry leaves the cache only after it is demoted. Unused protection is
 //!   ordinary room.
-//! - **`Normal`** (a run page a `get` needed, a key page with no run):
+//! - **`Normal`** (a run page a `get` needed, a key page with no run, a
+//!   key page a scan read, slice 062):
 //!   S3-FIFO as above. Its targets are of the shard's room for it, the
 //!   capacity less the `Protected` and `Meta` charges: small is a tenth of
 //!   that room, main the rest.
@@ -323,10 +324,12 @@ const NO_HINT: i32 = i32::MIN;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Priority {
     /// Kept against `Normal` and `Low` inserts while the protected entries
-    /// hold at most the cache's `key_page_share`: a key page with runs.
+    /// hold at most the cache's `key_page_share`: a key page with runs a
+    /// point read loaded.
     Protected,
     /// S3-FIFO (slice 055): a run page a `get` needed, a key page with no
-    /// run, and every entry of [`BlockCache::insert`].
+    /// run, a key page a scan read (slice 062), and every entry of
+    /// [`BlockCache::insert`].
     Normal,
     /// The first to go: a run page a scan read.
     Low,

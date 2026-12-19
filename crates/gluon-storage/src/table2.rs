@@ -92,10 +92,11 @@
 //! read from the first.
 //!
 //! **Admission (slice 043, design 04 §2.4).** Every insert states a
-//! [`Priority`] ([`Table2Cache::insert_with`]): a key page whose group has
-//! run pages is `Protected` (a key page with none `Normal`), a run page a
-//! point read needed `Normal`, and a run page a scan read `Low` (a scan
-//! admits every run page of each group it reaches). A point miss verifies
+//! [`Priority`] ([`Table2Cache::insert_with`]): a key page a point read
+//! loaded whose group has run pages is `Protected` (a key page with none
+//! `Normal`), a key page a scan read `Normal` whatever its runs (slice
+//! 062), a run page a point read needed `Normal`, and a run page a scan
+//! read `Low` (a scan admits every run page of each group it reaches). A point miss verifies
 //! and admits only the key page and the run pages holding the value; the
 //! other pages of a whole-group read are read-through (slice 044a).
 //! Compaction and `fill_cache = false` read with no cache (`Bypass`).
@@ -2322,7 +2323,8 @@ pub trait Table2Cache {
 
     /// [`Table2Cache::insert`], admitted as `priority` (slice 043, design
     /// 04 §2.4): the table calls this, never `insert`. A key page with
-    /// runs is `Protected` (a key page with no run `Normal`), a run page a
+    /// runs a point read loaded is `Protected` (a key page with no run
+    /// `Normal`), a key page a scan read `Normal` (slice 062), a run page a
     /// point read needed `Normal`, a run page a scan read `Low`. The
     /// default ignores the priority.
     fn insert_with(
@@ -2397,10 +2399,12 @@ fn admit<C: Table2Cache + ?Sized>(
     }
 }
 
-/// How a key page is admitted (slice 043, design 04 §2.4): `Protected`
-/// when its group has run pages (§2.3's `Key` class), `Normal` when it has
-/// none (the `Data` class). `run` is level 0's `run`, which a verified key
-/// page's `run_pages` equals.
+/// How a key page a point read loads is admitted (slice 043, design 04
+/// §2.4): `Protected` when its group has run pages (§2.3's `Key` class),
+/// `Normal` when it has none (the `Data` class). `run` is level 0's `run`,
+/// which a verified key page's `run_pages` equals. This is the point-read
+/// rule only: a scan admits its key pages `Normal` (slice 062,
+/// [`Table2Iter`]'s fill).
 #[inline]
 fn key_priority(g: &GroupLoc) -> Priority {
     if g.run > 0 {
@@ -6177,9 +6181,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let Some(cache) = lent_cache(&mut self.cache) else {
             return Err(corrupt("no cache"));
         };
-        // Slice 043: the key page by its class; the run pages a scan read
-        // are `Low`, the first to go (every run page of a group the scan
-        // reaches; only the needed ones is G6's).
+        // Slice 062: the key page a scan read is `Normal` whatever its
+        // runs: a scan's key pages do not take protection (a point read's
+        // do, `key_priority`), so a long scan of key pages with runs does
+        // not overflow the protected class and demote the hot key pages
+        // point reads made `Protected`. A key page the cache already holds
+        // keeps its class (the insert is held). Slice 043: the run pages a
+        // scan read are `Low`, the first to go (every run page of a group
+        // the scan reaches; only the needed ones is G6's).
         // Pages the inserts evict become this thread's spares when no one
         // else holds them (slice 045).
         admit(
@@ -6188,7 +6197,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             g.page,
             PageClass::Key,
             Arc::clone(&key),
-            key_priority(&g),
+            Priority::Normal,
         );
         for (j, r) in runs.iter().enumerate() {
             admit(
