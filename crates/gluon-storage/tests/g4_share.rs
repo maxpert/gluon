@@ -1,13 +1,13 @@
 //! Slice 043, acceptance 5 and Contents 4: **`Options::key_page_share`**
-//! (percent, default 100, valid `0..=100`).
+//! (percent, default 50 since slice 061 (100 before), valid `0..=100`).
 //!
 //! This target names the new field, so it does not compile until the
 //! field exists (the brief allows that for this one field; every other
 //! `g4_*` target compiles on `main` and fails on behaviour).
 //!
 //! - **Default and validation:** `Options::default().key_page_share` is
-//!   100; an open with 101, 150 or 255 is `InvalidArgument`; 0, 1, 50, 99
-//!   and 100 open.
+//!   50 (slice 061; it was 100); an open with 101, 150 or 255 is
+//!   `InvalidArgument`; 0, 1, 50, 99 and 100 open.
 //! - **At 0% nothing is protected:** no protected charge, and the
 //!   workload of `g4_priority.rs` (key pages of 20% of the cache, then a
 //!   stream of run pages of over 4x the cache, each needed by a `get`)
@@ -66,9 +66,10 @@ fn with_share(cache: u64, share: u8) -> Options {
     o
 }
 
+/// Slice 061: the default is 50 (slice 043 shipped 100; POC I7).
 #[test]
-fn key_page_share_defaults_to_100() {
-    assert_eq!(Options::default().key_page_share, 100);
+fn key_page_share_defaults_to_50() {
+    assert_eq!(Options::default().key_page_share, 50);
 }
 
 #[test]

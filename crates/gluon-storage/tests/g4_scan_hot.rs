@@ -1,6 +1,7 @@
 //! Slice 043, acceptance 3: **a hot set of key pages keeps at least 95% of
-//! its hits through a scan of 10× the cache** (at the default
-//! `key_page_share`, 100%).
+//! its hits through a scan of 10× the cache** (at `key_page_share` 100%,
+//! set explicitly: slice 061 made the default 50, and `kps_default.rs`
+//! runs this workload at the default).
 //!
 //! The store (one L0 table, `C` = 512) has two regions:
 //!
@@ -39,6 +40,15 @@ use g4_util::*;
 
 const CACHE: u64 = 2 << 20;
 const HOT_GROUPS: usize = 32;
+
+/// [`read_opts`] at an explicit `key_page_share` of 100, the share this
+/// target was written for (slice 043's default; slice 061 made the default
+/// 50, which `kps_default.rs` tests).
+fn opts_at_full_share(cache: u64) -> gluon_storage::Options {
+    let mut o = read_opts(cache);
+    o.key_page_share = 100;
+    o
+}
 
 fn store() -> Store {
     let s_keys = (10 * CACHE as usize / RUN_LEN) * 21 / 20;
@@ -110,7 +120,7 @@ fn hot_set_through_a_scan(inline: bool, scan: Scan) {
         "scan-hot ({} hot keys, {scan:?} scan, cache {CACHE} B)",
         if inline { "inline" } else { "run-valued" }
     );
-    let (db, log) = s.open(read_opts(CACHE), &ctx);
+    let (db, log) = s.open(opts_at_full_share(CACHE), &ctx);
     let hot = hot_keys(&s, inline);
     for _ in 0..2 {
         for (k, _) in &hot {

@@ -5,8 +5,8 @@
 //! The store (one L0 table, `C` = 512) has more `Key`-class pages (groups
 //! with runs) than the caches below hold. Each cache (one shard: under
 //! 1 MiB) is first filled with key pages: an inline key of every group is
-//! read, twice, so the cache holds nothing but protected key pages (at the
-//! default share, 100%). Then every read runs against a `BTreeMap` model
+//! read, twice, so the cache holds nothing but protected key pages (at a
+//! share of 100%, set explicitly: slice 061 made the default 50). Then every read runs against a `BTreeMap` model
 //! (`g4_util::check_every_read`): every key by `get` (run values of 700 B
 //! and 1,500 B, some across two run pages, inline values, empty values,
 //! tombstones), absent keys (keys of `FF` bytes among them), `multi_get`
@@ -31,6 +31,15 @@ mod g3d_util;
 mod g4_util;
 
 use g4_util::*;
+
+/// [`read_opts`] at an explicit `key_page_share` of 100, the share this
+/// target was written for (slice 043's default; slice 061 made the default
+/// 50, which `kps_default.rs` tests).
+fn opts_at_full_share(cache: u64) -> gluon_storage::Options {
+    let mut o = read_opts(cache);
+    o.key_page_share = 100;
+    o
+}
 
 fn store() -> Store {
     fn deleted(i: usize) -> bool {
@@ -59,7 +68,7 @@ fn full_of_key_pages(s: &Store, cache: u64) {
     let ctx = format!("full: cache {cache} B ({} pages)", capacity_pages(cache));
     for seed in g4_seeds(2) {
         let ctx = format!("{ctx}, seed {seed}");
-        let (db, log) = s.open(read_opts(cache), &ctx);
+        let (db, log) = s.open(opts_at_full_share(cache), &ctx);
         let groups: Vec<u32> = (0..s.geo.groups())
             .filter(|&o| s.run_pages(o) > 0)
             .collect();

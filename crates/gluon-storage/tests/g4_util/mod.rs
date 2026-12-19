@@ -1,7 +1,8 @@
 //! Slice 043 (G4, cache classes and admission): shared helpers for
 //! `tests/g4_*.rs`. Public API only, and none of the `Options` fields the
 //! slice adds, so every target that includes this module compiles on
-//! `main` (only `g4_share.rs` names `Options::key_page_share`).
+//! `main` (only `g4_share.rs` names `Options::key_page_share`; since slice
+//! 061, `g4_erase.rs`, `g4_full.rs` and `g4_scan_hot.rs` set it to 100).
 //!
 //! - [`Store`]: a store on `SimFs` holding one L0 table, built from
 //!   [`Region`]s of keys (16 bytes, `prefix` then a zero-padded index) with

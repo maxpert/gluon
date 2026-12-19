@@ -6,7 +6,8 @@
 //! displaced them: a cache filled with them bypassed every run page, so a
 //! store that compacts stopped caching values.
 //!
-//! - **Dead key pages give their room back:** at share 100, every group's
+//! - **Dead key pages give their room back:** at share 100 (explicit since
+//!   slice 061 made the default 50), every group's
 //!   key page of a table is read until the cache holds nothing else (all
 //!   protected); the store compacts, deleting that table; then `get`s of
 //!   run values of the new table, twice. The second pass must read nothing
@@ -32,6 +33,15 @@ use g3c_util::show;
 use g4_util::*;
 
 const CACHE: u64 = 512 << 10;
+
+/// [`read_opts`] at an explicit `key_page_share` of 100, the share this
+/// target was written for (slice 043's default; slice 061 made the default
+/// 50, which `kps_default.rs` tests).
+fn opts_at_full_share(cache: u64) -> gluon_storage::Options {
+    let mut o = read_opts(cache);
+    o.key_page_share = 100;
+    o
+}
 
 /// The table numbers in the store's directory.
 fn table_numbers(s: &Store) -> BTreeSet<u64> {
@@ -102,9 +112,9 @@ fn a_compactions_dead_key_pages_leave_the_cache_and_run_pages_are_cached_again()
         "{ctx}: test bug: {} key pages with runs do not fill {cap} pages",
         groups.len()
     );
-    let (db, log) = s.open(read_opts(CACHE), ctx);
+    let (db, log) = s.open(opts_at_full_share(CACHE), ctx);
 
-    // 1. The cache full of protected key pages (share 100, the default).
+    // 1. The cache full of protected key pages (share 100, explicit).
     let keys = inline_key_per_group(&s, &groups, usize::MAX);
     for _ in 0..2 {
         for k in &keys {

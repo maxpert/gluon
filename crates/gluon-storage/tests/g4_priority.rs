@@ -1,4 +1,7 @@
-//! Slice 043, acceptance 5 at the default `key_page_share` (100%), with no
+//! Slice 043, acceptance 5 at the default `key_page_share` (100% until
+//! slice 061, 50% since: the set of 20% of the cache, with the stream's
+//! own key pages, fits either share; the explicit 100% case is
+//! `g4_share.rs`'s `at_share_100_...`), with no
 //! use of the new field (so this target compiles on `main`; the explicit
 //! shares 0%, 50% and 100% and the option's validation are in
 //! `g4_share.rs`).
@@ -78,7 +81,7 @@ fn key_pages_that_fit_are_not_evicted_by_run_pages_at_the_default_share() {
         r.kept,
         r.loaded,
         "{ctx}: {r:?}: run pages evicted {} of the {} Key-class pages (with the stream's \
-         {} key pages, {} pages, under the share of 100% of {} pages)",
+         {} key pages, {} pages, of a {}-page cache, under the default share)",
         r.loaded - r.kept,
         r.loaded,
         r.stream_key_pages,
