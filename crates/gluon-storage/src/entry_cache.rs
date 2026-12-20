@@ -329,8 +329,6 @@ pub enum Point {
     /// with the cache on loaded its read sequence `S` (after `Core::pin`)
     /// and is about to probe the cache. Reached by every cached `get`, on
     /// its own thread, in every build.
-    ///
-    /// Red-commit stub: declared, never reached.
     GetSeqLoaded,
     /// Canary builds only: a `get` with `Canary::ProbeBeforeLoad` planted
     /// probed the cache and is about to load `S`.
@@ -482,8 +480,6 @@ mod canary {
         FillAbsentOnFirstMiss,
         Density10Bits,
         AbsentGhostPassesValue,
-        // Slice 060 (red-commit stub; the implementation plants it).
-        #[allow(dead_code)]
         Seq0FillsZero,
     }
 

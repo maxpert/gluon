@@ -12,7 +12,7 @@ use super::{
     HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, LARGE_REF_LEN, LAST_STRIPE_KEY, MAX_ENTRIES,
     MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, SECRET_LEN, STRIPE,
     TAIL_STRIPES, ValueCheck, ValueRole, ValueSummary, check_params, hints_want, merge_accs,
-    role_limits, secret_for, seq_rules, value_params, wanted_pages_words,
+    role_limits, secret_for, seq_rules, value_params, vend_source, wanted_pages_words,
 };
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -654,7 +654,9 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
         return ValueSummary::FAIL;
     };
     let (c, o) = role_limits(p.role);
-    let (vend_off, rend_off) = (usize::from(p.vend_off), usize::from(p.rend_off));
+    // Slice 060: a page without a `vend` column reads a zero block.
+    let (vsrc, vend_off) = vend_source(page, p);
+    let rend_off = usize::from(p.rend_off);
     let vheap_off = usize::from(p.vheap_off);
     let z16 = vdupq_n_u16(0);
     let (cv, ov) = (vdupq_n_u16(c), vdupq_n_u16(o));
@@ -691,7 +693,7 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
             let is3 = vceqq_u16(code, vdupq_n_u16(3));
             let is4 = vceqq_u16(code, vdupq_n_u16(4));
             // Rule 1.
-            let v = vreinterpretq_u16_u8(ld(chunk(page, vend_off + 2 * base)));
+            let v = vreinterpretq_u16_u8(ld(chunk(vsrc, vend_off + 2 * base)));
             let vp = vextq_u16::<7>(vprev, v);
             vprev = v;
             let vlen = vsubq_u16(v, vp);
@@ -791,7 +793,7 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
     if any(run_any) {
         flags |= FLAG_HAS_RUN;
     }
-    let last_vend = u16::from_le_bytes(*chunk::<2>(page, vend_off + 2 * (n - 1)));
+    let last_vend = u16::from_le_bytes(*chunk::<2>(vsrc, vend_off + 2 * (n - 1)));
     let run_len = if rend_off != 0 {
         u32::from_le_bytes(*chunk::<4>(page, rend_off + 4 * (n - 1)))
     } else {

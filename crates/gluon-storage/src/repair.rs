@@ -2797,6 +2797,9 @@ impl LargePages for FileLarge<'_> {
 /// verifies as a key page. The index and the filter are never read.
 struct TableReader {
     input: usize,
+    /// The table's file number (slice 060, ruling R3: the merge's tie on
+    /// equal `(key, seq)` goes to the higher number).
+    number: u64,
     file: Arc<dyn ReadableFile>,
     win: Window,
     k: &'static Kernels,
@@ -2847,6 +2850,7 @@ impl TableReader {
             .min(t.pages.saturating_sub(1));
         Ok(TableReader {
             input,
+            number: t.number,
             file,
             win: Window::new(t.window),
             k,
@@ -3103,6 +3107,17 @@ impl Src {
         }
     }
 
+    /// Slice 060 (ruling R3): the rank of the current entry's source on a
+    /// tie of `(key, seq)`, higher first: its table's number (an output is
+    /// numbered above its inputs, so an obsolete leftover input ranks
+    /// below the table that replaced it); the WAL above every table.
+    fn tie_rank(&self) -> u64 {
+        match self {
+            Src::Wal { .. } => u64::MAX,
+            Src::Tables { cur, .. } => cur.as_ref().map_or(0, |r| r.number),
+        }
+    }
+
     /// The input table of the current entry (none for the WAL).
     fn input(&self) -> Option<usize> {
         match self {
@@ -3127,7 +3142,12 @@ impl Src {
 }
 
 /// Internal order of two sources' current entries: key ascending, seq
-/// descending, then the earlier source.
+/// descending, then (slice 060, ruling R3) the higher table number, then
+/// the earlier source. Two copies of one `(key, seq)` are one write, or,
+/// since bottom compactions zero sequences, an obsolete leftover's `k@0`
+/// and the newer `k@0` of the table that replaced it: the newer one comes
+/// first, and the drop rule keeps it. The review 1 L3 rule (a lost copy
+/// steps aside for an intact twin) applies on top of this order.
 fn src_less(srcs: &[Src], a: usize, b: usize) -> bool {
     match srcs[a].key().cmp(srcs[b].key()) {
         Ordering::Less => true,
@@ -3135,7 +3155,11 @@ fn src_less(srcs: &[Src], a: usize, b: usize) -> bool {
         Ordering::Equal => match srcs[a].seq().cmp(&srcs[b].seq()) {
             Ordering::Greater => true,
             Ordering::Less => false,
-            Ordering::Equal => a < b,
+            Ordering::Equal => match srcs[a].tie_rank().cmp(&srcs[b].tie_rank()) {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => a < b,
+            },
         },
     }
 }

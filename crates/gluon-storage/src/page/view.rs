@@ -451,7 +451,12 @@ fn check_summed<const STOP: u8>(
         return Err(at("layout is not 0x02 or the kind byte is wrong"));
     }
     let flags = rd16(b, H_FLAGS);
-    if flags & !FLAGS_KNOWN != 0 {
+    // Slice 060: `NO_VEND` (bit 8) is known on key pages only.
+    let known = match role {
+        Role::Key(_) => FLAGS_KNOWN_KEY,
+        Role::Index { .. } => FLAGS_KNOWN,
+    };
+    if flags & !known != 0 {
         return Err(at("unknown flag bits"));
     }
     let n = usize::from(rd16(b, H_N));
@@ -504,10 +509,24 @@ fn check_summed<const STOP: u8>(
     if seq_w != seq_width(span) {
         return Err(at("seq_w is not the smallest width for seq_max - seq_base"));
     }
+    // Slice 060 (§3): `NO_VEND` only with an empty value heap; the page
+    // then has no `vend` column, `vend_off` is 0, and K17 reads every
+    // `vend` as 0.
+    let no_vend = flags & FLAG_NO_VEND != 0;
+    // The `NoVendIgnoresHeap` canary reads a `NO_VEND` page as if its
+    // heap were empty, whatever `vheap_len` says.
+    let vheap_len = if no_vend && planted(Canary::NoVendIgnoresHeap) {
+        0
+    } else {
+        vheap_len
+    };
+    if no_vend && vheap_len != 0 {
+        return Err(at("NO_VEND with a value heap"));
+    }
 
     // Section offsets: exactly the derived ones, inside the payload, with
     // zeros between and after them.
-    let s = Sections::derive(n, seq_w, has_run, kheap_len, vheap_len, run_pages);
+    let s = Sections::derive(n, seq_w, !no_vend, has_run, kheap_len, vheap_len, run_pages);
     if !s.fits() {
         return Err(at("sections pass 0xFE8"));
     }
@@ -600,8 +619,10 @@ fn check_summed<const STOP: u8>(
             while m != 0 {
                 let i = 64 * w + m.trailing_zeros() as usize;
                 m &= m - 1;
+                // K17 found `vlen` = 16, so the page has its column.
                 let start = match i.checked_sub(1) {
                     None => 0,
+                    Some(_) if s.vend_off == 0 => 0,
                     Some(j) => usize::from(rd16(b, s.vend_off + 2 * j)),
                 };
                 let Some(r) = vheap.get(start..start + LARGE_REF_LEN) else {
@@ -953,6 +974,8 @@ impl<'a> KeyPageView<'a> {
         let vheap_len = usize::from(rd16(b, H_VHEAP_LEN));
         let run_pages = usize::from(rd16(b, H_RUN_PAGES));
         let has_run = flags & FLAG_HAS_RUN != 0;
+        // Slice 060: the `vend` column's presence from the header flag.
+        let has_vend = flags & FLAG_NO_VEND == 0;
         // The offsets are derived, not read: on a verified page they equal
         // the header's, and derived ones that fit keep every column read in
         // the page whatever the bytes. A header no verified page has gives
@@ -960,6 +983,7 @@ impl<'a> KeyPageView<'a> {
         let s = Sections::derive(
             n.min(MAX_ENTRIES),
             seq_w.min(8),
+            has_vend,
             has_run,
             kheap_len,
             vheap_len,
@@ -1333,8 +1357,14 @@ impl<'a> KeyPageView<'a> {
         }
     }
 
+    /// `vend[i]`; 0 on a page without the column (slice 060: `NO_VEND`,
+    /// `vend_off` 0, which a page with the column never has).
     fn vend(&self, i: usize) -> usize {
-        usize::from(rd16(self.page, self.l.vend_off + 2 * i))
+        if self.l.vend_off == 0 {
+            0
+        } else {
+            usize::from(rd16(self.page, self.l.vend_off + 2 * i))
+        }
     }
 
     fn rend(&self, i: usize) -> u32 {

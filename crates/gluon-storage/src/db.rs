@@ -413,8 +413,6 @@ pub struct Options {
     /// clear, every table is byte-identical to the tables written before
     /// the slice. Readers need no switch: both are self-describing.
     /// Default `false` (design 06's slice OPT1 flips it).
-    ///
-    /// Red-commit stub: the field exists, nothing reads it.
     pub lean_pages: bool,
 }
 
@@ -703,6 +701,7 @@ impl Options {
             old_inline_max: self.old_version_inline_max as usize,
             tie_min_fill: self.tie_min_fill,
             run_cap_pages: crate::pipeline::point::run_cap_pages(self.read_gap_pages),
+            lean_pages: self.lean_pages,
             ..crate::page::BuilderConfig::default()
         }
     }
@@ -5241,6 +5240,8 @@ impl Core {
             }
             (sv, seq)
         };
+        // Slice 060 (§4.2.3): `S` is loaded, the probe is next.
+        ec.hook(Point::GetSeqLoaded);
         if let Some(hit) = ec.get(hash, key, seq) {
             return Ok(hit);
         }
@@ -5265,6 +5266,12 @@ impl Core {
     /// that still holds a value a later bottom compaction dropped, with
     /// its tombstone, from the newest version; such a reader falls through
     /// to its own version.
+    ///
+    /// Slice 060 (§2.2 row 2): a version found at seq 0 (zeroed at the
+    /// bottom) is filled the same way, with `vseq = as_of`. Its original
+    /// seq is gone, and `vseq = 0` would serve a reader that loaded an
+    /// `S` below it: one that loaded `S`, stalled, and probes only after
+    /// the version was written, compacted and zeroed.
     fn fill(
         &self,
         ec: &EntryCache,
@@ -5278,7 +5285,8 @@ impl Core {
         if vlen > crate::page::RUN_VALUE_MAX || !ec.admits(key.len(), vlen) {
             return;
         }
-        let vseq = if answer.is_none() && vseq == 0 {
+        // `Seq0FillsZero` (canary) keeps a zeroed value's `vseq` at 0.
+        let vseq = if vseq == 0 && (answer.is_none() || !planted(Canary::Seq0FillsZero)) {
             as_of
         } else {
             vseq
@@ -6538,6 +6546,8 @@ impl Core {
             table_bytes: self.opts.table_bytes,
             oldest: self.compaction_oldest(),
             bottom,
+            // Slice 060 (§2.1, Z0).
+            lean: self.opts.lean_pages,
             tables: &self.tables,
             // Slice 046: `P_c`, read once as the job starts.
             read_pages: u64::from(self.gate.compaction_read_pages()),

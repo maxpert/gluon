@@ -1495,6 +1495,23 @@ impl<S: PageSink> Table2Builder<S> {
     /// rejected `add` leaves the builder unchanged. A sink error is
     /// returned and poisons the builder.
     pub fn add(&mut self, key: &[u8], seq: Seq, kind: Kind, value: &[u8]) -> Result<()> {
+        self.add_original(key, seq, seq, kind, value)
+    }
+
+    /// Slice 060 (§2.1, ruling R2 (i)): [`Table2Builder::add`] of an entry
+    /// stored at `seq` whose original seq is `original` (`seq` is 0 for a
+    /// version a bottom compaction zeroed, else `original`). The footer's
+    /// `min_seq` is the smallest stored seq, its `max_seq` the largest
+    /// original seq: an upper bound on the writes the table holds, which
+    /// the 049e skip, open's F2 check and repair's WAL floor rely on.
+    pub(crate) fn add_original(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        kind: Kind,
+        value: &[u8],
+    ) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -1502,15 +1519,17 @@ impl<S: PageSink> Table2Builder<S> {
             return Err(Error::Poisoned);
         };
         groups.add(key, seq, kind, value)?;
+        // `groups.add` bounded `seq`; the original is at least it.
+        let original = original.max(seq).min(MAX_SEQ);
         let st = &mut self.stats;
         if st.entries == 0 {
             self.smallest.extend_from_slice(key);
             st.min_seq = seq;
-            st.max_seq = seq;
+            st.max_seq = original;
         }
         st.entries += 1;
         st.min_seq = st.min_seq.min(seq);
-        st.max_seq = st.max_seq.max(seq);
+        st.max_seq = st.max_seq.max(original);
         st.raw_key_bytes += key.len() as u64;
         st.raw_value_bytes += value.len() as u64;
         match groups.last_class() {

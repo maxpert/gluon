@@ -51,6 +51,19 @@
 //! table deeper than the output level meets its range
 //! ([`range_del::Beneath`]). Sequences above `oldest` always stay.
 //!
+//! # Zeroed sequences (slice 060)
+//!
+//! With `Options::lean_pages` ([`Job::lean`], Z0) and nothing below the
+//! output ([`Job::bottom`], Z1), a kept version `(k, p, kind)` is written
+//! with seq 0 when `p <= oldest` (Z2) and it is not a tombstone (Z3).
+//! Every reader of the outputs reads at `S >= oldest >= p`, so `0` and `p`
+//! answer alike. Z4, "no carried fragment covering `k` at or below
+//! `oldest`", follows from the floor drop above: at the bottom nothing
+//! lies beneath, so every such sequence is dropped from the outputs before
+//! any is written (a refusal ends the job before any output). It is a
+//! debug assertion (ruling R4). Footer and manifest `max_seq` stay the
+//! largest original seq ([`Table2Builder::add_original`], ruling R2 (i)).
+//!
 //! # Outputs
 //!
 //! An output is cut once its estimated size reaches `table_bytes`, or once
@@ -352,7 +365,23 @@ impl Output {
         value: &[u8],
         new_key: bool,
     ) -> Result<()> {
-        self.builder.add(key, seq, kind, value)?;
+        self.add_stored(key, seq, seq, kind, value, new_key)
+    }
+
+    /// Slice 060: [`Output::add`] of an entry stored at `seq` whose
+    /// original seq is at most `original` (ruling R2 (i): the footer's
+    /// `max_seq` is the largest original seq).
+    #[inline]
+    pub(crate) fn add_stored(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        kind: Kind,
+        value: &[u8],
+        new_key: bool,
+    ) -> Result<()> {
+        self.builder.add_original(key, seq, original, kind, value)?;
         self.keys += u64::from(new_key);
         Ok(())
     }
@@ -458,6 +487,10 @@ pub(crate) struct Job<'a> {
     /// No level below the output holds data, so tombstones at or below
     /// `oldest` hide nothing and are dropped.
     pub bottom: bool,
+    /// Slice 060 (§2.1, Z0): `Options::lean_pages`. With `bottom`, a kept
+    /// version at or below `oldest` that is not a tombstone is written
+    /// with seq 0.
+    pub lean: bool,
     /// The store's table cache: each output's builder charges its buffers
     /// to its ledger's background share (slice 028; slice 040: everything a
     /// table v2 builder buffers, the large region included).
@@ -735,6 +768,9 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     let mut it = MergingIter::new_attributed(set.sources(std::iter::empty()))
         .map_err(|(e, f)| input_error(pick, e, fault_table(pick, f)))?;
 
+    // Slice 060, R4: the output list, for Z4's debug assertion.
+    #[cfg(debug_assertions)]
+    let z4_list: Option<Arc<FragList>> = carry.as_ref().map(|c| Arc::clone(&c.list));
     w.sections = carry.map(|c| Sections::new(c, job.table_range_del_bytes));
     // The current user key, in a buffer reused from key to key: the merge
     // lends each entry, and only kept ones are copied (into the output).
@@ -745,6 +781,29 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     let mut rule = DropRule::new(job.oldest, job.bottom);
     // `gc` of the current user key (0 with no cursor: nothing dropped).
     let mut key_gc: Seq = 0;
+    // Slice 060 (§2.1): Z0 and Z1, once per job (a compaction's output
+    // level is at least 1). The canaries drop one condition each.
+    let zero = (job.lean || planted(Canary::Seq0IgnoresOption))
+        && (job.bottom || planted(Canary::Seq0NotBottom));
+    let above_oldest = planted(Canary::Seq0AboveOldest);
+    let tombstones = planted(Canary::Seq0Tombstone);
+    // R2 (i): an input entry already stored at 0 (zeroed by an earlier
+    // job) has lost its original seq; the largest `max_seq` of the inputs
+    // that hold such entries (`min_seq` 0) bounds it.
+    let zero_bound = pick
+        .upper
+        .iter()
+        .chain(&pick.lower)
+        .filter(|t| t.meta.min_seq == 0)
+        .map(|t| t.meta.max_seq)
+        .max()
+        .unwrap_or(0);
+    // R4: Z4 checked in debug builds against the output list, after the
+    // floor drop: `gc(k)` over it is 0 for every key zeroed.
+    #[cfg(debug_assertions)]
+    let mut z4 = z4_list
+        .as_deref()
+        .map(|l| range_del::GcCursor::new(l, job.oldest, false));
     let key_limit = budget::output_key_limit(job.table_bytes);
     while let Some(wi) = it.current() {
         let s = it.source(wi);
@@ -773,11 +832,30 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             // §2.1: covered at or below `oldest`; not passed to the rule.
             dropped.versions += 1;
         } else if rule.keep(seq, kind) {
+            // Slice 060 (§2.1): Z2 and Z3; Z4 holds by the floor drop.
+            let tomb = kind == Kind::Tombstone;
+            let zeroed = zero
+                && seq != 0
+                && (seq <= job.oldest || above_oldest || (tomb && tombstones))
+                && (!tomb || tombstones);
+            #[cfg(debug_assertions)]
+            if zeroed && let Some(c) = z4.as_mut() {
+                debug_assert_eq!(
+                    c.gc(key),
+                    0,
+                    "compaction: Z4: a version zeroed under a carried fragment at or below oldest"
+                );
+            }
+            let (stored, original) = match seq {
+                0 => (0, zero_bound),
+                _ if zeroed => (0, seq),
+                _ => (seq, seq),
+            };
             let (b, size) = w.open()?;
             if b.keys() == 0 && *size == 0 {
                 new_key = true;
             }
-            b.add(key, seq, kind, value, new_key)?;
+            b.add_stored(key, stored, original, kind, value, new_key)?;
             new_key = false;
             *size = size
                 .saturating_add(key.len() as u64)
@@ -1727,7 +1805,10 @@ fn gather(
     //    fragment of `M`, before any clip. The drops are counted first, so
     //    that a job that drops none builds no copy of `M`.
     let drop_all = planted(Canary::DropWithDataBeneath);
-    let floors = if !m.is_empty() && m.min_seq() <= oldest {
+    // Slice 060's `Seq0KeepsFloor` canary: a bottom job that zeroes keeps
+    // every floor (PA bug 1).
+    let keeps_floor = job.bottom && planted(Canary::Seq0KeepsFloor);
+    let floors = if !m.is_empty() && m.min_seq() <= oldest && !keeps_floor {
         let mut below = range_del::Beneath::new(job.deeper);
         (0..m.len())
             .filter(|&i| {

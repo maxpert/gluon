@@ -102,7 +102,7 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
         return Err(at("kind is not 0 (key page)"));
     }
     let flags = rd16(b, H_FLAGS);
-    if flags & !FLAGS_KNOWN != 0 {
+    if flags & !FLAGS_KNOWN_KEY != 0 {
         return Err(at("unknown flag bits"));
     }
     let n = usize::from(rd16(b, H_N));
@@ -144,9 +144,22 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
     if seq_w != seq_width(span) {
         return Err(at("seq_w is not the smallest width for seq_max - seq_base"));
     }
+    // Slice 060 (§3): `NO_VEND` only with an empty value heap; the page
+    // then has no `vend` column (every `vend` is 0).
+    let no_vend = flags & FLAG_NO_VEND != 0;
+    // The `NoVendIgnoresHeap` canary reads a `NO_VEND` page as if its
+    // heap were empty, whatever `vheap_len` says.
+    let vheap_len = if no_vend && planted(Canary::NoVendIgnoresHeap) {
+        0
+    } else {
+        vheap_len
+    };
+    if no_vend && vheap_len != 0 {
+        return Err(at("NO_VEND with a value heap"));
+    }
 
     // Section offsets: exactly the derived ones, inside the payload.
-    let s = Sections::derive(n, seq_w, has_run, kheap_len, vheap_len, run_pages);
+    let s = Sections::derive(n, seq_w, !no_vend, has_run, kheap_len, vheap_len, run_pages);
     if !s.fits() {
         return Err(at("sections pass 0xFE8"));
     }
@@ -278,8 +291,12 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
             }
         }
 
-        // Value-heap slot.
-        let vend = usize::from(rd16(b, s.vend_off + 2 * i));
+        // Value-heap slot: 0 on a page without the column.
+        let vend = if no_vend {
+            0
+        } else {
+            usize::from(rd16(b, s.vend_off + 2 * i))
+        };
         if vend < vprev || vend > vheap_len {
             return Err(ectx("vend decreases or passes the value heap"));
         }

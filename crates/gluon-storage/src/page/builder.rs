@@ -378,6 +378,7 @@ impl GroupBuilder {
         let fresh = Sections::derive(
             1,
             0,
+            self.has_vend(vheap_add),
             run_add > 0,
             key.len(),
             vheap_add,
@@ -567,15 +568,26 @@ impl GroupBuilder {
         };
         let kheap_len = cp + suffix_sum + suffix_len(key, cp);
         let span = self.seq_max.max(seq) - self.seq_min.min(seq);
+        let vheap_len = self.vheap.len() + vheap_add;
         let s = Sections::derive(
             n,
             seq_width(span),
+            self.has_vend(vheap_len),
             run_len > 0,
             kheap_len,
-            self.vheap.len() + vheap_add,
+            vheap_len,
             run_len.div_ceil(PAGE_SIZE),
         );
         !s.fits()
+    }
+
+    /// Slice 060 (§3): whether a key page whose value heap holds
+    /// `vheap_len` bytes has a `vend` column. Without `lean_pages`, always;
+    /// with it, exactly when the heap is not empty. Index pages always
+    /// keep the column (`NO_VEND` is invalid on them).
+    #[inline]
+    fn has_vend(&self, vheap_len: usize) -> bool {
+        !(self.config.lean_pages && self.mode == Mode::Key && vheap_len == 0)
     }
 
     /// Whether the open page is full enough for the tie rule (§1.4, "Fill
@@ -592,6 +604,7 @@ impl GroupBuilder {
         let s = Sections::derive(
             n,
             seq_width(self.seq_max - self.seq_min),
+            self.has_vend(self.vheap.len()),
             self.run_len > 0,
             self.cp + self.suffix_sum,
             self.vheap.len(),
@@ -666,7 +679,16 @@ impl GroupBuilder {
         let has_run = self.run_len > 0;
         let seq_base = self.seq_min;
         let seq_w = seq_width(self.seq_max - seq_base);
-        let s = Sections::derive(n, seq_w, has_run, kheap_len, self.vheap.len(), run_pages);
+        let has_vend = self.has_vend(self.vheap.len());
+        let s = Sections::derive(
+            n,
+            seq_w,
+            has_vend,
+            has_run,
+            kheap_len,
+            self.vheap.len(),
+            run_pages,
+        );
         debug_assert!(s.fits(), "the open page always fits");
         let slot = match self.slot.take() {
             Some(slot) => slot,
@@ -723,6 +745,9 @@ impl GroupBuilder {
         }
         if has_run {
             flags |= FLAG_HAS_RUN;
+        }
+        if !has_vend {
+            flags |= FLAG_NO_VEND;
         }
 
         // Header. Every value fits its field: n ≤ 256, offsets and lengths
@@ -816,10 +841,13 @@ impl GroupBuilder {
                 &mut b[s.seq_off..s.seq_off + n * seq_w],
             );
         }
-        let mut vend = [0u16; MAX_ENTRIES];
-        k.prefix_sum_u16(&vlen[..n], 0, &mut vend[..n]);
-        for (i, v) in vend[..n].iter().enumerate() {
-            wr16(b, s.vend_off + 2 * i, *v);
+        // Slice 060: a `NO_VEND` page has no column (every `vend` is 0).
+        if has_vend {
+            let mut vend = [0u16; MAX_ENTRIES];
+            k.prefix_sum_u16(&vlen[..n], 0, &mut vend[..n]);
+            for (i, v) in vend[..n].iter().enumerate() {
+                wr16(b, s.vend_off + 2 * i, *v);
+            }
         }
         if has_run {
             let mut rend = [0u32; MAX_ENTRIES];

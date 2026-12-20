@@ -19,7 +19,14 @@ pub(super) const FLAG_CONT_NEXT: u16 = 1 << 3;
 pub(super) const FLAG_HAS_TOMBSTONE: u16 = 1 << 4;
 pub(super) const FLAG_HAS_LARGE: u16 = 1 << 5;
 pub(super) const FLAG_HAS_RUN: u16 = 1 << 6;
+/// Slice 060 (§3): the key page has no `vend` column (`vheap_len` = 0,
+/// every `vend` is 0). Bit 7 is reserved for design 06's `FLAG_REGION` and
+/// stays unknown until it lands.
+pub(super) const FLAG_NO_VEND: u16 = 1 << 8;
+/// The flag bits an index page may carry (bits 0-6).
 pub(super) const FLAGS_KNOWN: u16 = 0x7F;
+/// The flag bits a key page may carry (bits 0-6 and 8, slice 060).
+pub(super) const FLAGS_KNOWN_KEY: u16 = FLAGS_KNOWN | FLAG_NO_VEND;
 
 /// `kinds` byte: bits 0-2 the value kind, bits 3-5 `4 − valid head bytes`,
 /// bit 6 zero, bit 7 `SAME_KEY`.
@@ -108,10 +115,14 @@ pub(super) fn suffix_len(key: &[u8], cp: usize) -> usize {
     (key.len() - cp).saturating_sub(4)
 }
 
-/// Section offsets of a key page, all derived from six values, so a page
+/// Section offsets of a key page, all derived from seven values, so a page
 /// has exactly one valid layout (§1.3: each section at the next multiple
 /// of 8 after the previous one, in the order seq, `vend`, `rend`, key heap,
 /// value heap, `rhash`).
+///
+/// Slice 060 (§3): without a `vend` column (`has_vend` false, a `NO_VEND`
+/// page), `vend_off` is 0 and `vend_end` is `seq_end`, so the next section
+/// starts at the next multiple of 8 after the seq column (or the groups).
 ///
 /// Inputs are bounded by the callers (`n ≤ 256`, lengths ≤ 65,535,
 /// `run_pages ≤ 65,535`), so no sum overflows.
@@ -138,6 +149,7 @@ impl Sections {
     pub(super) fn derive(
         n: usize,
         seq_w: usize,
+        has_vend: bool,
         has_run: bool,
         kheap_len: usize,
         vheap_len: usize,
@@ -149,8 +161,12 @@ impl Sections {
         } else {
             (groups_end, groups_end + n * seq_w)
         };
-        let vend_off = align8(seq_end);
-        let vend_end = vend_off + 2 * n;
+        let (vend_off, vend_end) = if has_vend {
+            let v = align8(seq_end);
+            (v, v + 2 * n)
+        } else {
+            (0, seq_end)
+        };
         let (rend_off, rend_end) = if has_run {
             let r = align8(vend_end);
             (r, r + 4 * n)
@@ -202,8 +218,15 @@ impl Sections {
         } else {
             self.rend_off
         };
+        // Without a `vend` column (slice 060) its range is empty at
+        // `seq_end`; the padding after the seq column is the next gap.
+        let vend_start = if self.vend_off == 0 {
+            self.seq_end
+        } else {
+            self.vend_off
+        };
         [
-            (self.seq_end, self.vend_off),
+            (self.seq_end, vend_start),
             (self.vend_end, rend_start),
             (self.rend_end, self.kheap_off),
             (self.kheap_end, self.vheap_off),

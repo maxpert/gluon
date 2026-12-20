@@ -18,7 +18,7 @@ use super::{
     HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, LARGE_REF_LEN, LAST_STRIPE_KEY, MAX_ENTRIES,
     MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, STRIPE, TAIL_STRIPES,
     ValueCheck, ValueRole, ValueSummary, check_params, hints_want, merge_accs, role_limits,
-    secret_for, seq_rules, value_params, wanted_pages_words,
+    secret_for, seq_rules, value_params, vend_source, wanted_pages_words,
 };
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -443,7 +443,9 @@ mod shared {
             return ValueSummary::FAIL;
         };
         let (c, o) = role_limits(p.role);
-        let (vend_off, rend_off) = (usize::from(p.vend_off), usize::from(p.rend_off));
+        // Slice 060: a page without a `vend` column reads a zero block.
+        let (vsrc, vend_off) = vend_source(page, p);
+        let rend_off = usize::from(p.rend_off);
         let vheap_off = usize::from(p.vheap_off);
         let zero = _mm_setzero_si128();
         let (cv, ov) = (_mm_set1_epi16(c as i16), _mm_set1_epi16(o as i16));
@@ -484,7 +486,7 @@ mod shared {
                 let is3 = _mm_cmpeq_epi16(code, _mm_set1_epi16(3));
                 let is4 = _mm_cmpeq_epi16(code, _mm_set1_epi16(4));
                 // Rule 1.
-                let v = ld(chunk(page, vend_off + 2 * base));
+                let v = ld(chunk(vsrc, vend_off + 2 * base));
                 let vp = _mm_alignr_epi8::<14>(v, vprev);
                 vprev = v;
                 let vlen = _mm_sub_epi16(v, vp);
@@ -596,7 +598,7 @@ mod shared {
         if any(run_any) {
             flags |= FLAG_HAS_RUN;
         }
-        let last_vend = u16::from_le_bytes(*chunk::<2>(page, vend_off + 2 * (n - 1)));
+        let last_vend = u16::from_le_bytes(*chunk::<2>(vsrc, vend_off + 2 * (n - 1)));
         let run_len = if rend_off != 0 {
             u32::from_le_bytes(*chunk::<4>(page, rend_off + 4 * (n - 1)))
         } else {

@@ -895,7 +895,9 @@ pub enum ValueRole {
 pub struct ValueCheck {
     /// Entries, `1..=256`.
     pub n: u16,
-    /// Offset of the `vend` column (`n` little-endian `u16`s).
+    /// Offset of the `vend` column (`n` little-endian `u16`s). Slice 060:
+    /// 0 means the page has no column (a `NO_VEND` key page) and every
+    /// `vend` is 0; the kernel then reads no page byte as the column.
     pub vend_off: u16,
     /// Offset of the value heap (read on index level 0 only).
     pub vheap_off: u16,
@@ -934,6 +936,24 @@ impl ValueSummary {
         run_len: 0,
         large: [0; 4],
     };
+}
+
+/// Slice 060 (§3): the `vend` column K17 reads on a page without one
+/// (`ValueCheck::vend_off` = 0): 256 zero `u16`s and 16 bytes of slack, so
+/// a 16-byte load at any entry of a group stays inside it. A static zero
+/// block, so every level runs its one loop with no branch per entry.
+static ZERO_VEND: [u8; 2 * MAX_ENTRIES + 16] = [0; 2 * MAX_ENTRIES + 16];
+
+/// Where K17 reads the `vend` column: `(bytes, offset of vend[0] in
+/// them)`. The page at `vend_off`, or [`ZERO_VEND`] at 0 when `vend_off`
+/// is 0 (no column). Every level reads through it.
+#[inline(always)]
+pub(crate) fn vend_source<'a>(page: &'a [u8; PAGE_LEN], p: &ValueCheck) -> (&'a [u8], usize) {
+    if p.vend_off == 0 {
+        (&ZERO_VEND, 0)
+    } else {
+        (page, usize::from(p.vend_off))
+    }
 }
 
 /// The parameter checks every level makes first: `Some(n)` when the
@@ -979,7 +999,9 @@ pub(crate) fn role_limits(role: ValueRole) -> (u16, u16) {
 ///
 /// For each entry `i < n`, with `k` its `kinds` byte (lane `i mod 16` of
 /// group `i / 16`), `code = k & 7`, `same = k & 0x80 ≠ 0`, `vend[i]` the
-/// `u16` at `vend_off + 2i` (`vend[−1] = 0`) and `vlen = vend[i] −
+/// `u16` at `vend_off + 2i` (`vend[−1] = 0`; slice 060: 0 for every `i`
+/// when `vend_off` is 0, a page without the column, whose `page[0..2n]`
+/// is the header and never read as one) and `vlen = vend[i] −
 /// vend[i − 1]`:
 ///
 /// 1. `vend[i − 1] ≤ vend[i] ≤ vheap_len`.
@@ -1008,7 +1030,11 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
         return ValueSummary::FAIL;
     };
     let (c, o) = role_limits(p.role);
-    let vend_off = usize::from(p.vend_off);
+    // The `NoVendKernelReadsHeader` canary reads the header as the column.
+    let (vsrc, vend_off) = match hook_k17_vend(page, p) {
+        Some(header) => (header, 0),
+        None => vend_source(page, p),
+    };
     let rend_off = usize::from(p.rend_off);
     let vheap_off = usize::from(p.vheap_off);
     let mut out = ValueSummary {
@@ -1024,7 +1050,7 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
         let k = page[kinds_at(i)];
         let code = k & 7;
         let same = k & 0x80 != 0;
-        let v = rd16(page, vend_off + 2 * i);
+        let v = rd16(vsrc, vend_off + 2 * i);
         let mut ok = vprev <= v && v <= p.vheap_len;
         let vlen = v.wrapping_sub(vprev);
         let step = if rend_off != 0 {
@@ -1239,6 +1265,18 @@ pub(crate) fn hook_k13_post(dst: &mut [u8], at: usize, src: &[u8], saved: Option
     if let Some(b) = saved {
         dst[at + src.len() - 1] = b;
     }
+}
+
+/// K17: `Some(page)` when `NoVendKernelReadsHeader` is planted and the
+/// page has no `vend` column: the scalar then reads `page[0..2n]` as one.
+#[inline(always)]
+fn hook_k17_vend<'a>(page: &'a [u8; PAGE_LEN], p: &ValueCheck) -> Option<&'a [u8]> {
+    #[cfg(gluon_canary)]
+    if p.vend_off == 0 && is_planted(canary::Canary::NoVendKernelReadsHeader) {
+        return Some(page);
+    }
+    let _ = (page, p);
+    None
 }
 
 /// K15: `Some(selection without its last stretch)` when `K15DropStretch`

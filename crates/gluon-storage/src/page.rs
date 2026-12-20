@@ -188,8 +188,6 @@ pub struct BuilderConfig {
     /// header flag bit 8, `NO_VEND`. When clear, the builder writes the
     /// bytes it wrote before the slice. Default `false`. Index pages never
     /// take it.
-    ///
-    /// Red-commit stub: the field exists, the builder ignores it.
     pub lean_pages: bool,
 }
 
@@ -832,18 +830,11 @@ mod canary {
         RepairTrustsIndex,
         RepairSkipsTombstone,
         RepairMovesBeforeCommit,
-        // Slice 060 (red-commit stubs; the implementation plants them).
-        #[allow(dead_code)]
         Seq0AboveOldest,
-        #[allow(dead_code)]
         Seq0NotBottom,
-        #[allow(dead_code)]
         Seq0Tombstone,
-        #[allow(dead_code)]
         Seq0KeepsFloor,
-        #[allow(dead_code)]
         Seq0IgnoresOption,
-        #[allow(dead_code)]
         NoVendIgnoresHeap,
     }
 
