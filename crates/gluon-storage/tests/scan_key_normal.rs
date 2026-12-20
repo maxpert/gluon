@@ -715,6 +715,13 @@ fn a_key_page_a_get_admitted_stays_protected_through_a_scan_of_its_group() {
         "{ctx}: {refills} refills of hot key pages; {scan_protected} other key pages admitted \
          Protected; {protected} B protected"
     );
+    // Review round 1 (L2): the held-insert path is what this test is
+    // about; a scan that only hit the hot key pages would not exercise it.
+    assert!(
+        refills > 0,
+        "{ctx}: test bug: the scan inserted no hot key page again (0 refills), so the \
+         held-insert path went unexercised"
+    );
     assert_eq!(
         protected,
         pinned + scan_protected * PAGE_COST,

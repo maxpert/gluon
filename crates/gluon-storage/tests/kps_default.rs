@@ -466,8 +466,13 @@ fn pressured_scan_store() -> Store {
 /// passes before and after slice 062, which admits a scan's key pages
 /// `Normal` (`scan_key_normal.rs` holds the longer scans).
 ///
-/// It catches a `victim()` that ignores frequency for the `Main` and
-/// `Protected` classes (0 of 32 kept at 703 pages, 9 of 32 at 469). It
+/// It caught a `victim()` that ignores frequency for the `Main` and
+/// `Protected` classes (0 of 32 kept at 703 pages, 9 of 32 at 469) only
+/// while scans admitted key pages `Protected`, before slice 062; since
+/// 062 it no longer does (measured in 062's review round 1). The `Main`
+/// half of that mutation is caught by `s3fifo_policy.rs`'s
+/// `main_reinserts_an_entry_with_frequency_minus_1` and by
+/// `s3fifo_replay.rs`; the `Protected` half by `protected_freq.rs`. It
 /// asserts nothing on run pages, which a scan may evict by design, so a
 /// mutation that only drops the hot run pages goes uncaught.
 #[test]
