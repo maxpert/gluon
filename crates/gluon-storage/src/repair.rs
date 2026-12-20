@@ -3263,7 +3263,10 @@ struct OpenOut {
 }
 
 impl Sink<'_> {
-    fn add(&mut self, key: &[u8], seq: Seq, value: &[u8]) -> Result<()> {
+    /// Appends one value stored at `seq`, whose original seq is at most
+    /// `original` (slice 060, ruling R2 (i): the output's `max_seq` is the
+    /// largest original seq; `original == seq` unless `seq` is 0).
+    fn add(&mut self, key: &[u8], seq: Seq, original: Seq, value: &[u8]) -> Result<()> {
         if self
             .cur
             .as_ref()
@@ -3297,7 +3300,7 @@ impl Sink<'_> {
         }
         if let Some(c) = self.cur.as_mut() {
             if let Some(o) = c.out.as_mut() {
-                o.add(key, seq, Kind::Value, value, true)?;
+                o.add_stored(key, seq, original, Kind::Value, value, true)?;
             }
             c.size = c
                 .size
@@ -3436,7 +3439,15 @@ fn merge(
                     Class::Large(_) => large.as_slice(),
                     _ => s.value(),
                 };
-                sink.add(&cur_key, seq, value)?;
+                // Slice 060 (review 1, F1): an entry already stored at 0
+                // lost its original seq; its source table's `max_seq` (the
+                // largest original seq it holds, R2 (i)) bounds it. Repair
+                // never zeroes (R5): every other entry keeps its own seq.
+                let original = match (seq, s.input()) {
+                    (0, Some(i)) => plan.inputs[i].max_seq,
+                    _ => seq,
+                };
+                sink.add(&cur_key, seq, original, value)?;
             }
         }
         if srcs[w].advance(&mut plan.inputs, fs, dir, k)? {
