@@ -608,6 +608,221 @@ pub fn repair_obsolete_bottom_input() {
     s.check_reads(&[], &[], &format!("{ctx}: report {r:?}"));
 }
 
+// ───────────────────── Review round 1 (R2 (i)) ─────────────────────
+
+/// R2 (i) as an upper bound: each table's footer and manifest `max_seq` is
+/// at least the largest original seq of the entries it holds (from `want`,
+/// matched by key and stored seq), and its `min_seq` is the smallest stored
+/// seq. Not equality: a job whose inputs already hold entries stored at 0
+/// knows their originals only up to its inputs' `max_seq`.
+#[track_caller]
+pub fn assert_max_seq_covers(ts: &[StoredTable], want: &[Exp], ctx: &str) {
+    let orig: std::collections::BTreeMap<(&[u8], Seq), Seq> = want
+        .iter()
+        .map(|(k, s, p, _)| ((k.as_slice(), *s), *p))
+        .collect();
+    assert!(!ts.is_empty(), "{ctx}: no table");
+    for t in ts {
+        if t.entries.is_empty() {
+            continue;
+        }
+        let what = format!("{ctx}: L{} table {}", t.level, t.meta.number);
+        let min_stored = t.entries.iter().map(|e| e.1).min().unwrap();
+        let (top_key, top) = t
+            .entries
+            .iter()
+            .map(|(k, s, _)| {
+                let p = *orig
+                    .get(&(k.as_slice(), *s))
+                    .unwrap_or_else(|| panic!("{what}: {} at {s} is not expected", show(k)));
+                (k, p)
+            })
+            .max_by_key(|e| e.1)
+            .unwrap();
+        assert_eq!(
+            t.footer.min_seq, min_stored,
+            "{what}: footer min_seq (the smallest stored)"
+        );
+        assert_eq!(
+            t.meta.min_seq, min_stored,
+            "{what}: manifest min_seq (the smallest stored)"
+        );
+        assert!(
+            t.footer.max_seq >= top,
+            "{what}: footer max_seq {} is below the original seq {top} of {} it holds \
+             (R2 (i): an upper bound of the original seqs)",
+            t.footer.max_seq,
+            show(top_key)
+        );
+        assert!(
+            t.meta.max_seq >= top,
+            "{what}: manifest max_seq {} is below the original seq {top} of {} it holds \
+             (R2 (i): an upper bound of the original seqs)",
+            t.meta.max_seq,
+            show(top_key)
+        );
+    }
+}
+
+/// 4.1.9's WAL loss on the closed store `s`: its manifest rewritten with
+/// WAL floor 0 (`ManifestWriter::create`, the same version otherwise) and
+/// every WAL segment deleted; then `Db::open`, which reaches F2 ("no WAL
+/// segment holds the log from the floor ... and no table holds it").
+/// Returns the manifest's last seq and the open's result.
+pub fn open_after_wal_loss(s: &Store, ctx: &str) -> (Seq, gluon_storage::Result<Db>) {
+    let mut st = recover(&s.fs, dir()).unwrap_or_else(|e| panic!("{ctx}: manifest: {e}"));
+    let last = st.last_seq;
+    st.log_number = 0;
+    let n = st.next_file;
+    st.next_file = n + 1;
+    drop(
+        ManifestWriter::create(&s.fs, dir(), n, &st)
+            .unwrap_or_else(|e| panic!("{ctx}: rewrite the manifest with floor 0: {e}")),
+    );
+    for f in wal_files(&s.fs) {
+        s.fs.remove(&f).expect("remove a WAL segment");
+    }
+    s.fs.sync_dir(&dir().join("wal")).expect("sync wal dir");
+    (last, Db::open(Arc::clone(&s.fs), dir(), s.opts.clone()))
+}
+
+/// The tables' `(number, footer max_seq, manifest max_seq)`: for messages.
+fn max_seqs(ts: &[StoredTable]) -> Vec<(u64, Seq, Seq)> {
+    ts.iter()
+        .map(|t| (t.meta.number, t.footer.max_seq, t.meta.max_seq))
+        .collect()
+}
+
+/// Opens the store after [`open_after_wal_loss`]: the open must succeed
+/// and read the model, and a new write gets a seq above `last`.
+fn wal_loss_opens(s: &Store, last: Seq, ts: &[StoredTable], ctx: &str) {
+    let (mlast, r) = open_after_wal_loss(s, ctx);
+    assert_eq!(mlast, last, "{ctx}: the manifest's last seq");
+    match r {
+        Ok(db) => {
+            check_db(&db, &s.m, &[], &[], &format!("{ctx}: WAL deleted"));
+            let p = db.put(b"after", b"v").expect("put");
+            assert!(p > last, "{ctx}: seq {p} not above the last seq {last}");
+        }
+        Err(e) => panic!(
+            "{ctx}: open refused a store whose WAL is wholly deleted: {e}; the tables' \
+             (number, footer max_seq, manifest max_seq): {:?}",
+            max_seqs(ts)
+        ),
+    }
+}
+
+/// Review round 1, finding 1: repair keeps R2 (i)'s bound. Repair does not
+/// zero (R5), but it copies entries already stored at 0; each output's
+/// `max_seq` must still bound their original seqs, or a zeroed store whose
+/// WAL is later lost is refused by F2 although nothing was lost (§2.2 row
+/// 9). The scenario is 4.1.9's (200 random ops, `zz-last` at the last seq,
+/// `compact_all`, close), with a repair (`rebuild_manifest` = `rebuild`)
+/// before the WAL loss. After the repair each table's `max_seq` is at least
+/// the model's original seqs of its entries (so the largest is at least the
+/// last seq), and the open succeeds and reads the model. Without
+/// `lean_pages` (nothing zeroed) the same verdict: a guard that the
+/// scenario passes F2 when no seq is lost.
+pub fn repair_keeps_the_original_bound(rebuild: bool) {
+    const SEED: u64 = 0x060_0419;
+    for lean in [false, true] {
+        let ctx = format!(
+            "review 1 F1 (seed {SEED:#x}): repair with rebuild_manifest {rebuild}, \
+             then the WAL lost, lean {lean}"
+        );
+        let mut s = Store::new(opts(lean), &ctx);
+        let mut rng = SimRng::new(SEED);
+        random_ops(&mut s, &mut rng, 200, 80);
+        let last = s.put(b"zz-last", b"last");
+        s.compact_all();
+        if lean {
+            assert_all_zero(&s.bottom(), &ctx);
+        }
+        let want = expected_bottom(&s.m, last, lean);
+        assert!(
+            want.iter().any(|e| e.2 == last),
+            "test bug: the last seq is not kept"
+        );
+        s.close();
+        let r = run_repair(&s, rebuild, &ctx);
+        if rebuild {
+            assert!(r.manifest_rebuilt, "{ctx}: manifest_rebuilt");
+        }
+        assert_eq!(r.last_seq, last, "{ctx}: repair's last_seq");
+        let ts = s.tables();
+        assert_bottom(&all_entries(&ts), &want, &format!("{ctx}: after repair"));
+        let top = ts.iter().map(|t| t.meta.max_seq).max().unwrap_or(0);
+        wal_loss_opens(&s, last, &ts, &ctx);
+        assert!(
+            top >= last,
+            "{ctx}: after repair the tables' largest max_seq is {top}, below the last \
+             original seq {last}"
+        );
+        assert_max_seq_covers(&ts, &want, &format!("{ctx}: after repair"));
+    }
+}
+
+/// Review round 1, finding 2 (a guard): a compaction whose inputs hold
+/// entries already stored at 0 bounds their originals by its inputs'
+/// `max_seq` (R2 (i)). A store is zeroed into L1 (several tables), closed,
+/// and reopened with a `level_base_bytes` that `compact_all` must move L1
+/// below, so its next `compact_all` rewrites the zeroed L1 into several
+/// bottom outputs with no newer write in between. Each output's `max_seq`
+/// is at least the model's original seqs of its entries, and F2 passes
+/// after the WAL is lost.
+pub fn recompaction_keeps_the_zero_bound() {
+    const SEED: u64 = 0x060_1f2;
+    let ctx = format!("review 1 F2 (seed {SEED:#x}): a zeroed bottom compacted again");
+    let ctx = ctx.as_str();
+    let mut o = opts(true);
+    o.table_bytes = 16 << 10;
+    let mut s = Store::new(o, ctx);
+    let mut rng = SimRng::new(SEED);
+    for i in 0..600u64 {
+        let k = key(i);
+        s.put(&k, &val(&k, i, 120));
+    }
+    s.flush();
+    random_ops(&mut s, &mut rng, 300, 600);
+    let last = s.put(b"zz-last", b"last");
+    s.compact_all();
+    let first = s.bottom();
+    assert!(
+        s.tables().iter().all(|t| t.level == 1) && first.len() >= 2,
+        "test bug: want several L1 tables only, got {:?}",
+        s.db().shape().tables
+    );
+    assert_all_zero(&first, &format!("{ctx}: the first compact_all"));
+    check_bottom(&s, last, &format!("{ctx}: the first compact_all"));
+
+    // Again, with no newer write: L1 is moved below.
+    s.close();
+    s.opts.level_base_bytes = 16 << 10;
+    s.open_again();
+    s.compact_all();
+    let ts = s.bottom();
+    let shape = s.db().shape().tables;
+    assert!(
+        ts[0].level >= 2 && s.tables().iter().all(|t| t.level == ts[0].level),
+        "test bug: the zeroed L1 was not compacted below: {shape:?}"
+    );
+    assert!(ts.len() >= 2, "test bug: one bottom output: {shape:?}");
+    let first_numbers: BTreeSet<u64> = first.iter().map(|t| t.meta.number).collect();
+    assert!(
+        ts.iter().all(|t| !first_numbers.contains(&t.meta.number)),
+        "test bug: a first-round table survived: {shape:?}"
+    );
+    assert_eq!(s.m.last, last, "test bug: a newer write");
+    let want = expected_bottom(&s.m, last, true);
+    let what = format!("{ctx}: the second compact_all");
+    assert_all_zero(&ts, &what);
+    assert_bottom(&all_entries(&ts), &want, &what);
+    assert_max_seq_covers(&ts, &want, &what);
+    s.check_reads(&[], &[], "after the second compact_all");
+    s.close();
+    wal_loss_opens(&s, last, &ts, &what);
+}
+
 /// `range_del_stats`: `(gc_versions_dropped, gc_floors_dropped,
 /// inputs_skipped)`.
 pub type GcStats = (u64, u64, u64);

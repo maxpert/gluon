@@ -9,6 +9,11 @@
 //! 4.1.9 and 4.1.10 also hold the reads to the model, which they may meet
 //! already: their red part is the zeroing they check first.
 //!
+//! Review round 1 adds `r1_*`: finding 1 (repair copies zeroed entries
+//! with no original bound) is red on the round-1 code; finding 2 (a
+//! re-compaction of zeroed inputs keeps the inputs' bound) is a guard,
+//! green on it, that fails when `zero_bound` is lost.
+//!
 //! Seeds: 4.1.1 runs `0..GLUON_SEQ0_SEEDS` (default 4), or the one seed
 //! `GLUON_SEQ0_SEED`. Run:
 //! `scripts/heavy cargo test -p gluon-storage --release --test seq0_compaction`.
@@ -104,6 +109,30 @@ fn s4_1_10_repair_with_an_obsolete_bottom_input() {
 #[test]
 fn s4_1_11_rdel_gc_over_zeroed_tables_keeps_and_drops_the_same() {
     cases::gc_interplay();
+}
+
+// ──────────────────── Review round 1 (R2 (i)) ────────────────────
+
+/// Finding 1 (red): repair over a zeroed store, manifest intact, then the
+/// WAL lost: each table's `max_seq` still bounds its original seqs and the
+/// open passes F2.
+#[test]
+fn r1_f1_repair_keeps_the_original_bound_manifest_intact() {
+    cases::repair_keeps_the_original_bound(false);
+}
+
+/// Finding 1 (red), the manifest-lost path (`rebuild_manifest`).
+#[test]
+fn r1_f1_repair_keeps_the_original_bound_manifest_rebuilt() {
+    cases::repair_keeps_the_original_bound(true);
+}
+
+/// Finding 2 (a guard): a zeroed bottom compacted again into several
+/// outputs, no newer write: each output's `max_seq` bounds its originals,
+/// and F2 passes after the WAL is lost.
+#[test]
+fn r1_f2_recompaction_of_zeroed_inputs_keeps_the_bound() {
+    cases::recompaction_keeps_the_zero_bound();
 }
 
 // ───────────────────────────── 4.1.12 ─────────────────────────────
