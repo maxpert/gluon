@@ -405,6 +405,17 @@ pub struct Options {
     /// is heap (charged as the cache's pages are: `PAGE_CHARGE` each),
     /// allocated one 1 MiB slab at a time as frames are first handed out.
     pub wire_frames: bool,
+    /// Slice 060 (§0, design 06 ruling R15): lean pages, a writer option.
+    /// When set, a compaction whose output has nothing below it writes
+    /// seq 0 for each kept version no reader can tell from its seq (§2.1),
+    /// and the table builder omits the empty `vend` column of a key page
+    /// whose value heap is empty, setting its `NO_VEND` flag (§3). When
+    /// clear, every table is byte-identical to the tables written before
+    /// the slice. Readers need no switch: both are self-describing.
+    /// Default `false` (design 06's slice OPT1 flips it).
+    ///
+    /// Red-commit stub: the field exists, nothing reads it.
+    pub lean_pages: bool,
 }
 
 /// Slice 054 (test hook, [`Db::frame_stats`]): the store's frame arena.
@@ -569,6 +580,7 @@ impl Default for Options {
             memtable_range_del_bytes: 0,
             table_range_del_bytes: DEFAULT_TABLE_RANGE_DEL_BYTES,
             wire_frames: true,
+            lean_pages: false,
         }
     }
 }

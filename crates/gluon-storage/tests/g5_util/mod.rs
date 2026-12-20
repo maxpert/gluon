@@ -204,6 +204,7 @@ pub fn config(c: usize, o: usize, s: usize, r: usize) -> BuilderConfig {
         tie_min_fill: BuilderConfig::DEFAULT_TIE_MIN_FILL,
         small_value_max: s,
         run_cap_pages: r,
+        lean_pages: false,
     }
 }
 

@@ -184,6 +184,68 @@ pub fn large_input() -> Model {
     m
 }
 
+/// Slice 060: G-seq0's input (G1's `g1_golden.rs` copy, verbatim). 700 unique keys of 18 to 57 bytes, every seq
+/// 0 (a bottom table written with no snapshot held), values of 1 to 300
+/// bytes (runs at `C` = 0), every ninth value empty (inline, no heap
+/// bytes), and two values of more than 65,536 bytes (large: the page that
+/// holds their references keeps its `vend` column).
+pub fn seq0_input() -> Model {
+    let mut g = Mix(0x6B2_0060);
+    let mut m = Model::default();
+    for k in 0..700u32 {
+        let fill = 8 + g.below(40) as usize;
+        let mut key = format!("z0/{k:06}/").into_bytes();
+        key.extend((0..fill).map(|i| b'a' + ((i as u64 + g.below(5)) % 26) as u8));
+        let len = match k {
+            350 | 351 => 65_537 + g.below(5_000) as usize,
+            _ if k % 9 == 0 => 0,
+            _ => 1 + g.below(300) as usize,
+        };
+        let v = g.bytes(len);
+        m.put(&key, 0, Kind::Value, &v);
+    }
+    m
+}
+
+/// Slice 060: G-seq0-held's input (G1's copy, verbatim). 320 keys under a held snapshot: about
+/// a third hold 1 to 3 versions kept above the snapshot, with seqs above
+/// 2^32 (pages holding them have `seq_w` 8), a tenth of those tombstones;
+/// then each key's newest version at or below the snapshot, zeroed (seq
+/// 0); every eleventh key was created after the snapshot (held versions
+/// only, nothing zeroed). Values of 0 to 200 bytes.
+pub fn seq0_held_input() -> Model {
+    let mut g = Mix(0x6B2_0061);
+    let mut m = Model::default();
+    let mut seq: u64 = (1 << 32) + 7;
+    for k in 0..320u32 {
+        let pad = g.below(30) as usize;
+        let key = format!("zh/{k:05}/{}", "x".repeat(pad)).into_bytes();
+        let fresh = k % 11 == 5;
+        if fresh || g.below(3) == 0 {
+            for _ in 0..1 + g.below(3) {
+                seq += 1 + g.below(1_000);
+                if g.below(10) == 0 {
+                    m.put(&key, seq, Kind::Tombstone, &[]);
+                } else {
+                    let len = g.below(201) as usize;
+                    let v = g.bytes(len);
+                    m.put(&key, seq, Kind::Value, &v);
+                }
+            }
+        }
+        if !fresh {
+            let len = if k % 7 == 0 {
+                0
+            } else {
+                1 + g.below(200) as usize
+            };
+            let v = g.bytes(len);
+            m.put(&key, 0, Kind::Value, &v);
+        }
+    }
+    m
+}
+
 /// XXH3-64 (seed 0) of the input stream: per entry, key length, key, seq,
 /// kind, value length, value, all little-endian (G1's `input_hash`).
 pub fn input_hash(m: &Model) -> u64 {

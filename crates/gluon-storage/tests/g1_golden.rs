@@ -220,6 +220,68 @@ fn large_input() -> Model {
     m
 }
 
+/// Slice 060: G-seq0's input. 700 unique keys of 18 to 57 bytes, every seq
+/// 0 (a bottom table written with no snapshot held), values of 1 to 300
+/// bytes (runs at `C` = 0), every ninth value empty (inline, no heap
+/// bytes), and two values of more than 65,536 bytes (large: the page that
+/// holds their references keeps its `vend` column).
+fn seq0_input() -> Model {
+    let mut g = Mix(0x6B2_0060);
+    let mut m = Model::default();
+    for k in 0..700u32 {
+        let fill = 8 + g.below(40) as usize;
+        let mut key = format!("z0/{k:06}/").into_bytes();
+        key.extend((0..fill).map(|i| b'a' + ((i as u64 + g.below(5)) % 26) as u8));
+        let len = match k {
+            350 | 351 => 65_537 + g.below(5_000) as usize,
+            _ if k % 9 == 0 => 0,
+            _ => 1 + g.below(300) as usize,
+        };
+        let v = g.bytes(len);
+        m.put(&key, 0, Kind::Value, &v);
+    }
+    m
+}
+
+/// Slice 060: G-seq0-held's input. 320 keys under a held snapshot: about
+/// a third hold 1 to 3 versions kept above the snapshot, with seqs above
+/// 2^32 (pages holding them have `seq_w` 8), a tenth of those tombstones;
+/// then each key's newest version at or below the snapshot, zeroed (seq
+/// 0); every eleventh key was created after the snapshot (held versions
+/// only, nothing zeroed). Values of 0 to 200 bytes.
+fn seq0_held_input() -> Model {
+    let mut g = Mix(0x6B2_0061);
+    let mut m = Model::default();
+    let mut seq: u64 = (1 << 32) + 7;
+    for k in 0..320u32 {
+        let pad = g.below(30) as usize;
+        let key = format!("zh/{k:05}/{}", "x".repeat(pad)).into_bytes();
+        let fresh = k % 11 == 5;
+        if fresh || g.below(3) == 0 {
+            for _ in 0..1 + g.below(3) {
+                seq += 1 + g.below(1_000);
+                if g.below(10) == 0 {
+                    m.put(&key, seq, Kind::Tombstone, &[]);
+                } else {
+                    let len = g.below(201) as usize;
+                    let v = g.bytes(len);
+                    m.put(&key, seq, Kind::Value, &v);
+                }
+            }
+        }
+        if !fresh {
+            let len = if k % 7 == 0 {
+                0
+            } else {
+                1 + g.below(200) as usize
+            };
+            let v = g.bytes(len);
+            m.put(&key, 0, Kind::Value, &v);
+        }
+    }
+    m
+}
+
 /// XXH3-64 (seed 0) of the input stream: per entry, key length, key, seq,
 /// kind, value length, value, all little-endian.
 fn input_hash(m: &Model) -> u64 {
@@ -251,8 +313,15 @@ fn golden_text(name: &str, m: &Model, c: &BuilderConfig, r: &GroupRegion) -> Str
     writeln!(s, "case {name}").unwrap();
     writeln!(
         s,
-        "writer C={} O={} tie_min_fill={} S={} R={}",
-        c.inline_max, c.old_inline_max, c.tie_min_fill, c.small_value_max, c.run_cap_pages
+        "writer C={} O={} tie_min_fill={} S={} R={}{}",
+        c.inline_max,
+        c.old_inline_max,
+        c.tie_min_fill,
+        c.small_value_max,
+        c.run_cap_pages,
+        // Slice 060: only the lean cases name the option, so the files of
+        // the cases written before it do not change.
+        if c.lean_pages { " lean_pages=true" } else { "" }
     )
     .unwrap();
     let uuid: String = id.store_uuid.iter().map(|b| format!("{b:02x}")).collect();
@@ -416,4 +485,70 @@ fn golden_inputs_exercise_their_cases() {
         })
         .collect();
     assert_eq!(dirs, vec![0, 18, 19], "g-large: directory pages");
+}
+
+// ───────────────────────────── slice 060 ─────────────────────────────
+
+/// Slice 060 §4.4/§5: `g-seq0`, every seq 0 at `C` = 0, built with
+/// `lean_pages` (so `NO_VEND` on every key page with an empty value heap).
+/// The file does not exist at the red commit; the implementer blesses it
+/// in the commit "slice 060: goldens for the NO_VEND format change" (R7).
+#[test]
+fn golden_g_seq0() {
+    golden("g-seq0", &seq0_input(), lean(cfg(0, 0, 75, 128, 2)));
+}
+
+/// Slice 060: `g-seq0-held`, zeroed and held entries mixed (held seqs
+/// above 2^32), `C` = 0, `lean_pages`.
+#[test]
+fn golden_g_seq0_held() {
+    golden(
+        "g-seq0-held",
+        &seq0_held_input(),
+        lean(cfg(0, 0, 75, 128, 2)),
+    );
+}
+
+/// Slice 060: the lean golden inputs reach what their cases are for (from
+/// the spec oracle alone).
+#[test]
+fn golden_seq0_inputs_exercise_their_cases() {
+    let c = lean(cfg(0, 0, 75, 128, 2));
+    let z = oracle_region(&seq0_input(), &c, GOLDEN_ID);
+    let keys = key_page_numbers(&z.pages, z.group_pages);
+    let hs: Vec<Hdr> = keys.iter().map(|&p| hdr(&z.pages[p as usize])).collect();
+    assert!(keys.len() >= 4, "g-seq0: {} key pages", keys.len());
+    assert!(
+        hs.iter()
+            .all(|h| h.seq_w == 0 && h.seq_base == 0 && h.seq_max == 0)
+    );
+    assert!(hs.iter().any(|h| h.n > 1), "g-seq0: n > 1 at seq_w 0");
+    assert!(
+        hs.iter().filter(|h| h.flags & NO_VEND != 0).count() >= keys.len() - 1,
+        "g-seq0: NO_VEND on the pages without a large reference"
+    );
+    assert!(
+        hs.iter()
+            .any(|h| h.flags & NO_VEND == 0 && h.flags & HAS_LARGE != 0),
+        "g-seq0: the page with large references keeps vend"
+    );
+    let h = oracle_region(&seq0_held_input(), &c, GOLDEN_ID);
+    let keys = key_page_numbers(&h.pages, h.group_pages);
+    let hs: Vec<Hdr> = keys.iter().map(|&p| hdr(&h.pages[p as usize])).collect();
+    assert!(
+        hs.iter().any(|h| h.seq_w == 8 && h.seq_base == 0),
+        "g-seq0-held: a page mixing zeroed and held seqs above 2^32"
+    );
+    assert!(
+        h.entries.iter().any(|e| e.seq == 0) && h.entries.iter().any(|e| e.seq > 1 << 32),
+        "g-seq0-held: zeroed and held entries"
+    );
+    assert!(
+        h.entries.iter().any(|e| e.seq == 0 && e.same_key),
+        "g-seq0-held: a zeroed entry under a held version of its key"
+    );
+    // The two encodings differ only where `NO_VEND` applies: the lean
+    // oracle with the option off is the pre-slice layout.
+    let off = oracle_region(&seq0_input(), &cfg(0, 0, 75, 128, 2), GOLDEN_ID);
+    assert_ne!(off.pages, z.pages, "g-seq0: lean changes the bytes");
 }

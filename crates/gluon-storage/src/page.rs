@@ -183,6 +183,14 @@ pub struct BuilderConfig {
     pub small_value_max: usize,
     /// `R`, the small-value run cap in pages, `1..=64`.
     pub run_cap_pages: usize,
+    /// Slice 060 (§0, §3): lean pages. When set, a key page whose value
+    /// heap is empty (`vheap_len` = 0) omits its `vend` column and sets
+    /// header flag bit 8, `NO_VEND`. When clear, the builder writes the
+    /// bytes it wrote before the slice. Default `false`. Index pages never
+    /// take it.
+    ///
+    /// Red-commit stub: the field exists, the builder ignores it.
+    pub lean_pages: bool,
 }
 
 impl BuilderConfig {
@@ -235,6 +243,7 @@ impl Default for BuilderConfig {
             tie_min_fill: Self::DEFAULT_TIE_MIN_FILL,
             small_value_max: Self::DEFAULT_SMALL_VALUE_MAX,
             run_cap_pages: Self::DEFAULT_RUN_CAP_PAGES,
+            lean_pages: false,
         }
     }
 }
@@ -625,6 +634,26 @@ pub mod canary {
         /// Slice 059c: repair moves its inputs to `lost/` before `CURRENT`
         /// switches to the new manifest.
         RepairMovesBeforeCommit,
+        /// Slice 060 (§4.5): the merge zeroes a version above `oldest`
+        /// (drops Z2). Must fail `seq0_compaction` 4.1.2.
+        Seq0AboveOldest,
+        /// Slice 060: the merge zeroes although `Job::bottom` is false
+        /// (drops Z1's bottom test). Must fail 4.1.3.
+        Seq0NotBottom,
+        /// Slice 060: the merge zeroes a kept point tombstone (drops Z3,
+        /// and Z2 for tombstones). Must fail 4.1.5.
+        Seq0Tombstone,
+        /// Slice 060: the bottom compaction keeps the fragment floor (the
+        /// 049e floor drop does not run) while it zeroes (PA bug 1). Must
+        /// fail 4.1.6.
+        Seq0KeepsFloor,
+        /// Slice 060 (§0 item 6): the merge zeroes at the bottom although
+        /// `Options::lean_pages` is false (drops Z0). Must fail
+        /// `lean_off_identity`.
+        Seq0IgnoresOption,
+        /// Slice 060: the parsers accept `NO_VEND` with `vheap_len` > 0.
+        /// Must fail `novend_page`.
+        NoVendIgnoresHeap,
     }
 
     thread_local! {
@@ -803,6 +832,19 @@ mod canary {
         RepairTrustsIndex,
         RepairSkipsTombstone,
         RepairMovesBeforeCommit,
+        // Slice 060 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        Seq0AboveOldest,
+        #[allow(dead_code)]
+        Seq0NotBottom,
+        #[allow(dead_code)]
+        Seq0Tombstone,
+        #[allow(dead_code)]
+        Seq0KeepsFloor,
+        #[allow(dead_code)]
+        Seq0IgnoresOption,
+        #[allow(dead_code)]
+        NoVendIgnoresHeap,
     }
 
     #[inline(always)]

@@ -325,6 +325,13 @@ pub enum Point {
     /// decide whether to defer their deletion. Reached only with the cache
     /// on, on the thread that runs the compaction.
     CompactionPinsChecked,
+    /// Slice 060 (§4.2.3, a hook point for the stalled reader): a `get`
+    /// with the cache on loaded its read sequence `S` (after `Core::pin`)
+    /// and is about to probe the cache. Reached by every cached `get`, on
+    /// its own thread, in every build.
+    ///
+    /// Red-commit stub: declared, never reached.
+    GetSeqLoaded,
     /// Canary builds only: a `get` with `Canary::ProbeBeforeLoad` planted
     /// probed the cache and is about to load `S`.
     #[cfg(gluon_canary)]
@@ -411,6 +418,11 @@ pub mod canary {
         /// `entry_cache_policy`'s
         /// `a_value_fill_after_an_absent_miss_goes_to_probation`.
         AbsentGhostPassesValue,
+        /// Slice 060 (§2.2 row 2, §4.5): a fill whose found version has
+        /// seq 0 (zeroed at the bottom) keeps `vseq = 0` instead of
+        /// `vseq = as_of`. Planted on the filling (reading) thread. Must
+        /// fail `seq0_race` 4.2.3 and `seq0_compaction` 4.1.7.
+        Seq0FillsZero,
     }
 
     thread_local! {
@@ -470,6 +482,9 @@ mod canary {
         FillAbsentOnFirstMiss,
         Density10Bits,
         AbsentGhostPassesValue,
+        // Slice 060 (red-commit stub; the implementation plants it).
+        #[allow(dead_code)]
+        Seq0FillsZero,
     }
 
     #[inline(always)]

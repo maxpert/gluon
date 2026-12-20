@@ -63,6 +63,10 @@ pub const CONT_NEXT: u16 = 1 << 3;
 pub const HAS_TOMBSTONE: u16 = 1 << 4;
 pub const HAS_LARGE: u16 = 1 << 5;
 pub const HAS_RUN: u16 = 1 << 6;
+/// Slice 060 (§3, §0 item 1): a key page without its `vend` column
+/// (`vheap_len` = 0, written only with `BuilderConfig::lean_pages`). Bit 7
+/// is reserved for design 06's `FLAG_REGION` and stays unknown until VR1.
+pub const NO_VEND: u16 = 1 << 8;
 pub const SAME_KEY: u8 = 0x80;
 pub const PAD_HEAD: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F];
 
@@ -97,6 +101,16 @@ pub fn cfg(c: usize, o: usize, tie: u8, s: usize, r: usize) -> BuilderConfig {
         tie_min_fill: tie,
         small_value_max: s,
         run_cap_pages: r,
+        lean_pages: false,
+    }
+}
+
+/// Slice 060: `c` with `lean_pages` set (`NO_VEND` on every key page with
+/// an empty value heap).
+pub fn lean(c: BuilderConfig) -> BuilderConfig {
+    BuilderConfig {
+        lean_pages: true,
+        ..c
     }
 }
 
@@ -156,7 +170,9 @@ pub struct ModelEntry {
 
 impl Model {
     pub fn put(&mut self, key: &[u8], seq: Seq, kind: Kind, value: &[u8]) {
-        assert!((1..=MAX_SEQ).contains(&seq), "test bug: seq {seq}");
+        // Slice 060: seq 0 is a stored seq (a version zeroed at the
+        // bottom); golden inputs pass it explicitly.
+        assert!(seq <= MAX_SEQ, "test bug: seq {seq}");
         assert!(key.len() <= 1024, "test bug: key of {} bytes", key.len());
         let v = match kind {
             Kind::Value => value.to_vec(),
@@ -607,7 +623,11 @@ pub fn kinds_at(i: usize) -> usize {
     0x80 + 128 * (i / 16) + 0x70 + i % 16
 }
 
+/// `vend[i]`; 0 on a `NO_VEND` page, which has no column (slice 060).
 pub fn vend(b: &[u8], h: &Hdr, i: usize) -> usize {
+    if h.flags & NO_VEND != 0 {
+        return 0;
+    }
     le16(b, h.vend_off + 2 * i) as usize
 }
 
@@ -691,11 +711,23 @@ pub struct Offs {
     pub run_pages: usize,
     /// End of the last section.
     pub end: usize,
+    /// Slice 060: the page has no `vend` column (`NO_VEND`).
+    pub no_vend: bool,
 }
 
 /// Lays out a key page holding `es` (§1.3; `es` sorted, so the common
-/// prefix of the first and last key is the page's `cp_len`).
+/// prefix of the first and last key is the page's `cp_len`), with the
+/// `vend` column always present: the layout before slice 060, and the one
+/// `lean_pages: false` keeps.
 pub fn layout(es: &[OEntry]) -> Offs {
+    layout_lean(es, false)
+}
+
+/// [`layout`] under `lean_pages` = `lean` (slice 060 §3): with `lean` and
+/// an empty value heap, the page has no `vend` column, `vend_off` is 0,
+/// and the next section starts at the next multiple of 8 after the seq
+/// column (or the groups, at `seq_w` 0).
+pub fn layout_lean(es: &[OEntry], lean: bool) -> Offs {
     let n = es.len();
     assert!(n >= 1);
     let cp = common_prefix(&es[0].key, &es[n - 1].key);
@@ -716,8 +748,14 @@ pub fn layout(es: &[OEntry]) -> Offs {
     } else {
         (groups_end, groups_end + n * seq_w)
     };
-    let vend_off = align8(x);
-    x = vend_off + 2 * n;
+    let no_vend = lean && vheap_len == 0;
+    let vend_off = if no_vend {
+        0
+    } else {
+        let v = align8(x);
+        x = v + 2 * n;
+        v
+    };
     let rend_off = if has_run {
         let r = align8(x);
         x = r + 4 * n;
@@ -753,6 +791,7 @@ pub fn layout(es: &[OEntry]) -> Offs {
         run_len,
         run_pages,
         end: x,
+        no_vend,
     }
 }
 
@@ -760,7 +799,7 @@ pub fn layout(es: &[OEntry]) -> Offs {
 /// `[payload, run, n]`.
 pub fn fill_shares(open: &[OEntry], c: &BuilderConfig) -> [bool; 3] {
     let p = usize::from(c.tie_min_fill);
-    let lo = layout(open);
+    let lo = layout_lean(open, c.lean_pages);
     let capped = rule5_live(open, c);
     let run_limit = if capped {
         c.run_cap_pages * PAGE_SIZE
@@ -786,7 +825,7 @@ pub fn rule5_live(open: &[OEntry], c: &BuilderConfig) -> bool {
 pub fn close_reason(open: &[OEntry], next: &OEntry, c: &BuilderConfig) -> Option<&'static str> {
     let mut with: Vec<OEntry> = open.to_vec();
     with.push(next.clone());
-    let l = layout(&with);
+    let l = layout_lean(&with, c.lean_pages);
     if l.end > PAYLOAD_END {
         return Some("rule 1: the layout would pass 0xFE8");
     }
@@ -935,8 +974,15 @@ pub fn oracle_region(model: &Model, c: &BuilderConfig, id: ObjectIdentity) -> Or
     for (k, r) in partition.iter().enumerate() {
         let p = pages.len() as u32;
         let cont_next = k + 1 < partition.len() && es[r.end].same_key;
-        let (kp, run) = encode_key_page(&es[r.clone()], cont_next, p, id.object_id, seed);
-        let l = layout(&es[r.clone()]);
+        let (kp, run) = encode_key_page_lean(
+            &es[r.clone()],
+            cont_next,
+            p,
+            id.object_id,
+            seed,
+            c.lean_pages,
+        );
+        let l = layout_lean(&es[r.clone()], c.lean_pages);
         refs.push(GroupRef {
             page: p,
             run: l.run_pages as u8,
@@ -977,7 +1023,7 @@ pub fn oracle_region(model: &Model, c: &BuilderConfig, id: ObjectIdentity) -> Or
 }
 
 /// Encodes one key page (§1.3) and returns it with its run bytes (not
-/// padded).
+/// padded), with the `vend` column always present (`lean_pages` false).
 pub fn encode_key_page(
     es: &[OEntry],
     cont_next: bool,
@@ -985,7 +1031,20 @@ pub fn encode_key_page(
     object_id: u64,
     seed: u64,
 ) -> (PageBuf, Vec<u8>) {
-    let l = layout(es);
+    encode_key_page_lean(es, cont_next, page_no, object_id, seed, false)
+}
+
+/// [`encode_key_page`] under `lean_pages` = `lean` (slice 060 §3): a page
+/// whose value heap is empty has `NO_VEND` set and no `vend` column.
+pub fn encode_key_page_lean(
+    es: &[OEntry],
+    cont_next: bool,
+    page_no: u32,
+    object_id: u64,
+    seed: u64,
+    lean: bool,
+) -> (PageBuf, Vec<u8>) {
+    let l = layout_lean(es, lean);
     assert!(l.end <= PAYLOAD_END, "oracle bug: page too full");
     let mut b = [0u8; PAGE_SIZE];
     let n = l.n;
@@ -1015,6 +1074,9 @@ pub fn encode_key_page(
     }
     if has_run {
         flags |= HAS_RUN;
+    }
+    if l.no_vend {
+        flags |= NO_VEND;
     }
     b[0x00] = 0x02;
     b[0x01] = 0;
@@ -1078,7 +1140,9 @@ pub fn encode_key_page(
         let vb = e.vheap_bytes();
         b[l.vheap_off + vpos..l.vheap_off + vpos + vb.len()].copy_from_slice(vb);
         vpos += vb.len();
-        put16(&mut b, l.vend_off + 2 * i, vpos as u16);
+        if !l.no_vend {
+            put16(&mut b, l.vend_off + 2 * i, vpos as u16);
+        }
         if e.vk == ValueKind::Run {
             run.extend_from_slice(&e.value);
             rpos += e.value.len();
@@ -1146,7 +1210,7 @@ pub fn field_name(b: &[u8], at: usize) -> String {
         _ if h.seq_w > 0 && at >= h.seq_off && at < h.seq_off + h.n * h.seq_w => {
             format!("seq column entry {}", (at - h.seq_off) / h.seq_w)
         }
-        _ if at >= h.vend_off && at < h.vend_off + 2 * h.n => {
+        _ if h.flags & NO_VEND == 0 && at >= h.vend_off && at < h.vend_off + 2 * h.n => {
             format!("vend[{}]", (at - h.vend_off) / 2)
         }
         _ if h.rend_off != 0 && at >= h.rend_off && at < h.rend_off + 4 * h.n => {

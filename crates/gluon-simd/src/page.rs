@@ -1298,6 +1298,10 @@ pub mod canary {
         /// K15 ignores the last stretch of the selection when it has two or
         /// more.
         K15DropStretch,
+        /// Slice 060 (§4.5): K17's scalar reads `page[0..2n]` (the header)
+        /// as the `vend` column when `vend_off` is 0, instead of zeros.
+        /// Must fail `novend_kernels`.
+        NoVendKernelReadsHeader,
     }
 
     thread_local! {

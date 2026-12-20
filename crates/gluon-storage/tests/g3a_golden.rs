@@ -503,3 +503,95 @@ fn golden_tables_read_back_from_the_checked_in_files() {
         }
     }
 }
+
+// ───────────────────────────── slice 060 ─────────────────────────────
+
+/// Slice 060 §4.4/§5: the lean whole-table cases, `C` = 0 with
+/// `lean_pages`: `(file, G1 file, input)`. Their files do not exist at the
+/// red commit; the implementer blesses them in the commit "slice 060:
+/// goldens for the NO_VEND format change" (R7). Index pages stay without
+/// `NO_VEND` (the reference writer encodes them with the option off).
+fn seq0_cases() -> Vec<(&'static str, &'static str, Model)> {
+    vec![
+        ("g-seq0", "g-seq0", seq0_input()),
+        ("g-seq0-held", "g-seq0-held", seq0_held_input()),
+    ]
+}
+
+#[test]
+fn golden_g_seq0() {
+    for (name, g1, m) in seq0_cases().into_iter().filter(|c| c.0 == "g-seq0") {
+        golden(
+            name,
+            Some(g1),
+            &m,
+            lean(cfg(0, 0, 75, 128, 2)),
+            Stored::WholeTable,
+        );
+    }
+}
+
+#[test]
+fn golden_g_seq0_held() {
+    for (name, g1, m) in seq0_cases().into_iter().filter(|c| c.0 == "g-seq0-held") {
+        golden(
+            name,
+            Some(g1),
+            &m,
+            lean(cfg(0, 0, 75, 128, 2)),
+            Stored::WholeTable,
+        );
+    }
+}
+
+/// Slice 060: the copied lean inputs hash to G1's golden files' input
+/// lines (once blessed).
+#[test]
+fn golden_seq0_inputs_are_g1s() {
+    for (name, g1, m) in seq0_cases() {
+        let want = format!("input entries={} xxh3={:016x}", m.len(), input_hash(&m));
+        assert_eq!(
+            g1_input_line(g1),
+            want,
+            "{name}: the copied input drifted from G1's"
+        );
+    }
+}
+
+/// Slice 060: every checked-in lean table opens and reads back its input
+/// at every level, and its footer records the stored seqs (min 0; the
+/// golden inputs pass no original maximum, so `max_seq` is the stored
+/// maximum: 0 for `g-seq0`).
+#[test]
+fn golden_seq0_tables_read_back_from_the_checked_in_files() {
+    if bless() {
+        return;
+    }
+    let c = lean(cfg(0, 0, 75, 128, 2));
+    for (name, _, m) in seq0_cases() {
+        let path = gtb2_path(name, "gtb");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!(
+                "{name}: golden table {} is missing ({e}); the implementer blesses it (R7)",
+                path.display()
+            )
+        });
+        assert_eq!(bytes.len() % PAGE_SIZE, 0, "{name}: whole pages");
+        let n = (bytes.len() / PAGE_SIZE) as u32;
+        for k in levels() {
+            let (fs, p) = fs_with_bytes(&bytes, &GOLDEN_ID);
+            let t = Table2::open_with_kernels(&fs, &p, n, GOLDEN_ID, k)
+                .unwrap_or_else(|e| panic!("{name}: level {}: open: {e}", k.level()));
+            assert_eq!(t.footer().min_seq, 0, "{name}: footer min_seq");
+            let want_max = m.entries().iter().map(|e| e.seq).max().unwrap();
+            assert_eq!(t.footer().max_seq, want_max, "{name}: footer max_seq");
+            check_table(
+                &t,
+                &m,
+                &c,
+                &format!("{name}: level {}", k.level()),
+                &mut SimRng::new(9),
+            );
+        }
+    }
+}

@@ -170,7 +170,15 @@ pub fn level0_entries(refs: &[GroupRef]) -> Vec<OEntry> {
 }
 
 /// Every index level, from logical page `first`: level 0 first.
+///
+/// Slice 060: index pages never take `NO_VEND` (§3: bit 8 stays invalid on
+/// them), so they are partitioned and encoded with `lean_pages` off
+/// whatever `c` says.
 pub fn ref_index(refs: &[GroupRef], c: &BuilderConfig, first: u32) -> Vec<Vec<RefIndexPage>> {
+    let c = &BuilderConfig {
+        lean_pages: false,
+        ..*c
+    };
     let mut entries = level0_entries(refs);
     let mut children: Vec<u32> = refs.iter().map(|r| r.page).collect();
     let mut next = first;
