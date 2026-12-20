@@ -531,9 +531,54 @@ pub fn hostile_no_vend_on_index_pages() {
 
 // ───────────────────────────── legacy and trusted ─────────────────────────────
 
+/// An entry with its inline value as bytes (`page[start..end]`) instead of
+/// its location. `ValueLoc::Inline` is page-absolute and `NO_VEND` moves
+/// the value heap (`vheap_off`), so an empty inline value has a different
+/// location in a legacy page and in a `NO_VEND` page of the same entries
+/// (slice 060 ruling B). The engine's location semantics stay as they are
+/// (`g42_hostile`, `g42_differential`); two layouts compare by bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct ByBytes {
+    key: Vec<u8>,
+    seq: u64,
+    kind: ValueKind,
+    same_key: bool,
+    /// `Some(bytes)` for an inline value; `None` otherwise.
+    inline: Option<Vec<u8>>,
+    /// The location of a non-inline value; `ValueLoc::None` for inline.
+    loc: ValueLoc,
+}
+
+fn by_bytes(e: &PageEntry, page: &[u8], what: &str) -> ByBytes {
+    let (inline, loc) = match e.value {
+        ValueLoc::Inline { start, end } => (
+            Some(
+                page.get(start..end)
+                    .unwrap_or_else(|| panic!("{what}: inline {start}..{end} past the page"))
+                    .to_vec(),
+            ),
+            ValueLoc::None,
+        ),
+        other => (None, other),
+    };
+    ByBytes {
+        key: e.key.clone(),
+        seq: e.seq,
+        kind: e.kind,
+        same_key: e.same_key,
+        inline,
+        loc,
+    }
+}
+
+fn all_by_bytes(es: &[PageEntry], page: &[u8], what: &str) -> Vec<ByBytes> {
+    es.iter().map(|e| by_bytes(e, page, what)).collect()
+}
+
 /// `NO_VEND` clear, `vheap_len` 0 and a zero column (the pre-slice
 /// encoding) parse to the same entries as the `NO_VEND` page of the same
-/// entries; a non-zero `vend` there is still rejected.
+/// entries (inline values compared by bytes, not by page-absolute
+/// location: [`ByBytes`]); a non-zero `vend` there is still rejected.
 pub fn legacy_zero_column_equals_the_no_vend_page() {
     for (name, m) in [
         ("runs", runs(30, 100)),
@@ -548,14 +593,19 @@ pub fn legacy_zero_column_equals_the_no_vend_page() {
         accept(&lean_p, &ctx, &format!("{name}: NO_VEND page"));
         let a = parse_key_page(&old, 0, &ctx).expect("legacy");
         let b = parse_key_page(&lean_p, 0, &ctx).expect("NO_VEND");
-        assert_eq!(a.entries(), b.entries(), "{name}: entries");
+        assert_eq!(
+            all_by_bytes(a.entries(), &old, name),
+            all_by_bytes(b.entries(), &lean_p, name),
+            "{name}: entries"
+        );
         for k in levels() {
             let va = KeyPageView::parse_with_kernels(&old, 0, &ctx, k).expect("legacy view");
             let vb = KeyPageView::parse_with_kernels(&lean_p, 0, &ctx, k).expect("lean view");
+            assert_eq!(va.len(), vb.len(), "{name}: level {}: n", k.level());
             for i in 0..va.len() {
                 assert_eq!(
-                    va.entry(i),
-                    vb.entry(i),
+                    by_bytes(&va.entry(i), &old, name),
+                    by_bytes(&vb.entry(i), &lean_p, name),
                     "{name}: level {}: entry {i}",
                     k.level()
                 );

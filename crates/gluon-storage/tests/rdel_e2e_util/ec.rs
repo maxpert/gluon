@@ -94,7 +94,26 @@ struct Lane {
     go: Mutex<Receiver<()>>,
 }
 
-/// Parks tracked threads (by name) at every hook point they reach.
+thread_local! {
+    static STOP_AT_GET_SEQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes [`Gate`] park this thread at `Point::GetSeqLoaded` (slice 060,
+/// reached by every cached `get`). Off by default, so the schedules
+/// written before slice 060 see the points they were written for; opt in
+/// as `entry_cache::canary::stop_at_pin` opts in to `CanaryPinned`.
+pub fn stop_at_get_seq(on: bool) {
+    STOP_AT_GET_SEQ.with(|c| c.set(on));
+}
+
+/// Whether this thread opted in with [`stop_at_get_seq`].
+pub fn stops_at_get_seq() -> bool {
+    STOP_AT_GET_SEQ.with(|c| c.get())
+}
+
+/// Parks tracked threads (by name) at every hook point they reach
+/// (`Point::GetSeqLoaded` only on a thread that opted in with
+/// [`stop_at_get_seq`]).
 pub struct Gate {
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
     events: Mutex<HashMap<String, Receiver<Ev>>>,
@@ -130,6 +149,9 @@ impl Gate {
         let g = Arc::clone(self);
         Arc::new(move |p: Point| {
             if g.open.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if p == Point::GetSeqLoaded && !stops_at_get_seq() {
                 return;
             }
             let Some(name) = thread::current().name().map(str::to_owned) else {

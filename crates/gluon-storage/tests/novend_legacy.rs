@@ -33,6 +33,7 @@ use std::path::PathBuf;
 
 use g3a_util::inputs::*;
 use g3a_util::*;
+use gluon_storage::page::{PageEntry, ValueKind, ValueLoc};
 
 fn v0_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -233,7 +234,8 @@ frozen!(v0_g_rdel_span, "g-rdel-span");
 /// Legacy and lean encodings of the same entries read back the same: the
 /// frozen `g-keyonly`'s key pages with an empty heap, re-encoded by the
 /// spec oracle with `lean_pages` (`NO_VEND`, no column), parse to the same
-/// entries as the frozen page. Red until the parsers know bit 8.
+/// entries as the frozen page (inline values compared by bytes, not by
+/// page-absolute location: [`ByBytes`]). Red until the parsers know bit 8.
 #[test]
 fn legacy_and_lean_pages_parse_to_the_same_entries() {
     let c0 = cfg(0, 0, 75, 128, 2);
@@ -272,17 +274,71 @@ fn legacy_and_lean_pages_parse_to_the_same_entries() {
             let new = no_panic(|| parse_key_page(&lean_page, p, &ctx))
                 .unwrap_or_else(|e| panic!("{ctx_l}: parse_key_page panicked: {e}"))
                 .unwrap_or_else(|e| panic!("{ctx_l}: parse_key_page: {e}"));
-            assert_eq!(new.entries(), old.entries(), "{ctx_l}: entries");
+            let old_pg = &legacy.pages[p as usize][..];
+            assert_eq!(
+                all_by_bytes(new.entries(), &lean_page, &ctx_l),
+                all_by_bytes(old.entries(), old_pg, &ctx_l),
+                "{ctx_l}: entries"
+            );
             let v = no_panic(|| KeyPageView::parse_with_kernels(&lean_page, p, &ctx, k))
                 .unwrap_or_else(|e| panic!("{ctx_l}: view panicked: {e}"))
                 .unwrap_or_else(|e| panic!("{ctx_l}: view: {e}"));
+            assert_eq!(v.len(), old.entries().len(), "{ctx_l}: view n");
             for (i, e) in old.entries().iter().enumerate() {
-                assert_eq!(&v.entry(i), e, "{ctx_l}: entry {i}");
+                assert_eq!(
+                    by_bytes(&v.entry(i), &lean_page, &ctx_l),
+                    by_bytes(e, old_pg, &ctx_l),
+                    "{ctx_l}: entry {i}"
+                );
             }
         }
         compared += 1;
     }
     assert!(compared > 0, "test bug: no page with an empty heap");
+}
+
+/// An entry with its inline value as bytes (`page[start..end]`) instead of
+/// its location. `ValueLoc::Inline` is page-absolute and `NO_VEND` moves
+/// the value heap (`vheap_off`), so an empty inline value has a different
+/// location in a legacy page and in a `NO_VEND` page of the same entries
+/// (slice 060 ruling B). The engine's location semantics stay as they are
+/// (`g42_hostile`, `g42_differential`); two layouts compare by bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct ByBytes {
+    key: Vec<u8>,
+    seq: u64,
+    kind: ValueKind,
+    same_key: bool,
+    /// `Some(bytes)` for an inline value; `None` otherwise.
+    inline: Option<Vec<u8>>,
+    /// The location of a non-inline value; `ValueLoc::None` for inline.
+    loc: ValueLoc,
+}
+
+fn by_bytes(e: &PageEntry, page: &[u8], what: &str) -> ByBytes {
+    let (inline, loc) = match e.value {
+        ValueLoc::Inline { start, end } => (
+            Some(
+                page.get(start..end)
+                    .unwrap_or_else(|| panic!("{what}: inline {start}..{end} past the page"))
+                    .to_vec(),
+            ),
+            ValueLoc::None,
+        ),
+        other => (None, other),
+    };
+    ByBytes {
+        key: e.key.clone(),
+        seq: e.seq,
+        kind: e.kind,
+        same_key: e.same_key,
+        inline,
+        loc,
+    }
+}
+
+fn all_by_bytes(es: &[PageEntry], page: &[u8], what: &str) -> Vec<ByBytes> {
+    es.iter().map(|e| by_bytes(e, page, what)).collect()
 }
 
 /// The parser's table context for an oracle region under `c` at the

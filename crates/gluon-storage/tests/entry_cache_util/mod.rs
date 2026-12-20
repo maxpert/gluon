@@ -191,6 +191,23 @@ pub fn visible(db: &Db) -> Seq {
 // ---------------------------------------------------------------------------
 // Sched: hook-driven schedules
 
+thread_local! {
+    static STOP_AT_GET_SEQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes [`Sched`] park this thread at `Point::GetSeqLoaded` (slice 060,
+/// reached by every cached `get`). Off by default, so the schedules
+/// written before slice 060 see the points they were written for; opt in
+/// as `entry_cache::canary::stop_at_pin` opts in to `CanaryPinned`.
+pub fn stop_at_get_seq(on: bool) {
+    STOP_AT_GET_SEQ.with(|c| c.set(on));
+}
+
+/// Whether this thread opted in with [`stop_at_get_seq`].
+pub fn stops_at_get_seq() -> bool {
+    STOP_AT_GET_SEQ.with(|c| c.get())
+}
+
 /// Where a scheduled thread is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pos {
@@ -215,8 +232,9 @@ struct SchedState {
     open: bool,
 }
 
-/// Parks threads whose names it was told about at every hook point, and
-/// runs them one segment at a time. Threads it does not know pass
+/// Parks threads whose names it was told about at every hook point
+/// (`Point::GetSeqLoaded` only on a thread that opted in with
+/// [`stop_at_get_seq`]), and runs them one segment at a time. Threads it does not know pass
 /// through. See the module docs.
 #[derive(Debug, Default)]
 pub struct Sched {
@@ -260,6 +278,9 @@ impl Sched {
     }
 
     fn arrive(&self, p: Point) {
+        if p == Point::GetSeqLoaded && !stops_at_get_seq() {
+            return;
+        }
         let Some(name) = thread::current().name().map(str::to_owned) else {
             return;
         };
