@@ -82,6 +82,8 @@ ENGINE (sizes take K/M/G suffixes):
                             and of the run; stderr gets one adaptive-io: line per run
   --wire-frames on|off      Gluon: block cache frames from a frame arena wired slab by slab
                             (default on; slice 054); off boxes each frame, as before
+  --lean-pages on|off       Gluon: Options::lean_pages (default off; slice 060): seq 0 at the
+                            bottom and no empty vend column
   --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 512)
   --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0)
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
@@ -370,6 +372,9 @@ struct EngineSel {
     /// `--wire-frames on|off`: Gluon's `Options::wire_frames` (slice 054);
     /// `None` for its default (on).
     wire_frames: Option<bool>,
+    /// `--lean-pages on|off`: Gluon's `Options::lean_pages` (slice 060);
+    /// `None` for its default (off).
+    lean_pages: Option<bool>,
     /// `--inline-value-max`: Gluon's `Options::inline_value_max` (`C`).
     inline_value_max: Option<u32>,
     /// `--old-inline-max`: Gluon's `Options::old_version_inline_max` (`O`).
@@ -468,6 +473,12 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             Some("off") => Some(false),
             Some(v) => return Err(format!("--wire-frames: {v:?} is not on or off")),
         },
+        lean_pages: match a.take("lean-pages").as_deref() {
+            None => None,
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            Some(v) => return Err(format!("--lean-pages: {v:?} is not on or off")),
+        },
         inline_value_max: a
             .num("inline-value-max")?
             .map(|v| u32::try_from(v).map_err(|_| format!("--inline-value-max: {v} too large")))
@@ -508,6 +519,9 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
     }
     if sel.rocksdb && sel.wire_frames.is_some() {
         return Err("--wire-frames is Gluon's".to_string());
+    }
+    if sel.rocksdb && sel.lean_pages.is_some() {
+        return Err("--lean-pages is Gluon's".to_string());
     }
     if sel.rocksdb
         && (sel.read_gap.is_some()
@@ -677,6 +691,9 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     if let Some(on) = sel.wire_frames {
         opts.wire_frames = on;
     }
+    if let Some(on) = sel.lean_pages {
+        opts.lean_pages = on;
+    }
     if let Some(c) = sel.inline_value_max {
         opts.inline_value_max = c;
     }
@@ -758,6 +775,7 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         ("read_gap_pages", o.read_gap_pages.to_string()),
         ("adaptive_io", o.adaptive_io.to_string()),
         ("wire_frames", o.wire_frames.to_string()),
+        ("lean_pages", o.lean_pages.to_string()),
         ("inline_value_max", o.inline_value_max.to_string()),
         (
             "old_version_inline_max",
