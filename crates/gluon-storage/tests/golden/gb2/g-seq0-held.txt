@@ -1,0 +1,26 @@
+# gluon GB2 golden file, page level (slice 034). GLUON_BLESS=1 rewrites it;
+# only an maintainer commit that names the format change may change it.
+case g-seq0-held
+writer C=0 O=0 tie_min_fill=75 S=128 R=2 lean_pages=true
+object store_uuid=676f6c64656e2d6762322d7575696421 origin_shard=3 object_id=0x0000000006b20001 nonce=0x0123456789abcdef
+input entries=524 xxh3=06832ec1cb2599ec
+pages key=5 group=19 large=0
+00000 a581d8c63a1fb6ef
+00001 d92255754eb26d07
+00002 3071f118b9eb823a
+00003 121f3d4fbcd7eb62
+00004 8c3035c6e21047c3
+00005 3c2d0c90101e7feb
+00006 4f941d330b99ba2f
+00007 489d34f74030195e
+00008 6ea5a2d9e5b0527a
+00009 96f87da0b46ce275
+00010 93eea3a804ee8beb
+00011 1941d198758bb807
+00012 683a424d1da6a0f0
+00013 123affdfbf0a1388
+00014 1819adf08e5e0991
+00015 af25e11e6eed2767
+00016 7c7df0122cdeb4d6
+00017 9e54ed961aeabab2
+00018 025801df9bfbdc59
