@@ -24,7 +24,7 @@ const MIB: u64 = 1 << 20;
 const CACHE: u64 = 256 * MIB;
 
 fn opts(wire: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 4 << 20;
     o.max_imms = 1;
     o.block_cache_bytes = CACHE;

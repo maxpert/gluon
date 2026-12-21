@@ -43,7 +43,7 @@ use gluon_sys::StagingSlots;
 const TABLE_SLACK: u64 = 2048;
 
 fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 2 << 20;
     o.table_bytes = 4 << 20;
     o.l0_compaction_trigger = 64;

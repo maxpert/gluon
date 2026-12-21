@@ -69,7 +69,7 @@ fn threads_wal_deletion_after_flush_returns_is_ordered_and_outside_the_next_wind
     let fs = HookFs::over(&sim);
     let opts = {
         // `Options` is `#[non_exhaustive]` (slice 028).
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = Background::Threads;
         o.memtable_bytes = 8 << 20;
         // Only seals create WAL segments.

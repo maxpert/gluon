@@ -260,7 +260,7 @@ impl VModel {
 /// triggered by size unless a test lowers it, two L0 tables trigger a
 /// compaction, the block cache is off and the I/O gate is static.
 pub fn pin_opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 64 << 20;
     o.table_bytes = 1 << 20;

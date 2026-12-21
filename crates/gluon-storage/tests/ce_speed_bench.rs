@@ -86,7 +86,7 @@ fn data(n: u64) -> (Pairs, u64) {
 }
 
 fn opts(codec: bool, mode: Background, threads: u8) -> Option<Options> {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 20;
     o.table_bytes = 64 << 20;
     o.l0_compaction_trigger = 64;

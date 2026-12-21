@@ -119,7 +119,7 @@ fn store_path(value: usize, keys: u64, suffix: &str) -> PathBuf {
 /// default 8 MiB cache; the bench's cache (5% of the 1.5 KB store is about
 /// 78 MB) is added on top, so every other share keeps its default size.
 fn opts(adaptive: bool, gap: u8, cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Threads;
     o.memory_budget += cache;
     o.block_cache_bytes = cache;

@@ -34,7 +34,7 @@ const DIR: &str = "/db";
 
 fn small() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 2048;
         o.wal_segment_bytes = 4096;
         o.block_bytes = 256;
@@ -132,7 +132,7 @@ fn m1_every_option_past_its_limit_is_rejected_at_open() {
 #[test]
 fn m1_options_at_their_limits_flush_and_compact() {
     let opts = {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 30;
         o.wal_segment_bytes = 0;
         o.block_bytes = 1 << 30;
@@ -376,7 +376,7 @@ fn is_wal_dir(p: &Path) -> bool {
 /// syncs, so every acknowledged write must survive a power loss.
 fn fault_opts() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 1 << 20;
         o.block_bytes = 128;

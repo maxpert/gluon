@@ -56,7 +56,7 @@ const MAX_SEEDS: u64 = 4000;
 const WANT: usize = 8;
 
 fn opts(paranoid: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
     o.block_bytes = 256;

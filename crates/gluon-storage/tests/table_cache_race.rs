@@ -339,7 +339,7 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn options(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 10;
     o.block_bytes = 512;
     o.table_bytes = 8 << 10;
@@ -463,7 +463,7 @@ fn big_value(i: u64) -> Vec<u8> {
 }
 
 fn big_options(mode: Background, cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.max_imms = 1;
     o.block_bytes = 1024;

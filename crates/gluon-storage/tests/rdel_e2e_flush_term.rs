@@ -23,10 +23,10 @@ const MIB: u64 = 1 << 20;
 /// nothing.
 #[test]
 fn default_flush_term_unchanged() {
-    let o = Options::default();
+    let o = Options::legacy_runs();
     assert_eq!(reserve_terms(&o).0, 1_589_248, "1.5 MiB + 4 × 4 KiB");
     for memtable_bytes in [4 * MIB, 16 * MIB, 64 * MIB, 256 * MIB] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = memtable_bytes as usize;
         assert_eq!(
             reserve_terms(&o).0,
@@ -43,7 +43,7 @@ fn default_flush_term_unchanged() {
 #[test]
 fn flush_term_covers_list_at_maximum_cap() {
     let ctx = "flush term at the 16 MiB list cap";
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Manual;
     o.memtable_bytes = 128 << 20;
     o.memtable_range_del_bytes = 16 * MIB;
@@ -117,9 +117,9 @@ fn flush_term_covers_list_at_maximum_cap() {
         );
     }
     // A 16 KiB more list cap than the defaults' largest adds its work.
-    let mut d = Options::default();
+    let mut d = Options::legacy_runs();
     d.memtable_range_del_bytes = 256 * KIB + 16 * KIB;
-    assert!(reserve_terms(&d).0 > reserve_terms(&Options::default()).0);
+    assert!(reserve_terms(&d).0 > reserve_terms(&Options::legacy_runs()).0);
 }
 
 /// The 1,000-byte bound `{i:06}{c}` padded with `x`.

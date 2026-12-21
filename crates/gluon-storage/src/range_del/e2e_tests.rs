@@ -41,7 +41,7 @@ fn flush_too_large_poisons_without_panic() {
         background: Background::Inline,
         reserve_bytes: Some(0),
         memtable_bytes: 4 << 20,
-        ..Options::default()
+        ..Options::legacy_runs()
     };
     let fs_dyn: Arc<dyn Fs> = Arc::new(fs.clone());
     let db = Db::open(fs_dyn, Path::new("/db"), o).unwrap();

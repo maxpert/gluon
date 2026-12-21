@@ -546,7 +546,7 @@ pub fn open(fs: Arc<dyn Fs>, opts: Options) -> gluon_storage::Result<Db> {
 /// what they exercise.
 pub fn base(mode: Background) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 64 << 20;
         o.block_bytes = 1024;

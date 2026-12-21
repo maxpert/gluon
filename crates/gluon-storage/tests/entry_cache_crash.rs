@@ -91,7 +91,7 @@ fn options(seed: u64, mode: Background) -> Options {
         1 => (20 << 20, 20),
         _ => (16 << 20, 25 + r.below(26) as u8),
     };
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1024 + r.below(3072) as usize;
     o.wal_segment_bytes = if r.chance(1, 2) {
         1024 + r.below(4096)

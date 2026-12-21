@@ -170,7 +170,7 @@ fn absent_gets_read_at_most_0_009_times_per_get() {
         }
         Ok(())
     });
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.block_cache_bytes = 0;
     o.entry_cache_share = 0;
     o.background = Background::Inline;

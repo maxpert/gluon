@@ -214,7 +214,7 @@ impl Steady {
     fn new(mode: Mode, cache: u64) -> Steady {
         let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
         let db = Db::open(fs.arc(), Path::new(DIR), {
-            let mut o = Options::default();
+            let mut o = Options::legacy_runs();
             o.block_cache_bytes = cache;
             o.l0_compaction_trigger = 64;
             o

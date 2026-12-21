@@ -34,7 +34,7 @@ const DIR: &str = "/db";
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
     o.block_bytes = 256;

@@ -17,7 +17,7 @@
 //!   B big-endian, then 8 zero bytes; written in a seeded order
 //!   (`SimRng` seed 1, Fisher-Yates), in batches of 1,000, unsynced.
 //! - **Store:** `StdFs` in `$GLUON_BENCH_DIR/ce_size_proof`,
-//!   `Options::default()` but `inline_value_max` 1,024, `lean_pages` on,
+//!   `Options::legacy_runs()` but `inline_value_max` 1,024, `lean_pages` on,
 //!   `value_layout: Interleaved { max_back: 4 }` (ILVfinal), compression
 //!   `Simdlz` everywhere (per-table dictionaries), `Background::Threads`;
 //!   then `compact_all` ("--settle compact").
@@ -182,7 +182,7 @@ fn size_proof_gh_all_1m() {
         let j = r.below(i as u64 + 1) as usize;
         order.swap(i, j);
     }
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.inline_value_max = 1_024;
     o.lean_pages = true;
     o.value_layout = ValueLayout::Interleaved { max_back: 4 };

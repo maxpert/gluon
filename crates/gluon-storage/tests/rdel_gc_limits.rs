@@ -104,7 +104,7 @@ fn ddel(db: &Db, i: u64) -> gluon_storage::Result<u64> {
 /// with a 1 MiB memtable list cap (so 8 L0 tables carry enough to pass
 /// the room) and a 12 MiB metadata share.
 fn held_opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = mode;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;
@@ -352,7 +352,7 @@ fn large_carry_metadata_overrun_bounded() {
         let ctx = name;
         const N: u64 = 110_000;
         const SEED: u64 = 49_044;
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = Background::Manual;
         o.l0_compaction_trigger = 64;
         o.l0_stop_trigger = 64;
@@ -460,7 +460,7 @@ struct SectionCase {
 /// `OverBudget`, and a refused `compact()` writes no table.
 fn section_case(n: u64, step: &rdel_gc_util::Step, ctx: &str) -> SectionCase {
     const SEED: u64 = 49_047;
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Manual;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;

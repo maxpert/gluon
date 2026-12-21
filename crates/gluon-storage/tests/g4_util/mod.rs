@@ -75,7 +75,7 @@ pub fn g4_seeds(default: u64) -> Vec<u64> {
 /// The options a fixture store is written with: one memtable holds it all
 /// (one flush, one L0 table), no compaction.
 pub fn build_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 48 << 20;
     o.max_imms = 1;
     o.l0_compaction_trigger = 64;

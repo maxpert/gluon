@@ -1235,7 +1235,7 @@ pub mod store {
     /// Options of every store here: inline background, no compaction, no
     /// entry cache, the static I/O path.
     pub fn options() -> Options {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 4 << 20;
         o.background = Background::Inline;
         o.adaptive_io = false;

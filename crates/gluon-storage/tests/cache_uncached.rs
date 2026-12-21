@@ -147,7 +147,7 @@ fn uncached_reads_return_the_same_bytes_as_std() {
 
 fn opts() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 64 << 10;
         o.wal_segment_bytes = 64 << 10;
         o.block_bytes = 4096;

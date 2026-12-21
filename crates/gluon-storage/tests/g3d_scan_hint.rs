@@ -168,7 +168,7 @@ impl Tables {
 // ───────────────────────────── paginated full scan ─────────────────────────────
 
 fn paged_opts(cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.block_cache_bytes = cache;
     o.background = Background::Inline;
     o
@@ -345,7 +345,7 @@ fn a_paginated_full_scan_reads_each_table_byte_about_once() {
 // ───────────────────────────── E-shaped guard ─────────────────────────────
 
 fn levels_opts(cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
     o.table_bytes = 512 << 10;
     o.level_base_bytes = 2 << 20;

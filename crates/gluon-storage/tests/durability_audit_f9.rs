@@ -38,7 +38,7 @@ const HANG: Duration = Duration::from_secs(10);
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn opts(trigger: usize) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.block_bytes = 256;
     o.block_cache_bytes = 0;

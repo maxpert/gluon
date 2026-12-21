@@ -70,7 +70,7 @@ fn show(k: &[u8]) -> String {
 /// and every table has many index entries.
 fn opts(block_bytes: usize) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 3000;
         o.wal_segment_bytes = 8192;
         o.block_bytes = block_bytes;

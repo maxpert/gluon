@@ -56,7 +56,7 @@ const MAX_SNAPS: usize = 4;
 
 fn options(mode: Background, rng: &mut SimRng) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 2048 + rng.below(4096) as usize;
         o.wal_segment_bytes = 4096 + rng.below(1 << 16);
         o.block_bytes = 128 + rng.below(512) as usize;

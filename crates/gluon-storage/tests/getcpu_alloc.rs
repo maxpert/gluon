@@ -306,7 +306,7 @@ enum Backing {
 }
 
 fn opts(cache_bytes: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;

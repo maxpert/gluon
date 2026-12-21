@@ -758,7 +758,7 @@ fn a_v1_segment_is_refused_with_invalid_argument() {
 #[test]
 fn a_store_with_a_v1_wal_is_refused_by_open() {
     let fs = SimFs::new();
-    let db = Db::open(Arc::new(fs.clone()), store(), Options::default()).unwrap();
+    let db = Db::open(Arc::new(fs.clone()), store(), Options::legacy_runs()).unwrap();
     let mut b = WriteBatch::new();
     b.put(b"k", b"v");
     db.write(&b, true).unwrap();
@@ -776,7 +776,7 @@ fn a_store_with_a_v1_wal_is_refused_by_open() {
         rewrite(&fs, &p, &v1);
     }
     for paranoid in [true, false] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.paranoid_checks = paranoid;
         let what = format!("paranoid {paranoid}");
         let m = invalid_argument(Db::open(Arc::new(fs.fork()), store(), o), &what);
@@ -836,7 +836,7 @@ fn a_v1_segment_newer_than_the_v2_chain_is_refused() {
 #[test]
 fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
     let fs = SimFs::new();
-    let db = Db::open(Arc::new(fs.clone()), store(), Options::default()).unwrap();
+    let db = Db::open(Arc::new(fs.clone()), store(), Options::legacy_runs()).unwrap();
     let mut b = WriteBatch::new();
     b.put(b"k", b"v");
     db.write(&b, true).unwrap();
@@ -863,7 +863,7 @@ fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
     fs.sync_dir(&wal_dir()).unwrap();
     let before = tree(&fs, store());
     for paranoid in [true, false] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.paranoid_checks = paranoid;
         let what = format!("paranoid {paranoid}");
         let probe = fs.fork();
@@ -888,7 +888,7 @@ fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
 fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
     let over = [u64::from(u32::MAX) + 1, 1 << 33, u64::MAX];
     let with = |bytes: u64| {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.wal_segment_bytes = bytes;
         o
     };
@@ -902,7 +902,7 @@ fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
         );
     }
     let fs = SimFs::new();
-    let db = Db::open(Arc::new(fs.clone()), store(), Options::default()).unwrap();
+    let db = Db::open(Arc::new(fs.clone()), store(), Options::legacy_runs()).unwrap();
     db.put(b"k", b"v").unwrap();
     drop(db);
     let before = tree(&fs, store());
@@ -1172,7 +1172,7 @@ fn a_body_past_the_limit_is_a_bad_record() {
 const DIR: &str = "/db";
 
 fn opts(paranoid: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.block_bytes = 256;
     o.block_cache_bytes = 0;

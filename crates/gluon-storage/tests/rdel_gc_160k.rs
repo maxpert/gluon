@@ -108,7 +108,7 @@ fn case(mode: Background) {
     let name = format!("gc_160k: 160,000 random disjoint deletes, defaults ({mode:?})");
     watch(&name.clone(), Duration::from_secs(120), move |step| {
         let ctx = name.as_str();
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = mode;
         let fs = SimFs::new();
         let db = open_ok(&fs, &o, ctx);
@@ -171,7 +171,7 @@ fn snapshot_case(mode: Background) {
         format!("phase 0 trigger: 160,000 random disjoint deletes, snapshot held ({mode:?})");
     watch(&name.clone(), Duration::from_secs(300), move |step| {
         let ctx = name.as_str();
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = mode;
         let fs = SimFs::new();
         let db = open_ok(&fs, &o, ctx);

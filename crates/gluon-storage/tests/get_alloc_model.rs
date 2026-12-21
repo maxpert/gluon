@@ -75,7 +75,7 @@ fn show(k: &[u8]) -> String {
 
 fn opts(seed: u64) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 6 << 10;
         o.block_bytes = 256;
         o.table_bytes = 8 << 10;

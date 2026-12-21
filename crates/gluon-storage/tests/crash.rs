@@ -308,7 +308,7 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0505_0505);
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1024 + r.below(3072) as usize;
         o.wal_segment_bytes = 1024 + r.below(4096);
         o.block_bytes = 128 + r.below(512) as usize;
@@ -1859,7 +1859,7 @@ fn crash_cycles_recover_a_valid_prefix() {
 /// Large enough that nothing flushes on its own.
 fn roomy(sync_writes: bool) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 64 << 20;
         o.wal_segment_bytes = 64 << 20;
         o.block_bytes = 4096;

@@ -40,7 +40,7 @@ pub fn open(fs: Arc<dyn Fs>, opts: Options) -> gluon_storage::Result<Db> {
 /// (slice 040). `inline_value_max` stays at its default, 512: values above
 /// it are run values, and values above 65,536 bytes large values.
 pub fn base(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 10;
     o.wal_segment_bytes = 32 << 10;
     o.table_bytes = 16 << 10;

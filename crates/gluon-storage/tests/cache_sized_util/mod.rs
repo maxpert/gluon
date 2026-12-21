@@ -492,7 +492,7 @@ pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// own: blocks stay where the test put them.
 pub fn opts(cache: u64) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 256 << 20;
         o.wal_segment_bytes = 64 << 20;
         o.block_bytes = 4096;

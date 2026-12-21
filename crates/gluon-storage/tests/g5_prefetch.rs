@@ -68,7 +68,7 @@ fn delta(a: Prefetches, b: Prefetches) -> Prefetches {
 /// keys), on an 8 MiB cache warmed by two passes; the tables, newest first.
 fn store() -> (Db, Vec<Table2>) {
     let sim = SimFs::new();
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.l0_compaction_trigger = 64;
     o.block_cache_bytes = 8 << 20;
     let db = Db::open(Arc::new(sim.clone()), g3c_util::dir(), o).unwrap();

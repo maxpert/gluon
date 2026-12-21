@@ -187,7 +187,7 @@ fn sequence(dist: Dist, zipf: &Zipf, keys: u64, t: usize, ops: usize) -> Vec<u32
 // The store
 
 fn options(adaptive: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.block_cache_bytes = CACHE;
     o.memory_budget = BUDGET + gluon_storage::budget::decoder_pool_bytes(&o);
     o.background = Background::Threads;

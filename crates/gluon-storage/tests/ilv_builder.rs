@@ -141,7 +141,7 @@ fn builder_config_checks_max_back() {
 fn options_value_layout_is_checked_at_open() {
     assert_eq!(Options::default().value_layout, ValueLayout::Runs);
     for mb in [0u8, 17] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.value_layout = ValueLayout::Interleaved { max_back: mb };
         match Db::open(Arc::new(SimFs::new()), Path::new("/db"), o) {
             Err(Error::InvalidArgument(m)) => assert!(
@@ -153,7 +153,7 @@ fn options_value_layout_is_checked_at_open() {
         }
     }
     for mb in [1u8, 16] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.value_layout = ValueLayout::Interleaved { max_back: mb };
         let db = Db::open(Arc::new(SimFs::new()), Path::new("/db"), o)
             .unwrap_or_else(|e| panic!("max_back {mb}: open: {e}"));

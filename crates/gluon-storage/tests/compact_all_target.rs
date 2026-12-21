@@ -52,7 +52,7 @@ const MODES: [Background; 3] = [Background::Inline, Background::Manual, Backgrou
 
 fn options(mode: Background, base: u64, mult: u64) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 64 << 20;
         o.block_bytes = 256;

@@ -71,7 +71,7 @@ fn dkey(i: u64, c: u8) -> Vec<u8> {
 
 /// `rdel_e2e_review3`'s M1 options.
 fn opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = mode;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;

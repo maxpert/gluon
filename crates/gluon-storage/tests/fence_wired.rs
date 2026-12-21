@@ -41,7 +41,7 @@ fn key(i: u32) -> Vec<u8> {
 
 fn opts() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.block_bytes = 128;
         o
     }

@@ -613,7 +613,7 @@ fn refusal_ended_by_snapshot_drop_wakes_worker() {
 /// The L1 store: 1 MiB memtables, `max_imms` 2 (a 3 MiB share), a 128 KiB
 /// list cap; no compaction.
 fn l1_opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = mode;
     o.reserve_bytes = Some(0);
     o.memtable_bytes = MIB as usize;
@@ -1116,7 +1116,7 @@ fn carry_borrows_unused_headroom_at_defaults() {
     watch(name, Duration::from_secs(120), move |step| {
         let ctx = name;
         const N: u64 = 50_000;
-        let o = Options::default();
+        let o = Options::legacy_runs();
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);

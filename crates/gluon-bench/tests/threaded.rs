@@ -74,7 +74,7 @@ fn first_seed() -> u64 {
 /// small blocks still give each lookup a block read.
 fn small() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 12 << 10;
         o.wal_segment_bytes = 64 << 10;
         o.block_bytes = 256;

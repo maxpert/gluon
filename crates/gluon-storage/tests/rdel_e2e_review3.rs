@@ -308,7 +308,7 @@ fn open_probed(fs: &SimFs, probe: &Arc<Probe>, o: &Options, ctx: &str) -> Arc<Db
 /// and stop at 8, everything below in L1, a 10 MiB metadata share, no
 /// reserve file.
 fn m1_opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = mode;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;
@@ -530,7 +530,7 @@ fn m1_transient_refusal_ends_when_readers_drop_threads() {
 /// borrow cap); an explicit 1 MiB list cap; 64 KiB sections; no reserve
 /// file.
 fn gap1_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Manual;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -660,7 +660,7 @@ fn gap2_flush_charges_range_delete_work_up_front() {
     let name = "gap 2: a flush's range tombstone work charged up front (replay flush)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = Background::Manual;
         o.memtable_range_del_bytes = 1 << 20;
         o.reserve_bytes = Some(0);

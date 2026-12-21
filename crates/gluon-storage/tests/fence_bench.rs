@@ -281,7 +281,7 @@ fn db_get_cached_ns_per_op() {
         let (keys, _) = keys_and_misses(shape);
         let sim = SimFs::new();
         let opts = {
-            let mut o = Options::default();
+            let mut o = Options::legacy_runs();
             o.block_bytes = 4096;
             o.block_cache_bytes = 1 << 30;
             // Slice 028: these shares exceed the 256 MiB default budget.

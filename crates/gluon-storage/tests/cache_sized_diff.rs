@@ -50,7 +50,7 @@ fn config(seed: u64) -> (Mode, usize, u64) {
 
 fn opts(block: usize, cache: u64) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 48 << 10;
         o.wal_segment_bytes = 64 << 10;
         o.block_bytes = block;

@@ -25,7 +25,7 @@ const MIB: u64 = 1 << 20;
 
 #[test]
 fn the_defaults_are_off_and_1024() {
-    let o = Options::default();
+    let o = Options::legacy_runs();
     assert_eq!(o.entry_cache_share, 0, "off by default (§4.6)");
     assert_eq!(o.entry_cache_max_entry_bytes, 1024, "a quarter page (§4.2)");
 }

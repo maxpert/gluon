@@ -95,7 +95,7 @@ const KEYS: u64 = 600;
 const CYCLES: u64 = 4;
 
 fn options(mode: Background, cache: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 4 << 10;
     o.wal_segment_bytes = 16 << 10;
     o.block_bytes = 256;

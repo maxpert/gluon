@@ -654,7 +654,7 @@ pub fn parse_b(v: &[u8]) -> Option<(usize, u64)> {
 /// Options for the engine tests: small memtables and tables so flushes
 /// and compactions happen, and no block cache so reads reach the tables.
 pub fn small_opts(background: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 96 << 10;
     o.table_bytes = 192 << 10;
     o.l0_compaction_trigger = 2;

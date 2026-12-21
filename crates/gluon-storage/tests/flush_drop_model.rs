@@ -79,7 +79,7 @@ fn dir() -> &'static Path {
 
 fn options(mode: Background, rng: &mut SimRng) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 2048 + rng.below(4096) as usize;
         o.wal_segment_bytes = if rng.chance(1, 2) {
             1024 + rng.below(4096)
@@ -827,7 +827,7 @@ fn held_flush(seed: u64, release_s0: bool, ctx: &str) {
     let raw: Arc<dyn Fs> = Arc::new(sim.clone());
     let fs = HookFs::over(&sim);
     let o = {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 8 << 20;
         o.block_bytes = 256;
         o.l0_compaction_trigger = 10_000;

@@ -130,7 +130,7 @@ fn absent_keys() -> Vec<Vec<u8>> {
 /// The base options: `Inline` background, compactions only when asked,
 /// no `RESERVE`, a 4 MiB block cache.
 fn base() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.wal_segment_bytes = 4 << 20;
     o.table_bytes = 4 << 20;

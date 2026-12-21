@@ -88,7 +88,7 @@ fn ops_per_seed() -> usize {
 /// Small shares so that the memtable switches, flushes, compactions and
 /// cache evictions all happen many times per seed.
 fn opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 32 << 10;
     o.max_imms = 2;
     o.wal_segment_bytes = 16 << 10;
@@ -675,7 +675,7 @@ fn accounting_matches_the_charges_threads() {
 /// passes 16 MiB, then a little further.
 #[test]
 fn metadata_over_its_share_sets_over_and_changes_nothing_else() {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 4 << 20;
     o.max_imms = 1;
     o.block_bytes = 0;

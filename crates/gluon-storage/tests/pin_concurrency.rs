@@ -127,7 +127,7 @@ fn for_each_seed(test: &str, f: impl Fn(u64)) {
 /// compaction happen every few dozen writes.
 fn small() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 2048;
         o.wal_segment_bytes = 4096;
         o.block_bytes = 256;
@@ -145,7 +145,7 @@ fn small() -> Options {
 /// keeps them.
 fn churn() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 512;
         o.wal_segment_bytes = 2048;
         o.block_bytes = 128;

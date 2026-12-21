@@ -81,7 +81,7 @@ fn need(o: &Options, background: u64) -> u64 {
 // ───────────────────────────── item 1 ─────────────────────────────
 
 fn f1_opts(layout: ValueLayout) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 32 << 20;
     o.wal_segment_bytes = 16 << 20;
     o.table_bytes = 64 << 20;
@@ -248,7 +248,7 @@ fn a_prefix_cut_short_by_a_large_entry_still_gets_a_dictionary() {
 
 /// `tests/ilv_verify_util`'s `small_opts`, under ILV `max_back` 4.
 fn r_small_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 1;
     o.l0_compaction_trigger = 1;

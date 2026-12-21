@@ -115,7 +115,7 @@ fn lvl_noise(r: &mut SimRng, n: usize) -> Vec<u8> {
 }
 
 fn lvl_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.table_bytes = 64 << 20;
     o.l0_compaction_trigger = 64;

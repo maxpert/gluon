@@ -267,7 +267,7 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
 fn compaction(cache: u64) -> (Shapes, u64) {
     let sized = SizedFs::new(Arc::new(SimFs::new()), Mode::Wide);
     let db = Db::open(sized.arc(), Path::new(DIR), {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.block_cache_bytes = cache;
         o.l0_compaction_trigger = 64;
         o.l0_stop_trigger = 64;

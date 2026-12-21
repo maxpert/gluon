@@ -104,7 +104,14 @@ fn main() -> ExitCode {
         eprintln!("gluon-fsck: --dry-run and --rebuild-manifest go with --repair\n{USAGE}");
         return ExitCode::from(2);
     }
-    let mut opts = Options::default();
+    // A check writes no table, so its budget holds no writer's reserve
+    // beyond the plain table's (slice FLIP1); a repair writes tables as the
+    // default store would.
+    let mut opts = if do_repair {
+        Options::default()
+    } else {
+        Options::legacy_runs()
+    };
     opts.read_only = !do_repair;
     if let Some(n) = memory_budget {
         opts.memory_budget = n;

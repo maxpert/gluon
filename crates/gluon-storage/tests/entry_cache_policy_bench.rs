@@ -82,7 +82,7 @@ fn store(n: u64) -> PathBuf {
 }
 
 fn opts(cache: u64, share: u8) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.block_cache_bytes = cache;
     o.entry_cache_share = share;
     o.background = Background::Inline;

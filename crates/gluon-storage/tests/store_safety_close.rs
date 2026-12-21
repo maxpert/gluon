@@ -37,7 +37,7 @@ fn dir() -> &'static Path {
 fn opts(mode: Background) -> Options {
     {
         // `Options` is `#[non_exhaustive]` (slice 028).
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 4 << 10;
         o.wal_segment_bytes = 3 << 10;
         o.block_bytes = 256;

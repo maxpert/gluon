@@ -221,7 +221,7 @@ pub fn assert_names_shares(msg: &str, sizes: &[(&str, &[u64])], ctx: &str) {
 /// Small shares: a 64 KiB memtable and one sealed one, no block cache,
 /// 4 KiB blocks and 64 KiB tables. Far inside any budget.
 pub fn tiny(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 10;
     o.max_imms = 1;
     o.block_cache_bytes = 0;

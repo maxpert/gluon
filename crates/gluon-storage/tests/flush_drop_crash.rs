@@ -112,7 +112,7 @@ fn mode_of(seed: u64) -> Background {
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0022_C4A5);
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         // Only `flush()` seals: the memtable never fills by itself.
         o.memtable_bytes = 8 << 20;
         o.wal_segment_bytes = if r.chance(1, 2) {

@@ -87,7 +87,7 @@ fn round(db: &Db, rng: &mut SimRng, keys: u64, ctx: &str) -> Seq {
 fn run_seed(seed: u64) {
     let ctx = format!("rdel_gc_last_seq seed {seed} (replay: GLUON_CRASH_SEED={seed})");
     let mut rng = SimRng::new(seed ^ 0x049e_1a57);
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Inline;
     o.memtable_bytes = 64 << 10;
     o.wal_segment_bytes = 32 << 10;

@@ -816,7 +816,7 @@ pub fn engine_leaves_startup_with_exact_counts() {
     let sim = SimFs::new();
     sim.set_device(Some(device(0, 0)));
     let cf = ClassCountFs::over(Arc::new(sim));
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
     o.background = Background::Manual;
     o.block_cache_bytes = 0;
@@ -857,7 +857,7 @@ pub fn engine_leaves_startup_with_exact_counts() {
 pub fn engine_trace(seed: u64) -> (Vec<IoRound>, IoStats) {
     let sim = SimFs::new();
     sim.set_device(Some(device(10, seed)));
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 256 << 10;
     o.max_imms = 2;
     o.l0_compaction_trigger = 4;

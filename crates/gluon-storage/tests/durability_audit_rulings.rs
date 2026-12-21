@@ -29,7 +29,7 @@ use gluon_storage::{Db, Error, Options, WriteBatch};
 const DIR: &str = "/db";
 
 fn opts(paranoid: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.block_bytes = 256;
     o.block_cache_bytes = 0;
@@ -175,7 +175,7 @@ fn r7_a_bad_header_with_no_record_is_garbage() {
 /// Options whose replay must flush (as `tests/memory_budget_replay.rs`):
 /// 64 KiB memtables and a block cache that leaves metadata its floor.
 fn small(paranoid: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 10;
     o.max_imms = 1;
     o.wal_segment_bytes = 1 << 20;
@@ -199,7 +199,7 @@ fn small(paranoid: bool) -> Options {
 /// is provable.
 fn big_log() -> SimFs {
     let fs = SimFs::new();
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 2;
     o.wal_segment_bytes = 1 << 20;

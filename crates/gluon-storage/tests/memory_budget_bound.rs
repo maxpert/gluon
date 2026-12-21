@@ -295,7 +295,7 @@ fn open_std(dir: &Path, o: Options) -> Db {
 /// decoder pool (slice CC, C7, m5: taken from the metadata share), and the
 /// block cache the rest of 256 MiB.
 fn workload_opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 24 << 20;
     o.max_imms = 2;
     o.block_bytes = 4096;
@@ -423,7 +423,7 @@ fn wal_replay_stays_within_the_budget() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let scratch = Scratch::new("replay");
     let mode = Background::Manual;
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.block_bytes = 4096;
     o.table_bytes = 4 << 20;
     o.max_imms = 2;

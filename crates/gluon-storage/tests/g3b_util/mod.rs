@@ -808,7 +808,7 @@ pub fn uuid_halves(u: &[u8; 16]) -> (u64, u64) {
 /// compactions; `max_manifest_bytes` at its 64 KiB minimum so that 1 KiB
 /// keys roll the manifest every few dozen flushes.
 pub fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
     o.block_bytes = 512;

@@ -365,7 +365,7 @@ fn opts() -> Options {
 }
 
 fn opts_cache(cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;

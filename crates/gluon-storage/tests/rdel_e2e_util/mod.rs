@@ -156,7 +156,7 @@ pub fn open_ok(fs: &SimFs, o: &Options, ctx: &str) -> Db {
 /// Small options: 64 KiB memtables and tables, 4 KiB WAL segments,
 /// frequent flushes and compactions, no reserve file.
 pub fn small(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 10;
     o.wal_segment_bytes = 32 << 10;
     o.table_bytes = 16 << 10;

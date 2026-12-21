@@ -190,7 +190,7 @@ fn range_and_take_50_allocates_independent_of_memtable_size() {
 fn db_scan_of_50_allocates_independent_of_memtable_size() {
     let fs = SimFs::new();
     let opts = {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 256 << 20;
         o.wal_segment_bytes = 256 << 20;
         o.table_bytes = 8 << 20;

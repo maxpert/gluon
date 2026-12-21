@@ -1062,7 +1062,7 @@ mod tests {
             nonce: 9,
         };
         let mut b = Table2Builder::new(sink, Table2Options::default(), id).unwrap();
-        let o = crate::Options::default();
+        let o = crate::Options::legacy_runs();
         let ledger = Arc::new(Ledger::new(budget::Limits::of(&o).unwrap()));
         let pool = (threads > 0).then(|| Arc::new(EncodePool::start(threads).unwrap()));
         let cfg = Encode {

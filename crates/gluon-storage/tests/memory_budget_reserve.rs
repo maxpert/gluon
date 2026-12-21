@@ -210,7 +210,7 @@ fn jobs_fit_their_terms(name: &str, layout: ValueLayout) {
     let _serial = serial();
     let scratch = Scratch::new(name);
     let s = scale();
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.value_layout = layout;
     o.background = Background::Manual;
     o.memtable_bytes /= s;
@@ -316,7 +316,7 @@ fn assert_layout(dir: &Path, layout: ValueLayout, when: &str) {
 fn the_reserve_is_the_sum_of_the_terms() {
     let _serial = serial();
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = mode;
         let (f, c) = reserve_terms(&o);
         let want = f + c;
@@ -336,12 +336,12 @@ fn the_reserve_is_the_sum_of_the_terms() {
 /// defaults).
 #[test]
 fn the_reserve_gains_ilv_held_under_interleaved() {
-    let runs = Options::default();
+    let runs = Options::legacy_runs();
     assert_eq!(runs.value_layout, ValueLayout::Runs, "the default layout");
     let (f, c) = reserve_terms(&runs);
     assert_eq!(f + c, 14_555_312, "the reserve at the defaults (Runs)");
     for (mb, held) in [(4u8, 548_864u64), (16, 598_016)] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.value_layout = ValueLayout::Interleaved { max_back: mb };
         assert_eq!(
             reserve_terms(&o),
@@ -354,7 +354,7 @@ fn the_reserve_gains_ilv_held_under_interleaved() {
             "max_back {mb}: the reserve"
         );
     }
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.value_layout = ValueLayout::Interleaved { max_back: 4 };
     assert_eq!(gluon_storage::budget::background_reserve(&o), 15_653_040);
 }
@@ -550,7 +550,7 @@ struct OolJob {
 /// compaction term) and an L0 stop trigger above [`OOL_INPUTS`] (the
 /// term's merge heads grow with it).
 fn ool_options(layout: ValueLayout) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.value_layout = layout;
     o.background = Background::Manual;
     o.memtable_bytes = 4 << 20;
@@ -779,7 +779,7 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8) {
     let _serial = serial();
     let scratch = Scratch::new(name);
     let s = scale();
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = mode;
     o.memtable_bytes /= s;
     o.table_bytes /= s as u64;

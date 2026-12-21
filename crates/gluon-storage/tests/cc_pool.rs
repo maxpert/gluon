@@ -360,7 +360,7 @@ fn decoder_contexts_option_is_1_to_64() {
         "the default"
     );
     for n in [0u8, 65, 255] {
-        let r = open_sim(&SimFs::new(), with_n(Options::default(), n));
+        let r = open_sim(&SimFs::new(), with_n(Options::legacy_runs(), n));
         assert!(
             matches!(r, Err(Error::InvalidArgument(_))),
             "decoder_contexts {n}: want InvalidArgument, got {:?}",
@@ -368,7 +368,7 @@ fn decoder_contexts_option_is_1_to_64() {
         );
     }
     for n in [1u8, 64] {
-        let db = open_sim(&SimFs::new(), with_n(Options::default(), n))
+        let db = open_sim(&SimFs::new(), with_n(Options::legacy_runs(), n))
             .unwrap_or_else(|e| panic!("decoder_contexts {n}: {e}"));
         db.close().unwrap();
     }
@@ -379,7 +379,7 @@ fn decoder_contexts_option_is_1_to_64() {
 #[test]
 fn pool_term_is_fixed_and_taken_from_metadata() {
     for n in [1u8, 4, 64] {
-        let o = with_n(Options::default(), n);
+        let o = with_n(Options::legacy_runs(), n);
         let db = open_sim(&SimFs::new(), o.clone()).expect("open");
         let u = db.memory_usage();
         let what = format!("N {n}: {u:?}");
@@ -406,8 +406,8 @@ fn pool_term_is_fixed_and_taken_from_metadata() {
         db.close().unwrap();
     }
     assert_eq!(
-        background_reserve(&with_n(Options::default(), 1)),
-        background_reserve(&with_n(Options::default(), 64)),
+        background_reserve(&with_n(Options::legacy_runs(), 1)),
+        background_reserve(&with_n(Options::legacy_runs(), 64)),
         "§4.7: the pool is not a background reserve term"
     );
 }
@@ -418,7 +418,7 @@ fn pool_term_is_fixed_and_taken_from_metadata() {
 #[test]
 fn budget_without_room_for_the_pool_is_refused() {
     for n in [1u8, 64] {
-        let mut o = with_n(Options::default(), n);
+        let mut o = with_n(Options::legacy_runs(), n);
         let bg = background_reserve(&o);
         let mem = (o.memtable_bytes as u64) * (o.max_imms as u64 + 1);
         o.memory_budget = 256 << 20;

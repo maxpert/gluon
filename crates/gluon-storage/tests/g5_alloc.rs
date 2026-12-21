@@ -228,7 +228,7 @@ impl Store {
             reads: Arc::new(AtomicU64::new(0)),
             pages: Arc::new(AtomicU64::new(0)),
         };
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.l0_compaction_trigger = 64;
         o.block_cache_bytes = 256 << 10;
         // Key pages may hold half the cache: a group's run pages stay

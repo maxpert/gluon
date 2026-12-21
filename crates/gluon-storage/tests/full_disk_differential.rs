@@ -64,7 +64,7 @@ fn rand_key(rng: &mut SimRng, u: &[Vec<u8>]) -> Vec<u8> {
 /// for these sizes).
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0505_0505);
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1024 + r.below(3072) as usize;
     o.wal_segment_bytes = 1024 + r.below(4096);
     o.block_bytes = 128 + r.below(512) as usize;

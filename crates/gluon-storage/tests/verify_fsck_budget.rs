@@ -55,7 +55,7 @@ fn value(i: u64) -> Vec<u8> {
 
 /// The store: [`VALUES`] values of 1 MiB in the WAL, synced, closed.
 fn build(d: &Path) {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 512 << 20;
     o.max_imms = 1;
     o.memory_budget = 2 << 30;

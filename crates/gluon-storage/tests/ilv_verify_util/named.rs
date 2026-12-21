@@ -282,7 +282,7 @@ pub fn repair_damaged_page(page: u32) {
 /// Options whose background share is near its floor (about 3.2 MiB), as
 /// `tests/repair_refusals.rs` has them; `Runs`.
 pub fn small_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 1;
     o.l0_compaction_trigger = 1;

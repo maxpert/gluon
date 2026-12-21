@@ -578,7 +578,7 @@ fn run_m0(spec: &RunSpec, wal: bool) -> Result<Stats, String> {
         })
     };
     let opts = {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 30;
         o.l0_compaction_trigger = 1_000_000;
         o.sync_writes = false;

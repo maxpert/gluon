@@ -1561,7 +1561,7 @@ impl Fs for TapFs {
 /// Small tables and levels so that flushes and compactions are frequent;
 /// a memtable large enough that only `Db::flush` flushes; no reserve file.
 pub fn roll_opts(background: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
     o.block_bytes = 512;

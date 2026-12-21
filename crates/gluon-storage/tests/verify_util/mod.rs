@@ -99,7 +99,7 @@ pub fn seeds(default: u64) -> Vec<u64> {
 /// The fixture's options: `Inline` background (deterministic), a 1 MiB
 /// block cache (the store is several times larger), no `RESERVE` file.
 pub fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.wal_segment_bytes = 4 << 20;
     o.table_bytes = 1 << 20;

@@ -219,7 +219,7 @@ fn check_db(db: &Db, m: &Versions, snaps: &[(Snapshot, Seq)], absent: &[Vec<u8>]
 /// The options of the engine differential: memtables of 64 KiB, up to 4
 /// sealed ones, `Manual` background, a cache of `cache` bytes.
 fn diff_opts(cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 10;
     o.max_imms = 4;
     o.l0_compaction_trigger = 4;
@@ -359,7 +359,7 @@ pub fn race_value(i: u64) -> Vec<u8> {
 /// The writer's puts take consecutive seqs (checked), so a seq names its
 /// key. Seed `seed` drives the readers' choices.
 pub fn memtable_race(seed: u64, puts: u64) {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.background = Background::Inline;
     o.l0_compaction_trigger = 8;

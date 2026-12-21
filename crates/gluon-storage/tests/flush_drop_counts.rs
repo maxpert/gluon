@@ -45,7 +45,7 @@ fn dir() -> &'static Path {
 /// Nothing seals or compacts by itself.
 fn opts(mode: Background) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 8 << 20;
         o.wal_segment_bytes = 64 << 20;
         o.block_bytes = 512;

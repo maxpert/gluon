@@ -1086,7 +1086,7 @@ fn corrupt_data_block_is_an_error_not_a_panic() {
 
 fn db_opts(rng: &mut SimRng) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1024 + rng.below(4096) as usize;
         o.wal_segment_bytes = 4096;
         o.block_bytes = [0usize, 64, 256, 4096][rng.below(4) as usize];

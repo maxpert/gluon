@@ -162,7 +162,7 @@ fn opts(cache: u64) -> Options {
 
 /// [`opts`] with `wire_frames` (slice 054).
 fn opts_wired(cache: u64, wire: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.wire_frames = wire;
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;

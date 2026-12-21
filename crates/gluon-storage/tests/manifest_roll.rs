@@ -463,7 +463,7 @@ fn big_key(i: u32) -> Vec<u8> {
 /// a new manifest of about 167 KB.
 #[test]
 fn large_carry_rolls_at_most_once_per_doubling() {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
     o.block_bytes = 512;

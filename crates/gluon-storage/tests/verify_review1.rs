@@ -49,7 +49,7 @@ fn long_key(i: u64) -> Vec<u8> {
 }
 
 fn m2_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 256 << 20;
     o.max_imms = 1;
     o.memory_budget = 1 << 30;

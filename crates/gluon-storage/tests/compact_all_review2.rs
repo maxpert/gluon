@@ -35,7 +35,7 @@ const MAX_OPEN_PER_LEVEL: usize = 2;
 
 fn options(base: u64, mult: u64) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 20;
         o.block_bytes = 256;
         o.table_bytes = 1024;

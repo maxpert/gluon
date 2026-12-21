@@ -21,7 +21,7 @@ pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// The store's options: `Inline` background, `tie_min_fill` 0 (the tie
 /// lever of `ilv_util::gkey`), one flush = one table, no reserve file.
 pub fn opts(layout: ValueLayout) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.wal_segment_bytes = 4 << 20;
     o.table_bytes = 4 << 20;

@@ -550,7 +550,7 @@ fn cached_scans_that_stop_at_random_points_match_the_model() {
 // ───────────────────────────── engine level ─────────────────────────────
 
 fn opts(cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;

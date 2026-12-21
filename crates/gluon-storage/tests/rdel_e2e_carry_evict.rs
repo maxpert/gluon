@@ -254,7 +254,7 @@ const N: u64 = 40_000;
 const META_LIMIT: u64 = 10 * MIB;
 
 fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Manual;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;

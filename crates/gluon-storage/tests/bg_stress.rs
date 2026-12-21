@@ -53,7 +53,7 @@ const MAX_SNAP_OBS: usize = 200;
 
 fn options(seed: u64) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 8 << 10;
         o.wal_segment_bytes = 16 << 10;
         o.block_bytes = 512;

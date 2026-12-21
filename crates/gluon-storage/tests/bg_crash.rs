@@ -183,7 +183,7 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
 fn options(seed: u64, cycle: u32) -> Options {
     let mut r = SimRng::new(seed ^ 0x0180_0180);
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1024 + r.below(3072) as usize;
         o.wal_segment_bytes = if r.chance(1, 2) {
             1024 + r.below(4096)

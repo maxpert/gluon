@@ -642,6 +642,17 @@ pub struct LsmShape {
 
 impl Default for Options {
     fn default() -> Self {
+        Options::legacy_runs()
+    }
+}
+
+impl Options {
+    /// Slice FLIP1: the defaults before the default flip: the runs layout,
+    /// `inline_value_max` 512, `lean_pages` off and no codec. Tests and
+    /// fixtures whose numbers or bytes were taken under those options
+    /// start from it. Every other field is the default's.
+    #[doc(hidden)]
+    pub fn legacy_runs() -> Options {
         Options {
             memtable_bytes: 64 << 20,
             wal_segment_bytes: 64 << 20,
@@ -678,7 +689,7 @@ impl Default for Options {
             lean_pages: false,
             value_layout: ValueLayout::Runs,
             interleave_get_pages: 8,
-            compression: crate::compress::CompressionOptions::default(),
+            compression: crate::compress::CompressionOptions::off(),
         }
     }
 }
@@ -7873,7 +7884,7 @@ mod tests {
             level_base_bytes: 1 << 20,
             level_multiplier: 4,
             sync_writes: false,
-            ..Options::default()
+            ..Options::legacy_runs()
         }
     }
 
@@ -7949,7 +7960,7 @@ mod tests {
         let mut o = Options {
             block_cache_bytes: 300 << 20,
             background: Background::Manual,
-            ..Options::default()
+            ..Options::legacy_runs()
         };
         o.compression.codec = Codec::Simdlz;
         let need = |o: &Options, bg: u64| {
@@ -8383,7 +8394,7 @@ mod tests {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         let dir = Path::new("/m");
         fs.create_dir_all(dir).unwrap();
-        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::legacy_runs()).unwrap()));
         let id = manifest::Identity {
             store_uuid: [7; 16],
             origin_shard: 1,
@@ -8440,7 +8451,7 @@ mod tests {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         let dir = Path::new("/m");
         fs.create_dir_all(dir).unwrap();
-        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::legacy_runs()).unwrap()));
         let id = manifest::Identity {
             store_uuid: [7; 16],
             origin_shard: 1,
@@ -8606,7 +8617,7 @@ mod tests {
     #[test]
     fn a_flush_writes_the_bytes_of_a_builder_that_keeps_its_hashes() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
-        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::legacy_runs()).unwrap()));
         let mem = Memtable::charged(Arc::clone(&ledger));
         let mut seq = 0;
         for round in 0..5u64 {
@@ -8623,7 +8634,7 @@ mod tests {
                 }
             }
         }
-        let opts = Options::default().table_options();
+        let opts = Options::legacy_runs().table_options();
         let tables = TableCache::new(
             Arc::clone(&fs),
             PathBuf::from("/a"),
@@ -8704,7 +8715,7 @@ mod tests {
     fn a_memtable_counts_until_dropped_and_its_drop_wakes_a_waiter() {
         let o = Options {
             memtable_bytes: 1 << 20,
-            ..Options::default()
+            ..Options::legacy_runs()
         };
         let ledger = Arc::new(Ledger::new(Limits::of(&o).unwrap()));
         let share = ledger.limits.memtables;
@@ -8742,7 +8753,7 @@ mod tests {
         let o = Options {
             wal_segment_bytes: 4 << 10,
             background: Background::Manual,
-            ..Options::default()
+            ..Options::legacy_runs()
         };
         {
             let db = Db::open(Arc::clone(&fs), dir, o.clone()).unwrap();
@@ -8778,7 +8789,7 @@ mod tests {
             floor,
             next_file: &mut next_file,
             read_only: false,
-            rd_cap: Options::default().memtable_range_del_cap(),
+            rd_cap: Options::legacy_runs().memtable_range_del_cap(),
         };
         let mut held = 0u64;
         let mut while_held = 0;
@@ -8818,7 +8829,7 @@ mod tests {
         let sim = SimFs::new();
         let fs: Arc<dyn Fs> = Arc::new(sim.clone());
         let dir = Path::new("/db");
-        let db = Db::open(Arc::clone(&fs), dir, Options::default()).unwrap();
+        let db = Db::open(Arc::clone(&fs), dir, Options::legacy_runs()).unwrap();
         let ledger = Arc::clone(&db.core.ledger);
         let (memtables, metadata) = (ledger.limits.memtables, ledger.limits.metadata);
         let live = ledger.live().2;
@@ -8844,7 +8855,7 @@ mod tests {
             b.delete(&key);
         }
         assert!(
-            b.encoded_len() <= Options::default().max_batch_bytes,
+            b.encoded_len() <= Options::legacy_runs().max_batch_bytes,
             "fixture: a body of {} B within max_batch_bytes",
             b.encoded_len()
         );
@@ -8882,7 +8893,7 @@ mod tests {
         let old = format!("MANIFEST-{:016x}\n{}", 1, "x".repeat(4096));
         put_file(&sim, &dir.join(CURRENT), old.as_bytes());
         let ofs = OpenFs::tracking(Arc::new(sim.clone()), dir);
-        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::legacy_runs()).unwrap()));
         ofs.restart(&ledger);
         let manifest = format!("MANIFEST-{:016x}", 2);
         drop(ofs.create(&dir.join(&manifest)).unwrap());
@@ -8914,7 +8925,7 @@ mod tests {
             put_file(&sim, &dir.join(n), n.as_bytes());
         }
         sim.sync_dir(dir).unwrap();
-        let ledger = Arc::new(Ledger::new(Limits::of(&Options::default()).unwrap()));
+        let ledger = Arc::new(Ledger::new(Limits::of(&Options::legacy_runs()).unwrap()));
         let mut lost = LostDir::new(&sim, dir, &ledger, &["a".to_string()]);
         lost.prepare().unwrap();
         let names = vec!["a".to_string(), "b".to_string()];

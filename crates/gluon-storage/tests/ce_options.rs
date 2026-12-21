@@ -178,7 +178,7 @@ fn need(o: &Options, background: u64) -> u64 {
 }
 
 fn with(f: impl FnOnce(&mut Options)) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     f(&mut o);
     o
 }
@@ -187,7 +187,7 @@ fn with(f: impl FnOnce(&mut Options)) -> Options {
 /// on, each term grows by at least the measured rows.
 #[test]
 fn compression_on_adds_the_encode_terms_to_both_jobs() {
-    let off = Options::default();
+    let off = Options::legacy_runs();
     let (f0, c0) = reserve_terms(&off);
     assert_eq!(
         f0 + c0,
@@ -272,7 +272,7 @@ fn the_encode_terms_grow_with_threads_and_not_with_the_budget() {
 /// encode contexts, and equal today's terms with compression off.
 #[test]
 fn the_no_dictionary_terms_drop_the_dictionary_rows() {
-    let off = Options::default();
+    let off = Options::legacy_runs();
     assert_eq!(
         reserve_terms_no_dictionary(&off),
         reserve_terms(&off),

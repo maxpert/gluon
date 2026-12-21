@@ -63,7 +63,7 @@ const LARGE_KEYS: u64 = 120_000;
 /// The stores' and the repair's options: a background share near its
 /// floor, 256 KiB output tables.
 fn mem_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 4 << 20;
     o.max_imms = 2;
     o.l0_compaction_trigger = 2;

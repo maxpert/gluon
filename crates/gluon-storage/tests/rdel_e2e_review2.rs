@@ -527,7 +527,7 @@ const HOLD: Duration = Duration::from_millis(500);
 /// 1 MiB memtables, `max_imms` 2 (a 3 MiB share), a 128 KiB list cap; no
 /// compaction.
 fn g1_opts(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = mode;
     o.reserve_bytes = Some(0);
     o.memtable_bytes = MIB as usize;
@@ -805,7 +805,7 @@ fn carry_borrow_seen_during_inline_carries() {
         let ctx = name;
         const N: u64 = 50_000;
         const SEED: u64 = 49_042;
-        let o = Options::default();
+        let o = Options::legacy_runs();
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
@@ -886,7 +886,7 @@ fn carry_borrow_seen_during_inline_carries() {
 /// `Manual`, default sizes otherwise; no triggered compaction (L0 holds up
 /// to 64 tables), so `compact()` is the only compaction.
 fn held_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Manual;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -1194,7 +1194,7 @@ fn m_a_case(mode: Background) {
         let ctx = name.as_str();
         const N: u64 = 150_000;
         const SEED: u64 = 49_045;
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = mode;
         let fs = SimFs::new();
         let db = open_ok(&fs, &o, ctx);

@@ -129,7 +129,7 @@ const LENS: [usize; 12] = [
 ];
 
 fn engine_opts(g: u8, cache: u64, c: u32) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 256 << 10;
     o.max_imms = 1;
     o.table_bytes = 512 << 10;

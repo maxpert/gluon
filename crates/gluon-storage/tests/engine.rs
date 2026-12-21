@@ -52,7 +52,7 @@ const DIR: &str = "/db";
 /// Small sizes, so that flush, WAL rollover and compaction happen often.
 fn small() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 2048;
         o.wal_segment_bytes = 4096;
         o.block_bytes = 256;
@@ -68,7 +68,7 @@ fn small() -> Options {
 /// Sizes large enough that nothing flushes on its own.
 fn roomy() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 64 << 20;
         o.wal_segment_bytes = 64 << 20;
         o.block_bytes = 4096;

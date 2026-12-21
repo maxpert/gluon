@@ -555,7 +555,7 @@ fn run_differential(
 
     let mut ing = Ingest::new(capacity, sort);
     let db = Db::open(Arc::new(SimFs::new()), Path::new("/m0"), {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.sync_writes = false;
         o
     })

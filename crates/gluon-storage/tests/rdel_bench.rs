@@ -490,7 +490,7 @@ mod store {
     }
 
     pub fn options(entry_cache_share: u8) -> Options {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = Background::Threads;
         o.block_cache_bytes = 64 << 20;
         o.entry_cache_share = entry_cache_share;

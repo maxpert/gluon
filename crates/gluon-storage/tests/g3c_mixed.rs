@@ -36,7 +36,7 @@ use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::{Db, Error, Options};
 
 fn opts(c: u32, o: u32) -> Options {
-    let mut x = Options::default();
+    let mut x = Options::legacy_runs();
     x.memtable_bytes = 128 << 10;
     x.table_bytes = 128 << 10;
     x.l0_compaction_trigger = 8;
@@ -229,7 +229,7 @@ fn options_out_of_range_are_invalid_argument() {
     ];
     for (name, set) in cases {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         set(&mut o);
         let r = Db::open(Arc::clone(&fs), dir(), o);
         assert!(
@@ -240,7 +240,7 @@ fn options_out_of_range_are_invalid_argument() {
     }
     // The edges are accepted.
     let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.inline_value_max = 2048;
     o.old_version_inline_max = 2048;
     o.tie_min_fill = 100;

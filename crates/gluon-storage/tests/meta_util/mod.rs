@@ -923,7 +923,7 @@ pub const CACHES: [Cache; 3] = [Cache::Off, Cache::Cold, Cache::Warm];
 /// memtables, 1 MiB tables, the static I/O path (count-exact), entry cache
 /// off.
 pub fn base_options() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 4 << 20;
     o.table_bytes = 1 << 20;
     o.background = Background::Inline;

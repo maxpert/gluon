@@ -111,7 +111,7 @@ fn a_flush_on_a_full_disk_fails_with_no_space() {
 /// options it is given; `read_only` is false.
 #[test]
 fn option_defaults() {
-    let o = Options::default();
+    let o = Options::legacy_runs();
     assert_eq!(o.reserve_bytes, None, "reserve_bytes defaults to None");
     assert!(!o.read_only);
 }

@@ -118,7 +118,7 @@ fn db_scan_sees_whole_batches_under_flush() {
     let fs = SimFs::new();
     let db = Arc::new(
         Db::open(Arc::new(fs), Path::new("/db"), {
-            let mut o = Options::default();
+            let mut o = Options::legacy_runs();
             o.memtable_bytes = 32 << 10;
             o.sync_writes = false;
             o

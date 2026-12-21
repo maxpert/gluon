@@ -32,7 +32,7 @@ pub fn dir() -> &'static Path {
 /// hand-placed tables (049a's compaction does not carry fragments), and no
 /// reserve file.
 pub fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.background = Background::Inline;
     o.reserve_bytes = Some(0);
     o.memtable_bytes = 1 << 20;

@@ -70,7 +70,7 @@ fn exactly_256_mib_opens() {
 #[test]
 fn the_defaults_open() {
     let staging = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
-    let o = Options::default();
+    let o = Options::legacy_runs();
     assert!(o.wire_frames && o.block_cache_bytes > 0, "fixture: {o:?}");
     let fs = SimFs::new();
     let db = open_sim(&fs, o.clone()).unwrap_or_else(|e| panic!("defaults: {e}"));
@@ -101,7 +101,7 @@ fn the_defaults_open() {
     assert!(!u.over, "{u:?}");
     db.close().unwrap();
 
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.adaptive_io = false;
     let fs = SimFs::new();
     let db = open_sim(&fs, o.clone()).unwrap_or_else(|e| panic!("adaptive_io off: {e}"));
@@ -180,7 +180,7 @@ fn block_cache_overflow_is_refused() {
 #[test]
 fn a_u64_max_budget_does_not_overflow() {
     for mode in MODES {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = mode;
         o.memory_budget = u64::MAX;
         let db = open_sim(&SimFs::new(), o.clone())
@@ -294,7 +294,7 @@ fn the_16_mib_metadata_floor_is_exact() {
 #[test]
 fn one_byte_short_of_the_shares_is_refused() {
     for mode in MODES {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.background = mode;
         o.block_cache_bytes = 100 * MIB;
         let bg = background_limit(&o);
@@ -331,7 +331,7 @@ fn one_byte_short_of_the_shares_is_refused() {
 #[test]
 fn the_2_5_gib_cache_configuration_opens_with_a_matching_budget() {
     for mode in [Background::Threads, Background::Inline, Background::Manual] {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.block_cache_bytes = 2560 * MIB;
         o.background = mode;
         let ctx = format!("{mode:?}, 2.5 GiB cache");
@@ -365,10 +365,10 @@ fn the_2_5_gib_cache_configuration_opens_with_a_matching_budget() {
 #[test]
 fn a_refused_open_leaves_the_store_openable() {
     let fs = SimFs::new();
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memory_budget = MIN_BUDGET - 1;
     assert!(matches!(open_sim(&fs, o), Err(Error::InvalidArgument(_))));
-    let db = open_sim(&fs, Options::default()).expect("open after a refusal");
+    let db = open_sim(&fs, Options::legacy_runs()).expect("open after a refusal");
     db.put(b"k", b"v").unwrap();
     assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
     db.close().unwrap();

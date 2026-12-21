@@ -375,7 +375,7 @@ fn v6_text(r: &mut SimRng, n: usize) -> Vec<u8> {
 fn verify_hashes_each_value_page_of_a_packed_ilv_table_once() {
     for big_store in [true, false] {
         let fs = SimFs::new();
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 16 << 20;
         o.table_bytes = 64 << 20;
         o.l0_compaction_trigger = 64;

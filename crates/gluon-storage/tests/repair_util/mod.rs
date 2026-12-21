@@ -106,7 +106,7 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 /// The POC's options: `Inline` background, 512 KiB tables, L1 target
 /// 4 MiB (so round 0 lands in L2), no `RESERVE` file.
 pub fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
     o.wal_segment_bytes = 4 << 20;
     o.table_bytes = 512 << 10;

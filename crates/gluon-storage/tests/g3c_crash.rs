@@ -55,7 +55,7 @@ use gluon_storage::{Db, Options};
 const CYCLES: u32 = 4;
 
 fn opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     // Large enough that only the plan's flushes flush.
     o.memtable_bytes = 4 << 20;
     o.wal_segment_bytes = 256 << 10;

@@ -39,7 +39,7 @@ fn open(fs: &SimFs, o: Options) -> gluon_storage::Result<Db> {
 /// The first session's options: 8 MiB memtables, two sealed, 1 MiB WAL
 /// segments, `Manual` so nothing flushes: up to 24 MiB of memtables.
 fn big() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 2;
     o.wal_segment_bytes = 1 << 20;

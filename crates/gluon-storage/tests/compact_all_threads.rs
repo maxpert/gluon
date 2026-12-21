@@ -50,7 +50,7 @@ fn thread_name() -> String {
 
 fn build_options(mode: Background) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 20;
         o.block_bytes = 256;
         o.table_bytes = 1024;

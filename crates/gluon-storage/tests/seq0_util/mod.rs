@@ -86,7 +86,7 @@ pub fn seeds(count: &str, one: &str, default: u64) -> Vec<u64> {
 /// `NO_VEND` applies), a 1 MiB memtable, no trigger reached by the tests'
 /// data, no block cache, `Inline` background, and `lean_pages` = `lean`.
 pub fn opts(lean: bool) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.table_bytes = 1 << 20;
     o.l0_compaction_trigger = 8;

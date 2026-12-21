@@ -36,7 +36,7 @@ fn a_background_failure_while_compact_all_waits_is_reported() {
     let hook = HookFs::over(&sim);
     let fs: Arc<dyn Fs> = hook.clone();
     let opts = {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 20;
         o.block_bytes = 256;
         o.table_bytes = 1024;

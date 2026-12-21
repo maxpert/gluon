@@ -71,7 +71,7 @@ fn quiescent(s: &LsmShape, o: &Options) -> bool {
 /// deterministic), `max_imms` 2 and `l0_stop_trigger` 12.
 #[test]
 fn options_default_to_inline_two_imms_and_l0_stop_at_twelve() {
-    let o = Options::default();
+    let o = Options::legacy_runs();
     assert_eq!(o.background, Background::Inline);
     assert_eq!(o.max_imms, 2);
     assert_eq!(o.l0_stop_trigger, 12);

@@ -208,7 +208,7 @@ fn value(i: u32, tag: u8, len: usize) -> Vec<u8> {
 /// test put it.
 fn opts() -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.l0_compaction_trigger = 64;
         o
     }
@@ -864,7 +864,7 @@ fn get_cached_ns_and_allocs_per_op() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1_000_000);
     let s = Store::open({
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.block_cache_bytes = 1 << 30;
         // Slice 028: these shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;

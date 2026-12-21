@@ -27,7 +27,7 @@ use table_cache_util::*;
 const SOFT_VAR: &str = "GLUON_029_SOFT";
 
 fn small(mode: Background) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 10;
     o.block_bytes = 512;
     o.table_bytes = 4 << 10;
@@ -63,7 +63,12 @@ fn exercise(fs: Arc<dyn Fs>, dir: &Path, mode: Background) {
 #[test]
 fn max_open_files_derives_from_this_process_soft_limit() {
     let (soft, _) = nofile_limits();
-    let db = Db::open(Arc::new(SimFs::new()), Path::new(DIR), Options::default()).unwrap();
+    let db = Db::open(
+        Arc::new(SimFs::new()),
+        Path::new(DIR),
+        Options::legacy_runs(),
+    )
+    .unwrap();
     assert_eq!(
         derived_of(&db),
         derived_max_open_files(soft),

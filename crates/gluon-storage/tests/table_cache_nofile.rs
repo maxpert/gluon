@@ -57,7 +57,7 @@ fn raise_child() {
     // A store at the raised limit: more tables than 256 descriptors allow
     // on the parent commit, which kept every table open.
     let tmp = TempDir::new("raise");
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 10;
     o.block_bytes = 512;
     o.table_bytes = 2 << 10;

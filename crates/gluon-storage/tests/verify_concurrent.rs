@@ -30,7 +30,7 @@ const OPS: u64 = 1_500;
 const KEYS: u64 = 4_000;
 
 fn copts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 256 << 10;
     o.wal_segment_bytes = 256 << 10;
     o.table_bytes = 256 << 10;

@@ -122,7 +122,7 @@ fn options(rng: &mut SimRng) -> Options {
     let block_bytes = [256usize, 1024, 4096][rng.below(3) as usize];
     let cache = [16u64 << 10, 64 << 10, 1 << 20][rng.below(3) as usize];
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 4096 + rng.below(12_288) as usize;
         o.wal_segment_bytes = 64 << 10;
         o.block_bytes = block_bytes;

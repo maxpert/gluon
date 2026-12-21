@@ -141,7 +141,7 @@ impl Store {
         let io = g3c_util::IoFs::over(Arc::new(SimFs::new()));
         let fs: Arc<dyn Fs> = io.arc();
         let opts = {
-            let mut o = Options::default();
+            let mut o = Options::legacy_runs();
             o.block_cache_bytes = 0;
             o.table_bytes = table_bytes;
             o.l0_compaction_trigger = 64;

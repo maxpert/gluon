@@ -795,13 +795,7 @@ pub struct CompressionOptions {
 
 impl Default for CompressionOptions {
     fn default() -> Self {
-        CompressionOptions {
-            decoder_contexts: DEFAULT_DECODER_CONTEXTS,
-            codec: Codec::None,
-            bottommost_codec: None,
-            min_value_bytes: 512,
-            threads: 2,
-        }
+        CompressionOptions::off()
     }
 }
 
@@ -812,6 +806,20 @@ pub const MIN_VALUE_BYTES_RANGE: std::ops::RangeInclusive<u32> = 64..=65_536;
 pub const MAX_ENCODE_THREADS: u8 = 16;
 
 impl CompressionOptions {
+    /// Slice FLIP1: both codecs [`Codec::None`]: no table writer encodes,
+    /// and the background reserve holds no encode term. The default before
+    /// the default flip; every other field is the default's.
+    #[doc(hidden)]
+    pub fn off() -> CompressionOptions {
+        CompressionOptions {
+            decoder_contexts: DEFAULT_DECODER_CONTEXTS,
+            codec: Codec::None,
+            bottommost_codec: None,
+            min_value_bytes: 512,
+            threads: 2,
+        }
+    }
+
     /// §4.7, §11.1: "compression on" is `codec ≠ None` or
     /// `bottommost_codec = Some(Simdlz)`: some table writer of the store may
     /// encode.

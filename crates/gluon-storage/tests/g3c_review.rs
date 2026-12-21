@@ -223,7 +223,7 @@ fn small_value(id: u64, v: u8) -> [u8; 16] {
 /// most), 1 MiB tables, L0 compacted at 2 tables, L1's target large (the
 /// data stays in L1), with `budget` and `cache` as given.
 fn m1_opts(mode: Background, budget: u64, cache: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.max_imms = 1;
     o.table_bytes = 1 << 20;
@@ -465,7 +465,7 @@ fn m5_value(i: u32) -> Vec<u8> {
 const M5_KEYS: u32 = 120;
 
 fn m5_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -637,7 +637,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
 // L2: lost/'s compare masks exactly the identity bytes
 
 fn l2_opts() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;

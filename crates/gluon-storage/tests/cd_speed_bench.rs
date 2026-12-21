@@ -174,7 +174,7 @@ fn cd_get_and_scan_ns() {
     // ── codec 0 ──
     let fs = SimFs::new();
     let fs_arc: Arc<dyn Fs> = Arc::new(fs.clone());
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 20;
     o.table_bytes = 256 << 20;
     o.block_cache_bytes = 256 << 20;

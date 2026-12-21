@@ -164,7 +164,7 @@ fn table_get_hit_reads_no_handle() {
 
 fn db_opts(cache: u64) -> Options {
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 64 << 20;
         o.block_bytes = 512;
         o.table_bytes = 64 << 20;

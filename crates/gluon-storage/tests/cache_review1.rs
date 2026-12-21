@@ -109,7 +109,7 @@ fn large_uncacheable_block_does_not_spoil_the_blocks_after_it() {
         reads: Arc::new(Mutex::new(Vec::new())),
     };
     let opts = {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         o.memtable_bytes = 64 << 20;
         o.wal_segment_bytes = 64 << 20;
         o.block_bytes = 4096;
@@ -259,7 +259,7 @@ mod l3 {
     fn store_on_uncached_fs_keeps_wal_and_manifest_cached() {
         let dir = TempDir::new("store");
         let path = dir.0.join("db");
-        let db = Db::open(StdFs::uncached(), &path, Options::default()).unwrap();
+        let db = Db::open(StdFs::uncached(), &path, Options::legacy_runs()).unwrap();
         for i in 0..100u32 {
             db.put(format!("k{i:04}").as_bytes(), b"value").unwrap();
         }

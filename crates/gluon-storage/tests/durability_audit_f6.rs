@@ -43,7 +43,7 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// The first session: large memtables, nothing flushed (as
 /// `tests/memory_budget_replay.rs`).
 fn big() -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 2;
     o.wal_segment_bytes = 1 << 20;

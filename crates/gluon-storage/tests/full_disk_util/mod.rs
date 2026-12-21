@@ -53,7 +53,7 @@ pub fn reserve_of(o: &Options) -> u64 {
 /// Small options, synced writes, nothing flushes on its own in a short
 /// test; `reserve_bytes = Some(reserve)` (`Some(0)` disables it).
 pub fn opts(reserve: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 10;
     o.wal_segment_bytes = 64 << 10;
     o.table_bytes = 64 << 10;

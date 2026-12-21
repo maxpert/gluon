@@ -52,7 +52,7 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn options(budget: u64) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 2 << 20;
     o.max_imms = 1;
     o.block_bytes = 1024;

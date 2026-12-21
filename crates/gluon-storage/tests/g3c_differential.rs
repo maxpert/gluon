@@ -36,7 +36,7 @@ use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::{Db, Options, Snapshot, WriteBatch};
 
 fn opts(c: u32) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 96 << 10;
     o.wal_segment_bytes = 64 << 10;
     o.table_bytes = 128 << 10;

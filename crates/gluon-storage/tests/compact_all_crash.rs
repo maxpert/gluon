@@ -122,7 +122,7 @@ fn mode_of(seed: u64) -> Background {
 fn options(seed: u64, cycle: u32) -> Options {
     let mut r = SimRng::new(seed ^ 0x0023_C4A5);
     {
-        let mut o = Options::default();
+        let mut o = Options::legacy_runs();
         // Only `flush()` and `compact_all()` seal: the memtable never
         // fills by itself.
         o.memtable_bytes = 8 << 20;
@@ -997,7 +997,7 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
             let sim = SimFs::new();
             let hook = HookFs::over(&sim);
             let opts = {
-                let mut o = Options::default();
+                let mut o = Options::legacy_runs();
                 o.memtable_bytes = 8 << 20;
                 o.block_bytes = 256;
                 o.table_bytes = 1024;

@@ -182,7 +182,7 @@ fn opts(mode: Background, fs_for_probe: &SimFs) -> Options {
 /// [`opts`] with L0's compaction and stop triggers set (the background
 /// reserve depends on the stop trigger).
 fn opts_l0(mode: Background, trigger: usize, stop: usize, fs_for_probe: &SimFs) -> Options {
-    let mut o = Options::default();
+    let mut o = Options::legacy_runs();
     o.memtable_bytes = 1 << 20;
     o.max_imms = 1;
     o.block_bytes = 1024;
