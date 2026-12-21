@@ -60,6 +60,33 @@ fn corrupt(msg: impl Into<String>) -> Error {
     Error::Corruption(format!("GB2: {}", msg.into()))
 }
 
+thread_local! {
+    /// Slice CC (IL9+IL10 minor 4): the rule of design 06 the last page
+    /// check that failed on this thread enforces, and the page it failed
+    /// on: set only on a failure (never on the hot path that passes), and
+    /// taken by `Db::verify` right after the parse. The parsers' error type
+    /// is the crate's `Error`, so the tag travels beside it, typed; verify
+    /// never classifies a failure by its text.
+    static PAGE_RULE: std::cell::Cell<Option<(crate::verify::Rule, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Slice CC: tags `e`, a page check's failure on page `page_no`, with
+/// `rule` ([`take_page_rule`]).
+#[cold]
+fn ruled(rule: crate::verify::Rule, page_no: u32, e: Error) -> Error {
+    PAGE_RULE.with(|c| c.set(Some((rule, page_no))));
+    e
+}
+
+/// Slice CC: the rule tag of the last page check that failed on this
+/// thread since the last call (`None`: no tag, or none failed), and its
+/// page. Verify calls it once before a parse (to clear) and once after a
+/// failure.
+pub(crate) fn take_page_rule() -> Option<(crate::verify::Rule, u32)> {
+    PAGE_RULE.with(|c| c.take())
+}
+
 /// A page of zeros: the right-hand side of every zero check.
 static ZEROS: PageBuf = [0u8; PAGE_SIZE];
 
@@ -460,6 +487,7 @@ fn check_body<const STOP: u8, const ILV: bool>(
     mut collect: Option<&mut KeyCollect<'_>>,
     sum: Option<u64>,
 ) -> Result<Layout> {
+    use crate::verify::Rule as R;
     count_check();
     let b = page;
     let what = match role {
@@ -499,7 +527,7 @@ fn check_body<const STOP: u8, const ILV: bool>(
     let codec = b[T_CODEC];
     let dict = rd16(b, T_RESERVED);
     if matches!(role, Role::Index { .. }) && (codec != 0 || dict != 0) {
-        return Err(at("codec or reserved non-zero"));
+        return Err(ruled(R::F1, page_no, at("codec or reserved non-zero")));
     }
     if STOP == STOP_K1 {
         return Ok(Layout::placeholder(page_no));
@@ -516,7 +544,15 @@ fn check_body<const STOP: u8, const ILV: bool>(
         Role::Index { .. } => FLAGS_KNOWN,
     };
     if flags & !known != 0 {
-        return Err(at("unknown flag bits"));
+        // Slice CC (minor 5): `FLAG_ILV` on an index page is I1's.
+        let e = at("unknown flag bits");
+        return Err(
+            if matches!(role, Role::Index { .. }) && flags & FLAG_ILV != 0 {
+                ruled(R::I1, page_no, e)
+            } else {
+                e
+            },
+        );
     }
     // IL1, rule I1 (design 06 §I.2.3): a key page has `FLAG_ILV` exactly
     // when its table's footer has `ILV_TABLE` (an index page never has it:
@@ -524,7 +560,11 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if let Role::Key(ctx) = role
         && ILV != ctx.ilv
     {
-        return Err(at("FLAG_ILV disagrees with the table's ILV_TABLE"));
+        return Err(ruled(
+            R::I1,
+            page_no,
+            at("FLAG_ILV disagrees with the table's ILV_TABLE"),
+        ));
     }
     let n = usize::from(rd16(b, H_N));
     if n == 0 || n > MAX_ENTRIES {
@@ -544,7 +584,9 @@ fn check_body<const STOP: u8, const ILV: bool>(
             // `aux` (all 0 on a codec-0 page); F2 after the entries.
             let aux = rd32(b, H_AUX);
             if (u32::from(codec) | u32::from(dict) | aux) != 0 {
-                ctx.codec.check_page(codec, dict, aux).map_err(at)?;
+                ctx.codec
+                    .check_page(codec, dict, aux)
+                    .map_err(|m| ruled(codec_page_rule(codec, ctx), page_no, at(m)))?;
             }
         }
         Role::Index { level, .. } => {
@@ -563,7 +605,7 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if let Role::Key(ctx) = role
         && u64::from(page_no) + run_pages as u64 >= u64::from(ctx.group_pages)
     {
-        return Err(at("the group passes group_pages"));
+        return Err(ruled(R::I4, page_no, at("the group passes group_pages")));
     }
     let has_run = flags & FLAG_HAS_RUN != 0;
     let rend_off = usize::from(rd16(b, H_REND_OFF));
@@ -576,8 +618,13 @@ fn check_body<const STOP: u8, const ILV: bool>(
         has_run == (run_pages >= 1)
     };
     if !pages_agree || has_run != (rend_off != 0) || has_run != (rhash_off != 0) {
-        return Err(at(
-            "HAS_RUN, run_pages >= 1, rend_off != 0 and rhash_off != 0 disagree",
+        // Slice CC (minor 4): `HAS_RUN` against `run_pages` is the ILV
+        // range's (I2); against the section offsets, the sections' (I3).
+        let rule = if pages_agree { R::I3 } else { R::I2 };
+        return Err(ruled(
+            rule,
+            page_no,
+            at("HAS_RUN, run_pages >= 1, rend_off != 0 and rhash_off != 0 disagree"),
         ));
     }
     let seq_base = rd64(b, H_SEQ_BASE);
@@ -617,15 +664,16 @@ fn check_body<const STOP: u8, const ILV: bool>(
     let s = if ILV && has_run {
         let s0 = Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, 0);
         if !s0.fits() {
-            return Err(at("sections pass 0xFE8"));
+            return Err(ruled(R::I3, page_no, at("sections pass 0xFE8")));
         }
-        let covered = ilv_head_rule(b, page_no, s0.rend_off, n, run_pages).map_err(at)?;
+        let covered = ilv_head_rule(b, page_no, s0.rend_off, n, run_pages)
+            .map_err(|m| ruled(R::I2, page_no, at(m)))?;
         Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, covered)
     } else {
         Sections::derive(n, seq_w, !no_vend, has_run, kheap_len, vheap_len, run_pages)
     };
     if !s.fits() {
-        return Err(at("sections pass 0xFE8"));
+        return Err(ruled(R::I3, page_no, at("sections pass 0xFE8")));
     }
     for (field, want) in [
         (H_SEQ_OFF, s.seq_off),
@@ -636,12 +684,16 @@ fn check_body<const STOP: u8, const ILV: bool>(
         (H_RHASH_OFF, s.rhash_off),
     ] {
         if usize::from(rd16(b, field)) != want {
-            return Err(at("a section offset is not the derived one"));
+            return Err(ruled(
+                R::I3,
+                page_no,
+                at("a section offset is not the derived one"),
+            ));
         }
     }
     for (from, to) in s.gaps() {
         if from < to && !zero(k, &b[from..to]) {
-            return Err(at("non-zero byte between sections"));
+            return Err(ruled(R::I3, page_no, at("non-zero byte between sections")));
         }
     }
     if cp > kheap_len || cp > MAX_KEY_LEN {
@@ -862,7 +914,11 @@ fn check_body<const STOP: u8, const ILV: bool>(
             PACKED_CODES >> (kb & KINDS_CODE) & 1 != 0
         })
     {
-        return Err(at("trailer codec disagrees with the packed entries (F2)"));
+        return Err(ruled(
+            R::F2,
+            page_no,
+            at("trailer codec disagrees with the packed entries (F2)"),
+        ));
     }
     // On an error above, the collected bytes past the last good page are
     // left as they are: the caller drops the whole collection.
@@ -889,6 +945,20 @@ fn check_body<const STOP: u8, const ILV: bool>(
         seq_base,
         all_run: Some(values.all_run),
     })
+}
+
+/// Slice CC (minor 4): the rule a key page's `codec`, `dict` and `aux`
+/// that `CodecContext::check_page` refused break: F1 (codec above 1, or 1
+/// without the footer's bit), F2 (codec 0 with a slot or `aux`), F4 (the
+/// slot or its `aux`).
+#[cold]
+fn codec_page_rule(codec: u8, ctx: &TableContext) -> crate::verify::Rule {
+    use crate::verify::Rule as R;
+    match codec {
+        0 => R::F2,
+        1 if ctx.codec.codec_mask & super::CODEC_MASK_SIMDLZ != 0 => R::F4,
+        _ => R::F1,
+    }
 }
 
 /// IL1, rule I2 (design 06 §I.2.3), as [`check`] applies it: the ILV head

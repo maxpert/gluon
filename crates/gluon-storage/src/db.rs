@@ -833,6 +833,15 @@ impl Options {
                 ))
             })?;
         }
+        // Slice CC (C7, design 06 §11.1): the decoder pool's size N.
+        if !(1..=crate::compress::MAX_DECODER_CONTEXTS).contains(&self.compression.decoder_contexts)
+        {
+            return bad(format!(
+                "compression.decoder_contexts {} outside 1..={}",
+                self.compression.decoder_contexts,
+                crate::compress::MAX_DECODER_CONTEXTS
+            ));
+        }
         if !(1..=64).contains(&self.interleave_get_pages) {
             return bad(format!(
                 "interleave_get_pages {} outside 1..=64",
@@ -1487,6 +1496,10 @@ struct Core {
     entry: Option<EntryCache>,
     /// The memory budget's shares and live counters (slice 028).
     ledger: Arc<Ledger>,
+    /// Slice CC (C7, design 06 §5.3): the fixed pool of
+    /// `compression.decoder_contexts` decoder contexts; `Db::verify`
+    /// decodes every packed value through it.
+    decoder_pool: Arc<crate::compress::DecoderPool>,
     /// IL4 review round 1 (ruling 6): the open loaded an ILV table. Every
     /// table loads at open and `value_layout` is fixed for the open, so
     /// with this `false` and `value_layout` `Runs` no live table is an
@@ -4040,6 +4053,13 @@ impl Db {
         // Slice 046: the tables read the gate's live `g`; the controller's
         // charge (`recover` took it) lives as long as the store.
         gate.attach_gap(tables.read_gap_cell());
+        // Slice CC (C7, design 06 §5.3): the decoder pool, N contexts made
+        // at every open whatever the writer options, charged as a fixed
+        // term (`budget::decoder_pool_bytes`) taken from the metadata
+        // share.
+        let decoder_pool = Arc::new(crate::compress::DecoderPool::new(usize::from(
+            opts.compression.decoder_contexts,
+        ))?);
         let core = Arc::new(Core {
             fs,
             gate,
@@ -4094,6 +4114,7 @@ impl Db {
             tables,
             entry,
             ledger,
+            decoder_pool,
             ilv_at_open,
             _lock: store_lock,
         });
@@ -4466,6 +4487,7 @@ impl Db {
             fs: &core.fs,
             dir: &core.dir,
             ledger: &core.ledger,
+            pool: &core.decoder_pool,
             levels,
             wal_segments,
             wal_tail_end,
@@ -4593,9 +4615,12 @@ impl Db {
                         .map_or(0, EntryCache::allocated_bytes),
             ),
             background: share(l.limits.background, background),
-            // Slice CC (C7): the red commit's stub; the implementer charges
-            // the pool (`budget::decoder_pool_bytes`).
-            decoder_pool: Share::default(),
+            // Slice CC (C7, m5): the pool's fixed term, whole from the
+            // open (limit and live).
+            decoder_pool: {
+                let pool = self.core.decoder_pool.memory_bytes();
+                share(pool, pool)
+            },
             metadata: share(l.limits.metadata, metadata),
             over: metadata > l.limits.metadata,
             metadata_wanted: self
@@ -7077,9 +7102,10 @@ fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
         ValueKind::Tombstone => None,
         ValueKind::Large => Some(std::mem::take(buf)),
         ValueKind::Inline | ValueKind::Run => Some(buf.as_slice().to_vec()),
-        // Slice CB: no read path returns a packed kind before C8 decodes
-        // it; the red commit's stub copies the stored bytes.
-        ValueKind::PackedValue | ValueKind::PackedRun => Some(buf.as_slice().to_vec()),
+        // Slice CC (CB review minor 5): not reached, `LoadedTable::get`
+        // answers a packed kind with `Corruption` before C8; never the
+        // stored bytes.
+        ValueKind::PackedValue | ValueKind::PackedRun => None,
     }
 }
 

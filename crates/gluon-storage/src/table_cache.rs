@@ -505,6 +505,14 @@ pub(crate) struct TableCache {
     /// the loads of either form (`LoadedTable::load`) since the cache was
     /// made. Bumped once per successful load, off the hot path.
     loads: Mutex<std::collections::BTreeMap<u64, u64>>,
+    /// Slice CC (C7, design 06 §5.3 "The dictionary bytes"): the
+    /// dictionaries of each loaded table that served a packed read, by the
+    /// address of its [`LoadedTable`] (stable: it lives in an `Arc`),
+    /// loaded (F14 checked) on its first packed read and charged to the
+    /// metadata share until that `LoadedTable` drops (eviction, demotion,
+    /// removal). Kept here rather than in the table so a codec-0 table's
+    /// charge (`TABLE_OVERHEAD`) does not grow.
+    dicts: Mutex<std::collections::HashMap<usize, TableDicts>>,
     rings: Mutex<Rings>,
     /// Signalled when a file closes, a load or open ends, a handle drops,
     /// or a read ends while an opener waits.
@@ -552,6 +560,7 @@ impl TableCache {
             ilv_get_pages: AtomicU8::new(crate::table2::DEFAULT_ILV_GET_PAGES),
             waiters: AtomicU64::new(0),
             loads: Mutex::new(std::collections::BTreeMap::new()),
+            dicts: Mutex::new(std::collections::HashMap::new()),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
@@ -1726,6 +1735,36 @@ pub(crate) struct LoadedTable {
     gap: Arc<AtomicU8>,
 }
 
+/// Slice CC (C7): a loaded table's dictionaries, every directory slot's
+/// (`dicts[s - 1]` is slot `s`), and their charge.
+#[derive(Debug)]
+struct TableDicts {
+    _dicts: Vec<crate::compress::TableDict>,
+    charge: MetaCharge,
+}
+
+/// Slice CC (C7): what one [`TableDicts`] entry of the cache's map holds
+/// beside the dictionaries' bytes, charged with them.
+const DICT_ENTRY_BYTES: u64 =
+    (size_of::<usize>() + size_of::<TableDicts>() + 4 * size_of::<usize>()) as u64;
+
+impl Drop for LoadedTable {
+    /// Slice CC (C7): a table's dictionaries, and their charge, go with
+    /// it. A codec-0 table (or one never read packed) only tests its mask.
+    fn drop(&mut self) {
+        if self.table.footer().codec.codec_mask != 0
+            && let Some(c) = self.cache()
+        {
+            let gone = c
+                .dicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.dict_key());
+            drop(gone);
+        }
+    }
+}
+
 /// **F1's estimate of a table's Full charge** (slice 050), from its footer:
 /// what its pages `[filter_first, footer)` and index level 0's per-entry
 /// columns imply ([`Table2::implied_bytes`]), its footer's two keys,
@@ -1991,6 +2030,75 @@ impl LoadedTable {
         }
     }
 
+    /// Slice CC (C7): the cache this table is charged to (none for a
+    /// table opened outside a store).
+    fn cache(&self) -> Option<&Arc<TableCache>> {
+        self.charge.as_ref().and_then(|c| c.room.as_ref())
+    }
+
+    /// Slice CC (C7): this table's key in [`TableCache`]'s `dicts`.
+    fn dict_key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    /// Slice CC (C7): the bytes charged for the table's dictionaries (0
+    /// until a packed read loaded them).
+    pub(crate) fn dict_charged(&self) -> u64 {
+        if self.table.footer().codec.codec_mask == 0 {
+            return 0;
+        }
+        self.cache().map_or(0, |c| {
+            c.dicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&self.dict_key())
+                .map_or(0, |d| d.charge.bytes())
+        })
+    }
+
+    /// Slice CC (C7, design 06 §5.3; CB review minor 5): loads and charges
+    /// the table's dictionaries on its first packed read, once. Each slot
+    /// is read and checked (F14) outside any lock and charged with room
+    /// made, then installed unless another reader won the race (whose
+    /// charge then stands, and this one is dropped). A slot that fails F14
+    /// is `Corruption` and nothing is kept, so the next read tries again.
+    #[cold]
+    fn load_dicts(&self) -> Result<()> {
+        let Some(cache) = self.cache() else {
+            return Ok(());
+        };
+        if cache
+            .dicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&self.dict_key())
+        {
+            return Ok(());
+        }
+        let n = self.table.footer().codec.dicts.len();
+        let mut dicts = Vec::with_capacity(n);
+        let mut bytes = 0u64;
+        for slot in 1..=n {
+            // At most 8 slots (F11).
+            let d = self.table.load_dict(slot as u16)?;
+            bytes = bytes.saturating_add(d.as_bytes().len() as u64);
+            dicts.push(d);
+        }
+        let mut charge = MetaCharge::in_cache(cache);
+        // The dictionaries and their entry in the cache's map.
+        charge.set(bytes.saturating_add(DICT_ENTRY_BYTES));
+        cache
+            .dicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(self.dict_key())
+            .or_insert(TableDicts {
+                _dicts: dicts,
+                charge,
+            });
+        Ok(())
+    }
+
     /// The open table v2.
     #[inline]
     pub(crate) fn table(&self) -> &Table2 {
@@ -2020,6 +2128,17 @@ impl LoadedTable {
     pub(crate) fn mark_pending(&self) {
         if let Some(c) = &self.charge {
             c.mark_pending();
+        }
+        // Slice CC (C7): the dictionaries go with the table.
+        if self.table.footer().codec.codec_mask != 0
+            && let Some(c) = self.cache()
+            && let Some(d) = c
+                .dicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&self.dict_key())
+        {
+            d.charge.mark_pending();
         }
     }
 
@@ -2052,7 +2171,7 @@ impl LoadedTable {
             return Ok(None);
         }
         // The filter's hash is reused by the page search (slice 045).
-        Ok(self
+        let found = self
             .table
             .get_value_hashed(
                 key,
@@ -2062,7 +2181,29 @@ impl LoadedTable {
                 out,
                 self.gap.load(Ordering::Relaxed),
             )?
-            .map(|f| (f.kind, f.seq)))
+            .map(|f| (f.kind, f.seq));
+        if let Some((ValueKind::PackedValue | ValueKind::PackedRun, _)) = found {
+            return Err(self.packed_read(out));
+        }
+        Ok(found)
+    }
+
+    /// Slice CC (CB review minor 5, design 06 §5.3): a get found a packed
+    /// value. Before C8 decodes on the read path, it never answers the
+    /// stored bytes: `out` is cleared and the read is `Corruption`, after
+    /// the table's dictionaries are loaded and charged (the page-in charge
+    /// C8 keeps).
+    #[cold]
+    #[inline(never)]
+    fn packed_read(&self, out: &mut Vec<u8>) -> Error {
+        out.clear();
+        if let Err(e) = self.load_dicts() {
+            return e;
+        }
+        Error::Corruption(format!(
+            "table {}: a packed value (codec 1) is not readable before slice C8",
+            self.table.footer().object_id
+        ))
     }
 
     /// P0 (design 04 §3.1, slice 044a): prefetches the filter block `hash`
@@ -2293,7 +2434,8 @@ impl TableHandle {
             } else {
                 TableForm::Full
             },
-            charge: t.charged(),
+            // Slice CC (C7): its dictionaries' charge too.
+            charge: t.charged().saturating_add(t.dict_charged()),
             wanted: t.wanted(),
             pinned: self.pin.get().is_some(),
         })

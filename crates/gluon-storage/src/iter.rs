@@ -59,7 +59,9 @@ use crate::page::{Canary, planted};
 use crate::range_del::SpanCursor;
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
+use crate::table2::{
+    EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter, ValueKind,
+};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -384,15 +386,33 @@ impl Current {
         self.key.capacity() + self.value.capacity()
     }
 
+    /// Slice CC (CB review minor 5): a packed value (kinds 2 and 5) is
+    /// `Corruption` until C8 decodes it on the read path, so neither a scan
+    /// nor a compaction ever passes its stored bytes on as its value (a
+    /// compaction then isolates the table, §2.1 of slice 059b).
     #[inline]
-    fn set(&mut self, e: &EntryRef<'_>) {
+    fn set(&mut self, e: &EntryRef<'_>) -> Result<()> {
+        if matches!(e.kind, ValueKind::PackedValue | ValueKind::PackedRun) {
+            return Err(packed_entry());
+        }
         self.key.clear();
         self.key.extend_from_slice(e.key);
         self.seq = e.seq;
         self.kind = kind_of(e.kind);
         self.value.clear();
         self.value.extend_from_slice(e.value);
+        Ok(())
     }
+}
+
+/// Slice CC (CB review minor 5): the error a table iterator returns for a
+/// packed entry before C8.
+#[cold]
+#[inline(never)]
+fn packed_entry() -> Error {
+    Error::Corruption(
+        "a packed value (codec 1) is not readable by a scan or a compaction before slice C8".into(),
+    )
 }
 
 /// A loaded table as its iterator's owner (slice 040 review, M1): the
@@ -501,7 +521,7 @@ impl<'a> TableIt<'a> {
         };
         match e {
             Some(e) => {
-                cur.set(&e);
+                cur.set(&e)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -520,7 +540,7 @@ impl<'a> TableIt<'a> {
             match e {
                 Some(e) if e.key == cur.key.as_slice() => {}
                 Some(e) => {
-                    cur.set(&e);
+                    cur.set(&e)?;
                     return Ok(true);
                 }
                 None => return Ok(false),
@@ -581,7 +601,7 @@ impl<'a> TableIt<'a> {
         };
         match e {
             Some(e) => {
-                cur.set(&e);
+                cur.set(&e)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -600,7 +620,7 @@ impl<'a> TableIt<'a> {
             match e {
                 Some(e) if e.key == cur.key.as_slice() => {}
                 Some(e) => {
-                    cur.set(&e);
+                    cur.set(&e)?;
                     return Ok(true);
                 }
                 None => return Ok(false),

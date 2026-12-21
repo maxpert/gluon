@@ -445,6 +445,9 @@ pub(crate) struct Inputs<'a> {
     pub fs: &'a Arc<dyn Fs>,
     pub dir: &'a Path,
     pub ledger: &'a Arc<Ledger>,
+    /// Slice CC (C6, C7): the store's decoder pool, through which every
+    /// packed value is decoded (charged by its fixed term).
+    pub pool: &'a crate::compress::DecoderPool,
     /// The pinned version's tables, per level (L0 newest first).
     pub levels: Vec<Vec<TableMeta>>,
     /// The live WAL segments at the start, ascending.
@@ -505,6 +508,22 @@ struct TableSink<'c> {
     out: &'c mut Collector,
     file: &'c str,
     charge: &'c mut Charge,
+    /// Slice CC: the decoder pool.
+    pool: &'c crate::compress::DecoderPool,
+    /// The bytes of `charge_meta` and `charge_codec`, beside the scratch.
+    meta: u64,
+    codec: u64,
+}
+
+impl TableSink<'_> {
+    fn recharge(&mut self) {
+        set_charge(
+            self.charge,
+            SCRATCH_BYTES
+                .saturating_add(self.meta)
+                .saturating_add(self.codec),
+        );
+    }
 }
 
 impl VerifySink for TableSink<'_> {
@@ -522,7 +541,17 @@ impl VerifySink for TableSink<'_> {
     }
 
     fn charge_meta(&mut self, bytes: u64) {
-        set_charge(self.charge, SCRATCH_BYTES.saturating_add(bytes));
+        self.meta = bytes;
+        self.recharge();
+    }
+
+    fn charge_codec(&mut self, bytes: u64) {
+        self.codec = bytes;
+        self.recharge();
+    }
+
+    fn pool(&self) -> &crate::compress::DecoderPool {
+        self.pool
     }
 }
 
@@ -768,6 +797,9 @@ fn check_table(
             out: &mut *out,
             file: name,
             charge,
+            pool: inp.pool,
+            meta: 0,
+            codec: 0,
         };
         table2::verify_table(&file, pages, &identity, k, scratch, &mut sink)
     };
@@ -787,8 +819,8 @@ fn check_table(
         shared_pages: facts.shared_pages,
         padded_bytes: facts.padded_bytes,
         map_pages: u64::from(f.ilv_map_pages),
-        // Slice CC (C6): the red commit's stub.
-        packed_values: 0,
+        // Slice CC (C6): the packed values the walk decoded.
+        packed_values: facts.packed_values,
     });
     let real = real_bounds(f, &facts);
     check_record(out, name, m, f, real.as_ref());

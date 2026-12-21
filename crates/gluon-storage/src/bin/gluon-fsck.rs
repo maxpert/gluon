@@ -26,6 +26,10 @@
 //! rule of an ILV table (`[I5 key_page=0 page=2]`); the JSON gains
 //! `table_reports` (one object per table, those keys) and, per problem,
 //! `rule`, `key_page` and `page` (`null` when none). No new exit code.
+//! Slice CC (§I.5.2): a table line ends `packed_values=N` (the packed
+//! values verify decoded) and a rule's brackets name ` slot=N` when it has
+//! one (F14, a failed decode); the JSON gains `packed_values` per table
+//! report and `slot` per problem.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -380,6 +384,8 @@ fn rule_text(f: &RuleFault) -> String {
         ("other_key_page", f.other_key_page),
         ("page", f.page),
         ("count", f.count),
+        // Slice CC (§I.5.2): F14's slot, a failed decode's slot.
+        ("slot", f.slot.map(u32::from)),
     ] {
         if let Some(v) = v {
             let _ = write!(s, " {k}={v}");
@@ -406,14 +412,16 @@ fn to_text(dir: &std::path::Path, r: &VerifyReport) -> String {
     for t in &r.table_reports {
         let _ = writeln!(
             s,
-            "table {} {} key_pages={} value_pages={} shared_pages={} padded_bytes={} map_pages={}",
+            "table {} {} key_pages={} value_pages={} shared_pages={} padded_bytes={} map_pages={} \
+             packed_values={}",
             t.file,
             if t.ilv { "ilv" } else { "runs" },
             t.key_pages,
             t.value_pages,
             t.shared_pages,
             t.padded_bytes,
-            t.map_pages
+            t.map_pages,
+            t.packed_values
         );
     }
     for p in &r.problems {
@@ -520,6 +528,7 @@ fn to_json(dir: &std::path::Path, r: &VerifyReport) -> String {
             ("other_key_page", rf.and_then(|f| f.other_key_page)),
             ("page", rf.and_then(|f| f.page)),
             ("count", rf.and_then(|f| f.count)),
+            ("slot", rf.and_then(|f| f.slot.map(u32::from))),
         ] {
             match v {
                 Some(v) => {
@@ -543,8 +552,14 @@ fn to_json(dir: &std::path::Path, r: &VerifyReport) -> String {
         let _ = write!(
             s,
             ",\"ilv\":{},\"key_pages\":{},\"value_pages\":{},\"shared_pages\":{},\
-             \"padded_bytes\":{},\"map_pages\":{}}}",
-            t.ilv, t.key_pages, t.value_pages, t.shared_pages, t.padded_bytes, t.map_pages
+             \"padded_bytes\":{},\"map_pages\":{},\"packed_values\":{}}}",
+            t.ilv,
+            t.key_pages,
+            t.value_pages,
+            t.shared_pages,
+            t.padded_bytes,
+            t.map_pages,
+            t.packed_values
         );
     }
     s.push_str("]}");

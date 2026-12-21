@@ -14,6 +14,7 @@
 //! | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until its flush installs (slice 048a: the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
 //! | block cache | `block_cache_bytes` | the cache's own charge | the cache |
 //! | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
+//! | decoder pool (slice CC, C7) | `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), taken from the metadata share's remainder (review round 3, m5) | the same, from the open: the pool is created whole at every open, codec or not | the pool never grows |
 //! | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; slice 048a: reader-held bytes | not yet (slice 029): `over` reports an overrun |
 //!
 //! # The ledger
@@ -360,6 +361,9 @@ impl Limits {
         }
         let background = background_reserve(o);
         let block_cache = o.block_cache_bytes;
+        // Slice CC (C7, review round 3 m5): the decoder pool's fixed term
+        // is taken from what would be the metadata share.
+        let pool = decoder_pool_bytes(o);
         let refuse = |memtables: Option<u64>| {
             let mem = match memtables {
                 Some(m) => format!("{m} B"),
@@ -368,8 +372,13 @@ impl Limits {
             Err(Error::InvalidArgument(format!(
                 "the memory shares do not fit memory_budget {budget} B: memtables {mem} \
                  (memtable_bytes {} × (max_imms {} + 1)) + block cache {block_cache} B + \
-                 background {background} B + metadata at least {MIN_METADATA_BYTES} B",
-                o.memtable_bytes, o.max_imms
+                 background {background} B + decoder pool {pool} B \
+                 (compression.decoder_contexts {} × {} B) + metadata at least \
+                 {MIN_METADATA_BYTES} B",
+                o.memtable_bytes,
+                o.max_imms,
+                o.compression.decoder_contexts,
+                crate::compress::DECODER_CONTEXT_BYTES
             )))
         };
         let Some(memtables) = memtables_share(o) else {
@@ -377,7 +386,8 @@ impl Limits {
         };
         let fixed = memtables
             .checked_add(block_cache)
-            .and_then(|s| s.checked_add(background));
+            .and_then(|s| s.checked_add(background))
+            .and_then(|s| s.checked_add(pool));
         let metadata = match fixed.and_then(|f| budget.checked_sub(f)) {
             Some(m) if m >= MIN_METADATA_BYTES => m,
             _ => return refuse(Some(memtables)),

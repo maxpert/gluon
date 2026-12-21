@@ -533,6 +533,41 @@ impl ValueDecoder {
         })
     }
 
+    /// Slice CC (C6, C7): a pool (or repair) context at `level`: bound to a 65,535-byte
+    /// (zero) dictionary after `reserve(CONTEXT_RESERVE)`, so its buffer
+    /// holds the largest dictionary and the largest block from the start
+    /// and no rebind or decode grows it ([`DECODER_CONTEXT_BYTES`]).
+    pub(crate) fn fixed(level: SimdLevel) -> Result<ValueDecoder> {
+        let isa = context_isa(level)?;
+        let room = simdlz::Dict::new(&[0u8; MAX_DICT_LEN])
+            .map_err(|e| ctx_err("decoder pool dictionary", e))?;
+        let mut d = simdlz::DictDecompressor::with_isa(&room, isa)
+            .map_err(|e| ctx_err("decoder pool", e))?;
+        d.reserve(CONTEXT_RESERVE)
+            .map_err(|e| ctx_err("decoder pool", e))?;
+        Ok(ValueDecoder { d, no_dict: false })
+    }
+
+    /// Slice CC (C6): [`ValueDecoder::unpack_ref`] with the rule a failure
+    /// breaks: F6 on the varint, F9 for simdlz's `BadHeader`, F7 for any
+    /// other decoder error.
+    pub(crate) fn unpack_ruled(
+        &mut self,
+        stored: &[u8],
+    ) -> std::result::Result<&[u8], DecodeFault> {
+        let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
+            lenient_raw_len(stored)
+        } else {
+            parse_raw_len(stored).map_err(|_| DecodeFault::F6)?
+        };
+        self.d
+            .decompress_block_ref(&stored[at.min(stored.len())..], raw_len)
+            .map_err(|e| match e {
+                simdlz::Error::BadHeader => DecodeFault::F9,
+                _ => DecodeFault::F7,
+            })
+    }
+
     /// The context's instruction set.
     pub fn isa(&self) -> simdlz::Isa {
         self.d.isa()
@@ -687,94 +722,264 @@ pub struct PoolStats {
 /// contexts. N never changes; a checkout takes a free context bound to its
 /// `(table, slot)` if there is one, else rebinds the least recently used
 /// free one, else waits. Keyed by `(table, slot)`, never by `dict_id`.
+///
+/// Each context is made bound to a 65,535-byte dictionary after
+/// `reserve(CONTEXT_RESERVE)`, so its buffer holds the largest dictionary
+/// and the largest block from the start: a rebind copies the dictionary in
+/// place and never allocates, and the charge stays `N ×
+/// DECODER_CONTEXT_BYTES`. A rebind runs outside the pool's lock.
 pub struct DecoderPool {
-    _n: usize,
+    level: SimdLevel,
+    state: std::sync::Mutex<PoolState>,
+    freed: std::sync::Condvar,
+}
+
+/// The pool's slots and counters, under its lock.
+struct PoolState {
+    slots: Vec<PoolSlot>,
+    /// The checkout clock (least recently used).
+    tick: u64,
+    stats: PoolStats,
+}
+
+/// One context: `ctx` is `None` while it is checked out.
+struct PoolSlot {
+    ctx: Option<ValueDecoder>,
+    /// The `(table, slot)` it is bound to (`None`: never bound).
+    key: Option<(u64, u16)>,
+    /// The tick of its last checkout.
+    used: u64,
+}
+
+thread_local! {
+    /// The pool contexts this thread holds checked out now.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl DecoderPool {
     /// N contexts at the process's level. `InvalidArgument` unless
     /// `1 <= contexts <= 64`.
     pub fn new(contexts: usize) -> Result<DecoderPool> {
-        let _ = contexts;
-        todo!("slice CC (C7): DecoderPool::new")
+        DecoderPool::with_level(contexts, gluon_simd::kernels().level())
     }
 
     /// As [`DecoderPool::new`], at `level`.
     pub fn with_level(contexts: usize, level: SimdLevel) -> Result<DecoderPool> {
-        let _ = (contexts, level);
-        todo!("slice CC (C7): DecoderPool::with_level")
+        if !(1..=usize::from(MAX_DECODER_CONTEXTS)).contains(&contexts) {
+            return Err(Error::InvalidArgument(format!(
+                "compression.decoder_contexts {contexts} outside 1..={MAX_DECODER_CONTEXTS}"
+            )));
+        }
+        let mut slots = Vec::with_capacity(contexts);
+        for _ in 0..contexts {
+            slots.push(PoolSlot {
+                ctx: Some(ValueDecoder::fixed(level)?),
+                key: None,
+                used: 0,
+            });
+        }
+        Ok(DecoderPool {
+            level,
+            state: std::sync::Mutex::new(PoolState {
+                slots,
+                tick: 0,
+                stats: PoolStats::default(),
+            }),
+            freed: std::sync::Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// N.
     pub fn contexts(&self) -> usize {
-        todo!("slice CC (C7): DecoderPool::contexts")
+        self.lock().slots.len()
     }
 
     /// The pool's charge: `N × DECODER_CONTEXT_BYTES`, fixed.
     pub fn memory_bytes(&self) -> u64 {
-        todo!("slice CC (C7): DecoderPool::memory_bytes")
+        (self.contexts() as u64).saturating_mul(DECODER_CONTEXT_BYTES as u64)
     }
 
     /// A context bound to `(table, slot)`, whose dictionary is `dict`
     /// (rebinding one on a miss; waiting while none is free). Hold it
     /// across one decode, never across I/O.
     pub fn checkout(&self, table: u64, slot: u16, dict: &TableDict) -> PooledDecoder<'_> {
-        let _ = (table, slot, dict);
-        todo!("slice CC (C7): DecoderPool::checkout")
+        let key = if canary::planted() == Some(canary::Canary::PoolKeyedByDictId) {
+            (xxh3(dict.as_bytes(), SEED_FILE), 0)
+        } else {
+            (table, slot)
+        };
+        let mut st = self.lock();
+        st.stats.checkouts += 1;
+        let mut waited = false;
+        let (i, rebind, ctx) = loop {
+            let hit = st
+                .slots
+                .iter()
+                .position(|s| s.ctx.is_some() && s.key == Some(key));
+            let pick = hit.map(|i| (i, false)).or_else(|| {
+                st.slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.ctx.is_some())
+                    .min_by_key(|(i, s)| (s.used, *i))
+                    .map(|(i, _)| (i, true))
+            });
+            if let Some((i, rebind)) = pick
+                && let Some(ctx) = st.slots[i].ctx.take()
+            {
+                break (i, rebind, ctx);
+            }
+            if canary::planted() == Some(canary::Canary::PoolGrows)
+                && let Ok(ctx) = ValueDecoder::fixed(self.level)
+            {
+                st.slots.push(PoolSlot {
+                    ctx: None,
+                    key: None,
+                    used: 0,
+                });
+                break (st.slots.len() - 1, true, ctx);
+            }
+            if !waited {
+                waited = true;
+                st.stats.waits += 1;
+            }
+            st = self
+                .freed
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        };
+        st.tick += 1;
+        let tick = st.tick;
+        let s = &mut st.slots[i];
+        s.used = tick;
+        s.key = Some(key);
+        if rebind {
+            st.stats.rebinds += 1;
+        }
+        drop(st);
+        let mut ctx = ctx;
+        if rebind {
+            // One copy of the dictionary, in place, outside the lock.
+            ctx.rebind(dict);
+        }
+        HELD.with(|h| h.set(h.get() + 1));
+        PooledDecoder {
+            pool: self,
+            idx: i,
+            ctx: Some(ctx),
+            _not_send: std::marker::PhantomData,
+        }
     }
 
     /// What the pool did so far.
     pub fn stats(&self) -> PoolStats {
-        todo!("slice CC (C7): DecoderPool::stats")
+        self.lock().stats
+    }
+
+    /// Puts context `ctx` back into slot `i` and wakes one waiter.
+    fn give_back(&self, i: usize, ctx: ValueDecoder) {
+        let mut st = self.lock();
+        if let Some(s) = st.slots.get_mut(i) {
+            s.ctx = Some(ctx);
+        }
+        drop(st);
+        self.freed.notify_one();
     }
 }
 
 impl std::fmt::Debug for DecoderPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DecoderPool").finish_non_exhaustive()
+        f.debug_struct("DecoderPool")
+            .field("contexts", &self.contexts())
+            .finish_non_exhaustive()
     }
 }
 
 /// Slice CC (C7): a context checked out of a [`DecoderPool`]; back in the
-/// pool when dropped.
+/// pool when dropped. Not `Send`: it is counted by the thread that holds it
+/// ([`held_by_this_thread`]).
 pub struct PooledDecoder<'p> {
-    _pool: &'p DecoderPool,
+    pool: &'p DecoderPool,
+    idx: usize,
+    /// `Some` until the drop.
+    ctx: Option<ValueDecoder>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// Slice CC (C6, design 06 §3.2): why a packed value did not decode, by
+/// the rule it breaks: F6 (`raw_len`, checked before any simdlz call), F9
+/// (simdlz `BadHeader`: the block is not `8 + comp_len` bytes, or its
+/// header is bad), F7 (any other decoder error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeFault {
+    F6,
+    F7,
+    F9,
 }
 
 impl PooledDecoder<'_> {
+    fn ctx(&mut self) -> Result<&mut ValueDecoder> {
+        self.ctx
+            .as_mut()
+            .ok_or_else(|| Error::corruption("a decoder context used after its return"))
+    }
+
     /// [`ValueDecoder::unpack_into`] with this context.
     pub fn unpack_into(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let _ = (stored, out);
-        todo!("slice CC (C7): PooledDecoder::unpack_into")
+        self.ctx()?.unpack_into(stored, out)
     }
 
     /// [`ValueDecoder::unpack_ref`] with this context.
     pub fn unpack_ref(&mut self, stored: &[u8]) -> Result<&[u8]> {
-        let _ = stored;
-        todo!("slice CC (C7): PooledDecoder::unpack_ref")
+        self.ctx()?.unpack_ref(stored)
+    }
+
+    /// Slice CC (C6): [`PooledDecoder::unpack_ref`] with the rule a failure
+    /// breaks ([`DecodeFault`]), for verify.
+    pub(crate) fn unpack_ruled(
+        &mut self,
+        stored: &[u8],
+    ) -> std::result::Result<&[u8], DecodeFault> {
+        match self.ctx.as_mut() {
+            Some(c) => c.unpack_ruled(stored),
+            None => Err(DecodeFault::F7),
+        }
     }
 
     /// This context's heap bytes: [`DECODER_CONTEXT_BYTES`] always.
     pub fn memory_bytes(&self) -> usize {
-        todo!("slice CC (C7): PooledDecoder::memory_bytes")
+        DECODER_CONTEXT_BYTES
     }
 }
 
 impl Drop for PooledDecoder<'_> {
-    /// Returns the context to its pool (stub: nothing to return yet).
-    fn drop(&mut self) {}
+    /// Returns the context to its pool.
+    fn drop(&mut self) {
+        HELD.with(|h| h.set(h.get().saturating_sub(1)));
+        if let Some(ctx) = self.ctx.take() {
+            self.pool.give_back(self.idx, ctx);
+        }
+    }
 }
 
 impl std::fmt::Debug for PooledDecoder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PooledDecoder").finish_non_exhaustive()
+        f.debug_struct("PooledDecoder")
+            .field("slot", &self.idx)
+            .finish_non_exhaustive()
     }
 }
 
 /// Slice CC (C7, "a context is never held across a read"): the pool
 /// contexts the calling thread holds checked out now, from any pool.
 pub fn held_by_this_thread() -> usize {
-    todo!("slice CC (C7): held_by_this_thread")
+    HELD.with(|h| h.get())
 }
 
 /// Planted bugs for the canary tests, compiled only with
@@ -838,5 +1043,33 @@ mod canary {
     #[inline(always)]
     pub(crate) fn planted() -> Option<Canary> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pinned constant is what a pool context holds, before and after
+    /// rebinds to dictionaries of 0, 1 and 65,535 bytes and a decode.
+    #[test]
+    fn pool_context_bytes_are_the_pinned_constant() {
+        let mut c = ValueDecoder::fixed(gluon_simd::kernels().level()).unwrap();
+        assert_eq!(c.memory_bytes(), DECODER_CONTEXT_BYTES);
+        for n in [0usize, 1, MAX_DICT_LEN, 7] {
+            let d = TableDict::new(&vec![b'x'; n]).unwrap();
+            c.rebind(&d);
+            let raw = vec![b'a'; 4_000];
+            let mut e = ValueEncoder::new().unwrap();
+            let mut stored = Vec::new();
+            assert!(matches!(
+                e.pack(&raw, None, 512, &mut stored),
+                Packed::Stored(_)
+            ));
+            let mut out = Vec::new();
+            c.unpack_into(&stored, &mut out).unwrap();
+            assert_eq!(out, raw);
+            assert_eq!(c.memory_bytes(), DECODER_CONTEXT_BYTES, "dictionary {n} B");
+        }
     }
 }

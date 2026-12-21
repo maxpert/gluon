@@ -448,6 +448,44 @@ pub struct DictEntry {
     pub len: u32,
 }
 
+/// Slice CC (IL9+IL10 minor 3): whether page `b`'s trailer names it page
+/// `page_no` of object `object_id` with type `page_type`, whatever its
+/// checksum says (repair tells a damaged key page from a value page,
+/// which has no trailer, by it).
+pub(crate) fn trailer_names(b: &PageBuf, object_id: u64, page_no: u32, page_type: u8) -> bool {
+    le64(b, T_OBJECT_ID) == object_id
+        && le32(b, T_PAGE_NO) == page_no
+        && b[T_PAGE_TYPE] == page_type
+}
+
+/// Slice CC (F14, design 06 §3.3): a dictionary's pages `buf` (whole pages
+/// from its first) against its directory entry `d`: the bytes from its
+/// `len` to its page boundary are zero, and XXH3-64(its `len` bytes,
+/// `SEED_FILE`) is its `dict_id`. On a failure, the failing page relative
+/// to the dictionary's first (the zero tail's page, or the first page for
+/// a hash mismatch, which names no page) and why.
+pub(crate) fn check_dict_bytes(
+    buf: &[u8],
+    d: &DictEntry,
+    k: &Kernels,
+) -> std::result::Result<(), (u32, &'static str)> {
+    let len = d.len as usize;
+    let (Some(bytes), Some(tail)) = (buf.get(..len), buf.get(len..)) else {
+        return Err((0, "its pages are shorter than its len (F14)"));
+    };
+    if !zero(k, tail) {
+        // The tail lies in the last page (F13 bounds `len` by 65,535).
+        return Err((
+            (len.saturating_sub(1) / PAGE_SIZE) as u32,
+            "a non-zero byte past its len bytes (F14)",
+        ));
+    }
+    if crate::coding::xxh3(bytes, crate::coding::SEED_FILE) != d.dict_id {
+        return Err((0, "its bytes do not hash to its dict_id (F14)"));
+    }
+    Ok(())
+}
+
 /// Slice 049a: the footer's range-tombstone fields, `0xC4..0xE8`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FooterRd {
@@ -1432,11 +1470,37 @@ fn parse_footer_with(
     identity: &ObjectIdentity,
     k: &Kernels,
 ) -> Result<Footer> {
+    parse_footer_ruled(page, pages, identity, k).map_err(|f| f.error)
+}
+
+/// Slice CC (IL9+IL10 minor 4): a footer [`parse_footer_ruled`] refused:
+/// the error, and the rule of design 06 its check enforces (P1-P5 of
+/// §I.2.5, F1 and F10-F17 of §3.3; every bound with no rule of its own is
+/// P4, "every existing bound is unchanged and still holds"). `Db::verify`
+/// takes the rule from here, never from the error's text.
+#[derive(Debug)]
+pub(crate) struct FooterFault {
+    pub error: Error,
+    pub rule: crate::verify::Rule,
+}
+
+/// [`parse_footer_with`], each failure tagged with its rule
+/// ([`FooterFault`]).
+pub(crate) fn parse_footer_ruled(
+    page: &PageBuf,
+    pages: u32,
+    identity: &ObjectIdentity,
+    k: &Kernels,
+) -> std::result::Result<Footer, FooterFault> {
+    use crate::verify::Rule;
     let b = page;
+    let fault = |rule: Rule, error: Error| FooterFault { error, rule };
     let Some(footer_no) = pages.checked_sub(1) else {
-        return Err(corrupt("an object of 0 pages"));
+        return Err(fault(Rule::P4, corrupt("an object of 0 pages")));
     };
-    check_trailer(
+    // The trailer: its codec byte is F1's (a footer page's is 0); every
+    // other trailer check is a bound (P4).
+    if let Err(e) = check_trailer(
         b,
         identity.seed(),
         identity.object_id,
@@ -1444,26 +1508,45 @@ fn parse_footer_with(
         PAGE_TYPE_FOOTER,
         "footer",
         k,
-    )?;
-    let bad = |msg: &str| Err(corrupt(format!("footer: {msg}")));
+    ) {
+        // Every trailer check before the codec byte's passed: the codec
+        // byte (or `dict`) is what failed.
+        let before_codec = b
+            .first_chunk::<T_CHECKSUM>()
+            .map(|c| k.xxh3_4088(c, identity.seed()))
+            == Some(le64(b, T_CHECKSUM))
+            && le64(b, T_OBJECT_ID) == identity.object_id
+            && le32(b, T_PAGE_NO) == footer_no
+            && b[T_PAGE_TYPE] == PAGE_TYPE_FOOTER;
+        let rule = if b[T_CODEC] != 0 && before_codec {
+            Rule::F1
+        } else {
+            Rule::P4
+        };
+        return Err(fault(rule, e));
+    }
+    let bad = |rule: Rule, msg: &str| Err(fault(rule, corrupt(format!("footer: {msg}"))));
     if b[..8] != FOOTER_MAGIC {
-        return bad("bad magic");
+        return bad(Rule::P4, "bad magic");
     }
     if le32(b, F_VERSION) != TABLE_VERSION {
-        return bad("version is not 2");
+        return bad(Rule::P4, "version is not 2");
     }
     // Slice 049a: flag bit 0 (`HAS_RANGE_DELS`); IL2 (P1): bit 1
     // (`ILV_TABLE`).
     let flags = le32(b, F_FLAGS);
     if flags & !(FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE) != 0 {
-        return bad("a flag bit above bit 1 is set");
+        return bad(Rule::P1, "a flag bit above bit 1 is set");
     }
     let has_rd = flags & FLAG_HAS_RANGE_DELS != 0;
     // IL2 (P2): `ilv_map_pages` is non-zero exactly with `ILV_TABLE`, so a
     // parsed footer's bit is `ilv_map_pages > 0`.
     let ilv_map_pages = le32(b, F_ILV_MAP_PAGES);
     if (flags & FLAG_ILV_TABLE != 0) != (ilv_map_pages > 0) {
-        return bad("ILV_TABLE without ilv_map_pages, or ilv_map_pages without ILV_TABLE");
+        return bad(
+            Rule::P2,
+            "ILV_TABLE without ilv_map_pages, or ilv_map_pages without ILV_TABLE",
+        );
     }
     let mut store_uuid = [0u8; 16];
     store_uuid.copy_from_slice(&b[F_UUID..F_UUID + 16]);
@@ -1475,17 +1558,20 @@ fn parse_footer_with(
         || store_uuid != identity.store_uuid
         || origin_shard != identity.origin_shard
     {
-        return bad("the identity is not the manifest's");
+        return bad(Rule::P4, "the identity is not the manifest's");
     }
 
     // Reserved bytes and the key lengths, before anything is sized.
     let smallest_len = usize::from(le16(b, F_SMALLEST_LEN));
     let largest_len = usize::from(le16(b, F_LARGEST_LEN));
     if smallest_len > MAX_KEY_LEN || largest_len > MAX_KEY_LEN {
-        return bad("a key above 1,024 bytes");
+        return bad(Rule::P4, "a key above 1,024 bytes");
     }
     if le32(b, F_WINDOW_FIRST) != 0 || le32(b, F_WINDOW_PAGES) != 0 || le32(b, F_WINDOW_KEYS) != 0 {
-        return bad("window fields are not 0 (window pages are reserved)");
+        return bad(
+            Rule::P4,
+            "window fields are not 0 (window pages are reserved)",
+        );
     }
     // With the flag clear, `0xC4..0xE8` is zero; with it set, the `rd_*`
     // fields fill it (slice 049a, rule 1). Slice CB: the codec fields at
@@ -1494,7 +1580,7 @@ fn parse_footer_with(
     // bounds the count first). IL2 (P5): `ilv_map_pages` at `0xF4`.
     let dict_count = usize::from(b[F_DICT_COUNT]);
     if dict_count > MAX_DICTS {
-        return bad("dict_count above 8");
+        return bad(Rule::F11, "dict_count above 8");
     }
     let dir_end = F_DICT_DIR + DICT_ENTRY_LEN * dict_count;
     let reserved_from = if has_rd { F_RESERVED_E8 } else { F_RESERVED_C4 };
@@ -1504,13 +1590,19 @@ fn parse_footer_with(
         || !zero(k, &b[F_RESERVED_F2..F_ILV_MAP_PAGES])
         || !zero(k, &b[F_SMALLEST + smallest_len..F_LARGEST])
         || !zero(k, &b[F_LARGEST + largest_len..F_KEYS_END])
-        || !zero(k, &b[dir_end..PAYLOAD_END])
     {
-        return bad("a reserved byte is not 0");
+        return bad(Rule::P5, "a reserved byte is not 0");
+    }
+    // F13: the bytes after the directory's last entry are zero.
+    if !zero(k, &b[dir_end..PAYLOAD_END]) {
+        return bad(
+            Rule::F13,
+            "a non-zero byte after the dictionary directory (F13)",
+        );
     }
     let codec = match parse_footer_codec(b, dict_count) {
         Ok(c) => c,
-        Err(m) => return bad(m),
+        Err((rule, m)) => return bad(rule, m),
     };
 
     let f = Footer {
@@ -1563,38 +1655,44 @@ fn parse_footer_with(
     let rd_pages = match &f.rd {
         Some(rd) => {
             if let Err(m) = check_footer_rd(rd) {
-                return bad(m);
+                return bad(Rule::P4, m);
             }
             rd.pages
         }
         None => 0,
     };
     if f.entries == 0 {
-        return check_entry_free(f, b[F_FILTER_HASH], pages).or_else(&bad);
+        return check_entry_free(f, b[F_FILTER_HASH], pages).or_else(|(rule, m)| bad(rule, m));
     }
 
     // Groups (design 04 §1.8 "Footer").
     if f.key_pages == 0 || f.group_pages < f.key_pages || u(f.group_pages) > 65 * u(f.key_pages) {
-        return bad("not 1 <= key_pages <= group_pages <= 65 x key_pages");
+        return bad(
+            Rule::P4,
+            "not 1 <= key_pages <= group_pages <= 65 x key_pages",
+        );
     }
     // IL2 (P2): one record per key page, at least one byte each.
     if f.ilv_map_pages > f.key_pages {
-        return bad("ilv_map_pages above key_pages");
+        return bad(Rule::P2, "ilv_map_pages above key_pages");
     }
     if f.large_first != f.group_pages {
-        return bad("large_first is not group_pages");
+        return bad(Rule::P4, "large_first is not group_pages");
     }
     // Filter.
     if b[F_FILTER_HASH] != FILTER_HASH_XXH3 {
-        return bad("filter_hash is not 1");
+        return bad(Rule::P4, "filter_hash is not 1");
     }
     if !matches!(f.filter_planes, 1 | 2 | 4) {
-        return bad("filter_planes is not 1, 2 or 4");
+        return bad(Rule::P4, "filter_planes is not 1, 2 or 4");
     }
     let per_page = u(FILTER_SLOTS_PER_PLANE) * u64::from(f.filter_planes);
     if f.filter_blocks == 0 || u(f.filter_pages_per_plane) != u(f.filter_blocks).div_ceil(per_page)
     {
-        return bad("filter_blocks is 0 or filter_pages_per_plane is not ceil(blocks / slots)");
+        return bad(
+            Rule::P4,
+            "filter_blocks is 0 or filter_pages_per_plane is not ceil(blocks / slots)",
+        );
     }
     // Tiling: groups, large, (no windows), filter, the range-tombstone
     // section (slice 049a, decision 1), the get map (IL2, P3: an
@@ -1604,13 +1702,16 @@ fn parse_footer_with(
     let dict_first = u(f.group_pages) + u(f.large_pages);
     let c = &f.codec;
     if u(c.dict_first) != if c.dict_pages > 0 { dict_first } else { 0 } {
-        return bad("dict_first is not group_pages + large_pages (F12)");
+        return bad(
+            Rule::F12,
+            "dict_first is not group_pages + large_pages (F12)",
+        );
     }
     let filter_first = dict_first + u(c.dict_pages);
     let rd_first = filter_first + u64::from(f.filter_planes) * u(f.filter_pages_per_plane);
     let index_first = rd_first + u(rd_pages) + u(f.ilv_map_pages);
     if u(f.filter_first) != filter_first || u(f.index_first) != index_first {
-        return bad("filter_first or index_first does not tile");
+        return bad(Rule::P3, "filter_first or index_first does not tile");
     }
     // Slice CB (F16): `0 < packed_raw_bytes ≤ entries × 65,536` with a
     // codec (F10 made it 0 without one). Nothing is sized from it.
@@ -1619,16 +1720,19 @@ fn parse_footer_with(
             || u128::from(c.packed_raw_bytes)
                 > u128::from(f.entries) * crate::compress::MAX_RAW_LEN as u128)
     {
-        return bad("packed_raw_bytes is 0 or above entries x 65,536 (F16)");
+        return bad(
+            Rule::F16,
+            "packed_raw_bytes is 0 or above entries x 65,536 (F16)",
+        );
     }
     if f.index_levels == 0 || f.index_pages < u32::from(f.index_levels) {
-        return bad("index_levels is 0 or above index_pages");
+        return bad(Rule::P4, "index_levels is 0 or above index_pages");
     }
     if u(f.index_root) + 1 != index_first + u(f.index_pages) {
-        return bad("index_root is not index_first + index_pages - 1");
+        return bad(Rule::P3, "index_root is not index_first + index_pages - 1");
     }
     if index_first + u(f.index_pages) + 1 != u(pages) {
-        return bad("the sections do not tile the object's pages");
+        return bad(Rule::P3, "the sections do not tile the object's pages");
     }
     // Counts.
     if f.entries < u(f.key_pages)
@@ -1637,38 +1741,50 @@ fn parse_footer_with(
         || f.distinct_keys > f.entries
         || f.tombstones > f.entries
     {
-        return bad("entries, distinct_keys or tombstones out of range");
+        return bad(
+            Rule::P4,
+            "entries, distinct_keys or tombstones out of range",
+        );
     }
     // Keys and seqs.
     if f.smallest > f.largest {
-        return bad("smallest is above largest");
+        return bad(Rule::P4, "smallest is above largest");
     }
     if usize::from(f.tcp_len) != common_prefix(&f.smallest, &f.largest) {
-        return bad("tcp_len is not the common prefix of smallest and largest");
+        return bad(
+            Rule::P4,
+            "tcp_len is not the common prefix of smallest and largest",
+        );
     }
     if f.min_seq > f.max_seq || f.max_seq > MAX_SEQ {
-        return bad("min_seq above max_seq, or max_seq above MAX_SEQ");
+        return bad(Rule::P4, "min_seq above max_seq, or max_seq above MAX_SEQ");
     }
     // (C, O) and the class byte totals.
     if usize::from(f.inline_max) > INLINE_LIMIT || f.old_inline_max > f.inline_max {
-        return bad("inline_max above 2,048 or old_inline_max above inline_max");
+        return bad(
+            Rule::P4,
+            "inline_max above 2,048 or old_inline_max above inline_max",
+        );
     }
     let run_pages = u(f.group_pages - f.key_pages);
     if f.run_value_bytes > run_pages * PAGE_SIZE as u64
         || (f.run_value_bytes == 0) != (run_pages == 0)
     {
-        return bad("run_value_bytes does not fit the run pages");
+        return bad(Rule::P4, "run_value_bytes does not fit the run pages");
     }
     if f.large_value_bytes > u(f.large_pages) * PAGE_SIZE as u64
         || (f.large_value_bytes == 0) != (f.large_pages == 0)
     {
-        return bad("large_value_bytes does not fit the large pages");
+        return bad(Rule::P4, "large_value_bytes does not fit the large pages");
     }
     if f.run_value_bytes
         .checked_add(f.large_value_bytes)
         .is_none_or(|s| s > f.raw_value_bytes)
     {
-        return bad("run_value_bytes + large_value_bytes above raw_value_bytes");
+        return bad(
+            Rule::P4,
+            "run_value_bytes + large_value_bytes above raw_value_bytes",
+        );
     }
     Ok(f)
 }
@@ -1684,7 +1800,8 @@ fn parse_footer_with(
 fn parse_footer_codec(
     b: &PageBuf,
     dict_count: usize,
-) -> std::result::Result<FooterCodec, &'static str> {
+) -> std::result::Result<FooterCodec, (crate::verify::Rule, &'static str)> {
+    use crate::verify::Rule;
     let codec_mask = b[F_CODEC_MASK];
     let c = FooterCodec {
         dict_first: le32(b, F_DICT_FIRST),
@@ -1703,33 +1820,39 @@ fn parse_footer_codec(
             .collect(),
     };
     if codec_mask & !crate::page::CODEC_MASK_SIMDLZ != 0 {
-        return Err("codec_mask has a bit other than bit 1 (F10)");
+        return Err((Rule::F10, "codec_mask has a bit other than bit 1 (F10)"));
     }
     if codec_mask == 0
         && (c.dict_first != 0 || c.dict_pages != 0 || dict_count != 0 || c.packed_raw_bytes != 0)
     {
-        return Err("codec_mask 0 with a non-zero codec field (F10)");
+        return Err((Rule::F10, "codec_mask 0 with a non-zero codec field (F10)"));
     }
     if (dict_count == 0) != (c.dict_pages == 0) || c.dict_pages > MAX_DICT_PAGES {
-        return Err("dict_count 0 without dict_pages 0, or dict_pages above 128 (F11)");
+        return Err((
+            Rule::F11,
+            "dict_count 0 without dict_pages 0, or dict_pages above 128 (F11)",
+        ));
     }
     // F13: in order, from page 0, each `ceil(len / 4,096)` pages, ending at
     // `dict_pages` (at most 8 × 16 pages: no sum overflows).
     let mut next = 0u32;
     for (i, d) in c.dicts.iter().enumerate() {
         if d.len == 0 || d.len as usize > crate::compress::MAX_DICT_LEN {
-            return Err("a dictionary len outside 1..=65,535 (F13)");
+            return Err((Rule::F13, "a dictionary len outside 1..=65,535 (F13)"));
         }
         if d.first != next {
-            return Err("the directory does not tile the dictionary region (F13)");
+            return Err((
+                Rule::F13,
+                "the directory does not tile the dictionary region (F13)",
+            ));
         }
         next += d.len.div_ceil(PAGE_SIZE as u32);
         if c.dicts[..i].iter().any(|e| e.dict_id == d.dict_id) {
-            return Err("two directory entries share a dict_id (F13)");
+            return Err((Rule::F13, "two directory entries share a dict_id (F13)"));
         }
     }
     if next != c.dict_pages {
-        return Err("the directory does not end at dict_pages (F13)");
+        return Err((Rule::F13, "the directory does not end at dict_pages (F13)"));
     }
     Ok(c)
 }
@@ -1768,9 +1891,14 @@ fn check_footer_rd(rd: &FooterRd) -> std::result::Result<(), &'static str> {
 /// the section then the footer (`large_first = filter_first = 0`,
 /// `index_first = rd_pages`, `index_pages = index_root = 0`); `(C, O)` as
 /// any footer's.
-fn check_entry_free(f: Footer, hash: u8, pages: u32) -> std::result::Result<Footer, &'static str> {
+fn check_entry_free(
+    f: Footer,
+    hash: u8,
+    pages: u32,
+) -> std::result::Result<Footer, (crate::verify::Rule, &'static str)> {
+    use crate::verify::Rule;
     let Some(rd) = &f.rd else {
-        return Err("entries is 0 in a table without range tombstones");
+        return Err((Rule::P2, "entries is 0 in a table without range tombstones"));
     };
     let fields = [
         u64::from(f.key_pages),
@@ -1798,25 +1926,39 @@ fn check_entry_free(f: Footer, hash: u8, pages: u32) -> std::result::Result<Foot
         // IL2 (P2): an entry-free table is never an ILV table (the bit is
         // `ilv_map_pages > 0`, checked first).
         u64::from(f.ilv_map_pages),
-        // Slice CB (F17): no codec field.
+    ];
+    if fields.iter().any(|&v| v != 0) {
+        return Err((
+            Rule::P2,
+            "entries is 0 with a non-zero key, filter, index, count or seq field",
+        ));
+    }
+    // Slice CB (F17): no codec field.
+    let codec = [
         u64::from(f.codec.dict_first),
         u64::from(f.codec.dict_pages),
         f.codec.dicts.len() as u64,
         u64::from(f.codec.codec_mask),
         f.codec.packed_raw_bytes,
     ];
-    if fields.iter().any(|&v| v != 0) {
-        return Err("entries is 0 with a non-zero key, filter, index, count or seq field");
+    if codec.iter().any(|&v| v != 0) {
+        return Err((Rule::F17, "entries is 0 with a non-zero codec field (F17)"));
     }
     if f.large_first != 0
         || f.filter_first != 0
         || f.index_first != rd.pages
         || u64::from(rd.pages) + 1 != u64::from(pages)
     {
-        return Err("entries is 0 and the section and the footer do not tile the object");
+        return Err((
+            Rule::P2,
+            "entries is 0 and the section and the footer do not tile the object",
+        ));
     }
     if usize::from(f.inline_max) > INLINE_LIMIT || f.old_inline_max > f.inline_max {
-        return Err("inline_max above 2,048 or old_inline_max above inline_max");
+        return Err((
+            Rule::P4,
+            "inline_max above 2,048 or old_inline_max above inline_max",
+        ));
     }
     Ok(f)
 }
@@ -3965,17 +4107,9 @@ impl Table2 {
         self.file
             .read_exact_at(first * PAGE_SIZE as u64, &mut buf)?;
         // F14: a zero tail, and the id is the bytes' XXH3-64.
-        if !zero(self.kernels, &buf[len..]) {
-            return Err(corrupt(format!(
-                "dictionary slot {slot}: a non-zero byte past its {len} bytes (F14)"
-            )));
-        }
+        check_dict_bytes(&buf, d, self.kernels)
+            .map_err(|(_, m)| corrupt(format!("dictionary slot {slot}: {m}")))?;
         buf.truncate(len);
-        if crate::coding::xxh3(&buf, crate::coding::SEED_FILE) != d.dict_id {
-            return Err(corrupt(format!(
-                "dictionary slot {slot}: its bytes do not hash to its dict_id (F14)"
-            )));
-        }
         crate::compress::TableDict::new(&buf)
     }
 
@@ -10090,6 +10224,13 @@ pub(crate) trait VerifySink {
         detail: String,
         rule: crate::verify::RuleFault,
     );
+    /// Slice CC (C6): from now on, the table's codec checks hold `bytes`
+    /// (its dictionaries and the stored bytes of one packed value) beside
+    /// the scratch and `charge_meta`'s bytes.
+    fn charge_codec(&mut self, bytes: u64);
+    /// Slice CC (C6, C7): the decoder pool every packed value decodes
+    /// through.
+    fn pool(&self) -> &crate::compress::DecoderPool;
 }
 
 /// Slice 059: what [`verify_table`] learned from the table's own bytes.
@@ -10107,6 +10248,8 @@ pub(crate) struct TableFacts {
     /// end in every value page no later range continues.
     pub shared_pages: u64,
     pub padded_bytes: u64,
+    /// Slice CC (C6): the packed values (kinds 2 and 5) that decoded.
+    pub packed_values: u64,
 }
 
 /// IL9 (design 06 §I.5.1 item 3): counts one value page `Db::verify`
@@ -10129,50 +10272,33 @@ fn fault(rule: crate::verify::Rule) -> crate::verify::RuleFault {
 }
 
 /// IL9 (design 06 §I.2.5, P1-P5): the rule a footer that `parse_footer`
-/// refused breaks, from the first failure's text, when the footer claims
-/// to be an ILV table's (`ILV_TABLE` or a non-zero `ilv_map_pages`);
-/// `None` on a runs table's footer. Every bound that is not P1, P2, P3 or
-/// P5 is P4 ("every existing bound is unchanged and still holds").
-fn footer_rule(fp: &PageBuf, why: &str) -> Option<crate::verify::Rule> {
+/// refused breaks, from the parser's typed tag ([`FooterFault`]): a
+/// P-rule only when the footer claims to be an ILV table's (`ILV_TABLE` or
+/// a non-zero `ilv_map_pages`), `None` on a runs table's footer; an
+/// F-rule (slice CC, design 06 §3.3) on every table.
+fn footer_rule(fp: &PageBuf, rule: crate::verify::Rule) -> Option<crate::verify::Rule> {
     use crate::verify::Rule;
-    if le32(fp, F_FLAGS) & FLAG_ILV_TABLE == 0 && le32(fp, F_ILV_MAP_PAGES) == 0 {
+    let p_rule = matches!(rule, Rule::P1 | Rule::P2 | Rule::P3 | Rule::P4 | Rule::P5);
+    if p_rule && le32(fp, F_FLAGS) & FLAG_ILV_TABLE == 0 && le32(fp, F_ILV_MAP_PAGES) == 0 {
         return None;
     }
-    let has = |t: &str| why.contains(t);
-    Some(if has("flag bit above") {
-        Rule::P1
-    } else if has("ilv_map_pages") || has("ILV_TABLE") || has("entries is 0") {
-        Rule::P2
-    } else if has("tile") || has("index_root is not") {
-        Rule::P3
-    } else if has("reserved") {
-        Rule::P5
-    } else {
-        Rule::P4
-    })
+    Some(rule)
 }
 
-/// IL9 (design 06 §I.2.3, I1-I4): the rule a key page of an ILV table that
-/// the page parser refused breaks, from the failure's text; `None` for
-/// the rules every key page has (D04 §1.8).
-fn key_page_rule(why: &str) -> Option<crate::verify::Rule> {
+/// IL9 (design 06 §I.2.3, I1-I4): the rule a key page the page parser
+/// refused breaks, from the parser's typed tag
+/// ([`crate::page::take_page_rule`]): I1 and the F-rules on every table,
+/// I2-I4 on an ILV table only; `None` for the rules every key page has
+/// (D04 §1.8).
+fn key_page_rule(
+    tag: Option<(crate::verify::Rule, u32)>,
+    ilv: bool,
+) -> Option<crate::verify::Rule> {
     use crate::verify::Rule;
-    let has = |t: &str| why.contains(t);
-    if has("FLAG_ILV disagrees") {
-        Some(Rule::I1)
-    } else if has("ILV head")
-        || has("ILV range")
-        || has("ILV base")
-        || has("ILV range's own pages")
-        || has("HAS_RUN, run_pages")
-    {
-        Some(Rule::I2)
-    } else if has("section offset") || has("sections pass") || has("between sections") {
-        Some(Rule::I3)
-    } else if has("passes group_pages") {
-        Some(Rule::I4)
-    } else {
-        None
+    let (rule, _) = tag?;
+    match rule {
+        Rule::I2 | Rule::I3 | Rule::I4 if !ilv => None,
+        r => Some(r),
     }
 }
 
@@ -10346,7 +10472,7 @@ fn verify_inner(
     sink: &mut dyn VerifySink,
     facts: &mut TableFacts,
 ) -> std::result::Result<(), Stop> {
-    use crate::verify::{Canary as V, ProblemKind as P, RuleFault, planted as vplanted};
+    use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
 
     // The footer.
     let Some(footer_no) = pages.checked_sub(1) else {
@@ -10386,12 +10512,19 @@ fn verify_inner(
         }
         return Err(Stop);
     }
-    let f = match parse_footer_with(&fp, pages, identity, k) {
+    let f = match parse_footer_ruled(&fp, pages, identity, k) {
         Ok(f) => f,
         Err(e) => {
-            let why = e.to_string();
-            // IL9 (§I.2.5): an ILV footer's failure names its P-rule.
-            match footer_rule(&fp, &why) {
+            // Slice CC (IL9+IL10 minor 4): the rule comes from the parser's
+            // typed tag, never from the text.
+            let why = if vplanted(V::RewordsParserFaults) {
+                "reworded".to_string()
+            } else {
+                e.error.to_string()
+            };
+            // IL9 (§I.2.5): an ILV footer's failure names its P-rule; an
+            // F-rule (slice CC) is named on every table.
+            match footer_rule(&fp, e.rule) {
                 Some(rule) => sink.ruled(
                     P::Structure,
                     page_off(footer_no),
@@ -10432,6 +10565,9 @@ fn verify_inner(
         // Slice CB: from the footer (F1, F4).
         codec: f.codec.context(),
     };
+    // Slice CC (C6): a codec table's dictionaries, each slot checked (F14)
+    // before any value is decoded with it.
+    let mut codec = CodecCheck::load(&f, rd, k, sink)?;
 
     // The filter, page by page.
     if f.entries > 0 && !vplanted(V::SkipsFilterPages) {
@@ -10542,9 +10678,30 @@ fn verify_inner(
             }
         }
         if f.entries > 0 && !skip_index && !index_bad {
+            let _ = crate::page::take_page_rule();
             match load_index_at(&f, mp, rd_first, seed, k) {
                 Ok(l0) => level0 = Some(l0),
-                Err(e) => sink.problem(P::Structure, page_off(f.index_first), e.to_string()),
+                Err(e) => {
+                    let why = if vplanted(V::RewordsParserFaults) {
+                        "reworded".to_string()
+                    } else {
+                        e.to_string()
+                    };
+                    // Slice CC (minor 5): `FLAG_ILV` on an index page is
+                    // I1, with the page (and an index page's codec F1).
+                    match crate::page::take_page_rule() {
+                        Some((rule @ (Rule::I1 | Rule::F1), no)) => sink.ruled(
+                            P::Structure,
+                            page_off(no),
+                            why,
+                            RuleFault {
+                                page: Some(no),
+                                ..fault(rule)
+                            },
+                        ),
+                        _ => sink.problem(P::Structure, page_off(f.index_first), why),
+                    }
+                }
             }
         }
         // IL9 (§I.5.1 item 1): the get map, M1-M6, and M7's packing.
@@ -10587,10 +10744,25 @@ fn verify_inner(
         _ => None,
     };
     let mut large: Vec<LargeRef> = Vec::new();
-    let all_ok = verify_groups(&f, &ctx, k, full.as_ref(), rd, sink, &mut large, &mut walk);
+    let all_ok = verify_groups(
+        &f,
+        &ctx,
+        k,
+        full.as_ref(),
+        rd,
+        sink,
+        &mut large,
+        &mut walk,
+        codec.as_mut(),
+    );
     facts.shared_pages = walk.shared_pages;
     facts.padded_bytes = walk.padded_bytes;
+    facts.packed_values = codec.as_ref().map_or(0, |c| c.packed_values);
     let all_ok = all_ok?;
+    // Slice CC (C6): F1 and F16 exactness, on the footer page.
+    if let Some(c) = &codec {
+        c.finish(&f, footer_no, all_ok, sink);
+    }
 
     // The large region: every extent a key page names.
     if f.large_pages > 0 && !vplanted(V::SkipsValuePages) {
@@ -10631,6 +10803,346 @@ fn verify_inner(
         }
     }
     Ok(())
+}
+
+/// Slice CC (C6, design 06 §3.2, §3.3, §I.5.1 item 6): what `Db::verify`
+/// checks of a table whose `codec_mask` is not 0, beside the codec-0
+/// checks: every directory slot's dictionary (F14, once per slot), every
+/// packed value (kinds 2 and 5) decoded through the store's decoder pool
+/// (F6, F7, F9), `codec_mask` exactness (F1: some key page has codec 1)
+/// and `packed_raw_bytes` exactness (F16: the sum of the `raw_len`s).
+///
+/// A context is checked out only once a value's stored bytes are in
+/// memory, held for one decode and returned before the next read. A
+/// codec-0 table builds none of this (no pool checkout, one branch per
+/// key page).
+struct CodecCheck {
+    /// The table's number: with the slot, the pool's key.
+    table: u64,
+    /// `dicts[s]` is slot `s`'s dictionary (slot 0: none); `None` when it
+    /// failed F14 (its values are not decoded: F14 named the slot).
+    dicts: Vec<Option<crate::compress::TableDict>>,
+    /// The dictionaries' bytes, charged while the table is checked.
+    dict_bytes: u64,
+    /// One packed value's stored bytes, gathered from its pages (at most
+    /// 65,535 bytes, F5).
+    stored: Vec<u8>,
+    /// The bytes charged for `stored`.
+    stored_charged: usize,
+    /// The sum of every packed value's `raw_len` (F16), while every one
+    /// parsed (`sum_known`).
+    raw_sum: u64,
+    sum_known: bool,
+    /// Key pages with codec 1 (F1's exactness).
+    codec_pages: u64,
+    /// Packed values that decoded.
+    packed_values: u64,
+}
+
+impl CodecCheck {
+    /// `None` on a codec-0 table. Reads and checks each slot's dictionary
+    /// (F14), reporting a failure with its slot and page.
+    fn load(
+        f: &Footer,
+        rd: &mut VerifyReader<'_>,
+        k: &Kernels,
+        sink: &mut dyn VerifySink,
+    ) -> std::result::Result<Option<CodecCheck>, Stop> {
+        use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
+        let c = &f.codec;
+        if c.codec_mask == 0 {
+            return Ok(None);
+        }
+        let mut dicts = Vec::with_capacity(c.dicts.len() + 1);
+        dicts.push(Some(crate::compress::TableDict::none()));
+        let mut dict_bytes = 0u64;
+        let region_end = c.dict_first.saturating_add(c.dict_pages);
+        for (i, d) in c.dicts.iter().enumerate() {
+            // At most 8 slots (F11).
+            let slot = (i + 1) as u16;
+            let len = d.len as usize;
+            let n = len.div_ceil(PAGE_SIZE) as u32;
+            let first = c.dict_first.saturating_add(d.first);
+            rd.ensure(first, n, region_end)
+                .map_err(|e| io_stop(sink, &e, page_off(first)))?;
+            let Some(pages) = rd.pages(first, n as usize) else {
+                return Err(Stop);
+            };
+            let buf = pages.as_flattened();
+            let checked = if vplanted(V::CcSkipsDictCheck) {
+                Ok(())
+            } else {
+                check_dict_bytes(buf, d, k)
+            };
+            let dict = checked
+                .and_then(|()| {
+                    crate::compress::TableDict::new(buf.get(..len).unwrap_or_default())
+                        .map_err(|_| (0, "not a dictionary simdlz takes (F14)"))
+                })
+                .map_err(|(rel, why)| {
+                    let page = first.saturating_add(rel);
+                    sink.ruled(
+                        P::Checksum,
+                        page_off(page),
+                        format!("dictionary slot {slot} at page {page}: {why}"),
+                        RuleFault {
+                            page: Some(page),
+                            slot: Some(slot),
+                            ..fault(Rule::F14)
+                        },
+                    );
+                });
+            if dict.is_ok() {
+                dict_bytes += d.len as u64;
+            }
+            dicts.push(dict.ok());
+        }
+        sink.charge_codec(dict_bytes);
+        Ok(Some(CodecCheck {
+            table: f.object_id,
+            dicts,
+            dict_bytes,
+            stored: Vec::new(),
+            stored_charged: 0,
+            raw_sum: 0,
+            sum_known: true,
+            codec_pages: 0,
+            packed_values: 0,
+        }))
+    }
+
+    /// Key page `v` at `at` (bytes `page`), verified, with codec 1: each
+    /// packed value's stored bytes gathered from the key page, its run
+    /// pages or its covered pages (ILV), its `raw_len` summed and the value
+    /// decoded. A failure is reported with its rule, key page and slot,
+    /// unless a page it touched failed its hash (that was reported).
+    #[allow(clippy::too_many_arguments)]
+    fn key_page(
+        &mut self,
+        v: &KeyPageView<'_>,
+        at: u32,
+        page: &PageBuf,
+        gp: u32,
+        k: &Kernels,
+        rd: &mut VerifyReader<'_>,
+        sink: &mut dyn VerifySink,
+    ) -> std::result::Result<(), Stop> {
+        use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
+        self.codec_pages += 1;
+        let slot = v.dict();
+        let skip_decode = vplanted(V::CcSkipsPackedDecode);
+        for i in 0..v.len() {
+            if !matches!(v.kind_at(i), ValueKind::PackedValue | ValueKind::PackedRun) {
+                continue;
+            }
+            let Some(ok) = self.gather(v, i, at, page, gp, rd, sink)? else {
+                // Not gathered (a page past the group): the sum is unknown.
+                self.sum_known = false;
+                continue;
+            };
+            let failed = match crate::compress::parse_raw_len(&self.stored) {
+                Ok((raw, _)) => {
+                    self.raw_sum = self.raw_sum.saturating_add(raw as u64);
+                    if skip_decode {
+                        continue;
+                    }
+                    // A slot whose dictionary failed F14 is not decoded.
+                    let Some(Some(dict)) = self.dicts.get(usize::from(slot)) else {
+                        continue;
+                    };
+                    let r = {
+                        let mut d = sink.pool().checkout(self.table, slot, dict);
+                        d.unpack_ruled(&self.stored).map(|_| ())
+                    };
+                    match r {
+                        Ok(()) => {
+                            self.packed_values += 1;
+                            continue;
+                        }
+                        Err(f) => f,
+                    }
+                }
+                Err(_) => {
+                    self.sum_known = false;
+                    crate::compress::DecodeFault::F6
+                }
+            };
+            if !ok && !self.pages_ok(v, i, at, page, k, rd) {
+                continue;
+            }
+            let (rule, why) = match failed {
+                crate::compress::DecodeFault::F6 => (
+                    Rule::F6,
+                    "raw_len is not canonical, in 2..=65,536 and above the stored length (F6)",
+                ),
+                crate::compress::DecodeFault::F9 => (
+                    Rule::F9,
+                    "the block is not exactly the stored bytes after the varint (F9)",
+                ),
+                crate::compress::DecodeFault::F7 => (
+                    Rule::F7,
+                    "the block does not decode to exactly raw_len bytes (F7)",
+                ),
+            };
+            sink.ruled(
+                P::Structure,
+                page_off(at),
+                format!("key page at {at}: entry {i}, a packed value of slot {slot}: {why}"),
+                RuleFault {
+                    key_page: Some(at),
+                    page: Some(at),
+                    slot: Some(slot),
+                    ..fault(rule)
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Gathers entry `i`'s stored bytes into `stored`. `Some(true)` when
+    /// gathered from the key page alone (its checksum verified), `Some(false)`
+    /// from other pages too (whose hashes `pages_ok` checks on a failure),
+    /// `None` when a page is not in the group.
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &mut self,
+        v: &KeyPageView<'_>,
+        i: usize,
+        at: u32,
+        page: &PageBuf,
+        gp: u32,
+        rd: &mut VerifyReader<'_>,
+        sink: &mut dyn VerifySink,
+    ) -> std::result::Result<Option<bool>, Stop> {
+        self.stored.clear();
+        let from_key_page = match v.value(i) {
+            ValueLoc::Inline { start, end } => {
+                let Some(b) = page.get(start..end) else {
+                    return Ok(None);
+                };
+                self.stored.extend_from_slice(b);
+                true
+            }
+            ValueLoc::Run { start, end } => {
+                let head = v.ilv().map_or(0, |r| usize::from(r.head));
+                let (s, e) = (head + start as usize, head + end as usize);
+                if e <= s {
+                    return Ok(None);
+                }
+                // One value (F5: at most 65,535 bytes), never a doubling.
+                self.stored.reserve_exact(e - s);
+                for j in s / PAGE_SIZE..=(e - 1) / PAGE_SIZE {
+                    let j32 = j as u32;
+                    let no = match v.ilv() {
+                        Some(_) => match v.covered_page(j32) {
+                            Some(no) => no,
+                            None => return Ok(None),
+                        },
+                        None => at + 1 + j32,
+                    };
+                    if no >= gp {
+                        return Ok(None);
+                    }
+                    if rd.page(no).is_none() {
+                        rd.ensure(no, 1, gp)
+                            .map_err(|e| io_stop(sink, &e, page_off(no)))?;
+                    }
+                    let Some(b) = rd.page(no) else {
+                        return Ok(None);
+                    };
+                    let lo = s.max(j * PAGE_SIZE) - j * PAGE_SIZE;
+                    let hi = e.min((j + 1) * PAGE_SIZE) - j * PAGE_SIZE;
+                    self.stored.extend_from_slice(&b[lo..hi]);
+                }
+                false
+            }
+            ValueLoc::None | ValueLoc::Large(_) => return Ok(None),
+        };
+        if self.stored.capacity() > self.stored_charged {
+            self.stored_charged = self.stored.capacity();
+            sink.charge_codec(self.dict_bytes.saturating_add(self.stored_charged as u64));
+        }
+        Ok(Some(from_key_page))
+    }
+
+    /// Whether every page entry `i`'s stored bytes lie in has the hash its
+    /// key page gives it (a run page's or a covered page's `rhash`): a
+    /// decode failure on a page that failed its hash was reported as that.
+    fn pages_ok(
+        &self,
+        v: &KeyPageView<'_>,
+        i: usize,
+        at: u32,
+        _page: &PageBuf,
+        k: &Kernels,
+        rd: &VerifyReader<'_>,
+    ) -> bool {
+        let ValueLoc::Run { start, end } = v.value(i) else {
+            return true;
+        };
+        let head = v.ilv().map_or(0, |r| usize::from(r.head));
+        let (s, e) = (head + start as usize, head + end as usize);
+        if e <= s {
+            return true;
+        }
+        (s / PAGE_SIZE..=(e - 1) / PAGE_SIZE).all(|j| {
+            let j = j as u32;
+            match v.ilv() {
+                Some(_) => {
+                    let (Some(no), Some(h)) = (v.covered_page(j), v.covered_hash(j)) else {
+                        return false;
+                    };
+                    rd.page(no)
+                        .is_some_and(|b| k.xxh3_4096(b, crate::coding::SEED_FILE) == h)
+                }
+                None => rd
+                    .page(at + 1 + j)
+                    .is_some_and(|b| v.run_page_hash_ok(j, b)),
+            }
+        })
+    }
+
+    /// After the walk: F1 (`codec_mask` set, no key page has codec 1) and
+    /// F16 (`packed_raw_bytes` is not the sum of the `raw_len`s), on the
+    /// footer page, when every key page verified (`all_ok`) and every
+    /// value header parsed.
+    fn finish(&self, f: &Footer, footer_no: u32, all_ok: bool, sink: &mut dyn VerifySink) {
+        use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
+        if !all_ok {
+            return;
+        }
+        if self.codec_pages == 0 && !vplanted(V::CcSkipsCodecMaskExact) {
+            sink.ruled(
+                P::Structure,
+                page_off(footer_no),
+                format!(
+                    "footer: codec_mask {:#04x} names simdlz, but no key page has codec 1 (F1)",
+                    f.codec.codec_mask
+                ),
+                RuleFault {
+                    page: Some(footer_no),
+                    ..fault(Rule::F1)
+                },
+            );
+        }
+        if self.sum_known
+            && self.raw_sum != f.codec.packed_raw_bytes
+            && !vplanted(V::CcSkipsPackedRawExact)
+        {
+            sink.ruled(
+                P::Structure,
+                page_off(footer_no),
+                format!(
+                    "footer: packed_raw_bytes {} is not the {} bytes the value headers sum to (F16)",
+                    f.codec.packed_raw_bytes, self.raw_sum
+                ),
+                RuleFault {
+                    page: Some(footer_no),
+                    ..fault(Rule::F16)
+                },
+            );
+        }
+    }
 }
 
 /// IL9 (design 06 §I.5.1 items 1 and 5): a verified get map, kept for
@@ -11204,6 +11716,7 @@ fn verify_groups(
     sink: &mut dyn VerifySink,
     large: &mut Vec<LargeRef>,
     walk: &mut IlvWalk,
+    mut codec: Option<&mut CodecCheck>,
 ) -> std::result::Result<bool, Stop> {
     use crate::verify::{Canary as V, ProblemKind as P, planted as vplanted};
     let gp = f.group_pages;
@@ -11256,6 +11769,7 @@ fn verify_groups(
             }
             None
         } else {
+            let _ = crate::page::take_page_rule();
             let r = match (full, &g) {
                 (Some(t), Some(g)) => t.full_key_check(page, g, sum, None),
                 _ => KeyPageView::parse_summed(page, at, ctx, k, sum),
@@ -11263,10 +11777,17 @@ fn verify_groups(
             match r {
                 Ok(v) => Some(v),
                 Err(e) => {
+                    let tag = crate::page::take_page_rule();
                     if !resync {
-                        let why = e.to_string();
-                        // IL9 (§I.2.3): an ILV key page names its I-rule.
-                        match key_page_rule(&why).filter(|_| ctx.ilv) {
+                        let why = if vplanted(V::RewordsParserFaults) {
+                            "reworded".to_string()
+                        } else {
+                            e.to_string()
+                        };
+                        // IL9 (§I.2.3): an ILV key page names its I-rule;
+                        // slice CC: I1 and the F-rules on every table, from
+                        // the parser's typed tag.
+                        match key_page_rule(tag, ctx.ilv) {
                             Some(rule) => sink.ruled(
                                 P::Structure,
                                 page_off(at),
@@ -11381,6 +11902,14 @@ fn verify_groups(
                     sink.problem(kind, page_off(no), e.to_string());
                 }
             }
+        }
+
+        // Slice CC (C6): its packed values, decoded (codec 1 only: a
+        // codec-0 key page costs this one branch).
+        if v.codec() != 0
+            && let Some(c) = codec.as_deref_mut()
+        {
+            c.key_page(&v, at, page, gp, k, rd, sink)?;
         }
 
         // Its large references.

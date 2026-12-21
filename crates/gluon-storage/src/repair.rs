@@ -510,17 +510,36 @@
 //!   reads (the format bound on the carried page), so one read holds the
 //!   carried page, the key page and its own pages.
 //! - A value whose bytes cross from the carried page into the own pages is
-//!   copied into one buffer of the cursor (at most one value, 64 KiB); every
-//!   other value is lent from the window, as on a runs table.
+//!   copied into one buffer of the cursor (at most one value, 64 KiB, charged
+//!   with the cursor's window in step 3, slice CC); every other value is
+//!   lent from the window, as on a runs table.
 //! - With no footer, a key page is tried with `FLAG_ILV` clear and set
 //!   while the group region's end is found (before the merge); the parsed
 //!   key pages must agree, else the table is one lost range and is never
 //!   read. A footer-less ILV table's window is `16 + window_pages(64, …)`.
 //! - [`TableRepair::unreferenced_value_bytes`] counts, on an ILV table,
-//!   every page of a stretch the walk could not parse after the stretch's
-//!   first page (the key page the walk expected there), less a page the
-//!   next surviving key page carries; a damaged key page inside a stretch
-//!   cannot be told from a value page and counts too.
+//!   exactly the value pages no surviving key page covers (slice CC,
+//!   IL9+IL10 minor 3): the pages of a stretch the walk could not parse,
+//!   after the stretch's first page (the key page the walk expected
+//!   there), less every page a surviving key page covers (its carried page
+//!   and its own pages; a key page up to 16 pages later may carry one, so
+//!   a page is counted once the walk is 16 pages past it), and never a
+//!   damaged key page (a stretch page whose trailer still names it a key
+//!   page of this table: value pages have no trailer).
+//!
+//! # Codec tables (slice CC, design 06 §3.3)
+//!
+//! A codec-1 table's key pages parse under its footer's codec context. A
+//! packed entry (kind 2 or 5) is salvaged only decoded: its stored bytes
+//! verified (as any value's), its slot's dictionary read at the cursor's
+//! open and checked (F14), the value decoded (F6, F7, F9) into the
+//! cursor's buffer and written raw. Otherwise its value is lost: a point
+//! tombstone at its seq (`values_lost`) and a lost range holding its key
+//! (adjacent ones coalesce). With no footer the directory is lost with
+//! it: each key page parses under the codec its own trailer and `aux`
+//! give (so its raw entries are salvaged), and its packed entries are
+//! lost. The cursor's decoder, decoded value and dictionaries are charged
+//! with its window in step 3; a codec-0 table adds nothing.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -607,20 +626,22 @@ pub struct TableRepair {
     /// value verified.
     pub entries_recovered: u64,
     /// Entries whose key and seq verified but whose value did not (a run
-    /// page or a large extent). Each became a point tombstone at its seq.
+    /// page or a large extent; slice CC: a packed value that did not
+    /// decode, or whose dictionary failed F14 or went with the footer).
+    /// Each became a point tombstone at its seq.
     pub values_lost: u64,
     /// Key ranges whose entries were lost with their key page, one per
     /// lost key page (or run of adjacent lost key pages), bounded by the
-    /// neighbouring key pages or index level 0.
+    /// neighbouring key pages or index level 0; slice CC: also each run of
+    /// adjacent packed entries whose values were lost, from its first key
+    /// to its last.
     pub lost_ranges: Vec<KeyRange>,
     /// Whether any of the table's range tombstones were lost.
     pub range_dels_lost: bool,
     /// IL10 (design 06 §I.5.3): on an ILV table, the bytes of the value
-    /// pages no surviving key page covers: every page of a stretch the
-    /// walk could not parse, after the key page that starts it, less a
-    /// page the next surviving key page carries. A damaged key page cannot
-    /// be told from a value page, so one inside a stretch counts too. 0 on
-    /// a runs table.
+    /// pages no surviving key page covers (slice CC: exactly; see the
+    /// module docs): never a page a surviving key page covers, never a
+    /// damaged key page. 0 on a runs table.
     pub unreferenced_value_bytes: u64,
     /// The file name under `<dir>/lost/` the original was moved to (in a
     /// dry run: would be moved to); `None` when its move failed (it is in
@@ -965,10 +986,9 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .iter()
         .map(|c| {
             c.iter()
-                .map(|&i| u64::from(plan.inputs[i].window))
+                .map(|&i| cursor_bytes(&plan.inputs[i]))
                 .max()
                 .unwrap_or(0)
-                * PAGE_SIZE as u64
         })
         .sum();
     // Every range tombstone the merge holds: the tables' and (review 1, M4)
@@ -982,8 +1002,9 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let need = windows.saturating_add(frag_bytes);
     if need > share {
         return Err(Error::OverBudget(format!(
-            "repair: {} cursors need {windows} B of group windows and the range tombstones \
-             {frag_bytes} B, above the background share of {share} B",
+            "repair: {} cursors need {windows} B of group windows (with each ILV cursor's \
+             owned buffer and each codec cursor's decoder, decoded value and dictionaries) \
+             and the range tombstones {frag_bytes} B, above the background share of {share} B",
             plan.cursors.len()
         )));
     }
@@ -1996,6 +2017,35 @@ fn probe(
     Ok(input)
 }
 
+/// What a cursor reading `t` holds (step 3's budget): its window; on an
+/// ILV table (slice CC, minor 6) the `owned` buffer of a value crossing
+/// from its carried page (at most 65,536 bytes: 16 pages; none on a table
+/// of one key page, and at most its `run_value_bytes`); on a codec
+/// table whose footer read (slice CC, C6) its decoder
+/// ([`crate::compress::DECODER_CONTEXT_BYTES`]), its decoded value (at
+/// most 65,536 bytes) and its dictionaries. A codec-0 runs table adds
+/// nothing.
+fn cursor_bytes(t: &Input) -> u64 {
+    let mut b = u64::from(t.window) * PAGE_SIZE as u64;
+    if t.ilv && !planted(Canary::IlvRepairOwnedUncharged) {
+        // A value crosses from a carried page only on a key page after the
+        // table's first (a carried page lies before its key page), and is
+        // at most the table's out-of-line bytes: a one-key-page table, or
+        // one with no out-of-line value, never fills the buffer.
+        let owned = match &t.footer {
+            Some(f) if f.key_pages <= 1 => 0,
+            Some(f) => f.run_value_bytes.min(crate::compress::MAX_RAW_LEN as u64),
+            None => crate::compress::MAX_RAW_LEN as u64,
+        };
+        b += owned;
+    }
+    if let Some(f) = t.footer.as_ref().filter(|f| f.codec.codec_mask != 0) {
+        let dicts: u64 = f.codec.dicts.iter().map(|d| u64::from(d.len)).sum();
+        b += (crate::compress::DECODER_CONTEXT_BYTES + crate::compress::MAX_RAW_LEN) as u64 + dicts;
+    }
+    b
+}
+
 /// IL10 (design 06 §I.5.3): the format bound on how far behind its key
 /// page an ILV range's carried page lies (`ILV_BACK_MAX`).
 const ILV_BACK: u32 = 16;
@@ -2069,8 +2119,12 @@ fn group_end_by_walk(
         let Some(b) = w.page(p) else {
             return Err(Error::corruption("repair: a page not read"));
         };
+        // Slice CC (C6): no footer, so each page's own codec fields stand
+        // in for its codec context ([`page_codec`]).
+        let codec = page_codec(b);
         if let Some((run, ilv)) = ctxs.iter().find_map(|c| {
-            KeyPageView::parse_with_kernels(b, p, c, k)
+            let c = TableContext { codec, ..*c };
+            KeyPageView::parse_with_kernels(b, p, &c, k)
                 .ok()
                 .map(|v| (v.run_pages(), c.ilv))
         }) {
@@ -2868,6 +2922,10 @@ enum Class {
     /// key page's own pages, every page it touches verified, copied into
     /// the reader's buffer (the two parts are not adjacent in the file).
     Owned,
+    /// Slice CC (C6, §3.3): a packed value (kind 2 or 5) whose stored
+    /// bytes verified, decoded with its slot's checked dictionary into the
+    /// reader's `decoded` buffer: the raw value, written raw.
+    Decoded,
 }
 
 /// A large extent's pages, read from the table file a segment (at most 16
@@ -2942,6 +3000,33 @@ struct TableReader {
     owned: Vec<u8>,
     /// IL10: the first page of the stretch the walk could not parse.
     skip_from: Option<u32>,
+    /// Slice CC (IL9+IL10 minor 3): the stretch pages that may be value
+    /// pages no surviving key page covers, ascending: counted once no key
+    /// page later than 16 pages past one can carry it, unless a surviving
+    /// key page covers it first. At most 17 at a time.
+    unref: Vec<u32>,
+    /// Slice CC (C6): the table's codec context, from its footer
+    /// (`derive_codec`: no footer, so each key page's own `codec`, `dict`
+    /// and `aux` are taken as the footer's would be, and its packed
+    /// entries are lost with the directory, §3.3).
+    derive_codec: bool,
+    /// Slice CC (C6): `dicts[s]` is slot `s`'s dictionary (slot 0: none),
+    /// read and checked (F14) at open; `None` for a slot that failed (its
+    /// packed entries are lost). Empty on a codec-0 table and without a
+    /// footer.
+    dicts: Vec<Option<crate::compress::TableDict>>,
+    /// Slice CC (C6): the decoder (made at the first packed entry, fixed
+    /// in size: [`crate::compress::DECODER_CONTEXT_BYTES`]), the slot it
+    /// is bound to, and the decoded value ([`Class::Decoded`], at most
+    /// 65,536 bytes).
+    decoder: Option<crate::compress::ValueDecoder>,
+    bound_slot: Option<u16>,
+    decoded: Vec<u8>,
+    /// Slice CC: the current entry is a packed one whose value is lost,
+    /// and the lost range of such entries being built (adjacent ones
+    /// coalesce).
+    packed_lost: bool,
+    lost_run: Option<KeyRange>,
     entry: PageEntry,
     class: Class,
     /// The last key of the last key page that verified.
@@ -2971,6 +3056,16 @@ impl TableReader {
             .large_first
             .saturating_add(t.large_pages)
             .min(t.pages.saturating_sub(1));
+        // Slice CC (C6, CB review minor 4): the footer's codec context, so
+        // a codec-1 key page parses (it was junk under `NONE`).
+        let codec = t
+            .footer
+            .as_ref()
+            .map_or(crate::page::CodecContext::NONE, |f| f.codec.context());
+        let dicts = match &t.footer {
+            Some(f) if f.codec.codec_mask != 0 => load_dicts(&*file, f, k)?,
+            _ => Vec::new(),
+        };
         Ok(TableReader {
             input,
             number: t.number,
@@ -2986,7 +3081,7 @@ impl TableReader {
                 // IL10 (§I.5.3): the footer's `ILV_TABLE`, or with no
                 // footer the flag every parsed key page agreed on.
                 ilv: t.ilv,
-                codec: crate::page::CodecContext::NONE,
+                codec,
             },
             cands: t.cutoffs.clone(),
             bound,
@@ -2998,7 +3093,7 @@ impl TableReader {
                 large_pages: large_end.saturating_sub(t.large_first),
                 // As `ctx`.
                 ilv: t.ilv,
-                codec: crate::page::CodecContext::NONE,
+                codec,
             },
             large_end,
             p: 0,
@@ -3013,6 +3108,14 @@ impl TableReader {
             g_base: 0,
             owned: Vec::new(),
             skip_from: None,
+            unref: Vec::new(),
+            derive_codec: t.footer.is_none(),
+            dicts,
+            decoder: None,
+            bound_slot: None,
+            decoded: Vec::new(),
+            packed_lost: false,
+            lost_run: None,
             entry: PageEntry {
                 key: Vec::new(),
                 seq: 0,
@@ -3034,6 +3137,9 @@ impl TableReader {
     /// candidate cutoffs; its run pages if so.
     fn parse_at(&mut self, p: u32) -> Option<u32> {
         let b = self.win.page(p)?;
+        if self.derive_codec {
+            self.ctx.codec = page_codec(b);
+        }
         for c in &self.cands {
             self.ctx.cutoffs = *c;
             if let Ok(v) = KeyPageView::parse_with_kernels(b, p, &self.ctx, self.k) {
@@ -3054,6 +3160,7 @@ impl TableReader {
             return Err(Error::corruption("repair: an entry past its key page"));
         }
         v.entry_into(self.g_i, &mut self.entry);
+        let slot = v.dict();
         self.class = match self.entry.value {
             ValueLoc::None => Class::Tomb,
             ValueLoc::Inline { start, end } => Class::Inline(start, end),
@@ -3062,7 +3169,14 @@ impl TableReader {
             // covered page it touches passed this key page's `rhash`.
             ValueLoc::Run { start, end } if self.ilv => {
                 let (a, b) = (self.g_head + start as usize, self.g_head + end as usize);
-                let (j0, j1) = (a / PAGE_SIZE, b.saturating_sub(1).max(a) / PAGE_SIZE);
+                // The planted `IlvRepairJ1PastEnd`: `end / 4,096`, one page
+                // past a value that ends on a page boundary.
+                let j1 = if planted(Canary::IlvRepairJ1PastEnd) {
+                    b / PAGE_SIZE
+                } else {
+                    b.saturating_sub(1).max(a) / PAGE_SIZE
+                };
+                let (j0, j1) = (a / PAGE_SIZE, j1);
                 let ok = (j0..=j1).all(|j| j < 64 && self.g_ok & (1u64 << j) != 0);
                 if !ok {
                     Class::Lost
@@ -3074,6 +3188,9 @@ impl TableReader {
                     match (carried, own) {
                         (Some(x), Some(y)) => {
                             self.owned.clear();
+                            // Exactly one value (at most 65,535 bytes,
+                            // the budget's bound), never a doubling.
+                            self.owned.reserve_exact(x.len() + y.len());
                             self.owned.extend_from_slice(x);
                             self.owned.extend_from_slice(y);
                             Class::Owned
@@ -3092,7 +3209,97 @@ impl TableReader {
             }
             ValueLoc::Large(r) => Class::Large(r),
         };
+        // Slice CC (C6, §3.3): a packed entry is salvaged only decoded,
+        // from verified stored bytes with its slot's checked dictionary;
+        // else its value is lost (a point tombstone, and a lost range).
+        // The planted `CcRepairLendsStored` keeps the stored bytes.
+        self.packed_lost = false;
+        if matches!(
+            self.entry.kind,
+            ValueKind::PackedValue | ValueKind::PackedRun
+        ) && !planted(Canary::CcRepairLendsStored)
+        {
+            self.class = self.unpack(slot);
+            self.packed_lost = matches!(self.class, Class::Lost);
+        }
         Ok(())
+    }
+
+    /// Slice CC (C6): decodes the current packed entry's stored bytes
+    /// (its class) with slot `slot`'s dictionary: [`Class::Decoded`], or
+    /// [`Class::Lost`] when the bytes did not verify, the slot has no
+    /// checked dictionary (it failed F14, or the footer is lost) or the
+    /// decode fails (F6, F7, F9).
+    fn unpack(&mut self, slot: u16) -> Class {
+        if matches!(self.class, Class::Lost | Class::Tomb | Class::Large(_)) {
+            return Class::Lost;
+        }
+        let Some(Some(dict)) = self.dicts.get(usize::from(slot)) else {
+            return Class::Lost;
+        };
+        let dec = match &mut self.decoder {
+            Some(d) => d,
+            None => match crate::compress::ValueDecoder::fixed(self.k.level()) {
+                Ok(d) => self.decoder.insert(d),
+                Err(_) => return Class::Lost,
+            },
+        };
+        if self.bound_slot != Some(slot) {
+            dec.rebind(dict);
+            self.bound_slot = Some(slot);
+        }
+        let stored = value_of(
+            &self.win,
+            self.class,
+            self.ilv,
+            self.g_page,
+            self.g_head,
+            self.g_base,
+            &self.owned,
+            &[],
+        );
+        match dec.unpack_ref(stored) {
+            Ok(v) => {
+                if self.decoded.capacity() == 0 {
+                    self.decoded.reserve_exact(crate::compress::MAX_RAW_LEN);
+                }
+                self.decoded.clear();
+                self.decoded.extend_from_slice(v);
+                Class::Decoded
+            }
+            Err(_) => Class::Lost,
+        }
+    }
+
+    /// Slice CC: the lost range of packed entries, after entry `g_i` was
+    /// decoded: extended by a lost one, else closed into `rep`.
+    fn note_packed(&mut self, rep: &mut TableRepair) {
+        if self.packed_lost {
+            let key = Some(self.entry.key.clone());
+            match &mut self.lost_run {
+                Some(r) => r.upper = key,
+                None => {
+                    self.lost_run = Some(KeyRange {
+                        lower: key.clone(),
+                        upper: key,
+                    })
+                }
+            }
+        } else if let Some(r) = self.lost_run.take() {
+            rep.lost_ranges.push(r);
+        }
+    }
+
+    /// Slice CC (IL9+IL10 minor 3): counts the candidate pages no key page
+    /// at or after `p` can still cover (all of them with `p` = `u32::MAX`).
+    fn settle_unref(&mut self, p: u32, rep: &mut TableRepair) {
+        let gone = self
+            .unref
+            .iter()
+            .take_while(|&&c| u64::from(c) + u64::from(ILV_BACK) < u64::from(p))
+            .count();
+        rep.unreferenced_value_bytes += gone as u64 * PAGE_SIZE as u64;
+        self.unref.drain(..gone);
     }
 
     /// Moves to the next entry; `false` at the table's end. Lost ranges
@@ -3103,6 +3310,7 @@ impl TableReader {
                 if self.g_i + 1 < self.g_n {
                     self.g_i += 1;
                     self.decode()?;
+                    self.note_packed(rep);
                     return Ok(true);
                 }
                 self.prev_last = Some(self.entry.key.clone());
@@ -3110,19 +3318,21 @@ impl TableReader {
                 self.in_group = false;
             }
             if self.p >= self.bound {
+                if let Some(r) = self.lost_run.take() {
+                    rep.lost_ranges.push(r);
+                }
                 if let Some(lower) = self.lost_lower.take() {
                     rep.lost_ranges.push(KeyRange {
                         lower,
                         upper: self.largest.clone(),
                     });
                 }
-                if let Some(s) = self.skip_from.take() {
-                    rep.unreferenced_value_bytes +=
-                        u64::from(self.bound.saturating_sub(s + 1)) * PAGE_SIZE as u64;
-                }
+                self.skip_from = None;
+                self.settle_unref(u32::MAX, rep);
                 return Ok(false);
             }
             let p = self.p;
+            self.settle_unref(p, rep);
             // IL10 (§I.5.3): on an ILV table the window starts up to 16
             // pages back, where the key page's carried page may lie.
             let back = if self.ilv { p.min(ILV_BACK) } else { 0 };
@@ -3173,14 +3383,23 @@ impl TableReader {
                         }
                     }
                 }
-                if let Some(s) = self.skip_from.take() {
-                    // The stretch's pages after its first (the key page
-                    // the walk expected), less the page this one carries.
-                    let mut pages = p.saturating_sub(s + 1);
-                    if range.is_some_and(|r| r.head > 0 && r.base > s && r.base < p) {
-                        pages = pages.saturating_sub(1);
+                // Slice CC (minor 3): a surviving key page covers its
+                // carried page and its own pages: none of them counts. The
+                // planted `IlvRepairUnrefNextOnly` keeps IL10's rule: only
+                // the first survivor after a stretch clears, its carried
+                // page, and the rest counts at once.
+                let first_after = self.skip_from.take().is_some();
+                if let Some(r) = range {
+                    let covered: Vec<u32> = (0..r.covered.min(64))
+                        .filter_map(|j| v.covered_page(j))
+                        .collect();
+                    self.unref.retain(|c| !covered.contains(c));
+                }
+                if planted(Canary::IlvRepairUnrefNextOnly) {
+                    if first_after {
+                        rep.unreferenced_value_bytes += self.unref.len() as u64 * PAGE_SIZE as u64;
                     }
-                    rep.unreferenced_value_bytes += u64::from(pages) * PAGE_SIZE as u64;
+                    self.unref.clear();
                 }
                 self.g_head = range.map_or(0, |r| usize::from(r.head));
                 self.g_base = range.map_or(p.saturating_add(1), |r| r.base);
@@ -3191,6 +3410,7 @@ impl TableReader {
                 self.g_ok = ok;
                 self.in_group = true;
                 self.decode()?;
+                self.note_packed(rep);
                 if let Some(lower) = self.lost_lower.take() {
                     rep.lost_ranges.push(KeyRange {
                         lower,
@@ -3202,38 +3422,35 @@ impl TableReader {
             if self.lost_lower.is_none() {
                 self.lost_lower = Some(self.prev_last.clone().or_else(|| self.smallest.clone()));
             }
-            if self.ilv && self.skip_from.is_none() {
-                self.skip_from = Some(p);
+            if self.ilv {
+                // Slice CC (minor 3): the stretch's first page is the key
+                // page the walk expected; a later one whose trailer still
+                // names it a key page of this table is a damaged key page
+                // (never a value page: ILV value pages have no trailer).
+                if self.skip_from.is_none() {
+                    self.skip_from = Some(p);
+                } else if !self.win.page(p).is_some_and(|b| {
+                    table2::trailer_names(b, self.ctx.object_id, p, PAGE_TYPE_DATA)
+                }) {
+                    self.unref.push(p);
+                }
             }
             self.p = p + 1;
         }
     }
 
-    /// The current entry's value bytes (inline or run).
+    /// The current entry's value bytes (inline, run, owned or decoded).
     fn value(&self) -> &[u8] {
-        match self.class {
-            Class::Inline(a, b) => self
-                .win
-                .page(self.g_page)
-                .and_then(|pg| pg.get(a..b))
-                .unwrap_or(&[]),
-            // IL10: an ILV value lies in one covered page run: from `base`
-            // when the range starts fresh or the value is in the carried
-            // page, else in the own pages after the key page.
-            Class::Run(a, b) if self.ilv => if self.g_head > 0 && a >= PAGE_SIZE {
-                self.win
-                    .bytes(self.g_page.saturating_add(1), a - PAGE_SIZE, b - PAGE_SIZE)
-            } else {
-                self.win.bytes(self.g_base, a, b)
-            }
-            .unwrap_or(&[]),
-            Class::Run(a, b) => self
-                .win
-                .bytes(self.g_page.saturating_add(1), a, b)
-                .unwrap_or(&[]),
-            Class::Owned => &self.owned,
-            _ => &[],
-        }
+        value_of(
+            &self.win,
+            self.class,
+            self.ilv,
+            self.g_page,
+            self.g_head,
+            self.g_base,
+            &self.owned,
+            &self.decoded,
+        )
     }
 
     /// Checks the large extent `r`, reading the value into `out` when
@@ -3253,6 +3470,100 @@ impl TableReader {
                 None => Ok(false),
             },
         }
+    }
+}
+
+/// A reader's current value bytes for `class` (split from
+/// [`TableReader::value`] so the decoder can borrow them).
+#[allow(clippy::too_many_arguments)]
+fn value_of<'a>(
+    win: &'a Window,
+    class: Class,
+    ilv: bool,
+    g_page: u32,
+    g_head: usize,
+    g_base: u32,
+    owned: &'a [u8],
+    decoded: &'a [u8],
+) -> &'a [u8] {
+    match class {
+        Class::Inline(a, b) => win.page(g_page).and_then(|pg| pg.get(a..b)).unwrap_or(&[]),
+        // IL10: an ILV value lies in one covered page run: from `base`
+        // when the range starts fresh or the value is in the carried
+        // page, else in the own pages after the key page.
+        Class::Run(a, b) if ilv => if g_head > 0 && a >= PAGE_SIZE {
+            win.bytes(g_page.saturating_add(1), a - PAGE_SIZE, b - PAGE_SIZE)
+        } else {
+            win.bytes(g_base, a, b)
+        }
+        .unwrap_or(&[]),
+        Class::Run(a, b) => win.bytes(g_page.saturating_add(1), a, b).unwrap_or(&[]),
+        Class::Owned => owned,
+        Class::Decoded => decoded,
+        _ => &[],
+    }
+}
+
+/// Slice CC (C6, design 06 §3.3): a codec table's dictionaries, slot `s`
+/// at `[s]` (slot 0: none), each read and checked (F14); a slot that
+/// fails, or whose pages are short, is `None` (its packed entries are
+/// lost). The planted `CcRepairSkipsDictCheck` takes the bytes unchecked.
+/// Any other I/O error is `Err`.
+fn load_dicts(
+    file: &dyn ReadableFile,
+    f: &Footer,
+    k: &Kernels,
+) -> Result<Vec<Option<crate::compress::TableDict>>> {
+    let c = &f.codec;
+    let mut out = Vec::with_capacity(c.dicts.len() + 1);
+    out.push(Some(crate::compress::TableDict::none()));
+    let mut buf = Vec::new();
+    for d in &c.dicts {
+        let len = d.len as usize;
+        buf.clear();
+        buf.resize(len.div_ceil(PAGE_SIZE) * PAGE_SIZE, 0);
+        let first = u64::from(c.dict_first) + u64::from(d.first);
+        match file.read_exact_at(first * PAGE_SIZE as u64, &mut buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                out.push(None);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let ok =
+            planted(Canary::CcRepairSkipsDictCheck) || table2::check_dict_bytes(&buf, d, k).is_ok();
+        out.push(
+            ok.then(|| crate::compress::TableDict::new(buf.get(..len).unwrap_or_default()).ok())
+                .flatten(),
+        );
+    }
+    Ok(out)
+}
+
+/// Slice CC (C6, §3.3): with no footer, the codec context a key page's own
+/// trailer `codec`, `dict` and header `aux` imply (design 06 §3.1: the
+/// trailer byte at `0xFF5`, the slot at `0xFF6`, `aux` at `0x28`), so a
+/// codec-1 page still parses and its raw entries are salvaged. Its packed
+/// entries are lost: the directory went with the footer.
+fn page_codec(b: &PageBuf) -> crate::page::CodecContext {
+    let codec = b[0xFF5];
+    let dict = u16::from_le_bytes([b[0xFF6], b[0xFF7]]);
+    let aux = u32::from_le_bytes([b[0x28], b[0x29], b[0x2A], b[0x2B]]);
+    if codec != 1 {
+        return crate::page::CodecContext::NONE;
+    }
+    let mut ids = [0u64; crate::page::MAX_DICTS];
+    if let Some(id) = usize::from(dict)
+        .checked_sub(1)
+        .and_then(|s| ids.get_mut(s))
+    {
+        *id = u64::from(aux);
+    }
+    crate::page::CodecContext {
+        codec_mask: crate::page::CODEC_MASK_SIMDLZ,
+        dict_count: dict.min(crate::page::MAX_DICTS as u16) as u8,
+        dict_ids: ids,
     }
 }
 
@@ -3629,7 +3940,9 @@ fn merge(
         let covered = seq < key_cover;
         let (kind, recovered) = match s.class() {
             Class::Tomb => (Kind::Tombstone, true),
-            Class::Inline(..) | Class::Run(..) | Class::Owned => (Kind::Value, true),
+            Class::Inline(..) | Class::Run(..) | Class::Owned | Class::Decoded => {
+                (Kind::Value, true)
+            }
             Class::Lost => (Kind::Tombstone, false),
             Class::Large(r) => {
                 large.clear();
