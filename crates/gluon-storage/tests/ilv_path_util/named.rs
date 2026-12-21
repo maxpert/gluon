@@ -219,3 +219,41 @@ pub fn holes_past_hint() {
     );
     assert_eq!(h, 2, "{what}: each filled hole is hashed once");
 }
+
+/// IL6 review round 1 (§I.3.2, the memo, in reverse): the mirror of
+/// [`uncached_rehash`]. An uncached reverse scan of the uniform fixture
+/// (30 groups) from the last key hashes each value page once per read
+/// buffer it is lent from: the sum, over the group-region reads, of the
+/// value pages each read moved. Stepping back from a group to the one
+/// before it, the earlier group's last page is the later group's first
+/// (the memo); when the later group came from the previous reverse read,
+/// that page was checked in another buffer, so it is hashed again (the
+/// generation counts every replacement of the span buffer).
+pub fn uncached_rehash_rev() {
+    let what = "IL6 uncached reverse scan";
+    let fx = fx_uniform(30, false);
+    let (db, log) = fx.open(|o| o.block_cache_bytes = 0);
+    let h0 = hashes();
+    let got = scan_rev(&db, None).unwrap_or_else(|e| panic!("{what}: scan: {e}"));
+    let h = hashes() - h0;
+    assert!(
+        got == model_back(&fx.model, None),
+        "{what}: the reverse scan returns the model ({} pairs)",
+        got.len()
+    );
+    let reads = fx.group_reads(&log.take());
+    assert!(
+        reads.len() > 1,
+        "{what}: fixture: several reverse reads, so a memo crosses a buffer replacement: \
+         {reads:?}"
+    );
+    let want: u64 = reads.iter().map(|&r| fx.value_pages_in(r)).sum();
+    assert_eq!(
+        h,
+        want,
+        "{what}: value-page hashes: each value page once per read that moved it ({} reads: \
+         {reads:?}); {} value pages in the table",
+        reads.len(),
+        fx.value_pages().len()
+    );
+}

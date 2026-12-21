@@ -15,6 +15,7 @@
 //! | A read-through page verified (`VerifyReadThrough`) | `read_through` |
 //! | A record's range trusted for answers, not only for reads (`IlvMapRangeTrusted`) | `wrong_map` |
 //! | A memo kept across a buffer replacement (`IlvStaleMemo`) | `uncached_rehash` |
+//! | The same, in reverse (`IlvStaleMemo`; IL5-IL8 review round 1) | `uncached_rehash_rev` |
 //! | A memo hit that skips the `rhash[j]` comparison (`IlvMemoSkipsCompare`) | `disagreement` |
 //! | A hole lent without its one-page read and check (`IlvLendFromHole`) | `holes_past_hint` |
 
@@ -87,6 +88,15 @@ fn stale_memo() {
         Canary::IlvStaleMemo,
         "uncached_rehash",
         &named::uncached_rehash,
+    );
+}
+
+#[test]
+fn stale_memo_reverse() {
+    canary(
+        Canary::IlvStaleMemo,
+        "uncached_rehash_rev",
+        &named::uncached_rehash_rev,
     );
 }
 
