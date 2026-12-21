@@ -194,7 +194,8 @@ pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
             4 | 5 => out.flags |= FLAG_HAS_RUN,
             _ => {}
         }
-        out.all_run &= code == 4;
+        // Slice CB: a kind 5 entry is a run too (`code & 6 == 4`).
+        out.all_run &= code & 6 == 4;
         vprev = v;
     }
     out.ok &= vprev == p.vheap_len;

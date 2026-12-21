@@ -201,7 +201,12 @@ fn rd32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// K17 from its documented semantics.
+/// K17 from its documented semantics, with design 06 §3.1's codes (slice
+/// CB, C3): code 2 (`PackedValue`, inline) takes code 0's class rule with
+/// F5's floor (`2 ≤ vlen ≤ lim`) and a `rend` step of 0; code 5
+/// (`PackedRun`) takes code 4's (`vlen = 0`, step above `lim`) with a
+/// `rend` step in `2..=65,535` (F5), sets `HAS_RUN`, and counts as a run
+/// for `all_run` (`code & 6 == 4`).
 fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let fail = ValueSummary {
         ok: false,
@@ -259,10 +264,11 @@ fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
         let step = r as i64 - rp as i64;
         if ro != 0 {
             ok &= rp <= r && r <= 262_144;
-            ok &= if code == 4 {
-                (1..=65_536).contains(&step)
-            } else {
-                step == 0
+            // Slice CB (C3, F5): a kind 5 step is in `2..=65,535`.
+            ok &= match code {
+                4 => (1..=65_536).contains(&step),
+                5 => (2..=65_535).contains(&step),
+                _ => step == 0,
             };
         }
         ok &= match p.role {
@@ -274,8 +280,10 @@ fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 match code {
                     0 => vlen <= lim,
                     1 => vlen == 0,
+                    // Slice CB (C3): code 2 is code 0 with F5's floor.
+                    2 => (2..=lim).contains(&vlen),
                     3 => vlen == 16,
-                    4 => vlen == 0 && step > lim,
+                    4 | 5 => vlen == 0 && step > lim,
                     _ => false,
                 }
             }
@@ -289,8 +297,8 @@ fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
         fancy |= k & 0x3F != 0;
         tomb |= code == 1;
         big |= code == 3;
-        run |= code == 4;
-        out.all_run &= code == 4;
+        run |= code == 4 || code == 5;
+        out.all_run &= code & 6 == 4;
         if code == 3 {
             out.large[i / 64] |= 1 << (i % 64);
         }

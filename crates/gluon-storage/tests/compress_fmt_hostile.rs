@@ -414,9 +414,21 @@ fn f5_steps_on_the_wrong_column() {
 
 // ───────────────────────────── F8 ─────────────────────────────
 
+/// [`one`] with a tombstone anchor in place of the inline one: an anchor
+/// legal under every `(C, O)` (a tombstone has no class rule beyond
+/// `vlen = 0`), so the target entry alone decides the page. With `C` = 0
+/// the inline 20 B anchor of [`one`] breaks the class rule itself.
+fn one_f8(v: V, same: bool) -> PageSpec {
+    let mut s = one(v, same);
+    s.entries[0].v = V::Tomb;
+    s
+}
+
 /// F8: the class follows the stored length under `(C, O)`: kind 2 at or
 /// under the cutoff, kind 5 above, `lim` = `O` for an older version and
-/// capped at 2,048.
+/// capped at 2,048. Each row's page is accepted under its `(C, O)` with
+/// the target made a tombstone (the control), so the row is decided by
+/// F8 alone.
 #[test]
 fn f8_class_follows_the_stored_length() {
     // (C, O, same, kind, length, valid)
@@ -444,10 +456,17 @@ fn f8_class_follows_the_stored_length() {
         } else {
             V::PackedRun(bytes)
         };
-        let s = one(v, same);
+        let s = one_f8(v, same);
         let what = format!("(C, O) = ({c}, {o}), same_key {same}, kind {kind}, {len} B");
         let b = encode(&s).page;
         let x = cx_of(&s, c, o, codec_one(ID1));
+        let control = one_f8(V::Tomb, same);
+        accept(
+            &encode(&control).page,
+            0,
+            &cx_of(&control, c, o, codec_one(ID1)),
+            &format!("{what}: control, the target a tombstone"),
+        );
         if valid {
             accept(&b, 0, &x, &what);
         } else {

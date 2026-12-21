@@ -55,6 +55,7 @@ const F_GROUP_PAGES: usize = 0x38;
 const F_LARGE_FIRST: usize = 0x3C;
 const F_LARGE_PAGES: usize = 0x40;
 const F_FILTER_FIRST: usize = 0x50;
+const F_LARGE_BYTES: usize = 0xB8;
 const F_INDEX_FIRST: usize = 0x64;
 const F_INDEX_ROOT: usize = 0x6C;
 const F_ENTRIES: usize = 0x70;
@@ -848,21 +849,37 @@ fn f12_tiling() {
     Ft::of(&t)
         .shift_after_region(1)
         .reject("a page between region and filter");
-    // With 2 large pages: the region follows them.
+    // With 2 large pages: the region follows them. The large pages hold
+    // `large_value_bytes` in `1..=8,192` (the existing footer rule, checked
+    // after F12) within `raw_value_bytes - run_value_bytes`, so F12 alone
+    // decides.
+    let room = t.footer.raw_value_bytes - t.footer.run_value_bytes;
+    let large = room.min(2 * PAGE as u64);
+    assert!(large >= 1, "fixture: room for large_value_bytes");
     let mut f = Ft::of(&t);
     f.set(F_LARGE_PAGES, 2)
+        .set64(F_LARGE_BYTES, large)
         .set(F_DICT_FIRST, g + 2)
         .shift_after_region(2);
     let got = f.accept("after a large region");
     assert_eq!(
-        (got.codec.dict_first, got.filter_first),
-        (g + 2, g + 3),
+        (
+            got.large_first,
+            got.large_pages,
+            got.large_value_bytes,
+            got.codec.dict_first,
+            got.filter_first
+        ),
+        (g, 2, large, g + 2, g + 3),
         "tiling"
     );
+    // F12 alone: the region at `group_pages`, over the large region.
     f.clone()
         .set(F_DICT_FIRST, g)
         .reject("the region over the large region");
-    // The region does not move the large region.
+    // The region does not move the large region: `large_first` stays
+    // `group_pages` (design 06 P4, the existing bound) with a region and
+    // no large page; that bound alone decides.
     let mut f = Ft::of(&t);
     f.set(F_LARGE_FIRST, g + 1)
         .reject("large_first after the region");
