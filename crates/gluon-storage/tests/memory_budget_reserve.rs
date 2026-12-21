@@ -667,3 +667,169 @@ fn an_ilv_compaction_of_out_of_line_values_fits_its_reserve_term() {
         runs.working
     );
 }
+
+// ───────────────────────────── slice CE (C9a, C9c): compressed jobs ─────────────────────────────
+
+/// Slice CE: compressible JSON-ish text of `n` bytes, seeded by `id`.
+fn text_value(id: u64, n: usize) -> Vec<u8> {
+    const WORDS: [&str; 8] = [
+        "gluon", "packed", "value", "stream", "budget", "reserve", "encode", "window",
+    ];
+    let mut x = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut v = Vec::with_capacity(n + 96);
+    while v.len() < n {
+        let r = next();
+        let rec = format!(
+            "{{\"id\":{},\"k\":\"{} {}\",\"ok\":{}}}\n",
+            r % 100_000,
+            WORDS[(r >> 20) as usize % 8],
+            WORDS[(r >> 30) as usize % 8],
+            (r >> 40) & 1 == 1
+        );
+        v.extend_from_slice(rec.as_bytes());
+    }
+    v.truncate(n);
+    v
+}
+
+/// Writes 16-byte keys with 1,500-2,500 B compressible values from `*next`
+/// until a memtable is sealed.
+fn fill_one_memtable_text(db: &Db, next: &mut u64) {
+    let imms = db.shape().imms;
+    while db.shape().imms == imms {
+        let mut b = WriteBatch::new();
+        for id in *next..*next + 256 {
+            let k = format!("c{id:015}");
+            b.put(k.as_bytes(), &text_value(id, 1_500 + (id % 1_000) as usize));
+        }
+        db.write(&b, false).expect("write");
+        *next += 256;
+    }
+}
+
+/// Every table file in `dir` is packed (`codec_mask` bit 1, the `u8` at
+/// `0xF1` of the footer page), and (`all_dict`) every one, or else at
+/// least one, keeps a dictionary (`dict_count`, the `u8` at `0xF0`): the
+/// jobs measured did encode and train.
+fn assert_packed(dir: &Path, all_dict: bool, when: &str) {
+    let (mut n, mut with_dict) = (0, 0);
+    for e in std::fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.extension().is_none_or(|x| x != "gtb") {
+            continue;
+        }
+        let b = std::fs::read(&p).expect("read a table");
+        let f = &b[b.len() - 4096..];
+        assert!(
+            f[0xF1] == 0b10 && (!all_dict || f[0xF0] == 1),
+            "{when}: {} has codec_mask {:#b} and dict_count {}: the job did not encode \
+             (with a dictionary)",
+            p.display(),
+            f[0xF1],
+            f[0xF0]
+        );
+        with_dict += usize::from(f[0xF0] == 1);
+        n += 1;
+    }
+    assert!(n > 0, "{when}: no table file in {}", dir.display());
+    assert!(with_dict > 0, "{when}: no table kept a dictionary");
+}
+
+/// Slice CE (C9a, design 06 §4.7): with compression on, three flushes of
+/// full memtables of compressible values (each table trains and keeps a
+/// dictionary) and then the compaction of the three into L1 each fit
+/// their reserve terms, which now hold the encode terms. `Manual` mode:
+/// every encode runs on the job's thread (§4.5).
+#[test]
+fn compressed_jobs_fit_their_reserve_terms() {
+    compressed_jobs("reserve-codec", Background::Manual, 2);
+}
+
+/// Slice CE (C9c, §4.5): the same under `Threads` with 4 encode workers:
+/// the encode-ahead window is bounded and inside the terms. The triggers
+/// are raised so no job runs beside the one measured.
+#[test]
+fn compressed_jobs_with_encode_workers_fit_their_reserve_terms() {
+    compressed_jobs("reserve-codec-threads", Background::Threads, 4);
+}
+
+fn compressed_jobs(name: &str, mode: Background, threads: u8) {
+    let _serial = serial();
+    let scratch = Scratch::new(name);
+    let s = scale();
+    let mut o = Options::default();
+    o.background = mode;
+    o.memtable_bytes /= s;
+    o.table_bytes /= s as u64;
+    o.l0_compaction_trigger = 100;
+    o.l0_stop_trigger = 200;
+    o.compression.codec = gluon_storage::compress::Codec::Simdlz;
+    o.compression.threads = threads;
+    let (flush_term, compaction_term) = reserve_terms(&o);
+    let mut off = o.clone();
+    off.compression.codec = gluon_storage::compress::Codec::None;
+    let (flush_off, compaction_off) = reserve_terms(&off);
+    assert!(
+        flush_term > flush_off && compaction_term > compaction_off,
+        "{name}: compression on adds the encode terms: flush {flush_off} → {flush_term}, \
+         compaction {compaction_off} → {compaction_term}"
+    );
+    let dir = scratch.0.join("db");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let db = Db::open(fs, &dir, o.clone()).expect("open");
+    let mut next = 0;
+    if mode == Background::Threads {
+        // A sealed memtable is flushed by the worker at once, so only the
+        // compaction is measured here.
+        for _ in 0..3 {
+            fill_one_memtable_text(&db, &mut next);
+        }
+        db.flush().expect("flush");
+        assert_packed(&dir, false, &format!("{name}: after the flushes"));
+    } else {
+        for i in 0..3 {
+            fill_one_memtable_text(&db, &mut next);
+            let meta_before = db.memory_usage().metadata.live;
+            let (r, peak) = peak_of(|| db.run_background_once());
+            assert!(r.expect("flush"), "a sealed memtable to flush");
+            let u = db.memory_usage();
+            let working = peak.saturating_sub(u.metadata.live.saturating_sub(meta_before));
+            eprintln!(
+                "{name}: flush {i}: working {working} B ({:.2} MiB); flush term \
+                 {flush_term} B ({:.2} MiB)",
+                working as f64 / MIB as f64,
+                flush_term as f64 / MIB as f64
+            );
+            assert!(
+                working <= flush_term,
+                "{name}: a compressed flush held {working} B beyond its table's metadata, \
+                 over the flush term {flush_term} B"
+            );
+        }
+        assert_packed(&dir, true, &format!("{name}: after the flushes"));
+    }
+    let (r, peak) = peak_of(|| db.compact());
+    r.expect("compact");
+    let u = db.memory_usage();
+    assert_eq!(u.background.live, 0, "{name}: no job runs now: {u:?}");
+    let working = peak.saturating_sub(u.metadata.live);
+    eprintln!(
+        "{name}: compaction: working {working} B ({:.2} MiB); compaction term \
+         {compaction_term} B ({:.2} MiB)",
+        working as f64 / MIB as f64,
+        compaction_term as f64 / MIB as f64
+    );
+    assert!(
+        working <= compaction_term,
+        "{name}: a compressed compaction held {working} B beyond its outputs' metadata, over \
+         the compaction term {compaction_term} B"
+    );
+    db.close().expect("close");
+    assert_packed(&dir, false, &format!("{name}: after the compaction"));
+}

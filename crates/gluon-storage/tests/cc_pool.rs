@@ -777,7 +777,10 @@ impl Fs for CheckFs {
 /// §5.3 "held across one decode and never across I/O": no read happens
 /// while the reading thread holds a pool context, through `Db::verify`
 /// (every packed value decoded: `packed_values` > 0) and packed gets
-/// (cold: the table cache emptied first).
+/// (cold: the table cache emptied first). Slice CE (folded CD review gap
+/// 3): and cold forward and reverse scans, `multi_get`, and (C9b) a
+/// `compact_all` that decodes every packed input (`Inline` background:
+/// on this thread).
 #[test]
 fn no_context_is_held_across_a_read() {
     for spec in [
@@ -806,6 +809,54 @@ fn no_context_is_held_across_a_read() {
             db.empty_table_cache();
             check_get(&db, k, fx.model[k].as_ref(), false, &what);
         }
+        let live: Vec<(Vec<u8>, Vec<u8>)> = fx
+            .model
+            .iter()
+            .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+            .collect();
+        for rev in [false, true] {
+            db.empty_table_cache();
+            let mut it = db
+                .iter(gluon_storage::IterOptions::default())
+                .unwrap_or_else(|e| panic!("{what}: iter: {e}"));
+            let mut got = Vec::new();
+            if rev {
+                it.seek_to_last()
+                    .unwrap_or_else(|e| panic!("{what}: seek_to_last: {e}"));
+            } else {
+                it.seek_to_first()
+                    .unwrap_or_else(|e| panic!("{what}: seek_to_first: {e}"));
+            }
+            while let Some(k) = it.key() {
+                got.push((k.to_vec(), it.value().expect("value").to_vec()));
+                if rev {
+                    it.prev().unwrap_or_else(|e| panic!("{what}: prev: {e}"));
+                } else {
+                    it.next().unwrap_or_else(|e| panic!("{what}: next: {e}"));
+                }
+            }
+            if rev {
+                got.reverse();
+            }
+            assert!(got == live, "{what}: the scan (reverse {rev})");
+        }
+        db.empty_table_cache();
+        let keys = fx.packed_keys();
+        let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let got = db
+            .multi_get(&refs)
+            .unwrap_or_else(|e| panic!("{what}: multi_get: {e}"));
+        assert!(
+            got.iter().zip(&keys).all(|(g, k)| *g == fx.model[k]),
+            "{what}: multi_get"
+        );
+        db.put(b"zz one more", b"so compact_all writes").unwrap();
+        db.compact_all()
+            .unwrap_or_else(|e| panic!("{what}: compact_all: {e}"));
+        assert!(
+            fs.reads.load(Ordering::Relaxed) > 0,
+            "{what}: fixture: reads seen"
+        );
         assert!(
             fs.reads.load(Ordering::Relaxed) > 0,
             "{what}: fixture: reads seen"

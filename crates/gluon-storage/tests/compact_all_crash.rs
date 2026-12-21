@@ -87,6 +87,7 @@
 
 mod audit_util;
 mod bg_util;
+mod codec_knob;
 mod compact_all_util;
 mod flush_drop_util;
 mod rdel_e2e_util;
@@ -143,6 +144,7 @@ fn options(seed: u64, cycle: u32) -> Options {
         o.background = mode_of(seed);
         o.max_imms = 8;
         o.value_layout = ilv_layout(seed, cycle);
+        codec_knob::apply(&mut o, cycle);
         o
     }
 }
@@ -179,8 +181,10 @@ fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
 }
 
 /// IL9+IL10: with `GLUON_CRASH_ILV` set, `db` must verify clean.
+/// Slice CE: and with `GLUON_CRASH_CODEC` set (every packed value
+/// decodes).
 fn verify_if_ilv(db: &Db, ctx: &str) {
-    if std::env::var_os("GLUON_CRASH_ILV").is_none() {
+    if std::env::var_os("GLUON_CRASH_ILV").is_none() && !codec_knob::on() {
         return;
     }
     let r = db
@@ -191,6 +195,7 @@ fn verify_if_ilv(db: &Db, ctx: &str) {
         "{ctx}: the recovered store does not verify clean: {:?}",
         r.problems.iter().take(8).collect::<Vec<_>>()
     );
+    codec_knob::note(&r);
 }
 
 fn universe() -> Vec<Vec<u8>> {
@@ -475,7 +480,9 @@ impl Run {
         for _ in 0..n {
             let k = self.u[self.rng.below(self.u.len() as u64) as usize].clone();
             if self.rng.chance(3, 4) {
-                let v = rand_value(&mut self.rng);
+                // Slice CE: `GLUON_CRASH_CODEC` adds compressible
+                // candidates.
+                let v = codec_knob::value(&mut self.rng, rand_value);
                 b.put(&k, &v);
                 after.insert(k, v);
             } else {
@@ -933,6 +940,7 @@ fn pairs_of(m: &Model) -> Vec<(Vec<u8>, Vec<u8>)> {
 fn power_loss_at_every_point_of_a_multi_step_compact_all() {
     let seeds = seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", 100);
     let mut total = Counters::default();
+    codec_knob::begin();
     for &seed in &seeds {
         match catch_unwind(AssertUnwindSafe(|| Run::new(seed).run())) {
             Ok(c) => total.add(&c),
@@ -971,6 +979,7 @@ fn power_loss_at_every_point_of_a_multi_step_compact_all() {
         assert!(total.snapshot_reads > 0, "no snapshot was read: {total:?}");
     }
     assert!(total.completed > 0, "no compact_all completed: {total:?}");
+    codec_knob::end("power_loss_at_every_point_of_a_multi_step_compact_all");
 }
 
 // ---------------------------------------------------------------------------

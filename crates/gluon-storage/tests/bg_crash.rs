@@ -73,6 +73,7 @@
 
 mod audit_util;
 mod bg_util;
+mod codec_knob;
 mod rdel_e2e_util;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -99,6 +100,7 @@ const RELIEVE_L0: usize = 24;
 
 fn for_each_seed<T>(test: &str, f: impl Fn(u64) -> T) -> Vec<T> {
     let mut out = Vec::new();
+    codec_knob::begin();
     for seed in seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", 50) {
         match catch_unwind(AssertUnwindSafe(|| f(seed))) {
             Ok(t) => out.push(t),
@@ -108,6 +110,7 @@ fn for_each_seed<T>(test: &str, f: impl Fn(u64) -> T) -> Vec<T> {
             ),
         }
     }
+    codec_knob::end(test);
     out
 }
 
@@ -132,12 +135,15 @@ fn rand_bytes(rng: &mut SimRng, n: u64) -> Vec<u8> {
 }
 
 fn rand_value(rng: &mut SimRng) -> Vec<u8> {
-    let n = match rng.below(16) {
-        0 => 0,
-        1 => 300 + rng.below(700),
-        _ => 1 + rng.below(60),
-    };
-    rand_bytes(rng, n)
+    // Slice CE: `GLUON_CRASH_CODEC` adds compressible candidates.
+    codec_knob::value(rng, |rng| {
+        let n = match rng.below(16) {
+            0 => 0,
+            1 => 300 + rng.below(700),
+            _ => 1 + rng.below(60),
+        };
+        rand_bytes(rng, n)
+    })
 }
 
 fn rand_key(rng: &mut SimRng, u: &[Vec<u8>]) -> Vec<u8> {
@@ -195,6 +201,7 @@ fn options(seed: u64, cycle: u32) -> Options {
         o.max_imms = 8;
         o.l0_stop_trigger = 64;
         o.value_layout = ilv_layout(seed, cycle);
+        codec_knob::apply(&mut o, cycle);
         o
     }
 }
@@ -231,8 +238,10 @@ fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
 }
 
 /// IL9+IL10: with `GLUON_CRASH_ILV` set, `db` must verify clean.
+/// Slice CE: and with `GLUON_CRASH_CODEC` set (every packed value
+/// decodes).
 fn verify_if_ilv(db: &Db, ctx: &str) {
-    if std::env::var_os("GLUON_CRASH_ILV").is_none() {
+    if std::env::var_os("GLUON_CRASH_ILV").is_none() && !codec_knob::on() {
         return;
     }
     let r = db
@@ -243,6 +252,7 @@ fn verify_if_ilv(db: &Db, ctx: &str) {
         "{ctx}: the recovered store does not verify clean: {:?}",
         r.problems.iter().take(8).collect::<Vec<_>>()
     );
+    codec_knob::note(&r);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

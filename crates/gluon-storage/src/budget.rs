@@ -320,6 +320,16 @@ pub fn reserve_terms(o: &Options) -> (u64, u64) {
     (flush_reserve(o), compaction_reserve(o))
 }
 
+/// Slice CE (C9a, design 06 §4.7 "The minimum-budget fallback", step 2):
+/// [`reserve_terms`] without the dictionary terms (the prefix buffer, the
+/// `EncoderDict`, the trainer): the terms of a store opened in
+/// no-dictionary mode. Equal to [`reserve_terms`] with compression off.
+#[doc(hidden)]
+pub fn reserve_terms_no_dictionary(o: &Options) -> (u64, u64) {
+    let _ = o;
+    todo!("slice CE (C9a): the no-dictionary reserve")
+}
+
 /// Slice CC (C7, design 06 §5.3): the decoder pool's fixed term,
 /// `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES`. A
 /// function of the options alone; taken from the metadata share's

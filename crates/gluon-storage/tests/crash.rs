@@ -130,6 +130,7 @@ use gluon_storage::key::Seq;
 use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 
 mod audit_util;
+mod codec_knob;
 mod rdel_e2e_util;
 
 use audit_util::{
@@ -181,6 +182,7 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 /// seed and how to replay it.
 fn for_each_seed<T>(test: &str, f: impl Fn(u64) -> T) -> Vec<T> {
     let mut out = Vec::new();
+    codec_knob::begin();
     for seed in seeds() {
         match catch_unwind(AssertUnwindSafe(|| f(seed))) {
             Ok(t) => out.push(t),
@@ -190,6 +192,7 @@ fn for_each_seed<T>(test: &str, f: impl Fn(u64) -> T) -> Vec<T> {
             ),
         }
     }
+    codec_knob::end(test);
     out
 }
 
@@ -258,12 +261,15 @@ fn rand_bytes(rng: &mut SimRng, n: u64) -> Vec<u8> {
 }
 
 fn rand_value(rng: &mut SimRng) -> Vec<u8> {
-    let n = match rng.below(16) {
-        0 => 0,
-        1 => 300 + rng.below(700),
-        _ => 1 + rng.below(40),
-    };
-    rand_bytes(rng, n)
+    // Slice CE: `GLUON_CRASH_CODEC` adds compressible candidates.
+    codec_knob::value(rng, |rng| {
+        let n = match rng.below(16) {
+            0 => 0,
+            1 => 300 + rng.below(700),
+            _ => 1 + rng.below(40),
+        };
+        rand_bytes(rng, n)
+    })
 }
 
 fn rand_key(rng: &mut SimRng, u: &[Vec<u8>]) -> Vec<u8> {
@@ -312,6 +318,7 @@ fn options(seed: u64) -> Options {
         o.level_multiplier = 2 + r.below(3);
         o.sync_writes = r.chance(1, 2);
         o.value_layout = value_layout(seed, 0);
+        codec_knob::apply(&mut o, 0);
         o
     }
 }
@@ -690,6 +697,7 @@ impl Run {
     fn opts(&self) -> Options {
         let mut o = options(self.seed);
         o.value_layout = value_layout(self.seed, self.cycle);
+        codec_knob::apply(&mut o, self.cycle);
         o
     }
 
@@ -1544,7 +1552,9 @@ impl Run {
         assert_eq!(got, want, "{ctx}: multi_get after reopen (k = {k})");
         // IL9+IL10 (§I.8 IL10): with ILV on, a recovered store verifies
         // clean.
-        if ilv_knob() && !rotted {
+        // Slice CE: and with `GLUON_CRASH_CODEC` (every packed value
+        // decodes).
+        if (ilv_knob() || codec_knob::on()) && !rotted {
             let r = db
                 .verify()
                 .unwrap_or_else(|e| panic!("{ctx}: verify after reopen (k = {k}): {e}"));
@@ -1553,6 +1563,7 @@ impl Run {
                 "{ctx}: the recovered store does not verify clean (k = {k}): {:?}",
                 r.problems.iter().take(8).collect::<Vec<_>>()
             );
+            codec_knob::note(&r);
         }
         Some(k)
     }

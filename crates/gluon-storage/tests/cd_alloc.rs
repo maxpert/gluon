@@ -331,6 +331,22 @@ fn multi_get_of_packed_keys_keeps_its_scratch() {
 /// holds at least 65,535 B more, and at most 64 KiB + 4 KiB more.
 #[test]
 fn a_cross_page_packed_get_charges_its_scratch() {
+    cross_page_charge("get", |db, k| {
+        db.get(k).expect("get").expect("live");
+    });
+}
+
+/// Slice CE (folded CD review gap 3): the same through `multi_get`, which
+/// keeps its scratch across the keys it reads.
+#[test]
+fn a_cross_page_packed_multi_get_charges_its_scratch() {
+    cross_page_charge("multi_get", |db, k| {
+        let got = db.multi_get(&[k]).expect("multi_get");
+        assert!(got[0].is_some(), "multi_get: live");
+    });
+}
+
+fn cross_page_charge(op: &str, read: impl Fn(&Db, &[u8]) + Sync) {
     let mut fails = Fails::default();
     for layout in [ValueLayout::Runs, ilv4()] {
         for dict in [true, false] {
@@ -355,7 +371,7 @@ fn a_cross_page_packed_get_charges_its_scratch() {
                     check_get(&db, &k2, fx.model[&k2].as_ref(), false, &what);
                     check_get(&db, &k2, fx.model[&k2].as_ref(), false, &what);
                     let base = metadata(&db);
-                    check_get(&db, &big, fx.model[&big].as_ref(), false, &what);
+                    read(&db, &big);
                     let held = metadata(&db) as i64 - base as i64;
                     db.close().expect("close");
                     held
@@ -364,12 +380,12 @@ fn a_cross_page_packed_get_charges_its_scratch() {
                 .expect("reader thread")
             });
             println!(
-                "cd_alloc report: {what}: a get of the 65,535 B stored value: metadata share +{held} B"
+                "cd_alloc report: {what}: a {op} of the 65,535 B stored value: metadata share +{held} B"
             );
             fails.check(|| {
             assert!(
                 (65_535..=65_536 + 4_096).contains(&held),
-                "{what}: after a get of the 65,535 B stored value (it crosses pages) the reader-held \
+                "{what}: after a {op} of the 65,535 B stored value (it crosses pages) the reader-held \
                  charge grew {held} B: want its 64 KiB scratch charged (65,535..=69,632 B)"
             );
             });
@@ -423,9 +439,20 @@ fn held_at(db: &Db, big: &[u8], want: &[u8], what: &str) -> Held {
 /// first.
 #[test]
 fn iterator_charges_every_buffer_it_adds_for_a_packed_value() {
+    iterator_charges(true);
+}
+
+/// Slice CE (folded CD review gap 3): the same with no dictionary (slot
+/// 0: the iterator's slot-0 decoder and buffers).
+#[test]
+fn iterator_charges_every_buffer_it_adds_for_a_slot0_packed_value() {
+    iterator_charges(false);
+}
+
+fn iterator_charges(dict: bool) {
     let mut fails = Fails::default();
     for layout in [ValueLayout::Runs, ilv4()] {
-        let spec = edge_spec(Spec::new(Shape::L1, layout, true));
+        let spec = edge_spec(Spec::new(Shape::L1, layout, dict));
         let (fx, tw) = with_twin(&spec, Twin::Stored);
         let what = fx.what();
         let big = key(EDGE_MAX);

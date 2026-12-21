@@ -3479,4 +3479,55 @@ mod tests {
         assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
         drop(h);
     }
+    /// Slice CE (folded CD review gap 3): `TableDicts::mark_pending`
+    /// counts the entry's charge and every loaded slot's charge as
+    /// pending, each once; a slot not loaded yet or kept as `Bad` adds
+    /// nothing.
+    #[test]
+    fn table_dicts_mark_pending_counts_every_loaded_slot_once() {
+        let (_ledger, cache) = cache_with(1 << 30);
+        let charged = |bytes: u64| {
+            let mut c = MetaCharge::in_cache(&cache);
+            c.set(bytes);
+            c
+        };
+        let d = TableDicts {
+            slots: (0..4).map(|_| OnceLock::new()).collect(),
+            charge: charged(100),
+        };
+        let dict = |n: usize| crate::compress::TableDict::new(&vec![7u8; n]).unwrap();
+        d.slots[0]
+            .set(SlotDict::Loaded {
+                dict: dict(64),
+                charge: charged(1_000),
+            })
+            .unwrap();
+        d.slots[1].set(SlotDict::Bad("bad".to_owned())).unwrap();
+        d.slots[3]
+            .set(SlotDict::Loaded {
+                dict: dict(64),
+                charge: charged(20_000),
+            })
+            .unwrap();
+        assert_eq!(d.charged(), 21_100, "fixture: the charges");
+        assert_eq!(
+            cache.pending.load(Ordering::SeqCst),
+            0,
+            "fixture: nothing pending"
+        );
+        d.mark_pending();
+        assert_eq!(
+            cache.pending.load(Ordering::SeqCst),
+            21_100,
+            "the entry's charge and both loaded slots' charges are pending"
+        );
+        d.mark_pending();
+        assert_eq!(cache.pending.load(Ordering::SeqCst), 21_100, "each once");
+        drop(d);
+        assert_eq!(
+            cache.pending.load(Ordering::SeqCst),
+            0,
+            "nothing pending once released"
+        );
+    }
 }

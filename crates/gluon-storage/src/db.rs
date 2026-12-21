@@ -5010,6 +5010,12 @@ impl Db {
         self.core.decoder_pool.stats()
     }
 
+    /// Slice CE (C9a, design 06 §4.7): the store's compression write mode,
+    /// fixed at open from the options alone (the minimum-budget fallback).
+    pub fn compression_mode(&self) -> crate::compress::WriteMode {
+        todo!("slice CE (C9a): the minimum-budget fallback")
+    }
+
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
     pub fn io_stats(&self) -> crate::fs::gate::IoStats {
         self.core.gate.stats()

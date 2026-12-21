@@ -743,8 +743,8 @@ pub const MAX_DECODER_CONTEXTS: u8 = 64;
 /// the two N P-dict runs).
 pub const DEFAULT_DECODER_CONTEXTS: u8 = 4;
 
-/// Slice CC (C7, design 06 §11.1): the read-side compression options. Only
-/// `decoder_contexts` exists before C9a adds the writer fields.
+/// Slice CC (C7, design 06 §11.1, §I.6): the compression options. Slice
+/// CE (C9a) adds the writer fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CompressionOptions {
@@ -752,14 +752,53 @@ pub struct CompressionOptions {
     /// `InvalidArgument` at open. The pool is created and charged at every
     /// open, whatever the writer options.
     pub decoder_contexts: u8,
+    /// Slice CE (C9a, §I.6, §11.1): the codec of every table writer except
+    /// a compaction with nothing below its output (a flush always uses
+    /// it). Default [`Codec::None`] until OPT1.
+    pub codec: Codec,
+    /// Slice CE (C9a): the codec of a compaction whose output level has no
+    /// table below it when the job is picked (`Job::bottom`); `None` = the
+    /// same as `codec`. Default `None`.
+    pub bottommost_codec: Option<Codec>,
+    /// Slice CE (C9a, §4.4 step 2): a value is a candidate only above this
+    /// raw length. Default 512; `64..=65_536`, else `InvalidArgument`.
+    pub min_value_bytes: u32,
+    /// Slice CE (C9a, C9c, §4.5): the managed encode workers. Default 2;
+    /// `1..=16`, else `InvalidArgument`. Changes no byte.
+    pub threads: u8,
 }
 
 impl Default for CompressionOptions {
     fn default() -> Self {
         CompressionOptions {
             decoder_contexts: DEFAULT_DECODER_CONTEXTS,
+            codec: Codec::None,
+            bottommost_codec: None,
+            min_value_bytes: 512,
+            threads: 2,
         }
     }
+}
+
+/// Slice CE (C9a, §4.7 "The minimum-budget fallback"): how an open store's
+/// table writers compress, fixed at open from the options alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    /// Both codecs `None`: no table writer encodes.
+    Off,
+    /// The budget holds the full reserve: per-table dictionaries (§4.3).
+    Dictionaries,
+    /// The budget holds the reserve without the dictionary terms: no
+    /// prefix, no training, every table written with `dict_count` 0;
+    /// candidates still gated and encoded with no dictionary.
+    NoDictionary,
+}
+
+/// Slice CE (C9c, §4.5): the managed encode worker threads running in this
+/// process now, over every open store (started with a store, joined when
+/// it closes).
+pub fn encode_worker_threads() -> usize {
+    todo!("slice CE (C9c): managed encode workers")
 }
 
 /// Slice CC (C7): what a [`DecoderPool`] did since it was made.
