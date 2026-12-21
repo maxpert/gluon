@@ -71,7 +71,9 @@ const ROW: &str = "hitpath row:";
 const KEY_SIZE: usize = 16;
 const VALUE_SIZE: usize = 100;
 const CACHE: u64 = 256 << 20;
-/// The budget `gluon-bench` derived for this cache in the h2h cached cell.
+/// The budget `gluon-bench` derived for this cache in the h2h cached cell,
+/// before slice CC; [`options`] adds the decoder pool (C7, m5: taken from
+/// the metadata share), as `gluon-bench`'s `default_budget` now does.
 const BUDGET: u64 = 501_094_576;
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -187,7 +189,7 @@ fn sequence(dist: Dist, zipf: &Zipf, keys: u64, t: usize, ops: usize) -> Vec<u32
 fn options(adaptive: bool) -> Options {
     let mut o = Options::default();
     o.block_cache_bytes = CACHE;
-    o.memory_budget = BUDGET;
+    o.memory_budget = BUDGET + gluon_storage::budget::decoder_pool_bytes(&o);
     o.background = Background::Threads;
     o.adaptive_io = adaptive;
     o

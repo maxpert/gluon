@@ -384,13 +384,15 @@ struct EngineSel {
 /// Gluon's memory budget when `--memory-budget` is not given (slice 028):
 /// the shares the options configure plus the minimums, so that any
 /// configuration opens: memtables `memtable_bytes × (max_imms + 1)`, the
-/// block cache, the background reserve, and the 16 MiB metadata floor; at
-/// least the 256 MiB minimum budget.
+/// block cache, the background reserve, the decoder pool (slice CC, C7:
+/// `budget::decoder_pool_bytes`, taken from the metadata share) and the
+/// 16 MiB metadata floor; at least the 256 MiB minimum budget.
 fn default_budget(o: &Options) -> u64 {
     let memtables = (o.memtable_bytes as u64).saturating_mul((o.max_imms as u64).saturating_add(1));
     memtables
         .saturating_add(o.block_cache_bytes)
         .saturating_add(budget::background_reserve(o))
+        .saturating_add(budget::decoder_pool_bytes(o))
         .saturating_add(budget::MIN_METADATA_BYTES)
         .max(budget::MIN_MEMORY_BUDGET)
 }

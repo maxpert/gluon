@@ -171,7 +171,8 @@ fn value(id: u64, v: u8) -> [u8; VALUE_LEN] {
 }
 
 /// The shares: 1 MiB memtables (2 MiB with the sealed one), 1 KiB blocks
-/// (one entry each), 1 MiB tables, metadata at its 16 MiB floor and the
+/// (one entry each), 1 MiB tables, metadata at its 16 MiB floor, the
+/// decoder pool (slice CC, C7, m5: taken from the metadata share) and the
 /// block cache the rest of 256 MiB. L1's target is large, so the data
 /// lands in L1 and only L0 → L1 compactions run.
 fn opts(mode: Background, fs_for_probe: &SimFs) -> Options {
@@ -194,7 +195,8 @@ fn opts_l0(mode: Background, trigger: usize, stop: usize, fs_for_probe: &SimFs) 
     o.block_cache_bytes = 0;
     o.max_open_files = None;
     let bg = background_limit(&o, fs_for_probe);
-    let fixed = 2 * MIB + bg + METADATA_FLOOR;
+    let pool = gluon_storage::budget::decoder_pool_bytes(&o);
+    let fixed = 2 * MIB + bg + pool + METADATA_FLOOR;
     assert!(fixed < BUDGET, "fixture: shares {fixed} B leave no cache");
     o.block_cache_bytes = BUDGET - fixed;
     o.memory_budget = BUDGET;

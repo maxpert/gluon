@@ -482,17 +482,15 @@ fn big_options(mode: Background, cache: u64) -> Options {
 const BUDGET: u64 = 256 * MIB;
 
 /// The block cache that leaves the metadata share at its 16 MiB floor in
-/// `BUDGET`.
+/// `BUDGET`, after the decoder pool (slice CC, C7, m5: taken from the
+/// metadata share).
 fn big_cache(sim: &SimFs) -> u64 {
-    let db = Db::open(
-        Arc::new(sim.clone()),
-        Path::new("/probe"),
-        big_options(Background::Inline, 0),
-    )
-    .expect("probe open");
+    let probe = big_options(Background::Inline, 0);
+    let pool = gluon_storage::budget::decoder_pool_bytes(&probe);
+    let db = Db::open(Arc::new(sim.clone()), Path::new("/probe"), probe).expect("probe open");
     let u = db.memory_usage();
     db.close().expect("probe close");
-    BUDGET - u.memtables.limit - u.background.limit - METADATA_FLOOR
+    BUDGET - u.memtables.limit - u.background.limit - pool - METADATA_FLOOR
 }
 
 /// `BIG_KEYS` keys in about 40 tables below L0 on `GateFs(SimFs)`, with

@@ -42,7 +42,9 @@
 //!   flushed into the L0 table that is packed: it holds tombstones, inline
 //!   raw values, raw run values (incompressible), packed values inline
 //!   (kind 2, stored at or under 512 B) and in the run or stream (kind 5),
-//!   and one large value (70,000 B).
+//!   and one large value (70,000 B). Both packed kinds occur with and
+//!   without the dictionary: one key in ten holds repetitive text that
+//!   packs to kind 2 even with no dictionary ([`value`]).
 //! - **`L1`:** the same values written once, flushed and compacted: one
 //!   bottom table (no tombstones, seqs zeroed), loaded on demand and not
 //!   pinned, so `Db::empty_table_cache` unloads it.
@@ -157,6 +159,18 @@ pub fn value(i: u64) -> Vec<u8> {
         4 => {
             let n = 700 + r.below(300) as usize;
             noise(&mut r, n)
+        }
+        9 => {
+            // One 150-250 B noise unit repeated to 700-1,400 B: it packs
+            // to about the unit (under `C`, so kind 2) with or without a
+            // dictionary, so every spec has kind 2 entries (without one
+            // the 1,500-3,000 B text above packs to 645-1,170 B: kind 5).
+            // The unit is noise so the stored length stays at 128 B or
+            // more: its varint is as wide as `raw_len`'s (`plant_f6`).
+            let unit = 150 + r.below(100) as usize;
+            let u = noise(&mut r, unit);
+            let n = 700 + r.below(700) as usize;
+            u.iter().copied().cycle().take(n).collect()
         }
         _ => {
             let n = 10 + r.below(90) as usize;

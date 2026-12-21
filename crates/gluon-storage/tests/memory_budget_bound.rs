@@ -291,7 +291,8 @@ fn open_std(dir: &Path, o: Options) -> Db {
 }
 
 /// The shares of the workload: 24 MiB memtables (72 MiB with two sealed),
-/// 4 KiB blocks and 4 MiB tables, metadata at its 16 MiB floor, and the
+/// 4 KiB blocks and 4 MiB tables, metadata at its 16 MiB floor, the
+/// decoder pool (slice CC, C7, m5: taken from the metadata share), and the
 /// block cache the rest of 256 MiB.
 fn workload_opts(mode: Background) -> Options {
     let mut o = Options::default();
@@ -306,7 +307,8 @@ fn workload_opts(mode: Background) -> Options {
     o.background = mode;
     o.block_cache_bytes = 0;
     let bg = background_limit(&o);
-    let fixed = memtables_share(&o).unwrap() + bg + MIN_METADATA;
+    let pool = gluon_storage::budget::decoder_pool_bytes(&o);
+    let fixed = memtables_share(&o).unwrap() + bg + pool + MIN_METADATA;
     assert!(
         fixed < MIN_BUDGET,
         "fixture: shares {fixed} B leave no cache"
