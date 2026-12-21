@@ -1,0 +1,46 @@
+[package]
+name = "simdlz"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+authors.workspace = true
+description = "LZ77-family block compressor for small blocks with an optional shared dictionary and run-time SIMD dispatch (NEON, SSE4.2, AVX2)"
+keywords = ["compression", "lz77", "simd", "dictionary"]
+categories = ["compression"]
+readme = "README.md"
+# TODO(owner): placeholder, not a real URL. Set the real repository URL (and `homepage`, if different)
+# before publishing; `tests/packaging.rs` only checks that the key is present.
+repository = "https://github.com/OWNER/simdlz"
+documentation = "https://docs.rs/simdlz"
+# What ships: the sources, the README and the licences. Not the tests (their golden vectors are
+# several MiB) nor the bench crate.
+include = ["/src/**/*.rs", "/README.md", "/LICENSE", "/LICENSE-THIRD-PARTY", "/Cargo.toml"]
+
+[features]
+default = ["std"]
+# Required in 0.1 (ISA detection, std::error::Error); building without it is a compile error.
+std = []
+# simdlz::frame (FORMAT.md §2).
+frame = []
+
+[dependencies]
+# XXH3-64: the encoder-dictionary blob checksum (FORMAT.md §4) and the frame hashes (§2).
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+# Golden-vector digests (FORMAT.md §3) and frame vectors in the tests only.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# `--cfg simdlz_internal` (a compiler flag, never a Cargo feature, so no dependent crate can turn
+# it on) builds the #[doc(hidden)] per-ISA entry points used by simdlz-bench and the differential
+# tests: RUSTFLAGS="--cfg simdlz_internal" cargo test -p simdlz --release --test isa_diff
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(simdlz_internal)'] }
+
+[package.metadata.docs.rs]
+features = ["frame"]
+
+[[test]]
+name = "frame"
+required-features = ["frame"]

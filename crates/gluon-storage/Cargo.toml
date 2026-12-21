@@ -13,6 +13,7 @@ crossbeam-epoch = "0.9"
 getrandom = "0.4"
 gluon-simd = { path = "../gluon-simd" }
 gluon-sys = { path = "../gluon-sys" }
+simdlz = { path = "../../vendor/simdlz" }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [lints]
