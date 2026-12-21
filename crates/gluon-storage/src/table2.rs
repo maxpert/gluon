@@ -3130,9 +3130,23 @@ pub struct Found {
     /// `Large`: the extent; `None`: a tombstone.
     pub value: ValueLoc,
     /// Slice CD (C8): a packed value's dictionary slot, its key page's
-    /// trailer `dict` (design 06 §3.1); 0 for any other kind.
-    pub dict: u16,
+    /// trailer `dict` (design 06 §3.1, at most 8 on a page that parsed;
+    /// 255 stands for any larger one); 0 for any other kind. A `u8`, so
+    /// `Found` stays 48 bytes.
+    pub dict: u8,
 }
+
+/// Slice CD (C8, C10): whether `k` is a packed kind (2 or 5), by one
+/// shift of a constant: no compare chain on a codec-0 read's path.
+#[inline(always)]
+pub(crate) fn is_packed(k: ValueKind) -> bool {
+    const PACKED: u8 = (1 << ValueKind::PackedValue as u8) | (1 << ValueKind::PackedRun as u8);
+    (PACKED >> (k as u8 & 7)) & 1 == 1
+}
+
+// Slice CD: the slot did not grow a point read's result (48 bytes before).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Found>() == 48);
 
 /// A multiplicative hasher for `(logical page, class)` keys: the cache
 /// stand-in's keys are page numbers the table chose, so a fast hash is
@@ -4575,8 +4589,8 @@ impl Table2 {
                     value: v.value(i),
                     // Read only for a packed kind: a raw get does not touch
                     // the trailer.
-                    dict: if matches!(kind, ValueKind::PackedValue | ValueKind::PackedRun) {
-                        v.dict()
+                    dict: if is_packed(kind) {
+                        u8::try_from(v.dict()).unwrap_or(u8::MAX)
                     } else {
                         0
                     },
@@ -9891,10 +9905,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             v.entry_into(i, &mut self.entry);
             // Slice CD (C10): a packed value's dictionary slot, read from
             // the trailer only for a packed kind.
-            dict = if matches!(
-                self.entry.kind,
-                ValueKind::PackedValue | ValueKind::PackedRun
-            ) {
+            dict = if is_packed(self.entry.kind) {
                 v.dict()
             } else {
                 0

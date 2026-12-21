@@ -2318,8 +2318,8 @@ impl LoadedTable {
         else {
             return Ok(None);
         };
-        if matches!(f.kind, ValueKind::PackedValue | ValueKind::PackedRun) {
-            self.packed_read(f.dict, out)?;
+        if crate::table2::is_packed(f.kind) {
+            self.packed_read(u16::from(f.dict), out)?;
         }
         Ok(Some((f.kind, f.seq)))
     }
