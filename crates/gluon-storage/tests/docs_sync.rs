@@ -1681,3 +1681,58 @@ example! { macro_self_test {
 
 // The doc examples of COMPRESSION.md go below this line, each between its
 // BEGIN and END marker comments (see section 4 of the module docs).
+
+// BEGIN EXAMPLE settings
+example! { settings {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gluon_storage::compress::Codec;
+    use gluon_storage::db::ValueLayout;
+    use gluon_storage::fs::SimFs;
+    use gluon_storage::{Db, Options};
+
+    let fs = Arc::new(SimFs::new());
+    let dir = Path::new("/db");
+
+    let mut options = Options::default();
+    options.value_layout = ValueLayout::Interleaved { max_back: 4 };
+    options.inline_value_max = 1024;
+    options.lean_pages = true;
+    options.compression.codec = Codec::Simdlz;
+    // No reserve file, since this store lives in memory.
+    options.reserve_bytes = Some(0);
+
+    // Values that are long enough to be candidates, and repetitive.
+    let key = |i: u32| format!("event{i:06}").into_bytes();
+    let value = |i: u32| format!("{{\"id\":{i},\"type\":\"PushEvent\"}}").repeat(30);
+    // How many values the store holds compressed.
+    let compressed = |db: &Db| -> u64 {
+        let report = db.verify().unwrap();
+        assert_eq!(report.problems_total, 0);
+        report.table_reports.iter().map(|t| t.packed_values).sum()
+    };
+
+    let db = Db::open(fs.clone(), dir, options.clone()).unwrap();
+    for i in 0..1000 {
+        db.put(&key(i), value(i).as_bytes()).unwrap();
+    }
+    db.compact_all().unwrap();
+    assert_eq!(compressed(&db), 1000);
+    assert!(db.stats().levels.iter().any(|l| l.packed_raw_bytes > 0));
+    db.close().unwrap();
+
+    // Turn compression off. The compressed tables stay readable.
+    options.compression.codec = Codec::None;
+    options.compression.bottommost_codec = None;
+    let db = Db::open(fs.clone(), dir, options).unwrap();
+    assert_eq!(db.get(&key(7)).unwrap(), Some(value(7).into_bytes()));
+
+    // Convert: one write, here a delete of an unused key, then compact_all.
+    db.delete(b"unused-key").unwrap();
+    db.compact_all().unwrap();
+    assert_eq!(compressed(&db), 0);
+    assert_eq!(db.get(&key(7)).unwrap(), Some(value(7).into_bytes()));
+    db.close().unwrap();
+} }
+// END EXAMPLE settings

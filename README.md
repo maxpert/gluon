@@ -102,6 +102,34 @@ Source: `the design notes`.
 - Floor analysis: `the design notes`
 - Range delete: `the design notes`
 
+## Settings
+
+Value compression and table layout are set in `Options`. [COMPRESSION.md](COMPRESSION.md) explains each setting, its evidence, its memory cost and how to convert a store.
+
+| Option | Default | Range |
+|---|---|---|
+| `value_layout` | `Interleaved { max_back: 4 }` | `Runs`, or `Interleaved` with `max_back` `1..=16` |
+| `interleave_get_pages` | 8 | `1..=64` |
+| `inline_value_max` | 1,024 | `0..=2,048` |
+| `old_version_inline_max` | 0 | `0..=inline_value_max` |
+| `lean_pages` | true | `bool` |
+| `key_page_share` | 50 | `0..=100` |
+| `compression.codec` | `Simdlz` | `None`, `Simdlz` |
+| `compression.bottommost_codec` | `None` (same as `codec`) | `None`, `Some(codec)` |
+| `compression.min_value_bytes` | 512 | `64..=65_536` |
+| `compression.threads` | 2 | `1..=16` |
+| `compression.decoder_contexts` | 8 | `1..=64` |
+
+When to change them:
+
+- Set `compression.codec` to `None` if your data does not compress or decode CPU matters more than space.
+- Raise `compression.decoder_contexts` for more concurrent readers of compressed values.
+- Raise `compression.threads` to load faster with `Background::Threads`.
+- When you raise `block_cache_bytes`, raise `memory_budget` too, or the store may open without compression dictionaries.
+- Leave the layout settings alone unless a measurement on your own data and device says otherwise.
+
+The performance tables above were measured with no compression on either engine. No head-to-head with compression on has been run.
+
 ## Durability compared with RocksDB
 
 Each row states what each engine does, with sources. RocksDB values are the 11.8.1 defaults, the version used in the head-to-head. Gluon paths are under `crates/gluon-storage/` unless they start with `docs/` or name a root file. Where the two engines have an equivalent mechanism, the row says "Both".
