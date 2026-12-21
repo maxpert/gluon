@@ -537,9 +537,12 @@
 //! tombstone at its seq (`values_lost`) and a lost range holding its key
 //! (adjacent ones coalesce). With no footer the directory is lost with
 //! it: each key page parses under the codec its own trailer and `aux`
-//! give (so its raw entries are salvaged), and its packed entries are
-//! lost. The cursor's decoder, decoded value and dictionaries are charged
-//! with its window in step 3; a codec-0 table adds nothing.
+//! give (so its raw entries are salvaged); its slot-0 packed entries need
+//! no dictionary and are still decoded from verified bytes, and those of
+//! slots 1 and up are lost. The cursor's decoder, decoded value and
+//! dictionaries are charged with its window in step 3; a codec-0 table
+//! adds nothing, and a footer-less one is charged the decoder and decoded
+//! value (its codec is unknown).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -2023,8 +2026,10 @@ fn probe(
 /// of one key page, and at most its `run_value_bytes`); on a codec
 /// table whose footer read (slice CC, C6) its decoder
 /// ([`crate::compress::DECODER_CONTEXT_BYTES`]), its decoded value (at
-/// most 65,536 bytes) and its dictionaries. A codec-0 runs table adds
-/// nothing.
+/// most 65,536 bytes) and its dictionaries; on a table whose footer did
+/// not read, the decoder and decoded value (its codec is unknown and its
+/// slot-0 packed values are decoded; no dictionary is read). A codec-0
+/// runs table adds nothing.
 fn cursor_bytes(t: &Input) -> u64 {
     let mut b = u64::from(t.window) * PAGE_SIZE as u64;
     if t.ilv && !planted(Canary::IlvRepairOwnedUncharged) {
@@ -2039,9 +2044,16 @@ fn cursor_bytes(t: &Input) -> u64 {
         };
         b += owned;
     }
-    if let Some(f) = t.footer.as_ref().filter(|f| f.codec.codec_mask != 0) {
-        let dicts: u64 = f.codec.dicts.iter().map(|d| u64::from(d.len)).sum();
-        b += (crate::compress::DECODER_CONTEXT_BYTES + crate::compress::MAX_RAW_LEN) as u64 + dicts;
+    let decode = (crate::compress::DECODER_CONTEXT_BYTES + crate::compress::MAX_RAW_LEN) as u64;
+    match &t.footer {
+        Some(f) if f.codec.codec_mask != 0 => {
+            let dicts: u64 = f.codec.dicts.iter().map(|d| u64::from(d.len)).sum();
+            b += decode + dicts;
+        }
+        Some(_) => {}
+        // No footer: the codec is unknown, and a slot-0 packed value is
+        // decoded (`TableReader::open`).
+        None => b += decode,
     }
     b
 }
@@ -3007,13 +3019,14 @@ struct TableReader {
     unref: Vec<u32>,
     /// Slice CC (C6): the table's codec context, from its footer
     /// (`derive_codec`: no footer, so each key page's own `codec`, `dict`
-    /// and `aux` are taken as the footer's would be, and its packed
-    /// entries are lost with the directory, §3.3).
+    /// and `aux` are taken as the footer's would be; its slot-0 packed
+    /// entries are still decoded, and those of slots 1 and up are lost
+    /// with the directory, §3.3).
     derive_codec: bool,
     /// Slice CC (C6): `dicts[s]` is slot `s`'s dictionary (slot 0: none),
     /// read and checked (F14) at open; `None` for a slot that failed (its
-    /// packed entries are lost). Empty on a codec-0 table and without a
-    /// footer.
+    /// packed entries are lost). Empty on a codec-0 table; without a
+    /// footer only slot 0 (no dictionary to read).
     dicts: Vec<Option<crate::compress::TableDict>>,
     /// Slice CC (C6): the decoder (made at the first packed entry, fixed
     /// in size: [`crate::compress::DECODER_CONTEXT_BYTES`]), the slot it
@@ -3062,9 +3075,13 @@ impl TableReader {
             .footer
             .as_ref()
             .map_or(crate::page::CodecContext::NONE, |f| f.codec.context());
+        // With no footer the directory is lost, but slot 0 needs none: its
+        // packed values are still decoded (from verified bytes, as with a
+        // footer); slots 1 and up are lost (§3.3).
         let dicts = match &t.footer {
             Some(f) if f.codec.codec_mask != 0 => load_dicts(&*file, f, k)?,
-            _ => Vec::new(),
+            Some(_) => Vec::new(),
+            None => vec![Some(crate::compress::TableDict::none())],
         };
         Ok(TableReader {
             input,
@@ -3228,7 +3245,8 @@ impl TableReader {
     /// Slice CC (C6): decodes the current packed entry's stored bytes
     /// (its class) with slot `slot`'s dictionary: [`Class::Decoded`], or
     /// [`Class::Lost`] when the bytes did not verify, the slot has no
-    /// checked dictionary (it failed F14, or the footer is lost) or the
+    /// checked dictionary (it failed F14, or the footer is lost and the
+    /// slot is not 0) or the
     /// decode fails (F6, F7, F9).
     fn unpack(&mut self, slot: u16) -> Class {
         if matches!(self.class, Class::Lost | Class::Tomb | Class::Large(_)) {
@@ -3544,8 +3562,9 @@ fn load_dicts(
 /// Slice CC (C6, §3.3): with no footer, the codec context a key page's own
 /// trailer `codec`, `dict` and header `aux` imply (design 06 §3.1: the
 /// trailer byte at `0xFF5`, the slot at `0xFF6`, `aux` at `0x28`), so a
-/// codec-1 page still parses and its raw entries are salvaged. Its packed
-/// entries are lost: the directory went with the footer.
+/// codec-1 page still parses and its raw entries are salvaged. Its
+/// slot-0 packed entries are decoded (no dictionary); those of slots 1
+/// and up are lost: the directory went with the footer.
 fn page_codec(b: &PageBuf) -> crate::page::CodecContext {
     let codec = b[0xFF5];
     let dict = u16::from_le_bytes([b[0xFF6], b[0xFF7]]);
