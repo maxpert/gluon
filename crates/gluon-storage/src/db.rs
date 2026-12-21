@@ -259,6 +259,13 @@ pub struct Options {
     /// cache (`block_cache_bytes`), the background reserve
     /// ([`crate::budget::background_reserve`]) and table metadata (the
     /// rest, at least 16 MiB), and refuses options whose shares do not fit.
+    ///
+    /// With compression on (the default) the background reserve holds the
+    /// encoders' memory. A budget that holds it only without the terms of
+    /// the per-table dictionaries opens all the same and writes tables
+    /// without them ([`Db::compression_mode`]). The minimum holds the full
+    /// reserve at the defaults; a larger cache, larger memtables or more
+    /// `compression.threads` need a larger budget.
     pub memory_budget: u64,
     /// The most table files the table cache keeps open (slice 029, a
     /// class 2 derived option). `None`, the default, derives it from the
@@ -325,8 +332,10 @@ pub struct Options {
     /// open does to replay it. Validation and the roll rule are slice 036's.
     pub max_manifest_bytes: u64,
     /// Slice 040 (G3): `C`, the largest value a table v2 key page stores
-    /// inline; larger values go to run pages or the large region.
-    /// `0..=2,048`, default 512 (decision "Inline cutoff default 512 B").
+    /// inline; larger values go to value pages (run pages under
+    /// [`ValueLayout::Runs`]) or the large region. A packed value counts
+    /// its stored length. `0..=2,048`, default 1,024 (512 before slice
+    /// FLIP1). Recorded per table, so any table reads under any setting.
     pub inline_value_max: u32,
     /// Slice 040: `O`, the inline cutoff for versions older than a key's
     /// newest. `0..=inline_value_max`, default 0.
@@ -413,12 +422,13 @@ pub struct Options {
     /// whose value heap is empty, setting its `NO_VEND` flag (§3). When
     /// clear, every table is byte-identical to the tables written before
     /// the slice. Readers need no switch: both are self-describing.
-    /// Default `false` (design 06's slice OPT1 flips it).
+    /// Default `true` (`false` before slice FLIP1).
     pub lean_pages: bool,
     /// IL3 (design 06 §I.6): the value layout of the tables written from
-    /// now on: [`ValueLayout::Runs`] (the default until FLIP1) or
-    /// [`ValueLayout::Interleaved`] with `max_back` in `1..=16`, else
-    /// `InvalidArgument` at open. Changes bytes on disk; recorded per table
+    /// now on: [`ValueLayout::Interleaved`] with `max_back` in `1..=16`,
+    /// else `InvalidArgument` at open, or [`ValueLayout::Runs`]. Default
+    /// `Interleaved { max_back: 4 }` (`Runs` before slice FLIP1). Changes
+    /// bytes on disk; recorded per table
     /// (`ILV_TABLE`), so readers need no setting.
     pub value_layout: ValueLayout,
     /// IL5 (design 06 §I.3.1, §I.6): the most pages a cold point get on an
@@ -428,10 +438,11 @@ pub struct Options {
     /// always reads the key page first. Out of range is `InvalidArgument`
     /// at open. Changes no byte on disk.
     pub interleave_get_pages: u8,
-    /// Slice CC (C7, design 06 §11.1): the read-side compression options:
-    /// `decoder_contexts`, the decoder pool's size N (`1..=64`; out of range
-    /// is `InvalidArgument` at open). The pool is created and charged at
-    /// every open, as a fixed term taken from the metadata share's
+    /// Value compression (design 06 §11.1, §I.6), one field each in
+    /// [`CompressionOptions`](crate::compress::CompressionOptions). Default:
+    /// simdlz at every level (no codec before slice FLIP1). The decoder
+    /// pool (`decoder_contexts`) is created and charged at every open,
+    /// whatever the codec, as a fixed term taken from the metadata share's
     /// remainder ([`MemoryUsage::decoder_pool`](crate::budget::MemoryUsage)).
     pub compression: crate::compress::CompressionOptions,
 }
@@ -642,7 +653,15 @@ pub struct LsmShape {
 
 impl Default for Options {
     fn default() -> Self {
-        Options::legacy_runs()
+        // Slice FLIP1 (design 06 §I.6): the fields the default flip
+        // changed; every other one is `legacy_runs`'s.
+        Options {
+            value_layout: ValueLayout::Interleaved { max_back: 4 },
+            inline_value_max: 1_024,
+            lean_pages: true,
+            compression: crate::compress::CompressionOptions::default(),
+            ..Options::legacy_runs()
+        }
     }
 }
 
@@ -4238,11 +4257,12 @@ impl Db {
         ))?);
         // Slice CD (C8, C10): every packed read decodes through it.
         tables.set_decoder_pool(Arc::clone(&decoder_pool));
-        // Slice CE (C9a, C9c): the write mode, and the encode workers
-        // (started with the flush and compaction workers; slice CE ruling
-        // 4: whatever the codec).
+        // Slice CE (C9a, C9c): the write mode, and the encode workers,
+        // started with the flush and compaction workers when some table
+        // writer may encode (slice FLIP1's ruling).
         let write_mode = budget::write_mode(&opts);
-        let encode_pool = if threads && !fs.simulated() {
+        let encodes = write_mode != crate::compress::WriteMode::Off;
+        let encode_pool = if threads && encodes && !fs.simulated() {
             Some(Arc::new(crate::compress::EncodePool::start(usize::from(
                 opts.compression.threads,
             ))?))

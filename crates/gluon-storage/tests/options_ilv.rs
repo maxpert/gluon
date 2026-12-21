@@ -2,10 +2,8 @@
 //! field of §I.6, validated at open; any setting written, any setting
 //! read; no POC switch left.
 //!
-//! - **Defaults unchanged** (FLIP1 changes them, not this slice):
-//!   `value_layout` `Runs`, both codecs `None`, `inline_value_max` 512,
-//!   `old_version_inline_max` 0, `key_page_share` 50, `lean_pages` false,
-//!   `interleave_get_pages` 8, `min_value_bytes` 512, `threads` 2.
+//! - **Defaults:** in `options_defaults.rs` since slice FLIP1; the stores
+//!   here start from `Options::legacy_runs()`.
 //! - **The decoder pool's default (speed item 3, maintainer's scope
 //!   addition):** `compression.decoder_contexts` defaults to 8
 //!   (`DEFAULT_DECODER_CONTEXTS`), and the budget's decoder-pool term
@@ -261,26 +259,6 @@ fn scan(db: &Db, reverse: bool) -> gluon_storage::Result<Vec<(Vec<u8>, Vec<u8>)>
 }
 
 // ───────────────────────────── defaults ─────────────────────────────
-
-/// §I.8: "the slice lands with `value_layout` defaulting to `Runs`; no
-/// default changes before FLIP1".
-#[test]
-fn defaults_are_unchanged_before_flip1() {
-    let o = Options::default();
-    assert_eq!(o.value_layout, ValueLayout::Runs, "value_layout");
-    assert_eq!(o.compression.codec, Codec::None, "compression.codec");
-    assert_eq!(
-        o.compression.bottommost_codec, None,
-        "compression.bottommost_codec"
-    );
-    assert_eq!(o.inline_value_max, 512, "inline_value_max (1,024 at FLIP1)");
-    assert_eq!(o.old_version_inline_max, 0, "old_version_inline_max");
-    assert_eq!(o.key_page_share, 50, "key_page_share");
-    assert!(!o.lean_pages, "lean_pages (true at FLIP1)");
-    assert_eq!(o.interleave_get_pages, 8, "interleave_get_pages");
-    assert_eq!(o.compression.min_value_bytes, 512, "min_value_bytes");
-    assert_eq!(o.compression.threads, 2, "compression.threads");
-}
 
 /// maintainer's scope addition (speed item 3): the decoder pool's
 /// default is 8 contexts, and the budget's pool term follows it.

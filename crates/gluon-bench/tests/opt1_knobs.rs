@@ -467,6 +467,53 @@ fn layout_flags_are_applied_to_the_tables() {
     }
 }
 
+/// Slice FLIP1: a load with no knob flag writes the default shape
+/// (interleaved, `C` 1,024); the flags still select the one from before
+/// the flip and the H1 benchmark's (runs, `C` 2,048, lean off, no codec);
+/// and `--ilv-max-back` alone keeps the default layout.
+#[test]
+fn flags_select_the_shape_from_before_the_flip() {
+    let old: &[&str] = &[
+        "--value-layout",
+        "runs",
+        "--inline-value-max",
+        "2048",
+        "--lean-pages",
+        "off",
+        "--codec",
+        "none",
+    ];
+    let back: &[&str] = &["--ilv-max-back", "7"];
+    // The flags, then: ILV tables, `C`, and the recorded settings.
+    type Case<'a> = (&'a [&'a str], bool, u16, [&'a str; 4]);
+    let cases: [Case<'_>; 3] = [
+        (&[], true, 1_024, ["interleaved", "4", "true", "simdlz"]),
+        (back, true, 1_024, ["interleaved", "7", "true", "simdlz"]),
+        (old, false, 2_048, ["runs", "none", "false", "none"]),
+    ];
+    for (flags, ilv, c, want) in cases {
+        let t = TempDir::new("shape");
+        let (out, d) = (t.path("out.jsonl"), t.path("data"));
+        ok(&[&["load", "--dir", &d, "--out", &out][..], SMALL, flags].concat());
+        let fs = footers(&Path::new(&d).join("db"));
+        assert!(!fs.is_empty(), "{flags:?}: the load wrote no table");
+        for f in &fs {
+            assert_eq!(f.ilv_map_pages > 0, ilv, "{flags:?}: ILV_TABLE");
+            assert_eq!(f.inline_max, c, "{flags:?}: inline_max");
+        }
+        let m = &metas(&out)[0];
+        let keys = [
+            "value_layout",
+            "ilv_max_back",
+            "lean_pages",
+            "compression.codec",
+        ];
+        for (k, w) in keys.into_iter().zip(want) {
+            assert_eq!(setting(m, k), Some(w), "{flags:?}: {k}");
+        }
+    }
+}
+
 /// An out-of-range or unknown knob value fails the command, naming the
 /// flag or the field (§I.6 "Validation at open ... Nothing is clamped"):
 /// the bench neither clamps nor wraps a value into range. A flag the bench
@@ -486,6 +533,10 @@ fn out_of_range_knob_flags_are_refused() {
         (
             &["--value-layout", "interleaved", "--ilv-max-back", "260"],
             &["--ilv-max-back", "value_layout", "max_back"],
+        ),
+        (
+            &["--value-layout", "runs", "--ilv-max-back", "4"],
+            &["--ilv-max-back"],
         ),
         (
             &["--ilv-get-pages", "0"],

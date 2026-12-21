@@ -338,7 +338,8 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// filter hash per distinct key, and an output is cut at
 /// `max(table_bytes / 48 + 1, 8192)` keys: what fits it of the measured
 /// worst case (16-byte key and value), and at least one hash chunk.
-/// Defaults: 13.9 MiB (14,555,312 B). The list cap is
+/// Defaults: 31.9 MiB (33,478,956 B): 14,555,312 B of the formula above,
+/// `2 × ilv_held` at `max_back` 4 and `2 ×` the encode term. The list cap is
 /// `memtable_range_del_bytes` in effect: a cap above the largest derived
 /// one (256 KiB) adds its range tombstone flush work's bound
 /// ([`range_del_flush_bytes`]) beyond that at 256 KiB.

@@ -83,23 +83,26 @@ ENGINE (sizes take K/M/G suffixes):
                             and of the run; stderr gets one adaptive-io: line per run
   --wire-frames on|off      Gluon: block cache frames from a frame arena wired slab by slab
                             (default on; slice 054); off boxes each frame, as before
-  --lean-pages on|off       Gluon: Options::lean_pages (default off; slice 060): seq 0 at the
+  --lean-pages on|off       Gluon: Options::lean_pages (default on; slice 060): seq 0 at the
                             bottom and no empty vend column
-  --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 512; 0..=2048)
+  --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 1024; 0..=2048)
   --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0; 0..=C)
   --value-layout runs|interleaved
-                            Gluon: Options::value_layout (default runs; design 06 §I.6)
+                            Gluon: Options::value_layout (default interleaved; design 06
+                            §I.6)
   --ilv-max-back N          Gluon: the interleaved layout's max_back, 1..=16 (default 4);
-                            only with --value-layout interleaved
+                            not with --value-layout runs
   --ilv-get-pages N         Gluon: Options::interleave_get_pages, 1..=64 (default 8)
-  --codec none|simdlz       Gluon: compression.codec (default none)
+  --codec none|simdlz       Gluon: compression.codec (default simdlz)
   --bottommost-codec none|simdlz
                             Gluon: compression.bottommost_codec (default unset: the same
                             as --codec)
   --min-value-bytes N       Gluon: compression.min_value_bytes, 64..=65536 (default 512)
   --compression-threads N   Gluon: compression.threads, 1..=16 (default 2)
   --decoder-contexts N      Gluon: compression.decoder_contexts, 1..=64 (default 8)
-                            Every knob above is recorded in the meta line's settings
+                            Every knob above is recorded in the meta line's settings.
+                            The defaults before slice FLIP1: --value-layout runs
+                            --inline-value-max 512 --lean-pages off --codec none
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
                             reserve + 16M of metadata, at least 256M); the meta line
@@ -387,7 +390,7 @@ struct EngineSel {
     /// `None` for its default (on).
     wire_frames: Option<bool>,
     /// `--lean-pages on|off`: Gluon's `Options::lean_pages` (slice 060);
-    /// `None` for its default (off).
+    /// `None` for its default (on).
     lean_pages: Option<bool>,
     /// `--inline-value-max`: Gluon's `Options::inline_value_max` (`C`).
     inline_value_max: Option<u32>,
@@ -434,22 +437,18 @@ const ILV_MAX_BACK_DEFAULT: u8 = 4;
 
 /// Slice OPT1: `--value-layout` and `--ilv-max-back` (design 06 §I.6).
 /// `--ilv-max-back` is the interleaved layout's: refused with
-/// `--value-layout runs` or without `--value-layout interleaved`.
+/// `--value-layout runs`. Alone it keeps the default layout, which is
+/// interleaved (slice FLIP1).
 fn flag_layout(a: &mut Args) -> Result<Option<ValueLayout>, Failure> {
     let back = flag_u8(a, "ilv-max-back", "value_layout max_back (1..=16)")?;
     match (a.take("value-layout").as_deref(), back) {
         (None, None) => Ok(None),
         (Some("runs"), None) => Ok(Some(ValueLayout::Runs)),
-        (Some("interleaved"), b) => Ok(Some(match b {
-            Some(max_back) => ValueLayout::Interleaved { max_back },
-            None => ValueLayout::Interleaved {
-                max_back: ILV_MAX_BACK_DEFAULT,
-            },
+        (Some("interleaved") | None, b) => Ok(Some(ValueLayout::Interleaved {
+            max_back: b.unwrap_or(ILV_MAX_BACK_DEFAULT),
         })),
-        (Some("runs") | None, Some(_)) => Err(
-            "--ilv-max-back is the interleaved layout's: it needs --value-layout interleaved \
-             (not --value-layout runs)"
-                .to_string(),
+        (Some("runs"), Some(_)) => Err(
+            "--ilv-max-back is the interleaved layout's: not with --value-layout runs".to_string(),
         ),
         (Some(v), _) => Err(format!(
             "--value-layout: unknown layout {v:?} (runs or interleaved)"

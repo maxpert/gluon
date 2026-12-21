@@ -11,6 +11,8 @@
 //!   `threads` at open and is back where it was after `close`; under
 //!   `Inline` and `Manual`, and on `SimFs` in every mode, no worker
 //!   starts (encoding runs on the job thread).
+//! - **No codec, no worker** (slice FLIP1): with both codecs `None` a
+//!   `Threads` store starts none; with a codec at either level it does.
 //! - The encode-ahead window's bound and charge are measured in
 //!   `memory_budget_reserve.rs` (`compressed_jobs_with_encode_workers_fit_their_reserve_terms`).
 //!
@@ -197,5 +199,34 @@ fn encode_workers_are_started_and_joined_with_the_store() {
     assert_eq!(n, base + 2, "fixture: two workers");
     drop(db);
     assert_eq!(encode_worker_threads(), base, "after drop");
-    let _ = Codec::None;
+}
+
+/// Slice FLIP1 (ruling): the workers start only when some table writer may
+/// encode: with either codec on, and not with both `None`.
+#[test]
+fn encode_workers_start_only_with_a_codec_on() {
+    let _s = serial();
+    let base = encode_worker_threads();
+    let scratch = Scratch::new("codec-off");
+    let (none, lz) = (Codec::None, Codec::Simdlz);
+    for (i, (codec, bottom, want)) in [
+        (none, None, 0),
+        (none, Some(none), 0),
+        (none, Some(lz), 3),
+        (lz, Some(none), 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("codec {codec:?}, bottommost_codec {bottom:?}");
+        let mut o = script_opts(Background::Threads, 3);
+        o.compression.codec = codec;
+        o.compression.bottommost_codec = bottom;
+        let dir = scratch.0.join(format!("c{i}"));
+        let db =
+            Db::open(Arc::new(DetFs::new()), &dir, o).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(encode_worker_threads(), base + want, "{what}: after open");
+        db.close().expect("close");
+        assert_eq!(encode_worker_threads(), base, "{what}: after close");
+    }
 }

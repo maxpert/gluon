@@ -134,12 +134,11 @@ fn builder_config_checks_max_back() {
     }
 }
 
-/// §I.6: `Options::value_layout` defaults to `Runs` (until FLIP1); a
-/// `max_back` outside 1..=16 is `InvalidArgument` at open, naming the
-/// field; nothing is clamped.
+/// §I.6: an `Options::value_layout` with a `max_back` outside 1..=16 is
+/// `InvalidArgument` at open, naming the field; nothing is clamped.
 #[test]
 fn options_value_layout_is_checked_at_open() {
-    assert_eq!(Options::default().value_layout, ValueLayout::Runs);
+    assert_eq!(Options::legacy_runs().value_layout, ValueLayout::Runs);
     for mb in [0u8, 17] {
         let mut o = Options::legacy_runs();
         o.value_layout = ValueLayout::Interleaved { max_back: mb };

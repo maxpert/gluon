@@ -274,25 +274,22 @@ fn differential_at_c_2048() {
     }
 }
 
-/// The default `C` is 512 and `O` is 0 (slice 040, "Options"); a store
-/// opened with default options writes tables that record them.
+/// Under `Options::legacy_runs()` (the defaults of slice 040) `C` is 512
+/// and `O` is 0; a store opened with them writes tables that record them.
 #[test]
-fn default_options_write_c_512_and_o_0() {
-    let o = Options::default();
-    assert_eq!(o.inline_value_max, 512, "default inline_value_max");
-    assert_eq!(
-        o.old_version_inline_max, 0,
-        "default old_version_inline_max"
-    );
-    assert_eq!(o.tie_min_fill, 75, "default tie_min_fill");
+fn legacy_options_write_c_512_and_o_0() {
+    let o = Options::legacy_runs();
+    assert_eq!(o.inline_value_max, 512, "legacy inline_value_max");
+    assert_eq!(o.old_version_inline_max, 0, "legacy old_version_inline_max");
+    assert_eq!(o.tie_min_fill, 75, "legacy tie_min_fill");
     let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
-    let db = Db::open(Arc::clone(&fs), dir(), Options::default()).unwrap();
+    let db = Db::open(Arc::clone(&fs), dir(), o).unwrap();
     for i in 0..50u64 {
         let k = format!("k{i:03}").into_bytes();
         db.put(&k, &value(&k, i, VALUE_LENS[(i % 5) as usize]))
             .unwrap();
     }
     db.flush().unwrap();
-    let ts = assert_store_v2_at(&fs, 512, Some(0), "default options");
+    let ts = assert_store_v2_at(&fs, 512, Some(0), "legacy options");
     assert_eq!(ts.len(), 1, "one flush, one table");
 }

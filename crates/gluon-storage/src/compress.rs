@@ -779,23 +779,28 @@ pub struct CompressionOptions {
     pub decoder_contexts: u8,
     /// Slice CE (C9a, §I.6, §11.1): the codec of every table writer except
     /// a compaction with nothing below its output (a flush always uses
-    /// it). Default [`Codec::None`] until OPT1.
+    /// it). Default [`Codec::Simdlz`] ([`Codec::None`] before slice
+    /// FLIP1).
     pub codec: Codec,
     /// Slice CE (C9a): the codec of a compaction whose output level has no
     /// table below it when the job is picked (`Job::bottom`); `None` = the
-    /// same as `codec`. Default `None`.
+    /// same as `codec`. Default `None`, so simdlz at the defaults.
     pub bottommost_codec: Option<Codec>,
     /// Slice CE (C9a, §4.4 step 2): a value is a candidate only above this
     /// raw length. Default 512; `64..=65_536`, else `InvalidArgument`.
     pub min_value_bytes: u32,
-    /// Slice CE (C9a, C9c, §4.5): the managed encode workers. Default 2;
-    /// `1..=16`, else `InvalidArgument`. Changes no byte.
+    /// Slice CE (C9a, C9c, §4.5): the managed encode workers, started
+    /// under `Background::Threads` when a codec is on. Default 2; `1..=16`,
+    /// else `InvalidArgument`. Changes no byte.
     pub threads: u8,
 }
 
 impl Default for CompressionOptions {
     fn default() -> Self {
-        CompressionOptions::off()
+        CompressionOptions {
+            codec: Codec::Simdlz,
+            ..CompressionOptions::off()
+        }
     }
 }
 

@@ -1,8 +1,9 @@
 //! Slice CE, C9a (design 06 §I.6, §11.1, §4.7): `Options::compression`,
 //! the reserve's encode terms and the minimum-budget fallback.
 //!
-//! - **Defaults:** both codecs `None` (until OPT1), `min_value_bytes` 512,
-//!   `threads` 2, `decoder_contexts` unchanged (CC).
+//! - **`CompressionOptions::off()`:** both codecs `None`, the other fields
+//!   the documented defaults (`min_value_bytes` 512, `threads` 2,
+//!   `decoder_contexts` CC's). `options_defaults.rs` has the defaults.
 //! - **Validation at open:** `min_value_bytes` outside `64..=65,536` and
 //!   `threads` outside `1..=16` are `InvalidArgument` naming the field and
 //!   its range; each bound itself opens. Nothing is clamped.
@@ -64,9 +65,9 @@ fn enc_ctx() -> u64 {
 }
 
 #[test]
-fn defaults_are_off_with_the_documented_numbers() {
-    let c = CompressionOptions::default();
-    assert_eq!(c.codec, Codec::None, "codec (None until OPT1)");
+fn off_has_no_codec_and_the_documented_numbers() {
+    let c = CompressionOptions::off();
+    assert_eq!(c.codec, Codec::None, "codec");
     assert_eq!(c.bottommost_codec, None, "bottommost_codec (None = codec)");
     assert_eq!(c.min_value_bytes, 512, "min_value_bytes");
     assert_eq!(c.threads, 2, "threads");
@@ -74,7 +75,7 @@ fn defaults_are_off_with_the_documented_numbers() {
         c.decoder_contexts, DEFAULT_DECODER_CONTEXTS,
         "decoder_contexts"
     );
-    assert_eq!(Options::default().compression, c, "Options::default()");
+    assert_eq!(Options::legacy_runs().compression, c, "legacy_runs()");
 }
 
 fn open_with(f: impl FnOnce(&mut Options)) -> gluon_storage::Result<Db> {

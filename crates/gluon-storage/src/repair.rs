@@ -1562,7 +1562,12 @@ struct Plan {
 }
 
 /// The cutoffs to try on a key page whose table's footer did not read: the
-/// options', then every other one a footer of the store records.
+/// options', then every other one a footer of the store records, then the
+/// defaults before slice FLIP1 (512 and 0): a store written under them,
+/// repaired under today's, may have no footer left that says so. A page
+/// that parses under two of them reads the same under both (the parser
+/// checks each value's place against the cutoffs, which decide nothing
+/// else), so one more candidate never changes what another reads.
 fn cutoff_candidates(o: &Options, seen: &[Cutoffs]) -> Vec<Cutoffs> {
     let mut out = Vec::new();
     if let Ok(c) = Cutoffs::new(
@@ -1571,9 +1576,13 @@ fn cutoff_candidates(o: &Options, seen: &[Cutoffs]) -> Vec<Cutoffs> {
     ) {
         out.push(c);
     }
-    for c in seen {
-        if !out.contains(c) {
-            out.push(*c);
+    let legacy = Cutoffs::new(
+        page::BuilderConfig::DEFAULT_INLINE_MAX,
+        page::BuilderConfig::DEFAULT_OLD_INLINE_MAX,
+    );
+    for &c in seen.iter().chain(&legacy) {
+        if !out.contains(&c) {
+            out.push(c);
         }
     }
     out
