@@ -28,6 +28,10 @@ use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 use super::canary::Canary;
 use super::index::{KIND_INDEX_PAGE, PAGE_TYPE_INDEX};
 use super::layout::*;
+/// Slice CB (F5): a packed value's stored length, `2..=65,535`.
+const PACKED_MIN: usize = gluon_simd::page::PACKED_MIN as usize;
+const PACKED_RUN_MAX: usize = gluon_simd::page::PACKED_RUN_MAX as usize;
+
 use super::{
     BuilderConfig, Cutoffs, DIR_ENTRIES, GroupRef, GroupRegion, LARGE_VALUE_MAX, MAX_ENTRIES,
     MAX_RUN_BYTES, ObjectIdentity, PAGE_SIZE, PAGE_TYPE_DATA, PAGE_TYPE_LARGE_DIR, PAYLOAD_END,
@@ -130,6 +134,11 @@ pub struct GroupBuilder {
     /// IL3 (design 06 §I.2, §I.4.1): the value stream, under
     /// [`ValueLayout::Interleaved`] (key mode only); `None` under `Runs`.
     ilv: Option<Box<Ilv>>,
+    /// Slice CB (design 06 §3.1): the dictionary slot the packed values
+    /// were encoded with (0: none) and its `dict_id`
+    /// ([`GroupBuilder::set_dict`]).
+    dict_slot: u16,
+    dict_id: u64,
 }
 
 /// IL3 (design 06 §I.2.1, §I.2.2, §I.4.1): the state of an ILV table's
@@ -260,6 +269,8 @@ impl GroupBuilder {
             last_vk: ValueKind::Inline,
             last_same_key: false,
             ilv,
+            dict_slot: 0,
+            dict_id: 0,
         })
     }
 
@@ -404,8 +415,21 @@ impl GroupBuilder {
     /// `InvalidArgument`; `InvalidArgument` for a slot above 8, or a slot
     /// of 0 with a non-zero `dict_id`.
     pub fn set_dict(&mut self, slot: u16, dict_id: u64) -> Result<()> {
-        let _ = (slot, dict_id);
-        todo!("slice CB (C4): GroupBuilder::set_dict")
+        if self.last_seq.is_some() || self.closed_total > 0 {
+            return Err(invalid("group builder: set_dict after the first entry"));
+        }
+        if usize::from(slot) > super::MAX_DICTS {
+            return Err(invalid(format!(
+                "group builder: dictionary slot {slot} is above {}",
+                super::MAX_DICTS
+            )));
+        }
+        if slot == 0 && dict_id != 0 {
+            return Err(invalid("group builder: a dict_id with dictionary slot 0"));
+        }
+        self.dict_slot = slot;
+        self.dict_id = dict_id;
+        Ok(())
     }
 
     /// Slice CB (C4 test hook, design 06 §3.1 "A value's class follows its
@@ -419,8 +443,21 @@ impl GroupBuilder {
     /// rules of F5 bound `stored.len()` to `2..=65,535`: anything else is
     /// `InvalidArgument`, and a rejected call leaves the builder unchanged.
     pub fn add_packed(&mut self, key: &[u8], seq: Seq, stored: &[u8]) -> Result<()> {
-        let _ = (key, seq, stored);
-        todo!("slice CB (C4): GroupBuilder::add_packed")
+        if !(PACKED_MIN..=PACKED_RUN_MAX).contains(&stored.len()) {
+            return Err(invalid(format!(
+                "group builder: a packed value of {} stored bytes is outside \
+                 {PACKED_MIN}..={PACKED_RUN_MAX}",
+                stored.len()
+            )));
+        }
+        if self.mode != Mode::Key {
+            return Err(invalid("group builder: a packed value on an index page"));
+        }
+        if self.ilv.is_some() {
+            self.add_as::<true, true>(key, seq, Kind::Value, stored)
+        } else {
+            self.add_as::<false, true>(key, seq, Kind::Value, stored)
+        }
     }
 
     /// Appends one entry. Entries arrive in internal order (user key
@@ -432,15 +469,17 @@ impl GroupBuilder {
         // IL3: one branch on the layout; each body is compiled apart, so
         // the runs path is the code it was.
         if self.ilv.is_some() {
-            self.add_as::<true>(key, seq, kind, value)
+            self.add_as::<true, false>(key, seq, kind, value)
         } else {
-            self.add_as::<false>(key, seq, kind, value)
+            self.add_as::<false, false>(key, seq, kind, value)
         }
     }
 
-    /// [`GroupBuilder::add`] under `Interleaved` (`ILV`) or `Runs`.
+    /// [`GroupBuilder::add`] under `Interleaved` (`ILV`) or `Runs`; with
+    /// `PACKED`, [`GroupBuilder::add_packed`] (`value` is the stored bytes,
+    /// `kind` is `Value`, its length checked).
     #[inline(always)]
-    fn add_as<const ILV: bool>(
+    fn add_as<const ILV: bool, const PACKED: bool>(
         &mut self,
         key: &[u8],
         seq: Seq,
@@ -487,6 +526,16 @@ impl GroupBuilder {
             },
         };
         let vk = match (self.mode, kind) {
+            // Slice CB (§3.1, F8): a packed value's class follows its
+            // stored length: inline (kind 2) at or under the cutoff, out of
+            // line (kind 5) above.
+            _ if PACKED => {
+                if value.len() <= self.cutoffs.limit(same_key) {
+                    ValueKind::PackedValue
+                } else {
+                    ValueKind::PackedRun
+                }
+            }
             (_, Kind::Tombstone) => ValueKind::Tombstone,
             // The index kind rule: every index value is inline.
             (Mode::Index { .. }, Kind::Value) => ValueKind::Inline,
@@ -506,13 +555,10 @@ impl GroupBuilder {
             ValueKind::Large => (LARGE_REF_LEN, 0),
             ValueKind::Run => (0, self.run_bytes(value.len())),
             ValueKind::Tombstone => (0, 0),
-            // Slice CB (C4): `add` never classes a value as packed; packed
-            // values arrive through `add_packed`.
-            ValueKind::PackedValue | ValueKind::PackedRun => {
-                return Err(invalid(
-                    "group builder: packed kinds come through add_packed",
-                ));
-            }
+            // Slice CB: only `add_packed` classes a value as packed; its
+            // stored bytes, exactly (no `PadRunValues` padding).
+            ValueKind::PackedValue => (value.len(), 0),
+            ValueKind::PackedRun => (0, value.len()),
         };
         // Logical page numbers are u32: a key page, its run and the large
         // region must stay addressable (unreachable in memory, but checked
@@ -583,8 +629,17 @@ impl GroupBuilder {
                 self.vheap.extend_from_slice(&r);
             }
             ValueKind::Tombstone => {}
-            // Rejected above.
-            ValueKind::PackedValue | ValueKind::PackedRun => {}
+            // Slice CB: a packed value's stored bytes, where a raw value of
+            // its class goes.
+            ValueKind::PackedValue => self.vheap.extend_from_slice(value),
+            ValueKind::PackedRun if ILV => {
+                self.append_ilv(value)?;
+                self.max_run_value = self.max_run_value.max(value.len());
+            }
+            ValueKind::PackedRun => {
+                self.append_run(value, run_add);
+                self.max_run_value = self.max_run_value.max(value.len());
+            }
         }
         if self.open.is_empty() {
             self.seq_min = seq;
@@ -724,7 +779,7 @@ impl GroupBuilder {
         // Rule 5: the small-value run cap.
         let s = self.config.small_value_max;
         if s > 0
-            && vk == ValueKind::Run
+            && matches!(vk, ValueKind::Run | ValueKind::PackedRun)
             && len <= s
             && (self.max_run_value <= s || planted(Canary::RunCapOnMixed))
             && run_len > self.config.run_cap_pages * PAGE_SIZE
@@ -986,8 +1041,22 @@ impl GroupBuilder {
             debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
         }
         let rhash = self.rhash;
+        // Slice CB (§3.1, F2, F4): a key page with a packed value has
+        // trailer codec 1, the builder's dictionary slot and, with a slot,
+        // `aux` = its `dict_id`'s low 32 bits; any other page 0, 0, 0.
+        let packed = self.mode == Mode::Key
+            && self
+                .open
+                .iter()
+                .any(|e| matches!(e.vk, ValueKind::PackedValue | ValueKind::PackedRun));
+        let (codec, dict) = if packed { (1, self.dict_slot) } else { (0, 0) };
+        let key_aux = if packed && self.dict_slot > 0 {
+            self.dict_id as u32
+        } else {
+            0
+        };
         let (kind_byte, ilevel, aux, page_type) = match self.mode {
-            Mode::Key => (KIND_KEY_PAGE, 0, 0, PAGE_TYPE_DATA),
+            Mode::Key => (KIND_KEY_PAGE, 0, key_aux, PAGE_TYPE_DATA),
             Mode::Index { level } => (KIND_INDEX_PAGE, level, self.aux, PAGE_TYPE_INDEX),
         };
         // Canary (slice 038): the table builder forgets `CONT_NEXT`.
@@ -1171,15 +1240,37 @@ impl GroupBuilder {
                 wr64(b, s.rhash_off + 8 * j, *h);
             }
             if idone < covered && !planted(Canary::IlvSealBeforeLastHash) {
+                // Sealed when its last covered page completes; the trailer
+                // `codec` and `dict` are written now, kept by that seal.
+                b[T_CODEC] = codec;
+                wr16(b, T_RESERVED, dict);
                 wait = Some((slot, s.rhash_off + 8 * (covered - 1)));
             } else {
-                seal(b, self.object_id, page_no, page_type, self.seed, k);
+                seal_with(
+                    b,
+                    self.object_id,
+                    page_no,
+                    page_type,
+                    self.seed,
+                    k,
+                    codec,
+                    dict,
+                );
             }
         } else {
             for (j, h) in rhash.iter().enumerate().take(run_pages) {
                 wr64(b, s.rhash_off + 8 * j, *h);
             }
-            seal(b, self.object_id, page_no, page_type, self.seed, k);
+            seal_with(
+                b,
+                self.object_id,
+                page_no,
+                page_type,
+                self.seed,
+                k,
+                codec,
+                dict,
+            );
         }
 
         let last = &es[n - 1];
@@ -1360,7 +1451,9 @@ impl GroupBuilder {
             wr64(b, off, h);
             // The table stays below 2^32 pages (`add`).
             let page_no = (base + slot as u64) as u32;
-            seal(b, object_id, page_no, PAGE_TYPE_DATA, seed, k);
+            // Slice CB: the trailer `codec` and `dict` `close_page` wrote.
+            let (codec, dict) = (b[T_CODEC], rd16(b, T_RESERVED));
+            seal_with(b, object_id, page_no, PAGE_TYPE_DATA, seed, k, codec, dict);
         }
         if self.run_len > 0 {
             if let Some(r) = self.rhash.get_mut(i.done) {
@@ -1386,7 +1479,12 @@ impl GroupBuilder {
         let mut count = 0usize;
         let mut slot_of = [0u16; 256];
         let mut off = head;
-        for e in self.open.iter().filter(|e| e.vk == ValueKind::Run) {
+        // Slice CB (§I.8): a kind 5 value is out of line in the stream too.
+        for e in self
+            .open
+            .iter()
+            .filter(|e| matches!(e.vk, ValueKind::Run | ValueKind::PackedRun))
+        {
             let (s, end) = (off, off + e.run_len);
             off = end;
             let (j0, j1) = (s / PAGE_SIZE, (end - 1) / PAGE_SIZE);

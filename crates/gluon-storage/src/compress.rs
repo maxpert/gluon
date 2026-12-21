@@ -292,15 +292,17 @@ impl KeepScore {
             return false;
         }
         let saving = self.stored_without.saturating_sub(self.stored_with);
-        if saving == 0 {
-            return false;
+        // CA review minor 1: the exact comparison, no floor:
+        // `saving × T > 2 × L × H`. The left side is a u64 × u64 and fits a
+        // u128; a right side past u128 is above any left side.
+        let left = u128::from(saving) * u128::from(table_candidate_bytes);
+        match (dict_len as u128)
+            .checked_mul(2)
+            .and_then(|x| x.checked_mul(u128::from(self.held_out_raw)))
+        {
+            Some(right) => left > right,
+            None => false,
         }
-        // u64 × u64 fits u128; the quotient is compared exactly (floor of
-        // the scaled saving against an integer bar is the same as the
-        // exact comparison).
-        let scaled =
-            u128::from(saving) * u128::from(table_candidate_bytes) / u128::from(self.held_out_raw);
-        scaled > 2 * dict_len as u128
     }
 }
 
@@ -478,7 +480,7 @@ impl ValueEncoder {
     /// the verify context's dictionary copy grows once, on its first bind
     /// to a dictionary longer than any before.
     pub fn memory_bytes(&self) -> usize {
-        todo!("slice CB (CA minor 2): ValueEncoder::memory_bytes")
+        self.c.memory_bytes() + self.verify.memory_bytes()
     }
 }
 
@@ -540,7 +542,7 @@ impl ValueDecoder {
     /// its `DictDecompressor`'s `memory_bytes()`, fixed from construction
     /// (it reserves `CONTEXT_RESERVE` there).
     pub fn memory_bytes(&self) -> usize {
-        todo!("slice CB (CA minor 2): ValueDecoder::memory_bytes")
+        self.d.memory_bytes()
     }
 
     /// Binds the context to another dictionary (one copy of it).
@@ -567,15 +569,20 @@ impl ValueDecoder {
             return Ok(());
         }
         let (raw_len, at) = parse_raw_len(stored)?;
+        if !self.no_dict {
+            // CA review minor 3: with a dictionary the decode runs in the
+            // context's buffer; the value is copied out once, with no
+            // zero-fill of `out` first.
+            let v = self
+                .d
+                .decompress_block_ref(&stored[at..], raw_len)
+                .map_err(read_err)?;
+            out.extend_from_slice(v);
+            return Ok(());
+        }
         // Without a dictionary a padded destination takes simdlz's
-        // full-speed path; with one the decode runs in the context's buffer
-        // and the copy out is exact, so padding gains nothing.
-        let room = if self.no_dict {
-            simdlz::decompressed_buffer_len(raw_len)
-        } else {
-            raw_len
-        };
-        out.resize(room, 0);
+        // full-speed path.
+        out.resize(simdlz::decompressed_buffer_len(raw_len), 0);
         match self.d.decompress_block_into(&stored[at..], raw_len, out) {
             Ok(_) => {
                 out.truncate(raw_len);

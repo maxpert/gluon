@@ -94,6 +94,18 @@ pub const KIND_TOMBSTONE: u8 = 1;
 pub const KIND_LARGE: u8 = 3;
 /// Value kind 4: in the group's run.
 pub const KIND_RUN: u8 = 4;
+/// Slice CB (design 06 §3.1): value kind 2, a packed value in the value
+/// heap.
+pub const KIND_PACKED_VALUE: u8 = 2;
+/// Slice CB (design 06 §3.1, §I.8): value kind 5, a packed value out of
+/// the key page (the run, or an ILV table's stream). The largest code.
+pub const KIND_PACKED_RUN: u8 = 5;
+/// Slice CB (F5): the smallest step of a packed value (`vend` for kind 2,
+/// `rend` for kind 5).
+pub const PACKED_MIN: u32 = 2;
+/// Slice CB (F5): the largest `rend` step of a kind 5 value (a packed value
+/// is smaller than its raw length, at most 65,536).
+pub const PACKED_RUN_MAX: u32 = 65_535;
 
 const _: () = {
     assert!(KINDS_CODE == 0x07);
@@ -102,6 +114,8 @@ const _: () = {
     assert!(SAME_KEY == 0x80);
     assert!(KINDS_PLAIN_MASK == 0x3F);
     assert!(KIND_INLINE == 0 && KIND_TOMBSTONE == 1 && KIND_LARGE == 3 && KIND_RUN == 4);
+    assert!(KIND_PACKED_VALUE == 2 && KIND_PACKED_RUN == 5);
+    assert!(PACKED_MIN == 2 && PACKED_RUN_MAX == 65_535);
     assert!(HINTS_OFF == 0x40 && GROUPS_OFF == 0x80 && GROUP_SIZE == 128);
     assert!(G_TAGS == 0x40 && G_KEND == 0x50 && G_KINDS == 0x70);
     assert!(PAYLOAD_END == 0xFE8 && MAX_ENTRIES == 256 && PAGE_LEN == 4096);
@@ -431,7 +445,9 @@ fn seq_rules_w<const W: usize>(
 ///
 /// For each entry `i < n` (lane `i mod 16` of group `i / 16`), with `k` its
 /// `kinds` byte, `hc = (k >> 3) & 7` and `valid = 4 − hc`:
-/// 1. `k & 7` is 0, 1, 3 or 4; `k & 0x40` is 0; `hc ≤ 4`.
+/// 1. `k & 7` is 0 to 5 (slice CB, design 06 §3.1: codes 2,
+///    `PackedValue`, and 5, `PackedRun`, beside 0, 1, 3 and 4); `k & 0x40`
+///    is 0; `hc ≤ 4`.
 /// 2. The head's key bytes past `valid` are zero. (The key bytes of a
 ///    stored head `h` are the big-endian bytes of `u32::from_le_bytes(h) ^
 ///    0x8000_0000`.)
@@ -479,8 +495,8 @@ fn validate_groups_ref(page: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     for i in 0..n {
         let k = page[kinds_at(i)];
         let hc = usize::from((k >> 3) & 7);
-        // Rule 1.
-        if !matches!(k & 7, 0 | 1 | 3 | 4) || k & 0x40 != 0 || hc > 4 {
+        // Rule 1 (codes 2 and 5: slice CB).
+        if k & 7 > KIND_PACKED_RUN || k & 0x40 != 0 || hc > 4 {
             return false;
         }
         let valid = 4 - hc;
@@ -918,7 +934,8 @@ pub struct ValueSummary {
     /// `FLAG_ALL_PLAIN`, `FLAG_HAS_TOMBSTONE`, `FLAG_HAS_LARGE`,
     /// `FLAG_HAS_RUN`), whatever `ok` is.
     pub flags: u16,
-    /// Every entry's code is 4 (`RunValue`).
+    /// Every entry's code is 4 (`RunValue`) or 5 (`PackedRun`): every
+    /// value's bytes are `rend[i-1]..rend[i]` (slice CB).
     pub all_run: bool,
     /// `rend[n − 1]`; 0 without a `rend` column.
     pub run_len: u32,
@@ -1008,11 +1025,13 @@ pub(crate) fn role_limits(role: ValueRole) -> (u16, u16) {
 /// 2. With a `rend` column (`rend[i]` the `u32` at `rend_off + 4i`,
 ///    `rend[−1] = 0`): `rend[i − 1] ≤ rend[i] ≤` [`MAX_RUN_BYTES`]; the step
 ///    `rend[i] − rend[i − 1]` is in `1..=`[`RUN_VALUE_MAX`] when `code` is 4,
-///    else 0. Without one, every step is 0.
+///    in `2..=65,535` when `code` is 5 (slice CB, F5), else 0. Without one,
+///    every step is 0.
 /// 3. `Key { inline_max: C, old_inline_max: O }`, with `lim = min(same ? O
-///    : C, 2048)`: code 0 has `vlen ≤ lim`; code 1 has `vlen = 0`; code 3
-///    has `vlen = 16`; code 4 has `vlen = 0` and a step above `lim`; any
-///    other code breaks the rule.
+///    : C, 2048)`: code 0 has `vlen ≤ lim`; code 1 has `vlen = 0`; code 2
+///    has `2 ≤ vlen ≤ lim` (F5, F8); code 3 has `vlen = 16`; codes 4 and 5
+///    have `vlen = 0` and a step above `lim` (F8); any other code breaks
+///    the rule.
 ///    `Index0`: `code = 0`, `vend[i] = 2(i + 1)`, and the bytes at
 ///    `vheap_off + 2i` (`run`) and `vheap_off + 2i + 1` (`front`) have
 ///    `run ≤ 64` and `1 ≤ front ≤ 64`.
@@ -1023,8 +1042,10 @@ pub(crate) fn role_limits(role: ValueRole) -> (u16, u16) {
 /// `flags`, `all_run`, `run_len` and `large` are computed over the `n`
 /// entries whatever `ok` is: `FLAG_UNIQUE_KEYS` when no entry `i ≥ 1` has
 /// `same`; `FLAG_ALL_PLAIN` when every `k & 0x3F` is 0; `FLAG_HAS_TOMBSTONE`,
-/// `FLAG_HAS_LARGE`, `FLAG_HAS_RUN` when some code is 1, 3, 4; `all_run`
-/// when every code is 4. The result is a pure function of the page and `p`.
+/// `FLAG_HAS_LARGE`, `FLAG_HAS_RUN` when some code is 1, 3, 4 or 5;
+/// `all_run` when every code is 4 or 5 (slice CB: a kind 5 entry is a run
+/// value whose bytes are packed; `all_run` says where the bytes are, not
+/// what they are). The result is a pure function of the page and `p`.
 pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let Some(n) = value_params(p) else {
         return ValueSummary::FAIL;
@@ -1058,10 +1079,10 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
             let r = u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]]);
             let step = r.wrapping_sub(rprev);
             ok &= rprev <= r && r <= MAX_RUN_BYTES;
-            ok &= if code == 4 {
-                (1..=RUN_VALUE_MAX).contains(&step)
-            } else {
-                step == 0
+            ok &= match code {
+                KIND_RUN => (1..=RUN_VALUE_MAX).contains(&step),
+                KIND_PACKED_RUN => (PACKED_MIN..=PACKED_RUN_MAX).contains(&step),
+                _ => step == 0,
             };
             rprev = r;
             out.run_len = r;
@@ -1075,8 +1096,9 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 match code {
                     0 => vlen <= lim,
                     1 => vlen == 0,
+                    2 => (PACKED_MIN as u16..=lim).contains(&vlen),
                     3 => vlen == LARGE_REF_LEN,
-                    4 => vlen == 0 && step > u32::from(lim),
+                    4 | 5 => vlen == 0 && step > u32::from(lim),
                     _ => false,
                 }
             }
@@ -1102,10 +1124,10 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 out.flags |= FLAG_HAS_LARGE;
                 out.large[i / 64] |= 1 << (i % 64);
             }
-            4 => out.flags |= FLAG_HAS_RUN,
+            4 | 5 => out.flags |= FLAG_HAS_RUN,
             _ => {}
         }
-        out.all_run &= code == 4;
+        out.all_run &= code & 6 == 4;
         vprev = v;
     }
     out.ok &= vprev == p.vheap_len;

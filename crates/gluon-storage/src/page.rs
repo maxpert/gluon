@@ -398,6 +398,69 @@ impl CodecContext {
         dict_count: 0,
         dict_ids: [0; 8],
     };
+
+    /// F1 and F4 (design 06 §3.2) on a key page's trailer `codec`, trailer
+    /// `dict` and header `aux`, against the footer's fields: `codec` is 0
+    /// or 1 (2, 3 and above are rejected); codec 1 needs bit 1 of
+    /// `codec_mask`; codec 0 has `dict` 0 and `aux` 0; `dict` is at most
+    /// `dict_count` (and 8); with `dict ≥ 1`, `aux` is the low 32 bits of
+    /// that slot's `dict_id`, with `dict` 0, `aux` is 0. F2's "codec ≠ 0
+    /// exactly when a used lane is packed" needs the kinds: the parsers
+    /// check it after their entry pass.
+    ///
+    /// A codec-0 page (all three 0) is accepted at once: the parsers call
+    /// this only when one of the three is not 0, so a codec-0 table's
+    /// pages cost what they did.
+    #[cold]
+    pub(crate) fn check_page(
+        &self,
+        codec: u8,
+        dict: u16,
+        aux: u32,
+    ) -> std::result::Result<(), &'static str> {
+        let skip_aux = planted(Canary::SkipAuxCheck);
+        match codec {
+            0 => {
+                if dict != 0 || (aux != 0 && !skip_aux) {
+                    return Err("codec 0 with a dict slot or aux");
+                }
+            }
+            1 => {
+                if self.codec_mask & CODEC_MASK_SIMDLZ == 0 {
+                    return Err("codec 1 without bit 1 of the footer's codec_mask");
+                }
+                let count = u16::from(self.dict_count).min(MAX_DICTS as u16);
+                if dict > count {
+                    return Err("dict slot above the footer's dict_count");
+                }
+                let want = match dict.checked_sub(1) {
+                    None => 0,
+                    // `dict ≤ 8`: in bounds.
+                    Some(s) => self.dict_ids.get(usize::from(s)).map_or(0, |&id| id as u32),
+                };
+                if aux != want && !skip_aux {
+                    return Err("aux is not the low 32 bits of the dict slot's dict_id");
+                }
+            }
+            _ => return Err("trailer codec above 1 (2 and 3 are reserved)"),
+        }
+        Ok(())
+    }
+}
+
+/// Slice CB (design 06 §3.3): bit 1 of the footer's `codec_mask`, set when
+/// some key page has trailer codec 1 (simdlz block v1).
+pub const CODEC_MASK_SIMDLZ: u8 = 1 << 1;
+
+/// Slice CB (design 06 §3.3): the most dictionaries a table's directory
+/// holds.
+pub const MAX_DICTS: usize = 8;
+
+/// Slice CB (design 06 §3.1, F2): whether a `kinds` byte's code is a packed
+/// kind (2 or 5).
+#[inline(always)]
+pub(crate) fn kinds_packed(kb: u8) -> bool {
+    (0x24u8 >> (kb & 0x07)) & 1 != 0
 }
 
 /// A large reference (§1.5), its bounds checked by the parser.
@@ -996,8 +1059,7 @@ mod canary {
         IlvBuilderStreamGap,
         IlvRepairNoBackWindow,
         IlvRepairSkipsRhash,
-        // Slice CB (red-commit stub; the implementation plants it).
-        #[allow(dead_code)]
+        // Slice CB.
         SkipAuxCheck,
     }
 

@@ -138,8 +138,8 @@ use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 use crate::page::index::IndexContext;
 use crate::page::{
     Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView, KeyRef,
-    LARGE_VALUE_MAX, MAX_ENTRIES, MAX_RUN_PAGES, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta,
-    count_check, planted, read_large,
+    LARGE_VALUE_MAX, MAX_DICTS, MAX_ENTRIES, MAX_RUN_PAGES, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE,
+    ViewMeta, count_check, planted, read_large,
 };
 use crate::pipeline::point::{
     DEFAULT_READ_GAP_PAGES, FrameArena, MAX_READ_GAP_PAGES, MAX_READ_PAGES, MAX_VALUE_PAGES, Point,
@@ -409,6 +409,24 @@ pub struct FooterCodec {
     pub packed_raw_bytes: u64,
     /// The directory: entry `i` is slot `i + 1`. At most 8 (F11, F13).
     pub dicts: Vec<DictEntry>,
+}
+
+impl FooterCodec {
+    /// The codec fields a key page is checked against at page-in (F1, F4):
+    /// [`crate::page::CodecContext::NONE`] on a codec-0 table.
+    pub fn context(&self) -> crate::page::CodecContext {
+        let mut c = crate::page::CodecContext::NONE;
+        if self.codec_mask == 0 && self.dicts.is_empty() {
+            return c;
+        }
+        c.codec_mask = self.codec_mask;
+        // `parse_footer` bounds the directory by 8 (F11).
+        c.dict_count = self.dicts.len().min(MAX_DICTS) as u8;
+        for (id, d) in c.dict_ids.iter_mut().zip(&self.dicts) {
+            *id = d.dict_id;
+        }
+        c
+    }
 }
 
 /// Slice CB (C5, design 06 §3.3): one entry of the footer's dictionary
@@ -1277,10 +1295,22 @@ const F_RD_MIN_SEQ: usize = 0xD0;
 const F_RD_MAX_SEQ: usize = 0xD8;
 const F_RD_KEY_BYTES: usize = 0xE0;
 const F_RESERVED_E8: usize = 0xE8;
-/// IL2 (design 06 §I.2.5): `ilv_map_pages`; `0xE8..0xF4` and
-/// `0xF8..0x100` stay reserved (P5).
+/// Slice CB (design 06 §3.3 with §I.8's amendment): the codec fields,
+/// `0xE8..0xF2`, then `0xF2..0xF4` zero; `packed_raw_bytes` at `0xF8`; the
+/// dictionary directory from `0x900` (16 bytes an entry, zero after it).
+const F_DICT_FIRST: usize = 0xE8;
+const F_DICT_PAGES: usize = 0xEC;
+const F_DICT_COUNT: usize = 0xF0;
+const F_CODEC_MASK: usize = 0xF1;
+const F_RESERVED_F2: usize = 0xF2;
+/// IL2 (design 06 §I.2.5): `ilv_map_pages`.
 const F_ILV_MAP_PAGES: usize = 0xF4;
-const F_RESERVED_F8: usize = 0xF8;
+const F_PACKED_RAW: usize = 0xF8;
+const F_DICT_DIR: usize = 0x900;
+/// Bytes of one directory entry: `u64 dict_id`, `u32 first`, `u32 len`.
+const DICT_ENTRY_LEN: usize = 16;
+/// Slice CB (F11): the most pages of the dictionary region (8 × 16).
+const MAX_DICT_PAGES: u32 = 128;
 /// Slice 049a: footer flag bit 0, `HAS_RANGE_DELS`.
 const FLAG_HAS_RANGE_DELS: u32 = 1;
 /// IL2 (design 06 §I.2.5): footer flag bit 1, `ILV_TABLE`.
@@ -1354,6 +1384,21 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
     }
     // IL2: 0 on a runs table, so its footer is byte-identical (P2).
     put32(&mut b, F_ILV_MAP_PAGES, f.ilv_map_pages);
+    // Slice CB (§3.3): every codec field is 0 on a codec-0 table, whose
+    // footer is then byte-identical (F10). The directory has at most 8
+    // entries (the builder writes one).
+    let c = &f.codec;
+    put32(&mut b, F_DICT_FIRST, c.dict_first);
+    put32(&mut b, F_DICT_PAGES, c.dict_pages);
+    b[F_DICT_COUNT] = c.dicts.len().min(MAX_DICTS) as u8;
+    b[F_CODEC_MASK] = c.codec_mask;
+    put64(&mut b, F_PACKED_RAW, c.packed_raw_bytes);
+    for (i, d) in c.dicts.iter().take(MAX_DICTS).enumerate() {
+        let at = F_DICT_DIR + DICT_ENTRY_LEN * i;
+        put64(&mut b, at, d.dict_id);
+        put32(&mut b, at + 8, d.first);
+        put32(&mut b, at + 12, d.len);
+    }
     b[F_SMALLEST..F_SMALLEST + f.smallest.len()].copy_from_slice(&f.smallest);
     b[F_LARGEST..F_LARGEST + f.largest.len()].copy_from_slice(&f.largest);
     seal(&mut b, f.object_id, page_no, PAGE_TYPE_FOOTER, seed, k);
@@ -1435,20 +1480,31 @@ fn parse_footer_with(
     if le32(b, F_WINDOW_FIRST) != 0 || le32(b, F_WINDOW_PAGES) != 0 || le32(b, F_WINDOW_KEYS) != 0 {
         return bad("window fields are not 0 (window pages are reserved)");
     }
-    // With the flag clear, `0xC4..0xF4` is zero; with it set, the `rd_*`
-    // fields fill `0xC4..0xE8` (slice 049a, rule 1). IL2 (P5):
-    // `ilv_map_pages` at `0xF4`, then `0xF8..0x100` zero.
+    // With the flag clear, `0xC4..0xE8` is zero; with it set, the `rd_*`
+    // fields fill it (slice 049a, rule 1). Slice CB: the codec fields at
+    // `0xE8..0xF2`, `0xF2..0xF4` zero, `packed_raw_bytes` at `0xF8` and
+    // the directory from `0x900`, zero after its `dict_count` entries (F11
+    // bounds the count first). IL2 (P5): `ilv_map_pages` at `0xF4`.
+    let dict_count = usize::from(b[F_DICT_COUNT]);
+    if dict_count > MAX_DICTS {
+        return bad("dict_count above 8");
+    }
+    let dir_end = F_DICT_DIR + DICT_ENTRY_LEN * dict_count;
     let reserved_from = if has_rd { F_RESERVED_E8 } else { F_RESERVED_C4 };
     if b[F_RESERVED_63] != 0
         || le16(b, F_RESERVED_AE) != 0
-        || !zero(k, &b[reserved_from..F_ILV_MAP_PAGES])
-        || !zero(k, &b[F_RESERVED_F8..F_SMALLEST])
+        || !zero(k, &b[reserved_from..F_DICT_FIRST])
+        || !zero(k, &b[F_RESERVED_F2..F_ILV_MAP_PAGES])
         || !zero(k, &b[F_SMALLEST + smallest_len..F_LARGEST])
         || !zero(k, &b[F_LARGEST + largest_len..F_KEYS_END])
-        || !zero(k, &b[F_KEYS_END..PAYLOAD_END])
+        || !zero(k, &b[dir_end..PAYLOAD_END])
     {
         return bad("a reserved byte is not 0");
     }
+    let codec = match parse_footer_codec(b, dict_count) {
+        Ok(c) => c,
+        Err(m) => return bad(m),
+    };
 
     let f = Footer {
         object_id,
@@ -1491,9 +1547,7 @@ fn parse_footer_with(
             key_bytes: le64(b, F_RD_KEY_BYTES),
         }),
         ilv_map_pages,
-        // Slice CB (C5): the red commit's stub; `parse_footer` reads none
-        // of the codec fields yet (they are reserved bytes above).
-        codec: FooterCodec::default(),
+        codec,
     };
     let u = u64::from;
 
@@ -1538,11 +1592,27 @@ fn parse_footer_with(
     // Tiling: groups, large, (no windows), filter, the range-tombstone
     // section (slice 049a, decision 1), the get map (IL2, P3: an
     // equality), index, footer.
-    let filter_first = u(f.group_pages) + u(f.large_pages);
+    // Slice CB (F12, §I.8): the dictionary region between the large region
+    // and the filter, at `group_pages + large_pages` when it has pages.
+    let dict_first = u(f.group_pages) + u(f.large_pages);
+    let c = &f.codec;
+    if u(c.dict_first) != if c.dict_pages > 0 { dict_first } else { 0 } {
+        return bad("dict_first is not group_pages + large_pages (F12)");
+    }
+    let filter_first = dict_first + u(c.dict_pages);
     let rd_first = filter_first + u64::from(f.filter_planes) * u(f.filter_pages_per_plane);
     let index_first = rd_first + u(rd_pages) + u(f.ilv_map_pages);
     if u(f.filter_first) != filter_first || u(f.index_first) != index_first {
         return bad("filter_first or index_first does not tile");
+    }
+    // Slice CB (F16): `0 < packed_raw_bytes ≤ entries × 65,536` with a
+    // codec (F10 made it 0 without one). Nothing is sized from it.
+    if c.codec_mask != 0
+        && (c.packed_raw_bytes == 0
+            || u128::from(c.packed_raw_bytes)
+                > u128::from(f.entries) * crate::compress::MAX_RAW_LEN as u128)
+    {
+        return bad("packed_raw_bytes is 0 or above entries x 65,536 (F16)");
     }
     if f.index_levels == 0 || f.index_pages < u32::from(f.index_levels) {
         return bad("index_levels is 0 or above index_pages");
@@ -1594,6 +1664,67 @@ fn parse_footer_with(
         return bad("run_value_bytes + large_value_bytes above raw_value_bytes");
     }
     Ok(f)
+}
+
+/// Slice CB (design 06 §3.3): the footer's codec fields and directory
+/// (`dict_count` already bounded by 8, the bytes after the directory
+/// checked zero), with the rules that need no other field: F10
+/// (`codec_mask` 0 implies every codec field 0; only bit 1 may be set),
+/// F11 (`dict_count` 0 exactly when `dict_pages` 0, `dict_pages ≤ 128`,
+/// a dictionary needs the mask) and F13 (the entries tile the region in
+/// order from page 0 to `dict_pages`, `1 ≤ len ≤ 65,535`, distinct ids).
+/// F12 and F16 are checked with the tiling.
+fn parse_footer_codec(
+    b: &PageBuf,
+    dict_count: usize,
+) -> std::result::Result<FooterCodec, &'static str> {
+    let codec_mask = b[F_CODEC_MASK];
+    let c = FooterCodec {
+        dict_first: le32(b, F_DICT_FIRST),
+        dict_pages: le32(b, F_DICT_PAGES),
+        codec_mask,
+        packed_raw_bytes: le64(b, F_PACKED_RAW),
+        dicts: (0..dict_count)
+            .map(|i| {
+                let at = F_DICT_DIR + DICT_ENTRY_LEN * i;
+                DictEntry {
+                    dict_id: le64(b, at),
+                    first: le32(b, at + 8),
+                    len: le32(b, at + 12),
+                }
+            })
+            .collect(),
+    };
+    if codec_mask & !crate::page::CODEC_MASK_SIMDLZ != 0 {
+        return Err("codec_mask has a bit other than bit 1 (F10)");
+    }
+    if codec_mask == 0
+        && (c.dict_first != 0 || c.dict_pages != 0 || dict_count != 0 || c.packed_raw_bytes != 0)
+    {
+        return Err("codec_mask 0 with a non-zero codec field (F10)");
+    }
+    if (dict_count == 0) != (c.dict_pages == 0) || c.dict_pages > MAX_DICT_PAGES {
+        return Err("dict_count 0 without dict_pages 0, or dict_pages above 128 (F11)");
+    }
+    // F13: in order, from page 0, each `ceil(len / 4,096)` pages, ending at
+    // `dict_pages` (at most 8 × 16 pages: no sum overflows).
+    let mut next = 0u32;
+    for (i, d) in c.dicts.iter().enumerate() {
+        if d.len == 0 || d.len as usize > crate::compress::MAX_DICT_LEN {
+            return Err("a dictionary len outside 1..=65,535 (F13)");
+        }
+        if d.first != next {
+            return Err("the directory does not tile the dictionary region (F13)");
+        }
+        next += d.len.div_ceil(PAGE_SIZE as u32);
+        if c.dicts[..i].iter().any(|e| e.dict_id == d.dict_id) {
+            return Err("two directory entries share a dict_id (F13)");
+        }
+    }
+    if next != c.dict_pages {
+        return Err("the directory does not end at dict_pages (F13)");
+    }
+    Ok(c)
 }
 
 /// Slice 049a, design 05 §2.3 rules 1, 3 and 8's footer bounds, on a
@@ -1660,6 +1791,12 @@ fn check_entry_free(f: Footer, hash: u8, pages: u32) -> std::result::Result<Foot
         // IL2 (P2): an entry-free table is never an ILV table (the bit is
         // `ilv_map_pages > 0`, checked first).
         u64::from(f.ilv_map_pages),
+        // Slice CB (F17): no codec field.
+        u64::from(f.codec.dict_first),
+        u64::from(f.codec.dict_pages),
+        f.codec.dicts.len() as u64,
+        u64::from(f.codec.codec_mask),
+        f.codec.packed_raw_bytes,
     ];
     if fields.iter().any(|&v| v != 0) {
         return Err("entries is 0 with a non-zero key, filter, index, count or seq field");
@@ -1971,6 +2108,12 @@ pub struct Table2Builder<S: PageSink> {
     /// Slice 049a: the table's range tombstones ([`Table2Builder::range_dels`]),
     /// canonical and not empty.
     range_dels: Option<Arc<FragList>>,
+    /// Slice CB (§3.3): the dictionary of slot 1
+    /// ([`Table2Builder::set_dictionary`]) and its `dict_id`.
+    dict: Option<(Vec<u8>, u64)>,
+    /// Slice CB (F16): the sum of `raw_len` over the packed values added;
+    /// non-zero exactly when one was (`raw_len ≥ 2`, F6).
+    packed_raw_bytes: u64,
 }
 
 impl<S: PageSink> Table2Builder<S> {
@@ -2005,6 +2148,8 @@ impl<S: PageSink> Table2Builder<S> {
             charged: 0,
             poisoned: false,
             range_dels: None,
+            dict: None,
+            packed_raw_bytes: 0,
         })
     }
 
@@ -2054,8 +2199,33 @@ impl<S: PageSink> Table2Builder<S> {
     /// once; otherwise, or for an empty or over-long dictionary,
     /// `InvalidArgument` and the build is poisoned.
     pub fn set_dictionary(&mut self, bytes: &[u8]) -> Result<()> {
-        let _ = bytes;
-        todo!("slice CB (C5): Table2Builder::set_dictionary")
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let why = if self.stats.entries > 0 {
+            Some("after the first entry")
+        } else if self.dict.is_some() {
+            Some("a second time")
+        } else if bytes.is_empty() || bytes.len() > crate::compress::MAX_DICT_LEN {
+            Some("of a length outside 1..=65,535")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.poisoned = true;
+            return Err(invalid(format!("set_dictionary {why}")));
+        }
+        let id = crate::coding::xxh3(bytes, crate::coding::SEED_FILE);
+        let Some(groups) = self.groups.as_mut() else {
+            return Err(Error::Poisoned);
+        };
+        if let Err(e) = groups.set_dict(1, id) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.dict = Some((bytes.to_vec(), id));
+        self.recharge();
+        Ok(())
     }
 
     /// Slice CB (C5, design 06 §3.1, §3.3): appends one packed value, as
@@ -2069,8 +2239,18 @@ impl<S: PageSink> Table2Builder<S> {
     /// `InvalidArgument` (the builder unchanged) for a `stored` whose
     /// `raw_len` fails F6 or whose length is outside `2..=65,535`.
     pub fn add_packed(&mut self, key: &[u8], seq: Seq, stored: &[u8]) -> Result<()> {
-        let _ = (key, seq, stored);
-        todo!("slice CB (C5): Table2Builder::add_packed")
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        // F6 on the varint, before the group builder sees the value.
+        let (raw_len, _) = crate::compress::parse_raw_len(stored)
+            .map_err(|e| invalid(format!("add_packed: {e}")))?;
+        let Some(groups) = self.groups.as_mut() else {
+            return Err(Error::Poisoned);
+        };
+        groups.add_packed(key, seq, stored)?;
+        self.packed_raw_bytes += raw_len as u64;
+        self.account(key, seq, seq, stored.len())
     }
 
     /// Charges the builder's buffered bytes to `charge` from now on.
@@ -2111,6 +2291,17 @@ impl<S: PageSink> Table2Builder<S> {
             return Err(Error::Poisoned);
         };
         groups.add(key, seq, kind, value)?;
+        self.account(key, seq, original, value.len())
+    }
+
+    /// The footer's totals for the entry just added (`value_len` bytes as
+    /// the table holds them: F15), then the drain and the charge.
+    #[inline]
+    fn account(&mut self, key: &[u8], seq: Seq, original: Seq, value_len: usize) -> Result<()> {
+        let Some(groups) = self.groups.as_mut() else {
+            return Err(Error::Poisoned);
+        };
+        let value_len = value_len as u64;
         // `groups.add` bounded `seq`; the original is at least it.
         let original = original.max(seq).min(MAX_SEQ);
         let st = &mut self.stats;
@@ -2123,14 +2314,14 @@ impl<S: PageSink> Table2Builder<S> {
         st.min_seq = st.min_seq.min(seq);
         st.max_seq = st.max_seq.max(original);
         st.raw_key_bytes += key.len() as u64;
-        st.raw_value_bytes += value.len() as u64;
+        st.raw_value_bytes += value_len;
         match groups.last_class() {
             ValueKind::Tombstone => st.tombstones += 1,
-            ValueKind::Run => st.run_value_bytes += value.len() as u64,
-            ValueKind::Large => st.large_value_bytes += value.len() as u64,
-            ValueKind::Inline => {}
-            // Slice CB (C5): `add` never writes a packed kind.
-            ValueKind::PackedValue | ValueKind::PackedRun => {}
+            // Slice CB (F15): a kind 5 value's stored bytes are a `rend`
+            // step.
+            ValueKind::Run | ValueKind::PackedRun => st.run_value_bytes += value_len,
+            ValueKind::Large => st.large_value_bytes += value_len,
+            ValueKind::Inline | ValueKind::PackedValue => {}
         }
         if !groups.last_same_key() {
             st.distinct_keys += 1;
@@ -2184,6 +2375,12 @@ impl<S: PageSink> Table2Builder<S> {
             + hashes
             + self.level0.memory_bytes()
             + self.smallest.capacity() as u64
+            + self.dict_bytes()
+    }
+
+    /// Slice CB: the dictionary the builder holds, by capacity.
+    fn dict_bytes(&self) -> u64 {
+        self.dict.as_ref().map_or(0, |(d, _)| d.capacity() as u64)
     }
 
     /// IL3 test hook (design 06 §I.4.3): the group builder's page buffer,
@@ -2271,14 +2468,45 @@ impl<S: PageSink> Table2Builder<S> {
         // What `finish` holds from here besides what it allocates next.
         let held = self.level0.memory_bytes()
             + self.smallest.capacity() as u64
-            + ilv_map.capacity() as u64;
+            + ilv_map.capacity() as u64
+            + self.dict_bytes();
+
+        // Slice CB (§3.3, F12, §I.8): the dictionary region, between the
+        // large region and the filter: the dictionary's bytes zero-padded
+        // to whole pages, no trailers. Written only when a packed value
+        // was added (F11: a dictionary needs `codec_mask`, which needs a
+        // codec-1 key page).
+        let packed = self.packed_raw_bytes > 0;
+        let mut dict_pages = 0u32;
+        let mut dicts = Vec::new();
+        if let (true, Some((d, id))) = (packed, self.dict.as_ref()) {
+            for chunk in d.chunks(PAGE_SIZE) {
+                let mut page = [0u8; PAGE_SIZE];
+                page[..chunk.len()].copy_from_slice(chunk);
+                sink.append(&page)?;
+                dict_pages += 1;
+            }
+            dicts.push(DictEntry {
+                dict_id: *id,
+                first: 0,
+                // At most 65,535 (`set_dictionary`).
+                len: d.len() as u32,
+            });
+        }
+        let dict_first = if dict_pages > 0 {
+            group_pages
+                .checked_add(large_pages)
+                .ok_or_else(|| invalid("the table passes 2^32 pages"))?
+        } else {
+            0
+        };
 
         // The filter: one plane, charged before its pages exist.
         let mb = self.options.filter_millibits_per_key;
         let blocks = u128::from(self.stats.distinct_keys) * u128::from(mb);
         let n_blocks = u32::try_from(blocks.div_ceil(256_000).max(1))
             .map_err(|_| invalid("the filter passes 2^32 blocks"))?;
-        let filter_first = u64::from(group_pages) + u64::from(large_pages);
+        let filter_first = u64::from(group_pages) + u64::from(large_pages) + u64::from(dict_pages);
         let filter_bytes = u64::from(n_blocks.div_ceil(FILTER_SLOTS_PER_PLANE)) * PAGE_SIZE as u64;
         let now = held + self.hashes.held_bytes() + filter_bytes;
         set_charge(&mut self.charge, &mut self.charged, now);
@@ -2397,8 +2625,18 @@ impl<S: PageSink> Table2Builder<S> {
             rd,
             // IL3: non-zero exactly on an ILV table (P2).
             ilv_map_pages,
-            // Slice CB (C5): the red commit's stub (codec 0 everywhere).
-            codec: FooterCodec::default(),
+            // Slice CB (§3.3): all 0 on a codec-0 table (F10).
+            codec: FooterCodec {
+                dict_first,
+                dict_pages,
+                codec_mask: if packed {
+                    crate::page::CODEC_MASK_SIMDLZ
+                } else {
+                    0
+                },
+                packed_raw_bytes: self.packed_raw_bytes,
+                dicts,
+            },
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -3701,8 +3939,37 @@ impl Table2 {
     /// of the slot's pages; nothing is sized from an unchecked field
     /// (`parse_footer` bounded the directory, F13).
     pub fn load_dict(&self, slot: u16) -> Result<crate::compress::TableDict> {
-        let _ = slot;
-        todo!("slice CB (C5): Table2::load_dict")
+        let c = &self.footer.codec;
+        let Some(d) = usize::from(slot)
+            .checked_sub(1)
+            .and_then(|i| c.dicts.get(i))
+        else {
+            return Err(invalid(format!(
+                "load_dict: slot {slot} is not in 1..={}",
+                c.dicts.len()
+            )));
+        };
+        // F13 bounded `len` by 65,535 and the entry inside the region, F12
+        // the region inside the table: at most 16 pages.
+        let len = d.len as usize;
+        let pages = len.div_ceil(PAGE_SIZE);
+        let first = u64::from(c.dict_first) + u64::from(d.first);
+        let mut buf = vec![0u8; pages * PAGE_SIZE];
+        self.file
+            .read_exact_at(first * PAGE_SIZE as u64, &mut buf)?;
+        // F14: a zero tail, and the id is the bytes' XXH3-64.
+        if !zero(self.kernels, &buf[len..]) {
+            return Err(corrupt(format!(
+                "dictionary slot {slot}: a non-zero byte past its {len} bytes (F14)"
+            )));
+        }
+        buf.truncate(len);
+        if crate::coding::xxh3(&buf, crate::coding::SEED_FILE) != d.dict_id {
+            return Err(corrupt(format!(
+                "dictionary slot {slot}: its bytes do not hash to its dict_id (F14)"
+            )));
+        }
+        crate::compress::TableDict::new(&buf)
     }
 
     /// Slice 049a: the table's decoded range-tombstone section, when it has
@@ -3722,9 +3989,8 @@ impl Table2 {
             // IL2 (rule I1): from the footer's `ILV_TABLE`, never from a
             // process setting.
             ilv: self.footer.ilv_map_pages > 0,
-            // Slice CB (C5): from the footer's codec fields (F1, F4). The
-            // red commit's stub; the implementation fills it.
-            codec: crate::page::CodecContext::NONE,
+            // Slice CB (C5): from the footer's codec fields (F1, F4).
+            codec: self.footer.codec.context(),
         }
     }
 
@@ -10153,7 +10419,8 @@ fn verify_inner(
         large_pages: f.large_pages,
         // IL9 (I1): from the footer.
         ilv,
-        codec: crate::page::CodecContext::NONE,
+        // Slice CB: from the footer (F1, F4).
+        codec: f.codec.context(),
     };
 
     // The filter, page by page.
@@ -10853,7 +11120,8 @@ fn ilv_record_of(v: &KeyPageView<'_>, at: u32, entry: &mut PageEntry, out: &mut 
     let mut count = 0usize;
     let mut slot_of = [0u16; 256];
     for i in 0..v.len() {
-        if v.kind_at(i) != ValueKind::Run {
+        // Slice CB (§I.8): a kind 5 value is out of line in the stream too.
+        if !matches!(v.kind_at(i), ValueKind::Run | ValueKind::PackedRun) {
             continue;
         }
         let ValueLoc::Run { start, end } = v.value(i) else {

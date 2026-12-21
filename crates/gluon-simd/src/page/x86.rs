@@ -15,10 +15,10 @@ use core::arch::x86_64::*;
 use super::{
     BLOCK, CHECKSUM_LEN, FLAG_ALL_PLAIN, FLAG_HAS_LARGE, FLAG_HAS_RUN, FLAG_HAS_TOMBSTONE,
     FLAG_UNIQUE_KEYS, FULL_BLOCKS, G_KEND, G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, GroupCheck,
-    HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, LARGE_REF_LEN, LAST_STRIPE_KEY, MAX_ENTRIES,
-    MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, STRIPE, TAIL_STRIPES,
-    ValueCheck, ValueRole, ValueSummary, check_params, hints_want, merge_accs, role_limits,
-    secret_for, seq_rules, value_params, vend_source, wanted_pages_words,
+    HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, KIND_PACKED_RUN, LARGE_REF_LEN, LAST_STRIPE_KEY,
+    MAX_ENTRIES, MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, STRIPE,
+    TAIL_STRIPES, ValueCheck, ValueRole, ValueSummary, check_params, hints_want, merge_accs,
+    role_limits, secret_for, seq_rules, value_params, vend_source, wanted_pages_words,
 };
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -264,8 +264,11 @@ mod shared {
             // Rule 1. Codes and hc are 0..=7, so signed compares are exact.
             let code = _mm_and_si128(kinds, seven);
             let hc = _mm_and_si128(_mm_srli_epi16::<3>(kinds), seven);
-            bad = _mm_or_si128(bad, _mm_cmpeq_epi8(code, _mm_set1_epi8(2)));
-            bad = _mm_or_si128(bad, _mm_cmpgt_epi8(code, _mm_set1_epi8(4)));
+            // Codes 0 to 5 (slice CB: 2 and 5 are the packed kinds).
+            bad = _mm_or_si128(
+                bad,
+                _mm_cmpgt_epi8(code, _mm_set1_epi8(KIND_PACKED_RUN as i8)),
+            );
             let bit6 = _mm_set1_epi8(0x40);
             bad = _mm_or_si128(bad, _mm_cmpeq_epi8(_mm_and_si128(kinds, bit6), bit6));
             bad = _mm_or_si128(bad, _mm_cmpgt_epi8(hc, _mm_set1_epi8(4)));
@@ -483,8 +486,13 @@ mod shared {
                 let same = _mm_cmpeq_epi16(_mm_and_si128(k, x80), x80);
                 let is0 = _mm_cmpeq_epi16(code, zero);
                 let is1 = _mm_cmpeq_epi16(code, one);
+                let is2 = _mm_cmpeq_epi16(code, _mm_set1_epi16(2));
                 let is3 = _mm_cmpeq_epi16(code, _mm_set1_epi16(3));
-                let is4 = _mm_cmpeq_epi16(code, _mm_set1_epi16(4));
+                let is5 = _mm_cmpeq_epi16(code, _mm_set1_epi16(5));
+                // Slice CB: codes 4 and 5 are the run values (`code & 6
+                // == 4`).
+                let isrun =
+                    _mm_cmpeq_epi16(_mm_and_si128(code, _mm_set1_epi16(6)), _mm_set1_epi16(4));
                 // Rule 1.
                 let v = ld(chunk(vsrc, vend_off + 2 * base));
                 let vp = _mm_alignr_epi8::<14>(v, vprev);
@@ -507,12 +515,21 @@ mod shared {
                     let rp1 = _mm_alignr_epi8::<12>(r1, r0);
                     rprev = r1;
                     let run = [
-                        _mm_cvtepi16_epi32(is4),
-                        _mm_cvtepi16_epi32(_mm_srli_si128::<8>(is4)),
+                        _mm_cvtepi16_epi32(isrun),
+                        _mm_cvtepi16_epi32(_mm_srli_si128::<8>(isrun)),
                     ];
+                    // Slice CB (F5): a kind 5 step is in `2..=65,535`: a
+                    // step at or under `max(lim, 1)` is bad, and so is one
+                    // above 65,535; a kind 4 step's bounds are `lim` and
+                    // 65,536.
+                    let floor = _mm_max_epu16(lim, _mm_and_si128(is5, one));
                     let lim32 = [
-                        _mm_cvtepu16_epi32(lim),
-                        _mm_cvtepu16_epi32(_mm_srli_si128::<8>(lim)),
+                        _mm_cvtepu16_epi32(floor),
+                        _mm_cvtepu16_epi32(_mm_srli_si128::<8>(floor)),
+                    ];
+                    let five = [
+                        _mm_cvtepi16_epi32(is5),
+                        _mm_cvtepi16_epi32(_mm_srli_si128::<8>(is5)),
                     ];
                     let rr = [(r0, rp0), (r1, rp1)];
                     let mut sb = [zero; 2];
@@ -525,29 +542,33 @@ mod shared {
                         );
                         // A run: 1 ≤ step ≤ 65,536 and step > lim (lim ≥
                         // 0, so the second also rules out 0).
-                        let run_bad = _mm_or_si128(
-                            not(ge_u32(_mm_set1_epi32(RUN_VALUE_MAX as i32), step)),
-                            ge_u32(lim32[j], step),
-                        );
+                        // `RUN_VALUE_MAX` less 1 on a kind 5 lane (its
+                        // mask is all ones, so the add subtracts one).
+                        let cap = _mm_add_epi32(_mm_set1_epi32(RUN_VALUE_MAX as i32), five[j]);
+                        let run_bad = _mm_or_si128(not(ge_u32(cap, step)), ge_u32(lim32[j], step));
                         let other_bad = not(_mm_cmpeq_epi32(step, zero));
                         sb[j] = _mm_or_si128(order, _mm_blendv_epi8(other_bad, run_bad, run[j]));
                     }
                     _mm_packs_epi32(sb[0], sb[1])
                 } else {
                     // No run bytes: every step is 0, which no run allows.
-                    is4
+                    isrun
                 };
                 b = _mm_or_si128(b, step_bad);
                 // Rule 3.
                 let rule3 = match p.role {
                     ValueRole::Key { .. } => {
-                        let nz = not(_mm_cmpeq_epi16(vlen, zero));
-                        let mut x = _mm_and_si128(is0, not(ge_u16(lim, vlen)));
-                        x = _mm_or_si128(x, _mm_and_si128(_mm_or_si128(is1, is4), nz));
-                        let is16 = _mm_cmpeq_epi16(vlen, _mm_set1_epi16(LARGE_REF_LEN as i16));
-                        x = _mm_or_si128(x, _mm_andnot_si128(is16, is3));
-                        let known = _mm_or_si128(_mm_or_si128(is0, is1), _mm_or_si128(is3, is4));
-                        _mm_or_si128(x, not(known))
+                        // `vlen` in `vmin..=vmax`: codes 0 and 2 (`code &
+                        // 5 == 0`) up to `lim`, code 2 from 2 (slice CB,
+                        // F5, F8); code 3 exactly 16; codes 1, 4 and 5
+                        // exactly 0. Codes 6 and 7 are unknown (codes are
+                        // 0..=7: the signed compare is exact).
+                        let inl = _mm_cmpeq_epi16(_mm_and_si128(code, _mm_set1_epi16(5)), zero);
+                        let t16 = _mm_and_si128(is3, _mm_set1_epi16(LARGE_REF_LEN as i16));
+                        let vmax = _mm_blendv_epi8(t16, lim, inl);
+                        let vmin = _mm_blendv_epi8(t16, _mm_set1_epi16(2), is2);
+                        let x = not(_mm_and_si128(ge_u16(vmax, vlen), ge_u16(vlen, vmin)));
+                        _mm_or_si128(x, _mm_cmpgt_epi16(code, _mm_set1_epi16(5)))
                     }
                     ValueRole::Index0 => {
                         let want = _mm_slli_epi16::<1>(_mm_add_epi16(idx, one));
@@ -577,8 +598,8 @@ mod shared {
                 large_any = _mm_or_si128(large_any, big);
                 let bits = _mm_movemask_epi8(_mm_packs_epi16(big, zero)) as u32 as u64 & 0xFF;
                 large[base / 64] |= bits << (base % 64);
-                run_any = _mm_or_si128(run_any, _mm_and_si128(is4, live));
-                not_run_any = _mm_or_si128(not_run_any, _mm_andnot_si128(is4, live));
+                run_any = _mm_or_si128(run_any, _mm_and_si128(isrun, live));
+                not_run_any = _mm_or_si128(not_run_any, _mm_andnot_si128(isrun, live));
             }
         }
         let any = |m: __m128i| _mm_movemask_epi8(m) != 0;

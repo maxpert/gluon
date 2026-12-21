@@ -494,7 +494,11 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if b[T_PAGE_TYPE] != page_type {
         return Err(at("wrong page_type"));
     }
-    if b[T_CODEC] != 0 || rd16(b, T_RESERVED) != 0 {
+    // Slice CB (design 06 §3.1): a key page's trailer `codec` and `dict`
+    // are F1, F2 and F4's (below); an index page's are 0.
+    let codec = b[T_CODEC];
+    let dict = rd16(b, T_RESERVED);
+    if matches!(role, Role::Index { .. }) && (codec != 0 || dict != 0) {
         return Err(at("codec or reserved non-zero"));
     }
     if STOP == STOP_K1 {
@@ -532,9 +536,15 @@ fn check_body<const STOP: u8, const ILV: bool>(
         return Err(at("seq_w not in {0, 1, 2, 4, 8}"));
     }
     match role {
-        Role::Key(_) => {
-            if b[H_ILEVEL] != 0 || rd32(b, H_AUX) != 0 {
-                return Err(at("ilevel or aux non-zero on a key page"));
+        Role::Key(ctx) => {
+            if b[H_ILEVEL] != 0 {
+                return Err(at("ilevel non-zero on a key page"));
+            }
+            // Slice CB (design 06 §3.2): F1 and F4 on `codec`, `dict` and
+            // `aux` (all 0 on a codec-0 page); F2 after the entries.
+            let aux = rd32(b, H_AUX);
+            if (u32::from(codec) | u32::from(dict) | aux) != 0 {
+                ctx.codec.check_page(codec, dict, aux).map_err(at)?;
             }
         }
         Role::Index { level, .. } => {
@@ -776,10 +786,13 @@ fn check_body<const STOP: u8, const ILV: bool>(
     let mut kprev = cp;
     // The previous entry's valid head bytes and the start of its suffix.
     let (mut pvalid, mut pstart) = (0usize, cp);
+    // Slice CB (F2): bit 0 set when some entry is packed (kind 2 or 5).
+    let mut packed = 0u8;
     for i in 0..n {
         let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
         let li = i % 16;
         let kb = b[go + G_KINDS + li];
+        packed |= PACKED_CODES >> (kb & KINDS_CODE);
         // K4 bounded the head-count field by 4.
         let valid = 4usize.saturating_sub(usize::from((kb >> 3) & 0x07));
         let kend = usize::from(rd16(b, go + G_KEND + 2 * li));
@@ -838,6 +851,12 @@ fn check_body<const STOP: u8, const ILV: bool>(
     }
     if kprev != kheap_len {
         return Err(at("key suffixes do not fill the key heap"));
+    }
+    // F2 (slice CB): codec ≠ 0 exactly when an entry is packed (F1 left
+    // codec 0 or 1; an index page has codec 0 and K17 refused its packed
+    // kinds).
+    if (codec != 0) != (packed & 1 != 0) {
+        return Err(at("trailer codec disagrees with the packed entries (F2)"));
     }
     // On an error above, the collected bytes past the last good page are
     // left as they are: the caller drops the whole collection.
@@ -916,6 +935,10 @@ fn ilv_head_rule(
     Ok(covered)
 }
 
+/// Slice CB (F2): bit `c` set for the packed kind codes 2 and 5, so
+/// `PACKED_CODES >> code` has bit 0 set exactly for them.
+const PACKED_CODES: u8 = (1 << ValueKind::PackedValue as u8) | (1 << ValueKind::PackedRun as u8);
+
 /// The header flags K17 derives from the entries.
 const DERIVED_FLAGS: u16 =
     FLAG_UNIQUE_KEYS | FLAG_ALL_PLAIN | FLAG_HAS_TOMBSTONE | FLAG_HAS_LARGE | FLAG_HAS_RUN;
@@ -951,6 +974,8 @@ const _: () = {
     assert!(simd::KIND_TOMBSTONE == ValueKind::Tombstone as u8);
     assert!(simd::KIND_LARGE == ValueKind::Large as u8);
     assert!(simd::KIND_RUN == ValueKind::Run as u8);
+    assert!(simd::KIND_PACKED_VALUE == ValueKind::PackedValue as u8);
+    assert!(simd::KIND_PACKED_RUN == ValueKind::PackedRun as u8);
     assert!(simd::HINTS_OFF == HINTS_OFF);
     assert!(simd::GROUPS_OFF == GROUPS_OFF);
     assert!(simd::GROUP_SIZE == GROUP_SIZE);
@@ -1321,7 +1346,8 @@ impl<'a> KeyPageView<'a> {
         self.l.vheap_off.div_ceil(64).min(255) as u8
     }
 
-    /// The header's `aux`: an index page's first child (0 on a key page).
+    /// The header's `aux`: an index page's first child; on a key page the
+    /// low 32 bits of its dictionary's `dict_id`, or 0 (slice CB, F4).
     pub(crate) fn aux(&self) -> u32 {
         rd32(self.page, H_AUX)
     }
@@ -1490,22 +1516,26 @@ impl<'a> KeyPageView<'a> {
     /// Slice CB (C4, design 06 §3.1): the trailer's `codec` byte (`0xFF5`):
     /// 0 none, 1 simdlz block v1.
     pub fn codec(&self) -> u8 {
-        todo!("slice CB (C4): the trailer codec of a key page view")
+        self.page[T_CODEC]
     }
 
     /// Slice CB (C4, design 06 §3.1): the trailer's `dict` slot (`0xFF6`):
     /// 0 none, `1..=8` an entry of the footer's directory.
     pub fn dict(&self) -> u16 {
-        todo!("slice CB (C4): the trailer dict slot of a key page view")
+        rd16(self.page, T_RESERVED)
     }
 
-    /// Whether every entry's kind is `RunValue` (design 04 §1.3): derived at
+    /// Whether every entry's kind is `RunValue` (design 04 §1.3), or
+    /// `PackedRun` (slice CB: every value's bytes are `rend[i-1]..rend[i]`,
+    /// raw or packed; [`KeyPageView::value`]'s fast path): derived at
     /// page-in, no format bit. The fast-path question of acceptance 8.
     pub fn all_run(&self) -> bool {
         match self.l.all_run {
             Some(a) => a,
             // A trusted view derives it here, not when it is made.
-            None => (0..self.l.n).all(|i| self.kind(i) == ValueKind::Run),
+            None => {
+                (0..self.l.n).all(|i| matches!(self.kind(i), ValueKind::Run | ValueKind::PackedRun))
+            }
         }
     }
 
@@ -1574,8 +1604,10 @@ impl<'a> KeyPageView<'a> {
     fn kind(&self, i: usize) -> ValueKind {
         match self.kinds_byte(i) & KINDS_CODE {
             1 => ValueKind::Tombstone,
+            2 => ValueKind::PackedValue,
             3 => ValueKind::Large,
             4 => ValueKind::Run,
+            5 => ValueKind::PackedRun,
             _ => ValueKind::Inline,
         }
     }
@@ -1639,19 +1671,21 @@ impl<'a> KeyPageView<'a> {
         }
         match self.kind(i) {
             ValueKind::Tombstone => ValueLoc::None,
-            ValueKind::Inline => {
+            // Slice CB: a packed inline value is the `vend` step's stored
+            // bytes, as an inline value's.
+            ValueKind::Inline | ValueKind::PackedValue => {
                 let start = if i == 0 { 0 } else { self.vend(i - 1) };
                 ValueLoc::Inline {
                     start: self.l.vheap_off + start,
                     end: self.l.vheap_off + self.vend(i),
                 }
             }
-            ValueKind::Run => ValueLoc::Run {
+            // Slice CB: a packed out-of-line value is the `rend` step's
+            // stored bytes, as a run value's.
+            ValueKind::Run | ValueKind::PackedRun => ValueLoc::Run {
                 start: if i == 0 { 0 } else { self.rend(i - 1) },
                 end: self.rend(i),
             },
-            // Slice CB (C4): `kind` maps no code to these yet.
-            ValueKind::PackedValue | ValueKind::PackedRun => ValueLoc::None,
             ValueKind::Large => {
                 let start = if i == 0 { 0 } else { self.vend(i - 1) };
                 let at = self.l.vheap_off + start;

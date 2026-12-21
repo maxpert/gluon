@@ -325,11 +325,27 @@ pub(super) fn seal(
     seed: u64,
     kernels: &Kernels,
 ) {
+    seal_with(b, object_id, page_no, page_type, seed, kernels, 0, 0);
+}
+
+/// [`seal`] with the trailer `codec` and `dict` of a key page (slice CB,
+/// design 06 §3.1): 0 and 0 on every other page.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seal_with(
+    b: &mut PageBuf,
+    object_id: u64,
+    page_no: u32,
+    page_type: u8,
+    seed: u64,
+    kernels: &Kernels,
+    codec: u8,
+    dict: u16,
+) {
     wr64(b, T_OBJECT_ID, object_id);
     wr32(b, T_PAGE_NO, page_no);
     b[T_PAGE_TYPE] = page_type;
-    b[T_CODEC] = 0;
-    wr16(b, T_RESERVED, 0);
+    b[T_CODEC] = codec;
+    wr16(b, T_RESERVED, dict);
     let sum = match b.first_chunk::<T_CHECKSUM>() {
         Some(sealed) => kernels.xxh3_4088(sealed, seed),
         None => xxh3(&b[..T_CHECKSUM], seed),

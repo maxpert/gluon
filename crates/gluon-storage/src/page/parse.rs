@@ -28,6 +28,11 @@ use super::{
     PageBuf, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, TableContext, ValueKind, ValueLoc, planted,
 };
 
+/// Slice CB (F5): a packed value's smallest stored length, and a kind 5
+/// value's largest.
+const PACKED_MIN: usize = gluon_simd::page::PACKED_MIN as usize;
+const PACKED_RUN_MAX: usize = gluon_simd::page::PACKED_RUN_MAX as usize;
+
 fn corrupt(msg: impl Into<String>) -> Error {
     Error::Corruption(format!("GB2: {}", msg.into()))
 }
@@ -48,11 +53,34 @@ pub struct KeyPage {
     /// page.
     rhash: Vec<u64>,
     entries: Vec<PageEntry>,
+    /// Slice CB (design 06 §3.1): the trailer's `codec` and `dict`.
+    codec: u8,
+    dict: u16,
 }
 
 /// Verifies the common trailer (design 03 §1.2): checksum under `seed`,
 /// then `object_id`, `page_no`, `page_type`, codec and reserved.
 fn check_trailer(
+    b: &PageBuf,
+    seed: u64,
+    object_id: u64,
+    page_no: u64,
+    page_type: u8,
+    what: &str,
+) -> Result<()> {
+    check_sealed(b, seed, object_id, page_no, page_type, what)?;
+    if b[T_CODEC] != 0 || rd16(b, T_RESERVED) != 0 {
+        return Err(corrupt(format!(
+            "{what} at {page_no}: codec or reserved non-zero"
+        )));
+    }
+    Ok(())
+}
+
+/// [`check_trailer`] without its codec and reserved bytes: a key page's
+/// are its trailer `codec` and `dict` (slice CB, design 06 §3.1), checked
+/// by F1, F2 and F4.
+fn check_sealed(
     b: &PageBuf,
     seed: u64,
     object_id: u64,
@@ -73,11 +101,6 @@ fn check_trailer(
         return Err(corrupt(format!(
             "{what} at {page_no}: page_type {} is not {page_type}",
             b[T_PAGE_TYPE]
-        )));
-    }
-    if b[T_CODEC] != 0 || rd16(b, T_RESERVED) != 0 {
-        return Err(corrupt(format!(
-            "{what} at {page_no}: codec or reserved non-zero"
         )));
     }
     Ok(())
@@ -110,7 +133,7 @@ fn parse_key_page_as<const ILV: bool>(
     ctx: &TableContext,
 ) -> Result<KeyPage> {
     let b = page;
-    check_trailer(
+    check_sealed(
         b,
         ctx.seed,
         ctx.object_id,
@@ -119,6 +142,15 @@ fn parse_key_page_as<const ILV: bool>(
         "key page",
     )?;
     let at = |msg: &str| corrupt(format!("key page at {page_no}: {msg}"));
+    // Slice CB (design 06 §3.2): F1 and F4 on the trailer `codec`, `dict`
+    // and the header `aux` (all 0 on a codec-0 page); F2 after the
+    // entries.
+    let codec = b[T_CODEC];
+    let dict = rd16(b, T_RESERVED);
+    let aux = rd32(b, H_AUX);
+    if (u32::from(codec) | u32::from(dict) | aux) != 0 {
+        ctx.codec.check_page(codec, dict, aux).map_err(at)?;
+    }
 
     // Header.
     if b[H_LAYOUT] != LAYOUT_GB2 {
@@ -145,8 +177,9 @@ fn parse_key_page_as<const ILV: bool>(
     if !matches!(seq_w, 0 | 1 | 2 | 4 | 8) {
         return Err(at("seq_w not in {0, 1, 2, 4, 8}"));
     }
-    if b[H_ILEVEL] != 0 || rd32(b, H_AUX) != 0 {
-        return Err(at("ilevel or aux non-zero on a key page"));
+    // `aux` is F4's (above).
+    if b[H_ILEVEL] != 0 {
+        return Err(at("ilevel non-zero on a key page"));
     }
     let kheap_len = usize::from(rd16(b, H_KHEAP_LEN));
     let vheap_len = usize::from(rd16(b, H_VHEAP_LEN));
@@ -272,8 +305,10 @@ fn parse_key_page_as<const ILV: bool>(
         let kind = match kb & KINDS_CODE {
             0 => ValueKind::Inline,
             1 => ValueKind::Tombstone,
+            2 => ValueKind::PackedValue,
             3 => ValueKind::Large,
             4 => ValueKind::Run,
+            5 => ValueKind::PackedRun,
             c => return Err(ectx(&format!("kind code {c}"))),
         };
         let hc = usize::from((kb >> 3) & 0x07);
@@ -364,6 +399,8 @@ fn parse_key_page_as<const ILV: bool>(
             let step = r.checked_sub(rprev).ok_or_else(|| ectx("rend decreases"))?;
             let ok = match kind {
                 ValueKind::Run => (1..=RUN_VALUE_MAX as u64).contains(&step),
+                // Slice CB (F5).
+                ValueKind::PackedRun => (PACKED_MIN as u64..=PACKED_RUN_MAX as u64).contains(&step),
                 _ => step == 0,
             };
             if !ok {
@@ -424,10 +461,30 @@ fn parse_key_page_as<const ILV: bool>(
                 check_large_bounds(&lr, u64::from(ctx.large_pages)).map_err(ectx)?;
                 ValueLoc::Large(lr)
             }
-            // Slice CB (C4): not reached until the kind match above
-            // accepts codes 2 and 5.
-            ValueKind::PackedValue | ValueKind::PackedRun => {
-                return Err(ectx("packed kinds are slice CB's"));
+            // Slice CB (F5, F8): a packed value in the value heap, its
+            // stored length in `2..=` the cutoff.
+            ValueKind::PackedValue => {
+                if vlen < PACKED_MIN || vlen > limit || vlen > INLINE_LIMIT {
+                    return Err(ectx("a packed inline value outside 2..= the cutoff"));
+                }
+                ValueLoc::Inline {
+                    start: s.vheap_off + vprev,
+                    end: s.vheap_off + vend,
+                }
+            }
+            // Slice CB (F8): a packed value out of the key page, its stored
+            // length above the cutoff.
+            ValueKind::PackedRun => {
+                if vlen != 0 {
+                    return Err(ectx("a packed run value with a value-heap slot"));
+                }
+                if (rend - rstart) as usize <= limit {
+                    return Err(ectx("a packed run value short enough to be inline"));
+                }
+                ValueLoc::Run {
+                    start: rstart,
+                    end: rend,
+                }
             }
         };
         vprev = vend;
@@ -446,6 +503,14 @@ fn parse_key_page_as<const ILV: bool>(
     }
     if vprev != vheap_len {
         return Err(at("value slots do not fill the value heap"));
+    }
+    // F2 (slice CB): codec ≠ 0 exactly when an entry is packed (F1 left
+    // codec 0 or 1).
+    let packed = entries
+        .iter()
+        .any(|e| matches!(e.kind, ValueKind::PackedValue | ValueKind::PackedRun));
+    if (codec != 0) != packed {
+        return Err(at("trailer codec disagrees with the packed entries (F2)"));
     }
     if delta_min != 0 || delta_max != span {
         return Err(at("seq_base or seq_max is not an entry's seq"));
@@ -495,7 +560,11 @@ fn parse_key_page_as<const ILV: bool>(
             "HAS_TOMBSTONE",
         ),
         (FLAG_HAS_LARGE, any(ValueKind::Large), "HAS_LARGE"),
-        (FLAG_HAS_RUN, any(ValueKind::Run), "HAS_RUN"),
+        (
+            FLAG_HAS_RUN,
+            any(ValueKind::Run) || any(ValueKind::PackedRun),
+            "HAS_RUN",
+        ),
     ] {
         if (flags & bit != 0) != want {
             return Err(at(&format!("{name} disagrees with the entries")));
@@ -523,6 +592,8 @@ fn parse_key_page_as<const ILV: bool>(
         ilv: range,
         rhash,
         entries,
+        codec,
+        dict,
     })
 }
 
@@ -599,13 +670,13 @@ impl KeyPage {
     /// Slice CB (C4, design 06 §3.1): the trailer's `codec` byte (`0xFF5`):
     /// 0 none, 1 simdlz block v1.
     pub fn codec(&self) -> u8 {
-        todo!("slice CB (C4): the trailer codec of a parsed key page")
+        self.codec
     }
 
     /// Slice CB (C4, design 06 §3.1): the trailer's `dict` slot (`0xFF6`):
     /// 0 none, `1..=8` an entry of the footer's directory.
     pub fn dict(&self) -> u16 {
-        todo!("slice CB (C4): the trailer dict slot of a parsed key page")
+        self.dict
     }
 
     /// The header's flags.
