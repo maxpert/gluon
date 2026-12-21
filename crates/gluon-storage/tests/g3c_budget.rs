@@ -18,7 +18,10 @@
 //! - **Ledger invariants**, at every sample and every quiet point: each
 //!   share's live bytes within its limit (metadata may pass only with
 //!   `over` set), the block cache's live bytes equal `cache_usage()`, and
-//!   the limits sum to the budget.
+//!   the limits of the five shares (memtables, block cache, background,
+//!   decoder pool, metadata) sum to the budget. The decoder pool (slice
+//!   CC, C7) is a share of its own, taken from the metadata share's
+//!   remainder at every open, codec or not.
 //!
 //! Before 040 every test fails at the v2 check (`assert_store_v2`).
 
@@ -59,7 +62,11 @@ fn opts() -> Options {
 
 fn check_ledger(u: &MemoryUsage, db: &Db, quiet: bool, ctx: &str) {
     assert_eq!(
-        u.memtables.limit + u.block_cache.limit + u.background.limit + u.metadata.limit,
+        u.memtables.limit
+            + u.block_cache.limit
+            + u.background.limit
+            + u.decoder_pool.limit
+            + u.metadata.limit,
         u.budget,
         "{ctx}: the shares' limits do not sum to the budget: {u:?}"
     );
@@ -74,6 +81,10 @@ fn check_ledger(u: &MemoryUsage, db: &Db, quiet: bool, ctx: &str) {
     assert!(
         u.background.live <= u.background.limit,
         "{ctx}: background over: {u:?}"
+    );
+    assert!(
+        u.decoder_pool.live <= u.decoder_pool.limit,
+        "{ctx}: decoder pool over: {u:?}"
     );
     assert!(
         u.metadata.live <= u.metadata.limit || u.over,
@@ -292,6 +303,17 @@ impl Gate {
     }
 }
 
+/// Finishes the gate when dropped, so also when its thread unwinds: a
+/// panic on either side of [`sampled`] opens the gate for the other, and
+/// `thread::scope` joins and reports it instead of waiting forever.
+struct FinishOnDrop<'a>(&'a Gate);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GateFs {
     sim: SimFs,
@@ -383,10 +405,10 @@ fn sampled(
     let mut samples = Vec::new();
     thread::scope(|s| {
         let h = s.spawn(|| {
-            let r = call(db);
-            gate.finish();
-            r
+            let _finish = FinishOnDrop(gate);
+            call(db)
         });
+        let _finish = FinishOnDrop(gate);
         while gate.next() {
             let u = db.memory_usage();
             check_ledger(&u, db, false, &format!("{ctx}, sample {}", samples.len()));

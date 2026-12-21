@@ -16,8 +16,10 @@
 //!   allocates only the returned value (one allocation, none for an empty
 //!   value); an absent hit allocates nothing. So the live bytes never pass
 //!   the share.
-//! - **Off means off.** With the share at 0, `Db::open` allocates less
-//!   than the stamp table alone (512 KiB): nothing of the entry cache. A
+//! - **Off means off.** With the share at 0, `Db::open` leaves live, past
+//!   the store's other fixed structures (the block cache's arena slabs and
+//!   staging slots, the decoder pool), less than the stamp table alone
+//!   (512 KiB): nothing of the entry cache. A
 //!   `put` and a first `get` allocate the same with the cache on as off:
 //!   the stamp, the kill and the fill allocate nothing on the paths of
 //!   today.
@@ -34,11 +36,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use entry_cache_util::{off, on, open, panic_text, rand_bytes, seeds};
+use gluon_storage::budget::decoder_pool_bytes;
 use gluon_storage::db::Background;
 use gluon_storage::entry_cache::{EntryCache, Fill, STAMP_TABLE_BYTES, entry_bytes};
 use gluon_storage::fs::{SimFs, SimRng};
 use gluon_storage::key::key_hash;
 use gluon_storage::{Db, Options};
+use gluon_sys::StagingSlots;
 
 // ---------------------------------------------------------------------------
 // Counting allocator
@@ -274,14 +278,25 @@ const SLAB_FRAMES: u64 = (1 << 20) / 4096;
 /// and one 16 KiB VM page of alignment slack.
 const SLAB_HEAP: u64 = (1 << 20) + 4 * SLAB_FRAMES + (16 << 10);
 
-/// Slice 054 (§10, ruling 4): the block cache's frame arena, which is not
-/// the entry cache's, holds heap lazily, one slab at a time (ruling R1),
-/// so the open leaves at most one slab of it live. One slab
-/// ([`SLAB_HEAP`]) is subtracted from what the open leaves live; the
-/// entry-cache bound stays `STAMP_TABLE_BYTES`.
+/// What the open leaves live, less the fixed structures of the store that
+/// are not the entry cache's, is below `STAMP_TABLE_BYTES`. Subtracted:
+///
+/// - the block cache's frame arena (slice 054, §10, ruling 4), which holds
+///   heap lazily, one slab at a time (ruling R1): [`SLAB_HEAP`] for each
+///   slab the open left, at most one;
+/// - its staging slots (slice 058), one allocation of `SLOTS` x
+///   `SLOT_BYTES` made with the arena and charged to metadata at open;
+/// - the decoder pool (slice CC, C7), made whole at every open, codec or
+///   not, and charged as its own share: `budget::decoder_pool_bytes`.
+///
+/// What is left is mostly the block cache's shard tables (maps, rings,
+/// free lists and ghosts, sized at creation: slice 041), about 380 KB at
+/// this 8 MiB cache's 16 shards.
 #[test]
 fn off_open_allocates_nothing_of_the_cache() {
-    let ((_fs, db), n) = measure(|| steady_db(off(Background::Inline)));
+    let opts = off(Background::Inline);
+    let pool = decoder_pool_bytes(&opts);
+    let ((_fs, db), n) = measure(|| steady_db(opts));
     let frames = db.frame_stats();
     assert!(
         frames.slabs <= 1,
@@ -289,17 +304,18 @@ fn off_open_allocates_nothing_of_the_cache() {
          ({frames:?})",
         frames.slabs
     );
-    let arena = if frames.arena_frames > 0 {
-        SLAB_HEAP
+    let arena = frames.slabs * SLAB_HEAP;
+    let staging = if db.staging_slots().is_some() {
+        (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
     } else {
         0
     };
-    let live = n.live() - arena as i64;
+    let live = n.live() - (arena + staging + pool) as i64;
     assert!(
         live < STAMP_TABLE_BYTES as i64,
-        "open with the cache off left {live} bytes live beyond one slab of the block cache's \
-         arena ({arena} B, {frames:?}; {} B in all): the stamp table alone is \
-         {STAMP_TABLE_BYTES}",
+        "open with the cache off left {live} bytes live beyond the block cache's arena slabs \
+         ({arena} B, {frames:?}), its staging slots ({staging} B) and the decoder pool \
+         ({pool} B); {} B in all: the stamp table alone is {STAMP_TABLE_BYTES}",
         n.live()
     );
     drop(db);
