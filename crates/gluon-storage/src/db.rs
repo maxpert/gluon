@@ -710,6 +710,7 @@ impl Options {
             tie_min_fill: self.tie_min_fill,
             run_cap_pages: crate::pipeline::point::run_cap_pages(self.read_gap_pages),
             lean_pages: self.lean_pages,
+            value_layout: self.value_layout,
             ..crate::page::BuilderConfig::default()
         }
     }
@@ -6107,7 +6108,7 @@ impl Core {
                 }
             };
             if level >= d {
-                if !self.must_move_down(d) {
+                if !self.must_move_down(d) && !self.layout_differs(d) {
                     return Ok(());
                 }
                 deepest = Some(d + 1);
@@ -6146,6 +6147,29 @@ impl Core {
         let target =
             compaction::level_target(self.opts.level_base_bytes, self.opts.level_multiplier, d);
         below || bytes > target
+    }
+
+    /// IL4 (design 06 §I.2.7): whether a table of level `d` (into which
+    /// `compact_all` merged everything) has entries and another value
+    /// layout than `value_layout` (`ILV_TABLE` in its footer): then the
+    /// level is moved one level down, which rewrites every table of it
+    /// under the current options, so `compact_all` converts every table.
+    /// An entry-free table is never an ILV table and is not counted. A
+    /// table that does not load is not counted.
+    fn layout_differs(&self, d: usize) -> bool {
+        if d + 1 >= MAX_LEVELS {
+            return false;
+        }
+        let want = self.opts.value_layout != crate::page::ValueLayout::Runs;
+        let version = Arc::clone(&self.current().version);
+        version.levels.get(d).is_some_and(|l| {
+            l.iter().any(|h| {
+                h.table().is_ok_and(|t| {
+                    let f = t.table().footer();
+                    f.entries > 0 && (f.ilv_map_pages > 0) != want
+                })
+            })
+        })
     }
 
     /// Runs compaction steps on the caller's thread until no trigger fires,

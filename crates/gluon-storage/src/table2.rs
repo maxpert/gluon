@@ -2020,7 +2020,15 @@ impl<S: PageSink> Table2Builder<S> {
     /// it has reached since the builder was created.
     #[doc(hidden)]
     pub fn page_buffer(&self) -> PageBufferStats {
-        todo!("IL3: Table2Builder::page_buffer")
+        let (len, capacity, peak) = self
+            .groups
+            .as_ref()
+            .map_or((0, 0, 0), GroupBuilder::page_buffer);
+        PageBufferStats {
+            len,
+            capacity,
+            peak,
+        }
     }
 
     /// Closes the last group and appends the large region, the filter
@@ -2075,7 +2083,7 @@ impl<S: PageSink> Table2Builder<S> {
 
         // The last groups, then the large region: each handed to the sink
         // from its own buffer (the charge still holds both).
-        let (region, large) = groups.finish_split()?;
+        let (region, large, ilv_map) = groups.finish_split()?;
         sink.append_pages(&region.pages)?;
         sink.append_pages(&large)?;
         drop(large);
@@ -2090,7 +2098,9 @@ impl<S: PageSink> Table2Builder<S> {
             return Err(invalid("the key pages and their index entries disagree"));
         }
         // What `finish` holds from here besides what it allocates next.
-        let held = self.level0.memory_bytes() + self.smallest.capacity() as u64;
+        let held = self.level0.memory_bytes()
+            + self.smallest.capacity() as u64
+            + ilv_map.capacity() as u64;
 
         // The filter: one plane, charged before its pages exist.
         let mb = self.options.filter_millibits_per_key;
@@ -2146,8 +2156,26 @@ impl<S: PageSink> Table2Builder<S> {
             None => None,
         };
 
+        // IL3 (design 06 §I.2.4, §I.4.1 step 6): an ILV table's get map,
+        // between the range-tombstone section and the index.
+        let map_first = fits(u64::from(rd_first) + u64::from(rd.map_or(0, |r| r.pages)))?;
+        let mut ilv_map_pages = 0u32;
+        if !ilv_map.is_empty() {
+            let pages = encode_ilv_map(&ilv_map, map_first, &id)?;
+            set_charge(
+                &mut self.charge,
+                &mut self.charged,
+                held + (pages.len() * PAGE_SIZE) as u64,
+            );
+            sink.append_pages(&pages)?;
+            ilv_map_pages = fits(pages.len() as u64)?;
+            drop(pages);
+            set_charge(&mut self.charge, &mut self.charged, held);
+        }
+        drop(ilv_map);
+
         // The index, level 0 to the root; the charge follows its builders.
-        let index_first = fits(u64::from(rd_first) + u64::from(rd.map_or(0, |r| r.pages)))?;
+        let index_first = fits(u64::from(map_first) + u64::from(ilv_map_pages))?;
         let (charge, charged) = (&mut self.charge, &mut self.charged);
         let (index_pages, index_levels) = write_index(
             &mut sink,
@@ -2196,8 +2224,8 @@ impl<S: PageSink> Table2Builder<S> {
             smallest: std::mem::take(&mut self.smallest),
             largest,
             rd,
-            // IL3 writes ILV tables; a runs table has no map.
-            ilv_map_pages: 0,
+            // IL3: non-zero exactly on an ILV table (P2).
+            ilv_map_pages,
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -3123,6 +3151,25 @@ fn run_hit(p: Arc<CachedPage>) -> Result<Arc<CachedPage>> {
     }
 }
 
+/// IL4 (design 06 §I.3, L1, L2 a): whether value page `page` hashes (K1,
+/// `SEED_FILE`) to `want`, the `rhash[j]` of a verified key page that
+/// covers it. Only then may a byte of it be lent.
+#[inline]
+fn ilv_page_ok(k: &Kernels, page: &PageBuf, want: u64) -> bool {
+    planted(Canary::IlvLendUnverified) || k.xxh3_4096(page, crate::coding::SEED_FILE) == want
+}
+
+/// IL4 (design 06 §I.2.3, I6 and I7): where an ILV range ended, as a
+/// forward walk of a table's key pages saw it: its last covered page, the
+/// offset just past its last byte there (`1..=4,096`), and whether the
+/// bytes after that offset are zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IlvEnd {
+    page: u32,
+    off: usize,
+    pad_zero: bool,
+}
+
 /// What a key page tells a point walk ([`Table2::visit`]).
 #[derive(Debug, Clone, Copy)]
 enum Step {
@@ -3891,9 +3938,12 @@ impl Table2 {
                 (p, false)
             }
             None => {
+                // IL4 (design 06 §I.3, baseline): an ILV key page is read
+                // alone, then its value's pages.
                 if let Some(gap) = gap
                     && g.run > 0
                     && whole_group(g.run, gap)
+                    && !self.is_ilv()
                 {
                     // Runs of up to 4 pages (the default gap's 2) hold 4.
                     return if g.run <= 4 {
@@ -4286,8 +4336,95 @@ impl Table2 {
                 Ok(())
             }
             ValueLoc::Large(r) => self.read_large_into(&r, out),
+            ValueLoc::Run { start, end } if self.is_ilv() => {
+                self.ilv_run_into(v, start, end, cache, out, sc)
+            }
             ValueLoc::Run { start, end } => self.run_into(v, start, end, cache, out, gap, sc),
         }
+    }
+
+    /// IL4 (design 06 §I.2.5, rule I1): whether the table is an ILV table
+    /// (its footer has `ILV_TABLE`), from the footer it opened.
+    #[inline]
+    pub(crate) fn is_ilv(&self) -> bool {
+        self.footer.ilv_map_pages > 0
+    }
+
+    /// IL4 (design 06 §I.3, L1 and L2, baseline): out-of-line value
+    /// `[start, end)` of ILV key page `v`'s range into `out`: bytes `[head
+    /// + start, head + end)` of the covered pages (the page map, I4). Each
+    /// page is taken from the cache as `Run` (L2 b), else read alone,
+    /// hashed against `v`'s `rhash[j]` before a byte of it is lent (L2 a),
+    /// then admitted `Normal`.
+    fn ilv_run_into<C: Table2Cache + ?Sized>(
+        &self,
+        v: &KeyPageView<'_>,
+        start: u32,
+        end: u32,
+        cache: &mut C,
+        out: &mut Vec<u8>,
+        sc: &mut ReadScratch,
+    ) -> Result<()> {
+        let id = self.footer.object_id;
+        let r = v
+            .ilv()
+            .ok_or_else(|| corrupt("an out-of-line value on a key page with no ILV range"))?;
+        if start >= end || end > v.run_len() {
+            return Err(corrupt("a value outside its key page's range"));
+        }
+        let ps = PAGE_SIZE as u32;
+        let (s, e) = (u32::from(r.head) + start, u32::from(r.head) + end);
+        let (j0, j1) = (s / ps, (e - 1) / ps);
+        if j1 >= r.covered {
+            return Err(corrupt("a value past its key page's covered pages"));
+        }
+        out.reserve_exact((e - s) as usize);
+        for j in j0..=j1 {
+            let lp = v
+                .covered_page(j)
+                .filter(|&lp| lp < self.footer.group_pages)
+                .ok_or_else(|| corrupt("a covered page past the group region"))?;
+            let want = v
+                .covered_hash(j)
+                .ok_or_else(|| corrupt("a covered page with no rhash entry"))?;
+            let at = j * ps;
+            let (lo, hi) = ((s.max(at) - at) as usize, (e.min(at + ps) - at) as usize);
+            if let Some(p) = cache.get(id, lp, PageClass::Run) {
+                let p = run_hit(p)?;
+                let b = p
+                    .bytes()
+                    .get(lo..hi)
+                    .ok_or_else(|| corrupt("a value past its page"))?;
+                out.extend_from_slice(b);
+                continue;
+            }
+            let mut rp = sc.read_frame(&*self.file, lp, cache.frames())?;
+            if !ilv_page_ok(self.kernels, rp.bytes(), want) {
+                recycle(rp);
+                return Err(corrupt(format!(
+                    "value page {lp} does not match rhash[{j}] of the key page at {}",
+                    v.page_no()
+                )));
+            }
+            count_check();
+            sc.before_admit(&mut rp);
+            let b = rp
+                .bytes()
+                .get(lo..hi)
+                .ok_or_else(|| corrupt("a value past its page"))?;
+            out.extend_from_slice(b);
+            // A value page a point read needed (§I.3.3).
+            admit(
+                cache,
+                id,
+                lp,
+                PageClass::Run,
+                Arc::clone(&rp),
+                Priority::Normal,
+            );
+            recycle(rp);
+        }
+        Ok(())
     }
 
     /// Run value `[start, end)` of key page `v`'s group into `out`
@@ -6038,6 +6175,18 @@ pub struct Table2Iter<
     /// at the group needed ([`Table2Iter::read_span_rev`]). Cleared by
     /// [`Table2Iter::seek`].
     rev: bool,
+    /// IL4 (design 06 §I.3.2, baseline): on an ILV table, the loaded
+    /// group's covered pages, in order, each hashed against its `rhash[j]`
+    /// before any of its bytes is lent (L1); empty when the group has no
+    /// range. `ilv_head` is that range's head.
+    ilv: Vec<u8>,
+    ilv_head: u32,
+    /// IL4 (§I.3.2, I6 and I7): a forward walk's last range end. `None`:
+    /// not known (the walk did not start at the table's first key page, or
+    /// went back); `Some(None)`: no range yet since the first key page.
+    ilv_walk: Option<Option<IlvEnd>>,
+    /// The ordinal the walk last loaded forward.
+    ilv_walk_ord: Option<u32>,
 }
 
 /// Slice 050 (D): a scan's place on a shell's index level 0. The
@@ -6164,6 +6313,8 @@ enum Src {
     RunPage(usize, usize, usize),
     /// `value`.
     Owned,
+    /// IL4: bytes of the loaded ILV group's covered pages.
+    Ilv(usize, usize),
 }
 
 /// The loaded group's key page: the cached one, or the read-ahead buffer's
@@ -6240,6 +6391,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             value: Vec::with_capacity(PAGE_SIZE),
             shell: None,
             rev: false,
+            ilv: Vec::new(),
+            ilv_head: 0,
+            ilv_walk: None,
+            ilv_walk_ord: None,
         }
     }
 
@@ -6479,6 +6634,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             + self.value.capacity()
             + self.entry.key.capacity()
             + self.runs.capacity() * size_of::<Arc<CachedPage>>()
+            + self.ilv.capacity()
     }
 
     /// Whether the read-ahead buffer holds group `ord`.
@@ -6600,10 +6756,15 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let page =
             page_at(buf, at).ok_or_else(|| corrupt(format!("group at {}: not read", g.page)))?;
         let v = t.verify_key_page_full(page, g, self.sep(g).as_ref())?;
-        for j in 0..v.run_pages() {
-            let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
-                .ok_or_else(|| corrupt(format!("group at {}: run page {j} not read", g.page)))?;
-            v.verify_run_page(j, rp)?;
+        // IL4: an ILV group's value pages are checked as they are gathered
+        // (`Table2Iter::load_ilv`).
+        if !t.is_ilv() {
+            for j in 0..v.run_pages() {
+                let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE).ok_or_else(|| {
+                    corrupt(format!("group at {}: run page {j} not read", g.page))
+                })?;
+                v.verify_run_page(j, rp)?;
+            }
         }
         Ok((v, at))
     }
@@ -6623,7 +6784,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let g = self.loc(o)?;
         let (v, at) = self.verify_from_span(&g)?;
         let buf = self.span.as_deref().unwrap_or_default();
-        for j in 0..v.run_pages() {
+        let run_pages = if lent(&self.table).is_ilv() {
+            0
+        } else {
+            v.run_pages()
+        };
+        for j in 0..run_pages {
             let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
                 .ok_or_else(|| corrupt("a run page not read"))?;
             count_check();
@@ -6708,7 +6874,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 return Err(corrupt("the cache returned a run page for a key page"));
             };
             hit = true;
-            let run_pages = KeyPageView::attach(kp.bytes(), t.kernels, m).run_pages();
+            // IL4: an ILV group's value pages are gathered apart.
+            let run_pages = if t.is_ilv() {
+                0
+            } else {
+                KeyPageView::attach(kp.bytes(), t.kernels, m).run_pages()
+            };
             for j in 0..run_pages {
                 match cache.get(id, g.page + 1 + j, PageClass::Run) {
                     Some(r) => self.runs.push(run_hit(r)?),
@@ -6739,7 +6910,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     fn load_inner(&mut self, ord: u32) -> Result<()> {
         let k = lent(&self.table).kernels;
+        let in_seq = self.prev_cont_next.is_some();
         let (g, meta) = self.load_group(ord)?;
+        if lent(&self.table).is_ilv() {
+            self.ilv_walk_step(ord, in_seq, &meta)?;
+        }
         let t = lent(&self.table);
         let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
         if let Some(prev_next) = self.prev_cont_next {
@@ -6808,7 +6983,204 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             self.cur_at = at;
             m
         };
+        if lent(&self.table).is_ilv() {
+            self.load_ilv(&meta)?;
+        }
         Ok((g, meta))
+    }
+
+    /// IL4 (design 06 §I.3.2, baseline; L1, L2): the loaded ILV group's
+    /// covered pages into `ilv`, in order: through a cache, a `Run` frame
+    /// it holds is taken (L2 b); every other page comes from the
+    /// read-ahead buffer when it holds it, else is read alone, and is
+    /// hashed against the key page's `rhash[j]` (L2 a) before it is kept
+    /// (and, through a cache, admitted `Low`). A page that fails is
+    /// `Corruption`.
+    fn load_ilv(&mut self, meta: &FullMeta) -> Result<()> {
+        let t = lent(&self.table);
+        let (k, id, group_pages) = (t.kernels, t.footer.object_id, t.footer.group_pages);
+        let cached = self.cache.is_some();
+        self.ilv.clear();
+        self.ilv_head = 0;
+        // The page map (I4) and the hashes, from the verified key page.
+        let mut want = [(0u32, 0u64); MAX_RUN_PAGES];
+        let covered = {
+            let page = loaded_key_page(cached, &self.key, &self.span, self.cur_at)?;
+            let v = KeyPageView::attach_full(page, k, meta);
+            let Some(r) = v.ilv() else {
+                return Ok(());
+            };
+            let covered = r.covered as usize;
+            if !(1..=MAX_RUN_PAGES).contains(&covered) {
+                return Err(corrupt("an ILV range of more than 64 pages"));
+            }
+            for (j, w) in want.iter_mut().enumerate().take(covered) {
+                let lp = v
+                    .covered_page(j as u32)
+                    .filter(|&lp| lp < group_pages)
+                    .ok_or_else(|| corrupt("a covered page past the group region"))?;
+                let h = v
+                    .covered_hash(j as u32)
+                    .ok_or_else(|| corrupt("a covered page with no rhash entry"))?;
+                *w = (lp, h);
+            }
+            self.ilv_head = u32::from(r.head);
+            covered
+        };
+        self.ilv.reserve(covered * PAGE_SIZE);
+        // Bit j: covered page j was read and verified here (not a hit).
+        let mut fresh = 0u64;
+        for (j, &(lp, h)) in want.iter().enumerate().take(covered) {
+            if let Some(cache) = lent_cache(&mut self.cache)
+                && let Some(p) = cache.get(id, lp, PageClass::Run)
+            {
+                let p = run_hit(p)?;
+                self.ilv.extend_from_slice(p.bytes());
+                continue;
+            }
+            let at = self.ilv.len();
+            let in_span = self.span_ords.0 < self.span_ords.1
+                && lp >= self.span_first
+                && self.span.as_deref().is_some_and(|b| {
+                    page_at(b, (lp - self.span_first) as usize * PAGE_SIZE).is_some()
+                });
+            match self.span.as_deref() {
+                Some(b) if in_span => {
+                    let from = (lp - self.span_first) as usize * PAGE_SIZE;
+                    self.ilv.extend_from_slice(&b[from..from + PAGE_SIZE]);
+                }
+                _ => {
+                    self.ilv.resize(at + PAGE_SIZE, 0);
+                    t.file
+                        .read_exact_at(u64::from(lp) * PAGE_SIZE as u64, &mut self.ilv[at..])?;
+                }
+            }
+            let page = page_at(&self.ilv, at).ok_or_else(|| corrupt("a value page not read"))?;
+            if !ilv_page_ok(k, page, h) {
+                self.ilv.clear();
+                return Err(corrupt(format!(
+                    "value page {lp} does not match rhash[{j}] of its key page"
+                )));
+            }
+            count_check();
+            fresh |= 1 << j;
+        }
+        if !cached || fresh == 0 {
+            return Ok(());
+        }
+        // Every page verified: each read page copied once into a frame
+        // (slice 045), then admitted `Low`, as a scan's run pages.
+        let mut frames: [Option<Arc<CachedPage>>; MAX_RUN_PAGES] = [const { None }; MAX_RUN_PAGES];
+        {
+            let arena = self
+                .cache
+                .as_ref()
+                .and_then(|m| <M as std::borrow::Borrow<C>>::borrow(m).frames());
+            for (j, f) in frames.iter_mut().enumerate().take(covered) {
+                if fresh >> j & 1 == 1 {
+                    let page = page_at(&self.ilv, j * PAGE_SIZE)
+                        .ok_or_else(|| corrupt("a value page not read"))?;
+                    *f = Some(CachedPage::copied(None, page, arena));
+                }
+            }
+        }
+        if let Some(cache) = lent_cache(&mut self.cache) {
+            for (j, f) in frames.iter_mut().enumerate().take(covered) {
+                if let Some(rp) = f.take() {
+                    admit(
+                        cache,
+                        id,
+                        want[j].0,
+                        PageClass::Run,
+                        Arc::clone(&rp),
+                        Priority::Low,
+                    );
+                    recycle(rp);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// IL4 (design 06 §I.3.2, §I.5.1): I6 and I7 as a forward walk loads
+    /// group `ord` (`in_seq`: right after the group before it). A range
+    /// that continues a page (`head > 0`) starts exactly where the range
+    /// before ended, mid-page (I6); a range that starts fresh leaves the
+    /// page the range before ended in zero past its end (I7). Checked
+    /// where the walk knows the range before: from the table's first key
+    /// page on, in sequence.
+    fn ilv_walk_step(&mut self, ord: u32, in_seq: bool, meta: &FullMeta) -> Result<()> {
+        if !in_seq
+            || self
+                .ilv_walk_ord
+                .is_none_or(|o| o.checked_add(1) != Some(ord))
+        {
+            self.ilv_walk = if ord == 0 { Some(None) } else { None };
+        }
+        self.ilv_walk_ord = Some(ord);
+        let t = lent(&self.table);
+        let range = {
+            let page = loaded_key_page(self.cache.is_some(), &self.key, &self.span, self.cur_at)?;
+            let v = KeyPageView::attach_full(page, t.kernels, meta);
+            v.ilv().map(|r| {
+                let covered = r.covered.max(1);
+                let last = v.covered_page(covered - 1).unwrap_or(u32::MAX);
+                let end = usize::from(r.head) + v.run_len() as usize;
+                (
+                    r.base,
+                    usize::from(r.head),
+                    last,
+                    end - (covered as usize - 1) * PAGE_SIZE,
+                )
+            })
+        };
+        let Some((base, head, last, off)) = range else {
+            return Ok(());
+        };
+        if let Some(prev) = self.ilv_walk {
+            if head > 0 {
+                let ok = prev.is_some_and(|e| e.page == base && e.off == head && e.off < PAGE_SIZE);
+                if !ok {
+                    self.ilv_walk = None;
+                    return Err(corrupt(format!(
+                        "I6: the range at key page ordinal {ord} does not continue the stream                          where the range before ended"
+                    )));
+                }
+            } else if let Some(e) = prev
+                && e.off < PAGE_SIZE
+                && !e.pad_zero
+            {
+                self.ilv_walk = None;
+                return Err(corrupt(format!(
+                    "I7: value page {} is not zero past the stream's end",
+                    e.page
+                )));
+            }
+        }
+        let tail_at = self.ilv.len().saturating_sub(PAGE_SIZE) + off.min(PAGE_SIZE);
+        let pad_zero = zero(t.kernels, self.ilv.get(tail_at..).unwrap_or_default());
+        // From here on the walk knows the range before.
+        self.ilv_walk = Some(Some(IlvEnd {
+            page: last,
+            off,
+            pad_zero,
+        }));
+        Ok(())
+    }
+
+    /// IL4 (I7): at the end of a forward walk, the stream's last page is
+    /// zero past the last range's end.
+    fn ilv_walk_end(&mut self) -> Result<()> {
+        if let Some(Some(e)) = self.ilv_walk.take()
+            && e.off < PAGE_SIZE
+            && !e.pad_zero
+        {
+            return Err(corrupt(format!(
+                "I7: value page {} is not zero past the stream's end",
+                e.page
+            )));
+        }
+        Ok(())
     }
 
     // ─────────────────────────── reverse (slice 048b, R4) ───────────────────────────
@@ -6984,6 +7356,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     fn load_back_inner(&mut self, ord: u32, cont_prev: Option<bool>) -> Result<()> {
         let k = lent(&self.table).kernels;
+        // IL4: a walk that goes back no longer knows the range before.
+        self.ilv_walk = None;
+        self.ilv_walk_ord = None;
         let (g, meta) = self.load_group(ord)?;
         let (cont_next, len) = {
             let v = KeyPageView::attach_full(self.key_bytes()?, k, &meta);
@@ -7369,6 +7744,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 ValueLoc::Inline { start, end } => {
                     Src::Span(self.cur_at + start, self.cur_at + end)
                 }
+                // IL4: an ILV value, from the group's verified covered
+                // pages.
+                ValueLoc::Run { start, end } if t.is_ilv() => Src::Ilv(
+                    self.ilv_head as usize + start as usize,
+                    self.ilv_head as usize + end as usize,
+                ),
                 // The run pages follow the key page in the read-ahead.
                 ValueLoc::Run { start, end } if !cached => Src::Span(
                     self.cur_at + PAGE_SIZE + start as usize,
@@ -7423,6 +7804,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 .get(j)
                 .and_then(|r| r.bytes().get(lo..hi))
                 .ok_or_else(|| corrupt("a run value past the group's run"))?,
+            Src::Ilv(lo, hi) => self
+                .ilv
+                .get(lo..hi)
+                .ok_or_else(|| corrupt("a value past its key page's covered pages"))?,
         };
         Ok(Some(EntryRef {
             key: &self.entry.key,
@@ -7452,6 +7837,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 self.meta = None;
             }
             if self.next_ord >= self.end_ord() && !self.cross()? {
+                if lent(&self.table).is_ilv() {
+                    self.ilv_walk_end()?;
+                }
                 return Ok(None);
             }
             self.load(self.next_ord)?;

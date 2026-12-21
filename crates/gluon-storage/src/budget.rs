@@ -161,6 +161,22 @@ fn flush_reserve(o: &Options) -> u64 {
         .saturating_add(WRITE_BUFFER)
         .saturating_add(block_cost(o.block_bytes as u64))
         .saturating_add(range_del_flush_extra(o.memtable_range_del_cap()))
+        .saturating_add(ilv_held(o))
+}
+
+/// IL3 (design 06 §I.4.3): the pages an ILV table builder holds back, as
+/// conservative slack: `(130 + max_back) × 4,096` bytes under
+/// `ValueLayout::Interleaved { max_back }`, 0 under `Runs`. One term per
+/// job: a flush writes one table, a compaction has one output open at a
+/// time. (The builder's buffer is exactly `97 + max_back` pages; the term
+/// is revision 7's first bound, 33 pages over it.)
+fn ilv_held(o: &Options) -> u64 {
+    match o.value_layout {
+        crate::page::ValueLayout::Runs => 0,
+        crate::page::ValueLayout::Interleaved { max_back } => {
+            (130 + u64::from(max_back)) * crate::page::PAGE_SIZE as u64
+        }
+    }
 }
 
 /// The largest derived `memtable_range_del_bytes` (slice 049d): the flush
@@ -218,6 +234,7 @@ fn compaction_reserve(o: &Options) -> u64 {
         .saturating_add(block_cost(block))
         .saturating_add(heads.saturating_mul(head_cost(block)))
         .saturating_add(keys.saturating_mul(HASH_BYTES))
+        .saturating_add(ilv_held(o))
 }
 
 /// The most distinct keys a compaction output holds (slice 028 review,
@@ -247,6 +264,9 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 ///              + 8 × max(table_bytes / 48 + 1, 8192)
 /// reserve    = flush + compaction       every mode
 /// ```
+///
+/// IL3 (design 06 §I.4.3): under `ValueLayout::Interleaved { max_back }`
+/// each term also holds `ilv_held = (130 + max_back) × 4,096 B`.
 ///
 /// One flush and one compaction can run at once in every mode: `Threads`
 /// has a worker for each, and in `Inline` and `Manual` modes two threads

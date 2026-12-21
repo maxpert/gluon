@@ -22,7 +22,7 @@ use std::cmp::Ordering;
 use gluon_simd::Kernels;
 
 use crate::coding::{SEED_FILE, xxh3};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 
 use super::canary::Canary;
@@ -31,7 +31,7 @@ use super::layout::*;
 use super::{
     BuilderConfig, Cutoffs, DIR_ENTRIES, GroupRef, GroupRegion, LARGE_VALUE_MAX, MAX_ENTRIES,
     MAX_RUN_BYTES, ObjectIdentity, PAGE_SIZE, PAGE_TYPE_DATA, PAGE_TYPE_LARGE_DIR, PAYLOAD_END,
-    PageBuf, SEGMENT_SIZE, ValueKind, invalid, planted,
+    PageBuf, SEGMENT_SIZE, ValueKind, ValueLayout, invalid, planted,
 };
 
 /// One entry of the open key page.
@@ -127,6 +127,40 @@ pub struct GroupBuilder {
     /// The class and `SAME_KEY` of the last entry added.
     last_vk: ValueKind,
     last_same_key: bool,
+    /// IL3 (design 06 §I.2, §I.4.1): the value stream, under
+    /// [`ValueLayout::Interleaved`] (key mode only); `None` under `Runs`.
+    ilv: Option<Box<Ilv>>,
+}
+
+/// IL3 (design 06 §I.2.1, §I.2.2, §I.4.1): the state of an ILV table's
+/// value stream. Value pages live in the builder's `pages` at their
+/// logical place: each one directly after the key page that writes its
+/// first byte.
+#[derive(Debug)]
+struct Ilv {
+    /// `max_back`, `1..=16`.
+    max_back: u64,
+    /// The page buffer's capacity, `97 + max_back` pages (§I.4.3).
+    cap: usize,
+    /// The stream's partial last page: its index in `pages` and the bytes
+    /// of it used (`1..=4,095`).
+    partial: Option<(usize, usize)>,
+    /// Closed key pages whose range ends in the partial page (step 5):
+    /// their index in `pages` and the offset of their last `rhash` entry.
+    /// At most `max_back + 1`.
+    pending: Vec<(usize, usize)>,
+    /// The open key page's range, set by its first out-of-line value: its
+    /// head and the logical page of its first covered page.
+    head: usize,
+    base: u64,
+    /// Covered pages of the open range hashed into `rhash` so far.
+    done: usize,
+    /// The get map's records, one per closed key page (§I.4.2).
+    map: Vec<u8>,
+    /// The most pages `pages` has held (the `page_buffer` test hook).
+    peak: usize,
+    /// A builder check failed (§I.4.1 step 7): every later call fails.
+    broken: bool,
 }
 
 impl GroupBuilder {
@@ -163,6 +197,31 @@ impl GroupBuilder {
         config.validate()?;
         let cutoffs = config.cutoffs()?;
         pages.clear();
+        // IL3 (§I.4.3): the ILV page buffer is allocated once, at exactly
+        // `97 + max_back` pages, and never grows; a recycled buffer of
+        // another capacity is replaced.
+        let ilv = match (config.value_layout, config.ilv_buffer_pages()) {
+            (ValueLayout::Interleaved { max_back }, Some(cap)) => {
+                if planted(Canary::IlvBufferGrows) {
+                    pages = Vec::new();
+                } else if pages.capacity() != cap {
+                    pages = Vec::with_capacity(cap);
+                }
+                Some(Box::new(Ilv {
+                    max_back: u64::from(max_back),
+                    cap,
+                    partial: None,
+                    pending: Vec::with_capacity(usize::from(max_back) + 1),
+                    head: 0,
+                    base: 0,
+                    done: 0,
+                    map: Vec::new(),
+                    peak: 0,
+                    broken: false,
+                }))
+            }
+            _ => None,
+        };
         Ok(GroupBuilder {
             config,
             cutoffs,
@@ -194,6 +253,7 @@ impl GroupBuilder {
             next_child: 0,
             last_vk: ValueKind::Inline,
             last_same_key: false,
+            ilv,
         })
     }
 
@@ -208,6 +268,11 @@ impl GroupBuilder {
         level: u8,
         first_page: u32,
     ) -> Result<GroupBuilder> {
+        // Index pages never take the ILV layout (rule I1).
+        let config = BuilderConfig {
+            value_layout: ValueLayout::Runs,
+            ..config
+        };
         let mut b = Self::with_kernels(config, object, kernels)?;
         b.mode = Mode::Index { level };
         b.base = u64::from(first_page);
@@ -231,7 +296,16 @@ impl GroupBuilder {
     /// Slice 038, streaming: the pages of every closed group (key page,
     /// then run pages), in logical order, not yet handed out.
     pub(crate) fn closed_pages(&self) -> usize {
-        self.slot.unwrap_or(self.pages.len())
+        let open = self.slot.unwrap_or(self.pages.len());
+        match self.ilv.as_deref() {
+            None => open,
+            // IL3: the partial page and the key pages waiting for it are
+            // not final (pages reach the sink in order).
+            Some(i) => {
+                let p = i.pending.first().map_or(open, |p| p.0);
+                open.min(p).min(i.partial.map_or(open, |c| c.0))
+            }
+        }
     }
 
     /// Slice 038, streaming: hands the pages of every closed group to
@@ -252,7 +326,24 @@ impl GroupBuilder {
         if let Some(slot) = self.slot.as_mut() {
             *slot -= end;
         }
+        if let Some(i) = self.ilv.as_deref_mut() {
+            for p in i.pending.iter_mut() {
+                p.0 -= end;
+            }
+            if let Some(c) = i.partial.as_mut() {
+                c.0 -= end;
+            }
+        }
         Ok(())
+    }
+
+    /// IL3 test hook (design 06 §I.4.3): the page buffer's length, its
+    /// capacity, and the most pages it has held (tracked under
+    /// `Interleaved`; under `Runs`, its length now).
+    pub(crate) fn page_buffer(&self) -> (usize, usize, usize) {
+        let len = self.pages.len();
+        let peak = self.ilv.as_deref().map_or(len, |i| i.peak.max(len));
+        (len, self.pages.capacity(), peak)
     }
 
     /// Slice 038: the refs of the pages closed since the last call, in key
@@ -291,7 +382,10 @@ impl GroupBuilder {
                 + self.open.capacity() * size_of::<Pending>()
                 + self.refs.capacity() * size_of::<GroupRef>()
                 + ref_keys
-                + self.large_dirs.capacity() * size_of::<usize>()) as u64
+                + self.large_dirs.capacity() * size_of::<usize>()
+                + self.ilv.as_deref().map_or(0, |i| {
+                    i.map.capacity() + i.pending.capacity() * size_of::<(usize, usize)>()
+                })) as u64
     }
 
     /// Appends one entry. Entries arrive in internal order (user key
@@ -300,6 +394,27 @@ impl GroupBuilder {
     /// above `MAX_SEQ`, or an entry out of internal order; a rejected `add`
     /// leaves the builder unchanged.
     pub fn add(&mut self, key: &[u8], seq: Seq, kind: Kind, value: &[u8]) -> Result<()> {
+        // IL3: one branch on the layout; each body is compiled apart, so
+        // the runs path is the code it was.
+        if self.ilv.is_some() {
+            self.add_as::<true>(key, seq, kind, value)
+        } else {
+            self.add_as::<false>(key, seq, kind, value)
+        }
+    }
+
+    /// [`GroupBuilder::add`] under `Interleaved` (`ILV`) or `Runs`.
+    #[inline(always)]
+    fn add_as<const ILV: bool>(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        kind: Kind,
+        value: &[u8],
+    ) -> Result<()> {
+        if ILV && self.ilv.as_deref().is_some_and(|i| i.broken) {
+            return Err(Error::Poisoned);
+        }
         // Every check runs before any state changes (§1.4).
         if key.len() > MAX_KEY_LEN {
             return Err(invalid(format!(
@@ -392,21 +507,29 @@ impl GroupBuilder {
         }
 
         if !self.open.is_empty()
-            && self.closes_before(key, seq, vk, value.len(), vheap_add, run_add)
+            && self.closes_before::<ILV>(key, seq, vk, value.len(), vheap_add, run_add)
         {
-            self.close_page(same_key);
+            self.close_page::<ILV>(same_key)?;
         }
 
         // Append to the open page; a new group takes its key page slot.
         // `pages` grows as needed (slice 038: no reserve for the longest
         // group, which a streaming builder would hold, and charge, for
-        // every table).
+        // every table). IL3: the ILV buffer never grows (§I.4.3).
         if self.slot.is_none() {
-            self.slot = Some(self.pages.len());
-            self.pages.resize_with(self.pages.len() + 1, zero_page);
+            if ILV {
+                self.ilv_open_slot()?;
+            } else {
+                self.slot = Some(self.pages.len());
+                self.pages.resize_with(self.pages.len() + 1, zero_page);
+            }
         }
         match vk {
             ValueKind::Inline => self.vheap.extend_from_slice(value),
+            ValueKind::Run if ILV => {
+                self.append_ilv(value)?;
+                self.max_run_value = self.max_run_value.max(value.len());
+            }
             ValueKind::Run => {
                 // With the `PadRunValues` canary, `run_add` reaches the next
                 // page boundary, with zeros.
@@ -525,7 +648,7 @@ impl GroupBuilder {
 
     /// Whether the open (non-empty) key page closes before the entry: the
     /// five close rules of §1.4.
-    fn closes_before(
+    fn closes_before<const ILV: bool>(
         &self,
         key: &[u8],
         seq: Seq,
@@ -541,12 +664,17 @@ impl GroupBuilder {
         }
         // Rule 3: the tie rule, gated by tie_min_fill.
         let cp = self.cp.min(common_prefix(self.first_key(), key));
-        if self.open.len() >= 16 && self.cp - cp > 4 && self.tie_gates() {
+        if self.open.len() >= 16 && self.cp - cp > 4 && self.tie_gates::<ILV>() {
             return true;
         }
-        // Rule 4: the run would pass 64 pages.
+        // Rule 4: the run would pass 64 pages. IL3 (I2): on an ILV page,
+        // the range from its head (after the eager close, §I.4.1 step 4).
         let run_len = self.run_len + run_add;
-        if run_len > MAX_RUN_BYTES {
+        if ILV {
+            if run_len > 0 && self.ilv_head() + run_len > MAX_RUN_BYTES {
+                return true;
+            }
+        } else if run_len > MAX_RUN_BYTES {
             return true;
         }
         // Rule 5: the small-value run cap.
@@ -569,16 +697,59 @@ impl GroupBuilder {
         let kheap_len = cp + suffix_sum + suffix_len(key, cp);
         let span = self.seq_max.max(seq) - self.seq_min.min(seq);
         let vheap_len = self.vheap.len() + vheap_add;
-        let s = Sections::derive(
+        let s = self.derive_open::<ILV>(
             n,
             seq_width(span),
             self.has_vend(vheap_len),
-            run_len > 0,
             kheap_len,
             vheap_len,
-            run_len.div_ceil(PAGE_SIZE),
+            run_len,
         );
         !s.fits()
+    }
+
+    /// The open page's sections with a run (range) of `run_len` bytes. On
+    /// an ILV page (IL3, I3) the range covers `ceil((head + run_len) /
+    /// 4,096)` pages from the head it has (or would get, after the eager
+    /// close), and the head adds 8 bytes; a page without a range has no
+    /// head.
+    #[inline(always)]
+    fn derive_open<const ILV: bool>(
+        &self,
+        n: usize,
+        seq_w: usize,
+        has_vend: bool,
+        kheap_len: usize,
+        vheap_len: usize,
+        run_len: usize,
+    ) -> Sections {
+        if ILV && run_len > 0 {
+            let covered = (self.ilv_head() + run_len).div_ceil(PAGE_SIZE);
+            Sections::derive_ilv(n, seq_w, has_vend, kheap_len, vheap_len, covered)
+        } else {
+            Sections::derive(
+                n,
+                seq_w,
+                has_vend,
+                run_len > 0,
+                kheap_len,
+                vheap_len,
+                run_len.div_ceil(PAGE_SIZE),
+            )
+        }
+    }
+
+    /// IL3 (§I.4.1 steps 2 and 4): the head of the open page's range: the
+    /// one it took with its first out-of-line value, or before that the
+    /// one it would take (the stream's offset in its partial page, which
+    /// the eager close kept within `max_back`; 0 when there is none).
+    #[inline]
+    fn ilv_head(&self) -> usize {
+        match self.ilv.as_deref() {
+            Some(i) if self.run_len > 0 => i.head,
+            Some(i) => i.partial.map_or(0, |p| p.1),
+            None => 0,
+        }
     }
 
     /// Slice 060 (§3): whether a key page whose value heap holds
@@ -592,7 +763,7 @@ impl GroupBuilder {
 
     /// Whether the open page is full enough for the tie rule (§1.4, "Fill
     /// (rule 3)"): the largest of its three shares reaches `tie_min_fill`.
-    fn tie_gates(&self) -> bool {
+    fn tie_gates<const ILV: bool>(&self) -> bool {
         if planted(Canary::TieNeverGates) {
             return false;
         }
@@ -601,14 +772,13 @@ impl GroupBuilder {
         }
         let p = usize::from(self.config.tie_min_fill);
         let n = self.open.len();
-        let s = Sections::derive(
+        let s = self.derive_open::<ILV>(
             n,
             seq_width(self.seq_max - self.seq_min),
             self.has_vend(self.vheap.len()),
-            self.run_len > 0,
             self.cp + self.suffix_sum,
             self.vheap.len(),
-            self.run_len.div_ceil(PAGE_SIZE),
+            self.run_len,
         );
         // While rule 5 can still apply to the group, the run share is over
         // R × 4,096 bytes.
@@ -670,28 +840,48 @@ impl GroupBuilder {
     /// The run's partial last page is zeroed past the run, hashed and
     /// appended; with every `rhash` known, the key page is written with its
     /// checksum (§1.4).
-    fn close_page(&mut self, cont_next: bool) {
+    ///
+    /// IL3 (`ILV`, §I.4.1 step 5): the key page gets the ILV head and the
+    /// hashes of its complete covered pages; when its range ends in the
+    /// stream's partial page it waits, unsealed, for that page to complete.
+    /// Then the eager `max_back` close is tested (§I.2.2).
+    fn close_page<const ILV: bool>(&mut self, cont_next: bool) -> Result<()> {
         let k = self.kernels;
         let n = self.open.len();
         let cp = self.cp;
         let kheap_len = cp + self.suffix_sum;
-        let run_pages = self.run_len.div_ceil(PAGE_SIZE);
         let has_run = self.run_len > 0;
+        // IL3: the open range (head, base, hashes done) and its covered
+        // and own pages; a runs page's run pages.
+        let (ihead, ibase, idone) = match self.ilv.as_deref() {
+            Some(i) if ILV && has_run => (i.head, i.base, i.done),
+            _ => (0, 0, 0),
+        };
+        let covered = if ILV && has_run {
+            (ihead + self.run_len).div_ceil(PAGE_SIZE)
+        } else {
+            0
+        };
+        let run_pages = if ILV {
+            covered - usize::from(ihead > 0 && has_run)
+        } else {
+            self.run_len.div_ceil(PAGE_SIZE)
+        };
         let seq_base = self.seq_min;
         let seq_w = seq_width(self.seq_max - seq_base);
         let has_vend = self.has_vend(self.vheap.len());
-        let s = Sections::derive(
+        let s = self.derive_open::<ILV>(
             n,
             seq_w,
             has_vend,
-            has_run,
             kheap_len,
             self.vheap.len(),
-            run_pages,
+            self.run_len,
         );
         debug_assert!(s.fits(), "the open page always fits");
         let slot = match self.slot.take() {
             Some(slot) => slot,
+            None if ILV => return Err(self.ilv_fail("a key page closed with no slot")),
             None => {
                 // `add` opens the slot with the group's first entry.
                 self.pages.push(zero_page());
@@ -699,14 +889,35 @@ impl GroupBuilder {
             }
         };
         // The run's last page: zero past the run, then hashed and appended.
+        // IL3: an ILV range's pages are the stream's, completed as they
+        // fill (or when the stream's partial page closes).
         let tail = self.run_len % PAGE_SIZE;
-        if tail != 0 {
+        if !ILV && tail != 0 {
             self.run_tail[tail..].fill(0);
             self.flush_run_page();
         }
-        debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
         // `add` keeps the group region below 2^32 pages.
         let page_no = (self.base + slot as u64) as u32;
+        if ILV {
+            // §I.4.1 step 7 (I2, the placement rule): checked errors.
+            let own_ok = self.pages.len() == slot + 1 + run_pages;
+            let i2_ok = !has_run
+                || ((1..=super::MAX_RUN_PAGES).contains(&covered)
+                    && ihead < PAGE_SIZE
+                    && if ihead > 0 {
+                        u64::from(page_no)
+                            .checked_sub(ibase)
+                            .is_some_and(|d| (1..=u64::from(ILV_BACK_MAX)).contains(&d))
+                    } else {
+                        ibase == u64::from(page_no) + 1
+                    });
+            if !own_ok || !i2_ok || (has_run && idone + 1 < covered) {
+                return Err(self.ilv_fail("an ILV key page breaks I2 or the placement rule"));
+            }
+            self.ilv_record(page_no, ihead, ibase, has_run);
+        } else {
+            debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
+        }
         let rhash = self.rhash;
         let (kind_byte, ilevel, aux, page_type) = match self.mode {
             Mode::Key => (KIND_KEY_PAGE, 0, 0, PAGE_TYPE_DATA),
@@ -748,6 +959,9 @@ impl GroupBuilder {
         }
         if !has_vend {
             flags |= FLAG_NO_VEND;
+        }
+        if ILV {
+            flags |= FLAG_ILV;
         }
 
         // Header. Every value fits its field: n ≤ 256, offsets and lengths
@@ -856,6 +1070,14 @@ impl GroupBuilder {
                 wr32(b, s.rend_off + 4 * i, *r);
             }
             debug_assert_eq!(rend[n - 1] as usize, self.run_len);
+            if ILV {
+                // IL3 (§I.2.3): the ILV head after `rend`: `base`, `head`,
+                // a reserved zero. I2 checked both fit.
+                let at = s.rend_off + 4 * n;
+                wr32(b, at, ibase as u32);
+                wr16(b, at + 4, ihead as u16);
+                wr16(b, at + 6, 0);
+            }
         }
 
         // The key heap: the prefix, then each suffix by K13 (its slack stays
@@ -873,11 +1095,25 @@ impl GroupBuilder {
         debug_assert_eq!(kpos, kheap_len);
         k.copy_slack(&mut b[s.vheap_off..s.vheap_end], 0, &self.vheap);
 
-        // rhash, then the trailer and checksum (K1).
-        for (j, h) in rhash.iter().enumerate().take(run_pages) {
-            wr64(b, s.rhash_off + 8 * j, *h);
+        // rhash, then the trailer and checksum (K1). IL3: the hashes of
+        // the covered pages complete so far; a key page whose last covered
+        // page is the stream's partial page waits for it (step 5).
+        let mut wait = None;
+        if ILV {
+            for (j, h) in rhash.iter().enumerate().take(idone.min(covered)) {
+                wr64(b, s.rhash_off + 8 * j, *h);
+            }
+            if idone < covered && !planted(Canary::IlvSealBeforeLastHash) {
+                wait = Some((slot, s.rhash_off + 8 * (covered - 1)));
+            } else {
+                seal(b, self.object_id, page_no, page_type, self.seed, k);
+            }
+        } else {
+            for (j, h) in rhash.iter().enumerate().take(run_pages) {
+                wr64(b, s.rhash_off + 8 * j, *h);
+            }
+            seal(b, self.object_id, page_no, page_type, self.seed, k);
         }
-        seal(b, self.object_id, page_no, page_type, self.seed, k);
 
         let last = &es[n - 1];
         self.closed_total += 1;
@@ -897,6 +1133,230 @@ impl GroupBuilder {
         self.cp = 0;
         self.suffix_sum = 0;
         self.max_run_value = 0;
+        if ILV {
+            if let Some(i) = self.ilv.as_deref_mut() {
+                i.done = 0;
+                if let Some(w) = wait {
+                    i.pending.push(w);
+                }
+            }
+            // §I.2.2: the eager close, as a key page closes.
+            self.ilv_eager_close();
+        }
+        Ok(())
+    }
+
+    /// IL3: marks the builder broken (a builder check failed, §I.4.1 step
+    /// 7) and returns the error.
+    #[cold]
+    fn ilv_fail(&mut self, what: &str) -> Error {
+        if let Some(i) = self.ilv.as_deref_mut() {
+            i.broken = true;
+        }
+        invalid(format!("ILV builder check: {what}"))
+    }
+
+    /// IL3 (§I.4.3): appends a zeroed page to the ILV page buffer: a
+    /// checked error, never a reallocation, when the buffer is full.
+    /// Returns its index.
+    fn ilv_push(&mut self) -> Result<usize> {
+        let cap = self.ilv.as_deref().map_or(0, |i| i.cap);
+        if self.pages.len() >= cap && !planted(Canary::IlvBufferGrows) {
+            return Err(self.ilv_fail(&format!(
+                "the page buffer passes its capacity of {cap} pages"
+            )));
+        }
+        self.pages.resize_with(self.pages.len() + 1, zero_page);
+        let len = self.pages.len();
+        if let Some(i) = self.ilv.as_deref_mut() {
+            i.peak = i.peak.max(len);
+        }
+        Ok(len - 1)
+    }
+
+    /// IL3 (§I.2.2, §I.4.1 step 2): the eager `max_back` close: when the
+    /// stream's partial page `c` is more than `max_back` pages before `q`,
+    /// the page the next key page takes, it is closed (zero pad, hash, the
+    /// waiting key pages sealed).
+    fn ilv_eager_close(&mut self) {
+        if planted(Canary::IlvNoMaxBackClose) || planted(Canary::IlvLazyClose) {
+            return;
+        }
+        let q = self.pages.len();
+        if self
+            .ilv
+            .as_deref()
+            .and_then(|i| i.partial.map(|c| (q - c.0) as u64 > i.max_back))
+            .unwrap_or(false)
+        {
+            self.complete_partial();
+        }
+    }
+
+    /// IL3: opens the next key page's slot (`add`), after the eager close;
+    /// a partial page left more than `max_back` back is a checked error.
+    fn ilv_open_slot(&mut self) -> Result<()> {
+        self.ilv_eager_close();
+        let q = self.pages.len();
+        let far = self
+            .ilv
+            .as_deref()
+            .and_then(|i| i.partial.map(|c| (q - c.0) as u64 > i.max_back))
+            .unwrap_or(false);
+        if far && !planted(Canary::IlvNoMaxBackClose) && !planted(Canary::IlvLazyClose) {
+            return Err(
+                self.ilv_fail("a partial page more than max_back pages behind an opening key page")
+            );
+        }
+        let slot = self.ilv_push()?;
+        self.slot = Some(slot);
+        Ok(())
+    }
+
+    /// IL3 (§I.4.1 steps 2 and 3): appends an out-of-line value of the
+    /// open key page to the stream. Its first one sets the range's start:
+    /// in the partial page (`head > 0`, `base` that page) or on a fresh
+    /// page after the key page (`head == 0`, `base = p + 1`). Each page is
+    /// hashed as it completes.
+    fn append_ilv(&mut self, value: &[u8]) -> Result<()> {
+        let Some(slot) = self.slot else {
+            return Err(self.ilv_fail("an out-of-line value with no open key page"));
+        };
+        if self.run_len == 0 {
+            if planted(Canary::IlvLazyClose)
+                && self
+                    .ilv
+                    .as_deref()
+                    .and_then(|i| i.partial.map(|c| (slot - c.0) as u64 > i.max_back))
+                    .unwrap_or(false)
+            {
+                // The POC's lazy close, at a key page's first value.
+                self.complete_partial();
+            }
+            let base = self.base;
+            if let Some(i) = self.ilv.as_deref_mut() {
+                match i.partial {
+                    Some((c, used)) => {
+                        i.head = used;
+                        i.base = base + c as u64;
+                    }
+                    None => {
+                        i.head = 0;
+                        i.base = base + slot as u64 + 1;
+                    }
+                }
+                i.done = 0;
+            }
+        }
+        let mut src = value;
+        while !src.is_empty() {
+            let (at, used) = match self.ilv.as_deref().and_then(|i| i.partial) {
+                Some(p) => p,
+                None => (self.ilv_push()?, 0),
+            };
+            let take = src.len().min(PAGE_SIZE - used);
+            self.pages[at][used..used + take].copy_from_slice(&src[..take]);
+            self.run_len += take;
+            src = &src[take..];
+            if let Some(i) = self.ilv.as_deref_mut() {
+                i.partial = Some((at, used + take));
+            }
+            if used + take == PAGE_SIZE {
+                self.complete_partial();
+            }
+        }
+        Ok(())
+    }
+
+    /// IL3 (§I.4.1 step 5): the stream's partial page is complete (full,
+    /// or zero-padded: its bytes past the stream are still the zeros it
+    /// was made with): hashed (K1) into the open range's `rhash` when it is
+    /// in that range, and into every key page waiting for it, which is
+    /// then sealed.
+    fn complete_partial(&mut self) {
+        let k = self.kernels;
+        let (object_id, seed, base) = (self.object_id, self.seed, self.base);
+        let Some(i) = self.ilv.as_deref_mut() else {
+            return;
+        };
+        let Some((at, used)) = i.partial.take() else {
+            return;
+        };
+        if used < PAGE_SIZE && planted(Canary::IlvPadNonZero) {
+            self.pages[at][PAGE_SIZE - 1] = 0xA5;
+        }
+        let h = k.xxh3_4096(&self.pages[at], SEED_FILE);
+        for (slot, off) in i.pending.drain(..) {
+            let b = &mut self.pages[slot];
+            wr64(b, off, h);
+            // The table stays below 2^32 pages (`add`).
+            let page_no = (base + slot as u64) as u32;
+            seal(b, object_id, page_no, PAGE_TYPE_DATA, seed, k);
+        }
+        if self.run_len > 0 {
+            if let Some(r) = self.rhash.get_mut(i.done) {
+                *r = h;
+            }
+            i.done += 1;
+        }
+    }
+
+    /// IL3 (§I.2.4, §I.4.2): appends the closing key page's get-map record
+    /// (logical page `p`, its range's `head` and `base`) to the map.
+    fn ilv_record(&mut self, p: u32, head: usize, base: u64, has_run: bool) {
+        let Some(i) = self.ilv.as_deref_mut() else {
+            return;
+        };
+        if !has_run {
+            i.map.push(0x00);
+            return;
+        }
+        // (tag, x) in first-seen order; `slot_of[tag]` is the pair's index
+        // plus one.
+        let mut pairs = [(0u8, 0u8); MAX_ENTRIES];
+        let mut count = 0usize;
+        let mut slot_of = [0u16; 256];
+        let mut off = head;
+        for e in self.open.iter().filter(|e| e.vk == ValueKind::Run) {
+            let (s, end) = (off, off + e.run_len);
+            off = end;
+            let (j0, j1) = (s / PAGE_SIZE, (end - 1) / PAGE_SIZE);
+            // The farthest own page the value ends on (1 = the page after
+            // the key page; 0 = the carried page).
+            let last = (if head > 0 { j1 } else { j1 + 1 }) as u8;
+            let carried = if head > 0 && j0 == 0 { 0x80 } else { 0 };
+            let t = tag(key_hash(&self.keys[e.key_start..e.key_end]));
+            match slot_of[usize::from(t)] {
+                0 => {
+                    pairs[count] = (t, carried | last);
+                    count += 1;
+                    slot_of[usize::from(t)] = count as u16;
+                }
+                n => {
+                    let x = &mut pairs[usize::from(n) - 1].1;
+                    *x = (*x & 0x80) | carried | (*x & 0x7F).max(last);
+                }
+            }
+        }
+        if count > 254 {
+            i.map.push(0xFF);
+            return;
+        }
+        let mut d = if head > 0 {
+            (u64::from(p) - base) as u8
+        } else {
+            0
+        };
+        if head > 0 && planted(Canary::IlvWrongD) {
+            d += 1;
+        }
+        i.map.reserve(2 + 2 * count);
+        i.map.push(count as u8);
+        i.map.push(d);
+        for &(t, x) in &pairs[..count] {
+            i.map.push(t);
+            i.map.push(x);
+        }
     }
 
     /// Closes the last group and appends the large region.
@@ -907,7 +1367,7 @@ impl GroupBuilder {
     /// groups, then the large region) and `refs` only those not drained;
     /// the counts are the whole region's.
     pub fn finish(self) -> Result<GroupRegion> {
-        let (mut region, mut large) = self.finish_split()?;
+        let (mut region, mut large, _) = self.finish_split()?;
         region.pages.append(&mut large);
         Ok(region)
     }
@@ -916,11 +1376,32 @@ impl GroupBuilder {
     /// the region's `pages` are the group region's only. A streaming caller
     /// hands both to its sink without first copying them into one buffer
     /// (slice 038, ruling 6: no uncharged copy of the large region).
-    pub(crate) fn finish_split(mut self) -> Result<(GroupRegion, Vec<PageBuf>)> {
+    ///
+    /// IL3: under `Interleaved`, the stream's last page is zero-padded and
+    /// the key pages waiting for it sealed (§I.4.1 step 6), and the get
+    /// map's records are returned (empty under `Runs`).
+    pub(crate) fn finish_split(mut self) -> Result<(GroupRegion, Vec<PageBuf>, Vec<u8>)> {
         if self.open.is_empty() {
             return Err(invalid("group builder: finish with no entries"));
         }
-        self.close_page(false);
+        let mut map = Vec::new();
+        if self.ilv.is_some() {
+            if self.ilv.as_deref().is_some_and(|i| i.broken) {
+                return Err(Error::Poisoned);
+            }
+            self.close_page::<true>(false)?;
+            self.complete_partial();
+            if let Some(i) = self.ilv.as_deref_mut() {
+                if !i.pending.is_empty() {
+                    return Err(invalid(
+                        "ILV builder check: a key page left unsealed at finish",
+                    ));
+                }
+                map = std::mem::take(&mut i.map);
+            }
+        } else {
+            self.close_page::<false>(false)?;
+        }
         // `add` keeps both regions below 2^32 pages together.
         let group_pages = (self.base + self.pages.len() as u64) as u32;
         let large_pages = self.large.len() as u32;
@@ -945,6 +1426,7 @@ impl GroupBuilder {
                 refs: self.refs,
             },
             self.large,
+            map,
         ))
     }
 }

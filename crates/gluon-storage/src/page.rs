@@ -210,6 +210,12 @@ pub enum ValueLayout {
 /// IL3 (design 06 §I.2.2): the format bound on `max_back`.
 pub const ILV_BACK_MAX: u8 = 16;
 
+/// IL3 (design 06 §I.4.3, "The hold-back bound"): the ILV page buffer's
+/// capacity less `max_back`: 15 closed pages waiting for a drain, the key
+/// page that created the partial page and its 64-page range, and one `add`
+/// that closes a key page, opens one and appends a 65,536-byte value (17).
+pub const ILV_HOLD_PAGES: usize = 97;
+
 impl BuilderConfig {
     /// `C` by default: 512 (decision "Inline cutoff default 512 B").
     pub const DEFAULT_INLINE_MAX: usize = 512;
@@ -243,7 +249,23 @@ impl BuilderConfig {
                 self.run_cap_pages
             )));
         }
+        if let ValueLayout::Interleaved { max_back } = self.value_layout
+            && !(1..=ILV_BACK_MAX).contains(&max_back)
+        {
+            return Err(invalid(format!(
+                "value_layout: max_back {max_back} is outside 1..={ILV_BACK_MAX}"
+            )));
+        }
         Ok(())
+    }
+
+    /// IL3 (design 06 §I.4.3): the ILV builder's page buffer, in pages:
+    /// exactly `97 + max_back`; `None` under [`ValueLayout::Runs`].
+    pub fn ilv_buffer_pages(&self) -> Option<usize> {
+        match self.value_layout {
+            ValueLayout::Runs => None,
+            ValueLayout::Interleaved { max_back } => Some(ILV_HOLD_PAGES + usize::from(max_back)),
+        }
     }
 
     /// `(C, O)`; `InvalidArgument` as [`Cutoffs::new`].
