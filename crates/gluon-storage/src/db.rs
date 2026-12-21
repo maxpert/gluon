@@ -890,10 +890,33 @@ impl Options {
                 manifest::MIN_MAX_MANIFEST_BYTES
             ));
         }
+        // Slice OPT1 (design 06 §I.6 "Validation at open"): each message
+        // names the field and its range; nothing is clamped.
+        if self.inline_value_max as usize > crate::page::INLINE_LIMIT {
+            return bad(format!(
+                "inline_value_max {} outside 0..={}",
+                self.inline_value_max,
+                crate::page::INLINE_LIMIT
+            ));
+        }
+        if self.old_version_inline_max > self.inline_value_max {
+            return bad(format!(
+                "old_version_inline_max {} outside 0..={} (0..=inline_value_max)",
+                self.old_version_inline_max, self.inline_value_max
+            ));
+        }
         if self.key_page_share > 100 {
             return bad(format!(
-                "key_page_share {} above 100 (percent)",
+                "key_page_share {} outside 0..=100 (percent)",
                 self.key_page_share
+            ));
+        }
+        if let ValueLayout::Interleaved { max_back } = self.value_layout
+            && !(1..=crate::page::ILV_BACK_MAX).contains(&max_back)
+        {
+            return bad(format!(
+                "value_layout: max_back {max_back} outside 1..={}",
+                crate::page::ILV_BACK_MAX
             ));
         }
         if self.meta_page_share > 100 {
@@ -2593,7 +2616,7 @@ fn job_encode(
     mode: crate::compress::WriteMode,
     pool: Option<&Arc<crate::compress::EncodePool>>,
     codec: crate::compress::Codec,
-    target_bytes: u64,
+    target: compaction::TargetSize,
 ) -> Option<compaction::Encode> {
     use crate::compress::{Codec, WriteMode};
     if codec == Codec::None || mode == WriteMode::Off {
@@ -2602,7 +2625,7 @@ fn job_encode(
     Some(compaction::Encode {
         dictionaries: mode == WriteMode::Dictionaries,
         min_value_bytes: o.compression.min_value_bytes as usize,
-        target_bytes,
+        target,
         pool: pool.cloned(),
     })
 }
@@ -2619,7 +2642,8 @@ fn flush_encode(
         mode,
         pool,
         o.compression.codec_for(false),
-        o.memtable_bytes as u64,
+        // Slice OPT1 (CE fold 2): a memtable's size counts raw bytes.
+        compaction::TargetSize::Raw(o.memtable_bytes as u64),
     )
 }
 
@@ -5131,8 +5155,67 @@ impl Db {
 
     /// OPT1 (design 06 §I.6): per level, what the tables hold; per store,
     /// the read counters since the open ([`DbStats`]).
+    ///
+    /// The per-level counts describe the tables (the same after a reopen
+    /// under other options): from each table's footer, and its entries'
+    /// kinds and stored lengths read from its key pages, through no cache
+    /// (a call reads every key page of the store). A raw-fallback value is
+    /// counted against the open options' `compression.min_value_bytes`,
+    /// as a table records no candidate floor. A table that fails to load
+    /// or read is left out. The read counters are per reader thread, summed
+    /// here ([`ReadStats`]).
     pub fn stats(&self) -> DbStats {
-        todo!("OPT1: Db::stats")
+        use crate::table2::ReadCounter as C;
+        let sv = self.core.current.load();
+        let min = self.core.opts.compression.min_value_bytes as usize;
+        let mut levels = Vec::with_capacity(sv.version.levels.len());
+        for tables in &sv.version.levels {
+            let mut s = LevelStats::default();
+            for t in tables {
+                let counted = t.with(|lt| {
+                    let tb = lt.table();
+                    let c = tb.entry_counts(min)?;
+                    Ok((tb.footer().clone(), c))
+                });
+                let Ok((f, c)) = counted else { continue };
+                if f.ilv_map_pages > 0 {
+                    s.ilv_tables += 1;
+                } else {
+                    s.runs_tables += 1;
+                }
+                s.key_pages += u64::from(f.key_pages);
+                s.value_pages += u64::from(f.group_pages.saturating_sub(f.key_pages));
+                s.map_pages += u64::from(f.ilv_map_pages);
+                s.map_bytes += u64::from(f.ilv_map_pages) * crate::page::PAGE_SIZE as u64;
+                s.inline_values += c.inline_values;
+                s.out_of_line_values += c.out_of_line_values;
+                s.packed_values += c.packed_values;
+                s.raw_fallback_values += c.raw_fallback_values;
+                s.packed_stored_bytes += c.packed_stored_bytes;
+                s.packed_raw_bytes += f.codec.packed_raw_bytes;
+            }
+            levels.push(s);
+        }
+        while levels.last().is_some_and(|l| *l == LevelStats::default()) {
+            levels.pop();
+        }
+        let r = self.core.tables.read_stats().totals();
+        let at = |c: C| r[c as usize];
+        DbStats {
+            levels,
+            reads: ReadStats {
+                cold_gets_key_page: at(C::ColdKeyPage),
+                cold_gets_map: at(C::ColdMap),
+                cold_gets_fallback: at(C::ColdFallback),
+                get_pages_read: at(C::GetPages),
+                tag_collision_pages: at(C::TagCollision),
+                carried_reads_apart: at(C::CarriedApart),
+                memo_reuses: at(C::MemoReuses),
+                fill_ck_loads: at(C::FillCk),
+                fill_ck_empty: at(C::FillCkEmpty),
+                holes_filled: at(C::HolesFilled),
+            },
+        }
     }
 
     /// Slice 054 (test hook, read-only): the frame arena's state and the
@@ -6899,7 +6982,8 @@ impl Core {
                 self.write_mode,
                 self.encode_pool.as_ref(),
                 self.opts.compression.codec_for(bottom),
-                self.opts.table_bytes,
+                // Slice OPT1 (CE fold 2): a compaction cuts on stored bytes.
+                compaction::TargetSize::Stored(self.opts.table_bytes),
             ),
         };
 
@@ -7308,6 +7392,15 @@ fn with_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     })
 }
 
+/// Slice OPT1 (speed item 4): the value a found table version reads as,
+/// moved out of `value`, the buffer the table read it (or decoded it)
+/// into, which is left empty for the next key: `None` for a tombstone.
+#[inline]
+fn into_result(kind: ValueKind, value: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let v = std::mem::take(value);
+    (kind != ValueKind::Tombstone).then_some(v)
+}
+
 /// The value a found table version reads as, taken from the scratch `buf`
 /// it was read into: `None` for a tombstone; a large value, read into a
 /// buffer of its own, is moved out; any other is copied out at its length.
@@ -7623,7 +7716,7 @@ fn lookup(
     let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
     let mut resolved = vec![false; n];
     let mut by_table: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
-    with_scratch(|buf| -> Result<()> {
+    'probe: {
         let mut batch = Batch {
             keys,
             hashes: &hashes,
@@ -7631,7 +7724,6 @@ fn lookup(
             cache: BatchCache::new(pages),
             out: &mut out,
             resolved: &mut resolved,
-            buf,
             rd,
         };
         // Table, then key: each table's keys in key order.
@@ -7643,7 +7735,7 @@ fn lookup(
         if let Some(l0) = levels.next() {
             for t in l0 {
                 if pending.is_empty() {
-                    return Ok(());
+                    break 'probe;
                 }
                 by_table.clear();
                 by_table.extend(
@@ -7673,8 +7765,7 @@ fn lookup(
             }
             pending.retain(|&i| !batch.resolved[i]);
         }
-        Ok(())
-    })?;
+    }
     Ok(out)
 }
 
@@ -7683,8 +7774,9 @@ fn in_range(t: &TableHandle, key: &[u8]) -> bool {
 }
 
 /// The state of one `multi_get` batch that `probe_table` works on: the
-/// keys and their hashes, the results, the block cache view, and the
-/// value scratch.
+/// keys and their hashes, the results and the block cache view. Slice
+/// OPT1 (CD review speed item 4): each key's value is read (a packed one
+/// decoded) straight into its result, never into a scratch then copied.
 struct Batch<'a> {
     keys: &'a [&'a [u8]],
     hashes: &'a [u64],
@@ -7692,7 +7784,6 @@ struct Batch<'a> {
     cache: BatchCache<'a>,
     out: &'a mut [Option<Vec<u8>>],
     resolved: &'a mut [bool],
-    buf: &'a mut Vec<u8>,
     /// Slice 049d: a range tombstone may exist (design 05 §5.1): each
     /// table's covering sequence is taken per key (§5.3).
     rd: bool,
@@ -7720,15 +7811,16 @@ impl Batch<'_> {
         if let Some(frags) = table.table().range_dels().filter(|_| self.rd) {
             return self.probe_loaded_rd(table, frags, cand);
         }
+        let mut value = Vec::new();
         for i in cand {
             if let Some((kind, _)) = table.get(
                 self.keys[i],
                 self.hashes[i],
                 self.snapshot,
                 &mut self.cache,
-                self.buf,
+                &mut value,
             )? {
-                self.out[i] = found(kind, self.buf);
+                self.out[i] = into_result(kind, &mut value);
                 self.resolved[i] = true;
             }
         }
@@ -7744,6 +7836,7 @@ impl Batch<'_> {
         frags: &crate::range_del::FragList,
         cand: impl Iterator<Item = usize>,
     ) -> Result<()> {
+        let mut value = Vec::new();
         for i in cand {
             let c = frags.cover(self.keys[i], self.snapshot);
             let point = table.get(
@@ -7751,7 +7844,7 @@ impl Batch<'_> {
                 self.hashes[i],
                 self.snapshot,
                 &mut self.cache,
-                self.buf,
+                &mut value,
             )?;
             let c = if point.is_none() && planted_page(PageCanary::CoverAfterFilter) {
                 0
@@ -7760,7 +7853,7 @@ impl Batch<'_> {
             };
             match decide(c, point) {
                 Some((Some(kind), _)) => {
-                    self.out[i] = found(kind, self.buf);
+                    self.out[i] = into_result(kind, &mut value);
                     self.resolved[i] = true;
                 }
                 Some((None, _)) => {

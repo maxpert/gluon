@@ -14,7 +14,9 @@
 //! - **The budget.** Repair's working memory (one group per cursor, the
 //!   output writer, one large value at a time) is charged to the
 //!   background share of [`RepairOptions::open`]
-//!   ([`crate::budget::background_reserve`]): the merge is a compaction.
+//!   ([`crate::budget::background_reserve`]; slice OPT1: the share of the
+//!   write mode those options open in, without the dictionary terms in
+//!   no-dictionary mode): the merge is a compaction.
 //!   When the cursors' groups alone cannot fit that share, [`repair`]
 //!   returns [`Error::OverBudget`] before it writes anything.
 //! - **[`KeyRange`]** bounds are both inclusive (a lost key page's keys may
@@ -982,8 +984,14 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // §25 M1: a link open crosses continues the old tail's seqs.
         .max(walr.compat.map_or(0, |next| next.saturating_sub(1)));
 
-    // 3. The budget.
-    let share = budget::background_reserve(&opts.open);
+    // 3. The budget. Slice OPT1 (CE fold 3): the background share of the
+    // write mode the options open in (§4.7): without the dictionary terms
+    // in no-dictionary mode, as the store itself charges.
+    let share = {
+        let o = &opts.open;
+        let (f, c) = budget::reserve_terms_in(o, budget::write_mode(o));
+        f.saturating_add(c)
+    };
     let windows: u64 = plan
         .cursors
         .iter()

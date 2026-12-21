@@ -97,9 +97,11 @@ pub(crate) struct Encode {
     pub dictionaries: bool,
     /// `compression.min_value_bytes`.
     pub min_value_bytes: usize,
-    /// The table's expected size in bytes, for the keep rule's scaling
-    /// (`table_bytes` for a compaction, `memtable_bytes` for a flush).
-    pub target_bytes: u64,
+    /// The table's expected size, for the keep rule's scaling: slice OPT1
+    /// (CE fold 2), in its unit: `Stored(table_bytes)` for a compaction
+    /// (which cuts on stored bytes), `Raw(memtable_bytes)` for a flush
+    /// ([`keep_rule_t`]).
+    pub target: TargetSize,
     /// The store's encode workers; `None`: encode on the job's thread.
     pub pool: Option<Arc<EncodePool>>,
 }
@@ -201,7 +203,6 @@ fn expected_candidates(cand: u64, buffered: u64, target: u64, ended: bool) -> u6
 /// compaction cuts its output on stored bytes (C9d), so `table_bytes` is
 /// [`TargetSize::Stored`]; a flush writes a memtable, whose size
 /// (`memtable_bytes`) counts raw bytes: [`TargetSize::Raw`].
-#[allow(dead_code)] // OPT1 red commit: the implementer wires it in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetSize {
     Raw(u64),
@@ -218,7 +219,6 @@ pub(crate) enum TargetSize {
 /// stored target is not scaled by raw bytes. `cand` when the table ended
 /// inside the buffer, when the buffered size in `target`'s unit is 0, and
 /// never below `cand`.
-#[allow(dead_code)] // OPT1 red commit: the implementer wires it in.
 pub(crate) fn keep_rule_t(
     cand: u64,
     buffered_raw: u64,
@@ -226,8 +226,40 @@ pub(crate) fn keep_rule_t(
     target: TargetSize,
     ended: bool,
 ) -> u64 {
-    let _ = (cand, buffered_raw, buffered_stored, target, ended);
-    todo!("OPT1 (CE fold 2): the keep rule's T in consistent units")
+    let (buffered, target) = match target {
+        TargetSize::Raw(t) => (buffered_raw, t),
+        TargetSize::Stored(t) => (buffered_stored, t),
+    };
+    expected_candidates(cand, buffered, target, ended)
+}
+
+/// Slice OPT1 (CE fold 1): the last of `samples` that fit
+/// [`compress::HELD_OUT_BYTES`] together, moved out (in order) as the
+/// held-out candidates, and their bytes.
+fn hold_out_tail<'a>(samples: &mut Vec<&'a [u8]>) -> (Vec<&'a [u8]>, u64) {
+    let mut bytes = 0usize;
+    let mut from = samples.len();
+    while from > 0 && bytes + samples[from - 1].len() <= compress::HELD_OUT_BYTES {
+        from -= 1;
+        bytes += samples[from].len();
+    }
+    (samples.split_off(from), bytes as u64)
+}
+
+/// Slice OPT1 (CE fold 2): the buffered entries' stored size, `16 + key +
+/// value` each with a candidate's value stored without a dictionary, when
+/// the cut has not measured it ([`Prefix::est`]): their raw size `raw`
+/// with the candidates' `cand` bytes scaled by the held-out candidates'
+/// stored-without-a-dictionary ratio (`score`), so no second encode of the
+/// buffer runs. An estimate, like the cut's.
+fn stored_estimate(raw: u64, cand: u64, score: &compress::KeepScore) -> u64 {
+    if score.held_out_raw == 0 {
+        return raw;
+    }
+    let scaled =
+        u128::from(cand) * u128::from(score.stored_without) / u128::from(score.held_out_raw);
+    let scaled = u64::try_from(scaled).unwrap_or(u64::MAX);
+    raw.saturating_sub(cand).saturating_add(scaled)
 }
 
 /// The cut's estimate of one entry while the prefix is buffered: its
@@ -605,6 +637,16 @@ impl Packer {
                 held.push(e.value);
             }
         }
+        // Slice OPT1 (CE fold 1): buffering cut short by an entry that
+        // would pass the buffer (a large value near the 4 MiB mark) leaves
+        // no held-out entry, yet the table goes on: the keep rule's
+        // evidence is then the buffered candidates' last ones, at most
+        // `HELD_OUT_BYTES`, and the rest are the samples.
+        if held.is_empty() && !ended {
+            let moved;
+            (held, moved) = hold_out_tail(&mut samples);
+            sample_bytes -= moved;
+        }
         // Under 256 KiB of samples `train` keeps nothing; with no held-out
         // candidate the keep rule has no evidence and keeps nothing either
         // (`KeepScore::keep`), so neither trains.
@@ -618,12 +660,10 @@ impl Packer {
                     let keep = match self.enc.as_mut() {
                         Some(enc) => {
                             let score = compress::score_dictionary(enc, &d, &held, min);
-                            let t = expected_candidates(
-                                cand,
-                                p.arena.len() as u64,
-                                self.cfg.target_bytes,
-                                ended,
-                            );
+                            let raw = p.arena.len() as u64;
+                            let stored =
+                                p.est.unwrap_or_else(|| stored_estimate(raw, cand, &score));
+                            let t = keep_rule_t(cand, raw, stored, self.cfg.target, ended);
                             score.keep(d.as_bytes().len(), t)
                         }
                         None => false,
@@ -842,6 +882,47 @@ impl Packer {
 mod tests {
     use super::*;
 
+    /// Slice OPT1 (CE fold 1): a prefix cut short keeps its last
+    /// candidates, up to `HELD_OUT_BYTES`, as the held-out ones.
+    #[test]
+    fn a_cut_short_prefix_holds_out_its_tail() {
+        let a = vec![1u8; 60_000];
+        let b = vec![2u8; 40_000];
+        let mut samples: Vec<&[u8]> = (0..80)
+            .map(|i| if i % 2 == 0 { &a[..] } else { &b[..] })
+            .collect();
+        let n = samples.len();
+        let (held, moved) = hold_out_tail(&mut samples);
+        assert!(!held.is_empty() && moved <= compress::HELD_OUT_BYTES as u64);
+        assert_eq!(moved, held.iter().map(|v| v.len() as u64).sum::<u64>());
+        assert_eq!(
+            samples.len() + held.len(),
+            n,
+            "every candidate kept, in one list"
+        );
+        let next = samples.last().map_or(0, |v| v.len()) as u64;
+        assert!(
+            moved + next > compress::HELD_OUT_BYTES as u64,
+            "as many as fit"
+        );
+        let mut empty: Vec<&[u8]> = Vec::new();
+        assert_eq!(hold_out_tail(&mut empty), (Vec::new(), 0));
+    }
+
+    /// Slice OPT1 (CE fold 2): the stored estimate scales the candidates
+    /// by the held-out ratio and keeps the rest raw.
+    #[test]
+    fn the_stored_estimate_scales_only_the_candidates() {
+        let score = compress::KeepScore {
+            held_out_raw: 1_000,
+            stored_without: 250,
+            stored_with: 100,
+        };
+        assert_eq!(stored_estimate(10_000, 8_000, &score), 2_000 + 2_000);
+        let none = compress::KeepScore::default();
+        assert_eq!(stored_estimate(10_000, 8_000, &none), 10_000);
+    }
+
     #[test]
     fn prefix_entries_round_trip() {
         let mut a = Vec::new();
@@ -987,7 +1068,7 @@ mod tests {
         let cfg = Encode {
             dictionaries,
             min_value_bytes: o.compression.min_value_bytes as usize,
-            target_bytes: 64 << 20,
+            target: TargetSize::Stored(64 << 20),
             pool,
         };
         let mut p = Packer::new(cfg, &ledger);

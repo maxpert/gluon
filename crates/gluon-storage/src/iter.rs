@@ -334,10 +334,10 @@ impl<'a> Source<'a> {
     pub(crate) fn value(&self) -> Result<&[u8]> {
         match self {
             Source::Mem(m) => Ok(m.value()),
-            Source::Table(t) => t.cur.value(),
+            Source::Table(t) => t.cur.value(|| t.it.lent()),
             Source::Level(l) => {
                 if l.live {
-                    l.cur.value()
+                    l.cur.value(|| l.it.as_ref().and_then(TableIt::lent))
                 } else {
                     Ok(&[])
                 }
@@ -351,8 +351,8 @@ impl<'a> Source<'a> {
     #[inline]
     pub(crate) fn packed(&self) -> Option<PackedRef<'_>> {
         match self {
-            Source::Table(t) => t.cur.packed(),
-            Source::Level(l) if l.live => l.cur.packed(),
+            Source::Table(t) => t.cur.packed(t.it.lent()),
+            Source::Level(l) if l.live => l.cur.packed(l.it.as_ref().and_then(TableIt::lent)),
             _ => None,
         }
     }
@@ -373,11 +373,14 @@ fn forward_only() -> Error {
 ///
 /// Slice CD fix round (review finding 1, design 06 §5.2 "Scans and
 /// iterators", §5.5): a packed value (kinds 2 and 5) is **decoded lazily**.
-/// As the source steps onto it, its stored bytes are copied into `value`
-/// (a second reader-held buffer beside the decoded one, charged with the
-/// source's buffers) and the decoded buffer is grown to the value's raw
-/// length (read from its varint), so the charge taken at the step covers
-/// it; the decode itself runs on the first [`Current::value`] for the
+/// As the source steps onto it, the decoded buffer is grown to the value's
+/// raw length (read from its varint), so the charge taken at the step
+/// covers it. Slice OPT1 (speed item 1): its stored bytes are not copied:
+/// the source's own table iterator lends them again where they lie (the
+/// read-ahead buffer or a cached page, already charged), as it has not
+/// moved since the step (only this source's step moves it, and that
+/// replaces the entry; [`TableIt::lent`]); the decode itself runs on the
+/// first [`Current::value`] for the
 /// entry, through the table's dictionary and a pool context checked out
 /// for that decode alone. A hidden version, one passed in place, or one
 /// whose value is never read is never decoded. A key-only scan copies
@@ -387,8 +390,8 @@ struct Current {
     key: Vec<u8>,
     seq: Seq,
     kind: Kind,
-    /// A raw value's bytes, or a packed value's stored bytes while
-    /// `packed`.
+    /// A raw value's bytes (empty while `packed`: slice OPT1, the stored
+    /// bytes are lent by the source's iterator).
     value: Vec<u8>,
     /// Slice CD fix round: `value` holds a packed value's stored bytes,
     /// decoded into `lazy` on the first read of the value.
@@ -464,10 +467,10 @@ impl Current {
         Ok(())
     }
 
-    /// [`Current::set`] for a packed value: its stored bytes (as lent, from
-    /// the span buffer or a cached page) copied, the decoded buffer grown
-    /// to its raw length; no decode (see the type's docs). Nothing is
-    /// copied in a key-only scan.
+    /// [`Current::set`] for a packed value: the decoded buffer grown to its
+    /// raw length, its stored bytes left where the iterator lends them
+    /// (slice OPT1); no decode (see the type's docs). A key-only scan
+    /// sets up nothing: its value reads as empty.
     #[cold]
     #[inline(never)]
     fn set_packed(&mut self, e: &EntryRef<'_>) {
@@ -480,18 +483,18 @@ impl Current {
             self.packed = false;
             return;
         }
-        self.value.extend_from_slice(e.value);
         self.packed = true;
         self.dict = e.dict;
         self.lazy.reset(e.value);
     }
 
-    /// The current entry's value: a packed one decoded on the first call
-    /// (`Corruption` if it fails: never its stored bytes).
+    /// The current entry's value: a packed one decoded on the first call,
+    /// from the stored bytes `stored` lends (`Corruption` if it fails:
+    /// never its stored bytes).
     #[inline]
-    fn value(&self) -> Result<&[u8]> {
+    fn value<'s>(&'s self, stored: impl FnOnce() -> Option<&'s [u8]>) -> Result<&'s [u8]> {
         if self.packed {
-            return self.decoded();
+            return self.decoded(stored);
         }
         Ok(&self.value)
     }
@@ -499,16 +502,27 @@ impl Current {
     /// [`Current::value`] for a packed value.
     #[cold]
     #[inline(never)]
-    fn decoded(&self) -> Result<&[u8]> {
-        self.lazy
-            .get(|out| unpack(self.codec.as_deref(), self.dict, &self.value, out))
+    fn decoded<'s>(&'s self, stored: impl FnOnce() -> Option<&'s [u8]>) -> Result<&'s [u8]> {
+        self.lazy.get(|out| match stored() {
+            Some(b) => unpack(self.codec.as_deref(), self.dict, b, out),
+            None => {
+                out.clear();
+                Err(Error::InvalidArgument(
+                    "a packed value read after its source moved".into(),
+                ))
+            }
+        })
     }
 
-    /// The packed entry's stored bytes, table and slot, while `packed`.
+    /// The packed entry's stored bytes (`stored`, lent by the source's
+    /// iterator), table and slot, while `packed`.
     #[inline]
-    fn packed(&self) -> Option<PackedRef<'_>> {
-        self.packed.then_some(PackedRef {
-            stored: &self.value,
+    fn packed<'s>(&'s self, stored: Option<&'s [u8]>) -> Option<PackedRef<'s>> {
+        if !self.packed {
+            return None;
+        }
+        Some(PackedRef {
+            stored: stored?,
             table: self.codec.as_ref(),
             dict: self.dict,
         })
@@ -670,9 +684,17 @@ impl<'a> TableIt<'a> {
         reads: Reads,
         ra: ReadAhead,
     ) -> TableIt<'a> {
+        // Slice OPT1 (§I.6 `Db::stats`): the store's read counters, which
+        // only an ILV table's scan events count into.
+        let stats = if t.table().is_ilv() {
+            t.read_stats().cloned()
+        } else {
+            None
+        };
         match pages {
             Some(p) => {
-                let it = Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))));
+                let it = Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))))
+                    .with_read_stats(stats);
                 TableIt::Cached(
                     match reads {
                         Reads::Hinted(limit) => it.hinted(limit),
@@ -682,7 +704,7 @@ impl<'a> TableIt<'a> {
                 )
             }
             None => {
-                let it = Table2::owning_iter(Held(t), None);
+                let it = Table2::owning_iter(Held(t), None).with_read_stats(stats);
                 TableIt::Direct(
                     match reads {
                         Reads::Hinted(limit) => it.adaptive().hinted(limit),
@@ -704,8 +726,29 @@ impl<'a> TableIt<'a> {
         }
     }
 
+    /// Slice OPT1 (speed item 1): the stored bytes of the packed entry the
+    /// last step copied into the source's [`Current`], lent from the
+    /// iterator while it has not moved since ([`Table2Iter::lent_value`]).
+    #[inline]
+    fn lent(&self) -> Option<&[u8]> {
+        match self {
+            TableIt::Cached(i) => i.lent_value(),
+            TableIt::Direct(i) => i.lent_value(),
+        }
+    }
+
+    /// Forgets the lent entry before a move other than a step.
+    #[inline]
+    fn unlend(&mut self) {
+        match self {
+            TableIt::Cached(i) => i.unlend(),
+            TableIt::Direct(i) => i.unlend(),
+        }
+    }
+
     /// The read-ahead buffer and size, for the source's next table.
     fn take_read_ahead(&mut self) -> ReadAhead {
+        self.unlend();
         match self {
             TableIt::Cached(i) => i.take_read_ahead(),
             TableIt::Direct(i) => i.take_read_ahead(),
@@ -713,6 +756,7 @@ impl<'a> TableIt<'a> {
     }
 
     fn seek(&mut self, key: &[u8]) -> Result<()> {
+        self.unlend();
         match self {
             TableIt::Cached(i) => i.seek(key),
             TableIt::Direct(i) => i.seek(key),
@@ -758,6 +802,7 @@ impl<'a> TableIt<'a> {
     /// Slice 048b: positions after the last entry whose user key is
     /// `<= key` ([`Table2Iter::seek_for_prev`]).
     fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
+        self.unlend();
         match self {
             TableIt::Cached(i) => i.seek_for_prev(key),
             TableIt::Direct(i) => i.seek_for_prev(key),
@@ -767,6 +812,7 @@ impl<'a> TableIt<'a> {
     /// Slice 048b: positions after the last entry whose user key is
     /// `< key`.
     fn seek_before(&mut self, key: &[u8]) -> Result<()> {
+        self.unlend();
         match self {
             TableIt::Cached(i) => i.seek_before(key),
             TableIt::Direct(i) => i.seek_before(key),
@@ -775,6 +821,7 @@ impl<'a> TableIt<'a> {
 
     /// Slice 048b: positions after the table's last entry (a seek).
     fn seek_to_last(&mut self) -> Result<()> {
+        self.unlend();
         match self {
             TableIt::Cached(i) => i.seek_to_last(),
             TableIt::Direct(i) => i.seek_to_last(),
@@ -784,6 +831,7 @@ impl<'a> TableIt<'a> {
     /// Slice 048b: positions after the table's last entry, keeping the
     /// read size handed over (a level's reverse walk).
     fn seek_end(&mut self) -> Result<()> {
+        self.unlend();
         match self {
             TableIt::Cached(i) => i.seek_end(),
             TableIt::Direct(i) => i.seek_end(),
@@ -792,6 +840,7 @@ impl<'a> TableIt<'a> {
 
     /// Slice 048b: the next read starts again at one group.
     fn restart_read_ahead(&mut self) {
+        self.unlend();
         match self {
             TableIt::Cached(i) => i.restart_read_ahead(),
             TableIt::Direct(i) => i.restart_read_ahead(),

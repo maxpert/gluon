@@ -30,7 +30,8 @@ use gluon_bench::workload::{
     Distribution, LoadOrder, Op, Workload, WorkloadSpec, generate, load_ops,
 };
 use gluon_storage::budget;
-use gluon_storage::db::Background;
+use gluon_storage::compress::Codec;
+use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::StdFs;
 use gluon_storage::fs::gate::IoStats;
 use gluon_storage::{Db, Options};
@@ -84,8 +85,21 @@ ENGINE (sizes take K/M/G suffixes):
                             (default on; slice 054); off boxes each frame, as before
   --lean-pages on|off       Gluon: Options::lean_pages (default off; slice 060): seq 0 at the
                             bottom and no empty vend column
-  --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 512)
-  --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0)
+  --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 512; 0..=2048)
+  --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0; 0..=C)
+  --value-layout runs|interleaved
+                            Gluon: Options::value_layout (default runs; design 06 §I.6)
+  --ilv-max-back N          Gluon: the interleaved layout's max_back, 1..=16 (default 4);
+                            only with --value-layout interleaved
+  --ilv-get-pages N         Gluon: Options::interleave_get_pages, 1..=64 (default 8)
+  --codec none|simdlz       Gluon: compression.codec (default none)
+  --bottommost-codec none|simdlz
+                            Gluon: compression.bottommost_codec (default unset: the same
+                            as --codec)
+  --min-value-bytes N       Gluon: compression.min_value_bytes, 64..=65536 (default 512)
+  --compression-threads N   Gluon: compression.threads, 1..=16 (default 2)
+  --decoder-contexts N      Gluon: compression.decoder_contexts, 1..=64 (default 8)
+                            Every knob above is recorded in the meta line's settings
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
                             reserve + 16M of metadata, at least 256M); the meta line
@@ -379,6 +393,68 @@ struct EngineSel {
     inline_value_max: Option<u32>,
     /// `--old-inline-max`: Gluon's `Options::old_version_inline_max` (`O`).
     old_inline_max: Option<u32>,
+    /// Slice OPT1 (design 06 §I.6): `--value-layout` with
+    /// `--ilv-max-back`: Gluon's `Options::value_layout`.
+    value_layout: Option<ValueLayout>,
+    /// `--ilv-get-pages`: Gluon's `Options::interleave_get_pages`.
+    ilv_get_pages: Option<u8>,
+    /// `--codec`: Gluon's `compression.codec`.
+    codec: Option<Codec>,
+    /// `--bottommost-codec`: Gluon's `compression.bottommost_codec`.
+    bottommost_codec: Option<Codec>,
+    /// `--min-value-bytes`: Gluon's `compression.min_value_bytes`.
+    min_value_bytes: Option<u32>,
+    /// `--compression-threads`: Gluon's `compression.threads`.
+    compression_threads: Option<u8>,
+    /// `--decoder-contexts`: Gluon's `compression.decoder_contexts`.
+    decoder_contexts: Option<u8>,
+}
+
+/// Slice OPT1: a `--flag` value that must fit a `u8` (the option's range
+/// is checked at open, which names the field: nothing is wrapped).
+fn flag_u8(a: &mut Args, flag: &str, field: &str) -> Result<Option<u8>, Failure> {
+    a.num(flag)?
+        .map(|v| u8::try_from(v).map_err(|_| format!("--{flag}: {v} is out of range for {field}")))
+        .transpose()
+}
+
+/// Slice OPT1: `--codec` / `--bottommost-codec`.
+fn flag_codec(a: &mut Args, flag: &str) -> Result<Option<Codec>, Failure> {
+    match a.take(flag).as_deref() {
+        None => Ok(None),
+        Some("none") => Ok(Some(Codec::None)),
+        Some("simdlz") => Ok(Some(Codec::Simdlz)),
+        Some(v) => Err(format!("--{flag}: unknown codec {v:?} (none or simdlz)")),
+    }
+}
+
+/// Slice OPT1 (design 06 §I.6): the interleaved layout's `max_back` when
+/// `--ilv-max-back` is not given.
+const ILV_MAX_BACK_DEFAULT: u8 = 4;
+
+/// Slice OPT1: `--value-layout` and `--ilv-max-back` (design 06 §I.6).
+/// `--ilv-max-back` is the interleaved layout's: refused with
+/// `--value-layout runs` or without `--value-layout interleaved`.
+fn flag_layout(a: &mut Args) -> Result<Option<ValueLayout>, Failure> {
+    let back = flag_u8(a, "ilv-max-back", "value_layout max_back (1..=16)")?;
+    match (a.take("value-layout").as_deref(), back) {
+        (None, None) => Ok(None),
+        (Some("runs"), None) => Ok(Some(ValueLayout::Runs)),
+        (Some("interleaved"), b) => Ok(Some(match b {
+            Some(max_back) => ValueLayout::Interleaved { max_back },
+            None => ValueLayout::Interleaved {
+                max_back: ILV_MAX_BACK_DEFAULT,
+            },
+        })),
+        (Some("runs") | None, Some(_)) => Err(
+            "--ilv-max-back is the interleaved layout's: it needs --value-layout interleaved \
+             (not --value-layout runs)"
+                .to_string(),
+        ),
+        (Some(v), _) => Err(format!(
+            "--value-layout: unknown layout {v:?} (runs or interleaved)"
+        )),
+    }
 }
 
 /// Gluon's memory budget when `--memory-budget` is not given (slice 028):
@@ -489,6 +565,20 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             .num("old-inline-max")?
             .map(|v| u32::try_from(v).map_err(|_| format!("--old-inline-max: {v} too large")))
             .transpose()?,
+        value_layout: flag_layout(a)?,
+        ilv_get_pages: flag_u8(a, "ilv-get-pages", "interleave_get_pages (1..=64)")?,
+        codec: flag_codec(a, "codec")?,
+        bottommost_codec: flag_codec(a, "bottommost-codec")?,
+        min_value_bytes: a
+            .num("min-value-bytes")?
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    format!("--min-value-bytes: {v} is out of range for min_value_bytes")
+                })
+            })
+            .transpose()?,
+        compression_threads: flag_u8(a, "compression-threads", "compression.threads (1..=16)")?,
+        decoder_contexts: flag_u8(a, "decoder-contexts", "decoder_contexts (1..=64)")?,
         settle: match a.take("settle").as_deref() {
             None | Some("none") => Settle::None,
             Some("levels") => Settle::Levels,
@@ -531,6 +621,21 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             || sel.old_inline_max.is_some())
     {
         return Err("--read-gap, --inline-value-max and --old-inline-max are Gluon's".to_string());
+    }
+    if sel.rocksdb
+        && (sel.value_layout.is_some()
+            || sel.ilv_get_pages.is_some()
+            || sel.codec.is_some()
+            || sel.bottommost_codec.is_some()
+            || sel.min_value_bytes.is_some()
+            || sel.compression_threads.is_some()
+            || sel.decoder_contexts.is_some())
+    {
+        return Err(
+            "--value-layout, --ilv-max-back, --ilv-get-pages, --codec, --bottommost-codec, \
+             --min-value-bytes, --compression-threads and --decoder-contexts are Gluon's"
+                .to_string(),
+        );
     }
     Ok(sel)
 }
@@ -671,6 +776,30 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         return open_rocks(dir, opts, sel);
     }
     opts.block_cache_bytes = sel.block_cache;
+    // Slice OPT1 (design 06 §I.6): the layout and compression knobs, before
+    // the default budget (the background reserve and the decoder pool
+    // depend on them).
+    if let Some(l) = sel.value_layout {
+        opts.value_layout = l;
+    }
+    if let Some(n) = sel.ilv_get_pages {
+        opts.interleave_get_pages = n;
+    }
+    if let Some(c) = sel.codec {
+        opts.compression.codec = c;
+    }
+    if let Some(c) = sel.bottommost_codec {
+        opts.compression.bottommost_codec = Some(c);
+    }
+    if let Some(n) = sel.min_value_bytes {
+        opts.compression.min_value_bytes = n;
+    }
+    if let Some(n) = sel.compression_threads {
+        opts.compression.threads = n;
+    }
+    if let Some(n) = sel.decoder_contexts {
+        opts.compression.decoder_contexts = n;
+    }
     opts.memory_budget = sel.memory_budget.unwrap_or_else(|| default_budget(&opts));
     if let Some(s) = sel.key_page_share {
         opts.key_page_share = s;
@@ -750,6 +879,14 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     })
 }
 
+/// Slice OPT1: a codec's name in the meta line and its flags.
+fn codec_name(c: Codec) -> &'static str {
+    match c {
+        Codec::None => "none",
+        Codec::Simdlz => "simdlz",
+    }
+}
+
 /// Gluon's settings for the meta line.
 fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
     [
@@ -782,6 +919,44 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
         (
             "old_version_inline_max",
             o.old_version_inline_max.to_string(),
+        ),
+        // Slice OPT1 (design 06 §I.6): every layout and compression knob,
+        // under its `Options` field's path.
+        (
+            "value_layout",
+            match o.value_layout {
+                ValueLayout::Runs => "runs",
+                ValueLayout::Interleaved { .. } => "interleaved",
+            }
+            .to_string(),
+        ),
+        (
+            "ilv_max_back",
+            match o.value_layout {
+                ValueLayout::Runs => "none".to_string(),
+                ValueLayout::Interleaved { max_back } => max_back.to_string(),
+            },
+        ),
+        ("interleave_get_pages", o.interleave_get_pages.to_string()),
+        (
+            "compression.codec",
+            codec_name(o.compression.codec).to_string(),
+        ),
+        (
+            "compression.bottommost_codec",
+            o.compression
+                .bottommost_codec
+                .map_or("unset", codec_name)
+                .to_string(),
+        ),
+        (
+            "compression.min_value_bytes",
+            o.compression.min_value_bytes.to_string(),
+        ),
+        ("compression.threads", o.compression.threads.to_string()),
+        (
+            "compression.decoder_contexts",
+            o.compression.decoder_contexts.to_string(),
         ),
         (
             "fs",

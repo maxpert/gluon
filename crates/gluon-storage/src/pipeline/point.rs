@@ -568,6 +568,9 @@ pub(crate) struct ReadScratch {
     /// [`ReadScratch::before_admit`] (the frame admitted with its old
     /// bytes for the page read). Always `None` otherwise.
     stale: Option<Box<PageBuf>>,
+    /// Slice OPT1 (design 06 §I.6 `Db::stats`): the pages read through it
+    /// so far ([`ReadScratch::pages_read`]).
+    pages: u64,
 }
 
 impl ReadScratch {
@@ -603,6 +606,7 @@ impl ReadScratch {
         };
         let b = &mut self.buf.insert(buf)[..len];
         file.read_exact_at(u64::from(first) * PAGE_SIZE as u64, b)?;
+        self.pages += pages as u64;
         let (b, _) = b.as_chunks::<PAGE_SIZE>();
         Ok(b)
     }
@@ -645,12 +649,23 @@ impl ReadScratch {
             None => file.read_exact_at(at, m.frame_mut()),
         };
         match read {
-            Ok(()) => Ok(f),
+            Ok(()) => {
+                self.pages += 1;
+                Ok(f)
+            }
             Err(e) => {
                 recycle(f);
                 Err(e.into())
             }
         }
+    }
+
+    /// Slice OPT1: the pages this scratch read so far (each
+    /// [`ReadScratch::read`] and [`ReadScratch::read_frame`] that did not
+    /// fail).
+    #[inline]
+    pub(crate) fn pages_read(&self) -> u64 {
+        self.pages
     }
 
     /// Called on a page [`ReadScratch::read_frame`] read, once it is

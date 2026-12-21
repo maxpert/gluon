@@ -81,7 +81,7 @@ use std::sync::atomic::AtomicU64;
 
 mod pack;
 
-pub(crate) use pack::Encode;
+pub(crate) use pack::{Encode, TargetSize};
 
 use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};

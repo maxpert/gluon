@@ -3204,6 +3204,35 @@ pub(crate) trait Unpack {
     /// Decodes the gathered bytes (a packed value of slot `slot`) into
     /// `out` (empty).
     fn unpack_gathered(&mut self, slot: u16, out: &mut Vec<u8>) -> Result<()>;
+    /// Slice OPT1 (design 06 §I.6 `Db::stats`): the store's read counters
+    /// a cold get on an ILV table counts into; `None` (the default) counts
+    /// nothing.
+    fn read_stats(&self) -> Option<&ReadCounters> {
+        None
+    }
+}
+
+/// Slice OPT1 (speed item 5): a found run value whose bytes lie in one run
+/// page `page` (held in `held`): a packed one with a hook is decoded from
+/// the page into `out`, with no gather scratch; otherwise `None` (the
+/// caller copies or gathers as before).
+#[inline]
+fn unpack_single(
+    f: &Found,
+    s: &RunSpan,
+    held: &[Option<Arc<CachedPage>>],
+    out: &mut Vec<u8>,
+    up: &mut Option<&mut (dyn Unpack + '_)>,
+) -> Option<Result<()>> {
+    if s.j0 != s.j1 || !is_packed(f.kind) {
+        return None;
+    }
+    let up = up.as_mut()?;
+    let page = held.get(s.j0 as usize).and_then(Option::as_deref);
+    Some(
+        s.bytes_in(s.j0, page)
+            .and_then(|b| up.unpack(u16::from(f.dict), b, out)),
+    )
 }
 
 /// Slice CD fix round: a found value's bytes into `out` by `fill`, or, for
@@ -3639,6 +3668,135 @@ fn count_carried_apart() {
     ILV_CARRIED_APART.with(|c| c.set(c.get() + 1));
 }
 
+/// Slice OPT1 (design 06 §I.6 `Db::stats`): one table's entries by what
+/// they hold ([`Table2::entry_counts`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EntryCounts {
+    /// Kinds 0 and 2: the value in its key page.
+    pub inline_values: u64,
+    /// Kinds 3, 4 and 5: a run, the value stream, the large region.
+    pub out_of_line_values: u64,
+    /// Kinds 2 and 5.
+    pub packed_values: u64,
+    /// Candidates stored raw ([`Table2::entry_counts`]).
+    pub raw_fallback_values: u64,
+    /// The packed values' stored bytes.
+    pub packed_stored_bytes: u64,
+}
+
+// ───────────────────────────── OPT1: the store's read counters ─────────────────────────────
+
+/// Counts `n` scan events `c` into a scan's store counters, unless the
+/// scan is a compaction input (`input`).
+#[inline]
+fn count_scan(stats: Option<&ReadCounters>, input: bool, c: ReadCounter, n: u64) {
+    if !input && let Some(s) = stats {
+        s.add(c, n);
+    }
+}
+
+/// Slice OPT1 (design 06 §I.6 "`Db::stats`"): one of a store's read
+/// counters ([`ReadCounters`]); `crate::db::ReadStats` names each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum ReadCounter {
+    /// A cold get on an ILV table that read its key page alone first.
+    ColdKeyPage,
+    /// A cold get on an ILV table that read its range in one read by the
+    /// get map's record.
+    ColdMap,
+    /// A cold get on an ILV table that took the fallback (record `0xFF`,
+    /// no map, no tag).
+    ColdFallback,
+    /// Group-region pages those cold gets read.
+    GetPages,
+    /// Pages a cold get read by the map for a tag that was not its value's.
+    TagCollision,
+    /// Carried pages a scan read apart.
+    CarriedApart,
+    /// Covered pages a scan lent under the memo without hashing them.
+    MemoReuses,
+    /// `fill_ck` loads.
+    FillCk,
+    /// `fill_ck` loads that read nothing.
+    FillCkEmpty,
+    /// Holes a scan read on their own (one page each).
+    HolesFilled,
+}
+
+/// The number of [`ReadCounter`]s.
+pub(crate) const READ_COUNTERS: usize = 10;
+
+/// Shards of a [`ReadCounters`]: each reader thread writes one of its own
+/// (round robin), so no line is shared by readers up to this many.
+const READ_SHARDS: usize = 16;
+
+/// One shard of a [`ReadCounters`], on cache lines of its own.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct ReadShard([std::sync::atomic::AtomicU64; READ_COUNTERS]);
+
+/// Slice OPT1 (design 06 §I.6: "the real ones are per-thread or sampled,
+/// never shared atomics on the get path"): a store's read counters since
+/// its open, one shard per reader thread (relaxed adds on a line only that
+/// thread writes), summed by `Db::stats`. Touched only off the hot paths:
+/// a cold get on an ILV table, and a scan's ILV page events.
+#[derive(Debug)]
+pub(crate) struct ReadCounters {
+    shards: Box<[ReadShard]>,
+    /// Threads given a shard so far.
+    next: std::sync::atomic::AtomicUsize,
+}
+
+thread_local! {
+    /// This thread's [`ReadCounters`] shard, `usize::MAX` until its first
+    /// count.
+    static READ_SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+impl Default for ReadCounters {
+    fn default() -> Self {
+        ReadCounters {
+            shards: (0..READ_SHARDS).map(|_| ReadShard::default()).collect(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ReadCounters {
+    /// Adds `n` to counter `c` on this thread's shard.
+    #[inline]
+    pub(crate) fn add(&self, c: ReadCounter, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let s = READ_SHARD
+            .try_with(|x| {
+                let s = x.get();
+                if s != usize::MAX {
+                    return s;
+                }
+                let s = self.next.fetch_add(1, AtomicOrdering::Relaxed);
+                x.set(s);
+                s
+            })
+            .unwrap_or(0)
+            % READ_SHARDS;
+        self.shards[s].0[c as usize].fetch_add(n, AtomicOrdering::Relaxed);
+    }
+
+    /// Every counter, summed over the shards, indexed by [`ReadCounter`].
+    pub(crate) fn totals(&self) -> [u64; READ_COUNTERS] {
+        let mut t = [0u64; READ_COUNTERS];
+        for sh in self.shards.iter() {
+            for (a, c) in t.iter_mut().zip(&sh.0) {
+                *a = a.saturating_add(c.load(AtomicOrdering::Relaxed));
+            }
+        }
+        t
+    }
+}
+
 /// Slice 047 (V): key-page verifications run on this thread, split by
 /// kind. Index and run pages are not counted here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -4014,16 +4172,20 @@ impl RunSpan {
     /// Appends the value's bytes in run page `j`, held as `page` (a cached
     /// `Run` page), to `out`.
     fn copy(&self, j: u32, page: Option<&CachedPage>, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(self.bytes_in(j, page)?);
+        Ok(())
+    }
+
+    /// The value's bytes in run page `j`, held as `page` (a cached `Run`
+    /// page).
+    fn bytes_in<'p>(&self, j: u32, page: Option<&'p CachedPage>) -> Result<&'p [u8]> {
         let p = page
             .filter(|p| p.class() == PageClass::Run)
             .ok_or_else(|| corrupt("a run page missing, or cached as a key page"))?;
         let (lo, hi) = self.piece(j);
-        let b = p
-            .bytes()
+        p.bytes()
             .get(lo..hi)
-            .ok_or_else(|| corrupt("a run range past its page"))?;
-        out.extend_from_slice(b);
-        Ok(())
+            .ok_or_else(|| corrupt("a run range past its page"))
     }
 }
 
@@ -4288,6 +4450,66 @@ impl Table2 {
     #[inline]
     pub fn is_shell(&self) -> bool {
         self.shell().is_some()
+    }
+
+    /// Slice OPT1 (design 06 §I.6 `Db::stats`): what the table's entries
+    /// hold, by kind, read from its key pages (each read from the file and
+    /// verified, through no cache; a shell's through a scan of the table).
+    /// A raw-fallback value is a raw `Value` entry of a table with codec 1
+    /// above `min_value_bytes` and at most `MAX_RAW_LEN` bytes (a candidate
+    /// the writer stored raw).
+    pub(crate) fn entry_counts(&self, min_value_bytes: usize) -> Result<EntryCounts> {
+        let codec = self.footer.codec.codec_mask != 0;
+        let mut c = EntryCounts::default();
+        let mut add = |kind: ValueKind, len: usize| {
+            let candidate = codec && len > min_value_bytes && len <= crate::compress::MAX_RAW_LEN;
+            match kind {
+                ValueKind::Tombstone => {}
+                ValueKind::Inline => {
+                    c.inline_values += 1;
+                    c.raw_fallback_values += u64::from(candidate);
+                }
+                ValueKind::Run => {
+                    c.out_of_line_values += 1;
+                    c.raw_fallback_values += u64::from(candidate);
+                }
+                ValueKind::Large => c.out_of_line_values += 1,
+                ValueKind::PackedValue | ValueKind::PackedRun => {
+                    if kind == ValueKind::PackedValue {
+                        c.inline_values += 1;
+                    } else {
+                        c.out_of_line_values += 1;
+                    }
+                    c.packed_values += 1;
+                    c.packed_stored_bytes += len as u64;
+                }
+            }
+        };
+        if self.is_shell() {
+            let mut it = self.iter();
+            while let Some(e) = it.next()? {
+                add(e.kind, e.value.len());
+            }
+            return Ok(c);
+        }
+        let mut sc = ReadScratch::new();
+        for o in 0..self.footer.key_pages {
+            let g = self.loc(o)?;
+            let pages = sc.read(&*self.file, g.page, 1)?;
+            let page = pages
+                .first()
+                .ok_or_else(|| corrupt("a short key page read"))?;
+            let v = self.verify_key_page(page, &g, None)?;
+            for i in 0..v.len() {
+                let len = match v.value(i) {
+                    ValueLoc::Inline { start, end } => end.saturating_sub(start),
+                    ValueLoc::Run { start, end } => end.saturating_sub(start) as usize,
+                    ValueLoc::Large(_) | ValueLoc::None => 0,
+                };
+                add(v.kind_at(i), len);
+            }
+        }
+        Ok(c)
     }
 
     /// Slice 050: the shell's root and counters, when the table is held as
@@ -4811,6 +5033,11 @@ impl Table2 {
                 (p, false)
             }
             None => {
+                // Slice OPT1 (§I.6 `Db::stats`): a cold get on an ILV table
+                // of a store is counted.
+                if self.is_ilv() && up.as_deref().is_some_and(|u| u.read_stats().is_some()) {
+                    return self.visit_ilv_cold(g, cache, out, gap, sc, sep, ilv, up, resolve);
+                }
                 if let Some(gap) = gap {
                     if self.is_ilv() {
                         // IL5 (§I.3.1 step 3): the read the record says.
@@ -4832,6 +5059,28 @@ impl Table2 {
                 (self.load_key_page(g, cache, sc, sep)?, true)
             }
         };
+        self.visit_page(page, read, cache, out, gap, sc, up, resolve)
+    }
+
+    /// [`Table2::visit`] once key page `page` is held (`read`: this op read
+    /// it): `resolve`, then on [`Step::Found`] with `out` the value.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn visit_page<C, R>(
+        &self,
+        page: Arc<CachedPage>,
+        read: bool,
+        cache: &mut C,
+        out: Option<&mut Vec<u8>>,
+        gap: Option<u8>,
+        sc: &mut ReadScratch,
+        up: Option<&mut (dyn Unpack + '_)>,
+        resolve: R,
+    ) -> Result<Step>
+    where
+        C: Table2Cache + ?Sized,
+        R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
+    {
         let step = {
             let v = page
                 .view(self.kernels)
@@ -4849,6 +5098,93 @@ impl Table2 {
             recycle(page);
         }
         Ok(step)
+    }
+
+    /// Slice OPT1 (design 06 §I.6 `Db::stats`): [`Table2::visit`]'s miss
+    /// of ILV key page `g` with the store's read counters (`up`'s): the
+    /// same reads, then the cold get counted by its kind (key page alone,
+    /// one read by the map, the fallback: [`Table2::ilv_cold_kind`]), the
+    /// group-region pages it read (the read scratch's count), and, for a
+    /// read by the map whose key's value was not out of line (another
+    /// key's pair carried its tag), the read's pages besides the key page
+    /// as tag-collision pages. A get that fails counts nothing.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn visit_ilv_cold<C, R>(
+        &self,
+        g: &GroupLoc,
+        cache: &mut C,
+        out: Option<&mut Vec<u8>>,
+        gap: Option<u8>,
+        sc: &mut ReadScratch,
+        sep: Option<&Sep<'_>>,
+        ilv: IlvGet,
+        mut up: Option<&mut (dyn Unpack + '_)>,
+        resolve: R,
+    ) -> Result<Step>
+    where
+        C: Table2Cache + ?Sized,
+        R: FnOnce(&KeyPageView<'_>) -> Result<Step>,
+    {
+        let pages0 = sc.pages_read();
+        let range = gap.and_then(|_| self.ilv_get_range(g, ilv));
+        let kind = self.ilv_cold_kind(g, ilv, range.is_some());
+        let step = match (gap, range) {
+            (Some(gap), Some((start, end))) => self.visit_ilv(
+                g,
+                start,
+                end,
+                cache,
+                out,
+                gap,
+                sc,
+                sep,
+                up.as_deref_mut(),
+                resolve,
+            )?,
+            _ => {
+                let page = self.load_key_page(g, cache, sc, sep)?;
+                self.visit_page(page, true, cache, out, gap, sc, up.as_deref_mut(), resolve)?
+            }
+        };
+        if let Some(st) = up.as_deref().and_then(|u| u.read_stats()) {
+            st.add(kind, 1);
+            st.add(
+                ReadCounter::GetPages,
+                sc.pages_read().saturating_sub(pages0),
+            );
+            if let Some((start, end)) = range {
+                let own = matches!(
+                    &step,
+                    Step::Found(f) if matches!(f.value, ValueLoc::Run { .. })
+                );
+                if !own {
+                    st.add(
+                        ReadCounter::TagCollision,
+                        u64::from(end.saturating_sub(start).saturating_sub(1)),
+                    );
+                }
+            }
+        }
+        Ok(step)
+    }
+
+    /// Slice OPT1 (§I.6): the kind a cold get of ILV key page `g` is
+    /// counted under: the fallback when there is no record to read (a
+    /// shell, no tag) or the record is `0xFF`; else one read by the map
+    /// when the record gave a range (`ranged`), else the key page alone
+    /// (record `0x00`, no pair with the tag, or a range past
+    /// `interleave_get_pages`).
+    fn ilv_cold_kind(&self, g: &GroupLoc, ilv: IlvGet, ranged: bool) -> ReadCounter {
+        let rec = ilv
+            .tag
+            .and_then(|_| self.ilv_record(g.ordinal))
+            .and_then(|r| r.first().copied());
+        match rec {
+            None | Some(ILV_REC_UNLISTED) => ReadCounter::ColdFallback,
+            Some(_) if ranged => ReadCounter::ColdMap,
+            Some(_) => ReadCounter::ColdKeyPage,
+        }
     }
 
     /// The whole-group miss (design 04 §3.2 "Cold path"; slice 044, rulings
@@ -4988,14 +5324,18 @@ impl Table2 {
             }
         }
         if let (Step::Found(f), Some(out)) = (&step, out) {
+            let mut up = up;
             match value {
-                Some(s) => fill_value(f, out, up, |out| {
-                    out.reserve_exact(s.len());
-                    for j in s.j0..=s.j1 {
-                        s.copy(j, held[j as usize].as_deref(), out)?;
-                    }
-                    Ok(())
-                })?,
+                Some(s) => match unpack_single(f, &s, &held, out, &mut up) {
+                    Some(r) => r?,
+                    None => fill_value(f, out, up, |out| {
+                        out.reserve_exact(s.len());
+                        for j in s.j0..=s.j1 {
+                            s.copy(j, held[j as usize].as_deref(), out)?;
+                        }
+                        Ok(())
+                    })?,
+                },
                 None => {
                     let kv = key
                         .view(self.kernels)
@@ -5058,14 +5398,18 @@ impl Table2 {
                 match f.value {
                     ValueLoc::Run { start, end } => {
                         let s = RunSpan::of(&v, start, end)?;
-                        fill_value(f, out, up, |out| {
-                            out.reserve_exact(s.len());
-                            for j in s.j0..=s.j1 {
-                                let page = held.get(j as usize).and_then(Option::as_deref);
-                                s.copy(j, page, out)?;
-                            }
-                            Ok(())
-                        })?;
+                        let mut up = up;
+                        match unpack_single(f, &s, held, out, &mut up) {
+                            Some(r) => r?,
+                            None => fill_value(f, out, up, |out| {
+                                out.reserve_exact(s.len());
+                                for j in s.j0..=s.j1 {
+                                    let page = held.get(j as usize).and_then(Option::as_deref);
+                                    s.copy(j, page, out)?;
+                                }
+                                Ok(())
+                            })?,
+                        }
                     }
                     _ => self.value_into(f, &v, cache, out, gap, sc, up)?,
                 }
@@ -5844,13 +6188,34 @@ impl Table2 {
             None => out,
             Some((f, up)) if n == 1 && missing == 0 => {
                 // In one cached page: decoded from it, no copy.
-                let (lo, hi) = s.piece(s.j0);
-                let b = held[0]
-                    .as_deref()
-                    .filter(|p| p.class() == PageClass::Run)
-                    .and_then(|p| p.bytes().get(lo..hi))
-                    .ok_or_else(|| corrupt("a run page missing, or cached as a key page"))?;
+                let b = s.bytes_in(s.j0, held[0].as_deref())?;
                 return up.unpack(u16::from(f.dict), b, out);
+            }
+            Some((f, up)) if n == 1 => {
+                // Slice OPT1 (speed item 5): in one page not cached: read
+                // straight into a frame, verified and admitted as
+                // `run_copy` does, and decoded from it: no gather scratch.
+                let mut rp = sc.read_frame(&*self.file, first, cache.frames())?;
+                if let Err(e) = v.verify_run_page(s.j0, rp.bytes()) {
+                    recycle(rp);
+                    return Err(e);
+                }
+                count_check();
+                sc.before_admit(&mut rp);
+                let r = s
+                    .bytes_in(s.j0, Some(&*rp))
+                    .and_then(|b| up.unpack(u16::from(f.dict), b, out));
+                // A run page a point read needed (slice 043), verified.
+                admit(
+                    cache,
+                    id,
+                    first,
+                    PageClass::Run,
+                    Arc::clone(&rp),
+                    Priority::Normal,
+                );
+                recycle(rp);
+                return r;
             }
             Some((f, up)) => {
                 self.run_copy(v, &s, first, n, missing, &held, cache, up.gather(), gap, sc)?;
@@ -7616,6 +7981,15 @@ pub struct Table2Iter<
     ilv_walk: Option<Option<IlvEnd>>,
     /// The ordinal the walk last loaded forward.
     ilv_walk_ord: Option<u32>,
+    /// Slice OPT1 (design 06 §I.6 `Db::stats`): the store's read counters
+    /// this scan's ILV page events count into (none for a table outside a
+    /// store; a compaction input counts nothing).
+    stats: Option<Arc<ReadCounters>>,
+    /// Slice OPT1 (speed item 1): where the last packed entry's stored
+    /// bytes lie, while they are still there: set as it is yielded,
+    /// cleared at every step and by [`Table2Iter::unlend`]
+    /// ([`Table2Iter::lent_value`]).
+    lent: Option<Src>,
 }
 
 /// Slice 050 (D): a scan's place on a shell's index level 0. The
@@ -7940,6 +8314,7 @@ fn ilv_src(
 }
 
 /// Where an entry's value bytes are in the iterator.
+#[derive(Debug, Clone, Copy)]
 enum Src {
     Empty,
     /// Bytes of the read-ahead buffer.
@@ -8064,6 +8439,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             ilv,
             ilv_walk: None,
             ilv_walk_ord: None,
+            stats: None,
+            lent: None,
         }
     }
 
@@ -8246,6 +8623,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// iterator with no cache that reads forward.
     pub(crate) fn compaction_input(mut self) -> Self {
         self.input = true;
+        self
+    }
+
+    /// Slice OPT1 (design 06 §I.6 `Db::stats`): counts the scan's ILV page
+    /// events (carried pages read apart, memo reuses, `fill_ck` loads,
+    /// holes filled) into `stats`, a store's read counters.
+    pub(crate) fn with_read_stats(mut self, stats: Option<Arc<ReadCounters>>) -> Self {
+        self.stats = stats;
         self
     }
 
@@ -8876,6 +9261,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             .read_exact_at(u64::from(lp) * PAGE_SIZE as u64, &mut st.carried)?;
         st.carried_lp = Some(lp);
         count_carried_apart();
+        count_scan(
+            self.stats.as_deref(),
+            self.input,
+            ReadCounter::CarriedApart,
+            1,
+        );
         Ok(())
     }
 
@@ -8909,6 +9300,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             let edge = j == 0 || j + 1 == covered;
             let mut loc = self.ilv_loc(lp);
             if edge && fresh >> j & 1 == 0 && loc.is_some() && self.memo_of(lp, h).is_some() {
+                count_scan(
+                    self.stats.as_deref(),
+                    self.input,
+                    ReadCounter::MemoReuses,
+                    1,
+                );
                 continue;
             }
             if loc.is_none() {
@@ -9018,6 +9415,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 t.file
                     .read_exact_at(u64::from(base) * PAGE_SIZE as u64, &mut buf[key_at..slot])?;
                 count_carried_apart();
+                count_scan(
+                    self.stats.as_deref(),
+                    self.input,
+                    ReadCounter::CarriedApart,
+                    1,
+                );
                 1
             }
         };
@@ -9084,6 +9487,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             if j == 0 || j + 1 == covered {
                 if let Some(f) = self.memo_of(lp, h).and_then(|m| m.frame.clone()) {
                     self.runs.push(f);
+                    count_scan(
+                        self.stats.as_deref(),
+                        self.input,
+                        ReadCounter::MemoReuses,
+                        1,
+                    );
                     continue;
                 }
                 self.memo_check_disagree(g.page, j, lp, h)?;
@@ -9132,6 +9541,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             if j == 0 || j + 1 == covered {
                 if let Some(f) = self.memo_of(lp, h).and_then(|m| m.frame.clone()) {
                     self.runs.push(f);
+                    count_scan(
+                        self.stats.as_deref(),
+                        self.input,
+                        ReadCounter::MemoReuses,
+                        1,
+                    );
                     continue;
                 }
                 self.memo_check_disagree(g.page, j, lp, h)?;
@@ -9166,6 +9581,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                             let mut rp =
                                 sc.read_frame(&*lent(&self.table).file, lp, cache.frames())?;
                             count_carried_apart();
+                            count_scan(
+                                self.stats.as_deref(),
+                                self.input,
+                                ReadCounter::CarriedApart,
+                                1,
+                            );
                             if !ilv_page_ok(k, rp.bytes(), h) {
                                 recycle(rp);
                                 return Err(self.ilv_mismatch(g.page, j, lp, h));
@@ -9217,6 +9638,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// holes (L4), filled when an entry touches them
     /// ([`Table2Iter::fill_holes`]).
     fn fill_ck(&mut self, g: &GroupLoc, missing: u64) -> Result<()> {
+        count_scan(self.stats.as_deref(), self.input, ReadCounter::FillCk, 1);
         let t = lent(&self.table);
         let (k, id, gp) = (t.kernels, t.footer.object_id, t.footer.group_pages);
         let kp = self.key.clone().ok_or_else(|| corrupt("no key page"))?;
@@ -9254,6 +9676,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
         let mut holes = missing;
         let needed = need & missing;
+        if needed == 0 {
+            count_scan(
+                self.stats.as_deref(),
+                self.input,
+                ReadCounter::FillCkEmpty,
+                1,
+            );
+        }
         if needed != 0 {
             let at = want[needed.trailing_zeros() as usize].0;
             if let Some(st) = self.ilv.as_deref_mut() {
@@ -9364,6 +9794,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                     }
                     count_check();
                     sc.before_admit(&mut rp);
+                    count_scan(
+                        self.stats.as_deref(),
+                        self.input,
+                        ReadCounter::HolesFilled,
+                        1,
+                    );
                     // A hole filled on demand (§I.3.3).
                     admit(
                         cache,
@@ -9517,6 +9953,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     /// Slice 048b: the previous entry, or `None` before the first.
     pub fn prev(&mut self) -> Result<Option<EntryRef<'_>>> {
+        self.lent = None;
         let mut meta = loop {
             let Some(meta) = self.meta else {
                 return Ok(None);
@@ -10167,7 +10604,23 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 }
             }
         };
-        let value: &[u8] = match src {
+        if is_packed(self.entry.kind) {
+            self.lent = Some(src);
+        }
+        let value = self.src_bytes(src)?;
+        Ok(Some(EntryRef {
+            key: &self.entry.key,
+            seq: self.entry.seq,
+            kind: self.entry.kind,
+            value,
+            dict,
+        }))
+    }
+
+    /// The bytes `src` names in the iterator's buffers.
+    #[inline(always)]
+    fn src_bytes(&self, src: Src) -> Result<&[u8]> {
+        Ok(match src {
             Src::Empty => &[],
             Src::Owned => &self.value,
             Src::Span(lo, hi) => self
@@ -10190,14 +10643,25 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 .as_deref()
                 .and_then(|st| st.carried.get(lo..hi))
                 .ok_or_else(|| corrupt("a value past its carried page"))?,
-        };
-        Ok(Some(EntryRef {
-            key: &self.entry.key,
-            seq: self.entry.seq,
-            kind: self.entry.kind,
-            value,
-            dict,
-        }))
+        })
+    }
+
+    /// Slice OPT1 (speed item 1): the stored bytes of the packed entry
+    /// last yielded, lent again from where they lie (the span buffer, a
+    /// cached page, the carried page or the stitch buffer), while the
+    /// iterator has not moved since: `None` once it has (any step, or
+    /// [`Table2Iter::unlend`]), or for an entry that is not packed.
+    #[inline]
+    pub(crate) fn lent_value(&self) -> Option<&[u8]> {
+        self.src_bytes(self.lent?).ok()
+    }
+
+    /// Slice OPT1 (speed item 1): forgets the lent entry
+    /// ([`Table2Iter::lent_value`]); an owner calls it before any call
+    /// that may move the iterator's buffers other than a step.
+    #[inline]
+    pub(crate) fn unlend(&mut self) {
+        self.lent = None;
     }
 
     /// IL6/IL7 (design 06 §I.3.2): where ILV value `start..end` of entry
@@ -10247,6 +10711,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// The next entry, or `None` at the end.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<EntryRef<'_>>> {
+        self.lent = None;
         let k = lent(&self.table).kernels;
         if lent(&self.table).is_shell() && self.shell.is_none() {
             // Slice 050: a shell's scan starts with a descent to its first
@@ -11177,14 +11642,16 @@ impl CodecCheck {
         k: &Kernels,
         rd: &mut VerifyReader<'_>,
         sink: &mut dyn VerifySink,
+        seen: PageMemo,
     ) -> std::result::Result<(), Stop> {
         use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
         self.codec_pages += 1;
         let slot = v.dict();
         let skip_decode = vplanted(V::CcSkipsPackedDecode);
         // Slice CD (CC review minor 2): the hash check of each value page
-        // of this key page, once.
-        let mut memo = PageMemo::default();
+        // of this key page, once; slice OPT1 (speed item 6): starting from
+        // the checks the run-page and covered-page walks made (`seen`).
+        let mut memo = seen;
         for i in 0..v.len() {
             if !matches!(v.kind_at(i), ValueKind::PackedValue | ValueKind::PackedRun) {
                 continue;
@@ -11704,6 +12171,10 @@ impl IlvWalk {
     }
 
     /// Key page `at` (verified as `v`): its covered pages and the stream.
+    /// Slice OPT1 (speed item 6): each covered page's hash check against
+    /// this key page's `rhash` entry is noted in `seen` (by its index in
+    /// the range), so the packed-value check reuses it.
+    #[allow(clippy::too_many_arguments)]
     fn key_page(
         &mut self,
         v: &KeyPageView<'_>,
@@ -11712,6 +12183,7 @@ impl IlvWalk {
         k: &Kernels,
         rd: &mut VerifyReader<'_>,
         sink: &mut dyn VerifySink,
+        seen: &mut PageMemo,
     ) -> std::result::Result<(), Stop> {
         use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
         let Some(r) = v.ilv() else {
@@ -11759,6 +12231,11 @@ impl IlvWalk {
             }
             let entry = v.covered_hash(0).unwrap_or(0);
             if let Some(c) = self.cur.as_mut() {
+                if c.page == r.base
+                    && let Some(want) = v.covered_hash(0)
+                {
+                    seen.set(0, c.hash == want);
+                }
                 c.compare(at, entry);
                 if covered == 1 {
                     // The range lies in the carried page.
@@ -11795,6 +12272,9 @@ impl IlvWalk {
             let b = *b;
             count_value_hash();
             let h = k.xxh3_4096(&b, crate::coding::SEED_FILE);
+            if let Some(want) = v.covered_hash(j) {
+                seen.set(j, h == want);
+            }
             let page_end = if j == last_j { end } else { PAGE_SIZE };
             let mut c = Shared::new(no, h, &b, page_end, at, k);
             c.compare(at, v.covered_hash(j).unwrap_or(0));
@@ -12163,9 +12643,12 @@ fn verify_groups(
 
         // IL9 (§I.5.1 items 3-5): an ILV key page's covered pages, the
         // stream walk and its map record.
+        // Slice OPT1 (speed item 6): the value-page hash checks made here,
+        // reused by the packed-value check below.
+        let mut seen = PageMemo::default();
         if walk.on {
             if !skip_runs {
-                walk.key_page(&v, at, gp, k, rd, sink)?;
+                walk.key_page(&v, at, gp, k, rd, sink, &mut seen)?;
             }
             if full.is_some() {
                 walk.record(&v, o, at, sink);
@@ -12183,13 +12666,14 @@ fn verify_groups(
                     );
                     break;
                 };
-                if let Err(e) = v.verify_run_page(j, rp) {
-                    let kind = if v.run_page_hash_ok(j, rp) {
-                        P::Structure
-                    } else {
-                        P::Checksum
-                    };
-                    sink.problem(kind, page_off(no), e.to_string());
+                match v.verify_run_page(j, rp) {
+                    Ok(()) => seen.set(j, true),
+                    Err(e) => {
+                        let hash_ok = v.run_page_hash_ok(j, rp);
+                        seen.set(j, hash_ok);
+                        let kind = if hash_ok { P::Structure } else { P::Checksum };
+                        sink.problem(kind, page_off(no), e.to_string());
+                    }
                 }
             }
         }
@@ -12199,7 +12683,7 @@ fn verify_groups(
         if v.codec() != 0
             && let Some(c) = codec.as_deref_mut()
         {
-            c.key_page(&v, at, page, gp, k, rd, sink)?;
+            c.key_page(&v, at, page, gp, k, rd, sink, seen)?;
         }
 
         // Its large references.

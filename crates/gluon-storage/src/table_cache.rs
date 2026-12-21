@@ -399,10 +399,13 @@ thread_local! {
     static DICT_MAP_LOOKUPS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// OPT1 test hook (speed item 2): lookups of the cache's global dictionary
-/// map (`cache.dicts`, its mutex taken) made on this thread so far, one per
-/// call of the table's dictionary-entry lookup. A packed read of a table
-/// whose dictionaries are loaded is to make none.
+/// OPT1 test hook (speed item 2): lookups of a dictionary entry made on
+/// this thread so far other than through the table's own handle: one per
+/// packed read that found the table's [`TableDicts`] entry not yet made
+/// (slice CC kept the entries in a global map, `cache.dicts`, looked up
+/// under its mutex on every packed read; slice OPT1 keeps each in its
+/// [`LoadedTable`], so a packed read of a table whose dictionaries are
+/// loaded makes none).
 #[doc(hidden)]
 pub fn dict_map_lookups() -> u64 {
     DICT_MAP_LOOKUPS.with(Cell::get)
@@ -522,14 +525,10 @@ pub(crate) struct TableCache {
     /// the loads of either form (`LoadedTable::load`) since the cache was
     /// made. Bumped once per successful load, off the hot path.
     loads: Mutex<std::collections::BTreeMap<u64, u64>>,
-    /// Slice CC (C7, design 06 §5.3 "The dictionary bytes"): the
-    /// dictionaries of each loaded table that served a packed read, by the
-    /// address of its [`LoadedTable`] (stable: it lives in an `Arc`),
-    /// loaded (F14 checked) on its first packed read and charged to the
-    /// metadata share until that `LoadedTable` drops (eviction, demotion,
-    /// removal). Kept here rather than in the table so a codec-0 table's
-    /// charge (`TABLE_OVERHEAD`) does not grow.
-    dicts: Mutex<std::collections::HashMap<usize, Arc<TableDicts>>>,
+    /// Slice OPT1 (design 06 §I.6 `Db::stats`): the store's read counters
+    /// since the open, per reader thread; its tables' cold gets and scans
+    /// count into them.
+    read_stats: Arc<crate::table2::ReadCounters>,
     /// Slice CD (C8, C10): the store's decoder pool (§5.3), set once at
     /// open ([`TableCache::set_decoder_pool`]); a cache made outside a
     /// store (tests, tools) has none and decodes with a context of its
@@ -588,7 +587,7 @@ impl TableCache {
             ilv_get_pages: AtomicU8::new(crate::table2::DEFAULT_ILV_GET_PAGES),
             waiters: AtomicU64::new(0),
             loads: Mutex::new(std::collections::BTreeMap::new()),
-            dicts: Mutex::new(std::collections::HashMap::new()),
+            read_stats: Arc::new(crate::table2::ReadCounters::default()),
             decoder_pool: OnceLock::new(),
             scratch: Mutex::new(Vec::new()),
             rings: Mutex::new(Rings::default()),
@@ -637,6 +636,11 @@ impl TableCache {
     /// ([`pin_reserve`]).
     pub(crate) fn set_pin_reserve(&self, file_bytes: u64) {
         self.pin_reserve.store(file_bytes, Ordering::Relaxed);
+    }
+
+    /// Slice OPT1 (§I.6 `Db::stats`): the store's read counters.
+    pub(crate) fn read_stats(&self) -> &Arc<crate::table2::ReadCounters> {
+        &self.read_stats
     }
 
     /// Sets the reader gap of the point reads of tables loaded from now on
@@ -1352,6 +1356,7 @@ impl TableCache {
             used: AtomicBool::new(true),
             charge: None,
             gap: Arc::clone(&shell.gap),
+            dicts: OnceLock::new(),
         };
         let exact = t.metadata_bytes();
         if evicts {
@@ -1800,6 +1805,16 @@ pub(crate) struct LoadedTable {
     /// The reader gap `g` of its point reads (slice 044a), the table
     /// cache's when it loaded.
     gap: Arc<AtomicU8>,
+    /// Slice CC (C7, design 06 §5.3 "The dictionary bytes"), slice OPT1
+    /// (CD review speed item 2): the table's dictionaries, made on its
+    /// first packed read (each slot loaded, F14 checked, on its first
+    /// packed read) and charged to the metadata share until the table
+    /// drops (eviction, demotion, removal). Slice CC kept them in a global
+    /// map of the cache, looked up under its mutex on every packed read;
+    /// here a packed read takes no lock once they are made. The handle
+    /// grows `TABLE_OVERHEAD` by `size_of::<OnceLock<Box<TableDicts>>>()`
+    /// (16 B) on every table.
+    dicts: OnceLock<Box<TableDicts>>,
 }
 
 /// Slice CC (C7), per slot since slice CD (CC review minor 5): a loaded
@@ -1945,6 +1960,10 @@ impl crate::table2::Unpack for PointUnpack<'_> {
         self.scratch().gather()
     }
 
+    fn read_stats(&self) -> Option<&crate::table2::ReadCounters> {
+        self.table.read_stats().map(|s| &**s)
+    }
+
     fn unpack_gathered(&mut self, slot: u16, out: &mut Vec<u8>) -> Result<()> {
         let table = self.table;
         let sc = self.scratch();
@@ -1970,32 +1989,16 @@ impl Drop for PointUnpack<'_> {
     }
 }
 
-/// Slice CC (C7): what one [`TableDicts`] entry of the cache's map holds
-/// beside the dictionaries' bytes (its slots, at most 8, and the map's
-/// own room for it), charged with the entry.
+/// Slice CC (C7): what one [`TableDicts`] entry holds beside the
+/// dictionaries' bytes (its slots, at most 8, and the room slice CC's map
+/// took for it), charged with the entry. Slice OPT1 keeps the entry in its
+/// table, not in a map, and keeps the figure (the charges do not change).
 const DICT_ENTRY_BYTES: u64 = (size_of::<usize>()
     + size_of::<Arc<TableDicts>>()
     + size_of::<TableDicts>()
     + 2 * size_of::<usize>()
     + crate::page::MAX_DICTS * size_of::<OnceLock<SlotDict>>())
     as u64;
-
-impl Drop for LoadedTable {
-    /// Slice CC (C7): a table's dictionaries, and their charge, go with
-    /// it. A codec-0 table (or one never read packed) only tests its mask.
-    fn drop(&mut self) {
-        if self.table.footer().codec.codec_mask != 0
-            && let Some(c) = self.cache()
-        {
-            let gone = c
-                .dicts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&self.dict_key());
-            drop(gone);
-        }
-    }
-}
 
 /// **F1's estimate of a table's Full charge** (slice 050), from its footer:
 /// what its pages `[filter_first, footer)` and index level 0's per-entry
@@ -2211,6 +2214,7 @@ impl LoadedTable {
             used: AtomicBool::new(false),
             charge: None,
             gap: cache.read_gap_cell(),
+            dicts: OnceLock::new(),
         };
         charge.set(t.metadata_bytes());
         t.charge = Some(charge);
@@ -2227,6 +2231,7 @@ impl LoadedTable {
             used: AtomicBool::new(false),
             charge: None,
             gap: Arc::clone(gap),
+            dicts: OnceLock::new(),
         };
         let mut charge = MetaCharge::in_cache(cache);
         charge.set_raw(t.metadata_bytes());
@@ -2259,6 +2264,7 @@ impl LoadedTable {
             gap: Arc::new(AtomicU8::new(
                 crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
             )),
+            dicts: OnceLock::new(),
         }
     }
 
@@ -2268,59 +2274,48 @@ impl LoadedTable {
         self.charge.as_ref().and_then(|c| c.room.as_ref())
     }
 
-    /// Slice CC (C7): this table's key in [`TableCache`]'s `dicts`.
-    fn dict_key(&self) -> usize {
-        std::ptr::from_ref(self) as usize
+    /// Slice OPT1 (§I.6 `Db::stats`): the read counters of the store the
+    /// table is charged to (none for a table opened outside a store).
+    #[inline]
+    pub(crate) fn read_stats(&self) -> Option<&Arc<crate::table2::ReadCounters>> {
+        self.cache().map(|c| &c.read_stats)
     }
 
     /// Slice CC (C7): the bytes charged for the table's dictionaries (0
     /// until a packed read loaded them).
     pub(crate) fn dict_charged(&self) -> u64 {
-        if self.table.footer().codec.codec_mask == 0 {
-            return 0;
-        }
-        self.cache().map_or(0, |c| {
-            c.dicts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&self.dict_key())
-                .map_or(0, |d| d.charged())
-        })
+        self.dicts.get().map_or(0, |d| d.charged())
     }
 
-    /// Slice CC (C7, design 06 §5.3): this table's entry in the cache's
-    /// dictionary map, made (and its own bytes charged, with room made,
-    /// outside the map's lock) on the table's first packed read. `None`
+    /// Slice CC (C7, design 06 §5.3): this table's dictionary entry, made
+    /// (and its own bytes charged, with room made) on the table's first
+    /// packed read; slice OPT1 (speed item 2): kept in the table, so a
+    /// packed read once it is made takes no lock and no map lookup. `None`
     /// for a table opened outside a store.
+    #[inline]
+    fn dict_entry(&self) -> Option<&TableDicts> {
+        if let Some(d) = self.dicts.get() {
+            return Some(d);
+        }
+        self.make_dict_entry()
+    }
+
+    /// [`LoadedTable::dict_entry`]'s first call: the entry made and charged.
+    /// Another reader may win the race: its entry (and charge) stands, and
+    /// this one is dropped.
     #[cold]
-    fn dict_entry(&self) -> Option<Arc<TableDicts>> {
+    #[inline(never)]
+    fn make_dict_entry(&self) -> Option<&TableDicts> {
         let cache = self.cache()?;
         DICT_MAP_LOOKUPS.with(|c| c.set(c.get() + 1));
-        if let Some(d) = cache
-            .dicts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&self.dict_key())
-        {
-            return Some(Arc::clone(d));
-        }
         let n = self.table.footer().codec.dicts.len();
         let mut charge = MetaCharge::in_cache(cache);
         charge.set(DICT_ENTRY_BYTES);
-        let made = Arc::new(TableDicts {
+        let made = Box::new(TableDicts {
             slots: (0..n).map(|_| OnceLock::new()).collect(),
             charge,
         });
-        // Another reader may have won the race: its entry (and charge)
-        // stands, and this one is dropped.
-        Some(Arc::clone(
-            cache
-                .dicts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(self.dict_key())
-                .or_insert(made),
-        ))
+        Some(self.dicts.get_or_init(|| made))
     }
 
     /// Slice CD (C8, CC review minor 5, design 06 §5.3 "The dictionary
@@ -2394,7 +2389,7 @@ impl LoadedTable {
         let id = self.table.footer().object_id;
         let r = match self.dict_entry() {
             Some(entry) => {
-                let dict = self.slot_dict(&entry, slot)?;
+                let dict = self.slot_dict(entry, slot)?;
                 match self.cache().and_then(|c| c.decoder_pool.get()) {
                     Some(pool) => pool.checkout(id, slot, &dict).unpack_into(stored, out),
                     None => crate::compress::ValueDecoder::new(&dict)
@@ -2489,14 +2484,7 @@ impl LoadedTable {
             c.mark_pending();
         }
         // Slice CC (C7): the dictionaries go with the table.
-        if self.table.footer().codec.codec_mask != 0
-            && let Some(c) = self.cache()
-            && let Some(d) = c
-                .dicts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&self.dict_key())
-        {
+        if let Some(d) = self.dicts.get() {
             d.mark_pending();
         }
     }
