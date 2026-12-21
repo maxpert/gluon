@@ -401,7 +401,11 @@ fn check_range(
 /// The entries of `s`, as a parser must return them.
 fn check_entries(what: &str, s: &PageSpec, page: &PageBuf, got: &[PageEntry]) {
     assert_eq!(got.len(), s.entries.len(), "{what}: entry count");
+    let mut rend = 0usize;
     for (i, (g, w)) in got.iter().zip(&s.entries).enumerate() {
+        // `rend[i−1]`: the run bytes of the entries before `i`.
+        let rend_before = rend;
+        rend += w.v.run_len();
         assert_eq!(g.key, w.key, "{what}: entry {i}: key");
         assert_eq!(g.seq, w.seq, "{what}: entry {i}: seq");
         assert_eq!(g.kind, w.v.kind(), "{what}: entry {i}: kind");
@@ -416,14 +420,20 @@ fn check_entries(what: &str, s: &PageSpec, page: &PageBuf, got: &[PageEntry]) {
                 );
             }
             // §I.2.3 places entry i's bytes at `head + rend[i−1]` of the
-            // covered pages; whether `ValueLoc::Run` carries `rend` or
-            // `head + rend` the slice does not say, so only the length is
-            // pinned here (and both parsers must agree, below).
+            // covered pages. Review round 1 ruling: `ValueLoc::Run` is
+            // `rend[i−1]..rend[i]` (`0..rend[0]` for entry 0) on every page,
+            // ILV or not; `head` is not added (readers add it).
             (V::Run(v), ValueLoc::Run { start, end }) => {
                 assert_eq!(
                     (end - start) as usize,
                     v.len(),
                     "{what}: entry {i}: run length"
+                );
+                assert_eq!(
+                    (start as usize, end as usize),
+                    (rend_before, rend_before + v.len()),
+                    "{what}: entry {i}: ValueLoc::Run is not rend[i-1]..rend[i] (head {})",
+                    s.head
                 );
             }
             (

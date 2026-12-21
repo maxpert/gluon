@@ -478,6 +478,85 @@ fn i4_covered_page_past_group_pages() {
     }
 }
 
+// ─────────────────────── a head past the page ───────────────────────
+
+/// A sealed header-only key page (every byte but the header and the
+/// trailer zero) at `p` = 3 under [`wide`].
+fn header_only(flags: u16, n: u16, seq_w: u8, seq_max: u64, kheap_len: u16) -> PageBuf {
+    let mut b = [0u8; PAGE];
+    b[0x00] = 0x02;
+    b[0x01] = 0;
+    put16(&mut b, 0x02, flags);
+    put16(&mut b, 0x04, n);
+    b[0x08] = seq_w;
+    put16(&mut b, 0x10, kheap_len);
+    put16(&mut b, 0x16, 1);
+    put64(&mut b, 0x18, 0);
+    put64(&mut b, 0x20, seq_max);
+    put16(&mut b, 0x2C, 0x100);
+    put16(&mut b, 0x2E, 0x200);
+    put64(&mut b, 0xFE8, ID.object_id);
+    put32(&mut b, 0xFF0, 3);
+    b[0xFF4] = PAGE_TYPE_DATA;
+    reseal(&mut b);
+    b
+}
+
+/// Review round 1: an ILV page whose header puts `rend` and the head past
+/// the page. `FLAG_ILV | HAS_RUN`, `n` = 256, `seq_w` = 8 (`seq_max` =
+/// 2^40 over `seq_base` 0), `rend_off` = 0x100, `rhash_off` = 0x200,
+/// `run_pages` = 1, sealed: every header rule a parser checks before the
+/// head holds, but the sections derived up to the head (groups 0x80..0x880,
+/// 2,048 seq bytes, the `vend` column, `rend`) already pass the page, so
+/// the head (`rend_off + 4n`) cannot be read. Every parser at every level
+/// must reject it with `Corruption`, never index out of the page, and the
+/// trusted view of it must not panic. Variants: `seq_w` 4 (which still
+/// puts `rend[n-1]` past the page), `NO_VEND`, and a key heap of 0xFFFF.
+#[test]
+fn ilv_head_past_the_page_is_corruption() {
+    let base = FLAG_ILV | HAS_RUN;
+    let cases: [(&str, u16, u16, u8, u64, u16); 5] = [
+        ("n 256, seq_w 8", base, 256, 8, 1 << 40, 0),
+        (
+            "n 256, seq_w 8, NO_VEND",
+            base | NO_VEND,
+            256,
+            8,
+            1 << 40,
+            0,
+        ),
+        ("n 256, seq_w 4", base, 256, 4, 1 << 20, 0),
+        (
+            "n 256, seq_w 8, kheap 0xFFFF",
+            base,
+            256,
+            8,
+            1 << 40,
+            0xFFFF,
+        ),
+        ("n 200, seq_w 8", base, 200, 8, 1 << 40, 0),
+    ];
+    for (what, flags, n, seq_w, seq_max, kheap_len) in cases {
+        let what = format!("head past the page ({what})");
+        let b = header_only(flags, n, seq_w, seq_max, kheap_len);
+        reject(&b, 3, &wide(), &what);
+        for k in levels() {
+            let lv = k.level();
+            no_panic(|| {
+                let v = KeyPageView::trusted(&b, 3, k);
+                let _ = (v.len(), v.flags(), v.run_pages(), v.run_len(), v.ilv());
+                for j in 0..66 {
+                    let _ = (v.covered_page(j), v.covered_hash(j));
+                }
+                for i in 0..v.len() {
+                    let _ = v.entry(i);
+                }
+            })
+            .unwrap_or_else(|p| panic!("{what}: trusted view at {lv} panicked: {p}"));
+        }
+    }
+}
+
 // ───────────────────────────── flag bits ─────────────────────────────
 
 /// Bit 9 and every bit above it are unknown on a key page, ILV or not.
@@ -528,7 +607,13 @@ fn random_key(rng: &mut SimRng) -> Vec<u8> {
 /// A random valid ILV page and its context.
 fn random_page(rng: &mut SimRng) -> PageSpec {
     let p = rng.below(300) as u32;
-    let n = 1 + rng.below(40) as usize;
+    // One page in four is long (up to 256 entries before the fit), so a
+    // page near the payload end with `seq_w` 8 is reachable.
+    let n = if rng.chance(1, 4) {
+        100 + rng.below(157) as usize
+    } else {
+        1 + rng.below(40) as usize
+    };
     let mut keys: Vec<Vec<u8>> = (0..n).map(|_| random_key(rng)).collect();
     keys.sort();
     keys.dedup();
@@ -562,10 +647,11 @@ fn random_page(rng: &mut SimRng) -> PageSpec {
             ent(&k, seq, v)
         })
         .collect();
-    let n = es.len();
-    if n >= 2 && span > 0 {
+    // The span's two ends sit on the first two entries, so dropping
+    // entries from the end to fit the page keeps `seq_w`.
+    if es.len() >= 2 && span > 0 {
         es[0].seq = seq_base;
-        es[n - 1].seq = seq_base + span;
+        es[1].seq = seq_base + span;
     }
     let mut s = PageSpec::new(p, es);
     s.lean = lean_page;
@@ -605,7 +691,22 @@ fn mutate(rng: &mut SimRng, s: &PageSpec, e: &Encoded) -> (String, PageBuf) {
     let p = s.page_no;
     let field = |rng: &mut SimRng| -> (String, Edit) {
         let at_head = o.head_off;
-        match rng.below(9) {
+        match rng.below(11) {
+            9 => {
+                let n = o.n as u16;
+                let v = [1u16, n - 1, n + 1, 255, 256, 257][rng.below(6) as usize];
+                (
+                    format!("n = {v}"),
+                    Box::new(move |b: &mut PageBuf| put16(b, 0x04, v)),
+                )
+            }
+            10 => {
+                let v = [0u8, 1, 2, 4, 8][rng.below(5) as usize];
+                (
+                    format!("seq_w = {v}"),
+                    Box::new(move |b: &mut PageBuf| b[0x08] = v),
+                )
+            }
             0 if at_head != 0 => {
                 let v = [
                     p,
@@ -713,10 +814,27 @@ fn mutate(rng: &mut SimRng, s: &PageSpec, e: &Encoded) -> (String, PageBuf) {
 }
 
 /// On a page every parser accepted, both parsers and every level agree on
-/// the entries and the ILV range.
+/// the entries and the ILV range, and every run value is the `rend` step
+/// read from the page's bytes: `ValueLoc::Run` is `rend[i−1]..rend[i]`
+/// (`0..rend[0]` for entry 0), without `head` (review round 1 ruling:
+/// readers add `head`).
 fn agree(page: &PageBuf, p: u32, cx: &TableContext, what: &str) {
     let kp = parse_key_page(page, p, cx).unwrap();
     let covered = kp.ilv().map_or(0, |r| r.covered);
+    let rend_off = usize::from(le16(page, 0x2C));
+    let rend = |i: usize| le32(page, rend_off + 4 * i);
+    for (i, e) in kp.entries().iter().enumerate() {
+        if let ValueLoc::Run { start, end } = e.value {
+            assert_ne!(rend_off, 0, "{what}: entry {i}: a run without rend");
+            let want = (if i == 0 { 0 } else { rend(i - 1) }, rend(i));
+            assert_eq!(
+                (start, end),
+                want,
+                "{what}: parse_key_page entry {i}: ValueLoc::Run is not rend[i-1]..rend[i] (head {:?})",
+                kp.ilv().map(|r| r.head)
+            );
+        }
+    }
     for k in levels() {
         let lv = k.level();
         let v = KeyPageView::parse_with_kernels(page, p, cx, k).unwrap();
@@ -750,20 +868,27 @@ fn agree(page: &PageBuf, p: u32, cx: &TableContext, what: &str) {
 fn differential_random_and_mutated_pages() {
     const PAGES: usize = 8;
     const MUTATIONS: usize = 32;
-    for seed in il1_seeds(16) {
+    let seeds = il1_seeds(16);
+    // Pages with many entries and `seq_w` 8 (the review round 1 shape).
+    let mut long_wide = 0usize;
+    for &seed in &seeds {
         let mut rng = SimRng::new(0x11_D1FF ^ seed);
         for pi in 0..PAGES {
             let s = random_page(&mut rng);
             let e = encode(&s);
             let what = format!(
-                "seed {seed} page {pi} (p {}, n {}, head {}, base {}, covered {}, NO_VEND {})",
+                "seed {seed} page {pi} (p {}, n {}, seq_w {}, head {}, base {}, covered {}, NO_VEND {})",
                 s.page_no,
                 s.entries.len(),
+                e.offs.seq_w,
                 s.head,
                 s.base,
                 s.covered(),
                 e.offs.no_vend
             );
+            if s.entries.len() >= 100 && e.offs.seq_w == 8 {
+                long_wide += 1;
+            }
             let cx = ctx(true, s.last_page() + 1 + rng.below(3) as u32);
             accept(&e.page, s.page_no, &cx, &format!("{what}: valid"));
             agree(&e.page, s.page_no, &cx, &format!("{what}: valid"));
@@ -789,6 +914,13 @@ fn differential_random_and_mutated_pages() {
                 }
             }
         }
+    }
+    if seeds.len() >= 16 {
+        assert!(
+            long_wide > 0,
+            "test bug: {} seeds made no page with 100+ entries and seq_w 8",
+            seeds.len()
+        );
     }
 }
 
