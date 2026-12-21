@@ -69,6 +69,7 @@ fn oracle_page(m: &Model, c: &BuilderConfig) -> (PageBuf, TableContext) {
         group_pages: r.group_pages,
         large_pages: r.large_pages,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     };
     (r.pages[0], ctx)
 }
@@ -641,6 +642,7 @@ pub fn trusted_view_of_a_no_vend_page_equals_the_verified_view() {
             group_pages: r.group_pages,
             large_pages: r.large_pages,
             ilv: false,
+            codec: gluon_storage::page::CodecContext::NONE,
         };
         let mut rng = SimRng::new(0x7175);
         for p in key_page_numbers(&r.pages, r.group_pages) {

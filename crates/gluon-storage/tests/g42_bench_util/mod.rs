@@ -69,6 +69,7 @@ fn corpus(name: &'static str, m: &Model, c: usize, o: usize) -> Corpus {
         group_pages: f.group_pages,
         large_pages: f.large_pages,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     };
     let key_pages = key_page_numbers(&pages, f.group_pages);
     let mut run_pages = Vec::new();

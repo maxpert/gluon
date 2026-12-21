@@ -143,6 +143,7 @@ fn one_page_ctx() -> TableContext {
         group_pages: 1,
         large_pages: 0,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     }
 }
 

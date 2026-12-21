@@ -174,14 +174,21 @@ fn check_unpack(d: &mut ValueDecoder, stored: &[u8], value: &[u8], what: &str) {
     assert!(r == value, "{what}: unpack_ref returned other bytes");
 }
 
-/// Both entries of `d` reject `stored` with `Corruption`.
+/// Both entries of `d` reject `stored` with `Corruption`; `unpack_into`
+/// leaves `out` empty (slice CB, CA review minor 3: `out` starts non-empty
+/// here, so neither stale bytes nor a partial decode may remain).
 #[track_caller]
 fn check_rejects(d: &mut ValueDecoder, stored: &[u8], what: &str) {
-    let mut out = Vec::new();
+    let mut out = b"stale bytes from an earlier value".to_vec();
     let a = d.unpack_into(stored, &mut out);
     assert!(
         is_corruption(&a),
         "{what}: unpack_into gave {a:?}, want Corruption"
+    );
+    assert!(
+        out.is_empty(),
+        "{what}: unpack_into left {} bytes in out on an error",
+        out.len()
     );
     let b = d.unpack_ref(stored).map(|v| v.len());
     assert!(
@@ -231,6 +238,8 @@ fn isa_mapping() {
     assert_eq!(isa_for(SimdLevel::Neon).unwrap(), Isa::Neon);
     assert_eq!(isa_for(SimdLevel::Sse42).unwrap(), Isa::Sse42);
     assert_eq!(isa_for(SimdLevel::Avx2).unwrap(), Isa::Avx2);
+    // Slice CB, CA review minor 4: AVX-512 runs simdlz's AVX2 level.
+    assert_eq!(isa_for(SimdLevel::Avx512).unwrap(), Isa::Avx2);
 
     // The process level: GLUON_SIMD if set, else detected (read once, where
     // gluon-simd reads it).
@@ -1248,6 +1257,104 @@ fn keep_rule_threshold_exact() {
     assert!(big.keep(65_535, u64::MAX / 2));
 }
 
+/// Slice CB, CA review minor 1: "more than twice" is strict and exact; a
+/// scaled saving with a fraction above the bar keeps the dictionary
+/// (`saving × table > 2 × dict_len × held_out_raw`, not the floored
+/// quotient).
+#[test]
+fn keep_rule_strict_with_a_fractional_scaled_saving() {
+    // saving 131,071 × 262,143 / 262,144 = 131,070.4999… > 131,070.
+    let s = KeepScore {
+        held_out_raw: 262_144,
+        stored_without: 262_144,
+        stored_with: 131_073,
+    };
+    assert!(
+        s.keep(65_535, 262_143),
+        "scaled 131,070.4999… > 2 × 65,535 = 131,070: keep"
+    );
+    assert!(
+        !s.keep(65_536, 262_143),
+        "scaled 131,070.4999… < 2 × 65,536 = 131,072: drop"
+    );
+    // saving 5 × 5 / 10 = 2.5 > 2 × 1.
+    let t = KeepScore {
+        held_out_raw: 10,
+        stored_without: 10,
+        stored_with: 5,
+    };
+    assert!(t.keep(1, 5), "scaled 2.5 > 2 × 1: keep");
+    assert!(!t.keep(2, 5), "scaled 2.5 < 2 × 2: drop");
+    assert!(!t.keep(1, 4), "scaled 2 == 2 × 1: not more than twice");
+    // No held-out bytes: no evidence, drop, no division by zero.
+    let z = KeepScore {
+        held_out_raw: 0,
+        stored_without: 10,
+        stored_with: 5,
+    };
+    assert!(!z.keep(1, 1 << 40), "held_out_raw 0: drop");
+    assert!(!z.keep(0, u64::MAX), "held_out_raw 0, dict_len 0: drop");
+}
+
+/// The simdlz context sizes `simdlz_smoke` pins (simdlz 890ba40).
+const COMPRESSOR_BYTES: usize = 125_802;
+const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 131_552;
+const DICT_DECOMPRESSOR_64K_BYTES: usize = 197_087;
+
+/// Slice CB, CA review minor 2 (§6.2 "Memory"): each context reserves its
+/// buffers at construction, so `memory_bytes` is its full size right
+/// after `new`, before any value: the encoder's `Compressor` plus its
+/// verify `DictDecompressor` (empty), the decoder's `DictDecompressor`
+/// (empty, or with its 65,535 B dictionary).
+#[test]
+fn contexts_reserve_at_creation() {
+    for l in levels() {
+        let e = ValueEncoder::with_level(l).unwrap();
+        assert_eq!(
+            e.memory_bytes(),
+            COMPRESSOR_BYTES + DICT_DECOMPRESSOR_EMPTY_BYTES,
+            "{l}: ValueEncoder::memory_bytes after with_level"
+        );
+        let d = ValueDecoder::with_level(&TableDict::none(), l).unwrap();
+        assert_eq!(
+            d.memory_bytes(),
+            DICT_DECOMPRESSOR_EMPTY_BYTES,
+            "{l}: ValueDecoder::memory_bytes, no dictionary"
+        );
+        let td = TableDict::new(&dict_bytes(20)).unwrap();
+        let d = ValueDecoder::with_level(&td, l).unwrap();
+        assert_eq!(
+            d.memory_bytes(),
+            DICT_DECOMPRESSOR_64K_BYTES,
+            "{l}: ValueDecoder::memory_bytes, a 65,535 B dictionary"
+        );
+    }
+    // Packing does not grow the encoder; its verify context grows once,
+    // on its first bind to a 65,535 B dictionary (131,552 to 197,087 B).
+    let mut e = ValueEncoder::new().unwrap();
+    let before = e.memory_bytes();
+    let mut out = Vec::new();
+    let v = text(&mut SimRng::new(0xC0DE), 4000);
+    assert!(matches!(e.pack(&v, None, MIN, &mut out), Packed::Stored(_)));
+    assert_eq!(e.memory_bytes(), before, "a pack without a dictionary");
+    let enc = TableEncDict::from_bytes(&dict_bytes(21)).unwrap();
+    out.clear();
+    e.pack(&v, Some(&enc), MIN, &mut out);
+    assert_eq!(
+        e.memory_bytes(),
+        COMPRESSOR_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
+        "after the verify context binds a 65,535 B dictionary"
+    );
+    out.clear();
+    e.pack(&v, Some(&enc), MIN, &mut out);
+    e.pack(&v, None, MIN, &mut out);
+    assert_eq!(
+        e.memory_bytes(),
+        COMPRESSOR_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
+        "no further growth"
+    );
+}
+
 // ---------------------------------------------------------------- canaries
 
 /// Compiled only with `RUSTFLAGS='--cfg gluon_canary'` (a planted bug
@@ -1316,15 +1423,30 @@ fn i1_pack(
     enc: Option<&EncoderDict>,
     out: &mut Vec<u8>,
 ) -> Option<usize> {
+    // The varint into a stack buffer: no `Vec` per value on either side
+    // of the comparison (slice CB, CA review minor 5).
     let start = out.len();
-    out.extend_from_slice(&leb(value.len() as u64));
+    let n = value.len();
+    let mut vb = [0u8; 10];
+    let mut vlen = 0;
+    let mut x = n as u64;
+    loop {
+        let b = (x & 0x7F) as u8;
+        x >>= 7;
+        if x == 0 {
+            vb[vlen] = b;
+            vlen += 1;
+            break;
+        }
+        vb[vlen] = b | 0x80;
+        vlen += 1;
+    }
+    out.extend_from_slice(&vb[..vlen]);
     if c.compress_block_append(value, enc, out).is_err() {
         out.truncate(start);
         return None;
     }
     let stored = out.len() - start;
-    let n = value.len();
-    let vlen = leb(n as u64).len();
     if stored > n - n / 8 || verify.decompress_block_ref(&out[start + vlen..], n) != Ok(value) {
         out.truncate(start);
         return None;

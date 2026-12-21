@@ -852,6 +852,7 @@ pub fn gen_key_page_with(rng: &mut SimRng, p: &Profile, name: &str) -> (Profile,
         group_pages: page_no + run.len() as u32 + 1 + rng.below(3) as u32,
         large_pages: 1 << 20,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     };
     (
         *p,

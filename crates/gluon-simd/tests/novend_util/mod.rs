@@ -144,10 +144,12 @@ pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
             let r = rd32(page, usize::from(p.rend_off) + 4 * i);
             let step = r.wrapping_sub(rprev);
             ok &= rprev <= r && r <= 64 * PAGE_LEN as u32;
-            ok &= if code == 4 {
-                (1..=65_536).contains(&step)
-            } else {
-                step == 0
+            // Slice CB (C3, design 06 §3.1 and F5): a kind 5 step is in
+            // `2..=65,535`.
+            ok &= match code {
+                4 => (1..=65_536).contains(&step),
+                5 => (2..=65_535).contains(&step),
+                _ => step == 0,
             };
             rprev = r;
             out.run_len = r;
@@ -161,8 +163,11 @@ pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 match code {
                     0 => vlen <= lim,
                     1 => vlen == 0,
+                    // Slice CB (C3): code 2 takes code 0's rule with F5's
+                    // floor of 2, code 5 takes code 4's.
+                    2 => (2..=lim).contains(&vlen),
                     3 => vlen == 16,
-                    4 => vlen == 0 && step > u32::from(lim),
+                    4 | 5 => vlen == 0 && step > u32::from(lim),
                     _ => false,
                 }
             }
@@ -186,7 +191,7 @@ pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 out.flags |= FLAG_HAS_LARGE;
                 out.large[i / 64] |= 1 << (i % 64);
             }
-            4 => out.flags |= FLAG_HAS_RUN,
+            4 | 5 => out.flags |= FLAG_HAS_RUN,
             _ => {}
         }
         out.all_run &= code == 4;

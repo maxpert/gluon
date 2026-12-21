@@ -115,6 +115,7 @@ pub fn page_keys(t: &TableInfo, p: u32) -> Vec<Vec<u8>> {
         group_pages: f.group_pages,
         large_pages: f.large_pages,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     };
     let kp = parse_key_page(&t.page(p), p, &ctx)
         .unwrap_or_else(|e| panic!("test bug: key page {p} of {}: {e}", t.name));

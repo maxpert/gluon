@@ -792,6 +792,7 @@ impl TableInfo {
             largest: Vec::new(),
             rd: None,
             ilv_map_pages: 0,
+            codec: Default::default(),
         };
         gluon_storage::table2::Table2::implied_bytes(&f, self.pages) + self.key_bytes()
     }

@@ -1,0 +1,11 @@
+# gluon GB2 golden file, key pages with packed values (slice CB C4, design 06 §3.1,
+# §I.8). Written by the test's own encoder (tests/compress_page_util) with simdlz
+# 890ba40; GLUON_BLESS=1 rewrites it. Only an maintainer commit that names the
+# format change may change it.
+case cb-inline-nodict
+cutoffs C=512 O=0
+dict none
+page p=0 flags=0x0011 n=7 seq_w=1 vend_off=0x108 rend_off=0x0 kheap_off=0x118 vheap_off=0x138 vheap_len=1186 rhash_off=0x0 no-head run_pages=0 run_len=0 group_pages=1
+trailer codec=1 dict=0 aux=0x00000000
+kinds 0:40 2:183 1:0 2:105 0:512 2:164 2:182
+key 799f4c36fa45509e

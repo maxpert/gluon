@@ -424,6 +424,11 @@ fn parse_key_page_as<const ILV: bool>(
                 check_large_bounds(&lr, u64::from(ctx.large_pages)).map_err(ectx)?;
                 ValueLoc::Large(lr)
             }
+            // Slice CB (C4): not reached until the kind match above
+            // accepts codes 2 and 5.
+            ValueKind::PackedValue | ValueKind::PackedRun => {
+                return Err(ectx("packed kinds are slice CB's"));
+            }
         };
         vprev = vend;
 
@@ -589,6 +594,18 @@ impl KeyPage {
     /// Logical page of this key page.
     pub fn page_no(&self) -> u32 {
         self.page_no
+    }
+
+    /// Slice CB (C4, design 06 §3.1): the trailer's `codec` byte (`0xFF5`):
+    /// 0 none, 1 simdlz block v1.
+    pub fn codec(&self) -> u8 {
+        todo!("slice CB (C4): the trailer codec of a parsed key page")
+    }
+
+    /// Slice CB (C4, design 06 §3.1): the trailer's `dict` slot (`0xFF6`):
+    /// 0 none, `1..=8` an entry of the footer's directory.
+    pub fn dict(&self) -> u16 {
+        todo!("slice CB (C4): the trailer dict slot of a parsed key page")
     }
 
     /// The header's flags.
@@ -965,6 +982,7 @@ mod tests {
             group_pages: r.group_pages,
             large_pages: r.large_pages,
             ilv: false,
+            codec: crate::page::CodecContext::NONE,
         };
         (r, ctx)
     }

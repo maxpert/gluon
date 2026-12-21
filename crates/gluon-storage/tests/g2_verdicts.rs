@@ -260,6 +260,7 @@ fn wide_ctx(c: usize, o: usize) -> TableContext {
         group_pages: 1_000,
         large_pages: 1_000,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     }
 }
 

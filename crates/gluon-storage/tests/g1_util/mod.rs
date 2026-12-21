@@ -680,6 +680,8 @@ impl OEntry {
             ValueKind::Inline => &self.value,
             ValueKind::Large => self.large_ref.as_ref().expect("large ref"),
             ValueKind::Tombstone | ValueKind::Run => &[],
+            // Slice CB: G1's models hold no packed value.
+            ValueKind::PackedValue | ValueKind::PackedRun => &[],
         }
     }
 

@@ -675,6 +675,7 @@ fn the_assembled_key_pages_pass_the_il1_parsers() {
             group_pages: f.group_pages,
             large_pages: f.large_pages,
             ilv: true,
+            codec: gluon_storage::page::CodecContext::NONE,
         };
         for s in &t.key_specs {
             let p = s.page_no;

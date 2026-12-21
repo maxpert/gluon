@@ -471,6 +471,15 @@ impl ValueEncoder {
     pub fn verify_errors(&self) -> u64 {
         self.verify_errors
     }
+
+    /// CA review minor 2 (§6.2 "Memory"): the context's heap bytes, the
+    /// `Compressor`'s and the verify `DictDecompressor`'s `memory_bytes()`.
+    /// Fixed from construction, since both reserve `CONTEXT_RESERVE` there;
+    /// the verify context's dictionary copy grows once, on its first bind
+    /// to a dictionary longer than any before.
+    pub fn memory_bytes(&self) -> usize {
+        todo!("slice CB (CA minor 2): ValueEncoder::memory_bytes")
+    }
 }
 
 /// The verify comparison (the `VerifyMismatch` canary flips the expected
@@ -525,6 +534,13 @@ impl ValueDecoder {
     /// The context's instruction set.
     pub fn isa(&self) -> simdlz::Isa {
         self.d.isa()
+    }
+
+    /// CA review minor 2 (§6.2 "Memory", §5.3): the context's heap bytes,
+    /// its `DictDecompressor`'s `memory_bytes()`, fixed from construction
+    /// (it reserves `CONTEXT_RESERVE` there).
+    pub fn memory_bytes(&self) -> usize {
+        todo!("slice CB (CA minor 2): ValueDecoder::memory_bytes")
     }
 
     /// Binds the context to another dictionary (one copy of it).

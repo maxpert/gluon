@@ -673,6 +673,7 @@ pub fn context(t: &TableInfo) -> TableContext {
         group_pages: f.group_pages,
         large_pages: f.large_pages,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     }
 }
 

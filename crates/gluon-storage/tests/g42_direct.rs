@@ -116,6 +116,7 @@ fn index_tctx() -> TableContext {
         group_pages: u32::MAX,
         large_pages: 0,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     }
 }
 

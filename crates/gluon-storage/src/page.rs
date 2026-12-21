@@ -87,11 +87,19 @@ pub enum ValueKind {
     Inline = 0,
     /// Kind 1: a deletion; no value.
     Tombstone = 1,
+    /// Slice CB (design 06 §3.1): kind 2, `PackedValue`: the entry's bytes
+    /// in the value heap are a packed value (`varint raw_len`, then one
+    /// simdlz block v1), encoded with the page's dictionary (`dict`).
+    PackedValue = 2,
     /// Kind 3: an extent in the large region; the value heap holds its
     /// 16-byte reference.
     Large = 3,
     /// Kind 4: the value is in the group's run.
     Run = 4,
+    /// Slice CB (design 06 §3.1, §I.8): kind 5, `PackedRun`: the entry's
+    /// bytes out of the key page (the group's run, or the value stream of
+    /// an ILV table, at `rend[i-1]..rend[i]`) are a packed value.
+    PackedRun = 5,
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -361,6 +369,35 @@ pub struct TableContext {
     /// when this is set; the parsers check it against this, never against
     /// a process setting. Nothing sets it outside the tests before IL2.
     pub ilv: bool,
+    /// Slice CB (C4, C5): the footer's codec fields (F1, F4).
+    pub codec: CodecContext,
+}
+
+/// Slice CB (design 06 §3.2 F1 and F4, §3.3): the footer's codec fields a
+/// key page's trailer `codec`, trailer `dict` and header `aux` are checked
+/// against at page-in. [`CodecContext::NONE`] for a table written with
+/// codec 0 everywhere (`codec_mask` 0, no dictionary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CodecContext {
+    /// The footer's `codec_mask` (`0xF1`): bit 1 set exactly when some key
+    /// page has trailer codec 1. F1: a key page with codec 1 needs bit 1.
+    pub codec_mask: u8,
+    /// The footer's `dict_count` (`0xF0`), `0..=8`. F4: a key page's
+    /// `dict` is at most this.
+    pub dict_count: u8,
+    /// `dict_ids[s - 1]` is the `dict_id` of the footer's directory entry
+    /// for slot `s` (`1..=dict_count`); 0 past `dict_count`. F4: a key page
+    /// with `dict = s ≥ 1` has `aux` = the low 32 bits of `dict_ids[s - 1]`.
+    pub dict_ids: [u64; 8],
+}
+
+impl CodecContext {
+    /// A codec-0 table: no codec, no dictionary.
+    pub const NONE: CodecContext = CodecContext {
+        codec_mask: 0,
+        dict_count: 0,
+        dict_ids: [0; 8],
+    };
 }
 
 /// A large reference (§1.5), its bounds checked by the parser.
@@ -749,6 +786,11 @@ pub mod canary {
         /// IL10 (§I.5.3, L1): repair salvages an out-of-line value of an
         /// ILV key page without hashing the covered pages it touches.
         IlvRepairSkipsRhash,
+        /// Slice CB (C4, design 06 §3.2 F4): both page parsers skip the
+        /// `aux` check (a key page's `aux` against the low 32 bits of its
+        /// `dict` slot's `dict_id`, and `aux` = 0 with `dict` = 0). Must
+        /// fail `compress_fmt_hostile`'s F4 suite.
+        SkipAuxCheck,
     }
 
     thread_local! {
@@ -954,6 +996,9 @@ mod canary {
         IlvBuilderStreamGap,
         IlvRepairNoBackWindow,
         IlvRepairSkipsRhash,
+        // Slice CB (red-commit stub; the implementation plants it).
+        #[allow(dead_code)]
+        SkipAuxCheck,
     }
 
     #[inline(always)]

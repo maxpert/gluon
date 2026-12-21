@@ -683,6 +683,7 @@ pub fn ctx(ilv: bool, group_pages: u32) -> TableContext {
         group_pages,
         large_pages: LARGE_PAGES,
         ilv,
+        codec: gluon_storage::page::CodecContext::NONE,
     }
 }
 

@@ -617,6 +617,7 @@ pub fn ref_ilv(ins: &[In], rc: &RefCfg) -> RefIlv {
         largest,
         rd: None,
         ilv_map_pages: map_pages,
+        codec: Default::default(),
     };
     let raw = il2::footer_payload(&footer);
     let fno = pages.len() as u32;

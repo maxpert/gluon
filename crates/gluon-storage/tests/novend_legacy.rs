@@ -351,5 +351,6 @@ fn ctx_of_oracle(r: &OracleRegion, c: &BuilderConfig) -> TableContext {
         group_pages: r.group_pages,
         large_pages: r.large_pages,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     }
 }

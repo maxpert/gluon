@@ -178,7 +178,9 @@ pub fn k4_matches_oracle() {
             for _ in 0..8 {
                 let i = rng.below(n as u64) as usize;
                 for (rule, f) in [
-                    (1usize, "kind code 2"),
+                    // Slice CB (C3): codes 2 and 5 are valid kinds now; 6 is
+                    // the first code K4 still rejects.
+                    (1usize, "kind code 6"),
                     (1, "kinds bit 6"),
                     (1, "head count 5"),
                     (2, "head byte past valid"),
@@ -190,7 +192,7 @@ pub fn k4_matches_oracle() {
                     let mut b = s.page;
                     let mut p = s.check;
                     match f {
-                        "kind code 2" => b[kinds_at(i)] = (b[kinds_at(i)] & !7) | 2,
+                        "kind code 6" => b[kinds_at(i)] = (b[kinds_at(i)] & !7) | 6,
                         "kinds bit 6" => b[kinds_at(i)] |= 0x40,
                         "head count 5" => b[kinds_at(i)] = (b[kinds_at(i)] & !0x38) | (5 << 3),
                         "head byte past valid" => {

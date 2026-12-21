@@ -164,6 +164,7 @@ fn corpus(
         group_pages: f.group_pages,
         large_pages: f.large_pages,
         ilv: false,
+        codec: gluon_storage::page::CodecContext::NONE,
     };
     let key_pages = key_page_numbers(&sink.pages, f.group_pages);
     Corpus {

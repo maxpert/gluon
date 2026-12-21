@@ -1487,6 +1487,18 @@ impl<'a> KeyPageView<'a> {
         Some(u64::from_le_bytes(*h))
     }
 
+    /// Slice CB (C4, design 06 §3.1): the trailer's `codec` byte (`0xFF5`):
+    /// 0 none, 1 simdlz block v1.
+    pub fn codec(&self) -> u8 {
+        todo!("slice CB (C4): the trailer codec of a key page view")
+    }
+
+    /// Slice CB (C4, design 06 §3.1): the trailer's `dict` slot (`0xFF6`):
+    /// 0 none, `1..=8` an entry of the footer's directory.
+    pub fn dict(&self) -> u16 {
+        todo!("slice CB (C4): the trailer dict slot of a key page view")
+    }
+
     /// Whether every entry's kind is `RunValue` (design 04 §1.3): derived at
     /// page-in, no format bit. The fast-path question of acceptance 8.
     pub fn all_run(&self) -> bool {
@@ -1638,6 +1650,8 @@ impl<'a> KeyPageView<'a> {
                 start: if i == 0 { 0 } else { self.rend(i - 1) },
                 end: self.rend(i),
             },
+            // Slice CB (C4): `kind` maps no code to these yet.
+            ValueKind::PackedValue | ValueKind::PackedRun => ValueLoc::None,
             ValueKind::Large => {
                 let start = if i == 0 { 0 } else { self.vend(i - 1) };
                 let at = self.l.vheap_off + start;

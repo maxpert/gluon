@@ -383,6 +383,44 @@ pub struct Footer {
     /// 0), so a parsed footer's `ILV_TABLE` is `ilv_map_pages > 0`, and a
     /// footer with 0 encodes byte-identical to a runs table's.
     pub ilv_map_pages: u32,
+    /// Slice CB (C5, design 06 §3.3): the codec fields and the dictionary
+    /// directory. All zero (`FooterCodec::default()`) on a table written
+    /// with codec 0 everywhere, whose footer is then byte-identical to
+    /// today's (F10).
+    pub codec: FooterCodec,
+}
+
+/// Slice CB (C5, design 06 §3.3 with §I.8's amendment): the footer's codec
+/// fields. `0xE8` `dict_first`, `0xEC` `dict_pages`, `0xF0` `dict_count`
+/// (the directory's length), `0xF1` `codec_mask`, `0xF2..0xF4` zero (`0xF4`
+/// is IL2's `ilv_map_pages`), `0xF8` `packed_raw_bytes`, and from `0x900`
+/// the directory, `dict_count × { u64 dict_id, u32 first, u32 len }`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FooterCodec {
+    /// `group_pages + large_pages` when `dict_pages > 0`, else 0 (F12).
+    pub dict_first: u32,
+    /// Pages of the dictionary region, at most 128 (F11).
+    pub dict_pages: u32,
+    /// Bit 1 set exactly when some key page has trailer codec 1; other
+    /// bits 0 (F1, F10).
+    pub codec_mask: u8,
+    /// The sum of `raw_len` over every packed entry (kinds 2 and 5); 0
+    /// when `codec_mask` is 0 (F10, F16).
+    pub packed_raw_bytes: u64,
+    /// The directory: entry `i` is slot `i + 1`. At most 8 (F11, F13).
+    pub dicts: Vec<DictEntry>,
+}
+
+/// Slice CB (C5, design 06 §3.3): one entry of the footer's dictionary
+/// directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictEntry {
+    /// XXH3-64 of the dictionary's `len` bytes, seed `SEED_FILE` (F14).
+    pub dict_id: u64,
+    /// Its first page, relative to the region's first page (F13).
+    pub first: u32,
+    /// Its length in bytes, `1..=65,535` (F13).
+    pub len: u32,
 }
 
 /// Slice 049a: the footer's range-tombstone fields, `0xC4..0xE8`.
@@ -1453,6 +1491,9 @@ fn parse_footer_with(
             key_bytes: le64(b, F_RD_KEY_BYTES),
         }),
         ilv_map_pages,
+        // Slice CB (C5): the red commit's stub; `parse_footer` reads none
+        // of the codec fields yet (they are reserved bytes above).
+        codec: FooterCodec::default(),
     };
     let u = u64::from;
 
@@ -2003,6 +2044,35 @@ impl<S: PageSink> Table2Builder<S> {
         Ok(())
     }
 
+    /// Slice CB (C5, design 06 §3.3, §4.3): the table's dictionary, the
+    /// decoder bytes (`EncoderDict::as_bytes()`, `1..=65,535` B; F13). It
+    /// becomes directory slot 1: its pages are the dictionary region,
+    /// written between the large region and the filter (F12), its
+    /// `dict_id` is XXH3-64(`bytes`, `SEED_FILE`) (F14), and every key page
+    /// that holds a packed value gets `dict` = 1 and `aux` = the id's low
+    /// 32 bits. Called before the first `add` or `add_packed`, at most
+    /// once; otherwise, or for an empty or over-long dictionary,
+    /// `InvalidArgument` and the build is poisoned.
+    pub fn set_dictionary(&mut self, bytes: &[u8]) -> Result<()> {
+        let _ = bytes;
+        todo!("slice CB (C5): Table2Builder::set_dictionary")
+    }
+
+    /// Slice CB (C5, design 06 §3.1, §3.3): appends one packed value, as
+    /// `GroupBuilder::add_packed` places it (by its stored length: kind 2
+    /// at or under the entry's cutoff, kind 5 above). `stored` is
+    /// `varint raw_len` then one simdlz block v1, encoded with the table's
+    /// dictionary when [`Table2Builder::set_dictionary`] gave one, else
+    /// with none. The footer counts it as the table holds it: `stored.len()`
+    /// in `raw_value_bytes` (and in `run_value_bytes` for kind 5) (F15),
+    /// `raw_len` in `packed_raw_bytes` (F16), and codec 1 in `codec_mask`.
+    /// `InvalidArgument` (the builder unchanged) for a `stored` whose
+    /// `raw_len` fails F6 or whose length is outside `2..=65,535`.
+    pub fn add_packed(&mut self, key: &[u8], seq: Seq, stored: &[u8]) -> Result<()> {
+        let _ = (key, seq, stored);
+        todo!("slice CB (C5): Table2Builder::add_packed")
+    }
+
     /// Charges the builder's buffered bytes to `charge` from now on.
     pub fn charged(mut self, charge: Box<dyn BuildCharge>) -> Self {
         let now = self.buffered_bytes();
@@ -2059,6 +2129,8 @@ impl<S: PageSink> Table2Builder<S> {
             ValueKind::Run => st.run_value_bytes += value.len() as u64,
             ValueKind::Large => st.large_value_bytes += value.len() as u64,
             ValueKind::Inline => {}
+            // Slice CB (C5): `add` never writes a packed kind.
+            ValueKind::PackedValue | ValueKind::PackedRun => {}
         }
         if !groups.last_same_key() {
             st.distinct_keys += 1;
@@ -2325,6 +2397,8 @@ impl<S: PageSink> Table2Builder<S> {
             rd,
             // IL3: non-zero exactly on an ILV table (P2).
             ilv_map_pages,
+            // Slice CB (C5): the red commit's stub (codec 0 everywhere).
+            codec: FooterCodec::default(),
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -2414,6 +2488,8 @@ impl<S: PageSink> Table2Builder<S> {
             largest: Vec::new(),
             rd: Some(rd),
             ilv_map_pages: 0,
+            // F17: an entry-free footer has every codec field 0.
+            codec: FooterCodec::default(),
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -3616,6 +3692,19 @@ impl Table2 {
         &self.footer
     }
 
+    /// Slice CB (C5, design 06 §3.3, the `Dict` loader): reads the
+    /// dictionary of directory slot `slot` (`1..=dict_count`) from the
+    /// dictionary region and checks F14: the bytes from its `len` to its
+    /// page boundary are zero and XXH3-64(its `len` bytes, `SEED_FILE`)
+    /// is its `dict_id`. `Corruption` when F14 fails or the read does;
+    /// `InvalidArgument` for slot 0 or a slot past `dict_count`. One read
+    /// of the slot's pages; nothing is sized from an unchecked field
+    /// (`parse_footer` bounded the directory, F13).
+    pub fn load_dict(&self, slot: u16) -> Result<crate::compress::TableDict> {
+        let _ = slot;
+        todo!("slice CB (C5): Table2::load_dict")
+    }
+
     /// Slice 049a: the table's decoded range-tombstone section, when it has
     /// one (in either form).
     pub fn range_dels(&self) -> Option<&Arc<FragList>> {
@@ -3633,6 +3722,9 @@ impl Table2 {
             // IL2 (rule I1): from the footer's `ILV_TABLE`, never from a
             // process setting.
             ilv: self.footer.ilv_map_pages > 0,
+            // Slice CB (C5): from the footer's codec fields (F1, F4). The
+            // red commit's stub; the implementation fills it.
+            codec: crate::page::CodecContext::NONE,
         }
     }
 
@@ -10061,6 +10153,7 @@ fn verify_inner(
         large_pages: f.large_pages,
         // IL9 (I1): from the footer.
         ilv,
+        codec: crate::page::CodecContext::NONE,
     };
 
     // The filter, page by page.
@@ -11290,6 +11383,7 @@ mod tests {
             group_pages: r.group_pages,
             large_pages: r.large_pages,
             ilv: false,
+            codec: crate::page::CodecContext::NONE,
         };
         let views: Vec<KeyPageView<'_>> = r
             .refs

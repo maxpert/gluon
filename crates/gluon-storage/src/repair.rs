@@ -1912,6 +1912,7 @@ fn probe(
                 group_pages: last,
                 large_pages: last,
                 ilv,
+                codec: crate::page::CodecContext::NONE,
             };
             // IL10 (§I.5.3): no footer, so no `ILV_TABLE` to read: each
             // key page is tried with `FLAG_ILV` set and clear, and the
@@ -2985,6 +2986,7 @@ impl TableReader {
                 // IL10 (§I.5.3): the footer's `ILV_TABLE`, or with no
                 // footer the flag every parsed key page agreed on.
                 ilv: t.ilv,
+                codec: crate::page::CodecContext::NONE,
             },
             cands: t.cutoffs.clone(),
             bound,
@@ -2996,6 +2998,7 @@ impl TableReader {
                 large_pages: large_end.saturating_sub(t.large_first),
                 // As `ctx`.
                 ilv: t.ilv,
+                codec: crate::page::CodecContext::NONE,
             },
             large_end,
             p: 0,

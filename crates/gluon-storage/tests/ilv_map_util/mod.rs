@@ -821,6 +821,7 @@ pub fn assemble(spec: &TableSpec) -> Built {
         largest,
         rd,
         ilv_map_pages: map_pages,
+        codec: Default::default(),
     };
     let footer_raw = footer_payload(&footer);
     let fno = pages.len() as u32;

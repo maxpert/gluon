@@ -7067,6 +7067,9 @@ fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
         ValueKind::Tombstone => None,
         ValueKind::Large => Some(std::mem::take(buf)),
         ValueKind::Inline | ValueKind::Run => Some(buf.as_slice().to_vec()),
+        // Slice CB: no read path returns a packed kind before C8 decodes
+        // it; the red commit's stub copies the stored bytes.
+        ValueKind::PackedValue | ValueKind::PackedRun => Some(buf.as_slice().to_vec()),
     }
 }
 

@@ -394,6 +394,35 @@ impl GroupBuilder {
                 })) as u64
     }
 
+    /// Slice CB (C4 test hook, design 06 §3.1): the dictionary slot that
+    /// the packed values added from now on were encoded with (0: none;
+    /// `1..=8`: the footer's directory entry), and that slot's `dict_id`.
+    /// A key page holding a packed value gets trailer codec 1, trailer
+    /// `dict` = `slot` and header `aux` = the low 32 bits of `dict_id`
+    /// (0 with slot 0); a key page holding none keeps codec, `dict` and
+    /// `aux` 0 (F2). Called before the first `add` or `add_packed`, else
+    /// `InvalidArgument`; `InvalidArgument` for a slot above 8, or a slot
+    /// of 0 with a non-zero `dict_id`.
+    pub fn set_dict(&mut self, slot: u16, dict_id: u64) -> Result<()> {
+        let _ = (slot, dict_id);
+        todo!("slice CB (C4): GroupBuilder::set_dict")
+    }
+
+    /// Slice CB (C4 test hook, design 06 §3.1 "A value's class follows its
+    /// stored length"): appends one packed value, `stored` being its stored
+    /// bytes (`varint raw_len`, then one simdlz block v1), in internal
+    /// order as [`GroupBuilder::add`]. Placed by `stored.len()` against the
+    /// entry's cutoff (`C`, or `O` for an older version of the previous
+    /// key): at or under it, kind 2 (`PackedValue`) in the value heap;
+    /// above it, kind 5 (`PackedRun`) in the group's run, or under
+    /// `ValueLayout::Interleaved` in the table's value stream. The step
+    /// rules of F5 bound `stored.len()` to `2..=65,535`: anything else is
+    /// `InvalidArgument`, and a rejected call leaves the builder unchanged.
+    pub fn add_packed(&mut self, key: &[u8], seq: Seq, stored: &[u8]) -> Result<()> {
+        let _ = (key, seq, stored);
+        todo!("slice CB (C4): GroupBuilder::add_packed")
+    }
+
     /// Appends one entry. Entries arrive in internal order (user key
     /// ascending, seq descending). `InvalidArgument` for a key over 1,024
     /// bytes, a value over 67,108,864 bytes, a tombstone with a value, a seq
@@ -477,6 +506,13 @@ impl GroupBuilder {
             ValueKind::Large => (LARGE_REF_LEN, 0),
             ValueKind::Run => (0, self.run_bytes(value.len())),
             ValueKind::Tombstone => (0, 0),
+            // Slice CB (C4): `add` never classes a value as packed; packed
+            // values arrive through `add_packed`.
+            ValueKind::PackedValue | ValueKind::PackedRun => {
+                return Err(invalid(
+                    "group builder: packed kinds come through add_packed",
+                ));
+            }
         };
         // Logical page numbers are u32: a key page, its run and the large
         // region must stay addressable (unreachable in memory, but checked
@@ -547,6 +583,8 @@ impl GroupBuilder {
                 self.vheap.extend_from_slice(&r);
             }
             ValueKind::Tombstone => {}
+            // Rejected above.
+            ValueKind::PackedValue | ValueKind::PackedRun => {}
         }
         if self.open.is_empty() {
             self.seq_min = seq;
