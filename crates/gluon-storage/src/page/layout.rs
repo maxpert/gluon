@@ -163,8 +163,9 @@ pub(super) struct Sections {
 }
 
 impl Sections {
-    /// The sections of a runs table's key page: no ILV head, and `rhash`
-    /// has `run_pages` entries.
+    /// The sections of a runs table's key page (and of an ILV table's key
+    /// page without a run): no ILV head, and `rhash` has `run_pages`
+    /// entries.
     pub(super) fn derive(
         n: usize,
         seq_w: usize,
@@ -173,31 +174,6 @@ impl Sections {
         kheap_len: usize,
         vheap_len: usize,
         run_pages: usize,
-    ) -> Sections {
-        Sections::derive_ilv(
-            n, seq_w, has_vend, has_run, false, kheap_len, vheap_len, run_pages,
-        )
-    }
-
-    /// Design 06 §I.2.3 (rule I3): as [`Sections::derive`], with the ILV
-    /// head (`has_head`, only with `has_run`) counted in the `rend`
-    /// section, whose end is then `rend_off + 4n + 8`, and `rhash_count`
-    /// entries in `rhash` (`covered` on an ILV page).
-    ///
-    /// The section offsets up to and including the head do not depend on
-    /// `rhash_count`, so a parser derives with 0 first, reads `rend[n-1]`
-    /// and the head (in the payload when that layout [`Sections::fits`]),
-    /// and derives again with `covered`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn derive_ilv(
-        n: usize,
-        seq_w: usize,
-        has_vend: bool,
-        has_run: bool,
-        has_head: bool,
-        kheap_len: usize,
-        vheap_len: usize,
-        rhash_count: usize,
     ) -> Sections {
         let groups_end = GROUPS_OFF + GROUP_SIZE * n.div_ceil(16);
         let (seq_off, seq_end) = if seq_w == 0 {
@@ -213,8 +189,7 @@ impl Sections {
         };
         let (rend_off, rend_end) = if has_run {
             let r = align8(vend_end);
-            let head = if has_head { ILV_HEAD_LEN } else { 0 };
-            (r, r + 4 * n + head)
+            (r, r + 4 * n)
         } else {
             (0, vend_end)
         };
@@ -224,7 +199,7 @@ impl Sections {
         let vheap_end = vheap_off + vheap_len;
         let (rhash_off, end) = if has_run {
             let r = align8(vheap_end);
-            (r, r + 8 * rhash_count)
+            (r, r + 8 * run_pages)
         } else {
             (0, vheap_end)
         };
@@ -241,6 +216,38 @@ impl Sections {
             vheap_end,
             rhash_off,
             end,
+        }
+    }
+
+    /// Design 06 §I.2.3 (rule I3): the sections of an ILV page with a run:
+    /// as [`Sections::derive`] with a run and `rhash_count` entries in
+    /// `rhash` (`covered`), with the 8-byte ILV head counted in the `rend`
+    /// section, whose end is then `rend_off + 4n + 8`. The head is a
+    /// multiple of 8 bytes, so every later section moves by exactly 8.
+    ///
+    /// The section offsets up to and including the head do not depend on
+    /// `rhash_count`, so a parser derives with 0 first, reads `rend[n-1]`
+    /// and the head (in the payload when that layout [`Sections::fits`]),
+    /// and derives again with `covered`. Only ILV pages call this: a runs
+    /// table's page takes [`Sections::derive`] alone.
+    pub(super) fn derive_ilv(
+        n: usize,
+        seq_w: usize,
+        has_vend: bool,
+        kheap_len: usize,
+        vheap_len: usize,
+        rhash_count: usize,
+    ) -> Sections {
+        let s = Sections::derive(n, seq_w, has_vend, true, kheap_len, vheap_len, rhash_count);
+        Sections {
+            rend_end: s.rend_end + ILV_HEAD_LEN,
+            kheap_off: s.kheap_off + ILV_HEAD_LEN,
+            kheap_end: s.kheap_end + ILV_HEAD_LEN,
+            vheap_off: s.vheap_off + ILV_HEAD_LEN,
+            vheap_end: s.vheap_end + ILV_HEAD_LEN,
+            rhash_off: s.rhash_off + ILV_HEAD_LEN,
+            end: s.end + ILV_HEAD_LEN,
+            ..s
         }
     }
 

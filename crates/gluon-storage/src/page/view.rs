@@ -414,7 +414,45 @@ fn check_until<const STOP: u8>(
 
 /// [`check_until`] with `sum`, when given, standing for the K1 checksum of
 /// the page's first 4,088 bytes (slice 047, V: the caller computed it).
+///
+/// IL1 (design 06 §I.2.3): one branch on the page's `FLAG_ILV` picks the
+/// body, so a page without the flag (every runs table's page, and every
+/// index page) runs the pre-IL1 code, with each ILV rule compiled out, and
+/// only `ILV_TABLE`'s rule I1 left. The IL1 fix round measured the rules
+/// inline at +2-5% per page on `seq0_bench` `parse` and `validate`: they
+/// spilled the key loop's registers.
+#[inline]
 fn check_summed<const STOP: u8>(
+    page: &PageBuf,
+    page_no: u32,
+    role: Role<'_>,
+    k: &'static Kernels,
+    collect: Option<&mut KeyCollect<'_>>,
+    sum: Option<u64>,
+) -> Result<Layout> {
+    if rd16(page, H_FLAGS) & FLAG_ILV != 0 {
+        check_ilv::<STOP>(page, page_no, role, k, collect, sum)
+    } else {
+        check_body::<STOP, false>(page, page_no, role, k, collect, sum)
+    }
+}
+
+/// [`check_body`] for a page with `FLAG_ILV`, kept out of line so the
+/// compiler never inlines it next to the runs-table body.
+#[inline(never)]
+fn check_ilv<const STOP: u8>(
+    page: &PageBuf,
+    page_no: u32,
+    role: Role<'_>,
+    k: &'static Kernels,
+    collect: Option<&mut KeyCollect<'_>>,
+    sum: Option<u64>,
+) -> Result<Layout> {
+    check_body::<STOP, true>(page, page_no, role, k, collect, sum)
+}
+
+/// [`check_summed`] on a page whose `FLAG_ILV` is `ILV`.
+fn check_body<const STOP: u8, const ILV: bool>(
     page: &PageBuf,
     page_no: u32,
     role: Role<'_>,
@@ -478,10 +516,9 @@ fn check_summed<const STOP: u8>(
     }
     // IL1, rule I1 (design 06 §I.2.3): a key page has `FLAG_ILV` exactly
     // when its table's footer has `ILV_TABLE` (an index page never has it:
-    // bit 7 is unknown there).
-    let ilv = flags & FLAG_ILV != 0;
+    // bit 7 is unknown there). `ILV` is the flag, as `check_summed` read it.
     if let Role::Key(ctx) = role
-        && ilv != ctx.ilv
+        && ILV != ctx.ilv
     {
         return Err(at("FLAG_ILV disagrees with the table's ILV_TABLE"));
     }
@@ -523,7 +560,7 @@ fn check_summed<const STOP: u8>(
     let rhash_off = usize::from(rd16(b, H_RHASH_OFF));
     // IL1: an ILV range may lie inside its carried page (`run_pages` 0
     // with a run; I2 below); without a run `run_pages` is 0.
-    let pages_agree = if ilv {
+    let pages_agree = if ILV {
         has_run || run_pages == 0
     } else {
         has_run == (run_pages >= 1)
@@ -557,35 +594,26 @@ fn check_summed<const STOP: u8>(
         return Err(at("NO_VEND with a value heap"));
     }
 
+    // Section offsets: exactly the derived ones, inside the payload, with
+    // zeros between and after them.
+    //
     // IL1, rules I2 and I3 (design 06 §I.2.3): on an ILV page with a run,
     // the 8-byte head follows `rend` and `rhash` has `covered` entries.
     // The sections through the head do not depend on `covered`: derive
     // them, check the head against `rend[n-1]` as stored (K17 checks the
-    // steps that reach it, and that it is `run_len`), then derive the page.
-    // A runs table's page takes the `else` arm only.
-    let has_head = ilv && has_run;
-    let (rhash_count, ilv_run) = if has_head {
-        let s0 = Sections::derive_ilv(n, seq_w, !no_vend, true, true, kheap_len, vheap_len, 0);
+    // steps that reach it and returns that value as `run_len`), then
+    // derive the page. A runs table's page (`ILV` false) derives as before
+    // IL1.
+    let s = if ILV && has_run {
+        let s0 = Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, 0);
         if !s0.fits() {
             return Err(at("sections pass 0xFE8"));
         }
-        ilv_head_rule(b, page_no, s0.rend_off, n, run_pages).map_err(at)?
+        let covered = ilv_head_rule(b, page_no, s0.rend_off, n, run_pages).map_err(at)?;
+        Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, covered)
     } else {
-        (run_pages, 0)
+        Sections::derive(n, seq_w, !no_vend, has_run, kheap_len, vheap_len, run_pages)
     };
-
-    // Section offsets: exactly the derived ones, inside the payload, with
-    // zeros between and after them.
-    let s = Sections::derive_ilv(
-        n,
-        seq_w,
-        !no_vend,
-        has_run,
-        has_head,
-        kheap_len,
-        vheap_len,
-        rhash_count,
-    );
     if !s.fits() {
         return Err(at("sections pass 0xFE8"));
     }
@@ -695,13 +723,10 @@ fn check_summed<const STOP: u8>(
     if flags & DERIVED_FLAGS != values.flags & DERIVED_FLAGS {
         return Err(at("a flag disagrees with the entries"));
     }
-    if has_head {
-        // K17 accepted every `rend` step, so its `run_len` is `rend[n-1]`,
-        // which the head rule read; checked rather than assumed.
-        if values.run_len != ilv_run {
-            return Err(at("rend[n-1] is not the ILV range's length"));
-        }
-    } else if u64::from(values.run_len).div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
+    // On an ILV page with a run, `run_pages` was checked against the
+    // range by rule I2, on the `rend[n-1]` that K17 returns as `run_len`.
+    if !(ILV && has_run) && u64::from(values.run_len).div_ceil(PAGE_SIZE as u64) != run_pages as u64
+    {
         return Err(at("run_pages is not ceil(rend[n-1] / 4096)"));
     }
     // SAME_KEY on entry 0 is CONT_PREV (the seq descent of a SAME_KEY
@@ -847,14 +872,14 @@ fn check_summed<const STOP: u8>(
 /// the reserved `u16` is 0, `covered` = `ceil((head + rend[n-1]) / 4,096)`
 /// is in 1..=64, `base == p + 1` when `head == 0` and `1 ≤ p − base ≤ 16`
 /// when `head > 0`, and `run_pages == covered − (head > 0)`. Returns
-/// `covered` and `rend[n-1]` as stored.
+/// `covered`.
 fn ilv_head_rule(
     b: &PageBuf,
     page_no: u32,
     rend_off: usize,
     n: usize,
     run_pages: usize,
-) -> std::result::Result<(usize, u32), &'static str> {
+) -> std::result::Result<usize, &'static str> {
     let h = rend_off + 4 * n;
     let (Some(last), Some(head)) = (
         b.get(h.saturating_sub(4)..h)
@@ -888,7 +913,7 @@ fn ilv_head_rule(
     if run_pages + usize::from(off > 0) != covered {
         return Err("run_pages is not the ILV range's own pages");
     }
-    Ok((covered, run))
+    Ok(covered)
 }
 
 /// The header flags K17 derives from the entries.
@@ -1101,16 +1126,7 @@ impl<'a> KeyPageView<'a> {
             // 0` (I2).
             let nn = n.min(MAX_ENTRIES);
             let derive = |count| {
-                Sections::derive_ilv(
-                    nn,
-                    seq_w.min(8),
-                    has_vend,
-                    true,
-                    true,
-                    kheap_len,
-                    vheap_len,
-                    count,
-                )
+                Sections::derive_ilv(nn, seq_w.min(8), has_vend, kheap_len, vheap_len, count)
             };
             let s0 = derive(run_pages);
             let at = s0.rend_off + 4 * nn + 4;

@@ -88,7 +88,27 @@ fn check_trailer(
 /// page-level rule of §1.8 ("Key page header", "Canonical form" within one
 /// page, "Kinds and columns", the group-position rules `page_no` and
 /// `page_no + run_pages < group_pages`, and each large reference's bounds).
+///
+/// IL1 (design 06 §I.2.3): one branch on the page's `FLAG_ILV` picks the
+/// body, so a runs table's page runs the pre-IL1 rules with every ILV rule
+/// compiled out but I1 (as `view::check_summed` does).
 pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Result<KeyPage> {
+    if rd16(page, H_FLAGS) & FLAG_ILV != 0 {
+        parse_key_page_as::<true>(page, page_no, ctx)
+    } else {
+        parse_key_page_as::<false>(page, page_no, ctx)
+    }
+}
+
+/// [`parse_key_page`] on a page whose `FLAG_ILV` is `ILV`. Each body is
+/// its own function, as `parse_key_page` was before IL1, so the compiler
+/// never lays the two out (and allocates their registers) together.
+#[inline(never)]
+fn parse_key_page_as<const ILV: bool>(
+    page: &PageBuf,
+    page_no: u32,
+    ctx: &TableContext,
+) -> Result<KeyPage> {
     let b = page;
     check_trailer(
         b,
@@ -112,9 +132,8 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
         return Err(at("unknown flag bits"));
     }
     // I1 (design 06 §I.2.3): `FLAG_ILV` exactly when the table's footer
-    // has `ILV_TABLE`, as the caller's context says.
-    let ilv = flags & FLAG_ILV != 0;
-    if ilv != ctx.ilv {
+    // has `ILV_TABLE`, as the caller's context says. `ILV` is the flag.
+    if ILV != ctx.ilv {
         return Err(at("FLAG_ILV disagrees with the table's ILV_TABLE"));
     }
     let n = usize::from(rd16(b, H_N));
@@ -146,7 +165,7 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
     let rhash_off = usize::from(rd16(b, H_RHASH_OFF));
     // On an ILV page a run may lie inside the carried page (`run_pages` 0);
     // I2 checks `run_pages` against `covered` below. Without a run it is 0.
-    let pages_agree = if ilv {
+    let pages_agree = if ILV {
         has_run || run_pages == 0
     } else {
         has_run == (run_pages >= 1)
@@ -179,35 +198,25 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
         return Err(at("NO_VEND with a value heap"));
     }
 
+    // Section offsets: exactly the derived ones, inside the payload.
+    //
     // I2 and I3 (design 06 §I.2.3): on an ILV page with a run, the head
     // follows `rend`, and `rhash` has `covered` entries, which the head and
     // `rend[n-1]` give. The sections up to the head do not depend on that
     // count: derive them, read the head, then derive the whole page.
-    let has_head = ilv && has_run;
-    let mut range = None;
-    let rhash_count = if has_head {
-        let s0 = Sections::derive_ilv(n, seq_w, !no_vend, true, true, kheap_len, vheap_len, 0);
+    let (s, range, rhash_count) = if ILV && has_run {
+        let s0 = Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, 0);
         if !s0.fits() {
             return Err(at("sections pass 0xFE8"));
         }
         let r = check_ilv_head(b, page_no, s0.rend_off, n, run_pages).map_err(at)?;
-        range = Some(r);
-        r.covered as usize
+        let covered = r.covered as usize;
+        let s = Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, covered);
+        (s, Some(r), covered)
     } else {
-        run_pages
+        let s = Sections::derive(n, seq_w, !no_vend, has_run, kheap_len, vheap_len, run_pages);
+        (s, None, run_pages)
     };
-
-    // Section offsets: exactly the derived ones, inside the payload.
-    let s = Sections::derive_ilv(
-        n,
-        seq_w,
-        !no_vend,
-        has_run,
-        has_head,
-        kheap_len,
-        vheap_len,
-        rhash_count,
-    );
     if !s.fits() {
         return Err(at("sections pass 0xFE8"));
     }
@@ -492,7 +501,7 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
     // On an ILV page the head's checks read `rend[n-1]`; the entry pass
     // checked every step up to it, so `covered` and `run_pages` stand.
     let run_len = rprev;
-    if !ilv && run_len.div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
+    if !ILV && run_len.div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
         return Err(at("run_pages is not ceil(rend[n-1] / 4096)"));
     }
     let rhash = (0..rhash_count)
