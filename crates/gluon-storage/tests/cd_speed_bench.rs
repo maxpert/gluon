@@ -6,7 +6,8 @@
 //! nothing else heavy running, **once on `cade3f0` (A) and once on the
 //! slice's tree (B)**, and compares the `codec0_*` rows (B / A ≤ 1.02).
 //! The file uses only APIs `cade3f0` has (`Db`, `IterOptions`, and
-//! `tests/cc_util`'s `packed_store` / `Spec::new`), so it is copied into a
+//! `tests/cc_util`'s `packed_store` / `Spec::new` / `opts` and
+//! `Fixture::model`), so it is copied into a
 //! `cade3f0` worktree unchanged; there the packed cells print `n/a`
 //! (packed reads are `Corruption` before C8):
 //!
@@ -34,6 +35,19 @@
 //! - `cd_speed_bench row: cell=packed_get layout=<l> ns=<per get of a packed key>`
 //! - `cd_speed_bench row: cell=packed_store_raw_get layout=<l> ns=<per get of a raw key>`
 //! - `cd_speed_bench row: cell=packed_scan layout=<l> ns=<per entry>`
+//! - `cd_speed_bench row: cell=raw_twin_get layout=<l> ns=<per get>`: the
+//!   same packed keys, in the same order, read from the raw twin (slice CD
+//!   fix round: the cost of decoding at equal value sizes)
+//! - `cd_speed_bench row: cell=raw_twin_scan layout=<l> ns=<per entry>`
+//! - `cd_speed_bench row: cell=packed_vs_raw_twin layout=<l> get=<x> scan=<x>`:
+//!   `packed_get / raw_twin_get` and `packed_scan / raw_twin_scan`
+//!   (`n/a` where a packed cell is)
+//!
+//! **The raw twin** here is a codec-0 store of the packed store's live
+//! pairs (its model), written by the engine, flushed and compacted to L1
+//! under the same layout and options, cached whole: the keys and values
+//! of `cc_util::Twin::Raw`, built from the model because `cade3f0`'s
+//! `cc_util` has no `Twin`.
 
 mod audit_util;
 mod cc_util;
@@ -47,7 +61,7 @@ use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::{Fs, SimFs};
 use gluon_storage::{Db, IterOptions, Options, WriteBatch, budget};
 
-use cc_util::{Shape, Spec, ilv4, packed_store};
+use cc_util::{Fixture, Shape, Spec, ilv4, packed_store};
 
 fn env(k: &str, d: usize) -> usize {
     std::env::var(k)
@@ -114,6 +128,33 @@ fn time_scan(db: &Db) -> Option<f64> {
     }
     black_box(sum);
     Some(t0.elapsed().as_nanos() as f64 / n.max(1) as f64)
+}
+
+/// The raw twin of `fx` (see the module docs), its block cache `cache`.
+fn raw_twin(fx: &Fixture, layout: ValueLayout, cache: u64) -> Db {
+    let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+    let mut o = cc_util::opts(layout);
+    o.block_cache_bytes = cache;
+    fit_budget(&mut o);
+    let db = Db::open(fs, verify_util::dir(), o).unwrap();
+    let mut b = WriteBatch::new();
+    for (k, v) in &fx.model {
+        if let Some(v) = v {
+            b.put(k, v);
+        }
+    }
+    db.write(&b, true).unwrap();
+    db.flush().unwrap();
+    db.compact_all().unwrap();
+    db
+}
+
+fn ratio(a: &mut [f64], b: &mut [f64]) -> String {
+    if a.is_empty() || b.is_empty() {
+        "n/a".to_owned()
+    } else {
+        format!("{:.3}", median(a) / median(b))
+    }
 }
 
 fn row(cell: &str, extra: &str, v: &mut [f64]) {
@@ -209,10 +250,34 @@ fn cd_get_and_scan_ns() {
                 }
             }
         }
+        db.close().unwrap();
+
+        // The raw twin: the same packed keys, in the same order, and the
+        // same entries scanned, with every value raw.
+        let twin = raw_twin(&fx, layout, 64 << 20);
+        time_scan(&twin);
+        time_gets(&twin, &packed, &op);
+        let (mut tg, mut ts) = (Vec::new(), Vec::new());
+        for round in 0..rounds {
+            let g = time_gets(&twin, &packed, &op).expect("raw twin get");
+            let s = time_scan(&twin).expect("raw twin scan");
+            if round > 0 {
+                tg.push(g);
+                ts.push(s);
+            }
+        }
+        twin.close().unwrap();
+
         let l = format!(" layout={name}");
         row("packed_get", &l, &mut pg);
         row("packed_store_raw_get", &l, &mut rg);
         row("packed_scan", &l, &mut ps);
-        db.close().unwrap();
+        row("raw_twin_get", &l, &mut tg);
+        row("raw_twin_scan", &l, &mut ts);
+        println!(
+            "cd_speed_bench row: cell=packed_vs_raw_twin{l} get={} scan={}",
+            ratio(&mut pg, &mut tg),
+            ratio(&mut ps, &mut ts)
+        );
     }
 }
