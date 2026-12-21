@@ -107,6 +107,84 @@ pub struct Problem {
     /// The byte offset in `file` where the problem is, when there is one.
     pub offset: Option<u64>,
     pub detail: String,
+    /// Slices IL9+IL10 (design 06 §I.5.1 item 7): on an ILV table, the
+    /// first failing rule of design 06 §I.2 (I-, M- or P-number) and where
+    /// it failed; `None` for every other problem.
+    pub rule: Option<RuleFault>,
+}
+
+/// Slices IL9+IL10: a rule of design 06 §I.2: I1–I8 (key pages and the
+/// value stream, §I.2.3), M1–M7 (the get map, §I.2.4), P1–P5 (the footer,
+/// §I.2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rule {
+    I1,
+    I2,
+    I3,
+    I4,
+    I5,
+    I6,
+    I7,
+    I8,
+    M1,
+    M2,
+    M3,
+    M4,
+    M5,
+    M6,
+    M7,
+    P1,
+    P2,
+    P3,
+    P4,
+    P5,
+}
+
+/// Slices IL9+IL10 (design 06 §I.5.1 item 7 and "Report order for a value
+/// page"): which rule failed on an ILV table, and where. Page numbers are
+/// the table's logical pages (page `p` is bytes `[p × 4,096, (p + 1) ×
+/// 4,096)` of the file).
+///
+/// | Rule | `key_page` | `other_key_page` | `page` | `count` |
+/// |---|---|---|---|---|
+/// | I1–I4, I6 | the failing key page | `None` | the key page | `None` |
+/// | I5, covering entries agree | the first covering key page | `None` | the value page | the covering key pages |
+/// | I5, entries disagree | the first covering key page whose entry differs from the page's hash | `None` | the value page | the entries that differ |
+/// | I7 | the key page whose range ends in the page | `None` | the value page | `None` |
+/// | I8 | the first of the first two covering key pages whose entries differ | the second | the value page | `None` |
+/// | M1–M3 | `None` | `None` | the map page | `None` |
+/// | M4 | `None` | `None` | the section's first map page | `None` |
+/// | M5–M7 | the key page whose record fails | `None` | the map page holding the record | `None` |
+/// | P1–P5 | `None` | `None` | the footer page | `None` |
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleFault {
+    pub rule: Rule,
+    pub key_page: Option<u32>,
+    pub other_key_page: Option<u32>,
+    pub page: Option<u32>,
+    pub count: Option<u32>,
+}
+
+/// Slices IL9+IL10 (design 06 §I.5.1 item 7): the counts of one table the
+/// verify checked. On a runs table only `file`, `ilv` (false) and
+/// `key_pages` are meaningful, and `map_pages` is 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableReport {
+    /// The file, by its name in the store.
+    pub file: String,
+    /// Whether the footer has `ILV_TABLE`.
+    pub ilv: bool,
+    /// Key pages walked.
+    pub key_pages: u64,
+    /// Value pages of the stream (`group_pages − key_pages`).
+    pub value_pages: u64,
+    /// Value pages covered by two key pages or more.
+    pub shared_pages: u64,
+    /// Zero bytes after the last range's end in every value page no later
+    /// range continues (the table-end pad and every `max_back` close).
+    pub padded_bytes: u64,
+    /// Pages of the get map (`ilv_map_pages`).
+    pub map_pages: u64,
 }
 
 /// What [`crate::Db::verify`] found (spec §2.1).
@@ -134,6 +212,9 @@ pub struct VerifyReport {
     /// Slice 059b (§2.5): the tables the store has isolated
     /// (`Db::bad_tables`), by file name.
     pub bad: Vec<String>,
+    /// Slices IL9+IL10 (design 06 §I.5.1 item 7): one per table whose
+    /// footer verified, in the order checked.
+    pub table_reports: Vec<TableReport>,
 }
 
 impl VerifyReport {
@@ -175,6 +256,16 @@ pub mod canary {
         /// Review 1, L2: the checker charges nothing to the background
         /// share (neither its scratch nor what it holds beside it).
         ChargesNothing,
+        /// IL9: a shared value page's hash is compared with its first
+        /// covering key page's entry only (I5 and I8 stop there).
+        IlvComparesFirstSharer,
+        /// IL9: the stream walk is skipped (no I6, no I7).
+        IlvSkipsStreamWalk,
+        /// IL9: the map is not recomputed from the key pages (no M7).
+        IlvSkipsMapCanonical,
+        /// IL9: a shared value page is hashed again for each covering key
+        /// page, not once.
+        IlvHashesPerSharer,
     }
 
     thread_local! {
@@ -207,6 +298,15 @@ mod canary_off {
         StopsAtFirst,
         ReadsForeground,
         ChargesNothing,
+        // IL9 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        IlvComparesFirstSharer,
+        #[allow(dead_code)]
+        IlvSkipsStreamWalk,
+        #[allow(dead_code)]
+        IlvSkipsMapCanonical,
+        #[allow(dead_code)]
+        IlvHashesPerSharer,
     }
 }
 
@@ -288,6 +388,7 @@ impl Collector {
                 kind,
                 offset,
                 detail,
+                rule: None,
             });
         }
     }

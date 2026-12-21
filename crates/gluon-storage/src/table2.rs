@@ -2949,7 +2949,9 @@ pub fn page_checks() -> u64 {
 /// hashes run on this thread so far, one per 4,096-byte page of an ILV
 /// table hashed against a key page's `rhash[j]` (L2 a), on every read path
 /// (gets, user scans, compaction inputs). A page taken from the cache (L2
-/// b) or lent under the scan memo (L2 c) adds nothing.
+/// b) or lent under the scan memo (L2 c) adds nothing. IL9: `Db::verify`
+/// counts each value page it hashes here too, on the calling thread (one
+/// per value page of an ILV table, §I.5.1 item 3).
 #[doc(hidden)]
 pub fn ilv_value_hashes() -> u64 {
     ILV_VALUE_HASHES.with(std::cell::Cell::get)

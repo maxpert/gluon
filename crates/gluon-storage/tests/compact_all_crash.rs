@@ -140,8 +140,40 @@ fn options(seed: u64) -> Options {
         o.block_cache_bytes = if r.chance(1, 2) { 0 } else { 32 << 10 };
         o.background = mode_of(seed);
         o.max_imms = 8;
+        o.value_layout = ilv_layout();
         o
     }
+}
+
+/// IL9+IL10 (design 06 §I.4.5, §I.8 IL10): `GLUON_CRASH_ILV=<max_back>`
+/// runs the harness with `value_layout: Interleaved { max_back }`, and
+/// every recovered store must then also verify clean (`Db::verify`);
+/// unset, `Runs` and no verify, as before.
+fn ilv_layout() -> gluon_storage::db::ValueLayout {
+    match std::env::var("GLUON_CRASH_ILV") {
+        Ok(s) => gluon_storage::db::ValueLayout::Interleaved {
+            max_back: s
+                .trim()
+                .parse()
+                .expect("GLUON_CRASH_ILV must be a max_back (1..=16)"),
+        },
+        Err(_) => gluon_storage::db::ValueLayout::Runs,
+    }
+}
+
+/// IL9+IL10: with `GLUON_CRASH_ILV` set, `db` must verify clean.
+fn verify_if_ilv(db: &Db, ctx: &str) {
+    if std::env::var_os("GLUON_CRASH_ILV").is_none() {
+        return;
+    }
+    let r = db
+        .verify()
+        .unwrap_or_else(|e| panic!("{ctx}: verify after reopen: {e}"));
+    assert!(
+        r.is_clean(),
+        "{ctx}: the recovered store does not verify clean: {:?}",
+        r.problems.iter().take(8).collect::<Vec<_>>()
+    );
 }
 
 fn universe() -> Vec<Vec<u8>> {
@@ -366,6 +398,7 @@ impl Run {
                 show(key)
             );
         }
+        verify_if_ilv(&db, &self.ctx());
         let floor = self.seqs[k];
         let model = self.states[k].clone();
         self.states = vec![model];

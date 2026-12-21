@@ -737,6 +737,18 @@ pub mod canary {
         /// IL7: an entry whose value touches a hole is lent before the
         /// hole is filled (L4).
         IlvLendFromHole,
+        /// IL9 (§I.4.1 step 7): the builder starts a key page's range
+        /// (`head > 0`) one byte past where the previous range ended, a
+        /// one-byte gap in the stream. The builder's own I6 check must turn
+        /// it into a checked error that poisons the build.
+        IlvBuilderStreamGap,
+        /// IL10 (§I.5.3): repair sizes an ILV input's window as a runs
+        /// table's (`window_pages(runs, group_pages)`), without the 16
+        /// pages behind the cursor's key page.
+        IlvRepairNoBackWindow,
+        /// IL10 (§I.5.3, L1): repair salvages an out-of-line value of an
+        /// ILV key page without hashing the covered pages it touches.
+        IlvRepairSkipsRhash,
     }
 
     thread_local! {
@@ -938,6 +950,13 @@ mod canary {
         IlvMemoSkipsCompare,
         #[allow(dead_code)]
         IlvLendFromHole,
+        // IL9+IL10 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        IlvBuilderStreamGap,
+        #[allow(dead_code)]
+        IlvRepairNoBackWindow,
+        #[allow(dead_code)]
+        IlvRepairSkipsRhash,
     }
 
     #[inline(always)]

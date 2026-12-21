@@ -1,5 +1,6 @@
 //! Slice IL2, review round 1: a store holding an ILV table with range
-//! tombstones, for `tests/ilv_map_format.rs` and `tests/ilv_refuse.rs`.
+//! tombstones, for `tests/ilv_map_format.rs`, `tests/ilv_verify.rs` and
+//! `tests/ilv_repair.rs`.
 //!
 //! The store is made as slice 049a's engine tests make theirs
 //! (`rdel_fmt_util::store`): an empty store from `Db::open`, then table

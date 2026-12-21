@@ -1,6 +1,7 @@
 //! Slice IL2 (design 06 revision 7, §I.2.4 and §I.2.5): shared support for
 //! `tests/ilv_footer.rs`, `tests/ilv_map_format.rs`,
-//! `tests/ilv_map_hostile.rs` and `tests/ilv_refuse.rs`.
+//! `tests/ilv_map_hostile.rs`, `tests/ilv_verify.rs` and
+//! `tests/ilv_repair.rs`.
 //!
 //! # The interface under test (this red commit)
 //!

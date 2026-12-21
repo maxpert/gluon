@@ -311,7 +311,7 @@ fn options(seed: u64) -> Options {
         o.level_base_bytes = 4096 + r.below(8192);
         o.level_multiplier = 2 + r.below(3);
         o.sync_writes = r.chance(1, 2);
-        o.value_layout = value_layout();
+        o.value_layout = value_layout(seed, 0);
         o
     }
 }
@@ -319,16 +319,39 @@ fn options(seed: u64) -> Options {
 /// IL4 (design 06 §I.8): `GLUON_CRASH_ILV=<max_back>` runs the harness
 /// with `value_layout: Interleaved { max_back }` (the Small run of slice
 /// IL4); unset, `Runs`, as before.
-fn value_layout() -> gluon_storage::db::ValueLayout {
+///
+/// IL9+IL10 (§I.4.5, §I.8 IL10): `GLUON_CRASH_ILV=switch` switches the
+/// layout between flushes: every open of cycle `c` (the first open is
+/// cycle 0) uses `Runs` when `c` is even and `Interleaved { max_back }`
+/// when it is odd, `max_back` = 1 + seed mod 16, so a store holds both
+/// kinds of table and compactions convert them. With either setting
+/// every recovery must also verify clean (`Db::verify`, unless a rot
+/// ended the seed).
+fn value_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
+    use gluon_storage::db::ValueLayout;
     match env::var("GLUON_CRASH_ILV") {
-        Ok(s) => gluon_storage::db::ValueLayout::Interleaved {
+        Ok(s) if s.trim() == "switch" => {
+            if cycle.is_multiple_of(2) {
+                ValueLayout::Runs
+            } else {
+                ValueLayout::Interleaved {
+                    max_back: 1 + (seed % 16) as u8,
+                }
+            }
+        }
+        Ok(s) => ValueLayout::Interleaved {
             max_back: s
                 .trim()
                 .parse()
-                .expect("GLUON_CRASH_ILV must be a max_back (1..=16)"),
+                .expect("GLUON_CRASH_ILV must be a max_back (1..=16) or `switch`"),
         },
-        Err(_) => gluon_storage::db::ValueLayout::Runs,
+        Err(_) => ValueLayout::Runs,
     }
+}
+
+/// IL9+IL10: whether `GLUON_CRASH_ILV` is set (every recovery verifies).
+fn ilv_knob() -> bool {
+    env::var_os("GLUON_CRASH_ILV").is_some()
 }
 
 fn open_on(fs: &SimFs, opts: Options) -> gluon_storage::Result<Db> {
@@ -665,7 +688,9 @@ impl Run {
     }
 
     fn opts(&self) -> Options {
-        options(self.seed)
+        let mut o = options(self.seed);
+        o.value_layout = value_layout(self.seed, self.cycle);
+        o
     }
 
     fn db(&self) -> &Db {
@@ -1517,6 +1542,18 @@ impl Run {
             Err(e) => panic!("{ctx}: multi_get after reopen: {e}"),
         };
         assert_eq!(got, want, "{ctx}: multi_get after reopen (k = {k})");
+        // IL9+IL10 (§I.8 IL10): with ILV on, a recovered store verifies
+        // clean.
+        if ilv_knob() && !rotted {
+            let r = db
+                .verify()
+                .unwrap_or_else(|e| panic!("{ctx}: verify after reopen (k = {k}): {e}"));
+            assert!(
+                r.is_clean(),
+                "{ctx}: the recovered store does not verify clean (k = {k}): {:?}",
+                r.problems.iter().take(8).collect::<Vec<_>>()
+            );
+        }
         Some(k)
     }
 
