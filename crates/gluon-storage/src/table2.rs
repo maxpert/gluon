@@ -3668,20 +3668,58 @@ fn count_carried_apart() {
     ILV_CARRIED_APART.with(|c| c.set(c.get() + 1));
 }
 
-/// Slice OPT1 (design 06 §I.6 `Db::stats`): one table's entries by what
-/// they hold ([`Table2::entry_counts`]).
+/// Slice OPT1 (design 06 §I.6; ruling 1 moved these from `Db::stats` to
+/// the verify report): one table's entries by what they hold, counted by
+/// [`verify_table`]'s key-page walk over the key pages that verified.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EntryCounts {
     /// Kinds 0 and 2: the value in its key page.
     pub inline_values: u64,
     /// Kinds 3, 4 and 5: a run, the value stream, the large region.
     pub out_of_line_values: u64,
-    /// Kinds 2 and 5.
-    pub packed_values: u64,
-    /// Candidates stored raw ([`Table2::entry_counts`]).
+    /// Raw `Value` entries (kinds 0 and 4) of a table with codec 1 above
+    /// the open options' `min_value_bytes` and at most `MAX_RAW_LEN`
+    /// bytes: candidates the writer stored raw (a table records no
+    /// candidate floor).
     pub raw_fallback_values: u64,
-    /// The packed values' stored bytes.
+    /// The packed values' (kinds 2 and 5) stored bytes.
     pub packed_stored_bytes: u64,
+}
+
+impl EntryCounts {
+    /// Counts key page `v`'s entries; `codec` is the table's (a non-zero
+    /// `codec_mask`).
+    fn add_page(&mut self, v: &KeyPageView<'_>, codec: bool, min_value_bytes: usize) {
+        for i in 0..v.len() {
+            let kind = v.kind_at(i);
+            let len = match v.value(i) {
+                ValueLoc::Inline { start, end } => end.saturating_sub(start),
+                ValueLoc::Run { start, end } => end.saturating_sub(start) as usize,
+                ValueLoc::Large(_) | ValueLoc::None => 0,
+            };
+            let candidate = codec && len > min_value_bytes && len <= crate::compress::MAX_RAW_LEN;
+            match kind {
+                ValueKind::Tombstone => {}
+                ValueKind::Inline => {
+                    self.inline_values += 1;
+                    self.raw_fallback_values += u64::from(candidate);
+                }
+                ValueKind::Run => {
+                    self.out_of_line_values += 1;
+                    self.raw_fallback_values += u64::from(candidate);
+                }
+                ValueKind::Large => self.out_of_line_values += 1,
+                ValueKind::PackedValue => {
+                    self.inline_values += 1;
+                    self.packed_stored_bytes += len as u64;
+                }
+                ValueKind::PackedRun => {
+                    self.out_of_line_values += 1;
+                    self.packed_stored_bytes += len as u64;
+                }
+            }
+        }
+    }
 }
 
 // ───────────────────────────── OPT1: the store's read counters ─────────────────────────────
@@ -4450,66 +4488,6 @@ impl Table2 {
     #[inline]
     pub fn is_shell(&self) -> bool {
         self.shell().is_some()
-    }
-
-    /// Slice OPT1 (design 06 §I.6 `Db::stats`): what the table's entries
-    /// hold, by kind, read from its key pages (each read from the file and
-    /// verified, through no cache; a shell's through a scan of the table).
-    /// A raw-fallback value is a raw `Value` entry of a table with codec 1
-    /// above `min_value_bytes` and at most `MAX_RAW_LEN` bytes (a candidate
-    /// the writer stored raw).
-    pub(crate) fn entry_counts(&self, min_value_bytes: usize) -> Result<EntryCounts> {
-        let codec = self.footer.codec.codec_mask != 0;
-        let mut c = EntryCounts::default();
-        let mut add = |kind: ValueKind, len: usize| {
-            let candidate = codec && len > min_value_bytes && len <= crate::compress::MAX_RAW_LEN;
-            match kind {
-                ValueKind::Tombstone => {}
-                ValueKind::Inline => {
-                    c.inline_values += 1;
-                    c.raw_fallback_values += u64::from(candidate);
-                }
-                ValueKind::Run => {
-                    c.out_of_line_values += 1;
-                    c.raw_fallback_values += u64::from(candidate);
-                }
-                ValueKind::Large => c.out_of_line_values += 1,
-                ValueKind::PackedValue | ValueKind::PackedRun => {
-                    if kind == ValueKind::PackedValue {
-                        c.inline_values += 1;
-                    } else {
-                        c.out_of_line_values += 1;
-                    }
-                    c.packed_values += 1;
-                    c.packed_stored_bytes += len as u64;
-                }
-            }
-        };
-        if self.is_shell() {
-            let mut it = self.iter();
-            while let Some(e) = it.next()? {
-                add(e.kind, e.value.len());
-            }
-            return Ok(c);
-        }
-        let mut sc = ReadScratch::new();
-        for o in 0..self.footer.key_pages {
-            let g = self.loc(o)?;
-            let pages = sc.read(&*self.file, g.page, 1)?;
-            let page = pages
-                .first()
-                .ok_or_else(|| corrupt("a short key page read"))?;
-            let v = self.verify_key_page(page, &g, None)?;
-            for i in 0..v.len() {
-                let len = match v.value(i) {
-                    ValueLoc::Inline { start, end } => end.saturating_sub(start),
-                    ValueLoc::Run { start, end } => end.saturating_sub(start) as usize,
-                    ValueLoc::Large(_) | ValueLoc::None => 0,
-                };
-                add(v.kind_at(i), len);
-            }
-        }
-        Ok(c)
     }
 
     /// Slice 050: the shell's root and counters, when the table is held as
@@ -10947,6 +10925,9 @@ pub(crate) trait VerifySink {
     /// Slice CC (C6, C7): the decoder pool every packed value decodes
     /// through.
     fn pool(&self) -> &crate::compress::DecoderPool;
+    /// Slice OPT1 (ruling 1): the open options' `min_value_bytes`, the
+    /// floor [`EntryCounts::raw_fallback_values`] is counted against.
+    fn min_value_bytes(&self) -> usize;
 }
 
 /// Slice 059: what [`verify_table`] learned from the table's own bytes.
@@ -10966,6 +10947,9 @@ pub(crate) struct TableFacts {
     pub padded_bytes: u64,
     /// Slice CC (C6): the packed values (kinds 2 and 5) that decoded.
     pub packed_values: u64,
+    /// Slice OPT1 (§I.6, ruling 1): the entries of the key pages that
+    /// verified, by kind.
+    pub entry_counts: EntryCounts,
 }
 
 /// IL9 (design 06 §I.5.1 item 3): counts one value page `Db::verify`
@@ -11470,6 +11454,7 @@ fn verify_inner(
         &mut large,
         &mut walk,
         codec.as_mut(),
+        &mut facts.entry_counts,
     );
     facts.shared_pages = walk.shared_pages;
     facts.padded_bytes = walk.padded_bytes;
@@ -12487,9 +12472,12 @@ fn verify_groups(
     large: &mut Vec<LargeRef>,
     walk: &mut IlvWalk,
     mut codec: Option<&mut CodecCheck>,
+    counts: &mut EntryCounts,
 ) -> std::result::Result<bool, Stop> {
     use crate::verify::{Canary as V, ProblemKind as P, planted as vplanted};
     let gp = f.group_pages;
+    let packs = f.codec.codec_mask != 0;
+    let min_value_bytes = sink.min_value_bytes();
     let skip_runs = vplanted(V::SkipsRunPages);
     let mut all_ok = true;
     let mut entries = 0u64;
@@ -12593,6 +12581,8 @@ fn verify_groups(
         resync = false;
         key_pages += 1;
         entries += v.len() as u64;
+        // Slice OPT1 (ruling 1): its entries by kind, from this walk.
+        counts.add_page(&v, packs, min_value_bytes);
 
         // Across the key page before.
         if at == 0 {

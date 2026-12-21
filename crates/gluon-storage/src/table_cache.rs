@@ -2763,6 +2763,16 @@ impl TableHandle {
         f(&t)
     }
 
+    /// Slice OPT1 (`Db::stats`, ruling 1): the table if it is loaded now
+    /// (pinned or in its slot); `None` if it is not. No load, no I/O and
+    /// no reference bit.
+    pub(crate) fn loaded(&self) -> Option<Arc<LoadedTable>> {
+        if let Some(t) = self.pin.get() {
+            return Some(Arc::clone(t));
+        }
+        self.slot.load_full()
+    }
+
     /// P0 (slice 044a): [`LoadedTable::prefetch_filter`] if the table is
     /// loaded; nothing (no load, no reference bit) if it is not.
     #[inline]

@@ -481,8 +481,10 @@ pub struct DbStats {
     pub reads: ReadStats,
 }
 
-/// OPT1 (§I.6): one level's tables, from what the tables hold (so the
-/// same after a reopen).
+/// OPT1 (§I.6): one level's loaded tables, from what their footers hold
+/// (so the same after a reopen). The counts that need the key pages
+/// walked (entries by kind, raw fallbacks, packed stored bytes) are in
+/// [`crate::verify::TableReport`], per table (maintainer's ruling 1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LevelStats {
@@ -499,21 +501,12 @@ pub struct LevelStats {
     pub map_pages: u64,
     /// The map pages' bytes, `map_pages × 4,096`.
     pub map_bytes: u64,
-    /// Entries whose value is in their key page (kinds 0 and 2).
-    pub inline_values: u64,
-    /// Entries whose value is out of line (a run, the stream, the large
-    /// region: kinds 3, 4 and 5).
-    pub out_of_line_values: u64,
-    /// Packed values (kinds 2 and 5).
-    pub packed_values: u64,
-    /// Values a packed table's writer tried to pack and stored raw: raw
-    /// `Value` entries above `min_value_bytes` and at most 65,536 B, in a
-    /// table with codec 1.
-    pub raw_fallback_values: u64,
-    /// `Σ` stored bytes of the packed values.
-    pub packed_stored_bytes: u64,
-    /// `Σ` raw bytes of the packed values (`packed_raw_bytes`).
+    /// `Σ` raw bytes of the packed values (the footers'
+    /// `packed_raw_bytes`).
     pub packed_raw_bytes: u64,
+    /// The level's tables not loaded when [`Db::stats`] ran: left out of
+    /// every count above (stats loads no table).
+    pub tables_not_loaded: u64,
 }
 
 /// OPT1 (§I.6): the store's read counters since the open, summed over its
@@ -4684,6 +4677,7 @@ impl Db {
             dir: &core.dir,
             ledger: &core.ledger,
             pool: &core.decoder_pool,
+            min_value_bytes: core.opts.compression.min_value_bytes as usize,
             levels,
             wal_segments,
             wal_tail_end,
@@ -5153,31 +5147,28 @@ impl Db {
         DbIter::new(&self.core, opts)
     }
 
-    /// OPT1 (design 06 §I.6): per level, what the tables hold; per store,
-    /// the read counters since the open ([`DbStats`]).
+    /// OPT1 (design 06 §I.6): per level, what the loaded tables' footers
+    /// hold; per store, the read counters since the open ([`DbStats`]).
     ///
-    /// The per-level counts describe the tables (the same after a reopen
-    /// under other options): from each table's footer, and its entries'
-    /// kinds and stored lengths read from its key pages, through no cache
-    /// (a call reads every key page of the store). A raw-fallback value is
-    /// counted against the open options' `compression.min_value_bytes`,
-    /// as a table records no candidate floor. A table that fails to load
-    /// or read is left out. The read counters are per reader thread, summed
+    /// No I/O (maintainer's ruling 1): the per-level counts come from the
+    /// footers of the tables loaded now (in memory; the same after a
+    /// reopen under other options), and a table not loaded is counted in
+    /// `tables_not_loaded` only, never loaded here. The counts that need
+    /// the key pages walked are [`crate::verify::TableReport`]'s
+    /// ([`Db::verify`]). The read counters are per reader thread, summed
     /// here ([`ReadStats`]).
     pub fn stats(&self) -> DbStats {
         use crate::table2::ReadCounter as C;
         let sv = self.core.current.load();
-        let min = self.core.opts.compression.min_value_bytes as usize;
         let mut levels = Vec::with_capacity(sv.version.levels.len());
         for tables in &sv.version.levels {
             let mut s = LevelStats::default();
             for t in tables {
-                let counted = t.with(|lt| {
-                    let tb = lt.table();
-                    let c = tb.entry_counts(min)?;
-                    Ok((tb.footer().clone(), c))
-                });
-                let Ok((f, c)) = counted else { continue };
+                let Some(lt) = t.loaded() else {
+                    s.tables_not_loaded += 1;
+                    continue;
+                };
+                let f = lt.table().footer();
                 if f.ilv_map_pages > 0 {
                     s.ilv_tables += 1;
                 } else {
@@ -5187,11 +5178,6 @@ impl Db {
                 s.value_pages += u64::from(f.group_pages.saturating_sub(f.key_pages));
                 s.map_pages += u64::from(f.ilv_map_pages);
                 s.map_bytes += u64::from(f.ilv_map_pages) * crate::page::PAGE_SIZE as u64;
-                s.inline_values += c.inline_values;
-                s.out_of_line_values += c.out_of_line_values;
-                s.packed_values += c.packed_values;
-                s.raw_fallback_values += c.raw_fallback_values;
-                s.packed_stored_bytes += c.packed_stored_bytes;
                 s.packed_raw_bytes += f.codec.packed_raw_bytes;
             }
             levels.push(s);

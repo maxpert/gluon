@@ -258,7 +258,7 @@ pub struct TableReport {
     /// Slice OPT1: entries whose value is out of line (kinds 3, 4 and 5),
     /// on a runs or an ILV table.
     pub out_of_line_values: u64,
-    /// Slice OPT1: raw `Value` entries (kinds 0 and 3) of a table with
+    /// Slice OPT1: raw `Value` entries (kinds 0 and 4) of a table with
     /// codec 1, above the open options' `compression.min_value_bytes` and
     /// at most 65,536 B: candidates the writer stored raw.
     pub raw_fallback_values: u64,
@@ -462,6 +462,10 @@ pub(crate) struct Inputs<'a> {
     /// Slice CC (C6, C7): the store's decoder pool, through which every
     /// packed value is decoded (charged by its fixed term).
     pub pool: &'a crate::compress::DecoderPool,
+    /// Slice OPT1 (ruling 1): the open options'
+    /// `compression.min_value_bytes`, the floor
+    /// [`TableReport::raw_fallback_values`] is counted against.
+    pub min_value_bytes: usize,
     /// The pinned version's tables, per level (L0 newest first).
     pub levels: Vec<Vec<TableMeta>>,
     /// The live WAL segments at the start, ascending.
@@ -524,6 +528,8 @@ struct TableSink<'c> {
     charge: &'c mut Charge,
     /// Slice CC: the decoder pool.
     pool: &'c crate::compress::DecoderPool,
+    /// Slice OPT1: [`Inputs::min_value_bytes`].
+    min_value_bytes: usize,
     /// The bytes of `charge_meta` and `charge_codec`, beside the scratch.
     meta: u64,
     codec: u64,
@@ -566,6 +572,10 @@ impl VerifySink for TableSink<'_> {
 
     fn pool(&self) -> &crate::compress::DecoderPool {
         self.pool
+    }
+
+    fn min_value_bytes(&self) -> usize {
+        self.min_value_bytes
     }
 }
 
@@ -812,6 +822,7 @@ fn check_table(
             file: name,
             charge,
             pool: inp.pool,
+            min_value_bytes: inp.min_value_bytes,
             meta: 0,
             codec: 0,
         };
@@ -835,11 +846,11 @@ fn check_table(
         map_pages: u64::from(f.ilv_map_pages),
         // Slice CC (C6): the packed values the walk decoded.
         packed_values: facts.packed_values,
-        // Slice OPT1 red stubs: the implementer fills these from the walk.
-        inline_values: 0,
-        out_of_line_values: 0,
-        raw_fallback_values: 0,
-        packed_stored_bytes: 0,
+        // Slice OPT1 (ruling 1): the entries by kind, from the same walk.
+        inline_values: facts.entry_counts.inline_values,
+        out_of_line_values: facts.entry_counts.out_of_line_values,
+        raw_fallback_values: facts.entry_counts.raw_fallback_values,
+        packed_stored_bytes: facts.entry_counts.packed_stored_bytes,
     });
     let real = real_bounds(f, &facts);
     check_record(out, name, m, f, real.as_ref());
