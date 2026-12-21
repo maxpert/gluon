@@ -477,13 +477,15 @@ fn p4_run_value_bytes_past_the_value_pages() {
     );
 }
 
+/// P5: `0xF2`, still reserved after slice CB (`0xF2..0xF4`; CB made
+/// `0xE8..0xF2` the codec fields, whose faults are F10-F13, so P4).
 #[test]
 fn p5_reserved_byte() {
     footer_plant(
         Rule::P5,
         |b| {
-            assert_eq!(b[0xF0], 0, "test bug: reserved");
-            b[0xF0] = 1;
+            assert_eq!(b[0xF2], 0, "test bug: reserved");
+            b[0xF2] = 1;
         },
         "P5: a reserved footer byte",
     );

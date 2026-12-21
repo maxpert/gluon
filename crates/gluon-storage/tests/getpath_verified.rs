@@ -18,7 +18,8 @@
 //!   values on `main` (`8ccb98f`, measured by this red commit) plus 8 B per
 //!   key page; `metadata.live` also gains 16 B per table, the column's
 //!   handle in `Level0`, charged through `TABLE_OVERHEAD` (ruling Q2), and
-//!   slice 049a's 96 B growth of `TABLE_OVERHEAD` itself. A
+//!   the growth of `TABLE_OVERHEAD` itself: slice 049a's 96 B, IL2's
+//!   32 B and slice CB's 48 B (the footer codec fields). A
 //!   table reloaded after eviction starts unrecorded
 //!   ([`a_table_reloaded_after_eviction_starts_unrecorded`], at table
 //!   level: a second `Table2::open` of the file).
@@ -215,8 +216,14 @@ const TABLE_HANDLE_GROWTH: u64 = 200 - 160;
 /// empty, so 0 B of capacity, on this runs table). `TableHandle` does not
 /// change (no `TableMeta` field).
 const IL2_LOADED_TABLE_GROWTH: u64 = 8 + 24;
+/// Slice CB (footer codec fields; maintainer's ruling): `Footer` gains
+/// `codec: FooterCodec` (`dicts: Vec<DictEntry>` 24 B, `packed_raw_bytes`
+/// 8 B, `dict_first` and `dict_pages` 4 B each, `codec_mask` 1 B: 41 B,
+/// padded to 48), so `size_of::<LoadedTable>()` grows by 48 B (measured:
+/// `metadata.live` 18,188 B against 18,140 B before this figure).
+const CB_LOADED_TABLE_GROWTH: u64 = 48;
 const TABLE_OVERHEAD_GROWTH: u64 =
-    LOADED_TABLE_GROWTH + TABLE_HANDLE_GROWTH + IL2_LOADED_TABLE_GROWTH;
+    LOADED_TABLE_GROWTH + TABLE_HANDLE_GROWTH + IL2_LOADED_TABLE_GROWTH + CB_LOADED_TABLE_GROWTH;
 /// The filter pages of [`v_store`]'s table on `main` (`8ccb98f`), at the
 /// default density then (10,000 millibits per key), inside both figures
 /// above. Slice 051 raised the default to 11,000; the store is built by a
@@ -252,7 +259,7 @@ fn the_column_costs_8_bytes_per_key_page() {
         m,
         MAIN_METADATA_LIVE + TABLE_OVERHEAD_GROWTH + 8 * kp + COLUMN_HANDLE,
         "metadata.live: main's {MAIN_METADATA_LIVE} B plus {TABLE_OVERHEAD_GROWTH} B of \
-         TABLE_OVERHEAD growth (slices 049a and IL2) plus 8 B for each of {kp} key pages plus \
+         TABLE_OVERHEAD growth (slices 049a, IL2 and CB, the footer codec fields, 48 B) plus 8 B for each of {kp} key pages plus \
          {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than main)",
         m as i64 - MAIN_METADATA_LIVE as i64
     );
