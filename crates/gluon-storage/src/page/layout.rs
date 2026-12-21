@@ -19,14 +19,27 @@ pub(super) const FLAG_CONT_NEXT: u16 = 1 << 3;
 pub(super) const FLAG_HAS_TOMBSTONE: u16 = 1 << 4;
 pub(super) const FLAG_HAS_LARGE: u16 = 1 << 5;
 pub(super) const FLAG_HAS_RUN: u16 = 1 << 6;
+/// Design 06 §I.2.3 (slice IL1): the key page belongs to an ILV table. It
+/// carries the 8-byte ILV head after `rend` (with `HAS_RUN`), `rhash` has
+/// one entry per covered page, and `run_pages` counts the key page's own
+/// pages. Set exactly when the table's footer has `ILV_TABLE` (rule I1);
+/// never on an index page.
+pub(super) const FLAG_ILV: u16 = 1 << 7;
 /// Slice 060 (§3): the key page has no `vend` column (`vheap_len` = 0,
-/// every `vend` is 0). Bit 7 is reserved for design 06's `FLAG_REGION` and
-/// stays unknown until it lands.
+/// every `vend` is 0).
 pub(super) const FLAG_NO_VEND: u16 = 1 << 8;
 /// The flag bits an index page may carry (bits 0-6).
 pub(super) const FLAGS_KNOWN: u16 = 0x7F;
-/// The flag bits a key page may carry (bits 0-6 and 8, slice 060).
-pub(super) const FLAGS_KNOWN_KEY: u16 = FLAGS_KNOWN | FLAG_NO_VEND;
+/// The flag bits a key page may carry (bits 0-6, 7 for IL1 and 8 for slice
+/// 060); bit 9 and up are unknown.
+pub(super) const FLAGS_KNOWN_KEY: u16 = FLAGS_KNOWN | FLAG_ILV | FLAG_NO_VEND;
+
+/// Design 06 §I.2.3: bytes of the ILV head at `rend_off + 4n` (`base` u32,
+/// `head` u16, a reserved u16 that is 0).
+pub(super) const ILV_HEAD_LEN: usize = 8;
+/// Design 06 §I.2.2 (`ILV_BACK_MAX`): the format bound on `p − base` when
+/// `head > 0`.
+pub(super) const ILV_BACK_MAX: u32 = 16;
 
 /// `kinds` byte: bits 0-2 the value kind, bits 3-5 `4 − valid head bytes`,
 /// bit 6 zero, bit 7 `SAME_KEY`.
@@ -124,8 +137,12 @@ pub(super) fn suffix_len(key: &[u8], cp: usize) -> usize {
 /// page), `vend_off` is 0 and `vend_end` is `seq_end`, so the next section
 /// starts at the next multiple of 8 after the seq column (or the groups).
 ///
+/// IL1 (design 06 §I.2.3): on an ILV page with a run, the 8-byte head
+/// follows `rend` inside its section, and `rhash` has `covered` entries
+/// ([`Sections::derive_ilv`]).
+///
 /// Inputs are bounded by the callers (`n ≤ 256`, lengths ≤ 65,535,
-/// `run_pages ≤ 65,535`), so no sum overflows.
+/// `run_pages` and `rhash_count` ≤ 65,535), so no sum overflows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Sections {
     pub seq_off: usize,
@@ -146,6 +163,8 @@ pub(super) struct Sections {
 }
 
 impl Sections {
+    /// The sections of a runs table's key page: no ILV head, and `rhash`
+    /// has `run_pages` entries.
     pub(super) fn derive(
         n: usize,
         seq_w: usize,
@@ -154,6 +173,31 @@ impl Sections {
         kheap_len: usize,
         vheap_len: usize,
         run_pages: usize,
+    ) -> Sections {
+        Sections::derive_ilv(
+            n, seq_w, has_vend, has_run, false, kheap_len, vheap_len, run_pages,
+        )
+    }
+
+    /// Design 06 §I.2.3 (rule I3): as [`Sections::derive`], with the ILV
+    /// head (`has_head`, only with `has_run`) counted in the `rend`
+    /// section, whose end is then `rend_off + 4n + 8`, and `rhash_count`
+    /// entries in `rhash` (`covered` on an ILV page).
+    ///
+    /// The section offsets up to and including the head do not depend on
+    /// `rhash_count`, so a parser derives with 0 first, reads `rend[n-1]`
+    /// and the head (in the payload when that layout [`Sections::fits`]),
+    /// and derives again with `covered`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn derive_ilv(
+        n: usize,
+        seq_w: usize,
+        has_vend: bool,
+        has_run: bool,
+        has_head: bool,
+        kheap_len: usize,
+        vheap_len: usize,
+        rhash_count: usize,
     ) -> Sections {
         let groups_end = GROUPS_OFF + GROUP_SIZE * n.div_ceil(16);
         let (seq_off, seq_end) = if seq_w == 0 {
@@ -169,7 +213,8 @@ impl Sections {
         };
         let (rend_off, rend_end) = if has_run {
             let r = align8(vend_end);
-            (r, r + 4 * n)
+            let head = if has_head { ILV_HEAD_LEN } else { 0 };
+            (r, r + 4 * n + head)
         } else {
             (0, vend_end)
         };
@@ -179,7 +224,7 @@ impl Sections {
         let vheap_end = vheap_off + vheap_len;
         let (rhash_off, end) = if has_run {
             let r = align8(vheap_end);
-            (r, r + 8 * run_pages)
+            (r, r + 8 * rhash_count)
         } else {
             (0, vheap_end)
         };

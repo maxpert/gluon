@@ -3,7 +3,9 @@
 //! extents.
 //!
 //! [`parse_key_page`] checks, in this order: the trailer and checksum; the
-//! header fields and the group position; the section offsets, which must be
+//! header fields (with `FLAG_ILV` against the table, rule I1 of design 06
+//! §I.2.3) and the group position; on an ILV page with a run, its head
+//! (rule I2), which sizes `rhash`; the section offsets, which must be
 //! the derived ones, so every later column read is in bounds; the zero
 //! bytes between and after the sections; `prefix16`; then each entry (kinds
 //! byte, head, key end, tag, seq, `vend` and `rend` steps, the class of its
@@ -39,7 +41,11 @@ pub struct KeyPage {
     vheap_off: usize,
     /// `rend[n-1]`, the run's length (0 without a run).
     run_len: u32,
-    /// `rhash[j]`, one per run page.
+    /// IL1 (design 06 §I.2.3): the ILV head and `covered`, on a
+    /// `FLAG_ILV` page with `HAS_RUN`.
+    ilv: Option<IlvRange>,
+    /// `rhash[j]`: one per run page, or on an ILV page one per covered
+    /// page.
     rhash: Vec<u64>,
     entries: Vec<PageEntry>,
 }
@@ -105,6 +111,12 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
     if flags & !FLAGS_KNOWN_KEY != 0 {
         return Err(at("unknown flag bits"));
     }
+    // I1 (design 06 §I.2.3): `FLAG_ILV` exactly when the table's footer
+    // has `ILV_TABLE`, as the caller's context says.
+    let ilv = flags & FLAG_ILV != 0;
+    if ilv != ctx.ilv {
+        return Err(at("FLAG_ILV disagrees with the table's ILV_TABLE"));
+    }
     let n = usize::from(rd16(b, H_N));
     if n == 0 || n > MAX_ENTRIES {
         return Err(at("n outside 1..=256"));
@@ -123,14 +135,23 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
     if run_pages > MAX_RUN_PAGES {
         return Err(at("run_pages above 64"));
     }
-    // Group position: the run ends inside the group region.
+    // Group position: the run ends inside the group region. On an ILV page
+    // `run_pages` is the own pages, so this is also I4: with I2, every
+    // covered page is `base < p` or at most `p + run_pages`.
     if u64::from(page_no) + run_pages as u64 >= u64::from(ctx.group_pages) {
         return Err(at("the group passes group_pages"));
     }
     let has_run = flags & FLAG_HAS_RUN != 0;
     let rend_off = usize::from(rd16(b, H_REND_OFF));
     let rhash_off = usize::from(rd16(b, H_RHASH_OFF));
-    if has_run != (run_pages >= 1) || has_run != (rend_off != 0) || has_run != (rhash_off != 0) {
+    // On an ILV page a run may lie inside the carried page (`run_pages` 0);
+    // I2 checks `run_pages` against `covered` below. Without a run it is 0.
+    let pages_agree = if ilv {
+        has_run || run_pages == 0
+    } else {
+        has_run == (run_pages >= 1)
+    };
+    if !pages_agree || has_run != (rend_off != 0) || has_run != (rhash_off != 0) {
         return Err(at(
             "HAS_RUN, run_pages >= 1, rend_off != 0 and rhash_off != 0 disagree",
         ));
@@ -158,8 +179,35 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
         return Err(at("NO_VEND with a value heap"));
     }
 
+    // I2 and I3 (design 06 §I.2.3): on an ILV page with a run, the head
+    // follows `rend`, and `rhash` has `covered` entries, which the head and
+    // `rend[n-1]` give. The sections up to the head do not depend on that
+    // count: derive them, read the head, then derive the whole page.
+    let has_head = ilv && has_run;
+    let mut range = None;
+    let rhash_count = if has_head {
+        let s0 = Sections::derive_ilv(n, seq_w, !no_vend, true, true, kheap_len, vheap_len, 0);
+        if !s0.fits() {
+            return Err(at("sections pass 0xFE8"));
+        }
+        let r = check_ilv_head(b, page_no, s0.rend_off, n, run_pages).map_err(at)?;
+        range = Some(r);
+        r.covered as usize
+    } else {
+        run_pages
+    };
+
     // Section offsets: exactly the derived ones, inside the payload.
-    let s = Sections::derive(n, seq_w, !no_vend, has_run, kheap_len, vheap_len, run_pages);
+    let s = Sections::derive_ilv(
+        n,
+        seq_w,
+        !no_vend,
+        has_run,
+        has_head,
+        kheap_len,
+        vheap_len,
+        rhash_count,
+    );
     if !s.fits() {
         return Err(at("sections pass 0xFE8"));
     }
@@ -441,11 +489,13 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
     }
 
     // The run: its length and the page count, then rhash.
+    // On an ILV page the head's checks read `rend[n-1]`; the entry pass
+    // checked every step up to it, so `covered` and `run_pages` stand.
     let run_len = rprev;
-    if run_len.div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
+    if !ilv && run_len.div_ceil(PAGE_SIZE as u64) != run_pages as u64 {
         return Err(at("run_pages is not ceil(rend[n-1] / 4096)"));
     }
-    let rhash = (0..run_pages)
+    let rhash = (0..rhash_count)
         .map(|j| rd64(b, s.rhash_off + 8 * j))
         .collect();
 
@@ -456,8 +506,57 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
         run_pages: run_pages as u32,
         vheap_off: s.vheap_off,
         run_len: run_len as u32,
+        ilv: range,
         rhash,
         entries,
+    })
+}
+
+/// Rule I2 (design 06 §I.2.3) on the ILV head of a `FLAG_ILV` page with
+/// `HAS_RUN`, whose `rend` section starts at `rend_off` and, with the head,
+/// lies inside the payload (`1 ≤ n ≤ 256`): `head` < 4,096; the reserved
+/// `u16` is 0; `covered` = `ceil((head + rend[n-1]) / 4,096)` is in
+/// 1..=64; `base` is `p + 1` when `head == 0` and `1 ≤ p − base ≤ 16` when
+/// `head > 0`; and `run_pages == covered − (head > 0 ? 1 : 0)`. `rend[n-1]`
+/// is read as stored: the entry pass checks the steps that reach it.
+fn check_ilv_head(
+    b: &PageBuf,
+    page_no: u32,
+    rend_off: usize,
+    n: usize,
+    run_pages: usize,
+) -> std::result::Result<IlvRange, &'static str> {
+    let at = rend_off + 4 * n;
+    let run_len = u64::from(rd32(b, at - 4));
+    let base = rd32(b, at);
+    let head = rd16(b, at + 4);
+    if usize::from(head) >= PAGE_SIZE {
+        return Err("ILV head at or above 4,096");
+    }
+    if rd16(b, at + 6) != 0 {
+        return Err("ILV head's reserved word is not zero");
+    }
+    let covered = (u64::from(head) + run_len).div_ceil(PAGE_SIZE as u64);
+    if !(1..=MAX_RUN_PAGES as u64).contains(&covered) {
+        return Err("ILV range covers 0 or more than 64 pages");
+    }
+    let p = u64::from(page_no);
+    let base_ok = if head == 0 {
+        u64::from(base) == p + 1
+    } else {
+        u64::from(base) < p && p - u64::from(base) <= u64::from(ILV_BACK_MAX)
+    };
+    if !base_ok {
+        return Err("ILV base out of place for its head");
+    }
+    if run_pages as u64 != covered - u64::from(head > 0) {
+        return Err("run_pages is not the ILV range's own pages");
+    }
+    Ok(IlvRange {
+        base,
+        head,
+        // At most 64.
+        covered: covered as u32,
     })
 }
 
@@ -519,28 +618,43 @@ impl KeyPage {
 
     /// IL1 (design 06 §I.2.3): as [`super::KeyPageView::ilv`].
     pub fn ilv(&self) -> Option<IlvRange> {
-        todo!("IL1: KeyPage::ilv")
+        self.ilv
     }
 
     /// IL1 (design 06 §I.2.3, rule I4): as
     /// [`super::KeyPageView::covered_page`].
     pub fn covered_page(&self, j: u32) -> Option<u32> {
-        let _ = j;
-        todo!("IL1: KeyPage::covered_page")
+        let r = self.ilv?;
+        if j >= r.covered {
+            None
+        } else if j == 0 {
+            Some(r.base)
+        } else if r.head > 0 {
+            self.page_no.checked_add(j)
+        } else {
+            r.base.checked_add(j)
+        }
     }
 
     /// IL1 (design 06 §I.2.3): as [`super::KeyPageView::covered_hash`].
     pub fn covered_hash(&self, j: u32) -> Option<u64> {
-        let _ = j;
-        todo!("IL1: KeyPage::covered_hash")
+        self.ilv?;
+        self.rhash.get(j as usize).copied()
     }
 
     /// Checks run page `j` (`j < run_pages`): XXH3-64 of its 4,096 bytes
     /// with `SEED_FILE` equals `rhash[j]`, and for the last run page, the
     /// bytes past the run's end are zero. `Corruption` otherwise, or when
-    /// `j ≥ run_pages`.
+    /// `j ≥ run_pages`, or on an ILV page (IL1: its `rhash` is by covered
+    /// page, [`KeyPage::covered_hash`]; ILV value pages are checked from
+    /// IL4 on).
     pub fn verify_run_page(&self, j: u32, run_page: &PageBuf) -> Result<()> {
         let p = self.page_no;
+        if self.ilv.is_some() {
+            return Err(corrupt(format!(
+                "group at {p}: run page {j} asked of an ILV key page"
+            )));
+        }
         let Some(&want) = self.rhash.get(j as usize) else {
             return Err(corrupt(format!(
                 "group at {p}: run page {j} of {}",

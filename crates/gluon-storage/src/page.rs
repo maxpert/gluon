@@ -355,7 +355,10 @@ pub enum ValueLoc {
     /// Inline: bytes `start..end` of the key page.
     Inline { start: usize, end: usize },
     /// In the group's run: bytes `start..end` of the run
-    /// (`rend[i-1]..rend[i]`).
+    /// (`rend[i-1]..rend[i]`). On an ILV page (design 06 §I.2.3) the same
+    /// `rend` offsets, not shifted by the head: the bytes are `head +
+    /// start..head + end` of the covered pages in order (see
+    /// [`KeyPageView::ilv`]), as in the POC (`ce27fe5`, `RunSpan::of`).
     Run { start: u32, end: u32 },
     /// A large extent.
     Large(LargeRef),
