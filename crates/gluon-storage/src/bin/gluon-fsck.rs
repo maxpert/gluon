@@ -105,8 +105,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     // A check writes no table, so its budget holds no writer's reserve
-    // beyond the plain table's (slice FLIP1); a repair writes tables as the
-    // default store would.
+    // beyond the plain table's (slice FLIP1); a repair writes the default
+    // layout but stores values uncompressed, because `repair::Sink` has no
+    // encoder.
     let mut opts = if do_repair {
         Options::default()
     } else {

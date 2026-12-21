@@ -916,6 +916,7 @@ fn no_poc_switch_decides_a_layout_in_gluon_storage_src() {
         ("pipeline/point.rs", "NEXT_POOL_SHARD"), // a reader's spare-pool shard
         ("pipeline/point.rs", "BURST_CAP"),       // P2's prefetch cap: no byte
         ("table.rs", "PREFETCH"),                 // prefetch on/off: no byte
+        ("table_cache.rs", "SCRATCH_THREADS"),    // a reader's scratch shard
         ("compress.rs", "ENCODE_WORKERS"),        // a count of running threads
         ("table2.rs", "NO_FENCE"),                // an immutable empty index
         ("fs/sim.rs", "FIRINGS"),                 // the simulator's fault counters
