@@ -43,8 +43,16 @@
 //!     **promotion fails** (`promote_failures` + 1), the table stays a
 //!     shell and every key still reads its value; without the damage the
 //!     same promotion succeeds;
-//!   - a damaged map page on a **Full** load: `get` is `Corruption`; a
-//!     key of the store's other table reads its value;
+//!   - a map page damaged **before open** (a two-table L0 store: L0
+//!     tables load Full at open): `Db::open` is `Corruption` naming the
+//!     get-map page, as a damaged filter page's open is (control); the
+//!     undamaged twin opens;
+//!   - a map page damaged **after open**, under the table of a store whose
+//!     `metadata_limit` loads it Full and unpinned below L0, unloaded by
+//!     `Db::empty_table_cache`: the next Full load, by a `get`, is
+//!     `Corruption` and no panic; a key of the store's other table (L0)
+//!     reads its value; without the damage the same reload is Full and
+//!     reads;
 //!   - the **charges**: a twin's Full charge is its runs table's plus 4 B
 //!     per key page (the map page replaces a filter page), its shell charge
 //!     the runs table's shell charge (a shell holds no map).
@@ -558,25 +566,163 @@ fn a_promotion_that_finds_a_damaged_map_page_fails_and_the_shell_stays() {
     db.close().expect("close");
 }
 
+/// Opens the store over `fs` with an unlimited metadata share; a panic
+/// inside the open is a failure naming `what`.
+fn open_unlimited(fs: Arc<dyn Fs>, what: &str) -> gluon_storage::Result<Db> {
+    no_panic(|| Db::open(fs, std::path::Path::new(DIR), opts(None, 8 << 20)))
+        .unwrap_or_else(|p| panic!("{what}: Db::open panicked: {p}"))
+}
+
+/// The open of a store whose table holds a damaged page: `Corruption`
+/// whose message names `page` (the page kind, as the table's loader names
+/// it).
+fn assert_open_corrupt(r: gluon_storage::Result<Db>, page: &str, what: &str) {
+    match r {
+        Err(Error::Corruption(m)) => assert!(
+            m.contains(page),
+            "{what}: the open's Corruption does not name the {page}: {m}"
+        ),
+        Err(e) => panic!("{what}: Db::open: want Corruption, got {e:?}"),
+        Ok(db) => {
+            db.close().ok();
+            panic!("{what}: Db::open succeeded")
+        }
+    }
+}
+
+/// Q37 as amended: a map page that fails on a Full load makes open return
+/// `Corruption` for the table, as a failed filter or index page does. Both
+/// tables of `store::build` are in L0, so the open loads each Full.
 #[test]
-fn a_full_load_with_a_damaged_map_page_is_corruption() {
+fn a_map_page_damaged_before_open_fails_the_open_as_a_filter_page_does() {
+    // Control: the undamaged twin opens and reads.
     let s = store::build();
     let twin = s.make_b_ilv();
+    let db = open_unlimited(s.fs(), "the undamaged twin")
+        .unwrap_or_else(|e| panic!("open of the undamaged twin: {e}"));
+    assert_eq!(
+        db.get(&store::key('b', 7)).expect("get b/7"),
+        Some(store::value('b', 7)),
+        "the undamaged twin"
+    );
+    db.close().expect("close");
+
+    // The map page with one bit flipped (M1's checksum).
     let m = twin_map_page(&twin);
     let mut bad = twin.clone();
     bad[m as usize] = flipped(&twin[m as usize], MAP_DATA);
     store::rewrite(&s.sim, &s.b, &bad);
-    let db = Db::open(s.fs(), std::path::Path::new(DIR), opts(None, 8 << 20)).expect("open");
-    let r = db.get(&store::key('b', 7));
+    assert_open_corrupt(
+        open_unlimited(s.fs(), "a damaged map page"),
+        "get-map page",
+        &format!(
+            "table {} with its map page {m} damaged before open",
+            s.b.name
+        ),
+    );
+
+    // Control: a damaged filter page of the same twin fails the open the
+    // same way.
+    let ff = le32(&twin[twin.len() - 1], F_FILTER_FIRST);
+    assert!(ff < m, "fixture: filter page {ff} before the map page {m}");
+    let mut bad = twin.clone();
+    bad[ff as usize] = flipped(&twin[ff as usize], MAP_DATA);
+    store::rewrite(&s.sim, &s.b, &bad);
+    assert_open_corrupt(
+        open_unlimited(s.fs(), "a damaged filter page"),
+        "filter page",
+        &format!(
+            "table {} with its filter page {ff} damaged before open",
+            s.b.name
+        ),
+    );
+}
+
+/// Keys of the L0 table added to the one-table store below L0: few, so
+/// its pinned charge leaves the share room for the ILV table's Full load.
+const A_KEYS: u32 = 100;
+
+/// Q37 as amended, after open: a table below L0, loaded Full and not
+/// pinned, unloaded (`Db::empty_table_cache`); its map page goes bad; the
+/// next Full load (a `get`) is `Corruption`, never a panic, and the
+/// store's other table still reads.
+#[test]
+fn a_map_page_damaged_after_open_fails_the_next_full_load() {
+    let (sim, f, twin) = ilv_store();
+    let full = full_charge(&sim, f.number);
+    let fs = meta_util::LogFs::over(Arc::new(sim.clone()));
+    // A share of twice the ILV table's Full charge: the table loads Full
+    // and is not pinned (above a quarter of the share), as the promotion
+    // test's store. No block cache: every load reads the file.
+    let db = Db::open(fs.arc(), std::path::Path::new(DIR), opts(Some(2 * full), 0)).expect("open");
+    // The store's other table: an L0 table of `A_KEYS` keys `a/..`.
+    for i in 0..A_KEYS {
+        db.put(&store::key('a', i), &store::value('a', i))
+            .expect("put");
+    }
+    db.flush().expect("flush");
+    db.check_table_cache().expect("load");
+    let c = charges(&db)[&f.number];
     assert!(
-        matches!(r, Err(Error::Corruption(_))),
-        "a get through a Full load with a damaged map page: {r:?}"
+        c.form == TableForm::Full && !c.pinned,
+        "fixture: the ILV table is not Full and unpinned: {c:?}"
+    );
+    let other: Vec<u64> = charges(&db)
+        .into_keys()
+        .filter(|n| *n != f.number)
+        .collect();
+    assert_eq!(other.len(), 1, "fixture: one other table: {other:?}");
+    assert!(
+        charges(&db)[&other[0]].pinned,
+        "fixture: the L0 table is pinned"
+    );
+
+    // Control: unloaded and loaded again by a get, with the map intact,
+    // the table is Full and reads.
+    assert!(db.empty_table_cache() >= 1, "fixture: nothing unloaded");
+    assert!(
+        !charges(&db).contains_key(&f.number),
+        "fixture: the ILV table is still loaded"
     );
     assert_eq!(
-        db.get(&store::key('a', 7)).expect("the runs table"),
-        Some(store::value('a', 7)),
-        "the store's other table"
+        db.get(&store::key('c', 7)).expect("get c/7, map intact"),
+        Some(store::value('c', 7)),
+        "the reloaded ILV table, map intact"
     );
+    assert_eq!(
+        charges(&db).get(&f.number).map(|c| c.form),
+        Some(TableForm::Full),
+        "fixture: the reload with the map intact is not Full"
+    );
+
+    // The map page goes bad under the open store; the table is unloaded.
+    assert!(
+        db.empty_table_cache() >= 1,
+        "fixture: nothing unloaded again"
+    );
+    assert!(
+        !charges(&db).contains_key(&f.number),
+        "fixture: the ILV table is still loaded again"
+    );
+    let m = twin_map_page(&twin);
+    fs.patch(f.number, m, &flipped(&twin[m as usize], MAP_DATA));
+    let what = format!("table {} below L0, map page {m} damaged after open", f.name);
+    for round in 0..2 {
+        let r = no_panic(|| db.get(&store::key('c', 7)))
+            .unwrap_or_else(|p| panic!("{what}: get {round} panicked: {p}"));
+        assert!(
+            matches!(r, Err(Error::Corruption(_))),
+            "{what}: get {round} through a Full load with a damaged map page: {r:?}"
+        );
+    }
+    for i in [0, A_KEYS / 2, A_KEYS - 1] {
+        assert_eq!(
+            db.get(&store::key('a', i))
+                .unwrap_or_else(|e| panic!("{what}: get a/{i}: {e}")),
+            Some(store::value('a', i)),
+            "{what}: the store's other table"
+        );
+    }
     db.close().ok();
 }
 
