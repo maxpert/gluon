@@ -201,6 +201,61 @@ fn lost_footer_salvages_the_raw_entries() {
     check_repaired(&fx, &fx.fs, &want, &what);
 }
 
+/// CC review major 1 (ruling): with no footer, a slot-0 packed value is
+/// still salvaged. It needs no dictionary directory: its bytes are covered
+/// by the key-page checksum (kind 2) or by `rhash` (kind 5), and it decodes
+/// with no dictionary. Only values in slots >= 1 go with the footer (§3.3;
+/// `lost_footer_salvages_the_raw_entries` above). The footer of a
+/// no-dictionary packed store is damaged: repair recovers every entry, loses
+/// no value and no range, and the repaired store reads the model (kinds 2
+/// and 5 included) and verifies clean. Runs and ILV, `L0` and `L1`; every
+/// spec runs, and the failures are reported together.
+#[test]
+fn lost_footer_salvages_slot0_packed_values() {
+    let mut failures = Vec::new();
+    for spec in [
+        Spec::new(Shape::L1, ValueLayout::Runs, false),
+        Spec::new(Shape::L1, ilv4(), false),
+        Spec::new(Shape::L0, ValueLayout::Runs, false),
+        Spec::new(Shape::L0, ilv4(), false),
+    ] {
+        let name = spec.name();
+        let run = no_panic(|| {
+            let fx = packed_store(&spec);
+            let what = format!("{}: footer damaged", fx.what());
+            assert!(
+                fx.dict.is_none(),
+                "{what}: test bug: the fixture has a dictionary"
+            );
+            let packed = fx.packed();
+            assert!(
+                packed.iter().any(|e| e.is_kind2()) && packed.iter().any(|e| e.is_kind5()),
+                "{what}: test bug: the fixture lacks packed kind 2 or kind 5 entries"
+            );
+            edit_byte(&fx, fx.table.pages() - 1, 0x200, |b| b ^ 0x01);
+            let r = run_repair(&fx, &fx.fs, false, &what);
+            let tr = table(&r, fx.table.meta.number, &what);
+            assert_eq!(
+                (tr.entries_recovered, tr.values_lost, tr.lost_ranges.len()),
+                (KEYS, 0, 0),
+                "{what}: (entries_recovered, values_lost, lost ranges) with {} packed \
+                 slot-0 entries: {tr:?}",
+                packed.len()
+            );
+            check_repaired(&fx, &fx.fs, &fx.model, &what);
+        });
+        if let Err(p) = run {
+            failures.push(format!("{name}: {p}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of 4 specs failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 // ───────────────────────────── crash ─────────────────────────────
 
 const DEFAULT_SEEDS: u64 = 6;
