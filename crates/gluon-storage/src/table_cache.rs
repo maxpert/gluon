@@ -480,6 +480,9 @@ pub(crate) struct TableCache {
     /// cell and reads it per operation, and the I/O gate stores the online
     /// `g` into it (`GatedFs::attach_gap`).
     read_gap: Arc<AtomicU8>,
+    /// IL5: the most pages an ILV table's cold get reads in one read
+    /// (`Options::interleave_get_pages`), set on each table it loads.
+    ilv_get_pages: AtomicU8,
 
     /// Bytes of tables evicted while held, still charged until their last
     /// holder drops them (see [`TableCache::evict_shell`]).
@@ -546,6 +549,7 @@ impl TableCache {
             read_gap: Arc::new(AtomicU8::new(
                 crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
             )),
+            ilv_get_pages: AtomicU8::new(crate::table2::DEFAULT_ILV_GET_PAGES),
             waiters: AtomicU64::new(0),
             loads: Mutex::new(std::collections::BTreeMap::new()),
             rings: Mutex::new(Rings::default()),
@@ -568,6 +572,12 @@ impl TableCache {
     /// The reader gap tables loaded now take.
     pub(crate) fn read_gap(&self) -> u8 {
         self.read_gap.load(Ordering::Relaxed)
+    }
+
+    /// IL5: sets `Options::interleave_get_pages` for the tables loaded
+    /// from now on (the store sets it once, before any table loads).
+    pub(crate) fn set_ilv_get_pages(&self, pages: u8) {
+        self.ilv_get_pages.store(pages, Ordering::Relaxed);
     }
 
     /// The live gap's cell, shared with every table loaded (slice 046).
@@ -1923,6 +1933,8 @@ impl LoadedTable {
             table
         };
         check_record_bounds(meta, &table)?;
+        let mut table = table;
+        table.set_ilv_get_pages(cache.ilv_get_pages.load(Ordering::Relaxed));
         let mut t = LoadedTable {
             table,
             used: AtomicBool::new(false),

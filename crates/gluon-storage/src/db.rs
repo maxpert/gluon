@@ -826,6 +826,12 @@ impl Options {
                 ))
             })?;
         }
+        if !(1..=64).contains(&self.interleave_get_pages) {
+            return bad(format!(
+                "interleave_get_pages {} outside 1..=64",
+                self.interleave_get_pages
+            ));
+        }
         if self.read_gap_pages > crate::pipeline::point::MAX_READ_GAP_PAGES {
             return bad(format!(
                 "read_gap_pages {} above {}",
@@ -3548,6 +3554,7 @@ impl Db {
             opts.table_bytes,
         ));
         tables.set_read_gap(opts.read_gap_pages);
+        tables.set_ilv_get_pages(opts.interleave_get_pages);
         let mut version = Version::default();
         for (l, metas) in state.levels.iter().enumerate() {
             if l >= MAX_LEVELS && !metas.is_empty() {
