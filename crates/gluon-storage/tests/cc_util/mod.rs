@@ -1,6 +1,7 @@
 //! Slice CC (C6 + C7; design 06 §3.2-§3.4, §5.3, §6.2, §I.5): shared
 //! support for `tests/cc_verify.rs`, `tests/cc_repair.rs`,
-//! `tests/cc_pool.rs` and `tests/cc_canary.rs`.
+//! `tests/cc_pool.rs` and `tests/cc_canary.rs`; slice CD adds
+//! `tests/cd_util` and its tests.
 //!
 //! # The interface under test (this red commit)
 //!
@@ -55,6 +56,15 @@
 //! varint: `raw_len + 1` (an F7 `LengthMismatch` at decode) or one byte
 //! past the block (simdlz's `8 + comp_len` binding, F9). [`plant_f6`]
 //! rewrites a kind 2 value's varint in its key page and reseals it.
+//!
+//! **Slice CD** (`tests/cd_util`, `cd_get`, `cd_scan`, and CC's files):
+//! the rewrite is [`repack`] (any table, any dictionary source, written
+//! as the packed table or as one of its twins, [`Twin`]) and
+//! [`install_tables`] (the manifest records); [`Spec::with_value`]
+//! replaces a key's value (and, optionally, its stored bytes, added as
+//! they are). The stored twin writes each packed value's stored bytes raw
+//! (the packed table's layout, codec 0); the raw twin writes every value
+//! raw.
 //!
 //! Every failure message names what it built; seeded tests name their
 //! seed.
@@ -201,6 +211,34 @@ pub enum Plant {
     Trailing,
 }
 
+/// Slice CD: how the rewritten table stores each value the packer
+/// accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Twin {
+    /// Packed (kinds 2 and 5): the packed store.
+    #[default]
+    Packed,
+    /// The stored twin: each packed value's stored bytes written as a raw
+    /// value (kind 0 at or under `C`, kind 4 above), codec 0, no
+    /// dictionary. Its group region is the packed table's page for page
+    /// (the builder places by stored length), so its reads and admissions
+    /// are the packed table's without the codec.
+    Stored,
+    /// The uncompressed store built from the same entries by the CB
+    /// builder: every value raw.
+    Raw,
+}
+
+/// Slice CD: key `i`'s value replaced: `raw` is written (and is the
+/// model's); `stored`, when given, is added packed as is (no encoder, no
+/// 12.5% gate), else the packer decides as for any value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Override {
+    pub i: u64,
+    pub raw: Vec<u8>,
+    pub stored: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub shape: Shape,
@@ -208,6 +246,10 @@ pub struct Spec {
     pub dict: bool,
     /// `(i, plant)`: the `i`-th packed entry (in key order) is planted.
     pub plants: Vec<(usize, Plant)>,
+    /// Slice CD: the packed store or one of its twins.
+    pub twin: Twin,
+    /// Slice CD: values replaced.
+    pub overrides: Vec<Override>,
 }
 
 impl Spec {
@@ -217,12 +259,39 @@ impl Spec {
             layout,
             dict,
             plants: Vec::new(),
+            twin: Twin::Packed,
+            overrides: Vec::new(),
         }
     }
 
     pub fn plant(mut self, i: usize, p: Plant) -> Spec {
         self.plants.push((i, p));
         self
+    }
+
+    /// Slice CD: the same spec built as `twin`.
+    pub fn twin(mut self, twin: Twin) -> Spec {
+        self.twin = twin;
+        self
+    }
+
+    /// Slice CD: key `i` holds `raw`, added as `stored` when given.
+    pub fn with_value(mut self, i: u64, raw: Vec<u8>, stored: Option<Vec<u8>>) -> Spec {
+        assert!(
+            !(self.shape == Shape::L0 && deleted(i)),
+            "test bug: key {i} is deleted in the L0 shape"
+        );
+        self.overrides.retain(|o| o.i != i);
+        self.overrides.push(Override { i, raw, stored });
+        self
+    }
+
+    /// Key `i`'s value under this spec.
+    pub fn value_of(&self, i: u64) -> Vec<u8> {
+        self.overrides
+            .iter()
+            .find(|o| o.i == i)
+            .map_or_else(|| value(i), |o| o.raw.clone())
     }
 
     pub fn name(&self) -> String {
@@ -239,7 +308,21 @@ impl Spec {
             } else {
                 format!(" plants {:?}", self.plants)
             }
-        )
+        ) + &match self.twin {
+            Twin::Packed => String::new(),
+            Twin::Stored => " (stored twin)".to_owned(),
+            Twin::Raw => " (raw twin)".to_owned(),
+        } + &if self.overrides.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " overrides {:?}",
+                self.overrides
+                    .iter()
+                    .map(|o| (o.i, o.raw.len(), o.stored.as_ref().map(Vec::len)))
+                    .collect::<Vec<_>>()
+            )
+        }
     }
 }
 
@@ -456,7 +539,7 @@ pub fn packed_store(spec: &Spec) -> Fixture {
             b.delete(&key(i));
             model.insert(key(i), None);
         } else {
-            let v = value(i);
+            let v = spec.value_of(i);
             b.put(&key(i), &v);
             model.insert(key(i), Some(v));
         }
@@ -481,8 +564,100 @@ pub fn packed_store(spec: &Spec) -> Fixture {
         "{what}: fixture: tables"
     );
 
+    let forced: BTreeMap<Vec<u8>, Vec<u8>> = spec
+        .overrides
+        .iter()
+        .filter_map(|o| o.stored.clone().map(|s| (key(o.i), s)))
+        .collect();
+    let src = dict_source();
+    let rp = repack(
+        &fs,
+        &t,
+        &RepackSpec {
+            layout: spec.layout,
+            dict_source: spec.dict.then_some(&src[..]),
+            plants: &spec.plants,
+            forced: &forced,
+            twin: spec.twin,
+        },
+        &what,
+    );
+    assert_eq!(
+        rp.ents.len() as u64,
+        KEYS,
+        "{what}: fixture: engine entries"
+    );
+    if spec.twin == Twin::Stored {
+        for e in &rp.ents {
+            if let Form::Raw(v) = &e.form {
+                model.insert(e.key.clone(), Some(v.clone()));
+            }
+        }
+    }
+    install_tables(&fs, &[&rp]);
+
+    let ts = verify_util::sim_tables(&fs);
+    let table = ts
+        .iter()
+        .find(|x| x.meta.number == t.meta.number)
+        .cloned()
+        .expect("fixture: the packed table");
+    let other = ts.iter().find(|x| x.meta.number != t.meta.number).cloned();
+    let fx = Fixture {
+        fs,
+        spec: spec.clone(),
+        opts: o,
+        model,
+        ents: rp.ents,
+        table,
+        other,
+        dict: rp.dict,
+        packed_raw_bytes: rp.packed_raw_bytes,
+    };
+    check_fixture(&fx);
+    fx
+}
+
+/// Slice CD: how [`repack`] rewrites one table.
+#[derive(Debug, Clone, Copy)]
+pub struct RepackSpec<'a> {
+    pub layout: ValueLayout,
+    /// The dictionary's source bytes (`TableEncDict::from_bytes`); `None`:
+    /// slot 0.
+    pub dict_source: Option<&'a [u8]>,
+    /// `(i, plant)`: the `i`-th packed entry (in key order) is planted.
+    pub plants: &'a [(usize, Plant)],
+    /// Keys whose stored bytes are given (added packed as is).
+    pub forced: &'a BTreeMap<Vec<u8>, Vec<u8>>,
+    pub twin: Twin,
+}
+
+/// Slice CD: what [`repack`] wrote.
+#[derive(Debug, Clone)]
+pub struct Repacked {
+    /// The table's number.
+    pub number: u64,
+    /// Its entries, in key order: `Form::Packed` only under `Twin::Packed`
+    /// (a twin's packed entries are `Form::Raw` of the stored bytes, or of
+    /// the raw value).
+    pub ents: Vec<Ent>,
+    /// The new table's pages.
+    pub pages: u64,
+    pub footer: gluon_storage::table2::Footer,
+    /// The dictionary's decoder bytes, when the table has one.
+    pub dict: Option<Vec<u8>>,
+    /// The sum of `raw_len` over the packed entries, as written.
+    pub packed_raw_bytes: u64,
+}
+
+/// Reads table `t` (written raw by the engine) back entry by entry and
+/// writes it again through `Table2Builder` with the CB hooks under the
+/// same identity (module docs): every value over `MIN_VALUE` that the
+/// packer accepts is packed (or, for a twin, written as its twin says).
+/// The manifest is not touched: see [`install_tables`].
+pub fn repack(fs: &SimFs, t: &TableInfo, rs: &RepackSpec<'_>, what: &str) -> Repacked {
     // The engine's entries, in internal order.
-    let arc = verify_util::arc(&fs);
+    let arc = verify_util::arc(fs);
     let table = Table2::open(&arc, &t.path, t.pages(), t.identity())
         .unwrap_or_else(|e| panic!("{what}: fixture: open the engine's table: {e}"));
     let mut raw: Vec<(Vec<u8>, Seq, Option<Vec<u8>>)> = Vec::new();
@@ -497,19 +672,22 @@ pub fn packed_store(spec: &Spec) -> Fixture {
         }
     }
     drop(table);
-    assert_eq!(raw.len() as u64, KEYS, "{what}: fixture: engine entries");
 
     // Pack and rewrite.
-    let enc = spec
-        .dict
-        .then(|| TableEncDict::from_bytes(&dict_source()).expect("fixture: dictionary"));
-    let dict = enc.as_ref().map(|d| d.as_bytes().to_vec());
+    let enc = rs
+        .dict_source
+        .map(|s| TableEncDict::from_bytes(s).expect("fixture: dictionary"));
+    let packs = rs.twin == Twin::Packed;
+    let dict = enc
+        .as_ref()
+        .filter(|_| packs)
+        .map(|d| d.as_bytes().to_vec());
     let f = &t.footer;
     let bopts = Table2Options {
         groups: BuilderConfig {
             inline_max: usize::from(f.inline_max),
             old_inline_max: usize::from(f.old_inline_max),
-            value_layout: spec.layout,
+            value_layout: rs.layout,
             ..BuilderConfig::default()
         },
         filter_millibits_per_key: f.filter_millibits_per_key,
@@ -535,45 +713,68 @@ pub fn packed_store(spec: &Spec) -> Fixture {
             }
             Some(v) => {
                 let mut out = Vec::new();
-                match encoder.pack(&v, enc.as_ref(), MIN_VALUE, &mut out) {
-                    Packed::Stored(_) => {
-                        let plant = spec
-                            .plants
-                            .iter()
-                            .find(|(i, _)| *i == n_packed)
-                            .map(|(_, p)| *p);
-                        n_packed += 1;
-                        let stored = match plant {
-                            None => out,
-                            Some(Plant::LenPlusOne) => {
-                                let (n, at) = varint(&out);
-                                let mut s = leb(n + 1);
-                                assert_eq!(s.len(), at, "{what}: fixture: varint width");
-                                s.extend_from_slice(&out[at..]);
-                                s
+                let packed = match rs.forced.get(&k) {
+                    Some(s) => {
+                        out = s.clone();
+                        true
+                    }
+                    None => matches!(
+                        encoder.pack(&v, enc.as_ref(), MIN_VALUE, &mut out),
+                        Packed::Stored(_)
+                    ),
+                };
+                if packed {
+                    let plant = rs
+                        .plants
+                        .iter()
+                        .find(|(i, _)| *i == n_packed)
+                        .map(|(_, p)| *p);
+                    n_packed += 1;
+                    let stored = match plant {
+                        None => out,
+                        Some(Plant::LenPlusOne) => {
+                            let (n, at) = varint(&out);
+                            let mut s = leb(n + 1);
+                            assert_eq!(s.len(), at, "{what}: fixture: varint width");
+                            s.extend_from_slice(&out[at..]);
+                            s
+                        }
+                        Some(Plant::Trailing) => {
+                            let mut s = out;
+                            s.push(0x5A);
+                            s
+                        }
+                    };
+                    match rs.twin {
+                        Twin::Packed => {
+                            packed_raw_bytes += v.len() as u64;
+                            builder
+                                .add_packed(&k, seq, &stored)
+                                .unwrap_or_else(|e| panic!("{what}: fixture: add_packed: {e}"));
+                            Form::Packed {
+                                raw: v,
+                                stored,
+                                plant,
                             }
-                            Some(Plant::Trailing) => {
-                                let mut s = out;
-                                s.push(0x5A);
-                                s
-                            }
-                        };
-                        packed_raw_bytes += v.len() as u64;
-                        builder
-                            .add_packed(&k, seq, &stored)
-                            .unwrap_or_else(|e| panic!("{what}: fixture: add_packed: {e}"));
-                        Form::Packed {
-                            raw: v,
-                            stored,
-                            plant,
+                        }
+                        Twin::Stored => {
+                            builder
+                                .add(&k, seq, Kind::Value, &stored)
+                                .unwrap_or_else(|e| panic!("{what}: fixture: add stored: {e}"));
+                            Form::Raw(stored)
+                        }
+                        Twin::Raw => {
+                            builder
+                                .add(&k, seq, Kind::Value, &v)
+                                .unwrap_or_else(|e| panic!("{what}: fixture: add: {e}"));
+                            Form::Raw(v)
                         }
                     }
-                    Packed::Raw => {
-                        builder
-                            .add(&k, seq, Kind::Value, &v)
-                            .unwrap_or_else(|e| panic!("{what}: fixture: add: {e}"));
-                        Form::Raw(v)
-                    }
+                } else {
+                    builder
+                        .add(&k, seq, Kind::Value, &v)
+                        .unwrap_or_else(|e| panic!("{what}: fixture: add: {e}"));
+                    Form::Raw(v)
                 }
             }
         };
@@ -585,50 +786,46 @@ pub fn packed_store(spec: &Spec) -> Fixture {
     let pages = sink.pages;
     let footer = meta.footer;
     // The Plant::LenPlusOne entries count raw_len + 1 in the footer.
-    let planted_extra = spec
-        .plants
-        .iter()
-        .filter(|(_, p)| *p == Plant::LenPlusOne)
-        .count() as u64;
+    let planted_extra = if packs {
+        rs.plants
+            .iter()
+            .filter(|(_, p)| *p == Plant::LenPlusOne)
+            .count() as u64
+    } else {
+        0
+    };
     assert_eq!(
         footer.codec.packed_raw_bytes,
         packed_raw_bytes + planted_extra,
         "{what}: fixture: packed_raw_bytes"
     );
     verify_util::rewrite(&*arc, &t.path, pages.as_flattened());
+    Repacked {
+        number: t.meta.number,
+        ents,
+        pages: pages.len() as u64,
+        footer,
+        dict,
+        packed_raw_bytes,
+    }
+}
+
+/// Slice CD: rewrites the manifest records of the repacked tables (size,
+/// seq range, entry count from each new footer) in one forged manifest.
+pub fn install_tables(fs: &SimFs, rps: &[&Repacked]) {
+    let arc = verify_util::arc(fs);
     let mut st = verify_util::state(&arc, verify_util::dir());
     for level in st.levels.iter_mut() {
         for m in level.iter_mut() {
-            if m.number == t.meta.number {
-                m.size = pages.len() as u64 * PAGE_SIZE as u64;
-                m.min_seq = footer.min_seq;
-                m.max_seq = footer.max_seq;
-                m.entries = footer.entries;
+            if let Some(rp) = rps.iter().find(|r| r.number == m.number) {
+                m.size = rp.pages * PAGE_SIZE as u64;
+                m.min_seq = rp.footer.min_seq;
+                m.max_seq = rp.footer.max_seq;
+                m.entries = rp.footer.entries;
             }
         }
     }
     verify_util::install_manifest(&arc, verify_util::dir(), st);
-
-    let ts = verify_util::sim_tables(&fs);
-    let table = ts
-        .iter()
-        .find(|x| x.meta.number == t.meta.number)
-        .cloned()
-        .expect("fixture: the packed table");
-    let other = ts.iter().find(|x| x.meta.number != t.meta.number).cloned();
-    let fx = Fixture {
-        fs,
-        spec: spec.clone(),
-        opts: o,
-        model,
-        ents,
-        table,
-        other,
-        dict,
-        packed_raw_bytes,
-    };
-    check_fixture(&fx);
-    fx
 }
 
 /// The fixture's shape, loudly.
@@ -636,6 +833,14 @@ pub fn packed_store(spec: &Spec) -> Fixture {
 pub fn check_fixture(fx: &Fixture) {
     let what = fx.what();
     let f = &fx.table.footer;
+    if fx.spec.twin != Twin::Packed {
+        assert_eq!(f.codec.codec_mask, 0, "{what}: fixture: a twin is codec 0");
+        assert!(
+            f.codec.dicts.is_empty(),
+            "{what}: fixture: a twin has no dictionary"
+        );
+        return;
+    }
     assert_eq!(f.codec.codec_mask, 0b10, "{what}: fixture: codec_mask");
     assert_eq!(
         f.codec.dicts.len(),
@@ -658,9 +863,11 @@ pub fn check_fixture(fx: &Fixture) {
         "{what}: fixture: a raw value out of line"
     );
     assert!(
-        fx.ents
-            .iter()
-            .any(|e| matches!(&e.form, Form::Raw(v) if v.len() == LARGE_LEN)),
+        fx.spec.overrides.iter().any(|o| o.i == LARGE_AT)
+            || fx
+                .ents
+                .iter()
+                .any(|e| matches!(&e.form, Form::Raw(v) if v.len() == LARGE_LEN)),
         "{what}: fixture: the large value"
     );
     if fx.spec.shape == Shape::L0 {

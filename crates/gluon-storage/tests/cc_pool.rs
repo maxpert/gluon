@@ -27,14 +27,21 @@
 //!   that fits the other shares with metadata at its floor but not the pool
 //!   too is refused, the message naming the decoder pool;
 //! - a table's dictionary is charged to its metadata on the first read of
-//!   a packed value (whatever that read returns before C8), not on a raw
-//!   read, once, and released when the table is evicted; under 8 reader
-//!   threads and an evicting thread, the metadata share's live bytes come
-//!   back to the baseline after a final eviction (no charge leaked or
-//!   doubled);
+//!   a packed value (slice CD: which reads its value exactly since C8),
+//!   not on a raw read, once, and released when the table is evicted;
+//!   under 8 reader threads and an evicting thread, every read is exact,
+//!   the metadata share's live bytes stay within one load's charge (with
+//!   the dictionary) and the readers' scratch above the baseline at every
+//!   read, and come back to the baseline after a final eviction (no charge
+//!   leaked or doubled);
 //! - no pool context is held across a read: an `Fs` that checks
 //!   `held_by_this_thread() == 0` at every read sees none held through
 //!   `Db::verify` (which decodes every packed value) and packed gets.
+//!
+//! - slice CD, CC review minor 3 (canary build, fault injection
+//!   `RebindPanics`): a panic inside a checkout's rebind does not leak the
+//!   context (N = 1: the next checkout does not wait) nor leave it bound
+//!   to a dictionary it never copied.
 //!
 //! Seeds: `GLUON_CC_SEEDS` (default 4), `GLUON_CC_SEED=n` replays one.
 //!
@@ -561,7 +568,7 @@ fn dictionary_is_metadata_charged_at_packed_page_in_and_freed_on_eviction() {
         &db,
         &packed[0],
         fx.model[&packed[0]].as_ref(),
-        true,
+        false,
         "packed read",
     );
     let c2 = charge_of(&db, n).expect("still loaded");
@@ -573,7 +580,7 @@ fn dictionary_is_metadata_charged_at_packed_page_in_and_freed_on_eviction() {
         &db,
         &packed[1],
         fx.model[&packed[1]].as_ref(),
-        true,
+        false,
         "packed read",
     );
     assert_eq!(charge_of(&db, n), Some(c2), "charged once");
@@ -595,19 +602,34 @@ fn dictionary_is_metadata_charged_at_packed_page_in_and_freed_on_eviction() {
 }
 
 /// Metadata-share invariant: 8 readers of packed and raw keys and one
-/// thread evicting; after a final eviction the metadata share's live bytes
-/// are back to the baseline, and the pool term never moved.
+/// thread evicting; every read answers the model exactly (since C8, no
+/// `Corruption` accepted); at every read the metadata share's live bytes
+/// stay within the baseline plus one load of the table with its
+/// dictionary plus each reader's scratch (64 KiB stored, 64 KiB decoded:
+/// §5.5), so no charge leaks or doubles on the way; after a final eviction
+/// they are back to the baseline, and the pool term never moved.
 #[test]
 fn dictionary_charges_balance_under_8_threads() {
     for seed in seeds(4) {
         let fx = packed_store(&Spec::new(Shape::L1, ValueLayout::Runs, true));
         let db = Arc::new(Db::open(fx.dyn_fs(), verify_util::dir(), unpinned(&fx)).expect("open"));
+        // One load with the dictionary: its charge.
+        let pk = fx.packed_keys()[0].clone();
+        check_get(
+            &db,
+            &pk,
+            fx.model[&pk].as_ref(),
+            false,
+            "fixture: packed read",
+        );
+        let full = charge_of(&db, fx.table.meta.number).expect("fixture: loaded");
         db.empty_table_cache();
         assert!(
             db.table_charges().is_empty(),
             "seed {seed}: fixture: the table unloaded"
         );
         let base = db.memory_usage().metadata.live;
+        let bound = base + full + 8 * 2 * 65_536;
         let keys: Arc<Vec<Vec<u8>>> = Arc::new(fx.model.keys().cloned().collect());
         let model = Arc::new(fx.model.clone());
         let stop = Arc::new(AtomicBool::new(false));
@@ -638,7 +660,6 @@ fn dictionary_charges_balance_under_8_threads() {
                         let k = &keys[r.below(keys.len() as u64) as usize];
                         match db.get(k) {
                             Ok(v) if v.as_ref() == model[k].as_ref() => {}
-                            Err(Error::Corruption(_)) => {}
                             _ => {
                                 bad.fetch_add(1, Ordering::Relaxed);
                             }
@@ -646,6 +667,9 @@ fn dictionary_charges_balance_under_8_threads() {
                         let u = db.memory_usage();
                         if u.decoder_pool.live != pool {
                             bad.fetch_add(1 << 32, Ordering::Relaxed);
+                        }
+                        if u.metadata.live > bound {
+                            bad.fetch_add(1 << 48, Ordering::Relaxed);
                         }
                     }
                 })
@@ -659,9 +683,9 @@ fn dictionary_charges_balance_under_8_threads() {
         evict.join().expect("evictor");
         let b = bad.load(Ordering::Relaxed);
         assert_eq!(
-            (b & 0xFFFF_FFFF, b >> 32),
-            (0, 0),
-            "seed {seed}: (wrong reads, pool term moved)"
+            (b & 0xFFFF_FFFF, (b >> 32) & 0xFFFF, b >> 48),
+            (0, 0, 0),
+            "seed {seed}: (wrong reads, pool term moved, metadata live above {bound} B = base {base}              + one load {full} + 8 readers' scratch)"
         );
         db.empty_table_cache();
         let u = db.memory_usage();
@@ -780,7 +804,7 @@ fn no_context_is_held_across_a_read() {
         );
         for k in fx.packed_keys().iter().take(20) {
             db.empty_table_cache();
-            check_get(&db, k, fx.model[k].as_ref(), true, &what);
+            check_get(&db, k, fx.model[k].as_ref(), false, &what);
         }
         assert!(
             fs.reads.load(Ordering::Relaxed) > 0,
@@ -837,6 +861,62 @@ mod canaries {
             cc::Canary::PoolKeyedByDictId,
             "pool_is_keyed_by_table_and_slot_not_dict_id",
             super::pool_is_keyed_by_table_and_slot_not_dict_id,
+        );
+    }
+
+    /// Slice CD, CC review minor 3 (fault injection, `RebindPanics`): a
+    /// panic inside the rebind of a checkout does not leak the context.
+    /// N = 1: a checkout for `(1, 1)` that must rebind panics (planted on
+    /// this thread); then a checkout for `(1, 1)` on another thread gets
+    /// the one context without waiting (a leaked context would leave it
+    /// waiting for ever: seen as `waits` = 1, and that thread is left
+    /// blocked) and decodes right (the context is not left bound to a
+    /// dictionary it never copied), and so does one for `(2, 1)`.
+    #[test]
+    fn rebind_panic_does_not_leak_the_context() {
+        use std::sync::Arc;
+
+        let pool = Arc::new(super::DecoderPool::new(1).expect("pool"));
+        let (enc, dict) = super::dict_of(1_000, 7);
+        let (raw, stored) = super::packed(enc.as_ref(), 4_000, 11);
+        cc::plant(Some(cc::Canary::RebindPanics));
+        let p = super::no_panic(|| {
+            let _c = pool.checkout(1, 1, &dict);
+        });
+        cc::plant(None);
+        assert!(p.is_err(), "fixture: the planted rebind panic happened");
+        assert_eq!(
+            super::compress::held_by_this_thread(),
+            0,
+            "no context counted as held here"
+        );
+        for table in [1u64, 2] {
+            let h = {
+                let (pool, dict, stored, raw) =
+                    (Arc::clone(&pool), dict.clone(), stored.clone(), raw.clone());
+                std::thread::spawn(move || {
+                    let mut c = pool.checkout(table, 1, &dict);
+                    let mut out = Vec::new();
+                    c.unpack_into(&stored, &mut out).expect("decode");
+                    assert!(out == raw, "table {table}: a wrong decode after the panic");
+                })
+            };
+            while !h.is_finished() {
+                assert!(
+                    pool.stats().waits == 0,
+                    "table {table}: the checkout after a rebind panic waits: the context leaked ({:?})",
+                    pool.stats()
+                );
+                std::thread::yield_now();
+            }
+            h.join()
+                .unwrap_or_else(|_| panic!("table {table}: the checkout's thread failed"));
+        }
+        assert_eq!(
+            pool.stats().waits,
+            0,
+            "no checkout ever waited: {:?}",
+            pool.stats()
         );
     }
 }

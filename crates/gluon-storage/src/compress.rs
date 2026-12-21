@@ -582,6 +582,9 @@ impl ValueDecoder {
 
     /// Binds the context to another dictionary (one copy of it).
     pub fn rebind(&mut self, dict: &TableDict) {
+        if canary::planted() == Some(canary::Canary::RebindPanics) {
+            panic!("planted: a panic inside the decoder context's rebind");
+        }
         self.d.rebind(&dict.dict);
         self.no_dict = dict.as_bytes().is_empty();
     }
@@ -716,6 +719,11 @@ pub struct PoolStats {
     pub rebinds: u64,
     /// Checkouts that found every context checked out and waited.
     pub waits: u64,
+    /// Slice CD (C8, C10): values decoded through checked-out contexts
+    /// (each `unpack_into`, `unpack_ref` or `unpack_ruled` call on a
+    /// [`PooledDecoder`], whatever it returns): the decode counter of the
+    /// read-path tests. Not counted yet (red commit).
+    pub decodes: u64,
 }
 
 /// Slice CC (C7, design 06 §5.3, §6.2): the fixed pool of N decoder
@@ -1011,6 +1019,12 @@ pub mod canary {
         /// `dict_id`, not by `(table, slot)`. Must fail `cc_pool`'s
         /// `pool_is_keyed_by_table_and_slot_not_dict_id`.
         PoolKeyedByDictId,
+        /// Fault injection, not a bug (slice CD, CC review minor 3):
+        /// `ValueDecoder::rebind` panics. A panic in the rebind inside
+        /// `DecoderPool::checkout` must not leak the context: with N = 1
+        /// the next checkout must still get it (`cc_pool`'s
+        /// `canaries::rebind_panic_does_not_leak_the_context`).
+        RebindPanics,
     }
 
     thread_local! {
@@ -1038,6 +1052,7 @@ mod canary {
         VerifyMismatch,
         PoolGrows,
         PoolKeyedByDictId,
+        RebindPanics,
     }
 
     #[inline(always)]
@@ -1070,6 +1085,56 @@ mod tests {
             c.unpack_into(&stored, &mut out).unwrap();
             assert_eq!(out, raw);
             assert_eq!(c.memory_bytes(), DECODER_CONTEXT_BYTES, "dictionary {n} B");
+        }
+    }
+
+    /// Slice CD (CC review, item 7: the pool's "fixed bytes" tests measured
+    /// a constant): the largest decode, 65,536 B (F6's bound), through
+    /// `unpack_into` and `unpack_ref`, bound to dictionaries of 0, 1 and
+    /// 65,535 B (the slot-0 path decodes into a padded `out`), leaves the
+    /// context at the pinned constant.
+    #[test]
+    fn pool_context_bytes_hold_through_a_65536_byte_decode() {
+        let mut c = ValueDecoder::fixed(gluon_simd::kernels().level()).unwrap();
+        let mut e = ValueEncoder::new().unwrap();
+        // A 251-byte unit repeated: packs far under the 12.5% gate.
+        let unit: Vec<u8> = (0..251u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let raw: Vec<u8> = unit.iter().copied().cycle().take(MAX_RAW_LEN).collect();
+        for n in [0usize, 1, MAX_DICT_LEN] {
+            let src = vec![b'x'; n];
+            let enc = (n > 0).then(|| TableEncDict::from_bytes(&src).unwrap());
+            let d = match &enc {
+                Some(enc) => TableDict::new(enc.as_bytes()).unwrap(),
+                None => TableDict::none(),
+            };
+            c.rebind(&d);
+            let mut stored = Vec::new();
+            assert!(
+                matches!(
+                    e.pack(&raw, enc.as_ref(), 512, &mut stored),
+                    Packed::Stored(_)
+                ),
+                "test bug: the 65,536 B value does not pack (dictionary {n} B)"
+            );
+            let mut out = Vec::new();
+            c.unpack_into(&stored, &mut out).unwrap();
+            assert!(out == raw, "unpack_into, dictionary {n} B");
+            assert_eq!(
+                c.memory_bytes(),
+                DECODER_CONTEXT_BYTES,
+                "after unpack_into, dictionary {n} B"
+            );
+            assert!(
+                c.unpack_ref(&stored).unwrap() == &raw[..],
+                "unpack_ref, dictionary {n} B"
+            );
+            assert_eq!(
+                c.memory_bytes(),
+                DECODER_CONTEXT_BYTES,
+                "after unpack_ref, dictionary {n} B"
+            );
         }
     }
 }

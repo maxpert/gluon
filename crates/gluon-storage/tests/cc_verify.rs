@@ -22,14 +22,18 @@
 //! - fsck prints `packed_values` and the F14 rule with its slot, in text and
 //!   JSON.
 //!
-//! **Before C8 (CB review minor 5):** the store opens a codec-1 table (C6
-//! needs `Db::verify` on it, and C7 charges its dictionary at page-in), so
-//! the choice pinned here is the second of the brief's two: a read never
-//! returns a packed value's stored bytes. `get`, `multi_get` and `scan` of
-//! a packed key answer its raw value (after C8) or `Corruption` (before);
-//! raw keys and tombstones of the same table read the model; and a
-//! `compact_all` (whatever it returns) never leaves a packed key reading
-//! its stored bytes.
+//! **Slice CD (C8, C10) replaces CC's pin (CB review minor 5):** a read
+//! never returns a packed value's stored bytes, and since C8 and C10 it
+//! returns the raw value, exactly: `get`, `multi_get` and `scan` of every
+//! key read the model (no `Corruption` accepted), and a `compact_all` over
+//! packed inputs succeeds and every key reads the model, before and after
+//! a reopen.
+//!
+//! **Slice CD, CC review minor 2 and test gaps (item 7):** a damaged value
+//! page under a packed value is its checksum problem alone (no decode rule,
+//! no spurious F16 on an intact footer), runs and ILV; a damaged key page
+//! suppresses F16 (the sum is unknown); a clean L1 + ILV + dictionary
+//! store verifies clean, decoding every packed value.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test cc_verify`.
 
@@ -460,12 +464,11 @@ fn fsck_reports_packed_values_and_the_dictionary_slot() {
     );
 }
 
-// ───────────────────────────── never the stored bytes (CB minor 5) ─────────────────────────────
+// ───────────────────────────── never the stored bytes (CB minor 5, CD) ─────────────────────────────
 
-/// Raw keys and tombstones read the model; a packed key reads its raw
-/// value or `Corruption`, never its stored bytes; the same through
-/// `multi_get`. Raw keys are read first (a `Corruption` may isolate the
-/// table).
+/// Raw keys and tombstones read the model; since C8 a packed key reads its
+/// raw value exactly (never its stored bytes, never `Corruption`); the
+/// same through `multi_get`.
 #[test]
 fn gets_never_return_a_packed_values_stored_bytes() {
     for spec in clean_specs() {
@@ -476,7 +479,7 @@ fn gets_never_return_a_packed_values_stored_bytes() {
             check_get(&db, k, fx.model[k].as_ref(), false, &what);
         }
         for k in fx.packed_keys() {
-            check_get(&db, &k, fx.model[&k].as_ref(), true, &what);
+            check_get(&db, &k, fx.model[&k].as_ref(), false, &what);
         }
         let keys = fx.packed_keys();
         let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
@@ -490,15 +493,14 @@ fn gets_never_return_a_packed_values_stored_bytes() {
                     );
                 }
             }
-            Err(Error::Corruption(_)) => {}
             Err(e) => panic!("{what}: multi_get: {e}"),
         }
         db.close().expect("close");
     }
 }
 
-/// A scan answers the model's live entries exactly, or `Corruption`; never
-/// a packed value's stored bytes.
+/// A scan answers the model's live entries exactly (C10: no `Corruption`
+/// accepted); never a packed value's stored bytes.
 #[test]
 fn scans_never_return_a_packed_values_stored_bytes() {
     for spec in clean_specs() {
@@ -522,7 +524,6 @@ fn scans_never_return_a_packed_values_stored_bytes() {
                     );
                 }
             }
-            Err(Error::Corruption(_)) => {}
             Err(e) => panic!("{what}: scan: {e}"),
         }
         db.close().expect("close");
@@ -530,8 +531,9 @@ fn scans_never_return_a_packed_values_stored_bytes() {
 }
 
 /// A compaction whose input holds packed values never writes their stored
-/// bytes out as values: whatever `compact_all` returns, every key reads
-/// the model or `Corruption`, and after a reopen too.
+/// bytes out as values: since C10 (compaction inputs are the table
+/// iterator, which decodes what it visits) `compact_all` succeeds and
+/// every key reads the model exactly, and after a reopen too.
 #[test]
 fn compaction_never_writes_stored_bytes_as_values() {
     for spec in [
@@ -541,22 +543,147 @@ fn compaction_never_writes_stored_bytes_as_values() {
         let fx = packed_store(&spec);
         let what = fx.what();
         let db = fx.open_ok();
-        let r = no_panic(|| db.compact_all()).unwrap_or_else(|p| panic!("{what}: {p}"));
-        let what = format!("{what}: after compact_all ({r:?})");
+        no_panic(|| db.compact_all())
+            .unwrap_or_else(|p| panic!("{what}: compact_all panicked: {p}"))
+            .unwrap_or_else(|e| panic!("{what}: compact_all: {e}"));
+        let what = format!("{what}: after compact_all");
         for (k, v) in &fx.model {
-            check_get(&db, k, v.as_ref(), true, &what);
+            check_get(&db, k, v.as_ref(), false, &what);
         }
         db.close().expect("close");
         let db = fx.open_ok();
         for (k, v) in &fx.model {
-            check_get(&db, k, v.as_ref(), true, &format!("{what}, reopened"));
+            check_get(&db, k, v.as_ref(), false, &format!("{what}, reopened"));
         }
         db.close().expect("close");
     }
 }
 
+// ───────────────────────────── damaged pages (CC minor 2, item 7) ─────────────────────────────
+
+/// The file offset of a kind 5 entry's stored bytes, when they lie
+/// contiguous in the file and alone there.
+fn kind5_at(fx: &Fixture) -> (Ent, usize) {
+    let b = &fx.table.bytes;
+    for e in fx.packed().into_iter().filter(|e| e.is_kind5()) {
+        let Form::Packed { stored, .. } = &e.form else {
+            unreachable!()
+        };
+        let hits: Vec<usize> = b
+            .windows(stored.len())
+            .enumerate()
+            .filter(|(_, w)| *w == &stored[..])
+            .map(|(i, _)| i)
+            .take(2)
+            .collect();
+        if hits.len() == 1 {
+            return (e.clone(), hits[0]);
+        }
+    }
+    panic!(
+        "{}: fixture: no kind 5 value contiguous in the file",
+        fx.what()
+    )
+}
+
+fn has_rule(r: &VerifyReport, rules: &[Rule]) -> bool {
+    r.problems
+        .iter()
+        .any(|p| p.rule.as_ref().is_some_and(|f| rules.contains(&f.rule)))
+}
+
+/// CC review minor 2 and item 7: a byte flipped in the value page under a
+/// kind 5 value (so no `rhash` passes): in its `raw_len` varint (minor 2:
+/// summed before the page hashes are checked, a spurious F16), and in its
+/// block. Verify reports the page's checksum (`rhash`) problem and no
+/// decode rule (F6, F7, F9: a gathered value over a bad page is not
+/// decoded) and no F16 (the footer is intact; the `raw_len` sum is
+/// unknown, not wrong). Runs and ILV, with a dictionary and without.
+#[test]
+fn damaged_value_page_under_a_packed_value_is_its_checksum_alone() {
+    for spec in [
+        Spec::new(Shape::L0, ValueLayout::Runs, true),
+        Spec::new(Shape::L1, ValueLayout::Runs, false),
+        Spec::new(Shape::L0, ilv4(), true),
+        Spec::new(Shape::L1, ilv4(), false),
+    ] {
+        for off in [0usize, 4] {
+            let fx = packed_store(&spec);
+            let (e, at) = kind5_at(&fx);
+            let at = at + off;
+            edit_byte(&fx, (at / 4096) as u32, at % 4096, |b| b ^ 0x01);
+            let what = format!(
+                "{}: value page {}, byte {off} of the stored bytes of {}",
+                fx.what(),
+                at / 4096,
+                cc_util::show(&e.key)
+            );
+            let r = verify(&fx);
+            assert!(!r.is_clean(), "{what}: verify is clean");
+            assert!(
+                r.problems.iter().any(|p| p.kind == ProblemKind::Checksum),
+                "{what}: no checksum problem; {}",
+                show(&r)
+            );
+            assert!(
+                !has_rule(&r, &[Rule::F16]),
+                "{what}: a spurious F16 on an intact footer; {}",
+                show(&r)
+            );
+            assert!(
+                !has_rule(&r, &[Rule::F6, Rule::F7, Rule::F9]),
+                "{what}: a value over a damaged page was decoded; {}",
+                show(&r)
+            );
+        }
+    }
+}
+
+/// Item 7: a damaged key page (a byte of its heap flipped, not resealed)
+/// leaves the `raw_len` sum unknown: verify reports the key page and never
+/// F16. Runs and ILV.
+#[test]
+fn damaged_key_page_suppresses_f16() {
+    for spec in [
+        Spec::new(Shape::L0, ValueLayout::Runs, true),
+        Spec::new(Shape::L0, ilv4(), false),
+    ] {
+        let fx = packed_store(&spec);
+        let i = fx.first_kind2();
+        let kp = fx.key_page_of_kind2(i);
+        edit_byte(&fx, kp, 0x800, |b| b ^ 0x01);
+        let what = format!("{}: key page {kp} damaged", fx.what());
+        let r = verify(&fx);
+        assert!(
+            r.problems.iter().any(|p| p.kind == ProblemKind::Checksum),
+            "{what}: no checksum problem; {}",
+            show(&r)
+        );
+        assert!(
+            !has_rule(&r, &[Rule::F16]),
+            "{what}: F16 with a key page unread; {}",
+            show(&r)
+        );
+    }
+}
+
+/// Item 7 (`cc_impl_dict_specs` was deleted): a clean L1 + ILV +
+/// dictionary store verifies clean and decodes every packed value.
+#[test]
+fn l1_ilv_dictionary_store_verifies_clean() {
+    let fx = packed_store(&Spec::new(Shape::L1, ilv4(), true));
+    let what = fx.what();
+    let r = verify(&fx);
+    assert!(r.is_clean(), "{what}: {}", show(&r));
+    assert_eq!(
+        packed_values(&r, &fx),
+        fx.packed().len() as u64,
+        "{what}: packed_values (every packed entry decoded)"
+    );
+}
+
 #[allow(dead_code)]
-fn unused(_: ProblemKind) {}
+fn unused(_: ProblemKind, _: Error) {}
 
 // ───────────────────────────── canaries ─────────────────────────────
 

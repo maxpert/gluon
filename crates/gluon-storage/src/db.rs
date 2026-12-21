@@ -1051,6 +1051,10 @@ pub struct IterOptions<'a> {
     pub lower_bound: Option<&'a [u8]>,
     /// Exclusive upper bound on user keys. Copied by `Db::iter`.
     pub upper_bound: Option<&'a [u8]>,
+    /// Slice CD (C10, design 06 §5.2): a key-only scan. The iterator
+    /// positions on the same keys and decodes no packed value; `value()`
+    /// is not meaningful. Not honoured yet (red commit).
+    pub keys_only: bool,
 }
 
 impl<'a> IterOptions<'a> {
@@ -1069,6 +1073,12 @@ impl<'a> IterOptions<'a> {
     /// Sets the exclusive upper bound.
     pub fn upper_bound(mut self, k: &'a [u8]) -> Self {
         self.upper_bound = Some(k);
+        self
+    }
+
+    /// Slice CD (C10): a key-only scan (see the `keys_only` field).
+    pub fn keys_only(mut self) -> Self {
+        self.keys_only = true;
         self
     }
 }
@@ -4984,6 +4994,13 @@ impl Db {
             .as_ref()
             .and_then(|c| c.frame_arena())
             .and_then(|a| a.staging())
+    }
+
+    /// Slice CD (C8, C10): the store's decoder pool counters: checkouts,
+    /// rebinds, waits and decodes ([`crate::compress::PoolStats`]) since
+    /// the store opened.
+    pub fn decoder_pool_stats(&self) -> crate::compress::PoolStats {
+        self.core.decoder_pool.stats()
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.

@@ -20,10 +20,26 @@
 //! - **Crash:** repair of a packed store cut after a seeded number of
 //!   operations, `PowerLoss` or `Process`, up to 3 cycles per seed (until a cycle leaves it repaired): the
 //!   store opens as the old one or a repaired one, never anything else; no
-//!   original is gone; every raw key reads the model; a packed key reads
-//!   its value (the old store may answer `Corruption` before C8); a final
+//!   original is gone; every key reads the model (slice CD: the old store's
+//!   packed keys too, since C8; no `Corruption` accepted); a final
 //!   repair without a crash gives the reference report and a store that
 //!   reads the model.
+//!
+//! **Slice CD (CC review minors 1 and 4, item 7):**
+//!
+//! - a lost footer on a table with a dictionary and no large region: the
+//!   dictionary region is not read as group pages: no spurious lost range
+//!   (runs: `[largest, largest]`), no dictionary page in
+//!   `unreferenced_value_bytes` (ILV);
+//! - a lost footer with a dictionary on ILV and at L0 (raw key pages,
+//!   codec 0, beside slot-1 packed ones): the raw entries salvaged, the
+//!   packed ones lost with their ranges;
+//! - L1 + ILV + dictionary repairs whole;
+//! - the codec cursor's budget term: L0 tables with a dictionary of `L` B
+//!   each, as many as make `n × (window + decoder context + 65,536 + L)`
+//!   fit the background share by less than `n` bytes: repair is
+//!   `OverBudget` before any write (the dictionary read buffer, minor 4, is
+//!   charged too); the same tables raw repair.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 6; Small is at most 20),
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed.
@@ -33,6 +49,7 @@
 mod audit_util;
 mod bg_util;
 mod cc_util;
+mod cd_util;
 mod repair_util;
 mod verify_util;
 
@@ -256,6 +273,213 @@ fn lost_footer_salvages_slot0_packed_values() {
     );
 }
 
+// ───────────────────────────── slice CD: lost footers ─────────────────────────────
+
+/// The checks of a footer-lost repair of `fx` (a dictionary table): every
+/// raw entry and tombstone salvaged, every packed one lost and in a lost
+/// range, every lost range holding a packed key, no unreferenced value
+/// bytes (no value page is lost), and the repaired store reads the model
+/// less the packed keys (absent: a lost range never lets an older version
+/// through).
+fn lost_footer_loses_slot1_only(fx: &Fixture, what: &str) {
+    edit_byte(fx, fx.table.pages() - 1, 0x200, |b| b ^ 0x01);
+    let r = run_repair(fx, &fx.fs, false, what);
+    let tr = table(&r, fx.table.meta.number, what);
+    let packed = fx.packed_keys();
+    assert_eq!(
+        tr.entries_recovered,
+        KEYS - packed.len() as u64,
+        "{what}: entries_recovered (every raw entry and tombstone): {tr:?}"
+    );
+    for k in &packed {
+        in_a_lost_range(tr, k, what);
+    }
+    for lr in &tr.lost_ranges {
+        assert!(
+            packed.iter().any(|k| lr.contains(k)),
+            "{what}: a lost range with no packed key in it: {lr:?} (all: {:?})",
+            tr.lost_ranges
+        );
+    }
+    assert_eq!(
+        tr.unreferenced_value_bytes, 0,
+        "{what}: unreferenced_value_bytes (every value page is covered by a surviving key page)"
+    );
+    let mut want = fx.model.clone();
+    for k in &packed {
+        want.insert(k.clone(), None);
+    }
+    check_repaired(fx, &fx.fs, &want, what);
+}
+
+/// CC review minor 1 (`group_end_by_walk`): with no footer, the walk must
+/// not read the dictionary region as group pages. A table with a
+/// dictionary and no large region (key 7's large value replaced, so
+/// nothing masks it), its largest key raw: the footer damaged. Runs: no
+/// spurious lost range (`[largest, largest]`); ILV: the dictionary pages
+/// are not counted in `unreferenced_value_bytes`.
+#[test]
+fn lost_footer_does_not_walk_the_dictionary_region() {
+    for layout in [ValueLayout::Runs, ilv4()] {
+        let spec = Spec::new(Shape::L1, layout, true)
+            .with_value(LARGE_AT, b"no large value here".to_vec(), None)
+            .with_value(KEYS - 1, text(&mut SimRng::new(0xCD_0001), 60), None);
+        let fx = packed_store(&spec);
+        let what = format!("{}: footer damaged", fx.what());
+        assert!(
+            fx.table.large_pages().is_empty(),
+            "{what}: fixture: no large region"
+        );
+        assert!(
+            fx.table.footer.codec.dict_pages > 0,
+            "{what}: fixture: a dictionary region"
+        );
+        assert!(
+            !fx.packed_keys().contains(&key(KEYS - 1)),
+            "{what}: fixture: the largest key is raw"
+        );
+        lost_footer_loses_slot1_only(&fx, &what);
+    }
+}
+
+/// Item 7 (no test covered a footer-less table that mixes slot 0, its raw
+/// key pages, and slot 1, its packed ones, beyond L1 runs): ILV at L1, and
+/// runs and ILV at L0 (tombstones, and an L1 underlay).
+#[test]
+fn lost_footer_with_a_dictionary_on_ilv_and_l0() {
+    for spec in [
+        Spec::new(Shape::L1, ilv4(), true),
+        Spec::new(Shape::L0, ValueLayout::Runs, true),
+        Spec::new(Shape::L0, ilv4(), true),
+    ] {
+        let fx = packed_store(&spec);
+        let what = format!("{}: footer damaged", fx.what());
+        lost_footer_loses_slot1_only(&fx, &what);
+    }
+}
+
+/// Item 7 (`cc_impl_dict_specs` was deleted): L1 + ILV + dictionary
+/// repairs whole, through the manifest and with `rebuild_manifest`.
+#[test]
+fn l1_ilv_dictionary_store_repairs_whole() {
+    for rebuild in [false, true] {
+        let fx = packed_store(&Spec::new(Shape::L1, ilv4(), true));
+        let what = format!("{}, rebuild_manifest {rebuild}", fx.what());
+        let r = run_repair(&fx, &fx.fs, rebuild, &what);
+        let tr = table(&r, fx.table.meta.number, &what);
+        assert_eq!(
+            (tr.entries_recovered, tr.values_lost, tr.lost_ranges.len()),
+            (KEYS, 0, 0),
+            "{what}: (entries_recovered, values_lost, lost ranges): {tr:?}"
+        );
+        check_repaired(&fx, &fx.fs, &fx.model, &what);
+    }
+}
+
+// ───────────────────────────── slice CD: the codec budget term ─────────────────────────────
+
+/// A runs cursor's window (§I.5.3, `repair.rs` `window_pages`): one group
+/// at least (1 + the table's run pages, at most 64), 16 pages at least,
+/// no more than the group region, in bytes.
+fn runs_window(f: &gluon_storage::table2::Footer) -> u64 {
+    let runs = f.group_pages - f.key_pages;
+    let group = 1 + runs.min(64);
+    u64::from(group.max(16).min(f.group_pages.max(group))) * 4096
+}
+
+/// `n` L0 runs tables of the same 16 keys' shape (keys interleaved, so
+/// each is its own cursor), each with a dictionary of `l` bytes (or raw).
+fn budget_store(n: u64, l: usize, twin: Twin) -> cd_util::Multi {
+    let tables: Vec<cd_util::TableSpec> = (0..n)
+        .map(|t| {
+            let ents = (0..16u64)
+                .map(|j| (key(j * n + t), value(10 + j)))
+                .collect();
+            (ents, Some(cd_util::dict_of(l, 0xB0 + t)))
+        })
+        .collect();
+    cd_util::several_tables(
+        ValueLayout::Runs,
+        &tables,
+        twin,
+        &format!("{n} L0 tables, dictionaries of {l} B"),
+    )
+}
+
+/// CC review minor 4 and item 7 (`cursor_bytes` with `codec_mask != 0`
+/// was untested): each codec cursor needs its window, one decoder context
+/// and one 65,536 B decoded value, its dictionaries, and (minor 4) the
+/// buffer it reads them into. With `n` tables whose sum without that
+/// buffer fits the background share by less than `n` bytes, repair is
+/// `OverBudget` and changes nothing; the same tables raw repair.
+#[test]
+fn codec_cursors_are_charged_with_their_decoder_and_dictionary_buffer() {
+    use gluon_storage::budget::background_reserve;
+    use gluon_storage::compress::{DECODER_CONTEXT_BYTES, MAX_RAW_LEN};
+    let d = (DECODER_CONTEXT_BYTES + MAX_RAW_LEN) as u64;
+    let o = opts(ValueLayout::Runs);
+    let share = background_reserve(&o);
+    // The window depends a little on the dictionary (stored lengths): fix
+    // the point in a few rounds.
+    let mut w = runs_window(&budget_store(1, 30_000, Twin::Packed).tables[0].footer);
+    let mut found = None;
+    for _ in 0..4 {
+        let n = share.div_ceil(w + d + 60_000);
+        let l = (share / n).saturating_sub(w + d);
+        assert!(
+            (1_024..=65_535).contains(&l),
+            "test bug: share {share} B, window {w} B: dictionary {l} B over {n} tables"
+        );
+        let m = budget_store(n, l as usize, Twin::Packed);
+        let ws: Vec<u64> = m.tables.iter().map(|t| runs_window(&t.footer)).collect();
+        let dicts: u64 = m
+            .tables
+            .iter()
+            .flat_map(|t| t.footer.codec.dicts.iter().map(|x| u64::from(x.len)))
+            .sum();
+        let sum = ws.iter().sum::<u64>() + n * d + dicts;
+        if sum <= share && share - sum < n {
+            found = Some((m, n, l, sum));
+            break;
+        }
+        w = ws[0];
+    }
+    let (m, n, l, sum) = found.unwrap_or_else(|| {
+        panic!("test bug: no table count and dictionary length tie the share {share} B")
+    });
+    let what = format!(
+        "{}: share {share} B, without the dictionary buffer {sum} B",
+        m.what
+    );
+    let before = verify_util::image(&m.fs, verify_util::dir());
+    match no_panic(|| {
+        repair(
+            verify_util::arc(&m.fs),
+            verify_util::dir(),
+            &RepairOptions::new(o.clone()),
+        )
+    }) {
+        Err(p) => panic!("{what}: repair panicked: {p}"),
+        Ok(Err(gluon_storage::Error::OverBudget(_))) => {}
+        Ok(other) => panic!("{what}: want OverBudget, got {:?}", other.map(|r| r.lost())),
+    }
+    assert!(
+        verify_util::image(&m.fs, verify_util::dir()) == before,
+        "{what}: a repair refused OverBudget changed the store"
+    );
+    let raw = budget_store(n, l as usize, Twin::Raw);
+    let r = no_panic(|| {
+        repair(
+            verify_util::arc(&raw.fs),
+            verify_util::dir(),
+            &RepairOptions::new(o.clone()),
+        )
+    })
+    .unwrap_or_else(|p| panic!("{what} (raw): repair panicked: {p}"))
+    .unwrap_or_else(|e| panic!("{what}: the same tables raw must repair: {e:?}"));
+    assert!(!r.lost(), "{what} (raw): lost: {r:?}");
+}
+
 // ───────────────────────────── crash ─────────────────────────────
 
 const DEFAULT_SEEDS: u64 = 6;
@@ -325,7 +549,13 @@ fn check_crashed(
         }
     }
     for k in &packed {
-        check_get(&db, k, fx.model[k].as_ref(), after == After::Old, what);
+        check_get(
+            &db,
+            k,
+            fx.model[k].as_ref(),
+            false,
+            &format!("{what} ({after:?})"),
+        );
     }
     db.close().expect("close");
     after
