@@ -22,19 +22,37 @@
 //!   repaired store opens, reads every key of `A` and none of `B`.
 //! - **Control:** the same store without the swap verifies clean and
 //!   repairs losing nothing.
+//! - **Refused explicitly, not misread** (review round 1, finding 3): read
+//!   accounting (`meta_util::LogFs`) shows that repair, through the
+//!   manifest and with `rebuild_manifest`, reads no byte of the ILV table
+//!   but its footer page: no key page, no index page, no section page.
+//! - **With range tombstones** (finding 3): an ILV table whose footer has
+//!   `HAS_RANGE_DELS` (`ilv_rd_util`: the golden ILV table with a section,
+//!   at L1 over a runs table at L2) is refused the same way, and its
+//!   fragments are reported lost: `range_dels_lost`; the repair's
+//!   `last_seq` covers the section's `rd_max_seq`; `possible_resurrection`
+//!   holds a span over every fragment, and with `rebuild_manifest` (no
+//!   manifest record, and the section is not read) that span is unbounded
+//!   on both sides. The runs table is salvaged whole.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_refuse`.
 
 mod g1_util;
 mod g2_util;
 mod g3a_util;
+mod g3b_util;
 mod ilv_map_util;
 mod ilv_page_util;
+mod ilv_rd_util;
+mod meta_util;
+mod rdel_fmt_util;
+mod rdel_util;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gluon_storage::db::Db;
-use gluon_storage::repair::{RepairOptions, RepairReport, TableRepair, repair};
+use gluon_storage::repair::{KeyRange, RepairOptions, RepairReport, TableRepair, repair};
 
 use ilv_map_util::store::{self, KEYS, Store};
 use ilv_map_util::*;
@@ -160,5 +178,197 @@ fn repair_of_the_store_without_an_ilv_table_loses_nothing() {
             "control: {}",
             f.name
         );
+    }
+}
+
+// ─────────────────── review round 1, finding 3 ───────────────────
+
+/// Repair of the store in `dir` over `fs` (a logging wrapper), with
+/// `rebuild_manifest` or not.
+fn repair_on(
+    fs: Arc<dyn Fs>,
+    dir: &Path,
+    o: gluon_storage::Options,
+    rebuild: bool,
+    what: &str,
+) -> RepairReport {
+    let mut o = RepairOptions::new(o);
+    o.rebuild_manifest = rebuild;
+    no_panic(|| repair(fs, dir, &o))
+        .unwrap_or_else(|p| panic!("{what}: repair panicked: {p}"))
+        .unwrap_or_else(|e| panic!("{what}: repair aborted: {e}"))
+}
+
+/// The reads of table `number` (a file of `pages` pages) in `reads`: at
+/// least one, and every one inside its footer page.
+fn only_the_footer_read(reads: &[meta_util::Read], number: u64, pages: usize, what: &str) {
+    let foot = (pages as u64 - 1) * PAGE as u64;
+    let mine: Vec<(u64, u64)> = reads
+        .iter()
+        .filter(|r| r.table == number)
+        .map(|r| (r.offset, r.len))
+        .collect();
+    assert!(
+        !mine.is_empty(),
+        "{what}: repair never read the ILV table's footer"
+    );
+    let past: Vec<(u64, u64)> = mine
+        .iter()
+        .copied()
+        .filter(|&(o, l)| o < foot || o + l > foot + PAGE as u64)
+        .collect();
+    assert!(
+        past.is_empty(),
+        "{what}: repair read bytes of the ILV table other than its footer page \
+         (page {}): {past:?} (every read of it: {mine:?})",
+        pages - 1
+    );
+}
+
+/// Finding 3: the refusal comes before anything of the ILV table is read
+/// as a runs table: repair reads its footer page and nothing else of it.
+#[test]
+fn repair_reads_nothing_of_an_ilv_table_but_its_footer() {
+    for rebuild in [false, true] {
+        let what = if rebuild {
+            "rebuild_manifest"
+        } else {
+            "through the manifest"
+        };
+        let s = store::build();
+        let twin = s.make_b_ilv();
+        let log = meta_util::LogFs::over(s.fs());
+        log.set_logging(true);
+        let r = repair_on(log.arc(), Path::new(DIR), store::options(), rebuild, what);
+        let reads = log.since(0);
+        only_the_footer_read(&reads, s.b.number, twin.len(), what);
+        // Control: the runs table was read past its footer (salvaged).
+        assert!(
+            reads
+                .iter()
+                .any(|x| x.table == s.a.number && x.offset < (s.a.pages.len() as u64 - 1) * 4096),
+            "{what}: control: the runs table's key pages were not read"
+        );
+        check_repair(&s, &r, what);
+    }
+}
+
+/// The fragments of the range-tombstone case: bounded above, so the
+/// manifest's span of them is bounded.
+fn bounded_frags() -> Vec<RdFrag> {
+    vec![
+        rd_frag(b"k0050", Some(b"k0060"), &[5000, 4000]),
+        rd_frag(b"k0150", Some(b"k0170"), &[5100]),
+    ]
+}
+
+/// Finding 3: an ILV table with range tombstones is refused, reading only
+/// its footer, and its fragments are reported lost: `range_dels_lost`,
+/// `last_seq` at or above `rd_max_seq`, and a resurrection span over every
+/// fragment (unbounded on both sides with `rebuild_manifest`).
+#[test]
+fn repair_refuses_an_ilv_table_with_range_tombstones() {
+    for rebuild in [false, true] {
+        let what = if rebuild {
+            "rebuild_manifest"
+        } else {
+            "through the manifest"
+        };
+        let s = ilv_rd_util::build(bounded_frags());
+        let rd = s.t.footer.rd.expect("fixture: rd");
+        let log = meta_util::LogFs::over(Arc::new(s.sim.clone()));
+        log.set_logging(true);
+        let r = repair_on(
+            log.arc(),
+            ilv_rd_util::dir(),
+            ilv_rd_util::opts(),
+            rebuild,
+            what,
+        );
+        only_the_footer_read(&log.since(0), ilv_rd_util::ILV_N, s.pages.len(), what);
+
+        let t = r
+            .tables
+            .iter()
+            .find(|t| t.number == ilv_rd_util::ILV_N)
+            .unwrap_or_else(|| panic!("{what}: the ILV table is not in the report: {r:?}"));
+        assert_eq!(
+            (t.entries_recovered, t.values_lost),
+            (0, 0),
+            "{what}: entries were read from the ILV table: {t:?}"
+        );
+        assert!(
+            t.range_dels_lost,
+            "{what}: the ILV table's range tombstones are not reported lost: {t:?}"
+        );
+        for e in s.t.spec.key_pages.iter().flatten() {
+            assert!(
+                t.lost_ranges.iter().any(|lr| lr.contains(&e.key)),
+                "{what}: key {} of the ILV table is in no lost range: {:?}",
+                String::from_utf8_lossy(&e.key),
+                t.lost_ranges
+            );
+        }
+        assert!(
+            r.last_seq >= rd.max_seq,
+            "{what}: last_seq {} is below the section's rd_max_seq {}",
+            r.last_seq,
+            rd.max_seq
+        );
+        // Every key a lost fragment covered may resurrect: some reported
+        // span holds each fragment's start and the last key below its end.
+        let spans = &r.possible_resurrection;
+        for f in &s.frags {
+            let below_end = f.end.as_ref().map(|e| {
+                let mut k = e.clone();
+                *k.last_mut().unwrap() -= 1;
+                k
+            });
+            assert!(
+                spans
+                    .iter()
+                    .any(|sp| sp.contains(&f.start)
+                        && below_end.as_ref().is_none_or(|k| sp.contains(k))),
+                "{what}: no possible_resurrection span holds the lost fragment {f:?}: {spans:?}"
+            );
+        }
+        if rebuild {
+            let unbounded = KeyRange {
+                lower: None,
+                upper: None,
+            };
+            assert!(
+                spans.contains(&unbounded),
+                "rebuild_manifest: the lost section's span is not unbounded: {spans:?}"
+            );
+        }
+        // The runs table at L2 is salvaged whole.
+        let d = r
+            .tables
+            .iter()
+            .find(|t| t.number == ilv_rd_util::DEEP_N)
+            .unwrap_or_else(|| panic!("{what}: the runs table is not in the report: {r:?}"));
+        assert_eq!(
+            (
+                d.entries_recovered,
+                d.values_lost,
+                d.lost_ranges.len(),
+                d.range_dels_lost
+            ),
+            (ilv_rd_util::DEEP_KEYS, 0, 0, false),
+            "{what}: the runs table is not salvaged whole: {d:?}"
+        );
+        // The repaired store opens and reads the runs table's keys.
+        let db = ilv_rd_util::open_on(Arc::new(s.sim.clone()), ilv_rd_util::opts())
+            .unwrap_or_else(|e| panic!("{what}: reopen after repair: {e}"));
+        for i in [0, 49, 100, 199] {
+            assert_eq!(
+                db.get(&ilv_rd_util::deep_key(i))
+                    .unwrap_or_else(|e| panic!("{what}: get k{i:04}: {e}")),
+                Some(format!("value-{i:010}").into_bytes()),
+                "{what}: k{i:04} after repair"
+            );
+        }
+        db.close().expect("close");
     }
 }

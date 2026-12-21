@@ -32,14 +32,31 @@
 //! - **Runs tables** keep a zero `0xF4`, flag bit 1 clear, `ilv_map_pages`
 //!   0, `context().ilv` clear and no offsets; the builder's bytes still
 //!   equal slice 038's reference writer's.
+//! - **Range tombstones on an ILV table** (review round 1, finding 1):
+//!   §I.2.4 puts the section between the filter and the map, so its first
+//!   page is `index_first − ilv_map_pages − rd_pages` (P3). The assembler
+//!   writes a section there (one page, and three pages; one map page and
+//!   two). Opened Full at every level, `range_dels()` is the fragments
+//!   written. In a store (the table at L1 by a hand-written manifest edit,
+//!   over an L2 table of keys `k0000..k0199` that its fragments cover in
+//!   part): loaded Full, loaded as a shell (each shell load reads the
+//!   section in one read of exactly its pages, and no load reads a map
+//!   page), and promoted from a shell, each reads the table's list
+//!   (`range_del_stats`) and every key of the L2 table as the fragments
+//!   say.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_map_format`.
 
 mod g1_util;
 mod g2_util;
 mod g3a_util;
+mod g3b_util;
 mod ilv_map_util;
 mod ilv_page_util;
+mod ilv_rd_util;
+mod meta_util;
+mod rdel_fmt_util;
+mod rdel_util;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -687,4 +704,223 @@ fn the_assembled_key_pages_pass_the_il1_parsers() {
             assert_eq!(owners, 1, "{name}: value page {v}'s owners");
         }
     }
+}
+
+// ───────────────────── range tombstones (review round 1) ─────────────────────
+
+/// The ILV tables with a section: the golden table and the two-map-page
+/// table, each with a one-page and a three-page section.
+fn rd_tables() -> Vec<(String, Built)> {
+    let mut out = Vec::new();
+    for (name, spec) in [
+        ("golden", golden_spec()),
+        ("two map pages", two_map_pages_spec()),
+    ] {
+        for big in [false, true] {
+            let t = with_rd(spec.clone(), rd_frags(big));
+            let rd = t.footer.rd.unwrap();
+            out.push((
+                format!(
+                    "{name}, {} section page(s), {} map page(s)",
+                    rd.pages, t.map_pages
+                ),
+                t,
+            ));
+        }
+    }
+    let pages: Vec<(u32, u32)> = out
+        .iter()
+        .map(|(_, t)| (t.footer.rd.unwrap().pages, t.map_pages))
+        .collect();
+    assert_eq!(
+        pages,
+        vec![(1, 1), (3, 1), (1, 2), (3, 2)],
+        "fixture: (section pages, map pages)"
+    );
+    out
+}
+
+/// §I.2.4, P3: a Full open of an ILV table with range tombstones finds the
+/// section at `index_first − ilv_map_pages − rd_pages`, before the map,
+/// and reads the fragments written; the map's offsets are unchanged by it.
+#[test]
+fn a_full_open_of_an_ilv_table_reads_its_range_tombstones() {
+    for (what, t) in rd_tables() {
+        for k in levels() {
+            let what = format!("{what}: level {}", k.level());
+            let tb = open_at(&t.pages, k).unwrap_or_else(|e| panic!("{what}: open: {e}"));
+            assert_eq!(*tb.footer(), t.footer, "{what}: the parsed footer");
+            assert!(tb.context().ilv, "{what}: context().ilv is clear");
+            let list = tb
+                .range_dels()
+                .unwrap_or_else(|| panic!("{what}: range_dels() is None"));
+            assert_eq!(
+                frags_of_list(list),
+                t.spec.range_dels,
+                "{what}: range_dels() is not the fragments written"
+            );
+            for i in 0..t.footer.key_pages {
+                assert_eq!(
+                    tb.ilv_map_offset(i),
+                    Some(t.offsets[i as usize]),
+                    "{what}: key page {i}'s offset"
+                );
+            }
+        }
+    }
+}
+
+/// The same table without the section opens with the same offsets: the
+/// section moves the map, not the offsets (they are relative to the map).
+#[test]
+fn range_tombstones_move_the_map_not_its_offsets() {
+    let plain = golden();
+    let t = with_rd(golden_spec(), rd_frags(true));
+    assert_eq!(
+        t.map_first,
+        plain.map_first + 3,
+        "fixture: the map moved by the section"
+    );
+    let a = open_ok(&plain.pages, "no section");
+    let b = open_ok(&t.pages, "a three-page section");
+    for i in 0..4 {
+        assert_eq!(
+            a.ilv_map_offset(i),
+            b.ilv_map_offset(i),
+            "key page {i}: the offset moved with the section"
+        );
+    }
+    assert!(a.range_dels().is_none(), "no section: no list");
+}
+
+/// Review round 1, finding 1, at the engine: an ILV table with range
+/// tombstones, loaded Full, applies its fragments.
+#[test]
+fn a_store_reads_an_ilv_tables_range_tombstones_loaded_full() {
+    let s = ilv_rd_util::build(rd_frags(false));
+    let db = ilv_rd_util::open_on(Arc::new(s.sim.clone()), ilv_rd_util::opts())
+        .unwrap_or_else(|e| panic!("Full: open: {e}"));
+    ilv_rd_util::check_reads(&db, &s.frags, "Full");
+    assert_eq!(
+        ilv_rd_util::form(&db),
+        Some(gluon_storage::table_cache::TableForm::Full),
+        "fixture: the ILV table is Full"
+    );
+    ilv_rd_util::check_list(&db, &s, "Full");
+    db.close().expect("close");
+}
+
+/// Review round 1, finding 1, the shell's path (`Table2::read_section`):
+/// a shell reads the section in one read of exactly its pages, before the
+/// map (which it does not read), and applies its fragments.
+#[test]
+fn a_store_reads_an_ilv_tables_range_tombstones_as_a_shell() {
+    let s = ilv_rd_util::build(rd_frags(false));
+    let log = meta_util::LogFs::over(Arc::new(s.sim.clone()));
+    log.set_logging(true);
+    let m = log.mark();
+    let db = ilv_rd_util::open_on(log.arc(), ilv_rd_util::shell_opts())
+        .unwrap_or_else(|e| panic!("shell: open: {e}"));
+    ilv_rd_util::check_reads(&db, &s.frags, "shell");
+    assert_eq!(
+        ilv_rd_util::form(&db),
+        Some(gluon_storage::table_cache::TableForm::Shell),
+        "fixture: the ILV table is a shell"
+    );
+    let rd = s.t.footer.rd.unwrap();
+    let sec = (
+        u64::from(s.t.rd_first) * PAGE as u64,
+        u64::from(rd.pages) * PAGE as u64,
+    );
+    let map = (
+        u64::from(s.t.map_first) * PAGE as u64,
+        u64::from(s.t.map_pages) * PAGE as u64,
+    );
+    let reads: Vec<(u64, u64)> = log
+        .since(m)
+        .into_iter()
+        .filter(|r| r.table == ilv_rd_util::ILV_N)
+        .map(|r| (r.offset, r.len))
+        .collect();
+    let touching = |(at, len): (u64, u64)| -> Vec<(u64, u64)> {
+        reads
+            .iter()
+            .copied()
+            .filter(|&(o, l)| o < at + len && at < o + l)
+            .collect()
+    };
+    // A shell over a 1-byte share may be loaded again for each get (each
+    // load reads the tail, then the section): every read that touches the
+    // section is exactly the section, and there is one at least.
+    let sec_reads = touching(sec);
+    assert!(
+        !sec_reads.is_empty() && sec_reads.iter().all(|&r| r == sec),
+        "the shell reads the section [{}, {}) whole, in one read per load (all reads: \
+         {reads:?})",
+        s.t.rd_first,
+        s.t.rd_first + rd.pages
+    );
+    assert!(
+        touching(map).is_empty(),
+        "the shell read the map (all reads: {reads:?})"
+    );
+    ilv_rd_util::check_list(&db, &s, "shell");
+    db.close().expect("close");
+}
+
+/// Review round 1, finding 1, a promotion (`Table2::promoted`, the region
+/// read): a Full table demoted to a shell (no I/O) and promoted again
+/// reads its section and applies its fragments. (A read through the shell
+/// may promote it, so the promotion comes first.)
+#[test]
+fn a_store_reads_an_ilv_tables_range_tombstones_after_a_promotion() {
+    use gluon_storage::table_cache::TableForm;
+    let s = ilv_rd_util::build(rd_frags(false));
+    let full = {
+        let db = ilv_rd_util::open_on(Arc::new(s.sim.clone()), ilv_rd_util::opts()).expect("open");
+        db.check_table_cache().expect("load");
+        let c = ilv_rd_util::charge(&db).expect("fixture: the ILV table is loaded");
+        assert_eq!(
+            c.form,
+            TableForm::Full,
+            "fixture: Full at an unlimited share"
+        );
+        db.close().expect("close");
+        c.charge
+    };
+    // A share of three times the ILV table's Full charge: it loads Full
+    // and unpinned (above a quarter of the share), and its promotion fits
+    // beside the L2 table, Full too.
+    let mut o = ilv_rd_util::opts();
+    o.metadata_limit = Some(3 * full);
+    o.block_cache_bytes = 0;
+    let db = ilv_rd_util::open_on(Arc::new(s.sim.clone()), o).expect("open");
+    db.check_table_cache().expect("load");
+    let c = ilv_rd_util::charge(&db).expect("fixture: loaded");
+    assert!(
+        c.form == TableForm::Full && !c.pinned,
+        "fixture: the ILV table is not Full and unpinned: {c:?}"
+    );
+    assert!(
+        db.demote_table(ilv_rd_util::ILV_N).expect("demote"),
+        "fixture: demote"
+    );
+    assert_eq!(
+        ilv_rd_util::form(&db),
+        Some(TableForm::Shell),
+        "fixture: demoted"
+    );
+    assert!(
+        db.promote_table(ilv_rd_util::ILV_N)
+            .unwrap_or_else(|e| panic!("promote: {e}")),
+        "the promotion of an ILV table with range tombstones failed"
+    );
+    assert_eq!(
+        ilv_rd_util::form(&db),
+        Some(TableForm::Full),
+        "the promoted table is not Full"
+    );
+    ilv_rd_util::check_reads(&db, &s.frags, "promoted");
+    ilv_rd_util::check_list(&db, &s, "promoted");
+    db.close().expect("close");
 }

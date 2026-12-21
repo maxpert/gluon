@@ -33,8 +33,16 @@
 //! reference writer's (`tests/g3a_util/reference.rs`) with the ILV fields
 //! written here. No engine code runs but the hash crate.
 //!
+//! With [`TableSpec::range_dels`] set, the assembler also writes a
+//! range-tombstone section (design 05 §2.2: stream records of varint
+//! lengths, the bounds and `u64` sequences, 4,064 B a page, `page_type` 9)
+//! between the filter and the map, `HAS_RANGE_DELS` and the footer's
+//! `rd_*` fields, so `index_first = filter_first + ppp + rd_pages +
+//! ilv_map_pages` (§I.2.4, P3).
+//!
 //! Every table is IL1's object ([`ID`]): IL1's encoder seals key pages
-//! under it.
+//! under it. [`Built::with_identity`] reseals a table as another object
+//! (a store's, for a table placed by a manifest edit).
 //!
 //! # Twins
 //!
@@ -108,6 +116,10 @@ pub const T_RESERVED: usize = 0xFF6;
 pub const T_CHECKSUM: usize = 0xFF8;
 /// `page_type` of a map page, from the spec (§I.2.4).
 pub const MAP_TYPE: u8 = 10;
+/// A range-tombstone section page (design 05 §2.2, slice 049a): `used` at
+/// 0, a zero `u32` at 4, stream bytes from 8; 4,064 B a page.
+pub const RD_TYPE: u8 = 9;
+pub const RD_USED_MAX: usize = 4064;
 /// Filter density of every assembled table.
 pub const MILLIBITS: u32 = 11_000;
 /// Slots per filter page with one plane (design 03 §5.3).
@@ -463,6 +475,96 @@ pub fn default_blocks(keys: usize) -> u32 {
     ((keys as u64 * u64::from(MILLIBITS)).div_ceil(256_000)).max(1) as u32
 }
 
+// ───────────────────────────── range tombstones ─────────────────────────────
+
+/// A range-tombstone fragment, the test's own: `[start, end)` (`None`:
+/// unbounded above) with its sequences, descending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdFrag {
+    pub start: Vec<u8>,
+    pub end: Option<Vec<u8>>,
+    pub seqs: Vec<u64>,
+}
+
+pub fn rd_frag(start: &[u8], end: Option<&[u8]>, seqs: &[u64]) -> RdFrag {
+    RdFrag {
+        start: start.to_vec(),
+        end: end.map(<[u8]>::to_vec),
+        seqs: seqs.to_vec(),
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// The section's stream (design 05 §2.2): per fragment, varint
+/// `start_len`, varint `end_len` (0: unbounded), varint `n_seqs`, the
+/// start, the end, the sequences as `u64` LE.
+pub fn rd_stream(frags: &[RdFrag]) -> Vec<u8> {
+    let mut r = Vec::new();
+    for f in frags {
+        put_varint(&mut r, f.start.len() as u64);
+        put_varint(&mut r, f.end.as_ref().map_or(0, |e| e.len() as u64));
+        put_varint(&mut r, f.seqs.len() as u64);
+        r.extend_from_slice(&f.start);
+        if let Some(e) = &f.end {
+            r.extend_from_slice(e);
+        }
+        for s in &f.seqs {
+            r.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    r
+}
+
+/// The section pages of `frags`, sealed at logical pages `first..` under
+/// `id`: 4,064 stream bytes a page, the last 1..=4,064.
+pub fn rd_pages(frags: &[RdFrag], first: u32, id: &ObjectIdentity) -> Vec<PageBuf> {
+    rd_stream(frags)
+        .chunks(RD_USED_MAX)
+        .enumerate()
+        .map(|(i, part)| {
+            let mut b = [0u8; PAGE];
+            put32(&mut b, 0, part.len() as u32);
+            b[8..8 + part.len()].copy_from_slice(part);
+            seal(&mut b, id, first + i as u32, RD_TYPE);
+            b
+        })
+        .collect()
+}
+
+/// The footer's `rd_*` fields for `frags` in a section of `pages` pages.
+pub fn rd_footer(frags: &[RdFrag], pages: u32) -> FooterRd {
+    let seqs = frags.iter().flat_map(|f| f.seqs.iter().copied());
+    FooterRd {
+        pages,
+        fragments: frags.len() as u32,
+        seqs: frags.iter().map(|f| f.seqs.len() as u32).sum(),
+        min_seq: seqs.clone().min().unwrap_or(0),
+        max_seq: seqs.max().unwrap_or(0),
+        key_bytes: frags
+            .iter()
+            .map(|f| (f.start.len() + f.end.as_ref().map_or(0, Vec::len)) as u64)
+            .sum(),
+    }
+}
+
+/// The fragments of an engine list, as the test's own.
+pub fn frags_of_list(l: &gluon_storage::range_del::FragList) -> Vec<RdFrag> {
+    (0..l.len())
+        .map(|i| RdFrag {
+            start: l.start(i).to_vec(),
+            end: l.end(i).map(<[u8]>::to_vec),
+            seqs: l.seqs(i).to_vec(),
+        })
+        .collect()
+}
+
 // ───────────────────────────── whole tables ─────────────────────────────
 
 /// What to assemble.
@@ -481,6 +583,11 @@ pub struct TableSpec {
     /// The map section's payloads, in place of the greedy packing of the
     /// records (a hostile map); sealed by the assembler.
     pub map_payloads: Option<Vec<PageBuf>>,
+    /// Range tombstones (canonical: sorted, disjoint, sequences
+    /// descending): when non-empty, a section between the filter and the
+    /// map, `HAS_RANGE_DELS` and the footer's `rd_*` fields (§I.2.4's
+    /// `[ filter ][ range-delete section ][ get map ][ index ]`).
+    pub range_dels: Vec<RdFrag>,
 }
 
 impl TableSpec {
@@ -493,6 +600,7 @@ impl TableSpec {
             filter_blocks: None,
             records: None,
             map_payloads: None,
+            range_dels: Vec::new(),
         }
     }
 }
@@ -513,6 +621,9 @@ pub struct Built {
     pub map_first: u32,
     pub map_pages: u32,
     pub value_pages: BTreeMap<u32, PageBuf>,
+    /// The range-tombstone section's first page: the section is
+    /// `rd_first..map_first` (empty without range tombstones).
+    pub rd_first: u32,
 }
 
 impl Built {
@@ -526,6 +637,31 @@ impl Built {
 
     pub fn reseal(&mut self, p: u32) {
         reseal(&mut self.pages[p as usize], &ID);
+    }
+
+    /// The table's pages as object `id`: every sealed page (all but the
+    /// value pages, which have no trailer) with `id`'s `object_id` in its
+    /// trailer and resealed under `id`'s seed, and the footer's identity
+    /// fields (`0x10` object, `0x18` nonce, `0x20` uuid, `0x30` shard)
+    /// set. Nothing else depends on the identity (the filter and `rhash`
+    /// use the fixed seeds).
+    pub fn with_identity(&self, id: &ObjectIdentity) -> Vec<PageBuf> {
+        let fp = self.footer_page() as usize;
+        let mut out = self.pages.clone();
+        for (p, b) in out.iter_mut().enumerate() {
+            if self.value_pages.contains_key(&(p as u32)) {
+                continue;
+            }
+            if p == fp {
+                put64(b, 0x10, id.object_id);
+                put64(b, 0x18, id.nonce);
+                b[0x20..0x30].copy_from_slice(&id.store_uuid);
+                put32(b, 0x30, id.origin_shard);
+            }
+            put64(b, T_OBJECT_ID, id.object_id);
+            reseal(b, id);
+        }
+        out
     }
 
     /// Key pages whose `rhash` covers logical page `v`.
@@ -610,6 +746,15 @@ pub fn assemble(spec: &TableSpec) -> Built {
     let ppp = fp.len() as u32;
     pages.extend(fp);
 
+    // The range-tombstone section, between the filter and the map.
+    let rd_first = filter_first + ppp;
+    let rd = (!spec.range_dels.is_empty()).then(|| {
+        let sp = rd_pages(&spec.range_dels, rd_first, &id);
+        let f = rd_footer(&spec.range_dels, sp.len() as u32);
+        pages.extend(sp);
+        f
+    });
+
     // The map.
     let records: Vec<Rec> = key_specs.iter().map(record_of).collect();
     let rec_bytes: Vec<Vec<u8>> = match &spec.records {
@@ -618,7 +763,7 @@ pub fn assemble(spec: &TableSpec) -> Built {
     };
     let packed = pack(&rec_bytes);
     let payloads = spec.map_payloads.clone().unwrap_or(packed.pages.clone());
-    let map_first = filter_first + ppp;
+    let map_first = pages.len() as u32;
     let map_pages = payloads.len() as u32;
     pages.extend(seal_map(&payloads, map_first, &id));
 
@@ -673,7 +818,7 @@ pub fn assemble(spec: &TableSpec) -> Built {
         old_inline_max: spec.old_inline_max,
         smallest,
         largest,
-        rd: None,
+        rd,
         ilv_map_pages: map_pages,
     };
     let footer_raw = footer_payload(&footer);
@@ -690,6 +835,7 @@ pub fn assemble(spec: &TableSpec) -> Built {
         map_first,
         map_pages,
         value_pages: vals,
+        rd_first,
     }
 }
 
@@ -763,6 +909,105 @@ pub fn golden() -> Built {
         r => panic!("fixture: K3's record {r:?}"),
     }
     t
+}
+
+/// Range tombstones for an ILV table (keys above the golden table's
+/// `ilv2/..`): one section page, `[k0050, k0060) {5000, 4000}` and
+/// `[k0150, inf) {5100}`; or (`big`) a section of three pages, five
+/// fragments of 1,000-byte bounds `["s{i}" a.., "s{i}" b..) {6000 + i}`.
+pub fn rd_frags(big: bool) -> Vec<RdFrag> {
+    if !big {
+        return vec![
+            rd_frag(b"k0050", Some(b"k0060"), &[5000, 4000]),
+            rd_frag(b"k0150", None, &[5100]),
+        ];
+    }
+    (0..5u64)
+        .map(|i| {
+            let mut s = format!("s{i}").into_bytes();
+            let mut e = s.clone();
+            s.resize(1000, b'a');
+            e.resize(1000, b'b');
+            rd_frag(&s, Some(&e), &[6000 + i])
+        })
+        .collect()
+}
+
+/// `spec` with the range tombstones `frags`, assembled, its shape
+/// asserted: the section lies between the filter and the map.
+pub fn with_rd(mut spec: TableSpec, frags: Vec<RdFrag>) -> Built {
+    spec.range_dels = frags;
+    let t = assemble(&spec);
+    let f = &t.footer;
+    let rd = f.rd.expect("fixture: the footer's rd fields");
+    assert_eq!(
+        t.rd_first,
+        f.filter_first + f.filter_pages_per_plane,
+        "fixture: the section follows the filter"
+    );
+    assert_eq!(
+        t.rd_first + rd.pages,
+        t.map_first,
+        "fixture: the map follows the section"
+    );
+    assert_eq!(
+        t.map_first + t.map_pages,
+        f.index_first,
+        "fixture: the index follows the map"
+    );
+    assert_eq!(
+        le32(&t.footer_raw, F_FLAGS),
+        FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE,
+        "fixture: both footer flags"
+    );
+    t
+}
+
+/// The manifest record (tag 8) of `t` as object `id` (its pages from
+/// [`Built::with_identity`]): design 05 §2.4's extended bounds over the
+/// point bounds and the fragments, the `rd` fields from the footer's.
+pub fn ilv_meta(t: &Built, id: &ObjectIdentity) -> gluon_storage::manifest::TableMeta {
+    use gluon_storage::manifest::{TableMeta, TableRd};
+    let f = &t.footer;
+    let frags = &t.spec.range_dels;
+    let rd = f.rd.as_ref().map(|r| {
+        let first = &frags[0];
+        let last = &frags[frags.len() - 1];
+        let smallest = f.smallest.clone().min(first.start.clone());
+        let (largest, flags) = match &last.end {
+            None => (Vec::new(), 2),
+            Some(e) if *e > f.largest => (e.clone(), 1),
+            Some(_) => (f.largest.clone(), 0),
+        };
+        (
+            smallest,
+            largest,
+            TableRd {
+                bound_flags: flags,
+                fragments: r.fragments,
+                min_seq: r.min_seq,
+                max_seq: r.max_seq,
+                covered: 0,
+            },
+        )
+    });
+    let (smallest, largest, rd) = match rd {
+        Some((s, l, r)) => (s, l, Some(r)),
+        None => (f.smallest.clone(), f.largest.clone(), None),
+    };
+    TableMeta {
+        number: id.object_id,
+        size: u64::from(t.n_pages()) * PAGE as u64,
+        smallest,
+        largest,
+        min_seq: f.min_seq,
+        max_seq: f.max_seq,
+        entries: f.entries,
+        nonce: id.nonce,
+        store_uuid: id.store_uuid,
+        origin_shard: id.origin_shard,
+        rd,
+    }
 }
 
 /// The records of the golden table, as `Rec`s (to plant faults in).
@@ -1198,8 +1443,10 @@ pub fn section_name(t: &Built, p: u32) -> String {
         "key".into()
     } else if p < f.group_pages {
         "value".into()
-    } else if p < t.map_first {
+    } else if p < t.rd_first {
         "filter".into()
+    } else if p < t.map_first {
+        "range-delete".into()
     } else if p < f.index_first {
         "map".into()
     } else if p < f.index_first + f.index_pages {

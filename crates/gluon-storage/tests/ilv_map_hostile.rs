@@ -22,7 +22,8 @@
 //! - **M3:** the last record cut by a byte; a trailing `n` byte alone; a
 //!   254-pair header with 100 bytes after it.
 //! - **M4:** a fifth record; a third; a second map page holding a fifth.
-//! - **M5:** `d` 17; a repeated tag; `x & 0x7F` above `run`; the largest
+//! - **M5:** `d` 17 (also on a table where M6 holds for `d` 17: 16 key
+//!   pages of run 0 between a page of run 1 and the last); a repeated tag; `x & 0x7F` above `run`; the largest
 //!   below `run`; bit 7 with `d` 0; the first pair without bit 7 when `d`
 //!   ≥ 1; a pair with `x & 0x7F` = 0 without bit 7; `n` = 0 on a key page
 //!   whose `run` is 2.
@@ -170,6 +171,81 @@ fn a_carried_page_16_back_opens() {
         &assemble(&s).pages,
         "M5: d 17 on a table whose carried page is 16 back",
     );
+}
+
+/// Review round 1, finding 2: M5's `d` ≤ 16 on its own. Both `d` = 17
+/// cases above also fail M6 (no key page 17 back, or one with own pages),
+/// so they pass even without M5's bound. Here M6 holds for `d` = 17:
+///
+/// ```text
+/// page  0     K0   a 600 B run: own page 1 (level-0 run 1)
+/// page  1     v    padded by the eager close
+/// pages 2..17 K1..K16  inline only (run 0): 16 key pages
+/// page 18     K17  a 700 B run starting fresh (head 0): own page 19 (run 1)
+/// ```
+///
+/// K17's record says `d` 17 with the pair `(tag, 0x80 | 1)`: the first
+/// pair has bit 7, the farthest own page is K17's run, the 16 entries
+/// before K17 have run 0 and tile, and K0 (run 1) ends at page 1 = 18 −
+/// 17 (M6). Only `d` > 16 is wrong, and the open is `Corruption`.
+#[test]
+fn m5_d_17_where_m6_holds() {
+    let mut g = Mix(0x0112_0017);
+    let mut kps = vec![vec![ent(b"ilv2/k00", 1, V::Run(g.bytes(600)))]];
+    for i in 1..=16u32 {
+        kps.push(vec![ent(
+            format!("ilv2/k{i:02}").as_bytes(),
+            1 + u64::from(i),
+            V::Inline(g.bytes(10)),
+        )]);
+    }
+    kps.push(vec![ent(b"ilv2/k17", 30, V::Run(g.bytes(700)))]);
+    let mut s = TableSpec::new(kps);
+    s.max_back = 16;
+    let t = assemble(&s);
+    let ks = &t.key_specs;
+    assert_eq!(
+        ks.iter().map(|k| k.page_no).collect::<Vec<_>>(),
+        [0].into_iter().chain(2..=18).collect::<Vec<u32>>(),
+        "fixture: key pages"
+    );
+    assert_eq!(
+        (ks[0].rule_run_pages(), ks[17].rule_run_pages()),
+        (1, 1),
+        "fixture: K0 and K17 each own one page"
+    );
+    assert!(
+        ks[1..17].iter().all(|k| k.rule_run_pages() == 0),
+        "fixture: 16 key pages of run 0 between K0 and K17"
+    );
+    let x = tag("ilv2/k17");
+    assert_eq!(
+        t.records[17],
+        Rec::Listed {
+            d: 0,
+            pairs: vec![(x, 0x01)]
+        },
+        "fixture: K17's canonical record (a fresh range)"
+    );
+    open_ok(&t.pages, "the canonical table");
+    // Control: d 16 with the same pair passes M5 and fails M6 (K1, run 0,
+    // is 16 back), so M6 is what this fixture's d is measured against.
+    let mut recs: Vec<Vec<u8>> = t.records.iter().map(Rec::bytes).collect();
+    recs[17] = Rec::Listed {
+        d: 16,
+        pairs: vec![(x, 0x81)],
+    }
+    .bytes();
+    s.records = Some(recs.clone());
+    open_corrupt(&assemble(&s).pages, "control: d 16 fails M6");
+    // d 17: M6 holds, M5's bound does not.
+    recs[17] = Rec::Listed {
+        d: 17,
+        pairs: vec![(x, 0x81)],
+    }
+    .bytes();
+    s.records = Some(recs);
+    open_corrupt(&assemble(&s).pages, "M5: d 17 with M6 satisfied");
 }
 
 // ───────────────────────────── M1 ─────────────────────────────
