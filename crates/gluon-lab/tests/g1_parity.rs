@@ -114,6 +114,7 @@ fn g1_config(c: usize, o: usize, tie: TieMinFill, s: usize, r: usize) -> g1::Bui
         small_value_max: s,
         run_cap_pages: r,
         lean_pages: false,
+        value_layout: g1::ValueLayout::Runs,
     }
 }
 

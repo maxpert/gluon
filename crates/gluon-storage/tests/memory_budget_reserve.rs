@@ -24,14 +24,37 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use gluon_storage::budget::reserve_terms;
 use gluon_storage::db::Background;
+use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{Fs, StdFs};
+use gluon_storage::key::Kind;
+use gluon_storage::page::{BuilderConfig, ObjectIdentity};
+use gluon_storage::table2::{BuildCharge, MemSink, Table2Builder, Table2Options};
 use gluon_storage::{Db, Options, WriteBatch};
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
+/// IL3: allocations of exactly `WATCH` bytes, and reallocations from or to
+/// that size, while `WATCH` is non-zero.
+static WATCH: AtomicUsize = AtomicUsize::new(0);
+static WATCH_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static WATCH_REALLOCS: AtomicUsize = AtomicUsize::new(0);
+static WATCH_FREES: AtomicUsize = AtomicUsize::new(0);
+
+/// The tests of this file measure the process-wide heap: one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn watched(size: usize) -> bool {
+    let w = WATCH.load(Ordering::Relaxed);
+    w != 0 && w == size
+}
 static PEAK: AtomicI64 = AtomicI64::new(0);
 static ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -57,6 +80,9 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             grew(layout.size());
+            if watched(layout.size()) {
+                WATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         p
     }
@@ -66,6 +92,9 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc_zeroed(layout) };
         if !p.is_null() {
             grew(layout.size());
+            if watched(layout.size()) {
+                WATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         p
     }
@@ -74,6 +103,9 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded unchanged; `ptr` came from this allocator,
         // which is `System`'s.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if watched(layout.size()) || watched(new_size) {
+            WATCH_REALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
         if !p.is_null() {
             if new_size >= layout.size() {
                 grew(new_size - layout.size());
@@ -88,6 +120,9 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded unchanged; `ptr` came from `System`.
         unsafe { System.dealloc(ptr, layout) };
         shrank(layout.size());
+        if watched(layout.size()) {
+            WATCH_FREES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -159,9 +194,24 @@ fn fill_one_memtable(db: &Db, next: &mut u64) {
 
 #[test]
 fn a_flush_and_a_compaction_of_tiny_entries_fit_their_reserve_terms() {
-    let scratch = Scratch::new("reserve");
+    jobs_fit_their_terms("reserve", ValueLayout::Runs);
+}
+
+/// IL3/IL4 (design 06 §I.4.3, §I.8): the same jobs under `Interleaved {
+/// max_back: 4 }`: three flushes that write ILV tables, then a compaction
+/// that reads them and writes ILV outputs, each within its term (which
+/// now holds `ilv_held`).
+#[test]
+fn ilv_jobs_of_tiny_entries_fit_their_reserve_terms() {
+    jobs_fit_their_terms("reserve-ilv", ValueLayout::Interleaved { max_back: 4 });
+}
+
+fn jobs_fit_their_terms(name: &str, layout: ValueLayout) {
+    let _serial = serial();
+    let scratch = Scratch::new(name);
     let s = scale();
     let mut o = Options::default();
+    o.value_layout = layout;
     o.background = Background::Manual;
     o.memtable_bytes /= s;
     o.table_bytes /= s as u64;
@@ -188,6 +238,7 @@ fn a_flush_and_a_compaction_of_tiny_entries_fit_their_reserve_terms() {
         assert_eq!(u.background.live, 0, "no job runs now: {u:?}");
         flush_peaks.push(working);
     }
+    assert_layout(&scratch.0.join("db"), layout, "after the flushes");
     // The active memtable keeps the last batches; flush nothing more.
     let shape = db.shape();
     assert_eq!(shape.tables.first().copied(), Some(3), "{shape:?}");
@@ -230,6 +281,32 @@ fn a_flush_and_a_compaction_of_tiny_entries_fit_their_reserve_terms() {
         "fixture: the compaction used {working} B of a {compaction_term} B term"
     );
     db.close().expect("close");
+    assert_layout(&scratch.0.join("db"), layout, "after the compaction");
+}
+
+/// Every table file in `dir` has `layout`'s footer flag (`ILV_TABLE`, bit
+/// 1 of the `u32` at `0x0C` of the last page) exactly when it is
+/// `Interleaved`: the jobs measured wrote the layout they were measured
+/// under.
+fn assert_layout(dir: &Path, layout: ValueLayout, when: &str) {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.extension().is_none_or(|x| x != "gtb") {
+            continue;
+        }
+        let b = std::fs::read(&p).expect("read a table");
+        let f = &b[b.len() - 4096..];
+        let ilv = u32::from_le_bytes(f[0x0C..0x10].try_into().unwrap()) & 2 != 0;
+        assert_eq!(
+            ilv,
+            layout != ValueLayout::Runs,
+            "{when}: {} under {layout:?}",
+            p.display()
+        );
+        n += 1;
+    }
+    assert!(n > 0, "{when}: no table file in {}", dir.display());
 }
 
 /// The defaults open in every mode, and the reserve is the sum of the
@@ -237,6 +314,7 @@ fn a_flush_and_a_compaction_of_tiny_entries_fit_their_reserve_terms() {
 /// once in every mode).
 #[test]
 fn the_reserve_is_the_sum_of_the_terms() {
+    let _serial = serial();
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
         let mut o = Options::default();
         o.background = mode;
@@ -247,5 +325,149 @@ fn the_reserve_is_the_sum_of_the_terms() {
         let db = Db::open(Arc::new(fs), Path::new("/db"), o).expect("defaults open");
         assert_eq!(db.memory_usage().background.limit, want, "{mode:?}");
         db.close().unwrap();
+    }
+}
+
+// ───────────────────────────── IL3: the ilv_held term ─────────────────────────────
+
+/// IL3 (design 06 §I.4.3): `ilv_held(o) = (130 + max_back) × 4,096 B` is
+/// added to the flush term and to the compaction term with `Interleaved`;
+/// with `Runs` the terms are unchanged (13.9 MiB, 14,555,312 B, at the
+/// defaults).
+#[test]
+fn the_reserve_gains_ilv_held_under_interleaved() {
+    let runs = Options::default();
+    assert_eq!(runs.value_layout, ValueLayout::Runs, "the default layout");
+    let (f, c) = reserve_terms(&runs);
+    assert_eq!(f + c, 14_555_312, "the reserve at the defaults (Runs)");
+    for (mb, held) in [(4u8, 548_864u64), (16, 598_016)] {
+        let mut o = Options::default();
+        o.value_layout = ValueLayout::Interleaved { max_back: mb };
+        assert_eq!(
+            reserve_terms(&o),
+            (f + held, c + held),
+            "max_back {mb}: each term gains ilv_held = {held} B"
+        );
+        assert_eq!(
+            gluon_storage::budget::background_reserve(&o),
+            14_555_312 + 2 * held,
+            "max_back {mb}: the reserve"
+        );
+    }
+    let mut o = Options::default();
+    o.value_layout = ValueLayout::Interleaved { max_back: 4 };
+    assert_eq!(gluon_storage::budget::background_reserve(&o), 15_653_040);
+}
+
+#[derive(Debug)]
+struct Recorder(Arc<Mutex<Vec<u64>>>);
+
+impl BuildCharge for Recorder {
+    fn set(&mut self, bytes: u64) {
+        self.0.lock().unwrap().push(bytes);
+    }
+}
+
+/// §I.4.3's entry list (out-of-line values): 15 one-page groups, a key
+/// page with a 64-page range that ends in a partial page, `m` inline-only
+/// key pages, then a 65,536-byte value that closes the last of them. One
+/// group of 16 keys per key page, by `tie_min_fill` 0 (the keys' common
+/// prefix drops by more than 4 bytes at each group).
+fn held_list(m: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let big = 65_536usize;
+    let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 15];
+    groups.push(vec![
+        (0, big),
+        (1, big),
+        (2, big),
+        (3, 63 * 4096 + 1000 - 3 * big),
+    ]);
+    groups.extend(vec![Vec::new(); m as usize]);
+    groups.push(vec![(0, big)]);
+    let mut out = Vec::new();
+    for (g, runs) in groups.iter().enumerate() {
+        for i in 0..16 {
+            let len = runs.iter().find(|r| r.0 == i).map_or(1, |r| r.1);
+            let k = format!("g{g:04}/ilv3-fixture/e{i:02}").into_bytes();
+            out.push((k, vec![0xA5; len]));
+        }
+    }
+    out
+}
+
+/// IL3 (design 06 §I.4.3, round-2 ruling 2): the held-pages term apart.
+/// Out-of-line values laid out as §I.4.3's list, through a
+/// `Table2Builder` with a recording `BuildCharge`, at `max_back` 4 and 16.
+/// No table is read. The page buffer is one allocation of exactly `(97 +
+/// max_back) × 4,096` B, never reallocated and not freed before `finish`;
+/// its length reaches its capacity; the builder charges it from its
+/// creation; and the peak it charges is at most `ilv_held(o)` plus the
+/// builder's other buffers (an allowance of 256 KiB on this list: the
+/// filter hashes, level 0, the open page's buffers, the staging page; no
+/// large region).
+#[test]
+fn the_page_buffer_is_one_exact_allocation_within_ilv_held() {
+    let _serial = serial();
+    let id = ObjectIdentity {
+        store_uuid: *b"gluon-il3-uuid-1",
+        origin_shard: 3,
+        object_id: 0x1103,
+        nonce: 0x33,
+    };
+    for m in [4u32, 16] {
+        let cap = 97 + m as usize;
+        let held = (130 + u64::from(m)) * 4096;
+        let o = Table2Options {
+            groups: BuilderConfig {
+                tie_min_fill: 0,
+                value_layout: ValueLayout::Interleaved { max_back: m as u8 },
+                ..BuilderConfig::default()
+            },
+            ..Table2Options::default()
+        };
+        let list = held_list(m);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        WATCH_ALLOCS.store(0, Ordering::Relaxed);
+        WATCH_REALLOCS.store(0, Ordering::Relaxed);
+        WATCH_FREES.store(0, Ordering::Relaxed);
+        WATCH.store(cap * 4096, Ordering::Relaxed);
+        let mut b = Table2Builder::new(MemSink::default(), o, id)
+            .expect("new")
+            .charged(Box::new(Recorder(Arc::clone(&log))));
+        let first = log.lock().unwrap()[0];
+        let mut seq = 1;
+        for (k, v) in &list {
+            b.add(k, seq, Kind::Value, v).expect("add");
+            seq += 1;
+        }
+        let pb = b.page_buffer();
+        let (allocs, reallocs, frees) = (
+            WATCH_ALLOCS.load(Ordering::Relaxed),
+            WATCH_REALLOCS.load(Ordering::Relaxed),
+            WATCH_FREES.load(Ordering::Relaxed),
+        );
+        let r = b.finish();
+        WATCH.store(0, Ordering::Relaxed);
+        r.expect("finish");
+        assert_eq!(
+            (allocs, reallocs, frees),
+            (1, 0, 0),
+            "max_back {m}: one allocation of {} B, never reallocated or freed before finish",
+            cap * 4096
+        );
+        assert_eq!(
+            (pb.capacity, pb.peak),
+            (cap, cap),
+            "max_back {m}: the buffer's capacity, and its length reaches it"
+        );
+        assert!(
+            first >= cap as u64 * 4096,
+            "max_back {m}: the builder charges the buffer from its creation: {first} B"
+        );
+        let peak = log.lock().unwrap().iter().copied().max().unwrap();
+        assert!(
+            peak <= held + (256 << 10),
+            "max_back {m}: the peak charge {peak} B is over ilv_held {held} B + 256 KiB"
+        );
     }
 }

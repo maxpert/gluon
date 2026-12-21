@@ -311,7 +311,23 @@ fn options(seed: u64) -> Options {
         o.level_base_bytes = 4096 + r.below(8192);
         o.level_multiplier = 2 + r.below(3);
         o.sync_writes = r.chance(1, 2);
+        o.value_layout = value_layout();
         o
+    }
+}
+
+/// IL4 (design 06 §I.8): `GLUON_CRASH_ILV=<max_back>` runs the harness
+/// with `value_layout: Interleaved { max_back }` (the Small run of slice
+/// IL4); unset, `Runs`, as before.
+fn value_layout() -> gluon_storage::db::ValueLayout {
+    match env::var("GLUON_CRASH_ILV") {
+        Ok(s) => gluon_storage::db::ValueLayout::Interleaved {
+            max_back: s
+                .trim()
+                .parse()
+                .expect("GLUON_CRASH_ILV must be a max_back (1..=16)"),
+        },
+        Err(_) => gluon_storage::db::ValueLayout::Runs,
     }
 }
 

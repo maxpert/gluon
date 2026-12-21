@@ -102,6 +102,7 @@ pub fn cfg(c: usize, o: usize, tie: u8, s: usize, r: usize) -> BuilderConfig {
         small_value_max: s,
         run_cap_pages: r,
         lean_pages: false,
+        value_layout: gluon_storage::page::ValueLayout::Runs,
     }
 }
 

@@ -1630,6 +1630,20 @@ pub trait BuildCharge: Send + std::fmt::Debug {
     fn set(&mut self, bytes: u64);
 }
 
+/// IL3 test hook ([`Table2Builder::page_buffer`]): the page buffer of a
+/// table builder, in pages.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageBufferStats {
+    /// Pages held now.
+    pub len: usize,
+    /// The buffer's capacity now.
+    pub capacity: usize,
+    /// The largest `len` since the builder was created (inside an `add`
+    /// too, before its drain).
+    pub peak: usize,
+}
+
 /// What a finished build returns besides its sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table2Meta {
@@ -1999,6 +2013,14 @@ impl<S: PageSink> Table2Builder<S> {
             + hashes
             + self.level0.memory_bytes()
             + self.smallest.capacity() as u64
+    }
+
+    /// IL3 test hook (design 06 §I.4.3): the group builder's page buffer,
+    /// in pages: its length now, its capacity now, and the largest length
+    /// it has reached since the builder was created.
+    #[doc(hidden)]
+    pub fn page_buffer(&self) -> PageBufferStats {
+        todo!("IL3: Table2Builder::page_buffer")
     }
 
     /// Closes the last group and appends the large region, the filter

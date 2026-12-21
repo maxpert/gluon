@@ -122,6 +122,7 @@
 //! manifest writer and no worker: every call that would write returns
 //! [`Error::ReadOnly`].
 
+pub use crate::page::ValueLayout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
@@ -414,6 +415,12 @@ pub struct Options {
     /// the slice. Readers need no switch: both are self-describing.
     /// Default `false` (design 06's slice OPT1 flips it).
     pub lean_pages: bool,
+    /// IL3 (design 06 §I.6): the value layout of the tables written from
+    /// now on: [`ValueLayout::Runs`] (the default until FLIP1) or
+    /// [`ValueLayout::Interleaved`] with `max_back` in `1..=16`, else
+    /// `InvalidArgument` at open. Changes bytes on disk; recorded per table
+    /// (`ILV_TABLE`), so readers need no setting.
+    pub value_layout: ValueLayout,
 }
 
 /// Slice 054 (test hook, [`Db::frame_stats`]): the store's frame arena.
@@ -579,6 +586,7 @@ impl Default for Options {
             table_range_del_bytes: DEFAULT_TABLE_RANGE_DEL_BYTES,
             wire_frames: true,
             lean_pages: false,
+            value_layout: ValueLayout::Runs,
         }
     }
 }

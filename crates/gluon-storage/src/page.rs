@@ -189,7 +189,26 @@ pub struct BuilderConfig {
     /// bytes it wrote before the slice. Default `false`. Index pages never
     /// take it.
     pub lean_pages: bool,
+    /// IL3 (design 06 §I.4.1): where values above `inline_max` go: the
+    /// key page's run ([`ValueLayout::Runs`], the default) or the table's
+    /// value stream ([`ValueLayout::Interleaved`]).
+    pub value_layout: ValueLayout,
 }
+
+/// IL3 (design 06 §I.6): the value layout a builder writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ValueLayout {
+    /// Values above `inline_value_max` go to their group's run (today's
+    /// layout).
+    #[default]
+    Runs,
+    /// Values above `inline_value_max` go to the table's value stream
+    /// (§I.2); `max_back` in `1..=ILV_BACK_MAX`.
+    Interleaved { max_back: u8 },
+}
+
+/// IL3 (design 06 §I.2.2): the format bound on `max_back`.
+pub const ILV_BACK_MAX: u8 = 16;
 
 impl BuilderConfig {
     /// `C` by default: 512 (decision "Inline cutoff default 512 B").
@@ -242,6 +261,7 @@ impl Default for BuilderConfig {
             small_value_max: Self::DEFAULT_SMALL_VALUE_MAX,
             run_cap_pages: Self::DEFAULT_RUN_CAP_PAGES,
             lean_pages: false,
+            value_layout: ValueLayout::Runs,
         }
     }
 }
@@ -660,6 +680,25 @@ pub mod canary {
         /// Slice 060: the parsers accept `NO_VEND` with `vheap_len` > 0.
         /// Must fail `novend_page`.
         NoVendIgnoresHeap,
+        /// IL3: the builder leaves the table-end pad of the stream's last
+        /// page non-zero.
+        IlvPadNonZero,
+        /// IL3: the builder seals a key page whose range ends in the
+        /// partial page before that page's hash is known.
+        IlvSealBeforeLastHash,
+        /// IL3: a map record's `d` is one more than `p − base`.
+        IlvWrongD,
+        /// IL3: the builder never makes the `max_back` close.
+        IlvNoMaxBackClose,
+        /// IL3: the builder makes the `max_back` close lazily, at a key
+        /// page's first out-of-line value (the POC).
+        IlvLazyClose,
+        /// IL3: the ILV page buffer grows (a plain `Vec` push) instead of
+        /// being allocated once at exact capacity.
+        IlvBufferGrows,
+        /// IL4: a read lends the bytes of a value page it did not verify
+        /// against `rhash`.
+        IlvLendUnverified,
     }
 
     thread_local! {
@@ -844,6 +883,14 @@ mod canary {
         Seq0KeepsFloor,
         Seq0IgnoresOption,
         NoVendIgnoresHeap,
+        // IL3 and IL4 (red-commit stubs; the implementation plants them).
+        IlvPadNonZero,
+        IlvSealBeforeLastHash,
+        IlvWrongD,
+        IlvNoMaxBackClose,
+        IlvLazyClose,
+        IlvBufferGrows,
+        IlvLendUnverified,
     }
 
     #[inline(always)]
