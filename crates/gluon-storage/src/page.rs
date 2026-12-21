@@ -721,6 +721,22 @@ pub mod canary {
         /// IL4: a read lends the bytes of a value page it did not verify
         /// against `rhash`.
         IlvLendUnverified,
+        /// IL5: a cold get through the get map lends its value from the
+        /// one read at the offsets the map's record implies, without
+        /// checking that the value's pages are in the read (a wrong but
+        /// valid map then lends the wrong bytes).
+        IlvMapRangeTrusted,
+        /// IL6: the scan memo is used across a replacement of the span or
+        /// carried-page buffer (its generation is not compared), so a
+        /// re-read page is lent without being hashed.
+        IlvStaleMemo,
+        /// IL6: a memo hit is taken on the logical page alone, without
+        /// comparing the lending key page's `rhash[j]` with the memo's
+        /// hash (I8 is not enforced).
+        IlvMemoSkipsCompare,
+        /// IL7: an entry whose value touches a hole is lent before the
+        /// hole is filled (L4).
+        IlvLendFromHole,
     }
 
     thread_local! {
@@ -913,6 +929,15 @@ mod canary {
         IlvLazyClose,
         IlvBufferGrows,
         IlvLendUnverified,
+        // IL5-IL7 (red-commit stubs; the implementation plants them).
+        #[allow(dead_code)]
+        IlvMapRangeTrusted,
+        #[allow(dead_code)]
+        IlvStaleMemo,
+        #[allow(dead_code)]
+        IlvMemoSkipsCompare,
+        #[allow(dead_code)]
+        IlvLendFromHole,
     }
 
     #[inline(always)]

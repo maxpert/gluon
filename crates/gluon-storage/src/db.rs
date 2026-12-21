@@ -421,6 +421,13 @@ pub struct Options {
     /// `InvalidArgument` at open. Changes bytes on disk; recorded per table
     /// (`ILV_TABLE`), so readers need no setting.
     pub value_layout: ValueLayout,
+    /// IL5 (design 06 §I.3.1, §I.6): the most pages a cold point get on an
+    /// ILV table reads in its one read through the get map (the key page,
+    /// its carried page and the value's own pages); a longer range reads
+    /// the key page alone, then the value's pages. `1..=64`, default 8; 1
+    /// always reads the key page first. Out of range is `InvalidArgument`
+    /// at open. Changes no byte on disk.
+    pub interleave_get_pages: u8,
 }
 
 /// Slice 054 (test hook, [`Db::frame_stats`]): the store's frame arena.
@@ -587,6 +594,7 @@ impl Default for Options {
             wire_frames: true,
             lean_pages: false,
             value_layout: ValueLayout::Runs,
+            interleave_get_pages: 8,
         }
     }
 }

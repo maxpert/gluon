@@ -2945,6 +2945,25 @@ pub fn page_checks() -> u64 {
     crate::page::checks()
 }
 
+/// IL6 test hook (design 06 §I.3.2, the check counter): value-page
+/// hashes run on this thread so far, one per 4,096-byte page of an ILV
+/// table hashed against a key page's `rhash[j]` (L2 a), on every read path
+/// (gets, user scans, compaction inputs). A page taken from the cache (L2
+/// b) or lent under the scan memo (L2 c) adds nothing.
+#[doc(hidden)]
+pub fn ilv_value_hashes() -> u64 {
+    todo!("IL6: table2::ilv_value_hashes")
+}
+
+/// IL6 test hook (design 06 §I.3.2): carried pages read apart on this
+/// thread so far: a scan span that started without its first group's
+/// carried page (level 0's walk could not see it, a shell's index-page
+/// boundary), so the page was read on its own, one page.
+#[doc(hidden)]
+pub fn ilv_carried_reads_apart() -> u64 {
+    todo!("IL6: table2::ilv_carried_reads_apart")
+}
+
 /// Slice 047 (V): key-page verifications run on this thread, split by
 /// kind. Index and run pages are not counted here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
