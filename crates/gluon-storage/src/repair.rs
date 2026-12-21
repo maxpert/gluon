@@ -1449,6 +1449,11 @@ struct Input {
     footer: Option<Footer>,
     /// The file is missing or holds no page: nothing of it can be read.
     missing: bool,
+    /// IL2 (IL1 review finding 3, the maintainer's ruling): its footer
+    /// has `ILV_TABLE`, which repair does not read until IL10. Nothing is
+    /// salvaged from it: its whole range is one lost range (design 06
+    /// §I.5.3), and the file goes to `lost/` like any input.
+    unsupported: bool,
     /// The group region's end: the footer's `group_pages`, else found by
     /// walking the key pages ([`group_end_by_walk`]).
     group_end: u32,
@@ -1767,6 +1772,7 @@ fn probe(
         pages: 0,
         footer: None,
         missing: true,
+        unsupported: false,
         group_end: 0,
         large_first: 0,
         large_pages: 0,
@@ -1799,6 +1805,13 @@ fn probe(
     input.missing = false;
     input.pages = pages;
     let last = pages - 1;
+    // IL2: an ILV table is refused before anything of it is read as a runs
+    // table (the key-page contexts below all have `ilv: false`).
+    if let Some(ft) = footer.as_ref().filter(|ft| ft.ilv_map_pages > 0) {
+        refuse_ilv(&mut input, ft);
+        input.footer = footer;
+        return Ok(input);
+    }
     // Index pages and the section: what a manifest record or footer says.
     let rd_expected = input.meta.as_ref().map(|m| m.rd.is_some());
     match footer {
@@ -1858,6 +1871,8 @@ fn probe(
                 cutoffs: c,
                 group_pages: last,
                 large_pages: last,
+                // No footer, so no `ILV_TABLE` to read: an ILV table's key
+                // pages fail rule I1 here and are lost ranges (IL2).
                 ilv: false,
             };
             let ctxs: Vec<TableContext> = cands.iter().map(|&c| ctx(c)).collect();
@@ -1921,6 +1936,30 @@ fn probe(
         }
     }
     Ok(input)
+}
+
+/// IL2: the outcome of an ILV table, which repair does not read until
+/// IL10: nothing salvaged, its point range (`ILV_TABLE` implies entries,
+/// P2) one lost range, and its range tombstones, if it has any, lost over
+/// the manifest record's span (else unbounded: the section is not read,
+/// so where its fragments lie is not known).
+fn refuse_ilv(input: &mut Input, ft: &Footer) {
+    input.unsupported = true;
+    input.smallest = Some(ft.smallest.clone());
+    input.largest = Some(ft.largest.clone());
+    input.max_seq = ft.max_seq;
+    input.rep.lost_ranges.push(KeyRange {
+        lower: input.smallest.clone(),
+        upper: input.largest.clone(),
+    });
+    if let Some(rd) = &ft.rd {
+        input.rep.range_dels_lost = true;
+        input.max_seq = input.max_seq.max(rd.max_seq);
+        input.rd_span = Some(match &input.meta {
+            Some(m) if m.rd.is_some() => meta_span(m),
+            _ => partial_span(&[], false),
+        });
+    }
 }
 
 /// A cursor's window: one group at least (1 + its table's run pages, at
@@ -2861,6 +2900,8 @@ impl TableReader {
                 cutoffs,
                 group_pages: bound,
                 large_pages: t.large_pages,
+                // A runs table: an ILV input is `unsupported` and never
+                // opened (IL2, until IL10).
                 ilv: false,
             },
             cands: t.cutoffs.clone(),
@@ -2871,6 +2912,7 @@ impl TableReader {
                 cutoffs,
                 group_pages: t.large_first,
                 large_pages: large_end.saturating_sub(t.large_first),
+                // As `ctx`.
                 ilv: false,
             },
             large_end,
@@ -3075,7 +3117,8 @@ impl Src {
                     return Ok(false);
                 };
                 *at += 1;
-                if !inputs[i].missing {
+                // IL2: an unsupported (ILV) table is never read.
+                if !inputs[i].missing && !inputs[i].unsupported {
                     *cur = Some(Box::new(TableReader::open(i, &inputs[i], fs, dir, k)?));
                 }
             },

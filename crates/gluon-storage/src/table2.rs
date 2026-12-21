@@ -431,17 +431,80 @@ impl IlvRecord {
     /// Appends the record's bytes to `out`. `InvalidArgument` when a
     /// `Listed` record has no pair or more than 254.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
-        let _ = out;
-        todo!("IL2: IlvRecord::encode_into")
+        match self {
+            IlvRecord::NoValue => out.push(ILV_REC_NONE),
+            IlvRecord::Unlisted => out.push(ILV_REC_UNLISTED),
+            IlvRecord::Listed { d, pairs } => {
+                let n = match u8::try_from(pairs.len()) {
+                    Ok(n) if (1..ILV_REC_UNLISTED).contains(&n) => n,
+                    _ => {
+                        return Err(invalid(format!(
+                            "a get-map record of {} pairs (1..=254)",
+                            pairs.len()
+                        )));
+                    }
+                };
+                out.reserve(2 + 2 * pairs.len());
+                out.push(n);
+                out.push(*d);
+                for &(t, x) in pairs {
+                    out.push(t);
+                    out.push(x);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Decodes the record at the start of `b`: the record and its length
     /// in bytes. `Corruption` when `b` is empty or the record is cut short
     /// (M3). Never a panic.
     pub fn decode(b: &[u8]) -> Result<(IlvRecord, usize)> {
-        let _ = b;
-        todo!("IL2: IlvRecord::decode")
+        let len = ilv_record_len(b).ok_or_else(|| corrupt("get map: a record cut short"))?;
+        let rec = match b.first().copied() {
+            Some(ILV_REC_NONE) => IlvRecord::NoValue,
+            Some(ILV_REC_UNLISTED) => IlvRecord::Unlisted,
+            _ => {
+                let body = b
+                    .get(1..len)
+                    .ok_or_else(|| corrupt("get map: a record cut short"))?;
+                let (d, rest) = body
+                    .split_first()
+                    .ok_or_else(|| corrupt("get map: a record cut short"))?;
+                let (pairs, _) = rest.as_chunks::<2>();
+                IlvRecord::Listed {
+                    d: *d,
+                    pairs: pairs.iter().map(|p| (p[0], p[1])).collect(),
+                }
+            }
+        };
+        Ok((rec, len))
     }
+}
+
+/// `n` of a record with no out-of-line value.
+const ILV_REC_NONE: u8 = 0x00;
+/// `n` of a record not listed (more than 254 distinct tags).
+const ILV_REC_UNLISTED: u8 = 0xFF;
+/// A map page: `used` at 0, a zero `u32` at 4, the records from 8.
+const ILV_MAP_USED: usize = 0x000;
+const ILV_MAP_ZERO: usize = 0x004;
+const ILV_MAP_DATA: usize = 0x008;
+const _: () = assert!(ILV_MAP_DATA + ILV_MAP_USED_MAX == PAYLOAD_END);
+/// Design 06 §I.2.2 (`ILV_BACK_MAX`, `page::layout`'s): the format bound
+/// on a record's `d` (M5).
+const ILV_BACK_MAX: u8 = 16;
+
+/// The length of the record at the start of `b` (`1` for `0x00` and
+/// `0xFF`, else `2 + 2n`), or `None` when `b` is empty or the record is
+/// cut short (M3).
+#[inline]
+fn ilv_record_len(b: &[u8]) -> Option<usize> {
+    let len = match *b.first()? {
+        ILV_REC_NONE | ILV_REC_UNLISTED => 1,
+        n => 2 + 2 * usize::from(n),
+    };
+    (len <= b.len()).then_some(len)
 }
 
 /// IL2 (§I.2.4, §I.4.2): packs `records` (the records' bytes, back to
@@ -455,8 +518,43 @@ pub fn encode_ilv_map(
     first_page: u32,
     identity: &ObjectIdentity,
 ) -> Result<Vec<PageBuf>> {
-    let _ = (records, first_page, identity);
-    todo!("IL2: encode_ilv_map")
+    let k = gluon_simd::kernels();
+    let seed = identity.seed();
+    let mut out: Vec<PageBuf> = Vec::new();
+    // The open page's `used`.
+    let mut used = ILV_MAP_USED_MAX;
+    let mut at = 0;
+    while at < records.len() {
+        let len = records
+            .get(at..)
+            .and_then(ilv_record_len)
+            .ok_or_else(|| invalid("get map: the records end in a cut record"))?;
+        if used + len > ILV_MAP_USED_MAX {
+            if let Some(b) = out.last_mut() {
+                put32(b, ILV_MAP_USED, used as u32);
+            }
+            out.push([0u8; PAGE_SIZE]);
+            used = 0;
+        }
+        let b = out
+            .last_mut()
+            .ok_or_else(|| invalid("get map: no open page"))?;
+        let dst = ILV_MAP_DATA + used;
+        b[dst..dst + len].copy_from_slice(&records[at..at + len]);
+        used += len;
+        at += len;
+    }
+    if let Some(b) = out.last_mut() {
+        put32(b, ILV_MAP_USED, used as u32);
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        let no = u32::try_from(i)
+            .ok()
+            .and_then(|i| first_page.checked_add(i))
+            .ok_or_else(|| invalid("get map: a page past 2^32"))?;
+        seal(b, identity.object_id, no, PAGE_TYPE_ILV_MAP, seed, k);
+    }
+    Ok(out)
 }
 
 /// IL2 (§I.2.4 M1-M4, §I.2.5): checks the map section `pages` (logical
@@ -471,8 +569,204 @@ pub fn decode_ilv_map(
     identity: &ObjectIdentity,
     key_pages: u32,
 ) -> Result<Vec<u32>> {
-    let _ = (pages, first_page, identity, key_pages);
-    todo!("IL2: decode_ilv_map")
+    decode_ilv_map_with(
+        pages,
+        first_page,
+        identity.seed(),
+        identity.object_id,
+        key_pages,
+        gluon_simd::kernels(),
+    )
+}
+
+/// [`decode_ilv_map`] with the table's seed and object id, by `k`. The
+/// offsets are allocated with exactly `key_pages` slots (level 0's column,
+/// charged by capacity).
+fn decode_ilv_map_with(
+    pages: &[PageBuf],
+    first_page: u32,
+    seed: u64,
+    object_id: u64,
+    key_pages: u32,
+    k: &Kernels,
+) -> Result<Vec<u32>> {
+    // M4 before anything is sized by `key_pages`: each record is at least
+    // one byte, so the section holds at most 4,064 per page.
+    let kp = key_pages as usize;
+    if kp > pages.len().saturating_mul(ILV_MAP_USED_MAX) {
+        return Err(corrupt(format!(
+            "get map: {} pages cannot hold {key_pages} records",
+            pages.len()
+        )));
+    }
+    let mut offsets = Vec::with_capacity(kp);
+    for (i, b) in pages.iter().enumerate() {
+        let no = u32::try_from(i)
+            .ok()
+            .and_then(|i| first_page.checked_add(i))
+            .ok_or_else(|| corrupt("get map: a page past 2^32"))?;
+        // M1.
+        check_trailer(b, seed, object_id, no, PAGE_TYPE_ILV_MAP, "get-map page", k)?;
+        // M2.
+        let used = le32(b, ILV_MAP_USED) as usize;
+        if !(1..=ILV_MAP_USED_MAX).contains(&used) || le32(b, ILV_MAP_ZERO) != 0 {
+            return Err(corrupt(format!(
+                "get-map page at {no}: used {used} outside 1..=4,064, or the word at 4 is not 0"
+            )));
+        }
+        let end = ILV_MAP_DATA + used;
+        if !zero(k, &b[end..PAYLOAD_END]) {
+            return Err(corrupt(format!(
+                "get-map page at {no}: a non-zero byte after the records"
+            )));
+        }
+        // M3 and M4.
+        let data = &b[ILV_MAP_DATA..end];
+        // `i × 4,096 + 4,096` fits a u32: the section is below 2^32 pages
+        // only if it is below 2^20 pages; checked once per page.
+        let page_base = u32::try_from(i)
+            .ok()
+            .and_then(|i| i.checked_mul(PAGE_SIZE as u32))
+            .filter(|b| b.checked_add(PAGE_SIZE as u32).is_some())
+            .ok_or_else(|| corrupt("get map: an offset past 2^32"))?;
+        let mut at = 0;
+        while at < used {
+            let len = ilv_record_len(&data[at..]).ok_or_else(|| {
+                corrupt(format!(
+                    "get-map page at {no}: a record cut short at byte {}",
+                    ILV_MAP_DATA + at
+                ))
+            })?;
+            if offsets.len() == kp {
+                return Err(corrupt(format!(
+                    "get map: more records than the {key_pages} key pages"
+                )));
+            }
+            // Below 4,096: `ILV_MAP_DATA + at < PAYLOAD_END`.
+            offsets.push(page_base + (ILV_MAP_DATA + at) as u32);
+            at += len;
+        }
+    }
+    if offsets.len() != kp {
+        return Err(corrupt(format!(
+            "get map: {} records for {key_pages} key pages",
+            offsets.len()
+        )));
+    }
+    Ok(offsets)
+}
+
+/// IL2 (§I.2.4 M5, M6): the records of a map section that passed M1-M4
+/// (`map`, the section's pages; `offsets`, its records' offsets, one per
+/// key page) against index level 0's `run` and page columns. One pass over
+/// the records' bytes. `Corruption` on any failure, never a panic.
+fn check_ilv_records(map: &[PageBuf], offsets: &[u32], l0: &Level0) -> Result<()> {
+    let bad = |i: usize, why: &str| Err(corrupt(format!("get map: key page {i}'s record: {why}")));
+    if offsets.len() != l0.runs.len() || offsets.len() != l0.pages.len() {
+        return Err(corrupt("get map: not one record per level 0 entry"));
+    }
+    for (i, &off) in offsets.iter().enumerate() {
+        let rec = map
+            .get(off as usize / PAGE_SIZE)
+            .and_then(|p| p.get(off as usize % PAGE_SIZE..PAYLOAD_END))
+            .ok_or_else(|| corrupt("get map: a record offset past the section"))?;
+        let run = l0.runs[i];
+        let n = rec.first().copied().unwrap_or(ILV_REC_NONE);
+        match n {
+            ILV_REC_UNLISTED => continue,
+            ILV_REC_NONE => {
+                if run != 0 {
+                    return bad(i, "0x00 on a key page with own pages (M5)");
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let len = 2 + 2 * usize::from(n);
+        let (Some(&d), Some(body)) = (rec.get(1), rec.get(2..len)) else {
+            return Err(corrupt("get map: a record past its page"));
+        };
+        // M5.
+        if d > ILV_BACK_MAX {
+            return bad(i, "d above 16 (M5)");
+        }
+        let (pairs, _) = body.as_chunks::<2>();
+        let mut seen = [0u64; 4];
+        let mut far = 0u8;
+        for (j, &[t, x]) in pairs.iter().enumerate() {
+            let (w, bit) = (usize::from(t >> 6), 1u64 << (t & 63));
+            if seen[w] & bit != 0 {
+                return bad(i, "a repeated tag (M5)");
+            }
+            seen[w] |= bit;
+            let (carried, low) = (x & 0x80 != 0, x & 0x7F);
+            far = far.max(low);
+            if carried && d == 0 {
+                return bad(i, "x bit 7 with d 0 (M5)");
+            }
+            if j == 0 && d > 0 && !carried {
+                return bad(i, "d >= 1 and the first pair without x bit 7 (M5)");
+            }
+            if low == 0 && !carried {
+                return bad(i, "a pair ending on no own page without x bit 7 (M5)");
+            }
+        }
+        if far != run {
+            return bad(i, "the farthest own page is not level 0's run (M5)");
+        }
+        // M6: the `d − 1` entries before have no own page, and the one
+        // before those has its last own page at `p − d`.
+        if d > 0 {
+            let d = usize::from(d);
+            let Some(e) = i.checked_sub(d) else {
+                return bad(i, "d reaches before the first key page (M6)");
+            };
+            if l0.runs[e + 1..i].iter().any(|&r| r != 0) {
+                return bad(
+                    i,
+                    "a key page with own pages between it and its carried page (M6)",
+                );
+            }
+            let last = u64::from(l0.pages[e]) + u64::from(l0.runs[e]);
+            if l0.runs[e] == 0 || last + d as u64 != u64::from(l0.pages[i]) {
+                return bad(
+                    i,
+                    "the carried page is not the last own page d pages back (M6)",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// IL2 (§I.2.4, §I.2.5): the map section of a region read `mp` (pages
+/// `[filter_first, footer)`), M1-M6 against index level 0 `l0`, and its
+/// offsets column. Only an ILV footer has one.
+fn ilv_map_of_region(
+    f: &Footer,
+    mp: &[PageBuf],
+    seed: u64,
+    l0: &Level0,
+    k: &Kernels,
+) -> Result<Vec<u32>> {
+    let first = ilv_map_first(f)?;
+    let at = first
+        .checked_sub(f.filter_first)
+        .ok_or_else(|| corrupt("footer: the get map before filter_first"))? as usize;
+    let map = mp
+        .get(at..at + f.ilv_map_pages as usize)
+        .ok_or_else(|| corrupt("get map: the section past the read"))?;
+    let offsets = decode_ilv_map_with(map, first, seed, f.object_id, f.key_pages, k)?;
+    check_ilv_records(map, &offsets, l0)?;
+    Ok(offsets)
+}
+
+/// IL2 (§I.2.5 P3): the get map's first page, `index_first −
+/// ilv_map_pages`, which `parse_footer` tiled.
+fn ilv_map_first(f: &Footer) -> Result<u32> {
+    f.index_first
+        .checked_sub(f.ilv_map_pages)
+        .ok_or_else(|| corrupt("footer: the get map before page 0"))
 }
 
 /// Slice 049a (design 05 §2.4): a table's extended bounds `(smallest,
@@ -846,8 +1140,14 @@ const F_RD_MIN_SEQ: usize = 0xD0;
 const F_RD_MAX_SEQ: usize = 0xD8;
 const F_RD_KEY_BYTES: usize = 0xE0;
 const F_RESERVED_E8: usize = 0xE8;
+/// IL2 (design 06 §I.2.5): `ilv_map_pages`; `0xE8..0xF4` and
+/// `0xF8..0x100` stay reserved (P5).
+const F_ILV_MAP_PAGES: usize = 0xF4;
+const F_RESERVED_F8: usize = 0xF8;
 /// Slice 049a: footer flag bit 0, `HAS_RANGE_DELS`.
 const FLAG_HAS_RANGE_DELS: u32 = 1;
+/// IL2 (design 06 §I.2.5): footer flag bit 1, `ILV_TABLE`.
+const FLAG_ILV_TABLE: u32 = 2;
 /// Slice 049a: stream bytes per range-tombstone section page.
 const RD_USED_MAX: usize = PAYLOAD_END - RD_STREAM;
 /// Slice 049a: a section page's `used`, its reserved word, its stream.
@@ -871,7 +1171,8 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
     put32(
         &mut b,
         F_FLAGS,
-        u32::from(f.rd.is_some()) * FLAG_HAS_RANGE_DELS,
+        (u32::from(f.rd.is_some()) * FLAG_HAS_RANGE_DELS)
+            | (u32::from(f.ilv_map_pages > 0) * FLAG_ILV_TABLE),
     );
     put64(&mut b, F_OBJECT_ID, f.object_id);
     put64(&mut b, F_NONCE, f.nonce);
@@ -914,6 +1215,8 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
         put64(&mut b, F_RD_MAX_SEQ, rd.max_seq);
         put64(&mut b, F_RD_KEY_BYTES, rd.key_bytes);
     }
+    // IL2: 0 on a runs table, so its footer is byte-identical (P2).
+    put32(&mut b, F_ILV_MAP_PAGES, f.ilv_map_pages);
     b[F_SMALLEST..F_SMALLEST + f.smallest.len()].copy_from_slice(&f.smallest);
     b[F_LARGEST..F_LARGEST + f.largest.len()].copy_from_slice(&f.largest);
     seal(&mut b, f.object_id, page_no, PAGE_TYPE_FOOTER, seed, k);
@@ -960,12 +1263,19 @@ fn parse_footer_with(
     if le32(b, F_VERSION) != TABLE_VERSION {
         return bad("version is not 2");
     }
-    // Slice 049a: flag bit 0 (`HAS_RANGE_DELS`) only.
+    // Slice 049a: flag bit 0 (`HAS_RANGE_DELS`); IL2 (P1): bit 1
+    // (`ILV_TABLE`).
     let flags = le32(b, F_FLAGS);
-    if flags & !FLAG_HAS_RANGE_DELS != 0 {
-        return bad("a flag bit above bit 0 is set");
+    if flags & !(FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE) != 0 {
+        return bad("a flag bit above bit 1 is set");
     }
     let has_rd = flags & FLAG_HAS_RANGE_DELS != 0;
+    // IL2 (P2): `ilv_map_pages` is non-zero exactly with `ILV_TABLE`, so a
+    // parsed footer's bit is `ilv_map_pages > 0`.
+    let ilv_map_pages = le32(b, F_ILV_MAP_PAGES);
+    if (flags & FLAG_ILV_TABLE != 0) != (ilv_map_pages > 0) {
+        return bad("ILV_TABLE without ilv_map_pages, or ilv_map_pages without ILV_TABLE");
+    }
     let mut store_uuid = [0u8; 16];
     store_uuid.copy_from_slice(&b[F_UUID..F_UUID + 16]);
     let object_id = le64(b, F_OBJECT_ID);
@@ -988,12 +1298,14 @@ fn parse_footer_with(
     if le32(b, F_WINDOW_FIRST) != 0 || le32(b, F_WINDOW_PAGES) != 0 || le32(b, F_WINDOW_KEYS) != 0 {
         return bad("window fields are not 0 (window pages are reserved)");
     }
-    // With the flag clear, `0xC4..0x100` is zero; with it set, the `rd_*`
-    // fields fill `0xC4..0xE8` (slice 049a, rule 1).
+    // With the flag clear, `0xC4..0xF4` is zero; with it set, the `rd_*`
+    // fields fill `0xC4..0xE8` (slice 049a, rule 1). IL2 (P5):
+    // `ilv_map_pages` at `0xF4`, then `0xF8..0x100` zero.
     let reserved_from = if has_rd { F_RESERVED_E8 } else { F_RESERVED_C4 };
     if b[F_RESERVED_63] != 0
         || le16(b, F_RESERVED_AE) != 0
-        || !zero(k, &b[reserved_from..F_SMALLEST])
+        || !zero(k, &b[reserved_from..F_ILV_MAP_PAGES])
+        || !zero(k, &b[F_RESERVED_F8..F_SMALLEST])
         || !zero(k, &b[F_SMALLEST + smallest_len..F_LARGEST])
         || !zero(k, &b[F_LARGEST + largest_len..F_KEYS_END])
         || !zero(k, &b[F_KEYS_END..PAYLOAD_END])
@@ -1041,8 +1353,7 @@ fn parse_footer_with(
             max_seq: le64(b, F_RD_MAX_SEQ),
             key_bytes: le64(b, F_RD_KEY_BYTES),
         }),
-        // IL2 red stub: the field is not read yet.
-        ilv_map_pages: 0,
+        ilv_map_pages,
     };
     let u = u64::from;
 
@@ -1065,6 +1376,10 @@ fn parse_footer_with(
     if f.key_pages == 0 || f.group_pages < f.key_pages || u(f.group_pages) > 65 * u(f.key_pages) {
         return bad("not 1 <= key_pages <= group_pages <= 65 x key_pages");
     }
+    // IL2 (P2): one record per key page, at least one byte each.
+    if f.ilv_map_pages > f.key_pages {
+        return bad("ilv_map_pages above key_pages");
+    }
     if f.large_first != f.group_pages {
         return bad("large_first is not group_pages");
     }
@@ -1081,10 +1396,11 @@ fn parse_footer_with(
         return bad("filter_blocks is 0 or filter_pages_per_plane is not ceil(blocks / slots)");
     }
     // Tiling: groups, large, (no windows), filter, the range-tombstone
-    // section (slice 049a, decision 1), index, footer.
+    // section (slice 049a, decision 1), the get map (IL2, P3: an
+    // equality), index, footer.
     let filter_first = u(f.group_pages) + u(f.large_pages);
     let rd_first = filter_first + u64::from(f.filter_planes) * u(f.filter_pages_per_plane);
-    let index_first = rd_first + u(rd_pages);
+    let index_first = rd_first + u(rd_pages) + u(f.ilv_map_pages);
     if u(f.filter_first) != filter_first || u(f.index_first) != index_first {
         return bad("filter_first or index_first does not tile");
     }
@@ -1201,6 +1517,9 @@ fn check_entry_free(f: Footer, hash: u8, pages: u32) -> std::result::Result<Foot
         u64::from(f.tcp_len),
         f.run_value_bytes,
         f.large_value_bytes,
+        // IL2 (P2): an entry-free table is never an ILV table (the bit is
+        // `ilv_map_pages > 0`, checked first).
+        u64::from(f.ilv_map_pages),
     ];
     if fields.iter().any(|&v| v != 0) {
         return Err("entries is 0 with a non-zero key, filter, index, count or seq field");
@@ -1398,6 +1717,11 @@ struct Level0 {
     /// the bytes that last passed every rule and the level 0 check; 0 when
     /// none has. Empty in a builder's level 0.
     verified: Box<[AtomicU64]>,
+    /// IL2 (design 06 §I.2.5): on a Full ILV table, per key page, the byte
+    /// offset of its get-map record relative to the map section's start
+    /// (exactly `key_pages` slots, built at open by the M-checks, never
+    /// persisted). Empty on a runs table, a shell and a builder's level 0.
+    ilv_offsets: Vec<u32>,
 }
 
 impl Level0 {
@@ -1432,7 +1756,8 @@ impl Level0 {
             + self.pages.capacity() * size_of::<u32>()
             + self.runs.capacity()
             + self.fronts.capacity()
-            + self.verified.len() * size_of::<AtomicU64>()) as u64
+            + self.verified.len() * size_of::<AtomicU64>()
+            + self.ilv_offsets.capacity() * size_of::<u32>()) as u64
     }
 }
 
@@ -2906,6 +3231,9 @@ impl Table2 {
     /// list, [`FragList::column_bytes`] of its totals (which `parse_footer`
     /// bounded by the section's size); the section's raw pages are among
     /// the pages read.
+    ///
+    /// IL2 (design 06 §I.2.5): an ILV footer adds level 0's offsets
+    /// column, 4 B per key page; its map pages are among the pages read.
     pub fn implied_bytes(f: &Footer, pages: u32) -> u64 {
         let meta = u64::from(pages.saturating_sub(1).saturating_sub(f.filter_first));
         let per_entry =
@@ -2914,6 +3242,9 @@ impl Table2 {
         let rd = f.rd.as_ref().map_or(0, |rd| {
             FragList::column_bytes(u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes)
         });
+        // IL2 (§I.2.5): an ILV table's level 0 adds its offsets column; its
+        // map pages are among the pages read.
+        let per_entry = per_entry + u64::from(f.ilv_map_pages > 0) * size_of::<u32>() as u64;
         meta * PAGE_SIZE as u64 + u64::from(f.key_pages) * per_entry + rd
     }
 
@@ -3002,7 +3333,9 @@ impl Table2 {
             cutoffs: self.cutoffs,
             group_pages: self.footer.group_pages,
             large_pages: self.footer.large_pages,
-            ilv: false,
+            // IL2 (rule I1): from the footer's `ILV_TABLE`, never from a
+            // process setting.
+            ilv: self.footer.ilv_map_pages > 0,
         }
     }
 
@@ -3011,8 +3344,7 @@ impl Table2 {
     /// column. `None` on a runs table, on a shell (which holds no map) and
     /// past the last key page.
     pub fn ilv_map_offset(&self, ordinal: u32) -> Option<u32> {
-        let _ = ordinal;
-        todo!("IL2: Table2::ilv_map_offset")
+        self.level0.ilv_offsets.get(ordinal as usize).copied()
     }
 
     /// The index context, from the footer.
@@ -5231,12 +5563,15 @@ impl Table2 {
 }
 
 /// Slice 049a (decision 1): the range-tombstone section's first page,
-/// `index_first − rd_pages` (`filter_first + planes × ppp`, which
-/// `parse_footer` tiled); 0 pages when the flag is clear.
+/// `index_first − ilv_map_pages − rd_pages` (`filter_first + planes ×
+/// ppp`, which `parse_footer` tiled; IL2: the get map follows the
+/// section); 0 pages when the flag is clear.
 fn rd_first(f: &Footer) -> Result<u32> {
     let pages = f.rd.as_ref().map_or(0, |rd| rd.pages);
+    // IL2: the get map lies between the section and the index.
     f.index_first
-        .checked_sub(pages)
+        .checked_sub(f.ilv_map_pages)
+        .and_then(|m| m.checked_sub(pages))
         .ok_or_else(|| corrupt("footer: the section before page 0"))
 }
 
@@ -5263,7 +5598,9 @@ fn section_of_region(
 }
 
 /// The filter, verified, and index level 0 with its fence, from a region
-/// read `mp`. Slice 049a: an entry-free table has neither (empty).
+/// read `mp`. Slice 049a: an entry-free table has neither (empty). IL2: an
+/// ILV table's get map, checked (M1-M6), and level 0's offsets column; a
+/// map page that fails fails the load (Q37), and so a shell's promotion.
 fn index_of_region(
     f: &Footer,
     mp: &[PageBuf],
@@ -5274,7 +5611,12 @@ fn index_of_region(
         return Ok((Level0::default(), FenceIndex::default()));
     }
     check_filter(f, mp, seed, k)?;
-    let level0 = load_index(f, mp, seed, k)?;
+    let mut level0 = load_index(f, mp, seed, k)?;
+    // IL2 (§I.2.4, Q37): an ILV table's get map, M1-M6, and level 0's
+    // offsets column. One branch; a runs table does no more.
+    if f.ilv_map_pages > 0 {
+        level0.ilv_offsets = ilv_map_of_region(f, mp, seed, &level0, k)?;
+    }
     let fence = FenceIndex::build(&level0);
     Ok((level0, fence))
 }
@@ -7519,6 +7861,21 @@ fn verify_inner(
         }
     };
     facts.footer = Some(f.clone());
+    // IL2 (IL1 review finding 3, the maintainer's ruling): an ILV table
+    // is refused, explicitly, until IL9 checks its stream and get map; it
+    // is never read as a runs table (its key pages would all fail rule I1
+    // under a runs context). The footer verified, so the manifest record's
+    // checks against it still run.
+    if f.ilv_map_pages > 0 {
+        sink.problem(
+            P::Structure,
+            page_off(footer_no),
+            "an ILV table (footer flag ILV_TABLE): verify is unsupported until IL9; \
+             its pages are not checked"
+                .into(),
+        );
+        return Err(Stop);
+    }
     let cutoffs = match Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max)) {
         Ok(c) => c,
         Err(_) => {
@@ -7536,6 +7893,7 @@ fn verify_inner(
         cutoffs,
         group_pages: f.group_pages,
         large_pages: f.large_pages,
+        // A runs table: an ILV one was refused above.
         ilv: false,
     };
 
