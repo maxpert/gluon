@@ -125,7 +125,7 @@ When to change them:
 - Set `compression.codec` to `None` if your data does not compress or decode CPU matters more than space.
 - Raise `compression.decoder_contexts` for more concurrent readers of compressed values.
 - Raise `compression.threads` to load faster with `Background::Threads`.
-- When you raise `block_cache_bytes`, raise `memory_budget` too, or the store may open without compression dictionaries.
+- When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, or the store may open without compression dictionaries or not at all.
 - Leave the layout settings alone unless a measurement on your own data and device says otherwise.
 
 The performance tables above were measured with no compression on either engine. No head-to-head with compression on has been run.

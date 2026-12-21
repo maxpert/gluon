@@ -19,7 +19,7 @@ Numbers carry a source tag:
 - **Values only.** Keys, indexes and filters are stored as they are, and so are the WAL and the memtable.
 - **One value at a time.** A value is a candidate when it is longer than `compression.min_value_bytes` and at most `65_536` bytes. It is stored compressed only if that saves at least one eighth of its length. Otherwise it is stored raw. So small values are never compressed, and data that does not compress is not expanded.
 - **Flushes and compactions.** Both write compressed tables. A compaction decompresses the values it rewrites and compresses them again for the output table.
-- **One dictionary per table.** The writer trains a dictionary from the first part of each table's data. A table with too little candidate data (under `256 KiB`), or whose dictionary does not save enough to pay for itself, is written without one.
+- **One dictionary per table.** The writer trains a dictionary from the first part of each table's data. A table is written without one when its keys and values total less than about `4 MiB`, when that first part holds under `256 KiB` of candidate values, or when the dictionary would not save enough to pay for itself.
 - **The block cache holds pages as they are on disk.** A compressed value stays compressed in the block cache and is decompressed each time it is read. The cache therefore holds more keys per byte, and every cache hit on a compressed value pays one decode. The optional entry cache (`entry_cache_share`, off by default) holds values after decompression.
 
 A read needs no compression setting. Each table records what a reader needs, so you can change any setting between opens, and one store can hold tables written under different settings.
@@ -113,7 +113,7 @@ Only values longer than this are considered. Lower it if your values are shorter
 
 ### `compression.threads`
 
-Encode worker threads, shared by flushes and compactions. They exist only with `background: Background::Threads`. With the default `Background::Inline`, and with `Manual`, encoding runs on the thread doing the flush or compaction. The thread count changes no byte on disk. More threads load faster and use more memory (see below).
+Encode worker threads, shared by flushes and compactions. They exist only with `background: Background::Threads`. With the default `Background::Inline`, and with `Manual`, encoding runs on the thread doing the flush or compaction. The thread count changes no byte on disk, unless it makes the store open without dictionaries (see Memory). More threads load faster and use more memory (see below).
 
 ### `compression.decoder_contexts`
 
@@ -164,7 +164,7 @@ Test data: 20,000 keys with JSON-like values of 600 to 3,000 bytes, one in ten r
 | Compaction, `Simdlz`, compressed inputs | 555 MB/s [CE] |
 | Compaction on real files with 1, 2 and 4 encode threads | 439, 657 and 763 MB/s [CE] |
 
-Training a dictionary took about 16.5 ms per table, so many small flushes are slower per byte than one large one [OPT1].
+Training a dictionary took about 16.5 ms per table, so several flushes of a few MiB each, above the `4 MiB` a dictionary needs, are slower per byte than one large one [OPT1].
 
 ### Read speed
 
@@ -191,7 +191,7 @@ Everything below is charged against `Options::memory_budget`.
 
 The background reserve with compression on grows with `compression.threads`: each job holds an encoder per thread and one more, and a window of values queued for each thread [model].
 
-**Watch the budget when you enlarge the block cache.** With every other option at its default, the default `memory_budget` of `256 MiB` has about 6.6 MiB to spare [model]. If the shares no longer fit, the store first opens **without dictionaries**: it still compresses, value by value, but the ratio is worse by an amount that is [not measured]. If they do not fit even then, the open fails with an error that names the budget needed. So when you raise `block_cache_bytes`, `memtable_bytes` or `compression.threads`, raise `memory_budget` too, and check `Db::compression_mode`: it returns `Dictionaries`, `NoDictionary` or `Off`.
+**Watch the budget when you enlarge the block cache.** With every other option at its default, the default `memory_budget` of `256 MiB` has about 6.6 MiB to spare [model]. At that budget, changing one setting at a time, dictionaries need a block cache of at most `15_275_996` bytes, at most `4` encode threads and at most `42` decoder contexts. The open fails above a `26_679_384` byte block cache or `8` encode threads. If the shares no longer fit, the store first opens **without dictionaries**: it still compresses, value by value, but the ratio is worse by an amount that is [not measured]. If they do not fit even then, the open fails with an error that names the budget needed. So when you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, and check `Db::compression_mode`: it returns `Dictionaries`, `NoDictionary` or `Off`.
 
 ## Reading `Db::stats`
 
@@ -283,4 +283,5 @@ db.close().unwrap();
 - Reverse scans, a full scan through one iterator and a mixed point-and-scan workload have not been timed on the layout [not measured].
 - `old_version_inline_max` above `0`, `max_back` other than 4, and `interleave_get_pages` other than 8 at 1M keys are [not measured].
 - How often decoders rebind with many tables, and the cost of the first read of a table's dictionary, are [not measured].
+- `gluon-fsck --repair` writes values uncompressed, so it can need much more disk space than the store. To compress a repaired store, convert it as described under "Changing settings on a store".
 - A damaged value page loses every value that touches it, which can belong to several key pages. A damaged compressed value is reported as a `Corruption` error.
