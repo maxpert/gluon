@@ -11354,8 +11354,13 @@ impl CodecCheck {
                     let (Some(no), Some(h)) = (v.covered_page(j), v.covered_hash(j)) else {
                         return false;
                     };
-                    rd.page(no)
-                        .is_some_and(|b| k.xxh3_4096(b, crate::coding::SEED_FILE) == h)
+                    // OPT1 red commit (speed item 6): a value page this
+                    // check hashes is counted as every other hash of
+                    // `Db::verify` is ([`ilv_value_hashes`]).
+                    rd.page(no).is_some_and(|b| {
+                        count_value_hash();
+                        k.xxh3_4096(b, crate::coding::SEED_FILE) == h
+                    })
                 }
                 None => rd
                     .page(at + 1 + j)

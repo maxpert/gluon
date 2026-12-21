@@ -25,6 +25,10 @@
 //! - `codec1_packed_inputs_compaction`: `compact_all` of a store whose
 //!   inputs are already packed (decode plus encode per value): reported,
 //!   no bar (Q17; I4 measured 1.75 µs per rewritten value);
+//! - `codec1_full_flush` (slice OPT1, CE fold 4): one flush of the whole
+//!   data set (every pair written, then a single timed `flush`; the 64 MiB
+//!   memtable holds the default 36 MB, so nothing flushes before it), the
+//!   cell the 280 MB/s figure is about: reported, no bar;
 //! - `codec1_threads_<n>_compaction` for `n` in 1, 2, 4: the same as
 //!   `codec1_compaction` under `Background::Threads` on real files in
 //!   `$GLUON_BENCH_DIR` (C9c's encode threads), reported.
@@ -154,6 +158,7 @@ fn write_path_speed() {
             row("codec1_flush", None, bytes, n);
             row("codec1_compaction", None, bytes, n);
             row("codec1_packed_inputs_compaction", None, bytes, n);
+            row("codec1_full_flush", None, bytes, n);
             continue;
         };
         let (mut f, mut c) = (Vec::new(), Vec::new());
@@ -191,6 +196,19 @@ fn write_path_speed() {
                 bytes + bytes / 4,
                 n + n / 4,
             );
+            // Slice OPT1 (CE fold 4): one flush of the whole data set.
+            let mut ff = Vec::new();
+            for i in 0..rounds {
+                let db = Db::open(Arc::new(SimFs::new()), dir, o.clone()).expect("open");
+                put_all(&db, &pairs);
+                let s = Instant::now();
+                db.flush().expect("flush");
+                if i > 0 {
+                    ff.push(s.elapsed().as_secs_f64());
+                }
+                db.close().expect("close");
+            }
+            row("codec1_full_flush", Some(median(ff)), bytes, n);
         }
     }
     let base = std::env::var("GLUON_BENCH_DIR").expect("GLUON_BENCH_DIR (the RAM disk)");

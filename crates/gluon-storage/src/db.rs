@@ -466,6 +466,90 @@ pub struct FrameStats {
     pub staging_full: u64,
 }
 
+/// OPT1 (design 06 §I.6 "`Db::stats`"): what the store's tables hold, per
+/// level, and what its reads did since the open ([`Db::stats`]).
+///
+/// Red-commit interface (the field names are the test-author's reading of
+/// §I.6's list; the slice file names none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DbStats {
+    /// Per level, index = level (L0 first), up to the deepest level that
+    /// holds a table; a level with no table is all zeros.
+    pub levels: Vec<LevelStats>,
+    /// The store's read counters since the open.
+    pub reads: ReadStats,
+}
+
+/// OPT1 (§I.6): one level's tables, from what the tables hold (so the
+/// same after a reopen).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LevelStats {
+    /// Tables whose footer has `ILV_TABLE`.
+    pub ilv_tables: u64,
+    /// The other tables (the runs layout).
+    pub runs_tables: u64,
+    /// `Σ key_pages` of the footers.
+    pub key_pages: u64,
+    /// `Σ (group_pages − key_pages)`: run pages (runs) and value pages
+    /// (ILV) of the group regions.
+    pub value_pages: u64,
+    /// `Σ ilv_map_pages`.
+    pub map_pages: u64,
+    /// The map pages' bytes, `map_pages × 4,096`.
+    pub map_bytes: u64,
+    /// Entries whose value is in their key page (kinds 0 and 2).
+    pub inline_values: u64,
+    /// Entries whose value is out of line (a run, the stream, the large
+    /// region: kinds 3, 4 and 5).
+    pub out_of_line_values: u64,
+    /// Packed values (kinds 2 and 5).
+    pub packed_values: u64,
+    /// Values a packed table's writer tried to pack and stored raw: raw
+    /// `Value` entries above `min_value_bytes` and at most 65,536 B, in a
+    /// table with codec 1.
+    pub raw_fallback_values: u64,
+    /// `Σ` stored bytes of the packed values.
+    pub packed_stored_bytes: u64,
+    /// `Σ` raw bytes of the packed values (`packed_raw_bytes`).
+    pub packed_raw_bytes: u64,
+}
+
+/// OPT1 (§I.6): the store's read counters since the open, summed over its
+/// reader threads (per-thread counters, never a shared atomic on the get
+/// path).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadStats {
+    /// Cold point gets on an ILV table (its key page not cached) that read
+    /// the key page alone first (record `0x00`, no pair with the key's tag,
+    /// or a range past `interleave_get_pages`).
+    pub cold_gets_key_page: u64,
+    /// Cold gets on an ILV table that read their range in one read by the
+    /// map record.
+    pub cold_gets_map: u64,
+    /// Cold gets on an ILV table that took the fallback (record `0xFF`, or
+    /// no map: a shell).
+    pub cold_gets_fallback: u64,
+    /// Group-region pages the cold gets above read.
+    pub get_pages_read: u64,
+    /// Pages a cold get read through the map for a tag that collided
+    /// (a pair with the key's tag that was not the key's value).
+    pub tag_collision_pages: u64,
+    /// Carried pages read apart by scans
+    /// (`table2::ilv_carried_reads_apart`).
+    pub carried_reads_apart: u64,
+    /// Covered pages a scan lent under the memo without hashing them again.
+    pub memo_reuses: u64,
+    /// `fill_ck` loads (a forward scan that found its key page cached).
+    pub fill_ck_loads: u64,
+    /// The `fill_ck` loads that read nothing.
+    pub fill_ck_empty: u64,
+    /// Holes filled (one page each).
+    pub holes_filled: u64,
+}
+
 /// Slice 049d (test hook, [`Db::range_del_stats`]): the range tombstones
 /// a store holds now, read without I/O.
 #[doc(hidden)]
@@ -5043,6 +5127,12 @@ impl Db {
     /// `lower_bound >= upper_bound`, both set.
     pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
         DbIter::new(&self.core, opts)
+    }
+
+    /// OPT1 (design 06 §I.6): per level, what the tables hold; per store,
+    /// the read counters since the open ([`DbStats`]).
+    pub fn stats(&self) -> DbStats {
+        todo!("OPT1: Db::stats")
     }
 
     /// Slice 054 (test hook, read-only): the frame arena's state and the

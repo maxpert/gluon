@@ -392,6 +392,23 @@ pub(crate) fn max_open_files(option: Option<usize>) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// OPT1 test hook: the global dictionary map's lookups
+
+thread_local! {
+    /// [`dict_map_lookups`] of this thread.
+    static DICT_MAP_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// OPT1 test hook (speed item 2): lookups of the cache's global dictionary
+/// map (`cache.dicts`, its mutex taken) made on this thread so far, one per
+/// call of the table's dictionary-entry lookup. A packed read of a table
+/// whose dictionaries are loaded is to make none.
+#[doc(hidden)]
+pub fn dict_map_lookups() -> u64 {
+    DICT_MAP_LOOKUPS.with(Cell::get)
+}
+
+// ---------------------------------------------------------------------------
 // The lock mark
 
 thread_local! {
@@ -2278,6 +2295,7 @@ impl LoadedTable {
     #[cold]
     fn dict_entry(&self) -> Option<Arc<TableDicts>> {
         let cache = self.cache()?;
+        DICT_MAP_LOOKUPS.with(|c| c.set(c.get() + 1));
         if let Some(d) = cache
             .dicts
             .lock()

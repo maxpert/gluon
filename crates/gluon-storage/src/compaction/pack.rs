@@ -197,6 +197,39 @@ fn expected_candidates(cand: u64, buffered: u64, target: u64, ended: bool) -> u6
     u64::try_from(t).unwrap_or(u64::MAX).max(cand)
 }
 
+/// OPT1 (CE fold 2): the unit a table's expected size is given in. A
+/// compaction cuts its output on stored bytes (C9d), so `table_bytes` is
+/// [`TargetSize::Stored`]; a flush writes a memtable, whose size
+/// (`memtable_bytes`) counts raw bytes: [`TargetSize::Raw`].
+#[allow(dead_code)] // OPT1 red commit: the implementer wires it in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetSize {
+    Raw(u64),
+    Stored(u64),
+}
+
+/// OPT1 (CE fold 2, design 06 §4.3 "Scale the saving to the table's
+/// expected candidate bytes"), red-commit stub: the keep rule's `T`, in
+/// raw candidate bytes, from the buffered entries' candidate bytes `cand`,
+/// their raw size `buffered_raw` and their stored size `buffered_stored`
+/// (both as the cut counts them: `16 + key + value`, the value stored
+/// without a dictionary for `buffered_stored`), and the table's expected
+/// size `target`. The buffered size is taken in `target`'s unit, so a
+/// stored target is not scaled by raw bytes. `cand` when the table ended
+/// inside the buffer, when the buffered size in `target`'s unit is 0, and
+/// never below `cand`.
+#[allow(dead_code)] // OPT1 red commit: the implementer wires it in.
+pub(crate) fn keep_rule_t(
+    cand: u64,
+    buffered_raw: u64,
+    buffered_stored: u64,
+    target: TargetSize,
+    ended: bool,
+) -> u64 {
+    let _ = (cand, buffered_raw, buffered_stored, target, ended);
+    todo!("OPT1 (CE fold 2): the keep rule's T in consistent units")
+}
+
 /// The cut's estimate of one entry while the prefix is buffered: its
 /// stored length without a dictionary for a candidate that packs, else
 /// its raw length.
@@ -1025,6 +1058,75 @@ mod tests {
             run.charged_peak >= CAP as u64 + enc,
             "peak charge {} B under the buffer {CAP} B and the encoder {enc} B",
             run.charged_peak
+        );
+    }
+
+    /// OPT1 (CE fold 2): a stored target is scaled by the buffered entries'
+    /// stored size, a raw target by their raw size. At a ratio of 1/3 the
+    /// stored scaling gives three times what scaling a stored target by
+    /// raw bytes gave (the CE review's underestimate).
+    #[test]
+    fn keep_rule_t_scales_a_stored_target_by_stored_bytes() {
+        // 4 MB buffered raw, of which 3 MB candidates at about 1/3: 1 MB
+        // stored for them, 1 MB of other entries raw.
+        let (cand, raw, stored) = (3_000_000u64, 4_000_000u64, 2_000_000u64);
+        let t = keep_rule_t(cand, raw, stored, TargetSize::Stored(64_000_000), false);
+        assert_eq!(
+            t, 96_000_000,
+            "T = cand × table_bytes / buffered stored = 3 MB × 64 MB / 2 MB"
+        );
+        let t = keep_rule_t(cand, raw, stored, TargetSize::Raw(64_000_000), false);
+        assert_eq!(
+            t, 48_000_000,
+            "a raw target (a flush's memtable): T = cand × target / buffered raw"
+        );
+        // Ratio 1/3 on every buffered byte: three times the raw scaling.
+        let t_stored = keep_rule_t(cand, cand, cand / 3, TargetSize::Stored(64_000_000), false);
+        let t_raw_scaled = expected_candidates(cand, cand, 64_000_000, false);
+        assert_eq!(
+            t_stored,
+            3 * t_raw_scaled,
+            "ratio 1/3: the stored scaling is 3× the raw one"
+        );
+    }
+
+    /// OPT1 (CE fold 2): the edges of `T`.
+    #[test]
+    fn keep_rule_t_edges() {
+        // Ended inside the buffer: the buffered candidates.
+        assert_eq!(
+            keep_rule_t(100, 1_000, 400, TargetSize::Stored(10_000), true),
+            100
+        );
+        assert_eq!(
+            keep_rule_t(100, 1_000, 400, TargetSize::Raw(10_000), true),
+            100
+        );
+        // Never below `cand` (a target at or under the buffered size).
+        assert_eq!(
+            keep_rule_t(100, 1_000, 400, TargetSize::Stored(300), false),
+            100
+        );
+        assert_eq!(
+            keep_rule_t(100, 1_000, 400, TargetSize::Raw(500), false),
+            100
+        );
+        // A buffered size of 0 in the target's unit: `cand`, no division.
+        assert_eq!(
+            keep_rule_t(0, 1_000, 0, TargetSize::Stored(10_000), false),
+            0
+        );
+        assert_eq!(keep_rule_t(0, 0, 0, TargetSize::Raw(10_000), false), 0);
+        // Saturates, never panics.
+        assert_eq!(
+            keep_rule_t(u64::MAX, u64::MAX, 1, TargetSize::Stored(u64::MAX), false),
+            u64::MAX
+        );
+        // The stored unit with a stored size above the raw (incompressible
+        // candidates and their varints): still `cand × target / stored`.
+        assert_eq!(
+            keep_rule_t(1_000, 1_000, 2_000, TargetSize::Stored(20_000), false),
+            10_000
         );
     }
 
