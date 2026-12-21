@@ -1,0 +1,26 @@
+# gluon GB2 golden file, ILV key pages (slice IL1, design 06 §I.2.3). Written by the
+# test's own encoder (tests/ilv_page_util); GLUON_BLESS=1 rewrites it. Only an
+# maintainer commit that names the format change may change it.
+case ilv-head0
+object store_uuid=676c756f6e2d696c312d757569642d21 origin_shard=11 object_id=0x0000000000110001 nonce=0x0a0b0c0d0e0f1011
+cutoffs C=512 O=0
+variant no_vend=false seq_w=0
+page p=0 flags=0x00d1 n=8 seq_w=0 rend_off=0x110 kheap_off=0x138 rhash_off=0x160 base=1 head=0 covered=2 run_pages=2 run_len=6800 group_pages=3
+key 0db114f1102fa2ad
+value 00 page=00001 d9ec782ab0810099
+value 01 page=00002 b43bc519d87f7933
+variant no_vend=false seq_w=8
+page p=0 flags=0x00d1 n=8 seq_w=8 rend_off=0x150 kheap_off=0x178 rhash_off=0x1a0 base=1 head=0 covered=2 run_pages=2 run_len=6800 group_pages=3
+key 1c23cce9bf802e1f
+value 00 page=00001 d9ec782ab0810099
+value 01 page=00002 b43bc519d87f7933
+variant no_vend=true seq_w=0
+page p=0 flags=0x01d1 n=8 seq_w=0 rend_off=0x100 kheap_off=0x128 rhash_off=0x138 base=1 head=0 covered=2 run_pages=2 run_len=6800 group_pages=3
+key 219838864c5467d7
+value 00 page=00001 16a86846eb987176
+value 01 page=00002 de7303ecbf3f0675
+variant no_vend=true seq_w=8
+page p=0 flags=0x01d1 n=8 seq_w=8 rend_off=0x140 kheap_off=0x168 rhash_off=0x178 base=1 head=0 covered=2 run_pages=2 run_len=6800 group_pages=3
+key 51dded372eede0e2
+value 00 page=00001 16a86846eb987176
+value 01 page=00002 de7303ecbf3f0675

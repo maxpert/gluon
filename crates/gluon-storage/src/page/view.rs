@@ -179,6 +179,21 @@ fn lane_mask(lo: usize, hi: usize) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FullMeta(Layout);
 
+/// IL1 (design 06 §I.2.3): the ILV head of a key page that has `FLAG_ILV`
+/// and `HAS_RUN` (8 bytes at `rend_off + 4n`: `base` u32, `head` u16, a
+/// reserved u16 that is 0), and the number of value pages the page's range
+/// covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IlvRange {
+    /// Logical page of the value page holding the page's first stream
+    /// byte.
+    pub base: u32,
+    /// Offset of that byte in its page, `0..=4,095`.
+    pub head: u16,
+    /// `ceil((head + rend[n-1]) / 4,096)`, `1..=64`: the `rhash` entries.
+    pub covered: u32,
+}
+
 /// A view's layout, kept apart from its bytes in 40 bytes (slice 038: a
 /// cached key page keeps it beside its bytes, so a hit derives nothing;
 /// the table iterator keeps it beside the group it read). Every offset and
@@ -1274,6 +1289,30 @@ impl<'a> KeyPageView<'a> {
     /// `rend[n-1]`: the run's length (0 without a run).
     pub fn run_len(&self) -> u32 {
         self.l.run_len
+    }
+
+    /// IL1 (design 06 §I.2.3): the ILV head and the covered page count of
+    /// a page with `FLAG_ILV` and `HAS_RUN`; `None` on any other page (a
+    /// runs table's page, or an ILV page without a run).
+    pub fn ilv(&self) -> Option<IlvRange> {
+        todo!("IL1: KeyPageView::ilv")
+    }
+
+    /// IL1 (design 06 §I.2.3, the page map, rule I4): the logical page of
+    /// covered page `j`: `base` for `j` = 0; for `j` ≥ 1, `p + j` when
+    /// `head > 0` (page 0 is the carried page) and `base + j` when `head ==
+    /// 0`. `None` when `j ≥ covered` or [`KeyPageView::ilv`] is `None`.
+    pub fn covered_page(&self, j: u32) -> Option<u32> {
+        let _ = j;
+        todo!("IL1: KeyPageView::covered_page")
+    }
+
+    /// IL1 (design 06 §I.2.3): `rhash[j]`, the XXH3-64 (seed `SEED_FILE`)
+    /// covered page `j` must have. `None` when `j ≥ covered` or
+    /// [`KeyPageView::ilv`] is `None`.
+    pub fn covered_hash(&self, j: u32) -> Option<u64> {
+        let _ = j;
+        todo!("IL1: KeyPageView::covered_hash")
     }
 
     /// Whether every entry's kind is `RunValue` (design 04 §1.3): derived at

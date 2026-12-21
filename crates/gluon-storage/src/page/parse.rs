@@ -21,9 +21,9 @@ use crate::key::{MAX_KEY_LEN, MAX_SEQ, key_hash, tag};
 use super::canary::Canary;
 use super::layout::*;
 use super::{
-    DIR_ENTRIES, GroupRef, INLINE_LIMIT, LARGE_VALUE_MAX, LargeRef, MAX_ENTRIES, MAX_RUN_BYTES,
-    MAX_RUN_PAGES, PAGE_SIZE, PAGE_TYPE_DATA, PAGE_TYPE_LARGE_DIR, PAYLOAD_END, PageBuf, PageEntry,
-    RUN_VALUE_MAX, SEGMENT_SIZE, TableContext, ValueKind, ValueLoc, planted,
+    DIR_ENTRIES, GroupRef, INLINE_LIMIT, IlvRange, LARGE_VALUE_MAX, LargeRef, MAX_ENTRIES,
+    MAX_RUN_BYTES, MAX_RUN_PAGES, PAGE_SIZE, PAGE_TYPE_DATA, PAGE_TYPE_LARGE_DIR, PAYLOAD_END,
+    PageBuf, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, TableContext, ValueKind, ValueLoc, planted,
 };
 
 fn corrupt(msg: impl Into<String>) -> Error {
@@ -517,6 +517,24 @@ impl KeyPage {
         &self.entries
     }
 
+    /// IL1 (design 06 §I.2.3): as [`super::KeyPageView::ilv`].
+    pub fn ilv(&self) -> Option<IlvRange> {
+        todo!("IL1: KeyPage::ilv")
+    }
+
+    /// IL1 (design 06 §I.2.3, rule I4): as
+    /// [`super::KeyPageView::covered_page`].
+    pub fn covered_page(&self, j: u32) -> Option<u32> {
+        let _ = j;
+        todo!("IL1: KeyPage::covered_page")
+    }
+
+    /// IL1 (design 06 §I.2.3): as [`super::KeyPageView::covered_hash`].
+    pub fn covered_hash(&self, j: u32) -> Option<u64> {
+        let _ = j;
+        todo!("IL1: KeyPage::covered_hash")
+    }
+
     /// Checks run page `j` (`j < run_pages`): XXH3-64 of its 4,096 bytes
     /// with `SEED_FILE` equals `rhash[j]`, and for the last run page, the
     /// bytes past the run's end are zero. `Corruption` otherwise, or when
@@ -823,6 +841,7 @@ mod tests {
             cutoffs: c.cutoffs().unwrap(),
             group_pages: r.group_pages,
             large_pages: r.large_pages,
+            ilv: false,
         };
         (r, ctx)
     }

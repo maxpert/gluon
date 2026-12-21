@@ -2915,6 +2915,7 @@ impl Table2 {
             cutoffs: self.cutoffs,
             group_pages: self.footer.group_pages,
             large_pages: self.footer.large_pages,
+            ilv: false,
         }
     }
 
@@ -7439,6 +7440,7 @@ fn verify_inner(
         cutoffs,
         group_pages: f.group_pages,
         large_pages: f.large_pages,
+        ilv: false,
     };
 
     // The filter, page by page.
@@ -8067,6 +8069,7 @@ mod tests {
             cutoffs: c.cutoffs().unwrap(),
             group_pages: r.group_pages,
             large_pages: r.large_pages,
+            ilv: false,
         };
         let views: Vec<KeyPageView<'_>> = r
             .refs

@@ -114,6 +114,7 @@ pub fn page_keys(t: &TableInfo, p: u32) -> Vec<Vec<u8>> {
             .unwrap_or_else(|e| panic!("test bug: cutoffs of {}: {e}", t.name)),
         group_pages: f.group_pages,
         large_pages: f.large_pages,
+        ilv: false,
     };
     let kp = parse_key_page(&t.page(p), p, &ctx)
         .unwrap_or_else(|e| panic!("test bug: key page {p} of {}: {e}", t.name));

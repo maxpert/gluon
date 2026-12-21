@@ -41,7 +41,7 @@ pub(crate) use parse::{LargePages, check_large};
 #[doc(hidden)]
 pub use view::testing;
 pub(crate) use view::{FullMeta, KeyCollect, KeyRef, ViewMeta, checks, count_check};
-pub use view::{KeyPageView, validate_key_page};
+pub use view::{IlvRange, KeyPageView, validate_key_page};
 
 use crate::coding::{SEED_FILE, xxh3};
 use crate::error::{Error, Result};
@@ -314,6 +314,11 @@ pub struct TableContext {
     pub group_pages: u32,
     /// Every large extent must lie inside this (§1.8, "Large reference").
     pub large_pages: u32,
+    /// IL1 (design 06 §I.2.3, rule I1): the table's footer has
+    /// `ILV_TABLE`. A key page has `FLAG_ILV` (header flag bit 7) exactly
+    /// when this is set; the parsers check it against this, never against
+    /// a process setting. Nothing sets it outside the tests before IL2.
+    pub ilv: bool,
 }
 
 /// A large reference (§1.5), its bounds checked by the parser.

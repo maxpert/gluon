@@ -115,6 +115,7 @@ fn index_tctx() -> TableContext {
         cutoffs: cut(0, 0),
         group_pages: u32::MAX,
         large_pages: 0,
+        ilv: false,
     }
 }
 

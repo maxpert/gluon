@@ -142,6 +142,7 @@ fn one_page_ctx() -> TableContext {
         cutoffs: cut(1024, 0),
         group_pages: 1,
         large_pages: 0,
+        ilv: false,
     }
 }
 

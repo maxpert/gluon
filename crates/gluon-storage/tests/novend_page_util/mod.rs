@@ -68,6 +68,7 @@ fn oracle_page(m: &Model, c: &BuilderConfig) -> (PageBuf, TableContext) {
         cutoffs: cut(c.inline_max, c.old_inline_max),
         group_pages: r.group_pages,
         large_pages: r.large_pages,
+        ilv: false,
     };
     (r.pages[0], ctx)
 }
@@ -639,6 +640,7 @@ pub fn trusted_view_of_a_no_vend_page_equals_the_verified_view() {
             cutoffs: cut(0, 0),
             group_pages: r.group_pages,
             large_pages: r.large_pages,
+            ilv: false,
         };
         let mut rng = SimRng::new(0x7175);
         for p in key_page_numbers(&r.pages, r.group_pages) {

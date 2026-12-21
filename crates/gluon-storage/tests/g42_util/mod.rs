@@ -851,6 +851,7 @@ pub fn gen_key_page_with(rng: &mut SimRng, p: &Profile, name: &str) -> (Profile,
         cutoffs: cut(p.co.0, p.co.1),
         group_pages: page_no + run.len() as u32 + 1 + rng.below(3) as u32,
         large_pages: 1 << 20,
+        ilv: false,
     };
     (
         *p,

@@ -1858,6 +1858,7 @@ fn probe(
                 cutoffs: c,
                 group_pages: last,
                 large_pages: last,
+                ilv: false,
             };
             let ctxs: Vec<TableContext> = cands.iter().map(|&c| ctx(c)).collect();
             input.group_end = group_end_by_walk(&*f, last, &ctxs, input.window, k)?;
@@ -2860,6 +2861,7 @@ impl TableReader {
                 cutoffs,
                 group_pages: bound,
                 large_pages: t.large_pages,
+                ilv: false,
             },
             cands: t.cutoffs.clone(),
             bound,
@@ -2869,6 +2871,7 @@ impl TableReader {
                 cutoffs,
                 group_pages: t.large_first,
                 large_pages: large_end.saturating_sub(t.large_first),
+                ilv: false,
             },
             large_end,
             p: 0,

@@ -163,6 +163,7 @@ fn corpus(
         cutoffs: cut(c, 0),
         group_pages: f.group_pages,
         large_pages: f.large_pages,
+        ilv: false,
     };
     let key_pages = key_page_numbers(&sink.pages, f.group_pages);
     Corpus {

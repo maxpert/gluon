@@ -259,6 +259,7 @@ fn wide_ctx(c: usize, o: usize) -> TableContext {
         cutoffs: cut(c, o),
         group_pages: 1_000,
         large_pages: 1_000,
+        ilv: false,
     }
 }
 
