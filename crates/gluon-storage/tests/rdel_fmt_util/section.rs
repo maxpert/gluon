@@ -301,6 +301,7 @@ pub fn rd_table_raw(
             smallest: Vec::new(),
             largest: Vec::new(),
             rd,
+            ilv_map_pages: 0,
         };
         let mut pages = section_pages(stream, 0, &id);
         let fp = pages.len() as u32;

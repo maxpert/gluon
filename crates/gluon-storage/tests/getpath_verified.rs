@@ -207,7 +207,16 @@ const COLUMN_HANDLE: u64 = 16;
 /// `main`'s figure: `metadata.live` is `main`'s plus this plus the column.
 const LOADED_TABLE_GROWTH: u64 = 712 - 656;
 const TABLE_HANDLE_GROWTH: u64 = 200 - 160;
-const TABLE_OVERHEAD_GROWTH: u64 = LOADED_TABLE_GROWTH + TABLE_HANDLE_GROWTH;
+/// Slice IL2 (design 06 §I.2.5; IL2 test-author, for the maintainer to
+/// confirm): `size_of::<LoadedTable>()` grows by the footer's
+/// `ilv_map_pages: u32` (`Footer` goes from 56 B of fields under 8 B to
+/// 60, padded to 64: +8 B, measured at the red commit) and by level 0's
+/// offsets column, one `Vec<u32>` handle like its other columns (+24 B;
+/// empty, so 0 B of capacity, on this runs table). `TableHandle` does not
+/// change (no `TableMeta` field).
+const IL2_LOADED_TABLE_GROWTH: u64 = 8 + 24;
+const TABLE_OVERHEAD_GROWTH: u64 =
+    LOADED_TABLE_GROWTH + TABLE_HANDLE_GROWTH + IL2_LOADED_TABLE_GROWTH;
 /// The filter pages of [`v_store`]'s table on `main` (`8ccb98f`), at the
 /// default density then (10,000 millibits per key), inside both figures
 /// above. Slice 051 raised the default to 11,000; the store is built by a
@@ -243,7 +252,7 @@ fn the_column_costs_8_bytes_per_key_page() {
         m,
         MAIN_METADATA_LIVE + TABLE_OVERHEAD_GROWTH + 8 * kp + COLUMN_HANDLE,
         "metadata.live: main's {MAIN_METADATA_LIVE} B plus {TABLE_OVERHEAD_GROWTH} B of \
-         TABLE_OVERHEAD growth (slice 049a) plus 8 B for each of {kp} key pages plus \
+         TABLE_OVERHEAD growth (slices 049a and IL2) plus 8 B for each of {kp} key pages plus \
          {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than main)",
         m as i64 - MAIN_METADATA_LIVE as i64
     );

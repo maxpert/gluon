@@ -1,0 +1,13 @@
+# gluon IL2 golden file: get-map pages (design 06 §I.2.4), sealed under the IL1
+# object at logical page 100. GLUON_BLESS=1 rewrites it from the test's own
+# encoder; only a commit that names the format change may change it.
+case full records=8 bytes=4064 pages=1 used=[4064]
+  page 100 5bef9450b2b5f786
+case spill records=10 bytes=4082 pages=2 used=[3570, 512]
+  page 100 e19e31a90901f4ac
+  page 101 670214729ab1e3a6
+case shapes records=6 bytes=526 pages=1 used=[526]
+  page 100 8cfa6237bbae48ee
+case zeros-4065 records=4065 bytes=4065 pages=2 used=[4064, 1]
+  page 100 2a075f8391f904b7
+  page 101 c3194c2b53fb20e8

@@ -1,0 +1,24 @@
+# gluon IL2 golden file (design 06 §I.2.4, §I.2.5). GLUON_BLESS=1 rewrites it
+# from the test's own encoder; only a commit that names the format change may
+# change it.
+case ilv-table-map2 (C, O) = (0, 0) max_back 4 key_pages=12 group_pages=15 map_pages=2 offsets=[8, 518, 1028, 1538, 2048, 2558, 3068, 4104, 4614, 5124, 5634, 5635]
+00000 key bc480ebf9eb3c6d5
+00001 value db6cea6b472be7f7
+00002 key dfab3b90d2e111c1
+00003 key ec6a0f8a6d56fc79
+00004 key 7ca24cf417d11cdb
+00005 key 3575923bc79e33cb
+00006 key 746f00d4024f5798
+00007 value d26249f818f5b893
+00008 key 4348fa38457f1ddf
+00009 key c4f9b1420afec282
+00010 key 76db8673fdb2a944
+00011 key 438ec6193da40755
+00012 key c0fed9b8922ae7a5
+00013 value 0d8c7bba36c6a6ac
+00014 key 766bc544cc2abdb1
+00015 filter 992e4449bacd2fb4
+00016 map 0f51d2a717318f02
+00017 map f2d537ead9249400
+00018 index cb54fe5bbcb3859c
+00019 footer 857349fd5f0613dc

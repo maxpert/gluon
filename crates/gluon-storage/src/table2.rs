@@ -377,6 +377,12 @@ pub struct Footer {
     /// Slice 049a (design 05 §2.2): `Some` exactly when flag bit 0
     /// `HAS_RANGE_DELS` is set.
     pub rd: Option<FooterRd>,
+    /// IL2 (design 06 §I.2.5): `ilv_map_pages`, the `u32` at `0xF4`: the
+    /// get map's pages. Non-zero exactly when flag bit 1 `ILV_TABLE` is set
+    /// (P2: with the bit, `1 <= ilv_map_pages <= key_pages`; without it,
+    /// 0), so a parsed footer's `ILV_TABLE` is `ilv_map_pages > 0`, and a
+    /// footer with 0 encodes byte-identical to a runs table's.
+    pub ilv_map_pages: u32,
 }
 
 /// Slice 049a: the footer's range-tombstone fields, `0xC4..0xE8`.
@@ -392,6 +398,82 @@ pub struct FooterRd {
 
 /// Slice 049a: `page_type` of a range-tombstone section page.
 pub const PAGE_TYPE_RANGE_DEL: u8 = 9;
+
+// ───────────────────────────── get map (IL2) ─────────────────────────────
+
+/// IL2 (design 06 §I.2.4): `page_type` of a get-map page
+/// (`PAGE_TYPE_ILV_MAP`).
+pub const PAGE_TYPE_ILV_MAP: u8 = 10;
+/// IL2 (§I.2.4, M2): the most record bytes one map page holds: `used` is
+/// in `1..=4,064` (`0x008..0xFE8`).
+pub const ILV_MAP_USED_MAX: usize = 4064;
+
+/// IL2 (design 06 §I.2.4): one get-map record, one per key page, in
+/// key-page order.
+///
+/// ```text
+/// NoValue   n = 0x00                                     1 byte
+/// Unlisted  n = 0xFF (the reader falls back, §I.3.1)     1 byte
+/// Listed    n = 1..=254, then d (u8), then n x {tag u8, x u8}   2 + 2n bytes
+/// ```
+///
+/// `pairs` are `(tag, x)` in first-seen entry order; `x` bit 7: a value
+/// with this tag starts in the carried page; bits 0-6: the farthest own
+/// page a value with this tag ends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IlvRecord {
+    NoValue,
+    Unlisted,
+    Listed { d: u8, pairs: Vec<(u8, u8)> },
+}
+
+impl IlvRecord {
+    /// Appends the record's bytes to `out`. `InvalidArgument` when a
+    /// `Listed` record has no pair or more than 254.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let _ = out;
+        todo!("IL2: IlvRecord::encode_into")
+    }
+
+    /// Decodes the record at the start of `b`: the record and its length
+    /// in bytes. `Corruption` when `b` is empty or the record is cut short
+    /// (M3). Never a panic.
+    pub fn decode(b: &[u8]) -> Result<(IlvRecord, usize)> {
+        let _ = b;
+        todo!("IL2: IlvRecord::decode")
+    }
+}
+
+/// IL2 (§I.2.4, §I.4.2): packs `records` (the records' bytes, back to
+/// back, in key-page order) into map pages, greedily: a record goes into
+/// the current page when it fits in its 4,064 bytes, else into a new page.
+/// Page `i` is logical page `first_page + i`, sealed under `identity`
+/// (`page_type` 10, codec 0). `InvalidArgument` when `records` does not
+/// split into whole records.
+pub fn encode_ilv_map(
+    records: &[u8],
+    first_page: u32,
+    identity: &ObjectIdentity,
+) -> Result<Vec<PageBuf>> {
+    let _ = (records, first_page, identity);
+    todo!("IL2: encode_ilv_map")
+}
+
+/// IL2 (§I.2.4 M1-M4, §I.2.5): checks the map section `pages` (logical
+/// pages `first_page..`) of a table of `key_pages` key pages, sealed under
+/// `identity`, and returns each record's byte offset relative to the
+/// section's start (`page index × 4,096 + 8 + position in the page`), one
+/// per key page. `Corruption` on any failure, never a panic. M5 and M6
+/// (against level 0) are the open's.
+pub fn decode_ilv_map(
+    pages: &[PageBuf],
+    first_page: u32,
+    identity: &ObjectIdentity,
+    key_pages: u32,
+) -> Result<Vec<u32>> {
+    let _ = (pages, first_page, identity, key_pages);
+    todo!("IL2: decode_ilv_map")
+}
 
 /// Slice 049a (design 05 §2.4): a table's extended bounds `(smallest,
 /// largest, bound_flags)` from its footer and its fragments. `smallest` is
@@ -959,6 +1041,8 @@ fn parse_footer_with(
             max_seq: le64(b, F_RD_MAX_SEQ),
             key_bytes: le64(b, F_RD_KEY_BYTES),
         }),
+        // IL2 red stub: the field is not read yet.
+        ilv_map_pages: 0,
     };
     let u = u64::from;
 
@@ -1765,6 +1849,8 @@ impl<S: PageSink> Table2Builder<S> {
             smallest: std::mem::take(&mut self.smallest),
             largest,
             rd,
+            // IL3 writes ILV tables; a runs table has no map.
+            ilv_map_pages: 0,
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -1853,6 +1939,7 @@ impl<S: PageSink> Table2Builder<S> {
             smallest: Vec::new(),
             largest: Vec::new(),
             rd: Some(rd),
+            ilv_map_pages: 0,
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -2917,6 +3004,15 @@ impl Table2 {
             large_pages: self.footer.large_pages,
             ilv: false,
         }
+    }
+
+    /// IL2 (design 06 §I.2.5): key page `ordinal`'s get-map record offset,
+    /// relative to the start of the map section, from level 0's offsets
+    /// column. `None` on a runs table, on a shell (which holds no map) and
+    /// past the last key page.
+    pub fn ilv_map_offset(&self, ordinal: u32) -> Option<u32> {
+        let _ = ordinal;
+        todo!("IL2: Table2::ilv_map_offset")
     }
 
     /// The index context, from the footer.
