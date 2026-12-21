@@ -16,7 +16,7 @@
 
 use std::fmt::Debug;
 use std::io;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -127,6 +127,16 @@ impl Deref for BlockBuf {
     fn deref(&self) -> &[u8] {
         // In range: `new` checked it and `truncate` only shrinks it.
         &self.buf[self.start..self.start + self.len]
+    }
+}
+
+/// IL4 review round 1: a compaction input's ILV iterator moves a carried
+/// page next to its user's own pages in the buffer it read (`table2.rs`,
+/// `Table2Iter::load_ilv_span`).
+impl DerefMut for BlockBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // In range, as `deref`.
+        &mut self.buf[self.start..self.start + self.len]
     }
 }
 

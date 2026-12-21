@@ -1466,6 +1466,11 @@ struct Core {
     entry: Option<EntryCache>,
     /// The memory budget's shares and live counters (slice 028).
     ledger: Arc<Ledger>,
+    /// IL4 review round 1 (ruling 6): the open loaded an ILV table. Every
+    /// table loads at open and `value_layout` is fixed for the open, so
+    /// with this `false` and `value_layout` `Runs` no live table is an
+    /// ILV table, and `compact_all` loads none to find one.
+    ilv_at_open: bool,
     /// The store lock (slice 026), held until the last owner of the core
     /// (the `Db` or a worker thread) is gone. The last field, so that it is
     /// dropped after the WAL and manifest writers, whose drop may still
@@ -2772,6 +2777,9 @@ struct Recovered {
     /// Slice 058: the page cache's staging slots' metadata charge, taken
     /// with the cache, before the tables load; `None` without them.
     staging: Option<budget::Charge>,
+    /// IL4 review round 1 (ruling 6): a table the open loaded is an ILV
+    /// table (`ILV_TABLE` in its footer).
+    ilv_at_open: bool,
 }
 
 /// The error of a failed store lock: `Busy` if another holder has it.
@@ -3550,9 +3558,11 @@ impl Db {
         // Slice 050 (F1): every handle exists before the first load, so
         // each load knows how many tables are still to load (as shells at
         // worst) and leaves them room.
+        let mut ilv_at_open = false;
         for h in version.levels.iter().flatten() {
             let path = table_path(&dir, h.meta.number);
-            h.table().map_err(|e| missing_is_corruption(e, &path))?;
+            let t = h.table().map_err(|e| missing_is_corruption(e, &path))?;
+            ilv_at_open |= t.table().footer().ilv_map_pages > 0;
         }
 
         // 4. The WAL chain from the floor (headers only), and next_file:
@@ -3755,6 +3765,7 @@ impl Db {
             return Ok(Recovered {
                 control,
                 staging,
+                ilv_at_open,
                 ledger,
                 cache,
                 tables,
@@ -3939,6 +3950,7 @@ impl Db {
         Ok(Recovered {
             control,
             staging,
+            ilv_at_open,
             ledger,
             cache,
             tables,
@@ -3987,6 +3999,7 @@ impl Db {
             wal_segments,
             wal_tail_end,
             lost_files,
+            ilv_at_open,
             ..
         } = rec;
         let table_opts = opts.table_options();
@@ -4059,6 +4072,7 @@ impl Db {
             tables,
             entry,
             ledger,
+            ilv_at_open,
             _lock: store_lock,
         });
         let mut db = Db {
@@ -6108,8 +6122,18 @@ impl Core {
                 }
             };
             if level >= d {
-                if !self.must_move_down(d) && !self.layout_differs(d) {
-                    return Ok(());
+                if !self.must_move_down(d) {
+                    // IL4 review round 1 (ruling 6): the tables are
+                    // loaded and checked with the state lock released; a
+                    // load's error is returned. The lock is taken again
+                    // at the loop's top (waiting for any running step).
+                    let tables = self.layout_candidates(d);
+                    drop(st);
+                    if !self.layout_differs(&tables)? {
+                        return Ok(());
+                    }
+                    deepest = Some(d + 1);
+                    continue;
                 }
                 deepest = Some(d + 1);
             }
@@ -6149,27 +6173,48 @@ impl Core {
         below || bytes > target
     }
 
-    /// IL4 (design 06 §I.2.7): whether a table of level `d` (into which
-    /// `compact_all` merged everything) has entries and another value
-    /// layout than `value_layout` (`ILV_TABLE` in its footer): then the
+    /// IL4 (design 06 §I.2.7): the tables `compact_all` checks for one of
+    /// level `d` (into which it merged everything) that has entries and
+    /// another value layout than `value_layout` (`ILV_TABLE` in its
+    /// footer, [`Core::layout_differs`]): then the
     /// level is moved one level down, which rewrites every table of it
     /// under the current options, so `compact_all` converts every table.
-    /// An entry-free table is never an ILV table and is not counted. A
-    /// table that does not load is not counted.
-    fn layout_differs(&self, d: usize) -> bool {
-        if d + 1 >= MAX_LEVELS {
-            return false;
+    /// An entry-free table is never an ILV table and is not counted.
+    ///
+    /// IL4 review round 1 (ruling 6): the tables of level `d` this checks,
+    /// taken under the state lock with no load ([`Core::layout_differs`]
+    /// loads them with the lock released). None when `d` is the deepest
+    /// level, and none when the store has no ILV table to convert:
+    /// `value_layout` is `Runs` and the open loaded no ILV table
+    /// (`Core::ilv_at_open`). Entry-free tables (the manifest's count) are
+    /// left out.
+    fn layout_candidates(&self, d: usize) -> Vec<Arc<TableHandle>> {
+        let runs = self.opts.value_layout == crate::page::ValueLayout::Runs;
+        if d + 1 >= MAX_LEVELS || (runs && !self.ilv_at_open) {
+            return Vec::new();
         }
-        let want = self.opts.value_layout != crate::page::ValueLayout::Runs;
         let version = Arc::clone(&self.current().version);
-        version.levels.get(d).is_some_and(|l| {
-            l.iter().any(|h| {
-                h.table().is_ok_and(|t| {
-                    let f = t.table().footer();
-                    f.entries > 0 && (f.ilv_map_pages > 0) != want
-                })
-            })
+        version.levels.get(d).map_or_else(Vec::new, |l| {
+            l.iter()
+                .filter(|h| h.meta.entries > 0)
+                .map(Arc::clone)
+                .collect()
         })
+    }
+
+    /// Whether one of `tables` has entries and another value layout than
+    /// `value_layout`, each loaded if it is not. A table that fails to
+    /// load returns its error (ruling 6): it is not skipped.
+    fn layout_differs(&self, tables: &[Arc<TableHandle>]) -> Result<bool> {
+        let want = self.opts.value_layout != crate::page::ValueLayout::Runs;
+        for h in tables {
+            let t = h.table()?;
+            let f = t.table().footer();
+            if f.entries > 0 && (f.ilv_map_pages > 0) != want {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Runs compaction steps on the caller's thread until no trigger fires,

@@ -460,7 +460,7 @@ impl<'a> TableIt<'a> {
                     match reads {
                         Reads::Hinted(limit) => it.adaptive().hinted(limit),
                         Reads::Scan => it.adaptive(),
-                        Reads::Direct(pages) => it.with_max_pages(pages),
+                        Reads::Direct(pages) => it.with_max_pages(pages).compaction_input(),
                     }
                     .with_read_ahead(ra),
                 )
