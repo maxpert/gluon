@@ -228,8 +228,9 @@ pub struct RuleFault {
 }
 
 /// Slices IL9+IL10 (design 06 §I.5.1 item 7): the counts of one table the
-/// verify checked. On a runs table only `file`, `ilv` (false) and
-/// `key_pages` are meaningful, and `map_pages` is 0.
+/// verify checked. On a runs table only `file`, `ilv` (false),
+/// `key_pages` and the entry counts (`packed_values` and slice OPT1's
+/// fields) are meaningful, and `map_pages` is 0.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableReport {
     /// The file, by its name in the store.
@@ -250,6 +251,19 @@ pub struct TableReport {
     /// Slice CC (C6): packed entries (kinds 2 and 5) whose value the
     /// verify decoded; 0 on a codec-0 table.
     pub packed_values: u64,
+    /// Slice OPT1 (§I.6, moved here from `Db::stats` by the maintainer's
+    /// ruling: the count needs the key-page walk): entries whose value is
+    /// in their key page (kinds 0 and 2), on a runs or an ILV table.
+    pub inline_values: u64,
+    /// Slice OPT1: entries whose value is out of line (kinds 3, 4 and 5),
+    /// on a runs or an ILV table.
+    pub out_of_line_values: u64,
+    /// Slice OPT1: raw `Value` entries (kinds 0 and 3) of a table with
+    /// codec 1, above the open options' `compression.min_value_bytes` and
+    /// at most 65,536 B: candidates the writer stored raw.
+    pub raw_fallback_values: u64,
+    /// Slice OPT1: the stored bytes of the packed values (kinds 2 and 5).
+    pub packed_stored_bytes: u64,
 }
 
 /// What [`crate::Db::verify`] found (spec §2.1).
@@ -821,6 +835,11 @@ fn check_table(
         map_pages: u64::from(f.ilv_map_pages),
         // Slice CC (C6): the packed values the walk decoded.
         packed_values: facts.packed_values,
+        // Slice OPT1 red stubs: the implementer fills these from the walk.
+        inline_values: 0,
+        out_of_line_values: 0,
+        raw_fallback_values: 0,
+        packed_stored_bytes: 0,
     });
     let real = real_bounds(f, &facts);
     check_record(out, name, m, f, real.as_ref());

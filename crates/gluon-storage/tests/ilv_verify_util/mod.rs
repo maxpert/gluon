@@ -11,7 +11,8 @@
 //!   Rule { I1..I8, M1..M7, P1..P5 }
 //!   RuleFault { rule, key_page, other_key_page, page, count }   (see its doc table)
 //!   VerifyReport { .., table_reports: Vec<TableReport> }
-//!   TableReport { file, ilv, key_pages, value_pages, shared_pages, padded_bytes, map_pages }
+//!   TableReport { file, ilv, key_pages, value_pages, shared_pages, padded_bytes, map_pages,
+//!       .., inline_values, out_of_line_values, raw_fallback_values, packed_stored_bytes }
 //! gluon_storage::table2::ilv_value_hashes()        counts verify's value-page hashes too
 //! gluon-fsck: text `table <file> ilv|runs key_pages=N value_pages=N shared_pages=N
 //!   padded_bytes=N map_pages=N` per table, the rule on each problem line;
@@ -240,6 +241,15 @@ pub fn want_report(t: &TableInfo) -> TableReport {
         map_pages: u64::from(r.ilv_map_pages),
         // Slice CC (C6): the packed values verify decoded; none here.
         packed_values: 0,
+        // Slice OPT1 (§I.6, the kind counts moved from `Db::stats` to the
+        // verify report): the reference reader's entries by kind (0
+        // inline, 3 large and 4 stream out of line); the reference reader
+        // reads codec-0 tables only, so no raw fallback and no packed
+        // bytes.
+        inline_values: r.entries.iter().filter(|e| e.code == 0).count() as u64,
+        out_of_line_values: r.entries.iter().filter(|e| matches!(e.code, 3 | 4)).count() as u64,
+        raw_fallback_values: 0,
+        packed_stored_bytes: 0,
     }
 }
 

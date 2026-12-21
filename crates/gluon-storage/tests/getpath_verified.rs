@@ -19,7 +19,8 @@
 //!   key page; `metadata.live` also gains 16 B per table, the column's
 //!   handle in `Level0`, charged through `TABLE_OVERHEAD` (ruling Q2), and
 //!   the growth of `TABLE_OVERHEAD` itself: slice 049a's 96 B, IL2's
-//!   32 B and slice CB's 48 B (the footer codec fields). A
+//!   32 B, slice CB's 48 B (the footer codec fields) and slice OPT1's
+//!   16 B (the dictionary handle, `OnceLock<Box<TableDicts>>`). A
 //!   table reloaded after eviction starts unrecorded
 //!   ([`a_table_reloaded_after_eviction_starts_unrecorded`], at table
 //!   level: a second `Table2::open` of the file).
@@ -222,8 +223,18 @@ const IL2_LOADED_TABLE_GROWTH: u64 = 8 + 24;
 /// padded to 48), so `size_of::<LoadedTable>()` grows by 48 B (measured:
 /// `metadata.live` 18,188 B against 18,140 B before this figure).
 const CB_LOADED_TABLE_GROWTH: u64 = 48;
-const TABLE_OVERHEAD_GROWTH: u64 =
-    LOADED_TABLE_GROWTH + TABLE_HANDLE_GROWTH + IL2_LOADED_TABLE_GROWTH + CB_LOADED_TABLE_GROWTH;
+/// Slice OPT1 (CD review speed item 2; maintainer's ruling): the
+/// table's dictionary handle moves into `LoadedTable` as an
+/// `OnceLock<Box<TableDicts>>` (the `Box` pointer and the `OnceLock`'s
+/// state, padded: 16 B), so `size_of::<LoadedTable>()` grows by 16 B
+/// (measured at the OPT1 implementation: `metadata.live` 18,204 B against
+/// 18,188 B before this figure).
+const OPT1_LOADED_TABLE_GROWTH: u64 = 16;
+const TABLE_OVERHEAD_GROWTH: u64 = LOADED_TABLE_GROWTH
+    + TABLE_HANDLE_GROWTH
+    + IL2_LOADED_TABLE_GROWTH
+    + CB_LOADED_TABLE_GROWTH
+    + OPT1_LOADED_TABLE_GROWTH;
 /// The filter pages of [`v_store`]'s table on `main` (`8ccb98f`), at the
 /// default density then (10,000 millibits per key), inside both figures
 /// above. Slice 051 raised the default to 11,000; the store is built by a
@@ -259,7 +270,8 @@ fn the_column_costs_8_bytes_per_key_page() {
         m,
         MAIN_METADATA_LIVE + TABLE_OVERHEAD_GROWTH + 8 * kp + COLUMN_HANDLE,
         "metadata.live: main's {MAIN_METADATA_LIVE} B plus {TABLE_OVERHEAD_GROWTH} B of \
-         TABLE_OVERHEAD growth (slices 049a, IL2 and CB, the footer codec fields, 48 B) plus 8 B for each of {kp} key pages plus \
+         TABLE_OVERHEAD growth (slices 049a, IL2, CB's footer codec fields, 48 B, and OPT1's \
+         dictionary handle, 16 B) plus 8 B for each of {kp} key pages plus \
          {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than main)",
         m as i64 - MAIN_METADATA_LIVE as i64
     );

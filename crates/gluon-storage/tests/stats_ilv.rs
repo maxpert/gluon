@@ -7,12 +7,21 @@
 //! gluon_storage::Db::stats() -> db::DbStats
 //! gluon_storage::db::DbStats { levels: Vec<LevelStats>, reads: ReadStats }
 //! gluon_storage::db::LevelStats { ilv_tables, runs_tables, key_pages, value_pages,
-//!     map_pages, map_bytes, inline_values, out_of_line_values, packed_values,
-//!     raw_fallback_values, packed_stored_bytes, packed_raw_bytes }
+//!     map_pages, map_bytes, packed_raw_bytes, .. }
 //! gluon_storage::db::ReadStats { cold_gets_key_page, cold_gets_map, cold_gets_fallback,
 //!     get_pages_read, tag_collision_pages, carried_reads_apart, memo_reuses,
 //!     fill_ck_loads, fill_ck_empty, holes_filled }
+//! gluon_storage::verify::TableReport { .., packed_values, inline_values,
+//!     out_of_line_values, raw_fallback_values, packed_stored_bytes }
 //! ```
+//!
+//! Ruling 1 (maintainer, OPT1 review): `Db::stats` does no I/O. It
+//! reports what the loaded footers, the manifest and the in-memory
+//! counters know; every call here is checked to read no table file (a
+//! [`LogFs`], every table loaded first). The counts that need a key-page
+//! walk (entries by kind, raw fallbacks, packed stored bytes) are the
+//! verify report's, per table, a raw fallback counted against the open
+//! options' `compression.min_value_bytes`.
 //!
 //! The names are the test-author's reading of §I.6's list (the slice file
 //! names none; see the report's ambiguities).
@@ -26,9 +35,11 @@
 //! codec `None` of small inline values (none above 512 B, so no reading of
 //! "raw fallback" counts one) and tombstones. The expected counts are
 //! taken from the table files themselves (footers, and each entry's kind
-//! and stored bytes through `Table2::iter`), per level; `Db::stats` must
-//! equal them while the store is open and after a reopen under other
-//! options (the counts describe the tables).
+//! and stored bytes through `Table2::iter`). Per level, `Db::stats`'
+//! footer-known counts must equal them while the store is open and after
+//! a reopen under other options (the counts describe the tables); per
+//! table, `Db::verify`'s `TableReport` must hold the walked counts, its
+//! raw fallbacks under each open's `min_value_bytes` (512, 1,200, 4,096).
 //!
 //! # Per store (the read counters)
 //!
@@ -71,6 +82,7 @@ use gluon_storage::db::{Background, DbStats, LevelStats, ReadStats, ValueLayout}
 use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::page::{PAGE_SIZE, ValueKind};
 use gluon_storage::table2::Table2;
+use gluon_storage::verify::TableReport;
 use gluon_storage::{Db, Options, WriteBatch};
 
 use ilv_path_util::*;
@@ -189,9 +201,72 @@ fn footer_is_ilv(t: &TableInfo) -> bool {
     u32::from_le_bytes(f[0x0C..0x10].try_into().unwrap()) & 2 != 0
 }
 
-/// The hand count of one table, from its file.
-fn count_table(fs: &Arc<dyn Fs>, t: &TableInfo) -> LevelStats {
-    let mut s = LevelStats::default();
+/// The part of [`LevelStats`] that `Db::stats` reports: what the loaded
+/// footers know (ruling 1: `Db::stats` does no I/O).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Footed {
+    ilv_tables: u64,
+    runs_tables: u64,
+    key_pages: u64,
+    value_pages: u64,
+    map_pages: u64,
+    map_bytes: u64,
+    packed_raw_bytes: u64,
+}
+
+impl Footed {
+    fn of(s: &LevelStats) -> Footed {
+        Footed {
+            ilv_tables: s.ilv_tables,
+            runs_tables: s.runs_tables,
+            key_pages: s.key_pages,
+            value_pages: s.value_pages,
+            map_pages: s.map_pages,
+            map_bytes: s.map_bytes,
+            packed_raw_bytes: s.packed_raw_bytes,
+        }
+    }
+
+    fn add(&mut self, b: &Footed) {
+        self.ilv_tables += b.ilv_tables;
+        self.runs_tables += b.runs_tables;
+        self.key_pages += b.key_pages;
+        self.value_pages += b.value_pages;
+        self.map_pages += b.map_pages;
+        self.map_bytes += b.map_bytes;
+        self.packed_raw_bytes += b.packed_raw_bytes;
+    }
+}
+
+/// The counts of one table that need its key pages walked: the verify
+/// report's (ruling 1), [`TableReport`]'s fields of the same names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Kinds {
+    inline_values: u64,
+    out_of_line_values: u64,
+    packed_values: u64,
+    raw_fallback_values: u64,
+    packed_stored_bytes: u64,
+}
+
+impl Kinds {
+    fn of(r: &TableReport) -> Kinds {
+        Kinds {
+            inline_values: r.inline_values,
+            out_of_line_values: r.out_of_line_values,
+            packed_values: r.packed_values,
+            raw_fallback_values: r.raw_fallback_values,
+            packed_stored_bytes: r.packed_stored_bytes,
+        }
+    }
+}
+
+/// The hand count of one table, from its file: its footer's counts, and
+/// its entries' kinds and stored lengths through `Table2::iter`, a raw
+/// fallback being a raw value of a codec-1 table above `min` and at most
+/// 65,536 B.
+fn count_table(fs: &Arc<dyn Fs>, t: &TableInfo, min: usize) -> (Footed, Kinds) {
+    let mut s = Footed::default();
     if footer_is_ilv(t) {
         s.ilv_tables = 1;
     } else {
@@ -203,6 +278,7 @@ fn count_table(fs: &Arc<dyn Fs>, t: &TableInfo) -> LevelStats {
     s.map_pages = u64::from(f.ilv_map_pages);
     s.map_bytes = s.map_pages * PAGE_SIZE as u64;
     let codec = f.codec.codec_mask != 0;
+    let mut k = Kinds::default();
     let table = Table2::open(fs, &t.path, t.pages(), t.identity())
         .unwrap_or_else(|e| panic!("open table {}: {e}", t.name));
     let mut it = table.iter();
@@ -210,82 +286,96 @@ fn count_table(fs: &Arc<dyn Fs>, t: &TableInfo) -> LevelStats {
         .next()
         .unwrap_or_else(|e| panic!("read table {}: {e}", t.name))
     {
+        let candidate = codec && e.value.len() > min && e.value.len() <= 65_536;
         match e.kind {
             ValueKind::Tombstone => {}
             ValueKind::Inline => {
-                s.inline_values += 1;
-                if codec && e.value.len() > MIN {
-                    s.raw_fallback_values += 1;
-                }
+                k.inline_values += 1;
+                k.raw_fallback_values += u64::from(candidate);
             }
             ValueKind::Run => {
-                s.out_of_line_values += 1;
-                if codec && e.value.len() > MIN && e.value.len() <= 65_536 {
-                    s.raw_fallback_values += 1;
-                }
+                k.out_of_line_values += 1;
+                k.raw_fallback_values += u64::from(candidate);
             }
-            ValueKind::Large => s.out_of_line_values += 1,
+            ValueKind::Large => k.out_of_line_values += 1,
             ValueKind::PackedValue | ValueKind::PackedRun => {
                 if e.kind == ValueKind::PackedValue {
-                    s.inline_values += 1;
+                    k.inline_values += 1;
                 } else {
-                    s.out_of_line_values += 1;
+                    k.out_of_line_values += 1;
                 }
-                s.packed_values += 1;
-                s.packed_stored_bytes += e.value.len() as u64;
+                k.packed_values += 1;
+                k.packed_stored_bytes += e.value.len() as u64;
                 let (raw, _) = parse_raw_len(e.value).expect("a packed value's varint");
                 s.packed_raw_bytes += raw as u64;
             }
         }
     }
-    s
+    (s, k)
 }
 
-fn add(a: &mut LevelStats, b: &LevelStats) {
-    a.ilv_tables += b.ilv_tables;
-    a.runs_tables += b.runs_tables;
-    a.key_pages += b.key_pages;
-    a.value_pages += b.value_pages;
-    a.map_pages += b.map_pages;
-    a.map_bytes += b.map_bytes;
-    a.inline_values += b.inline_values;
-    a.out_of_line_values += b.out_of_line_values;
-    a.packed_values += b.packed_values;
-    a.raw_fallback_values += b.raw_fallback_values;
-    a.packed_stored_bytes += b.packed_stored_bytes;
-    a.packed_raw_bytes += b.packed_raw_bytes;
-}
-
-/// The hand count per level (index = level).
-fn hand_count(fs: &SimFs) -> Vec<LevelStats> {
+/// The hand count of the footer-known counts per level (index = level).
+fn hand_count(fs: &SimFs) -> Vec<Footed> {
     let dynfs = verify_util::arc(fs);
-    let mut out: Vec<LevelStats> = Vec::new();
+    let mut out: Vec<Footed> = Vec::new();
     for t in verify_util::sim_tables(fs) {
         if out.len() <= t.level {
-            out.resize(t.level + 1, LevelStats::default());
+            out.resize(t.level + 1, Footed::default());
         }
-        let c = count_table(&dynfs, &t);
-        add(&mut out[t.level], &c);
+        let (c, _) = count_table(&dynfs, &t, MIN);
+        out[t.level].add(&c);
     }
     out
 }
 
+/// `Db::stats` with every table loaded and the read log empty: it must
+/// read no table file (ruling 1: it reports what the loaded footers, the
+/// manifest and the in-memory counters know).
 #[track_caller]
-fn same_levels(got: &DbStats, want: &[LevelStats], what: &str) {
+fn stats_io_free(db: &Db, log: &LogFs, what: &str) -> DbStats {
+    log.clear();
+    let s = db.stats();
+    let io = log.take();
+    assert!(
+        io.is_empty(),
+        "{what}: Db::stats read {} B in {} reads of table files (it must do no I/O): {:?}",
+        io.iter().map(|r| r.len).sum::<u64>(),
+        io.len(),
+        &io[..io.len().min(8)]
+    );
+    s
+}
+
+#[track_caller]
+fn same_levels(got: &DbStats, want: &[Footed], what: &str) {
     let n = got.levels.len().max(want.len());
     for l in 0..n {
-        let g = got.levels.get(l).copied().unwrap_or_default();
+        let g = got.levels.get(l).map(Footed::of).unwrap_or_default();
         let w = want.get(l).copied().unwrap_or_default();
         assert_eq!(
             g, w,
-            "{what}: L{l}'s stats (left: Db::stats, right: the hand count)"
+            "{what}: L{l}'s footer-known stats (left: Db::stats, right: the hand count)"
         );
     }
 }
 
+/// The store `fs` opened under `o` over a [`LogFs`], every table loaded
+/// (so its footer is in memory), the log empty.
+fn open_logged(fs: &SimFs, o: Options, what: &str) -> (Db, LogFs) {
+    let log = LogFs::over(verify_util::arc(fs));
+    let db =
+        Db::open(log.arc(), verify_util::dir(), o).unwrap_or_else(|e| panic!("{what}: open: {e}"));
+    db.check_table_cache()
+        .unwrap_or_else(|e| panic!("{what}: load the tables: {e}"));
+    log.clear();
+    (db, log)
+}
+
 /// §I.6: "`Db::stats` reports, per level: ILV and runs tables, key pages,
-/// value pages, map pages and bytes, inline and out-of-line value counts,
-/// packed and raw-fallback counts, stored and raw value bytes."
+/// value pages, map pages and bytes, [..] stored and raw value bytes", as
+/// far as the loaded footers know them (ruling 1: no I/O). The entry-kind
+/// and raw-fallback counts and the packed stored bytes need the key pages
+/// walked: [`table_kind_counts_are_in_the_verify_report`].
 #[test]
 fn level_stats_match_the_tables_hand_counted() {
     let fs = two_level_store();
@@ -299,27 +389,34 @@ fn level_stats_match_the_tables_hand_counted() {
         "fixture: a runs L0 table over an ILV L1 table: {want:?}"
     );
     assert!(
-        l1.packed_values > 10 && l1.raw_fallback_values > 10 && l1.map_pages > 0,
-        "fixture: the L1 table packs, falls back and has a map: {l1:?}"
+        l1.map_pages > 0 && l1.value_pages > 0 && l1.packed_raw_bytes > 0,
+        "fixture: the L1 table packs and has a map: {l1:?}"
     );
     assert!(
-        l1.inline_values > 0 && l1.out_of_line_values > 0,
-        "fixture: inline and out-of-line values at L1: {l1:?}"
-    );
-    assert!(
-        l0.packed_values == 0 && l0.raw_fallback_values == 0 && l0.map_pages == 0,
+        l0.packed_raw_bytes == 0 && l0.map_pages == 0,
         "fixture: the L0 table is codec 0 with no map: {l0:?}"
     );
+    // The footers' own `packed_raw_bytes` (F16) is the hand count's.
+    let ts = verify_util::sim_tables(&fs);
+    assert_eq!(
+        ts.iter()
+            .map(|t| (t.level, t.footer.codec.packed_raw_bytes))
+            .collect::<Vec<_>>(),
+        vec![(0, 0), (1, l1.packed_raw_bytes)],
+        "fixture: the footers' packed_raw_bytes"
+    );
     // While open (under the L0 writer's options), then after a reopen
-    // under other options: the same counts.
-    let db = Db::open(verify_util::arc(&fs), verify_util::dir(), l0_opts()).expect("open");
-    same_levels(&db.stats(), &want, "open under the L0 writer's options");
+    // under other options: the same counts, and no table file read.
+    let (db, log) = open_logged(&fs, l0_opts(), "open under the L0 writer's options");
+    let s = stats_io_free(&db, &log, "open under the L0 writer's options");
+    same_levels(&s, &want, "open under the L0 writer's options");
     db.close().expect("close");
     let mut o = l1_opts();
     o.value_layout = ValueLayout::Interleaved { max_back: 16 };
     o.compression.min_value_bytes = 4_096;
-    let db = Db::open(verify_util::arc(&fs), verify_util::dir(), o).expect("reopen");
-    same_levels(&db.stats(), &want, "reopened under ILV 16, min 4,096");
+    let (db, log) = open_logged(&fs, o, "reopened under ILV 16, min 4,096");
+    let s = stats_io_free(&db, &log, "reopened under ILV 16, min 4,096");
+    same_levels(&s, &want, "reopened under ILV 16, min 4,096");
     // A flush adds its table to L0's counts.
     db.put(b"st/c", b"one more").expect("put");
     db.flush().expect("flush");
@@ -330,9 +427,83 @@ fn level_stats_match_the_tables_hand_counted() {
         2,
         "fixture: two L0 tables"
     );
-    let db = Db::open(verify_util::arc(&fs), verify_util::dir(), l0_opts()).expect("reopen 2");
-    same_levels(&db.stats(), &want2, "after one more flush");
+    let (db, log) = open_logged(&fs, l0_opts(), "after one more flush");
+    let s = stats_io_free(&db, &log, "after one more flush");
+    same_levels(&s, &want2, "after one more flush");
     db.close().expect("close");
+}
+
+/// §I.6's "inline and out-of-line value counts, packed and raw-fallback
+/// counts, stored [..] value bytes", per table, in the verify report
+/// (ruling 1: they need the key-page walk `Db::verify` makes, so they are
+/// `TableReport`'s, not `Db::stats`'). A raw fallback is counted against
+/// the open options' `compression.min_value_bytes` (a table records no
+/// candidate floor): the same tables give other raw-fallback counts under
+/// another floor, and the same kind counts.
+#[test]
+fn table_kind_counts_are_in_the_verify_report() {
+    let fs = two_level_store();
+    let dynfs = verify_util::arc(&fs);
+    let ts = verify_util::sim_tables(&fs);
+    let mut fallbacks = Vec::new();
+    for min in [MIN, 1_200, 4_096] {
+        let mut o = l1_opts();
+        o.compression.min_value_bytes = min as u32;
+        let db = Db::open(verify_util::arc(&fs), verify_util::dir(), o)
+            .unwrap_or_else(|e| panic!("min {min}: open: {e}"));
+        let r = db
+            .verify()
+            .unwrap_or_else(|e| panic!("min {min}: verify: {e}"));
+        assert!(r.is_clean(), "min {min}: a clean store: {r:?}");
+        assert_eq!(
+            r.table_reports.len(),
+            ts.len(),
+            "min {min}: one report per table: {:?}",
+            r.table_reports
+        );
+        let mut l1_fallback = 0;
+        for t in &ts {
+            let (_, want) = count_table(&dynfs, t, min);
+            let what = format!("min {min}, L{} table {}", t.level, t.name);
+            if t.level == 0 {
+                assert!(
+                    want.inline_values > 0
+                        && want.packed_values == 0
+                        && want.raw_fallback_values == 0,
+                    "fixture: {what}: codec 0, inline values: {want:?}"
+                );
+            } else {
+                assert!(
+                    want.inline_values > 0
+                        && want.out_of_line_values > 0
+                        && want.packed_values > 10
+                        && want.packed_stored_bytes > 0,
+                    "fixture: {what}: inline and out-of-line, packed values: {want:?}"
+                );
+                l1_fallback = want.raw_fallback_values;
+            }
+            let got = r
+                .table_reports
+                .iter()
+                .find(|x| x.file.ends_with(&t.name))
+                .unwrap_or_else(|| panic!("{what}: no table report: {:?}", r.table_reports));
+            assert_eq!(
+                Kinds::of(got),
+                want,
+                "{what}: the verify report's entry counts (left) against the hand count"
+            );
+        }
+        fallbacks.push(l1_fallback);
+        db.close().expect("close");
+    }
+    assert!(
+        fallbacks[0] > 10
+            && fallbacks[0] > fallbacks[1]
+            && fallbacks[1] > 0
+            && fallbacks[1] >= fallbacks[2],
+        "fixture: the L1 table's raw fallbacks fall with the floor (512, 1,200, 4,096): \
+         {fallbacks:?}"
+    );
 }
 
 // ───────────────────────────── per store: cold gets ─────────────────────────────
@@ -509,19 +680,21 @@ fn primed(prime: usize, seek: usize, what: &str) -> ReadStats {
     let fx = fx_holes(true);
     let (db, log) = fx.open(|_| {});
     fx.cold_get(&db, &log, &gkey(1, prime), what);
-    let s0 = db.stats().reads;
+    let s0 = stats_io_free(&db, &log, &format!("{what}: before the scan")).reads;
     let from = gkey(1, seek);
     let got = scan_fwd(&db, Some(&from)).unwrap_or_else(|e| panic!("{what}: scan: {e}"));
     assert!(
         got == model_from(&fx.model, Some(&from)),
         "{what}: the model"
     );
-    let d = reads_delta(&s0, &db.stats().reads);
+    let s1 = stats_io_free(&db, &log, &format!("{what}: after the scan")).reads;
+    let d = reads_delta(&s0, &s1);
     db.close().expect("close");
     d
 }
 
 /// §I.6: "`fill_ck` loads and the ones that read nothing, holes filled".
+/// Every `Db::stats` call reads no table file (ruling 1).
 #[test]
 fn fill_ck_and_hole_counters_match_a_hand_count() {
     let d = primed(9, 6, "e09's pages cached, scan from e06");
@@ -542,11 +715,12 @@ fn fill_ck_and_hole_counters_match_a_hand_count() {
     let (db, log) = fx.open(|_| {});
     fx.cold_get(&db, &log, &gkey(1, 0), "prime the key page");
     log.clear();
-    let s0 = db.stats().reads;
+    let s0 = stats_io_free(&db, &log, "IL7's holes: before the scan").reads;
     db.scan(&gkey(1, 2), None, 2).expect("scan");
     let reads = fx.group_reads(&log.take());
     assert_eq!(reads, vec![(4, 1), (5, 1)], "fixture: IL7's two holes");
-    let d = reads_delta(&s0, &db.stats().reads);
+    let s1 = stats_io_free(&db, &log, "IL7's holes: after the scan").reads;
+    let d = reads_delta(&s0, &s1);
     assert_eq!(
         (d.fill_ck_loads, d.fill_ck_empty, d.holes_filled),
         (1, 1, 2),
@@ -556,11 +730,14 @@ fn fill_ck_and_hole_counters_match_a_hand_count() {
 }
 
 /// §I.6: "carried pages read apart" (IL6's shell scan of `fx_uniform`).
+/// Every `Db::stats` call reads no table file (ruling 1), so the scan's
+/// one-page reads are the log's.
 #[test]
 fn carried_reads_apart_match_a_hand_count() {
     let fx = fx_uniform(600, true);
     let (db, log) = fx.open_shell(|o| o.block_cache_bytes = 0);
-    let s0 = db.stats().reads;
+    log.clear();
+    let s0 = stats_io_free(&db, &log, "the shell, before the scan").reads;
     let h0 = gluon_storage::table2::ilv_carried_reads_apart();
     let got = scan_fwd(&db, None).expect("shell scan");
     assert!(got == model_from(&fx.model, None), "the model");
@@ -574,7 +751,8 @@ fn carried_reads_apart_match_a_hand_count() {
         apart > 0 && hook == apart,
         "fixture: {apart} read apart, hook {hook}"
     );
-    let d = reads_delta(&s0, &db.stats().reads);
+    let s1 = stats_io_free(&db, &log, "the shell, after the scan").reads;
+    let d = reads_delta(&s0, &s1);
     assert_eq!(
         d.carried_reads_apart, apart,
         "carried pages read apart: {d:?}"
