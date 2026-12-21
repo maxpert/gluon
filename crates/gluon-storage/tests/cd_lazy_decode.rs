@@ -32,16 +32,19 @@
 //! - **Compaction** over the multi-version store (every key overwritten
 //!   once) decodes no more values than it keeps (a counter, not timing).
 //!
-//! # Reading the spec left open (see the red-commit report)
+//! # How a lazy-decode error surfaces (ruling, after RocksDB's iterator status)
 //!
-//! `DbIter::value(&self) -> Option<&[u8]>` cannot return an error. Where a
-//! lazily decoded value's failure surfaces is not ruled, so a walk that
-//! reaches the bad value is accepted as failed there when either a
-//! positioning call (`seek*`, `next`, `prev`) returns `Err(Corruption)`
-//! or `value()` is `None` while the iterator is valid on `k`. A `value()`
-//! that lends any bytes other than the model's is always a failure. (The
-//! frozen `cd_util::scan_all` and `cd_scan`'s `rev_all` unwrap `value()`,
-//! so they admit only the first surface.)
+//! `DbIter::value(&self) -> Option<&[u8]>` decodes on its first call for
+//! the current entry. If the decode fails it returns `None` and the
+//! iterator records a sticky `Corruption`; the next `next`, `prev` or
+//! `seek*` returns that `Err(Corruption)`, and no further entries are
+//! yielded. A wrong byte is never lent. `Db::scan` returns
+//! `Err(Corruption)` when it reaches the bad value. So a walk that
+//! reaches the bad value fails there exactly when `value()` is `None` on
+//! `k` while the iterator is valid, and the following step returns
+//! `Err(Corruption)` with the iterator then lending no entry. (The shared
+//! `cd_util::pair` follows the same contract for `cd_util::scan_all` and
+//! `cd_scan`'s walks.)
 //!
 //! Seeds: none (every fixture is fixed). Every failure names its fixture.
 //!
@@ -70,8 +73,14 @@ enum End {
     Done,
     /// A positioning call failed.
     Err(Error),
-    /// `value()` was `None` while the iterator was valid on this key.
-    NoValue(Vec<u8>),
+    /// `value()` was `None` while the iterator was valid on `key`; `step`
+    /// is what the following `next` (or `prev`) returned, and `lends`
+    /// whether the iterator then still lent an entry (valid, with a value).
+    NoValue {
+        key: Vec<u8>,
+        step: gluon_storage::Result<()>,
+        lends: bool,
+    },
     /// A panic, with its text.
     Panic(String),
 }
@@ -109,7 +118,15 @@ fn walk(db: &Db, o: IterOptions<'_>, rev: bool) -> (Pairs, End) {
             let k = it.key().expect("valid: a key").to_vec();
             match it.value() {
                 Some(v) => out.push((k, v.to_vec())),
-                None => return End::NoValue(k),
+                None => {
+                    let step = if rev { it.prev() } else { it.next() };
+                    let lends = it.valid() && it.value().is_some();
+                    return End::NoValue {
+                        key: k,
+                        step,
+                        lends,
+                    };
+                }
             }
             r = if rev { it.prev() } else { it.next() };
         }
@@ -141,9 +158,9 @@ fn done(what: &str, (got, end): (Pairs, End), want: &Pairs) {
     match end {
         End::Done => {}
         End::Err(e) => panic!("{what}: failed after {} entries: {e}", got.len()),
-        End::NoValue(k) => panic!(
+        End::NoValue { key, .. } => panic!(
             "{what}: value() None while valid on {} after {} entries",
-            show(&k),
+            show(&key),
             got.len()
         ),
         End::Panic(p) => panic!("{what}: panicked: {p}"),
@@ -152,8 +169,8 @@ fn done(what: &str, (got, end): (Pairs, End), want: &Pairs) {
 }
 
 /// The walk lent exactly `want` (every pair before `bad`), then failed
-/// with `Corruption` there (a positioning error, or `value()` `None` on
-/// `bad`; see the module docs).
+/// there by the ruling (see the module docs): `value()` `None` on `bad`,
+/// the following step `Err(Corruption)`, and no entry lent after it.
 #[track_caller]
 fn fails_at(what: &str, (got, end): (Pairs, End), want: &Pairs, bad: &[u8]) {
     same(
@@ -162,15 +179,32 @@ fn fails_at(what: &str, (got, end): (Pairs, End), want: &Pairs, bad: &[u8]) {
         want,
     );
     match end {
-        End::Err(Error::Corruption(_)) => {}
-        End::NoValue(k) => assert!(
-            k == bad,
-            "{what}: value() None on {}, want on the bad key {}",
-            show(&k),
+        End::NoValue { key, step, lends } => {
+            assert!(
+                key == bad,
+                "{what}: value() None on {}, want on the bad key {}",
+                show(&key),
+                show(bad)
+            );
+            match step {
+                Err(Error::Corruption(_)) => {}
+                Err(e) => panic!(
+                    "{what}: value() None on the bad key, then the step: want Corruption, got {e}"
+                ),
+                Ok(()) => panic!(
+                    "{what}: value() None on the bad key, then the step returned Ok (want the sticky Corruption)"
+                ),
+            }
+            assert!(
+                !lends,
+                "{what}: the iterator lent an entry after the sticky Corruption"
+            );
+        }
+        End::Done => panic!("{what}: reached the bad value and returned no error"),
+        End::Err(e) => panic!(
+            "{what}: a positioning call failed with {e}, want value() None on the bad key {} then Err(Corruption) from the next step",
             show(bad)
         ),
-        End::Done => panic!("{what}: reached the bad value and returned no error"),
-        End::Err(e) => panic!("{what}: want Corruption, got {e}"),
         End::Panic(p) => panic!("{what}: panicked: {p}"),
     }
 }

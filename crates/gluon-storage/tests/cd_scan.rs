@@ -66,7 +66,7 @@ fn rev_all(db: &Db) -> gluon_storage::Result<Pairs> {
     it.seek_to_last()?;
     let mut out = Vec::new();
     while it.valid() {
-        out.push((it.key().unwrap().to_vec(), it.value().unwrap().to_vec()));
+        out.push(pair(&mut it, true)?);
         it.prev()?;
     }
     Ok(out)
@@ -81,7 +81,7 @@ fn seek_walk(db: &Db, k: &[u8], n: usize, back: bool) -> gluon_storage::Result<P
         if !it.valid() {
             break;
         }
-        out.push((it.key().unwrap().to_vec(), it.value().unwrap().to_vec()));
+        out.push(pair(&mut it, false)?);
         it.next()?;
     }
     if back {
@@ -90,7 +90,7 @@ fn seek_walk(db: &Db, k: &[u8], n: usize, back: bool) -> gluon_storage::Result<P
             if !it.valid() {
                 break;
             }
-            out.push((it.key().unwrap().to_vec(), it.value().unwrap().to_vec()));
+            out.push(pair(&mut it, true)?);
         }
     }
     Ok(out)
@@ -105,7 +105,7 @@ fn seek_back(db: &Db, k: &[u8], n: usize) -> gluon_storage::Result<Pairs> {
         if !it.valid() {
             break;
         }
-        out.push((it.key().unwrap().to_vec(), it.value().unwrap().to_vec()));
+        out.push(pair(&mut it, true)?);
         it.prev()?;
     }
     Ok(out)
@@ -117,7 +117,7 @@ fn bounded(db: &Db, lo: &[u8], hi: &[u8]) -> gluon_storage::Result<Pairs> {
     it.seek_to_first()?;
     let mut out = Vec::new();
     while it.valid() {
-        out.push((it.key().unwrap().to_vec(), it.value().unwrap().to_vec()));
+        out.push(pair(&mut it, false)?);
         it.next()?;
     }
     Ok(out)
