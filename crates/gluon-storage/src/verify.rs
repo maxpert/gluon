@@ -70,6 +70,40 @@
 //!   the directory's name in the store (`.` for the top) and its `detail`
 //!   the path and the error (review 1, L3). `NotFound` lists nothing.
 //! - `bytes_read` counts the WAL bytes read too.
+//!
+//! # ILV tables (slices IL9+IL10, design 06 §I.5.1)
+//!
+//! An ILV table (footer `ILV_TABLE`) is checked as one, never as a runs
+//! table: the footer (P1-P5), the get map (M1-M6 when read, M7 against
+//! the key pages), every key page with `FLAG_ILV` (I1-I4, by the page
+//! parser), every value page hashed exactly once and compared with every
+//! covering `rhash` entry (I5, I8), and the stream walk (I6, I7). Each such
+//! problem carries its [`RuleFault`]; each table whose footer verified
+//! gets a [`TableReport`]. Decisions the spec left open:
+//!
+//! - The footer and page parsers return their first failure; its rule is
+//!   read from that failure. A footer gets a P-rule only when it claims to
+//!   be an ILV table's (`ILV_TABLE` or a non-zero `ilv_map_pages`); a bound
+//!   that is not P1, P2, P3 or P5 is P4. A key page's parser failure gets
+//!   I1-I4 when it is one of those, else no rule (the rules every key page
+//!   has).
+//! - A value page's I5 and I8 are reported when the walk is done with it
+//!   (a range that does not continue it starts, or the table ends), so
+//!   they may follow the problems of key pages placed after it. Otherwise
+//!   problems are in walk order.
+//! - After a key page that does not verify, the walk does not know where
+//!   the range before ended: the next range's I6, and the pad (I7) of the
+//!   page that key page may have continued, are not checked. A carried page
+//!   whose writer did not verify is hashed when the first verified key page
+//!   that carries it passes.
+//! - I7 is not reported on a page that failed I5.
+//! - M1-M4 stop the map's checks at the first failure; M5 and M6 are
+//!   checked per record against a verified index level 0. M7 (each record
+//!   recomputed, and the greedy packing) runs only when M1-M6 all held and
+//!   level 0 verified; the map pages it needs are kept and charged with the
+//!   table's section and index.
+//! - A runs table's report has `value_pages`, `shared_pages` and
+//!   `padded_bytes` 0.
 
 /// The most problems a [`VerifyReport`] lists; [`VerifyReport::problems_total`]
 /// counts every one (spec §2.1).
@@ -298,14 +332,10 @@ mod canary_off {
         StopsAtFirst,
         ReadsForeground,
         ChargesNothing,
-        // IL9 (red-commit stubs; the implementation plants them).
-        #[allow(dead_code)]
+        // IL9.
         IlvComparesFirstSharer,
-        #[allow(dead_code)]
         IlvSkipsStreamWalk,
-        #[allow(dead_code)]
         IlvSkipsMapCanonical,
-        #[allow(dead_code)]
         IlvHashesPerSharer,
     }
 }
@@ -381,6 +411,18 @@ struct Collector {
 
 impl Collector {
     fn push(&mut self, file: &str, kind: ProblemKind, offset: Option<u64>, detail: String) {
+        self.push_rule(file, kind, offset, detail, None);
+    }
+
+    /// [`Collector::push`] with the ILV rule that failed (IL9).
+    fn push_rule(
+        &mut self,
+        file: &str,
+        kind: ProblemKind,
+        offset: Option<u64>,
+        detail: String,
+        rule: Option<RuleFault>,
+    ) {
         self.r.problems_total = self.r.problems_total.saturating_add(1);
         if self.r.problems.len() < MAX_PROBLEMS {
             self.r.problems.push(Problem {
@@ -388,7 +430,7 @@ impl Collector {
                 kind,
                 offset,
                 detail,
-                rule: None,
+                rule,
             });
         }
     }
@@ -410,6 +452,11 @@ struct TableSink<'c> {
 impl VerifySink for TableSink<'_> {
     fn problem(&mut self, kind: ProblemKind, offset: Option<u64>, detail: String) {
         self.out.push(self.file, kind, offset, detail);
+    }
+
+    fn ruled(&mut self, kind: ProblemKind, offset: Option<u64>, detail: String, rule: RuleFault) {
+        self.out
+            .push_rule(self.file, kind, offset, detail, Some(rule));
     }
 
     fn read(&mut self, bytes: u64) {
@@ -668,6 +715,21 @@ fn check_table(
     };
     out.r.pages = out.r.pages.saturating_add(facts.pages);
     let f = facts.footer.as_ref()?;
+    // IL9 (design 06 §I.5.1 item 7): the table's counts.
+    let ilv = f.ilv_map_pages > 0;
+    out.r.table_reports.push(TableReport {
+        file: name.to_owned(),
+        ilv,
+        key_pages: u64::from(f.key_pages),
+        value_pages: if ilv {
+            u64::from(f.group_pages.saturating_sub(f.key_pages))
+        } else {
+            0
+        },
+        shared_pages: facts.shared_pages,
+        padded_bytes: facts.padded_bytes,
+        map_pages: u64::from(f.ilv_map_pages),
+    });
     let real = real_bounds(f, &facts);
     check_record(out, name, m, f, real.as_ref());
     real.map(|(smallest, largest, flags)| Bounds {

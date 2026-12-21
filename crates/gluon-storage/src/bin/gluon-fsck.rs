@@ -19,6 +19,13 @@
 //!
 //! The read-only open writes nothing (slice 032); neither does `verify`.
 //! The JSON is written by hand: no dependency.
+//!
+//! IL9 (design 06 §I.5.2): the text prints one line per table, `table
+//! <file> ilv|runs key_pages=N value_pages=N shared_pages=N
+//! padded_bytes=N map_pages=N`, and a problem line names the first failing
+//! rule of an ILV table (`[I5 key_page=0 page=2]`); the JSON gains
+//! `table_reports` (one object per table, those keys) and, per problem,
+//! `rule`, `key_page` and `page` (`null` when none). No new exit code.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -27,7 +34,7 @@ use std::sync::Arc;
 
 use gluon_storage::fs::StdFs;
 use gluon_storage::repair::{KeyRange, LeftOutReason, RepairOptions, RepairReport, repair};
-use gluon_storage::verify::{ProblemKind, VerifyReport};
+use gluon_storage::verify::{ProblemKind, Rule, RuleFault, VerifyReport};
 use gluon_storage::{Db, Error, Options};
 
 const USAGE: &str = "usage: gluon-fsck <dir> [--json] [--memory-budget <bytes>] [--memtable-bytes \
@@ -234,6 +241,13 @@ fn repair_text(dir: &std::path::Path, r: &RepairReport) -> String {
         for kr in &t.lost_ranges {
             let _ = writeln!(s, "  key range lost: {}", show_range(kr));
         }
+        if t.unreferenced_value_bytes > 0 {
+            let _ = writeln!(
+                s,
+                "  value pages no surviving key page covers: {} bytes",
+                t.unreferenced_value_bytes
+            );
+        }
     }
     let _ = writeln!(
         s,
@@ -314,6 +328,49 @@ fn kind_name(k: ProblemKind) -> &'static str {
     }
 }
 
+/// IL9: a rule's name (`I5`, `M1`, `P3`).
+fn rule_name(r: Rule) -> &'static str {
+    match r {
+        Rule::I1 => "I1",
+        Rule::I2 => "I2",
+        Rule::I3 => "I3",
+        Rule::I4 => "I4",
+        Rule::I5 => "I5",
+        Rule::I6 => "I6",
+        Rule::I7 => "I7",
+        Rule::I8 => "I8",
+        Rule::M1 => "M1",
+        Rule::M2 => "M2",
+        Rule::M3 => "M3",
+        Rule::M4 => "M4",
+        Rule::M5 => "M5",
+        Rule::M6 => "M6",
+        Rule::M7 => "M7",
+        Rule::P1 => "P1",
+        Rule::P2 => "P2",
+        Rule::P3 => "P3",
+        Rule::P4 => "P4",
+        Rule::P5 => "P5",
+    }
+}
+
+/// IL9: a problem's rule for the text, ` [I5 key_page=0 page=2 count=5]`.
+fn rule_text(f: &RuleFault) -> String {
+    let mut s = format!(" [{}", rule_name(f.rule));
+    for (k, v) in [
+        ("key_page", f.key_page),
+        ("other_key_page", f.other_key_page),
+        ("page", f.page),
+        ("count", f.count),
+    ] {
+        if let Some(v) = v {
+            let _ = write!(s, " {k}={v}");
+        }
+    }
+    s.push(']');
+    s
+}
+
 fn to_text(dir: &std::path::Path, r: &VerifyReport) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "gluon-fsck {}", dir.display());
@@ -328,11 +385,25 @@ fn to_text(dir: &std::path::Path, r: &VerifyReport) -> String {
     for n in &r.orphans {
         let _ = writeln!(s, "orphan: {n}");
     }
-    for p in &r.problems {
-        let at = p.offset.map_or(String::new(), |o| format!(" at {o}"));
+    for t in &r.table_reports {
         let _ = writeln!(
             s,
-            "problem: {} {}{at}: {}",
+            "table {} {} key_pages={} value_pages={} shared_pages={} padded_bytes={} map_pages={}",
+            t.file,
+            if t.ilv { "ilv" } else { "runs" },
+            t.key_pages,
+            t.value_pages,
+            t.shared_pages,
+            t.padded_bytes,
+            t.map_pages
+        );
+    }
+    for p in &r.problems {
+        let at = p.offset.map_or(String::new(), |o| format!(" at {o}"));
+        let rule = p.rule.as_ref().map_or(String::new(), rule_text);
+        let _ = writeln!(
+            s,
+            "problem: {} {}{at}{rule}: {}",
             kind_name(p.kind),
             p.file,
             p.detail
@@ -419,7 +490,44 @@ fn to_json(dir: &std::path::Path, r: &VerifyReport) -> String {
         }
         s.push_str(",\"detail\":");
         push_str(&mut s, &p.detail);
+        // IL9: the rule, its key page and its page.
+        s.push_str(",\"rule\":");
+        match &p.rule {
+            Some(f) => push_str(&mut s, rule_name(f.rule)),
+            None => s.push_str("null"),
+        }
+        let rf = p.rule.as_ref();
+        for (k, v) in [
+            ("key_page", rf.and_then(|f| f.key_page)),
+            ("other_key_page", rf.and_then(|f| f.other_key_page)),
+            ("page", rf.and_then(|f| f.page)),
+            ("count", rf.and_then(|f| f.count)),
+        ] {
+            match v {
+                Some(v) => {
+                    let _ = write!(s, ",\"{k}\":{v}");
+                }
+                None => {
+                    let _ = write!(s, ",\"{k}\":null");
+                }
+            }
+        }
         s.push('}');
+    }
+    // IL9 (§I.5.1 item 7): each table's counts.
+    s.push_str("],\"table_reports\":[");
+    for (i, t) in r.table_reports.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"file\":");
+        push_str(&mut s, &t.file);
+        let _ = write!(
+            s,
+            ",\"ilv\":{},\"key_pages\":{},\"value_pages\":{},\"shared_pages\":{},\
+             \"padded_bytes\":{},\"map_pages\":{}}}",
+            t.ilv, t.key_pages, t.value_pages, t.shared_pages, t.padded_bytes, t.map_pages
+        );
     }
     s.push_str("]}");
     s

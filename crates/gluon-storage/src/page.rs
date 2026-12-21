@@ -950,12 +950,9 @@ mod canary {
         IlvMemoSkipsCompare,
         #[allow(dead_code)]
         IlvLendFromHole,
-        // IL9+IL10 (red-commit stubs; the implementation plants them).
-        #[allow(dead_code)]
+        // IL9+IL10.
         IlvBuilderStreamGap,
-        #[allow(dead_code)]
         IlvRepairNoBackWindow,
-        #[allow(dead_code)]
         IlvRepairSkipsRhash,
     }
 

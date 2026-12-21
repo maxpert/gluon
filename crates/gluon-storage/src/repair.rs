@@ -497,6 +497,30 @@
 //!   above the WAL's tail, as §19 L1), `w`'s `first_seq` stays
 //!   `last_seq + 1` and the old store does not open after a failed run, as
 //!   with decision 2's link.
+//!
+//! # ILV tables (slice IL10, design 06 §I.5.3)
+//!
+//! An ILV table is salvaged per key page, as a runs table: its inline
+//! entries and tombstones, and each out-of-line value only when every
+//! covered page it touches passes this key page's `rhash` (the page
+//! numbers from its own head, I4). Neither the map nor any other key page
+//! is read. Decisions the spec left open:
+//!
+//! - The cursor's window starts up to 16 pages before the key page it
+//!   reads (the format bound on the carried page), so one read holds the
+//!   carried page, the key page and its own pages.
+//! - A value whose bytes cross from the carried page into the own pages is
+//!   copied into one buffer of the cursor (at most one value, 64 KiB); every
+//!   other value is lent from the window, as on a runs table.
+//! - With no footer, a key page is tried with `FLAG_ILV` clear and set
+//!   while the group region's end is found (before the merge); the parsed
+//!   key pages must agree, else the table is one lost range and is never
+//!   read. A footer-less ILV table's window is `16 + window_pages(64, …)`.
+//! - [`TableRepair::unreferenced_value_bytes`] counts, on an ILV table,
+//!   every page of a stretch the walk could not parse after the stretch's
+//!   first page (the key page the walk expected there), less a page the
+//!   next surviving key page carries; a damaged key page inside a stretch
+//!   cannot be told from a value page and counts too.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -591,6 +615,13 @@ pub struct TableRepair {
     pub lost_ranges: Vec<KeyRange>,
     /// Whether any of the table's range tombstones were lost.
     pub range_dels_lost: bool,
+    /// IL10 (design 06 §I.5.3): on an ILV table, the bytes of the value
+    /// pages no surviving key page covers: every page of a stretch the
+    /// walk could not parse, after the key page that starts it, less a
+    /// page the next surviving key page carries. A damaged key page cannot
+    /// be told from a value page, so one inside a stretch counts too. 0 on
+    /// a runs table.
+    pub unreferenced_value_bytes: u64,
     /// The file name under `<dir>/lost/` the original was moved to (in a
     /// dry run: would be moved to); `None` when its move failed (it is in
     /// [`RepairReport::not_moved`]) or the file was missing.
@@ -718,8 +749,8 @@ impl RepairReport {
             json_ranges(&mut s, &t.lost_ranges);
             let _ = write!(
                 s,
-                ",\"range_dels_lost\":{},\"lost_name\":",
-                t.range_dels_lost
+                ",\"range_dels_lost\":{},\"unreferenced_value_bytes\":{},\"lost_name\":",
+                t.range_dels_lost, t.unreferenced_value_bytes
             );
             json_opt_str(&mut s, t.lost_name.as_deref());
             s.push('}');
@@ -1319,6 +1350,7 @@ impl TableRepair {
             values_lost: 0,
             lost_ranges: Vec::new(),
             range_dels_lost: false,
+            unreferenced_value_bytes: 0,
             lost_name: None,
         }
     }
@@ -1449,11 +1481,14 @@ struct Input {
     footer: Option<Footer>,
     /// The file is missing or holds no page: nothing of it can be read.
     missing: bool,
-    /// IL2 (IL1 review finding 3, the maintainer's ruling): its footer
-    /// has `ILV_TABLE`, which repair does not read until IL10. Nothing is
-    /// salvaged from it: its whole range is one lost range (design 06
-    /// §I.5.3), and the file goes to `lost/` like any input.
+    /// IL10 (design 06 §I.5.3): with no footer, its parsed key pages
+    /// disagree on `FLAG_ILV`. Nothing is salvaged from it: its whole range
+    /// (the manifest record's) is one lost range, and the file goes to
+    /// `lost/` like any input.
     unsupported: bool,
+    /// IL10: an ILV table (the footer's `ILV_TABLE`, or with no footer
+    /// every parsed key page's `FLAG_ILV`).
+    ilv: bool,
     /// The group region's end: the footer's `group_pages`, else found by
     /// walking the key pages ([`group_end_by_walk`]).
     group_end: u32,
@@ -1773,6 +1808,7 @@ fn probe(
         footer: None,
         missing: true,
         unsupported: false,
+        ilv: false,
         group_end: 0,
         large_first: 0,
         large_pages: 0,
@@ -1805,13 +1841,6 @@ fn probe(
     input.missing = false;
     input.pages = pages;
     let last = pages - 1;
-    // IL2: an ILV table is refused before anything of it is read as a runs
-    // table (the key-page contexts below all have `ilv: false`).
-    if let Some(ft) = footer.as_ref().filter(|ft| ft.ilv_map_pages > 0) {
-        refuse_ilv(&mut input, ft);
-        input.footer = footer;
-        return Ok(input);
-    }
     // Index pages and the section: what a manifest record or footer says.
     let rd_expected = input.meta.as_ref().map(|m| m.rd.is_some());
     match footer {
@@ -1827,6 +1856,12 @@ fn probe(
             }
             let runs = ft.group_pages.saturating_sub(ft.key_pages);
             input.window = window_pages(runs, ft.group_pages);
+            // IL10 (§I.5.3): an ILV table's window also holds the 16 pages
+            // behind the cursor's key page (its carried page).
+            input.ilv = ft.ilv_map_pages > 0;
+            if input.ilv {
+                input.window = ilv_window(input.window);
+            }
             if planted(Canary::RepairTrustsIndex) && ft.entries > 0 {
                 // The planted bug: key pages found through the index (root
                 // and level 0), which must verify for any to be found.
@@ -1837,7 +1872,12 @@ fn probe(
                 input.index_lost = !ok;
             }
             if let Some(rd) = ft.rd {
-                let first = ft.index_first.checked_sub(rd.pages);
+                // IL10: an ILV table's get map lies between the section and
+                // the index (§I.2.4).
+                let first = ft
+                    .index_first
+                    .checked_sub(ft.ilv_map_pages)
+                    .and_then(|m| m.checked_sub(rd.pages));
                 let section = match first {
                     Some(first) if first.checked_add(rd.pages).is_some_and(|e| e <= last) => {
                         read_pages(&*f, first, rd.pages)
@@ -1865,18 +1905,35 @@ fn probe(
             // found by walking, the large region up to the last page.
             input.cutoffs = cands.to_vec();
             input.window = window_pages(MAX_RUN_PAGES as u32, last);
-            let ctx = |c: Cutoffs| TableContext {
+            let ctx = |c: Cutoffs, ilv: bool| TableContext {
                 object_id: id.object_id,
                 seed,
                 cutoffs: c,
                 group_pages: last,
                 large_pages: last,
-                // No footer, so no `ILV_TABLE` to read: an ILV table's key
-                // pages fail rule I1 here and are lost ranges (IL2).
-                ilv: false,
+                ilv,
             };
-            let ctxs: Vec<TableContext> = cands.iter().map(|&c| ctx(c)).collect();
-            input.group_end = group_end_by_walk(&*f, last, &ctxs, input.window, k)?;
+            // IL10 (§I.5.3): no footer, so no `ILV_TABLE` to read: each
+            // key page is tried with `FLAG_ILV` set and clear, and the
+            // parsed ones must agree.
+            let ctxs: Vec<TableContext> = cands
+                .iter()
+                .flat_map(|&c| [ctx(c, false), ctx(c, true)])
+                .collect();
+            let walk = group_end_by_walk(&*f, last, &ctxs, input.window, k)?;
+            input.group_end = walk.end;
+            if walk.ilv && walk.runs {
+                // They disagree: the whole table is one lost range, the
+                // manifest record's, and nothing of it is read.
+                input.unsupported = true;
+                input.rep.lost_ranges.push(KeyRange {
+                    lower: input.smallest.clone(),
+                    upper: input.largest.clone(),
+                });
+            } else if walk.ilv {
+                input.ilv = true;
+                input.window = ilv_window(input.window);
+            }
             input.large_first = input.group_end;
             input.large_pages = last - input.group_end;
             if let Some(m) = &input.meta {
@@ -1938,27 +1995,17 @@ fn probe(
     Ok(input)
 }
 
-/// IL2: the outcome of an ILV table, which repair does not read until
-/// IL10: nothing salvaged, its point range (`ILV_TABLE` implies entries,
-/// P2) one lost range, and its range tombstones, if it has any, lost over
-/// the manifest record's span (else unbounded: the section is not read,
-/// so where its fragments lie is not known).
-fn refuse_ilv(input: &mut Input, ft: &Footer) {
-    input.unsupported = true;
-    input.smallest = Some(ft.smallest.clone());
-    input.largest = Some(ft.largest.clone());
-    input.max_seq = ft.max_seq;
-    input.rep.lost_ranges.push(KeyRange {
-        lower: input.smallest.clone(),
-        upper: input.largest.clone(),
-    });
-    if let Some(rd) = &ft.rd {
-        input.rep.range_dels_lost = true;
-        input.max_seq = input.max_seq.max(rd.max_seq);
-        input.rd_span = Some(match &input.meta {
-            Some(m) if m.rd.is_some() => meta_span(m),
-            _ => partial_span(&[], false),
-        });
+/// IL10 (design 06 §I.5.3): the format bound on how far behind its key
+/// page an ILV range's carried page lies (`ILV_BACK_MAX`).
+const ILV_BACK: u32 = 16;
+
+/// IL10 (§I.5.3): an ILV table's window: its runs window and the 16 pages
+/// behind the cursor's key page.
+fn ilv_window(runs_window: u32) -> u32 {
+    if planted(Canary::IlvRepairNoBackWindow) {
+        runs_window
+    } else {
+        runs_window.saturating_add(ILV_BACK)
     }
 }
 
@@ -2008,29 +2055,50 @@ fn group_end_by_walk(
     ctxs: &[TableContext],
     window: u32,
     k: &'static Kernels,
-) -> Result<u32> {
+) -> Result<GroupWalk> {
     let mut w = Window::new(window);
     let mut p = 0u32;
+    let mut out = GroupWalk {
+        end: 0,
+        ilv: false,
+        runs: false,
+    };
     while p < last {
         w.ensure(f, p, 1, last)?;
         let Some(b) = w.page(p) else {
             return Err(Error::corruption("repair: a page not read"));
         };
-        if let Some(v) = ctxs
-            .iter()
-            .find_map(|c| KeyPageView::parse_with_kernels(b, p, c, k).ok())
-        {
-            p = p.saturating_add(1 + v.run_pages());
+        if let Some((run, ilv)) = ctxs.iter().find_map(|c| {
+            KeyPageView::parse_with_kernels(b, p, c, k)
+                .ok()
+                .map(|v| (v.run_pages(), c.ilv))
+        }) {
+            if ilv {
+                out.ilv = true;
+            } else {
+                out.runs = true;
+            }
+            p = p.saturating_add(1 + run);
             continue;
         }
         let seed = ctxs.first().map_or(0, |c| c.seed);
         let obj = ctxs.first().map_or(0, |c| c.object_id);
         if table2::sealed_type(b, seed, obj, p, k).is_some_and(|t| t != PAGE_TYPE_DATA) {
-            return Ok(p);
+            out.end = p;
+            return Ok(out);
         }
         p += 1;
     }
-    Ok(p.min(last))
+    out.end = p.min(last);
+    Ok(out)
+}
+
+/// What [`group_end_by_walk`] found: where the group region ends, and
+/// (IL10) whether key pages with `FLAG_ILV` and without it parsed.
+struct GroupWalk {
+    end: u32,
+    ilv: bool,
+    runs: bool,
 }
 
 // ───────────────────────────── the WAL ─────────────────────────────
@@ -2795,6 +2863,10 @@ enum Class {
     /// Key and seq verified, the value not (a run page that does not match
     /// its `rhash`): a point tombstone at its seq.
     Lost,
+    /// IL10: an ILV value whose bytes cross from the carried page into the
+    /// key page's own pages, every page it touches verified, copied into
+    /// the reader's buffer (the two parts are not adjacent in the file).
+    Owned,
 }
 
 /// A large extent's pages, read from the table file a segment (at most 16
@@ -2857,8 +2929,18 @@ struct TableReader {
     g_n: usize,
     g_i: usize,
     g_run: u32,
-    /// Bit `j`: run page `j` of the group verified.
+    /// Bit `j`: run page `j` of the group verified (IL10: on an ILV table,
+    /// covered page `j`).
     g_ok: u64,
+    /// IL10: the table is an ILV table; the current key page's range head
+    /// and its first covered page (`base`).
+    ilv: bool,
+    g_head: usize,
+    g_base: u32,
+    /// IL10: a value crossing from the carried page ([`Class::Owned`]).
+    owned: Vec<u8>,
+    /// IL10: the first page of the stretch the walk could not parse.
+    skip_from: Option<u32>,
     entry: PageEntry,
     class: Class,
     /// The last key of the last key page that verified.
@@ -2900,9 +2982,9 @@ impl TableReader {
                 cutoffs,
                 group_pages: bound,
                 large_pages: t.large_pages,
-                // A runs table: an ILV input is `unsupported` and never
-                // opened (IL2, until IL10).
-                ilv: false,
+                // IL10 (§I.5.3): the footer's `ILV_TABLE`, or with no
+                // footer the flag every parsed key page agreed on.
+                ilv: t.ilv,
             },
             cands: t.cutoffs.clone(),
             bound,
@@ -2913,7 +2995,7 @@ impl TableReader {
                 group_pages: t.large_first,
                 large_pages: large_end.saturating_sub(t.large_first),
                 // As `ctx`.
-                ilv: false,
+                ilv: t.ilv,
             },
             large_end,
             p: 0,
@@ -2923,6 +3005,11 @@ impl TableReader {
             g_i: 0,
             g_run: 0,
             g_ok: 0,
+            ilv: t.ilv,
+            g_head: 0,
+            g_base: 0,
+            owned: Vec::new(),
+            skip_from: None,
             entry: PageEntry {
                 key: Vec::new(),
                 seq: 0,
@@ -2967,6 +3054,33 @@ impl TableReader {
         self.class = match self.entry.value {
             ValueLoc::None => Class::Tomb,
             ValueLoc::Inline { start, end } => Class::Inline(start, end),
+            // IL10 (§I.5.3, L1): an ILV value, as bytes `[head + start,
+            // head + end)` of the covered pages, salvaged only when every
+            // covered page it touches passed this key page's `rhash`.
+            ValueLoc::Run { start, end } if self.ilv => {
+                let (a, b) = (self.g_head + start as usize, self.g_head + end as usize);
+                let (j0, j1) = (a / PAGE_SIZE, b.saturating_sub(1).max(a) / PAGE_SIZE);
+                let ok = (j0..=j1).all(|j| j < 64 && self.g_ok & (1u64 << j) != 0);
+                if !ok {
+                    Class::Lost
+                } else if self.g_head > 0 && j0 == 0 && j1 >= 1 {
+                    let carried = self.win.bytes(self.g_base, a, PAGE_SIZE);
+                    let own = self
+                        .win
+                        .bytes(self.g_page.saturating_add(1), 0, b - PAGE_SIZE);
+                    match (carried, own) {
+                        (Some(x), Some(y)) => {
+                            self.owned.clear();
+                            self.owned.extend_from_slice(x);
+                            self.owned.extend_from_slice(y);
+                            Class::Owned
+                        }
+                        _ => Class::Lost,
+                    }
+                } else {
+                    Class::Run(a, b)
+                }
+            }
             ValueLoc::Run { start, end } => {
                 let (a, b) = (start as usize, end as usize);
                 let ok = (a / PAGE_SIZE..b.div_ceil(PAGE_SIZE))
@@ -2999,25 +3113,74 @@ impl TableReader {
                         upper: self.largest.clone(),
                     });
                 }
+                if let Some(s) = self.skip_from.take() {
+                    rep.unreferenced_value_bytes +=
+                        u64::from(self.bound.saturating_sub(s + 1)) * PAGE_SIZE as u64;
+                }
                 return Ok(false);
             }
             let p = self.p;
-            self.win.ensure(&*self.file, p, 1, self.bound)?;
+            // IL10 (§I.5.3): on an ILV table the window starts up to 16
+            // pages back, where the key page's carried page may lie.
+            let back = if self.ilv { p.min(ILV_BACK) } else { 0 };
+            self.win
+                .ensure(&*self.file, p - back, back + 1, self.bound)?;
             if let Some(run) = self.parse_at(p) {
-                self.win.ensure(&*self.file, p, 1 + run, self.bound)?;
+                let range = if self.ilv {
+                    let page = self
+                        .win
+                        .page(p)
+                        .ok_or_else(|| Error::corruption("repair: a key page not read"))?;
+                    KeyPageView::trusted(page, p, self.k).ilv()
+                } else {
+                    None
+                };
+                match range {
+                    Some(r) if r.head > 0 => {
+                        let from = r.base.min(p);
+                        self.win
+                            .ensure(&*self.file, from, p - from + 1 + run, self.bound)?
+                    }
+                    _ => self.win.ensure(&*self.file, p, 1 + run, self.bound)?,
+                }
                 let page = self
                     .win
                     .page(p)
                     .ok_or_else(|| Error::corruption("repair: a key page not read"))?;
                 let v = KeyPageView::trusted(page, p, self.k);
                 let mut ok = 0u64;
-                for j in 0..run.min(64) {
-                    if let Some(rp) = self.win.page(p + 1 + j)
-                        && v.verify_run_page(j, rp).is_ok()
-                    {
-                        ok |= 1 << j;
+                if let Some(r) = range {
+                    // L1: each covered page against this key page's
+                    // `rhash` (its page numbers from its own head, I4).
+                    let skip = planted(Canary::IlvRepairSkipsRhash);
+                    for j in 0..r.covered.min(64) {
+                        if let (Some(no), Some(want)) = (v.covered_page(j), v.covered_hash(j))
+                            && let Some(vp) = self.win.page(no)
+                            && (skip || self.k.xxh3_4096(vp, crate::coding::SEED_FILE) == want)
+                        {
+                            ok |= 1 << j;
+                        }
+                    }
+                } else {
+                    for j in 0..run.min(64) {
+                        if let Some(rp) = self.win.page(p + 1 + j)
+                            && v.verify_run_page(j, rp).is_ok()
+                        {
+                            ok |= 1 << j;
+                        }
                     }
                 }
+                if let Some(s) = self.skip_from.take() {
+                    // The stretch's pages after its first (the key page
+                    // the walk expected), less the page this one carries.
+                    let mut pages = p.saturating_sub(s + 1);
+                    if range.is_some_and(|r| r.head > 0 && r.base > s && r.base < p) {
+                        pages = pages.saturating_sub(1);
+                    }
+                    rep.unreferenced_value_bytes += u64::from(pages) * PAGE_SIZE as u64;
+                }
+                self.g_head = range.map_or(0, |r| usize::from(r.head));
+                self.g_base = range.map_or(p.saturating_add(1), |r| r.base);
                 self.g_page = p;
                 self.g_n = v.len();
                 self.g_i = 0;
@@ -3036,6 +3199,9 @@ impl TableReader {
             if self.lost_lower.is_none() {
                 self.lost_lower = Some(self.prev_last.clone().or_else(|| self.smallest.clone()));
             }
+            if self.ilv && self.skip_from.is_none() {
+                self.skip_from = Some(p);
+            }
             self.p = p + 1;
         }
     }
@@ -3048,10 +3214,21 @@ impl TableReader {
                 .page(self.g_page)
                 .and_then(|pg| pg.get(a..b))
                 .unwrap_or(&[]),
+            // IL10: an ILV value lies in one covered page run: from `base`
+            // when the range starts fresh or the value is in the carried
+            // page, else in the own pages after the key page.
+            Class::Run(a, b) if self.ilv => if self.g_head > 0 && a >= PAGE_SIZE {
+                self.win
+                    .bytes(self.g_page.saturating_add(1), a - PAGE_SIZE, b - PAGE_SIZE)
+            } else {
+                self.win.bytes(self.g_base, a, b)
+            }
+            .unwrap_or(&[]),
             Class::Run(a, b) => self
                 .win
                 .bytes(self.g_page.saturating_add(1), a, b)
                 .unwrap_or(&[]),
+            Class::Owned => &self.owned,
             _ => &[],
         }
     }
@@ -3117,7 +3294,8 @@ impl Src {
                     return Ok(false);
                 };
                 *at += 1;
-                // IL2: an unsupported (ILV) table is never read.
+                // IL10: a footer-less table whose key pages disagree on
+                // `FLAG_ILV` is never read (one lost range).
                 if !inputs[i].missing && !inputs[i].unsupported {
                     *cur = Some(Box::new(TableReader::open(i, &inputs[i], fs, dir, k)?));
                 }
@@ -3448,7 +3626,7 @@ fn merge(
         let covered = seq < key_cover;
         let (kind, recovered) = match s.class() {
             Class::Tomb => (Kind::Tombstone, true),
-            Class::Inline(..) | Class::Run(..) => (Kind::Value, true),
+            Class::Inline(..) | Class::Run(..) | Class::Owned => (Kind::Value, true),
             Class::Lost => (Kind::Tombstone, false),
             Class::Large(r) => {
                 large.clear();

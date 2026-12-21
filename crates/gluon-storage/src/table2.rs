@@ -590,57 +590,124 @@ fn decode_ilv_map_with(
     key_pages: u32,
     k: &Kernels,
 ) -> Result<Vec<u32>> {
+    ilv_map_offsets(pages, first_page, seed, object_id, key_pages, k).map_err(|f| corrupt(f.why))
+}
+
+/// IL9 (design 06 §I.5.1): a get-map fault, as `Db::verify` reports it:
+/// the first failing rule (M1-M7), the map page (logical), the key page
+/// ordinal whose record fails (M5-M7), whether the page's checksum failed
+/// (M1), and why.
+#[derive(Debug)]
+struct MapFault {
+    rule: crate::verify::Rule,
+    page: u32,
+    ordinal: Option<usize>,
+    checksum: bool,
+    why: String,
+}
+
+/// [`decode_ilv_map_with`], its failure as a [`MapFault`] (M1-M4).
+fn ilv_map_offsets(
+    pages: &[PageBuf],
+    first_page: u32,
+    seed: u64,
+    object_id: u64,
+    key_pages: u32,
+    k: &Kernels,
+) -> std::result::Result<Vec<u32>, MapFault> {
+    use crate::verify::Rule;
+    let fault = |rule: Rule, page: u32, why: String| MapFault {
+        rule,
+        page,
+        ordinal: None,
+        checksum: false,
+        why,
+    };
     // M4 before anything is sized by `key_pages`: each record is at least
     // one byte, so the section holds at most 4,064 per page.
     let kp = key_pages as usize;
     if kp > pages.len().saturating_mul(ILV_MAP_USED_MAX) {
-        return Err(corrupt(format!(
-            "get map: {} pages cannot hold {key_pages} records",
-            pages.len()
-        )));
+        return Err(fault(
+            Rule::M4,
+            first_page,
+            format!(
+                "get map: {} pages cannot hold {key_pages} records",
+                pages.len()
+            ),
+        ));
     }
     let mut offsets = Vec::with_capacity(kp);
     for (i, b) in pages.iter().enumerate() {
-        let no = u32::try_from(i)
+        let Some(no) = u32::try_from(i)
             .ok()
             .and_then(|i| first_page.checked_add(i))
-            .ok_or_else(|| corrupt("get map: a page past 2^32"))?;
+        else {
+            return Err(fault(
+                Rule::M1,
+                first_page,
+                "get map: a page past 2^32".into(),
+            ));
+        };
         // M1.
-        check_trailer(b, seed, object_id, no, PAGE_TYPE_ILV_MAP, "get-map page", k)?;
+        if let Err(e) = check_trailer(b, seed, object_id, no, PAGE_TYPE_ILV_MAP, "get-map page", k)
+        {
+            return Err(MapFault {
+                checksum: !sealed_ok(b, seed, k),
+                ..fault(Rule::M1, no, e.to_string())
+            });
+        }
         // M2.
         let used = le32(b, ILV_MAP_USED) as usize;
         if !(1..=ILV_MAP_USED_MAX).contains(&used) || le32(b, ILV_MAP_ZERO) != 0 {
-            return Err(corrupt(format!(
-                "get-map page at {no}: used {used} outside 1..=4,064, or the word at 4 is not 0"
-            )));
+            return Err(fault(
+                Rule::M2,
+                no,
+                format!(
+                    "get-map page at {no}: used {used} outside 1..=4,064, or the word at 4 is not 0"
+                ),
+            ));
         }
         let end = ILV_MAP_DATA + used;
         if !zero(k, &b[end..PAYLOAD_END]) {
-            return Err(corrupt(format!(
-                "get-map page at {no}: a non-zero byte after the records"
-            )));
+            return Err(fault(
+                Rule::M2,
+                no,
+                format!("get-map page at {no}: a non-zero byte after the records"),
+            ));
         }
         // M3 and M4.
         let data = &b[ILV_MAP_DATA..end];
         // `i × 4,096 + 4,096` fits a u32: the section is below 2^32 pages
         // only if it is below 2^20 pages; checked once per page.
-        let page_base = u32::try_from(i)
+        let Some(page_base) = u32::try_from(i)
             .ok()
             .and_then(|i| i.checked_mul(PAGE_SIZE as u32))
             .filter(|b| b.checked_add(PAGE_SIZE as u32).is_some())
-            .ok_or_else(|| corrupt("get map: an offset past 2^32"))?;
+        else {
+            return Err(fault(
+                Rule::M4,
+                first_page,
+                "get map: an offset past 2^32".into(),
+            ));
+        };
         let mut at = 0;
         while at < used {
-            let len = ilv_record_len(&data[at..]).ok_or_else(|| {
-                corrupt(format!(
-                    "get-map page at {no}: a record cut short at byte {}",
-                    ILV_MAP_DATA + at
-                ))
-            })?;
+            let Some(len) = ilv_record_len(&data[at..]) else {
+                return Err(fault(
+                    Rule::M3,
+                    no,
+                    format!(
+                        "get-map page at {no}: a record cut short at byte {}",
+                        ILV_MAP_DATA + at
+                    ),
+                ));
+            };
             if offsets.len() == kp {
-                return Err(corrupt(format!(
-                    "get map: more records than the {key_pages} key pages"
-                )));
+                return Err(fault(
+                    Rule::M4,
+                    first_page,
+                    format!("get map: more records than the {key_pages} key pages"),
+                ));
             }
             // Below 4,096: `ILV_MAP_DATA + at < PAYLOAD_END`.
             offsets.push(page_base + (ILV_MAP_DATA + at) as u32);
@@ -648,10 +715,14 @@ fn decode_ilv_map_with(
         }
     }
     if offsets.len() != kp {
-        return Err(corrupt(format!(
-            "get map: {} records for {key_pages} key pages",
-            offsets.len()
-        )));
+        return Err(fault(
+            Rule::M4,
+            first_page,
+            format!(
+                "get map: {} records for {key_pages} key pages",
+                offsets.len()
+            ),
+        ));
     }
     Ok(offsets)
 }
@@ -661,79 +732,107 @@ fn decode_ilv_map_with(
 /// key page) against index level 0's `run` and page columns. One pass over
 /// the records' bytes. `Corruption` on any failure, never a panic.
 fn check_ilv_records(map: &[PageBuf], offsets: &[u32], l0: &Level0) -> Result<()> {
-    let bad = |i: usize, why: &str| Err(corrupt(format!("get map: key page {i}'s record: {why}")));
     if offsets.len() != l0.runs.len() || offsets.len() != l0.pages.len() {
         return Err(corrupt("get map: not one record per level 0 entry"));
     }
-    for (i, &off) in offsets.iter().enumerate() {
-        let rec = map
-            .get(off as usize / PAGE_SIZE)
-            .and_then(|p| p.get(off as usize % PAGE_SIZE..PAYLOAD_END))
-            .ok_or_else(|| corrupt("get map: a record offset past the section"))?;
-        let run = l0.runs[i];
-        let n = rec.first().copied().unwrap_or(ILV_REC_NONE);
-        match n {
-            ILV_REC_UNLISTED => continue,
-            ILV_REC_NONE => {
-                if run != 0 {
-                    return bad(i, "0x00 on a key page with own pages (M5)");
-                }
-                continue;
+    for i in 0..offsets.len() {
+        check_ilv_record(map, offsets, i, l0).map_err(|(_, why)| corrupt(why))?;
+    }
+    Ok(())
+}
+
+/// [`check_ilv_records`] for key page ordinal `i` (below `offsets.len()`
+/// and level 0's length): the failing rule (M5 or M6) and why.
+fn check_ilv_record(
+    map: &[PageBuf],
+    offsets: &[u32],
+    i: usize,
+    l0: &Level0,
+) -> std::result::Result<(), (crate::verify::Rule, String)> {
+    use crate::verify::Rule;
+    let bad = |rule: Rule, why: &str| Err((rule, format!("get map: key page {i}'s record: {why}")));
+    let (Some(&off), Some(&run), Some(&page)) = (offsets.get(i), l0.runs.get(i), l0.pages.get(i))
+    else {
+        return Err((Rule::M4, "get map: not one record per level 0 entry".into()));
+    };
+    let Some(rec) = map
+        .get(off as usize / PAGE_SIZE)
+        .and_then(|p| p.get(off as usize % PAGE_SIZE..PAYLOAD_END))
+    else {
+        return Err((Rule::M3, "get map: a record offset past the section".into()));
+    };
+    let n = rec.first().copied().unwrap_or(ILV_REC_NONE);
+    match n {
+        ILV_REC_UNLISTED => return Ok(()),
+        ILV_REC_NONE => {
+            if run != 0 {
+                return bad(Rule::M5, "0x00 on a key page with own pages (M5)");
             }
-            _ => {}
+            return Ok(());
         }
-        let len = 2 + 2 * usize::from(n);
-        let (Some(&d), Some(body)) = (rec.get(1), rec.get(2..len)) else {
-            return Err(corrupt("get map: a record past its page"));
+        _ => {}
+    }
+    let len = 2 + 2 * usize::from(n);
+    let (Some(&d), Some(body)) = (rec.get(1), rec.get(2..len)) else {
+        return Err((Rule::M3, "get map: a record past its page".into()));
+    };
+    // M5.
+    if d > ILV_BACK_MAX {
+        return bad(Rule::M5, "d above 16 (M5)");
+    }
+    let (pairs, _) = body.as_chunks::<2>();
+    let mut seen = [0u64; 4];
+    let mut far = 0u8;
+    for (j, &[t, x]) in pairs.iter().enumerate() {
+        let (w, bit) = (usize::from(t >> 6), 1u64 << (t & 63));
+        if seen[w] & bit != 0 {
+            return bad(Rule::M5, "a repeated tag (M5)");
+        }
+        seen[w] |= bit;
+        let (carried, low) = (x & 0x80 != 0, x & 0x7F);
+        far = far.max(low);
+        if carried && d == 0 {
+            return bad(Rule::M5, "x bit 7 with d 0 (M5)");
+        }
+        if j == 0 && d > 0 && !carried {
+            return bad(Rule::M5, "d >= 1 and the first pair without x bit 7 (M5)");
+        }
+        if low == 0 && !carried {
+            return bad(
+                Rule::M5,
+                "a pair ending on no own page without x bit 7 (M5)",
+            );
+        }
+    }
+    if far != run {
+        return bad(Rule::M5, "the farthest own page is not level 0's run (M5)");
+    }
+    // M6: the `d − 1` entries before have no own page, and the one before
+    // those has its last own page at `p − d`.
+    if d > 0 {
+        let d = usize::from(d);
+        let Some(e) = i.checked_sub(d) else {
+            return bad(Rule::M6, "d reaches before the first key page (M6)");
         };
-        // M5.
-        if d > ILV_BACK_MAX {
-            return bad(i, "d above 16 (M5)");
+        if l0
+            .runs
+            .get(e + 1..i)
+            .is_none_or(|r| r.iter().any(|&r| r != 0))
+        {
+            return bad(
+                Rule::M6,
+                "a key page with own pages between it and its carried page (M6)",
+            );
         }
-        let (pairs, _) = body.as_chunks::<2>();
-        let mut seen = [0u64; 4];
-        let mut far = 0u8;
-        for (j, &[t, x]) in pairs.iter().enumerate() {
-            let (w, bit) = (usize::from(t >> 6), 1u64 << (t & 63));
-            if seen[w] & bit != 0 {
-                return bad(i, "a repeated tag (M5)");
-            }
-            seen[w] |= bit;
-            let (carried, low) = (x & 0x80 != 0, x & 0x7F);
-            far = far.max(low);
-            if carried && d == 0 {
-                return bad(i, "x bit 7 with d 0 (M5)");
-            }
-            if j == 0 && d > 0 && !carried {
-                return bad(i, "d >= 1 and the first pair without x bit 7 (M5)");
-            }
-            if low == 0 && !carried {
-                return bad(i, "a pair ending on no own page without x bit 7 (M5)");
-            }
-        }
-        if far != run {
-            return bad(i, "the farthest own page is not level 0's run (M5)");
-        }
-        // M6: the `d − 1` entries before have no own page, and the one
-        // before those has its last own page at `p − d`.
-        if d > 0 {
-            let d = usize::from(d);
-            let Some(e) = i.checked_sub(d) else {
-                return bad(i, "d reaches before the first key page (M6)");
-            };
-            if l0.runs[e + 1..i].iter().any(|&r| r != 0) {
-                return bad(
-                    i,
-                    "a key page with own pages between it and its carried page (M6)",
-                );
-            }
-            let last = u64::from(l0.pages[e]) + u64::from(l0.runs[e]);
-            if l0.runs[e] == 0 || last + d as u64 != u64::from(l0.pages[i]) {
-                return bad(
-                    i,
-                    "the carried page is not the last own page d pages back (M6)",
-                );
-            }
+        let (Some(&erun), Some(&epage)) = (l0.runs.get(e), l0.pages.get(e)) else {
+            return bad(Rule::M6, "d reaches before the first key page (M6)");
+        };
+        let last = u64::from(epage) + u64::from(erun);
+        if erun == 0 || last + d as u64 != u64::from(page) {
+            return bad(
+                Rule::M6,
+                "the carried page is not the last own page d pages back (M6)",
+            );
         }
     }
     Ok(())
@@ -9615,6 +9714,15 @@ pub(crate) trait VerifySink {
     /// structures decoded from them): the caller charges them, until the
     /// next call or the table's end.
     fn charge_meta(&mut self, bytes: u64);
+    /// IL9 (design 06 §I.5.1 item 7): one problem of an ILV table, with
+    /// the first rule that failed and where.
+    fn ruled(
+        &mut self,
+        kind: crate::verify::ProblemKind,
+        offset: Option<u64>,
+        detail: String,
+        rule: crate::verify::RuleFault,
+    );
 }
 
 /// Slice 059: what [`verify_table`] learned from the table's own bytes.
@@ -9627,6 +9735,77 @@ pub(crate) struct TableFacts {
     /// The range-tombstone list, when the footer has a section and it
     /// decoded.
     pub frags: Option<Arc<FragList>>,
+    /// IL9 (design 06 §I.5.1 item 7), on an ILV table: value pages covered
+    /// by two key pages or more, and the zero bytes after the last range's
+    /// end in every value page no later range continues.
+    pub shared_pages: u64,
+    pub padded_bytes: u64,
+}
+
+/// IL9 (design 06 §I.5.1 item 3): counts one value page `Db::verify`
+/// hashed on this thread ([`ilv_value_hashes`]).
+#[inline]
+fn count_value_hash() {
+    ILV_VALUE_HASHES.with(|c| c.set(c.get() + 1));
+}
+
+/// IL9: a [`crate::verify::RuleFault`] with no key page, page or count.
+fn fault(rule: crate::verify::Rule) -> crate::verify::RuleFault {
+    crate::verify::RuleFault {
+        rule,
+        key_page: None,
+        other_key_page: None,
+        page: None,
+        count: None,
+    }
+}
+
+/// IL9 (design 06 §I.2.5, P1-P5): the rule a footer that `parse_footer`
+/// refused breaks, from the first failure's text, when the footer claims
+/// to be an ILV table's (`ILV_TABLE` or a non-zero `ilv_map_pages`);
+/// `None` on a runs table's footer. Every bound that is not P1, P2, P3 or
+/// P5 is P4 ("every existing bound is unchanged and still holds").
+fn footer_rule(fp: &PageBuf, why: &str) -> Option<crate::verify::Rule> {
+    use crate::verify::Rule;
+    if le32(fp, F_FLAGS) & FLAG_ILV_TABLE == 0 && le32(fp, F_ILV_MAP_PAGES) == 0 {
+        return None;
+    }
+    let has = |t: &str| why.contains(t);
+    Some(if has("flag bit above") {
+        Rule::P1
+    } else if has("ilv_map_pages") || has("ILV_TABLE") || has("entries is 0") {
+        Rule::P2
+    } else if has("tile") || has("index_root is not") {
+        Rule::P3
+    } else if has("reserved") {
+        Rule::P5
+    } else {
+        Rule::P4
+    })
+}
+
+/// IL9 (design 06 §I.2.3, I1-I4): the rule a key page of an ILV table that
+/// the page parser refused breaks, from the failure's text; `None` for
+/// the rules every key page has (D04 §1.8).
+fn key_page_rule(why: &str) -> Option<crate::verify::Rule> {
+    use crate::verify::Rule;
+    let has = |t: &str| why.contains(t);
+    if has("FLAG_ILV disagrees") {
+        Some(Rule::I1)
+    } else if has("ILV head")
+        || has("ILV range")
+        || has("ILV base")
+        || has("ILV range's own pages")
+        || has("HAS_RUN, run_pages")
+    {
+        Some(Rule::I2)
+    } else if has("section offset") || has("sections pass") || has("between sections") {
+        Some(Rule::I3)
+    } else if has("passes group_pages") {
+        Some(Rule::I4)
+    } else {
+        None
+    }
 }
 
 /// Logical page `p`'s byte offset.
@@ -9799,7 +9978,7 @@ fn verify_inner(
     sink: &mut dyn VerifySink,
     facts: &mut TableFacts,
 ) -> std::result::Result<(), Stop> {
-    use crate::verify::{Canary as V, ProblemKind as P, planted as vplanted};
+    use crate::verify::{Canary as V, ProblemKind as P, RuleFault, planted as vplanted};
 
     // The footer.
     let Some(footer_no) = pages.checked_sub(1) else {
@@ -9842,26 +10021,27 @@ fn verify_inner(
     let f = match parse_footer_with(&fp, pages, identity, k) {
         Ok(f) => f,
         Err(e) => {
-            sink.problem(P::Structure, page_off(footer_no), e.to_string());
+            let why = e.to_string();
+            // IL9 (§I.2.5): an ILV footer's failure names its P-rule.
+            match footer_rule(&fp, &why) {
+                Some(rule) => sink.ruled(
+                    P::Structure,
+                    page_off(footer_no),
+                    why,
+                    RuleFault {
+                        page: Some(footer_no),
+                        ..fault(rule)
+                    },
+                ),
+                None => sink.problem(P::Structure, page_off(footer_no), why),
+            }
             return Err(Stop);
         }
     };
     facts.footer = Some(f.clone());
-    // IL2 (IL1 review finding 3, the maintainer's ruling): an ILV table
-    // is refused, explicitly, until IL9 checks its stream and get map; it
-    // is never read as a runs table (its key pages would all fail rule I1
-    // under a runs context). The footer verified, so the manifest record's
-    // checks against it still run.
-    if f.ilv_map_pages > 0 {
-        sink.problem(
-            P::Structure,
-            page_off(footer_no),
-            "an ILV table (footer flag ILV_TABLE): verify is unsupported until IL9; \
-             its pages are not checked"
-                .into(),
-        );
-        return Err(Stop);
-    }
+    // IL9 (design 06 §I.5.1): an ILV table is checked as one, by the
+    // footer's `ILV_TABLE` (I1), never read as a runs table.
+    let ilv = f.ilv_map_pages > 0;
     let cutoffs = match Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max)) {
         Ok(c) => c,
         Err(_) => {
@@ -9879,8 +10059,8 @@ fn verify_inner(
         cutoffs,
         group_pages: f.group_pages,
         large_pages: f.large_pages,
-        // A runs table: an ILV one was refused above.
-        ilv: false,
+        // IL9 (I1): from the footer.
+        ilv,
     };
 
     // The filter, page by page.
@@ -9915,6 +10095,15 @@ fn verify_inner(
     let mut level0: Option<Level0> = None;
     // The bytes of index level 0 and the range-tombstone list, once built.
     let mut decoded = 0u64;
+    // IL9: the get map (`[map_first, index_first)`, inside the read below)
+    // and, when it passed M1-M6 against a verified level 0, the copy the
+    // walk keeps for M7.
+    let map_first = f.index_first.saturating_sub(f.ilv_map_pages);
+    let mut walk = IlvWalk {
+        on: ilv,
+        known: true,
+        ..IlvWalk::default()
+    };
     if n_meta > 0 {
         let bytes = u64::from(n_meta) * PAGE_SIZE as u64;
         // What the footer implies the builds hold: `implied_bytes` counts
@@ -9941,6 +10130,13 @@ fn verify_inner(
         let (mut rd_bad, mut index_bad) = (false, false);
         for (i, b) in mp.iter().enumerate() {
             let no = rd_first + i as u32;
+            // IL9: the get map's pages are checked by M1-M7 below.
+            if ilv && (map_first..f.index_first).contains(&no) {
+                if let Some(w) = rd.seen.get_mut((no / 64) as usize) {
+                    *w |= 1 << (no % 64);
+                }
+                continue;
+            }
             let in_section = no < f.index_first;
             // The planted `SkipsIndexPages` checks index level 0's first
             // page only, and never the tree.
@@ -9981,8 +10177,16 @@ fn verify_inner(
                 Err(e) => sink.problem(P::Structure, page_off(f.index_first), e.to_string()),
             }
         }
+        // IL9 (§I.5.1 item 1): the get map, M1-M6, and M7's packing.
+        if ilv {
+            let at = map_first.saturating_sub(rd_first) as usize;
+            if let Some(map) = mp.get(at..at + f.ilv_map_pages as usize) {
+                walk.map = verify_map(&f, map, map_first, seed, k, level0.as_ref(), sink);
+            }
+        }
         decoded = level0.as_ref().map_or(0, Level0::memory_bytes)
-            + facts.frags.as_ref().map_or(0, |l| l.memory_bytes());
+            + facts.frags.as_ref().map_or(0, |l| l.memory_bytes())
+            + walk.map.as_ref().map_or(0, HeldMap::memory_bytes);
         sink.charge_meta(bytes.saturating_add(decoded));
     }
     // The pages are let go; what was built from them stays.
@@ -10013,7 +10217,10 @@ fn verify_inner(
         _ => None,
     };
     let mut large: Vec<LargeRef> = Vec::new();
-    let all_ok = verify_groups(&f, &ctx, k, full.as_ref(), rd, sink, &mut large)?;
+    let all_ok = verify_groups(&f, &ctx, k, full.as_ref(), rd, sink, &mut large, &mut walk);
+    facts.shared_pages = walk.shared_pages;
+    facts.padded_bytes = walk.padded_bytes;
+    let all_ok = all_ok?;
 
     // The large region: every extent a key page names.
     if f.large_pages > 0 && !vplanted(V::SkipsValuePages) {
@@ -10056,6 +10263,547 @@ fn verify_inner(
     Ok(())
 }
 
+/// IL9 (design 06 §I.5.1 items 1 and 5): a verified get map, kept for
+/// the walk's M7: its pages (`ilv_map_pages`, charged with the table's
+/// metadata) and each key page's record offset.
+#[derive(Debug, Default)]
+struct HeldMap {
+    pages: Vec<PageBuf>,
+    offsets: Vec<u32>,
+    first: u32,
+}
+
+impl HeldMap {
+    fn memory_bytes(&self) -> u64 {
+        (self.pages.capacity() * PAGE_SIZE + self.offsets.capacity() * size_of::<u32>()) as u64
+    }
+
+    /// Key page ordinal `o`'s record bytes and its map page (logical).
+    fn record(&self, o: u32) -> Option<(&[u8], u32)> {
+        let off = *self.offsets.get(o as usize)? as usize;
+        let i = off / PAGE_SIZE;
+        let b = self.pages.get(i)?.get(off % PAGE_SIZE..PAYLOAD_END)?;
+        let len = ilv_record_len(b)?;
+        Some((&b[..len], self.first.checked_add(i as u32)?))
+    }
+}
+
+/// IL9 (design 06 §I.5.1 item 1): the get map `map` (logical pages
+/// `first..`) of footer `f`: M1-M4, then each record's M5 and M6 against
+/// index level 0 (when it verified), then M7's packing (greedy). Reports
+/// each failure with its rule; returns the map for M7's record check when
+/// every rule held and level 0 verified.
+fn verify_map(
+    f: &Footer,
+    map: &[PageBuf],
+    first: u32,
+    seed: u64,
+    k: &Kernels,
+    l0: Option<&Level0>,
+    sink: &mut dyn VerifySink,
+) -> Option<HeldMap> {
+    use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
+    let report = |sink: &mut dyn VerifySink, m: MapFault| {
+        let key_page = m
+            .ordinal
+            .and_then(|o| l0.and_then(|l| l.pages.get(o).copied()));
+        let kind = if m.checksum {
+            P::Checksum
+        } else {
+            P::Structure
+        };
+        sink.ruled(
+            kind,
+            page_off(m.page),
+            m.why,
+            RuleFault {
+                key_page,
+                page: Some(m.page),
+                ..fault(m.rule)
+            },
+        );
+    };
+    let offsets = match ilv_map_offsets(map, first, seed, f.object_id, f.key_pages, k) {
+        Ok(o) => o,
+        Err(m) => {
+            report(sink, m);
+            return None;
+        }
+    };
+    let l0 = l0?;
+    if l0.runs.len() != offsets.len() || l0.pages.len() != offsets.len() {
+        return None;
+    }
+    let mut ok = true;
+    for i in 0..offsets.len() {
+        if let Err((rule, why)) = check_ilv_record(map, &offsets, i, l0) {
+            ok = false;
+            report(
+                sink,
+                MapFault {
+                    rule,
+                    page: first.saturating_add(offsets[i] / PAGE_SIZE as u32),
+                    ordinal: Some(i),
+                    checksum: false,
+                    why,
+                },
+            );
+        }
+    }
+    if !ok {
+        return None;
+    }
+    // M7, the packing: the first record of each page after the first did
+    // not fit in the page before it.
+    if !vplanted(V::IlvSkipsMapCanonical) {
+        let mut prev_page = 0usize;
+        for (i, &off) in offsets.iter().enumerate() {
+            let pi = off as usize / PAGE_SIZE;
+            if pi == prev_page {
+                continue;
+            }
+            prev_page = pi;
+            let (Some(before), Some(here)) = (map.get(pi - 1), map.get(pi)) else {
+                continue;
+            };
+            let used = le32(before, ILV_MAP_USED) as usize;
+            let len = ilv_record_len(&here[off as usize % PAGE_SIZE..PAYLOAD_END]).unwrap_or(0);
+            if used + len <= ILV_MAP_USED_MAX {
+                report(
+                    sink,
+                    MapFault {
+                        rule: Rule::M7,
+                        page: first.saturating_add(pi as u32),
+                        ordinal: Some(i),
+                        checksum: false,
+                        why: format!(
+                            "get map: key page {i}'s record starts map page {} although it fits \
+                             the page before (the packing is not greedy)",
+                            first.saturating_add(pi as u32)
+                        ),
+                    },
+                );
+                return None;
+            }
+        }
+    }
+    Some(HeldMap {
+        pages: map.to_vec(),
+        offsets,
+        first,
+    })
+}
+
+/// IL9: how a value page the walk is done with ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PadEnd {
+    /// A later range continues it to its end: no pad.
+    None,
+    /// No later range continues it: zero after the last range's end (I7).
+    Checked,
+    /// As `Checked`, but a key page between did not verify, so whether a
+    /// range continued it is not known: counted, not checked.
+    Unknown,
+}
+
+/// IL9 (design 06 §I.5.1 items 3 and 4): the value page the walk holds,
+/// hashed once, and what its covering `rhash` entries said.
+#[derive(Debug, Clone, Copy)]
+struct Shared {
+    page: u32,
+    hash: u64,
+    /// Where the last range ending in it ends (`1..=4,096`), and that
+    /// range's key page.
+    end: usize,
+    end_kp: u32,
+    /// Whether the page's bytes from `end` are zero, and (when not) one
+    /// past its last non-zero byte.
+    zero_from_end: bool,
+    nz_end: usize,
+    /// Covering entries compared; the first's key page and entry.
+    cover: u32,
+    first_kp: u32,
+    first_entry: u64,
+    /// Entries that differ from the page's hash, and the first one's key
+    /// page.
+    diff: u32,
+    first_diff_kp: u32,
+    /// The first two covering key pages whose entries differ (I8).
+    pair: Option<(u32, u32)>,
+}
+
+impl Shared {
+    fn new(page: u32, hash: u64, bytes: &PageBuf, end: usize, end_kp: u32, k: &Kernels) -> Shared {
+        let mut s = Shared {
+            page,
+            hash,
+            end,
+            end_kp,
+            zero_from_end: true,
+            nz_end: 0,
+            cover: 0,
+            first_kp: 0,
+            first_entry: 0,
+            diff: 0,
+            first_diff_kp: 0,
+            pair: None,
+        };
+        s.pad_of(bytes, k);
+        s
+    }
+
+    /// Records where the page's bytes stop being zero, from `end` on: the
+    /// kernel's zero test first, the last non-zero byte only when it
+    /// fails (a shared page, whose later ranges follow `end`).
+    fn pad_of(&mut self, bytes: &PageBuf, k: &Kernels) {
+        let tail = bytes.get(self.end.min(PAGE_SIZE)..).unwrap_or_default();
+        self.zero_from_end = zero(k, tail);
+        self.nz_end = if self.zero_from_end {
+            self.end
+        } else {
+            bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)
+        };
+    }
+
+    /// One covering key page's entry for the page.
+    fn compare(&mut self, kp: u32, entry: u64) {
+        use crate::verify::{Canary as V, planted as vplanted};
+        if self.cover > 0 && vplanted(V::IlvComparesFirstSharer) {
+            return;
+        }
+        if self.cover == 0 {
+            self.first_kp = kp;
+            self.first_entry = entry;
+        }
+        self.cover += 1;
+        if entry != self.hash {
+            if self.diff == 0 {
+                self.first_diff_kp = kp;
+            }
+            self.diff += 1;
+        }
+        if self.pair.is_none() && entry != self.first_entry {
+            self.pair = Some((self.first_kp, kp));
+        }
+    }
+}
+
+/// IL9 (design 06 §I.5.1 items 3-5): `Db::verify`'s walk of an ILV
+/// table's stream, one key page at a time in order. Every value page is
+/// hashed once, as the key page that writes its first byte passes (or,
+/// when that key page did not verify, as the first later one that covers
+/// it does), and compared with every covering `rhash` entry (I5, I8); the
+/// walk checks that each continued range starts where the one before
+/// ended (I6) and that a page no later range continues is zero past its
+/// last range (I7); each key page's map record is recomputed (M7).
+#[derive(Debug, Default)]
+struct IlvWalk {
+    /// The table is an ILV table.
+    on: bool,
+    /// The map, when it verified (M7).
+    map: Option<HeldMap>,
+    /// The last value page a range ended in (the stream's partial page),
+    /// while a later range may still continue it.
+    cur: Option<Shared>,
+    /// Whether the walk knows where the range before ended (false after a
+    /// key page that did not verify).
+    known: bool,
+    shared_pages: u64,
+    padded_bytes: u64,
+    /// Scratch: an entry, and the recomputed record.
+    entry: Option<PageEntry>,
+    rec: Vec<u8>,
+}
+
+impl IlvWalk {
+    /// Hashes value page `no` (read through `rd`), counting it.
+    fn hash_page(
+        rd: &mut VerifyReader<'_>,
+        no: u32,
+        gp: u32,
+        k: &Kernels,
+        sink: &mut dyn VerifySink,
+    ) -> std::result::Result<(u64, PageBuf), Stop> {
+        rd.ensure(no, 1, gp)
+            .map_err(|e| io_stop(sink, &e, page_off(no)))?;
+        let b = *rd.page(no).ok_or(Stop)?;
+        count_value_hash();
+        Ok((k.xxh3_4096(&b, crate::coding::SEED_FILE), b))
+    }
+
+    /// Key page `at` (verified as `v`): its covered pages and the stream.
+    fn key_page(
+        &mut self,
+        v: &KeyPageView<'_>,
+        at: u32,
+        gp: u32,
+        k: &Kernels,
+        rd: &mut VerifyReader<'_>,
+        sink: &mut dyn VerifySink,
+    ) -> std::result::Result<(), Stop> {
+        use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
+        let Some(r) = v.ilv() else {
+            return Ok(());
+        };
+        let skip_walk = vplanted(V::IlvSkipsStreamWalk);
+        let head = usize::from(r.head);
+        let covered = r.covered.clamp(1, MAX_RUN_PAGES as u32);
+        let last_j = covered - 1;
+        let end = (head + v.run_len() as usize).saturating_sub(last_j as usize * PAGE_SIZE);
+        let unknown = if self.known {
+            PadEnd::Checked
+        } else {
+            PadEnd::Unknown
+        };
+        if head > 0 {
+            let same = self.cur.as_ref().is_some_and(|c| c.page == r.base);
+            if self.known
+                && !skip_walk
+                && !(same && self.cur.as_ref().is_some_and(|c| c.end == head))
+            {
+                sink.ruled(
+                    P::Structure,
+                    page_off(at),
+                    format!(
+                        "key page at {at}: its range starts at page {} offset {head}, not where \
+                         the stream's range before it ended (I6)",
+                        r.base
+                    ),
+                    RuleFault {
+                        key_page: Some(at),
+                        page: Some(at),
+                        ..fault(Rule::I6)
+                    },
+                );
+            }
+            if !same {
+                self.end_page(unknown, k, sink);
+                // The carried page is not the one in hand (the key page
+                // that wrote it did not verify, or I6 failed): hash it now.
+                let (h, b) = Self::hash_page(rd, r.base, gp, k, sink)?;
+                self.cur = Some(Shared::new(r.base, h, &b, head, at, k));
+            } else if vplanted(V::IlvHashesPerSharer) {
+                let _ = Self::hash_page(rd, r.base, gp, k, sink)?;
+            }
+            let entry = v.covered_hash(0).unwrap_or(0);
+            if let Some(c) = self.cur.as_mut() {
+                c.compare(at, entry);
+                if covered == 1 {
+                    // The range lies in the carried page.
+                    c.end = end;
+                    c.end_kp = at;
+                    if !c.zero_from_end && c.nz_end <= end {
+                        c.zero_from_end = true;
+                    }
+                }
+            }
+            if covered == 1 {
+                self.known = true;
+                return Ok(());
+            }
+            // The range runs through the carried page's end.
+            self.end_page(PadEnd::None, k, sink);
+        } else {
+            self.end_page(unknown, k, sink);
+        }
+        // Its own pages: each hashed once, here.
+        rd.ensure(at, 1 + v.run_pages(), gp)
+            .map_err(|e| io_stop(sink, &e, page_off(at)))?;
+        let first_own = u32::from(head > 0);
+        for j in first_own..covered {
+            let Some(no) = v.covered_page(j) else { break };
+            let Some(b) = rd.page(no) else {
+                sink.problem(
+                    P::Structure,
+                    page_off(no),
+                    format!("key page at {at}: value page {no} not read"),
+                );
+                break;
+            };
+            let b = *b;
+            count_value_hash();
+            let h = k.xxh3_4096(&b, crate::coding::SEED_FILE);
+            let page_end = if j == last_j { end } else { PAGE_SIZE };
+            let mut c = Shared::new(no, h, &b, page_end, at, k);
+            c.compare(at, v.covered_hash(j).unwrap_or(0));
+            self.cur = Some(c);
+            if j != last_j {
+                self.end_page(PadEnd::None, k, sink);
+            }
+        }
+        self.known = true;
+        Ok(())
+    }
+
+    /// The walk is done with the page it holds: its I5 and I8 findings
+    /// (§I.5.1's report order), its count, and its pad (I7).
+    fn end_page(&mut self, pad: PadEnd, _k: &Kernels, sink: &mut dyn VerifySink) {
+        use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
+        let Some(c) = self.cur.take() else {
+            return;
+        };
+        if c.cover >= 2 {
+            self.shared_pages += 1;
+        }
+        if c.diff > 0 {
+            let (kp, count) = match c.pair {
+                None => (c.first_kp, c.cover),
+                Some(_) => (c.first_diff_kp, c.diff),
+            };
+            sink.ruled(
+                P::Checksum,
+                page_off(c.page),
+                format!(
+                    "value page {}: its hash is not the rhash entry of {count} of the {} key \
+                     pages that cover it (I5)",
+                    c.page, c.cover
+                ),
+                RuleFault {
+                    key_page: Some(kp),
+                    page: Some(c.page),
+                    count: Some(count),
+                    ..fault(Rule::I5)
+                },
+            );
+            if let Some((a, b)) = c.pair {
+                sink.ruled(
+                    P::Checksum,
+                    page_off(c.page),
+                    format!(
+                        "value page {}: key pages at {a} and {b} hold different rhash entries \
+                         for it (I8)",
+                        c.page
+                    ),
+                    RuleFault {
+                        key_page: Some(a),
+                        other_key_page: Some(b),
+                        page: Some(c.page),
+                        ..fault(Rule::I8)
+                    },
+                );
+            }
+        }
+        if pad != PadEnd::None {
+            self.padded_bytes += PAGE_SIZE.saturating_sub(c.end) as u64;
+            let dirty = !c.zero_from_end && c.nz_end > c.end;
+            if pad == PadEnd::Checked && c.diff == 0 && dirty && !vplanted(V::IlvSkipsStreamWalk) {
+                sink.ruled(
+                    P::Structure,
+                    page_off(c.page),
+                    format!(
+                        "value page {}: a non-zero byte after the stream's end at {} (I7)",
+                        c.page, c.end
+                    ),
+                    RuleFault {
+                        key_page: Some(c.end_kp),
+                        page: Some(c.page),
+                        ..fault(Rule::I7)
+                    },
+                );
+            }
+        }
+    }
+
+    /// The table's end: its last value page ends padded.
+    fn end_table(&mut self, k: &Kernels, sink: &mut dyn VerifySink) {
+        let pad = if self.known {
+            PadEnd::Checked
+        } else {
+            PadEnd::Unknown
+        };
+        self.end_page(pad, k, sink);
+    }
+
+    /// M7 (§I.5.1 item 5): key page ordinal `o` at `at` (verified as `v`):
+    /// its map record, recomputed as the builder writes it, equals the
+    /// stored one.
+    fn record(&mut self, v: &KeyPageView<'_>, o: u32, at: u32, sink: &mut dyn VerifySink) {
+        use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
+        if vplanted(V::IlvSkipsMapCanonical) {
+            return;
+        }
+        let Some(map) = self.map.as_ref() else {
+            return;
+        };
+        let Some((stored, map_page)) = map.record(o) else {
+            return;
+        };
+        let entry = self.entry.get_or_insert_with(scratch_entry);
+        ilv_record_of(v, at, entry, &mut self.rec);
+        if stored != self.rec.as_slice() {
+            sink.ruled(
+                P::Structure,
+                page_off(map_page),
+                format!(
+                    "get map: key page at {at}'s record is not the one its key page gives (M7)"
+                ),
+                RuleFault {
+                    key_page: Some(at),
+                    page: Some(map_page),
+                    ..fault(Rule::M7)
+                },
+            );
+        }
+    }
+}
+
+/// IL9 (§I.2.4, M7): key page `v` at logical page `at`'s get-map record,
+/// as the builder writes it (`page::builder`'s `ilv_record`), into `out`.
+fn ilv_record_of(v: &KeyPageView<'_>, at: u32, entry: &mut PageEntry, out: &mut Vec<u8>) {
+    out.clear();
+    let Some(r) = v.ilv() else {
+        out.push(ILV_REC_NONE);
+        return;
+    };
+    let head = usize::from(r.head);
+    let mut pairs = [(0u8, 0u8); MAX_ENTRIES];
+    let mut count = 0usize;
+    let mut slot_of = [0u16; 256];
+    for i in 0..v.len() {
+        if v.kind_at(i) != ValueKind::Run {
+            continue;
+        }
+        let ValueLoc::Run { start, end } = v.value(i) else {
+            continue;
+        };
+        let (s, e) = (head + start as usize, head + end as usize);
+        let (j0, j1) = (s / PAGE_SIZE, e.saturating_sub(1) / PAGE_SIZE);
+        let last = (if head > 0 { j1 } else { j1 + 1 }).min(0x7F) as u8;
+        let carried = if head > 0 && j0 == 0 { 0x80 } else { 0 };
+        v.entry_into(i, entry);
+        let t = tag(key_hash(&entry.key));
+        match slot_of[usize::from(t)] {
+            0 => {
+                if let Some(p) = pairs.get_mut(count) {
+                    *p = (t, carried | last);
+                }
+                count += 1;
+                slot_of[usize::from(t)] = count as u16;
+            }
+            n => {
+                if let Some((_, x)) = pairs.get_mut(usize::from(n) - 1) {
+                    *x = (*x & 0x80) | carried | (*x & 0x7F).max(last);
+                }
+            }
+        }
+    }
+    if count > 254 {
+        out.push(ILV_REC_UNLISTED);
+        return;
+    }
+    let d = if head > 0 {
+        at.saturating_sub(r.base).min(255) as u8
+    } else {
+        0
+    };
+    out.push(count as u8);
+    out.push(d);
+    for &(t, x) in &pairs[..count] {
+        out.push(t);
+        out.push(x);
+    }
+}
+
 /// Reports an I/O error reading the table (`Missing` for `NotFound`,
 /// `Mismatch` for a short file, else `Structure`) and stops its checks.
 fn io_stop(sink: &mut dyn VerifySink, e: &Error, at: Option<u64>) -> Stop {
@@ -10084,6 +10832,7 @@ fn verify_groups(
     rd: &mut VerifyReader<'_>,
     sink: &mut dyn VerifySink,
     large: &mut Vec<LargeRef>,
+    walk: &mut IlvWalk,
 ) -> std::result::Result<bool, Stop> {
     use crate::verify::{Canary as V, ProblemKind as P, planted as vplanted};
     let gp = f.group_pages;
@@ -10120,7 +10869,9 @@ fn verify_groups(
         let at = g.map_or(p, |g| g.page);
         rd.ensure(at, span, gp)
             .map_err(|e| io_stop(sink, &e, page_off(at)))?;
-        let page = rd.page(at).ok_or(Stop)?;
+        // A copy: an ILV key page's carried page may be read apart (IL9).
+        let kbuf: PageBuf = *rd.page(at).ok_or(Stop)?;
+        let page = &kbuf;
         let sum = page
             .first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
             .map(|c| k.xxh3_4088(c, ctx.seed));
@@ -10142,7 +10893,21 @@ fn verify_groups(
                 Ok(v) => Some(v),
                 Err(e) => {
                     if !resync {
-                        sink.problem(P::Structure, page_off(at), e.to_string());
+                        let why = e.to_string();
+                        // IL9 (§I.2.3): an ILV key page names its I-rule.
+                        match key_page_rule(&why).filter(|_| ctx.ilv) {
+                            Some(rule) => sink.ruled(
+                                P::Structure,
+                                page_off(at),
+                                why,
+                                crate::verify::RuleFault {
+                                    key_page: Some(at),
+                                    page: Some(at),
+                                    ..fault(rule)
+                                },
+                            ),
+                            None => sink.problem(P::Structure, page_off(at), why),
+                        }
                     }
                     None
                 }
@@ -10152,6 +10917,8 @@ fn verify_groups(
             all_ok = false;
             prev_next = None;
             have_last = false;
+            // IL9: where this key page's range ended is not known.
+            walk.known = false;
             match full {
                 Some(_) => o += 1,
                 None => {
@@ -10212,8 +10979,18 @@ fn verify_groups(
             );
         }
 
+        // IL9 (§I.5.1 items 3-5): an ILV key page's covered pages, the
+        // stream walk and its map record.
+        if walk.on {
+            if !skip_runs {
+                walk.key_page(&v, at, gp, k, rd, sink)?;
+            }
+            if full.is_some() {
+                walk.record(&v, o, at, sink);
+            }
+        }
         // Its run pages.
-        if !skip_runs {
+        if !skip_runs && !walk.on {
             for j in 0..v.run_pages() {
                 let no = at + 1 + j;
                 let Some(rp) = rd.page(no) else {
@@ -10253,6 +11030,8 @@ fn verify_groups(
             None => p = next,
         }
     }
+    // IL9: the stream's last page ends padded (I7).
+    walk.end_table(k, sink);
     if all_ok && (key_pages != u64::from(f.key_pages) || entries != f.entries) {
         sink.problem(
             P::Structure,

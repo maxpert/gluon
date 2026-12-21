@@ -157,6 +157,11 @@ struct Ilv {
     done: usize,
     /// The get map's records, one per closed key page (§I.4.2).
     map: Vec<u8>,
+    /// IL9 (§I.4.1 step 7, I6): where the last closed range ended: its
+    /// last covered page (logical) and the offset just past its last byte
+    /// there (`1..=4,096`), computed from that range's own head and
+    /// length. A range that continues a page must start exactly there.
+    last_end: Option<(u64, usize)>,
     /// The most pages `pages` has held (the `page_buffer` test hook).
     peak: usize,
     /// A builder check failed (§I.4.1 step 7): every later call fails.
@@ -216,6 +221,7 @@ impl GroupBuilder {
                     base: 0,
                     done: 0,
                     map: Vec::new(),
+                    last_end: None,
                     peak: 0,
                     broken: false,
                 }))
@@ -914,6 +920,29 @@ impl GroupBuilder {
             if !own_ok || !i2_ok || (has_run && idone + 1 < covered) {
                 return Err(self.ilv_fail("an ILV key page breaks I2 or the placement rule"));
             }
+            // IL9 (§I.4.1 step 7, I6), once per range: a range that
+            // continues a page starts exactly where the range before ended,
+            // mid-page; then this range's end is where the next must start.
+            if has_run {
+                let last_end = self.ilv.as_deref().and_then(|i| i.last_end);
+                if ihead > 0 && last_end != Some((ibase, ihead)) {
+                    return Err(self.ilv_fail(
+                        "I6: a range does not start where the stream's range before it ended",
+                    ));
+                }
+                let total = ihead + self.run_len;
+                let j = covered - 1;
+                let last_page = if j == 0 {
+                    ibase
+                } else if ihead > 0 {
+                    u64::from(page_no) + j as u64
+                } else {
+                    ibase + j as u64
+                };
+                if let Some(i) = self.ilv.as_deref_mut() {
+                    i.last_end = Some((last_page, total - j * PAGE_SIZE));
+                }
+            }
             self.ilv_record(page_no, ihead, ibase, has_run);
         } else {
             debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
@@ -1234,10 +1263,12 @@ impl GroupBuilder {
                 self.complete_partial();
             }
             let base = self.base;
+            // IL9 canary: a one-byte gap before a continued range (I6).
+            let gap = usize::from(planted(Canary::IlvBuilderStreamGap));
             if let Some(i) = self.ilv.as_deref_mut() {
                 match i.partial {
                     Some((c, used)) => {
-                        i.head = used;
+                        i.head = used + gap;
                         i.base = base + c as u64;
                     }
                     None => {
