@@ -13,10 +13,11 @@
 //! - **One planted fault per rule**, every other checksum and hash kept
 //!   valid: reported with its rule, its table and its page, and nothing
 //!   else. I5 with I8 on a shared page is reported as I5 then I8
-//!   (§I.5.1's report order). I4 has no plant: in a table whose level 0
-//!   tiles and whose key pages pass I2, every covered page lies below
-//!   `group_pages` (the last key page's `p + 1 + run_pages` is
-//!   `group_pages`), so no table breaks I4 first (see the slice report).
+//!   (§I.5.1's report order). I4's plant is in `tests/cc_ilv_minors.rs`
+//!   (slice CC, IL9+IL10 minor 1): `run_pages` 1 on the last key page, an
+//!   inline-only page (resealed), puts its group past `group_pages`, and
+//!   verify reports I4 alone. (This header said until CC that no table
+//!   could break I4 first; that was wrong.)
 //! - **Shared pages:** a page shared by `max_back` + 1 = 5 key pages and
 //!   one shared by 3: damaged with agreeing entries, I5 once with the count
 //!   of covering key pages; a wrong entry in the last sharer only, I5 and

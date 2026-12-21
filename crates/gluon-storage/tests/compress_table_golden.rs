@@ -691,6 +691,34 @@ fn builder_api_rejections() {
     b.finish().expect("finish");
 }
 
+/// Slice CC (CB review minor 2): `set_dictionary` followed only by `add`
+/// calls (no packed value): no dictionary region and `codec_mask` 0, so
+/// the footer's codec fields are `FooterCodec::default()` and the pages
+/// are the build without a dictionary's, byte for byte; it opens.
+#[test]
+fn a_dictionary_with_no_packed_value_writes_a_codec_0_table() {
+    let rows = plain_rows(&parity_rows(Some(dict_bytes())));
+    let (want, want_footer) = build(&rows, None);
+    let (got, footer) = build(&rows, Some(&dict_bytes()));
+    assert_eq!(
+        footer.codec,
+        FooterCodec::default(),
+        "the codec fields of a table with no packed value"
+    );
+    assert_eq!(
+        footer, want_footer,
+        "the footer of the build without a dictionary"
+    );
+    assert_eq!(got.len(), want.len(), "page count");
+    for (p, (a, b)) in got.iter().zip(&want).enumerate() {
+        assert!(
+            a == b,
+            "page {p} differs from the build without a dictionary"
+        );
+    }
+    open_ok(&got, "set_dictionary, then only add");
+}
+
 // ───────────────────────────── hostile footers ─────────────────────────────
 
 /// A footer payload of an assembled table, edited and resealed.
@@ -883,6 +911,18 @@ fn f12_tiling() {
     let mut f = Ft::of(&t);
     f.set(F_LARGE_FIRST, g + 1)
         .reject("large_first after the region");
+    // Slice CC (CB review minor 3): a codec-1 table with no dictionary has
+    // no region (`dict_pages` 0), so `dict_first` must be 0: `group_pages`
+    // there, where a region would start, is rejected too.
+    let nd = assemble(&[parity_rows(None)], None);
+    let ng = nd.footer.group_pages;
+    Ft::of(&nd).accept("control: codec 1, no dictionary");
+    Ft::of(&nd)
+        .set(F_DICT_FIRST, ng)
+        .reject("codec 1, no dictionary, dict_first = group_pages");
+    Ft::of(&nd)
+        .set(F_DICT_FIRST, 1)
+        .reject("codec 1, no dictionary, dict_first 1");
     let _ = F_GROUP_PAGES;
 }
 

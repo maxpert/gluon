@@ -116,7 +116,27 @@ pub fn opts() -> Options {
     o.block_cache_bytes = 1 << 20;
     o.reserve_bytes = Some(0);
     o.background = Background::Inline;
+    o.value_layout = crash_ilv_layout();
     o
+}
+
+/// Slice CC (IL9+IL10 minor 7): `GLUON_CRASH_ILV=<max_back>` builds the
+/// fixture and repairs under `Interleaved { max_back }` (so
+/// `tests/repair_crash.rs` crashes repairs of ILV tables); unset, `Runs`,
+/// as before. `switch` (the other crash suites' per-cycle mode) has no
+/// cycles to switch here: it is `Interleaved { max_back: 4 }`.
+pub fn crash_ilv_layout() -> gluon_storage::db::ValueLayout {
+    use gluon_storage::db::ValueLayout;
+    match std::env::var("GLUON_CRASH_ILV") {
+        Ok(s) if s.trim() == "switch" => ValueLayout::Interleaved { max_back: 4 },
+        Ok(s) => ValueLayout::Interleaved {
+            max_back: s
+                .trim()
+                .parse()
+                .expect("GLUON_CRASH_ILV must be a max_back (1..=16) or `switch`"),
+        },
+        Err(_) => ValueLayout::Runs,
+    }
 }
 
 /// A real repair with [`opts`].
@@ -672,7 +692,10 @@ pub fn context(t: &TableInfo) -> TableContext {
             .unwrap_or_else(|e| panic!("test bug: cutoffs of {}: {e}", t.name)),
         group_pages: f.group_pages,
         large_pages: f.large_pages,
-        ilv: false,
+        // Slice CC (minor 7): under `GLUON_CRASH_ILV` the fixture's tables
+        // are ILV tables (P2: `ilv_map_pages` ≥ 1 exactly with
+        // `ILV_TABLE`).
+        ilv: f.ilv_map_pages > 0,
         codec: gluon_storage::page::CodecContext::NONE,
     }
 }

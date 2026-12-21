@@ -633,6 +633,150 @@ impl std::fmt::Debug for ValueDecoder {
     }
 }
 
+// ───────────────────────────── the decoder pool (C7) ─────────────────────────────
+
+/// Slice CC (C7, design 06 §5.3, §6.2 "Memory"): the bytes one pool
+/// context is charged at, fixed from its creation: a `DictDecompressor`
+/// after `reserve(CONTEXT_RESERVE)` with room for a 65,535 B dictionary
+/// (the `simdlz_smoke` figure for simdlz 890ba40). A rebind never grows a
+/// context past it, so the pool's charge is `N × DECODER_CONTEXT_BYTES`
+/// for its whole life.
+pub const DECODER_CONTEXT_BYTES: usize = 197_087;
+
+/// Slice CC (C7): the largest `compression.decoder_contexts` (§11.1).
+pub const MAX_DECODER_CONTEXTS: u8 = 64;
+
+/// Slice CC (C7): the default `compression.decoder_contexts`. **A
+/// placeholder:** P-dict (§8.1) sets the real default; until then 4 (one of
+/// the two N P-dict runs).
+pub const DEFAULT_DECODER_CONTEXTS: u8 = 4;
+
+/// Slice CC (C7, design 06 §11.1): the read-side compression options. Only
+/// `decoder_contexts` exists before C9a adds the writer fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompressionOptions {
+    /// The decoder pool's size N (§5.3), `1..=64`; anything else is
+    /// `InvalidArgument` at open. The pool is created and charged at every
+    /// open, whatever the writer options.
+    pub decoder_contexts: u8,
+}
+
+impl Default for CompressionOptions {
+    fn default() -> Self {
+        CompressionOptions {
+            decoder_contexts: DEFAULT_DECODER_CONTEXTS,
+        }
+    }
+}
+
+/// Slice CC (C7): what a [`DecoderPool`] did since it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PoolStats {
+    /// Checkouts handed out.
+    pub checkouts: u64,
+    /// Checkouts that bound a context to a `(table, slot)` it was not
+    /// bound to (one dictionary copy each). A context's first binding
+    /// counts.
+    pub rebinds: u64,
+    /// Checkouts that found every context checked out and waited.
+    pub waits: u64,
+}
+
+/// Slice CC (C7, design 06 §5.3, §6.2): the fixed pool of N decoder
+/// contexts. N never changes; a checkout takes a free context bound to its
+/// `(table, slot)` if there is one, else rebinds the least recently used
+/// free one, else waits. Keyed by `(table, slot)`, never by `dict_id`.
+pub struct DecoderPool {
+    _n: usize,
+}
+
+impl DecoderPool {
+    /// N contexts at the process's level. `InvalidArgument` unless
+    /// `1 <= contexts <= 64`.
+    pub fn new(contexts: usize) -> Result<DecoderPool> {
+        let _ = contexts;
+        todo!("slice CC (C7): DecoderPool::new")
+    }
+
+    /// As [`DecoderPool::new`], at `level`.
+    pub fn with_level(contexts: usize, level: SimdLevel) -> Result<DecoderPool> {
+        let _ = (contexts, level);
+        todo!("slice CC (C7): DecoderPool::with_level")
+    }
+
+    /// N.
+    pub fn contexts(&self) -> usize {
+        todo!("slice CC (C7): DecoderPool::contexts")
+    }
+
+    /// The pool's charge: `N × DECODER_CONTEXT_BYTES`, fixed.
+    pub fn memory_bytes(&self) -> u64 {
+        todo!("slice CC (C7): DecoderPool::memory_bytes")
+    }
+
+    /// A context bound to `(table, slot)`, whose dictionary is `dict`
+    /// (rebinding one on a miss; waiting while none is free). Hold it
+    /// across one decode, never across I/O.
+    pub fn checkout(&self, table: u64, slot: u16, dict: &TableDict) -> PooledDecoder<'_> {
+        let _ = (table, slot, dict);
+        todo!("slice CC (C7): DecoderPool::checkout")
+    }
+
+    /// What the pool did so far.
+    pub fn stats(&self) -> PoolStats {
+        todo!("slice CC (C7): DecoderPool::stats")
+    }
+}
+
+impl std::fmt::Debug for DecoderPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecoderPool").finish_non_exhaustive()
+    }
+}
+
+/// Slice CC (C7): a context checked out of a [`DecoderPool`]; back in the
+/// pool when dropped.
+pub struct PooledDecoder<'p> {
+    _pool: &'p DecoderPool,
+}
+
+impl PooledDecoder<'_> {
+    /// [`ValueDecoder::unpack_into`] with this context.
+    pub fn unpack_into(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let _ = (stored, out);
+        todo!("slice CC (C7): PooledDecoder::unpack_into")
+    }
+
+    /// [`ValueDecoder::unpack_ref`] with this context.
+    pub fn unpack_ref(&mut self, stored: &[u8]) -> Result<&[u8]> {
+        let _ = stored;
+        todo!("slice CC (C7): PooledDecoder::unpack_ref")
+    }
+
+    /// This context's heap bytes: [`DECODER_CONTEXT_BYTES`] always.
+    pub fn memory_bytes(&self) -> usize {
+        todo!("slice CC (C7): PooledDecoder::memory_bytes")
+    }
+}
+
+impl Drop for PooledDecoder<'_> {
+    /// Returns the context to its pool (stub: nothing to return yet).
+    fn drop(&mut self) {}
+}
+
+impl std::fmt::Debug for PooledDecoder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PooledDecoder").finish_non_exhaustive()
+    }
+}
+
+/// Slice CC (C7, "a context is never held across a read"): the pool
+/// contexts the calling thread holds checked out now, from any pool.
+pub fn held_by_this_thread() -> usize {
+    todo!("slice CC (C7): held_by_this_thread")
+}
+
 /// Planted bugs for the canary tests, compiled only with
 /// `RUSTFLAGS='--cfg gluon_canary'`. A planted bug applies to the calling
 /// thread only.
@@ -654,6 +798,14 @@ pub mod canary {
         /// flipped, so every verify misses. `pack` must then answer `Raw`,
         /// leave `out` as it was and count one verify error.
         VerifyMismatch,
+        /// Slice CC (C7): a checkout that finds no free context makes a new
+        /// one instead of waiting (the pool grows). Must fail
+        /// `cc_pool`'s `pool_checkout_waits_when_every_context_is_out`.
+        PoolGrows,
+        /// Slice CC (C7): a context is matched by its dictionary's
+        /// `dict_id`, not by `(table, slot)`. Must fail `cc_pool`'s
+        /// `pool_is_keyed_by_table_and_slot_not_dict_id`.
+        PoolKeyedByDictId,
     }
 
     thread_local! {
@@ -679,6 +831,8 @@ mod canary {
     pub(crate) enum Canary {
         SkipF6,
         VerifyMismatch,
+        PoolGrows,
+        PoolKeyedByDictId,
     }
 
     #[inline(always)]

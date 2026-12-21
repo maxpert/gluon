@@ -239,7 +239,11 @@ fn tight_read_only_opts() -> (Options, u64) {
     o.max_imms = 2;
     o.memory_budget = MIN_MEMORY_BUDGET;
     let share = (64 << 10) * 3;
-    o.block_cache_bytes = MIN_MEMORY_BUDGET - share - background_reserve(&o) - MIN_METADATA_BYTES;
+    o.block_cache_bytes = MIN_MEMORY_BUDGET
+        - share
+        - background_reserve(&o)
+        - gluon_storage::budget::decoder_pool_bytes(&o)
+        - MIN_METADATA_BYTES;
     (o, share + MIN_METADATA_BYTES)
 }
 

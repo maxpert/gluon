@@ -124,10 +124,20 @@ pub fn check_usage(u: &MemoryUsage, opts: &Options, ctx: &str) {
         u.metadata.limit >= MIN_METADATA,
         "{ctx}: metadata limit below 16 MiB; {u:?}"
     );
+    // Slice CC (C7, m5): the decoder pool's fixed term N ×
+    // DECODER_CONTEXT_BYTES is taken from the metadata share and reported
+    // as its own share, charged whole from the open (limit = live).
+    let pool = gluon_storage::budget::decoder_pool_bytes(opts);
+    assert_eq!(
+        (u.decoder_pool.limit, u.decoder_pool.live),
+        (pool, pool),
+        "{ctx}: decoder pool (limit, live) = decoder_contexts × DECODER_CONTEXT_BYTES; {u:?}"
+    );
     let sum = [
         u.memtables.limit,
         u.block_cache.limit,
         u.background.limit,
+        u.decoder_pool.limit,
         u.metadata.limit,
     ]
     .iter()
@@ -135,7 +145,7 @@ pub fn check_usage(u: &MemoryUsage, opts: &Options, ctx: &str) {
     assert_eq!(
         sum,
         Some(u.budget),
-        "{ctx}: the four limits must sum to the budget; {u:?}"
+        "{ctx}: the five limits must sum to the budget; {u:?}"
     );
     assert!(
         u.memtables.live <= u.memtables.limit,
@@ -172,7 +182,13 @@ pub fn mentions_size(msg: &str, bytes: u64) -> bool {
 
 /// The share names a refusal must contain (case-insensitive): the slice
 /// calls them memtables, block cache, background and metadata.
-pub const SHARE_NAMES: [&str; 4] = ["memtable", "cache", "background", "metadata"];
+pub const SHARE_NAMES: [&str; 5] = [
+    "memtable",
+    "cache",
+    "background",
+    "decoder pool",
+    "metadata",
+];
 
 /// Asserts `r` is `InvalidArgument` and returns its message.
 pub fn invalid(r: gluon_storage::Result<Db>, ctx: &str) -> String {

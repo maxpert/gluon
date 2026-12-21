@@ -82,6 +82,14 @@ pub struct MemoryUsage {
     pub block_cache: Share,
     /// The reserve for flush and compaction working buffers.
     pub background: Share,
+    /// Slice CC (C7, design 06 §5.3, review round 3 m5): the decoder
+    /// pool, a fixed term of `compression.decoder_contexts ×
+    /// compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), charged
+    /// at every open (also with no codec): its limit and live bytes are
+    /// both that term. **It is taken from the metadata share**: metadata
+    /// is the budget less memtables, block cache, background and this
+    /// term, at least 16 MiB.
+    pub decoder_pool: Share,
     /// Table metadata (filters, indexes, fences, block handles): the rest
     /// of the budget, at least 16 MiB.
     pub metadata: Share,
@@ -309,6 +317,15 @@ pub fn background_reserve(o: &Options) -> u64 {
 #[doc(hidden)]
 pub fn reserve_terms(o: &Options) -> (u64, u64) {
     (flush_reserve(o), compaction_reserve(o))
+}
+
+/// Slice CC (C7, design 06 §5.3): the decoder pool's fixed term,
+/// `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES`. A
+/// function of the options alone; taken from the metadata share's
+/// remainder ([`MemoryUsage::decoder_pool`]).
+pub fn decoder_pool_bytes(o: &Options) -> u64 {
+    u64::from(o.compression.decoder_contexts)
+        .saturating_mul(crate::compress::DECODER_CONTEXT_BYTES as u64)
 }
 
 /// `memtable_bytes × (max_imms + 1)`, or `None` if it overflows `u64`.

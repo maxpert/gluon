@@ -351,6 +351,24 @@ fn rule_name(r: Rule) -> &'static str {
         Rule::P3 => "P3",
         Rule::P4 => "P4",
         Rule::P5 => "P5",
+        // Slice CC (C6).
+        Rule::F1 => "F1",
+        Rule::F2 => "F2",
+        Rule::F3 => "F3",
+        Rule::F4 => "F4",
+        Rule::F5 => "F5",
+        Rule::F6 => "F6",
+        Rule::F7 => "F7",
+        Rule::F8 => "F8",
+        Rule::F9 => "F9",
+        Rule::F10 => "F10",
+        Rule::F11 => "F11",
+        Rule::F12 => "F12",
+        Rule::F13 => "F13",
+        Rule::F14 => "F14",
+        Rule::F15 => "F15",
+        Rule::F16 => "F16",
+        Rule::F17 => "F17",
     }
 }
 

@@ -10124,6 +10124,7 @@ fn fault(rule: crate::verify::Rule) -> crate::verify::RuleFault {
         other_key_page: None,
         page: None,
         count: None,
+        slot: None,
     }
 }
 

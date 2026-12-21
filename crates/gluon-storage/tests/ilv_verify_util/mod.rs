@@ -238,6 +238,8 @@ pub fn want_report(t: &TableInfo) -> TableReport {
         shared_pages: r.covering.values().filter(|c| c.len() >= 2).count() as u64,
         padded_bytes: padded,
         map_pages: u64::from(r.ilv_map_pages),
+        // Slice CC (C6): the packed values verify decoded; none here.
+        packed_values: 0,
     }
 }
 

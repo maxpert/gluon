@@ -685,7 +685,11 @@ fn metadata_over_its_share_sets_over_and_changes_nothing_else() {
     o.background = Background::Inline;
     o.block_cache_bytes = 0;
     let bg = background_limit(&o);
-    o.block_cache_bytes = MIN_BUDGET - memtables_share(&o).unwrap() - bg - MIN_METADATA;
+    o.block_cache_bytes = MIN_BUDGET
+        - memtables_share(&o).unwrap()
+        - bg
+        - gluon_storage::budget::decoder_pool_bytes(&o)
+        - MIN_METADATA;
     o.memory_budget = MIN_BUDGET;
 
     let fs = SimFs::new();

@@ -307,6 +307,31 @@ fn f4_dict_above_dict_count() {
             &format!("dict {dict} of {count}"),
         );
     }
+    // Slice CC (CB review minor 1): the same with `aux` 0, so only the
+    // `dict` > `dict_count` check can reject (an `aux` that no slot's id
+    // gives would fail the aux check first). Mutation: dropping the count
+    // check passes these.
+    for (count, dict) in [(1u8, 2u16), (0, 1), (8, 9)] {
+        let mut ids = [0u64; 8];
+        for (i, id) in ids.iter_mut().enumerate().take(count as usize) {
+            *id = ID1 + i as u64;
+        }
+        let codec = CodecContext {
+            codec_mask: 0b10,
+            dict_count: count,
+            dict_ids: ids,
+        };
+        let mut s = mixed();
+        s.dict_force = Some(dict);
+        s.aux_force = Some(0);
+        let b = encode(&s).page;
+        reject(
+            &b,
+            0,
+            &cx_of(&s, C, O, codec),
+            &format!("dict {dict} of {count}, aux 0"),
+        );
+    }
     // Slots 2 and 8 of a directory that has them.
     let mut ids = [0u64; 8];
     ids[0] = ID1;

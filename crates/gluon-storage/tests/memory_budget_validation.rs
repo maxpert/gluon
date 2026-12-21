@@ -80,7 +80,12 @@ fn the_defaults_open() {
     assert_eq!(u.memtables.limit, 192 * MIB);
     assert_eq!(u.block_cache.limit, 8 * MIB);
     assert!(
-        u.background.limit <= 256 * MIB - 192 * MIB - 8 * MIB - MIN_METADATA,
+        u.background.limit
+            <= 256 * MIB
+                - 192 * MIB
+                - 8 * MIB
+                - gluon_storage::budget::decoder_pool_bytes(&o)
+                - MIN_METADATA,
         "the defaults leave 40 MiB for the background reserve: {u:?}"
     );
     assert_eq!(
@@ -243,10 +248,13 @@ fn the_16_mib_metadata_floor_is_exact() {
             let ctx = format!("{mode:?}, block {block}, table {table}, memtable {mem} × {imms}");
             let bg = background_limit(&o);
             let mem_share = memtables_share(&o).unwrap();
-            let fixed = mem_share + bg + MIN_METADATA;
+            // Slice CC (C7, m5): the decoder pool's term is fixed too.
+            let pool = gluon_storage::budget::decoder_pool_bytes(&o);
+            let fixed = mem_share + bg + pool + MIN_METADATA;
             assert!(
                 fixed <= MIN_BUDGET,
-                "{ctx}: fixture: memtables {mem_share} + background {bg} + 16 MiB exceed 256 MiB"
+                "{ctx}: fixture: memtables {mem_share} + background {bg} + pool {pool} + 16 MiB \
+                 exceed 256 MiB"
             );
 
             o.memory_budget = MIN_BUDGET;
@@ -270,6 +278,7 @@ fn the_16_mib_metadata_floor_is_exact() {
                     ("memtables", &[mem_share]),
                     ("block cache", &[o.block_cache_bytes]),
                     ("background", &[bg]),
+                    ("decoder pool", &[pool]),
                     // Its floor, or what the other shares leave of the
                     // budget: the slice does not say which.
                     ("metadata", &[MIN_METADATA, MIN_METADATA - 1]),
@@ -289,7 +298,8 @@ fn one_byte_short_of_the_shares_is_refused() {
         o.background = mode;
         o.block_cache_bytes = 100 * MIB;
         let bg = background_limit(&o);
-        let need = memtables_share(&o).unwrap() + o.block_cache_bytes + bg + MIN_METADATA;
+        let pool = gluon_storage::budget::decoder_pool_bytes(&o);
+        let need = memtables_share(&o).unwrap() + o.block_cache_bytes + bg + pool + MIN_METADATA;
         o.memory_budget = need;
         let db = open_sim(&SimFs::new(), o.clone())
             .unwrap_or_else(|e| panic!("{mode:?}: budget {need} = the shares: {e}"));
@@ -307,6 +317,7 @@ fn one_byte_short_of_the_shares_is_refused() {
                 ("memtables", &[memtables_share(&o).unwrap()]),
                 ("block cache", &[o.block_cache_bytes]),
                 ("background", &[bg]),
+                ("decoder pool", &[pool]),
             ],
             &ctx,
         );
@@ -330,7 +341,11 @@ fn the_2_5_gib_cache_configuration_opens_with_a_matching_budget() {
         );
 
         let bg = background_limit(&o);
-        let budget = 192 * MIB + 2560 * MIB + bg + MIN_METADATA;
+        let budget = 192 * MIB
+            + 2560 * MIB
+            + bg
+            + gluon_storage::budget::decoder_pool_bytes(&o)
+            + MIN_METADATA;
         o.memory_budget = budget;
         let db = open_sim(&SimFs::new(), o.clone())
             .unwrap_or_else(|e| panic!("{ctx}: budget {budget}: {e}"));

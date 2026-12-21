@@ -428,6 +428,12 @@ pub struct Options {
     /// always reads the key page first. Out of range is `InvalidArgument`
     /// at open. Changes no byte on disk.
     pub interleave_get_pages: u8,
+    /// Slice CC (C7, design 06 §11.1): the read-side compression options:
+    /// `decoder_contexts`, the decoder pool's size N (`1..=64`; out of range
+    /// is `InvalidArgument` at open). The pool is created and charged at
+    /// every open, as a fixed term taken from the metadata share's
+    /// remainder ([`MemoryUsage::decoder_pool`](crate::budget::MemoryUsage)).
+    pub compression: crate::compress::CompressionOptions,
 }
 
 /// Slice 054 (test hook, [`Db::frame_stats`]): the store's frame arena.
@@ -595,6 +601,7 @@ impl Default for Options {
             lean_pages: false,
             value_layout: ValueLayout::Runs,
             interleave_get_pages: 8,
+            compression: crate::compress::CompressionOptions::default(),
         }
     }
 }
@@ -4586,6 +4593,9 @@ impl Db {
                         .map_or(0, EntryCache::allocated_bytes),
             ),
             background: share(l.limits.background, background),
+            // Slice CC (C7): the red commit's stub; the implementer charges
+            // the pool (`budget::decoder_pool_bytes`).
+            decoder_pool: Share::default(),
             metadata: share(l.limits.metadata, metadata),
             over: metadata > l.limits.metadata,
             metadata_wanted: self

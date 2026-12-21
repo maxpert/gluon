@@ -172,6 +172,29 @@ pub enum Rule {
     P3,
     P4,
     P5,
+    /// Slice CC (C6, design 06 §3.2 F1-F9 and §3.3 F10-F17): the codec
+    /// rules, reported on every table (runs or ILV). `codec_mask`
+    /// exactness (bit 1 set exactly when some key page has codec 1) is F1;
+    /// `packed_raw_bytes` exactness is F16; a dictionary that fails its
+    /// load check is F14 and names its slot ([`RuleFault::slot`]); a packed
+    /// value that fails its decode is F6, F7 or F9 at its key page.
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
 }
 
 /// Slices IL9+IL10 (design 06 §I.5.1 item 7 and "Report order for a value
@@ -197,6 +220,11 @@ pub struct RuleFault {
     pub other_key_page: Option<u32>,
     pub page: Option<u32>,
     pub count: Option<u32>,
+    /// Slice CC (C6): the dictionary slot (`1..=8`) the fault concerns: an
+    /// F14 fault's slot, and the slot of a packed value whose decode
+    /// failed (0 for a value encoded with no dictionary); `None` for every
+    /// other rule.
+    pub slot: Option<u16>,
 }
 
 /// Slices IL9+IL10 (design 06 §I.5.1 item 7): the counts of one table the
@@ -219,6 +247,9 @@ pub struct TableReport {
     pub padded_bytes: u64,
     /// Pages of the get map (`ilv_map_pages`).
     pub map_pages: u64,
+    /// Slice CC (C6): packed entries (kinds 2 and 5) whose value the
+    /// verify decoded; 0 on a codec-0 table.
+    pub packed_values: u64,
 }
 
 /// What [`crate::Db::verify`] found (spec §2.1).
@@ -300,6 +331,22 @@ pub mod canary {
         /// IL9: a shared value page is hashed again for each covering key
         /// page, not once.
         IlvHashesPerSharer,
+        /// Slice CC (C6): the checker decodes no packed value (no F6, F7
+        /// or F9; `packed_values` stays 0).
+        CcSkipsPackedDecode,
+        /// Slice CC (C6): the checker does not check `codec_mask`
+        /// exactness against the key pages (F1).
+        CcSkipsCodecMaskExact,
+        /// Slice CC (C6): the checker does not sum `raw_len` against the
+        /// footer's `packed_raw_bytes` (F16).
+        CcSkipsPackedRawExact,
+        /// Slice CC (C6): the checker loads no dictionary slot (no F14).
+        CcSkipsDictCheck,
+        /// Slice CC (IL9+IL10 minor 4), fault injection, not a bug: every
+        /// footer and page parser failure verify classifies has its text
+        /// replaced by `"reworded"` before the classification. The typed
+        /// rule tags must give the same rules.
+        RewordsParserFaults,
     }
 
     thread_local! {
@@ -337,6 +384,17 @@ mod canary_off {
         IlvSkipsStreamWalk,
         IlvSkipsMapCanonical,
         IlvHashesPerSharer,
+        // Slice CC (C6, IL9+IL10 minor 4).
+        #[allow(dead_code)]
+        CcSkipsPackedDecode,
+        #[allow(dead_code)]
+        CcSkipsCodecMaskExact,
+        #[allow(dead_code)]
+        CcSkipsPackedRawExact,
+        #[allow(dead_code)]
+        CcSkipsDictCheck,
+        #[allow(dead_code)]
+        RewordsParserFaults,
     }
 }
 
@@ -729,6 +787,8 @@ fn check_table(
         shared_pages: facts.shared_pages,
         padded_bytes: facts.padded_bytes,
         map_pages: u64::from(f.ilv_map_pages),
+        // Slice CC (C6): the red commit's stub.
+        packed_values: 0,
     });
     let real = real_bounds(f, &facts);
     check_record(out, name, m, f, real.as_ref());

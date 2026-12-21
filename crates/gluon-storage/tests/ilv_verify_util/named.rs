@@ -367,20 +367,24 @@ pub fn over_budget(fs: &SimFs, o: Options, what: &str) {
 }
 
 /// §I.5.3 (the window): ILV tables of 64 value pages or more count 81
-/// pages each. With as many L0 tables (one cursor each) as make 81 pages
-/// each pass the background share while 65 each (a runs table's window)
-/// do not, repair of the ILV store returns `OverBudget` before any write;
-/// the same data written as runs tables repairs; and one table fewer of
-/// the ILV store repairs.
+/// pages each; slice CC (IL10 minor 6) adds the cursor's `owned` buffer,
+/// at most 64 KiB (16 pages), the bytes of a value that straddles a
+/// carried page and the key page's own pages: 97 pages per ILV cursor. A
+/// runs cursor never joins pages, so it counts its 65-page window alone.
+/// With as many L0 tables (one cursor each) as make 97 pages each pass the
+/// background share while 81 (the window without the buffer) and 65 (a
+/// runs table's window) do not, repair of the ILV store returns
+/// `OverBudget` before any write; the same data written as runs tables
+/// repairs; and one table fewer of the ILV store repairs.
 pub fn window_over_budget() {
     let o = small_opts();
     let share = background_reserve(&o);
     let page = 4096u64;
-    let n_ok = share / (81 * page);
+    let n_ok = share / (97 * page);
     let n_over = n_ok + 1;
     assert!(
-        n_over * 65 * page <= share && n_ok >= 2,
-        "test bug: share {share} B: {n_over} windows of 65 pages must fit"
+        n_over * 81 * page <= share && n_ok >= 2,
+        "test bug: share {share} B: {n_over} windows of 81 pages (65 + 16) must fit"
     );
     // Five 60,000-byte values: 74 value pages or more.
     let ilv_over = l0_store(ilv(MAX_BACK), n_over, 5, 60_000);
@@ -389,7 +393,9 @@ pub fn window_over_budget() {
         w.iter().all(|&x| x == 81),
         "test bug: every table has 64 value pages or more: windows {w:?}"
     );
-    let what = format!("{n_over} ILV tables of 81-page windows, share {share} B");
+    let what = format!(
+        "{n_over} ILV tables of 81-page windows and a 16-page owned buffer each, share {share} B"
+    );
     over_budget(&ilv_over, o.clone(), &what);
     let runs = l0_store(ValueLayout::Runs, n_over, 5, 60_000);
     let w = windows(&runs);
@@ -400,6 +406,6 @@ pub fn window_over_budget() {
         &ilv_ok,
         o,
         false,
-        &format!("{n_ok} ILV tables of 81-page windows"),
+        &format!("{n_ok} ILV tables of 97-page cursors"),
     );
 }

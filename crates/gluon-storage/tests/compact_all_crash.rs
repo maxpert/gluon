@@ -116,7 +116,9 @@ fn mode_of(seed: u64) -> Background {
     }
 }
 
-fn options(seed: u64) -> Options {
+/// Slice CC (IL9+IL10 minor 7): `cycle` picks the layout under
+/// `GLUON_CRASH_ILV=switch` ([`ilv_layout`]).
+fn options(seed: u64, cycle: u32) -> Options {
     let mut r = SimRng::new(seed ^ 0x0023_C4A5);
     {
         let mut o = Options::default();
@@ -140,7 +142,7 @@ fn options(seed: u64) -> Options {
         o.block_cache_bytes = if r.chance(1, 2) { 0 } else { 32 << 10 };
         o.background = mode_of(seed);
         o.max_imms = 8;
-        o.value_layout = ilv_layout();
+        o.value_layout = ilv_layout(seed, cycle);
         o
     }
 }
@@ -149,13 +151,28 @@ fn options(seed: u64) -> Options {
 /// runs the harness with `value_layout: Interleaved { max_back }`, and
 /// every recovered store must then also verify clean (`Db::verify`);
 /// unset, `Runs` and no verify, as before.
-fn ilv_layout() -> gluon_storage::db::ValueLayout {
+///
+/// Slice CC (IL9+IL10 minor 7): `GLUON_CRASH_ILV=switch`, as in
+/// `crash.rs`: every open of cycle `c` uses `Runs` when `c` is even and
+/// `Interleaved { max_back }` when it is odd, `max_back` = 1 + seed mod
+/// 16, so a store holds both kinds of table and compactions convert them;
+/// every recovered store verifies clean.
+fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
     match std::env::var("GLUON_CRASH_ILV") {
+        Ok(s) if s.trim() == "switch" => {
+            if cycle.is_multiple_of(2) {
+                gluon_storage::db::ValueLayout::Runs
+            } else {
+                gluon_storage::db::ValueLayout::Interleaved {
+                    max_back: 1 + (seed % 16) as u8,
+                }
+            }
+        }
         Ok(s) => gluon_storage::db::ValueLayout::Interleaved {
             max_back: s
                 .trim()
                 .parse()
-                .expect("GLUON_CRASH_ILV must be a max_back (1..=16)"),
+                .expect("GLUON_CRASH_ILV must be a max_back (1..=16) or `switch`"),
         },
         Err(_) => gluon_storage::db::ValueLayout::Runs,
     }
@@ -354,7 +371,7 @@ impl Run {
     fn open_and_check(&mut self, only_process_crashes: bool) {
         // Slice 031 (`open-cut`): the open may be cut anywhere and crashed
         // (perhaps by a power loss) before it is retried.
-        let o = options(self.seed);
+        let o = options(self.seed, self.cycle);
         let mut img = self.sim.clone();
         let cuts = audit_util::cut_opens(&self.knobs, &mut img, &mut self.rng, |f| {
             Db::open(Arc::new(f.clone()), dir(), o.clone())
@@ -437,7 +454,7 @@ impl Run {
         db.close()
             .unwrap_or_else(|e| panic!("{}: close: {e}", self.ctx()));
         let opts = {
-            let mut o = options(self.seed);
+            let mut o = options(self.seed, self.cycle);
             o.level_base_bytes = 1 << 40;
             o
         };

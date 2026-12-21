@@ -432,9 +432,11 @@ fn wal_replay_stays_within_the_budget() {
     let s = scale();
     // Three memtables in what the budget leaves after the reserve, the
     // metadata floor and a 1 MiB cache, in whole MiB.
-    let mem = ((MIN_BUDGET - bg - MIN_METADATA - MIB) / 3) & !(MIB - 1);
+    // Slice CC (C7, m5): the decoder pool's fixed term too.
+    let pool = gluon_storage::budget::decoder_pool_bytes(&o);
+    let mem = ((MIN_BUDGET - bg - pool - MIN_METADATA - MIB) / 3) & !(MIB - 1);
     o.memtable_bytes = (mem / s) as usize;
-    o.block_cache_bytes = MIN_BUDGET - memtables_share(&o).unwrap() - bg - MIN_METADATA;
+    o.block_cache_bytes = MIN_BUDGET - memtables_share(&o).unwrap() - bg - pool - MIN_METADATA;
     o.memory_budget = MIN_BUDGET;
     let n = (3 * mem) / VALUE_LEN as u64 / s;
     let mut keys = Keys::new(n);

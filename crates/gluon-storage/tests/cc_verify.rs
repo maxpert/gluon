@@ -1,0 +1,624 @@
+//! Slice CC, C6 (design 06 §3.2 F6/F7/F9, §3.3 F1/F14/F16 and the
+//! "one corrupt dictionary page" table, §I.5.1 item 6, §I.5.2): `Db::verify`
+//! and `gluon-fsck` decode every packed value; and the CB review minor 5,
+//! the engine never serves a packed value's stored bytes as its value.
+//! The fixture is `tests/cc_util`'s packed store (read its module docs).
+//!
+//! **Verify** (each plant keeps every checksum valid; each problem names
+//! its F-rule, its table and, where the rule has one, its key page and
+//! dictionary slot):
+//!
+//! - a clean packed store verifies clean and its table report counts every
+//!   packed value decoded (`packed_values`), under `Runs` and ILV, with a
+//!   dictionary and without, at L0 and at L1;
+//! - F7: a value whose varint says one byte more than its block decodes to
+//!   (kind 2 and kind 5; slot 1, and slot 0 without a dictionary);
+//! - F9: one byte past the block (simdlz's `8 + comp_len` binding);
+//! - F6: a varint not greater than the stored length (key page resealed);
+//! - F1 (`codec_mask` exactness): bit 1 set on a table with no codec-1 key
+//!   page; F16 (`packed_raw_bytes` exactness): the sum off by one;
+//! - F14: a byte of the dictionary region flipped, and a non-zero byte in
+//!   its zero tail: the problem names slot 1 and the page;
+//! - fsck prints `packed_values` and the F14 rule with its slot, in text and
+//!   JSON.
+//!
+//! **Before C8 (CB review minor 5):** the store opens a codec-1 table (C6
+//! needs `Db::verify` on it, and C7 charges its dictionary at page-in), so
+//! the choice pinned here is the second of the brief's two: a read never
+//! returns a packed value's stored bytes. `get`, `multi_get` and `scan` of
+//! a packed key answer its raw value (after C8) or `Corruption` (before);
+//! raw keys and tombstones of the same table read the model; and a
+//! `compact_all` (whatever it returns) never leaves a packed key reading
+//! its stored bytes.
+//!
+//! Run: `scripts/heavy cargo test -p gluon-storage --release --test cc_verify`.
+
+mod audit_util;
+mod cc_util;
+mod verify_util;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use gluon_storage::Error;
+use gluon_storage::db::ValueLayout;
+use gluon_storage::fs::Fs;
+use gluon_storage::verify::{Problem, ProblemKind, Rule, VerifyReport};
+
+use cc_util::*;
+
+const BIN: &str = env!("CARGO_BIN_EXE_gluon-fsck");
+
+// ───────────────────────────── helpers ─────────────────────────────
+
+fn verify(fx: &Fixture) -> VerifyReport {
+    let db = fx.open_ok();
+    let r = no_panic(|| db.verify())
+        .unwrap_or_else(|p| panic!("{}: verify panicked: {p}", fx.what()))
+        .unwrap_or_else(|e| panic!("{}: verify returned Err: {e}", fx.what()));
+    db.close().expect("close");
+    r
+}
+
+fn show(r: &VerifyReport) -> String {
+    let mut s = verify_util::show(r);
+    for p in &r.problems {
+        s.push_str(&format!("\n  rule {:?}", p.rule));
+    }
+    s
+}
+
+/// The one problem of `r`: on the packed table, with `rule`.
+#[track_caller]
+fn one(r: &VerifyReport, fx: &Fixture, rule: Rule, what: &str) -> Problem {
+    assert_eq!(
+        (r.problems.len(), r.problems_total),
+        (1, 1),
+        "{what}: want exactly one {rule:?} problem; {}",
+        show(r)
+    );
+    let p = r.problems[0].clone();
+    assert!(
+        p.file.ends_with(&fx.table.name),
+        "{what}: the problem names {}, not {}; {}",
+        p.file,
+        fx.table.name,
+        show(r)
+    );
+    let f = p
+        .rule
+        .as_ref()
+        .unwrap_or_else(|| panic!("{what}: the problem names no rule; {}", show(r)));
+    assert_eq!(f.rule, rule, "{what}: the rule; {}", show(r));
+    p
+}
+
+fn packed_values(r: &VerifyReport, fx: &Fixture) -> u64 {
+    r.table_reports
+        .iter()
+        .find(|t| t.file.ends_with(&fx.table.name))
+        .unwrap_or_else(|| panic!("{}: no table report: {:?}", fx.what(), r.table_reports))
+        .packed_values
+}
+
+fn dict_spec() -> Spec {
+    Spec::new(Shape::L0, ValueLayout::Runs, true)
+}
+
+// ───────────────────────────── clean ─────────────────────────────
+
+/// §I.5.1 item 6, §3.2: every packed value decoded; a clean store is
+/// clean, and the table report counts them.
+#[test]
+fn clean_packed_stores_verify_clean_decoding_every_packed_value() {
+    for spec in clean_specs() {
+        let fx = packed_store(&spec);
+        let what = fx.what();
+        let r = verify(&fx);
+        assert!(r.is_clean(), "{what}: {}", show(&r));
+        assert_eq!(
+            packed_values(&r, &fx),
+            fx.packed().len() as u64,
+            "{what}: packed_values (every packed entry decoded)"
+        );
+        if let Some(o) = &fx.other {
+            let t = r
+                .table_reports
+                .iter()
+                .find(|t| t.file.ends_with(&o.name))
+                .expect("the other table's report");
+            assert_eq!(t.packed_values, 0, "{what}: the codec-0 table");
+        }
+    }
+}
+
+// ───────────────────────────── decode rules ─────────────────────────────
+
+/// F7 on a kind 2 value (slot 1): its key page and slot named.
+#[test]
+fn f7_kind2_value_that_decodes_short() {
+    let base = packed_store(&dict_spec());
+    let i = base.first_kind2();
+    let fx = packed_store(&dict_spec().plant(i, Plant::LenPlusOne));
+    let what = format!("{}: entry {i}", fx.what());
+    let r = verify(&fx);
+    let p = one(&r, &fx, Rule::F7, &what);
+    let f = p.rule.unwrap();
+    assert_eq!(
+        f.key_page,
+        Some(fx.key_page_of_kind2(i)),
+        "{what}: key page; {}",
+        show(&r)
+    );
+    assert_eq!(f.slot, Some(1), "{what}: slot; {}", show(&r));
+    assert_eq!(
+        packed_values(&r, &fx),
+        fx.packed().len() as u64 - 1,
+        "{what}: packed_values counts the values that decoded"
+    );
+}
+
+/// F7 on a kind 5 value: slot 1 with the dictionary, slot 0 without.
+#[test]
+fn f7_kind5_value_that_decodes_short() {
+    for (dict, slot) in [(true, 1u16), (false, 0)] {
+        let spec = Spec::new(Shape::L0, ValueLayout::Runs, dict);
+        let i = packed_store(&spec).first_kind5();
+        let fx = packed_store(&spec.plant(i, Plant::LenPlusOne));
+        let what = format!("{}: entry {i}", fx.what());
+        let r = verify(&fx);
+        let p = one(&r, &fx, Rule::F7, &what);
+        assert_eq!(
+            p.rule.unwrap().slot,
+            Some(slot),
+            "{what}: slot; {}",
+            show(&r)
+        );
+    }
+}
+
+/// F7 on an ILV table's stream value (kind 5).
+#[test]
+fn f7_on_an_ilv_stream_value() {
+    let spec = Spec::new(Shape::L0, ilv4(), true);
+    let i = packed_store(&spec).first_kind5();
+    let fx = packed_store(&spec.plant(i, Plant::LenPlusOne));
+    let what = format!("{}: entry {i}", fx.what());
+    one(&verify(&fx), &fx, Rule::F7, &what);
+}
+
+/// F9: one byte past the block.
+#[test]
+fn f9_block_shorter_than_the_stored_bytes() {
+    let base = packed_store(&dict_spec());
+    let i = base.first_kind2();
+    let fx = packed_store(&dict_spec().plant(i, Plant::Trailing));
+    let what = format!("{}: entry {i}", fx.what());
+    let r = verify(&fx);
+    let p = one(&r, &fx, Rule::F9, &what);
+    assert_eq!(
+        p.rule.unwrap().key_page,
+        Some(fx.key_page_of_kind2(i)),
+        "{what}: key page; {}",
+        show(&r)
+    );
+}
+
+/// F6: `raw_len` not greater than the stored length, checked before any
+/// decode.
+#[test]
+fn f6_raw_len_not_above_the_stored_length() {
+    let fx = packed_store(&dict_spec());
+    let i = fx.first_kind2();
+    let kp = plant_f6(&fx, i);
+    let what = format!("{}: entry {i}", fx.what());
+    let r = verify(&fx);
+    let p = one(&r, &fx, Rule::F6, &what);
+    let f = p.rule.unwrap();
+    assert_eq!(
+        (f.key_page, f.slot),
+        (Some(kp), Some(1)),
+        "{what}; {}",
+        show(&r)
+    );
+}
+
+// ───────────────────────────── footer exactness ─────────────────────────────
+
+/// F1 (`codec_mask` exactness, §3.3: verify checks the "exactly"): bit 1
+/// set, `packed_raw_bytes` 1 (F16's bound at open), on a table whose key
+/// pages are all codec 0. Reported on the footer page; any other problem
+/// is F16's (the sum is 0).
+#[test]
+fn f1_codec_mask_set_with_no_codec_1_key_page() {
+    let fs = gluon_storage::fs::SimFs::new();
+    {
+        let db = gluon_storage::Db::open(
+            verify_util::arc(&fs),
+            verify_util::dir(),
+            opts(ValueLayout::Runs),
+        )
+        .expect("open");
+        let mut b = gluon_storage::WriteBatch::new();
+        for i in 0..50 {
+            b.put(&key(i), &value(i));
+        }
+        db.write(&b, true).expect("write");
+        db.flush().expect("flush");
+        db.close().expect("close");
+    }
+    let t = verify_util::sim_tables(&fs).remove(0);
+    let mut bytes = t.bytes.clone();
+    let n = bytes.len();
+    {
+        let f = &mut bytes[n - 4096..];
+        f[F_CODEC_MASK] = 0b10;
+        put64(f, F_PACKED_RAW, 1);
+        verify_util::reseal(f, t.identity().seed());
+    }
+    let db = verify_util::open(&fs, opts(ValueLayout::Runs)).expect("open");
+    verify_util::rewrite(&*verify_util::arc(&fs), &t.path, &bytes);
+    let r = no_panic(|| db.verify())
+        .unwrap_or_else(|p| panic!("verify panicked: {p}"))
+        .unwrap_or_else(|e| panic!("verify: {e}"));
+    db.close().expect("close");
+    let footer = t.pages() - 1;
+    let rules: Vec<_> = r.problems.iter().map(|p| p.rule.clone()).collect();
+    assert!(
+        r.problems.iter().any(|p| p.file.ends_with(&t.name)
+            && p.rule
+                .as_ref()
+                .is_some_and(|f| f.rule == Rule::F1 && f.page == Some(footer))),
+        "want F1 on the footer page {footer}; {}",
+        show(&r)
+    );
+    assert!(
+        rules.iter().all(|f| f
+            .as_ref()
+            .is_some_and(|f| matches!(f.rule, Rule::F1 | Rule::F16))),
+        "only F1 and F16; {}",
+        show(&r)
+    );
+}
+
+/// F16 (`packed_raw_bytes` exactness): the footer's sum one more than the
+/// value headers'.
+#[test]
+fn f16_packed_raw_bytes_off_by_one() {
+    let fx = packed_store(&dict_spec());
+    let prb = fx.table.footer.codec.packed_raw_bytes;
+    edit_footer(&fx, |f| put64(f, F_PACKED_RAW, prb + 1));
+    let what = fx.what();
+    let r = verify(&fx);
+    let p = one(&r, &fx, Rule::F16, &what);
+    assert_eq!(
+        p.rule.unwrap().page,
+        Some(fx.table.pages() - 1),
+        "{what}: the footer page; {}",
+        show(&r)
+    );
+}
+
+// ───────────────────────────── the dictionary ─────────────────────────────
+
+/// §3.3 "one corrupt dictionary page": verify checks F14 for every slot and
+/// names the slot. A byte inside the dictionary's `len` bytes flipped.
+#[test]
+fn corrupt_dictionary_page_names_its_slot() {
+    let fx = packed_store(&dict_spec());
+    let p = dict_page(&fx);
+    edit_byte(&fx, p, 100, |b| b ^ 0x20);
+    let what = fx.what();
+    let r = verify(&fx);
+    let first = r
+        .problems
+        .iter()
+        .find(|x| x.file.ends_with(&fx.table.name))
+        .unwrap_or_else(|| panic!("{what}: no problem on the table; {}", show(&r)));
+    let f = first
+        .rule
+        .as_ref()
+        .unwrap_or_else(|| panic!("{what}: the first problem names no rule; {}", show(&r)));
+    assert_eq!(
+        (f.rule, f.slot, f.page),
+        (Rule::F14, Some(1), Some(p)),
+        "{what}: the first problem; {}",
+        show(&r)
+    );
+    assert!(
+        r.problems
+            .iter()
+            .filter(|x| x.rule.as_ref().is_some_and(|f| f.rule == Rule::F14))
+            .count()
+            == 1,
+        "{what}: F14 once for the slot; {}",
+        show(&r)
+    );
+}
+
+/// F14's zero tail: a non-zero byte after the dictionary's `len` bytes in
+/// its last page.
+#[test]
+fn dictionary_zero_tail_names_its_slot() {
+    let fx = packed_store(&dict_spec());
+    let d = fx.table.footer.codec.dicts[0];
+    let last = dict_page(&fx) + (d.len - 1) / 4096;
+    let at = (d.len % 4096) as usize;
+    assert!(at > 0 && at < 4095, "fixture: the dictionary ends mid-page");
+    edit_byte(&fx, last, at + 1, |_| 0x01);
+    let what = fx.what();
+    let r = verify(&fx);
+    let f = r
+        .problems
+        .iter()
+        .find_map(|x| x.rule.clone())
+        .unwrap_or_else(|| panic!("{what}: no ruled problem; {}", show(&r)));
+    assert_eq!(
+        (f.rule, f.slot, f.page),
+        (Rule::F14, Some(1), Some(last)),
+        "{what}; {}",
+        show(&r)
+    );
+}
+
+// ───────────────────────────── fsck ─────────────────────────────
+
+/// Copies the SimFs store to a fresh directory under `$TMPDIR`.
+struct Disk(PathBuf);
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn to_disk(fx: &Fixture, tag: &str) -> Disk {
+    let dir = std::env::temp_dir().join(format!("gluon-cc-fsck-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let src = verify_util::dir();
+    for name in fx.fs.list(src).expect("list") {
+        let p = src.join(&name);
+        match fx.fs.read_all(&p) {
+            Ok(b) => std::fs::write(dir.join(&name), b).expect("write"),
+            Err(_) => {
+                std::fs::create_dir_all(dir.join(&name)).expect("mkdir sub");
+                for sub in fx.fs.list(&p).unwrap_or_default() {
+                    if let Ok(b) = fx.fs.read_all(&p.join(&sub)) {
+                        std::fs::write(dir.join(&name).join(&sub), b).expect("write sub");
+                    }
+                }
+            }
+        }
+    }
+    // `SimFs` keeps no LOCK file; fsck's read-only open needs one.
+    if !dir.join("LOCK").exists() {
+        std::fs::write(dir.join("LOCK"), b"").expect("LOCK");
+    }
+    Disk(dir)
+}
+
+fn fsck(dir: &Path, json: bool) -> Output {
+    let mut c = Command::new(BIN);
+    c.arg(dir);
+    if json {
+        c.arg("--json");
+    }
+    c.output().expect("run gluon-fsck")
+}
+
+fn out(o: &Output) -> String {
+    format!(
+        "exit {:?}\n{}\n{}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// §I.5.2: fsck prints the packed count of each table and the F14 rule
+/// with its slot, in text and JSON; exit codes unchanged.
+#[test]
+fn fsck_reports_packed_values_and_the_dictionary_slot() {
+    let fx = packed_store(&dict_spec());
+    let n = fx.packed().len();
+    let clean = to_disk(&fx, "clean");
+    let o = fsck(&clean.0, false);
+    let s = out(&o);
+    assert_eq!(o.status.code(), Some(0), "clean: {s}");
+    let line = s
+        .lines()
+        .find(|l| l.starts_with("table ") && l.contains(&fx.table.name))
+        .unwrap_or_else(|| panic!("clean: no table line: {s}"));
+    assert!(
+        line.split_whitespace()
+            .any(|t| t == format!("packed_values={n}")),
+        "clean: `packed_values={n}` on {line:?}"
+    );
+    let o = fsck(&clean.0, true);
+    let s = out(&o);
+    assert!(
+        s.contains(&format!("\"packed_values\":{n}")),
+        "clean JSON: `\"packed_values\":{n}`: {s}"
+    );
+
+    edit_byte(&fx, dict_page(&fx), 100, |b| b ^ 0x20);
+    let bad = to_disk(&fx, "dict");
+    let o = fsck(&bad.0, false);
+    let s = out(&o);
+    assert_eq!(o.status.code(), Some(1), "damaged: {s}");
+    assert!(
+        s.lines()
+            .any(|l| l.starts_with("problem:") && l.contains("[F14") && l.contains("slot=1")),
+        "damaged: a problem line with `[F14 .. slot=1`: {s}"
+    );
+    let o = fsck(&bad.0, true);
+    let s = out(&o);
+    assert!(
+        s.contains("\"rule\":\"F14\"") && s.contains("\"slot\":1"),
+        "damaged JSON: `\"rule\":\"F14\"` and `\"slot\":1`: {s}"
+    );
+}
+
+// ───────────────────────────── never the stored bytes (CB minor 5) ─────────────────────────────
+
+/// Raw keys and tombstones read the model; a packed key reads its raw
+/// value or `Corruption`, never its stored bytes; the same through
+/// `multi_get`. Raw keys are read first (a `Corruption` may isolate the
+/// table).
+#[test]
+fn gets_never_return_a_packed_values_stored_bytes() {
+    for spec in clean_specs() {
+        let fx = packed_store(&spec);
+        let what = fx.what();
+        let db = fx.open_ok();
+        for k in fx.raw_keys().iter().chain(&fx.tomb_keys()) {
+            check_get(&db, k, fx.model[k].as_ref(), false, &what);
+        }
+        for k in fx.packed_keys() {
+            check_get(&db, &k, fx.model[&k].as_ref(), true, &what);
+        }
+        let keys = fx.packed_keys();
+        let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        match no_panic(|| db.multi_get(&refs)).unwrap_or_else(|p| panic!("{what}: {p}")) {
+            Ok(vs) => {
+                for (k, v) in keys.iter().zip(vs) {
+                    assert!(
+                        v.as_ref() == fx.model[k].as_ref(),
+                        "{what}: multi_get {}: a wrong value",
+                        cc_util::show(k)
+                    );
+                }
+            }
+            Err(Error::Corruption(_)) => {}
+            Err(e) => panic!("{what}: multi_get: {e}"),
+        }
+        db.close().expect("close");
+    }
+}
+
+/// A scan answers the model's live entries exactly, or `Corruption`; never
+/// a packed value's stored bytes.
+#[test]
+fn scans_never_return_a_packed_values_stored_bytes() {
+    for spec in clean_specs() {
+        let fx = packed_store(&spec);
+        let what = fx.what();
+        let db = fx.open_ok();
+        let want: Vec<(Vec<u8>, Vec<u8>)> = fx
+            .model
+            .iter()
+            .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+            .collect();
+        match no_panic(|| db.scan(b"", None, usize::MAX)).unwrap_or_else(|p| panic!("{what}: {p}"))
+        {
+            Ok(got) => {
+                assert_eq!(got.len(), want.len(), "{what}: scan length");
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(
+                        g == w,
+                        "{what}: scan entry {}: a wrong value",
+                        cc_util::show(&w.0)
+                    );
+                }
+            }
+            Err(Error::Corruption(_)) => {}
+            Err(e) => panic!("{what}: scan: {e}"),
+        }
+        db.close().expect("close");
+    }
+}
+
+/// A compaction whose input holds packed values never writes their stored
+/// bytes out as values: whatever `compact_all` returns, every key reads
+/// the model or `Corruption`, and after a reopen too.
+#[test]
+fn compaction_never_writes_stored_bytes_as_values() {
+    for spec in [
+        Spec::new(Shape::L0, ValueLayout::Runs, true),
+        Spec::new(Shape::L0, ilv4(), false),
+    ] {
+        let fx = packed_store(&spec);
+        let what = fx.what();
+        let db = fx.open_ok();
+        let r = no_panic(|| db.compact_all()).unwrap_or_else(|p| panic!("{what}: {p}"));
+        let what = format!("{what}: after compact_all ({r:?})");
+        for (k, v) in &fx.model {
+            check_get(&db, k, v.as_ref(), true, &what);
+        }
+        db.close().expect("close");
+        let db = fx.open_ok();
+        for (k, v) in &fx.model {
+            check_get(&db, k, v.as_ref(), true, &format!("{what}, reopened"));
+        }
+        db.close().expect("close");
+    }
+}
+
+#[allow(dead_code)]
+fn unused(_: ProblemKind) {}
+
+// ───────────────────────────── canaries ─────────────────────────────
+
+/// `RUSTFLAGS='--cfg gluon_canary'`: each planted bug fails its named
+/// test; with nothing planted the test passes.
+#[cfg(gluon_canary)]
+mod canaries {
+    use gluon_storage::verify::canary as vc;
+
+    #[track_caller]
+    fn verify_canary(c: vc::Canary, name: &str, f: fn()) {
+        vc::plant(None);
+        if let Err(e) = super::no_panic(f) {
+            panic!("{name}: must pass with nothing planted, failed: {e}");
+        }
+        vc::plant(Some(c));
+        let got = super::no_panic(f);
+        vc::plant(None);
+        assert!(
+            got.is_err(),
+            "canary {c:?}: must fail {name}, but it passed"
+        );
+    }
+
+    #[test]
+    fn skips_packed_decode() {
+        verify_canary(
+            vc::Canary::CcSkipsPackedDecode,
+            "f7_kind2_value_that_decodes_short",
+            super::f7_kind2_value_that_decodes_short,
+        );
+        verify_canary(
+            vc::Canary::CcSkipsPackedDecode,
+            "clean_packed_stores_verify_clean_decoding_every_packed_value",
+            super::clean_packed_stores_verify_clean_decoding_every_packed_value,
+        );
+    }
+
+    #[test]
+    fn skips_codec_mask_exact() {
+        verify_canary(
+            vc::Canary::CcSkipsCodecMaskExact,
+            "f1_codec_mask_set_with_no_codec_1_key_page",
+            super::f1_codec_mask_set_with_no_codec_1_key_page,
+        );
+    }
+
+    #[test]
+    fn skips_packed_raw_exact() {
+        verify_canary(
+            vc::Canary::CcSkipsPackedRawExact,
+            "f16_packed_raw_bytes_off_by_one",
+            super::f16_packed_raw_bytes_off_by_one,
+        );
+    }
+
+    #[test]
+    fn skips_dict_check() {
+        verify_canary(
+            vc::Canary::CcSkipsDictCheck,
+            "corrupt_dictionary_page_names_its_slot",
+            super::corrupt_dictionary_page_names_its_slot,
+        );
+    }
+}

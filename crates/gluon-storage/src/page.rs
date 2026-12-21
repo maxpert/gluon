@@ -854,6 +854,24 @@ pub mod canary {
         /// `dict` slot's `dict_id`, and `aux` = 0 with `dict` = 0). Must
         /// fail `compress_fmt_hostile`'s F4 suite.
         SkipAuxCheck,
+        /// Slice CC (C6, §3.3 repair row): repair salvages a packed entry
+        /// by its stored bytes, as if they were the raw value (no decode).
+        CcRepairLendsStored,
+        /// Slice CC (C6, F14): repair decodes a packed entry with its
+        /// slot's dictionary bytes without checking them against the
+        /// `dict_id`.
+        CcRepairSkipsDictCheck,
+        /// Slice CC (IL9+IL10 minor 2): repair's last covered page of an
+        /// ILV value is `end / 4,096`, not `(end - 1) / 4,096` (the
+        /// `repair.rs` `j1` mutation).
+        IlvRepairJ1PastEnd,
+        /// Slice CC (IL9+IL10 minor 3): `unreferenced_value_bytes` clears
+        /// only the page the next surviving key page carries (the IL10
+        /// rule).
+        IlvRepairUnrefNextOnly,
+        /// Slice CC (IL9+IL10 minor 6): repair's budget check leaves out
+        /// the cursors' `owned` buffers.
+        IlvRepairOwnedUncharged,
     }
 
     thread_local! {
@@ -1061,6 +1079,17 @@ mod canary {
         IlvRepairSkipsRhash,
         // Slice CB.
         SkipAuxCheck,
+        // Slice CC.
+        #[allow(dead_code)]
+        CcRepairLendsStored,
+        #[allow(dead_code)]
+        CcRepairSkipsDictCheck,
+        #[allow(dead_code)]
+        IlvRepairJ1PastEnd,
+        #[allow(dead_code)]
+        IlvRepairUnrefNextOnly,
+        #[allow(dead_code)]
+        IlvRepairOwnedUncharged,
     }
 
     #[inline(always)]

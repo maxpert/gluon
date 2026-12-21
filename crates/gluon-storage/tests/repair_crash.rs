@@ -30,6 +30,13 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 8; Small is at most 20),
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed or its
 //! step.
+//!
+//! Slice CC (IL9+IL10 minor 7): `GLUON_CRASH_ILV=<max_back>` builds the
+//! fixture and repairs under `Interleaved { max_back }`
+//! (`repair_util::crash_ilv_layout`), so the same steps and cycles crash
+//! repairs of ILV tables (their 16 pages behind, carried pages and the
+//! `owned` buffer); unset, `Runs`, as before. Packed tables are crashed by
+//! `tests/cc_repair.rs`.
 
 mod audit_util;
 mod bg_util;

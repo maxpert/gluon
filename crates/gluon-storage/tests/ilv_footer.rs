@@ -26,9 +26,14 @@
 //! - **P4** on an ILV footer: `group_pages` > 65 × `key_pages`,
 //!   `large_first` ≠ `group_pages`, `run_value_bytes` past the value pages
 //!   or 0 with value pages, `inline_max` 2,049.
-//! - **P5:** `0xE8..0xF4` and `0xF8..0x100` non-zero (with and without
-//!   `HAS_RANGE_DELS`), and `0xC4..0xE8` non-zero without `HAS_RANGE_DELS`
-//!   on an ILV footer as on a runs one.
+//! - **P5 and F10:** `0xE8..0xF4` and `0xF8..0x100` non-zero (with and
+//!   without `HAS_RANGE_DELS`), and `0xC4..0xE8` non-zero without
+//!   `HAS_RANGE_DELS` on an ILV footer as on a runs one. Since slice CB
+//!   (design 06 §3.3) `0xE8` (`dict_first`), `0xEC` (`dict_pages`) and
+//!   `0xF8..0x100` (`packed_raw_bytes`) are codec fields: on this codec-0
+//!   footer a non-zero byte there breaks F10 (`codec_mask` = 0 implies
+//!   them 0), not P5; `0xF2..0xF4` are still reserved (P5). Relabelled in
+//!   slice CC (CB review minor 6); the rejects are unchanged.
 //! - **Every byte:** each footer byte changed and resealed is `Ok` or
 //!   `Corruption`; changed and not resealed, `Corruption`. Seeded
 //!   multi-byte edits likewise.
@@ -180,11 +185,17 @@ fn an_ilv_footer_with_range_tombstones_tiles_both_sections() {
     let mut g = f.clone();
     g.shift_index(-2);
     reject(&g, "P3: the section missing from index_first");
-    // P5 with both flags: 0xE8..0xF4 and 0xF8..0x100 stay zero.
+    // With both flags: 0xE8..0xF4 and 0xF8..0x100 stay zero (F10 for
+    // the codec fields of this codec-0 footer, P5 for 0xF2..0xF4).
     for at in [0xE8usize, 0xF3, 0xF8, 0xFF] {
         let mut g = f.clone();
         g.byte(at, 1);
-        reject(&g, &format!("P5 with HAS_RANGE_DELS: byte {at:#x}"));
+        let rule = if (0xF2..0xF4).contains(&at) {
+            "P5"
+        } else {
+            "F10"
+        };
+        reject(&g, &format!("{rule} with HAS_RANGE_DELS: byte {at:#x}"));
     }
 }
 
@@ -411,14 +422,21 @@ fn p4_every_existing_bound_holds_on_an_ilv_footer() {
     reject(&f, "P4: inline_max 2,049");
 }
 
-// ───────────────────────────── P5 ─────────────────────────────
+// ───────────────────────────── P5 and F10 ─────────────────────────────
 
+/// `0xF2` and `0xF3` are reserved (P5); `0xE8`, `0xEC`, `0xF8`, `0xFB` and
+/// `0xFF` are codec fields of this codec-0 footer (F10).
 #[test]
 fn p5_reserved_bytes_stay_zero_on_an_ilv_footer() {
     for at in [0xE8usize, 0xEC, 0xF2, 0xF3, 0xF8, 0xFB, 0xFF] {
         let mut f = F::golden();
         f.byte(at, 0x01);
-        reject(&f, &format!("P5: byte {at:#x} of an ILV footer"));
+        let rule = if (0xF2..0xF4).contains(&at) {
+            "P5"
+        } else {
+            "F10"
+        };
+        reject(&f, &format!("{rule}: byte {at:#x} of an ILV footer"));
     }
 }
 
