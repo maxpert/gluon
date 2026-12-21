@@ -435,10 +435,8 @@ fn the_page_buffer_is_one_exact_allocation_within_ilv_held() {
             .expect("new")
             .charged(Box::new(Recorder(Arc::clone(&log))));
         let first = log.lock().unwrap()[0];
-        let mut seq = 1;
-        for (k, v) in &list {
+        for (seq, (k, v)) in (1..).zip(&list) {
             b.add(k, seq, Kind::Value, v).expect("add");
-            seq += 1;
         }
         let pb = b.page_buffer();
         let (allocs, reallocs, frees) = (
@@ -470,4 +468,202 @@ fn the_page_buffer_is_one_exact_allocation_within_ilv_held() {
             "max_back {m}: the peak charge {peak} B is over ilv_held {held} B + 256 KiB"
         );
     }
+}
+
+// ──────────── IL4 review round 1 (ruling 4): ILV inputs with out-of-line values ────────────
+
+/// L0 tables the compaction below merges into L1.
+const OOL_INPUTS: usize = 32;
+/// The value size: above `inline_value_max` (512 B) and below 65,536 B,
+/// so every value is in the stream (ILV) or a run (runs); 13 of them fill
+/// a key page's 64-page range.
+const OOL_VALUE: usize = 20_000;
+
+/// Writes 16-byte keys with distinct 20,000-byte values, `ids` in order,
+/// in one batch.
+fn write_ool(db: &Db, ids: std::ops::Range<u64>) {
+    let mut b = WriteBatch::new();
+    for id in ids {
+        let k = format!("v{id:015}");
+        let mut x = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut v = vec![0u8; OOL_VALUE];
+        for c in v.chunks_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            c.copy_from_slice(&x.to_le_bytes()[..c.len()]);
+        }
+        b.put(k.as_bytes(), &v);
+    }
+    db.write(&b, false).expect("write");
+}
+
+/// Writes out-of-line entries from `*next` until a memtable is sealed.
+fn fill_one_memtable_ool(db: &Db, next: &mut u64) {
+    let imms = db.shape().imms;
+    while db.shape().imms == imms {
+        write_ool(db, *next..*next + 16);
+        *next += 16;
+    }
+}
+
+/// The largest `run_pages` (header `u16` at `0x16`) over the key pages of
+/// each table file in `dir`, walking `p + 1 + run_pages` from page 0 to
+/// the footer's `group_pages` (`u32` at `0x38`).
+fn max_run_pages(dir: &Path) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.extension().is_none_or(|x| x != "gtb") {
+            continue;
+        }
+        let b = std::fs::read(&p).expect("read a table");
+        let f = &b[b.len() - 4096..];
+        let group_pages = u32::from_le_bytes(f[0x38..0x3C].try_into().unwrap());
+        let (mut page, mut max) = (0u32, 0u32);
+        while page < group_pages {
+            let at = page as usize * 4096 + 0x16;
+            let run = u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
+            max = max.max(run);
+            page += 1 + run;
+        }
+        out.push(max);
+    }
+    out
+}
+
+/// One measured compaction of [`OOL_INPUTS`] L0 tables of out-of-line
+/// values into L1.
+struct OolJob {
+    /// The peak live heap above the base while it ran.
+    peak: u64,
+    /// The outputs' metadata, which stays and is the metadata share's.
+    outputs_meta: u64,
+    /// `peak` less `outputs_meta`.
+    working: u64,
+    /// `reserve_terms(&o).1`.
+    term: u64,
+}
+
+/// The options of [`ool_compaction`]: the defaults, `Manual` mode, 4 MiB
+/// memtables (one L0 table each; `memtable_bytes` is not in the
+/// compaction term) and an L0 stop trigger above [`OOL_INPUTS`] (the
+/// term's merge heads grow with it).
+fn ool_options(layout: ValueLayout) -> Options {
+    let mut o = Options::default();
+    o.value_layout = layout;
+    o.background = Background::Manual;
+    o.memtable_bytes = 4 << 20;
+    o.l0_stop_trigger = OOL_INPUTS + 8;
+    o
+}
+
+fn ool_compaction(name: &str, layout: ValueLayout) -> OolJob {
+    let scratch = Scratch::new(name);
+    let o = ool_options(layout);
+    let (_, term) = reserve_terms(&o);
+    let dir = scratch.0.join("db");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let db = Db::open(fs, &dir, o).expect("open");
+    let mut next = 0;
+    for _ in 0..OOL_INPUTS {
+        fill_one_memtable_ool(&db, &mut next);
+        assert!(
+            db.run_background_once().expect("flush"),
+            "a memtable to flush"
+        );
+    }
+    let shape = db.shape();
+    assert_eq!(
+        shape.tables.first().copied(),
+        Some(OOL_INPUTS),
+        "{layout:?}: fixture: {OOL_INPUTS} L0 tables: {shape:?}"
+    );
+    assert_layout(&dir, layout, "after the flushes");
+    let runs = max_run_pages(&dir);
+    assert!(
+        runs.len() == OOL_INPUTS && runs.iter().all(|&r| r >= 63),
+        "{layout:?}: fixture: each input has a key page whose range reaches 64 pages \
+         (run_pages 63 or 64): {runs:?}"
+    );
+    let (r, peak) = peak_of(|| db.compact());
+    r.expect("compact");
+    let shape = db.shape();
+    assert_eq!(shape.tables.first().copied(), Some(0), "{shape:?}");
+    let u = db.memory_usage();
+    assert_eq!(u.background.live, 0, "no job runs now: {u:?}");
+    let outputs_meta = u.metadata.live;
+    db.close().expect("close");
+    assert_layout(&dir, layout, "after the compaction");
+    let job = OolJob {
+        peak,
+        outputs_meta,
+        working: peak.saturating_sub(outputs_meta),
+        term,
+    };
+    eprintln!(
+        "{layout:?}: compaction of {OOL_INPUTS} inputs of {OOL_VALUE} B values: peak {} B \
+         above base, outputs' metadata {} B, working {} B ({:.2} MiB); compaction term {} B \
+         ({:.2} MiB)",
+        job.peak,
+        job.outputs_meta,
+        job.working,
+        job.working as f64 / MIB as f64,
+        job.term,
+        job.term as f64 / MIB as f64
+    );
+    job
+}
+
+/// IL4 review round 1, ruling 4 (design 06 §I.4.3): a compaction whose
+/// inputs are ILV tables of out-of-line values, each with key pages whose
+/// ranges reach 64 pages, fits its reserve term. §I.4.3 says compaction
+/// inputs hold "the span buffer of slice 046, unchanged", charged to "the
+/// compaction reserve, unchanged", and the ILV terms are the builder's
+/// `ilv_held` and, per table iterator, the memo, hole mask, seek key and
+/// carried-page buffer (2 × 32 + 8 + 1,024 + 4,096 B). So the same job
+/// over runs tables of the same entries is measured too:
+///
+/// 1. (fixture) the runs job fits the runs term;
+/// 2. the ILV job fits the ILV term (`compaction_reserve`, with
+///    `ilv_held`);
+/// 3. the ILV job holds at most what the runs job holds, plus `ilv_held`,
+///    plus the per-iterator allowance for each input.
+///
+/// The ILV iterator's copy of a group's covered pages (`Table2Iter::ilv`,
+/// up to 64 × 4,096 B per input, beside the span buffer) is in no term.
+#[test]
+fn an_ilv_compaction_of_out_of_line_values_fits_its_reserve_term() {
+    let _serial = serial();
+    let runs = ool_compaction("ool-runs", ValueLayout::Runs);
+    let ilv = ool_compaction("ool-ilv", ValueLayout::Interleaved { max_back: 4 });
+    let held = (130 + 4) * 4096u64;
+    let per_input = 2 * 32 + 8 + 1024 + 4096u64;
+    let allowance = held + OOL_INPUTS as u64 * per_input;
+    eprintln!(
+        "ILV working - runs working = {} B; ilv_held + {OOL_INPUTS} x {per_input} B = \
+         {allowance} B",
+        ilv.working as i64 - runs.working as i64
+    );
+    assert!(
+        runs.working <= runs.term,
+        "fixture: the runs compaction held {} B beyond its outputs' metadata, over its term \
+         {} B",
+        runs.working,
+        runs.term
+    );
+    assert!(
+        ilv.working <= ilv.term,
+        "an ILV compaction of {OOL_INPUTS} inputs of out-of-line values held {} B beyond its \
+         outputs' metadata, over the compaction term {} B",
+        ilv.working,
+        ilv.term
+    );
+    assert!(
+        ilv.working <= runs.working + allowance,
+        "the ILV inputs hold more than the runs inputs: ILV {} B, runs {} B, over ilv_held \
+         {held} B + {OOL_INPUTS} x {per_input} B",
+        ilv.working,
+        runs.working
+    );
 }

@@ -386,7 +386,7 @@ pub fn partition(es: &[Ent], rc: &RefCfg) -> Vec<(Vec<Ent>, usize, &'static str)
                 } else {
                     partial.expect("a head implies a partial page").0
                 };
-                *partial = (total % PAGE != 0).then_some((last, total % PAGE));
+                *partial = (!total.is_multiple_of(PAGE)).then_some((last, total % PAGE));
                 *q = p + 1 + own as u32;
             }
         };
