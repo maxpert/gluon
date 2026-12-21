@@ -492,15 +492,17 @@ fn iterator_value_buffer_is_charged_as_reader_held() {
         let (fx, tw) = with_twin(&spec, Twin::Stored);
         let what = fx.what();
         let big = key(EDGE_MAX);
+        // Both stores are warmed with the same key, so their cache states
+        // match and the comparison measures the value buffer alone: the
+        // dictionary loaded (charged to the table) before the base.
+        let warm = fx
+            .packed_keys()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| fx.raw_keys()[0].clone());
         let charge = |f: &Fixture| -> u64 {
             let db = f.open_ok();
-            // The dictionary loaded (charged to the table) before the base.
-            let k = f
-                .packed_keys()
-                .first()
-                .cloned()
-                .unwrap_or_else(|| f.raw_keys()[0].clone());
-            ok(&what, || db.get(&k));
+            ok(&what, || db.get(&warm));
             let base = db.memory_usage().metadata.live;
             let mut it = db.iter(IterOptions::default()).expect("iter");
             it.seek(&big)

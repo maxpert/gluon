@@ -45,7 +45,7 @@ use std::time::Instant;
 
 use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::{Db, IterOptions, Options, WriteBatch};
+use gluon_storage::{Db, IterOptions, Options, WriteBatch, budget};
 
 use cc_util::{Shape, Spec, ilv4, packed_store};
 
@@ -54,6 +54,19 @@ fn env(k: &str, d: usize) -> usize {
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(d)
+}
+
+/// Raises `o.memory_budget` (never lowers it) so the shares fit: memtables
+/// (`memtable_bytes × (max_imms + 1)`) + block cache + background reserve +
+/// decoder pool + the metadata floor. Call after every other knob is set.
+fn fit_budget(o: &mut Options) {
+    let memtables = (o.memtable_bytes as u64) * (o.max_imms as u64 + 1);
+    let need = memtables
+        + o.block_cache_bytes
+        + budget::background_reserve(o)
+        + budget::decoder_pool_bytes(o)
+        + budget::MIN_METADATA_BYTES;
+    o.memory_budget = o.memory_budget.max(need);
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -128,6 +141,7 @@ fn cd_get_and_scan_ns() {
     o.background = Background::Inline;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 128;
+    fit_budget(&mut o);
     let db = Db::open(Arc::clone(&fs_arc), verify_util::dir(), o.clone()).unwrap();
     let keys: Vec<Vec<u8>> = (0..n)
         .map(|i| format!("cd-bench/{i:016}").into_bytes())
@@ -172,6 +186,7 @@ fn cd_get_and_scan_ns() {
         let fx = packed_store(&Spec::new(Shape::L1, layout, true));
         let mut o = fx.opts.clone();
         o.block_cache_bytes = 64 << 20;
+        fit_budget(&mut o);
         let db = Db::open(fx.dyn_fs(), verify_util::dir(), o).unwrap();
         let packed = fx.packed_keys();
         let raw = fx.raw_keys();
