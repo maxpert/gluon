@@ -79,6 +79,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+mod pack;
+
+pub(crate) use pack::Encode;
+
 use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};
 use crate::db::{TableHandle, Version, alloc_shared};
@@ -326,6 +330,9 @@ pub(crate) struct Output {
     id: ObjectIdentity,
     /// Distinct user keys added.
     keys: u64,
+    /// Slice CE (C9b, C9e): the packed writer, when the table's codec is
+    /// simdlz; `None`: every entry goes to the builder as it comes.
+    packer: Option<Box<pack::Packer>>,
 }
 
 impl Output {
@@ -337,6 +344,21 @@ impl Output {
         origin: &Identity,
         opts: Table2Options,
         ledger: &Arc<Ledger>,
+    ) -> Result<Output> {
+        Output::create_encoded(fs, dir, number, origin, opts, ledger, None)
+    }
+
+    /// Slice CE (C9b, C9e): [`Output::create`] of a table whose values are
+    /// encoded as `encode` says (`None`: codec 0, the bytes of
+    /// [`Output::create`]).
+    pub(crate) fn create_encoded(
+        fs: &Arc<dyn Fs>,
+        dir: &Path,
+        number: u64,
+        origin: &Identity,
+        opts: Table2Options,
+        ledger: &Arc<Ledger>,
+        encode: Option<&Encode>,
     ) -> Result<Output> {
         let id = ObjectIdentity {
             store_uuid: origin.store_uuid,
@@ -351,7 +373,18 @@ impl Output {
             builder,
             id,
             keys: 0,
+            packer: encode.map(|e| Box::new(pack::Packer::new(e.clone(), ledger))),
         })
+    }
+
+    /// Slice CE (C9d): with a packer, whether the output's stored size
+    /// plus `pending` reaches `table_bytes` (`Packer::reaches`); `None`
+    /// without one (the caller's raw estimate).
+    pub(crate) fn reaches(&mut self, table_bytes: u64, pending: u64) -> Result<Option<bool>> {
+        match self.packer.as_mut() {
+            Some(p) => p.reaches(&mut self.builder, table_bytes, pending).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Appends one entry, in internal order; `new_key` says it is the
@@ -381,7 +414,10 @@ impl Output {
         value: &[u8],
         new_key: bool,
     ) -> Result<()> {
-        self.builder.add_original(key, seq, original, kind, value)?;
+        match self.packer.as_mut() {
+            Some(p) => p.push(&mut self.builder, key, seq, original, kind, value)?,
+            None => self.builder.add_original(key, seq, original, kind, value)?,
+        }
         self.keys += u64::from(new_key);
         Ok(())
     }
@@ -402,7 +438,15 @@ impl Output {
     /// Returns the table's manifest record: its size in whole pages, its
     /// key range, seqs and entries from the footer, its nonce and origin.
     pub(crate) fn finish(self) -> Result<TableMeta> {
-        let Output { builder, id, .. } = self;
+        let Output {
+            mut builder,
+            id,
+            packer,
+            ..
+        } = self;
+        if let Some(mut p) = packer {
+            p.finish(&mut builder)?;
+        }
         Output::record(id, builder.finish()?)
     }
 
@@ -420,7 +464,15 @@ impl Output {
         self,
         key_hashes: impl FnOnce(&mut dyn FnMut(u64)),
     ) -> Result<TableMeta> {
-        let Output { builder, id, .. } = self;
+        let Output {
+            mut builder,
+            id,
+            packer,
+            ..
+        } = self;
+        if let Some(mut p) = packer {
+            p.finish(&mut builder)?;
+        }
         Output::record(id, builder.finish_with_key_hashes(key_hashes)?)
     }
 
@@ -516,6 +568,10 @@ pub(crate) struct Job<'a> {
     /// Only compactions change levels 1 and deeper, and one runs at a
     /// time, so they do not change while the job runs.
     pub deeper: &'a [Vec<Arc<TableHandle>>],
+    /// Slice CE (C9b): how the outputs encode their values (`None`: codec
+    /// 0, the output level's codec under `compression.codec` and
+    /// `bottommost_codec`).
+    pub encode: Option<Encode>,
 }
 
 /// Slice 049e §3: what one [`run`]'s GC dropped, for the store's
@@ -814,9 +870,19 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             // then the size rule, which counts the pending section bytes.
             let last = started.then_some(cur_key.as_slice());
             let pending = w.section_cap(last, Some(key))?;
-            if w.out.as_ref().is_some_and(|(b, size)| {
-                size.saturating_add(pending) >= job.table_bytes || b.keys() >= key_limit
-            }) {
+            let cut = match w.out.as_mut() {
+                None => false,
+                Some((b, size)) => {
+                    b.keys() >= key_limit
+                        // Slice CE (C9d): a packed output is cut on its
+                        // stored bytes.
+                        || match b.reaches(job.table_bytes, pending)? {
+                            Some(r) => r,
+                            None => size.saturating_add(pending) >= job.table_bytes,
+                        }
+                }
+            };
+            if cut {
                 w.cut(Some(key))?;
             }
             cur_key.clear();
@@ -929,13 +995,14 @@ impl Writer<'_, '_> {
 
     fn create(&self) -> Result<Output> {
         let n = alloc_shared(self.next_file)?;
-        Output::create(
+        Output::create_encoded(
             self.job.fs,
             self.job.dir,
             n,
             &self.job.identity,
             self.job.table_opts,
             self.job.tables.ledger(),
+            self.job.encode.as_ref(),
         )
     }
 

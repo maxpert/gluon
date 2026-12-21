@@ -2388,6 +2388,19 @@ impl<S: PageSink> Table2Builder<S> {
     /// `InvalidArgument` (the builder unchanged) for a `stored` whose
     /// `raw_len` fails F6 or whose length is outside `2..=65,535`.
     pub fn add_packed(&mut self, key: &[u8], seq: Seq, stored: &[u8]) -> Result<()> {
+        self.add_packed_original(key, seq, seq, stored)
+    }
+
+    /// Slice CE (C9b): [`Table2Builder::add_packed`] of an entry stored at
+    /// `seq` whose original seq is `original` (as
+    /// [`Table2Builder::add_original`]).
+    pub(crate) fn add_packed_original(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        stored: &[u8],
+    ) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -2399,7 +2412,38 @@ impl<S: PageSink> Table2Builder<S> {
         };
         groups.add_packed(key, seq, stored)?;
         self.packed_raw_bytes += raw_len as u64;
-        self.account(key, seq, seq, stored.len())
+        self.account(key, seq, original, stored.len())
+    }
+
+    /// Slice CE (C9b): whether a `Value` entry `(key, seq)` of `len`
+    /// stored bytes (`packed` or raw) would close the open group before
+    /// it is added (`GroupBuilder::would_close`). Changes nothing.
+    pub(crate) fn would_close(&self, key: &[u8], seq: Seq, len: usize, packed: bool) -> bool {
+        self.groups
+            .as_ref()
+            .is_some_and(|g| g.would_close(key, seq, len, packed))
+    }
+
+    /// Slice CE (C9b): closes the open group before the entry `(key,
+    /// seq)`, which must be the next one added (`GroupBuilder::close_open`).
+    pub(crate) fn close_group(&mut self, key: &[u8], seq: Seq) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let Some(groups) = self.groups.as_mut() else {
+            return Err(Error::Poisoned);
+        };
+        if let Err(e) = groups.close_open(key, seq) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Slice CE (C9b): the ordinal of the open group (the key pages closed
+    /// so far).
+    pub(crate) fn open_group(&self) -> u64 {
+        self.groups.as_ref().map_or(0, GroupBuilder::closed_groups)
     }
 
     /// Charges the builder's buffered bytes to `charge` from now on.

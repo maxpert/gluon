@@ -833,6 +833,9 @@ impl Options {
                 ))
             })?;
         }
+        // Slice CE (C9a, design 06 §I.6): the writer fields, whatever the
+        // codec.
+        self.compression.check_writer()?;
         // Slice CC (C7, design 06 §11.1): the decoder pool's size N.
         if !(1..=crate::compress::MAX_DECODER_CONTEXTS).contains(&self.compression.decoder_contexts)
         {
@@ -1510,6 +1513,13 @@ struct Core {
     /// `compression.decoder_contexts` decoder contexts; `Db::verify`
     /// decodes every packed value through it.
     decoder_pool: Arc<crate::compress::DecoderPool>,
+    /// Slice CE (C9a, design 06 §4.7): how the table writers compress,
+    /// fixed at open from the options (the minimum-budget fallback).
+    write_mode: crate::compress::WriteMode,
+    /// Slice CE (C9c, §4.5): the managed encode workers, shared by flush
+    /// and compaction; started with the store under `Background::Threads`
+    /// (not on a simulated file system), joined by `Db::stop_workers`.
+    encode_pool: Option<Arc<crate::compress::EncodePool>>,
     /// IL4 review round 1 (ruling 6): the open loaded an ILV table. Every
     /// table loads at open and `value_layout` is fixed for the open, so
     /// with this `false` and `value_layout` `Runs` no live table is an
@@ -2491,6 +2501,44 @@ fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     Ok(())
 }
 
+/// Slice CE (C9b, C9e, design 06 §4.2): how a table writer with codec
+/// `codec` encodes in a store opened in `mode`: `None` for codec 0 (the
+/// bytes of compression off) or with compression off.
+fn job_encode(
+    o: &Options,
+    mode: crate::compress::WriteMode,
+    pool: Option<&Arc<crate::compress::EncodePool>>,
+    codec: crate::compress::Codec,
+    target_bytes: u64,
+) -> Option<compaction::Encode> {
+    use crate::compress::{Codec, WriteMode};
+    if codec == Codec::None || mode == WriteMode::Off {
+        return None;
+    }
+    Some(compaction::Encode {
+        dictionaries: mode == WriteMode::Dictionaries,
+        min_value_bytes: o.compression.min_value_bytes as usize,
+        target_bytes,
+        pool: pool.cloned(),
+    })
+}
+
+/// Slice CE (C9e, §11.1): a flush always uses `compression.codec`; its
+/// table is about a memtable.
+fn flush_encode(
+    o: &Options,
+    mode: crate::compress::WriteMode,
+    pool: Option<&Arc<crate::compress::EncodePool>>,
+) -> Option<compaction::Encode> {
+    job_encode(
+        o,
+        mode,
+        pool,
+        o.compression.codec_for(false),
+        o.memtable_bytes as u64,
+    )
+}
+
 /// Where a flush writes its table: what `write_l0` needs of the store,
 /// which open has before the `Core` exists (slice 028: recovery flushes
 /// through it too).
@@ -2503,6 +2551,8 @@ struct TableOut<'a> {
     tables: &'a Arc<TableCache>,
     /// The store's identity, each table's origin (slice 039).
     identity: manifest::Identity,
+    /// Slice CE (C9e): how a flush encodes its values (`None`: codec 0).
+    encode: Option<compaction::Encode>,
 }
 
 /// Writes `imm` as table `n` (table v2, slice 040) in L0 order, keeping
@@ -2515,13 +2565,14 @@ struct TableOut<'a> {
 /// hashes, the index entries) counts against the background share while
 /// it runs; the loaded table against the metadata share.
 fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
-    let mut b = Output::create(
+    let mut b = Output::create_encoded(
         out.fs,
         out.dir,
         n,
         &out.identity,
         out.table_opts,
         out.tables.ledger(),
+        out.encode.as_ref(),
     )?
     // The filter's hashes come from the memtable at the end (slice 028;
     // slice 040 review, change 2), not from a list kept while writing.
@@ -3721,6 +3772,9 @@ impl Db {
                 table_opts: opts.table_options(),
                 tables: &tables,
                 identity,
+                // Slice CE (C9e): a recovery flush is a flush, encoded on
+                // the opening thread.
+                encode: flush_encode(opts, budget::write_mode(opts), None),
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
             held: Held::new(&ledger, &peak),
@@ -4072,6 +4126,17 @@ impl Db {
         ))?);
         // Slice CD (C8, C10): every packed read decodes through it.
         tables.set_decoder_pool(Arc::clone(&decoder_pool));
+        // Slice CE (C9a, C9c): the write mode, and the encode workers
+        // (started with the flush and compaction workers; slice CE ruling
+        // 4: whatever the codec).
+        let write_mode = budget::write_mode(&opts);
+        let encode_pool = if threads && !fs.simulated() {
+            Some(Arc::new(crate::compress::EncodePool::start(usize::from(
+                opts.compression.threads,
+            ))?))
+        } else {
+            None
+        };
         let core = Arc::new(Core {
             fs,
             gate,
@@ -4127,6 +4192,8 @@ impl Db {
             entry,
             ledger,
             decoder_pool,
+            write_mode,
+            encode_pool,
             ilv_at_open,
             _lock: store_lock,
         });
@@ -4174,6 +4241,11 @@ impl Db {
         // so no step the workers finish waits on a permit.
         self.core.gate.close();
         if self.workers.is_empty() {
+            // Slice CE (C9c): the encode workers start only with the
+            // others, but are joined whatever happened.
+            if let Some(p) = self.core.encode_pool.as_ref() {
+                p.shutdown();
+            }
             return;
         }
         self.core.state().shutdown = true;
@@ -4185,6 +4257,10 @@ impl Db {
         for h in self.workers.drain(..) {
             // A panic was caught in the thread and poisoned the store.
             let _ = h.join();
+        }
+        // Slice CE (C9c): the encode workers, once no job can queue work.
+        if let Some(p) = self.core.encode_pool.as_ref() {
+            p.shutdown();
         }
     }
 
@@ -5013,7 +5089,7 @@ impl Db {
     /// Slice CE (C9a, design 06 §4.7): the store's compression write mode,
     /// fixed at open from the options alone (the minimum-budget fallback).
     pub fn compression_mode(&self) -> crate::compress::WriteMode {
-        todo!("slice CE (C9a): the minimum-budget fallback")
+        self.core.write_mode
     }
 
     /// Slice 046 (§6): the I/O gate's and the controller's stats.
@@ -6070,6 +6146,7 @@ impl Core {
             table_opts: self.table_opts(),
             tables: &self.tables,
             identity: self.identity,
+            encode: flush_encode(&self.opts, self.write_mode, self.encode_pool.as_ref()),
         };
         write_l0(&out, imm, n, oldest)
     }
@@ -6709,13 +6786,22 @@ impl Core {
             // Slice 046: `P_c`, read once as the job starts.
             read_pages: u64::from(self.gate.compaction_read_pages()),
             table_range_del_bytes: self.opts.table_range_del_bytes,
-            builder_reserve: budget::reserve_terms(&self.opts).1,
+            builder_reserve: budget::reserve_terms_in(&self.opts, self.write_mode).1,
             // M-B conflict ruling (d): the flush term's range tombstone part.
             flush_rd_part: compaction::flush_rd_part(
                 self.opts.memtable_range_del_cap(),
                 DERIVED_RANGE_DEL_MAX,
             ),
             deeper: &deeper,
+            // Slice CE (C9b, §11.1 "Bottommost"): `bottommost_codec` for a
+            // compaction with nothing below its output, else `codec`.
+            encode: job_encode(
+                &self.opts,
+                self.write_mode,
+                self.encode_pool.as_ref(),
+                self.opts.compression.codec_for(bottom),
+                self.opts.table_bytes,
+            ),
         };
 
         // Outputs synced, then their directory entries.
@@ -8335,6 +8421,7 @@ mod tests {
                     origin_shard: 3,
                     writer_epoch: 0,
                 },
+                encode: None,
             };
             let n = 7 + oldest;
             let handle = write_l0(&out, &mem, n, oldest).unwrap();
@@ -8459,6 +8546,7 @@ mod tests {
                 table_opts: Table2Options::default(),
                 tables: &tables,
                 identity: manifest::Identity::default(),
+                encode: None,
             },
             cur: Memtable::charged(Arc::clone(&ledger)),
             held: Held::new(&ledger, &Arc::new(AtomicU64::new(0))),

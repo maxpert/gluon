@@ -1171,4 +1171,7 @@ impl Fs for GatedFs {
     fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
         self.inner.io_clock()
     }
+    fn simulated(&self) -> bool {
+        self.inner.simulated()
+    }
 }

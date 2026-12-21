@@ -279,6 +279,14 @@ pub trait Fs: Send + Sync + Debug {
         None
     }
 
+    /// Slice CE (C9c, design 06 §4.5): whether this is the power-loss
+    /// simulator (`SimFs`). The engine then starts no encode workers and
+    /// encodes on each job's own thread. The default is `false`; a wrapper
+    /// `Fs` forwards its inner file system's.
+    fn simulated(&self) -> bool {
+        false
+    }
+
     /// Reads a whole file.
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
         let f = self.open(path)?;

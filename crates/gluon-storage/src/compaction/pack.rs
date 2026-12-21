@@ -1,0 +1,850 @@
+//! Slice CE (C9b, C9c, C9d, C9e; design 06 §4.2-§4.5, §4.7, §I.4.1): the
+//! packed table writer behind [`super::Output`], shared by flush and
+//! compaction.
+//!
+//! An output with compression on hands every entry to a [`Packer`], which
+//! decides per value and adds it to the table builder, in entry order:
+//!
+//! 1. **Prefix (§4.3), dictionary mode only.** The output's first entries
+//!    are buffered whole until they hold [`compress::PREFIX_BYTES`] (keys,
+//!    values and a 16 B header per entry, [`HDR`]), then up to
+//!    [`compress::HELD_OUT_BYTES`] more: the held-out entries. The buffer
+//!    is bounded by the sum: an entry that would pass it ends the buffer
+//!    before it. No group is written before the decision.
+//! 2. **Decision.** The samples are the prefix's candidates (`Value`
+//!    entries above `min_value_bytes` raw and at most 65,536 B: slice CE
+//!    ruling 3), whole, in order. Under 256 KiB of them, or with no
+//!    held-out candidate (a table that ends inside the prefix: the keep
+//!    rule has no evidence, `KeepScore::keep` with `held_out_raw` 0), the
+//!    table gets no dictionary (slot 0). Otherwise `compress::train`, then
+//!    the keep rule (`compress::score_dictionary` on the held-out
+//!    candidates, capped at 256 KiB; the saving scaled to the table's
+//!    expected candidate bytes, [`expected_candidates`]).
+//! 3. **The gate (§4.4), per value, in entry order.** A batch is the
+//!    candidates of one group (key page); batch `k` is in skip mode when
+//!    fewer than 1 in 16 of batch `k − 2`'s attempts packed (batches 0 and
+//!    1 never): it tries only its candidates `0, 8, 16, ..`. A tried
+//!    candidate is packed (`ValueEncoder::pack`: the 12.5% rule and
+//!    verify-after-encode) or stored raw. A value that closes the open
+//!    group is decided again under the new group, where it is candidate
+//!    0 and always tried; if that packs, the open group is closed before
+//!    it (`Table2Builder::close_group`), so a value is always decided
+//!    under the batch of the group that holds it.
+//! 4. **Placement** by the stored length: the builder's (`add_packed`:
+//!    kind 2 at or under the cutoff, kind 5 above; a raw value as `add`).
+//!
+//! With encode workers ([`compress::EncodePool`], C9c) every candidate is
+//! sent ahead to them as it arrives, in a window of at most `threads ×
+//! ENCODE_WINDOW_BYTES` queued bytes; the gate takes the results in entry
+//! order, and a result the skip rule says was not tried is dropped. So the
+//! bytes do not depend on the thread count (§4.5): threads change only the
+//! work wasted in skip mode.
+//!
+//! **The cut (C9d, Q8):** [`Packer::reaches`] answers the compaction's
+//! size rule on stored bytes: `Σ key + stored + 16` over the entries
+//! committed. While the window holds entries their raw size bounds them
+//! from above; only when that bound reaches the cut is the window drained
+//! and the exact size compared, so the cut points are those of an encode
+//! on the job thread. While the prefix is buffered nothing is stored yet:
+//! the buffered entries count raw until that reaches the cut, and from
+//! then on each candidate counts its stored length without a dictionary
+//! (an estimate; exact when the table then ends inside the prefix, since
+//! such a table gets slot 0).
+//!
+//! What a packer holds (the prefix buffer, the window, its encoder, the
+//! dictionary) is charged to the background share; `budget::encode_term`
+//! bounds it.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::mpsc;
+
+use crate::budget::{self, Charge, Ledger};
+use crate::compress::{
+    self, EncodeDone, EncodePool, EncodeTask, MAX_RAW_LEN, TableEncDict, ValueEncoder,
+};
+use crate::error::{Error, Result};
+use crate::key::{Kind, Seq};
+use crate::table2::{FileSink, Table2Builder};
+
+use super::ENTRY_OVERHEAD;
+
+/// The prefix buffer's header per entry: `original` (u64), the value's
+/// length (u32), the key's (u16), the kind (u8) and whether the stored
+/// seq is 0 (u8). So an entry takes `16 + key + value` bytes of the
+/// buffer, the per-entry estimate of a compaction's cut.
+const HDR: usize = compress::PREFIX_ENTRY_OVERHEAD;
+const _: () = assert!(HDR == 16 && ENTRY_OVERHEAD as usize == HDR);
+
+/// The prefix buffer's bound: the prefix and the held-out entries.
+const CAP: usize = compress::PREFIX_BUFFER_BYTES as usize;
+
+/// The smallest capacity the prefix buffer grows to.
+const ARENA_MIN: usize = 64 << 10;
+
+/// Bookkeeping a window entry costs besides its key and value.
+const QUEUED_OVERHEAD: usize = 64;
+
+/// How a table writer encodes (design 06 §4.2-§4.5): given to an
+/// [`super::Output`] whose codec is simdlz.
+#[derive(Debug, Clone)]
+pub(crate) struct Encode {
+    /// `WriteMode::Dictionaries`: a prefix and a per-table dictionary;
+    /// otherwise (`NoDictionary`) every table is slot 0.
+    pub dictionaries: bool,
+    /// `compression.min_value_bytes`.
+    pub min_value_bytes: usize,
+    /// The table's expected size in bytes, for the keep rule's scaling
+    /// (`table_bytes` for a compaction, `memtable_bytes` for a flush).
+    pub target_bytes: u64,
+    /// The store's encode workers; `None`: encode on the job's thread.
+    pub pool: Option<Arc<EncodePool>>,
+}
+
+/// One entry, borrowed.
+#[derive(Clone, Copy)]
+struct Ent<'a> {
+    key: &'a [u8],
+    seq: Seq,
+    original: Seq,
+    kind: Kind,
+    value: &'a [u8],
+}
+
+impl Ent<'_> {
+    /// The cut's raw estimate of the entry (and its bytes in the buffer).
+    fn raw_size(&self) -> u64 {
+        (HDR + self.key.len() + self.value.len()) as u64
+    }
+}
+
+/// A gate candidate (§4.3, §4.4 step 2, ruling 3): a `Value` above
+/// `min` raw and at most 65,536 B.
+#[inline]
+fn is_candidate(kind: Kind, len: usize, min: usize) -> bool {
+    kind == Kind::Value && len > min && len <= MAX_RAW_LEN
+}
+
+/// Appends `e` to the prefix buffer.
+fn put_entry(arena: &mut Vec<u8>, e: &Ent<'_>) {
+    // Stored seqs are the original or 0 (a zeroed version, slice 060).
+    let zeroed = e.seq != e.original && e.seq == 0;
+    debug_assert!(
+        e.seq == e.original || zeroed,
+        "a stored seq is its original or 0"
+    );
+    arena.extend_from_slice(&e.original.to_le_bytes());
+    arena.extend_from_slice(&(e.value.len() as u32).to_le_bytes());
+    arena.extend_from_slice(&(e.key.len() as u16).to_le_bytes());
+    arena.push(e.kind as u8);
+    arena.push(u8::from(zeroed));
+    arena.extend_from_slice(e.key);
+    arena.extend_from_slice(e.value);
+}
+
+/// The entry at `at` of a prefix buffer [`put_entry`] wrote, and where the
+/// next one starts. `Err` on a buffer it did not write (a bug).
+fn read_entry(arena: &[u8], at: usize) -> Result<(Ent<'_>, usize)> {
+    let bad = || Error::corruption("packer: a damaged prefix buffer");
+    let h = arena.get(at..at + HDR).ok_or_else(bad)?;
+    let original = u64::from_le_bytes(h[0..8].try_into().map_err(|_| bad())?);
+    let vlen = u32::from_le_bytes(h[8..12].try_into().map_err(|_| bad())?) as usize;
+    let klen = usize::from(u16::from_le_bytes(h[12..14].try_into().map_err(|_| bad())?));
+    let kind = Kind::from_u8(h[14]).ok_or_else(bad)?;
+    let seq = if h[15] == 1 { 0 } else { original };
+    let k0 = at + HDR;
+    let key = arena.get(k0..k0 + klen).ok_or_else(bad)?;
+    let value = arena.get(k0 + klen..k0 + klen + vlen).ok_or_else(bad)?;
+    Ok((
+        Ent {
+            key,
+            seq,
+            original,
+            kind,
+            value,
+        },
+        k0 + klen + vlen,
+    ))
+}
+
+/// Every entry of a prefix buffer, in order.
+fn entries(arena: &[u8]) -> impl Iterator<Item = Result<(usize, Ent<'_>)>> + '_ {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        if at >= arena.len() {
+            return None;
+        }
+        Some(read_entry(arena, at).map(|(e, next)| {
+            let start = at;
+            at = next;
+            (start, e)
+        }))
+    })
+}
+
+/// §4.3 "Scale the saving to the table's expected candidate bytes": the
+/// buffered entries' candidate bytes `cand` when the table ended inside
+/// the buffer; otherwise scaled from the buffered bytes `buffered` to the
+/// table's expected size `target` (never below `cand`).
+fn expected_candidates(cand: u64, buffered: u64, target: u64, ended: bool) -> u64 {
+    if ended || buffered == 0 || target <= buffered {
+        return cand;
+    }
+    let t = u128::from(cand) * u128::from(target) / u128::from(buffered);
+    u64::try_from(t).unwrap_or(u64::MAX).max(cand)
+}
+
+/// The cut's estimate of one entry while the prefix is buffered: its
+/// stored length without a dictionary for a candidate that packs, else
+/// its raw length.
+fn estimate(enc: &mut Option<ValueEncoder>, min: usize, e: &Ent<'_>) -> Result<u64> {
+    let len = if is_candidate(e.kind, e.value.len(), min) {
+        compress::encode_one(enc, e.value, None, min)?.map_or(e.value.len(), |s| s.len())
+    } else {
+        e.value.len()
+    };
+    Ok((HDR + e.key.len() + len) as u64)
+}
+
+/// The prefix buffer (§4.3).
+struct Prefix {
+    /// Entries as [`put_entry`] writes them; at most [`CAP`] bytes.
+    arena: Vec<u8>,
+    /// Where the prefix ends (the held-out entries start), once it holds
+    /// [`compress::PREFIX_BYTES`].
+    prefix_end: Option<usize>,
+    /// The cut's estimate of the buffered entries, once their raw size
+    /// reached a cut ([`estimate`]).
+    est: Option<u64>,
+}
+
+/// §4.4: the skip rule's state, per group of the table.
+#[derive(Debug, Default)]
+struct Gate {
+    /// The ordinal of the open group the counters are for.
+    group: u64,
+    /// (attempts, passes) of the batches of groups `group − 2` and
+    /// `group − 1`.
+    back2: (u64, u64),
+    back1: (u64, u64),
+    /// The open group's batch: attempts, passes, candidates.
+    att: u64,
+    pass: u64,
+    cands: u64,
+}
+
+impl Gate {
+    /// Moves to group `g` (at or after the current one).
+    fn roll_to(&mut self, g: u64) {
+        while self.group < g {
+            self.back2 = self.back1;
+            self.back1 = (self.att, self.pass);
+            self.att = 0;
+            self.pass = 0;
+            self.cands = 0;
+            self.group += 1;
+        }
+    }
+
+    /// Whether the open group's batch is in skip mode: fewer than 1 in 16
+    /// of batch `group − 2`'s attempts passed (batches 0 and 1 never).
+    fn skip(&self) -> bool {
+        let (a, p) = self.back2;
+        self.group >= 2 && a > 0 && 16 * p < a
+    }
+
+    /// Whether the next candidate of the open group's batch is tried.
+    fn tries_next(&self) -> bool {
+        !self.skip() || self.cands.is_multiple_of(8)
+    }
+
+    /// Counts one candidate of the open group: `tried`, and if so whether
+    /// it packed.
+    fn count(&mut self, tried: bool, packed: bool) {
+        self.cands += 1;
+        self.att += u64::from(tried);
+        self.pass += u64::from(tried && packed);
+    }
+}
+
+/// One entry waiting in the encode-ahead window (C9c).
+struct Queued {
+    key: Vec<u8>,
+    seq: Seq,
+    original: Seq,
+    kind: Kind,
+    /// The value; `None` while a worker holds it.
+    value: Option<Vec<u8>>,
+    /// The candidate's encode, once known (`Some(None)`: raw). Always
+    /// `None` for a non-candidate.
+    result: Option<Option<Vec<u8>>>,
+    candidate: bool,
+    /// The cut's raw estimate of the entry.
+    raw: u64,
+}
+
+/// The encode-ahead window (C9c, §4.5).
+struct Window {
+    pool: Arc<EncodePool>,
+    tx: mpsc::Sender<EncodeDone>,
+    rx: mpsc::Receiver<EncodeDone>,
+    queue: VecDeque<Queued>,
+    /// The ticket of `queue[0]`; tickets number every queued entry.
+    head: u64,
+    /// Bytes held: queued keys and values, results, bookkeeping.
+    bytes: usize,
+    /// The cut's raw estimate of the queued entries.
+    est: u64,
+    /// The bound on `bytes`: `threads × ENCODE_WINDOW_BYTES`.
+    cap: usize,
+}
+
+impl Window {
+    fn new(pool: Arc<EncodePool>) -> Window {
+        let (tx, rx) = mpsc::channel();
+        let cap = pool.threads().max(1) * compress::ENCODE_WINDOW_BYTES;
+        Window {
+            pool,
+            tx,
+            rx,
+            queue: VecDeque::new(),
+            head: 0,
+            bytes: 0,
+            est: 0,
+            cap,
+        }
+    }
+
+    /// Waits until the head entry's encode is known.
+    fn wait_head(&mut self) -> Result<()> {
+        loop {
+            match self.queue.front() {
+                Some(q) if q.candidate && q.result.is_none() => {}
+                _ => return Ok(()),
+            }
+            let d = self.rx.recv().map_err(|_| {
+                Error::InvalidArgument("packer: the encode workers are gone".into())
+            })?;
+            let i = d
+                .ticket
+                .checked_sub(self.head)
+                .and_then(|i| usize::try_from(i).ok());
+            let Some(q) = i.and_then(|i| self.queue.get_mut(i)) else {
+                return Err(Error::InvalidArgument(
+                    "packer: an encode result for no queued entry".into(),
+                ));
+            };
+            let stored = d.result?;
+            self.bytes += stored.as_ref().map_or(0, Vec::len);
+            q.value = Some(d.value);
+            q.result = Some(stored);
+        }
+    }
+
+    /// Takes the head entry, its encode known.
+    fn pop(&mut self) -> Result<Option<Queued>> {
+        self.wait_head()?;
+        let Some(q) = self.queue.pop_front() else {
+            return Ok(None);
+        };
+        self.head += 1;
+        self.bytes -= Self::held(&q);
+        self.est -= q.raw;
+        Ok(Some(q))
+    }
+
+    /// The bytes `q` holds in the window.
+    fn held(q: &Queued) -> usize {
+        q.key.len()
+            + q.value.as_ref().map_or(0, Vec::len)
+            + q.result
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or(0, Vec::len)
+            + QUEUED_OVERHEAD
+    }
+}
+
+/// The packed writer of one output (module docs).
+pub(crate) struct Packer {
+    cfg: Encode,
+    prefix: Option<Prefix>,
+    /// The table's dictionary, once kept (slot 1).
+    dict: Option<Arc<TableEncDict>>,
+    /// The job thread's encoder, made on first use.
+    enc: Option<ValueEncoder>,
+    gate: Gate,
+    window: Option<Window>,
+    /// The cut's size of the entries committed to the builder: `Σ key +
+    /// stored + 16`.
+    committed: u64,
+    charge: Charge,
+}
+
+impl std::fmt::Debug for Packer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Packer")
+            .field("cfg", &self.cfg)
+            .field("buffering", &self.prefix.is_some())
+            .field("dict", &self.dict.as_ref().map(|d| d.id()))
+            .field("committed", &self.committed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Packer {
+    pub(crate) fn new(cfg: Encode, ledger: &Arc<Ledger>) -> Packer {
+        let prefix = cfg.dictionaries.then(|| Prefix {
+            arena: Vec::new(),
+            prefix_end: None,
+            est: None,
+        });
+        let window = cfg.pool.as_ref().map(|p| Window::new(Arc::clone(p)));
+        Packer {
+            cfg,
+            prefix,
+            dict: None,
+            enc: None,
+            gate: Gate::default(),
+            window,
+            committed: 0,
+            charge: Charge::new(ledger, budget::Kind::Background, 0),
+        }
+    }
+
+    /// The bytes the packer holds, by capacity where it has one.
+    fn held(&self) -> u64 {
+        let prefix = self.prefix.as_ref().map_or(0, |p| p.arena.capacity());
+        let window = self.window.as_ref().map_or(0, |w| {
+            w.bytes + w.queue.capacity() * std::mem::size_of::<Queued>()
+        });
+        let enc = self.enc.as_ref().map_or(0, ValueEncoder::memory_bytes);
+        let dict = if self.dict.is_some() {
+            compress::ENC_DICT_BYTES as usize
+        } else {
+            0
+        };
+        (prefix + window + enc + dict) as u64
+    }
+
+    fn recharge(&mut self) {
+        let h = self.held();
+        self.charge.set(h);
+    }
+
+    /// Takes one entry, in internal order (`seq` is the stored seq: the
+    /// original or 0).
+    pub(crate) fn push(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        kind: Kind,
+        value: &[u8],
+    ) -> Result<()> {
+        let e = Ent {
+            key,
+            seq,
+            original,
+            kind,
+            value,
+        };
+        if let Some(p) = self.prefix.as_mut() {
+            let m = HDR + key.len() + value.len();
+            if p.arena.len() + m <= CAP {
+                let need = p.arena.len() + m;
+                if need > p.arena.capacity() {
+                    // `need <= CAP` (above) and `ARENA_MIN < CAP`.
+                    let want = need
+                        .max(p.arena.capacity().saturating_mul(2))
+                        .clamp(ARENA_MIN, CAP);
+                    p.arena.reserve_exact(want - p.arena.len());
+                }
+                put_entry(&mut p.arena, &e);
+                if p.prefix_end.is_none() && p.arena.len() >= compress::PREFIX_BYTES {
+                    p.prefix_end = Some(p.arena.len());
+                }
+                if p.est.is_some() {
+                    let add = estimate(&mut self.enc, self.cfg.min_value_bytes, &e)?;
+                    if let Some(x) = self.prefix.as_mut().and_then(|p| p.est.as_mut()) {
+                        *x += add;
+                    }
+                }
+                self.recharge();
+                return Ok(());
+            }
+            // The entry would pass the buffer: decide with what it holds.
+            self.decide(b, false)?;
+        }
+        self.feed(b, e)
+    }
+
+    /// The compaction's size rule on stored bytes (C9d): whether the
+    /// output's size plus `pending` (the section bytes) reaches
+    /// `table_bytes`. Exact on the entries committed; the window is
+    /// drained only when its raw bound reaches the cut.
+    pub(crate) fn reaches(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        table_bytes: u64,
+        pending: u64,
+    ) -> Result<bool> {
+        let reach = |x: u64| x.saturating_add(pending) >= table_bytes;
+        if let Some(p) = self.prefix.as_mut() {
+            if !reach(p.arena.len() as u64) {
+                return Ok(false);
+            }
+            if p.est.is_none() {
+                let mut est = 0u64;
+                for r in entries(&p.arena) {
+                    let (_, e) = r?;
+                    est += estimate(&mut self.enc, self.cfg.min_value_bytes, &e)?;
+                }
+                p.est = Some(est);
+            }
+            let est = p.est.unwrap_or(u64::MAX);
+            self.recharge();
+            return Ok(reach(est));
+        }
+        let bound = self
+            .committed
+            .saturating_add(self.window.as_ref().map_or(0, |w| w.est));
+        if !reach(bound) {
+            return Ok(false);
+        }
+        self.drain(b)?;
+        Ok(reach(self.committed))
+    }
+
+    /// Ends the table: the decision if the prefix is still buffered, then
+    /// every entry committed. The builder may then finish.
+    pub(crate) fn finish(&mut self, b: &mut Table2Builder<FileSink>) -> Result<()> {
+        if self.prefix.is_some() {
+            self.decide(b, true)?;
+        }
+        self.drain(b)?;
+        self.enc = None;
+        self.recharge();
+        Ok(())
+    }
+
+    /// §4.3: the dictionary decision over the buffered entries, then the
+    /// entries, in order. `ended`: the table ends with them.
+    fn decide(&mut self, b: &mut Table2Builder<FileSink>, ended: bool) -> Result<()> {
+        let Some(p) = self.prefix.take() else {
+            return Ok(());
+        };
+        let min = self.cfg.min_value_bytes;
+        let end = p.prefix_end.unwrap_or(p.arena.len());
+        let mut samples: Vec<&[u8]> = Vec::new();
+        let mut held: Vec<&[u8]> = Vec::new();
+        let (mut sample_bytes, mut cand) = (0u64, 0u64);
+        for r in entries(&p.arena) {
+            let (at, e) = r?;
+            if !is_candidate(e.kind, e.value.len(), min) {
+                continue;
+            }
+            cand += e.value.len() as u64;
+            if at < end {
+                sample_bytes += e.value.len() as u64;
+                samples.push(e.value);
+            } else {
+                held.push(e.value);
+            }
+        }
+        // Under 256 KiB of samples `train` keeps nothing; with no held-out
+        // candidate the keep rule has no evidence and keeps nothing either
+        // (`KeepScore::keep`), so neither trains.
+        let dict = if sample_bytes >= compress::MIN_TRAIN_BYTES as u64 && !held.is_empty() {
+            // A training error keeps no dictionary: the table is slot 0.
+            match compress::train(&samples, min) {
+                Ok(Some(d)) => {
+                    if self.enc.is_none() {
+                        self.enc = Some(ValueEncoder::new()?);
+                    }
+                    let keep = match self.enc.as_mut() {
+                        Some(enc) => {
+                            let score = compress::score_dictionary(enc, &d, &held, min);
+                            let t = expected_candidates(
+                                cand,
+                                p.arena.len() as u64,
+                                self.cfg.target_bytes,
+                                ended,
+                            );
+                            score.keep(d.as_bytes().len(), t)
+                        }
+                        None => false,
+                    };
+                    keep.then_some(d)
+                }
+                Ok(None) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+        drop(samples);
+        drop(held);
+        if let Some(d) = dict {
+            b.set_dictionary(d.as_bytes())?;
+            self.dict = Some(Arc::new(d));
+        }
+        self.recharge();
+        for r in entries(&p.arena) {
+            let (_, e) = r?;
+            self.feed(b, e)?;
+        }
+        drop(p);
+        self.recharge();
+        Ok(())
+    }
+
+    /// An entry after the decision: committed now, or queued in the
+    /// window behind the entries before it.
+    fn feed(&mut self, b: &mut Table2Builder<FileSink>, e: Ent<'_>) -> Result<()> {
+        let min = self.cfg.min_value_bytes;
+        let candidate = is_candidate(e.kind, e.value.len(), min);
+        let queue = match self.window.as_ref() {
+            Some(w) => candidate || !w.queue.is_empty(),
+            None => false,
+        };
+        if !queue {
+            return self.commit(b, e, None);
+        }
+        let dict = self.dict.clone();
+        let Some(w) = self.window.as_mut() else {
+            return self.commit(b, e, None);
+        };
+        let ticket = w.head + w.queue.len() as u64;
+        let mut q = Queued {
+            key: e.key.to_vec(),
+            seq: e.seq,
+            original: e.original,
+            kind: e.kind,
+            value: None,
+            result: None,
+            candidate,
+            raw: e.raw_size(),
+        };
+        if candidate {
+            let task = EncodeTask {
+                ticket,
+                value: e.value.to_vec(),
+                dict,
+                min_value_bytes: min,
+                reply: w.tx.clone(),
+            };
+            if let Err(task) = w.pool.submit(task) {
+                // The pool is shut down: encode here.
+                let r =
+                    compress::encode_one(&mut self.enc, &task.value, task.dict.as_deref(), min)?;
+                q.value = Some(task.value);
+                q.result = Some(r);
+            }
+        } else {
+            q.value = Some(e.value.to_vec());
+        }
+        let Some(w) = self.window.as_mut() else {
+            return Err(Error::InvalidArgument("packer: no window".into()));
+        };
+        w.bytes += Window::held(&q) + if q.value.is_none() { e.value.len() } else { 0 };
+        w.est += q.raw;
+        w.queue.push_back(q);
+        while self.window.as_ref().is_some_and(|w| w.bytes > w.cap) {
+            self.pop_commit(b)?;
+        }
+        self.recharge();
+        Ok(())
+    }
+
+    /// Commits the window's head entry. `false` when the window is empty.
+    fn pop_commit(&mut self, b: &mut Table2Builder<FileSink>) -> Result<bool> {
+        let Some(w) = self.window.as_mut() else {
+            return Ok(false);
+        };
+        let Some(q) = w.pop()? else {
+            return Ok(false);
+        };
+        let value = q.value.unwrap_or_default();
+        let e = Ent {
+            key: &q.key,
+            seq: q.seq,
+            original: q.original,
+            kind: q.kind,
+            value: &value,
+        };
+        self.commit(b, e, q.result)?;
+        Ok(true)
+    }
+
+    /// Commits every entry of the window.
+    fn drain(&mut self, b: &mut Table2Builder<FileSink>) -> Result<()> {
+        while self.pop_commit(b)? {}
+        self.recharge();
+        Ok(())
+    }
+
+    /// The candidate's encode: `ready` from a worker, else here.
+    fn encoded(
+        &mut self,
+        value: &[u8],
+        ready: &mut Option<Option<Vec<u8>>>,
+    ) -> Result<Option<Vec<u8>>> {
+        match ready.take() {
+            Some(r) => Ok(r),
+            None => compress::encode_one(
+                &mut self.enc,
+                value,
+                self.dict.as_deref(),
+                self.cfg.min_value_bytes,
+            ),
+        }
+    }
+
+    /// Adds `e` to the builder under the gate (§4.4), in entry order.
+    fn commit(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        e: Ent<'_>,
+        mut ready: Option<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let size = |len: usize| (HDR + e.key.len() + len) as u64;
+        if !is_candidate(e.kind, e.value.len(), self.cfg.min_value_bytes) {
+            b.add_original(e.key, e.seq, e.original, e.kind, e.value)?;
+            self.committed += size(e.value.len());
+            return Ok(());
+        }
+        self.gate.roll_to(b.open_group());
+        if self.gate.tries_next() {
+            let stored = self.encoded(e.value, &mut ready)?;
+            let len = match &stored {
+                Some(s) => {
+                    b.add_packed_original(e.key, e.seq, e.original, s)?;
+                    s.len()
+                }
+                None => {
+                    b.add_original(e.key, e.seq, e.original, e.kind, e.value)?;
+                    e.value.len()
+                }
+            };
+            // A value that closed the group is candidate 0 of the new
+            // one, tried there too: the same encode.
+            self.gate.roll_to(b.open_group());
+            self.gate.count(true, stored.is_some());
+            self.committed += size(len);
+            return Ok(());
+        }
+        // Not tried in this batch (skip mode). Stored raw, it would close
+        // the open group: decided again under the new group, where it is
+        // candidate 0 and tried.
+        if b.would_close(e.key, e.seq, e.value.len(), false) {
+            let stored = self.encoded(e.value, &mut ready)?;
+            let len = match &stored {
+                Some(s) => {
+                    b.close_group(e.key, e.seq)?;
+                    b.add_packed_original(e.key, e.seq, e.original, s)?;
+                    s.len()
+                }
+                None => {
+                    b.add_original(e.key, e.seq, e.original, e.kind, e.value)?;
+                    e.value.len()
+                }
+            };
+            self.gate.roll_to(b.open_group());
+            self.gate.count(true, stored.is_some());
+            self.committed += size(len);
+            return Ok(());
+        }
+        b.add_original(e.key, e.seq, e.original, e.kind, e.value)?;
+        self.gate.count(false, false);
+        self.committed += size(e.value.len());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_entries_round_trip() {
+        let mut a = Vec::new();
+        let es = [
+            Ent {
+                key: b"k1",
+                seq: 7,
+                original: 7,
+                kind: Kind::Value,
+                value: b"v1",
+            },
+            Ent {
+                key: b"",
+                seq: 0,
+                original: 9,
+                kind: Kind::Tombstone,
+                value: b"",
+            },
+            Ent {
+                key: &[0xFF; 1024],
+                seq: 0,
+                original: 0,
+                kind: Kind::Value,
+                value: &[3; 70_000],
+            },
+        ];
+        for e in &es {
+            put_entry(&mut a, e);
+        }
+        assert_eq!(
+            a.len() as u64,
+            es.iter().map(Ent::raw_size).sum::<u64>(),
+            "an entry takes 16 + key + value bytes"
+        );
+        let got: Vec<_> = entries(&a).map(|r| r.unwrap().1).collect();
+        assert_eq!(got.len(), 3);
+        for (g, e) in got.iter().zip(&es) {
+            assert_eq!(
+                (g.key, g.seq, g.original, g.kind, g.value),
+                (e.key, e.seq, e.original, e.kind, e.value)
+            );
+        }
+        assert!(read_entry(&a[..a.len() - 1], 0).is_ok());
+        assert!(
+            entries(&a[..a.len() - 1]).any(|r| r.is_err()),
+            "a short buffer is an error"
+        );
+    }
+
+    #[test]
+    fn the_gate_follows_the_batch_two_back() {
+        let mut g = Gate::default();
+        // Batch 0: 16 attempts, none packed; batch 1: one packed.
+        for _ in 0..16 {
+            assert!(g.tries_next());
+            g.count(true, false);
+        }
+        g.roll_to(1);
+        assert!(!g.skip(), "batch 1 never skips");
+        g.count(true, true);
+        g.roll_to(2);
+        assert!(g.skip(), "batch 2: batch 0 passed 0 of 16");
+        assert!(g.tries_next(), "candidate 0 is always tried");
+        g.count(true, true);
+        for i in 1..9 {
+            assert_eq!(g.tries_next(), i % 8 == 0, "candidate {i}");
+            g.count(g.tries_next(), false);
+        }
+        g.roll_to(3);
+        assert!(!g.skip(), "batch 3: batch 1 passed 1 of 1");
+        g.roll_to(4);
+        assert!(!g.skip(), "batch 4: batch 2 passed 1 of its 2 attempts");
+    }
+
+    #[test]
+    fn expected_candidates_scale_up_only() {
+        assert_eq!(expected_candidates(100, 1_000, 10_000, false), 1_000);
+        assert_eq!(expected_candidates(100, 1_000, 10_000, true), 100);
+        assert_eq!(expected_candidates(100, 1_000, 500, false), 100);
+        assert_eq!(expected_candidates(100, 0, 500, false), 100);
+    }
+}

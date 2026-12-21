@@ -166,11 +166,56 @@ fn head_cost(block_bytes: u64) -> u64 {
 /// and filter it builds are the new table's metadata, charged to the
 /// metadata share. So a flush's reserve does not grow with the memtable.
 fn flush_reserve(o: &Options) -> u64 {
+    flush_base(o).saturating_add(encode_term(o, true))
+}
+
+/// [`flush_reserve`] without the encode term (compression off).
+fn flush_base(o: &Options) -> u64 {
     JOB_FIXED
         .saturating_add(WRITE_BUFFER)
         .saturating_add(block_cost(o.block_bytes as u64))
         .saturating_add(range_del_flush_extra(o.memtable_range_del_cap()))
         .saturating_add(ilv_held(o))
+}
+
+/// Slice CE (C9a, design 06 §4.7): what one job that builds a table adds
+/// with compression on ([`CompressionOptions::is_on`]); 0 with it off. A
+/// function of the options alone:
+///
+/// ```text
+/// encode term = (threads + 1) × ENCODER_CONTEXT_BYTES   the workers' and the job's own context
+///             + threads × ENCODE_WINDOW_TERM             the encode-ahead window
+///             + ENCODE_SCRATCH_BYTES                     the job's output buffer
+///   with dictionaries (`dict`):
+///             + PREFIX_BUFFER_BYTES                      4 MiB + 256 KiB of whole entries
+///             + ENC_DICT_BYTES                           the EncoderDict and the builder's copy
+///             + TRAINER_BYTES                            the trainer while it runs
+/// ```
+///
+/// The flush and the compaction terms each hold it once (each job has one
+/// output open). A compaction decodes its packed inputs through the
+/// store's decoder pool (slice CC), which is charged at every open, so it
+/// adds nothing here (slice CE ruling 5).
+///
+/// [`CompressionOptions::is_on`]: crate::compress::CompressionOptions::is_on
+fn encode_term(o: &Options, dict: bool) -> u64 {
+    use crate::compress as c;
+    if !o.compression.is_on() {
+        return 0;
+    }
+    let threads = u64::from(o.compression.threads);
+    let mut t = threads
+        .saturating_add(1)
+        .saturating_mul(c::ENCODER_CONTEXT_BYTES)
+        .saturating_add(threads.saturating_mul(c::ENCODE_WINDOW_TERM))
+        .saturating_add(c::ENCODE_SCRATCH_BYTES);
+    if dict {
+        t = t
+            .saturating_add(c::PREFIX_BUFFER_BYTES)
+            .saturating_add(c::ENC_DICT_BYTES)
+            .saturating_add(c::TRAINER_BYTES);
+    }
+    t
 }
 
 /// IL3 (design 06 §I.4.3): the pages an ILV table builder holds back, as
@@ -233,6 +278,11 @@ fn range_del_flush_extra(cap: u64) -> u64 {
 /// `output_key_limit` keys (at least one hash chunk). The output's
 /// index and filter are its metadata, as for a flush.
 fn compaction_reserve(o: &Options) -> u64 {
+    compaction_base(o).saturating_add(encode_term(o, true))
+}
+
+/// [`compaction_reserve`] without the encode term (compression off).
+fn compaction_base(o: &Options) -> u64 {
     let block = o.block_bytes as u64;
     let heads = (o.l0_stop() as u64)
         .saturating_add(o.max_imms as u64)
@@ -326,8 +376,38 @@ pub fn reserve_terms(o: &Options) -> (u64, u64) {
 /// no-dictionary mode. Equal to [`reserve_terms`] with compression off.
 #[doc(hidden)]
 pub fn reserve_terms_no_dictionary(o: &Options) -> (u64, u64) {
-    let _ = o;
-    todo!("slice CE (C9a): the no-dictionary reserve")
+    (
+        flush_base(o).saturating_add(encode_term(o, false)),
+        compaction_base(o).saturating_add(encode_term(o, false)),
+    )
+}
+
+/// Slice CE (C9a, design 06 §4.7): the reserve terms of a store opened in
+/// `mode` (the no-dictionary terms in [`WriteMode::NoDictionary`]).
+///
+/// [`WriteMode::NoDictionary`]: crate::compress::WriteMode::NoDictionary
+pub(crate) fn reserve_terms_in(o: &Options, mode: crate::compress::WriteMode) -> (u64, u64) {
+    match mode {
+        crate::compress::WriteMode::NoDictionary => reserve_terms_no_dictionary(o),
+        _ => reserve_terms(o),
+    }
+}
+
+/// Slice CE (C9a, design 06 §4.7 "The minimum-budget fallback is
+/// deterministic"): the write mode a store opens in, from the options
+/// alone: `Off` with compression off; `Dictionaries` when the budget holds
+/// the full reserve; `NoDictionary` when it holds the reserve without the
+/// dictionary terms only. ([`Limits::of`] refuses a budget that holds
+/// neither.)
+pub(crate) fn write_mode(o: &Options) -> crate::compress::WriteMode {
+    use crate::compress::WriteMode;
+    if !o.compression.is_on() {
+        WriteMode::Off
+    } else if Limits::split(o, background_reserve(o)).is_ok() {
+        WriteMode::Dictionaries
+    } else {
+        WriteMode::NoDictionary
+    }
 }
 
 /// Slice CC (C7, design 06 §5.3): the decoder pool's fixed term,
@@ -362,14 +442,50 @@ impl Limits {
     /// below 256 MiB, or memtables + block cache + background + 16 MiB
     /// over the budget (or over `u64`). The refusal names every share and
     /// its size in bytes.
+    ///
+    /// Slice CE (C9a, design 06 §4.7): with compression on, a budget that
+    /// does not hold the full reserve but holds the reserve without the
+    /// dictionary terms opens in no-dictionary mode, its background share
+    /// those terms' sum ([`write_mode`]); one that holds neither is
+    /// refused, naming the budget needed.
     pub(crate) fn of(o: &Options) -> Result<Limits> {
+        let full = Limits::split(o, background_reserve(o));
+        if full.is_ok() || !o.compression.is_on() || o.memory_budget < MIN_MEMORY_BUDGET {
+            return full;
+        }
+        let (f, c) = reserve_terms_no_dictionary(o);
+        let lean = f.saturating_add(c);
+        Limits::split(o, lean).map_err(|e| {
+            let need = memtables_share(o)
+                .map(|m| {
+                    m.saturating_add(o.block_cache_bytes)
+                        .saturating_add(lean)
+                        .saturating_add(decoder_pool_bytes(o))
+                        .saturating_add(MIN_METADATA_BYTES)
+                })
+                .unwrap_or(u64::MAX);
+            let e = match e {
+                Error::InvalidArgument(m) => m,
+                other => other.to_string(),
+            };
+            Error::InvalidArgument(format!(
+                "{e}; with compression on the store needs a memory_budget of at least \
+                 {need} B (its shares with the background reserve of no-dictionary mode, \
+                 {lean} B; the full reserve is {} B)",
+                background_reserve(o)
+            ))
+        })
+    }
+
+    /// The shares of `o.memory_budget` with a background share of
+    /// `background`, or why they do not fit.
+    fn split(o: &Options, background: u64) -> Result<Limits> {
         let budget = o.memory_budget;
         if budget < MIN_MEMORY_BUDGET {
             return Err(Error::InvalidArgument(format!(
                 "memory_budget {budget} B is below the minimum {MIN_MEMORY_BUDGET} B (256 MiB)"
             )));
         }
-        let background = background_reserve(o);
         let block_cache = o.block_cache_bytes;
         // Slice CC (C7, review round 3 m5): the decoder pool's fixed term
         // is taken from what would be the metadata share.

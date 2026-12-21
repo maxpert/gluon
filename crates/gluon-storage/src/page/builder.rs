@@ -460,6 +460,79 @@ impl GroupBuilder {
         }
     }
 
+    /// Slice CE (C9b, design 06 §4.4: "a value that closes the open group
+    /// is decided again under the new group"): whether a `Value` entry
+    /// `(key, seq)` of `len` stored bytes (`packed`: a packed value's
+    /// stored bytes, placed as [`GroupBuilder::add_packed`] places them;
+    /// else a raw value, as [`GroupBuilder::add`]) would close the open
+    /// key page before it is added. Changes nothing. `false` with no open
+    /// page, on an index builder, and for a length `add` would reject.
+    pub(crate) fn would_close(&self, key: &[u8], seq: Seq, len: usize, packed: bool) -> bool {
+        if self.open.is_empty() || self.mode != Mode::Key {
+            return false;
+        }
+        let same_key = self.same_key_as_last(key, seq);
+        let vk = if packed {
+            if len <= self.cutoffs.limit(same_key) {
+                ValueKind::PackedValue
+            } else {
+                ValueKind::PackedRun
+            }
+        } else {
+            match self
+                .cutoffs
+                .class(len, same_key && !planted(Canary::OldVersionInline))
+            {
+                Ok(k) => k,
+                Err(_) => return false,
+            }
+        };
+        let (vheap_add, run_add) = match vk {
+            ValueKind::Inline | ValueKind::PackedValue => (len, 0),
+            ValueKind::Large => (LARGE_REF_LEN, 0),
+            ValueKind::Run => (0, self.run_bytes(len)),
+            ValueKind::PackedRun => (0, len),
+            ValueKind::Tombstone => (0, 0),
+        };
+        if self.ilv.is_some() {
+            self.closes_before::<true>(key, seq, vk, len, vheap_add, run_add)
+        } else {
+            self.closes_before::<false>(key, seq, vk, len, vheap_add, run_add)
+        }
+    }
+
+    /// Slice CE (C9b): closes the open key page now, as `add` would before
+    /// an entry `(key, seq)` that does not fit it (the close rules are not
+    /// consulted), so that the next entry, which must be `(key, seq)`,
+    /// starts a new group. Nothing happens with no open page.
+    pub(crate) fn close_open(&mut self, key: &[u8], seq: Seq) -> Result<()> {
+        if self.ilv.as_deref().is_some_and(|i| i.broken) {
+            return Err(Error::Poisoned);
+        }
+        if self.open.is_empty() || self.mode != Mode::Key {
+            return Ok(());
+        }
+        let same_key = self.same_key_as_last(key, seq);
+        if self.ilv.is_some() {
+            self.close_page::<true>(same_key)
+        } else {
+            self.close_page::<false>(same_key)
+        }
+    }
+
+    /// Slice CE (C9b): the key pages closed so far: the ordinal of the open
+    /// group (the next one, when none is open).
+    pub(crate) fn closed_groups(&self) -> u64 {
+        self.closed_total
+    }
+
+    /// Whether `(key, seq)` would be an older version of the last entry
+    /// added (`SAME_KEY`).
+    #[inline]
+    fn same_key_as_last(&self, key: &[u8], seq: Seq) -> bool {
+        matches!(self.last_seq, Some(ls) if self.last_key.as_slice() == key && seq < ls)
+    }
+
     /// Appends one entry. Entries arrive in internal order (user key
     /// ascending, seq descending). `InvalidArgument` for a key over 1,024
     /// bytes, a value over 67,108,864 bytes, a tombstone with a value, a seq

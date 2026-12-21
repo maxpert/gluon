@@ -307,7 +307,13 @@ impl KeepScore {
 }
 
 /// Scores `dict` on the held-out values (§4.3): each candidate (above
-/// `min_value_bytes`) is packed with and without it.
+/// `min_value_bytes`, at most [`MAX_RAW_LEN`]: slice CE ruling 3) is packed
+/// with and without it.
+///
+/// Slice CE (CA review note, §4.3 "up to 256 KiB"): the cap is applied
+/// here. The candidates are taken whole, in order, while their raw bytes
+/// stay within [`HELD_OUT_BYTES`]; the first that would pass it ends the
+/// held-out set.
 ///
 /// All values are packed without the dictionary first, then all with it,
 /// so the encoder's verify context is rebound once, not per value.
@@ -318,6 +324,24 @@ pub fn score_dictionary(
     min_value_bytes: usize,
 ) -> KeepScore {
     let mut s = KeepScore::default();
+    let mut scored = 0usize;
+    let mut raw = 0usize;
+    for v in held_out
+        .iter()
+        .filter(|v| v.len() > min_value_bytes && v.len() <= MAX_RAW_LEN)
+    {
+        if raw + v.len() > HELD_OUT_BYTES {
+            break;
+        }
+        raw += v.len();
+        scored += 1;
+    }
+    let candidates = || {
+        held_out
+            .iter()
+            .filter(|v| v.len() > min_value_bytes && v.len() <= MAX_RAW_LEN)
+            .take(scored)
+    };
     let mut buf: Vec<u8> = Vec::new();
     let mut stored_len = |enc: &mut ValueEncoder, v: &[u8], d: Option<&TableEncDict>| -> u64 {
         buf.clear();
@@ -326,11 +350,11 @@ pub fn score_dictionary(
             Packed::Raw => v.len() as u64,
         }
     };
-    for v in held_out.iter().filter(|v| v.len() > min_value_bytes) {
+    for v in candidates() {
         s.held_out_raw += v.len() as u64;
         s.stored_without += stored_len(enc, v, None);
     }
-    for v in held_out.iter().filter(|v| v.len() > min_value_bytes) {
+    for v in candidates() {
         s.stored_with += stored_len(enc, v, Some(dict));
     }
     s
@@ -780,6 +804,51 @@ impl Default for CompressionOptions {
     }
 }
 
+/// Slice CE (C9a): the smallest and largest `compression.min_value_bytes`.
+pub const MIN_VALUE_BYTES_RANGE: std::ops::RangeInclusive<u32> = 64..=65_536;
+
+/// Slice CE (C9a): the most `compression.threads`.
+pub const MAX_ENCODE_THREADS: u8 = 16;
+
+impl CompressionOptions {
+    /// §4.7, §11.1: "compression on" is `codec ≠ None` or
+    /// `bottommost_codec = Some(Simdlz)`: some table writer of the store may
+    /// encode.
+    pub fn is_on(&self) -> bool {
+        self.codec != Codec::None || self.bottommost_codec == Some(Codec::Simdlz)
+    }
+
+    /// §11.1 "Bottommost": the codec of a table writer. `bottom` holds for
+    /// a compaction with nothing below its output (a flush never is).
+    pub fn codec_for(&self, bottom: bool) -> Codec {
+        if bottom {
+            self.bottommost_codec.unwrap_or(self.codec)
+        } else {
+            self.codec
+        }
+    }
+
+    /// §I.6 "Validation at open": the writer fields' ranges, naming the
+    /// field and its range. Nothing is clamped.
+    pub(crate) fn check_writer(&self) -> Result<()> {
+        if !MIN_VALUE_BYTES_RANGE.contains(&self.min_value_bytes) {
+            return Err(Error::InvalidArgument(format!(
+                "compression.min_value_bytes {} outside {}..={}",
+                self.min_value_bytes,
+                MIN_VALUE_BYTES_RANGE.start(),
+                MIN_VALUE_BYTES_RANGE.end()
+            )));
+        }
+        if !(1..=MAX_ENCODE_THREADS).contains(&self.threads) {
+            return Err(Error::InvalidArgument(format!(
+                "compression.threads {} outside 1..={MAX_ENCODE_THREADS}",
+                self.threads
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Slice CE (C9a, §4.7 "The minimum-budget fallback"): how an open store's
 /// table writers compress, fixed at open from the options alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,7 +867,260 @@ pub enum WriteMode {
 /// process now, over every open store (started with a store, joined when
 /// it closes).
 pub fn encode_worker_threads() -> usize {
-    todo!("slice CE (C9c): managed encode workers")
+    ENCODE_WORKERS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The encode workers running now, process-wide ([`encode_worker_threads`]):
+/// counted up before a worker is spawned and down once it is joined.
+static ENCODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Slice CE (C9a, design 06 §4.7): the dictionary-mode rows of an encode
+/// term. The prefix buffer: the output's first [`PREFIX_BYTES`] of whole
+/// entries plus [`HELD_OUT_BYTES`] more for the keep rule (§4.3).
+pub const PREFIX_BYTES: usize = 4 << 20;
+
+/// §4.7: the prefix buffer's bound, one output at a time.
+pub const PREFIX_BUFFER_BYTES: u64 = (PREFIX_BYTES + HELD_OUT_BYTES) as u64;
+
+/// §4.7: the bytes the prefix buffer counts per entry besides its key and
+/// value (its header in the buffer), so the buffer is bounded whatever the
+/// entry sizes. The same per-entry estimate as a compaction's cut
+/// (`compaction::ENTRY_OVERHEAD`).
+pub const PREFIX_ENTRY_OVERHEAD: usize = 16;
+
+/// §4.7: the `EncoderDict` (dictionary and index, 131,135 B measured, plan
+/// §1) and the table builder's copy of the dictionary bytes (at most
+/// 65,535 B).
+pub const ENC_DICT_BYTES: u64 = 131_135 + MAX_DICT_LEN as u64;
+
+/// §4.7: the trainer while it runs (591 KB peak measured, `pocmem`), with
+/// the sample list it is given (16 B per sample: at most 4 MiB / 513 B of
+/// them), rounded up.
+pub const TRAINER_BYTES: u64 = 1 << 20;
+
+/// §4.7: one encode context ([`ValueEncoder`]: its `Compressor` and verify
+/// `DictDecompressor`) at its largest: after 64 KiB values and a bind to a
+/// 65,535 B dictionary. Measured 257,354 B fresh and 322,889 B at most
+/// (`encoder_context_bytes_cover_a_context`, NEON; §4.7's model said about
+/// 97 KiB and 132 KiB); rounded up to 384 KiB.
+pub const ENCODER_CONTEXT_BYTES: u64 = 384 << 10;
+
+/// §4.5, §4.7: the encode-ahead window of one encode thread: the raw value
+/// bytes (keys included) a job may have queued for the workers per thread.
+pub const ENCODE_WINDOW_BYTES: usize = 256 << 10;
+
+/// §4.7: what one encode thread's window can hold at once: the queued
+/// entries (at most [`ENCODE_WINDOW_BYTES`], plus one entry of a 64 KiB
+/// value and a 1 KiB key over it), the results (each at most its value
+/// plus the encoder's room) and the per-entry bookkeeping, as conservative
+/// slack: three windows and two entries.
+pub const ENCODE_WINDOW_TERM: u64 = 3 * ENCODE_WINDOW_BYTES as u64 + 2 * (72 << 10);
+
+/// §4.7: one job's own encode output buffer (a 64 KiB value's stored
+/// bytes and the encoder's room), and its decision's scratch.
+pub const ENCODE_SCRATCH_BYTES: u64 = 160 << 10;
+
+/// Slice CE (C9c, design 06 §4.5): one value for an encode worker. The
+/// value travels to the worker and back ([`EncodeDone::value`]), so a job
+/// holds one copy of it.
+pub(crate) struct EncodeTask {
+    pub(crate) ticket: u64,
+    pub(crate) value: Vec<u8>,
+    pub(crate) dict: Option<std::sync::Arc<TableEncDict>>,
+    pub(crate) min_value_bytes: usize,
+    pub(crate) reply: std::sync::mpsc::Sender<EncodeDone>,
+}
+
+/// What an encode worker did with an [`EncodeTask`].
+pub(crate) struct EncodeDone {
+    pub(crate) ticket: u64,
+    pub(crate) value: Vec<u8>,
+    /// `Some(stored)`: the value packs (§4.4 steps 2, 4, 5); `None`: raw.
+    /// `Err` when the worker could not make its encoder.
+    pub(crate) result: Result<Option<Vec<u8>>>,
+}
+
+/// Encodes `value` with `enc` (made on first use) into a new buffer.
+pub(crate) fn encode_one(
+    enc: &mut Option<ValueEncoder>,
+    value: &[u8],
+    dict: Option<&TableEncDict>,
+    min_value_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    if value.len() <= min_value_bytes || value.len() > MAX_RAW_LEN {
+        return Ok(None);
+    }
+    if enc.is_none() {
+        *enc = Some(ValueEncoder::new()?);
+    }
+    let Some(e) = enc.as_mut() else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    Ok(match e.pack(value, dict, min_value_bytes, &mut out) {
+        Packed::Stored(_) => Some(out),
+        Packed::Raw => None,
+    })
+}
+
+struct EncodeQueue {
+    tasks: std::collections::VecDeque<EncodeTask>,
+    closed: bool,
+}
+
+struct EncodeShared {
+    queue: std::sync::Mutex<EncodeQueue>,
+    ready: std::sync::Condvar,
+}
+
+impl EncodeShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, EncodeQueue> {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Slice CE (C9c, design 06 §4.5): the store's managed encode workers,
+/// shared by its flush and compaction jobs. Started with the store (only
+/// under `Background::Threads`, never on a simulated file system), joined
+/// by [`EncodePool::shutdown`] when it closes or drops. Each worker makes
+/// its own [`ValueEncoder`] on its first task. A job queues candidates
+/// ahead of its builder in a bounded window and takes the results in entry
+/// order, so the bytes do not depend on the thread count (§4.5).
+pub(crate) struct EncodePool {
+    shared: std::sync::Arc<EncodeShared>,
+    handles: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    threads: usize,
+}
+
+impl std::fmt::Debug for EncodePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodePool")
+            .field("threads", &self.threads)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EncodePool {
+    /// Starts `threads` workers. On a failed spawn the ones started are
+    /// joined and the error returned.
+    pub(crate) fn start(threads: usize) -> Result<EncodePool> {
+        let pool = EncodePool {
+            shared: std::sync::Arc::new(EncodeShared {
+                queue: std::sync::Mutex::new(EncodeQueue {
+                    tasks: std::collections::VecDeque::new(),
+                    closed: false,
+                }),
+                ready: std::sync::Condvar::new(),
+            }),
+            handles: std::sync::Mutex::new(Vec::with_capacity(threads)),
+            threads,
+        };
+        for _ in 0..threads {
+            let shared = std::sync::Arc::clone(&pool.shared);
+            #[cfg(gluon_canary)]
+            let planted = canary::planted();
+            ENCODE_WORKERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let spawned = std::thread::Builder::new()
+                .name("gluon-encode".to_owned())
+                .spawn(move || {
+                    #[cfg(gluon_canary)]
+                    canary::plant(planted);
+                    encode_worker(&shared);
+                });
+            match spawned {
+                Ok(h) => pool
+                    .handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(h),
+                Err(e) => {
+                    ENCODE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    pool.shutdown();
+                    return Err(Error::Io(e));
+                }
+            }
+        }
+        Ok(pool)
+    }
+
+    /// The workers started.
+    pub(crate) fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Queues `task`; gives it back once the pool is shut down (the caller
+    /// encodes it itself).
+    pub(crate) fn submit(&self, task: EncodeTask) -> std::result::Result<(), EncodeTask> {
+        let mut q = self.shared.lock();
+        if q.closed {
+            return Err(task);
+        }
+        q.tasks.push_back(task);
+        drop(q);
+        self.shared.ready.notify_one();
+        Ok(())
+    }
+
+    /// Stops the workers once the tasks queued are done, and joins them.
+    /// Idempotent.
+    pub(crate) fn shutdown(&self) {
+        self.shared.lock().closed = true;
+        self.shared.ready.notify_all();
+        let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(|p| p.into_inner()));
+        for h in handles {
+            let _ = h.join();
+            ENCODE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for EncodePool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// One encode worker: takes tasks until the pool is closed and its queue
+/// empty. A panic while encoding answers that task with an error (the job
+/// fails) and the worker goes on with a new encoder.
+fn encode_worker(shared: &EncodeShared) {
+    let mut enc: Option<ValueEncoder> = None;
+    loop {
+        let task = {
+            let mut q = shared.lock();
+            loop {
+                if let Some(t) = q.tasks.pop_front() {
+                    break t;
+                }
+                if q.closed {
+                    return;
+                }
+                q = shared.ready.wait(q).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        let EncodeTask {
+            ticket,
+            value,
+            dict,
+            min_value_bytes,
+            reply,
+        } = task;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            encode_one(&mut enc, &value, dict.as_deref(), min_value_bytes)
+        }))
+        .unwrap_or_else(|_| {
+            enc = None;
+            Err(Error::InvalidArgument(
+                "an encode worker panicked while encoding a value".to_owned(),
+            ))
+        });
+        // A job that ended (an error, a dropped output) no longer listens.
+        let _ = reply.send(EncodeDone {
+            ticket,
+            value,
+            result,
+        });
+    }
 }
 
 /// Slice CC (C7): what a [`DecoderPool`] did since it was made.
@@ -1273,6 +1595,124 @@ mod tests {
                 DECODER_CONTEXT_BYTES,
                 "after unpack_ref, dictionary {n} B"
             );
+        }
+    }
+
+    /// Slice CE (C9a, §4.7): an encode context at its largest (64 KiB
+    /// values, bound to a 65,535 B dictionary, then back to none) stays
+    /// within the reserve's per-context term.
+    #[test]
+    fn encoder_context_bytes_cover_a_context() {
+        let mut e = ValueEncoder::new().unwrap();
+        let fresh = e.memory_bytes() as u64;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut bytes = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|i| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    if i % 3 == 0 {
+                        b'a' + (x % 4) as u8
+                    } else {
+                        (x >> 8) as u8
+                    }
+                })
+                .collect()
+        };
+        let dict = TableEncDict::from_bytes(&bytes(MAX_DICT_LEN)).unwrap();
+        let mut out = Vec::new();
+        let mut most = fresh;
+        for v in [bytes(MAX_RAW_LEN), vec![7u8; MAX_RAW_LEN], bytes(600)] {
+            for d in [None, Some(&dict)] {
+                out.clear();
+                let _ = e.pack(&v, d, 512, &mut out);
+                most = most.max(e.memory_bytes() as u64);
+            }
+        }
+        eprintln!("ValueEncoder: {fresh} B fresh, {most} B at most");
+        assert!(
+            most <= ENCODER_CONTEXT_BYTES,
+            "an encode context reached {most} B, over ENCODER_CONTEXT_BYTES {ENCODER_CONTEXT_BYTES}"
+        );
+    }
+
+    /// Slice CE (C9c, §4.5): the pool's workers are counted from start to
+    /// join, encode what `encode_one` encodes, and a shut-down pool gives
+    /// a task back.
+    #[test]
+    fn encode_pool_encodes_as_the_job_thread_and_joins() {
+        let pool = EncodePool::start(3).unwrap();
+        assert_eq!(pool.threads(), 3);
+        // Other tests may start and join pools meanwhile: at least these.
+        assert!(encode_worker_threads() >= 3, "three workers counted");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let values: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                let rec = format!("{{\"id\":{i},\"w\":\"value value\"}}\n");
+                rec.repeat(20 + i).into_bytes()
+            })
+            .chain([
+                vec![1u8; 100],
+                (0..2_000u32).map(|i| (i * 7919 % 251) as u8).collect(),
+            ])
+            .collect();
+        for (i, v) in values.iter().enumerate() {
+            let t = EncodeTask {
+                ticket: i as u64,
+                value: v.clone(),
+                dict: None,
+                min_value_bytes: 512,
+                reply: tx.clone(),
+            };
+            assert!(pool.submit(t).is_ok());
+        }
+        let mut got: Vec<Option<EncodeDone>> = (0..values.len()).map(|_| None).collect();
+        for _ in 0..values.len() {
+            let d = rx.recv().unwrap();
+            let i = d.ticket as usize;
+            got[i] = Some(d);
+        }
+        let mut enc = None;
+        for (i, v) in values.iter().enumerate() {
+            let d = got[i].take().unwrap();
+            assert_eq!(&d.value, v, "value {i} comes back");
+            let want = encode_one(&mut enc, v, None, 512).unwrap();
+            assert_eq!(d.result.unwrap(), want, "value {i}: the worker's encode");
+        }
+        pool.shutdown();
+        assert!(
+            pool.submit(EncodeTask {
+                ticket: 0,
+                value: vec![0; 600],
+                dict: None,
+                min_value_bytes: 512,
+                reply: tx,
+            })
+            .is_err(),
+            "a shut-down pool gives the task back"
+        );
+        drop(pool);
+    }
+
+    /// Slice CE (a fixture fact the report cites): what `pack` does with a
+    /// 4-byte unit repeated to 65 B and to 2,049 B at `min_value_bytes`
+    /// 64 and 2,048 (`ce_write::min_value_bytes_is_the_candidate_floor`'s
+    /// "packs at any length" values). Recorded, and the gate holds.
+    #[test]
+    fn a_repeated_unit_just_over_the_floor() {
+        let mut e = ValueEncoder::new().unwrap();
+        for (min, unit) in [
+            (64usize, [0x3Au8, 0x91, 0x07, 0xC4]),
+            (2_048, [9, 200, 31, 77]),
+        ] {
+            let v: Vec<u8> = unit.iter().copied().cycle().take(min + 1).collect();
+            let mut out = Vec::new();
+            let r = e.pack(&v, None, min, &mut out);
+            eprintln!("min {min}: a {} B repeated unit: {r:?}", v.len());
+            if let Packed::Stored(n) = r {
+                assert!(n <= v.len() - v.len() / 8);
+            }
         }
     }
 }

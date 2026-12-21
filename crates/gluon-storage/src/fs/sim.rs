@@ -2196,6 +2196,11 @@ impl Fs for SimFs {
             .as_ref()
             .map(|d| Arc::clone(&d.clock) as Arc<dyn super::IoClock>)
     }
+
+    /// Slice CE (C9c): no encode workers on the simulator.
+    fn simulated(&self) -> bool {
+        true
+    }
 }
 
 /// Slice 032 (maintainer ruling 1): a file's bytes, kept as runs of
