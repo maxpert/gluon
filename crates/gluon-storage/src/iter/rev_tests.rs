@@ -71,7 +71,7 @@ fn entry(it: &MergingIter<'_>) -> Option<Entry> {
         key: s.key().to_vec(),
         seq: s.seq(),
         kind: s.kind(),
-        value: s.value().to_vec(),
+        value: s.value().unwrap().to_vec(),
     })
 }
 

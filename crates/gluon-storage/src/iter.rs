@@ -59,9 +59,7 @@ use crate::page::{Canary, planted};
 use crate::range_del::SpanCursor;
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{
-    EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter, ValueKind,
-};
+use crate::table2::{EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -328,20 +326,34 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The current entry's value, valid until the next step.
+    /// The current entry's value, valid until the next step. Slice CD fix
+    /// round (finding 1): a table's packed value is decoded on the first
+    /// call for the entry; `Corruption` if that fails (never its stored
+    /// bytes).
     #[inline]
-    pub(crate) fn value(&self) -> &[u8] {
+    pub(crate) fn value(&self) -> Result<&[u8]> {
         match self {
-            Source::Mem(m) => m.value(),
-            Source::Table(t) => &t.cur.value,
+            Source::Mem(m) => Ok(m.value()),
+            Source::Table(t) => t.cur.value(),
             Source::Level(l) => {
                 if l.live {
-                    &l.cur.value
+                    l.cur.value()
                 } else {
-                    &[]
+                    Ok(&[])
                 }
             }
-            Source::V1(t) => t.value(),
+            Source::V1(t) => Ok(t.value()),
+        }
+    }
+
+    /// Slice CD fix round: the current entry's packed value, not decoded
+    /// (`None` for a raw one or a memtable's).
+    #[inline]
+    pub(crate) fn packed(&self) -> Option<PackedRef<'_>> {
+        match self {
+            Source::Table(t) => t.cur.packed(),
+            Source::Level(l) if l.live => l.cur.packed(),
+            _ => None,
         }
     }
 }
@@ -359,30 +371,45 @@ fn forward_only() -> Error {
 /// which the source owns and reuses: no allocation per entry once they
 /// have grown to the largest key and value.
 ///
-/// Slice CD (C10, design 06 §5.2): a packed value (kinds 2 and 5) is
-/// decoded as the source steps onto it, from where the table iterator
-/// lends its stored bytes (the span buffer or the cached pages), into
-/// `value`: the buffer the iterator owns, charged with the source's
-/// buffers (reader-held for a user scan, P3). A key-only scan decodes
+/// Slice CD fix round (review finding 1, design 06 §5.2 "Scans and
+/// iterators", §5.5): a packed value (kinds 2 and 5) is **decoded lazily**.
+/// As the source steps onto it, its stored bytes are copied into `value`
+/// (a second reader-held buffer beside the decoded one, charged with the
+/// source's buffers) and the decoded buffer is grown to the value's raw
+/// length (read from its varint), so the charge taken at the step covers
+/// it; the decode itself runs on the first [`Current::value`] for the
+/// entry, through the table's dictionary and a pool context checked out
+/// for that decode alone. A hidden version, one passed in place, or one
+/// whose value is never read is never decoded. A key-only scan copies
 /// nothing.
 #[derive(Debug)]
 struct Current {
     key: Vec<u8>,
     seq: Seq,
     kind: Kind,
+    /// A raw value's bytes, or a packed value's stored bytes while
+    /// `packed`.
     value: Vec<u8>,
+    /// Slice CD fix round: `value` holds a packed value's stored bytes,
+    /// decoded into `lazy` on the first read of the value.
+    packed: bool,
+    /// The packed value's dictionary slot.
+    dict: u16,
+    /// The packed value's decode.
+    lazy: Lazy,
     /// Slice CD: the table being read, when it has a codec (its
     /// dictionaries and the store's decoder pool decode its packed
     /// values); `None` for a codec-0 table, whose packed entry (there is
-    /// none in a table that parses) would be `Corruption`.
+    /// none in a table that parses) is `Corruption` when its value is
+    /// read.
     codec: Option<Arc<LoadedTable>>,
     /// Slice CD: a key-only scan (`IterOptions::keys_only`): a packed
-    /// value is not decoded and reads as empty.
+    /// value is not copied and reads as empty.
     keys_only: bool,
 }
 
 impl Current {
-    /// The key buffer starts at the longest key (`MAX_KEY_LEN`, 1 KiB), so
+    /// The key buffer starts at the largest key (`MAX_KEY_LEN`, 1 KiB), so
     /// it never grows: hidden entries with longer keys than the visible
     /// ones cost no allocation (slice 019's scan bound). The value buffer
     /// grows to the largest value the source passes.
@@ -392,33 +419,42 @@ impl Current {
             seq: 0,
             kind: Kind::Value,
             value: Vec::new(),
+            packed: false,
+            dict: 0,
+            lazy: Lazy::default(),
             codec: None,
             keys_only,
         }
     }
 
     /// Slice CD: the table the source reads from now (`t`), kept when it
-    /// has a codec.
+    /// has a codec. A packed entry of the table before (never read before
+    /// the next step) can no longer decode: it would fail, never decode
+    /// under the new table's dictionary.
     fn reading(&mut self, t: &Arc<LoadedTable>) {
         self.codec = (t.table().footer().codec.codec_mask != 0).then(|| Arc::clone(t));
+        if self.packed {
+            self.value.clear();
+            self.lazy.reset(&[]);
+        }
     }
 
-    /// Bytes its buffers hold.
+    /// Bytes its buffers hold (the decoded buffer's as reserved at the
+    /// step).
     #[inline]
     fn held_bytes(&self) -> usize {
-        self.key.capacity() + self.value.capacity()
+        self.key.capacity() + self.value.capacity() + self.lazy.room
     }
 
-    /// Copies entry `e`. Slice CD (C10): a packed value (kinds 2 and 5)
-    /// is decoded instead (out of line), so neither a scan nor a
-    /// compaction ever passes its stored bytes on as its value; a value
-    /// that fails its decode is `Corruption` (a compaction then isolates
-    /// the table, §2.1 of slice 059b).
+    /// Copies entry `e`. Slice CD fix round (finding 1): a packed value
+    /// (kinds 2 and 5) is set up for a lazy decode instead (out of line).
     #[inline]
     fn set(&mut self, e: &EntryRef<'_>) -> Result<()> {
-        if matches!(e.kind, ValueKind::PackedValue | ValueKind::PackedRun) {
-            return self.set_packed(e);
+        if crate::table2::is_packed(e.kind) {
+            self.set_packed(e);
+            return Ok(());
         }
+        self.packed = false;
         self.key.clear();
         self.key.extend_from_slice(e.key);
         self.seq = e.seq;
@@ -428,31 +464,162 @@ impl Current {
         Ok(())
     }
 
-    /// [`Current::set`] for a packed value: one decode of its stored bytes
-    /// (as lent, from the span buffer or a cached page) into `value`
-    /// through the table's dictionary and a pool context checked out for
-    /// this decode alone; none in a key-only scan.
+    /// [`Current::set`] for a packed value: its stored bytes (as lent, from
+    /// the span buffer or a cached page) copied, the decoded buffer grown
+    /// to its raw length; no decode (see the type's docs). Nothing is
+    /// copied in a key-only scan.
     #[cold]
     #[inline(never)]
-    fn set_packed(&mut self, e: &EntryRef<'_>) -> Result<()> {
+    fn set_packed(&mut self, e: &EntryRef<'_>) {
         self.key.clear();
         self.key.extend_from_slice(e.key);
         self.seq = e.seq;
         self.kind = kind_of(e.kind);
+        self.value.clear();
         if self.keys_only {
-            self.value.clear();
-            return Ok(());
+            self.packed = false;
+            return;
         }
-        match &self.codec {
-            Some(t) => t.unpack(e.dict, e.value, &mut self.value),
-            None => {
-                self.value.clear();
-                Err(Error::corruption(
-                    "a packed value (codec 1) in a table whose footer names no codec",
-                ))
-            }
+        self.value.extend_from_slice(e.value);
+        self.packed = true;
+        self.dict = e.dict;
+        self.lazy.reset(e.value);
+    }
+
+    /// The current entry's value: a packed one decoded on the first call
+    /// (`Corruption` if it fails: never its stored bytes).
+    #[inline]
+    fn value(&self) -> Result<&[u8]> {
+        if self.packed {
+            return self.decoded();
+        }
+        Ok(&self.value)
+    }
+
+    /// [`Current::value`] for a packed value.
+    #[cold]
+    #[inline(never)]
+    fn decoded(&self) -> Result<&[u8]> {
+        self.lazy
+            .get(|out| unpack(self.codec.as_deref(), self.dict, &self.value, out))
+    }
+
+    /// The packed entry's stored bytes, table and slot, while `packed`.
+    #[inline]
+    fn packed(&self) -> Option<PackedRef<'_>> {
+        self.packed.then_some(PackedRef {
+            stored: &self.value,
+            table: self.codec.as_ref(),
+            dict: self.dict,
+        })
+    }
+}
+
+/// Slice CD fix round: decodes `stored`, a packed value of slot `dict` of
+/// `table` (`None`: a table with no codec), into `out`.
+pub(crate) fn unpack(
+    table: Option<&LoadedTable>,
+    dict: u16,
+    stored: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    match table {
+        Some(t) => t.unpack(dict, stored, out),
+        None => {
+            out.clear();
+            Err(Error::corruption(
+                "a packed value (codec 1) in a table whose footer names no codec",
+            ))
         }
     }
+}
+
+/// Slice CD fix round: a source's current packed entry, not decoded: its
+/// stored bytes, its table (`None`: one with no codec) and its slot. The
+/// reverse resolver copies it into its saved entry instead of decoding
+/// every visible version it passes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackedRef<'s> {
+    pub stored: &'s [u8],
+    pub table: Option<&'s Arc<LoadedTable>>,
+    pub dict: u16,
+}
+
+/// Slice CD fix round (review finding 1): one packed value's decode, made
+/// on the first read of the value, through `&self` (the lending
+/// iterators' `value()` takes `&self`): a [`OnceCell`] holds the decoded
+/// buffer, or the failure. [`Lazy::reset`] (`&mut`, at the step) takes the
+/// last decode's buffer back for the next value and grows it to that
+/// value's raw length, so the decode allocates nothing and the charge
+/// taken at the step covers it.
+///
+/// [`OnceCell`]: std::cell::OnceCell
+#[derive(Default)]
+pub(crate) struct Lazy {
+    /// The decode, once made: the value, or `None` when it failed.
+    done: std::cell::OnceCell<Option<Vec<u8>>>,
+    /// The buffer the next decode goes into.
+    spare: std::cell::Cell<Vec<u8>>,
+    /// The decoded buffer's capacity, as reserved at the last reset (what
+    /// the holder charges).
+    pub(crate) room: usize,
+}
+
+impl Lazy {
+    /// Ready for a new packed value whose stored bytes are `stored`: the
+    /// last decode's buffer kept and grown to the value's room (its varint;
+    /// nothing on an F6 failure, which the decode reports).
+    pub(crate) fn reset(&mut self, stored: &[u8]) {
+        let spare = self.spare.get_mut();
+        if let Some(Some(v)) = self.done.take() {
+            *spare = v;
+        }
+        spare.clear();
+        if let Ok((raw, _)) = crate::compress::parse_raw_len(stored) {
+            let room = crate::compress::decoded_room(raw);
+            if spare.capacity() < room {
+                spare.reserve_exact(room);
+            }
+        }
+        self.room = spare.capacity();
+    }
+
+    /// The decoded value: `decode` (into an empty buffer) runs on the
+    /// first call only; a failure is `Corruption` on this call and every
+    /// later one, and no bytes are lent.
+    pub(crate) fn get(&self, decode: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<&[u8]> {
+        if let Some(d) = self.done.get() {
+            return d.as_deref().ok_or_else(failed_before);
+        }
+        let mut buf = self.spare.take();
+        buf.clear();
+        let (r, made) = match decode(&mut buf) {
+            Ok(()) => (Ok(()), Some(buf)),
+            Err(e) => {
+                buf.clear();
+                self.spare.set(buf);
+                (Err(e), None)
+            }
+        };
+        let d = self.done.get_or_init(|| made);
+        r?;
+        d.as_deref().ok_or_else(failed_before)
+    }
+}
+
+impl fmt::Debug for Lazy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lazy")
+            .field("decoded", &self.done.get().is_some())
+            .field("room", &self.room)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A packed value whose decode failed, read again.
+#[cold]
+fn failed_before() -> Error {
+    Error::corruption("a packed value whose decode failed")
 }
 
 /// A loaded table as its iterator's owner (slice 040 review, M1): the
@@ -1582,7 +1749,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             key: s.key().to_vec(),
             seq: s.seq(),
             kind: s.kind(),
-            value: s.value().to_vec(),
+            value: s.value()?.to_vec(),
         };
         self.advance()?;
         Ok(Some(e))
@@ -1678,7 +1845,7 @@ fn scan_with(
         } else {
             match s.kind() {
                 Kind::Value => {
-                    out.push((key.to_vec(), s.value().to_vec()));
+                    out.push((key.to_vec(), s.value()?.to_vec()));
                     Step::Take
                 }
                 Kind::Tombstone => Step::Drop,

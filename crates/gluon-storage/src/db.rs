@@ -4731,6 +4731,8 @@ impl Db {
     /// by a reader or a compaction, as eviction would, with no I/O; the
     /// next read of such a table loads it again (and counts in
     /// [`Db::table_load_counts`]). Returns how many tables it unloaded.
+    /// Slice CD fix round: the readers' codec scratch not in use is let go
+    /// with them.
     #[doc(hidden)]
     pub fn empty_table_cache(&self) -> u64 {
         let sv = self.core.current();
@@ -4738,6 +4740,9 @@ impl Db {
         for t in sv.version.levels.iter().flatten() {
             n += u64::from(self.core.tables.unload(t));
         }
+        // Slice CD fix round: the readers' codec scratch not in use goes
+        // with the tables.
+        self.core.tables.release_scratch();
         n
     }
 
@@ -7120,10 +7125,12 @@ fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     match kind {
         ValueKind::Tombstone => None,
         ValueKind::Large => Some(std::mem::take(buf)),
-        ValueKind::Inline | ValueKind::Run => Some(buf.as_slice().to_vec()),
-        // Slice CD (C8): `LoadedTable::get` decoded it into a buffer of
-        // its own (exactly the value, never the stored bytes): moved out.
-        ValueKind::PackedValue | ValueKind::PackedRun => Some(std::mem::take(buf)),
+        // Slice CD fix round (finding 2): a packed value was decoded into
+        // the scratch (exactly the value, never the stored bytes), so it
+        // is copied out as a raw one is and the scratch is kept.
+        ValueKind::Inline | ValueKind::Run | ValueKind::PackedValue | ValueKind::PackedRun => {
+            Some(buf.as_slice().to_vec())
+        }
     }
 }
 

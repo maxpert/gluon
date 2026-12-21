@@ -647,6 +647,60 @@ impl ValueDecoder {
     }
 }
 
+/// Slice CD fix round (review finding 2, design 06 §5.2 "Slot 0"): a
+/// slot-0 (no dictionary) decoder, a `simdlz::Decompressor` after
+/// `reserve(CONTEXT_RESERVE)`, which appends a block straight into the
+/// result (`decompress_block_append`: no zero-fill of the result, no copy
+/// out of a context buffer). Reader-held: its holder charges
+/// [`ZeroDecoder::memory_bytes`], fixed from construction.
+pub struct ZeroDecoder {
+    d: simdlz::Decompressor,
+}
+
+impl ZeroDecoder {
+    /// A decoder at the process's level.
+    pub fn new() -> Result<ZeroDecoder> {
+        let isa = context_isa(gluon_simd::kernels().level())?;
+        let mut d = simdlz::Decompressor::with_isa(isa).map_err(|e| ctx_err("decompressor", e))?;
+        d.reserve(CONTEXT_RESERVE)
+            .map_err(|e| ctx_err("decompressor", e))?;
+        Ok(ZeroDecoder { d })
+    }
+
+    /// Heap bytes held (the decoder's working room).
+    pub fn memory_bytes(&self) -> usize {
+        self.d.memory_bytes()
+    }
+
+    /// F6 ([`parse_raw_len`]), then one block decode of exactly `raw_len`
+    /// bytes appended to `out`, which grows once to `raw_len` plus the
+    /// decoder's room past it (`decompressed_buffer_len`). `Corruption` on
+    /// any failure, with `out`'s length and bytes unchanged.
+    pub fn unpack_append(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
+            lenient_raw_len(stored)
+        } else {
+            parse_raw_len(stored)?
+        };
+        self.d
+            .decompress_block_append(&stored[at.min(stored.len())..], raw_len, out)
+            .map_err(read_err)
+    }
+}
+
+impl std::fmt::Debug for ZeroDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZeroDecoder").finish_non_exhaustive()
+    }
+}
+
+/// Slice CD fix round: the room a packed value of `raw_len` bytes is
+/// decoded into (`raw_len` plus the slot-0 decoder's working room).
+#[inline]
+pub fn decoded_room(raw_len: usize) -> usize {
+    simdlz::decompressed_buffer_len(raw_len)
+}
+
 /// The `SkipF6` canary's varint read: no canonical, range or length check
 /// (at most 10 bytes, wrapping; never panics). A missing varint reads as 0.
 #[cfg_attr(not(gluon_canary), allow(dead_code))]
@@ -724,7 +778,8 @@ pub struct PoolStats {
     /// [`PooledDecoder`], whatever it returns): the decode counter of the
     /// read-path tests. Counted by the checkout and added to the pool's
     /// stats as it gives the context back (under the lock it takes then):
-    /// no shared write per decode.
+    /// no shared write per decode. Slice CD fix round: plus the slot-0
+    /// decodes of readers' [`ZeroDecoder`]s (one relaxed add each).
     pub decodes: u64,
 }
 
@@ -742,6 +797,10 @@ pub struct DecoderPool {
     level: SimdLevel,
     state: std::sync::Mutex<PoolState>,
     freed: std::sync::Condvar,
+    /// Slice CD fix round: slot-0 decodes, which take no context (a
+    /// reader's [`ZeroDecoder`] decodes them), counted into
+    /// [`PoolStats::decodes`].
+    zero_decodes: std::sync::atomic::AtomicU64,
 }
 
 /// The pool's slots and counters, under its lock.
@@ -796,7 +855,16 @@ impl DecoderPool {
                 stats: PoolStats::default(),
             }),
             freed: std::sync::Condvar::new(),
+            zero_decodes: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Slice CD fix round: counts one slot-0 decode (a [`ZeroDecoder`]'s,
+    /// outside the pool) in [`PoolStats::decodes`].
+    #[inline]
+    pub fn count_zero_decode(&self) {
+        self.zero_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
@@ -901,7 +969,9 @@ impl DecoderPool {
 
     /// What the pool did so far.
     pub fn stats(&self) -> PoolStats {
-        self.lock().stats
+        let mut s = self.lock().stats;
+        s.decodes += self.zero_decodes.load(std::sync::atomic::Ordering::Relaxed);
+        s
     }
 
     /// Puts context `ctx` back into slot `i` (bound to `bind` when its

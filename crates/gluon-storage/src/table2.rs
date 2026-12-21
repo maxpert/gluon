@@ -3144,6 +3144,43 @@ pub(crate) fn is_packed(k: ValueKind) -> bool {
     (PACKED >> (k as u8 & 7)) & 1 == 1
 }
 
+/// Slice CD fix round (review finding 2, design 06 §5.2): a point read's
+/// decode hook. A read given one decodes a packed value (kinds 2 and 5)
+/// straight from where its stored bytes lie: an inline value, and a run
+/// value inside one page, from the page's frame; a run value that crosses
+/// pages from the hook's [`Unpack::gather`] scratch, which its pieces are
+/// copied into. Raw kinds never reach it.
+pub(crate) trait Unpack {
+    /// Decodes `stored`, a packed value of dictionary slot `slot`, into
+    /// `out` (empty): exactly the value on success.
+    fn unpack(&mut self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()>;
+    /// The reusable scratch a stored value that crosses pages is gathered
+    /// into, empty.
+    fn gather(&mut self) -> &mut Vec<u8>;
+    /// Decodes the gathered bytes (a packed value of slot `slot`) into
+    /// `out` (empty).
+    fn unpack_gathered(&mut self, slot: u16, out: &mut Vec<u8>) -> Result<()>;
+}
+
+/// Slice CD fix round: a found value's bytes into `out` by `fill`, or, for
+/// a packed value with a hook, gathered by `fill` into the hook's scratch
+/// and decoded from there into `out`.
+#[inline]
+fn fill_value(
+    f: &Found,
+    out: &mut Vec<u8>,
+    up: Option<&mut (dyn Unpack + '_)>,
+    fill: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    match up {
+        Some(up) if is_packed(f.kind) => {
+            fill(up.gather())?;
+            up.unpack_gathered(u16::from(f.dict), out)
+        }
+        _ => fill(out),
+    }
+}
+
 // Slice CD: the slot did not grow a point read's result (48 bytes before).
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Found>() == 48);
@@ -4616,7 +4653,9 @@ impl Table2 {
     /// [`Table2::visit`]. With `out`, the found version's value goes there
     /// (`out` empty on entry). `gap` is the reader gap; `None` reads every
     /// key page alone (`Table2::get`, which needs no value). `hash` is
-    /// `key_hash(key)` when the caller has it.
+    /// `key_hash(key)` when the caller has it. Slice CD fix round: `up`,
+    /// if given, decodes a packed value into `out` ([`Unpack`]).
+    #[allow(clippy::too_many_arguments)]
     fn point<C: Table2Cache + ?Sized>(
         &self,
         key: &[u8],
@@ -4625,13 +4664,14 @@ impl Table2 {
         mut out: Option<&mut Vec<u8>>,
         gap: Option<u8>,
         hash: Option<u64>,
+        mut up: Option<&mut (dyn Unpack + '_)>,
     ) -> Result<Option<Found>> {
         // Slice 049a: an entry-free table holds no entry; nothing is read.
         if self.footer.entries == 0 {
             return Ok(None);
         }
         if let Some(sh) = self.shell() {
-            return self.shell_point(sh, key, snapshot, cache, out, gap, hash);
+            return self.shell_point(sh, key, snapshot, cache, out, gap, hash, up);
         }
         let t = hash.map(tag);
         // IL5 (design 06 §I.3.1): a value read on an ILV table looks its
@@ -4663,6 +4703,7 @@ impl Table2 {
                 &mut sc,
                 None,
                 ilv,
+                up.as_deref_mut(),
                 |v| Ok(self.step_for(v, &g, key, t, snapshot)),
             )?;
             match step {
@@ -4699,6 +4740,7 @@ impl Table2 {
         sc: &mut ReadScratch,
         sep: Option<&Sep<'_>>,
         ilv: IlvGet,
+        up: Option<&mut (dyn Unpack + '_)>,
         resolve: R,
     ) -> Result<Step>
     where
@@ -4730,15 +4772,15 @@ impl Table2 {
                         // IL5 (§I.3.1 step 3): the read the record says.
                         if let Some((start, end)) = self.ilv_get_range(g, ilv) {
                             return self
-                                .visit_ilv(g, start, end, cache, out, gap, sc, sep, resolve);
+                                .visit_ilv(g, start, end, cache, out, gap, sc, sep, up, resolve);
                         }
                     } else if g.run > 0 && whole_group(g.run, gap) {
                         // Runs of up to 4 pages (the default gap's 2) hold 4.
                         return if g.run <= 4 {
-                            self.visit_group::<C, R, 4>(g, cache, out, gap, sc, sep, resolve)
+                            self.visit_group::<C, R, 4>(g, cache, out, gap, sc, sep, up, resolve)
                         } else {
                             self.visit_group::<C, R, MAX_RUN_PAGES>(
-                                g, cache, out, gap, sc, sep, resolve,
+                                g, cache, out, gap, sc, sep, up, resolve,
                             )
                         };
                     }
@@ -4753,7 +4795,7 @@ impl Table2 {
             let step = resolve(&v)?;
             if let (Step::Found(f), Some(out)) = (&step, out) {
                 let gap = gap.unwrap_or(DEFAULT_READ_GAP_PAGES);
-                self.value_into(f, &v, cache, out, gap, sc)?;
+                self.value_into(f, &v, cache, out, gap, sc, up)?;
             }
             step
         };
@@ -4795,6 +4837,7 @@ impl Table2 {
         gap: u8,
         sc: &mut ReadScratch,
         sep: Option<&Sep<'_>>,
+        up: Option<&mut (dyn Unpack + '_)>,
         resolve: R,
     ) -> Result<Step>
     where
@@ -4826,7 +4869,7 @@ impl Table2 {
         }
         if last == 0 {
             // Every run page cached: the read is the key page alone.
-            return self.visit_key_alone(g, cache, out, gap, sc, sep, resolve, &held);
+            return self.visit_key_alone(g, cache, out, gap, sc, sep, up, resolve, &held);
         }
         let looked_up = last.saturating_sub(1);
         let pages = sc.read(&*self.file, p, 1 + last as usize)?;
@@ -4902,17 +4945,18 @@ impl Table2 {
         }
         if let (Step::Found(f), Some(out)) = (&step, out) {
             match value {
-                Some(s) => {
+                Some(s) => fill_value(f, out, up, |out| {
                     out.reserve_exact(s.len());
                     for j in s.j0..=s.j1 {
                         s.copy(j, held[j as usize].as_deref(), out)?;
                     }
-                }
+                    Ok(())
+                })?,
                 None => {
                     let kv = key
                         .view(self.kernels)
                         .ok_or_else(|| corrupt("a run page cached as a key page"))?;
-                    self.value_into(f, &kv, cache, out, gap, sc)?;
+                    self.value_into(f, &kv, cache, out, gap, sc, up)?;
                 }
             }
         }
@@ -4944,6 +4988,7 @@ impl Table2 {
         gap: u8,
         sc: &mut ReadScratch,
         sep: Option<&Sep<'_>>,
+        up: Option<&mut (dyn Unpack + '_)>,
         resolve: R,
         held: &[Option<Arc<CachedPage>>],
     ) -> Result<Step>
@@ -4969,13 +5014,16 @@ impl Table2 {
                 match f.value {
                     ValueLoc::Run { start, end } => {
                         let s = RunSpan::of(&v, start, end)?;
-                        out.reserve_exact(s.len());
-                        for j in s.j0..=s.j1 {
-                            let page = held.get(j as usize).and_then(Option::as_deref);
-                            s.copy(j, page, out)?;
-                        }
+                        fill_value(f, out, up, |out| {
+                            out.reserve_exact(s.len());
+                            for j in s.j0..=s.j1 {
+                                let page = held.get(j as usize).and_then(Option::as_deref);
+                                s.copy(j, page, out)?;
+                            }
+                            Ok(())
+                        })?;
                     }
-                    _ => self.value_into(f, &v, cache, out, gap, sc)?,
+                    _ => self.value_into(f, &v, cache, out, gap, sc, up)?,
                 }
             }
             step
@@ -5116,6 +5164,7 @@ impl Table2 {
         gap: u8,
         sc: &mut ReadScratch,
         sep: Option<&Sep<'_>>,
+        up: Option<&mut (dyn Unpack + '_)>,
         resolve: R,
     ) -> Result<Step>
     where
@@ -5254,9 +5303,10 @@ impl Table2 {
                     .ok_or_else(|| corrupt("a run page cached as a key page"))?;
                 match f.value {
                     ValueLoc::Run { start: a, end: b } => {
-                        self.ilv_run_into(&kv, a, b, cache, out, gap, sc, &mut held)
+                        let packed = up.filter(|_| is_packed(f.kind)).map(|u| (f, u));
+                        self.ilv_run_into(&kv, a, b, cache, out, gap, sc, &mut held, packed)
                     }
-                    _ => self.value_into(f, &kv, cache, out, gap, sc),
+                    _ => self.value_into(f, &kv, cache, out, gap, sc, up),
                 }
             }
             _ => Ok(()),
@@ -5281,7 +5331,7 @@ impl Table2 {
         snapshot: Seq,
         cache: &mut C,
     ) -> Result<Option<Found>> {
-        self.point(key, snapshot, cache, None, None, None)
+        self.point(key, snapshot, cache, None, None, None, None)
     }
 
     /// [`Table2::get_value_gap`] at the default gap, 1 (slice 044, ruling 1).
@@ -5319,7 +5369,7 @@ impl Table2 {
     ) -> Result<Option<Found>> {
         out.clear();
         let gap = g.min(MAX_READ_GAP_PAGES);
-        self.point(key, snapshot, cache, Some(out), Some(gap), None)
+        self.point(key, snapshot, cache, Some(out), Some(gap), None, None)
     }
 
     /// [`Table2::get_value_gap`] with `hash`, the caller's `key_hash(key)`
@@ -5339,7 +5389,37 @@ impl Table2 {
     ) -> Result<Option<Found>> {
         out.clear();
         let gap = g.min(MAX_READ_GAP_PAGES);
-        self.point(key, snapshot, cache, Some(out), Some(gap), Some(hash))
+        self.point(key, snapshot, cache, Some(out), Some(gap), Some(hash), None)
+    }
+
+    /// Slice CD fix round (review finding 2, design 06 §5.2): as
+    /// [`Table2::get_value_hashed`], with a packed value (kinds 2 and 5)
+    /// decoded by `up` into `out` straight from its frame or cached page
+    /// (a value that crosses pages through `up`'s gather scratch): `out`
+    /// then holds exactly the value, never its stored bytes, and the
+    /// stored bytes are not copied first.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_value_unpacked<C: Table2Cache + ?Sized>(
+        &self,
+        key: &[u8],
+        hash: u64,
+        snapshot: Seq,
+        cache: &mut C,
+        out: &mut Vec<u8>,
+        g: u8,
+        up: &mut (dyn Unpack + '_),
+    ) -> Result<Option<Found>> {
+        out.clear();
+        let gap = g.min(MAX_READ_GAP_PAGES);
+        self.point(
+            key,
+            snapshot,
+            cache,
+            Some(out),
+            Some(gap),
+            Some(hash),
+            Some(up),
+        )
     }
 
     /// The bytes of `found`'s value into `out` (cleared first): inline from
@@ -5380,6 +5460,7 @@ impl Table2 {
             &mut sc,
             None,
             IlvGet::default(),
+            None,
             check,
         )?;
         Ok(())
@@ -5389,6 +5470,12 @@ impl Table2 {
     /// reserved to its length first: inline from the key page (P3 first),
     /// a run range by [`Table2::run_into`], a large extent read and
     /// verified.
+    ///
+    /// Slice CD fix round (finding 2): with `up`, a packed value is decoded
+    /// into `out` instead: an inline one straight from the key page's
+    /// frame, a run one as [`Table2::run_into`] and
+    /// [`Table2::ilv_run_into`] say.
+    #[allow(clippy::too_many_arguments)]
     fn value_into<C: Table2Cache + ?Sized>(
         &self,
         found: &Found,
@@ -5397,7 +5484,10 @@ impl Table2 {
         out: &mut Vec<u8>,
         gap: u8,
         sc: &mut ReadScratch,
+        up: Option<&mut (dyn Unpack + '_)>,
     ) -> Result<()> {
+        // One shift: a raw kind takes the paths it took before.
+        let up = up.filter(|_| is_packed(found.kind));
         match found.value {
             ValueLoc::None => Ok(()),
             ValueLoc::Inline { start, end } => {
@@ -5408,16 +5498,28 @@ impl Table2 {
                 if prefetch_on() {
                     prefetch_lines(Point::P3, page, start, b.len().min(VALUE_PREFETCH_BYTES));
                 }
+                if let Some(up) = up {
+                    return up.unpack(u16::from(found.dict), b, out);
+                }
                 out.reserve_exact(b.len());
                 out.extend_from_slice(b);
                 Ok(())
             }
-            ValueLoc::Large(r) => self.read_large_into(&r, out),
+            ValueLoc::Large(r) => {
+                if up.is_some() {
+                    return Err(corrupt("a packed kind with a large value's location"));
+                }
+                self.read_large_into(&r, out)
+            }
             ValueLoc::Run { start, end } if self.is_ilv() => {
                 let mut held = [const { None }; MAX_VALUE_PAGES];
-                self.ilv_run_into(v, start, end, cache, out, gap, sc, &mut held)
+                let packed = up.map(|u| (found, u));
+                self.ilv_run_into(v, start, end, cache, out, gap, sc, &mut held, packed)
             }
-            ValueLoc::Run { start, end } => self.run_into(v, start, end, cache, out, gap, sc),
+            ValueLoc::Run { start, end } => {
+                let packed = up.map(|u| (found, u));
+                self.run_into(v, start, end, cache, out, gap, sc, packed)
+            }
         }
     }
 
@@ -5439,6 +5541,11 @@ impl Table2 {
     /// pages are hashed against `v`'s `rhash[j]` (L2 a), each once, before
     /// any is admitted (`Normal`) or lent; the cluster's other pages are
     /// read-through. `held` is emptied.
+    ///
+    /// Slice CD fix round (finding 2): with `packed` (the found packed
+    /// entry and the read's decode hook), the value is decoded into `out`:
+    /// straight from its page when it lies in one, else from the hook's
+    /// gather scratch its pieces are copied into.
     #[allow(clippy::too_many_arguments)]
     fn ilv_run_into<C: Table2Cache + ?Sized>(
         &self,
@@ -5450,21 +5557,33 @@ impl Table2 {
         gap: u8,
         sc: &mut ReadScratch,
         held: &mut [Option<Arc<CachedPage>>; MAX_VALUE_PAGES],
+        packed: Option<(&Found, &mut (dyn Unpack + '_))>,
     ) -> Result<()> {
         let r = self.ilv_run_fill(v, start, end, cache, gap, sc, held);
         let r = r.and_then(|sp| {
-            out.reserve_exact((sp.e - sp.s) as usize);
-            for j in sp.j0..=sp.j1 {
+            let piece = |j: u32| {
                 let (lo, hi) = sp.piece(j);
-                let b = held
-                    .get((j - sp.j0) as usize)
+                held.get((j - sp.j0) as usize)
                     .and_then(Option::as_deref)
                     .filter(|p| p.class() == PageClass::Run)
                     .and_then(|p| p.bytes().get(lo..hi))
-                    .ok_or_else(|| corrupt("a value page missing, or past its page"))?;
-                out.extend_from_slice(b);
+                    .ok_or_else(|| corrupt("a value page missing, or past its page"))
+            };
+            let copy = |out: &mut Vec<u8>| {
+                out.reserve_exact((sp.e - sp.s) as usize);
+                for j in sp.j0..=sp.j1 {
+                    out.extend_from_slice(piece(j)?);
+                }
+                Ok(())
+            };
+            match packed {
+                None => copy(out),
+                Some((f, up)) if sp.j0 == sp.j1 => up.unpack(u16::from(f.dict), piece(sp.j0)?, out),
+                Some((f, up)) => {
+                    copy(up.gather())?;
+                    up.unpack_gathered(u16::from(f.dict), out)
+                }
             }
-            Ok(())
         });
         for h in held.iter_mut() {
             if let Some(p) = h.take() {
@@ -5627,6 +5746,11 @@ impl Table2 {
     /// (each once), then admitted `Normal` and copied; a cached page inside
     /// a cluster is served from the cache, its bytes in the read dropped
     /// unchecked. An error admits nothing from the cluster it is in.
+    ///
+    /// Slice CD fix round (finding 2): with `packed` (the found packed
+    /// entry and the read's decode hook), the value is decoded into `out`:
+    /// straight from its cached page when it lies in one, else from the
+    /// hook's gather scratch its pieces are copied into as above.
     #[allow(clippy::too_many_arguments)]
     fn run_into<C: Table2Cache + ?Sized>(
         &self,
@@ -5637,6 +5761,7 @@ impl Table2 {
         out: &mut Vec<u8>,
         gap: u8,
         sc: &mut ReadScratch,
+        packed: Option<(&Found, &mut (dyn Unpack + '_))>,
     ) -> Result<()> {
         let s = RunSpan::of(v, start, end)?;
         let id = self.footer.object_id;
@@ -5671,6 +5796,43 @@ impl Table2 {
                 (hi - lo).min(VALUE_PREFETCH_BYTES),
             );
         }
+        let out = match packed {
+            None => out,
+            Some((f, up)) if n == 1 && missing == 0 => {
+                // In one cached page: decoded from it, no copy.
+                let (lo, hi) = s.piece(s.j0);
+                let b = held[0]
+                    .as_deref()
+                    .filter(|p| p.class() == PageClass::Run)
+                    .and_then(|p| p.bytes().get(lo..hi))
+                    .ok_or_else(|| corrupt("a run page missing, or cached as a key page"))?;
+                return up.unpack(u16::from(f.dict), b, out);
+            }
+            Some((f, up)) => {
+                self.run_copy(v, &s, first, n, missing, &held, cache, up.gather(), gap, sc)?;
+                return up.unpack_gathered(u16::from(f.dict), out);
+            }
+        };
+        self.run_copy(v, &s, first, n, missing, &held, cache, out, gap, sc)
+    }
+
+    /// [`Table2::run_into`]'s copy: the value's pieces into `out`, from
+    /// `held` (the cached pages) and from reads of the `missing` ones.
+    #[allow(clippy::too_many_arguments)]
+    fn run_copy<C: Table2Cache + ?Sized>(
+        &self,
+        v: &KeyPageView<'_>,
+        s: &RunSpan,
+        first: u32,
+        n: u32,
+        missing: u32,
+        held: &[Option<Arc<CachedPage>>; MAX_VALUE_PAGES],
+        cache: &mut C,
+        out: &mut Vec<u8>,
+        gap: u8,
+        sc: &mut ReadScratch,
+    ) -> Result<()> {
+        let id = self.footer.object_id;
         out.reserve_exact(s.len());
         let mut i = 0u32;
         while let Some((a, b)) = next_cluster(missing, i, gap) {
@@ -6391,6 +6553,7 @@ impl Table2 {
         out: Option<&mut Vec<u8>>,
         gap: Option<u8>,
         hash: Option<u64>,
+        up: Option<&mut (dyn Unpack + '_)>,
     ) -> Result<Option<Found>> {
         if planted(Canary::ShellReloadsRegion) {
             // The canary: the shell reads its whole region for the get.
@@ -6402,7 +6565,7 @@ impl Table2 {
                 self.kernels,
                 self.range_dels.clone(),
             )?;
-            return full.point(key, snapshot, cache, out, gap, hash);
+            return full.point(key, snapshot, cache, out, gap, hash, up);
         }
         let h = hash.unwrap_or_else(|| key_hash(key));
         let mut sc = ReadScratch::new();
@@ -6420,6 +6583,7 @@ impl Table2 {
             tag(h),
             &mut sc,
             &mut fresh,
+            up,
         );
         match r {
             Ok(_) => fresh.admit(cache, self.footer.object_id),
@@ -6441,6 +6605,7 @@ impl Table2 {
         t: u8,
         sc: &mut ReadScratch,
         fresh: &mut Fresh,
+        mut up: Option<&mut (dyn Unpack + '_)>,
     ) -> Result<Option<Found>> {
         let Some(mut cur) = self.shell_descend(sh, key, Some(snapshot), cache, sc, fresh)? else {
             return Ok(None);
@@ -6483,6 +6648,7 @@ impl Table2 {
                     sc,
                     Some(&sep),
                     ilv,
+                    up.as_deref_mut(),
                     |kv| Ok(self.step_for(kv, &g, key, Some(t), snapshot)),
                 )
             };

@@ -518,6 +518,12 @@ pub(crate) struct TableCache {
     /// store (tests, tools) has none and decodes with a context of its
     /// own per value.
     decoder_pool: OnceLock<Arc<crate::compress::DecoderPool>>,
+    /// Slice CD fix round (review finding 2, design 06 §5.5 "Scratch for a
+    /// stored run value that crosses pages", rule 8): the readers' codec
+    /// scratch not in use, each charged to the metadata share while the
+    /// store keeps it. A packed read takes one and gives it back, so there
+    /// are at most as many as packed reads ever ran at once.
+    scratch: Mutex<Vec<CodecScratch>>,
     rings: Mutex<Rings>,
     /// Signalled when a file closes, a load or open ends, a handle drops,
     /// or a read ends while an opener waits.
@@ -567,6 +573,7 @@ impl TableCache {
             loads: Mutex::new(std::collections::BTreeMap::new()),
             dicts: Mutex::new(std::collections::HashMap::new()),
             decoder_pool: OnceLock::new(),
+            scratch: Mutex::new(Vec::new()),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
@@ -577,6 +584,36 @@ impl TableCache {
     /// open, before any read; a second call is ignored.
     pub(crate) fn set_decoder_pool(&self, pool: Arc<crate::compress::DecoderPool>) {
         let _ = self.decoder_pool.set(pool);
+    }
+
+    /// Slice CD fix round: a reader's codec scratch, one the store keeps if
+    /// one is free, else a new one (charged as it grows).
+    fn take_scratch(&self) -> CodecScratch {
+        let free = self
+            .scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        // A plain charge to the metadata share: one that made room would
+        // hold the cache (`MetaCharge::room`) from inside it, a cycle.
+        free.unwrap_or_else(|| CodecScratch::new(Some(MetaCharge::new(&self.ledger, None))))
+    }
+
+    /// Slice CD fix round: lets go of the readers' codec scratch not in use
+    /// (and its charge): with the tables, by `Db::empty_table_cache`.
+    pub(crate) fn release_scratch(&self) {
+        let free =
+            std::mem::take(&mut *self.scratch.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(free);
+    }
+
+    /// Slice CD fix round: gives a reader's codec scratch back (it stays
+    /// charged while the store keeps it).
+    fn give_scratch(&self, sc: CodecScratch) {
+        self.scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(sc);
     }
 
     /// Sets the file bytes whose metadata pins leave room for
@@ -1795,6 +1832,127 @@ impl TableDicts {
     }
 }
 
+/// Slice CD fix round (review finding 2, design 06 §5.2, §5.5): one
+/// reader's codec scratch: the buffer a stored value that crosses pages is
+/// gathered into before its decode (65,536 B from its first use, so it
+/// never grows), and the slot-0 decoder (made on its first use). Taken
+/// from the store's list for one packed read and given back after; its
+/// bytes are charged to the metadata share (reader-held) for as long as
+/// the store keeps it. A table opened outside a store has no charge.
+#[derive(Debug)]
+pub(crate) struct CodecScratch {
+    gather: Vec<u8>,
+    zero: Option<crate::compress::ZeroDecoder>,
+    charge: Option<MetaCharge>,
+}
+
+impl CodecScratch {
+    fn new(charge: Option<MetaCharge>) -> CodecScratch {
+        let mut sc = CodecScratch {
+            gather: Vec::new(),
+            zero: None,
+            charge,
+        };
+        sc.recharge();
+        sc
+    }
+
+    /// Charges what it holds now, if that changed.
+    fn recharge(&mut self) {
+        let bytes = (size_of::<CodecScratch>()
+            + self.gather.capacity()
+            + self.zero.as_ref().map_or(0, |z| z.memory_bytes())) as u64;
+        if let Some(c) = self.charge.as_mut()
+            && c.bytes() != bytes
+        {
+            c.set(bytes);
+        }
+    }
+
+    /// The gather buffer, empty, at its full size.
+    fn gather(&mut self) -> &mut Vec<u8> {
+        self.gather.clear();
+        if self.gather.capacity() < crate::compress::MAX_RAW_LEN {
+            self.gather.reserve_exact(crate::compress::MAX_RAW_LEN);
+            self.recharge();
+        }
+        &mut self.gather
+    }
+
+    /// The slot-0 decoder, made on the first use.
+    fn zero(&mut self) -> Result<&mut crate::compress::ZeroDecoder> {
+        if self.zero.is_none() {
+            self.zero = Some(crate::compress::ZeroDecoder::new()?);
+            self.recharge();
+        }
+        self.zero
+            .as_mut()
+            .ok_or_else(|| Error::corruption("a slot-0 decoder left unset"))
+    }
+}
+
+/// Slice CD fix round (review finding 2): a point read's decode hook
+/// ([`crate::table2::Unpack`]): a packed value is decoded straight from its
+/// frame or cached page into the result, through the store's pool (a
+/// dictionary slot) or the reader's slot-0 decoder; a value that crosses
+/// pages is gathered into the reader's scratch first. The scratch is taken
+/// on first use and given back as the hook drops.
+struct PointUnpack<'t> {
+    table: &'t LoadedTable,
+    scratch: Option<CodecScratch>,
+    /// A packed value was decoded into the result.
+    decoded: bool,
+}
+
+impl PointUnpack<'_> {
+    /// The reader's codec scratch, taken on first use.
+    fn scratch(&mut self) -> &mut CodecScratch {
+        let table = self.table;
+        self.scratch.get_or_insert_with(|| table.take_scratch())
+    }
+}
+
+impl crate::table2::Unpack for PointUnpack<'_> {
+    fn unpack(&mut self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let table = self.table;
+        let r = if slot == 0 {
+            table.unpack_zero(stored, out, self.scratch())
+        } else {
+            table.unpack(slot, stored, out)
+        };
+        self.decoded = r.is_ok();
+        r
+    }
+
+    fn gather(&mut self) -> &mut Vec<u8> {
+        self.scratch().gather()
+    }
+
+    fn unpack_gathered(&mut self, slot: u16, out: &mut Vec<u8>) -> Result<()> {
+        let table = self.table;
+        let sc = self.scratch();
+        // Moved out and back (no copy): the decode reads it while the
+        // slot-0 decoder beside it is borrowed.
+        let g = std::mem::take(&mut sc.gather);
+        let r = if slot == 0 {
+            table.unpack_zero(&g, out, sc)
+        } else {
+            table.unpack(slot, &g, out)
+        };
+        sc.gather = g;
+        self.decoded = r.is_ok();
+        r
+    }
+}
+
+impl Drop for PointUnpack<'_> {
+    fn drop(&mut self) {
+        if let Some(sc) = self.scratch.take() {
+            self.table.give_scratch(sc);
+        }
+    }
+}
+
 /// Slice CC (C7): what one [`TableDicts`] entry of the cache's map holds
 /// beside the dictionaries' bytes (its slots, at most 8, and the map's
 /// own room for it), charged with the entry.
@@ -2207,6 +2365,14 @@ impl LoadedTable {
     #[inline(never)]
     pub(crate) fn unpack(&self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
         out.clear();
+        if slot == 0 {
+            // Slice CD fix round: no dictionary, no pool context: the
+            // reader's slot-0 decoder, borrowed for this decode.
+            let mut sc = self.take_scratch();
+            let r = self.unpack_zero(stored, out, &mut sc);
+            self.give_scratch(sc);
+            return r;
+        }
         let id = self.table.footer().object_id;
         let r = match self.dict_entry() {
             Some(entry) => {
@@ -2233,6 +2399,45 @@ impl LoadedTable {
             )),
             e => e,
         })
+    }
+
+    /// Slice CD fix round (review finding 2, design 06 §5.2 "Slot 0"): a
+    /// slot-0 packed value `stored` appended to `out` (empty) by the
+    /// reader's slot-0 decoder in `sc` (`decompress_block_append`: no
+    /// zero-fill, no copy), counted in the pool's decodes. `Corruption`
+    /// when it fails F6, F7 or F9.
+    #[cold]
+    #[inline(never)]
+    fn unpack_zero(&self, stored: &[u8], out: &mut Vec<u8>, sc: &mut CodecScratch) -> Result<()> {
+        out.clear();
+        if let Some(pool) = self.cache().and_then(|c| c.decoder_pool.get()) {
+            pool.count_zero_decode();
+        }
+        let r = sc.zero().and_then(|z| z.unpack_append(stored, out));
+        r.map_err(|e| match e {
+            Error::Corruption(m) => Error::Corruption(format!(
+                "table {}: a packed value of dictionary slot 0: {m}",
+                self.table.footer().object_id
+            )),
+            e => e,
+        })
+    }
+
+    /// Slice CD fix round: a reader's codec scratch: the store's (charged),
+    /// or for a table opened outside a store one of its own.
+    fn take_scratch(&self) -> CodecScratch {
+        match self.cache() {
+            Some(c) => c.take_scratch(),
+            None => CodecScratch::new(None),
+        }
+    }
+
+    /// Slice CD fix round: gives `sc` back to the store (dropped outside
+    /// one).
+    fn give_scratch(&self, sc: CodecScratch) {
+        if let Some(c) = self.cache() {
+            c.give_scratch(sc);
+        }
     }
 
     /// The open table v2.
@@ -2307,36 +2512,42 @@ impl LoadedTable {
             return Ok(None);
         }
         // The filter's hash is reused by the page search (slice 045).
-        let Some(f) = self.table.get_value_hashed(
+        // Slice CD fix round (finding 2): a packed value is decoded by the
+        // hook straight into `out`, from its frame or cached page.
+        let mut up = PointUnpack {
+            table: self,
+            scratch: None,
+            decoded: false,
+        };
+        let Some(f) = self.table.get_value_unpacked(
             key,
             hash,
             snapshot,
             cache,
             out,
             self.gap.load(Ordering::Relaxed),
+            &mut up,
         )?
         else {
             return Ok(None);
         };
-        if crate::table2::is_packed(f.kind) {
-            self.packed_read(u16::from(f.dict), out)?;
+        if crate::table2::is_packed(f.kind) && !up.decoded {
+            return Err(self.packed_unread(out));
         }
         Ok(Some((f.kind, f.seq)))
     }
 
-    /// Slice CD (C8, design 06 §5.2): a get found a packed value, whose
-    /// stored bytes the read left in `out` (from the key page's frame for
-    /// kind 2, from the pages IL5 or design 04 read for kind 5). One
-    /// decode, after every read (no context held across one), into a
-    /// buffer of its own, which then replaces `out`: `out` holds exactly
-    /// the value, never the stored bytes (empty on an error).
+    /// Slice CD fix round: a get found a packed value that no read path
+    /// decoded (none does so today): `out` is cleared, never lent as the
+    /// value.
     #[cold]
     #[inline(never)]
-    fn packed_read(&self, slot: u16, out: &mut Vec<u8>) -> Result<()> {
-        let mut raw = Vec::new();
-        let r = self.unpack(slot, out, &mut raw);
-        *out = raw;
-        r
+    fn packed_unread(&self, out: &mut Vec<u8>) -> Error {
+        out.clear();
+        Error::corruption(format!(
+            "table {}: a packed value the read did not decode",
+            self.table.footer().object_id
+        ))
     }
 
     /// P0 (design 04 §3.1, slice 044a): prefetches the filter block `hash`

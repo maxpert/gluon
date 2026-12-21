@@ -807,7 +807,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     let key_limit = budget::output_key_limit(job.table_bytes);
     while let Some(wi) = it.current() {
         let s = it.source(wi);
-        let (key, seq, kind, value) = (s.key(), s.seq(), s.kind(), s.value());
+        let (key, seq, kind) = (s.key(), s.seq(), s.kind());
         if !started || cur_key.as_slice() != key {
             // A user-key boundary: the only place an output with entries
             // may be cut. The section cap first (it may cut before `key`),
@@ -850,6 +850,13 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
                 0 => (0, zero_bound),
                 _ if zeroed => (0, seq),
                 _ => (seq, seq),
+            };
+            // Slice CD fix round (design 06 §4.6): a packed value is decoded
+            // here, for a kept entry only; its failure fails the input as a
+            // step's would.
+            let value = match s.value() {
+                Ok(v) => v,
+                Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
             };
             let (b, size) = w.open()?;
             if b.keys() == 0 && *size == 0 {

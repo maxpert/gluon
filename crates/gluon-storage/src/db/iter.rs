@@ -90,7 +90,7 @@
 //! or rebuilds the merge if it was never built). `next` on an invalid
 //! iterator is `Ok`. A read error never poisons the store.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -98,11 +98,11 @@ use std::sync::atomic::Ordering;
 
 use super::{Core, IterOptions, SuperVersion};
 use crate::error::{Error, Result};
-use crate::iter::{MergingIter, ReadSet, Source};
+use crate::iter::{Lazy, MergingIter, PackedRef, ReadSet, Source};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::page::{Canary, planted};
 use crate::range_del::SpanCursor;
-use crate::table_cache::MetaCharge;
+use crate::table_cache::{LoadedTable, MetaCharge};
 
 /// `next` calls between two checks of the buffers' charge (see the module
 /// docs).
@@ -141,6 +141,20 @@ impl Drop for LongPin {
     }
 }
 
+/// Slice CD fix round (review finding 1): an iterator's codec state.
+#[derive(Default)]
+struct Codec {
+    /// The saved packed value's table (`None`: one with no codec) and
+    /// slot, and its decode.
+    table: Option<Arc<LoadedTable>>,
+    dict: u16,
+    lazy: Lazy,
+    /// After RocksDB's iterator status: a lazily decoded value that failed
+    /// in `value()` (which then returned `None`), sticky until the next
+    /// positioning call, which returns it and leaves the iterator invalid.
+    fault: Cell<Option<Error>>,
+}
+
 struct State<'db> {
     sv: Arc<SuperVersion>,
     seq: Seq,
@@ -166,8 +180,16 @@ struct State<'db> {
     /// The saved entry's value: the newest visible version's value seen so
     /// far, grown to the largest visible value passed.
     saved_value: Vec<u8>,
+    /// Slice CD fix round (review finding 1): the saved value is a packed
+    /// value's stored bytes, decoded on the first `value()` (its table,
+    /// slot and decode in `codec`).
+    saved_packed: bool,
     /// The saved buffers' capacities when last charged.
     saved_charged: usize,
+    /// Slice CD fix round: the codec state, made on first need (a packed
+    /// value saved, or a decode failure): boxed, so an iterator over raw
+    /// values stays its size.
+    codec: OnceCell<Box<Codec>>,
     /// Slice CD (C10, `IterOptions::keys_only`): the sources decode no
     /// packed value.
     keys_only: bool,
@@ -237,7 +259,9 @@ impl<'db> DbIter<'db> {
                 rev: false,
                 saved_key: Vec::new(),
                 saved_value: Vec::new(),
+                saved_packed: false,
                 saved_charged: 0,
+                codec: OnceCell::new(),
                 keys_only: o.keys_only,
                 span: None,
             },
@@ -248,6 +272,9 @@ impl<'db> DbIter<'db> {
 
     /// Positions at the first live key `>= lower_bound` and `< upper_bound`.
     pub fn seek_to_first(&mut self) -> Result<()> {
+        if let Some(e) = self.sticky() {
+            return Err(e);
+        }
         let r = self.position(None);
         // Decision 7: one user op per seek-family call.
         self.core.gate.op_done(1);
@@ -256,6 +283,9 @@ impl<'db> DbIter<'db> {
 
     /// The first live key `>= max(key, lower_bound)` and `< upper_bound`.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
+        if let Some(e) = self.sticky() {
+            return Err(e);
+        }
         let r = self.position(Some(key));
         self.core.gate.op_done(1);
         r
@@ -266,6 +296,9 @@ impl<'db> DbIter<'db> {
     // A lending cursor (the spec's name), not an `Iterator`.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<()> {
+        if let Some(e) = self.sticky() {
+            return Err(e);
+        }
         let st = &mut self.state;
         if !st.valid {
             return Ok(());
@@ -295,6 +328,9 @@ impl<'db> DbIter<'db> {
     /// Slice 048b: positions at the last live key `< upper_bound` and
     /// `>= lower_bound` (invalid if there is none).
     pub fn seek_to_last(&mut self) -> Result<()> {
+        if let Some(e) = self.sticky() {
+            return Err(e);
+        }
         let r = self.position_rev(None);
         // Decision 7: one user op per seek-family call.
         self.core.gate.op_done(1);
@@ -304,6 +340,9 @@ impl<'db> DbIter<'db> {
     /// Slice 048b: the last live key `<= key`, `< upper_bound` and
     /// `>= lower_bound`.
     pub fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
+        if let Some(e) = self.sticky() {
+            return Err(e);
+        }
         let r = self.position_rev(Some(key));
         self.core.gate.op_done(1);
         r
@@ -312,6 +351,9 @@ impl<'db> DbIter<'db> {
     /// Slice 048b: the previous live key. On an unpositioned or exhausted
     /// iterator: Ok, still invalid.
     pub fn prev(&mut self) -> Result<()> {
+        if let Some(e) = self.sticky() {
+            return Err(e);
+        }
         let st = &mut self.state;
         if !st.valid {
             return Ok(());
@@ -346,8 +388,30 @@ impl<'db> DbIter<'db> {
     }
 
     /// `None` when not valid. Lent until the next `&mut self` call.
+    ///
+    /// Slice CD fix round (review finding 1): a packed value is decoded on
+    /// the first call for the current entry (later calls lend the same
+    /// bytes). If the decode fails this is `None` and the iterator records
+    /// a sticky `Corruption`, which the next `next`, `prev` or `seek*`
+    /// returns, leaving the iterator invalid. A wrong byte is never lent.
     pub fn value(&self) -> Option<&[u8]> {
         self.state.value()
+    }
+
+    /// Slice CD fix round: the sticky decode error, taken (the iterator is
+    /// then invalid and holds no saved entry's decode).
+    #[inline]
+    fn sticky(&mut self) -> Option<Error> {
+        self.state.codec.get_mut()?;
+        self.take_sticky()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_sticky(&mut self) -> Option<Error> {
+        let e = self.state.codec.get_mut()?.fault.get_mut().take()?;
+        self.state.valid = false;
+        Some(e)
     }
 
     /// Slice 048b, R5: a direction switch (`turn`: [`State::turn_back`]
@@ -522,17 +586,55 @@ impl<'db> State<'db> {
         if !self.valid {
             return None;
         }
-        if self.rev {
-            return Some(&self.saved_value);
+        let r = if self.rev {
+            if self.saved_packed {
+                self.saved_decoded()
+            } else {
+                return Some(&self.saved_value);
+            }
+        } else {
+            let m = self.merge.as_ref()?;
+            m.source(m.current()?).value()
+        };
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => self.failed(e),
         }
-        let m = self.merge.as_ref()?;
-        Some(m.source(m.current()?).value())
+    }
+
+    /// Slice CD fix round: the saved packed value, decoded on the first
+    /// call.
+    #[cold]
+    #[inline(never)]
+    fn saved_decoded(&self) -> Result<&[u8]> {
+        let c = self.codec();
+        c.lazy
+            .get(|out| crate::iter::unpack(c.table.as_deref(), c.dict, &self.saved_value, out))
+    }
+
+    /// Slice CD fix round: a value whose decode failed: the error kept
+    /// (sticky, the first one), and no bytes lent.
+    #[cold]
+    #[inline(never)]
+    fn failed(&self, e: Error) -> Option<&[u8]> {
+        let fault = &self.codec().fault;
+        let first = fault.take().unwrap_or(e);
+        fault.set(Some(first));
+        None
+    }
+
+    /// Slice CD fix round: the codec state, made now if it is not.
+    #[cold]
+    fn codec(&self) -> &Codec {
+        self.codec.get_or_init(Box::default)
     }
 
     /// Bytes the saved entry's buffers hold.
     #[inline]
     fn saved_bytes(&self) -> usize {
-        self.saved_key.capacity() + self.saved_value.capacity()
+        self.saved_key.capacity()
+            + self.saved_value.capacity()
+            + self.codec.get().map_or(0, |c| c.lazy.room)
     }
 
     /// The saved key's buffer at its full size (1 KiB), on the first
@@ -647,8 +749,26 @@ impl<'db> State<'db> {
                 if newest.is_none() || !planted(Canary::RevKeepsOldest) {
                     let kind = s.kind();
                     if kind == Kind::Value {
-                        self.saved_value.clear();
-                        self.saved_value.extend_from_slice(s.value());
+                        // Slice CD fix round (finding 1): a packed version
+                        // is copied as stored, not decoded: only the one
+                        // the key resolves to is, on `value()`.
+                        match s.packed() {
+                            Some(p) => {
+                                if self.codec.get().is_none() {
+                                    let _ = self.codec.set(Box::default());
+                                }
+                                if let Some(c) = self.codec.get_mut() {
+                                    save_packed(&mut self.saved_value, &mut c.table, p);
+                                    c.dict = p.dict;
+                                    self.saved_packed = true;
+                                }
+                            }
+                            None => {
+                                self.saved_packed = false;
+                                self.saved_value.clear();
+                                self.saved_value.extend_from_slice(s.value()?);
+                            }
+                        }
                     }
                     newest = Some(kind);
                     newest_seq = s.seq();
@@ -667,11 +787,36 @@ impl<'db> State<'db> {
                     None => false,
                 };
                 if !covered {
+                    if self.saved_packed
+                        && let Some(c) = self.codec.get_mut()
+                    {
+                        // The decoded buffer grown now, so the charge
+                        // after this call covers it.
+                        c.lazy.reset(&self.saved_value);
+                    }
                     self.valid = true;
                     return Ok(());
                 }
             }
         }
+    }
+}
+
+/// Slice CD fix round (finding 1): copies visible version `p` (a packed
+/// value, not decoded) over the saved value: its stored bytes, and its
+/// table (one `Arc` clone when the table changes).
+#[cold]
+#[inline(never)]
+fn save_packed(value: &mut Vec<u8>, table: &mut Option<Arc<LoadedTable>>, p: PackedRef<'_>) {
+    value.clear();
+    value.extend_from_slice(p.stored);
+    let same = match (&*table, p.table) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same {
+        *table = p.table.cloned();
     }
 }
 
