@@ -537,9 +537,10 @@ pub(crate) struct TableCache {
     /// Slice CD fix round (review finding 2, design 06 §5.5 "Scratch for a
     /// stored run value that crosses pages", rule 8): the readers' codec
     /// scratch not in use, each charged to the metadata share while the
-    /// store keeps it. A packed read takes one and gives it back, so there
-    /// are at most as many as packed reads ever ran at once.
-    scratch: Mutex<Vec<CodecScratch>>,
+    /// store keeps it. A packed read takes one and gives it back. Slice
+    /// OPT1b: in [`SCRATCH_SHARDS`] shards, one per reader thread (see
+    /// [`TableCache::take_scratch`]), so readers never share a lock.
+    scratch: Box<[ScratchShard]>,
     rings: Mutex<Rings>,
     /// Signalled when a file closes, a load or open ends, a handle drops,
     /// or a read ends while an opener waits.
@@ -589,7 +590,9 @@ impl TableCache {
             loads: Mutex::new(std::collections::BTreeMap::new()),
             read_stats: Arc::new(crate::table2::ReadCounters::default()),
             decoder_pool: OnceLock::new(),
-            scratch: Mutex::new(Vec::new()),
+            scratch: (0..SCRATCH_SHARDS)
+                .map(|_| ScratchShard::default())
+                .collect(),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
@@ -604,12 +607,25 @@ impl TableCache {
 
     /// Slice CD fix round: a reader's codec scratch, one the store keeps if
     /// one is free, else a new one (charged as it grows).
+    ///
+    /// Slice OPT1b: from this thread's shard (its number mod
+    /// [`SCRATCH_SHARDS`]) by one try of its lock, never a wait; with the
+    /// shard empty, or another thread (one more than 16 apart in number)
+    /// holding its lock now, a new one. A thread never touches another
+    /// shard: taking another thread's free scratch would leave that thread
+    /// to take a third's, and so on. So a shard keeps at most as many as
+    /// packed reads ever ran at once on its threads: one while they read
+    /// one at a time, so 16 (about 1 MiB, charged) for a store whose
+    /// threads come and go, where one list kept as many as ran at once.
     fn take_scratch(&self) -> CodecScratch {
-        let free = self
-            .scratch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
+        count_scratch(|c| c.takes += 1);
+        let free = match self.scratch[scratch_shard()].try_pop() {
+            Ok(sc) => sc,
+            Err(()) => {
+                count_scratch(|c| c.busy += 1);
+                None
+            }
+        };
         // A plain charge to the metadata share: one that made room would
         // hold the cache (`MetaCharge::room`) from inside it, a cycle.
         free.unwrap_or_else(|| CodecScratch::new(Some(MetaCharge::new(&self.ledger, None))))
@@ -617,19 +633,26 @@ impl TableCache {
 
     /// Slice CD fix round: lets go of the readers' codec scratch not in use
     /// (and its charge): with the tables, by `Db::empty_table_cache`.
+    /// Slice OPT1b: every shard's, each lock waited for (off the read
+    /// path).
     pub(crate) fn release_scratch(&self) {
-        let free =
-            std::mem::take(&mut *self.scratch.lock().unwrap_or_else(PoisonError::into_inner));
-        drop(free);
+        for sh in self.scratch.iter() {
+            count_scratch(|c| c.waits += 1);
+            let free = std::mem::take(&mut *sh.0.lock().unwrap_or_else(PoisonError::into_inner));
+            drop(free);
+        }
     }
 
     /// Slice CD fix round: gives a reader's codec scratch back (it stays
-    /// charged while the store keeps it).
+    /// charged while the store keeps it). Slice OPT1b: to this thread's
+    /// shard by one try of its lock; with another thread holding it now
+    /// the scratch is dropped, with its charge (never given to another
+    /// shard, which would gather what its threads never take).
     fn give_scratch(&self, sc: CodecScratch) {
-        self.scratch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(sc);
+        if let Err(sc) = self.scratch[scratch_shard()].try_push(sc) {
+            count_scratch(|c| c.busy += 1);
+            drop(sc);
+        }
     }
 
     /// Sets the file bytes whose metadata pins leave room for
@@ -1862,6 +1885,112 @@ impl TableDicts {
             }
         }
     }
+}
+
+/// Slice OPT1b: the shards of a store's free codec scratch
+/// ([`TableCache::take_scratch`]); 16, as `ReadCounters`' shards: up to 16
+/// reader threads never share one.
+const SCRATCH_SHARDS: usize = 16;
+
+/// Slice OPT1b: one shard of a store's free codec scratch, on cache lines
+/// of its own. Its lock is only ever tried on the read path (held for one
+/// `pop` or `push`), waited for only by `release_scratch`.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct ScratchShard(Mutex<Vec<CodecScratch>>);
+
+impl ScratchShard {
+    /// A free scratch, if any (`Ok(None)`: none here); `Err` when another
+    /// thread holds the lock now.
+    #[inline]
+    fn try_pop(&self) -> std::result::Result<Option<CodecScratch>, ()> {
+        match self.0.try_lock() {
+            Ok(mut g) => Ok(g.pop()),
+            Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner().pop()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(()),
+        }
+    }
+
+    /// Keeps `sc`; gives it back when another thread holds the lock now.
+    #[inline]
+    fn try_push(&self, sc: CodecScratch) -> std::result::Result<(), CodecScratch> {
+        match self.0.try_lock() {
+            Ok(mut g) => {
+                g.push(sc);
+                Ok(())
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                p.into_inner().push(sc);
+                Ok(())
+            }
+            Err(std::sync::TryLockError::WouldBlock) => Err(sc),
+        }
+    }
+}
+
+/// Slice OPT1b: the next thread number [`scratch_shard`] hands out.
+static SCRATCH_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's number, `usize::MAX` until its first packed read.
+    static SCRATCH_THREAD: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Slice OPT1b: this thread's shard of a store's free codec scratch: its
+/// number (handed out in the order threads first take a scratch) mod
+/// [`SCRATCH_SHARDS`]; shard 0 once the thread's locals are gone.
+#[inline]
+fn scratch_shard() -> usize {
+    SCRATCH_THREAD
+        .try_with(|t| {
+            let n = t.get();
+            if n != usize::MAX {
+                return n;
+            }
+            let n = SCRATCH_THREADS.fetch_add(1, Ordering::Relaxed);
+            t.set(n);
+            n
+        })
+        .unwrap_or(0)
+        % SCRATCH_SHARDS
+}
+
+/// Slice OPT1b (test hook): what this thread did with the readers' codec
+/// scratch of any store since the thread started ([`scratch_locks`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScratchLocks {
+    /// Codec scratch taken for a packed read.
+    pub takes: u64,
+    /// Blocking acquisitions of a lock on the readers' free scratch (a
+    /// reader that may wait for another).
+    pub waits: u64,
+    /// Tries of the lock on this thread's own shard of the free scratch
+    /// that found another thread holding it (and so went on without it).
+    pub busy: u64,
+}
+
+thread_local! {
+    /// [`scratch_locks`] of this thread.
+    static SCRATCH_LOCKS: Cell<ScratchLocks> = const {
+        Cell::new(ScratchLocks { takes: 0, waits: 0, busy: 0 })
+    };
+}
+
+/// Slice OPT1b (test hook): [`ScratchLocks`] so far on this thread.
+#[doc(hidden)]
+pub fn scratch_locks() -> ScratchLocks {
+    SCRATCH_LOCKS.with(Cell::get)
+}
+
+/// Counts on this thread's [`ScratchLocks`].
+#[inline]
+fn count_scratch(f: impl FnOnce(&mut ScratchLocks)) {
+    let _ = SCRATCH_LOCKS.try_with(|c| {
+        let mut k = c.get();
+        f(&mut k);
+        c.set(k);
+    });
 }
 
 /// Slice CD fix round (review finding 2, design 06 §5.2, §5.5): one
