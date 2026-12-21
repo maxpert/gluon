@@ -296,6 +296,8 @@ fn parse_key_page_as<const ILV: bool>(
     let mut rprev = 0u64;
     let mut delta_min = u64::MAX;
     let mut delta_max = 0u64;
+    // Slice CB (F2): some entry is packed (kind 2 or 5).
+    let mut packed = false;
     for (i, head) in heads.iter_mut().enumerate().take(n) {
         let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
         let li = i % 16;
@@ -467,6 +469,7 @@ fn parse_key_page_as<const ILV: bool>(
                 if vlen < PACKED_MIN || vlen > limit || vlen > INLINE_LIMIT {
                     return Err(ectx("a packed inline value outside 2..= the cutoff"));
                 }
+                packed = true;
                 ValueLoc::Inline {
                     start: s.vheap_off + vprev,
                     end: s.vheap_off + vend,
@@ -481,6 +484,7 @@ fn parse_key_page_as<const ILV: bool>(
                 if (rend - rstart) as usize <= limit {
                     return Err(ectx("a packed run value short enough to be inline"));
                 }
+                packed = true;
                 ValueLoc::Run {
                     start: rstart,
                     end: rend,
@@ -505,10 +509,7 @@ fn parse_key_page_as<const ILV: bool>(
         return Err(at("value slots do not fill the value heap"));
     }
     // F2 (slice CB): codec ≠ 0 exactly when an entry is packed (F1 left
-    // codec 0 or 1).
-    let packed = entries
-        .iter()
-        .any(|e| matches!(e.kind, ValueKind::PackedValue | ValueKind::PackedRun));
+    // codec 0 or 1); `packed` was set by the entry loop's packed arms.
     if (codec != 0) != packed {
         return Err(at("trailer codec disagrees with the packed entries (F2)"));
     }

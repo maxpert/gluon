@@ -16,9 +16,10 @@ use super::{
     BLOCK, CHECKSUM_LEN, FLAG_ALL_PLAIN, FLAG_HAS_LARGE, FLAG_HAS_RUN, FLAG_HAS_TOMBSTONE,
     FLAG_UNIQUE_KEYS, FULL_BLOCKS, G_KEND, G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, GroupCheck,
     HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, KIND_PACKED_RUN, LARGE_REF_LEN, LAST_STRIPE_KEY,
-    MAX_ENTRIES, MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, STRIPE,
-    TAIL_STRIPES, ValueCheck, ValueRole, ValueSummary, check_params, hints_want, merge_accs,
-    role_limits, secret_for, seq_rules, value_params, vend_source, wanted_pages_words,
+    MAX_ENTRIES, MAX_RUN_BYTES, PACKED_KIND_LUT, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY,
+    SCRAMBLE_PRIME, STRIPE, TAIL_STRIPES, ValueCheck, ValueRole, ValueSummary, check_params,
+    hints_want, merge_accs, role_limits, secret_for, seq_rules, value_params, vend_source,
+    wanted_pages_words,
 };
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -438,12 +439,36 @@ mod shared {
         out
     }
 
-    /// K17.
+    /// K17 ([`super::super::value_rules`]): the plain pass, which also
+    /// looks for a packed kind code; a page with one (slice CB: a codec-1
+    /// page) is run again by the packed pass. A codec-0 page costs the
+    /// plain pass and one byte shuffle per group.
     #[inline]
     #[target_feature(enable = "sse4.2")]
     pub(super) fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        let (plain, packed) = value_rules_k::<false, true>(page, p);
+        if packed {
+            value_rules_k::<true, false>(page, p).0
+        } else {
+            plain
+        }
+    }
+
+    /// K17's one loop. `PACKED`: codes 2 and 5 are value classes (slice
+    /// CB, [`super::super::value_rules`]); otherwise they break rule 3 and
+    /// the loop is `main`'s, op for op
+    /// ([`super::super::value_rules_plain`]). `DETECT` (plain only): the
+    /// second result is whether a kinds byte of the groups read, live or
+    /// not, has code 2 or 5 (a superset of the live lanes, so `false`
+    /// means the plain summary is the packed one).
+    #[inline]
+    #[target_feature(enable = "sse4.2")]
+    pub(super) fn value_rules_k<const PACKED: bool, const DETECT: bool>(
+        page: &[u8; PAGE_LEN],
+        p: &ValueCheck,
+    ) -> (ValueSummary, bool) {
         let Some(n) = value_params(p) else {
-            return ValueSummary::FAIL;
+            return (ValueSummary::FAIL, false);
         };
         let (c, o) = role_limits(p.role);
         // Slice 060: a page without a `vend` column reads a zero block.
@@ -464,9 +489,16 @@ mod shared {
         // Lane 7 holds the previous `vend`; lane 3 the previous `rend`.
         let mut vprev = zero;
         let mut rprev = zero;
+        // `DETECT`: any kinds byte with code 2 or 5.
+        let lut = ld(&PACKED_KIND_LUT);
+        let mut packed_any = zero;
         for gi in 0..n.div_ceil(16) {
             let go = GROUPS_OFF + GROUP_SIZE * gi;
             let kinds = ld(chunk(page, go + G_KINDS));
+            if DETECT {
+                let code8 = _mm_and_si128(kinds, _mm_set1_epi8(7));
+                packed_any = _mm_or_si128(packed_any, _mm_shuffle_epi8(lut, code8));
+            }
             for half in 0..2 {
                 let base = 16 * gi + 8 * half;
                 if base >= n {
@@ -486,13 +518,14 @@ mod shared {
                 let same = _mm_cmpeq_epi16(_mm_and_si128(k, x80), x80);
                 let is0 = _mm_cmpeq_epi16(code, zero);
                 let is1 = _mm_cmpeq_epi16(code, one);
-                let is2 = _mm_cmpeq_epi16(code, _mm_set1_epi16(2));
                 let is3 = _mm_cmpeq_epi16(code, _mm_set1_epi16(3));
-                let is5 = _mm_cmpeq_epi16(code, _mm_set1_epi16(5));
-                // Slice CB: codes 4 and 5 are the run values (`code & 6
-                // == 4`).
-                let isrun =
-                    _mm_cmpeq_epi16(_mm_and_si128(code, _mm_set1_epi16(6)), _mm_set1_epi16(4));
+                // The run values: code 4, and with `PACKED` code 5 (slice
+                // CB: `code & 6 == 4`).
+                let isrun = if PACKED {
+                    _mm_cmpeq_epi16(_mm_and_si128(code, _mm_set1_epi16(6)), _mm_set1_epi16(4))
+                } else {
+                    _mm_cmpeq_epi16(code, _mm_set1_epi16(4))
+                };
                 // Rule 1.
                 let v = ld(chunk(vsrc, vend_off + 2 * base));
                 let vp = _mm_alignr_epi8::<14>(v, vprev);
@@ -518,36 +551,61 @@ mod shared {
                         _mm_cvtepi16_epi32(isrun),
                         _mm_cvtepi16_epi32(_mm_srli_si128::<8>(isrun)),
                     ];
-                    // Slice CB (F5): a kind 5 step is in `2..=65,535`: a
-                    // step at or under `max(lim, 1)` is bad, and so is one
-                    // above 65,535; a kind 4 step's bounds are `lim` and
-                    // 65,536.
-                    let floor = _mm_max_epu16(lim, _mm_and_si128(is5, one));
-                    let lim32 = [
-                        _mm_cvtepu16_epi32(floor),
-                        _mm_cvtepu16_epi32(_mm_srli_si128::<8>(floor)),
-                    ];
-                    let five = [
-                        _mm_cvtepi16_epi32(is5),
-                        _mm_cvtepi16_epi32(_mm_srli_si128::<8>(is5)),
-                    ];
                     let rr = [(r0, rp0), (r1, rp1)];
                     let mut sb = [zero; 2];
-                    for j in 0..2 {
-                        let (r, rp) = rr[j];
-                        let step = _mm_sub_epi32(r, rp);
-                        let order = _mm_or_si128(
-                            not(ge_u32(r, rp)),
-                            not(ge_u32(_mm_set1_epi32(MAX_RUN_BYTES as i32), r)),
-                        );
-                        // A run: 1 ≤ step ≤ 65,536 and step > lim (lim ≥
-                        // 0, so the second also rules out 0).
-                        // `RUN_VALUE_MAX` less 1 on a kind 5 lane (its
-                        // mask is all ones, so the add subtracts one).
-                        let cap = _mm_add_epi32(_mm_set1_epi32(RUN_VALUE_MAX as i32), five[j]);
-                        let run_bad = _mm_or_si128(not(ge_u32(cap, step)), ge_u32(lim32[j], step));
-                        let other_bad = not(_mm_cmpeq_epi32(step, zero));
-                        sb[j] = _mm_or_si128(order, _mm_blendv_epi8(other_bad, run_bad, run[j]));
+                    if PACKED {
+                        // Slice CB (F5): a kind 5 step is in `2..=65,535`:
+                        // a step at or under `max(lim, 1)` is bad, and so
+                        // is one above 65,535; a kind 4 step's bounds are
+                        // `lim` and 65,536.
+                        let is5 = _mm_cmpeq_epi16(code, _mm_set1_epi16(5));
+                        let floor = _mm_max_epu16(lim, _mm_and_si128(is5, one));
+                        let lim32 = [
+                            _mm_cvtepu16_epi32(floor),
+                            _mm_cvtepu16_epi32(_mm_srli_si128::<8>(floor)),
+                        ];
+                        let five = [
+                            _mm_cvtepi16_epi32(is5),
+                            _mm_cvtepi16_epi32(_mm_srli_si128::<8>(is5)),
+                        ];
+                        for j in 0..2 {
+                            let (r, rp) = rr[j];
+                            let step = _mm_sub_epi32(r, rp);
+                            let order = _mm_or_si128(
+                                not(ge_u32(r, rp)),
+                                not(ge_u32(_mm_set1_epi32(MAX_RUN_BYTES as i32), r)),
+                            );
+                            // `RUN_VALUE_MAX` less 1 on a kind 5 lane (its
+                            // mask is all ones, so the add subtracts one).
+                            let cap = _mm_add_epi32(_mm_set1_epi32(RUN_VALUE_MAX as i32), five[j]);
+                            let run_bad =
+                                _mm_or_si128(not(ge_u32(cap, step)), ge_u32(lim32[j], step));
+                            let other_bad = not(_mm_cmpeq_epi32(step, zero));
+                            sb[j] =
+                                _mm_or_si128(order, _mm_blendv_epi8(other_bad, run_bad, run[j]));
+                        }
+                    } else {
+                        let lim32 = [
+                            _mm_cvtepu16_epi32(lim),
+                            _mm_cvtepu16_epi32(_mm_srli_si128::<8>(lim)),
+                        ];
+                        for j in 0..2 {
+                            let (r, rp) = rr[j];
+                            let step = _mm_sub_epi32(r, rp);
+                            let order = _mm_or_si128(
+                                not(ge_u32(r, rp)),
+                                not(ge_u32(_mm_set1_epi32(MAX_RUN_BYTES as i32), r)),
+                            );
+                            // A run: 1 ≤ step ≤ 65,536 and step > lim (lim
+                            // ≥ 0, so the second also rules out 0).
+                            let run_bad = _mm_or_si128(
+                                not(ge_u32(_mm_set1_epi32(RUN_VALUE_MAX as i32), step)),
+                                ge_u32(lim32[j], step),
+                            );
+                            let other_bad = not(_mm_cmpeq_epi32(step, zero));
+                            sb[j] =
+                                _mm_or_si128(order, _mm_blendv_epi8(other_bad, run_bad, run[j]));
+                        }
                     }
                     _mm_packs_epi32(sb[0], sb[1])
                 } else {
@@ -557,18 +615,29 @@ mod shared {
                 b = _mm_or_si128(b, step_bad);
                 // Rule 3.
                 let rule3 = match p.role {
-                    ValueRole::Key { .. } => {
+                    ValueRole::Key { .. } if PACKED => {
                         // `vlen` in `vmin..=vmax`: codes 0 and 2 (`code &
                         // 5 == 0`) up to `lim`, code 2 from 2 (slice CB,
                         // F5, F8); code 3 exactly 16; codes 1, 4 and 5
                         // exactly 0. Codes 6 and 7 are unknown (codes are
                         // 0..=7: the signed compare is exact).
+                        let is2 = _mm_cmpeq_epi16(code, _mm_set1_epi16(2));
                         let inl = _mm_cmpeq_epi16(_mm_and_si128(code, _mm_set1_epi16(5)), zero);
                         let t16 = _mm_and_si128(is3, _mm_set1_epi16(LARGE_REF_LEN as i16));
                         let vmax = _mm_blendv_epi8(t16, lim, inl);
                         let vmin = _mm_blendv_epi8(t16, _mm_set1_epi16(2), is2);
                         let x = not(_mm_and_si128(ge_u16(vmax, vlen), ge_u16(vlen, vmin)));
                         _mm_or_si128(x, _mm_cmpgt_epi16(code, _mm_set1_epi16(5)))
+                    }
+                    ValueRole::Key { .. } => {
+                        // `isrun` is code 4 here.
+                        let nz = not(_mm_cmpeq_epi16(vlen, zero));
+                        let mut x = _mm_and_si128(is0, not(ge_u16(lim, vlen)));
+                        x = _mm_or_si128(x, _mm_and_si128(_mm_or_si128(is1, isrun), nz));
+                        let is16 = _mm_cmpeq_epi16(vlen, _mm_set1_epi16(LARGE_REF_LEN as i16));
+                        x = _mm_or_si128(x, _mm_andnot_si128(is16, is3));
+                        let known = _mm_or_si128(_mm_or_si128(is0, is1), _mm_or_si128(is3, isrun));
+                        _mm_or_si128(x, not(known))
                     }
                     ValueRole::Index0 => {
                         let want = _mm_slli_epi16::<1>(_mm_add_epi16(idx, one));
@@ -625,13 +694,14 @@ mod shared {
         } else {
             0
         };
-        ValueSummary {
+        let summary = ValueSummary {
             ok: !any(bad) && last_vend == p.vheap_len,
             flags,
             all_run: !any(not_run_any),
             run_len,
             large,
-        }
+        };
+        (summary, DETECT && any(packed_any))
     }
 
     #[inline]
@@ -929,6 +999,16 @@ pub(crate) mod sse42 {
     #[target_feature(enable = "sse4.2,popcnt")]
     pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
         shared::value_rules(page, p)
+    }
+
+    #[target_feature(enable = "sse4.2,popcnt")]
+    pub(crate) unsafe fn value_rules_plain(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        shared::value_rules_k::<false, false>(page, p).0
+    }
+
+    #[target_feature(enable = "sse4.2,popcnt")]
+    pub(crate) unsafe fn value_rules_packed(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        shared::value_rules_k::<true, false>(page, p).0
     }
 }
 
@@ -1234,5 +1314,15 @@ pub(crate) mod avx2 {
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
         shared::value_rules(page, p)
+    }
+
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(crate) unsafe fn value_rules_plain(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        shared::value_rules_k::<false, false>(page, p).0
+    }
+
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(crate) unsafe fn value_rules_packed(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+        shared::value_rules_k::<true, false>(page, p).0
     }
 }

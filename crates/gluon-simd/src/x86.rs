@@ -43,6 +43,8 @@ pub(crate) static SSE42: Kernels = Kernels {
     wanted_pages: crate::page::x86::sse42::wanted_pages,
     order_heads: crate::page::x86::sse42::order_heads,
     value_rules: crate::page::x86::sse42::value_rules,
+    value_rules_plain: crate::page::x86::sse42::value_rules_plain,
+    value_rules_packed: crate::page::x86::sse42::value_rules_packed,
     rank16_u64: sse42::rank16_u64,
     first_le_u64: sse42::first_le_u64,
 };
@@ -64,6 +66,8 @@ pub(crate) static AVX2: Kernels = Kernels {
     wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
+    value_rules_plain: crate::page::x86::avx2::value_rules_plain,
+    value_rules_packed: crate::page::x86::avx2::value_rules_packed,
     rank16_u64: avx2::rank16_u64,
     first_le_u64: avx2::first_le_u64,
 };
@@ -86,6 +90,8 @@ pub(crate) static AVX512: Kernels = Kernels {
     wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
+    value_rules_plain: crate::page::x86::avx2::value_rules_plain,
+    value_rules_packed: crate::page::x86::avx2::value_rules_packed,
     rank16_u64: avx512::rank16_u64,
     first_le_u64: avx512::first_le_u64,
 };

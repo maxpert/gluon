@@ -25,6 +25,8 @@ pub(crate) static KERNELS: Kernels = Kernels {
     wanted_pages: crate::page::neon::wanted_pages,
     order_heads: crate::page::neon::order_heads,
     value_rules: crate::page::neon::value_rules,
+    value_rules_plain: crate::page::neon::value_rules_plain,
+    value_rules_packed: crate::page::neon::value_rules_packed,
     rank16_u64,
     first_le_u64,
 };

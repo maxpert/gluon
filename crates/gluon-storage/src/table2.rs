@@ -413,12 +413,19 @@ pub struct FooterCodec {
 
 impl FooterCodec {
     /// The codec fields a key page is checked against at page-in (F1, F4):
-    /// [`crate::page::CodecContext::NONE`] on a codec-0 table.
+    /// [`crate::page::CodecContext::NONE`] on a codec-0 table, at the cost
+    /// of one test (the rest is out of line).
+    #[inline]
     pub fn context(&self) -> crate::page::CodecContext {
-        let mut c = crate::page::CodecContext::NONE;
         if self.codec_mask == 0 && self.dicts.is_empty() {
-            return c;
+            return crate::page::CodecContext::NONE;
         }
+        self.context_slow()
+    }
+
+    #[inline(never)]
+    fn context_slow(&self) -> crate::page::CodecContext {
+        let mut c = crate::page::CodecContext::NONE;
         c.codec_mask = self.codec_mask;
         // `parse_footer` bounds the directory by 8 (F11).
         c.dict_count = self.dicts.len().min(MAX_DICTS) as u8;
@@ -3979,6 +3986,7 @@ impl Table2 {
     }
 
     /// The context the page parsers take, from the footer.
+    #[inline]
     pub fn context(&self) -> TableContext {
         TableContext {
             object_id: self.footer.object_id,
@@ -4351,7 +4359,8 @@ impl Table2 {
     /// The seed of the table's page checksums (K1).
     #[inline]
     fn footer_seed(&self) -> u64 {
-        self.context().seed
+        // `context().seed`, without building the context.
+        self.seed
     }
 
     /// Key page `g`'s full check (every page rule and its level 0 entry),

@@ -1047,6 +1047,26 @@ pub(crate) fn role_limits(role: ValueRole) -> (u16, u16) {
 /// value whose bytes are packed; `all_run` says where the bytes are, not
 /// what they are). The result is a pure function of the page and `p`.
 pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+    value_rules_ref::<true>(page, p)
+}
+
+/// **K17 on a codec-0 page** (slice CB speed fix; F1, F2: a page holds
+/// kinds 2 and 5 only when its trailer codec is 1): [`value_rules`] as it
+/// was before slice CB. Codes 2 and 5 are not value classes: they break
+/// rule 3 (on every role), a code 5 step must be 0, and neither sets
+/// `FLAG_HAS_RUN` or keeps `all_run`.
+///
+/// So when no entry `i < n` has code 2 or 5 the result is
+/// [`value_rules`]`(page, p)`, field for field; when one does, `ok` is
+/// false. The parsers call it on every page whose trailer codec is 0 (an
+/// index page's always is), and [`value_rules`] on a codec-1 page.
+pub fn value_rules_plain(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+    value_rules_ref::<false>(page, p)
+}
+
+/// [`value_rules`] (`PACKED`) or [`value_rules_plain`] (not `PACKED`).
+#[inline(always)]
+fn value_rules_ref<const PACKED: bool>(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let Some(n) = value_params(p) else {
         return ValueSummary::FAIL;
     };
@@ -1081,7 +1101,7 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
             ok &= rprev <= r && r <= MAX_RUN_BYTES;
             ok &= match code {
                 KIND_RUN => (1..=RUN_VALUE_MAX).contains(&step),
-                KIND_PACKED_RUN => (PACKED_MIN..=PACKED_RUN_MAX).contains(&step),
+                KIND_PACKED_RUN if PACKED => (PACKED_MIN..=PACKED_RUN_MAX).contains(&step),
                 _ => step == 0,
             };
             rprev = r;
@@ -1096,9 +1116,10 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 match code {
                     0 => vlen <= lim,
                     1 => vlen == 0,
-                    2 => (PACKED_MIN as u16..=lim).contains(&vlen),
+                    KIND_PACKED_VALUE if PACKED => (PACKED_MIN as u16..=lim).contains(&vlen),
                     3 => vlen == LARGE_REF_LEN,
-                    4 | 5 => vlen == 0 && step > u32::from(lim),
+                    4 => vlen == 0 && step > u32::from(lim),
+                    KIND_PACKED_RUN if PACKED => vlen == 0 && step > u32::from(lim),
                     _ => false,
                 }
             }
@@ -1124,10 +1145,11 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 out.flags |= FLAG_HAS_LARGE;
                 out.large[i / 64] |= 1 << (i % 64);
             }
-            4 | 5 => out.flags |= FLAG_HAS_RUN,
+            4 => out.flags |= FLAG_HAS_RUN,
+            KIND_PACKED_RUN if PACKED => out.flags |= FLAG_HAS_RUN,
             _ => {}
         }
-        out.all_run &= code & 6 == 4;
+        out.all_run &= if PACKED { code & 6 == 4 } else { code == 4 };
         vprev = v;
     }
     out.ok &= vprev == p.vheap_len;
@@ -1187,6 +1209,24 @@ pub(crate) unsafe fn order_heads_unsafe(page: &[u8; PAGE_LEN], n: usize) -> Head
 pub(crate) unsafe fn value_rules_unsafe(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     value_rules(page, p)
 }
+
+pub(crate) unsafe fn value_rules_plain_unsafe(
+    page: &[u8; PAGE_LEN],
+    p: &ValueCheck,
+) -> ValueSummary {
+    value_rules_plain(page, p)
+}
+
+/// Slice CB speed fix: `PACKED_KIND_LUT[code]` is `0xFF` for the packed
+/// kind codes 2 and 5, else 0 (16 entries, for a byte table lookup on
+/// `kinds & 7`). The vector levels' [`value_rules`] look the codes up in
+/// it on the plain pass and rerun the packed pass when one is set.
+pub(crate) const PACKED_KIND_LUT: [u8; 16] = {
+    let mut t = [0u8; 16];
+    t[KIND_PACKED_VALUE as usize] = 0xFF;
+    t[KIND_PACKED_RUN as usize] = 0xFF;
+    t
+};
 
 // ───────────────────────────── canary hooks ─────────────────────────────
 

@@ -10,9 +10,10 @@ use super::{
     BLOCK, CHECKSUM_LEN, FLAG_ALL_PLAIN, FLAG_HAS_LARGE, FLAG_HAS_RUN, FLAG_HAS_TOMBSTONE,
     FLAG_UNIQUE_KEYS, FULL_BLOCKS, G_KEND, G_KINDS, G_TAGS, GROUP_SIZE, GROUPS_OFF, GroupCheck,
     HINTS_OFF, HeadOrder, INDEX_RUN_MAX, INIT_ACC, KIND_PACKED_RUN, LARGE_REF_LEN, LAST_STRIPE_KEY,
-    MAX_ENTRIES, MAX_RUN_BYTES, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY, SCRAMBLE_PRIME, SECRET_LEN,
-    STRIPE, TAIL_STRIPES, ValueCheck, ValueRole, ValueSummary, check_params, hints_want,
-    merge_accs, role_limits, secret_for, seq_rules, value_params, vend_source, wanted_pages_words,
+    MAX_ENTRIES, MAX_RUN_BYTES, PACKED_KIND_LUT, PAGE_LEN, RUN_VALUE_MAX, SCRAMBLE_KEY,
+    SCRAMBLE_PRIME, SECRET_LEN, STRIPE, TAIL_STRIPES, ValueCheck, ValueRole, ValueSummary,
+    check_params, hints_want, merge_accs, role_limits, secret_for, seq_rules, value_params,
+    vend_source, wanted_pages_words,
 };
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -648,10 +649,46 @@ fn widen_mask(m: uint16x8_t) -> [uint32x4_t; 2] {
     ]
 }
 
+/// K17 ([`super::value_rules`]): the plain pass, which also looks for a
+/// packed kind code; a page with one (slice CB: a codec-1 page) is run
+/// again by the packed pass. A codec-0 page costs the plain pass and one
+/// table lookup per group.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+    let (plain, packed) = value_rules_k::<false, true>(page, p);
+    if packed {
+        value_rules_k::<true, false>(page, p).0
+    } else {
+        plain
+    }
+}
+
+/// K17 on a codec-0 page ([`super::value_rules_plain`]).
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn value_rules_plain(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+    value_rules_k::<false, false>(page, p).0
+}
+
+/// K17 on a codec-1 page: [`super::value_rules`] without the plain pass.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn value_rules_packed(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
+    value_rules_k::<true, false>(page, p).0
+}
+
+/// K17's one loop. `PACKED`: codes 2 and 5 are value classes (slice CB,
+/// [`super::value_rules`]); otherwise they break rule 3 and the loop is
+/// `main`'s, op for op ([`super::value_rules_plain`]). `DETECT` (plain
+/// only): the second result is whether a kinds byte of the groups read,
+/// live or not, has code 2 or 5 (a superset of the live lanes, so `false`
+/// means the plain summary is the packed one).
+#[inline]
+#[target_feature(enable = "neon")]
+fn value_rules_k<const PACKED: bool, const DETECT: bool>(
+    page: &[u8; PAGE_LEN],
+    p: &ValueCheck,
+) -> (ValueSummary, bool) {
     let Some(n) = value_params(p) else {
-        return ValueSummary::FAIL;
+        return (ValueSummary::FAIL, false);
     };
     let (c, o) = role_limits(p.role);
     // Slice 060: a page without a `vend` column reads a zero block.
@@ -671,9 +708,16 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
     // Lane 7 holds the previous `vend`; lane 3 the previous `rend`.
     let mut vprev = z16;
     let mut rprev = vdupq_n_u32(0);
+    // `DETECT`: any kinds byte with code 2 or 5.
+    let lut = ld(&PACKED_KIND_LUT);
+    let mut packed_any = vdupq_n_u8(0);
     for gi in 0..n.div_ceil(16) {
         let go = GROUPS_OFF + GROUP_SIZE * gi;
         let kinds = ld(chunk(page, go + G_KINDS));
+        if DETECT {
+            let code8 = vandq_u8(kinds, vdupq_n_u8(7));
+            packed_any = vorrq_u8(packed_any, vqtbl1q_u8(lut, code8));
+        }
         for half in 0..2 {
             let base = 16 * gi + 8 * half;
             if base >= n {
@@ -690,11 +734,14 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
             let same = vtstq_u16(k, vdupq_n_u16(0x80));
             let is0 = vceqq_u16(code, z16);
             let is1 = vceqq_u16(code, vdupq_n_u16(1));
-            let is2 = vceqq_u16(code, vdupq_n_u16(2));
             let is3 = vceqq_u16(code, vdupq_n_u16(3));
-            let is5 = vceqq_u16(code, vdupq_n_u16(5));
-            // Slice CB: codes 4 and 5 are the run values (`code & 6 == 4`).
-            let isrun = vceqq_u16(vandq_u16(code, vdupq_n_u16(6)), vdupq_n_u16(4));
+            // The run values: code 4, and with `PACKED` code 5 (slice CB:
+            // `code & 6 == 4`).
+            let isrun = if PACKED {
+                vceqq_u16(vandq_u16(code, vdupq_n_u16(6)), vdupq_n_u16(4))
+            } else {
+                vceqq_u16(code, vdupq_n_u16(4))
+            };
             // Rule 1.
             let v = vreinterpretq_u16_u8(ld(chunk(vsrc, vend_off + 2 * base)));
             let vp = vextq_u16::<7>(vprev, v);
@@ -717,27 +764,45 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
                 let rp1 = vextq_u32::<3>(r0, r1);
                 rprev = r1;
                 let run = widen_mask(isrun);
-                // Slice CB (F5): a kind 5 step is in `2..=65,535`: a step
-                // at or under `max(lim, 1)` is bad, and so is one above
-                // 65,535; a kind 4 step's bounds are `lim` and 65,536.
-                let floor = vmaxq_u16(lim, vandq_u16(is5, vdupq_n_u16(1)));
-                let lim32 = [vmovl_u16(vget_low_u16(floor)), vmovl_high_u16(floor)];
-                let five = widen_mask(is5);
                 let rr = [(r0, rp0), (r1, rp1)];
                 let mut sb = [vdupq_n_u32(0); 2];
-                for j in 0..2 {
-                    let (r, rp) = rr[j];
-                    let step = vsubq_u32(r, rp);
-                    let order =
-                        vorrq_u32(vcltq_u32(r, rp), vcgtq_u32(r, vdupq_n_u32(MAX_RUN_BYTES)));
-                    // A run: 1 ≤ step ≤ 65,536 and step > lim (lim ≥ 0, so
-                    // the second also rules out 0).
-                    // `RUN_VALUE_MAX` less 1 on a kind 5 lane (its mask is
-                    // all ones, so the add subtracts one).
-                    let cap = vaddq_u32(vdupq_n_u32(RUN_VALUE_MAX), five[j]);
-                    let run_bad = vorrq_u32(vcgtq_u32(step, cap), vcleq_u32(step, lim32[j]));
-                    let other_bad = vtstq_u32(step, step);
-                    sb[j] = vorrq_u32(order, vbslq_u32(run[j], run_bad, other_bad));
+                if PACKED {
+                    // Slice CB (F5): a kind 5 step is in `2..=65,535`: a
+                    // step at or under `max(lim, 1)` is bad, and so is one
+                    // above 65,535; a kind 4 step's bounds are `lim` and
+                    // 65,536.
+                    let is5 = vceqq_u16(code, vdupq_n_u16(5));
+                    let floor = vmaxq_u16(lim, vandq_u16(is5, vdupq_n_u16(1)));
+                    let lim32 = [vmovl_u16(vget_low_u16(floor)), vmovl_high_u16(floor)];
+                    let five = widen_mask(is5);
+                    for j in 0..2 {
+                        let (r, rp) = rr[j];
+                        let step = vsubq_u32(r, rp);
+                        let order =
+                            vorrq_u32(vcltq_u32(r, rp), vcgtq_u32(r, vdupq_n_u32(MAX_RUN_BYTES)));
+                        // `RUN_VALUE_MAX` less 1 on a kind 5 lane (its mask
+                        // is all ones, so the add subtracts one).
+                        let cap = vaddq_u32(vdupq_n_u32(RUN_VALUE_MAX), five[j]);
+                        let run_bad = vorrq_u32(vcgtq_u32(step, cap), vcleq_u32(step, lim32[j]));
+                        let other_bad = vtstq_u32(step, step);
+                        sb[j] = vorrq_u32(order, vbslq_u32(run[j], run_bad, other_bad));
+                    }
+                } else {
+                    let lim32 = [vmovl_u16(vget_low_u16(lim)), vmovl_high_u16(lim)];
+                    for j in 0..2 {
+                        let (r, rp) = rr[j];
+                        let step = vsubq_u32(r, rp);
+                        let order =
+                            vorrq_u32(vcltq_u32(r, rp), vcgtq_u32(r, vdupq_n_u32(MAX_RUN_BYTES)));
+                        // A run: 1 ≤ step ≤ 65,536 and step > lim (lim ≥ 0,
+                        // so the second also rules out 0).
+                        let run_bad = vorrq_u32(
+                            vcgtq_u32(step, vdupq_n_u32(RUN_VALUE_MAX)),
+                            vcleq_u32(step, lim32[j]),
+                        );
+                        let other_bad = vtstq_u32(step, step);
+                        sb[j] = vorrq_u32(order, vbslq_u32(run[j], run_bad, other_bad));
+                    }
                 }
                 vcombine_u16(vmovn_u32(sb[0]), vmovn_u32(sb[1]))
             } else {
@@ -747,17 +812,28 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
             b = vorrq_u16(b, step_bad);
             // Rule 3.
             let rule3 = match p.role {
-                ValueRole::Key { .. } => {
+                ValueRole::Key { .. } if PACKED => {
                     // `vlen` in `vmin..=vmax`: codes 0 and 2 (`code & 5 ==
                     // 0`) up to `lim`, code 2 from 2 (slice CB, F5, F8);
                     // code 3 exactly 16; codes 1, 4 and 5 exactly 0. Codes
                     // 6 and 7 are unknown.
+                    let is2 = vceqq_u16(code, vdupq_n_u16(2));
                     let inl = vceqq_u16(vandq_u16(code, vdupq_n_u16(5)), z16);
                     let t16 = vandq_u16(is3, vdupq_n_u16(LARGE_REF_LEN));
                     let vmax = vbslq_u16(inl, lim, t16);
                     let vmin = vbslq_u16(is2, vdupq_n_u16(2), t16);
                     let x = vorrq_u16(vcgtq_u16(vlen, vmax), vcltq_u16(vlen, vmin));
                     vorrq_u16(x, vcgtq_u16(code, vdupq_n_u16(5)))
+                }
+                ValueRole::Key { .. } => {
+                    // `isrun` is code 4 here.
+                    let nz = vtstq_u16(vlen, vlen);
+                    let mut x = vandq_u16(is0, vcgtq_u16(vlen, lim));
+                    x = vorrq_u16(x, vandq_u16(vorrq_u16(is1, isrun), nz));
+                    let not16 = vmvnq_u16(vceqq_u16(vlen, vdupq_n_u16(LARGE_REF_LEN)));
+                    x = vorrq_u16(x, vandq_u16(is3, not16));
+                    let known = vorrq_u16(vorrq_u16(is0, is1), vorrq_u16(is3, isrun));
+                    vorrq_u16(x, vmvnq_u16(known))
                 }
                 ValueRole::Index0 => {
                     let want = vshlq_n_u16::<1>(vaddq_u16(idx, vdupq_n_u16(1)));
@@ -810,11 +886,12 @@ pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> Value
     } else {
         0
     };
-    ValueSummary {
+    let summary = ValueSummary {
         ok: !any(bad) && last_vend == p.vheap_len,
         flags,
         all_run: !any(not_run_any),
         run_len,
         large,
-    }
+    };
+    (summary, DETECT && vmaxvq_u8(packed_any) != 0)
 }

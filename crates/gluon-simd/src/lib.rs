@@ -158,6 +158,9 @@ pub struct Kernels {
     // Page verification kernels (slice 042); semantics in [`page`].
     order_heads: unsafe fn(&[u8; page::PAGE_LEN], usize) -> page::HeadOrder,
     value_rules: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
+    // Slice CB speed fix: K17 split by the page's trailer codec.
+    value_rules_plain: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
+    value_rules_packed: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
     // Range-tombstone kernels (slice 049b); semantics in [`scalar`].
     rank16_u64: unsafe fn(&[u64; 16], usize, u64) -> (u32, u32),
     first_le_u64: unsafe fn(&[u64], u64) -> usize,
@@ -188,6 +191,8 @@ static SCALAR: Kernels = Kernels {
     wanted_pages: page::wanted_pages_unsafe,
     order_heads: page::order_heads_unsafe,
     value_rules: page::value_rules_unsafe,
+    value_rules_plain: page::value_rules_plain_unsafe,
+    value_rules_packed: page::value_rules_unsafe,
     rank16_u64: scalar::rank16_u64_unsafe,
     first_le_u64: scalar::first_le_u64_unsafe,
 };
@@ -394,6 +399,28 @@ impl Kernels {
     ) -> page::ValueSummary {
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.value_rules)(page, p) }
+    }
+
+    /// K17 on a page whose trailer codec is known (slice CB speed fix):
+    /// `packed` false (codec 0, and every index page) is
+    /// [`page::value_rules_plain`], which rejects kinds 2 and 5; `packed`
+    /// true (codec 1) is [`page::value_rules`]. The same verdicts as
+    /// [`Kernels::value_rules`] followed by F2's "codec 0 has no packed
+    /// kind", with no per-page look for the packed codes.
+    #[inline]
+    pub fn value_rules_codec(
+        &self,
+        page: &[u8; page::PAGE_LEN],
+        p: &page::ValueCheck,
+        packed: bool,
+    ) -> page::ValueSummary {
+        let f = if packed {
+            self.value_rules_packed
+        } else {
+            self.value_rules_plain
+        };
+        // SAFETY: tables are only handed out for available levels (see type docs).
+        unsafe { f(page, p) }
     }
 
     /// Slice 049b: `(lt, le)`, how many of `heads[..n]` are `< needle` and

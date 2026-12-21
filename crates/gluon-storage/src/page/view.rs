@@ -695,8 +695,11 @@ fn check_body<const STOP: u8, const ILV: bool>(
         Role::Index { level: 0, .. } => ValueRole::Index0,
         Role::Index { .. } => ValueRole::IndexUpper,
     };
-    // Every offset and length here was bounded by the page above.
-    let values = k.value_rules(
+    // Every offset and length here was bounded by the page above. Slice
+    // CB: split once per page on the trailer codec (F1 left it 0 or 1; an
+    // index page's is 0). A codec-0 page runs K17's plain loop, which
+    // rejects kinds 2 and 5: F2's "codec 0 has no packed entry".
+    let values = k.value_rules_codec(
         b,
         &ValueCheck {
             n: n as u16,
@@ -706,6 +709,7 @@ fn check_body<const STOP: u8, const ILV: bool>(
             rend_off: s.rend_off as u16,
             role: value_role,
         },
+        codec != 0,
     );
     if !values.ok {
         return Err(at("a vend, rend or value class rule is broken"));
@@ -786,13 +790,10 @@ fn check_body<const STOP: u8, const ILV: bool>(
     let mut kprev = cp;
     // The previous entry's valid head bytes and the start of its suffix.
     let (mut pvalid, mut pstart) = (0usize, cp);
-    // Slice CB (F2): bit 0 set when some entry is packed (kind 2 or 5).
-    let mut packed = 0u8;
     for i in 0..n {
         let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
         let li = i % 16;
         let kb = b[go + G_KINDS + li];
-        packed |= PACKED_CODES >> (kb & KINDS_CODE);
         // K4 bounded the head-count field by 4.
         let valid = 4usize.saturating_sub(usize::from((kb >> 3) & 0x07));
         let kend = usize::from(rd16(b, go + G_KEND + 2 * li));
@@ -852,10 +853,15 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if kprev != kheap_len {
         return Err(at("key suffixes do not fill the key heap"));
     }
-    // F2 (slice CB): codec ≠ 0 exactly when an entry is packed (F1 left
-    // codec 0 or 1; an index page has codec 0 and K17 refused its packed
-    // kinds).
-    if (codec != 0) != (packed & 1 != 0) {
+    // F2 (slice CB): codec ≠ 0 exactly when an entry is packed. On codec
+    // 0 (every index page) K17's plain loop refused the packed kinds; a
+    // codec-1 page (F1 left codec 0 or 1) needs one.
+    if codec != 0
+        && !(0..n).any(|i| {
+            let kb = b[GROUPS_OFF + GROUP_SIZE * (i / 16) + G_KINDS + i % 16];
+            PACKED_CODES >> (kb & KINDS_CODE) & 1 != 0
+        })
+    {
         return Err(at("trailer codec disagrees with the packed entries (F2)"));
     }
     // On an error above, the collected bytes past the last good page are
