@@ -722,7 +722,9 @@ pub struct PoolStats {
     /// Slice CD (C8, C10): values decoded through checked-out contexts
     /// (each `unpack_into`, `unpack_ref` or `unpack_ruled` call on a
     /// [`PooledDecoder`], whatever it returns): the decode counter of the
-    /// read-path tests. Not counted yet (red commit).
+    /// read-path tests. Counted by the checkout and added to the pool's
+    /// stats as it gives the context back (under the lock it takes then):
+    /// no shared write per decode.
     pub decodes: u64,
 }
 
@@ -866,23 +868,35 @@ impl DecoderPool {
         let tick = st.tick;
         let s = &mut st.slots[i];
         s.used = tick;
-        s.key = Some(key);
+        // Slice CD (CC review minor 3): a context being rebound is bound to
+        // nothing until its rebind completes; the checkout records the new
+        // key as it gives the context back.
+        s.key = if rebind { None } else { Some(key) };
         if rebind {
             st.stats.rebinds += 1;
         }
         drop(st);
-        let mut ctx = ctx;
-        if rebind {
-            // One copy of the dictionary, in place, outside the lock.
-            ctx.rebind(dict);
-        }
+        // Built before the rebind (CC review minor 3): a panic inside it
+        // drops the checkout, which gives the context back, still bound
+        // to nothing, so it is neither leaked nor matched to a dictionary
+        // it never copied.
         HELD.with(|h| h.set(h.get() + 1));
-        PooledDecoder {
+        let mut out = PooledDecoder {
             pool: self,
             idx: i,
             ctx: Some(ctx),
+            bind: None,
+            decodes: 0,
             _not_send: std::marker::PhantomData,
+        };
+        if rebind {
+            if let Some(c) = out.ctx.as_mut() {
+                // One copy of the dictionary, in place, outside the lock.
+                c.rebind(dict);
+            }
+            out.bind = Some(key);
         }
+        out
     }
 
     /// What the pool did so far.
@@ -890,11 +904,16 @@ impl DecoderPool {
         self.lock().stats
     }
 
-    /// Puts context `ctx` back into slot `i` and wakes one waiter.
-    fn give_back(&self, i: usize, ctx: ValueDecoder) {
+    /// Puts context `ctx` back into slot `i` (bound to `bind` when its
+    /// checkout rebound it), counts its `decodes`, and wakes one waiter.
+    fn give_back(&self, i: usize, ctx: ValueDecoder, bind: Option<(u64, u16)>, decodes: u64) {
         let mut st = self.lock();
+        st.stats.decodes += decodes;
         if let Some(s) = st.slots.get_mut(i) {
             s.ctx = Some(ctx);
+            if bind.is_some() {
+                s.key = bind;
+            }
         }
         drop(st);
         self.freed.notify_one();
@@ -917,6 +936,12 @@ pub struct PooledDecoder<'p> {
     idx: usize,
     /// `Some` until the drop.
     ctx: Option<ValueDecoder>,
+    /// Slice CD (CC review minor 3): the `(table, slot)` the context is
+    /// bound to once this checkout's rebind completed; `None` for a hit
+    /// (its binding stands) or a rebind that did not complete.
+    bind: Option<(u64, u16)>,
+    /// Slice CD: values decoded through this checkout.
+    decodes: u64,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -940,11 +965,13 @@ impl PooledDecoder<'_> {
 
     /// [`ValueDecoder::unpack_into`] with this context.
     pub fn unpack_into(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        self.decodes += 1;
         self.ctx()?.unpack_into(stored, out)
     }
 
     /// [`ValueDecoder::unpack_ref`] with this context.
     pub fn unpack_ref(&mut self, stored: &[u8]) -> Result<&[u8]> {
+        self.decodes += 1;
         self.ctx()?.unpack_ref(stored)
     }
 
@@ -954,6 +981,7 @@ impl PooledDecoder<'_> {
         &mut self,
         stored: &[u8],
     ) -> std::result::Result<&[u8], DecodeFault> {
+        self.decodes += 1;
         match self.ctx.as_mut() {
             Some(c) => c.unpack_ruled(stored),
             None => Err(DecodeFault::F7),
@@ -971,7 +999,8 @@ impl Drop for PooledDecoder<'_> {
     fn drop(&mut self) {
         HELD.with(|h| h.set(h.get().saturating_sub(1)));
         if let Some(ctx) = self.ctx.take() {
-            self.pool.give_back(self.idx, ctx);
+            self.pool
+                .give_back(self.idx, ctx, self.bind.take(), self.decodes);
         }
     }
 }

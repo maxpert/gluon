@@ -2026,7 +2026,8 @@ fn probe(
 /// of one key page, and at most its `run_value_bytes`); on a codec
 /// table whose footer read (slice CC, C6) its decoder
 /// ([`crate::compress::DECODER_CONTEXT_BYTES`]), its decoded value (at
-/// most 65,536 bytes) and its dictionaries; on a table whose footer did
+/// most 65,536 bytes), its dictionaries and (slice CD, CC review minor 4)
+/// the buffer they are read into; on a table whose footer did
 /// not read, the decoder and decoded value (its codec is unknown and its
 /// slot-0 packed values are decoded; no dictionary is read). A codec-0
 /// runs table adds nothing.
@@ -2048,7 +2049,17 @@ fn cursor_bytes(t: &Input) -> u64 {
     match &t.footer {
         Some(f) if f.codec.codec_mask != 0 => {
             let dicts: u64 = f.codec.dicts.iter().map(|d| u64::from(d.len)).sum();
-            b += decode + dicts;
+            // Slice CD (CC review minor 4): the buffer `load_dicts` reads
+            // each dictionary into, whole pages of the longest (at most
+            // 16 pages).
+            let buf = f
+                .codec
+                .dicts
+                .iter()
+                .map(|d| u64::from(d.len).div_ceil(PAGE_SIZE as u64) * PAGE_SIZE as u64)
+                .max()
+                .unwrap_or(0);
+            b += decode + dicts + buf;
         }
         Some(_) => {}
         // No footer: the codec is unknown, and a slot-0 packed value is
@@ -2112,6 +2123,14 @@ fn partial_span(got: &[SalvagedFrag], first_read: bool) -> KeyRange {
 /// does not: the next page), and stops at the first page that is a sealed
 /// page of another type (a large directory, filter, section or index
 /// page): the regions after the group region.
+///
+/// Slice CD (CC review minor 1): with no large region the dictionary
+/// region (unsealed pages) lies between the last group and that page. The
+/// pages after the last key page that parsed are taken as the dictionary
+/// region, and the group region ends before them, only when they tile
+/// exactly into dictionaries (`dictionary_region`) whose ids' low 32 bits
+/// are the `aux` of the walk's codec-1 key pages; otherwise they stay in
+/// the group region (damaged group pages: their keys a lost range).
 fn group_end_by_walk(
     f: &dyn ReadableFile,
     last: u32,
@@ -2126,6 +2145,11 @@ fn group_end_by_walk(
         ilv: false,
         runs: false,
     };
+    // Slice CD (minor 1): one past the last parsed group, and the `aux`
+    // (a dictionary id's low 32 bits) of each codec-1 key page with a
+    // dictionary slot.
+    let mut parsed_end = 0u32;
+    let mut auxes: Vec<u32> = Vec::new();
     while p < last {
         w.ensure(f, p, 1, last)?;
         let Some(b) = w.page(p) else {
@@ -2145,19 +2169,65 @@ fn group_end_by_walk(
             } else {
                 out.runs = true;
             }
+            if codec.dict_count > 0 && auxes.len() < crate::page::MAX_DICTS {
+                let aux = u32::from_le_bytes([b[0x28], b[0x29], b[0x2A], b[0x2B]]);
+                if !auxes.contains(&aux) {
+                    auxes.push(aux);
+                }
+            }
             p = p.saturating_add(1 + run);
+            parsed_end = p.min(last);
             continue;
         }
         let seed = ctxs.first().map_or(0, |c| c.seed);
         let obj = ctxs.first().map_or(0, |c| c.object_id);
         if table2::sealed_type(b, seed, obj, p, k).is_some_and(|t| t != PAGE_TYPE_DATA) {
-            out.end = p;
+            out.end = dictionary_start(f, parsed_end, p, &auxes)?;
             return Ok(out);
         }
         p += 1;
     }
-    out.end = p.min(last);
+    out.end = dictionary_start(f, parsed_end, p.min(last), &auxes)?;
     Ok(out)
+}
+
+/// Slice CD (CC review minor 1): where the group region found by the walk
+/// ends: `from` when pages `from..to` (after the last parsed group) are
+/// exactly a dictionary region, else `to`. A dictionary region (design 06
+/// §3.3, F13, F14) is at most 128 pages, tiled from its first page by
+/// dictionaries of at most 16 pages, each its bytes then zeros to its
+/// last page's end, and XXH3-64 of its bytes (`SEED_FILE`) is its id,
+/// whose low 32 bits a key page names in `aux`. A dictionary's length is
+/// taken as ending at its last non-zero byte (one that ends in zero bytes
+/// is not recognised, and its region stays in the group region, as
+/// before). Reads one dictionary's pages at a time (at most 64 KiB).
+fn dictionary_start(f: &dyn ReadableFile, from: u32, to: u32, auxes: &[u32]) -> Result<u32> {
+    const MAX_REGION: u32 = 128;
+    const MAX_DICT: u32 = 16;
+    if auxes.is_empty() || from >= to || to - from > MAX_REGION {
+        return Ok(to);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut q = from;
+    'tiles: while q < to {
+        buf.clear();
+        for m in 1..=MAX_DICT.min(to - q) {
+            let at = buf.len();
+            buf.resize(at + PAGE_SIZE, 0);
+            f.read_exact_at(u64::from(q + m - 1) * PAGE_SIZE as u64, &mut buf[at..])?;
+            let Some(nz) = buf[at..].iter().rposition(|&x| x != 0) else {
+                continue;
+            };
+            let len = at + nz + 1;
+            let id = crate::coding::xxh3(&buf[..len], crate::coding::SEED_FILE);
+            if auxes.contains(&(id as u32)) {
+                q += m;
+                continue 'tiles;
+            }
+        }
+        return Ok(to);
+    }
+    Ok(from)
 }
 
 /// What [`group_end_by_walk`] found: where the group region ends, and

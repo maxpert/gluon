@@ -1053,7 +1053,7 @@ pub struct IterOptions<'a> {
     pub upper_bound: Option<&'a [u8]>,
     /// Slice CD (C10, design 06 §5.2): a key-only scan. The iterator
     /// positions on the same keys and decodes no packed value; `value()`
-    /// is not meaningful. Not honoured yet (red commit).
+    /// is not meaningful (a packed value reads as empty).
     pub keys_only: bool,
 }
 
@@ -4070,6 +4070,8 @@ impl Db {
         let decoder_pool = Arc::new(crate::compress::DecoderPool::new(usize::from(
             opts.compression.decoder_contexts,
         ))?);
+        // Slice CD (C8, C10): every packed read decodes through it.
+        tables.set_decoder_pool(Arc::clone(&decoder_pool));
         let core = Arc::new(Core {
             fs,
             gate,
@@ -7119,10 +7121,9 @@ fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
         ValueKind::Tombstone => None,
         ValueKind::Large => Some(std::mem::take(buf)),
         ValueKind::Inline | ValueKind::Run => Some(buf.as_slice().to_vec()),
-        // Slice CC (CB review minor 5): not reached, `LoadedTable::get`
-        // answers a packed kind with `Corruption` before C8; never the
-        // stored bytes.
-        ValueKind::PackedValue | ValueKind::PackedRun => None,
+        // Slice CD (C8): `LoadedTable::get` decoded it into a buffer of
+        // its own (exactly the value, never the stored bytes): moved out.
+        ValueKind::PackedValue | ValueKind::PackedRun => Some(std::mem::take(buf)),
     }
 }
 

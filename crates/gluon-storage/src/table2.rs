@@ -3129,6 +3129,9 @@ pub struct Found {
     /// `Inline`: bytes of the key page; `Run`: bytes of the group's run;
     /// `Large`: the extent; `None`: a tombstone.
     pub value: ValueLoc,
+    /// Slice CD (C8): a packed value's dictionary slot, its key page's
+    /// trailer `dict` (design 06 §3.1); 0 for any other kind.
+    pub dict: u16,
 }
 
 /// A multiplicative hasher for `(logical page, class)` keys: the cache
@@ -3587,8 +3590,12 @@ pub struct EntryRef<'a> {
     pub key: &'a [u8],
     pub seq: Seq,
     pub kind: ValueKind,
-    /// The value's bytes, resolved and verified (empty for a tombstone).
+    /// The value's bytes, resolved and verified (empty for a tombstone);
+    /// a packed value's stored bytes (kinds 2 and 5).
     pub value: &'a [u8],
+    /// Slice CD (C10): a packed value's dictionary slot (its key page's
+    /// trailer `dict`); 0 for any other kind.
+    pub dict: u16,
 }
 
 /// An open table v2.
@@ -4557,14 +4564,24 @@ impl Table2 {
             None => v.get(key, snapshot),
         };
         match i {
-            Some(i) => Step::Found(Found {
-                group: *g,
-                // At most 255.
-                index: i as u16,
-                seq: v.seq_at(i),
-                kind: v.kind_at(i),
-                value: v.value(i),
-            }),
+            Some(i) => {
+                let kind = v.kind_at(i);
+                Step::Found(Found {
+                    group: *g,
+                    // At most 255.
+                    index: i as u16,
+                    seq: v.seq_at(i),
+                    kind,
+                    value: v.value(i),
+                    // Read only for a packed kind: a raw get does not touch
+                    // the trailer.
+                    dict: if matches!(kind, ValueKind::PackedValue | ValueKind::PackedRun) {
+                        v.dict()
+                    } else {
+                        0
+                    },
+                })
+            }
             None => {
                 let last = v.len().saturating_sub(1);
                 if v.is_empty() || !v.cont_next() || v.cmp_key(last, key) != Ordering::Equal {
@@ -9862,6 +9879,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     fn entry_at(&mut self, meta: FullMeta, i: usize) -> Result<Option<EntryRef<'_>>> {
         let t = lent(&self.table);
         let cached = self.cache.is_some();
+        let dict;
         let src = {
             // A runs table's key page is where `fast_key_page` looks; an
             // ILV group's moved key page only past it.
@@ -9869,7 +9887,18 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 Some(p) => (p, false),
                 None => (moved_key_page(&self.ilv)?, true),
             };
-            KeyPageView::attach_full(page, t.kernels, &meta).entry_into(i, &mut self.entry);
+            let v = KeyPageView::attach_full(page, t.kernels, &meta);
+            v.entry_into(i, &mut self.entry);
+            // Slice CD (C10): a packed value's dictionary slot, read from
+            // the trailer only for a packed kind.
+            dict = if matches!(
+                self.entry.kind,
+                ValueKind::PackedValue | ValueKind::PackedRun
+            ) {
+                v.dict()
+            } else {
+                0
+            };
             match self.entry.value {
                 ValueLoc::None => Src::Empty,
                 ValueLoc::Inline { start, end } if cached => Src::KeyPage(start, end),
@@ -9946,6 +9975,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             seq: self.entry.seq,
             kind: self.entry.kind,
             value,
+            dict,
         }))
     }
 
@@ -10931,6 +10961,9 @@ impl CodecCheck {
         self.codec_pages += 1;
         let slot = v.dict();
         let skip_decode = vplanted(V::CcSkipsPackedDecode);
+        // Slice CD (CC review minor 2): the hash check of each value page
+        // of this key page, once.
+        let mut memo = PageMemo::default();
         for i in 0..v.len() {
             if !matches!(v.kind_at(i), ValueKind::PackedValue | ValueKind::PackedRun) {
                 continue;
@@ -10940,6 +10973,13 @@ impl CodecCheck {
                 self.sum_known = false;
                 continue;
             };
+            // CC review minor 2: a value over a page that failed its hash
+            // (reported as that, by the run-page or covered-page check) is
+            // neither summed nor decoded: the sum is unknown, not wrong.
+            if !ok && !Self::pages_ok(v, i, at, k, rd, &mut memo) {
+                self.sum_known = false;
+                continue;
+            }
             let failed = match crate::compress::parse_raw_len(&self.stored) {
                 Ok((raw, _)) => {
                     self.raw_sum = self.raw_sum.saturating_add(raw as u64);
@@ -10967,9 +11007,6 @@ impl CodecCheck {
                     crate::compress::DecodeFault::F6
                 }
             };
-            if !ok && !self.pages_ok(v, i, at, page, k, rd) {
-                continue;
-            }
             let (rule, why) = match failed {
                 crate::compress::DecodeFault::F6 => (
                     Rule::F6,
@@ -11067,15 +11104,16 @@ impl CodecCheck {
 
     /// Whether every page entry `i`'s stored bytes lie in has the hash its
     /// key page gives it (a run page's or a covered page's `rhash`): a
-    /// decode failure on a page that failed its hash was reported as that.
+    /// value over a page that failed its hash was reported as that. Each
+    /// page (by its index `j` in the key page's run or range) is hashed
+    /// once per key page (`memo`).
     fn pages_ok(
-        &self,
         v: &KeyPageView<'_>,
         i: usize,
         at: u32,
-        _page: &PageBuf,
         k: &Kernels,
         rd: &VerifyReader<'_>,
+        memo: &mut PageMemo,
     ) -> bool {
         let ValueLoc::Run { start, end } = v.value(i) else {
             return true;
@@ -11087,7 +11125,10 @@ impl CodecCheck {
         }
         (s / PAGE_SIZE..=(e - 1) / PAGE_SIZE).all(|j| {
             let j = j as u32;
-            match v.ilv() {
+            if let Some(ok) = memo.get(j) {
+                return ok;
+            }
+            let ok = match v.ilv() {
                 Some(_) => {
                     let (Some(no), Some(h)) = (v.covered_page(j), v.covered_hash(j)) else {
                         return false;
@@ -11098,7 +11139,9 @@ impl CodecCheck {
                 None => rd
                     .page(at + 1 + j)
                     .is_some_and(|b| v.run_page_hash_ok(j, b)),
-            }
+            };
+            memo.set(j, ok);
+            ok
         })
     }
 
@@ -11141,6 +11184,27 @@ impl CodecCheck {
                     ..fault(Rule::F16)
                 },
             );
+        }
+    }
+}
+
+/// Slice CD (CC review minor 2): one key page's value-page hash checks,
+/// by the page's index in the key page's run or range (the first 64).
+#[derive(Debug, Default, Clone, Copy)]
+struct PageMemo {
+    known: u64,
+    ok: u64,
+}
+
+impl PageMemo {
+    fn get(&self, j: u32) -> Option<bool> {
+        (j < 64 && self.known >> j & 1 == 1).then_some(self.ok >> j & 1 == 1)
+    }
+
+    fn set(&mut self, j: u32, ok: bool) {
+        if j < 64 {
+            self.known |= 1 << j;
+            self.ok |= u64::from(ok) << j;
         }
     }
 }

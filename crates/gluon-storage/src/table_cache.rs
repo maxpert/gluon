@@ -512,7 +512,12 @@ pub(crate) struct TableCache {
     /// metadata share until that `LoadedTable` drops (eviction, demotion,
     /// removal). Kept here rather than in the table so a codec-0 table's
     /// charge (`TABLE_OVERHEAD`) does not grow.
-    dicts: Mutex<std::collections::HashMap<usize, TableDicts>>,
+    dicts: Mutex<std::collections::HashMap<usize, Arc<TableDicts>>>,
+    /// Slice CD (C8, C10): the store's decoder pool (§5.3), set once at
+    /// open ([`TableCache::set_decoder_pool`]); a cache made outside a
+    /// store (tests, tools) has none and decodes with a context of its
+    /// own per value.
+    decoder_pool: OnceLock<Arc<crate::compress::DecoderPool>>,
     rings: Mutex<Rings>,
     /// Signalled when a file closes, a load or open ends, a handle drops,
     /// or a read ends while an opener waits.
@@ -561,9 +566,17 @@ impl TableCache {
             waiters: AtomicU64::new(0),
             loads: Mutex::new(std::collections::BTreeMap::new()),
             dicts: Mutex::new(std::collections::HashMap::new()),
+            decoder_pool: OnceLock::new(),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
+    }
+
+    /// Slice CD (C8, C10): the store's decoder pool, which every packed
+    /// value read through this cache's tables decodes with. Set once, at
+    /// open, before any read; a second call is ignored.
+    pub(crate) fn set_decoder_pool(&self, pool: Arc<crate::compress::DecoderPool>) {
+        let _ = self.decoder_pool.set(pool);
     }
 
     /// Sets the file bytes whose metadata pins leave room for
@@ -1735,18 +1748,62 @@ pub(crate) struct LoadedTable {
     gap: Arc<AtomicU8>,
 }
 
-/// Slice CC (C7): a loaded table's dictionaries, every directory slot's
-/// (`dicts[s - 1]` is slot `s`), and their charge.
+/// Slice CC (C7), per slot since slice CD (CC review minor 5): a loaded
+/// table's dictionaries, `slots[s - 1]` for directory slot `s`, each
+/// loaded on the first packed read of its slot and kept, or its failure
+/// kept (a negative result: the slot's packed reads are `Corruption`
+/// without reading the region again while the table stays loaded); and
+/// the charge of the entry itself.
 #[derive(Debug)]
 struct TableDicts {
-    _dicts: Vec<crate::compress::TableDict>,
+    slots: Vec<OnceLock<SlotDict>>,
     charge: MetaCharge,
 }
 
+/// Slice CD (CC review minor 5): one directory slot's dictionary, charged
+/// to the metadata share while kept, or why it failed F14.
+#[derive(Debug)]
+enum SlotDict {
+    Loaded {
+        dict: crate::compress::TableDict,
+        charge: MetaCharge,
+    },
+    Bad(String),
+}
+
+impl TableDicts {
+    /// The bytes charged for the entry and its loaded slots.
+    fn charged(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|s| match s {
+                SlotDict::Loaded { charge, .. } => charge.bytes(),
+                SlotDict::Bad(_) => 0,
+            })
+            .fold(self.charge.bytes(), u64::saturating_add)
+    }
+
+    /// Counts every charge as pending eviction.
+    fn mark_pending(&self) {
+        self.charge.mark_pending();
+        for s in self.slots.iter().filter_map(OnceLock::get) {
+            if let SlotDict::Loaded { charge, .. } = s {
+                charge.mark_pending();
+            }
+        }
+    }
+}
+
 /// Slice CC (C7): what one [`TableDicts`] entry of the cache's map holds
-/// beside the dictionaries' bytes, charged with them.
-const DICT_ENTRY_BYTES: u64 =
-    (size_of::<usize>() + size_of::<TableDicts>() + 4 * size_of::<usize>()) as u64;
+/// beside the dictionaries' bytes (its slots, at most 8, and the map's
+/// own room for it), charged with the entry.
+const DICT_ENTRY_BYTES: u64 = (size_of::<usize>()
+    + size_of::<Arc<TableDicts>>()
+    + size_of::<TableDicts>()
+    + 2 * size_of::<usize>()
+    + crate::page::MAX_DICTS * size_of::<OnceLock<SlotDict>>())
+    as u64;
 
 impl Drop for LoadedTable {
     /// Slice CC (C7): a table's dictionaries, and their charge, go with
@@ -2052,51 +2109,130 @@ impl LoadedTable {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&self.dict_key())
-                .map_or(0, |d| d.charge.bytes())
+                .map_or(0, |d| d.charged())
         })
     }
 
-    /// Slice CC (C7, design 06 §5.3; CB review minor 5): loads and charges
-    /// the table's dictionaries on its first packed read, once. Each slot
-    /// is read and checked (F14) outside any lock and charged with room
-    /// made, then installed unless another reader won the race (whose
-    /// charge then stands, and this one is dropped). A slot that fails F14
-    /// is `Corruption` and nothing is kept, so the next read tries again.
+    /// Slice CC (C7, design 06 §5.3): this table's entry in the cache's
+    /// dictionary map, made (and its own bytes charged, with room made,
+    /// outside the map's lock) on the table's first packed read. `None`
+    /// for a table opened outside a store.
     #[cold]
-    fn load_dicts(&self) -> Result<()> {
-        let Some(cache) = self.cache() else {
-            return Ok(());
-        };
-        if cache
+    fn dict_entry(&self) -> Option<Arc<TableDicts>> {
+        let cache = self.cache()?;
+        if let Some(d) = cache
             .dicts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&self.dict_key())
+            .get(&self.dict_key())
         {
-            return Ok(());
+            return Some(Arc::clone(d));
         }
         let n = self.table.footer().codec.dicts.len();
-        let mut dicts = Vec::with_capacity(n);
-        let mut bytes = 0u64;
-        for slot in 1..=n {
-            // At most 8 slots (F11).
-            let d = self.table.load_dict(slot as u16)?;
-            bytes = bytes.saturating_add(d.as_bytes().len() as u64);
-            dicts.push(d);
-        }
         let mut charge = MetaCharge::in_cache(cache);
-        // The dictionaries and their entry in the cache's map.
-        charge.set(bytes.saturating_add(DICT_ENTRY_BYTES));
-        cache
-            .dicts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(self.dict_key())
-            .or_insert(TableDicts {
-                _dicts: dicts,
-                charge,
-            });
-        Ok(())
+        charge.set(DICT_ENTRY_BYTES);
+        let made = Arc::new(TableDicts {
+            slots: (0..n).map(|_| OnceLock::new()).collect(),
+            charge,
+        });
+        // Another reader may have won the race: its entry (and charge)
+        // stands, and this one is dropped.
+        Some(Arc::clone(
+            cache
+                .dicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(self.dict_key())
+                .or_insert(made),
+        ))
+    }
+
+    /// Slice CD (C8, CC review minor 5, design 06 §5.3 "The dictionary
+    /// bytes"): slot `slot`'s dictionary in `entry`, loaded on the slot's
+    /// first packed read: read and checked (F14) outside any lock, charged
+    /// with room made, then kept unless another reader won the race. A
+    /// slot that fails F14 keeps its failure: later reads are `Corruption`
+    /// with no read. An I/O error keeps nothing (the next read tries
+    /// again). Slot 0 is no dictionary.
+    #[cold]
+    fn slot_dict<'e>(
+        &self,
+        entry: &'e TableDicts,
+        slot: u16,
+    ) -> Result<std::borrow::Cow<'e, crate::compress::TableDict>> {
+        if slot == 0 {
+            return Ok(std::borrow::Cow::Owned(crate::compress::TableDict::none()));
+        }
+        let id = self.table.footer().object_id;
+        let Some(cell) = usize::from(slot)
+            .checked_sub(1)
+            .and_then(|i| entry.slots.get(i))
+        else {
+            return Err(Error::corruption(format!(
+                "table {id}: a packed value of dictionary slot {slot}, past the directory's {}",
+                entry.slots.len()
+            )));
+        };
+        if cell.get().is_none()
+            && let Some(cache) = self.cache()
+        {
+            let got = match self.table.load_dict(slot) {
+                Ok(dict) => {
+                    let mut charge = MetaCharge::in_cache(cache);
+                    charge.set(dict.as_bytes().len() as u64);
+                    SlotDict::Loaded { dict, charge }
+                }
+                Err(Error::Corruption(m)) => SlotDict::Bad(m),
+                Err(e) => return Err(e),
+            };
+            // A lost race drops this one (and its charge).
+            let _ = cell.set(got);
+        }
+        match cell.get() {
+            Some(SlotDict::Loaded { dict, .. }) => Ok(std::borrow::Cow::Borrowed(dict)),
+            Some(SlotDict::Bad(m)) => Err(Error::Corruption(m.clone())),
+            None => Err(Error::corruption("a dictionary slot left unset")),
+        }
+    }
+
+    /// Slice CD (C8, C10, design 06 §5.2, §5.3): decodes `stored`, a packed
+    /// value of dictionary slot `slot` read from this table's pages, into
+    /// `out` (replaced: exactly the value on success, empty on an error):
+    /// the slot's dictionary (loaded on its first packed read), then a
+    /// context of the store's pool checked out for this one decode, keyed
+    /// by `(table, slot)` (never held across a read: the dictionary is
+    /// loaded before the checkout). `Corruption` when the value fails F6,
+    /// F7 or F9 or its slot's dictionary failed F14.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unpack(&self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        let id = self.table.footer().object_id;
+        let r = match self.dict_entry() {
+            Some(entry) => {
+                let dict = self.slot_dict(&entry, slot)?;
+                match self.cache().and_then(|c| c.decoder_pool.get()) {
+                    Some(pool) => pool.checkout(id, slot, &dict).unpack_into(stored, out),
+                    None => crate::compress::ValueDecoder::new(&dict)
+                        .and_then(|mut d| d.unpack_into(stored, out)),
+                }
+            }
+            // A table opened outside a store: its dictionary read per value.
+            None => {
+                let dict = match slot {
+                    0 => crate::compress::TableDict::none(),
+                    s => self.table.load_dict(s)?,
+                };
+                crate::compress::ValueDecoder::new(&dict)
+                    .and_then(|mut d| d.unpack_into(stored, out))
+            }
+        };
+        r.map_err(|e| match e {
+            Error::Corruption(m) => Error::Corruption(format!(
+                "table {id}: a packed value of dictionary slot {slot}: {m}"
+            )),
+            e => e,
+        })
     }
 
     /// The open table v2.
@@ -2138,7 +2274,7 @@ impl LoadedTable {
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&self.dict_key())
         {
-            d.charge.mark_pending();
+            d.mark_pending();
         }
     }
 
@@ -2171,39 +2307,36 @@ impl LoadedTable {
             return Ok(None);
         }
         // The filter's hash is reused by the page search (slice 045).
-        let found = self
-            .table
-            .get_value_hashed(
-                key,
-                hash,
-                snapshot,
-                cache,
-                out,
-                self.gap.load(Ordering::Relaxed),
-            )?
-            .map(|f| (f.kind, f.seq));
-        if let Some((ValueKind::PackedValue | ValueKind::PackedRun, _)) = found {
-            return Err(self.packed_read(out));
+        let Some(f) = self.table.get_value_hashed(
+            key,
+            hash,
+            snapshot,
+            cache,
+            out,
+            self.gap.load(Ordering::Relaxed),
+        )?
+        else {
+            return Ok(None);
+        };
+        if matches!(f.kind, ValueKind::PackedValue | ValueKind::PackedRun) {
+            self.packed_read(f.dict, out)?;
         }
-        Ok(found)
+        Ok(Some((f.kind, f.seq)))
     }
 
-    /// Slice CC (CB review minor 5, design 06 §5.3): a get found a packed
-    /// value. Before C8 decodes on the read path, it never answers the
-    /// stored bytes: `out` is cleared and the read is `Corruption`, after
-    /// the table's dictionaries are loaded and charged (the page-in charge
-    /// C8 keeps).
+    /// Slice CD (C8, design 06 §5.2): a get found a packed value, whose
+    /// stored bytes the read left in `out` (from the key page's frame for
+    /// kind 2, from the pages IL5 or design 04 read for kind 5). One
+    /// decode, after every read (no context held across one), into a
+    /// buffer of its own, which then replaces `out`: `out` holds exactly
+    /// the value, never the stored bytes (empty on an error).
     #[cold]
     #[inline(never)]
-    fn packed_read(&self, out: &mut Vec<u8>) -> Error {
-        out.clear();
-        if let Err(e) = self.load_dicts() {
-            return e;
-        }
-        Error::Corruption(format!(
-            "table {}: a packed value (codec 1) is not readable before slice C8",
-            self.table.footer().object_id
-        ))
+    fn packed_read(&self, slot: u16, out: &mut Vec<u8>) -> Result<()> {
+        let mut raw = Vec::new();
+        let r = self.unpack(slot, out, &mut raw);
+        *out = raw;
+        r
     }
 
     /// P0 (design 04 §3.1, slice 044a): prefetches the filter block `hash`

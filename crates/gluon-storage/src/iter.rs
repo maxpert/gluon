@@ -358,12 +358,27 @@ fn forward_only() -> Error {
 /// after other sources step, so the entry is copied into these buffers,
 /// which the source owns and reuses: no allocation per entry once they
 /// have grown to the largest key and value.
+///
+/// Slice CD (C10, design 06 §5.2): a packed value (kinds 2 and 5) is
+/// decoded as the source steps onto it, from where the table iterator
+/// lends its stored bytes (the span buffer or the cached pages), into
+/// `value`: the buffer the iterator owns, charged with the source's
+/// buffers (reader-held for a user scan, P3). A key-only scan decodes
+/// nothing.
 #[derive(Debug)]
 struct Current {
     key: Vec<u8>,
     seq: Seq,
     kind: Kind,
     value: Vec<u8>,
+    /// Slice CD: the table being read, when it has a codec (its
+    /// dictionaries and the store's decoder pool decode its packed
+    /// values); `None` for a codec-0 table, whose packed entry (there is
+    /// none in a table that parses) would be `Corruption`.
+    codec: Option<Arc<LoadedTable>>,
+    /// Slice CD: a key-only scan (`IterOptions::keys_only`): a packed
+    /// value is not decoded and reads as empty.
+    keys_only: bool,
 }
 
 impl Current {
@@ -371,13 +386,21 @@ impl Current {
     /// it never grows: hidden entries with longer keys than the visible
     /// ones cost no allocation (slice 019's scan bound). The value buffer
     /// grows to the largest value the source passes.
-    fn new() -> Current {
+    fn new(keys_only: bool) -> Current {
         Current {
             key: Vec::with_capacity(crate::key::MAX_KEY_LEN),
             seq: 0,
             kind: Kind::Value,
             value: Vec::new(),
+            codec: None,
+            keys_only,
         }
+    }
+
+    /// Slice CD: the table the source reads from now (`t`), kept when it
+    /// has a codec.
+    fn reading(&mut self, t: &Arc<LoadedTable>) {
+        self.codec = (t.table().footer().codec.codec_mask != 0).then(|| Arc::clone(t));
     }
 
     /// Bytes its buffers hold.
@@ -386,14 +409,15 @@ impl Current {
         self.key.capacity() + self.value.capacity()
     }
 
-    /// Slice CC (CB review minor 5): a packed value (kinds 2 and 5) is
-    /// `Corruption` until C8 decodes it on the read path, so neither a scan
-    /// nor a compaction ever passes its stored bytes on as its value (a
-    /// compaction then isolates the table, §2.1 of slice 059b).
+    /// Copies entry `e`. Slice CD (C10): a packed value (kinds 2 and 5)
+    /// is decoded instead (out of line), so neither a scan nor a
+    /// compaction ever passes its stored bytes on as its value; a value
+    /// that fails its decode is `Corruption` (a compaction then isolates
+    /// the table, §2.1 of slice 059b).
     #[inline]
     fn set(&mut self, e: &EntryRef<'_>) -> Result<()> {
         if matches!(e.kind, ValueKind::PackedValue | ValueKind::PackedRun) {
-            return Err(packed_entry());
+            return self.set_packed(e);
         }
         self.key.clear();
         self.key.extend_from_slice(e.key);
@@ -403,16 +427,32 @@ impl Current {
         self.value.extend_from_slice(e.value);
         Ok(())
     }
-}
 
-/// Slice CC (CB review minor 5): the error a table iterator returns for a
-/// packed entry before C8.
-#[cold]
-#[inline(never)]
-fn packed_entry() -> Error {
-    Error::Corruption(
-        "a packed value (codec 1) is not readable by a scan or a compaction before slice C8".into(),
-    )
+    /// [`Current::set`] for a packed value: one decode of its stored bytes
+    /// (as lent, from the span buffer or a cached page) into `value`
+    /// through the table's dictionary and a pool context checked out for
+    /// this decode alone; none in a key-only scan.
+    #[cold]
+    #[inline(never)]
+    fn set_packed(&mut self, e: &EntryRef<'_>) -> Result<()> {
+        self.key.clear();
+        self.key.extend_from_slice(e.key);
+        self.seq = e.seq;
+        self.kind = kind_of(e.kind);
+        if self.keys_only {
+            self.value.clear();
+            return Ok(());
+        }
+        match &self.codec {
+            Some(t) => t.unpack(e.dict, e.value, &mut self.value),
+            None => {
+                self.value.clear();
+                Err(Error::corruption(
+                    "a packed value (codec 1) in a table whose footer names no codec",
+                ))
+            }
+        }
+    }
 }
 
 /// A loaded table as its iterator's owner (slice 040 review, M1): the
@@ -694,9 +734,13 @@ impl<'a> LevelIter<'a> {
             .unwrap_or_default();
         self.live = false;
         let Some(h) = self.tables.get().get(i) else {
+            // Slice CD: the level holds no table past its last.
+            self.cur.codec = None;
             return Ok(false);
         };
-        self.it = Some(TableIt::new(h.table()?, self.pages, self.reads, ra));
+        let t = h.table()?;
+        self.cur.reading(&t);
+        self.it = Some(TableIt::new(t, self.pages, self.reads, ra));
         self.next = i + 1;
         self.live = true;
         Ok(true)
@@ -888,6 +932,8 @@ pub(crate) struct ReadSet<'a> {
     reads: Reads,
     tables: Vec<Arc<LoadedTable>>,
     levels: Vec<LevelTables<'a>>,
+    /// Slice CD (C10): a key-only scan: its sources decode no packed value.
+    keys_only: bool,
 }
 
 impl<'a> ReadSet<'a> {
@@ -904,7 +950,14 @@ impl<'a> ReadSet<'a> {
             },
             tables: Vec::new(),
             levels: Vec::new(),
+            keys_only: false,
         }
+    }
+
+    /// Slice CD (C10, `IterOptions::keys_only`): the sources decode no
+    /// packed value (the keys are read as before).
+    pub(crate) fn keys_only(self, keys_only: bool) -> ReadSet<'a> {
+        ReadSet { keys_only, ..self }
     }
 
     /// Compaction's set (slice 046): from the files, in reads of
@@ -962,7 +1015,7 @@ impl<'a> ReadSet<'a> {
         &mut self,
         mems: impl IntoIterator<Item = &'m Arc<Memtable>>,
     ) -> Vec<Source<'a>> {
-        let (pages, reads) = (self.pages, self.reads);
+        let (pages, reads, keys_only) = (self.pages, self.reads, self.keys_only);
         let tables = std::mem::take(&mut self.tables);
         let levels = std::mem::take(&mut self.levels);
         let mems = mems.into_iter();
@@ -970,9 +1023,11 @@ impl<'a> ReadSet<'a> {
             Vec::with_capacity(mems.size_hint().0 + tables.len() + levels.len());
         out.extend(mems.map(Source::mem));
         for t in tables {
+            let mut cur = Current::new(keys_only);
+            cur.reading(&t);
             out.push(Source::Table(TableSource {
                 it: TableIt::new(t, pages, reads, ReadAhead::default()),
-                cur: Current::new(),
+                cur,
             }));
         }
         for tables in levels {
@@ -982,7 +1037,7 @@ impl<'a> ReadSet<'a> {
                 reads,
                 next: 0,
                 it: None,
-                cur: Current::new(),
+                cur: Current::new(keys_only),
                 live: false,
             }));
         }

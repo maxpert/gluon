@@ -168,6 +168,9 @@ struct State<'db> {
     saved_value: Vec<u8>,
     /// The saved buffers' capacities when last charged.
     saved_charged: usize,
+    /// Slice CD (C10, `IterOptions::keys_only`): the sources decode no
+    /// packed value.
+    keys_only: bool,
     /// Slice 049d (design 05 §5.4, §5.6): the span cursor, built with the
     /// merge when a range tombstone may exist; `None` otherwise. Boxed, as
     /// the merge.
@@ -235,6 +238,7 @@ impl<'db> DbIter<'db> {
                 saved_key: Vec::new(),
                 saved_value: Vec::new(),
                 saved_charged: 0,
+                keys_only: o.keys_only,
                 span: None,
             },
             pin,
@@ -442,7 +446,9 @@ impl<'db> State<'db> {
             Some(m) => m.seek(target)?,
             None => {
                 self.span = super::span_cursor(&self.sv, self.seq, true)?.map(Box::new);
-                self.merge = Some(Box::new(build(core, &self.sv, target)?.watched()));
+                self.merge = Some(Box::new(
+                    build(core, &self.sv, target, self.keys_only)?.watched(),
+                ));
             }
         }
         self.resolve()
@@ -551,7 +557,7 @@ impl<'db> State<'db> {
         }
         if self.merge.is_none() {
             self.span = super::span_cursor(&self.sv, self.seq, true)?.map(Box::new);
-            let sources = sources(core, &self.sv)?;
+            let sources = sources(core, &self.sv, self.keys_only)?;
             self.merge = Some(Box::new(MergingIter::unpositioned(sources).watched()));
         }
         let Some(m) = self.merge.as_mut() else {
@@ -676,13 +682,19 @@ fn build<'db>(
     core: &'db Core,
     sv: &Arc<SuperVersion>,
     start: Option<&[u8]>,
+    keys_only: bool,
 ) -> Result<MergingIter<'db>> {
-    MergingIter::new(sources(core, sv)?, start)
+    MergingIter::new(sources(core, sv, keys_only)?, start)
 }
 
-/// The sources over `sv`, newest first, unpositioned.
-fn sources<'db>(core: &'db Core, sv: &Arc<SuperVersion>) -> Result<Vec<Source<'db>>> {
-    let mut set = ReadSet::user(core.cache.as_deref());
+/// The sources over `sv`, newest first, unpositioned (slice CD: decoding
+/// no packed value when `keys_only`).
+fn sources<'db>(
+    core: &'db Core,
+    sv: &Arc<SuperVersion>,
+    keys_only: bool,
+) -> Result<Vec<Source<'db>>> {
+    let mut set = ReadSet::user(core.cache.as_deref()).keys_only(keys_only);
     let mut levels = sv.version.levels.iter().enumerate();
     if let Some((_, l0)) = levels.next() {
         for t in l0 {
