@@ -6593,10 +6593,19 @@ impl Core {
     fn carry_room_evicting(&self, want: u64) -> u64 {
         compaction::carry_room_with(
             &self.ledger,
-            budget::reserve_terms(&self.opts).1,
+            self.compaction_term(),
             compaction::flush_rd_part(self.opts.memtable_range_del_cap(), DERIVED_RANGE_DEL_MAX),
             self.tables.idle_bytes(want),
         )
+    }
+
+    /// One compaction's reserve term in the store's write mode (slice CE:
+    /// the no-dictionary term in `WriteMode::NoDictionary`): the job's
+    /// `builder_reserve`, and the term a refused carry's room is re-checked
+    /// with (review finding 2: the same term, or a transient refusal could
+    /// hold forever).
+    fn compaction_term(&self) -> u64 {
+        budget::reserve_terms_in(&self.opts, self.write_mode).1
     }
 
     /// Narrow re-review, M1: the room a carry would have now
@@ -6604,7 +6613,7 @@ impl Core {
     fn carry_room(&self) -> u64 {
         compaction::carry_room(
             &self.ledger,
-            budget::reserve_terms(&self.opts).1,
+            self.compaction_term(),
             compaction::flush_rd_part(self.opts.memtable_range_del_cap(), DERIVED_RANGE_DEL_MAX),
         )
     }
@@ -6786,7 +6795,7 @@ impl Core {
             // Slice 046: `P_c`, read once as the job starts.
             read_pages: u64::from(self.gate.compaction_read_pages()),
             table_range_del_bytes: self.opts.table_range_del_bytes,
-            builder_reserve: budget::reserve_terms_in(&self.opts, self.write_mode).1,
+            builder_reserve: self.compaction_term(),
             // M-B conflict ruling (d): the flush term's range tombstone part.
             flush_rd_part: compaction::flush_rd_part(
                 self.opts.memtable_range_del_cap(),
@@ -7757,6 +7766,52 @@ mod tests {
             "nothing below L{last}: {shape:?}"
         );
         assert!(!db.core.must_move_down(MAX_LEVELS - 1));
+        db.close().unwrap();
+    }
+
+    /// Slice CE review finding 2: in no-dictionary mode the room a carry
+    /// refusal is re-checked against (`carry_room`, `carry_room_evicting`)
+    /// uses the compaction term the job uses (`reserve_terms_in` of the
+    /// store's write mode), not the full term: a refusal the job named
+    /// transient must lift once that room is back.
+    #[test]
+    fn carry_room_uses_the_job_term_of_the_write_mode() {
+        use crate::compress::{Codec, WriteMode};
+        let mut o = Options {
+            block_cache_bytes: 300 << 20,
+            background: Background::Manual,
+            ..Options::default()
+        };
+        o.compression.codec = Codec::Simdlz;
+        let need = |o: &Options, bg: u64| {
+            (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
+                + o.block_cache_bytes
+                + bg
+                + budget::decoder_pool_bytes(o)
+                + budget::MIN_METADATA_BYTES
+        };
+        o.memory_budget = need(&o, budget::background_reserve(&o)) - 1;
+        let fs = SimFs::new();
+        let db = open(&fs, o.clone()).unwrap();
+        assert_eq!(db.compression_mode(), WriteMode::NoDictionary, "fixture");
+        let job = budget::reserve_terms_in(&o, WriteMode::NoDictionary).1;
+        assert!(
+            job < budget::reserve_terms(&o).1,
+            "fixture: the no-dictionary term is the smaller"
+        );
+        let rd = compaction::flush_rd_part(o.memtable_range_del_cap(), DERIVED_RANGE_DEL_MAX);
+        let core = &db.core;
+        assert_eq!(
+            core.carry_room(),
+            compaction::carry_room(&core.ledger, job, rd),
+            "carry_room: the job's term"
+        );
+        let want = 1 << 40;
+        assert_eq!(
+            core.carry_room_evicting(want),
+            compaction::carry_room_with(&core.ledger, job, rd, core.tables.idle_bytes(want)),
+            "carry_room_evicting: the job's term"
+        );
         db.close().unwrap();
     }
 

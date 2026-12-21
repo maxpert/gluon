@@ -38,7 +38,10 @@
 //! ENCODE_WINDOW_BYTES` queued bytes; the gate takes the results in entry
 //! order, and a result the skip rule says was not tried is dropped. So the
 //! bytes do not depend on the thread count (§4.5): threads change only the
-//! work wasted in skip mode.
+//! work wasted in skip mode. A non-candidate value above 65,536 B is
+//! never queued (the window's term holds entries of at most a 64 KiB value
+//! and a 1 KiB key): the window is drained and the value committed from
+//! the caller's bytes, in the same order.
 //!
 //! **The cut (C9d, Q8):** [`Packer::reaches`] answers the compaction's
 //! size rule on stored bytes: `Σ key + stored + 16` over the entries
@@ -297,6 +300,9 @@ struct Window {
     est: u64,
     /// The bound on `bytes`: `threads × ENCODE_WINDOW_BYTES`.
     cap: usize,
+    /// The most `bytes` has been (review finding 1's test).
+    #[cfg(test)]
+    peak: usize,
 }
 
 impl Window {
@@ -312,6 +318,8 @@ impl Window {
             bytes: 0,
             est: 0,
             cap,
+            #[cfg(test)]
+            peak: 0,
         }
     }
 
@@ -338,6 +346,10 @@ impl Window {
             self.bytes += stored.as_ref().map_or(0, Vec::len);
             q.value = Some(d.value);
             q.result = Some(stored);
+            #[cfg(test)]
+            {
+                self.peak = self.peak.max(self.bytes);
+            }
         }
     }
 
@@ -378,6 +390,10 @@ pub(crate) struct Packer {
     /// The cut's size of the entries committed to the builder: `Σ key +
     /// stored + 16`.
     committed: u64,
+    /// The prefix buffer's capacity while [`Packer::decide`] feeds its
+    /// entries (taken out of `prefix`, still alive): charged until it is
+    /// dropped (review finding 3).
+    feeding: usize,
     charge: Charge,
 }
 
@@ -408,13 +424,14 @@ impl Packer {
             gate: Gate::default(),
             window,
             committed: 0,
+            feeding: 0,
             charge: Charge::new(ledger, budget::Kind::Background, 0),
         }
     }
 
     /// The bytes the packer holds, by capacity where it has one.
     fn held(&self) -> u64 {
-        let prefix = self.prefix.as_ref().map_or(0, |p| p.arena.capacity());
+        let prefix = self.prefix.as_ref().map_or(0, |p| p.arena.capacity()) + self.feeding;
         let window = self.window.as_ref().map_or(0, |w| {
             w.bytes + w.queue.capacity() * std::mem::size_of::<Queued>()
         });
@@ -535,6 +552,8 @@ impl Packer {
         let Some(p) = self.prefix.take() else {
             return Ok(());
         };
+        // Out of `prefix`, the buffer is still held until `drop(p)`.
+        self.feeding = p.arena.capacity();
         let min = self.cfg.min_value_bytes;
         let end = p.prefix_end.unwrap_or(p.arena.len());
         let mut samples: Vec<&[u8]> = Vec::new();
@@ -595,6 +614,7 @@ impl Packer {
             self.feed(b, e)?;
         }
         drop(p);
+        self.feeding = 0;
         self.recharge();
         Ok(())
     }
@@ -609,6 +629,16 @@ impl Packer {
             None => false,
         };
         if !queue {
+            return self.commit(b, e, None);
+        }
+        if !candidate && e.value.len() > MAX_RAW_LEN {
+            // Review finding 1: the window's term holds entries of at most
+            // a 64 KiB value and a 1 KiB key. A larger value (up to
+            // `LARGE_VALUE_MAX`, never encoded) is not copied in: the
+            // entries before it are committed first, then it, from the
+            // caller's bytes. The same order as on the job thread, so the
+            // same bytes.
+            self.drain(b)?;
             return self.commit(b, e, None);
         }
         let dict = self.dict.clone();
@@ -650,6 +680,10 @@ impl Packer {
         w.bytes += Window::held(&q) + if q.value.is_none() { e.value.len() } else { 0 };
         w.est += q.raw;
         w.queue.push_back(q);
+        #[cfg(test)]
+        {
+            w.peak = w.peak.max(w.bytes);
+        }
         while self.window.as_ref().is_some_and(|w| w.bytes > w.cap) {
             self.pop_commit(b)?;
         }
@@ -692,12 +726,21 @@ impl Packer {
     ) -> Result<Option<Vec<u8>>> {
         match ready.take() {
             Some(r) => Ok(r),
-            None => compress::encode_one(
-                &mut self.enc,
-                value,
-                self.dict.as_deref(),
-                self.cfg.min_value_bytes,
-            ),
+            None => {
+                let made = self.enc.is_none();
+                let r = compress::encode_one(
+                    &mut self.enc,
+                    value,
+                    self.dict.as_deref(),
+                    self.cfg.min_value_bytes,
+                );
+                // The job's encoder is charged from when it is made (an
+                // entry committed with no window recharges nothing else).
+                if made && self.enc.is_some() {
+                    self.recharge();
+                }
+                r
+            }
         }
     }
 
@@ -838,6 +881,151 @@ mod tests {
         assert!(!g.skip(), "batch 3: batch 1 passed 1 of 1");
         g.roll_to(4);
         assert!(!g.skip(), "batch 4: batch 2 passed 1 of its 2 attempts");
+    }
+
+    /// Compressible words, deterministic.
+    fn words(seed: &mut u64, n: usize) -> Vec<u8> {
+        const W: [&[u8]; 8] = [
+            b"alpha ",
+            b"beta ",
+            b"gamma ",
+            b"delta ",
+            b"storage ",
+            b"engine ",
+            b"value ",
+            b"key ",
+        ];
+        let mut v = Vec::with_capacity(n + 16);
+        while v.len() < n {
+            *seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            v.extend_from_slice(W[(*seed >> 61) as usize]);
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// 200 values of 1-2 KiB, one of `big` bytes, 100 more small ones.
+    fn big_after_small(big: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut s = 0xCE_F1u64;
+        let mut out = Vec::new();
+        for i in 0..301u64 {
+            let n = if i == 200 {
+                big
+            } else {
+                1_024 + (i as usize * 37) % 1_024
+            };
+            out.push((format!("k{i:06}").into_bytes(), words(&mut s, n)));
+        }
+        out
+    }
+
+    /// What one packed table run measured.
+    struct Run {
+        bytes: Vec<u8>,
+        /// The most the window held at once (`Window::bytes`).
+        window_peak: usize,
+        /// The most the packer charged at once.
+        charged_peak: u64,
+    }
+
+    /// Writes `entries` through a packer (`threads` encode workers; 0: on
+    /// this thread) into one table on a `SimFs`.
+    fn write_table(dictionaries: bool, threads: usize, entries: &[(Vec<u8>, Vec<u8>)]) -> Run {
+        use crate::fs::{Fs, SimFs};
+        use crate::page::ObjectIdentity;
+        use crate::table2::Table2Options;
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        let dir = std::path::Path::new("/t");
+        fs.create_dir_all(dir).unwrap();
+        let path = dir.join("1.gtb");
+        let sink = FileSink::create(&fs, &path).unwrap();
+        let id = ObjectIdentity {
+            store_uuid: [7; 16],
+            origin_shard: 0,
+            object_id: 1,
+            nonce: 9,
+        };
+        let mut b = Table2Builder::new(sink, Table2Options::default(), id).unwrap();
+        let o = crate::Options::default();
+        let ledger = Arc::new(Ledger::new(budget::Limits::of(&o).unwrap()));
+        let pool = (threads > 0).then(|| Arc::new(EncodePool::start(threads).unwrap()));
+        let cfg = Encode {
+            dictionaries,
+            min_value_bytes: o.compression.min_value_bytes as usize,
+            target_bytes: 64 << 20,
+            pool,
+        };
+        let mut p = Packer::new(cfg, &ledger);
+        for (i, (k, v)) in entries.iter().enumerate() {
+            let seq = i as u64 + 1;
+            p.push(&mut b, k, seq, seq, Kind::Value, v).unwrap();
+        }
+        p.finish(&mut b).unwrap();
+        let window_peak = p.window.as_ref().map_or(0, |w| w.peak);
+        let charged_peak = ledger.background_peak();
+        drop(p);
+        b.finish().unwrap();
+        Run {
+            bytes: fs.read_all(&path).unwrap(),
+            window_peak,
+            charged_peak,
+        }
+    }
+
+    /// Review finding 1: a non-candidate value above 65,536 B fed while
+    /// the window holds entries is not copied into the window (the window
+    /// stays inside its term), and the bytes are those of the job thread.
+    /// Both routes: `feed` (no dictionary) and `decide` (the value is in
+    /// the prefix).
+    #[test]
+    fn a_large_value_behind_the_window_is_not_copied_into_it() {
+        let big = 3 << 20;
+        let entries = big_after_small(big);
+        for dictionaries in [false, true] {
+            let inline = write_table(dictionaries, 0, &entries);
+            let threads = 2;
+            let run = write_table(dictionaries, threads, &entries);
+            assert!(
+                run.bytes == inline.bytes,
+                "dictionaries {dictionaries}: the bytes of the job thread"
+            );
+            let term = threads as u64 * compress::ENCODE_WINDOW_TERM;
+            assert!(
+                run.window_peak > 0 && (run.window_peak as u64) < term,
+                "dictionaries {dictionaries}: the window held {} B at most, its term is {term} B",
+                run.window_peak
+            );
+            assert!(
+                run.window_peak < big,
+                "dictionaries {dictionaries}: the large value was copied into the window"
+            );
+            let _ = run.charged_peak;
+        }
+    }
+
+    /// Review finding 3: while `decide` feeds the buffered entries, the
+    /// prefix buffer is still charged (until it is dropped).
+    #[test]
+    fn the_prefix_buffer_stays_charged_while_it_is_fed() {
+        let entries = big_after_small(3 << 20);
+        let arena: usize = entries.iter().map(|(k, v)| HDR + k.len() + v.len()).sum();
+        // The buffer grows to its bound: 3 MiB in one step, then doubling
+        // past it is clamped to `CAP`.
+        assert!(
+            arena > CAP / 2 && arena <= CAP,
+            "fixture: {arena} B buffered"
+        );
+        let run = write_table(true, 0, &entries);
+        let enc = ValueEncoder::new().unwrap().memory_bytes() as u64;
+        // Feeding the entries makes the job's encoder while the buffer
+        // (`CAP` of capacity) is still alive: both are charged at once.
+        assert!(
+            run.charged_peak >= CAP as u64 + enc,
+            "peak charge {} B under the buffer {CAP} B and the encoder {enc} B",
+            run.charged_peak
+        );
     }
 
     #[test]
