@@ -5,14 +5,16 @@
 //! gives the same samples (Q21 is open on the details):
 //!
 //! - **A:** candidates (compressible text of 1,500-2,500 B, one in 50 of
-//!   9,000 B, one in 40 random) up to about 3.95 MiB of key and value
-//!   bytes;
-//! - **B:** values of 100-400 B (no candidate) to about 4.05 MiB, so the
-//!   4 MiB prefix ends inside B whether it counts user keys, internal
-//!   keys or values only, and whether the entry that crosses 4 MiB is in
-//!   it or not;
-//! - **C:** candidates as in A, about 1.2 MiB more (the held-out values
-//!   and the rest).
+//!   9,000 B, one in 40 random) up to about 3.95 MiB under the largest
+//!   plausible measure (key, value and a 16 B overhead per entry, as
+//!   `compaction::ENTRY_OVERHEAD`);
+//! - **B:** values of 100-400 B (no candidate) to about 4.05 MiB under
+//!   the smallest measure (values only), so the 4 MiB prefix
+//!   (4,194,304 B) ends inside B whether it counts values only, user
+//!   keys, internal keys or a per-entry overhead too, and whether the
+//!   entry that crosses 4 MiB is in it or not (checked in [`input`]);
+//! - **C:** candidates as in A, to about 5.25 MiB of values (the
+//!   held-out values and the rest).
 //!
 //! So the samples are exactly A's candidates, in order; the dictionary is
 //! `compress::train(A's values, 512)`; the keep rule keeps it by a wide
@@ -53,7 +55,7 @@ use ce_util::*;
 /// simdlz's revision the digest was recorded at.
 const REVISION: &str = "890ba403c97abf23164560da127ba56b955ca8f2";
 /// XXH3-64 of the reference table under [`FIXED`].
-const GOLDEN: u64 = 0x3673_ce89_4839_18a2;
+const GOLDEN: u64 = 0x863c_e70a_4011_4ac8;
 /// The identity the golden digest is taken under.
 const FIXED: ObjectIdentity = ObjectIdentity {
     store_uuid: [0xCE; 16],
@@ -71,9 +73,14 @@ type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 type Ents = Vec<(Vec<u8>, Seq, Vec<u8>)>;
 
 fn input() -> (Pairs, usize, usize) {
+    const MIB: usize = 1 << 20;
+    /// The largest plausible per-entry overhead of the prefix measure.
+    const OVERHEAD: usize = 16;
     let mut r = SimRng::new(0xCE_601D);
     let mut v = Vec::new();
-    let mut bytes = 0usize;
+    // `big`: key, value and OVERHEAD per entry (the largest measure);
+    // `small`: values only (the smallest).
+    let (mut big, mut small) = (0usize, 0usize);
     let mut i = 0u64;
     let cand = |r: &mut SimRng, i: u64| -> Vec<u8> {
         if i % 40 == 7 {
@@ -86,25 +93,39 @@ fn input() -> (Pairs, usize, usize) {
             text(r, n)
         }
     };
-    while bytes < 3_950 << 10 {
-        let (k, val) = (key(i), cand(&mut r, i));
-        bytes += k.len() + val.len();
+    let push = |v: &mut Pairs, k: Vec<u8>, val: Vec<u8>, big: &mut usize, small: &mut usize| {
+        *big += OVERHEAD + k.len() + val.len();
+        *small += val.len();
         v.push((k, val));
+    };
+    while big < MIB * 395 / 100 {
+        let (k, val) = (key(i), cand(&mut r, i));
+        push(&mut v, k, val, &mut big, &mut small);
         i += 1;
     }
     let a_end = v.len();
-    while bytes < 4_050 << 10 {
+    // The premise: even under the largest measure, A and B's first entry
+    // end before 4 MiB, so the prefix (with or without the crossing
+    // entry) reaches into B.
+    assert!(
+        big + OVERHEAD + 16 + 400 < compress::PREFIX_BYTES,
+        "fixture: A ends at {big} B under the largest measure"
+    );
+    while small < MIB * 405 / 100 {
         let n = 100 + r.below(300) as usize;
         let (k, val) = (key(i), text(&mut r, n));
-        bytes += k.len() + val.len();
-        v.push((k, val));
+        push(&mut v, k, val, &mut big, &mut small);
         i += 1;
     }
     let b_end = v.len();
-    while bytes < 5_250 << 10 {
+    // ... and even under the smallest, B ends past 4 MiB.
+    assert!(
+        small > compress::PREFIX_BYTES,
+        "fixture: B ends at {small} B of values"
+    );
+    while small < MIB * 525 / 100 {
         let (k, val) = (key(i), cand(&mut r, i));
-        bytes += k.len() + val.len();
-        v.push((k, val));
+        push(&mut v, k, val, &mut big, &mut small);
         i += 1;
     }
     (v, a_end, b_end)

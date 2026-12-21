@@ -1375,11 +1375,28 @@ fn flush_cut_before_its_edit_with_a_newer_sealed_memtable_loses_nothing_synced()
             };
             let img = crash_image(&r.sim, end, &mut r.rng);
             r.drop_db();
+            // Slice CE: the reopen starts cycle 1, so under
+            // `GLUON_CRASH_CODEC=switch` it opens with compression on (the
+            // first open, cycle 0, had it off); no effect without the knobs
+            // but `GLUON_CRASH_ILV=switch`'s layout switch.
+            r.cycle += 1;
             r.reopen(img);
             assert_db_eq(r.db(), &want, &r.u, "after the flush crash");
             let f = r.drain();
             assert_eq!(f, Flow::Go, "{}", r.ctx());
             assert_db_eq(r.db(), &want, &r.u, "after the flush crash, drained");
+            // Slice CE: the only flush before the crash was cut before its
+            // edit, so the recovery holds no table of it, and what it
+            // recovered may still be all in memtables after the drain.
+            // Under `GLUON_CRASH_CODEC` a flush of it then writes the
+            // packed tables the knob asks for: verify (and count) them.
+            if codec_knob::on() {
+                r.db()
+                    .flush()
+                    .unwrap_or_else(|e| panic!("{}: flush after the drain: {e}", r.ctx()));
+                assert_db_eq(r.db(), &want, &r.u, "after the flush crash, flushed");
+                verify_if_ilv(r.db(), &format!("{}: flushed", r.ctx()));
+            }
         },
     );
 }

@@ -634,18 +634,32 @@ fn the_cutoff_is_inline_value_max_with_compression_on() {
 
 /// §4.4 step 2: `min_value_bytes` is the candidate floor: raw at or under
 /// it, a candidate above it (at 64 and at 2,048).
+///
+/// The just-above-the-floor values are a 32-byte random unit repeated to
+/// `min + 1 ..= min + 64` B: simdlz matches no closer than 32 B back
+/// (`MIN_OFF`) and a sequence block carries about 52 B of header and
+/// tail pad, so no value of 65 B can pass the 12.5% gate (stored at most
+/// 57 B), and the oracle (`ce_util::packs`) picks the ones that pack: at
+/// 64 those of about 97 B and up; at 2,048 all of them. Half the values of
+/// exactly `min` B are the same unit, which at 2,048 packs one byte under
+/// the floor (so only the floor keeps them raw); at 64 no 64 B value can
+/// pass the gate, so that half is only the edge itself.
 #[test]
 fn min_value_bytes_is_the_candidate_floor() {
+    let unit = |r: &mut SimRng, n: usize| -> Vec<u8> {
+        let u = noise(r, 32);
+        u.iter().copied().cycle().take(n).collect()
+    };
     for min in [64usize, 2_048] {
         let mut r = SimRng::new(0xCE_9B04 ^ min as u64);
         let mut pairs: Pairs = Vec::new();
         for i in 0..60u64 {
             let v = match i % 4 {
-                0 => text(&mut r, min),
-                // A repeated 4-byte unit: it packs at any length.
+                0 if i % 8 == 0 => text(&mut r, min),
+                0 => unit(&mut r, min),
                 1 => {
-                    let u = noise(&mut r, 4);
-                    u.iter().copied().cycle().take(min + 1).collect()
+                    let n = min + 1 + r.below(64) as usize;
+                    unit(&mut r, n)
                 }
                 2 => {
                     let n = min + 1 + r.below(2_000) as usize;
@@ -658,19 +672,42 @@ fn min_value_bytes_is_the_candidate_floor() {
             };
             pairs.push((key(i), v));
         }
+        let what = format!("min_value_bytes {min}");
+        // The fixture's premises (the oracle): some values just above the
+        // floor pack; at 2,048 the at-floor units would pack under a lower
+        // floor.
+        let edge = |v: &[u8]| v.len() > min && v.len() <= min + 64;
+        let edge_packs = pairs
+            .iter()
+            .filter(|(_, v)| edge(v) && packs(v, min))
+            .count();
+        assert!(
+            edge_packs >= 2,
+            "{what}: fixture: values of {}..={} B that pack ({edge_packs})",
+            min + 1,
+            min + 64
+        );
+        if min == 2_048 {
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(_, v)| v.len() == min && packs(v, min - 1)),
+                "{what}: fixture: an at-floor value packs one byte under the floor"
+            );
+        }
         let mut o = on(ValueLayout::Runs);
         o.compression.min_value_bytes = min as u32;
         let mut w = o.clone();
         w.compression.codec = Codec::None;
-        let what = format!("min_value_bytes {min}");
         let fs = flush_then_compact(std::slice::from_ref(&pairs), &w, &o, &what);
         let t = only_table(&fs, 1, &what);
         let a = verify_util::arc(&fs);
         check_exact(&a, &t, &model_of(&pairs), min, C, &what);
         let ents = entries(&a, &t, &what);
+        let len_of = |key: &[u8]| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.len());
         let at_min = ents
             .iter()
-            .filter(|e| pairs.iter().any(|(k, v)| k == &e.key && v.len() == min))
+            .filter(|e| len_of(&e.key) == Some(min))
             .collect::<Vec<_>>();
         assert!(
             !at_min.is_empty() && at_min.iter().all(|e| !e.packed()),
@@ -678,9 +715,20 @@ fn min_value_bytes_is_the_candidate_floor() {
         );
         assert!(
             ents.iter()
-                .any(|e| e.packed() && pairs.iter().any(|(k, v)| k == &e.key && v.len() == min + 1)),
-            "{what}: some value of {} B is packed",
-            min + 1
+                .all(|e| !e.packed() || len_of(&e.key).is_some_and(|n| n > min)),
+            "{what}: no value at or under {min} B is packed"
+        );
+        let edge_packed = ents
+            .iter()
+            .filter(|e| e.packed() && len_of(&e.key).is_some_and(|n| n > min && n <= min + 64))
+            .count();
+        // Exactly which ones is `check_exact`'s (the skip model); here:
+        // values just above the floor are candidates.
+        assert!(
+            edge_packed >= 1,
+            "{what}: some value of {}..={} B is packed ({edge_packs} pack by the oracle)",
+            min + 1,
+            min + 64
         );
     }
 }
@@ -1012,7 +1060,12 @@ fn every_simd_level_writes_identical_tables() {
         );
         let d = stdout
             .lines()
-            .find_map(|l| l.strip_prefix("CE_DIGESTS "))
+            // libtest may print `test <name> ... ` before the line on the
+            // same line: the digests are the token after the marker.
+            .find_map(|l| {
+                l.split_once("CE_DIGESTS ")
+                    .map(|(_, d)| d.split_whitespace().next().unwrap_or(""))
+            })
             .unwrap_or_else(|| panic!("no digests from GLUON_SIMD={}: {stdout}", level.name()))
             .to_owned();
         seen.push((level.name().to_owned(), d));

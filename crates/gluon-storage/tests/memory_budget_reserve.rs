@@ -699,14 +699,30 @@ fn text_value(id: u64, n: usize) -> Vec<u8> {
 }
 
 /// Writes 16-byte keys with 1,500-2,500 B compressible values from `*next`
-/// until a memtable is sealed.
-fn fill_one_memtable_text(db: &Db, next: &mut u64) {
-    let imms = db.shape().imms;
-    while db.shape().imms == imms {
+/// until a memtable is sealed: until sealed memtables plus L0 tables grow
+/// (a flush turns a sealed memtable into an L0 table, and these stores
+/// never compact L0 on their own), since under `Threads` the worker may
+/// flush a sealed memtable before `imms` is read, or keep `imms` at
+/// `max_imms` while writes stall on it. Bounded: a memtable of
+/// `memtable_bytes` seals well before twice its bytes are written.
+fn fill_one_memtable_text(db: &Db, next: &mut u64, memtable_bytes: usize) {
+    let sealed = |db: &Db| {
+        let s = db.shape();
+        s.imms + s.tables.first().copied().unwrap_or(0)
+    };
+    let start = sealed(db);
+    let mut written = 0usize;
+    while sealed(db) == start {
+        assert!(
+            written <= 2 * memtable_bytes,
+            "no memtable sealed after {written} B written (memtable_bytes {memtable_bytes})"
+        );
         let mut b = WriteBatch::new();
         for id in *next..*next + 256 {
             let k = format!("c{id:015}");
-            b.put(k.as_bytes(), &text_value(id, 1_500 + (id % 1_000) as usize));
+            let v = text_value(id, 1_500 + (id % 1_000) as usize);
+            written += k.len() + v.len();
+            b.put(k.as_bytes(), &v);
         }
         db.write(&b, false).expect("write");
         *next += 256;
@@ -788,13 +804,13 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8) {
         // A sealed memtable is flushed by the worker at once, so only the
         // compaction is measured here.
         for _ in 0..3 {
-            fill_one_memtable_text(&db, &mut next);
+            fill_one_memtable_text(&db, &mut next, o.memtable_bytes);
         }
         db.flush().expect("flush");
         assert_packed(&dir, false, &format!("{name}: after the flushes"));
     } else {
         for i in 0..3 {
-            fill_one_memtable_text(&db, &mut next);
+            fill_one_memtable_text(&db, &mut next, o.memtable_bytes);
             let meta_before = db.memory_usage().metadata.live;
             let (r, peak) = peak_of(|| db.run_background_once());
             assert!(r.expect("flush"), "a sealed memtable to flush");
