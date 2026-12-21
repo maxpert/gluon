@@ -13,6 +13,8 @@ pub mod budget;
 pub mod cache;
 mod coding;
 mod compaction;
+#[doc(hidden)]
+pub mod compress;
 pub mod db;
 #[doc(hidden)]
 pub mod entry_cache;
