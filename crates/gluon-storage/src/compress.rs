@@ -22,12 +22,12 @@
 //! `min_value_bytes` is an argument everywhere, never a constant (§8.3).
 //! No `unsafe` here.
 //!
-//! Red-commit stubs: every body below is `todo!()` except the canary
-//! plumbing; the tests are `tests/compress_adapter.rs`.
+//! The tests are `tests/compress_adapter.rs`.
 
 use gluon_simd::SimdLevel;
 
-use crate::error::Result;
+use crate::coding::{SEED_FILE, put_varint, xxh3};
+use crate::error::{Error, Result};
 
 /// Largest raw length of a packed value (F6; `simdlz::MAX_BLOCK_SIZE`).
 pub const MAX_RAW_LEN: usize = 65_536;
@@ -47,6 +47,9 @@ pub const HELD_OUT_BYTES: usize = 256 * 1024;
 /// is created.
 pub const CONTEXT_RESERVE: usize = 65_536;
 
+const _: () = assert!(MAX_RAW_LEN == simdlz::MAX_BLOCK_SIZE);
+const _: () = assert!(MAX_DICT_LEN == simdlz::MAX_DICT_SIZE);
+
 /// The codec of a key page's trailer (design 06 §3.1, F1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -61,16 +64,55 @@ impl Codec {
     /// Parses a trailer codec byte: 0 and 1; 2 and 3 are reserved and,
     /// like every other byte, `Corruption`.
     pub fn from_byte(b: u8) -> Result<Codec> {
-        let _ = b;
-        todo!("slice CA (C2): Codec::from_byte")
+        match b {
+            0 => Ok(Codec::None),
+            1 => Ok(Codec::Simdlz),
+            2 | 3 => Err(Error::corruption(format!("reserved codec byte {b}"))),
+            _ => Err(Error::corruption(format!("unknown codec byte {b}"))),
+        }
     }
 }
 
 /// The `simdlz::Isa` that runs a Gluon SIMD level (§6.1: `GLUON_SIMD` →
 /// `Isa`). A pure mapping: availability is checked by the constructors.
+///
+/// `SimdLevel::Avx512` maps to `Isa::Avx2`, the highest simdlz level at or
+/// below it (simdlz has no AVX-512 level; an AVX-512 CPU runs AVX2).
 pub fn isa_for(level: SimdLevel) -> Result<simdlz::Isa> {
-    let _ = level;
-    todo!("slice CA (C2): isa_for")
+    Ok(match level {
+        SimdLevel::Scalar => simdlz::Isa::Scalar,
+        SimdLevel::Neon => simdlz::Isa::Neon,
+        SimdLevel::Sse42 => simdlz::Isa::Sse42,
+        SimdLevel::Avx2 | SimdLevel::Avx512 => simdlz::Isa::Avx2,
+    })
+}
+
+/// The ISA of `level` for a constructor: `InvalidArgument` when this CPU
+/// cannot run the level.
+fn context_isa(level: SimdLevel) -> Result<simdlz::Isa> {
+    if !level.is_available() {
+        return Err(Error::InvalidArgument(format!(
+            "SIMD level {level} is not available on this CPU"
+        )));
+    }
+    let isa = isa_for(level)?;
+    if !isa.is_available() {
+        return Err(Error::InvalidArgument(format!(
+            "simdlz instruction set {} is not available on this CPU",
+            isa.name()
+        )));
+    }
+    Ok(isa)
+}
+
+/// A simdlz error at context construction (never a read path).
+fn ctx_err(what: &str, e: simdlz::Error) -> Error {
+    Error::InvalidArgument(format!("{what}: {e}"))
+}
+
+/// A simdlz error on the read path: always `Corruption`.
+fn read_err(e: simdlz::Error) -> Error {
+    Error::corruption(format!("packed value: {e}"))
 }
 
 /// F6, before any simdlz call: reads the canonical LEB128 `raw_len` at the
@@ -78,9 +120,42 @@ pub fn isa_for(level: SimdLevel) -> Result<simdlz::Isa> {
 /// `2..=65,536` and greater than `stored.len()`. Returns `(raw_len,
 /// varint_len)`; the block is `stored[varint_len..]`. `Corruption` for
 /// anything else.
+///
+/// 65,536 needs 3 LEB128 bytes, so a varint that has not ended by its third
+/// byte is rejected without reading further (it is either over 65,536 or
+/// non-canonical).
+#[inline]
 pub fn parse_raw_len(stored: &[u8]) -> Result<(usize, usize)> {
-    let _ = stored;
-    todo!("slice CA (C2): parse_raw_len (F6)")
+    let mut v: usize = 0;
+    let mut i = 0usize;
+    loop {
+        let Some(&b) = stored.get(i) else {
+            return Err(Error::corruption("packed value: truncated raw_len"));
+        };
+        v |= usize::from(b & 0x7F) << (7 * i);
+        i += 1;
+        if b & 0x80 == 0 {
+            if i > 1 && b == 0 {
+                return Err(Error::corruption("packed value: non-canonical raw_len"));
+            }
+            break;
+        }
+        if i == 3 {
+            return Err(Error::corruption("packed value: raw_len over 65,536"));
+        }
+    }
+    if !(2..=MAX_RAW_LEN).contains(&v) {
+        return Err(Error::corruption(format!(
+            "packed value: raw_len {v} outside 2..=65,536"
+        )));
+    }
+    if v <= stored.len() {
+        return Err(Error::corruption(format!(
+            "packed value: raw_len {v} not greater than its {} stored bytes",
+            stored.len()
+        )));
+    }
+    Ok((v, i))
 }
 
 /// What [`ValueEncoder::pack`] did with a value.
@@ -104,21 +179,27 @@ impl TableEncDict {
     /// The encoder dictionary of `bytes` (`simdlz::EncoderDict::new`, the
     /// index built from the bytes alone). `Err` past 65,535 bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<TableEncDict> {
-        let _ = bytes;
-        todo!("slice CA (C2): TableEncDict::from_bytes")
+        let enc = simdlz::EncoderDict::new(bytes).map_err(|e| ctx_err("dictionary", e))?;
+        Ok(TableEncDict::wrap(enc))
+    }
+
+    fn wrap(enc: simdlz::EncoderDict) -> TableEncDict {
+        TableEncDict {
+            id: xxh3(enc.as_bytes(), SEED_FILE),
+            enc,
+        }
     }
 
     /// `dict_id`: XXH3-64 of [`TableEncDict::as_bytes`] with `SEED_FILE`
     /// (§3.3, F14).
     pub fn id(&self) -> u64 {
-        let _ = (self.id, &self.enc);
-        todo!("slice CA (C2): TableEncDict::id")
+        self.id
     }
 
     /// The dictionary bytes a decoder needs (`EncoderDict::as_bytes`, never
     /// `to_bytes`).
     pub fn as_bytes(&self) -> &[u8] {
-        todo!("slice CA (C2): TableEncDict::as_bytes")
+        self.enc.as_bytes()
     }
 }
 
@@ -140,19 +221,22 @@ pub struct TableDict {
 impl TableDict {
     /// Slot 0: no dictionary.
     pub fn none() -> TableDict {
-        todo!("slice CA (C2): TableDict::none")
+        TableDict {
+            // An empty dictionary is always within MAX_DICT_SIZE.
+            dict: simdlz::Dict::new(&[]).unwrap_or_else(|_| unreachable!("empty dictionary")),
+        }
     }
 
-    /// The dictionary of `bytes`. `Err` past 65,535 bytes.
+    /// The dictionary of `bytes`. `Err` past 65,535 bytes: `Corruption`,
+    /// since these bytes come from a table's dictionary block (read path).
     pub fn new(bytes: &[u8]) -> Result<TableDict> {
-        let _ = bytes;
-        todo!("slice CA (C2): TableDict::new")
+        let dict = simdlz::Dict::new(bytes).map_err(read_err)?;
+        Ok(TableDict { dict })
     }
 
     /// The dictionary bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        let _ = &self.dict;
-        todo!("slice CA (C2): TableDict::as_bytes")
+        self.dict.as_bytes()
     }
 }
 
@@ -166,9 +250,22 @@ impl std::fmt::Debug for TableDict {
 /// samples are the values above `min_value_bytes` raw, whole, in order;
 /// under [`MIN_TRAIN_BYTES`] of them, `Ok(None)` (slot 0). Otherwise
 /// `simdlz::train_encoder_dictionary(&candidates, 65_535)`.
+///
+/// The trainer has no `with_isa`: it runs on simdlz's detected level, which
+/// gives the same bytes as every other level.
 pub fn train(samples: &[&[u8]], min_value_bytes: usize) -> Result<Option<TableEncDict>> {
-    let _ = (samples, min_value_bytes);
-    todo!("slice CA (C2): train")
+    let candidates: Vec<&[u8]> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.len() > min_value_bytes)
+        .collect();
+    let bytes: usize = candidates.iter().map(|v| v.len()).sum();
+    if bytes < MIN_TRAIN_BYTES {
+        return Ok(None);
+    }
+    let enc = simdlz::train_encoder_dictionary(&candidates, MAX_DICT_LEN)
+        .map_err(|e| ctx_err("dictionary training", e))?;
+    Ok(Some(TableEncDict::wrap(enc)))
 }
 
 /// The keep rule's score (§4.3): the held-out candidates encoded with and
@@ -188,23 +285,62 @@ pub struct KeepScore {
 impl KeepScore {
     /// Keep the dictionary only if its saving, scaled from
     /// `held_out_raw` to `table_candidate_bytes`, is more than twice its
-    /// length `dict_len`.
+    /// length `dict_len`. With no held-out candidates (`held_out_raw ==
+    /// 0`) there is no evidence: the dictionary is not kept.
     pub fn keep(&self, dict_len: usize, table_candidate_bytes: u64) -> bool {
-        let _ = (dict_len, table_candidate_bytes);
-        todo!("slice CA (C2): KeepScore::keep")
+        if self.held_out_raw == 0 {
+            return false;
+        }
+        let saving = self.stored_without.saturating_sub(self.stored_with);
+        if saving == 0 {
+            return false;
+        }
+        // u64 × u64 fits u128; the quotient is compared exactly (floor of
+        // the scaled saving against an integer bar is the same as the
+        // exact comparison).
+        let scaled =
+            u128::from(saving) * u128::from(table_candidate_bytes) / u128::from(self.held_out_raw);
+        scaled > 2 * dict_len as u128
     }
 }
 
 /// Scores `dict` on the held-out values (§4.3): each candidate (above
 /// `min_value_bytes`) is packed with and without it.
+///
+/// All values are packed without the dictionary first, then all with it,
+/// so the encoder's verify context is rebound once, not per value.
 pub fn score_dictionary(
     enc: &mut ValueEncoder,
     dict: &TableEncDict,
     held_out: &[&[u8]],
     min_value_bytes: usize,
 ) -> KeepScore {
-    let _ = (enc, dict, held_out, min_value_bytes);
-    todo!("slice CA (C2): score_dictionary")
+    let mut s = KeepScore::default();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stored_len = |enc: &mut ValueEncoder, v: &[u8], d: Option<&TableEncDict>| -> u64 {
+        buf.clear();
+        match enc.pack(v, d, min_value_bytes, &mut buf) {
+            Packed::Stored(k) => k as u64,
+            Packed::Raw => v.len() as u64,
+        }
+    };
+    for v in held_out.iter().filter(|v| v.len() > min_value_bytes) {
+        s.held_out_raw += v.len() as u64;
+        s.stored_without += stored_len(enc, v, None);
+    }
+    for v in held_out.iter().filter(|v| v.len() > min_value_bytes) {
+        s.stored_with += stored_len(enc, v, Some(dict));
+    }
+    s
+}
+
+/// The dictionary the verify context is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    /// No dictionary (slot 0).
+    None,
+    /// A dictionary, by `(dict_id, length)`.
+    Dict(u64, usize),
 }
 
 /// One per encode thread (§6.2): a `simdlz::Compressor` and the verify
@@ -212,6 +348,9 @@ pub fn score_dictionary(
 pub struct ValueEncoder {
     c: simdlz::Compressor,
     verify: simdlz::DictDecompressor,
+    /// What `verify` is bound to (`None`: unknown); rebound (one copy of
+    /// the dictionary) only when `pack` is given another one.
+    bound: Option<Bound>,
     verify_errors: u64,
 }
 
@@ -219,19 +358,60 @@ impl ValueEncoder {
     /// A context at the process's level (`gluon_simd::kernels().level()`,
     /// that is `GLUON_SIMD` or the detected level).
     pub fn new() -> Result<ValueEncoder> {
-        todo!("slice CA (C2): ValueEncoder::new")
+        ValueEncoder::with_level(gluon_simd::kernels().level())
     }
 
     /// A context at `level`; `Err` when this CPU cannot run it.
     pub fn with_level(level: SimdLevel) -> Result<ValueEncoder> {
-        let _ = level;
-        todo!("slice CA (C2): ValueEncoder::with_level")
+        let isa = context_isa(level)?;
+        let mut c = simdlz::Compressor::with_isa(isa).map_err(|e| ctx_err("compressor", e))?;
+        c.reserve(CONTEXT_RESERVE)
+            .map_err(|e| ctx_err("compressor", e))?;
+        let mut verify = simdlz::DictDecompressor::with_isa(&TableDict::none().dict, isa)
+            .map_err(|e| ctx_err("verify decompressor", e))?;
+        verify
+            .reserve(CONTEXT_RESERVE)
+            .map_err(|e| ctx_err("verify decompressor", e))?;
+        Ok(ValueEncoder {
+            c,
+            verify,
+            bound: Some(Bound::None),
+            verify_errors: 0,
+        })
     }
 
     /// The context's instruction set.
     pub fn isa(&self) -> simdlz::Isa {
-        let _ = (&self.c, &self.verify);
-        todo!("slice CA (C2): ValueEncoder::isa")
+        self.c.isa()
+    }
+
+    /// Binds the verify context to `dict` unless it already is. `false`
+    /// if it could not be bound (the verify then counts as a miss).
+    #[inline]
+    fn bind_verify(&mut self, dict: Option<&TableEncDict>) -> bool {
+        let want = match dict {
+            Some(d) => Bound::Dict(d.id, d.as_bytes().len()),
+            None => Bound::None,
+        };
+        self.bound == Some(want) || self.rebind_verify(dict, want)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebind_verify(&mut self, dict: Option<&TableEncDict>, want: Bound) -> bool {
+        let bytes = dict.map_or(&[][..], |d| d.as_bytes());
+        match simdlz::Dict::new(bytes) {
+            Ok(d) => {
+                self.verify.rebind(&d);
+                self.bound = Some(want);
+                true
+            }
+            // Not reached: an EncoderDict holds at most MAX_DICT_SIZE bytes.
+            Err(_) => {
+                self.bound = None;
+                false
+            }
+        }
     }
 
     /// §4.4 steps 2, 4 and 5 for `value`. Raw when `value.len() <=
@@ -242,6 +422,8 @@ impl ValueEncoder {
     /// On a miss `out` is truncated back to where it was (never cleared)
     /// and the answer is [`Packed::Raw`]; a verify miss or a simdlz error
     /// also counts one [`ValueEncoder::verify_errors`].
+    ///
+    /// A value under 2 B or over 65,536 B (F6's range) is always Raw.
     pub fn pack(
         &mut self,
         value: &[u8],
@@ -249,15 +431,60 @@ impl ValueEncoder {
         min_value_bytes: usize,
         out: &mut Vec<u8>,
     ) -> Packed {
-        let _ = (value, dict, min_value_bytes, out);
-        todo!("slice CA (C2): ValueEncoder::pack")
+        let n = value.len();
+        if n <= min_value_bytes || !(2..=MAX_RAW_LEN).contains(&n) {
+            return Packed::Raw;
+        }
+        let start = out.len();
+        put_varint(out, n as u64);
+        let vlen = out.len() - start;
+        if self
+            .c
+            .compress_block_append(value, dict.map(|d| &d.enc), out)
+            .is_err()
+        {
+            out.truncate(start);
+            self.verify_errors += 1;
+            return Packed::Raw;
+        }
+        let stored = out.len() - start;
+        // The 12.5% gate; `stored < n` (F6) follows from it for n >= 8 and
+        // from the 9-byte minimum block below that, but is cheap to state.
+        if stored > n - n / 8 || stored >= n {
+            out.truncate(start);
+            return Packed::Raw;
+        }
+        let ok = self.bind_verify(dict)
+            && match self.verify.decompress_block_ref(&out[start + vlen..], n) {
+                Ok(decoded) => verify_eq(decoded, value),
+                Err(_) => false,
+            };
+        if !ok {
+            out.truncate(start);
+            self.verify_errors += 1;
+            return Packed::Raw;
+        }
+        Packed::Stored(stored)
     }
 
     /// Verify-after-encode failures so far (the error metric).
     pub fn verify_errors(&self) -> u64 {
-        let _ = self.verify_errors;
-        todo!("slice CA (C2): ValueEncoder::verify_errors")
+        self.verify_errors
     }
+}
+
+/// The verify comparison (the `VerifyMismatch` canary flips the expected
+/// first byte).
+#[inline(always)]
+fn verify_eq(decoded: &[u8], value: &[u8]) -> bool {
+    if canary::planted() == Some(canary::Canary::VerifyMismatch) {
+        let mut flipped = value.to_vec();
+        if let Some(b) = flipped.first_mut() {
+            *b ^= 0xFF;
+        }
+        return decoded == &flipped[..];
+    }
+    decoded == value
 }
 
 impl std::fmt::Debug for ValueEncoder {
@@ -270,47 +497,111 @@ impl std::fmt::Debug for ValueEncoder {
 /// them): a `simdlz::DictDecompressor` after `reserve(CONTEXT_RESERVE)`.
 pub struct ValueDecoder {
     d: simdlz::DictDecompressor,
+    /// The bound dictionary is empty (slot 0): `unpack_into` then decodes
+    /// straight into a padded `out` (simdlz's full-speed slice path).
+    no_dict: bool,
 }
 
 impl ValueDecoder {
     /// A context at the process's level, bound to `dict`.
     pub fn new(dict: &TableDict) -> Result<ValueDecoder> {
-        let _ = dict;
-        todo!("slice CA (C2): ValueDecoder::new")
+        ValueDecoder::with_level(dict, gluon_simd::kernels().level())
     }
 
     /// A context at `level`, bound to `dict`; `Err` when this CPU cannot
     /// run the level.
     pub fn with_level(dict: &TableDict, level: SimdLevel) -> Result<ValueDecoder> {
-        let _ = (dict, level);
-        todo!("slice CA (C2): ValueDecoder::with_level")
+        let isa = context_isa(level)?;
+        let mut d = simdlz::DictDecompressor::with_isa(&dict.dict, isa)
+            .map_err(|e| ctx_err("decompressor", e))?;
+        d.reserve(CONTEXT_RESERVE)
+            .map_err(|e| ctx_err("decompressor", e))?;
+        Ok(ValueDecoder {
+            d,
+            no_dict: dict.as_bytes().is_empty(),
+        })
     }
 
     /// The context's instruction set.
     pub fn isa(&self) -> simdlz::Isa {
-        let _ = &self.d;
-        todo!("slice CA (C2): ValueDecoder::isa")
+        self.d.isa()
     }
 
     /// Binds the context to another dictionary (one copy of it).
     pub fn rebind(&mut self, dict: &TableDict) {
-        let _ = dict;
-        todo!("slice CA (C2): ValueDecoder::rebind")
+        self.d.rebind(&dict.dict);
+        self.no_dict = dict.as_bytes().is_empty();
     }
 
     /// F6 ([`parse_raw_len`]), then one block decode of exactly `raw_len`
     /// bytes into `out`. `Corruption` on any failure.
+    ///
+    /// `out` is **replaced**: it is cleared, then holds exactly the decoded
+    /// value (its capacity is reused; no allocation once it has held
+    /// `raw_len` plus the decoder's working room). On error `out` is empty.
     pub fn unpack_into(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let _ = (stored, out);
-        todo!("slice CA (C2): ValueDecoder::unpack_into")
+        out.clear();
+        if canary::planted() == Some(canary::Canary::SkipF6) {
+            let (raw_len, at) = lenient_raw_len(stored);
+            let v = self
+                .d
+                .decompress_block_ref(&stored[at..], raw_len)
+                .map_err(read_err)?;
+            out.extend_from_slice(v);
+            return Ok(());
+        }
+        let (raw_len, at) = parse_raw_len(stored)?;
+        // Without a dictionary a padded destination takes simdlz's
+        // full-speed path; with one the decode runs in the context's buffer
+        // and the copy out is exact, so padding gains nothing.
+        let room = if self.no_dict {
+            simdlz::decompressed_buffer_len(raw_len)
+        } else {
+            raw_len
+        };
+        out.resize(room, 0);
+        match self.d.decompress_block_into(&stored[at..], raw_len, out) {
+            Ok(_) => {
+                out.truncate(raw_len);
+                Ok(())
+            }
+            Err(e) => {
+                out.clear();
+                Err(read_err(e))
+            }
+        }
     }
 
     /// As [`ValueDecoder::unpack_into`], lending the decoded value from the
     /// context's own buffer (zero-copy: verify, fsck, compaction).
     pub fn unpack_ref(&mut self, stored: &[u8]) -> Result<&[u8]> {
-        let _ = stored;
-        todo!("slice CA (C2): ValueDecoder::unpack_ref")
+        let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
+            lenient_raw_len(stored)
+        } else {
+            parse_raw_len(stored)?
+        };
+        self.d
+            .decompress_block_ref(&stored[at..], raw_len)
+            .map_err(read_err)
     }
+}
+
+/// The `SkipF6` canary's varint read: no canonical, range or length check
+/// (at most 10 bytes, wrapping; never panics). A missing varint reads as 0.
+#[cfg_attr(not(gluon_canary), allow(dead_code))]
+fn lenient_raw_len(stored: &[u8]) -> (usize, usize) {
+    let mut v: u64 = 0;
+    let mut i = 0usize;
+    while let Some(&b) = stored.get(i) {
+        if i < 10 {
+            v |= u64::from(b & 0x7F).wrapping_shl(7 * i as u32);
+        }
+        i += 1;
+        if b & 0x80 == 0 || i == 10 {
+            break;
+        }
+    }
+    (usize::try_from(v).unwrap_or(usize::MAX), i)
 }
 
 impl std::fmt::Debug for ValueDecoder {
