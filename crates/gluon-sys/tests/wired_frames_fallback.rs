@@ -20,6 +20,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use gluon_sys::WiredFrames;
 
+#[cfg(target_os = "macos")]
 use wired_util::FRAME;
 
 static SERIAL: Mutex<()> = Mutex::new(());

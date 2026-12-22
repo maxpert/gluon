@@ -29,7 +29,9 @@ use std::collections::BTreeSet;
 
 use gluon_sys::{WiredFrame, WiredFrames};
 
-use wired_util::{FRAME, REGION_ALIGN, SLAB, SLAB_FRAMES, check_stamp, seeds, slot_of, stamp};
+#[cfg(target_os = "macos")]
+use wired_util::SLAB;
+use wired_util::{FRAME, REGION_ALIGN, SLAB_FRAMES, check_stamp, seeds, slot_of, stamp};
 
 /// The arena sizes the unit tests use: one frame, a few, around a 16 KiB
 /// VM page (4 frames) and a 1 MiB slab (256 frames), and past it.
