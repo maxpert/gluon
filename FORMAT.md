@@ -30,6 +30,7 @@ This file specifies every byte Gluon writes to disk. A correct reader can be wri
 | `SEED_TABLE` | `GLNTABLE` | Key hashes (filter, tags) |
 | `SEED_WAL` | `GLN-WAL-` | Log segment header and record checksums |
 | `SEED_WAL_HEAD` | `GLN-WALH` | Log record `head_check` |
+| `SEED_WAL_STORE` | TBD-FMT-W | The log's store key ([4.1](#41-segment-header)) |
 | `SEED_FILE` | `GLNFILE-` | `CURRENT`, manifest header, object seed, value pages, large values, dictionaries |
 
 **Limits.**
@@ -51,7 +52,7 @@ This file specifies every byte Gluon writes to disk. A correct reader can be wri
 
 ## 2. The store directory
 
-A name with a number has exactly 16 lowercase hexadecimal digits, written `{n}` below. Tables, segments and manifests draw their numbers from one counter, so no two share a number. The counter is `NextFile` in the manifest.
+A name with a number has exactly 16 lowercase hexadecimal digits, written `{n}` below. Tables, segments and manifests draw their numbers from one counter, so no two share a number. The counter is `NextFile` in the manifest. It may be behind: a writer starts above it and above every number present in the directory, `wal/` and the tables of `lost/`, ignoring numbers of 2^63 − 1 and above in `lost/`.
 
 | Name | Content |
 |---|---|
@@ -59,15 +60,17 @@ A name with a number has exactly 16 lowercase hexadecimal digits, written `{n}` 
 | `MANIFEST-{n}` | The list of tables and the log floor ([3.2](#32-manifest-header)) |
 | `wal/{n}.log` | A log segment ([section 4](#4-the-write-ahead-log)) |
 | `{n}.gtb` | A table ([section 5](#5-tables)) |
-| `LOCK` | Empty. An open store holds an exclusive advisory lock (`flock`) on it. Never deleted |
+| `LOCK` | Empty. An open store, also a read-only one, holds an exclusive advisory lock (`flock`) on it. Never deleted |
 | `RESERVE` | Zeros that hold disk space for recovery on a full disk. Its content is never read and its size has no meaning. It may be absent |
 | `lost/` | Files set aside, never read as data and never deleted by the engine |
 
-- **`lost/`** holds tables the manifest does not list (`{n}.gtb`), damaged segments (`{n}.log`) and files that repair replaced (also `MANIFEST-{n}`). If a name is taken, `.1`, `.2` and so on is added. An open store numbers new files above those it finds here.
-- **`lost/{w}.repair-floor`** is an empty marker that repair writes before it commits a store whose log floor is segment `w`. Only a repair that finds no readable manifest uses it: such a repair must not replay across a link into segment `w`. A marker is ignored while a live manifest has a log floor below `w`.
+- **`lost/`** holds tables the manifest does not list (`{n}.gtb`), damaged segments (`{n}.log`) and files that repair replaced (also `MANIFEST-{n}`). If a name is taken, `.1`, `.2` and so on is added. An unlisted table that `lost/` already holds, equal but for its `object_id`, nonce and checksums, is deleted instead.
+- **`lost/{w}.repair-floor`** is an empty marker that repair writes before it commits, when segment `w`, the new log floor, has a link to the old log that a reader could follow. Only a repair that rebuilds the manifest uses it: it must not replay across the link into segment `w`. A marker is ignored while a live manifest has a log floor below `w`.
 - **Leftovers of a crash**: `CURRENT.tmp`, `RESERVE.tmp`, `LOST.tmp`, `wal/{n}.seal`. A reader ignores them; a writer removes them at open.
 - **No `CURRENT`**: the directory is a new store, unless it holds a table or a segment with a record. Then it is `Corruption`.
-- A manifest that `CURRENT` does not name is not read.
+- **No `LOCK`**: an open for writing creates it. A read-only open does not, and returns `InvalidArgument`.
+- **A manifest that `CURRENT` does not name**: its content is never used. With no `CURRENT`, and in repair, it is read only to refuse a newer version with `UnsupportedVersion`.
+- **Any other name** is ignored and left in place.
 
 ## 3. `CURRENT` and the manifest
 
@@ -93,7 +96,7 @@ It is replaced by a rename of the synced `CURRENT.tmp`, after the manifest it na
 | 0x0C | 4 | required features | 0. Bits a reader must understand |
 | 0x10 | 8 | number | The number in the file name |
 | 0x18 | 8 | nonce | Any value. Seeds the records' checksums |
-| 0x20 | 4 | optional features | Written as 0. Bits a reader may ignore |
+| 0x20 | 4 | optional features | Written as 0. Bits a reader may ignore ([7.4](#74-adding-a-feature)) |
 | 0x24 | 20 | reserved | 0 |
 | 0x38 | 8 | checksum | `H(bytes 0x00..0x38, SEED_FILE)` |
 
@@ -151,7 +154,7 @@ With tag 7, `largest` is inclusive. With tag 8, the range covers both the entrie
 - `NextFile` never decreases. `LastSeq` is at most `MAX_SEQ`, and no edit leaves it lower than before.
 - `AddTable` names a table that no level lists. `RemoveTable` names one listed at that level.
 - `min_seq ≤ max_seq ≤ MAX_SEQ`. No listed table has a `max_seq` or `rd_max_seq` above both the final `LastSeq` and the last sequence number in the log.
-- Tag 7: `smallest ≤ largest`. Tag 8: `smallest ≤ largest` with `bound_flags` 0, `smallest < largest` with 1, and `largest` empty with 2. `bound_flags` above 2 is refused.
+- Tag 7: `smallest ≤ largest`. Tag 8: `smallest ≤ largest` with `bound_flags` 0, `smallest < largest` with 1, and `largest` empty with 2. `bound_flags` above 2 is `Corruption`.
 - Tag 8: `rd_fragments ≥ 1` and `1 ≤ rd_min_seq ≤ rd_max_seq ≤ MAX_SEQ`. If `entries` is 0, then `min_seq` and `max_seq` are 0 and `bound_flags` is not 0.
 - Level 0 tables may overlap; a higher file number is newer. In each deeper level the tables' ranges do not overlap. For any key, data in a lower-numbered level is newer than data in a higher-numbered one.
 - A new manifest may carry a second record that adds and removes the same tables. It names replaced tables whose files may still exist, so that the next open may delete them. A file with no such record goes to `lost/`.
@@ -160,9 +163,11 @@ With tag 7, `largest` is inclusive. With tag 8, the range covers both the entrie
 
 Read records from offset 64. At offset `pos`, a frame is **authentic** if 32 bytes remain and `hcheck` verifies.
 
-1. **Authentic, payload whole, `pcheck` right:** check type, reserved bytes and index, then apply the edit. Any broken rule is `Corruption`.
-2. **Authentic, payload cut short or `pcheck` wrong:** a torn tail if the record reaches the end of the file (`pos + 32 + len ≥ file length`), otherwise `Corruption`.
+1. **Authentic:** first check the type (unknown: `UnsupportedVersion`), the reserved bytes and the index (`Corruption`), whatever the payload looks like.
+2. **Then the payload:** if it is whole and `pcheck` is right, apply the edit. An unknown tag is `UnsupportedVersion`, and any broken rule is `Corruption`. Otherwise the record is a torn tail if it reaches the end of the file (`pos + 32 + len ≥ file length`), else `Corruption`.
 3. **Not authentic:** `Corruption` if an authentic frame with an index above the expected one starts at any later byte offset, otherwise a torn tail.
+
+Before returning `Corruption` for a record, look through the rest of the file, from that record on, for an authentic frame with an unknown type, or one with a right `pcheck` and an unknown tag. If there is one, refuse with `UnsupportedVersion` ([7.2](#72-newer-or-damaged)).
 
 At a torn tail the state is that of the records before it. If record 0 is not valid, the manifest is `Corruption`. Damage at the end of the file that leaves no later authentic frame cannot be told from a torn tail.
 
@@ -183,25 +188,31 @@ A writer never appends to a manifest it recovered: each open for writing starts 
 | 0x18 | 8 | `prev` | The segment before this one, or 0 |
 | 0x20 | 8 | `prev_end` | The offset where the records of `prev` end. 0 if `prev` is 0 |
 | 0x28 | 8 | `first_seq` | The sequence number of the first operation here. 1 to `MAX_SEQ` + 1 |
-| 0x30 | 8 | reserved | 0 |
+| 0x30 | 8 | `store_key` | The store's key, below |
 | 0x38 | 8 | checksum | `H(bytes 0x00..0x38, SEED_WAL)` |
+
+**Store key.** `store_key = H(store_uuid, SEED_WAL_STORE)`, over the 16 bytes of the `store_uuid` in the manifest's `Identity`. It also seeds the checksums of every record ([4.2](#42-record)). The header's own checksum does not depend on it, so a header can be checked before the key is known. A valid header with another key belongs to another store ([4.4](#44-reading-the-log)).
+
+Without a manifest, the key comes from the `store_uuid` in the table footers or, if there is no table, from the segment headers. If they name several stores, repair keeps the one named most often, and leaves out and reports the files of the others.
+
+In segment `F`, the log floor, `prev`, `prev_end` and `first_seq` need not match any other segment. Repair can write a `prev_end` past the end of `prev` on purpose, so that nothing replays across the link.
 
 A header with version 1 and a right checksum is from before 1.0 and is refused with `InvalidArgument`.
 
 ### 4.2 Record
 
-Records follow the header back to back, with no padding. `N` is the segment's number, **taken from the file name**.
+Records follow the header back to back, with no padding. `N` is the segment's number, **taken from the file name**, and `store_key` is the key of the store being read, not the one in the segment's header. So a record can be judged even if that header is bad, and a copy of another store's or another segment's record does not verify. Only a copy of a record of this same segment does, for example inside a value written to it.
 
 | Offset | Size | Field | Rule |
 |---|---|---|---|
-| 0x00 | 4 | `body_len` | At most 268,435,456 |
+| 0x00 | 4 | `body_len` | At most 268,435,456, if the version, kind and flags are the ones below |
 | 0x04 | 1 | version | 2 |
 | 0x05 | 1 | kind | 1 (batch) |
 | 0x06 | 2 | flags | 0 |
 | 0x08 | 8 | `seq` | The sequence number of operation 0 |
 | 0x10 | 4 | `synced_end` | A sync had made the segment durable up to this offset when the record was written |
-| 0x14 | 4 | `head_check` | Low 32 bits of `H(bytes 0x00..0x14, SEED_WAL_HEAD XOR N)` |
-| 0x18 | 8 | checksum | `H(bytes 0x00..0x18 ‖ body, SEED_WAL XOR N)` |
+| 0x14 | 4 | `head_check` | Low 32 bits of `H(bytes 0x00..0x14, SEED_WAL_HEAD XOR N XOR store_key)` |
+| 0x18 | 8 | checksum | `H(bytes 0x00..0x18 ‖ body, SEED_WAL XOR N XOR store_key)` |
 | 0x20 | `body_len` | body | [4.3](#43-batch-body) |
 | 0x20 + `body_len` | 8 | link | `H(the 8 checksum bytes, L)`. `L` is the link of the record before, or the segment header's checksum for the first record |
 
@@ -230,17 +241,23 @@ A `u32` operation count (at most 1,048,576), then the operations. They fill the 
 
 ### 4.4 Reading the log
 
-The floor `F` is the manifest's `LogNumber`.
+The floor `F` is the manifest's `LogNumber`. A segment is **usable** if its header is valid and holds the key of the manifest's `store_uuid`.
 
-1. **Find the tail:** the highest-numbered segment, at or above `F`, with a valid header.
-2. **Walk back** along `prev` until segment `F`. (If `F` is 0, until `prev` is 0.) Each `prev` must be lower than the segment that names it, at or above `F`, present, and have a valid header. Otherwise the store is `Corruption`. Do not follow the `prev` of segment `F`.
+1. **Find the tail:** the highest-numbered usable segment, at or above `F`.
+2. **Walk back** along `prev` until segment `F`. (If `F` is 0, until `prev` is 0.) Each `prev` must be lower than the segment that names it, at or above `F`, present and usable. Otherwise the store is `Corruption`; if the only fault is the key, the error says so. Do not follow the `prev` of segment `F`. The segments found are the **chain**.
 3. **Read forward** from the oldest. Every segment but the tail must hold good records from offset 64 to exactly the `prev_end` in the next segment's header, and the next segment's `first_seq` must be the next sequence number. Otherwise the store is `Corruption`.
 4. **In the tail**, read good records up to the first bad one or the end of the file. What follows is not part of the log.
-5. The log must reach the manifest's `LastSeq`: the last sequence number before the end of the log (the tail's `first_seq` − 1 if the tail has no record) is not below it. If no segment is left, some listed table must hold `LastSeq`, unless it is 0. Otherwise the store is `Corruption`.
+5. **Compare with the manifest.** The log must reach `LastSeq`: the last sequence number before the end of the log (the tail's `first_seq` − 1 if the tail has no record) is not below it. If `F` is not 0, segment `F` must exist and be usable; otherwise the store is `Corruption`, with or without `paranoid_checks`. If `F` is 0 and there is no usable segment, some listed table must hold `LastSeq`, unless it is 0. Otherwise the store is `Corruption`.
 
-**Torn or damaged.** A write cut off by a crash also leaves a bad record in the tail. A bad record at offset `D` is proven **damaged** if some record `V` later in the segment verifies on its own (`head_check` and checksum; its link cannot be checked), has the version, kind and flags above, has a `seq` not below the one expected at `D`, and has `D < synced_end ≤` its own offset. The bad record had then been synced. If the header at `D` verifies, `V` lies at or after the end it gives. A segment whose header is bad is damaged if it holds a record that verifies on its own.
+**Newer records.** Where steps 3 and 4 stop at a bad record, first look at that record and through what follows it (in step 3, up to `prev_end`) for an authentic record with an unknown value ([7.2](#72-newer-or-damaged)). If the bad record's header verifies, what follows starts at the end it gives, otherwise at the next byte. If there is such a record, refuse with `UnsupportedVersion`. Do the same in every segment off the chain, also below `F`.
 
-With `paranoid_checks` (the default), damage fails the open with `Corruption`. Without it, the damaged segment is copied to `lost/` and the log ends at `D`.
+**Torn or damaged.** A write cut off by a crash also leaves a bad record in the tail. A bad record at offset `D` is proven **damaged** if some record `V` later in the segment verifies on its own (`head_check` and checksum; its link cannot be checked), has the version, kind and flags above, has a `seq` not below the one expected at `D`, and has `D < synced_end ≤` its own offset. The bad record had then been synced. If the header at `D` verifies, `V` lies at or after the end it gives.
+
+A segment off the chain whose header is bad is damaged if it holds a record that verifies on its own. This covers segments above the tail, below it, and below `F`. On the chain a bad header is always `Corruption`.
+
+With `paranoid_checks` (the default), damage fails the open with `Corruption`. Without it, an open for writing copies the damaged segment to `lost/`, and if the segment is the tail, the log ends at `D`.
+
+**Off the chain.** No other segment is read as data, whether it is unlinked, below `F` or from another store. An open for writing deletes them after it has switched to its new manifest, except one it could not read, which it leaves in place.
 
 A writer never appends to a segment it recovered. It writes the good part to a new file, syncs that and renames it over the segment, then starts a new segment that links to it.
 
@@ -356,7 +373,7 @@ Every entry has a **kind**:
 | 4 | Run value | In value pages, 1 to 65,536 bytes |
 | 5 | Packed run value | As kind 4, compressed, 2 to 65,535 bytes |
 
-An entry's inline limit is `O` if it has the same key as the entry before it, otherwise `C`. The limit applies to the **stored** length. Kinds 0 and 2 are at most the limit; kinds 4 and 5 are above it. Kinds 6 and 7 are refused.
+An entry's inline limit is `O` if it has the same key as the entry before it, otherwise `C`. The limit applies to the **stored** length. Kinds 0 and 2 are at most the limit; kinds 4 and 5 are above it. Kinds 6 and 7 are `Corruption`.
 
 ### 5.4 Key page
 
@@ -430,7 +447,7 @@ The heaps have an offset even when they are empty.
 - **Key** `i` is the common prefix, then the first `v` bytes of the head (undoing the XOR and byte order), then `key heap[kend[i−1] .. kend[i]]`, with `kend[−1]` = `cp_len`. The head's other bytes are 0. If `v < 4` the suffix is empty. The last `kend` is `kheap_len`.
 - **`vend`** and **`rend`** never decrease and start from 0. The last `vend` is `vheap_len`. The last `rend` is at most 262,144.
 - **Steps.** `vend[i] − vend[i−1]` is the stored length for kinds 0 and 2, 16 for kind 3 and 0 for the others. `rend[i] − rend[i−1]` is the stored length for kinds 4 and 5 and 0 for the others.
-- **Codec.** The trailer's codec is 1 exactly when some entry is of kind 2 or 5, and then `codec_mask` has bit 1. The trailer's dictionary slot is at most `dict_count`; 0 means none. With codec 0, the slot and `aux` are 0. Codecs 2 and above are refused.
+- **Codec.** The trailer's codec is 1 exactly when some entry is of kind 2 or 5, and then `codec_mask` has bit 1. The trailer's dictionary slot is at most `dict_count`; 0 means none. With codec 0, the slot and `aux` are 0.
 
 **Across key pages.** The first page has no `CONT_PREV`, the last no `CONT_NEXT`; a page's `CONT_NEXT` equals the next page's `CONT_PREV`. Internal order holds across pages. The totals equal the footer's.
 
@@ -476,9 +493,10 @@ Extents lie inside the region, and together fill it without gaps or overlaps.
 
 Type 2. An index page has the key page's format with these differences:
 
-- The page kind is 1 and the index level is the page's level. Flag bits 7 and 8 are refused. The trailer's codec and dictionary slot are 0.
-- Each entry stands for one child page: its key and sequence number are those of the **last** entry under the child. All entries are of kind 0, so there is no run.
-- `aux` is the page number of the first child: from 0 for level 0, from `index_first` for the levels above.
+- The page kind is 1 and the index level is the page's level. Flag bits 7 and 8 are 0. The trailer's codec and dictionary slot are 0.
+- Each entry stands for one child page: its key and sequence number are those of the **last** entry under the child. All entries are of kind 0. The inline limits `C` and `O` do not apply.
+- There is no run: `run_pages`, `rend_off` and `rhash_off` are 0, and the bound on `page_no + run_pages` does not apply.
+- `aux` is the page number of the first child. For level 0, the first page's `aux` is 0. For a higher level, the first page's `aux` is the first page of the level below, and the pages of a level cover the level below in order.
 
 **Level 0** points to key pages. Its values are 2 bytes:
 
@@ -592,7 +610,7 @@ A value of kind 2 or 5 is a canonical varint `raw_len`, then exactly one `simdlz
 
 A block is at most 65,544 bytes. The payload has no checksum of its own; the page's checksum or `rhash` covers it.
 
-**Type 0:** the payload is the value.
+**Type 0:** the payload is the value. `simdlz` defines this type, but a packed value never has it, because its stored length would not be below `raw_len`.
 
 **Type 1:**
 
@@ -626,33 +644,39 @@ These never change in any 1.x release, whatever the version field says. An older
 
 | Format | Magic | Version | Features | Checksum |
 |---|---|---|---|---|
-| `CURRENT` | — | The form of the first line | — | The last line is 16 lowercase hexadecimal digits and `\n`: `H(everything before it, SEED_FILE)` |
+| `CURRENT` | — | The form of the lines before the last | — | The last line is 16 lowercase hexadecimal digits and `\n`: `H(everything before it, SEED_FILE)`. The text before it ends in `\n` |
 | Manifest header | 0x00, 8 bytes | 0x08, `u32` | 0x0C required, 0x20 optional, `u32` each | 0x38: `H(0x00..0x38, SEED_FILE)` |
-| Manifest record | — | Type at 0x04, reserved at 0x05 | Edit tags | The 32-byte frame of [3.3](#33-manifest-record): `len`, `hcheck` and `pcheck`, seeded by the header's nonce at 0x18 |
-| Segment header | 0x00, 8 bytes | 0x08, `u32` | 0x0C flags, 0x30 reserved | 0x38: `H(0x00..0x38, SEED_WAL)` |
-| Log record | — | 0x04, `u8` | 0x05 kind, 0x06 flags | The 32-byte frame and the link of [4.2](#42-record): `body_len`, `head_check` and checksum, with their seeds |
-| Table footer | 0x00, 8 bytes | 0x08, `u32` | 0x0C flags, 0xF1 `codec_mask` | The page trailer, and the identity at 0x10 to 0x34 that seeds it |
-| Table page with a trailer | — | 0x00 layout (key, index and filter pages) | 0x02 flags (key and index pages), 0xFF5 codec | The trailer of [5.1](#51-page-trailer-and-object-seed), its page types, and the object seed |
+| Manifest record | — | Type at 0x04, `u8` | Edit tags | The 32-byte frame of [3.3](#33-manifest-record): `len`, `hcheck` and `pcheck`, seeded by the header's nonce at 0x18 |
+| Segment header | 0x00, 8 bytes | 0x08, `u32` | 0x0C flags | 0x38: `H(0x00..0x38, SEED_WAL)` |
+| Log record | — | 0x04, `u8` | 0x05 kind, 0x06 flags; operation and keyspace in the body | The 32-byte frame of [4.2](#42-record), with `body_len` at 0x00, `head_check` at 0x14 and the checksum at 0x18, their seeds with the segment number and the store key, and the link rule |
+| Table footer | 0x00, 8 bytes | 0x08, `u32` | 0x0C flags, 0xF1 `codec_mask`, 0xFF5 codec | The page trailer, and the identity at 0x10 to 0x34 that seeds it |
+| Table page with a trailer | — | 0x00 layout (key and index pages) | 0x02 flags and 0xFF5 codec (key and index pages) | The trailer of [5.1](#51-page-trailer-and-object-seed), its page types, and the object seed |
 
-Also frozen: the 4,096-byte page, the footer as the last page, the four hash seeds, the file names of [section 2](#2-the-store-directory), and the meaning of every value defined in this file. A value is never reused for something else.
+Also frozen:
+
+- the start of a log record's body: the `u32` operation count, and for each operation its `u8` operation and varint keyspace. `body_len` may be any `u32` in a later version;
+- the 4,096-byte page, and the footer as the last page;
+- the hash seeds of [section 1](#1-conventions), and the rule that makes the store key from `store_uuid`;
+- the file names `CURRENT`, `MANIFEST-{n}`, `{n}.gtb`, `wal/{n}.log`, `LOCK` and `lost/`;
+- the meaning of every value defined in this file. A value is never reused for something else.
 
 ### 7.2 Newer or damaged
 
-A reader first checks that the bytes are **authentic**: the magic and every checksum over the field verify. For a log record that is `head_check` and checksum; its link is not needed.
+A reader first checks that the bytes are **authentic**: the magic and every checksum over the field verify. For the log record where reading stops, that is `head_check`, checksum and link. For a record found after it, or in a segment whose header is bad, the link cannot be checked and is not needed. Bytes inside a verified record's body are never judged as a record.
 
 - **Not authentic:** `Corruption`, or a torn tail where sections 3.4 and 4.4 allow one.
-- **Authentic, with a value that no version known to the reader defines:** `UnsupportedVersion`, with the path, what was found and what the build supports. It is never a torn tail and never garbage.
-- **Authentic, with a known value in the wrong place, or any other broken rule:** `Corruption`.
+- **Authentic, with an unknown value in a field listed in the table below:** `UnsupportedVersion`, with the path, what was found and what the build supports. It is never a torn tail and never garbage.
+- **Any other broken rule:** `Corruption`. That includes a known value in the wrong place, and an undefined value in a field not listed.
 
 `UnsupportedVersion` covers:
 
 | Format | Unknown value |
 |---|---|
 | `CURRENT` | The form of the lines before the last |
-| Manifest | Version, a required feature bit, record type, edit tag. An unknown **optional** feature bit is not an error: the reader keeps it in memory and goes on |
-| Log segment | Version, flags, a non-zero field at 0x30. Also in a segment below the log floor |
+| Manifest | Version, a required feature bit, record type, edit tag. An unknown **optional** feature bit is not an error: the reader goes on ([7.4](#74-adding-a-feature)) |
+| Log segment | Version, flags. Also in a segment below the log floor |
 | Log record | Version, kind, flags, operation, a keyspace other than 0 |
-| Table | Footer version and flags, `codec_mask` bits, key and index page layout, flags and codec |
+| Table | Footer version, flags and `codec_mask` bits; key and index page layout and flags; a trailer codec above 1 on a footer, key or index page |
 
 - **Open** fails and changes nothing on disk. It does not read key pages, so a newer key page is found by the get, scan, compaction, verify or repair that reads it.
 - **A compaction** that meets one returns the error. The store is not poisoned and the table is not marked as damaged.
@@ -660,21 +684,25 @@ A reader first checks that the bytes are **authentic**: the magic and every chec
 - **Repair**, also with `--rebuild-manifest`, checks everything first, and refuses before it changes anything.
 - **A newer table that the manifest does not list** is moved to `lost/`, like any other.
 
-Filter, range-tombstone, get-map and dictionary pages, value pages and `simdlz` blocks cannot announce a change themselves. A change to one of them needs a new footer flag, footer version or codec.
-
 ### 7.3 The promise
 
 - **Every 1.x release reads every store written by any 1.x release.**
-- **Downgrade:** an older 1.x release opens a store until the store uses a feature that release does not know. It then refuses with `UnsupportedVersion` and changes nothing.
+- **Downgrade:** an older 1.x release opens a store until the store uses a feature with a **required** bit that release does not know. It then refuses with `UnsupportedVersion` and changes nothing. It ignores a feature with an optional bit.
 - **By default, the reader for a new feature ships at least one release before its writer is switched on.** The release just before the switch can then still open the store.
 
 ### 7.4 Adding a feature
 
-1. Give it an unused bit or value: a manifest feature bit, and where the bytes differ a version, flag, kind, tag or codec of that format.
-2. Use a **required** manifest bit if a reader that does not know the feature would read the store wrongly, and an **optional** bit if it can safely ignore it.
+1. Give it an unused manifest feature bit. If it changes the bytes of a format in this file, also give it an unknown value in a field that the table in [7.2](#72-newer-or-damaged) lists for that format.
+   - Nothing else is recognised as newer. A new value kind, page type, `bound_flags` value or use of a reserved field needs a listed value beside it: a new footer flag, footer version, page flag, codec or edit tag.
+   - Filter, range-tombstone, get-map and dictionary pages, value pages and `simdlz` blocks have no listed field. A change to one of them needs a new footer flag, footer version or codec.
+2. Use a **required** bit if a reader that does not know the feature would read the store wrongly or refuse its bytes, or if those bytes must survive a downgrade. Use an **optional** bit only if the store stays correct when an older build ignores the feature, writes to the store and drops the bit.
 3. Ship the reader. Ship the writer in a later release, off or on.
-4. The writer first makes the feature bit durable, by switching to a new manifest that has it. Only then does it write the first byte that uses the feature.
-5. Opening a store never sets a bit. Only using the feature does.
+4. The writer first makes the feature bit durable, by switching to a new manifest that has it. Only then does it write the first byte that uses the feature. Every later manifest carries all bits in use that the build knows.
+5. Opening a store never starts the use of a feature, so it never adds a bit.
+
+**What an optional bit promises.** An older build may ignore it, and still reads and writes everything else correctly. It does **not** promise that the bit or the feature's extra data survives. A build writes only the optional bits it knows, and every open for writing starts a new manifest, so an older build drops the bit. To a newer build, a missing bit therefore means that an older one may have written since, and that the feature's extra data may be stale. It must discard or rebuild that data before it sets the bit again.
+
+For example, suppose release 1.5 keeps key statistics in a file of its own, under a name this document does not define, and marks that with an optional bit. Release 1.4 opens the store, ignores the file, adds keys, and writes a manifest without the bit. Every key is still right, but the statistics are not. Back on 1.5, the file is still there and the bit is not, so 1.5 throws the file away and counts again. A new kind of value in the tables could not work this way: 1.4 would have to read it, so it needs a required bit.
 
 ## 8. Parameters
 
@@ -693,7 +721,8 @@ Filter, range-tombstone, get-map and dictionary pages, value pages and `simdlz` 
 
 **Only the writer decides.** They change which valid bytes are written. A reader must not assume them.
 
-- When a key page, table, segment or manifest is full: `table_bytes`, `wal_segment_bytes`, `max_manifest_bytes`, `memtable_bytes` and the page-filling rules.
+- When a key page, table, segment or manifest is full: `table_bytes`, `wal_segment_bytes`, `max_manifest_bytes`, `memtable_bytes`, `memtable_range_del_bytes`, `table_range_del_bytes` and the page-filling rules.
+- The largest batch a write accepts: `max_batch_bytes`, up to the limit of [section 1](#1-conventions).
 - `max_back`, up to the fixed bound of 16.
 - Which values are packed: `compression.codec`, `bottommost_codec`, `min_value_bytes`, and the rule that packing must save one eighth.
 - Whether to train a dictionary, and how. Today's writer stores at most one per table.
@@ -702,7 +731,7 @@ Filter, range-tombstone, get-map and dictionary pages, value pages and `simdlz` 
 - Which tables to compact, and when, and the size of each level.
 - `RESERVE`'s size.
 
-[COMPRESSION.md](COMPRESSION.md) explains those that are settings.
+[COMPRESSION.md](COMPRESSION.md) explains the settings that concern compression and page layout.
 
 **Fixed by the format version:** the page size, the limits of [section 1](#1-conventions), 256 entries per key page, 64 value pages per key page, the back bound of 16, the bound of 2,048 on `C`, the 65,536-byte large-value threshold and segment, 509 directory entries per page, 8 dictionaries, 128 dictionary pages, 32 levels, the seeds, `SALT` and all hash rules.
 
@@ -714,7 +743,7 @@ This covers one store on one node, opened with a readable manifest. It does not 
 
 ### 9.1 One operation, one sequence number
 
-Operation `i` of a record with `seq` = `s` has sequence number `s + i`. The writer (`Core::write` in `db.rs`) and the reader (`Replay::event` in `db.rs`) both compute it that way, and it is not stored anywhere else. `parse_record` in `wal.rs` requires each record to start where the last one ended, and the chain requires the same across segments. So a sequence number names one operation, and replay gives each operation the number it had.
+Operation `i` of a record with `seq` = `s` has sequence number `s + i`. The writer (`Core::write` in `db.rs`) and the reader (`Replay::event` in `db.rs`) both compute it that way, and it is not stored anywhere else. `parse_record` in `wal.rs` requires each record to start where the last one ended, and the chain requires the same across segments. So a sequence number names one operation, and replay gives each operation the number it had. The record checksums are seeded with the store key and the segment number, and the link ties each record to the one before, so replay takes no record from another store or another segment.
 
 ### 9.2 The answer depends on a set, not on an order
 
@@ -728,7 +757,8 @@ Reads stop at the first source with an answer, newest first. That is right as lo
 - The flush syncs the table and its directory entry. Then **one** synced edit adds the table, sets `LogNumber` to `R` and raises `LastSeq` (`Core::flush_body`). Memtables are flushed oldest first. Segments below `R` are deleted only after that.
 - So the manifest is always in one of two states: the table is not listed and its segments are above the floor, or the table is listed and they are below it. Every operation in the log from the floor up has a higher sequence number than every operation that went into a listed table.
 - A flush that crashed before its edit leaves a table no manifest lists. Open moves it to `lost/` and replays its segments.
-- Recovery follows the same rule (`Db::recover`). It replays into empty memtables and may write tables, but only the new manifest lists them, together with the new floor. Until `CURRENT` names that manifest, the old manifest, tables and segments are all in place, and the next open starts again from them.
+- Recovery follows the same rule (`Db::recover`). It replays into empty memtables and may write tables, but only the new manifest lists them, together with the new floor. Until `CURRENT` names that manifest, the old manifest and tables are in place, and so is every good record of the log. Recovery may already have cut the tail to its good records and added an empty segment that links to it. The next open reads the same operations.
+- A segment below the floor that a crash left behind is never replayed. Open reads it only to look for a newer version or damage, then deletes it.
 
 Replay thus always starts from the floor and always runs over the whole rest of the log. It never adds an old operation without the newer ones that hide it.
 
@@ -745,7 +775,7 @@ It keeps only one such version per key, the newest at or below `oldest` (`DropRu
 - **Against other versions.** Older versions of the key were inputs, and are dropped. Newer ones are above `p`, hence above 0.
 - **Against range deletes.** One that covers the key and is newer than `p` hides the version either way. One older than `p` must not hide it, and none can be left. In a newer source there is none, because newer sources hold only newer operations for the key. In the output itself there is none, because at the lowest level every range delete at or below `oldest` is dropped before the first output is written (a debug assertion in `merge` checks it).
 - **Against replay.** By 9.3, every replayed operation is newer than `p`, and its sequence number is at least 1. It wins over 0 exactly as it wins over `p`.
-- **Against the checks at open.** The footer's and manifest's `max_seq` keep the largest original number, so `LastSeq` and the log are compared with the real one.
+- **Against the checks at open.** The footer's and manifest's `max_seq` stay an upper bound on the original numbers ([5.2](#52-footer)), so `LastSeq` and the log are never compared with a rewritten 0.
 
 ### 9.5 Dropping what a range delete covers
 
