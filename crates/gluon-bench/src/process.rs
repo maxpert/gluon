@@ -1,10 +1,11 @@
 //! Process metrics: peak resident set, macOS physical footprint, CPU time,
 //! and the resident set and thread count now (macOS: `proc_pid_rusage` and
 //! `proc_pidinfo`; Linux: `/proc/self/status`, read with no `unsafe`).
+//! Slice TST-4 adds the open descriptors and the free disk space.
 //!
-//! These are the only `unsafe` blocks of the crate: `getrusage` and
-//! `proc_pid_rusage` have no safe wrapper in `std`, and the slice asks for
-//! exactly those calls. Each block is a plain FFI call that fills a struct
+//! These are the only `unsafe` blocks of the crate: `getrusage`,
+//! `proc_pid_rusage` and `statvfs` have no safe wrapper in `std`, and the
+//! slices ask for exactly those calls. Each block is a plain FFI call that fills a struct
 //! we own.
 
 use std::mem::MaybeUninit;
@@ -198,9 +199,60 @@ pub fn load_average() -> Option<[f64; 3]> {
     (n == 3).then_some(la)
 }
 
+/// The file descriptors this process has open now, from `/dev/fd` (Linux:
+/// `/proc/self/fd`), without the one that reads the directory; `None` where
+/// there is no such directory.
+pub fn open_fds() -> Option<u64> {
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let n = std::fs::read_dir(dir).ok()?.count() as u64;
+    Some(n.saturating_sub(1))
+}
+
+/// The bytes a user may still write to the file system of `path`
+/// (`statvfs`), or `None` if the system does not say.
+pub fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st = MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call, and
+    // `st` a writable `statvfs`, which the call fills when it returns 0.
+    let rc = unsafe { libc::statvfs(path.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: initialised by the successful call (and zeroed before).
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)] // The fields' types differ by system.
+    let (blocks, size) = (st.f_bavail as u64, st.f_frsize as u64);
+    blocks.checked_mul(size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn descriptors_and_free_space_are_reported() {
+        // Other tests of this process open files too, so only a count far
+        // above theirs is telling.
+        let before = open_fds().expect("descriptors");
+        let held: Vec<_> = (0..100)
+            .map(|_| std::fs::File::open("/dev/null").expect("open"))
+            .collect();
+        let now = open_fds().expect("descriptors");
+        assert!(
+            now >= before + 90,
+            "{before} then {now} with {}",
+            held.len()
+        );
+        let free = free_disk_bytes(&std::env::temp_dir()).expect("free space");
+        assert!(free > 0);
+    }
 
     const STATUS: &str = "Name:\tgluon-bench\nUmask:\t0022\nVmPeak:\t  123456 kB\n\
         VmHWM:\t    9000 kB\nVmRSS:\t    8192 kB\nThreads:\t7\nSigQ:\t0/63711\n";
