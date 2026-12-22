@@ -1374,17 +1374,19 @@ fn check_header(b: &[u8], number: u64) -> Result<(u64, u32)> {
 /// Slice FMT-A: `UnsupportedVersion` if a newer build wrote the manifest at
 /// `path`: its header, or a record of it. For a manifest no `CURRENT` that
 /// reads names, before an open or a repair deletes or moves it; damage, a
-/// missing file and an older manifest are not this function's.
-pub(crate) fn refuse_newer_file(fs: &Arc<dyn Fs>, path: &Path) -> Result<()> {
+/// missing file and an older manifest are not this function's. Returns
+/// whether the file was read: one that was not is not known to be garbage,
+/// and an open leaves it where it is (slice FMT-W).
+pub(crate) fn refuse_newer_file(fs: &Arc<dyn Fs>, path: &Path) -> Result<bool> {
     let Ok(b) = fs.read_all(path) else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(h) = b.get(..HEADER_LEN) else {
-        return Ok(());
+        return Ok(true);
     };
     match replay_manifest(&b, get_u64(h, HEADER_NUMBER)) {
         Err(e @ Error::UnsupportedVersion { .. }) => Err(e.in_file(|| path.to_path_buf())),
-        _ => Ok(()),
+        _ => Ok(true),
     }
 }
 

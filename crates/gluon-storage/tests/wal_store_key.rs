@@ -17,7 +17,8 @@ use audit_util::{
     wal_store_key, wal_v2_record,
 };
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
-use gluon_storage::repair::{RepairOptions, RepairReport, repair};
+use gluon_storage::repair::{LeftOutReason, RepairOptions, RepairReport, repair};
+use gluon_storage::verify::ProblemKind;
 use gluon_storage::{Db, Error, Options, WriteBatch};
 use verify_util::{arc, dir, image, live_segments, open, opts, rewrite, ro_opts, state};
 
@@ -482,5 +483,203 @@ fn a_destroyed_header_without_a_manifest_is_reported_lost() {
             "{what}: not in lost/"
         );
         holds(&fs, opts(), &all[5..]).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+// ───────────────────── whose store it is (rulings 6, 7, 10) ─────────────────────
+
+/// The key and the entries of the other store whose segments
+/// [`add_others`] plants.
+fn other_store() -> (u64, Pairs) {
+    let (fs, db) = create(3);
+    let all = put_synced(&db, 'b', 0..20);
+    (wal_store_key(&uuid(&fs)), all)
+}
+
+/// Plants `count` segments of the other store above every number of the one
+/// on `fs`, each with the same records and no predecessor: their names and
+/// bytes.
+fn add_others(fs: &SimFs, count: u64) -> Vec<(String, Vec<u8>)> {
+    let key = other_store().0;
+    let first = state(&arc(fs), dir()).next_file + 10;
+    let mut out = Vec::new();
+    for n in first..first + count {
+        let name = format!("{n:016x}.log");
+        let path = dir().join("wal").join(&name);
+        let mut b = other_segment(2);
+        b[0x10..0x18].copy_from_slice(&n.to_le_bytes());
+        audit_util::wal_rekey(&path, &mut b, key);
+        let mut f = fs.create(&path).expect("create");
+        f.append(&b).expect("append");
+        f.sync().expect("sync");
+        out.push((name, b));
+    }
+    fs.sync_dir(&dir().join("wal")).expect("sync_dir");
+    out
+}
+
+/// A closed store of one table and one segment with records.
+fn table_and_segment() -> (SimFs, Pairs) {
+    let (fs, db) = create(1);
+    let mut all = put_synced(&db, 'a', 0..5);
+    db.flush().expect("flush");
+    all.extend(put_synced(&db, 'a', 5..9));
+    db.close().expect("close");
+    assert_eq!(verify_util::sim_tables(&fs).len(), 1, "fixture: tables");
+    let segs = segments(&fs);
+    assert_eq!(segs.len(), 1, "fixture: segments");
+    assert_eq!(wal_records(&segs[0].1).len(), 4, "fixture: records");
+    (fs, all)
+}
+
+/// The report names each of `others` as another store's and says where in
+/// `lost/` it is, nothing of this store was lost, and a dry run said so.
+fn others_reported(fs: &SimFs, dry: &RepairReport, r: &RepairReport, others: &[(String, Vec<u8>)]) {
+    assert!(!r.lost(), "{r:?}");
+    assert_eq!(r.left_out, dry.left_out, "the dry run");
+    assert_eq!(r.left_out.len(), others.len(), "{r:?}");
+    for (name, b) in others {
+        let t = r.left_out.iter().find(|t| t.name == format!("wal/{name}"));
+        let t = t.unwrap_or_else(|| panic!("{name} is not in {r:?}"));
+        assert_eq!(t.reason, LeftOutReason::ForeignStore);
+        let lost = t.lost_name.as_ref().expect("its name in lost/");
+        let kept = fs.read_all(&dir().join("lost").join(lost));
+        assert!(kept.expect("lost/") == *b, "{name}: its bytes in lost/");
+    }
+}
+
+fn dry_run(fs: &SimFs, rebuild: bool) -> RepairReport {
+    let mut o = RepairOptions::new(opts());
+    o.rebuild_manifest = rebuild;
+    o.dry_run = true;
+    repair(arc(fs), dir(), &o).unwrap_or_else(|e| panic!("dry run: {e}"))
+}
+
+/// Ruling 6: without a manifest, tables and segments with records count
+/// alike per key; on a tie the key with a table is the store's.
+#[test]
+fn without_a_manifest_the_key_most_files_carry_is_the_stores() {
+    let (base, all) = table_and_segment();
+    let own = uuid(&base);
+
+    // One table and one segment against two segments: a tie.
+    let fs = base.fork();
+    let others = add_others(&fs, 2);
+    lose_manifest(&fs, true);
+    let dry = dry_run(&fs, false);
+    let r = repaired(&fs, false, "tie");
+    others_reported(&fs, &dry, &r, &others);
+    assert_eq!(uuid(&fs), own, "tie: the table's UUID");
+    holds(&fs, opts(), &all).unwrap_or_else(|e| panic!("tie: {e}"));
+
+    // Against three: the other store's files are the most.
+    let fs = base.fork();
+    let others = add_others(&fs, 3);
+    let table = verify_util::sim_tables(&fs).swap_remove(0).name;
+    let (path, own_segment) = segments(&fs).swap_remove(0);
+    lose_manifest(&fs, true);
+    let r = repaired(&fs, false, "outnumbered");
+    let (key, theirs) = other_store();
+    assert_eq!(wal_store_key(&uuid(&fs)), key, "outnumbered: the key");
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let left: Vec<&str> = r.left_out.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(left, [table, format!("wal/{name}")], "{r:?}");
+    let lost = tree(&fs, &dir().join("lost"));
+    assert!(lost.values().any(|b| *b == own_segment), "not in lost/");
+    assert_eq!(others.len(), 3);
+    holds(&fs, opts(), &theirs).unwrap_or_else(|e| panic!("outnumbered: {e}"));
+}
+
+/// Ruling 7: `rebuild_manifest` over a manifest that reads takes the UUID
+/// from it, however many files of another store there are.
+#[test]
+fn a_rebuild_over_a_readable_manifest_keeps_its_uuid() {
+    let (fs, all) = wal_only(1);
+    let own = uuid(&fs);
+    let others = add_others(&fs, 3);
+    let dry = dry_run(&fs, true);
+    let r = repaired(&fs, true, "rebuild");
+    assert!(r.manifest_rebuilt);
+    others_reported(&fs, &dry, &r, &others);
+    assert_eq!(uuid(&fs), own);
+    holds(&fs, opts(), &all).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Without a manifest, a table or a record that verifies, a valid header is
+/// enough: the segment is this store's, damaged, not another's.
+#[test]
+fn a_header_alone_names_the_store_and_its_damage_is_reported() {
+    let (fs, _) = wal_only(1);
+    let own = uuid(&fs);
+    let (path, mut b) = segments(&fs).swap_remove(0);
+    b.truncate(wal_records(&b)[0].1);
+    b[WAL_HEADER_LEN + WAL_RECORD_HEADER_LEN] ^= 1;
+    rewrite(&fs, &path, &b);
+    lose_manifest(&fs, true);
+    let r = repaired(&fs, false, "a damaged only record");
+    assert!(r.left_out.is_empty(), "{r:?}");
+    assert_eq!(r.wal.bytes_lost, (b.len() - WAL_HEADER_LEN) as u64);
+    assert_eq!(uuid(&fs)[..8], own[..8], "the key");
+    holds(&fs, opts(), &[]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Ruling 10: a read-write open moves another store's segment to `lost/`
+/// and reports it; cut by a power loss at each of its operations, the
+/// segment is in `wal/` or in `lost/`, and the next open reads the store.
+#[test]
+fn an_open_moves_another_stores_segment_to_lost() {
+    let (base, all) = wal_only(1);
+    let (name, b) = add_others(&base, 1).swap_remove(0);
+    let copies = |fs: &SimFs, d: &str| {
+        let t = tree(fs, &dir().join(d));
+        t.values().filter(|x| **x == b).count()
+    };
+    let fs = base.fork();
+    let db = open(&fs, opts()).expect("open");
+    assert_eq!(db.recovery_report().lost_files, [name]);
+    assert!(db.recovery_report().damaged_wal.is_empty());
+    drop(db);
+    assert_eq!((copies(&fs, "wal"), copies(&fs, "lost")), (0, 1));
+
+    for cut in 0.. {
+        assert!(cut < 1_000, "the open never ended");
+        let fs = base.fork();
+        fs.cut_power_after(cut);
+        drop(open(&fs, opts()));
+        let done = !fs.is_powered_off();
+        let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(cut));
+        let what = format!("cut (and crash seed) {cut}");
+        assert!(copies(&img, "wal") + copies(&img, "lost") > 0, "{what}");
+        holds(&img, opts(), &all).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let now = (copies(&img, "wal"), copies(&img, "lost"));
+        assert_eq!(now, (0, 1), "{what}: after the next open");
+        if done {
+            return;
+        }
+    }
+}
+
+/// `Db::verify` over a live segment that another store's replaced: one
+/// problem, which says whose it is.
+#[test]
+fn verify_names_another_stores_live_segment() {
+    let (fs, _) = wal_only(2);
+    let db = open(&fs, ro_opts()).expect("open");
+    let clean = db.verify().expect("verify");
+    assert!(clean.is_clean(), "{:?}", clean.problems);
+    for i in 0..2 {
+        let (path, b) = segments(&fs).swap_remove(i);
+        let mut other = b.clone();
+        audit_util::wal_rekey(&path, &mut other, other_store().0);
+        rewrite(&fs, &path, &other);
+        let r = db.verify().expect("verify");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(r.problems.len(), 1, "segment {i}: {:?}", r.problems);
+        let p = &r.problems[0];
+        assert_eq!((p.kind, p.offset), (ProblemKind::Wal, Some(0)));
+        assert!(p.file.ends_with(name), "segment {i}: {p:?}");
+        assert!(p.detail.contains("another store"), "segment {i}: {p:?}");
+        assert!(r.wal_records < clean.wal_records, "segment {i}");
+        rewrite(&fs, &path, &b);
     }
 }

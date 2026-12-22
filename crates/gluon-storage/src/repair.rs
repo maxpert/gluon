@@ -545,9 +545,20 @@
 //! dictionaries are charged with its window in step 3; a codec-0 table
 //! adds nothing, and a footer-less one is charged the decoder and decoded
 //! value (its codec is unknown).
+//!
+//! # Whose log it is (slice FMT-W)
+//!
+//! The log's checksums are keyed by the store ([`StoreKey`]). The key comes
+//! from the manifest whenever one reads, `rebuild_manifest` or not, and
+//! then so does the identity of the rebuilt store; else from the tables and
+//! the segments ([`rebuilt_identity`]); a store of which nothing names a
+//! key gets a new one ([`LogKey`]). Every segment of another store is left
+//! out: moved to `lost/` after the commit with the old segments, named in
+//! [`RepairReport::left_out`], and no loss of this store. Its name in
+//! `lost/` is reserved with the tables', so a dry run reports the same one.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -569,7 +580,7 @@ use crate::page::{
 };
 use crate::table::table_path;
 use crate::table2::{self, Footer, PAGE_TYPE_RANGE_DEL, SalvagedFrag};
-use crate::wal::{self, ReplayEvent, WalWriter};
+use crate::wal::{self, ReplayEvent, StoreKey, WalWriter};
 
 /// What [`repair`] does.
 #[derive(Debug, Clone)]
@@ -666,19 +677,23 @@ pub struct WalRepair {
     pub bytes_lost: u64,
 }
 
-/// Why a table in the directory was left out of the repair.
+/// Why a table or a WAL segment was left out of the repair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftOutReason {
-    /// Its footer names a store UUID other than the one most tables carry.
+    /// It is another store's: a table whose footer names another store
+    /// UUID, or (slice FMT-W) a WAL segment whose header names another
+    /// store's key and which holds no record of this store.
     ForeignStore,
     /// Its identity could not be read (the footer does not parse).
     UnreadableIdentity,
 }
 
-/// A table file left out of the repair (manifest-lost path).
+/// A file left out of the repair: a table (manifest-lost path), or a WAL
+/// segment of another store (slice FMT-W; any path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOutTable {
-    /// Its file name in the store directory.
+    /// Its file name in the store directory; `wal/{n:016x}.log` for a WAL
+    /// segment.
     pub name: String,
     pub reason: LeftOutReason,
     /// The file name under `<dir>/lost/` it was moved to (would be, in a
@@ -697,7 +712,7 @@ pub struct RepairReport {
     /// One per input table, ascending by number.
     pub tables: Vec<TableRepair>,
     pub wal: WalRepair,
-    /// Tables in the directory that were left out.
+    /// The tables and WAL segments that were left out.
     pub left_out: Vec<LeftOutTable>,
     /// Every lost key range and every range-delete span whose fragments
     /// were lost: older versions may show through there.
@@ -731,8 +746,8 @@ impl RepairReport {
     /// Whether anything at all of this store was lost: an entry or a key
     /// page, a value, a range tombstone, WAL bytes, or a table left out
     /// because its identity was unreadable; or an original not moved to
-    /// `lost/` ([`RepairReport::not_moved`]). A table of another store left
-    /// out is not this store's data and does not count.
+    /// `lost/` ([`RepairReport::not_moved`]). A table or a WAL segment of
+    /// another store left out is not this store's data and does not count.
     pub fn lost(&self) -> bool {
         self.tables
             .iter()
@@ -946,7 +961,24 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         Err(_) if opts.rebuild_manifest => None,
         r => r?,
     };
-    refuse_newer(&fs, dir, &top, &wal_names, live.as_ref(), k)?;
+    // Slice FMT-W: whose store it is, before any record of the log is
+    // judged. The manifest says when one reads, `rebuild_manifest` or not
+    // (ruling 7); else the tables' footers and the segments do.
+    let mut footers = Footers::default();
+    if live.is_none() || opts.rebuild_manifest {
+        footers = read_footers(&fs, dir, &top)?;
+    }
+    let store = match &live {
+        Some(st) => Some((st.identity, true)),
+        None => rebuilt_identity(&fs, dir, &wal_names, &footers.found)?,
+    };
+    let (identity, proven) = store.unwrap_or_else(|| (Identity::generate(&*fs), false));
+    let log = LogKey {
+        key: StoreKey::of(&identity.store_uuid),
+        named: store.is_some(),
+        proven,
+    };
+    refuse_newer(&fs, dir, &top, &wal_names, live.as_ref(), log.key, k)?;
 
     // 2. The inputs.
     // Re-review 8 (§25 M1): where open walks the old store from, read even
@@ -958,24 +990,28 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let rebuilt = manifest.is_none();
     let mut plan = match &manifest {
         Some(st) => plan_from_manifest(&fs, dir, st, &opts.open, k)?,
-        None => plan_from_footers(&fs, dir, &top, &opts.open, k)?,
+        None => plan_from_footers(&fs, dir, footers, &identity, &opts.open, k)?,
     };
     let table_seq_max = plan.inputs.iter().map(|t| t.max_seq).max().unwrap_or(0);
     let wal_floor = match &manifest {
         Some(st) => WalFloor::Manifest(st.log_number),
         None => WalFloor::Lowest(table_seq_max),
     };
-    let walr = read_wal(&fs, dir, &wal_names, &lost_names, wal_floor, live_floor)?;
+    let walr = read_wal(
+        &fs,
+        dir,
+        log,
+        &wal_names,
+        &lost_names,
+        wal_floor,
+        live_floor,
+    )?;
     if rebuilt && plan.inputs.is_empty() && walr.segments == 0 {
         return Err(Error::InvalidArgument(format!(
             "repair: {}: no table and no WAL segment can be identified",
             dir.display()
         )));
     }
-    let identity = match &manifest {
-        Some(st) => st.identity,
-        None => plan.identity.unwrap_or_else(|| Identity::generate(&*fs)),
-    };
     let last_seq = manifest
         .as_ref()
         .map_or(0, |st| st.last_seq)
@@ -1086,6 +1122,14 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .collect();
     let mut lost = LostDir::new(&*fs, dir, &ledger, &lost_names);
     let table_to = lost.reserve(&table_moves);
+    // Slice FMT-W (rulings 4 and 13): another store's segments, moved like
+    // every old segment, and named in the report.
+    let others: Vec<String> = wal_names
+        .iter()
+        .filter(|n| db::parse_log_name(n).is_some_and(|s| walr.others.contains(&s)))
+        .cloned()
+        .collect();
+    let other_to = lost.reserve(&others);
     // Review 1, M3: the old manifests and every WAL segment that lost bytes
     // are copied into lost/ before the commit (a crash after it lets open
     // delete the originals); after the commit those originals are removed,
@@ -1118,7 +1162,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let moved_seg = |s: u64| !walr.lost_segs.contains(&s) || seal.is_some_and(|(t, _)| t == s);
     let wal_moves: Vec<String> = wal_all
         .iter()
-        .filter(|(_, s)| !aside(s) && moved_seg(*s))
+        .filter(|(_, s)| !aside(s) && moved_seg(*s) && !walr.others.contains(s))
         .map(|(n, _)| n.clone())
         .collect();
     let wal_removes: Vec<String> = wal_all
@@ -1133,6 +1177,11 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .collect();
 
     let mut not_moved: Vec<String> = Vec::new();
+    let mut other_lost: BTreeMap<String, Option<String>> = others
+        .iter()
+        .cloned()
+        .zip(other_to.iter().cloned().map(Some))
+        .collect();
     let table_moved: Vec<Option<String>> = if dry {
         table_to.into_iter().map(Some).collect()
     } else {
@@ -1143,14 +1192,17 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // exists and its entry is durable, and every file to be renamed
         // into it is synced (its bytes durable before its name moves, as
         // open's `move_in`).
-        let wal_wanted = !wal_moves.is_empty() || !wal_copies.is_empty() || !wal_aside.is_empty();
+        let wal_wanted = !wal_moves.is_empty()
+            || !wal_copies.is_empty()
+            || !wal_aside.is_empty()
+            || !others.is_empty();
         if !table_moves.is_empty() || wal_wanted || !manifests.is_empty() {
             lost.prepare()?;
         }
         for n in &table_moves {
             fs.sync_file(&dir.join(n))?;
         }
-        for n in &wal_moves {
+        for n in wal_moves.iter().chain(&others) {
             fs.sync_file(&wal_dir.join(n))?;
         }
         // M3: the copies, each synced and its entry synced.
@@ -1214,14 +1266,18 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // predecessor"), and the rerun merged nothing. After the commit the
         // segment is the floor, whose `prev` nothing follows.
         let (prev, prev_end) = match (seal, walr.link) {
-            (Some((t, end)), _) => (t, wal::seal_recovered(&fs, dir, (t, end))?),
+            (Some((t, end)), _) => {
+                let end = wal::seal_recovered_keyed(&fs, dir, (t, end), log.key, &mut |_| {})?;
+                (t, end)
+            }
             (None, Some(link)) => link,
             (None, None) => (0, 0),
         };
-        drop(WalWriter::create(
+        drop(WalWriter::create_keyed(
             &fs,
             dir,
             w,
+            log.key,
             prev,
             prev_end,
             last_seq.saturating_add(1),
@@ -1292,7 +1348,8 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         // past a damaged record (see the module docs).
         let mut wal_retire: Vec<(u64, String, Option<String>)> = {
             let to = lost.reserve(&wal_moves);
-            let moves = wal_moves.iter().cloned().zip(to.into_iter().map(Some));
+            let moves = wal_moves.iter().chain(&others).cloned();
+            let moves = moves.zip(to.into_iter().chain(other_to).map(Some));
             let removes = wal_removes.iter().cloned().map(|n| (n, None));
             moves
                 .chain(removes)
@@ -1304,6 +1361,11 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         for ((_, n, _), m) in wal_retire.iter().zip(&wal_done) {
             if *m != Moved::Durably {
                 not_moved.push(format!("{}/{n}", db::WAL_DIR));
+            }
+            if *m == Moved::Not
+                && let Some(to) = other_lost.get_mut(n)
+            {
+                *to = None;
             }
         }
         let removed = remove_copied(&*fs, dir, &manifests, lost.sync_failed());
@@ -1346,7 +1408,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     tables.sort_by_key(|t| t.number);
     resurrection.sort();
     resurrection.dedup();
-    let left_out = plan
+    let mut left_out: Vec<LeftOutTable> = plan
         .left_out
         .into_iter()
         .map(|mut t| {
@@ -1356,6 +1418,11 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
             t
         })
         .collect();
+    left_out.extend(other_lost.into_iter().map(|(n, lost_name)| LeftOutTable {
+        name: format!("{}/{n}", db::WAL_DIR),
+        reason: LeftOutReason::ForeignStore,
+        lost_name,
+    }));
     Ok(RepairReport {
         manifest_rebuilt: rebuilt,
         dry_run: dry,
@@ -1471,7 +1538,8 @@ fn retire_old_wal(
 /// manifest (the one `CURRENT` names was read by [`read_manifest`]), every
 /// WAL segment, below the floor and past its successor's `prev_end`
 /// included, and every page of every table, listed in `live` or not. What
-/// is damaged, or does not read, is left to the salvage.
+/// is damaged, or does not read, is left to the salvage. `key` is the
+/// store's, which judges the log's records.
 ///
 /// Reads the WAL and the tables once more than the salvage does: one
 /// segment, or `NEWER_SCAN_PAGES` pages, at a time.
@@ -1481,13 +1549,14 @@ fn refuse_newer(
     top: &[String],
     wal_names: &[String],
     live: Option<&VersionState>,
+    key: StoreKey,
     k: &'static Kernels,
 ) -> Result<()> {
     for name in top.iter().filter(|n| db::parse_manifest_name(n).is_some()) {
         manifest::refuse_newer_file(fs, &dir.join(name))?;
     }
     for n in wal_names.iter().filter_map(|n| db::parse_log_name(n)) {
-        wal::refuse_newer_segment(fs, dir, n, &mut |_| {})?;
+        wal::refuse_newer_segment(fs, dir, n, key, &mut |_| {})?;
     }
     let listed: BTreeMap<u64, ObjectIdentity> = live
         .into_iter()
@@ -1610,8 +1679,6 @@ struct Plan {
     /// Every salvaged range tombstone (tables'; the WAL's are added).
     frags: Vec<SalvagedFrag>,
     left_out: Vec<LeftOutTable>,
-    /// The store identity the footers agree on (manifest-lost path).
-    identity: Option<Identity>,
 }
 
 /// The cutoffs to try on a key page whose table's footer did not read: the
@@ -1704,23 +1771,26 @@ fn plan_from_manifest(
     Ok(plan)
 }
 
-/// The manifest-lost path (§2.2): every `*.gtb` of the directory, identity
-/// from its own footer. The store is the UUID most tables carry (ties: the
-/// smallest); a table of another is left out where it is, and a table
-/// whose footer does not verify under its own identity is left out and
-/// moved to `lost/`. Tables are sorted by smallest key and packed into
-/// non-overlapping virtual levels, one cursor each.
-fn plan_from_footers(
-    fs: &Arc<dyn Fs>,
-    dir: &Path,
-    top: &[String],
-    o: &Options,
-    k: &'static Kernels,
-) -> Result<Plan> {
-    let mut plan = Plan::default();
-    // Review 1, M2: one table file open at a time (see
-    // `plan_from_manifest`).
-    let mut found = Vec::new();
+/// A table of the store directory whose footer verified under its own
+/// identity (manifest-lost path).
+struct Found {
+    number: u64,
+    name: String,
+    id: ObjectIdentity,
+    footer: Footer,
+}
+
+/// The tables of the store directory, by whether their identity read.
+#[derive(Default)]
+struct Footers {
+    found: Vec<Found>,
+    left_out: Vec<LeftOutTable>,
+}
+
+/// Reads the footer of every `*.gtb` in `top`. Review 1, M2: one table file
+/// open at a time (see [`plan_from_manifest`]).
+fn read_footers(fs: &Arc<dyn Fs>, dir: &Path, top: &[String]) -> Result<Footers> {
+    let mut out = Footers::default();
     for name in top {
         let Some(number) = db::parse_table_name(name) else {
             continue;
@@ -1730,46 +1800,137 @@ fn plan_from_footers(
             None => None,
         };
         match footer {
-            Some((id, footer)) => found.push((number, name.clone(), id, footer)),
-            None => plan.left_out.push(LeftOutTable {
+            Some((id, footer)) => out.found.push(Found {
+                number,
+                name: name.clone(),
+                id,
+                footer,
+            }),
+            None => out.left_out.push(LeftOutTable {
                 name: name.clone(),
                 reason: LeftOutReason::UnreadableIdentity,
                 lost_name: None,
             }),
         }
     }
-    // The store: the UUID most tables carry, then its most common shard.
-    let mut counts: BTreeMap<([u8; 16], u32), u64> = BTreeMap::new();
-    for (_, _, id, _) in &found {
-        *counts.entry((id.store_uuid, id.origin_shard)).or_default() += 1;
+    Ok(out)
+}
+
+/// Slice FMT-W (rulings 1 and 6): whose store it is when no manifest reads.
+/// Its key is the one most files carry, counting the tables and the
+/// segments that hold a record under the key their header names; on a tie,
+/// the one with more tables, then the smallest. If no file counts, the key
+/// most segment headers name (the same tie rule): a segment whose only
+/// record is damaged is still this store's.
+///
+/// The UUID is the one most of that key's tables carry (ties: the
+/// smallest), with its most common shard. Without a table its first half is
+/// the key, so that the old segments and the new ones share it, and the
+/// second is new. Returned with whether a table or a record, and not only
+/// a header, names it ([`LogKey::proven`]); `None` if nothing in the
+/// directory names a store. Reads each segment whole, one at a time; a failed read fails the repair, which
+/// could otherwise take the store's own log for another's.
+fn rebuilt_identity(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    wal_names: &[String],
+    found: &[Found],
+) -> Result<Option<(Identity, bool)>> {
+    /// Files, and the tables among them. A UUID's first half stands for the
+    /// key, so that the ties are ordered as UUIDs are.
+    type Votes = BTreeMap<[u8; 8], (u64, u64)>;
+    let half = |id: &ObjectIdentity| StoreKey::of(&id.store_uuid).uuid_half();
+    let most = |votes: &Votes| {
+        votes
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+            .map(|(half, _)| *half)
+    };
+    let mut votes = Votes::new();
+    let mut headers = Votes::new();
+    for t in found {
+        let v = votes.entry(half(&t.id)).or_default();
+        *v = (v.0 + 1, v.1 + 1);
     }
+    for n in wal_names.iter().filter_map(|n| db::parse_log_name(n)) {
+        match wal::segment_key(fs, &wal::segment_path(dir, n), n) {
+            Ok(Some((key, holds))) => {
+                headers.entry(key.uuid_half()).or_default().0 += 1;
+                if holds {
+                    votes.entry(key.uuid_half()).or_default().0 += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let proven = !votes.is_empty();
+    let Some(store) = most(if proven { &votes } else { &headers }) else {
+        return Ok(None);
+    };
     let mut by_uuid: BTreeMap<[u8; 16], u64> = BTreeMap::new();
-    for ((u, _), n) in &counts {
-        *by_uuid.entry(*u).or_default() += n;
+    for t in found.iter().filter(|t| half(&t.id) == store) {
+        *by_uuid.entry(t.id.store_uuid).or_default() += 1;
     }
     let uuid = by_uuid
         .iter()
         .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
         .map(|(u, _)| *u);
-    if let Some(uuid) = uuid {
-        let shard = counts
-            .iter()
-            .filter(|((u, _), _)| *u == uuid)
-            .max_by(|a, b| a.1.cmp(b.1).then((b.0).1.cmp(&(a.0).1)))
-            .map_or(0, |((_, s), _)| *s);
-        plan.identity = Some(Identity {
-            store_uuid: uuid,
-            origin_shard: shard,
-            writer_epoch: 0,
-        });
+    let Some(store_uuid) = uuid else {
+        let mut id = Identity::generate(&**fs);
+        id.store_uuid[..8].copy_from_slice(&store);
+        return Ok(Some((id, proven)));
+    };
+    let mut shards: BTreeMap<u32, u64> = BTreeMap::new();
+    for t in found.iter().filter(|t| t.id.store_uuid == store_uuid) {
+        *shards.entry(t.id.origin_shard).or_default() += 1;
     }
+    let origin_shard = shards
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map_or(0, |(s, _)| *s);
+    let id = Identity {
+        store_uuid,
+        origin_shard,
+        writer_epoch: 0,
+    };
+    Ok(Some((id, proven)))
+}
+
+/// The manifest-lost path (§2.2): every `*.gtb` of the directory, identity
+/// from its own footer (`footers`). The store is `identity`
+/// ([`rebuilt_identity`], or the manifest's when one reads: slice FMT-W,
+/// ruling 7); a table of another is left out where it is, and a table
+/// whose footer does not verify under its own identity is left out and
+/// moved to `lost/`. Tables are sorted by smallest key and packed into
+/// non-overlapping virtual levels, one cursor each.
+fn plan_from_footers(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    footers: Footers,
+    identity: &Identity,
+    o: &Options,
+    k: &'static Kernels,
+) -> Result<Plan> {
+    let Footers { found, left_out } = footers;
+    let mut plan = Plan {
+        left_out,
+        ..Plan::default()
+    };
     let seen: Vec<Cutoffs> = found
         .iter()
-        .filter_map(|(_, _, _, f)| footer_cutoffs(f))
+        .filter_map(|t| footer_cutoffs(&t.footer))
         .collect();
     let cands = cutoff_candidates(o, &seen);
-    for (number, name, id, footer) in found {
-        if Some(id.store_uuid) != uuid {
+    for t in found {
+        let Found {
+            number,
+            name,
+            id,
+            footer,
+        } = t;
+        if id.store_uuid != identity.store_uuid {
             plan.left_out.push(LeftOutTable {
                 name,
                 reason: LeftOutReason::ForeignStore,
@@ -2389,6 +2550,24 @@ struct WalRead {
     /// repair which never committed set aside, counted again in
     /// `bytes_lost` (see [`lost_still_lost`]).
     lost_aside_max: Option<u64>,
+    /// Slice FMT-W: the segments in `wal/` that are another store's
+    /// ([`wal::is_another_stores`]): no record of theirs is read, and none
+    /// of their bytes counts as lost.
+    others: BTreeSet<u64>,
+}
+
+/// Slice FMT-W: the key the log is read and written with.
+#[derive(Debug, Clone, Copy)]
+struct LogKey {
+    key: StoreKey,
+    /// The manifest, a table or a segment's header names it. If not, it is
+    /// a new store's, and no segment is another's by it.
+    named: bool,
+    /// The manifest, a table or a record under it says it is this store's.
+    /// If not, a segment without a header that verifies may be of any key,
+    /// and its records cannot be judged: one longer than its header counts
+    /// as holding one (as in open without `CURRENT`, ruling 2).
+    proven: bool,
 }
 
 /// Bytes of a record's frame around its body: its header and its link.
@@ -2432,8 +2611,8 @@ fn parse_floor_marker(name: &str) -> Option<u64> {
 /// where its records end and the seq after them. `None` when `t` is not
 /// the newest segment with a valid header, or no longer reads as one.
 /// Reads `t` whole, uncharged, as the other reads of one segment here.
-fn tail_end(fs: &Arc<dyn Fs>, dir: &Path, t: u64) -> Result<Option<(u64, Seq)>> {
-    let mut c = match wal::find_chain(fs, dir, t) {
+fn tail_end(fs: &Arc<dyn Fs>, dir: &Path, log: LogKey, t: u64) -> Result<Option<(u64, Seq)>> {
+    let mut c = match wal::find_chain_keyed(fs, dir, t, log.key, &mut |_| {}) {
         Ok(c) => c,
         Err(Error::Corruption(_) | Error::InvalidArgument(_)) => return Ok(None),
         Err(e) => return Err(e),
@@ -2570,6 +2749,7 @@ fn replay_attempt(
 fn read_wal(
     fs: &Arc<dyn Fs>,
     dir: &Path,
+    log: LogKey,
     wal_names: &[String],
     lost_names: &[String],
     floor: WalFloor,
@@ -2584,6 +2764,16 @@ fn read_wal(
         segments: segs.len() as u64,
         ..WalRead::default()
     };
+    if log.named {
+        for &n in &segs {
+            let path = wal::segment_path(dir, n);
+            // One that does not read is moved like every old segment; what
+            // the salvage needs of it, it reads itself.
+            if let Ok(true) = wal::is_another_stores(fs, &path, n, log.key, &mut |_| {}) {
+                out.others.insert(n);
+            }
+        }
+    }
     let seg_len = |n: u64| -> Result<u64> {
         match fs.open(&wal::segment_path(dir, n)) {
             Ok(f) => Ok(f.len()),
@@ -2597,7 +2787,7 @@ fn read_wal(
     };
     let mut chain = None;
     for &f in &floors {
-        match wal::find_chain(fs, dir, f) {
+        match wal::find_chain_keyed(fs, dir, f, log.key, &mut |_| {}) {
             Ok(c) if c.tail().is_some() => {
                 chain = Some(c);
                 break;
@@ -2617,13 +2807,13 @@ fn read_wal(
         // Re-review 2, M1 (§14.3): one that holds no record (the header-only
         // floor segment a failed repair created) loses nothing.
         for &n in segs.iter().filter(|&&n| n >= from) {
-            if may_hold_record(fs, &wal::segment_path(dir, n), n) {
+            if may_hold_record(fs, &wal::segment_path(dir, n), n, log) {
                 out.bytes_lost = out.bytes_lost.saturating_add(seg_len(n)?);
                 out.lost_segs.push(n);
             }
         }
-        out.set_aside = set_aside(fs, dir, &segs, &[], &out.lost_segs, from)?;
-        let (bytes, max) = lost_still_lost(fs, dir, &segs, lost_names, floor);
+        out.set_aside = set_aside(fs, dir, log, &segs, &[], &out.lost_segs, from)?;
+        let (bytes, max) = lost_still_lost(fs, dir, log, &segs, lost_names, floor);
         out.bytes_lost = out.bytes_lost.saturating_add(bytes);
         out.lost_aside_max = max;
         return Ok(out);
@@ -2639,7 +2829,7 @@ fn read_wal(
         && let Some(&first) = first_chain.first()
     {
         for &n in segs.iter().filter(|&&n| n < first) {
-            if wal_holds_record(fs, dir, n)? {
+            if wal_holds_record(fs, dir, n, log)? {
                 below_lost.push(n);
             }
         }
@@ -2699,7 +2889,7 @@ fn read_wal(
             Some(i) => i + 1,
             None => {
                 if let Some(&n) = numbers.first()
-                    && may_hold_record(fs, &wal::segment_path(dir, n), n)
+                    && may_hold_record(fs, &wal::segment_path(dir, n), n, log)
                 {
                     lost = lost.saturating_add(seg_len(n)?);
                     out.lost_segs.push(n);
@@ -2708,7 +2898,7 @@ fn read_wal(
             }
         };
         let retry = match numbers.get(next_i) {
-            Some(&next) => match wal::find_chain(fs, dir, next) {
+            Some(&next) => match wal::find_chain_keyed(fs, dir, next, log.key, &mut |_| {}) {
                 Ok(c) if c.tail().is_some() && c.chain.first() == Some(&next) => Some(c),
                 Ok(_) | Err(Error::Corruption(_) | Error::InvalidArgument(_)) => None,
                 Err(e) => return Err(e),
@@ -2765,7 +2955,7 @@ fn read_wal(
             lost = lost.saturating_add(rest);
             for &n in numbers.iter().skip(cur + 1) {
                 // Re-review 2 (§14.3): one with no record loses nothing.
-                if may_hold_record(fs, &wal::segment_path(dir, n), n) {
+                if may_hold_record(fs, &wal::segment_path(dir, n), n, log) {
                     lost = lost.saturating_add(seg_len(n)?);
                     out.lost_segs.push(n);
                 }
@@ -2781,7 +2971,7 @@ fn read_wal(
             if let Some(&t) = numbers.last() {
                 let stop = numbers.get(cur).copied().unwrap_or(t);
                 let compat = match live_floor {
-                    Some(f) if f > stop => tail_end(fs, dir, t)?,
+                    Some(f) if f > stop => tail_end(fs, dir, log, t)?,
                     _ => None,
                 };
                 out.link = Some(match compat {
@@ -2816,8 +3006,8 @@ fn read_wal(
     out.lost_segs.dedup();
     // Every retry's chain is a part of the first one, with the same tail.
     let tail = numbers.last().copied().unwrap_or(0);
-    out.set_aside = set_aside(fs, dir, &segs, &first_chain, &out.lost_segs, tail)?;
-    let (bytes, max) = lost_still_lost(fs, dir, &segs, lost_names, floor);
+    out.set_aside = set_aside(fs, dir, log, &segs, &first_chain, &out.lost_segs, tail)?;
+    let (bytes, max) = lost_still_lost(fs, dir, log, &segs, lost_names, floor);
     out.bytes_lost = out.bytes_lost.saturating_add(bytes);
     out.lost_aside_max = max;
     // Key order: key ascending, seq descending (the arena stays in log
@@ -2831,10 +3021,21 @@ fn read_wal(
     Ok(out)
 }
 
-/// Whether segment `n` holds a record (`wal::holds_record`); a segment
-/// gone, or with a WAL version 1 header, holds none here.
-fn wal_holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
-    match wal::holds_record(fs, dir, n, &mut |_| {}) {
+/// Whether segment `n`, stored at `path`, holds a record of the store
+/// (`wal::holds_record_keyed`), or, when the key is not proven, may
+/// ([`LogKey::proven`]).
+fn holds_record(fs: &Arc<dyn Fs>, path: &Path, n: u64, log: LogKey) -> Result<bool> {
+    if log.proven {
+        return wal::holds_record_keyed(fs, path, n, log.key, &mut |_| {});
+    }
+    let longer = fs.open(path)?.len() > WAL_HEADER;
+    Ok(longer && !(log.named && wal::is_another_stores(fs, path, n, log.key, &mut |_| {})?))
+}
+
+/// Whether segment `n` holds a record ([`holds_record`]); a segment gone,
+/// or with a WAL version 1 header, holds none here.
+fn wal_holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64, log: LogKey) -> Result<bool> {
+    match holds_record(fs, &wal::segment_path(dir, n), n, log) {
         Ok(b) => Ok(b),
         Err(Error::InvalidArgument(_)) => Ok(false),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -2849,8 +3050,8 @@ fn wal_holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
 /// (it cannot be shown empty, and counting does not fail the repair) or a
 /// WAL version 1 header. Reads the whole segment, uncharged (as the L-4
 /// check below the chain does), one at a time.
-fn may_hold_record(fs: &Arc<dyn Fs>, path: &Path, n: u64) -> bool {
-    match wal::file_holds_record(fs, path, n, &mut |_| {}) {
+fn may_hold_record(fs: &Arc<dyn Fs>, path: &Path, n: u64, log: LogKey) -> bool {
+    match holds_record(fs, path, n, log) {
         Ok(b) => b,
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
         Err(_) => true,
@@ -2894,12 +3095,14 @@ fn lost_log_number(name: &str) -> Option<u64> {
 ///   counts from `wal/n` itself are not counted twice. The difference
 ///   counts as the first run's count of the tail did, without a record
 ///   check. A `wal/n` that cannot be opened for its length counts as 0 B
-///   long (conservative).
+///   long (conservative). Slice FMT-W: a file in `lost/` that is another
+///   store's segment of that number is no copy of `wal/n`.
 ///
 /// Reads each whole-count candidate whole, uncharged, one at a time.
 fn lost_still_lost(
     fs: &Arc<dyn Fs>,
     dir: &Path,
+    log: LogKey,
     segs: &[u64],
     lost_names: &[String],
     floor: WalFloor,
@@ -2922,7 +3125,12 @@ fn lost_still_lost(
         }
         let path = lost_dir.join(name);
         let in_wal = segs.binary_search(&n).is_ok();
-        if !in_wal && !may_hold_record(fs, &path, n) {
+        let counts = if in_wal {
+            !wal::is_another_stores(fs, &path, n, log.key, &mut |_| {}).unwrap_or(false)
+        } else {
+            may_hold_record(fs, &path, n, log)
+        };
+        if !counts {
             continue;
         }
         // A file that cannot be opened for its length counts nothing more
@@ -2966,6 +3174,7 @@ fn lost_still_lost(
 fn set_aside(
     fs: &Arc<dyn Fs>,
     dir: &Path,
+    log: LogKey,
     segs: &[u64],
     chain: &[u64],
     lost: &[u64],
@@ -2976,13 +3185,13 @@ fn set_aside(
         if chain.contains(&n) || (n >= limit && !lost.contains(&n)) {
             continue;
         }
-        let bad = match wal::header_valid(fs, dir, n) {
+        let bad = match wal::header_valid_keyed(fs, dir, n, log.key) {
             Ok(valid) => !valid,
             Err(Error::InvalidArgument(_)) => false,
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
-        if bad && wal_holds_record(fs, dir, n)? {
+        if bad && wal_holds_record(fs, dir, n, log)? {
             out.push(n);
         }
     }

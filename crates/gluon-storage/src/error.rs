@@ -36,6 +36,7 @@ pub enum Error {
     /// this build does not know, in bytes whose magic and checksums verify:
     /// a newer build wrote it. The store is not damaged, and nothing on
     /// disk was changed: open it with a newer build.
+    #[non_exhaustive]
     UnsupportedVersion {
         /// The file.
         path: PathBuf,

@@ -270,7 +270,7 @@ fn repair_text(dir: &std::path::Path, r: &RepairReport) -> String {
     );
     for t in &r.left_out {
         let why = match t.reason {
-            LeftOutReason::ForeignStore => "another store's table",
+            LeftOutReason::ForeignStore => "another store's",
             LeftOutReason::UnreadableIdentity => "its identity does not read",
         };
         let _ = writeln!(
@@ -340,6 +340,7 @@ fn kind_name(k: ProblemKind) -> &'static str {
         ProblemKind::LevelOverlap => "level_overlap",
         ProblemKind::Wal => "wal",
         ProblemKind::UnsupportedVersion => "unsupported_version",
+        _ => "unknown",
     }
 }
 

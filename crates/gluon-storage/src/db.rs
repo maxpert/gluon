@@ -154,7 +154,7 @@ use crate::range_del::{MemHeld, SpanCursor};
 use crate::table::{self, table_path};
 use crate::table_cache::{self, DeferredTables, LoadedTable, TableCache};
 use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
-use crate::wal::{self, WalWriter};
+use crate::wal::{self, StoreKey, WalWriter};
 
 // `db/iter.rs` (slice 048a), named apart from `crate::iter`.
 #[path = "db/iter.rs"]
@@ -2257,11 +2257,12 @@ impl<'a> LostDir<'a> {
     }
 
     /// Moves the files `names` of `src` (the store directory for tables,
-    /// `wal/` for segments) into it and returns their names there,
-    /// ascending. With `tables` (F6), a table whose bytes, all but what binds
-    /// it to one object ([`Mask::Table`]), match a file already in `lost/`
-    /// (or one moved before it here) is not moved but deleted, once that
-    /// file's entry is synced: `lost/` holds each distinct table once.
+    /// `wal/` for segments of another store) into it and returns their names
+    /// there, ascending. A file whose bytes, all but those `mask` leaves out
+    /// (F6: for a table, what binds it to one object, [`Mask::Table`]),
+    /// match a file already in `lost/` (or one moved before it here) is not
+    /// moved but deleted, once that file's entry is synced: `lost/` holds
+    /// each distinct one once.
     ///
     /// The exact sequence (pinned by `tests/store_safety_review1.rs`):
     ///
@@ -2284,7 +2285,7 @@ impl<'a> LostDir<'a> {
         &mut self,
         src: &Path,
         names: &[String],
-        tables: bool,
+        mask: Mask,
         moved: &mut Vec<String>,
     ) -> Result<()> {
         if names.is_empty() {
@@ -2294,17 +2295,13 @@ impl<'a> LostDir<'a> {
         let mut dups = Vec::new();
         for name in names {
             let from = src.join(name);
-            let len = if tables {
-                let f = self.fs.open(&from)?;
-                let len = f.len();
-                if self.find_same(&*f, len, Mask::Table)?.is_some() {
-                    dups.push(from);
-                    continue;
-                }
-                Some(len)
-            } else {
-                None
-            };
+            let f = self.fs.open(&from)?;
+            let len = f.len();
+            if self.find_same(&*f, len, mask)?.is_some() {
+                dups.push(from);
+                continue;
+            }
+            drop(f);
             self.fs.sync_file(&from)?;
             stat_readable(self.fs, &from)?;
             let to = free_name(&self.taken, name);
@@ -2319,12 +2316,7 @@ impl<'a> LostDir<'a> {
             // never under neither, and whatever name survives reaches durable
             // bytes.
             self.fs.rename(&from, &self.path.join(&to))?;
-            match len {
-                Some(len) => self.added(to.clone(), len),
-                None => {
-                    self.taken.insert(to.clone());
-                }
-            }
+            self.added(to.clone(), len);
             moved.push(to);
         }
         self.fs.sync_dir(&self.path)?;
@@ -3302,11 +3294,13 @@ impl Db {
     ///    is [`Error::Busy`], and the open has changed nothing. The lock is
     ///    held until the `Db` and its worker threads are gone.
     /// 2. Recovers the manifest. With no `CURRENT`, a directory holding a
-    ///    table, or a WAL segment holding a record (slice 030, F2), is
+    ///    table, or a WAL segment longer than its header (slice 030, F2;
+    ///    slice FMT-W: whether or not a record in it verifies), is
     ///    `Corruption` (nothing is deleted); otherwise the store is new: the
     ///    leftovers of a first open that never completed (`MANIFEST-*`,
     ///    `CURRENT.tmp`, `wal/*.log`, `wal/*.seal`) are deleted and the
-    ///    directories synced.
+    ///    directories synced, but for a manifest that could not be read
+    ///    (slice FMT-W).
     /// 3. Loads every table of the version through the table cache
     ///    (slice 029), verifying its footer, filter and index: within
     ///    `max_open_files` descriptors and the metadata share, evicting as
@@ -3368,12 +3362,16 @@ impl Db {
     ///    and a leftover `LOST.tmp` are deleted; the damaged segments among
     ///    them only now, after M is current, as their copies are in `lost/`
     ///    since step 6. Then the directories are synced: `lost/` before the
-    ///    source.
+    ///    source. Slice FMT-W: a segment off the chain that is another
+    ///    store's (its header names another store's key, and no record in it
+    ///    is this store's) is moved to `lost/` as a stray table is, and one
+    ///    that could not be read is left where it is, with every one below
+    ///    it.
     ///
     ///    So no WAL segment that holds a record is deleted without a durable
     ///    copy in `lost/`, unless it is garbage the WAL chain decides: below
     ///    the floor with a valid header, or off the chain with a valid
-    ///    header (`wal::find_chain`).
+    ///    header of this store (`wal::find_chain_keyed`).
     ///
     /// 10. Slice 032: `<dir>/RESERVE` (see [`Options::reserve_bytes`]),
     ///     the last write of the open: created if missing or of another
@@ -3659,6 +3657,7 @@ impl Db {
 
         // 2. The manifest, or a new store (reading 7).
         let mut manifest_ignorable = 0;
+        let mut unread_manifests: BTreeSet<String> = BTreeSet::new();
         let (state, dead) = if top.iter().any(|n| n == CURRENT) {
             let m = manifest::recover_all(fs, &dir)?;
             manifest_ignorable = m.ignorable;
@@ -3678,20 +3677,28 @@ impl Db {
             //    Each segment read counts against the memtables share, as
             //    the replay's do (`Held`).
             let mut held = Held::new(&ledger, &peak);
+            //    Slice FMT-W (ruling 2): without a manifest the store's key is
+            //    not known, so the length decides: a segment longer than its
+            //    header held a record. The first append comes after step 8,
+            //    whose `ManifestWriter::create` returns once `CURRENT` and
+            //    its entry are durable.
             for name in &wal_names {
                 if let Some(n) = parse_log_name(name)
-                    && wal::holds_record(fs, &dir, n, &mut |b| held.set(b))?
+                    && wal::outgrew_its_header(fs, &dir, n, &mut |b| held.set(b))?
                 {
                     return Err(Error::corruption(format!(
-                        "{}: no CURRENT, but WAL segment {name} holds records",
+                        "{}: no CURRENT, but WAL segment {name} is longer than its header",
                         dir.display()
                     ))
                     .into());
                 }
             }
-            // Slice FMT-A: nor is a newer build's manifest garbage.
+            // Slice FMT-A: nor is a newer build's manifest garbage, nor
+            // one that cannot be read, which stays (slice FMT-W).
             for name in top.iter().filter(|n| parse_manifest_name(n).is_some()) {
-                manifest::refuse_newer_file(fs, &dir.join(name))?;
+                if !manifest::refuse_newer_file(fs, &dir.join(name))? {
+                    unread_manifests.insert(name.clone());
+                }
             }
             let ancestor_error = match mode {
                 // Slice 032: a read-only open never creates a store.
@@ -3740,6 +3747,9 @@ impl Db {
             remove_leftover_tmps(&**fs, &dir)?;
             let mut removed_top = false;
             for name in &top {
+                if unread_manifests.contains(name) {
+                    continue;
+                }
                 if parse_manifest_name(name).is_some() || name == CURRENT_TMP {
                     wfs.remove(&dir.join(name))?;
                     removed_top = true;
@@ -3770,6 +3780,8 @@ impl Db {
         // records (recovery refused one without); every manifest this
         // store writes copies it.
         let identity = state.identity;
+        // Slice FMT-W: the key every read and write of the log below takes.
+        let key = StoreKey::of(&identity.store_uuid);
         check_version(&state.levels)?;
 
         // 3. Every table of the version, through one table cache sharing
@@ -3849,7 +3861,7 @@ impl Db {
         //    (ruling 7); its bytes count as the replay's do (`Held`).
         let mut chain = {
             let mut held = Held::new(&ledger, &peak);
-            wal::find_chain_charged(fs, &dir, floor, &mut |b| held.set(b))?
+            wal::find_chain_keyed(fs, &dir, floor, key, &mut |b| held.set(b))?
         };
         if chain.tail().is_none() && floor > 0 {
             return Err(Error::corruption(format!("WAL floor segment {floor} is missing")).into());
@@ -3871,8 +3883,9 @@ impl Db {
                     if s >= tail || chain.chain.contains(&s) {
                         continue;
                     }
-                    if !wal::header_valid(fs, &dir, s)?
-                        && wal::holds_record(fs, &dir, s, &mut |b| held.set(b))?
+                    let path = wal::segment_path(&dir, s);
+                    if !wal::header_valid_keyed(fs, &dir, s, key)?
+                        && wal::holds_record_keyed(fs, &path, s, key, &mut |b| held.set(b))?
                     {
                         v.push(s);
                     }
@@ -3890,13 +3903,30 @@ impl Db {
         // chain's own records. A one-segment chain is judged by the replay,
         // which writes nothing before it has read it all.
         let mut tail_is_damaged = false;
+        // Slice FMT-W: of the segments off the chain, those of another
+        // store, and those that could not be read: step 9 moves the first to
+        // `lost/`, and leaves the second.
+        let mut others: BTreeSet<u64> = BTreeSet::new();
+        let mut unread: BTreeSet<u64> = BTreeSet::new();
         {
             // Their bytes count against the memtables share, as the
             // replay's do (`Held`).
             let mut held = Held::new(&ledger, &peak);
             for s in wal_names.iter().filter_map(|n| parse_log_name(n)) {
-                if !chain.chain.contains(&s) {
-                    wal::refuse_newer_segment(fs, &dir, s, &mut |b| held.set(b))?;
+                if chain.chain.contains(&s) {
+                    continue;
+                }
+                let path = wal::segment_path(&dir, s);
+                match wal::is_another_stores(fs, &path, s, key, &mut |b| held.set(b)) {
+                    Ok(true) => {
+                        others.insert(s);
+                    }
+                    // A WAL version 1 segment was read.
+                    Ok(false) | Err(Error::InvalidArgument(_)) => {}
+                    Err(e @ Error::UnsupportedVersion { .. }) => return Err(e.into()),
+                    Err(_) => {
+                        unread.insert(s);
+                    }
                 }
             }
             if chain.chain.len() > 1 {
@@ -3935,9 +3965,14 @@ impl Db {
                 .flatten()
                 .any(|t| table_last_seq(t) >= state.last_seq)
         {
+            let other = if others.is_empty() {
+                ""
+            } else {
+                " (wal/ holds another store's log)"
+            };
             return Err(Error::corruption(format!(
                 "no WAL segment holds the log from floor {floor}, but the manifest's last seq \
-                 is {} and no table holds it",
+                 is {} and no table holds it{other}",
                 state.last_seq
             ))
             .into());
@@ -4126,7 +4161,7 @@ impl Db {
                 // The seal reads the tail whole: charged as the replay's
                 // segment is (`Held`).
                 let mut held = Held::new(&ledger, &peak);
-                let end = wal::seal_recovered_charged(wfs, &dir, tail, &mut |b| held.set(b))?;
+                let end = wal::seal_recovered_keyed(wfs, &dir, tail, key, &mut |b| held.set(b))?;
                 (tail.0, end)
             }
             None => (0, 0),
@@ -4134,7 +4169,7 @@ impl Db {
 
         // 7. A new segment continuing the tail.
         let n = alloc_number(&mut next_file)?;
-        let wal = WalWriter::create(wfs, &dir, n, prev, prev_end, last_seq + 1)?;
+        let wal = WalWriter::create_keyed(wfs, &dir, n, key, prev, prev_end, last_seq + 1)?;
         if tail_flushed {
             floor = n;
         }
@@ -4196,7 +4231,7 @@ impl Db {
                 continue;
             }
             let dead = match parse_manifest_name(&name) {
-                Some(x) => x != m,
+                Some(x) => x != m && !unread_manifests.contains(&name),
                 // A leftover `LOST.tmp` is a crash's: step 6 removed or
                 // renamed any it made.
                 None => name == CURRENT_TMP || name == LOST_TMP,
@@ -4209,10 +4244,15 @@ impl Db {
         // Syncs `dir` last when it has strays, which also makes the
         // removals above durable. Each stray moved is recorded at once
         // (review round 2, L4).
-        lost.move_in(&dir, &strays, true, &mut aside.lost_files)?;
+        lost.move_in(&dir, &strays, Mask::Table, &mut aside.lost_files)?;
         if removed_top && strays.is_empty() {
             wfs.sync_dir(&dir)?;
         }
+        //    Slice FMT-W (ruling 10): another store's segments, in the same
+        //    order: `lost/` synced before `wal/`. The damaged ones hold
+        //    records of this store, so they are not among them.
+        let other_logs: Vec<String> = others.iter().map(|s| format!("{s:016x}.log")).collect();
+        lost.move_in(&wal_dir, &other_logs, Mask::None, &mut aside.lost_files)?;
         drop(lost);
         //    The damaged segments' originals (copied into lost/ in step 6)
         //    are removed below with the other segments off the chain.
@@ -4237,8 +4277,13 @@ impl Db {
         //    before the next one is issued, so that a power loss that
         //    reorders wal/'s directory operations (G3) still leaves the
         //    lowest ones.
+        //    Slice FMT-W: a segment that could not be read stays, and so do
+        //    those below it, as for a removal that failed.
         dead_wal.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, name) in &dead_wal {
+        for (s, name) in &dead_wal {
+            if unread.contains(s) {
+                break;
+            }
             wfs.remove(&wal_dir.join(name))?;
             wfs.sync_dir(&wal_dir)?;
         }
@@ -4787,6 +4832,7 @@ impl Db {
             min_value_bytes: core.opts.compression.min_value_bytes as usize,
             levels,
             wal_segments,
+            wal_key: StoreKey::of(&core.identity.store_uuid),
             wal_tail_end,
             wal_live: &wal_live,
             tables_now: &tables_now,

@@ -16,7 +16,7 @@
 //! 0x18 u64 prev segment number (0 = none)
 //! 0x20 u64 prev_end: byte offset where valid records end in the prev segment
 //! 0x28 u64 first_seq expected in this segment
-//! 0x30 u64 reserved 0 (the writer epoch of design 03, later)
+//! 0x30 u64 store key K (slice FMT-W): the first 8 bytes of the store's UUID
 //! 0x38 u64 XXH3-64(bytes 0x00..0x38, SEED_WAL)
 //!
 //! RECORD (32-byte header)
@@ -24,8 +24,8 @@
 //! 0x08 u64 seq (seq of op 0)
 //! 0x10 u32 synced_end: the segment offset through which a completed sync
 //!          had made the segment durable when this record was appended
-//! 0x14 u32 head_check = low 32 bits of XXH3-64(bytes 0x00..0x14, SEED_WAL_HEAD ^ N)
-//! 0x18 u64 checksum = XXH3-64(bytes 0x00..0x18 ‖ body, SEED_WAL ^ N)
+//! 0x14 u32 head_check = low 32 bits of XXH3-64(bytes 0x00..0x14, SEED_WAL_HEAD ^ N ^ K)
+//! 0x18 u64 checksum = XXH3-64(bytes 0x00..0x18 ‖ body, SEED_WAL ^ N ^ K)
 //! 0x20 body (the WriteBatch body)
 //!      u64 link = XXH3-64(checksum bytes, seed = previous link, or the header
 //!                 checksum for the first record)
@@ -39,6 +39,19 @@
 //! header still leaves its records verifiable. The seal rewrites a segment
 //! under the same number, whole and synced, and nothing is appended to it
 //! after, so its old inode's bytes cannot come back inside it.
+//!
+//! K is the store's key (slice FMT-W, [`StoreKey`]): one random draw per
+//! store, which the manifest and every table footer record too. It binds
+//! each record to its store: a value that holds a copy of another store's
+//! log, or a record made from this file's constants, holds nothing that
+//! verifies here. **K is given to the reader, from the manifest; it is
+//! never taken from the segment it judges.** A header that verifies and
+//! names another K is another store's: that segment is never part of the
+//! chain, and records of this store under it are damaged, not foreign. The
+//! header's own checksum is not keyed, so that a repair which has neither a
+//! manifest nor a table can learn K from it ([`segment_key`]). The
+//! functions that take no key read and write a log of no store, K = 0; only
+//! tests call them.
 //!
 //! `synced_end` is [`HEADER_LEN`] for a record appended before the segment's
 //! first completed sync, and after each successful [`WalWriter::sync`] the
@@ -84,15 +97,15 @@
 //! something no build up to this one wrote are a newer build's:
 //! [`Error::UnsupportedVersion`], never a tear, garbage or damage, and
 //! nothing is written, sealed or deleted. That is a segment version other
-//! than 1 and 2, or non-zero segment flags or reserved bytes; a record's
-//! version, kind or flags; and a batch op or keyspace. Bytes that do not
-//! verify are judged as they always were, so a torn write is never taken
-//! for a newer one.
+//! than 1 and 2, or non-zero segment flags, whatever store key the header
+//! names (slice FMT-W, ruling 3); a record's version, kind or flags; and a
+//! batch op or keyspace. Bytes that do not verify are judged as they always
+//! were, so a torn write is never taken for a newer one.
 //!
 //! - Where the reading of a segment stops, the record there must verify
 //!   with its checksum and its link. A record after that one, or under a
 //!   bad header, has no link to check: its checksum, seeded with the
-//!   segment's number, decides (ruling 3). A record image inside a record
+//!   segment's number and the store's key, decides (ruling 3). A record image inside a record
 //!   that verifies, or whose header does, is never judged.
 //! - The checksum rule of the segment header and of a record, and the
 //!   offsets of the magic, version and checksum, are the same in every
@@ -105,8 +118,8 @@
 //!
 //! # Recovery
 //!
-//! The newest segment (at or above the floor) with a valid header is the
-//! tail. Its `prev` pointers are followed back to the floor; every segment on
+//! The newest segment (at or above the floor) with a valid header, one that
+//! names this store's key, is the tail. Its `prev` pointers are followed back to the floor; every segment on
 //! that chain must have a valid header and must read cleanly up to its
 //! successor's `prev_end`, which must fall on a record boundary. The tail
 //! reads until its first bad record. Everything else at or above the floor is
@@ -168,18 +181,18 @@
 //!   synced and acknowledged but that no later record covers (the last
 //!   record of a segment is the common case): if they rot, the open
 //!   recovers the prefix before them, as for a tear, as v1 did;
-//! - a value that embeds a forged record image carrying this segment's
-//!   seeds (a valid record header and body, with a `synced_end` past the
-//!   bad record) can make a tear read as damage when the image lies in a
-//!   torn record or past one (a tear in its own record's header hides that
-//!   record's extent, and a byte scan then reaches the image). That is a
-//!   false refusal, never a loss: an open with `paranoid_checks` off
-//!   recovers the prefix. The image is never replayed: replay follows the
-//!   link chain. Images copied from other segments, such as backups of WAL
-//!   bytes, never verify: their seeds name another segment;
-//! - slice FMT-A: such an image of a newer build's record, in a torn record
-//!   whose own header does not verify, is judged newer. That too is only a
-//!   refusal, and only for bytes that carry this segment's seeds;
+//! - a value that embeds a record image carrying this segment's seeds (a
+//!   valid record header and body, with a `synced_end` past the bad record)
+//!   can make a tear read as damage, or as a newer build's record, when the
+//!   image lies in a torn record or past one (a tear in its own record's
+//!   header hides that record's extent, and a byte scan then reaches the
+//!   image). That is a false refusal, never a loss: the image is never
+//!   replayed, as replay follows the link chain. The seeds name the segment
+//!   and the store (slice FMT-W), so images of any other log, such as a
+//!   backup of another store's, and images made from the format's constants
+//!   never verify. What is left is a copy of this same store's segment of
+//!   the same number, written into that segment while it is live and torn
+//!   there, or an image made by someone who has read the store's UUID;
 //! - a record that starts inside the extents of two candidates checksummed
 //!   before it (each failing) is not seen as a proof; only crafted bytes
 //!   with many overlapping candidates that pass the header checks reach
@@ -242,13 +255,56 @@ pub const MAX_OPS: u32 = 1 << 20;
 // A body length is a u32 field, and a body's extent fits any usize.
 const _: () = assert!(MAX_BODY_LEN <= u32::MAX as usize);
 
+/// Slice FMT-W: the store key K, which seeds every record checksum of a
+/// store's log: the first 8 bytes of the store's UUID, little-endian. An
+/// engine path makes one from a UUID only; it goes next to the segment
+/// number wherever a log is read or written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreKey(u64);
+
+impl StoreKey {
+    /// The key of a log of no store: what the functions that take no key
+    /// use. Private to this module, so that no engine path can name it.
+    const NONE: StoreKey = StoreKey(0);
+
+    /// The key of the store with this UUID.
+    pub(crate) fn of(store_uuid: &[u8; 16]) -> StoreKey {
+        StoreKey(get_u64(store_uuid, 0))
+    }
+
+    /// The first half of the store's UUID (ruling 1).
+    pub(crate) fn uuid_half(self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+}
+
+/// The seeds of one segment's records, computed once per segment from its
+/// number (from its **file name**, never from its header's bytes; review
+/// round 1 amendment) and its store's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seeds {
+    /// `SEED_WAL_HEAD ^ N ^ K`, of the `head_check`.
+    head: u64,
+    /// `SEED_WAL ^ N ^ K`, of the checksum.
+    record: u64,
+}
+
+impl Seeds {
+    fn new(number: u64, key: StoreKey) -> Seeds {
+        Seeds {
+            head: SEED_WAL_HEAD ^ number ^ key.0,
+            record: SEED_WAL ^ number ^ key.0,
+        }
+    }
+}
+
 /// The fields of a valid segment header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SegmentHeader {
-    /// The segment's number from its file name, which seeds its records
-    /// (review round 1 amendment); [`decode_header`] checks that the
-    /// stored number equals it, but the seeds never come from header bytes.
-    file: u64,
+    /// The seeds of its records, from its file name's number and the key
+    /// it was judged with; [`decode_header`] checks that the stored number
+    /// and key equal those.
+    seeds: Seeds,
     number: u64,
     prev: u64,
     prev_end: u64,
@@ -257,7 +313,13 @@ struct SegmentHeader {
     checksum: u64,
 }
 
-fn encode_header(number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> (Vec<u8>, u64) {
+fn encode_header(
+    number: u64,
+    key: StoreKey,
+    prev: u64,
+    prev_end: u64,
+    first_seq: Seq,
+) -> (Vec<u8>, u64) {
     let mut h = Vec::with_capacity(HEADER_LEN);
     h.extend_from_slice(MAGIC);
     put_u32(&mut h, SEGMENT_VERSION);
@@ -266,7 +328,7 @@ fn encode_header(number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> (Vec<
     put_u64(&mut h, prev);
     put_u64(&mut h, prev_end);
     put_u64(&mut h, first_seq);
-    put_u64(&mut h, 0); // reserved
+    put_u64(&mut h, key.0);
     let checksum = xxh3(&h, SEED_WAL);
     put_u64(&mut h, checksum);
     debug_assert_eq!(h.len(), HEADER_LEN);
@@ -279,24 +341,41 @@ fn first_seq_in_range(first_seq: Seq) -> bool {
     (1..=MAX_SEQ + 1).contains(&first_seq)
 }
 
-/// Decodes the header at the start of `seg`, which was read from the file of
-/// segment `number`. `None` if it is short or fails any check: checksum,
-/// magic, version, non-zero flags or reserved, a number other than the file
-/// name's, the number 0 (which `prev` uses for "none"), a non-zero
-/// `prev_end` without a `prev`, or a `first_seq` out of range.
-fn decode_header(seg: &[u8], number: u64) -> Option<SegmentHeader> {
+/// Slice FMT-W: the store key the header at the start of `seg` names.
+/// `None` if the header is short or its checksum, magic, version or flags
+/// fail: then nothing says whose the segment is.
+fn header_key(seg: &[u8]) -> Option<StoreKey> {
     let h = seg.get(..HEADER_LEN)?;
-    let checksum = get_u64(h, HEADER_CHECKED);
-    if xxh3(&h[..HEADER_CHECKED], SEED_WAL) != checksum
+    if xxh3(&h[..HEADER_CHECKED], SEED_WAL) != get_u64(h, HEADER_CHECKED)
         || &h[..8] != MAGIC
         || get_u32(h, 0x08) != SEGMENT_VERSION
         || get_u32(h, 0x0C) != 0
-        || get_u64(h, 0x30) != 0
     {
         return None;
     }
+    Some(StoreKey(get_u64(h, 0x30)))
+}
+
+/// Whether the header at the start of `seg` verifies and names a store
+/// other than the one with `key`.
+fn names_another_store(seg: &[u8], key: StoreKey) -> bool {
+    header_key(seg).is_some_and(|k| k != key)
+}
+
+/// Decodes the header at the start of `seg`, which was read from the file of
+/// segment `number` of the store with `key`. `None` if it is short or fails
+/// any check: checksum, magic, version, non-zero flags, another store's key,
+/// a number other than the file name's, the number 0 (which `prev` uses for
+/// "none"), a non-zero `prev_end` without a `prev`, or a `first_seq` out of
+/// range.
+fn decode_header(seg: &[u8], number: u64, key: StoreKey) -> Option<SegmentHeader> {
+    if header_key(seg)? != key {
+        return None;
+    }
+    let h = seg.get(..HEADER_LEN)?;
+    let checksum = get_u64(h, HEADER_CHECKED);
     let header = SegmentHeader {
-        file: number,
+        seeds: Seeds::new(number, key),
         number: get_u64(h, 0x10),
         prev: get_u64(h, 0x18),
         prev_end: get_u64(h, 0x20),
@@ -333,7 +412,8 @@ fn refuse_v1(seg: &[u8], number: u64) -> Result<()> {
 
 /// Slice FMT-A: what a newer build wrote in the segment header at the start
 /// of `seg`, whose magic and checksum verify: a version no build up to this
-/// one wrote, or, under version 2, a non-zero flag or reserved field. The
+/// one wrote, or, under version 2, a non-zero flag, whatever store key it
+/// names (slice FMT-W, ruling 3). The
 /// checksum rule and the offsets of the magic, the version and the checksum
 /// are frozen for every later version (ruling 4). `None` for a header that
 /// does not verify, a version 1 one ([`refuse_v1`]), and any other rule a
@@ -350,7 +430,7 @@ fn newer_header(seg: &[u8]) -> Option<Unknown> {
             supported,
         })
     };
-    let (version, flags, reserved) = (get_u32(h, 0x08), get_u32(h, 0x0C), get_u64(h, 0x30));
+    let (version, flags) = (get_u32(h, 0x08), get_u32(h, 0x0C));
     if version == SEGMENT_VERSION_V1 {
         None
     } else if version != SEGMENT_VERSION {
@@ -358,8 +438,6 @@ fn newer_header(seg: &[u8]) -> Option<Unknown> {
         unknown("WAL segment version", u64::from(version), supported)
     } else if flags != 0 {
         unknown("WAL segment flags", u64::from(flags), 0)
-    } else if reserved != 0 {
-        unknown("WAL segment reserved field", reserved, 0)
     } else {
         None
     }
@@ -401,12 +479,13 @@ fn parse_segment_name(name: &str) -> Option<u64> {
     u64::from_str_radix(stem, 16).ok()
 }
 
-/// Creates segment `number`: file, header, header sync, directory sync.
+/// Creates segment `number` of the store with `key`: file, header, header sync, directory sync.
 /// Returns the file and the header checksum.
 fn create_segment(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     number: u64,
+    key: StoreKey,
     prev: u64,
     prev_end: u64,
     first_seq: Seq,
@@ -429,7 +508,7 @@ fn create_segment(
             "WAL segment {number}: first_seq {first_seq} out of range"
         )));
     }
-    let (header, checksum) = encode_header(number, prev, prev_end, first_seq);
+    let (header, checksum) = encode_header(number, key, prev, prev_end, first_seq);
     let mut file = fs.create(&segment_path(dir, number))?;
     file.append(&header)?;
     file.sync()?;
@@ -444,6 +523,10 @@ pub struct WalWriter {
     dir: PathBuf,
     file: Box<dyn WritableFile>,
     number: u64,
+    /// The store's key, which every segment it creates carries.
+    key: StoreKey,
+    /// The seeds of the current segment's records.
+    seeds: Seeds,
     /// Bytes written to the current segment, header included.
     len: u64,
     /// Link of the last record written, or the header checksum.
@@ -474,12 +557,8 @@ impl fmt::Debug for WalWriter {
 
 #[allow(clippy::len_without_is_empty)]
 impl WalWriter {
-    /// Creates segment `number` in `dir`. Returns after the header is written
-    /// and synced and the directory is synced.
-    ///
-    /// `dir` is the store directory; its `wal/` subdirectory must exist. If
-    /// this fails, the file may exist (empty or with a partial header), so
-    /// the caller must not reuse `number`.
+    /// [`WalWriter::create_keyed`] for a log of no store (K = 0): for the
+    /// tests of the format, never for a store's log.
     pub fn create(
         fs: &Arc<dyn Fs>,
         dir: &Path,
@@ -488,12 +567,34 @@ impl WalWriter {
         prev_end: u64,
         first_seq: Seq,
     ) -> Result<Self> {
-        let (file, checksum) = create_segment(fs, dir, number, prev, prev_end, first_seq)?;
+        WalWriter::create_keyed(fs, dir, number, StoreKey::NONE, prev, prev_end, first_seq)
+    }
+
+    /// Creates segment `number` of the store with `key` in `dir`; every
+    /// segment [`WalWriter::rollover`] creates later carries the same key.
+    /// Returns after the header is written
+    /// and synced and the directory is synced.
+    ///
+    /// `dir` is the store directory; its `wal/` subdirectory must exist. If
+    /// this fails, the file may exist (empty or with a partial header), so
+    /// the caller must not reuse `number`.
+    pub(crate) fn create_keyed(
+        fs: &Arc<dyn Fs>,
+        dir: &Path,
+        number: u64,
+        key: StoreKey,
+        prev: u64,
+        prev_end: u64,
+        first_seq: Seq,
+    ) -> Result<Self> {
+        let (file, checksum) = create_segment(fs, dir, number, key, prev, prev_end, first_seq)?;
         Ok(WalWriter {
             fs: Arc::clone(fs),
             dir: dir.to_path_buf(),
             file,
             number,
+            key,
+            seeds: Seeds::new(number, key),
             len: HEADER_LEN as u64,
             link: checksum,
             next_seq: first_seq,
@@ -538,10 +639,11 @@ impl WalWriter {
         put_u16(buf, 0); // flags
         put_u64(buf, seq);
         put_u32(buf, synced_end);
-        // Bound to this segment by its number (review round 1 amendment).
-        let head = head_check(buf, self.number);
+        // Bound to this segment by its number (review round 1 amendment) and
+        // to this store by its key (slice FMT-W).
+        let head = head_check(buf, self.seeds);
         put_u32(buf, head);
-        let checksum = record_checksum(&buf[..CHECKSUM_AT], body, self.number);
+        let checksum = record_checksum(&buf[..CHECKSUM_AT], body, self.seeds);
         put_u64(buf, checksum);
         buf.extend_from_slice(body);
         let link = next_link(checksum, self.link);
@@ -613,6 +715,7 @@ impl WalWriter {
             &self.fs,
             &self.dir,
             number,
+            self.key,
             self.number,
             self.len,
             first_seq,
@@ -620,6 +723,7 @@ impl WalWriter {
             Ok((file, checksum)) => {
                 self.file = file;
                 self.number = number;
+                self.seeds = Seeds::new(number, self.key);
                 self.len = HEADER_LEN as u64;
                 self.link = checksum;
                 self.synced_end = HEADER_LEN as u64;
@@ -705,28 +809,27 @@ fn last_seq(seq: Seq, count: u32) -> Option<Seq> {
         .filter(|&l| l <= MAX_SEQ)
 }
 
-/// The `head_check` of a record header (at least its first 20 bytes) of
-/// segment `n` (its number, from its file name): the low 32 bits of
-/// XXH3-64 of bytes `0x00..0x14` with `SEED_WAL_HEAD ^ n` (review round 1
-/// amendment).
-fn head_check(h: &[u8], n: u64) -> u32 {
+/// The `head_check` of a record header (at least its first 20 bytes) of the
+/// segment with `seeds`: the low 32 bits of XXH3-64 of bytes `0x00..0x14`
+/// with [`Seeds::head`].
+fn head_check(h: &[u8], seeds: Seeds) -> u32 {
     // The low 32 bits, by definition of the field.
-    xxh3(&h[..HEAD_CHECK_AT], SEED_WAL_HEAD ^ n) as u32
+    xxh3(&h[..HEAD_CHECK_AT], seeds.head) as u32
 }
 
-/// Whether the record header `h` (at least 24 bytes) of segment `n` has a
-/// `head_check` that verifies.
-fn head_ok(h: &[u8], n: u64) -> bool {
-    head_check(h, n) == get_u32(h, HEAD_CHECK_AT)
+/// Whether the record header `h` (at least 24 bytes) of the segment with
+/// `seeds` has a `head_check` that verifies.
+fn head_ok(h: &[u8], seeds: Seeds) -> bool {
+    head_check(h, seeds) == get_u32(h, HEAD_CHECK_AT)
 }
 
-/// The checksum of a record of segment `n` (its number, from its file
-/// name), over its first 24 bytes and its body, which are not contiguous
-/// in the record: XXH3-64 with `SEED_WAL ^ n` (review round 1 amendment).
-fn record_checksum(header: &[u8], body: &[u8], n: u64) -> u64 {
+/// The checksum of a record of the segment with `seeds`, over its first 24
+/// bytes and its body, which are not contiguous in the record: XXH3-64 with
+/// [`Seeds::record`].
+fn record_checksum(header: &[u8], body: &[u8], seeds: Seeds) -> u64 {
     #[cfg(test)]
     scan_meter::add((header.len() + body.len()) as u64);
-    xxh3_parts(&[header, body], SEED_WAL ^ n)
+    xxh3_parts(&[header, body], seeds.record)
 }
 
 /// Slice 031 (red test 5), test builds only: the bytes [`record_checksum`]
@@ -843,7 +946,7 @@ impl From<&'static str> for Bad {
 fn parse_record(
     seg: &[u8],
     base: usize,
-    n: u64,
+    seeds: Seeds,
     at: usize,
     link: u64,
     expected: Seq,
@@ -855,7 +958,7 @@ fn parse_record(
         .filter(|&e| e <= seg.len())
         .ok_or("truncated record header")?;
     let h = &seg[rel..body_start];
-    if !head_ok(h, n) {
+    if !head_ok(h, seeds) {
         return Err("record head_check mismatch".into());
     }
     let body_len = get_u32(h, 0) as usize;
@@ -871,7 +974,7 @@ fn parse_record(
         .ok_or("truncated record")?;
     let checksum = get_u64(h, CHECKSUM_AT);
     let body = &seg[body_start..body_end];
-    if record_checksum(&h[..CHECKSUM_AT], body, n) != checksum {
+    if record_checksum(&h[..CHECKSUM_AT], body, seeds) != checksum {
         return Err("record checksum mismatch".into());
     }
     let next = next_link(checksum, link);
@@ -952,7 +1055,7 @@ fn read_records(
     let mut next_seq = seg.header.first_seq;
     let mut synced = HEADER_LEN;
     while at < limit {
-        match parse_record(bytes, 0, seg.header.file, at, link, next_seq, synced) {
+        match parse_record(bytes, 0, seg.header.seeds, at, link, next_seq, synced) {
             Ok(r) => {
                 on_record(r.seq, &bytes[r.body_start..r.body_end])?;
                 link = r.link;
@@ -1005,8 +1108,7 @@ impl Scan {
 }
 
 /// Slice 033 (rules 2 and 3): what follows the bad record D (`end`) where
-/// the reading of `seg`, segment `n` (its number, from its file name),
-/// stopped. `proven`: `seg` holds proof that the byte at `covers` had been
+/// the reading of `seg`, the segment with `seeds`, stopped. `proven`: `seg` holds proof that the byte at `covers` had been
 /// synced; with D's offset there, D was damaged after it was written rather
 /// than torn by a crash.
 ///
@@ -1031,27 +1133,27 @@ impl Scan {
 /// layer. So the bytes checksummed stay at most twice the segment's length
 /// (and see [`byte_scan`]), D's own checksum (in the strict read, before
 /// `d`'s end) included.
-fn scan_after(seg: &[u8], n: u64, end: &ReadEnd, covers: usize) -> Scan {
+fn scan_after(seg: &[u8], seeds: Seeds, end: &ReadEnd, covers: usize) -> Scan {
     let d = end.at;
     let min_seq = end.next_seq;
     let mut out = Scan::default();
-    let Some(mut p) = framed_end(seg, n, d) else {
-        return byte_scan(seg, n, d + 1, [d + 1, d + 1], covers, min_seq, out);
+    let Some(mut p) = framed_end(seg, seeds, d) else {
+        return byte_scan(seg, seeds, d + 1, [d + 1, d + 1], covers, min_seq, out);
     };
     // The framed walk from D's end.
     while p
         .checked_add(RECORD_HEADER_LEN + LINK_LEN)
         .is_some_and(|e| e <= seg.len())
     {
-        let Some(e) = framed_end(seg, n, p).filter(|&e| e <= seg.len()) else {
+        let Some(e) = framed_end(seg, seeds, p).filter(|&e| e <= seg.len()) else {
             // Framing fails at `p` before any checksum.
-            return byte_scan(seg, n, p, [p, p], covers, min_seq, out);
+            return byte_scan(seg, seeds, p, [p, p], covers, min_seq, out);
         };
         let c = Candidate { end: e };
-        if !candidate_verifies(seg, n, p, c) {
+        if !candidate_verifies(seg, seeds, p, c) {
             // Framing fails at `p`; its claimed extent was checksummed, so
             // it is the first layer's first member.
-            return byte_scan(seg, n, p + 1, [e, p + 1], covers, min_seq, out);
+            return byte_scan(seg, seeds, p + 1, [e, p + 1], covers, min_seq, out);
         }
         out.proven |= proves(seg, p, covers, min_seq);
         out.judge(seg, p, e);
@@ -1063,13 +1165,13 @@ fn scan_after(seg: &[u8], n: u64, end: &ReadEnd, covers: usize) -> Scan {
     out
 }
 
-/// Slice FMT-A: reads what stopped the reading of segment `n` (`end`), up
+/// Slice FMT-A: reads what stopped the reading of a segment (`end`), up
 /// to the end of `seg`: `UnsupportedVersion` naming `path` if a newer build
 /// wrote the record there or one after it, else whether D's bytes are
 /// proven synced ([`scan_after`]).
 fn refuse_newer_end(
     seg: &[u8],
-    n: u64,
+    seeds: Seeds,
     end: &ReadEnd,
     path: impl FnOnce() -> PathBuf,
 ) -> Result<bool> {
@@ -1079,7 +1181,7 @@ fn refuse_newer_end(
     let (proven, newer) = match end.newer {
         Some(u) => (false, Some(u)),
         None => {
-            let s = scan_after(seg, n, end, end.at);
+            let s = scan_after(seg, seeds, end, end.at);
             (s.proven, s.newer)
         }
     };
@@ -1089,13 +1191,13 @@ fn refuse_newer_end(
     }
 }
 
-/// Where the record at `p` of segment `n` ends by its stored length, if its
+/// Where the record at `p` of the segment with `seeds` ends by its stored length, if its
 /// header lies in `seg`, its `head_check` verifies and the length is within
 /// the limit (this build's limit is not a newer record's); the end may lie
 /// past `seg`.
-fn framed_end(seg: &[u8], n: u64, p: usize) -> Option<usize> {
+fn framed_end(seg: &[u8], seeds: Seeds, p: usize) -> Option<usize> {
     let h = seg.get(p..p.checked_add(RECORD_HEADER_LEN)?)?;
-    if !head_ok(h, n) {
+    if !head_ok(h, seeds) {
         return None;
     }
     let body_len = get_u32(h, 0) as usize;
@@ -1130,37 +1232,37 @@ fn proves(seg: &[u8], p: usize, covers: usize, min_seq: Seq) -> bool {
     seq >= min_seq.max(1) && seq <= MAX_SEQ
 }
 
-/// The candidate record at `p` of segment `n`: `None`, with nothing
+/// The candidate record at `p` of the segment with `seeds`: `None`, with nothing
 /// checksummed, unless the record its length claims ends inside `seg` and
 /// its `head_check` verifies under the segment's seed (one 20-byte hash,
 /// after the length check).
-fn candidate_at(seg: &[u8], n: u64, p: usize) -> Option<Candidate> {
+fn candidate_at(seg: &[u8], seeds: Seeds, p: usize) -> Option<Candidate> {
     let left = seg.len().checked_sub(p)?;
     let room = left.checked_sub(RECORD_HEADER_LEN + LINK_LEN)?;
     if get_u32(seg, p) as usize > room {
         return None;
     }
-    let end = framed_end(seg, n, p)?;
+    let end = framed_end(seg, seeds, p)?;
     (end <= seg.len()).then_some(Candidate { end })
 }
 
-/// Whether the candidate at `p` of segment `n` (see [`candidate_at`]) is a
+/// Whether the candidate at `p` of the segment with `seeds` (see [`candidate_at`]) is a
 /// record whose checksum verifies under the segment's seed: the 64-bit
 /// checksum decides, the 32-bit `head_check` only filters.
-fn candidate_verifies(seg: &[u8], n: u64, p: usize, c: Candidate) -> bool {
+fn candidate_verifies(seg: &[u8], seeds: Seeds, p: usize, c: Candidate) -> bool {
     let h = &seg[p..p + RECORD_HEADER_LEN];
     let body = &seg[p + RECORD_HEADER_LEN..c.end - LINK_LEN];
-    record_checksum(&h[..CHECKSUM_AT], body, n) == get_u64(h, CHECKSUM_AT)
+    record_checksum(&h[..CHECKSUM_AT], body, seeds) == get_u64(h, CHECKSUM_AT)
 }
 
 /// Slice 033 (rules 2 and 4): the records at or after `from` in `seg`,
-/// segment `n`, found without framing: whether one proves the byte at
+/// the segment with `seeds`, found without framing: whether one proves the byte at
 /// `covers` synced ([`proves`]; `min_seq` is the seq the first bad record
 /// should have had) and, slice FMT-A, the first one a newer build wrote.
 /// Either is a candidate ([`candidate_at`]) whose checksum verifies under
 /// the segment's seed. Its link is not checked: the damage may span the
 /// records between. A record of another segment (a stale or copied one)
-/// never verifies (review round 1, M1). `out` is what the caller found
+/// or of another store never verifies (review round 1, M1; slice FMT-W). `out` is what the caller found
 /// before `from`; a newer record ends the scan, a proof does not.
 ///
 /// A record that starts inside one that verified is an image in its value:
@@ -1186,7 +1288,7 @@ fn candidate_verifies(seg: &[u8], n: u64, p: usize, c: Candidate) -> bool {
 /// it never hides a proof; it adds at most the segment's length once more.
 fn byte_scan(
     seg: &[u8],
-    n: u64,
+    seeds: Seeds,
     from: usize,
     mut frontier: [usize; 2],
     covers: usize,
@@ -1207,7 +1309,7 @@ fn byte_scan(
             p = free;
             continue;
         }
-        if let Some(c) = candidate_at(seg, n, p) {
+        if let Some(c) = candidate_at(seg, seeds, p) {
             let proof = proves(seg, p, covers, min_seq);
             let free = if proof {
                 let layer = usize::from(p < frontier[0]);
@@ -1223,7 +1325,7 @@ fn byte_scan(
                 }
                 free
             };
-            if free && candidate_verifies(seg, n, p, c) {
+            if free && candidate_verifies(seg, seeds, p, c) {
                 if p >= verified {
                     out.judge(seg, p, c.end);
                     if out.newer.is_some() {
@@ -1247,7 +1349,7 @@ fn byte_scan(
 /// Slice 030 (ruling 7 and F2), slice 033: whether the segment `seg` (a
 /// whole file, read from segment `number`) holds a record that proves it
 /// synced: a record of this segment (see [`byte_scan`]; seeded with
-/// `number`, from the file name) at any offset after the header, with a
+/// `number`, from the file name, and the store's `key`) at any offset after the header, with a
 /// seq of at least the header's `first_seq` if the header is valid. Its
 /// link is not checked, and the first record need not be the one: the
 /// damage that broke the header may reach into the records after it.
@@ -1257,8 +1359,9 @@ fn byte_scan(
 /// a record behind a bad one: a record there proves the header was damaged
 /// after it was synced (every record's `synced_end` is at least the
 /// header's length). Likewise a first open that never completed wrote no
-/// record (F2). The seed is the file name's number, never the header's
-/// bytes, so a damaged header leaves its records provable.
+/// record (F2). The seeds are the file name's number and the store's key,
+/// never the header's bytes, so a damaged header leaves its records
+/// provable, another store's header over them included.
 ///
 /// Slice FMT-A: `newer` is the header a newer build wrote, or its first
 /// record. Under a valid header the records are read by their links first,
@@ -1267,7 +1370,7 @@ fn byte_scan(
 ///
 /// Cost: as [`byte_scan`]'s, at most twice the segment's length
 /// checksummed (a record that verifies but proves nothing aside).
-fn scan_segment(seg: Vec<u8>, number: u64) -> Result<Scan> {
+fn scan_segment(seg: Vec<u8>, number: u64, key: StoreKey) -> Result<Scan> {
     let mut out = Scan {
         proven: false,
         newer: newer_header(&seg),
@@ -1275,9 +1378,10 @@ fn scan_segment(seg: Vec<u8>, number: u64) -> Result<Scan> {
     if out.newer.is_some() {
         return Ok(out);
     }
-    let Some(header) = decode_header(&seg, number) else {
+    let Some(header) = decode_header(&seg, number, key) else {
         let from = HEADER_LEN;
-        return Ok(byte_scan(&seg, number, from, [from, from], 0, 1, out));
+        let seeds = Seeds::new(number, key);
+        return Ok(byte_scan(&seg, seeds, from, [from, from], 0, 1, out));
     };
     let seg = Segment { header, bytes: seg };
     let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?;
@@ -1286,7 +1390,7 @@ fn scan_segment(seg: Vec<u8>, number: u64) -> Result<Scan> {
     if end.newer.is_some() {
         out.newer = end.newer;
     } else if end.why.is_some() {
-        let after = scan_after(&seg.bytes, number, &end, 0);
+        let after = scan_after(&seg.bytes, header.seeds, &end, 0);
         out.proven |= after.proven;
         out.newer = after.newer;
     }
@@ -1300,40 +1404,127 @@ fn scan_segment(seg: Vec<u8>, number: u64) -> Result<Scan> {
 /// (review round 1); a read error is returned, and a WAL version 1 header
 /// is `InvalidArgument` (slice 033). A segment whose header, or a record in
 /// it, a newer build wrote is `UnsupportedVersion` (slice FMT-A).
+///
+/// For a log of no store (K = 0); the engine calls [`holds_record_keyed`].
 pub fn holds_record(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     n: u64,
     held: &mut dyn FnMut(u64),
 ) -> Result<bool> {
-    file_holds_record(fs, &segment_path(dir, n), n, held)
+    holds_record_keyed(fs, &segment_path(dir, n), n, StoreKey::NONE, held)
 }
 
-/// [`holds_record`] for segment `n` stored at `path`: slice 059c (repair,
-/// re-review 2 M1) reads a segment a failed repair set aside in `lost/`,
-/// where its name may carry a `.{k}` suffix.
-pub(crate) fn file_holds_record(
+/// [`holds_record`] for segment `n` of the store with `key`, stored at
+/// `path`: slice 059c (repair, re-review 2 M1) reads a segment a failed
+/// repair set aside in `lost/`, where its name may carry a `.{k}` suffix.
+pub(crate) fn holds_record_keyed(
     fs: &Arc<dyn Fs>,
     path: &Path,
     n: u64,
+    key: StoreKey,
     held: &mut dyn FnMut(u64),
 ) -> Result<bool> {
-    let f = fs.open(path)?;
-    let len = f.len();
+    let scan = |bytes| scan_whole(bytes, path, n, key);
+    Ok(read_charged(fs, path, held, scan)?.unwrap_or(false))
+}
+
+/// Slice FMT-W: whether segment `n`, stored at `path`, is another store's:
+/// its header verifies and names a key other than `key`, and it holds no
+/// record of the store with `key` (one that does is this store's, damaged:
+/// ruling 9). Errors as [`holds_record`]'s.
+pub(crate) fn is_another_stores(
+    fs: &Arc<dyn Fs>,
+    path: &Path,
+    n: u64,
+    key: StoreKey,
+    held: &mut dyn FnMut(u64),
+) -> Result<bool> {
+    let scan = |bytes: Vec<u8>| {
+        let another = names_another_store(&bytes, key);
+        Ok(!scan_whole(bytes, path, n, key)? && another)
+    };
+    Ok(read_charged(fs, path, held, scan)?.unwrap_or(false))
+}
+
+/// Slice FMT-W, for a repair that knows no key: the key the header of
+/// segment `n`, stored at `path`, names, and whether the segment holds a
+/// record under it. `None` if its header does not verify as segment `n`'s.
+/// What a newer build wrote is not refused here.
+pub(crate) fn segment_key(
+    fs: &Arc<dyn Fs>,
+    path: &Path,
+    n: u64,
+) -> Result<Option<(StoreKey, bool)>> {
+    let scan = |bytes: Vec<u8>| {
+        let Some(key) = header_key(&bytes).filter(|&k| decode_header(&bytes, n, k).is_some())
+        else {
+            return Ok(None);
+        };
+        let s = scan_segment(bytes, n, key)?;
+        Ok(Some((key, s.proven || s.newer.is_some())))
+    };
+    Ok(read_charged(fs, path, &mut |_| {}, scan)?.flatten())
+}
+
+/// Slice FMT-W (ruling 2), for a store without `CURRENT`, so without a key:
+/// whether segment `n` is longer than its header. A record is written only
+/// after the first `CURRENT` is durable, so such a segment is a store's
+/// that lost it, whatever its bytes still prove. What a newer build wrote,
+/// judged with the key the header names, is `UnsupportedVersion`, and a WAL
+/// version 1 header `InvalidArgument`.
+pub(crate) fn outgrew_its_header(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    n: u64,
+    held: &mut dyn FnMut(u64),
+) -> Result<bool> {
+    let path = segment_path(dir, n);
+    let scan = |bytes: Vec<u8>| {
+        let longer = bytes.len() > HEADER_LEN;
+        refuse_v1(&bytes, n)?;
+        if let Some(u) = newer_header(&bytes) {
+            return Err(u.at(path.clone()));
+        }
+        // Without a header that verifies no key is known, and no record can
+        // be judged.
+        if let Some(key) = header_key(&bytes) {
+            scan_whole(bytes, &path, n, key)?;
+        }
+        Ok(longer)
+    };
+    Ok(read_charged(fs, &path, held, scan)?.unwrap_or(false))
+}
+
+/// Reads the segment file at `path` whole and passes its bytes to `f`,
+/// telling `held` how many it holds meanwhile; `None` for one shorter than
+/// a header.
+fn read_charged<T>(
+    fs: &Arc<dyn Fs>,
+    path: &Path,
+    held: &mut dyn FnMut(u64),
+    f: impl FnOnce(Vec<u8>) -> Result<T>,
+) -> Result<Option<T>> {
+    let file = fs.open(path)?;
+    let len = file.len();
     if len < HEADER_LEN as u64 {
-        return Ok(false);
+        return Ok(None);
     }
     held(len);
-    let r = read_whole(&*f).and_then(|bytes| {
-        refuse_v1(&bytes, n)?;
-        let s = scan_segment(bytes, n)?;
-        match s.newer {
-            Some(u) => Err(u.at(path.to_path_buf())),
-            None => Ok(s.proven),
-        }
-    });
+    let r = read_whole(&*file).and_then(f);
     held(0);
-    r
+    r.map(Some)
+}
+
+/// Whether `bytes`, the whole of segment `n` of the store with `key`, hold
+/// a record of it, with the refusals of [`holds_record`].
+fn scan_whole(bytes: Vec<u8>, path: &Path, n: u64, key: StoreKey) -> Result<bool> {
+    refuse_v1(&bytes, n)?;
+    let s = scan_segment(bytes, n, key)?;
+    match s.newer {
+        Some(u) => Err(u.at(path.to_path_buf())),
+        None => Ok(s.proven),
+    }
 }
 
 /// Slice FMT-A: `UnsupportedVersion` if a newer build wrote WAL segment `n`
@@ -1343,9 +1534,10 @@ pub(crate) fn refuse_newer_segment(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     n: u64,
+    key: StoreKey,
     held: &mut dyn FnMut(u64),
 ) -> Result<()> {
-    match holds_record(fs, dir, n, held) {
+    match holds_record_keyed(fs, &segment_path(dir, n), n, key, held) {
         Err(e @ Error::UnsupportedVersion { .. }) => Err(e),
         _ => Ok(()),
     }
@@ -1354,13 +1546,47 @@ pub(crate) fn refuse_newer_segment(
 /// Slice 032 follow-up (ruling 7 below the tail): whether WAL segment `n`
 /// of the store in `dir` has a valid header. Reads the header only; a read
 /// error is returned, and a WAL version 1 header is `InvalidArgument`
-/// (slice 033).
+/// (slice 033). For a log of no store (K = 0); the engine calls
+/// [`header_valid_keyed`].
 pub fn header_valid(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
-    Ok(read_header(fs, dir, n, false)?.0.is_some())
+    header_valid_keyed(fs, dir, n, StoreKey::NONE)
 }
 
-/// Reads segment `n`'s header: `None` if the file is shorter than a
-/// header or the header is invalid, `InvalidArgument` if it is a WAL
+/// [`header_valid`] for the store with `key`: another store's header is not
+/// valid.
+pub(crate) fn header_valid_keyed(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    n: u64,
+    key: StoreKey,
+) -> Result<bool> {
+    Ok(read_header(fs, dir, n, key, false)?.header.is_some())
+}
+
+/// What [`read_header`] read.
+struct HeadRead {
+    /// The header, if it is valid.
+    header: Option<SegmentHeader>,
+    /// It is not valid only because it names another store's key.
+    another: bool,
+    /// The whole file, if asked for.
+    bytes: Option<Vec<u8>>,
+}
+
+impl HeadRead {
+    /// The refusal of segment `n` (`place`: what the chain needs it for),
+    /// whose header is not valid.
+    fn refusal(&self, place: &str, n: u64, on: &str) -> Error {
+        Error::corruption(if self.another {
+            format!("{place} {n}{on} has the header of another store's log")
+        } else {
+            format!("{place} {n}{on} has a bad header")
+        })
+    }
+}
+
+/// Reads segment `n`'s header: none if the file is shorter than a header or
+/// the header is invalid (one that names a key other than `key` included), `InvalidArgument` if it is a WAL
 /// version 1 header (slice 033), and `UnsupportedVersion` if a newer build
 /// wrote it (slice FMT-A). With `whole`, reads the whole file and
 /// returns its bytes too. The file is closed on return: recovery holds no
@@ -1369,8 +1595,9 @@ fn read_header(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     n: u64,
+    key: StoreKey,
     whole: bool,
-) -> Result<(Option<SegmentHeader>, Option<Vec<u8>>)> {
+) -> Result<HeadRead> {
     let path = segment_path(dir, n);
     let f = fs.open(&path)?;
     let refuse = |seg: &[u8]| {
@@ -1383,15 +1610,27 @@ fn read_header(
     if whole {
         let bytes = read_whole(&*f)?;
         refuse(&bytes)?;
-        return Ok((decode_header(&bytes, n), Some(bytes)));
+        return Ok(HeadRead {
+            header: decode_header(&bytes, n, key),
+            another: names_another_store(&bytes, key),
+            bytes: Some(bytes),
+        });
     }
     if f.len() < HEADER_LEN as u64 {
-        return Ok((None, None));
+        return Ok(HeadRead {
+            header: None,
+            another: false,
+            bytes: None,
+        });
     }
     let mut h = [0u8; HEADER_LEN];
     f.read_exact_at(0, &mut h)?;
     refuse(&h)?;
-    Ok((decode_header(&h, n), None))
+    Ok(HeadRead {
+        header: decode_header(&h, n, key),
+        another: names_another_store(&h, key),
+        bytes: None,
+    })
 }
 
 /// The whole of an open segment file.
@@ -1426,6 +1665,8 @@ pub enum ReplayEvent<'a> {
 pub struct Chain {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
+    /// The key of the store whose chain it is.
+    key: StoreKey,
     /// The chain's headers from the floor to the tail, each with the
     /// segment's bytes if [`recover`] read them whole already; otherwise
     /// [`Chain::replay`] reopens the segment.
@@ -1477,9 +1718,10 @@ pub struct ChainEnd {
 
 /// Finds the chain of the log in `dir` from segment `floor` (the
 /// manifest's `log_number`) onwards, reading headers only. See
-/// [`recover`].
+/// [`recover`]. For a log of no store (K = 0); the engine calls
+/// [`find_chain_keyed`].
 pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
-    find_chain_inner(fs, dir, floor, false, &mut |_| {})
+    find_chain_keyed(fs, dir, floor, StoreKey::NONE, &mut |_| {})
 }
 
 /// [`find_chain`], telling `held` the bytes it holds while it reads a
@@ -1490,15 +1732,29 @@ pub fn find_chain_charged(
     floor: u64,
     held: &mut dyn FnMut(u64),
 ) -> Result<Chain> {
-    find_chain_inner(fs, dir, floor, false, held)
+    find_chain_keyed(fs, dir, floor, StoreKey::NONE, held)
 }
 
-/// [`find_chain`]; with `whole`, each segment read is read whole and its
+/// [`find_chain_charged`] for the log of the store with `key` (slice FMT-W):
+/// a segment whose header names another key is never on the chain. Where
+/// the chain needs it, that is `Corruption` that says so.
+pub(crate) fn find_chain_keyed(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    floor: u64,
+    key: StoreKey,
+    held: &mut dyn FnMut(u64),
+) -> Result<Chain> {
+    find_chain_inner(fs, dir, floor, key, false, held)
+}
+
+/// [`find_chain_keyed`]; with `whole`, each segment read is read whole and its
 /// bytes kept, so that [`recover`] opens each file once.
 fn find_chain_inner(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     floor: u64,
+    key: StoreKey,
     whole: bool,
     held: &mut dyn FnMut(u64),
 ) -> Result<Chain> {
@@ -1517,17 +1773,16 @@ fn find_chain_inner(
     let mut tail = None;
     let mut damaged = Vec::new();
     for &n in numbers.iter().rev() {
-        if let (Some(header), bytes) = read_header(fs, dir, n, whole)? {
-            tail = Some((header, bytes));
+        let head = read_header(fs, dir, n, key, whole)?;
+        if let Some(header) = head.header {
+            tail = Some((header, head.bytes));
             break;
         }
         if floor > 0 && n == floor {
-            refuse_newer_segment(fs, dir, n, held)?;
-            return Err(Error::corruption(format!(
-                "WAL floor segment {n} has a bad header"
-            )));
+            refuse_newer_segment(fs, dir, n, key, held)?;
+            return Err(head.refusal("WAL floor segment", n, ""));
         }
-        if holds_record(fs, dir, n, held)? {
+        if holds_record_keyed(fs, &segment_path(dir, n), n, key, held)? {
             damaged.push(n);
         }
     }
@@ -1536,6 +1791,7 @@ fn find_chain_inner(
         return Ok(Chain {
             fs: Arc::clone(fs),
             dir: dir.to_path_buf(),
+            key,
             headers: Vec::new(),
             chain: Vec::new(),
             garbage: numbers,
@@ -1572,15 +1828,13 @@ fn find_chain_inner(
                 "WAL segment {prev} is missing from the chain",
             )));
         }
-        let (header, bytes) = read_header(fs, dir, prev, whole)?;
-        let Some(header) = header else {
+        let head = read_header(fs, dir, prev, key, whole)?;
+        let Some(header) = head.header else {
             // A newer build's records under it are refused as such.
-            refuse_newer_segment(fs, dir, prev, held)?;
-            return Err(Error::corruption(format!(
-                "WAL segment {prev} on the chain has a bad header"
-            )));
+            refuse_newer_segment(fs, dir, prev, key, held)?;
+            return Err(head.refusal("WAL segment", prev, " on the chain"));
         };
-        headers.push((header, bytes));
+        headers.push((header, head.bytes));
     }
     headers.reverse();
 
@@ -1593,6 +1847,7 @@ fn find_chain_inner(
     Ok(Chain {
         fs: Arc::clone(fs),
         dir: dir.to_path_buf(),
+        key,
         headers,
         chain,
         garbage,
@@ -1692,7 +1947,7 @@ impl Chain {
         bytes: Vec<u8>,
         limit: Option<u64>,
     ) -> Result<bool> {
-        if decode_header(&bytes, header.number) != Some(header) {
+        if decode_header(&bytes, header.number, self.key) != Some(header) {
             return Err(Error::corruption(format!(
                 "WAL segment {}: its header changed during recovery",
                 header.number
@@ -1708,8 +1963,9 @@ impl Chain {
 
     /// [`refuse_newer_end`] for a segment of this chain, up to `limit`.
     fn refuse_newer_at(&self, seg: &Segment, limit: usize, end: &ReadEnd) -> Result<bool> {
-        let n = seg.header.file;
-        refuse_newer_end(&seg.bytes[..limit], n, end, || segment_path(&self.dir, n))
+        let SegmentHeader { number, seeds, .. } = seg.header;
+        let path = || segment_path(&self.dir, number);
+        refuse_newer_end(&seg.bytes[..limit], seeds, end, path)
     }
 
     /// Reads the chain's records, oldest first, one segment at a time,
@@ -1753,7 +2009,7 @@ impl Chain {
                 Some(bytes) => bytes,
                 None => read_whole(&*self.fs.open(&segment_path(&self.dir, number))?)?,
             };
-            if decode_header(&bytes, number) != Some(header) {
+            if decode_header(&bytes, number, self.key) != Some(header) {
                 self.stop = Some(ReplayStop::Boundary);
                 return Err(Error::corruption(format!(
                     "WAL segment {number}: its header changed during recovery"
@@ -1823,9 +2079,10 @@ impl Chain {
 /// `dir` is the store directory. Segments below `floor` are neither read nor
 /// reported. Damage on the chain before the tail is `Error::Corruption`; a
 /// bad record in the tail ends the log there. The engine streams instead
-/// ([`find_chain`], [`Chain::replay`]); this is their composition.
+/// ([`find_chain_keyed`], [`Chain::replay`]); this is their composition, for
+/// a log of no store (K = 0).
 pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
-    let mut chain = find_chain_inner(fs, dir, floor, true, &mut |_| {})?;
+    let mut chain = find_chain_inner(fs, dir, floor, StoreKey::NONE, true, &mut |_| {})?;
     let mut records = Vec::new();
     let end = chain.replay(|ev| {
         if let ReplayEvent::Record(seq, body) = ev {
@@ -1857,8 +2114,8 @@ pub(crate) struct ChainCheck {
     pub newer: Vec<(u64, u64, Unknown)>,
 }
 
-/// Slice 059 (`Db::verify`): reads the live chain `segs` (ascending) as
-/// recovery does, without changing a byte: each segment's header, its link
+/// Slice 059 (`Db::verify`): reads the live chain `segs` (ascending) of the
+/// store with `key` as recovery does, without changing a byte: each segment's header, its link
 /// to the segment before, and its records ([`parse_record`], in order, with
 /// the links and seqs [`read_records`] checks) up to its successor's
 /// `prev_end`, the last one up to `tail_end` (the synced end when the
@@ -1881,6 +2138,7 @@ pub(crate) fn verify_chain(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     segs: &[u64],
+    key: StoreKey,
     tail_end: u64,
     scratch: usize,
     held: &mut dyn FnMut(u64),
@@ -1922,10 +2180,15 @@ pub(crate) fn verify_chain(
             out.newer.push((n, 0, u));
             continue;
         }
-        let header = match decode_header(&h, n) {
+        let header = match decode_header(&h, n, key) {
             Some(header) if len >= HEADER_LEN as u64 => header,
             _ => {
-                problem(n, Some(0), "the segment header does not verify".into());
+                let why = if names_another_store(&h, key) {
+                    "the segment has the header of another store's log"
+                } else {
+                    "the segment header does not verify"
+                };
+                problem(n, Some(0), why.into());
                 continue;
             }
         };
@@ -1943,8 +2206,10 @@ pub(crate) fn verify_chain(
         }
         // The successor's header: where this segment ends, and its first seq.
         let next = match segs.get(i + 1) {
-            Some(&m) => match read_header(fs, dir, m, false) {
-                Ok((Some(h), _)) => {
+            Some(&m) => match read_header(fs, dir, m, key, false) {
+                Ok(HeadRead {
+                    header: Some(h), ..
+                }) => {
                     win.bytes += HEADER_LEN as u64;
                     Some(h)
                 }
@@ -2110,7 +2375,7 @@ fn stream_records(
         let mut need = avail.min(RECORD_HEADER_LEN);
         win.ensure(f, at, need, limit, held).map_err(|e| (at, e))?;
         if let Some(h) = win.get(at, RECORD_HEADER_LEN)
-            && head_ok(h, header.file)
+            && head_ok(h, header.seeds)
         {
             let body_len = get_u32(h, 0) as usize;
             if body_len <= MAX_BODY_LEN || unknown_header(h).is_some() {
@@ -2123,7 +2388,7 @@ fn stream_records(
         match parse_record(
             win.held(),
             win.base,
-            header.file,
+            header.seeds,
             at,
             link,
             next_seq,
@@ -2230,6 +2495,8 @@ impl From<u64> for SealTarget {
 /// A crash before step 4 leaves either file in place; nothing has been built
 /// on the tail yet, so recovering it again is safe. The cost is one rewrite
 /// of one segment per open.
+///
+/// For a log of no store (K = 0); the engine calls [`seal_recovered_keyed`].
 pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>) -> Result<u64> {
     seal_recovered_charged(fs, dir, tail, &mut |_| {})
 }
@@ -2244,28 +2511,47 @@ pub fn seal_recovered_charged(
     tail: impl Into<SealTarget>,
     held: &mut dyn FnMut(u64),
 ) -> Result<u64> {
+    seal_recovered_keyed(fs, dir, tail, StoreKey::NONE, held)
+}
+
+/// [`seal_recovered_charged`] for the log of the store with `key`: reads
+/// the tail with it, and copies the header as it is, key included (slice
+/// FMT-W, ruling 8).
+pub(crate) fn seal_recovered_keyed(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    tail: impl Into<SealTarget>,
+    key: StoreKey,
+    held: &mut dyn FnMut(u64),
+) -> Result<u64> {
     let tail = tail.into();
     let f = fs.open(&segment_path(dir, tail.number))?;
     held(f.len());
-    let r = read_whole(&*f).and_then(|bytes| seal_bytes(fs, dir, tail, bytes));
+    let r = read_whole(&*f).and_then(|bytes| seal_bytes(fs, dir, tail, key, bytes));
     held(0);
     r
 }
 
 /// The rest of [`seal_recovered`], on the tail's `bytes` as read.
-fn seal_bytes(fs: &Arc<dyn Fs>, dir: &Path, tail: SealTarget, bytes: Vec<u8>) -> Result<u64> {
+fn seal_bytes(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    tail: SealTarget,
+    key: StoreKey,
+    bytes: Vec<u8>,
+) -> Result<u64> {
     let SealTarget {
         number: tail,
         end: expected,
     } = tail;
     let log = segment_path(dir, tail);
-    let header = decode_header(&bytes, tail)
+    let header = decode_header(&bytes, tail, key)
         .ok_or_else(|| Error::corruption(format!("WAL tail segment {tail} has a bad header")))?;
     // Where recovery stops in a tail depends on its bytes alone.
     let seg = Segment { header, bytes };
     let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?;
     // The rewrite below keeps only `[0, end)`: never of a newer tail.
-    refuse_newer_end(&seg.bytes, tail, &end, || log.clone())?;
+    refuse_newer_end(&seg.bytes, header.seeds, &end, || log.clone())?;
     let end = end.at;
     // A segment's bytes at an offset are written once, so a tail that still
     // reads as a valid chain of records to the same end holds the same
@@ -2300,6 +2586,54 @@ mod tests {
     use super::*;
     use crate::batch::WriteBatch;
     use crate::fs::{FileLock, SimFs};
+
+    // Slice FMT-W: the tests below read and write a log of no store.
+
+    fn encode_header(n: u64, prev: u64, prev_end: u64, first_seq: Seq) -> (Vec<u8>, u64) {
+        super::encode_header(n, StoreKey::NONE, prev, prev_end, first_seq)
+    }
+
+    fn decode_header(seg: &[u8], n: u64) -> Option<SegmentHeader> {
+        super::decode_header(seg, n, StoreKey::NONE)
+    }
+
+    fn framed_end(seg: &[u8], n: u64, p: usize) -> Option<usize> {
+        super::framed_end(seg, Seeds::new(n, StoreKey::NONE), p)
+    }
+
+    /// The engine reads and writes a store's log through the functions that
+    /// take its key: none of its code names one that takes none.
+    #[test]
+    fn the_engine_names_no_unkeyed_function() {
+        let sources = [
+            ("db.rs", include_str!("db.rs")),
+            ("repair.rs", include_str!("repair.rs")),
+            ("verify.rs", include_str!("verify.rs")),
+        ];
+        let unkeyed = [
+            "WalWriter::create(",
+            "wal::find_chain(",
+            "wal::find_chain_charged(",
+            "wal::recover(",
+            "wal::holds_record(",
+            "wal::header_valid(",
+            "wal::seal_recovered(",
+            "wal::seal_recovered_charged(",
+        ];
+        for (file, text) in sources {
+            let code = text.split("\nmod tests {").next().unwrap_or(text);
+            assert!(code.contains("wal::"), "{file}: test bug: no log code");
+            for (i, line) in code.lines().enumerate() {
+                let line = line.trim_start();
+                let hit = unkeyed.iter().find(|u| line.contains(**u));
+                assert!(
+                    line.starts_with("//") || hit.is_none(),
+                    "{file}:{}: {line}",
+                    i + 1
+                );
+            }
+        }
+    }
 
     /// A file served from memory.
     #[derive(Debug)]
@@ -3224,6 +3558,7 @@ mod tests {
                     &fs,
                     dir,
                     &[1],
+                    StoreKey::NONE,
                     end,
                     scratch,
                     &mut |b| {

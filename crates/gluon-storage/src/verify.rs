@@ -111,6 +111,7 @@ pub const MAX_PROBLEMS: usize = 1_000;
 
 /// What a verify found wrong (spec §2.1, "What it checks").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ProblemKind {
     /// A table the version names does not exist.
     Missing,
@@ -128,7 +129,8 @@ pub enum ProblemKind {
     Bounds,
     /// Two tables of L1 or deeper are unsorted or overlap.
     LevelOverlap,
-    /// A damaged WAL record before the synced end.
+    /// A damaged WAL record before the synced end, or a live segment that
+    /// is damaged or another store's (slice FMT-W).
     Wal,
     /// Slice FMT-A: a newer build wrote the file: bytes that verify hold a
     /// version, flag, codec, kind or op this build does not know. Not
@@ -475,6 +477,8 @@ pub(crate) struct Inputs<'a> {
     pub levels: Vec<Vec<TableMeta>>,
     /// The live WAL segments at the start, ascending.
     pub wal_segments: Vec<u64>,
+    /// The store's key, which its log is sealed with (slice FMT-W).
+    pub wal_key: crate::wal::StoreKey,
     /// The synced end of the last of them at the start.
     pub wal_tail_end: u64,
     /// Whether segment `n` is still on the live chain.
@@ -906,6 +910,7 @@ fn check_wal(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge) {
         inp.fs,
         inp.dir,
         &inp.wal_segments,
+        inp.wal_key,
         inp.wal_tail_end,
         scratch,
         &mut |b| set_charge(charge, SCRATCH_BYTES.saturating_add(b)),
