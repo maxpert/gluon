@@ -1,4 +1,4 @@
-//! Slice CE (C9b, C9e; design 06 §I.4.5, rule 3): crash cycles
+//! Slice CE (C9b, C9e; design 06 §I.4.5): crash cycles
 //! over packed writes with per-table dictionaries.
 //!
 //! The crash harnesses (`crash`, `bg_crash`, `compact_all_crash`) run with
