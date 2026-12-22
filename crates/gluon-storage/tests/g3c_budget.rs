@@ -8,13 +8,14 @@
 //!   per table, for what the slice leaves open (the table and handle
 //!   structs, the footer). Checked after flushes, after a compaction that
 //!   removes tables, after a reopen, and with no table (0).
-//! - **The large region's charge is visible and released.** A flush, and a
+//! - **A builder's charge is visible and released.** A flush, and a
 //!   compaction, of tables holding 70,000-byte values run on a second
 //!   thread through an `Fs` that stops every append to a table file until
-//!   the test thread has sampled `Db::memory_usage()`. The largest sampled
-//!   `background.live` is at least the new table's large region
-//!   (`large_pages × 4096`, the directory and padded segments: slice 038,
-//!   ruling 11); after the call returns, `background.live` is 0.
+//!   the test thread has sampled `Db::memory_usage()`. Some sampled
+//!   `background.live` is above 0; after the call returns, it is 0. (Until
+//!   slice MEM-2 the largest had to cover the new table's large region,
+//!   which the builder held in RAM; `tests/mem2_*.rs` now require that it
+//!   does not.)
 //! - **Ledger invariants**, at every sample and every quiet point: each
 //!   share's live bytes within its limit (metadata may pass only with
 //!   `over` set), the block cache's live bytes equal `cache_usage()`, and
@@ -440,7 +441,7 @@ fn numbers(fs: &Arc<dyn Fs>) -> Vec<u64> {
         .collect()
 }
 
-fn check_large_charge(samples: &[MemoryUsage], large: &[u64], db: &Db, ctx: &str) {
+fn check_builder_charge(samples: &[MemoryUsage], large: &[u64], db: &Db, ctx: &str) {
     let want = large.iter().copied().max().unwrap_or(0);
     assert!(
         want > 0,
@@ -448,9 +449,8 @@ fn check_large_charge(samples: &[MemoryUsage], large: &[u64], db: &Db, ctx: &str
     );
     let peak = samples.iter().map(|u| u.background.live).max().unwrap_or(0);
     assert!(
-        peak >= want,
-        "{ctx}: the background share peaked at {peak} over {} table appends; the new \
-         table's large region is {want} bytes and is charged there while it is buffered",
+        peak > 0,
+        "{ctx}: no charge to the background share at any of {} table appends",
         samples.len()
     );
     let u = db.memory_usage();
@@ -458,7 +458,7 @@ fn check_large_charge(samples: &[MemoryUsage], large: &[u64], db: &Db, ctx: &str
 }
 
 #[test]
-fn the_large_region_charge_is_visible_during_flush_and_compaction_and_released() {
+fn a_builders_charge_is_visible_during_flush_and_compaction_and_released() {
     let sim = SimFs::new();
     let gate = Arc::new(Gate::default());
     let fs: Arc<dyn Fs> = Arc::new(GateFs {
@@ -480,14 +480,14 @@ fn the_large_region_charge_is_visible_during_flush_and_compaction_and_released()
         let before = numbers(&fs);
         let samples = sampled(&db, &gate, |d| d.flush(), &ctx);
         let large = new_large_bytes(&fs, &before, &ctx);
-        check_large_charge(&samples, &large, &db, &ctx);
+        check_builder_charge(&samples, &large, &db, &ctx);
     }
 
     let ctx = "compaction of two L0 tables with large values";
     let before = numbers(&fs);
     let samples = sampled(&db, &gate, |d| d.compact(), ctx);
     let large = new_large_bytes(&fs, &before, ctx);
-    check_large_charge(&samples, &large, &db, ctx);
+    check_builder_charge(&samples, &large, &db, ctx);
     check_all(&db, &m, &m.keys().cloned().collect::<Vec<_>>(), ctx);
     check_metadata(
         &db,

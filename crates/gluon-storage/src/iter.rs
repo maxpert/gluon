@@ -55,7 +55,7 @@ use crate::db::{TableHandle, Version};
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
-use crate::page::{Canary, planted};
+use crate::page::{Canary, LargeInput, planted};
 use crate::range_del::SpanCursor;
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
@@ -343,6 +343,19 @@ impl<'a> Source<'a> {
                 }
             }
             Source::V1(t) => Ok(t.value()),
+        }
+    }
+
+    /// Slice MEM-2: a compaction input's current entry, when its value is
+    /// large: where the table holds it. Its [`Source::value`] is then
+    /// empty: a compaction asks here first. `None` for any other entry, and
+    /// for a user scan's.
+    #[inline]
+    pub(crate) fn large_input(&self) -> Result<Option<LargeInput>> {
+        match self {
+            Source::Table(t) => t.it.large_input(),
+            Source::Level(l) if l.live => l.it.as_ref().map_or(Ok(None), TableIt::large_input),
+            _ => Ok(None),
         }
     }
 
@@ -734,6 +747,15 @@ impl<'a> TableIt<'a> {
         match self {
             TableIt::Cached(i) => i.lent_value(),
             TableIt::Direct(i) => i.lent_value(),
+        }
+    }
+
+    /// Slice MEM-2: [`Source::large_input`] of the entry last stepped to.
+    #[inline]
+    fn large_input(&self) -> Result<Option<LargeInput>> {
+        match self {
+            TableIt::Cached(_) => Ok(None),
+            TableIt::Direct(i) => i.large_input(),
         }
     }
 
@@ -1177,7 +1199,8 @@ impl<'a> ReadSet<'a> {
     }
 
     /// Compaction's set (slice 046): from the files, in reads of
-    /// `read_pages` pages (`P_c`), within `1..=READAHEAD_PAGES`.
+    /// `read_pages` pages (`P_c`), within `1..=READAHEAD_PAGES`. Slice
+    /// MEM-2: large values are left unread ([`Source::large_input`]).
     pub(crate) fn compaction(read_pages: u64) -> ReadSet<'a> {
         ReadSet {
             reads: Reads::Direct(read_pages.clamp(1, READAHEAD_PAGES)),

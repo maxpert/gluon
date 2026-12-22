@@ -160,7 +160,7 @@ use crate::iter::{self, ReadSet};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
 use crate::memtable::{self, Memtable};
-use crate::page::{Canary as PageCanary, planted as planted_page};
+use crate::page::{Canary as PageCanary, LargeSource, MemLarge, planted as planted_page};
 use crate::pipeline::point::STAGING_CHARGE;
 use crate::range_del::{MemHeld, SpanCursor};
 use crate::table::{self, table_path};
@@ -2849,9 +2849,13 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
 /// (see `Core::build_l0`), and syncs it. It has its `build-` name (slice
 /// RPR-1): the caller renames it. The table's identity is its number, the
 /// store's uuid and shard and its own `Fs::nonce` draw (slice 039). What
-/// the builder buffers (the open group, the large region, the filter
-/// hashes, the index entries) counts against the background share while
-/// it runs.
+/// the builder buffers (the open group, the index entries, the filter)
+/// counts against the background share while it runs.
+///
+/// Slice MEM-2: a value over 64 KiB is not copied until the table is
+/// finished. The builder keeps where it is in `imm`, and its hashes, and
+/// copies it out at most 1 MiB at a time. The reference holds `imm`'s map
+/// itself, so it outlives whatever the caller does with `imm`.
 fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<TableMeta> {
     let mut b = Output::create_build(
         out.fs,
@@ -2870,17 +2874,29 @@ fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Re
     let mut rule = DropRule::new(oldest, false);
     let mut prev: Option<Vec<u8>> = None;
     let mut new_key = true;
-    for (key, seq, kind, value) in imm.iter() {
-        if prev.as_deref() != Some(key.as_slice()) {
+    let mut it = imm.flush_range();
+    while it.advance() {
+        let (key, seq, kind) = (it.key(), it.seq(), it.kind());
+        if prev.as_deref() != Some(key) {
             rule.next_key();
             new_key = true;
+            let p = prev.get_or_insert_with(Vec::new);
+            p.clear();
+            p.extend_from_slice(key);
         }
         if rule.keep(seq, kind) {
-            b.add(&key, seq, kind, &value, new_key)?;
+            match it.left_value() {
+                Some(v) => {
+                    let v = LargeSource::Memtable(MemLarge::new(v, gluon_simd::kernels())?);
+                    b.add_large(key, seq, seq, &v, new_key)?;
+                }
+                None => b.add(key, seq, kind, it.value(), new_key)?,
+            }
             new_key = false;
         }
-        prev = Some(key);
     }
+    // Its buffers go before `finish` takes its own.
+    drop(it);
     // Slice 049d (design 05 §6.1): the memtable's range tombstones,
     // pruned against `oldest` (no floor dropped: older sources may hold
     // what they cover) and made canonical, as the table's section; a
@@ -4329,7 +4345,8 @@ impl Db {
         };
 
         // 7. A new segment continuing the tail.
-        let wal = WalWriter::create_keyed(wfs, &dir, n, key, prev, prev_end, last_seq + 1)?;
+        let wal = WalWriter::create_keyed(wfs, &dir, n, key, prev, prev_end, last_seq + 1)?
+            .charged(Arc::clone(&ledger));
         if tail_flushed {
             floor = n;
         }

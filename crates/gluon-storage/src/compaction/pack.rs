@@ -10,7 +10,9 @@
 //!    values and a 16 B header per entry, [`HDR`]), then up to
 //!    [`compress::HELD_OUT_BYTES`] more: the held-out entries. The buffer
 //!    is bounded by the sum: an entry that would pass it ends the buffer
-//!    before it. No group is written before the decision.
+//!    before it. No group is written before the decision. A large value a
+//!    compaction leaves in its input, or a flush in its memtable, counts whole, though only its reference
+//!    is buffered ([`Prefix::larges`], slice MEM-2).
 //! 2. **Decision.** The samples are the prefix's candidates (`Value`
 //!    entries above `min_value_bytes` raw and at most 65,536 B: slice CE
 //!    ruling 3), whole, in order. Under 256 KiB of them, or with no
@@ -68,6 +70,7 @@ use crate::compress::{
 };
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
+use crate::page::LargeSource;
 use crate::table2::{FileSink, Table2Builder};
 
 use super::ENTRY_OVERHEAD;
@@ -274,16 +277,58 @@ fn estimate(enc: &mut Option<ValueEncoder>, min: usize, e: &Ent<'_>) -> Result<u
     Ok((HDR + e.key.len() + len) as u64)
 }
 
+/// Slice MEM-2: a large value left where it is ([`LargeSource`]) among the
+/// buffered entries. Never a candidate, so only [`Packer::decide`]'s feed needs it.
+struct BufferedLarge {
+    /// Its place: before the arena's entry at this offset.
+    at: usize,
+    key: Vec<u8>,
+    seq: Seq,
+    original: Seq,
+    value: LargeSource,
+}
+
 /// The prefix buffer (§4.3).
 struct Prefix {
     /// Entries as [`put_entry`] writes them; at most [`CAP`] bytes.
     arena: Vec<u8>,
+    /// Slice MEM-2: the large values left where they are, in entry order.
+    larges: Vec<BufferedLarge>,
+    /// `16 + key + value` of each of `larges`: what they would take of the
+    /// arena. Every decision counts it ([`Prefix::raw`]), so a table's bytes
+    /// do not depend on where its large values are.
+    larges_raw: usize,
     /// Where the prefix ends (the held-out entries start), once it holds
     /// [`compress::PREFIX_BYTES`].
     prefix_end: Option<usize>,
     /// The cut's estimate of the buffered entries, once their raw size
     /// reached a cut ([`estimate`]).
     est: Option<u64>,
+}
+
+impl Prefix {
+    /// The buffered entries' raw size, `16 + key + value` each.
+    fn raw(&self) -> usize {
+        self.arena.len() + self.larges_raw
+    }
+
+    /// Marks where the prefix ends once it holds enough.
+    fn mark_end(&mut self) {
+        if self.prefix_end.is_none() && self.raw() >= compress::PREFIX_BYTES {
+            self.prefix_end = Some(self.arena.len());
+        }
+    }
+
+    /// Bytes held, by capacity.
+    fn held(&self) -> usize {
+        self.arena.capacity()
+            + self.larges.capacity() * size_of::<BufferedLarge>()
+            + self
+                .larges
+                .iter()
+                .map(|l| l.key.capacity() + l.value.held())
+                .sum::<usize>()
+    }
 }
 
 /// §4.4: the skip rule's state, per group of the table.
@@ -477,6 +522,8 @@ impl Packer {
     pub(crate) fn new(cfg: Encode, ledger: &Arc<Ledger>) -> Packer {
         let prefix = cfg.dictionaries.then(|| Prefix {
             arena: Vec::new(),
+            larges: Vec::new(),
+            larges_raw: 0,
             prefix_end: None,
             est: None,
         });
@@ -496,7 +543,7 @@ impl Packer {
 
     /// The bytes the packer holds, by capacity where it has one.
     fn held(&self) -> u64 {
-        let prefix = self.prefix.as_ref().map_or(0, |p| p.arena.capacity()) + self.feeding;
+        let prefix = self.prefix.as_ref().map_or(0, Prefix::held) + self.feeding;
         let window = self.window.as_ref().map_or(0, |w| {
             w.bytes + w.queue.capacity() * std::mem::size_of::<Queued>()
         });
@@ -534,19 +581,17 @@ impl Packer {
         };
         if let Some(p) = self.prefix.as_mut() {
             let m = HDR + key.len() + value.len();
-            if p.arena.len() + m <= CAP {
+            if p.raw() + m <= CAP {
                 let need = p.arena.len() + m;
                 if need > p.arena.capacity() {
-                    // `need <= CAP` (above) and `ARENA_MIN < CAP`.
+                    // `need <= raw + m <= CAP` and `ARENA_MIN < CAP`.
                     let want = need
                         .max(p.arena.capacity().saturating_mul(2))
                         .clamp(ARENA_MIN, CAP);
                     p.arena.reserve_exact(want - p.arena.len());
                 }
                 put_entry(&mut p.arena, &e);
-                if p.prefix_end.is_none() && p.arena.len() >= compress::PREFIX_BYTES {
-                    p.prefix_end = Some(p.arena.len());
-                }
+                p.mark_end();
                 if p.est.is_some() {
                     let add = estimate(&mut self.enc, self.cfg.min_value_bytes, &e)?;
                     if let Some(x) = self.prefix.as_mut().and_then(|p| p.est.as_mut()) {
@@ -562,6 +607,55 @@ impl Packer {
         self.feed(b, e)
     }
 
+    /// Slice MEM-2: [`Packer::push`] of a large value left in a
+    /// compaction's input or a flush's memtable: the same decisions, from its length alone.
+    pub(crate) fn push_large(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        value: &LargeSource,
+    ) -> Result<()> {
+        if let Some(p) = self.prefix.as_mut() {
+            let m = HDR + key.len() + value.len();
+            if p.raw() + m <= CAP {
+                p.larges.push(BufferedLarge {
+                    at: p.arena.len(),
+                    key: key.to_vec(),
+                    seq,
+                    original,
+                    value: value.clone(),
+                });
+                p.larges_raw += m;
+                p.mark_end();
+                if let Some(x) = p.est.as_mut() {
+                    *x += m as u64;
+                }
+                self.recharge();
+                return Ok(());
+            }
+            self.decide(b, false)?;
+        }
+        self.feed_large(b, key, seq, original, value)
+    }
+
+    /// [`Packer::feed`] of a large value left where it is: the entries in
+    /// the window are committed first, then it.
+    fn feed_large(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        value: &LargeSource,
+    ) -> Result<()> {
+        self.drain(b)?;
+        b.add_large_original(key, seq, original, value)?;
+        self.committed += (HDR + key.len() + value.len()) as u64;
+        Ok(())
+    }
+
     /// The compaction's size rule on stored bytes (C9d): whether the
     /// output's size plus `pending` (the section bytes) reaches
     /// `table_bytes`. Exact on the entries committed; the window is
@@ -574,11 +668,11 @@ impl Packer {
     ) -> Result<bool> {
         let reach = |x: u64| x.saturating_add(pending) >= table_bytes;
         if let Some(p) = self.prefix.as_mut() {
-            if !reach(p.arena.len() as u64) {
+            if !reach(p.raw() as u64) {
                 return Ok(false);
             }
             if p.est.is_none() {
-                let mut est = 0u64;
+                let mut est = p.larges_raw as u64;
                 for r in entries(&p.arena) {
                     let (_, e) = r?;
                     est += estimate(&mut self.enc, self.cfg.min_value_bytes, &e)?;
@@ -618,7 +712,7 @@ impl Packer {
             return Ok(());
         };
         // Out of `prefix`, the buffer is still held until `drop(p)`.
-        self.feeding = p.arena.capacity();
+        self.feeding = p.held();
         let min = self.cfg.min_value_bytes;
         let end = p.prefix_end.unwrap_or(p.arena.len());
         let mut samples: Vec<&[u8]> = Vec::new();
@@ -660,7 +754,7 @@ impl Packer {
                     let keep = match self.enc.as_mut() {
                         Some(enc) => {
                             let score = compress::score_dictionary(enc, &d, &held, min);
-                            let raw = p.arena.len() as u64;
+                            let raw = p.raw() as u64;
                             let stored =
                                 p.est.unwrap_or_else(|| stored_estimate(raw, cand, &score));
                             let t = keep_rule_t(cand, raw, stored, self.cfg.target, ended);
@@ -682,9 +776,16 @@ impl Packer {
             self.dict = Some(Arc::new(d));
         }
         self.recharge();
+        let mut larges = p.larges.iter().peekable();
         for r in entries(&p.arena) {
-            let (_, e) = r?;
+            let (at, e) = r?;
+            while let Some(l) = larges.next_if(|l| l.at <= at) {
+                self.feed_large(b, &l.key, l.seq, l.original, &l.value)?;
+            }
             self.feed(b, e)?;
+        }
+        for l in larges {
+            self.feed_large(b, &l.key, l.seq, l.original, &l.value)?;
         }
         drop(p);
         self.feeding = 0;

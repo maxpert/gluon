@@ -37,10 +37,13 @@
 //!
 //! [`Table2Builder`] streams the group region to a [`PageSink`] in runs of
 //! at least [`DRAIN_PAGES`] closed pages, one `append_pages` call per run
-//! (its memory does not grow with the group region). The large
-//! region, the filter hashes and the index entries are buffered and charged
-//! to the caller's [`BuildCharge`]; `finish` appends the large region,
-//! filter, index and footer, then calls [`PageSink::finish`].
+//! (its memory does not grow with the group region). The large values, the
+//! filter hashes and the index entries are buffered and charged to the
+//! caller's [`BuildCharge`]; `finish` appends the large region, filter,
+//! index and footer, then calls [`PageSink::finish`]. A compaction's and a
+//! flush's large values are not buffered (slice MEM-2): the builder keeps a
+//! reference to each, and `finish` copies them from the input tables or the
+//! memtable, at most 1 MiB at a time.
 //!
 //! # Reading
 //!
@@ -137,9 +140,9 @@ use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 use crate::page::index::IndexContext;
 use crate::page::{
-    Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView, KeyRef,
-    LARGE_VALUE_MAX, MAX_DICTS, MAX_ENTRIES, MAX_RUN_PAGES, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE,
-    ViewMeta, count_check, planted, read_large,
+    BuildError, Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView,
+    KeyRef, LARGE_VALUE_MAX, LargeInput, LargeSource, MAX_DICTS, MAX_ENTRIES, MAX_RUN_PAGES,
+    PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta, count_check, planted, read_large,
 };
 use crate::pipeline::point::{
     DEFAULT_READ_GAP_PAGES, FrameArena, MAX_READ_GAP_PAGES, MAX_READ_PAGES, MAX_VALUE_PAGES, Point,
@@ -2041,8 +2044,9 @@ pub trait PageSink {
 
     /// Appends `pages` as the next logical pages, in order. The builder
     /// hands over closed groups in runs of at least [`DRAIN_PAGES`] pages,
-    /// and the large region, filter and each index level whole, so a file
-    /// sink makes one write per run. By default, `append` per page.
+    /// the large region in runs of at most 1 MiB, and the filter and each
+    /// index level whole, so a file sink makes one write per run. By
+    /// default, `append` per page.
     fn append_pages(&mut self, pages: &[PageBuf]) -> Result<()> {
         pages.iter().try_for_each(|p| self.append(p))
     }
@@ -2116,8 +2120,9 @@ impl PageSink for FileSink {
 }
 
 /// The caller's budget for what a builder buffers (decision "G3 scope":
-/// the large region is buffered and charged to the background share). The
-/// builder calls `set` with its buffered bytes whenever they change, and
+/// large values given as bytes are buffered and charged to the background
+/// share; slice MEM-2: those a compaction leaves in its inputs, or a flush in
+/// its memtable, are not). The builder calls `set` with its buffered bytes whenever they change, and
 /// `set(0)` when it is finished or dropped.
 pub trait BuildCharge: Send + std::fmt::Debug {
     fn set(&mut self, bytes: u64);
@@ -2554,6 +2559,26 @@ impl<S: PageSink> Table2Builder<S> {
         self.account(key, seq, original, value.len())
     }
 
+    /// Slice MEM-2: [`Table2Builder::add_original`] of a large value of a
+    /// compaction's input or a flush's memtable, which stays there until
+    /// `finish` copies it.
+    pub(crate) fn add_large_original(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        large: &LargeSource,
+    ) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let Some(groups) = self.groups.as_mut() else {
+            return Err(Error::Poisoned);
+        };
+        groups.add_large(key, seq, large)?;
+        self.account(key, seq, original, large.len())
+    }
+
     /// The footer's totals for the entry just added (`value_len` bytes as
     /// the table holds them: F15), then the drain and the charge.
     #[inline]
@@ -2623,7 +2648,7 @@ impl<S: PageSink> Table2Builder<S> {
         set_charge(&mut self.charge, &mut self.charged, now);
     }
 
-    /// Bytes the builder buffers now (the open group, the large region,
+    /// Bytes the builder buffers now (the open group, large values it owns,
     /// filter hashes, index entries): what the charge holds.
     pub fn buffered_bytes(&self) -> u64 {
         let hashes = if self.keep_hashes {
@@ -2663,6 +2688,12 @@ impl<S: PageSink> Table2Builder<S> {
     /// pages, the index pages and the footer, then calls
     /// [`PageSink::finish`]. `InvalidArgument` when no entry was added.
     pub fn finish(self) -> Result<(S, Table2Meta)> {
+        self.finish_attributed().map_err(|e| e.error)
+    }
+
+    /// Slice MEM-2: [`Table2Builder::finish`], an error that came from
+    /// reading a large value out of an input table naming that table.
+    pub(crate) fn finish_attributed(self) -> std::result::Result<(S, Table2Meta), BuildError> {
         self.finish_inner(None)
     }
 
@@ -2682,39 +2713,45 @@ impl<S: PageSink> Table2Builder<S> {
                 f(each);
             }
         }))
+        .map_err(|e| e.error)
     }
 
     /// `key_hashes`: the caller's hashes (see `finish_with_key_hashes`),
     /// or `None` for those `add` kept.
-    fn finish_inner(mut self, key_hashes: Option<&mut KeyHashes<'_>>) -> Result<(S, Table2Meta)> {
+    fn finish_inner(
+        mut self,
+        key_hashes: Option<&mut KeyHashes<'_>>,
+    ) -> std::result::Result<(S, Table2Meta), BuildError> {
         if self.poisoned {
-            return Err(Error::Poisoned);
+            return Err(Error::Poisoned.into());
         }
         let range_dels = self.range_dels.take();
         if self.stats.entries == 0 {
             return match range_dels {
-                None => Err(invalid("finish with no entries")),
-                Some(l) => self.finish_entry_free(l, key_hashes),
+                None => Err(invalid("finish with no entries").into()),
+                Some(l) => Ok(self.finish_entry_free(l, key_hashes)?),
             };
         }
         if !self.keep_hashes && key_hashes.is_none() {
-            return Err(invalid(
-                "a builder without hashes finishes with the key hashes",
-            ));
+            return Err(invalid("a builder without hashes finishes with the key hashes").into());
         }
         let (Some(groups), Some(mut sink)) = (self.groups.take(), self.sink.take()) else {
-            return Err(Error::Poisoned);
+            return Err(Error::Poisoned.into());
         };
         let largest = groups.last_key().to_vec();
         let k = self.kernels;
         let (id, seed) = (self.identity, self.seed);
 
-        // The last groups, then the large region: each handed to the sink
-        // from its own buffer (the charge still holds both).
+        // The last groups, then the large region: owned values from their
+        // own pieces (the charge still holds both), those left in an input
+        // table or a memtable through one buffer, charged before it exists.
         let (region, large, ilv_map) = groups.finish_split()?;
         sink.append_pages(&region.pages)?;
-        sink.append_pages(&large)?;
-        drop(large);
+        let with_buffer = self.charged + large.copy_buffer_bytes() as u64;
+        set_charge(&mut self.charge, &mut self.charged, with_buffer);
+        large.write(region.group_pages, id.object_id, seed, k, &mut |p| {
+            sink.append_pages(p)
+        })?;
         for r in &region.refs {
             self.level0
                 .push(&r.last_key, r.last_seq, r.page, r.run, r.front);
@@ -2723,7 +2760,7 @@ impl<S: PageSink> Table2Builder<S> {
             (region.key_pages, region.group_pages, region.large_pages);
         drop(region);
         if self.level0.len() as u64 != u64::from(key_pages) {
-            return Err(invalid("the key pages and their index entries disagree"));
+            return Err(invalid("the key pages and their index entries disagree").into());
         }
         // What `finish` holds from here besides what it allocates next.
         let held = self.level0.memory_bytes()
@@ -2784,7 +2821,8 @@ impl<S: PageSink> Table2Builder<S> {
                     return Err(invalid(format!(
                         "{count} key hashes given for {} distinct keys",
                         self.stats.distinct_keys
-                    )));
+                    ))
+                    .into());
                 }
                 filter
             }
@@ -6374,6 +6412,25 @@ impl Table2 {
         Ok(())
     }
 
+    /// Slice MEM-2: the large extent `r` of this table, unread: a
+    /// compaction's output copies it at its `finish`.
+    fn large_input(&self, r: &LargeRef) -> Result<LargeInput> {
+        large_extent_pages(r, self.footer.large_pages)?;
+        let first = self
+            .footer
+            .large_first
+            .checked_add(r.first_page)
+            .ok_or_else(|| corrupt("a large extent past 2^32"))?;
+        let file = Arc::clone(&self.file);
+        Ok(LargeInput::new(
+            file,
+            self.footer.object_id,
+            self.seed,
+            first,
+            r,
+        ))
+    }
+
     /// Reads and verifies the large extent `r` into `out` (replacing it).
     fn read_large_into(&self, r: &LargeRef, out: &mut Vec<u8>) -> Result<()> {
         let pages = large_extent_pages(r, self.footer.large_pages)?;
@@ -8031,6 +8088,7 @@ pub struct Table2Iter<
     rev: bool,
     /// IL4 review round 1 (ruling 1): a compaction input (design 06
     /// §I.3.2): checks I6 and I7 as the groups pass. User iterators do not.
+    /// Slice MEM-2: and leaves large values unread.
     input: bool,
     /// IL5-IL8 review round 1 (ruling 3 d): the ILV-only state, allocated
     /// once when the iterator is made over an ILV table; `None` over a
@@ -8681,7 +8739,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// IL4 review round 1 (ruling 1): a compaction input (design 06
     /// §I.3.2): checks I6 and I7 as the groups pass, and lends an ILV
     /// group's covered pages from the read-ahead buffer (§I.4.3). For an
-    /// iterator with no cache that reads forward.
+    /// iterator with no cache that reads forward. Slice MEM-2: it reads no
+    /// large value: such an entry has an empty `value`, and
+    /// [`Table2Iter::large_input`] says where the value is.
     pub(crate) fn compaction_input(mut self) -> Self {
         self.input = true;
         self
@@ -10655,6 +10715,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                         Src::Owned
                     }
                 }
+                // Slice MEM-2: a compaction takes the reference
+                // ([`Table2Iter::large_input`]).
+                ValueLoc::Large(_) if self.input => Src::Empty,
                 ValueLoc::Large(r) => {
                     if let Err(e) = t.read_large_into(&r, &mut self.value) {
                         self.meta = None;
@@ -10705,6 +10768,16 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 .and_then(|st| st.carried.get(lo..hi))
                 .ok_or_else(|| corrupt("a value past its carried page"))?,
         })
+    }
+
+    /// Slice MEM-2: the large value of the entry a compaction input last
+    /// yielded (with an empty `value`), where the table holds it; `None`
+    /// for any other entry.
+    pub(crate) fn large_input(&self) -> Result<Option<LargeInput>> {
+        match &self.entry.value {
+            ValueLoc::Large(r) if self.input => lent(&self.table).large_input(r).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Slice OPT1 (speed item 1): the stored bytes of the packed entry

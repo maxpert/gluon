@@ -936,52 +936,19 @@ pub(crate) fn check_large(
 ) -> std::result::Result<(), LargeFault> {
     check_large_bounds(r, u64::from(ctx.large_pages))
         .map_err(|m| corrupt(format!("large reference: {m}")))?;
-    let segments = r.segments() as usize;
     let first = r.first_page as usize;
+    // The extent's first logical page.
+    let base = u64::from(ctx.group_pages) + first as u64;
     let dir_pages = r.dir_pages() as usize;
-    let mut dir = Vec::with_capacity(segments);
+    let mut dir = Vec::with_capacity(r.segments() as usize);
     for d in 0..dir_pages {
-        let rel = first + d;
-        let no = u64::from(ctx.group_pages) + rel as u64;
         let b = src
-            .pages(rel, 1)?
+            .pages(first + d, 1)?
             .first()
-            .ok_or_else(|| corrupt(format!("large directory at {no}: not read")))?;
-        if let Err(error) = check_trailer(
-            b,
-            ctx.seed,
-            ctx.object_id,
-            no,
-            PAGE_TYPE_LARGE_DIR,
-            "large directory",
-        ) {
-            let checksum = xxh3(&b[..T_CHECKSUM], ctx.seed) != rd64(b, T_CHECKSUM);
-            return Err(LargeFault {
-                page: Some(no),
-                checksum,
-                error,
-            });
-        }
-        let count = (segments - DIR_ENTRIES * d).min(DIR_ENTRIES);
-        dir.extend((0..count).map(|j| rd64(b, 8 * j)));
-        if !all_zero(&b[8 * count..PAYLOAD_END]) {
-            return Err(LargeFault {
-                page: Some(no),
-                checksum: false,
-                error: corrupt(format!(
-                    "large directory at {no}: payload past its entries is not zero"
-                )),
-            });
-        }
+            .ok_or_else(|| corrupt(format!("large directory at {}: not read", base + d as u64)))?;
+        check_large_dir_page(r, ctx.object_id, ctx.seed, base, d, b, &mut dir)?;
     }
-    let bytes: Vec<u8> = dir.iter().flat_map(|h| h.to_le_bytes()).collect();
-    if xxh3(&bytes, SEED_FILE) != r.check {
-        return Err(LargeFault {
-            page: Some(u64::from(ctx.group_pages) + first as u64),
-            checksum: false,
-            error: corrupt("large reference: check does not match the directory"),
-        });
-    }
+    check_large_directory(r, base, &dir)?;
     let len = r.len as usize;
     let mut page = first + dir_pages;
     for (j, &want) in dir.iter().enumerate() {
@@ -993,25 +960,101 @@ pub(crate) fn check_large(
         if padded.len() != np * PAGE_SIZE {
             return Err(corrupt(format!("large segment {j}: not read whole")).into());
         }
-        if xxh3(padded, SEED_FILE) != want {
-            return Err(LargeFault {
-                page: Some(no),
-                checksum: true,
-                error: corrupt(format!(
-                    "large segment {j}: does not match its directory entry"
-                )),
-            });
-        }
-        if !all_zero(&padded[seg_len..]) {
-            return Err(LargeFault {
-                page: Some(no),
-                checksum: false,
-                error: corrupt(format!("large segment {j}: padding not zero")),
-            });
-        }
+        check_large_segment(r, no, j, want, padded)?;
         if let Some(v) = out.as_deref_mut() {
             v.extend_from_slice(&padded[..seg_len]);
         }
+    }
+    Ok(())
+}
+
+/// Checks directory page `d` of the extent `r` of table `(object_id,
+/// seed)`, whose first logical page is `base`, and appends its entries to
+/// `dir` (the entries of the pages before it).
+pub(super) fn check_large_dir_page(
+    r: &LargeRef,
+    object_id: u64,
+    seed: u64,
+    base: u64,
+    d: usize,
+    b: &PageBuf,
+    dir: &mut Vec<u64>,
+) -> std::result::Result<(), LargeFault> {
+    let no = base + d as u64;
+    if let Err(error) = check_trailer(
+        b,
+        seed,
+        object_id,
+        no,
+        PAGE_TYPE_LARGE_DIR,
+        "large directory",
+    ) {
+        let checksum = xxh3(&b[..T_CHECKSUM], seed) != rd64(b, T_CHECKSUM);
+        return Err(LargeFault {
+            page: Some(no),
+            checksum,
+            error,
+        });
+    }
+    let segments = r.segments() as usize;
+    let count = segments.saturating_sub(DIR_ENTRIES * d).min(DIR_ENTRIES);
+    dir.extend((0..count).map(|j| rd64(b, 8 * j)));
+    if !all_zero(&b[8 * count..PAYLOAD_END]) {
+        return Err(LargeFault {
+            page: Some(no),
+            checksum: false,
+            error: corrupt(format!(
+                "large directory at {no}: payload past its entries is not zero"
+            )),
+        });
+    }
+    Ok(())
+}
+
+/// Checks `r.check` against the extent's whole directory `dir`.
+pub(super) fn check_large_directory(
+    r: &LargeRef,
+    base: u64,
+    dir: &[u64],
+) -> std::result::Result<(), LargeFault> {
+    let bytes: Vec<u8> = dir.iter().flat_map(|h| h.to_le_bytes()).collect();
+    if xxh3(&bytes, SEED_FILE) != r.check {
+        return Err(LargeFault {
+            page: Some(base),
+            checksum: false,
+            error: corrupt("large reference: check does not match the directory"),
+        });
+    }
+    Ok(())
+}
+
+/// Checks segment `j` of `r`, `padded` (its whole pages, from logical page
+/// `no`), against its directory entry `want`, and its padding.
+pub(super) fn check_large_segment(
+    r: &LargeRef,
+    no: u64,
+    j: usize,
+    want: u64,
+    padded: &[u8],
+) -> std::result::Result<(), LargeFault> {
+    if xxh3(padded, SEED_FILE) != want {
+        return Err(LargeFault {
+            page: Some(no),
+            checksum: true,
+            error: corrupt(format!(
+                "large segment {j}: does not match its directory entry"
+            )),
+        });
+    }
+    let seg_len = (r.len as usize)
+        .saturating_sub(SEGMENT_SIZE * j)
+        .min(SEGMENT_SIZE);
+    if !padded.get(seg_len..).is_some_and(all_zero) {
+        return Err(LargeFault {
+            page: Some(no),
+            checksum: false,
+            error: corrupt(format!("large segment {j}: padding not zero")),
+        });
     }
     Ok(())
 }

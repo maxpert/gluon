@@ -28,7 +28,9 @@
 //!   so `get` and the iterators seek with a stack-held `(key, seq)` probe.
 //! - **Iterators stream.** [`Memtable::range`] and [`Memtable::iter`] hold
 //!   an `Arc` of the map and refill a small bounded buffer (at most
-//!   [`REFILL`] entries) by seeking strictly past the last entry they read.
+//!   [`REFILL`] entries, and [`REFILL_BYTES`] before the last of them) by
+//!   seeking strictly past the last entry they read. A flush's cursor
+//!   ([`Memtable::flush_range`]) does not copy large values.
 //!   A step is amortised O(1); nothing copies the map.
 //! - **Accounting.** `approximate_bytes` and `max_seq` are atomics.
 
@@ -46,8 +48,9 @@ use crossbeam_epoch as epoch;
 use crossbeam_skiplist::base::{self, SkipList};
 
 use crate::budget::{Ledger, ReaderCharge};
+use crate::error::{Error, Result};
 use crate::key::{Kind, Seq, key_hash};
-use crate::page::{Canary, planted};
+use crate::page::{Canary, RUN_VALUE_MAX, planted};
 use crate::range_del::MemFrags;
 use crate::table_cache::TableCache;
 
@@ -76,6 +79,10 @@ const AVG_TOWER_POINTERS: usize = 2;
 
 /// Largest number of entries one refill of an iterator's buffer reads.
 pub(crate) const REFILL: usize = 64;
+
+/// Slice MEM-2: key and value bytes a refill copies before it stops, having
+/// read at least one entry: it holds less than this and one more entry.
+const REFILL_BYTES: usize = 256 << 10;
 
 /// Entries the first refill reads; each later refill reads twice as many
 /// as the one before, up to [`REFILL`]. A scan over several sources often
@@ -582,12 +589,7 @@ impl Memtable {
 
     /// Slice 049d: adds `[start, end) @ seq` to the list and charges it, as
     /// the WAL replay does op by op (one writer, no reader yet).
-    pub(crate) fn insert_range(
-        &self,
-        start: &[u8],
-        end: Option<&[u8]>,
-        seq: Seq,
-    ) -> crate::error::Result<()> {
+    pub(crate) fn insert_range(&self, start: &[u8], end: Option<&[u8]>, seq: Seq) -> Result<()> {
         let cur = self.range_dels();
         let before = cur.as_ref().map_or(0, |f| f.bytes());
         let next = match &cur {
@@ -637,10 +639,19 @@ impl Memtable {
     /// streams the entries with `seq <=` that value. Writers are serialised
     /// and assign increasing seqs, so those are exactly the entries present
     /// at the call, and later inserts never appear. It holds its own `Arc`
-    /// of the map, so it may outlive the memtable. Flush reads through it.
+    /// of the map, so it may outlive the memtable.
     pub fn iter(&self) -> MemIter {
         let max_seq = self.max_seq();
         MemIter(Cursor::new(Arc::clone(&self.map), b"", max_seq))
+    }
+
+    /// Slice MEM-2: the entries of [`Memtable::iter`], lent, for a flush. A
+    /// large value (over 64 KiB) is not copied: [`MemRange::value`] is empty
+    /// for it, and [`MemRange::left_value`] says where it is.
+    pub(crate) fn flush_range(&self) -> MemRange {
+        let mut c = Cursor::new(Arc::clone(&self.map), b"", self.max_seq());
+        c.leave_over = RUN_VALUE_MAX;
+        MemRange(c)
     }
 }
 
@@ -744,6 +755,9 @@ struct Cursor {
     max_seq: Seq,
     /// Entries the next refill reads at most.
     refill: usize,
+    /// Slice MEM-2: a forward refill leaves a value longer than this in the
+    /// map ([`LEFT`]); `usize::MAX`, but for a flush's cursor.
+    leave_over: usize,
     /// A refill reached the end of the map (in reverse: its start).
     done: bool,
     /// Slice 048b (R3): the cursor walks backwards. The buffer then holds
@@ -774,6 +788,11 @@ struct Slot {
     kind: Kind,
 }
 
+/// Slice MEM-2: the `val_start` of a value left in the map, whose slot's
+/// `val_end` is its length. No range starts there, so the slot's bytes in
+/// the value buffer are none.
+const LEFT: usize = usize::MAX;
+
 impl fmt::Debug for Cursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cursor")
@@ -801,6 +820,7 @@ impl Cursor {
             after: None,
             max_seq,
             refill: FIRST_REFILL,
+            leave_over: usize::MAX,
             done: false,
             rev: false,
             from_end: false,
@@ -1057,7 +1077,8 @@ impl Cursor {
     }
 
     /// Reads up to `self.refill` entries past the position into the buffer
-    /// (skipping those above `max_seq`), replacing what it held, and moves
+    /// (skipping those above `max_seq`; fewer once [`REFILL_BYTES`] are
+    /// copied), replacing what it held, and moves
     /// the position to the last one read; sets `done` if the map ended
     /// first.
     fn fill(&mut self) {
@@ -1091,23 +1112,29 @@ impl Cursor {
                 // size, and not at all once it holds a full refill.
                 let left = REFILL.saturating_sub(read);
                 reserve_for(&mut self.keys, k.key.len(), left);
-                reserve_for(&mut self.vals, v.value.len(), left);
                 let key_start = self.keys.len();
                 self.keys.extend_from_slice(&k.key);
-                let val_start = self.vals.len();
-                self.vals.extend_from_slice(&v.value);
+                let len = v.value.len();
+                let (val_start, val_end) = if len > self.leave_over {
+                    (LEFT, len)
+                } else {
+                    reserve_for(&mut self.vals, len, left);
+                    let start = self.vals.len();
+                    self.vals.extend_from_slice(&v.value);
+                    (start, self.vals.len())
+                };
                 self.slots.push(Slot {
                     prefix: k.prefix,
                     key_start,
                     key_end: self.keys.len(),
                     val_start,
-                    val_end: self.vals.len(),
+                    val_end,
                     seq: k.seq,
                     kind: v.kind,
                 });
             }
             read += 1;
-            if read == limit {
+            if read == limit || self.keys.len() + self.vals.len() >= REFILL_BYTES {
                 last = Some(e);
                 break;
             }
@@ -1125,7 +1152,7 @@ impl Cursor {
 
     /// Slice 048b (R3): the reverse refill. Reads up to `self.refill`
     /// entries backwards from the position (skipping those above
-    /// `max_seq`) into the buffer, in the order read (internal order
+    /// `max_seq`; fewer once [`REFILL_BYTES`] are copied) into the buffer, in the order read (internal order
     /// descending), and moves the position to the last one read; sets
     /// `done` if the map's start came first. The position is `(key, 0)`
     /// inclusive before the first refill of a `seek_rev` (every version of
@@ -1179,7 +1206,7 @@ impl Cursor {
                 });
             }
             read += 1;
-            if read == limit {
+            if read == limit || self.keys.len() + self.vals.len() >= REFILL_BYTES {
                 last = Some(e);
                 break;
             }
@@ -1208,7 +1235,7 @@ fn reserve_for(buf: &mut Vec<u8>, len: usize, entries: usize) {
 }
 
 /// Most bytes a cursor buffer reserves ahead of need: see [`reserve_for`].
-const RESERVE_AHEAD: usize = 256 << 10;
+const RESERVE_AHEAD: usize = REFILL_BYTES;
 
 /// Slice 048b: the reverse refill's growth. Makes room in `buf` for `len`
 /// more bytes; if it must grow, for those and for `left` more entries at
@@ -1317,6 +1344,18 @@ impl MemRange {
         self.0.cur_value()
     }
 
+    /// Slice MEM-2: the current entry's value, if the cursor left it in the
+    /// map (only a [`Memtable::flush_range`] does).
+    pub(crate) fn left_value(&self) -> Option<MemValue> {
+        let s = self.0.slot().filter(|s| s.val_start == LEFT)?;
+        Some(MemValue {
+            map: Arc::clone(&self.0.map),
+            key: self.key().into(),
+            seq: s.seq,
+            len: s.val_end,
+        })
+    }
+
     /// Bytes of buffers the cursor holds (slice 048a, P3: a long-lived
     /// iterator charges them): its flat key, value and slot buffers and
     /// its position key.
@@ -1334,6 +1373,61 @@ impl Iterator for MemRange {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next()
+    }
+}
+
+/// Slice MEM-2: a value left in its memtable, by its key and seq. Each read
+/// looks it up again, so nothing borrows the map or holds an epoch guard in
+/// between. Its `Arc` of the map keeps the entry alive, whatever happens to
+/// the memtable, and an entry never changes once inserted.
+#[derive(Clone)]
+pub(crate) struct MemValue {
+    map: Arc<Map>,
+    key: Box<[u8]>,
+    seq: Seq,
+    len: usize,
+}
+
+impl fmt::Debug for MemValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemValue")
+            .field("key_len", &self.key.len())
+            .field("seq", &self.seq)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl MemValue {
+    /// The value's length.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Bytes held besides the struct.
+    pub(crate) fn held(&self) -> usize {
+        self.key.len()
+    }
+
+    /// Calls `f` with the value (of [`MemValue::len`] bytes), in place under
+    /// an epoch guard: `f` must be short, and do no I/O.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let probe = Probe::new(&self.key, self.seq);
+        let probe: &dyn LookupKey = &probe;
+        let guard = &epoch::pin();
+        self.map
+            .lower_bound(Bound::Included(probe), guard)
+            .filter(|e| e.key().seq == self.seq && *e.key().key == *self.key)
+            .map(|e| &e.value().value)
+            .filter(|v| v.len() == self.len)
+            .map(|v| f(v))
+            .ok_or_else(|| {
+                // Unreachable: see the type's docs.
+                Error::InvalidArgument(format!(
+                    "memtable: the value of {} B at seq {} is not where a flush left it",
+                    self.len, self.seq
+                ))
+            })
     }
 }
 
@@ -1512,6 +1606,92 @@ mod ruling_tests {
         assert!(c.skip_user_key());
         assert_eq!(c.cur_key(), b"c");
         assert!(!c.skip_user_key());
+    }
+
+    /// Slice MEM-2: a refill stops at its byte limit in both directions, at
+    /// every size of value around it, and loses or repeats no entry.
+    #[test]
+    fn refills_stop_at_the_byte_limit_both_ways() {
+        use super::REFILL_BYTES;
+        use std::sync::Arc;
+        let m = Arc::new(Memtable::new());
+        let longest = REFILL_BYTES + 1;
+        let lens = [
+            60 << 10,
+            0,
+            REFILL_BYTES,
+            1,
+            longest,
+            REFILL_BYTES - 1,
+            100 << 10,
+        ];
+        for i in 0..150u64 {
+            let len = lens[i as usize % lens.len()];
+            m.insert(
+                format!("k{i:04}").as_bytes(),
+                i + 1,
+                Kind::Value,
+                &vec![i as u8; len],
+            );
+        }
+        let mut c = m.range(b"");
+        let (mut seen, mut most) = (0, 0);
+        while c.advance() {
+            seen += 1;
+            assert_eq!(c.seq(), seen);
+            assert_eq!(c.value().len(), lens[(seen as usize - 1) % lens.len()]);
+            assert!(c.value().iter().all(|&b| b == (seen - 1) as u8));
+            most = most.max(c.0.vals.len());
+        }
+        assert_eq!(seen, 150);
+        c.seek_to_last();
+        while c.prev() {
+            assert_eq!(c.seq(), seen);
+            assert_eq!(c.value().len(), lens[(seen as usize - 1) % lens.len()]);
+            seen -= 1;
+            most = most.max(c.0.vals.len());
+        }
+        assert_eq!(seen, 0);
+        assert!(most < REFILL_BYTES + longest, "{most} B in one refill");
+    }
+
+    /// Slice MEM-2: a flush's cursor copies values up to 64 KiB and leaves
+    /// longer ones, each found again at its own version, also once the
+    /// memtable is gone.
+    #[test]
+    fn a_flush_range_leaves_large_values() {
+        use crate::page::RUN_VALUE_MAX;
+        let m = Memtable::new();
+        let want = [
+            (&b"a"[..], 4, RUN_VALUE_MAX + 1),
+            (b"a", 2, RUN_VALUE_MAX + 2),
+            (b"b", 3, RUN_VALUE_MAX),
+            (b"c", 1, 10),
+        ];
+        for &(k, seq, len) in &want {
+            m.insert(k, seq, Kind::Value, &vec![seq as u8; len]);
+        }
+        let mut c = m.flush_range();
+        let mut left = Vec::new();
+        for &(k, seq, len) in &want {
+            assert!(c.advance());
+            assert_eq!((c.key(), c.seq()), (k, seq));
+            match c.left_value() {
+                Some(v) => {
+                    assert_eq!((v.len(), c.value()), (len, &b""[..]));
+                    left.push((v, seq));
+                }
+                None => assert_eq!(c.value(), vec![seq as u8; len]),
+            }
+        }
+        assert!(!c.advance());
+        assert!(c.left_value().is_none());
+        assert!(c.buffer_bytes() < 512 << 10, "{} B", c.buffer_bytes());
+        drop((c, m));
+        assert_eq!(left.len(), 2);
+        for (v, seq) in left {
+            assert!(v.read(|b| b == vec![seq as u8; v.len()]).unwrap());
+        }
     }
 
     /// maintainer ruling (slice 016): the charge is derived from the
