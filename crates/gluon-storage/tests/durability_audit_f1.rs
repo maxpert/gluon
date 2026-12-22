@@ -1,6 +1,4 @@
-//! Slice 030, F1 and G1:
-//! open must not delete tables on the word of a manifest edit it never made
-//! durable.
+//! Open must not delete tables on the word of a manifest edit it never made durable.
 //!
 //! A compaction appends its edit `{RemoveTable(inputs), AddTable(outputs)}`;
 //! the bytes reach the page cache but the sync does not complete, either
@@ -10,10 +8,9 @@
 //! is: a power loss in between would leave the durable old manifest naming
 //! tables that are gone.
 //!
-//! Both tests sweep a power cut over **every** mutating op of that open
-//! (G1: measured on a fork, not a fixed `below(12)`), then lose power with
-//! several seeds, then reopen: every pair must reopen with all acked data.
-//! A failure lists how many `(n, m, seed)` triples failed and the first few.
+//! Both tests sweep a power cut over **every** mutating op of that open (their number is measured
+//! on a fork), then lose power with several seeds, then reopen: every pair must reopen with all
+//! acked data. A failure lists how many `(n, m, seed)` triples failed and the first few.
 //!
 //! Seeds per cut: `GLUON_AUDIT_SEEDS` (default 16 in release, 4 in debug);
 //! `GLUON_AUDIT_SEED=s` runs one.
@@ -138,10 +135,9 @@ fn f1_cut_compaction_then_cut_open_then_power_loss_keeps_every_table() {
     report(&failures);
 }
 
-/// G2 (a), the EIO variant: the compaction's manifest sync fails, which
-/// poisons the store; the same boot reopens (the failed edit is readable
-/// but will never be durable), with a cut swept over that open, then power
-/// is lost. Every reopen must hold every key.
+/// The EIO variant: the compaction's manifest sync fails, which poisons the store; the same boot
+/// reopens (the failed edit is readable but will never be durable), with a cut swept over that
+/// open, then power is lost. Every reopen must hold every key.
 #[test]
 fn f1_manifest_sync_eio_then_same_boot_open_then_power_loss_keeps_every_table() {
     let (fs, db, model) = two_l0_tables();

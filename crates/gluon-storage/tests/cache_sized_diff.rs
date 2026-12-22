@@ -1,17 +1,15 @@
-//! Slice 021 (the block cache holds right-sized blocks), acceptance 5:
-//! `get`, `multi_get` and scans against a `BTreeMap` model, on a store
-//! whose `Fs` returns every block inside an oversized aligned buffer
-//! (`SizedFs`, modes `Aligned` and `Wide`, see `cache_sized_util`) and
-//! whose cache is small, so that eviction churns. Writes, deletes,
-//! flushes, compactions and a reopen run between the reads. Every byte
-//! outside a block's range in its buffer is junk, so a copy of the wrong
-//! range shows as a wrong result.
+//! The block cache holds right-sized blocks: `get`, `multi_get` and scans against a `BTreeMap`
+//! model, on a store whose `Fs` returns every block inside an oversized aligned buffer (`SizedFs`,
+//! modes `Aligned` and `Wide`, see `cache_sized_util`) and whose cache is small, so that eviction
+//! churns. Writes, deletes, flushes, compactions and a reopen run between the reads. Every byte
+//! outside a block's range in its buffer is junk, so a copy of the wrong range shows as a wrong
+//! result.
 //!
 //! Also: the cache's charge stays within its capacity, and the same
 //! workload under an exact-size `Fs` gives the same transcript.
 //!
-//! Slice 040 re-baseline: table v2 reads whole pages at page offsets, so
-//! only `Wide` must oversize (the premise at the end of `run`).
+//! Tables are read in whole pages at page offsets, so only `Wide` must oversize (the premise at the
+//! end of `run`).
 //!
 //! Seeds: `GLUON_CACHE_SIZED_DIFF_SEEDS` (default 6, every mode and size once);
 //! `GLUON_CACHE_SIZED_DIFF_SEED` replays one. The seed picks the mode,
@@ -224,9 +222,8 @@ fn run(seed: u64, mode: Mode) -> Vec<u64> {
     assert!(all == want, "{}", ctx("final scan"));
     let mut crng = SimRng::new(seed ^ 0xF1A1);
     check(&db, &m, &mut crng, cap, &ctx("final"), &mut log);
-    // Slice 040 re-baseline: table v2 reads whole pages at page offsets,
-    // so `Aligned` returns exact buffers and only `Wide` oversizes (v1's
-    // unaligned blocks made both oversize).
+    // Tables are read in whole pages at page offsets, so `Aligned` returns exact buffers and only
+    // `Wide` oversizes.
     if mode == Mode::Wide {
         assert!(
             fs.ctl.oversized() > 0,

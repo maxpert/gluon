@@ -1,35 +1,28 @@
-//! Slice CE, C9a (design 06 §I.6, §11.1, §4.7): `Options::compression`,
-//! the reserve's encode terms and the minimum-budget fallback.
+//! `Options::compression`, the encode terms of the background memory reserve, and the fallback at a
+//! minimum budget.
 //!
-//! - **`CompressionOptions::off()`:** both codecs `None`, the other fields
-//!   the documented defaults (`min_value_bytes` 512, `threads` 2,
-//!   `decoder_contexts` CC's). `options_defaults.rs` has the defaults.
+//! - **`CompressionOptions::off()`:** both codecs `None`, the other fields the documented values
+//!   (`min_value_bytes` 512, `threads` 2, `decoder_contexts` `DEFAULT_DECODER_CONTEXTS`).
+//!   `options_defaults.rs` has the defaults.
 //! - **Validation at open:** `min_value_bytes` outside `64..=65,536` and
 //!   `threads` outside `1..=16` are `InvalidArgument` naming the field and
 //!   its range; each bound itself opens. Nothing is clamped.
-//! - **The reserve (§4.7):** "compression on" is `codec ≠ None` or
-//!   `bottommost_codec = Some(Simdlz)`. Off, the terms are today's to the
-//!   byte; on, the flush and the compaction terms each grow by at least
-//!   the §4.7 rows that are measured or fixed: the prefix buffer (4 MiB +
-//!   256 KiB), the `EncoderDict` (131,135 B), the trainer's peak (591 KB,
-//!   counted as 591,000 B), and per encode thread a `ValueEncoder`'s
-//!   `memory_bytes()` (its `Compressor` and verify context). The
-//!   compaction term grows by at least the flush term's growth (it adds
-//!   the input decoders, §4.7's last row). The terms grow with `threads`
-//!   and depend on the options alone, never on `memory_budget`.
-//! - **The minimum-budget fallback (§4.7 steps 1-3):** at the budget that
-//!   holds the full reserve exactly, `WriteMode::Dictionaries` and the
-//!   background limit is `background_reserve`; one byte less,
-//!   `NoDictionary`, the limit is the no-dictionary terms' sum, and a
-//!   flush of 6 MiB of compressible values writes a packed table with no
-//!   dictionary; one byte under the no-dictionary need, `InvalidArgument`
-//!   naming the budget needed. The mode is not sticky: a reopen with the
+//! - **The reserve:** "compression on" is `codec ≠ None` or `bottommost_codec = Some(Simdlz)`. Off,
+//!   the terms are exactly those without compression; on, the flush and the compaction terms each
+//!   grow by at least the parts whose size is measured or fixed: the prefix buffer (4 MiB + 256
+//!   KiB), the `EncoderDict` (131,135 B), the trainer's peak (591 KB, counted as 591,000 B), and
+//!   per encode thread a `ValueEncoder`'s `memory_bytes()` (its `Compressor` and verify context).
+//!   The compaction term grows by at least the flush term's growth (it adds the input decoders).
+//!   The terms grow with `threads` and depend on the options alone, never on `memory_budget`.
+//! - **The minimum-budget fallback:** at the budget that holds the full reserve exactly,
+//!   `WriteMode::Dictionaries` and the background limit is `background_reserve`; one byte less,
+//!   `NoDictionary`, the limit is the no-dictionary terms' sum, and a flush of 6 MiB of
+//!   compressible values writes a packed table with no dictionary; one byte under the no-dictionary
+//!   need, `InvalidArgument` naming the budget needed. The mode is not sticky: a reopen with the
 //!   full budget trains again. Both codecs `None`: `WriteMode::Off`.
 //!
-//! The exact encode terms are the implementer's (§4.7 sizes the window
-//! and the input decoders by model only); these tests pin the measured
-//! lower bounds and the structure, and `memory_budget_reserve.rs`
-//! measures compressed jobs against the terms.
+//! These tests pin measured lower bounds and the structure, not the exact encode terms;
+//! `memory_budget_reserve.rs` measures compressed jobs against the terms.
 //!
 //! Run: `cargo test -p gluon-storage --release --test ce_options`.
 
@@ -51,12 +44,11 @@ use gluon_storage::{Db, Error, Options};
 
 use ce_util::*;
 
-/// §4.7: the prefix buffer, one output at a time.
+/// The prefix buffer, one output at a time.
 const PREFIX: u64 = (4 << 20) + (256 << 10);
-/// §4.7: the `EncoderDict` (measured, plan §1).
+/// The `EncoderDict` (measured).
 const ENC_DICT: u64 = 131_135;
-/// §4.7: the trainer's peak (591 KB measured, `pocmem`), at its smaller
-/// reading.
+/// The trainer's peak (591 KB measured), rounded down.
 const TRAINER: u64 = 591_000;
 const MIB: u64 = 1 << 20;
 
@@ -86,8 +78,8 @@ fn open_with(f: impl FnOnce(&mut Options)) -> gluon_storage::Result<Db> {
     Db::open(verify_util::arc(&fs), verify_util::dir(), o)
 }
 
-/// §I.6 "Validation at open": every out-of-range value is
-/// `InvalidArgument` naming the field and the range; nothing is clamped.
+/// Validation at open: every out-of-range value is `InvalidArgument` naming the field and the
+/// range; nothing is clamped.
 #[test]
 fn out_of_range_writer_options_are_rejected_naming_the_field() {
     type Set = fn(&mut Options);
@@ -184,8 +176,8 @@ fn with(f: impl FnOnce(&mut Options)) -> Options {
     o
 }
 
-/// §4.7: off, today's terms to the byte (14,555,312 B at the defaults);
-/// on, each term grows by at least the measured rows.
+/// Off, exactly the terms without compression (14,555,312 B at the defaults); on, each term grows
+/// by at least the measured rows.
 #[test]
 fn compression_on_adds_the_encode_terms_to_both_jobs() {
     let off = Options::legacy_runs();
@@ -220,7 +212,7 @@ fn compression_on_adds_the_encode_terms_to_both_jobs() {
         eprintln!("{name}: flush +{df} B, compaction +{dc} B (floor {floor} B)");
         assert!(
             df >= floor,
-            "{name}: the flush term grew by {df} B, under the §4.7 rows ({floor} B)"
+            "{name}: the flush term grew by {df} B, under the measured parts ({floor} B)"
         );
         assert!(
             dc >= df,
@@ -268,9 +260,9 @@ fn the_encode_terms_grow_with_threads_and_not_with_the_budget() {
     assert!(f1 < f2, "threads 1: a smaller term ({f1} B against {f2} B)");
 }
 
-/// §4.7 step 2: the no-dictionary terms drop exactly the dictionary rows
-/// (at least the prefix, the `EncoderDict` and the trainer), keep the
-/// encode contexts, and equal today's terms with compression off.
+/// The no-dictionary terms drop exactly the dictionary's parts (at least the prefix, the
+/// `EncoderDict` and the trainer), keep the encode contexts, and equal the full terms with
+/// compression off.
 #[test]
 fn the_no_dictionary_terms_drop_the_dictionary_rows() {
     let off = Options::legacy_runs();
@@ -316,8 +308,8 @@ fn big_pairs() -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-/// §4.7 "The minimum-budget fallback is deterministic": the mode at open,
-/// from the options alone; reported; not sticky.
+/// The minimum-budget fallback is deterministic: the mode at open, from the options alone;
+/// reported; not sticky.
 #[test]
 fn the_minimum_budget_fallback_picks_the_mode_at_open() {
     let base = fallback_opts();
@@ -330,7 +322,7 @@ fn the_minimum_budget_fallback_picks_the_mode_at_open() {
     );
     let fs = SimFs::new();
 
-    // Step 1: the full reserve fits.
+    // The full reserve fits.
     let mut o = base.clone();
     o.memory_budget = full;
     let db = open(&fs, &o, "full budget");
@@ -346,7 +338,7 @@ fn the_minimum_budget_fallback_picks_the_mode_at_open() {
     );
     db.close().unwrap();
 
-    // Step 2: one byte less: no-dictionary mode.
+    // One byte less: no-dictionary mode.
     let mut o = base.clone();
     o.memory_budget = full - 1;
     let db = open(&fs, &o, "budget one under full");
@@ -396,7 +388,7 @@ fn the_minimum_budget_fallback_picks_the_mode_at_open() {
         describe(&ts)
     );
 
-    // Step 3: under the no-dictionary need: refused, naming the need.
+    // Under the no-dictionary need: refused, naming the need.
     let mut o = base.clone();
     o.memory_budget = lean - 1;
     match Db::open(verify_util::arc(&SimFs::new()), verify_util::dir(), o) {

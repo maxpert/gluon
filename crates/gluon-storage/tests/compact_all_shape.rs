@@ -1,4 +1,4 @@
-//! Slice 023, acceptance 1: the shape `Db::compact_all` leaves.
+//! The shape `Db::compact_all` leaves.
 //!
 //! Fixed stores, built with small `table_bytes`, `level_base_bytes` and
 //! multipliers so that `compact()` (trigger-only) spreads them over several
@@ -19,8 +19,7 @@
 //! an input of some step); no stray table file is left; reads match the
 //! model, again after a reopen.
 //!
-//! Also here: a failed step poisons the store (requirement 3), and the
-//! store reopens with every write.
+//! Also here: a failed step poisons the store, and the store reopens with every write.
 //!
 //! Every case runs in `Inline`, `Manual` and `Threads` unless noted. Stores
 //! that end in a level small enough for its target, so that a `Threads`
@@ -45,10 +44,8 @@ use gluon_storage::{Db, Error, Options};
 
 const MODES: [Background; 3] = [Background::Inline, Background::Manual, Background::Threads];
 
-/// L1's target. Slice 040: a table v2 is at least four 4 KiB pages, so
-/// the 1 KiB `table_bytes` outputs are 16 KiB files; the targets
-/// grew 16 times (v1: 16 KiB), so that the fixtures spread over the same
-/// levels.
+/// L1's target. A table is at least four 4 KiB pages, so the 1 KiB `table_bytes` outputs are 16 KiB
+/// files; the target holds 16 of them.
 const BASE: u64 = 256 << 10;
 /// L1's target for the multiplier-3 fixtures (L2 192 KiB, L3 576 KiB):
 /// small enough that the first compaction reaches L3, large enough that L3
@@ -291,9 +288,8 @@ fn four_levels(st: &mut Store) {
 
 #[test]
 fn l0_to_l3_end_in_l3() {
-    // Not `Threads`, as before slice 040, when L3's target was below the
-    // data and a worker would move tables on once `compact_all` returned
-    // (now L3's target, 576 KiB, holds it).
+    // The deterministic modes only: in `Threads` a worker may move tables on once `compact_all`
+    // returned.
     for mode in [Background::Inline, Background::Manual] {
         full_compaction(
             mode,

@@ -1,23 +1,20 @@
-//! Slice 046 (§5, §8.1 to §8.3): a discrete-event simulation of the I/O
-//! gate in front of a simulated device. One thread, virtual time, no
-//! clock and no randomness but seeded `SimRng`s: the same inputs give the
-//! same events, bit for bit.
+//! A discrete-event simulation of the I/O gate in front of a simulated device. One thread, virtual
+//! time, no clock and no randomness but seeded `SimRng`s: the same inputs give the same events, bit
+//! for bit.
 //!
 //! # The device ([`Curve`])
 //!
-//! A [`SimDevice`] read as §5 states it: an op of `p` pages is served for
-//! `a + b·p` ns (times a jitter factor in `[1 − j, 1 + j]`, drawn from the
-//! device's seed) on the first of K channels to come free, and the device
-//! starts at most `iops_cap` ops per second: each op's service starts no
-//! earlier than `1e9 / iops_cap` ns after the previous op's start. Pacing
-//! the **starts** (not the completions) keeps a long op from blocking the
-//! completions of short ops issued after it. With the Mac fit this gives
-//! the evidence table: 9.59 µs at depth 1 (104K/s), 235K/s at 17 µs at
-//! depth 4, 34 µs at depth 8, and a knee of 3.
+//! In a [`SimDevice`], an op of `p` pages is served for `a + b·p` ns (times a jitter factor in `[1
+//! − j, 1 + j]`, drawn from the device's seed) on the first of K channels to come free, and the
+//! device starts at most `iops_cap` ops per second: each op's service starts no earlier than `1e9 /
+//! iops_cap` ns after the previous op's start. Pacing the **starts** (not the completions) keeps a
+//! long op from blocking the completions of short ops issued after it. With the Mac fit this gives
+//! the measured figures: 9.59 µs at depth 1 (104K/s), 235K/s at 17 µs at depth 4, 34 µs at depth 8,
+//! and a knee of 3.
 //!
-//! [`Curve::degrade_over`] (the QD128-style curve, §8.1): an op issued with
-//! more than that many ops in flight takes `1 / 0.95` times the start
-//! interval, so throughput falls 5% past that depth.
+//! [`Curve::degrade_over`] (the curve of a device that loses throughput past its best queue depth):
+//! an op issued with more than that many ops in flight takes `1 / 0.95` times the start interval,
+//! so throughput falls 5% past that depth.
 //!
 //! # The gate
 //!
@@ -759,7 +756,7 @@ impl<P: Policy> Des<P> {
             Ev::Complete => self.complete(c),
             Ev::Issue => self.issue(c),
         }
-        // Background with demand must always have an op in flight (§8.2).
+        // Background with demand must always have an op in flight.
         let bg_demand = self
             .clients
             .iter()
@@ -788,8 +785,7 @@ impl<P: Policy> Des<P> {
 }
 
 // ---------------------------------------------------------------------------
-// The static sweep (§8.1: "the knee is found by a static sweep in the same
-// loop")
+// The static sweep, which finds a curve's knee in the same loop
 
 /// One depth of a sweep.
 #[derive(Debug, Clone, Copy)]

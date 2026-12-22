@@ -1,21 +1,17 @@
-//! Slice 017 at the engine level: `Db` results are unchanged by the fence
-//! index. A seeded workload of puts, deletes, flushes, compactions and
-//! snapshots over keys that stress the fence (shape 3, `FF` runs, zero
-//! tails, a long shared prefix, hot keys with many versions) is checked
-//! against a `BTreeMap` model per snapshot: `get`, `multi_get`, `scan`,
-//! `get_at` and `scan_at`.
+//! The fence index at the engine level: it does not change what `Db` returns. A seeded workload of
+//! puts, deletes, flushes, compactions and snapshots over keys that stress the fence
+//! (`tenantTTT:entityEEEEE:IIIIIIII` keys, `FF` runs, zero tails, a long shared prefix, hot keys
+//! with many versions) is checked against a `BTreeMap` model per snapshot: `get`, `multi_get`,
+//! `scan`, `get_at` and `scan_at`.
 //!
-//! The same run also opens every table the engine wrote and checks that
-//! the positions resolved through the fence equal `partition_point` over
-//! the table's index, so the engine's own tables (flush and compaction
-//! outputs) are covered. Slice 040 re-baseline: the tables are v2, opened
-//! as `Table2` under their manifest identity; the index is level 0 (one
-//! entry per key page) and the fence is `Table2::fence_get` and
-//! `fence_seek`. `block_bytes` no longer applies, so the two `block_bytes`
-//! runs write the same tables.
+//! The same run also opens every table the engine wrote and checks that the positions resolved
+//! through the fence equal `partition_point` over the table's index, so the engine's own tables
+//! (flush and compaction outputs) are covered. The tables are opened as `Table2` under their
+//! manifest identity; the index is level 0 (one entry per key page) and the fence is
+//! `Table2::fence_get` and `fence_seek`. The engine's tables ignore `block_bytes`, so the two
+//! `block_bytes` runs write the same tables.
 //!
-//! Run with `GLUON_SIMD=scalar` too (gate): `Db` uses the process-wide
-//! kernels.
+//! Run with `GLUON_SIMD=scalar` too: `Db` uses the process-wide kernels.
 //!
 //! Seeds: `GLUON_FENCE_SEEDS` (default 4 here), `GLUON_FENCE_SEED=n`
 //! replays one. Every failure prints its seed.
@@ -187,12 +183,10 @@ fn check_snapshot(db: &Db, snap: &Snapshot, m: &Model, probes: &[Vec<u8>], ctx: 
     assert!(all == want, "{ctx}: scan_at differs from the model");
 }
 
-/// Opens every live table of the store (slice 040: table v2, under the
-/// identity its manifest entry records) and checks the fence positions
-/// against `partition_point` over its index level 0 (each key page's last
-/// `(key, seq)`), for every probe key at several snapshots, including each
-/// entry's own seq. Returns the number of tables, and of those whose index
-/// holds one user key at several seqs.
+/// Opens every live table of the store (under the identity its manifest entry records) and checks
+/// the fence positions against `partition_point` over its index level 0 (each key page's last
+/// `(key, seq)`), for every probe key at several snapshots, including each entry's own seq. Returns
+/// the number of tables, and of those whose index holds one user key at several seqs.
 fn check_tables(sim: &SimFs, probes: &[Vec<u8>], ctx: &str) -> (usize, usize) {
     let fs: Arc<dyn Fs> = Arc::new(sim.clone());
     let mut n_tables = 0;
@@ -350,10 +344,9 @@ fn run(seed: u64, block_bytes: usize) {
             assert!(n > 0, "{ctx}: the workload wrote no table");
         }
     }
-    // Slice 040: `block_bytes` no longer applies (key pages are 4 KiB), so
-    // a hot key's versions span key pages only if they pass a page; the
-    // boundary case is covered at the table level by slice 038's T-F1
-    // (`tests/g3a_versions.rs`). Reported, not required.
+    // Key pages are 4 KiB whatever `block_bytes` is, so a hot key's versions span key pages only if
+    // they pass a page; that case is covered at the table level by `tests/g3a_versions.rs`.
+    // Reported, not required.
     if spanning == 0 {
         eprintln!("{ctx0}: no table indexed one user key at several seqs");
     }

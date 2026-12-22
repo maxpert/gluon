@@ -1,10 +1,9 @@
-//! Slice CB, C4 and C5 speed proofs (design 06 §8.3: "parse ns ≤ 1.02×
-//! `main`", "open ns ≤ 1.02×"). `#[ignore]`: run them by
-//! hand, release, on a RAM disk, nothing else heavy running, **once on `main`
-//! and once on the slice's tree**, and compares the rows. The file uses
-//! only APIs `main` has (`Table2Builder`, `Table2::open`, `context()`,
-//! `parse_key_page`, `KeyPageView::parse_with_kernels`), so it is copied
-//! into a `main` worktree unchanged:
+//! Benchmark of parsing a key page and opening a table (`#[ignore]`). Run it by hand, release, on a
+//! RAM disk, with nothing else heavy running, **once on a baseline commit and once on the working
+//! tree**, and compare the rows: neither time should grow by more than 2%. The file uses only
+//! `Table2Builder`, `Table2::open`, `context()`, `parse_key_page` and
+//! `KeyPageView::parse_with_kernels`, so it can be copied into a worktree of the baseline
+//! unchanged:
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release \

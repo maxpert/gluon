@@ -1,5 +1,5 @@
-//! Slice 021 (the block cache holds right-sized blocks), acceptance 4 and
-//! requirements 1 to 3, counted with a global allocator.
+//! The block cache holds right-sized blocks, checked by counting allocations with a global
+//! allocator.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, counts allocations (`alloc`,
@@ -8,38 +8,27 @@
 //!
 //! # Bounds
 //!
-//! The slice-020 bound (`tests/get_alloc_counts.rs`): a `get` that misses
-//! the block cache allocates its value plus at most [`BLOCK_ALLOCS`] = 2
-//! per block read, the buffer and the cache entry. This slice adds:
+//! The base bound (`tests/get_alloc_counts.rs`): a `get` that misses the block cache allocates its
+//! value plus at most [`BLOCK_ALLOCS`] = 2 per block read, the buffer and the cache entry. On top
+//! of that:
 //!
-//! - **Oversized fill.** Under an `Fs` that returns oversized buffers
-//!   (`SizedFs`, see `cache_sized_util`), a filling miss allocates at most
-//!   one more, the right-sized copy: at most 3 besides the value. Under
-//!   `Mode::Wide` the read buffer is at least three times the block, so
-//!   the copy is told apart by size: one allocation between the payload
-//!   length and that plus `slack` (requirement 1).
-//! - **Exact fill.** Under an exact-size `Fs` (`SimFs`), nothing more: at
-//!   most 2, and exactly one allocation of block size, the read buffer
-//!   (requirement 3: no copy).
-//! - **Hit.** Exactly one allocation, the value, as before.
-//! - **Retained memory.** Filling a large cache with N blocks read into
-//!   oversized buffers leaves at most the payloads, their slack and
-//!   `ENTRY_OVERHEAD` each allocated, not the read buffers (requirement 1:
-//!   the aligned read buffer is never retained by the cache).
-//! - **No fill, no copy.** With the cache off, and through a table with no
-//!   cache, every block-sized allocation is the `Fs`'s own read buffer
-//!   (requirement 2).
+//! - **Oversized fill.** Under an `Fs` that returns oversized buffers (`SizedFs`, see
+//!   `cache_sized_util`), a filling miss allocates at most one more, the right-sized copy: at most
+//!   3 besides the value.
+//! - **Exact fill.** Under an exact-size `Fs` (`SimFs`), nothing more: at most 2, and exactly one
+//!   allocation of page size, the page that is read.
+//! - **Hit.** Exactly one allocation, the value.
+//! - **Retained memory.** Filling a large cache with N blocks read into oversized buffers leaves at
+//!   most the payloads, their slack and `ENTRY_OVERHEAD` each allocated, not the read buffers (the
+//!   cache never retains the aligned read buffer).
+//! - **No fill, no copy.** With the cache off, and through a table with no cache, every block-sized
+//!   allocation is the `Fs`'s own read buffer.
 //!
-//! Slice 040 re-baseline: the engine reads table v2, whose point reads use
-//! `read_exact_at` into the engine's own page buffer; `SizedFs` can only
-//! oversize `read_block` buffers (scans), so the `Wide` check for a
-//! right-sized copy of a point read is deleted, and "exact fill" is "one
-//! page-sized allocation, the page" (v1: the framed read buffer). The
-//! bounds on allocation counts are kept.
+//! A point read uses `read_exact_at` into the engine's own page buffer; `SizedFs` can only oversize
+//! `read_block` buffers, which scans use.
 //!
-//! The steady-eviction fixture is the one of `tests/get_alloc_counts.rs`
-//! (see its "Warm-up" notes): 8,000 keys of 501-byte values (1,001 before
-//! slice 040), a 1 MiB cache, warmed by three passes, and about 1,200 blocks
+//! The steady-eviction fixture is the one of `tests/get_alloc_counts.rs` (see its "Warm-up" notes):
+//! 8,000 keys of 501-byte values, a 1 MiB cache, warmed by three passes, and about 1,200 blocks
 //! read before each measured miss so that its block was evicted.
 
 mod cache_sized_util;
@@ -177,16 +166,15 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 // ---------------------------------------------------------------------------
 // Fixtures
 
-/// Value length of the steady-eviction fixture: about 7 entries per 4 KiB
-/// page. Slice 040 re-baseline: 501 (was 1,001, 3 per v1 block), inline at
-/// the default `C` = 512, so a miss reads one page.
+/// Value length of the steady-eviction fixture: about 7 entries per 4 KiB page, inline at the
+/// default `C` = 512, so a miss reads one page.
 const VLEN_BIG: usize = 501;
 /// Allocations this large are block buffers or block copies: a block of
 /// the fixture holds at least 3 KiB. Nothing else on a `get` is near it.
 const BUF_MIN: usize = 2048;
-/// The slice-020 allocations per block a filling miss may add.
+/// The allocations per block a filling miss may add.
 const BLOCK_ALLOCS: usize = 2;
-/// What this slice allows on top, for an oversized read: the copy.
+/// What is allowed on top for an oversized read: the copy.
 const COPY_ALLOCS: usize = 1;
 
 const DIR: &str = "/db";
@@ -272,11 +260,9 @@ impl Steady {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 4
+// Allocations per read
 
-/// A filling miss under oversized buffers: at most the slice-020 bound plus
-/// the copy. (The v1 check that under `Wide` the copy is right-sized is
-/// deleted: a v2 point read gets no `read_block` buffer to copy.)
+/// A filling miss under oversized buffers: at most the base bound plus the copy.
 #[test]
 fn oversized_filling_miss_adds_at_most_the_copy() {
     for mode in [Mode::Aligned, Mode::Wide] {
@@ -296,9 +282,8 @@ fn oversized_filling_miss_adds_at_most_the_copy() {
     }
 }
 
-/// A filling miss under an exact-size `Fs` adds nothing: the slice-020
-/// bound, and no page-sized allocation (slice 045: the page is read into a
-/// recycled frame, so only the value is allocated).
+/// A filling miss under an exact-size `Fs` adds nothing: the base bound, and no page-sized
+/// allocation (the page is read into a recycled frame, so only the value is allocated).
 #[test]
 fn exact_filling_miss_adds_nothing() {
     let s = Steady::new(Mode::Forward, 1 << 20);
@@ -348,19 +333,15 @@ fn hit_allocates_only_the_value() {
     }
 }
 
-/// Requirement 1: after filling a large cache with blocks read into
-/// oversized buffers, what stays allocated is about the payloads plus
-/// `ENTRY_OVERHEAD` each, not the read buffers, and the charge matches it.
+/// After filling a large cache with blocks read into oversized buffers, what stays allocated is
+/// about the payloads plus `ENTRY_OVERHEAD` each, not the read buffers, and the charge matches it.
 ///
-/// Slice 054: two cases. Boxed frames (`wire_frames = false`): today's
-/// assertions, unchanged. Wired (the default options), §10 rulings R1, R2
-/// and 4: the frame arena holds heap lazily, one slab at a time, so the
-/// heap held is measured from the open through the warm-up and the window,
-/// less what an open of the same store without the arena leaves live. It
-/// covers the frames handed out (`FrameStats::frames_out` × 4096, less
-/// the slabs opened before the measured warm-up), and stays within the
-/// right-sized bound plus the slabs in use, each at most [`SLAB_HEAP`]. No
-/// read buffer is retained beyond the slabs.
+/// Two cases. Boxed frames (`wire_frames = false`): the heap held is bounded directly. Wired frames
+/// (the default options): the frame arena holds heap lazily, one slab at a time, so the heap held
+/// is measured from the open through the warm-up and the window, less what an open of the same
+/// store without the arena leaves live. It covers the frames handed out (`FrameStats::frames_out` ×
+/// 4096, less the slabs opened before the measured warm-up), and stays within the right-sized bound
+/// plus the slabs in use, each at most [`SLAB_HEAP`]. No read buffer is retained beyond the slabs.
 #[test]
 fn cache_does_not_retain_the_read_buffers() {
     let m = model(21, 3000, 100, true, false);
@@ -373,11 +354,10 @@ fn cache_does_not_retain_the_read_buffers() {
 
 /// Bytes per arena frame.
 const ARENA_FRAME: u64 = 4096;
-/// Frames of a whole slab (slice 054: a slab is at most 1 MiB of frames).
+/// Frames of a whole slab (a slab is at most 1 MiB of frames).
 const SLAB_FRAMES: u64 = (1 << 20) / ARENA_FRAME;
-/// The most heap one slab of the arena may hold (slice 054, rulings R1
-/// and R2): its 1 MiB of frames, its side table (4 bytes per frame), and
-/// one 16 KiB VM page of alignment slack (as the region of §9 had).
+/// The most heap one slab of the arena may hold: its 1 MiB of frames, its side table (4 bytes per
+/// frame), and one 16 KiB VM page of alignment slack.
 const SLAB_HEAP: u64 = (1 << 20) + 4 * SLAB_FRAMES + (16 << 10);
 /// The block cache of [`retained_case`].
 const RETAIN_CACHE: u64 = 64 << 20;
@@ -437,7 +417,7 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
         black_box(db.get(b"absent").unwrap());
     });
     let rest = &blocks[1..];
-    // The arena before the window (slice 054).
+    // The arena before the window.
     let warmed = db.frame_stats();
     let usage0 = db.cache_usage();
     let reads = fs.ctl.reads();
@@ -460,7 +440,7 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
         .sum::<u64>()
         + 4096;
     if !wire {
-        // Boxed frames: today's assertions, unchanged.
+        // Boxed frames.
         assert_eq!(
             frames.arena_frames, 0,
             "{ctx}: no arena without wire_frames"
@@ -486,8 +466,7 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
         );
         return;
     }
-    // Wired: the frames are the arena's, its slabs allocated as the cache
-    // fills (ruling R1).
+    // Wired: the frames are the arena's, its slabs allocated as the cache fills.
     assert!(
         frames.arena_frames > 0,
         "{ctx}: premise: the default options give the cache a frame arena: {frames:?}"
@@ -544,8 +523,8 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
          {covered} B of heap ({frames:?})",
         frames.frames_out
     );
-    // The charge covers the window's heap but for the slabs it opened, of
-    // which only the frames handed out are charged (ruling R1).
+    // The charge covers the window's heap but for the slabs it opened, of which only the frames
+    // handed out are charged.
     let opened_slabs = frames.slabs.saturating_sub(warmed.slabs);
     assert!(
         charged + 4096 + opened_slabs * SLAB_HEAP >= a.net as u64,
@@ -557,12 +536,8 @@ fn retained_case(m: &Model, mode: Mode, wire: bool) {
     );
 }
 
-/// Requirement 2: with the cache off, nothing is copied: a point read
-/// makes at most one page-sized allocation, the page it reads. Slice 040
-/// re-baseline: a v2 point read uses `read_exact_at` into the engine's own
-/// buffer, so the premise that the `Fs` handed out a fresh `read_block`
-/// buffer is gone, and the half that opened the engine's table with v1
-/// `Table::open` is deleted (an engine table is table v2).
+/// With the cache off, nothing is copied: a point read makes at most one page-sized allocation, the
+/// page it reads (with `read_exact_at`, into the engine's own buffer).
 #[test]
 fn reads_that_do_not_fill_copy_nothing() {
     let m = model(22, 1500, 200, false, false);

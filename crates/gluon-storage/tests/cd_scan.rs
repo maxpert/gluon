@@ -1,9 +1,6 @@
-//! Slice CD, C10 (design 06 §5.2 "Scans and iterators", §5.3 "A merging
-//! scan", §5.5, §I.3.2, §I.8: "C10 decodes from the span buffer or the
-//! cached pages of IL6 and IL7"): scans and iterators decode the packed
-//! values they visit, into a buffer the iterator owns. The fixtures are
-//! `tests/cc_util`'s packed store and `tests/cd_util`'s twins and
-//! several-table store (read both module docs).
+//! Scans and iterators decode the packed values they visit, from the pages they read or find in the
+//! cache, into a buffer the iterator owns. The fixtures are `tests/cc_util`'s packed store and
+//! `tests/cd_util`'s twins and several-table store (read both module docs).
 //!
 //! - **Differential:** forward and reverse full scans, seeks (`seek`,
 //!   `seek_for_prev`) with a seeded number of steps, direction switches,
@@ -13,8 +10,8 @@
 //! - **Decodes:** a full scan, forward or reverse, decodes each packed
 //!   value once (the decode counter); a partial scan decodes the packed
 //!   values it returns and at most one more per source (the merge's head).
-//! - **A key-only scan** (`IterOptions::keys_only`) decodes nothing; its
-//!   pages per scan are reported (key pages now carry inline values).
+//! - **A key-only scan** (`IterOptions::keys_only`) decodes nothing; its pages per scan are
+//!   reported (key pages carry inline values too).
 //! - **A merging scan over tables with different dictionaries** (slot 1
 //!   under two dictionaries, and slot 0) reads the model; with as many
 //!   pool contexts as sources it rebinds at most once per source (one
@@ -144,8 +141,7 @@ fn is_packed_key(fx: &Fixture, k: &[u8]) -> bool {
 
 // ───────────────────────────── differential ─────────────────────────────
 
-/// C10 "differential scans (forward, reverse, seek) against an
-/// uncompressed store".
+/// Differential scans (forward, reverse, seek) against an uncompressed store.
 #[test]
 fn scans_match_the_uncompressed_store() {
     for spec in all_specs() {
@@ -240,10 +236,8 @@ fn scans_match_the_uncompressed_store() {
 
 // ───────────────────────────── decodes ─────────────────────────────
 
-/// C10 "a scan decodes each packed value it visits": a full scan, forward
-/// or reverse, cold or warm, decodes each packed value exactly once; a
-/// scan of n entries from a seek decodes the packed values among them and
-/// at most one more per source.
+/// A full scan, forward or reverse, cold or warm, decodes each packed value exactly once; a scan of
+/// n entries from a seek decodes the packed values among them and at most one more per source.
 #[test]
 fn a_scan_decodes_each_packed_value_it_visits_once() {
     for spec in [
@@ -300,9 +294,8 @@ fn a_scan_decodes_each_packed_value_it_visits_once() {
     }
 }
 
-/// C10 "a key-only scan does zero decodes (pages per scan reported)":
-/// `IterOptions::keys_only`, forward and reverse, cold: the live keys in
-/// order, no decode.
+/// A key-only scan (`IterOptions::keys_only`) decodes nothing, forward and reverse, cold: the live
+/// keys come in order. It also prints the pages read per scan.
 #[test]
 fn a_key_only_scan_decodes_nothing() {
     for spec in all_specs() {
@@ -379,9 +372,8 @@ fn merging_tables() -> Vec<TableSpec> {
         .collect()
 }
 
-/// The merging fixture holds what the test assumes, with no packed read
-/// (passes before C10 too): three tables, each with a packed value, two
-/// with a dictionary (distinct ids), one without; runs and ILV.
+/// The merging fixture holds what the test assumes, with no packed read: three tables, each with a
+/// packed value, two with a dictionary (distinct ids), one without; runs and ILV.
 #[test]
 fn merging_fixture_holds_three_dictionaries() {
     for layout in [ValueLayout::Runs, ilv4()] {
@@ -404,14 +396,11 @@ fn merging_fixture_holds_three_dictionaries() {
     }
 }
 
-/// C10 "a merging scan over several tables with different dictionaries
-/// (context use per source; rebinds counted)": three L0 tables holding
-/// interleaved keys (key i in table i mod 3), under two different
-/// dictionaries (slot 1 each) and none (slot 0). Forward and reverse
-/// scans read the model and the raw twin; each packed value decodes once;
-/// with the default pool (4 contexts, at least one per source) a scan
-/// rebinds at most once per source; with one context it still reads the
-/// model (rebinds reported, no bar: §5.3, Q19).
+/// A merging scan over several tables with different dictionaries: three L0 tables holding
+/// interleaved keys (key i in table i mod 3), under two different dictionaries (slot 1 each) and
+/// none (slot 0). Forward and reverse scans read the model and the raw twin; each packed value
+/// decodes once; with the default pool (4 contexts, at least one per source) a scan rebinds at most
+/// once per source; with one context it still reads the model (rebinds are printed, not bounded).
 #[test]
 fn merging_scan_over_tables_with_different_dictionaries() {
     for layout in [ValueLayout::Runs, ilv4()] {
@@ -479,12 +468,10 @@ fn merging_scan_over_tables_with_different_dictionaries() {
 
 // ───────────────────────────── reader-held ─────────────────────────────
 
-/// C10 "the iterator's value buffer is charged as reader-held bytes"
-/// (§5.5 "An iterator's decoded value: reader-held, 64 KiB per
-/// iterator"): positioned (by `seek`) on the 65,536 B packed value, the
-/// iterator's charge to the metadata share is at least 65,536 B and no
-/// less than the stored twin's iterator at the same key (which holds the
-/// 65,535 stored bytes as a raw value).
+/// The iterator's value buffer is charged as reader-held bytes: positioned (by `seek`) on the
+/// 65,536 B packed value, the iterator's charge to the metadata share is at least 65,536 B and no
+/// less than the stored twin's iterator at the same key (which holds the 65,535 stored bytes as a
+/// raw value).
 #[test]
 fn iterator_value_buffer_is_charged_as_reader_held() {
     for layout in [ValueLayout::Runs, ilv4()] {

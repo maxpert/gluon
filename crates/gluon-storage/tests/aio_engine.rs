@@ -1,25 +1,21 @@
-//! Slice 046, acceptances 8.4 (engine half) and 8.5: the gate inside a
-//! store.
+//! The adaptive I/O gate inside a store: results, liveness, table bytes and determinism.
 //!
-//! **8.4, results unchanged.** 8 threads mix `get`, `multi_get` and scans
-//! with 1 writer and background flushes and compactions (`Threads`), on
-//! `SimFs` with the Mac device and on the RAM disk (`StdFs::uncached()`
-//! under `TMPDIR`). Results equal the model in adaptive mode, with
-//! `adaptive_io = false`, at `force_limits(T = 1, B = 1)`
-//! (`Db::force_io_limits`), at a live gap forced to 0 and to 63, and on a
-//! `SimFs` with no device (static, no clock). Readers check the immutable
-//! set A exactly (gets, multi-gets, scans) and every version of the
-//! writer's set B they see; the end state is checked whole. After each
-//! run nothing is in flight or waiting (quiescence).
+//! **Results unchanged.** 8 threads mix `get`, `multi_get` and scans with 1 writer and background
+//! flushes and compactions (`Threads`), on `SimFs` with the Mac device and on the RAM disk
+//! (`StdFs::uncached()` under `TMPDIR`). Results equal the model in adaptive mode, with
+//! `adaptive_io = false`, at `force_limits(T = 1, B = 1)` (`Db::force_io_limits`), at a live gap
+//! forced to 0 and to 63, and on a `SimFs` with no device (static, no clock). Readers check the
+//! immutable set A exactly (gets, multi-gets, scans) and every version of the writer's set B they
+//! see; the end state is checked whole. After each run nothing is in flight or waiting
+//! (quiescence).
 //!
-//! **8.4, no deadlock.** At `force_limits(1, 1)` with `l0_stop_trigger` 2
-//! and `max_imms` 1, writers stall on background work and the run
-//! completes; the stall promoted background ops. `close` and `drop` with
-//! busy workers return. A `get` whose table read fails releases its
-//! permit. A hang guard (`recv_timeout`, never a sleep) fails a run that
-//! does not finish within `GLUON_AIO_HANG_SECS` (default 60).
+//! **No deadlock.** At `force_limits(1, 1)` with `l0_stop_trigger` 2 and `max_imms` 1, writers
+//! stall on background work and the run completes; the stall promoted background ops. `close` and
+//! `drop` with busy workers return. A `get` whose table read fails releases its permit. A hang
+//! guard (`recv_timeout`, never a sleep) fails a run that does not finish within
+//! `GLUON_AIO_HANG_SECS` (default 60).
 //!
-//! **8.5, bytes and determinism** (`SimFs`, `Background::Manual`).
+//! **Bytes and determinism** (`SimFs`, `Background::Manual`).
 //! - Adaptive and static mode write byte-identical tables; so does a run
 //!   with the live gap forced to 32 (the `RFollowsGap` canary's targets).
 //!   A run whose *option* `read_gap_pages` is 32 writes other bytes, so
@@ -33,17 +29,15 @@
 //! - Classes: `run_background_once` promotes nothing; inline flushes
 //!   (`Background::Inline`, the writer waits on them) are promoted.
 //!
-//! # Readings the spec left open (see the red-commit report)
+//! # Choices these tests make
 //!
-//! - `testing::force_limits` is `Db::force_io_limits` (hidden); a hook to
-//!   force the live gap, `Db::force_io_gap`, is added for 8.4 and 8.5.
-//! - The ungated ops are bounded, not pinned: at least the WAL syncs of
-//!   synced puts, at most every read, append, flush and sync of files
-//!   that are not tables. Whether an append counts as an op is not
-//!   settled.
-//! - `Db::flush`, `compact` and `compact_all` from a user thread are left
-//!   unclassed (§4 names only the workers, `run_background_once` and
-//!   inline steps); no test depends on their class.
+//! - The limits are forced through `Db::force_io_limits` and the live gap through
+//!   `Db::force_io_gap`, both hidden test hooks.
+//! - The ungated ops are bounded, not pinned: at least the WAL syncs of synced puts, at most every
+//!   read, append, flush and sync of files that are not tables. So the tests do not depend on
+//!   whether an append counts as an op.
+//! - `Db::flush`, `compact` and `compact_all` from a user thread are not classed by the gate (it
+//!   classes the workers, `run_background_once` and inline steps); no test depends on their class.
 //!
 //! Run: `cargo test -p gluon-storage --release --test aio_engine`.
 //! `GLUON_AIO_SEEDS` sets the seed count of the seeded tests (default 2);
@@ -99,9 +93,8 @@ fn apply(db: &Db, mode: Mode) {
     }
 }
 
-/// Stops a `Background::Threads` store's gated background work before its
-/// stats are read for quiescence (slice 046/047 ruling): the user threads
-/// have joined, but the flush and compaction workers may still hold a
+/// Stops a `Background::Threads` store's gated background work before its stats are read for
+/// quiescence: the user threads have joined, but the flush and compaction workers may still hold a
 /// gated op. With no write running:
 ///
 /// - `flush` returns once every sealed memtable is flushed; what the flush
@@ -120,7 +113,7 @@ fn stop_background(db: &Db, ctx: &str) {
         .unwrap_or_else(|e| panic!("{ctx}: drain: compact: {e}"));
 }
 
-/// The concurrent run of 8.4 on `fs` at `dir`.
+/// The concurrent run of the "results unchanged" tests on `fs` at `dir`.
 fn concurrent_results(fs: Arc<dyn Fs>, dir: &Path, mode: Mode, ctx: &str) {
     let db = Db::open(fs, dir, opts_for(mode)).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
     apply(&db, mode);
@@ -434,7 +427,7 @@ fn a_failed_get_releases_its_permit() {
 }
 
 // ---------------------------------------------------------------------------
-// 8.5: bytes
+// Table bytes
 
 #[test]
 fn adaptive_and_static_mode_write_identical_tables() {
@@ -467,9 +460,8 @@ fn the_adaptive_bytes_run_moves_the_live_gap() {
     );
 }
 
-/// Green before the slice: the option's `g` sets `R`, and the fixture sees
-/// it (a run at `read_gap_pages` 32 writes other tables than at 1). Without
-/// this the two tests above could pass on a workload `R` never touches.
+/// The option's `g` sets `R`, and the fixture sees it (a run at `read_gap_pages` 32 writes other
+/// tables than at 1). Without this the two tests above could pass on a workload `R` never touches.
 #[test]
 fn the_bytes_fixture_sees_r() {
     let base = BytesRun {
@@ -494,7 +486,7 @@ fn the_bytes_fixture_sees_r() {
 }
 
 // ---------------------------------------------------------------------------
-// 8.5: determinism
+// Determinism
 
 /// One seeded run: the trace and the table reads.
 fn traced_run(seed: u64) -> (String, Vec<aio_util::Read>) {
@@ -545,7 +537,7 @@ fn the_same_seed_gives_the_same_trace_and_reads() {
 }
 
 // ---------------------------------------------------------------------------
-// 8.5: stats and classes
+// Stats and classes
 
 /// Per phase on a `Manual` store over a `CountingFs`: synced puts touch no
 /// table and count as ungated; `run_background_once` counts as background

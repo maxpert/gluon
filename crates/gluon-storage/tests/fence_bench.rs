@@ -1,23 +1,19 @@
-//! Slice 017, acceptance 3: index search ns/op before (`partition_point`,
-//! as `Table` searched before the slice) and after (the fence index), at
-//! 1M keys, and a cached `Db::get`. Reports only; not a gate.
+//! Index search ns/op with `partition_point` ("before") and with the fence index ("after"), at 1M
+//! keys, and a cached `Db::get`. Reports only; asserts no time.
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test fence_bench -- --ignored --nocapture
 //! GLUON_SIMD=scalar cargo test -p gluon-storage --release --test fence_bench -- --ignored --nocapture db_get
 //! ```
 //!
-//! - **Index search** (`index_search_ns_per_op`): 1M keys of shapes 1-3
-//!   (as P1: 16 random bytes; big-endian `2i` then 8 zero bytes;
-//!   `tenantTTT:entityEEEEE:IIIIIIII` with even ids), one index entry per
-//!   32 keys (a 4 KiB block of about 100-byte values), so 31,250 entries.
-//!   1M probes in a seeded random order, half stored keys and half misses
-//!   (the next key: odd `i`, odd id, or the key plus one), at `MAX_SEQ`.
-//!   `before` is the old `resolve_get` over the same handle layout
-//!   (`partition_point` with `cmp_internal`); `after` is
-//!   `FenceIndex::search_get` at `scalar` and at every other level this
-//!   CPU has. Also reports key reads per search (each full-key compare and
-//!   prefix read is one `FenceKeys::key` call).
+//! - **Index search** (`index_search_ns_per_op`): 1M keys of shapes 1-3 (16 random bytes;
+//!   big-endian `2i` then 8 zero bytes; `tenantTTT:entityEEEEE:IIIIIIII` with even ids), one index
+//!   entry per 32 keys (a 4 KiB block of about 100-byte values), so 31,250 entries. 1M probes in a
+//!   seeded random order, half stored keys and half misses (the next key: odd `i`, odd id, or the
+//!   key plus one), at `MAX_SEQ`. `before` is a search of a plain handle layout (`partition_point`
+//!   with `cmp_internal`); `after` is `FenceIndex::search_get` at `scalar` and at every other level
+//!   this CPU has. Also reports key reads per search (each full-key compare and prefix read is one
+//!   `FenceKeys::key` call).
 //! - **Cached get** (`db_get_cached_ns_per_op`): `Db` on `SimFs` with 1M
 //!   keys and 100-byte values, 4 KiB blocks, compacted, a 1 GiB block cache
 //!   warmed with every key; then 1M hit gets in random order. Uses the
@@ -104,8 +100,7 @@ fn keys_and_misses(shape: u32) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     }
 }
 
-/// The table's index layout before slice 017: a handle per block with a
-/// range into one key buffer.
+/// The index layout without a fence: a handle per block with a range into one key buffer.
 #[allow(dead_code)]
 struct Handle {
     key_start: usize,
@@ -127,7 +122,7 @@ impl Index {
         &self.keys[h.key_start..h.key_end]
     }
 
-    /// `Table::resolve_get` before slice 017.
+    /// `Table::resolve_get` without a fence.
     fn before(&self, key: &[u8], snapshot: Seq) -> usize {
         self.handles
             .partition_point(|h| cmp_internal(self.hk(h), h.seq, key, snapshot) == Ordering::Less)
@@ -284,7 +279,7 @@ fn db_get_cached_ns_per_op() {
             let mut o = Options::legacy_runs();
             o.block_bytes = 4096;
             o.block_cache_bytes = 1 << 30;
-            // Slice 028: these shares exceed the 256 MiB default budget.
+            // These shares exceed the 256 MiB default budget.
             o.memory_budget = 1 << 40;
             o
         };

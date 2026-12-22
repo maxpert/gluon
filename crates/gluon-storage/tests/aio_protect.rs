@@ -1,7 +1,6 @@
-//! Slice 046, acceptance 8.2 (foreground protection), in the
-//! discrete-event simulation (`aio_util::des`): the Mac fit, 8 foreground
-//! clients of 1-page reads and 2 background clients of 64-page reads, all
-//! closed-loop.
+//! Foreground reads are protected from background load, in the discrete-event simulation
+//! (`aio_util::des`): the Mac fit, 8 foreground clients of 1-page reads and 2 background clients of
+//! 64-page reads, all closed-loop.
 //!
 //! - **Foreground:** under the controller with background load, foreground
 //!   p99 is at most 1.5 × and foreground throughput at least 0.85 × those
@@ -15,7 +14,7 @@
 //!
 //! Each run warms up for 120,000 completions, then measures 262,144.
 //!
-//! # Readings the spec left open (see the red-commit report)
+//! # Choices these tests make
 //!
 //! - **p99** is of the device latency the gate measures (issue to done).
 //!   The client's latency includes the gate wait, which Little's law fixes
@@ -59,7 +58,7 @@ fn static_mode_fails_the_foreground_p99_bound() {
     assert!(
         with.fg_p99 as f64 > 1.5 * alone.fg_p99 as f64,
         "static mode kept foreground p99 at {} ns, within 1.5 × alone ({} ns): the bound \
-         of 8.2 does not tell a gate that protects foreground from one that does not",
+         of this test does not tell a gate that protects foreground from one that does not",
         with.fg_p99,
         alone.fg_p99
     );

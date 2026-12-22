@@ -1,6 +1,5 @@
-//! Slice 025, acceptance 3: a model differential with concurrent writers
-//! and readers at random snapshots, in all three background modes, with
-//! the entry cache at a 20% share (of 20 MiB: 4 MiB). No stale read, ever.
+//! A model differential with concurrent writers and readers at random snapshots, in all three
+//! background modes, with the entry cache at a 20% share (of 20 MiB: 4 MiB). No stale read, ever.
 //!
 //! - **Writers** (2 threads) put, delete and write batches over a small
 //!   hot set they share and a cold set each owns, recording every version

@@ -1,22 +1,18 @@
-//! Slice 051, acceptance 1-4, 6 and the entry-cache canaries of 8 (design
-//! 04 §4.5, amendments of 2026-12-14), on the unit API.
+//! Admission to the entry cache: when a fill may borrow the main ring, and when an absent answer is
+//! cached, on the cache's own API.
 //!
-//! - **A, borrow.** In `EntryCache::fill`, a fill goes to ring M when it
-//!   is a ghost hit, or when ring S cannot place it without evicting and
-//!   ring M can. A borrowed entry enters M at frequency 0; M's tail walk
-//!   evicts it unless it is hit. `ghost_hits` counts only real ghost hits.
-//!   Once M is full the rule is today's S3-FIFO.
-//! - **B2, absent on ghost.** An absent key's first miss records only its
-//!   ghost fingerprint; a ghost hit (its second miss) fills it straight to
-//!   M. Value fills are unchanged.
+//! - **A, borrow.** In `EntryCache::fill`, a fill goes to ring M when it is a ghost hit, or when
+//!   ring S cannot place it without evicting and ring M can. A borrowed entry enters M at frequency
+//!   0; M's tail walk evicts it unless it is hit. `ghost_hits` counts only real ghost hits. Once M
+//!   is full the rule is plain S3-FIFO.
+//! - **Absent on ghost.** An absent key's first miss records only its ghost fingerprint; a ghost
+//!   hit (its second miss) fills it straight to M. Value fills need no ghost hit.
 //!
-//! Tests 1-3 run on one 4 MiB stripe (`with_stripes(4 MiB, 1024, 1)`) so
-//! ring sizes are known, with 152-byte entries (a 16-byte key and a
-//! 100-byte value: `align8(32 + 16 + 100)`), the design's worked example.
-//! Keys are `key_hash` of their bytes, as in the `Db`. Where a test fills
-//! both rings, its keys are picked so that no bucket gets more than 16 of
-//! them: a full bucket replaces an entry (§4.5 "Bucket full"), which is
-//! not what these tests are about.
+//! Tests 1-3 run on one 4 MiB stripe (`with_stripes(4 MiB, 1024, 1)`) so ring sizes are known, with
+//! 152-byte entries (a 16-byte key and a 100-byte value: `align8(32 + 16 + 100)`). Keys are
+//! `key_hash` of their bytes, as in the `Db`. Where a test fills both rings, its keys are picked so
+//! that no bucket gets more than 16 of them: a full bucket replaces an entry, which is not what
+//! these tests are about.
 //!
 //! Test 4 is the hit-rate guard: counters only, no timing. YCSB's
 //! scrambled zipfian (constant 0.99, ranks scrambled with FNV-1a, as
@@ -29,7 +25,7 @@
 //! `GLUON_EC_POLICY_SEEDS` (default 2), `GLUON_EC_POLICY_SEED=n` replays
 //! one; a failure names its seed.
 //!
-//! # Canaries (acceptance 8)
+//! # Canaries
 //!
 //! Built with `RUSTFLAGS='--cfg gluon_canary'` (in a target directory of
 //! its own), each planted bug must fail the named tests, which pass with
@@ -37,8 +33,8 @@
 //!
 //! | Planted (`entry_cache::Canary`) | Must fail |
 //! |---|---|
-//! | `NoBorrow`: a fill never borrows M (today's rule) | test 1, test 4 |
-//! | `FillAbsentOnFirstMiss`: an absent first miss fills ring S, as before slice 051 | test 6 |
+//! | `NoBorrow`: a fill never borrows M | test 1, test 4 |
+//! | `FillAbsentOnFirstMiss`: an absent first miss fills ring S | test 6 |
 //! | `AbsentGhostPassesValue`: a value fill that finds an absent miss's fingerprint is a ghost hit (to M) | `a_value_fill_after_an_absent_miss_goes_to_probation` |
 //!
 //! ```sh
@@ -162,8 +158,8 @@ fn fill_never_hit(c: &EntryCache, p: &mut Picker, count: u64) -> Vec<(Vec<u8>, u
 // ---------------------------------------------------------------------------
 // 1. A cold cache evicts nothing until both rings are full
 
-/// Acceptance 1: never-hit 152-byte entries up to `ring_s + ring_m - 152`
-/// bytes evict nothing: S takes what it can place, the rest borrows M.
+/// Test 1: never-hit 152-byte entries up to `ring_s + ring_m - 152` bytes evict nothing: S takes
+/// what it can place, the rest borrows M.
 #[test]
 fn a_cold_cache_evicts_nothing_until_both_rings_are_full() {
     let c = one_stripe();
@@ -177,7 +173,7 @@ fn a_cold_cache_evicts_nothing_until_both_rings_are_full() {
     assert_eq!(
         st.evictions, 0,
         "{count} entries of 152 bytes fit rings of {} + {} bytes: nothing may be evicted \
-         while M has room (§4.5 amendment): {st:?}",
+         while M has room: {st:?}",
         l.ring_s_bytes, l.ring_m_bytes
     );
     assert_eq!(st.fills, count, "{st:?}");
@@ -207,9 +203,8 @@ fn a_cold_cache_evicts_nothing_until_both_rings_are_full() {
 // ---------------------------------------------------------------------------
 // 2. After M fills, new entries go to probation
 
-/// Acceptance 2: once both rings are full, a new key goes to S (evicting
-/// S's tail into the ghost set), and refilling that evicted cold key is a
-/// ghost hit that goes to M.
+/// Test 2: once both rings are full, a new key goes to S (evicting S's tail into the ghost set),
+/// and refilling that evicted cold key is a ghost hit that goes to M.
 #[test]
 fn after_main_fills_new_entries_go_to_probation() {
     let c = one_stripe();
@@ -237,7 +232,7 @@ fn after_main_fills_new_entries_go_to_probation() {
     assert_eq!(
         (v.ring, v.freq, v.state),
         (Ring::S, 0, State::Live),
-        "once M is full a new entry goes to S (§4.5)"
+        "once M is full a new entry goes to S"
     );
     let st = c.stats();
     assert_eq!(st.evictions, 1, "S evicted its tail for it: {st:?}");
@@ -270,9 +265,9 @@ fn m_allocs(c: &EntryCache) -> u64 {
     s.promotions + s.ghost_hits
 }
 
-/// Acceptance 3: fill M by borrowing, hit every other borrowed entry, then
-/// push M's tail over the borrowed entries (promotions of new hit keys):
-/// the hit half survives (moved to M's head), the rest is evicted.
+/// Test 3: fill M by borrowing, hit every other borrowed entry, then push M's tail over the
+/// borrowed entries (promotions of new hit keys): the hit half survives (moved to M's head), the
+/// rest is evicted.
 #[test]
 fn borrowed_entries_in_main_are_evicted_unless_hit() {
     let c = one_stripe();
@@ -459,8 +454,8 @@ fn hit_rate_run(z: &Zipf, seed: u64) -> (u64, u64, u64) {
     (misses, distinct.len() as u64, lru_misses)
 }
 
-/// Acceptance 4: on a scrambled zipfian stream the cache misses about once
-/// per distinct key, and no more than an LRU of the same bytes.
+/// Test 4: on a scrambled zipfian stream the cache misses about once per distinct key, and no more
+/// than an LRU of the same bytes.
 #[test]
 fn hit_rate_guard_misses_track_distinct_keys_and_beat_an_lru() {
     let z = Zipf::new(ZIPF_KEYS, 0.99);
@@ -492,13 +487,12 @@ fn hit_rate_guard_misses_track_distinct_keys_and_beat_an_lru() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. B2: an absent key's first miss fills nothing
+// 6. An absent key's first miss fills nothing
 
-/// 10K keys `miss…` whose ghost fingerprints are distinct: no first miss
-/// can be a ghost hit on another key's fingerprint, so none may fill. The
-/// fingerprint is taken from bits 16-31 of the hash (`entry_cache.rs`);
-/// since the slice 051 review one of those bits may tag its origin, so the
-/// keys are picked distinct on bits 17-30, which any 15 of the 16 keep.
+/// 10K keys `miss…` whose ghost fingerprints are distinct: no first miss can be a ghost hit on
+/// another key's fingerprint, so none may fill. The fingerprint is taken from bits 16-31 of the
+/// hash (`entry_cache.rs`); one of those bits may tag its origin, so the keys are picked distinct
+/// on bits 17-30, which any 15 of the 16 keep.
 fn absent_keys(n: usize) -> (Vec<Vec<u8>>, HashSet<u16>) {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(n);
@@ -519,9 +513,8 @@ fn fp_core(k: &[u8]) -> u16 {
     ((key_hash(k) >> 17) & 0x3FFF) as u16
 }
 
-/// Acceptance 6: 10K distinct absent misses link nothing and fill nothing;
-/// a second miss of one key fills it, live, in M; value fills are as
-/// before.
+/// Test 6: 10K distinct absent misses link nothing and fill nothing; a second miss of one key fills
+/// it, live, in M; value fills go to S as always.
 #[test]
 fn an_absent_keys_first_miss_records_only_its_ghost() {
     let c = one_stripe();
@@ -538,7 +531,7 @@ fn an_absent_keys_first_miss_records_only_its_ghost() {
     assert_eq!(
         (st.entries, st.fills),
         (0, 0),
-        "{n} first absent misses fill nothing (§4.5 amendment): {st:?}"
+        "{n} first absent misses fill nothing: {st:?}"
     );
     assert_eq!(st.ghost_hits, 0, "{st:?}");
 
@@ -559,8 +552,8 @@ fn an_absent_keys_first_miss_records_only_its_ghost() {
     let st = c.stats();
     assert_eq!((st.entries, st.fills, st.ghost_hits), (3, 3, 3), "{st:?}");
 
-    // Value fills are unchanged: a first miss fills S. (A key whose
-    // fingerprint is none of the absent keys', so not a ghost hit.)
+    // Value fills need no ghost hit: a first miss fills S. (A key whose fingerprint is none of the
+    // absent keys', so not a ghost hit.)
     let k = (0..)
         .map(|i| key("valu", i))
         .find(|k| !fps.contains(&fp_core(k)))
@@ -574,8 +567,7 @@ fn an_absent_keys_first_miss_records_only_its_ghost() {
 }
 
 // ---------------------------------------------------------------------------
-// Review finding (slice 051): an absent miss's fingerprint is no pass to M
-// for a value
+// An absent miss's fingerprint is no pass to M for a value
 
 /// Fills both rings (one stripe, 152-byte entries), then promotes 500 keys
 /// `A…` to M: each filled and hit once in S, then pushed out of S by
@@ -603,22 +595,16 @@ fn a_in_m(c: &EntryCache, a: &[Vec<u8>]) -> usize {
     a.iter().filter(|k| ring(c, k) == Some(Ring::M)).count()
 }
 
-/// The slice 051 review's finding, and its ruling: a fingerprint records
-/// its origin. One stored by an absent first miss (B2) makes a later
-/// absent miss a ghost hit, but a value fill that finds it is no ghost
-/// hit: it drops the fingerprint and fills S (probation), counting no
-/// ghost hit. The pattern is a check-then-insert: `get(k)` absent (its
-/// fingerprint is stored), `put(k)` (its kill finds no entry), `get(k)`
-/// (a value miss).
+/// A fingerprint records its origin. One stored by an absent first miss makes a later absent miss a
+/// ghost hit, but a value fill that finds it is no ghost hit: it drops the fingerprint and fills S
+/// (probation), counting no ghost hit. The pattern is a check-then-insert: `get(k)` absent (its
+/// fingerprint is stored), `put(k)` (its kill finds no entry), `get(k)` (a value miss).
 ///
-/// After both rings fill and 500 keys `A` are promoted to M, `10 × ns`
-/// such keys are each missed absent, killed, and filled with a value once.
-/// The value fills must go to S like any one-hit value (S3-FIFO keeps
-/// one-hit keys out of M), and A must stay in M as in the control, which
-/// fills the same number of one-hit values with no absent miss first. A
-/// few fills may still meet a colliding fingerprint (15 or 16 bits), so
-/// the bound is 1% of the fills, not 0 (the finding: all but 2 of
-/// 12,190 went to M, and A fell to 0 of 500).
+/// After both rings fill and 500 keys `A` are promoted to M, `10 × ns` such keys are each missed
+/// absent, killed, and filled with a value once. The value fills must go to S like any one-hit
+/// value (S3-FIFO keeps one-hit keys out of M), and A must stay in M as in the control, which fills
+/// the same number of one-hit values with no absent miss first. A few fills may still meet a
+/// colliding fingerprint (15 or 16 bits), so the bound is 1% of the fills, not 0.
 #[test]
 fn a_value_fill_after_an_absent_miss_goes_to_probation() {
     // The control: one-hit value fills only.
@@ -661,7 +647,7 @@ fn a_value_fill_after_an_absent_miss_goes_to_probation() {
     assert!(
         to_m * 100 <= keys,
         "{to_m} of {keys} value fills after an absent miss went straight to M: an absent \
-         miss's fingerprint is no ghost hit for a value (slice 051 review)"
+         miss's fingerprint is no ghost hit for a value"
     );
     assert!(
         ghosts * 100 <= keys,

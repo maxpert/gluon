@@ -1,5 +1,4 @@
-//! Slice 015, implementer's tests: the `ReadableFile::read_block` seam the
-//! no-copy block path uses (`fs::BlockBuf`).
+//! The `ReadableFile::read_block` seam the no-copy block path uses (`fs::BlockBuf`).
 //!
 //! - `BlockBuf::new` rejects a range outside its buffer; `truncate` only
 //!   shrinks.

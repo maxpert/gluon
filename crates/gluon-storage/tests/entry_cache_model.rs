@@ -1,9 +1,8 @@
-//! Slice 025, acceptance 1 (design 04 §4.8 "Model"): a map from key to
-//! its version history, against seeded interleavings of puts, deletes and
-//! batches, `get`s at the latest seq, `get_at`s at random snapshots,
-//! `multi_get`s, scans, flushes, compactions, reopens, and fills delayed
-//! by a random number of steps, with the cache at 4 MiB so eviction
-//! churns. Every answer must equal the model's at its seq.
+//! A model test of the entry cache: a map from key to its version history, against seeded
+//! interleavings of puts, deletes and batches, `get`s at the latest seq, `get_at`s at random
+//! snapshots, `multi_get`s, scans, flushes, compactions, reopens, and fills delayed by a random
+//! number of steps, with the cache at 4 MiB so eviction churns. Every answer must equal the model's
+//! at its seq.
 //!
 //! # Delayed fills
 //!
@@ -16,24 +15,20 @@
 //! late fill that went live with a stale answer fails them. Up to three
 //! are parked at once.
 //!
-//! A reader is never held at `FillInserted` here: M0 may hold the
-//! stripe's write lock there (§4.4), and the main thread's next write to
-//! that stripe would wait for it. `entry_cache_race.rs` covers that gap.
+//! A reader is never held at `FillInserted` here: it may hold the stripe's write lock there, and
+//! the main thread's next write to that stripe would wait for it. `entry_cache_race.rs` covers that
+//! gap.
 //!
 //! # Churn
 //!
-//! A reopen empties the cache, and the random ops reopen about every 100
-//! ops, too few fills between reopens to fill the rings. Since slice 051
-//! (§4.5 amendment) ring S evicts nothing while ring M has free bytes (a
-//! fill S cannot place borrows M), so the rings must fill whole, about
-//! 3.1 MB at the 4 MiB share, before S wraps. So once per seed, halfway, a
-//! phase with no reopen (`Run::churn`) writes values near
-//! `entry_cache_max_entry_bytes` to [`CHURN_KEYS`] keys of its own
-//! (`churn…`, about 1.4 times the ring bytes) and reads each once, with a
-//! hot subset of them read again between those reads: both rings fill, S
-//! wraps, the cold entries are evicted and the hot ones promoted to M. The
-//! phase asserts both counters rose, and checks every read like any
-//! other.
+//! A reopen empties the cache, and the random ops reopen about every 100 ops, too few fills between
+//! reopens to fill the rings. Ring S evicts nothing while ring M has free bytes (a fill S cannot
+//! place borrows M), so the rings must fill whole, about 3.1 MB at the 4 MiB share, before S wraps.
+//! So once per seed, halfway, a phase with no reopen (`Run::churn`) writes values near
+//! `entry_cache_max_entry_bytes` to [`CHURN_KEYS`] keys of its own (`churn…`, about 1.4 times the
+//! ring bytes) and reads each once, with a hot subset of them read again between those reads: both
+//! rings fill, S wraps, the cold entries are evicted and the hot ones promoted to M. The phase
+//! asserts both counters rose, and checks every read like any other.
 //!
 //! All three background modes run. In `Manual` the main thread runs the
 //! background steps; in `Threads` the workers do, and the checks still
@@ -46,10 +41,9 @@
 //!
 //! # Canaries
 //!
-//! Built with `RUSTFLAGS='--cfg gluon_canary'` (in a target directory of
-//! its own), `canaries_are_caught_by_the_model` plants two of §4.8's
-//! canaries in the engine (`entry_cache::canary`), runs the same seeds,
-//! and requires a stale read in every mode:
+//! Built with `RUSTFLAGS='--cfg gluon_canary'` (in a target directory of its own),
+//! `canaries_are_caught_by_the_model` plants two bugs in the engine (`entry_cache::canary`), runs
+//! the same seeds, and requires a stale read in every mode:
 //!
 //! - `FillFromSnapshot`, planted on the main thread: its `get_at`s fill
 //!   with the latest seq as `as_of`, and a later `get` of the key reads
@@ -88,10 +82,9 @@ use gluon_storage::{Db, Options, Snapshot};
 const MAX_SNAPS: usize = 4;
 const MAX_DELAYED: usize = 3;
 
-/// The churn phase's cold keys, and how many of them are read again
-/// between the others (see the module docs). 5,000 entries of about 870
-/// bytes are about 1.4 times the ring bytes of the 4 MiB share, so every
-/// stripe's rings fill and S wraps (slice 051).
+/// The churn phase's cold keys, and how many of them are read again between the others (see the
+/// module docs). 5,000 entries of about 870 bytes are about 1.4 times the ring bytes of the 4 MiB
+/// share, so every stripe's rings fill and S wraps.
 const CHURN_KEYS: usize = 5_000;
 const CHURN_HOT: usize = 32;
 
@@ -164,11 +157,9 @@ fn rand_value(rng: &mut SimRng, key: &[u8]) -> Vec<u8> {
     rand_bytes(rng, n)
 }
 
-/// The v1 port drew `block_bytes` per seed; table v2 ignores it, so the
-/// seed draws the inline cutoff instead, which decides how values are laid
-/// out (inline, run pages) as block sizes did in v1. Values over 65,536
-/// bytes would be large values; none is written here (the largest is
-/// 1,499 bytes), so `entry_cache_engine.rs` covers them.
+/// The seed draws the inline cutoff, which decides how values are laid out (inline, run pages).
+/// Values over 65,536 bytes would be large values; none is written here (the largest is 1,499
+/// bytes), so `entry_cache_engine.rs` covers them.
 fn options(mode: Background, rng: &mut SimRng) -> Options {
     let mut o = on(mode);
     o.memtable_bytes = 32 << 10;
@@ -686,10 +677,9 @@ fn model_with_delayed_fills_threads() {
     run_mode(Background::Threads);
 }
 
-/// Ruling 1, §4.8 "Canaries": `FillFromSnapshot` and `ProbeBeforeLoad`,
-/// planted in the engine (module docs), each fail this model with a stale
-/// read in every mode, within the seeds the plain tests pass with. The
-/// first failure of each is printed.
+/// `FillFromSnapshot` and `ProbeBeforeLoad`, planted in the engine (module docs), each fail this
+/// model with a stale read in every mode, within the seeds the plain tests pass with. The first
+/// failure of each is printed.
 #[cfg(gluon_canary)]
 #[test]
 fn canaries_are_caught_by_the_model() {
@@ -725,12 +715,11 @@ fn canaries_are_caught_by_the_model() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.3: range deletes (design 05 §4.2). New functions only.
+// Range deletes.
 
-/// §4.3: the op mix with range deletes (and delayed fills across them),
-/// the cache on and off; every answer equals the model, so the two runs'
-/// answers are equal. Seeds: `GLUON_EC_MODEL_SEEDS` (default 3),
-/// `GLUON_EC_MODEL_SEED=n`; `GLUON_EC_MODEL_OPS` ops (default 1,500).
+/// The op mix with range deletes (and delayed fills across them), the cache on and off; every
+/// answer equals the model, so the two runs' answers are equal. Seeds: `GLUON_EC_MODEL_SEEDS`
+/// (default 3), `GLUON_EC_MODEL_SEED=n`; `GLUON_EC_MODEL_OPS` ops (default 1,500).
 #[test]
 fn range_deletes_cache_on_equals_off() {
     let n = std::env::var("GLUON_EC_MODEL_OPS")
@@ -759,15 +748,14 @@ fn range_deletes_cache_on_equals_off() {
     }
 }
 
-/// §4.3 probe: an entry filled before a range delete is refused at every
-/// `S >= r`; at `S < r` it may hit.
+/// An entry filled before a range delete is refused at every `S >= r`; at `S < r` it may hit.
 #[test]
 fn range_delete_probe_refuses_older_entries() {
     rdel_e2e_util::ec::probe_refuses_entries_filled_before();
 }
 
-/// §4.3 `vseq`: each row of design 05 §4.2's table, through the entry a
-/// fill leaves.
+/// The `vseq` of an entry, for each way a range delete and a version of the key can be ordered,
+/// through the entry a fill leaves.
 #[test]
 fn range_delete_vseq_rows() {
     rdel_e2e_util::ec::vseq_rows();

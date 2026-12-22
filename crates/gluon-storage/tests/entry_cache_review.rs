@@ -1,25 +1,20 @@
-//! Slice 025, review findings L4, L5 and L6 (design 04 §4.2, §4.5, §4.6,
-//! §7; rulings 5, 9 and 13): rules that mutants M33, M36, M11, M12 and M42
-//! broke with every other test green.
+//! What the entry cache holds and charges: values too large to cache, the memory it reports, the
+//! S3-FIFO frequencies, and snapshot reads that it serves.
 //!
-//! - **L4, ruling 5.** A value over 65,536 bytes (`page::RUN_VALUE_MAX`) is
-//!   never cached, even when the entry limit and ring S would admit it; a
-//!   value of exactly 65,536 bytes is. The share is large enough that ring
-//!   S of every stripe holds a 70,000-byte entry, so only the ruling keeps
-//!   it out (the test checks this on a cache of the same share).
-//! - **L5, ruling 13.** `Db::memory_usage()` charges the entry cache's
-//!   allocated bytes to the cache pool's share.
-//! - **L6, ruling 9 and §4.5.** An entry promoted from S to M restarts at
-//!   frequency 0; each pass of ring M's tail over an entry with frequency
-//!   above 0 moves it to M's head one lower.
-//! - **L6, design §7 and §4.3.** A `get_at` whose snapshot may use the entry
-//!   is served by the entry cache: it reads no table and counts a hit.
+//! - **Large values.** A value over 65,536 bytes (`page::RUN_VALUE_MAX`) is never cached, even when
+//!   the entry limit and ring S would admit it; a value of exactly 65,536 bytes is. The share is
+//!   large enough that ring S of every stripe holds a 70,000-byte entry, so only the size rule
+//!   keeps it out (the test checks this on a cache of the same share).
+//! - **Memory.** `Db::memory_usage()` charges the entry cache's allocated bytes to the cache pool's
+//!   share.
+//! - **Frequencies.** An entry promoted from S to M restarts at frequency 0; each pass of ring M's
+//!   tail over an entry with frequency above 0 moves it to M's head one lower.
+//! - **Snapshot reads.** A `get_at` whose snapshot may use the entry is served by the entry cache:
+//!   it reads no table and counts a hit.
 //!
-//! Slice 051 (§4.5 amendments of 2026-12-14): S evicts nothing while M has
-//! free bytes (a fill S cannot place borrows M), so the L6 frequency tests
-//! first fill both rings with never-hit entries ([`fill_main`]); and an
-//! absent key's first miss fills nothing (its second does), so the
-//! snapshot test misses its absent key twice.
+//! S evicts nothing while M has free bytes (a fill S cannot place borrows M), so the frequency
+//! tests first fill both rings with never-hit entries ([`fill_main`]); and an absent key's first
+//! miss fills nothing (its second does), so the snapshot test misses its absent key twice.
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test entry_cache_review
@@ -43,7 +38,7 @@ use gluon_storage::{Db, Options};
 const MIB: u64 = 1 << 20;
 
 // ---------------------------------------------------------------------------
-// L4, ruling 5: a value over 65,536 bytes is never cached
+// A value over 65,536 bytes is never cached
 
 /// 256 MiB of cache at a 50% share: 128 MiB of entries, which leaves ring S
 /// of each stripe (at most 64) above 170 KB. The entry limit is 1 MiB.
@@ -67,9 +62,8 @@ const SIZES: [(&[u8], usize, bool); 4] = [
 fn values_over_65536_bytes_are_never_cached_and_65536_is() {
     assert_eq!(RUN_VALUE_MAX, 65_536);
     let opts = big_share();
-    // Fixture: a cache of this share would hold a 70,000-byte value. Its
-    // entry fits the entry limit and ring S of every stripe, so nothing but
-    // ruling 5 keeps it out of the `Db`'s cache.
+    // Fixture: a cache of this share would hold a 70,000-byte value. Its entry fits the entry limit
+    // and ring S of every stripe, so nothing but the size rule keeps it out of the `Db`'s cache.
     let share = opts.block_cache_bytes * u64::from(opts.entry_cache_share) / 100;
     {
         let probe = EntryCache::new(share, opts.entry_cache_max_entry_bytes).unwrap();
@@ -94,7 +88,7 @@ fn values_over_65536_bytes_are_never_cached_and_65536_is() {
         assert_eq!(
             db.entry_cache_peek(k).is_some(),
             cached,
-            "a get of a {len}-byte value: cached must be {cached} (ruling 5)"
+            "a get of a {len}-byte value: cached must be {cached}"
         );
         assert_eq!(db.get(k).unwrap(), Some(v), "{len} B, again");
     }
@@ -120,7 +114,7 @@ fn values_over_65536_bytes_are_never_cached_and_65536_is() {
         assert_eq!(
             db.entry_cache_peek(k).is_some(),
             *cached,
-            "a get of a {len}-byte value from a table: cached must be {cached} (ruling 5)"
+            "a get of a {len}-byte value from a table: cached must be {cached}"
         );
         assert_eq!(db.get(k).unwrap(), Some(v), "table {len} B, again");
     }
@@ -131,7 +125,7 @@ fn values_over_65536_bytes_are_never_cached_and_65536_is() {
 }
 
 // ---------------------------------------------------------------------------
-// L5, ruling 13: memory_usage includes the entry cache
+// `memory_usage` includes the entry cache
 
 #[test]
 fn memory_usage_charges_the_entry_cache_to_the_cache_pool() {
@@ -180,7 +174,7 @@ fn memory_usage_charges_the_entry_cache_to_the_cache_pool() {
 }
 
 // ---------------------------------------------------------------------------
-// L6: S3-FIFO frequencies (ruling 9, §4.5), on one 4 MiB stripe
+// S3-FIFO frequencies, on one 4 MiB stripe
 
 const VLEN: usize = 216;
 const SEQ: u64 = 100;
@@ -237,9 +231,8 @@ fn m_allocs(c: &EntryCache) -> u64 {
     s.promotions + s.ghost_hits
 }
 
-/// Fills both rings with never-hit keys `q…`: the first `per_s` go to S,
-/// the next `per_m` borrow M (slice 051). After it M has no room for
-/// another entry, and S evicts its tail as S3-FIFO does.
+/// Fills both rings with never-hit keys `q…`: the first `per_s` go to S, the next `per_m` borrow M.
+/// After it M has no room for another entry, and S evicts its tail as S3-FIFO does.
 fn fill_main(c: &EntryCache) {
     let (n, m) = (per_s(c), per_m(c));
     for i in 0..n + m {
@@ -249,7 +242,7 @@ fn fill_main(c: &EntryCache) {
     assert_eq!(
         (st.evictions, st.entries, st.promotions, st.ghost_hits),
         (0, n + m, 0, 0),
-        "fixture: {n} + {m} fills fill both rings without evicting (slice 051): {st:?}"
+        "fixture: {n} + {m} fills fill both rings without evicting: {st:?}"
     );
     assert_eq!(
         at(c, &key('q', n)),
@@ -289,7 +282,7 @@ fn promotion_from_probation_restarts_the_frequency_at_0() {
     assert_eq!(
         at(&c, &h),
         Some((Ring::M, 0)),
-        "promoted to M at frequency 0 (ruling 9), not at the 3 it had in S"
+        "promoted to M at frequency 0, not at the 3 it had in S"
     );
     hit(&c, &h, 0);
     assert_eq!(at(&c, &h), Some((Ring::M, 1)));
@@ -336,7 +329,7 @@ fn each_pass_of_ring_ms_tail_lowers_the_frequency_by_one() {
     assert_eq!(
         at(&c, &h),
         Some((Ring::M, 2)),
-        "one pass of M's tail: moved to M's head one lower (§4.5)"
+        "one pass of M's tail: moved to M's head one lower"
     );
     churn_m(&c, &mut next, m);
     assert_eq!(at(&c, &h), Some((Ring::M, 1)), "two passes");
@@ -347,7 +340,7 @@ fn each_pass_of_ring_ms_tail_lowers_the_frequency_by_one() {
 }
 
 // ---------------------------------------------------------------------------
-// L6: a snapshot read is served by the entry cache (design §7, §4.3)
+// A snapshot read is served by the entry cache
 
 /// A store over a `HookFs` that counts table reads, with `n` keys flushed
 /// and compacted into tables.
@@ -386,12 +379,10 @@ fn a_snapshot_read_hit_is_served_by_the_entry_cache_and_reads_no_table() {
     let gone: &[u8] = b"k0777~absent";
     let new = value("new-777", 100);
     let p = db.put(k, &new).unwrap();
-    // `mid` reads at `p`: at or above the entries' `vseq`, below the value
-    // entry's `as_of` (§4.3, second line).
+    // `mid` reads at `p`: at or above the entries' `vseq`, below the value entry's `as_of`.
     let mid = db.snapshot();
     assert_eq!(mid.seq(), p);
-    // Slice 051 (B2): the first miss records the key's ghost; the second
-    // fills its absent entry.
+    // The first miss records the key's ghost; the second fills its absent entry.
     assert_eq!(db.get(gone).unwrap(), None);
     assert_eq!(db.get(gone).unwrap(), None);
     let q = db.put(b"zz-last", b"x").unwrap();
@@ -403,7 +394,7 @@ fn a_snapshot_read_hit_is_served_by_the_entry_cache_and_reads_no_table() {
     assert_eq!((e.as_of, e.vseq, e.freq), (q, p, 0));
     let a = db.entry_cache_peek(gone).expect("an absent entry");
     assert_eq!(a.vseq, a.as_of);
-    // 0 once the second miss filled it (slice 051); counted from here.
+    // 0 once the second miss filled it; counted from here.
     let a_freq = a.freq;
     // The key's new version moves into tables written after the fills,
     // whose pages no read has brought into the page cache: L0's range
@@ -427,7 +418,7 @@ fn a_snapshot_read_hit_is_served_by_the_entry_cache_and_reads_no_table() {
     assert_eq!(
         db.entry_cache_peek(k).map(|e| e.freq),
         Some(2),
-        "each snapshot hit counts (§4.5)"
+        "each snapshot hit counts"
     );
     assert_eq!(db.entry_cache_peek(gone).map(|e| e.freq), Some(a_freq + 2));
 

@@ -1,14 +1,11 @@
-//! Slice 025, acceptance 2 (design 04 §4.6, §4.8 "Off means off"): off by
-//! default, the options' limits, no stamp store and no hook with the
-//! cache off, a stamp per written key with it on (even when empty), and
-//! the bytes on disk the same with the cache on as off.
+//! The entry cache off: off by default, the options' limits, no stamp store and no hook with the
+//! cache off, a stamp per written key with it on (even when empty), and the bytes on disk the same
+//! with the cache on as off.
 //!
-//! The golden hash of those bytes with the cache off is in
-//! `entry_cache_baseline.rs`, which builds on `main` without the entry
-//! cache API and pins today's bytes. The allocation side of "off means
-//! off" is in `entry_cache_alloc.rs`; the existing `get_alloc_*`,
-//! `cache_sized_*` and `get_chain_*` tests run with the default options,
-//! so with the cache off, and must stay green.
+//! The golden hash of those bytes with the cache off is in `entry_cache_baseline.rs`, which uses
+//! nothing of the entry cache's API. The allocation side of "off means off" is in
+//! `entry_cache_alloc.rs`; the `get_alloc_*`, `cache_sized_*` and `get_chain_*` tests run with the
+//! default options, so with the cache off.
 
 mod entry_cache_util;
 
@@ -26,8 +23,8 @@ const MIB: u64 = 1 << 20;
 #[test]
 fn the_defaults_are_off_and_1024() {
     let o = Options::legacy_runs();
-    assert_eq!(o.entry_cache_share, 0, "off by default (§4.6)");
-    assert_eq!(o.entry_cache_max_entry_bytes, 1024, "a quarter page (§4.2)");
+    assert_eq!(o.entry_cache_share, 0, "off by default");
+    assert_eq!(o.entry_cache_max_entry_bytes, 1024, "a quarter page");
 }
 
 fn open_with(block: u64, share: u8) -> gluon_storage::Result<Db> {
@@ -56,7 +53,7 @@ fn the_share_is_at_most_50_percent_and_at_least_4_mib() {
     invalid(open_with(4 * MIB, 50), "2 MiB");
     open_with(8 * MIB, 50).expect("exactly 4 MiB");
     open_with(400 * MIB, 1).expect("1% of 400 MiB is 4 MiB");
-    open_with(80 * MIB, 20).expect("the worked example");
+    open_with(80 * MIB, 20).expect("20% of 80 MiB is 16 MiB");
     open_with(0, 0).expect("both off");
     open_with(1, 0).expect("the cache off ignores the block cache's size");
 }
@@ -125,7 +122,7 @@ fn on_every_written_key_is_stamped_even_with_the_cache_empty() {
     assert_eq!(s1.entries, 0, "no read filled anything");
     assert_eq!(
         s1.stamp_stores, 5,
-        "one store per written key, cache empty (§4.4 step 1)"
+        "one store per written key, with the cache empty"
     );
     assert_eq!(
         stamped.load(Ordering::SeqCst),

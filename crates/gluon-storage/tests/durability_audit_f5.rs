@@ -1,6 +1,5 @@
-//! Slice 030, F5:
-//! `close` and `sync_wal` must sync a healthy WAL even when a background
-//! job poisoned the store. Only a WAL failure skips the sync.
+//! `close` and `sync_wal` must sync a healthy WAL even when a background job poisoned the store.
+//! Only a WAL failure skips the sync.
 //!
 //! Each test acks writes with `sync = false`, then poisons the store
 //! through a failure that does not touch the WAL (a compaction or flush
@@ -8,9 +7,8 @@
 //! power with several seeds. Every acked write must survive every seed.
 //! `close` still returns the original error.
 //!
-//! Spec ambiguity (reported): what `sync_wal` returns on a store poisoned
-//! by a background job once it has synced the WAL (`Ok`, or `Poisoned`
-//! after syncing). The tests check durability only.
+//! What `sync_wal` returns on a store poisoned by a background job is tested in
+//! `durability_audit_rulings.rs`; the tests here check durability only.
 
 mod audit_util;
 
@@ -112,8 +110,8 @@ fn survives_power_loss(fs: &SimFs, m: &Model, ctx: &str) -> Vec<String> {
     failures
 }
 
-/// F5: `close` after a background (compaction) failure must still sync the
-/// healthy WAL, then return the original error.
+/// `close` after a background (compaction) failure must still sync the healthy WAL, then return the
+/// original error.
 #[test]
 fn f5_close_after_a_background_poison_syncs_the_wal() {
     let (fs, db, m) = store_with_unsynced_acks();
@@ -127,7 +125,7 @@ fn f5_close_after_a_background_poison_syncs_the_wal() {
     );
 }
 
-/// F5: `sync_wal` after a background failure must still sync the WAL.
+/// `sync_wal` after a background failure must still sync the WAL.
 #[test]
 fn f5_sync_wal_after_a_background_poison_syncs_the_wal() {
     let (fs, db, m) = store_with_unsynced_acks();
@@ -141,8 +139,8 @@ fn f5_sync_wal_after_a_background_poison_syncs_the_wal() {
     );
 }
 
-/// F5, a flush failure: writes sealed into a memtable whose flush fails,
-/// then more acked writes in the new segment. `close` must sync them.
+/// A flush failure: writes sealed into a memtable whose flush fails, then more acked writes in the
+/// new segment. `close` must sync them.
 #[test]
 fn f5_close_after_a_failed_flush_syncs_the_wal() {
     let fs = SimFs::new();
@@ -172,8 +170,7 @@ fn f5_close_after_a_failed_flush_syncs_the_wal() {
     );
 }
 
-/// Guard: a WAL sync failure still skips the sync and is reported; no
-/// write after it is acked.
+/// Guard: a WAL sync failure skips the sync and is reported; no write after it is acked.
 #[test]
 fn guard_a_wal_failure_still_poisons_close() {
     let (fs, db, _) = store_with_unsynced_acks();

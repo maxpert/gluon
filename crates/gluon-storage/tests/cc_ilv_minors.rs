@@ -1,27 +1,21 @@
-//! Slice CC: the IL9+IL10 review minors folded into the slice (design 06
-//! §I.2.3, §I.2.5, §I.5.1 item 7, §I.5.3), on the ILV fixtures of
-//! `tests/ilv_verify_util` and `tests/ilv_read_util` (read their module
+//! Verify and repair on interleaved (ILV) tables: rule attribution, page boundaries and byte
+//! counts, on the fixtures of `tests/ilv_verify_util` and `tests/ilv_read_util` (read their module
 //! docs first).
 //!
-//! 1. **I4 has a plant:** `run_pages` 1 on the last key page (K7, page 10,
-//!    inline only), resealed: its group passes `group_pages`, and verify
-//!    reports I4 on that key page alone.
-//! 2. **Repair at page boundaries** (the `repair.rs` `j1` mutation): a value
-//!    that ends exactly on a page boundary with head 0, and one that ends
-//!    exactly at 4,096 in a carried page, both salvaged by a clean repair.
-//! 3. **`unreferenced_value_bytes`** counts exactly the value pages that no
-//!    surviving key page covers (§I.5.3): not a page a later surviving key
-//!    page covers (beyond the next one), never a damaged key page. Every
-//!    single key page and every pair of key pages of the shared fixture,
-//!    against the reference reader's covering map; the boundary fixture
-//!    with K0 damaged (page 2 is covered by K2, two key pages later).
-//! 4. **Typed rule tags:** a fault's rule comes from the check that failed,
-//!    not from its message. A footer trailer codec byte is F1 (not P5:
-//!    "reserved" was in the message), a window field P4, `dict_first` on a
-//!    codec-0 ILV footer F10, a `HAS_RUN` key page whose `rend` offset
-//!    disagrees with its sections I3 (not I2). Under the canary
-//!    `RewordsParserFaults` (every parser message replaced by "reworded")
-//!    the same rules come out.
+//! 1. **I4 is reported:** `run_pages` 1 on the last key page (K7, page 10, inline only), resealed:
+//!    its group passes `group_pages`, and verify reports I4 on that key page alone.
+//! 2. **Repair at page boundaries**: a value that ends exactly on a page boundary with head 0, and
+//!    one that ends exactly at 4,096 in a carried page, both salvaged by a clean repair.
+//! 3. **`unreferenced_value_bytes`** counts exactly the value pages that no surviving key page
+//!    covers: not a page a later surviving key page covers (beyond the next one), never a damaged
+//!    key page. Every single key page and every pair of key pages of the shared fixture, against
+//!    the reference reader's covering map; the boundary fixture with K0 damaged (page 2 is covered
+//!    by K2, two key pages later).
+//! 4. **Typed rule tags:** a fault's rule comes from the check that failed, not from its message. A
+//!    footer trailer codec byte is F1 (not P5), a window field P4, `dict_first` on a codec-0 ILV
+//!    footer F10, a `HAS_RUN` key page whose `rend` offset disagrees with its sections I3 (not I2).
+//!    Under the canary `RewordsParserFaults` (every parser message replaced by "reworded") the same
+//!    rules come out.
 //! 5. **I1 attribution:** `FLAG_ILV` on a runs table's key page, and on an
 //!    ILV table's index page: I1, with the page.
 //! 6. **Repair's `owned` buffer** (at most 64 KiB per ILV cursor) is
@@ -171,8 +165,8 @@ fn repair_salvages_a_value_ending_at_4096_in_a_carried_page() {
 
 // ───────────────────────────── 3. unreferenced bytes ─────────────────────────────
 
-/// `fs`'s only table with `damaged` key pages flipped, repaired: its
-/// `unreferenced_value_bytes`, and what §I.5.3 says it is.
+/// `fs`'s only table with `damaged` key pages flipped, repaired: its `unreferenced_value_bytes`,
+/// and what it should be.
 fn unreferenced(fs: &SimFs, damaged: &[u32], what: &str) -> (u64, u64) {
     let t = verify_util::sim_tables(fs).remove(0);
     let r = read_table(&t, Some(u32::from(MAX_BACK)));
@@ -254,9 +248,8 @@ fn unreferenced_bytes_match_the_covering_map_for_every_pair() {
     unref_every_pair();
 }
 
-/// The two named cases of the minor: K0 and K1 (pages 0 and 3) damaged
-/// gives 4,096 (page 1); the damaged K1 is not a value page and page 2 is
-/// covered by K2..K4.
+/// Two damaged key pages: K0 and K1 (pages 0 and 3) damaged gives 4,096 (page 1); the damaged K1 is
+/// not a value page and page 2 is covered by K2..K4.
 #[test]
 fn unreferenced_bytes_never_count_a_damaged_key_page() {
     let (fs, _, _) = shared();

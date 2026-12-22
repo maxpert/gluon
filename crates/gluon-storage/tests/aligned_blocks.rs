@@ -1,27 +1,23 @@
-//! Slice 015 (aligned uncached reads), block level.
+//! Aligned uncached reads, block level.
 //!
-//! - **Acceptance 2, device traffic.** On an uncached `StdFs`, each data
-//!   block read (a point read, a seek or a scan step that misses the cache)
-//!   issues exactly one OS read, and that read is
-//!   `[floor(off, A), ceil(off + framed, A))` into a buffer aligned to `M`,
-//!   where `off` and `framed` (payload plus the 16-byte trailer) come from
-//!   the table's index. Table open (footer, filter, index) reads are
+//! - **Device traffic.** On an uncached `StdFs`, each data block read (a point read, a seek or a
+//!   scan step that misses the cache) issues exactly one OS read, and that read is `[floor(off, A),
+//!   ceil(off + framed, A))` into a buffer aligned to `M`, where `off` and `framed` (payload plus
+//!   the 16-byte trailer) come from the table's index. Table open (footer, filter, index) reads are
 //!   aligned too.
-//! - **Requirement 3.** A cache hit issues no OS read.
-//! - **Through `Db` (slice 040 re-baseline):** the engine reads table v2,
-//!   and every table read it makes is whole 4 KiB pages (see the section
-//!   "Through `Db`" below). The block-level tests above build v1 tables
-//!   with the table API and are unchanged.
-//! - **Requirement 5.** Results are those of the naive model (a
-//!   `BTreeMap`).
+//! - A cache hit issues no OS read.
+//! - **Through `Db`:** every table read the engine makes is whole 4 KiB pages (see the section
+//!   "Through `Db`" below). The block-level tests above it build version 1 tables with the table
+//!   API.
+//! - Results are those of the naive model (a `BTreeMap`).
 //!
 //! The seam is `gluon_sys::record_preads` (see `tests/aligned_reads.rs`):
 //! the uncached `StdFs` issues its table reads through `gluon_sys::pread`.
 //! The alignments are explicit overrides, so the expected reads are exact;
 //! one test runs on the detected alignment and checks alignment only.
 //!
-//! Block handles are parsed from the table file here (footer and index,
-//! m0-plan §P3), independently of the engine's parser.
+//! Block handles are parsed from the table file here (footer and index), independently of the
+//! engine's parser.
 //!
 //! Seeds: `GLUON_ALIGNED_SEEDS` (default 4); `GLUON_ALIGNED_SEED` replays
 //! one. Failure messages name the seed. Files live under
@@ -135,9 +131,9 @@ fn le(b: &[u8], at: &mut usize, n: usize) -> u64 {
     v
 }
 
-/// The data blocks of the table at `path`, from its footer and index
-/// (m0-plan §P3): footer `0x20 index_off`, `0x28 index_len` (payload);
-/// index entries `{ varint key_len, key, u64 seq, u64 offset, u32 len }`.
+/// The data blocks of the table at `path`, from its footer and index: footer `0x20 index_off`,
+/// `0x28 index_len` (payload); index entries `{ varint key_len, key, u64 seq, u64 offset, u32 len
+/// }`.
 fn blocks(path: &Path) -> Vec<Block> {
     let f = std::fs::read(path).unwrap();
     let footer = &f[f.len() - 64..];
@@ -237,8 +233,8 @@ fn build(fs: &Arc<dyn Fs>, path: &Path, number: u64, m: &BTreeMap<Vec<u8>, Vec<u
     b.finish().unwrap();
 }
 
-/// Acceptance 2 through the table API: every get, seek and scan step that
-/// reads a block issues exactly the one aligned OS read the index implies.
+/// Through the table API, every get, seek and scan step that reads a block issues exactly the one
+/// aligned OS read the index implies.
 #[test]
 fn each_table_block_read_is_one_exact_aligned_os_read() {
     let dir = TempDir::new("table");
@@ -361,23 +357,16 @@ fn detected_alignment_block_reads_are_one_aligned_read_each() {
 // ---------------------------------------------------------------------------
 // Through `Db`: the O_DIRECT premise on table v2
 //
-// Slice 040 re-baseline (ruling 2). The engine reads table v2,
-// whose unit is the 4 KiB page; design 03 §4.3 opens table objects direct
-// (`O_DIRECT`, `F_NOCACHE`) and §4.2's `SimQueue` asserts 4 KiB alignment
-// of page and length. So every read the engine makes of a table file has
-// an offset and a length that are whole 4,096-byte pages: key pages, run
-// pages, read-ahead spans, the footer and the filter-and-index read at
-// open, and large-value extents (`table2.rs` reads a large extent as whole
-// pages too, so they are held to the same rule). The engine's reads are
-// logged by a wrapper `Fs` (`g3c_util::IoFs::logging`) over an uncached
-// `StdFs`; the OS reads under it are recorded too, and with a 4,096-byte
-// alignment they cover exactly the bytes the engine asked for (no read
-// grows to an alignment unit).
+// The unit of the engine's table format is the 4 KiB page, and table objects are opened direct
+// (`O_DIRECT`, `F_NOCACHE`), which needs 4 KiB alignment of offset and length. So every read the
+// engine makes of a table file has an offset and a length that are whole 4,096-byte pages: key
+// pages, run pages, read-ahead spans, the footer and the filter-and-index read at open, and
+// large-value extents. The engine's reads are logged by a wrapper `Fs` (`g3c_util::IoFs::logging`)
+// over an uncached `StdFs`; the OS reads under it are recorded too, and with a 4,096-byte alignment
+// they cover exactly the bytes the engine asked for (no read grows to an alignment unit).
 //
-// The v1 tests these replace parsed the v1 index from the footer and
-// expected one OS read per v1 block (`[floor(off, A), ceil(off + framed,
-// A))`) and a right-sized charge per block; the charge per 4 KiB page is
-// `g3c_cache`'s (`per_entry`), and a hit making no read is kept below.
+// The charge per cached 4 KiB page is tested in `g3c_cache.rs` (`per_entry`); that a cache hit
+// makes no read is tested below.
 
 use g3c_util::{TableRead, assert_store_v2_in};
 

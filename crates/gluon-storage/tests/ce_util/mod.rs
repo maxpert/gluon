@@ -1,16 +1,15 @@
-//! Slice CE (C9a, C9b, C9e, C9c, C9d; design 06 §4.1-§4.7, §I.4, §I.6):
-//! shared support for the `ce_*` tests. Binaries that include this module
-//! also include `cc_util`, `cd_util`, `verify_util` and `audit_util`.
+//! Shared support for the `ce_*` tests. Binaries that include this module also include `cc_util`,
+//! `cd_util`, `verify_util` and `audit_util`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::compress::CompressionOptions {
-//!     decoder_contexts,                       (CC)
-//!     codec: Codec,                           default Codec::Simdlz (FLIP1)
+//!     decoder_contexts,
+//!     codec: Codec,                           default Codec::Simdlz
 //!     bottommost_codec: Option<Codec>,        default None (= codec)
 //!     min_value_bytes: u32,                   default 512; 64..=65_536
-//!     threads: u8,                            default 4 (DEF1); 1..=16
+//!     threads: u8,                            default 4; 1..=16
 //! }
 //! gluon_storage::compress::WriteMode { Off, Dictionaries, NoDictionary }
 //! gluon_storage::compress::encode_worker_threads() -> usize
@@ -26,17 +25,14 @@
 //!
 //! # Exact predictions ([`predict`])
 //!
-//! A table whose candidates (values above `min_value_bytes`) sum to less
-//! than 256 KiB gets slot 0 under every reading of §4.3 (`compress::train`
-//! keeps nothing under [`MIN_TRAIN_BYTES`]), and with no batch in skip mode
-//! (every group with at least one value in 16 that packs) each value's
-//! stored form is a function of the value alone: `ValueEncoder::pack(v,
-//! None, min_value_bytes)`, placed by its stored length (§3.1, §I.4.1 step
-//! 1). Those tests compare every entry with that prediction, byte for
-//! byte. Tables with a dictionary are checked by decoding with the table's
-//! own dictionary instead (the trained `EncoderDict`'s index is not
-//! rebuilt from its bytes, so its stored bytes cannot be predicted from
-//! the bytes alone).
+//! A table whose candidates (values above `min_value_bytes`) sum to less than 256 KiB gets slot 0
+//! (`compress::train` keeps nothing under [`MIN_TRAIN_BYTES`]), and with no batch in skip mode
+//! (every group with at least one value in 16 that packs) each value's stored form is a function of
+//! the value alone: `ValueEncoder::pack(v, None, min_value_bytes)`, placed by its stored length.
+//! Those tests compare every entry with that prediction, byte for byte. Tables with a dictionary
+//! are checked by decoding with the table's own dictionary instead (the trained `EncoderDict`'s
+//! index is not rebuilt from its bytes, so its stored bytes cannot be predicted from the bytes
+//! alone).
 
 #![allow(dead_code, unused_imports)]
 
@@ -57,8 +53,7 @@ use gluon_storage::{Db, Options, WriteBatch};
 use crate::cc_util;
 use crate::verify_util::{self, TableInfo};
 
-/// The cutoff `C` (`inline_value_max`) of the `ce_*` stores: 1,024, the
-/// value FLIP1 sets (§I.6).
+/// The cutoff `C` (`inline_value_max`) of the `ce_*` stores: 1,024, the engine's default.
 pub const C: u32 = 1_024;
 /// `compression.min_value_bytes` (the default).
 pub const MIN: usize = 512;
@@ -244,10 +239,9 @@ pub fn logical(
         .collect()
 }
 
-/// The expected kind and stored bytes of `v` written with no dictionary
-/// (or with `dict`), cutoff `c`, `min` (§4.4 steps 2, 4, 5; §I.4.1 step 1:
-/// above 65,536 B raw the large region, whatever the stored length; then
-/// by stored length).
+/// The expected kind and stored bytes of `v` written with no dictionary (or with `dict`), cutoff
+/// `c`, `min` (above 65,536 B raw the large region, whatever the stored length; then by stored
+/// length).
 pub fn predict(v: &[u8], dict: Option<&TableEncDict>, min: usize, c: u32) -> (ValueKind, Vec<u8>) {
     if v.len() > MAX_RAW {
         return (ValueKind::Large, v.to_vec());
@@ -349,10 +343,9 @@ pub fn for_each_seed(test: &str, default: u64, f: impl Fn(u64)) {
 
 // ───────────────────────────── a deterministic StdFs ─────────────────────────────
 
-/// `StdFs` with deterministic nonces (a counter through `SimRng`, as
-/// `SimFs` draws them), so two stores that run the same script on real
-/// files under `Background::Threads` write the same table identities, and
-/// so the same bytes. Not a `SimFs`: encode workers run on it (§4.5).
+/// `StdFs` with deterministic nonces (a counter through `SimRng`, as `SimFs` draws them), so two
+/// stores that run the same script on real files under `Background::Threads` write the same table
+/// identities, and so the same bytes. Not a `SimFs`: encode workers run on it.
 #[derive(Debug)]
 pub struct DetFs {
     inner: StdFs,

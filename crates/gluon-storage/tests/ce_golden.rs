@@ -1,8 +1,7 @@
-//! Slice CE, C9b golden (design 06 §4.2-§4.4, §I.4.1): one compaction
-//! output, its encoder bytes pinned to simdlz `REVISION` (`59e5575`).
+//! One compaction output, its encoder bytes pinned to simdlz `REVISION` (`59e5575`).
 //!
-//! The input is built so that every reading of the §4.3 prefix rule
-//! gives the same samples (Q21 is open on the details):
+//! A dictionary is trained on the candidates in the first 4 MiB of an output, its prefix. The input
+//! is built so that the samples are the same whatever exactly counts towards those 4 MiB:
 //!
 //! - **A:** candidates (compressible text of 1,500-2,500 B, one in 50 of
 //!   9,000 B, one in 40 random) up to about 3.95 MiB under the largest
@@ -16,25 +15,20 @@
 //! - **C:** candidates as in A, to about 5.25 MiB of values (the
 //!   held-out values and the rest).
 //!
-//! So the samples are exactly A's candidates, in order; the dictionary is
-//! `compress::train(A's values, 512)`; the keep rule keeps it by a wide
-//! margin under the smallest plausible scaling (the prefix's and the
-//! held-out's candidate bytes; checked below); and no batch is in skip
-//! mode (fewer than 1 in 16 failing is impossible: one in 40 is random).
-//! The reference table is then the CB builder with `set_dictionary` and
-//! every value packed with that `EncoderDict` (`ValueEncoder::pack`), the
-//! rest raw.
+//! So the samples are exactly A's candidates, in order; the dictionary is `compress::train(A's
+//! values, 512)`; the keep rule keeps it by a wide margin under the smallest plausible scaling (the
+//! prefix's and the held-out's candidate bytes; checked below); and no batch is in skip mode (fewer
+//! than 1 in 16 failing is impossible: one in 40 is random). The reference table is then written by
+//! `Table2Builder` with `set_dictionary` and every value packed with that `EncoderDict`
+//! (`ValueEncoder::pack`), the rest raw.
 //!
-//! - `the_reference_matches_the_engine_with_compression_off` (green now):
-//!   the reference written raw equals the engine's codec-0 compaction
-//!   output byte for byte, so the reference's builder settings are the
+//! - `the_reference_matches_the_engine_with_compression_off`: the reference written raw equals the
+//!   engine's codec-0 compaction output byte for byte, so the reference's builder settings are the
 //!   engine's.
-//! - `the_reference_is_pinned` (green now): the reference with the
-//!   dictionary, under a fixed identity, has the pinned XXH3-64, and
-//!   `vendor/simdlz/REVISION` is the one it was pinned at.
-//! - `the_compaction_output_is_the_golden_reference` (red until C9b): the
-//!   engine's compaction output (raw L0 input, compression on) equals the
-//!   reference under the output's identity.
+//! - `the_reference_is_pinned`: the reference with the dictionary, under a fixed identity, has the
+//!   pinned XXH3-64, and `vendor/simdlz/REVISION` is the one it was pinned at.
+//! - `the_compaction_output_is_the_golden_reference`: the engine's compaction output (raw L0 input,
+//!   compression on) equals the reference under the output's identity.
 //!
 //! Run: `cargo test -p gluon-storage --release --test ce_golden`.
 
@@ -231,7 +225,7 @@ fn the_reference_is_pinned() {
     .expect("vendor/simdlz/REVISION");
     assert!(
         rev.lines().any(|l| l.trim() == REVISION),
-        "simdlz was bumped (REVISION {rev:?}): re-pin GOLDEN in a bump slice"
+        "simdlz was bumped (REVISION {rev:?}): re-pin GOLDEN with the new revision"
     );
     let (pairs, a_end, b_end) = input();
     let dict = dictionary(&pairs, a_end);

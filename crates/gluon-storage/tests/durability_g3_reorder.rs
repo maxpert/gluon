@@ -1,5 +1,4 @@
-//! Slice 031, red test 1 (G3):
-//! directory operations that survive a power loss out of order.
+//! Directory operations that survive a power loss out of order.
 //!
 //! A real file system need not persist a directory's pending operations as
 //! a prefix: each may survive on its own, as long as a rename has its
@@ -21,7 +20,7 @@
 //! - it opens, with every sync-acknowledged write and a prefix of the
 //!   unsynced ones, and what it recovered survives a further power loss and
 //!   reopen; or
-//! - it refuses with `Corruption` (a clean refusal; the spec allows it).
+//! - it refuses with `Corruption` (a clean refusal).
 //!
 //! Any other error, a lost acknowledged write, or a recovery that is not a
 //! prefix fails, naming the image kind, `n`, the kept subset and the seed.
@@ -237,9 +236,8 @@ fn report(failures: &[String]) {
     );
 }
 
-/// Red test 1: the install and the seal under every subset of their
-/// pending directory operations that the dependency rule allows, after a
-/// process crash (a tail to seal) and after a power loss.
+/// The install and the seal under every subset of their pending directory operations that the
+/// dependency rule allows, after a process crash (a tail to seal) and after a power loss.
 ///
 /// The session before the crash is cut too, at seeded points
 /// (`GLUON_AUDIT_SEEDS` sessions per kind besides the uncut one, default 8
@@ -281,10 +279,9 @@ fn g3_install_and_seal_survive_every_subset_of_their_directory_operations() {
     report(&failures);
 }
 
-/// The sweep covers the operations the spec names: at some cut, the
-/// install's `create CURRENT.tmp` and `rename CURRENT.tmp -> CURRENT` are
-/// both pending, and so are the seal's create and rename; and at some cut
-/// the new manifest's create is pending.
+/// The sweep covers the operations that matter: at some cut, the install's `create CURRENT.tmp` and
+/// `rename CURRENT.tmp -> CURRENT` are both pending, and so are the seal's create and rename; and
+/// at some cut the new manifest's create is pending.
 #[test]
 fn g3_the_sweep_reaches_the_install_and_the_seal() {
     let (img, _) = crashed(CrashKind::Process, None);

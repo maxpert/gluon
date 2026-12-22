@@ -1,23 +1,19 @@
-//! Slice 055 §5.2 (hit-path CPU): the targeted microbenchmark of a block
-//! cache hit, ns per `BlockCache::get` that hits, at 1, 4 and 8 threads
-//! (`#[ignore]`; not a red test). A (`main`) against B (this slice),
-//! interleaved by the caller; the gate is B/A ≤ 1.03 per thread count.
+//! Microbenchmark of a block cache hit, ns per `BlockCache::get` that hits, at 1, 4 and 8 threads
+//! (`#[ignore]`). It compares two builds: A (a baseline commit) against B (the working tree),
+//! interleaved by the caller; the target is B/A ≤ 1.03 per thread count.
 //!
-//! The shape is the h2h cache: 8 MiB (`GLUON_CACHE_BENCH_MB`), sharded as
-//! the engine shards it (`shard_count` of the cores and the capacity),
-//! entries charged `PAGE_CHARGE` (the engine's page), filled to 98% of
-//! what it holds with no eviction, keys as `page_key` makes them (two
-//! tables, `page << 2`). Each thread then gets uniform random resident
-//! keys (its own sequence, precomputed), so every get is a hit: the map
-//! lookup, the handle's clone and the policy's touch (CLOCK's reference
-//! bit on A, S3-FIFO's frequency on B). The handle is an `Arc<u64>`; the
-//! engine's is an `Arc<CachedPage>`, cloned the same way (`CachedPage`
-//! cannot be made outside the crate).
+//! The shape is a small cache: 8 MiB (`GLUON_CACHE_BENCH_MB`), sharded as the engine shards it
+//! (`shard_count` of the cores and the capacity), entries charged `PAGE_CHARGE` (the engine's
+//! page), filled to 98% of what it holds with no eviction, keys as `page_key` makes them (two
+//! tables, `page << 2`). Each thread then gets uniform random resident keys (its own sequence,
+//! precomputed), so every get is a hit: the map lookup, the handle's clone and the policy's touch
+//! (S3-FIFO's frequency count). The handle is an `Arc<u64>`; the engine's is an `Arc<CachedPage>`,
+//! cloned the same way (`CachedPage` cannot be made outside the crate).
 //!
-//! Uses only the API of `main` `036ec3b`, so the same file builds A:
+//! The file uses only the public `BlockCache` API, so it also builds on the baseline, `$BASE`:
 //!
 //! ```sh
-//! git worktree add $ram/a 036ec3b && cp crates/gluon-storage/tests/cache_bench.rs $ram/a/crates/gluon-storage/tests/
+//! git worktree add $ram/a $BASE && cp crates/gluon-storage/tests/cache_bench.rs $ram/a/crates/gluon-storage/tests/
 //! (cd $ram/a && CARGO_TARGET_DIR=$ram/target-a cargo test -p gluon-storage --release --test cache_bench --no-run)
 //! cargo test -p gluon-storage --release --test cache_bench --no-run
 //! for pass in 1 2 3; do

@@ -1,13 +1,12 @@
-//! Slice 018 review findings (round 1), as regression tests.
+//! Background steps on a caller's thread: a panic poisons the store, and concurrent steps never
+//! flush one memtable twice.
 //!
-//! - **L1.** A panic in a background step run on a caller's thread (`compact()`
-//!   in `Threads`, `run_background_once` in any mode) must not leave the
-//!   step's claim set: the store is poisoned, and later writes, flushes,
-//!   compactions and steps return an error instead of waiting forever.
-//! - **L2.** Two threads running background steps at once never flush the
-//!   same sealed memtable twice: the second flush would pop the next sealed
-//!   memtable off the queue unflushed, and its WAL segments would later be
-//!   deleted, losing its writes.
+//! - A panic in a background step run on a caller's thread (`compact()` in `Threads`,
+//!   `run_background_once` in any mode) must not leave the step's claim set: the store is poisoned,
+//!   and later writes, flushes, compactions and steps return an error instead of waiting forever.
+//! - Two threads running background steps at once never flush the same sealed memtable twice: the
+//!   second flush would pop the next sealed memtable off the queue unflushed, and its WAL segments
+//!   would later be deleted, losing its writes.
 
 mod bg_util;
 
@@ -49,10 +48,9 @@ fn assert_poisoned_not_wedged(db: Arc<Db>, m: &Model, ctx: &str) {
     assert!(r.is_err(), "{ctx}: close after a panicked step: {r:?}");
 }
 
-/// L1, the reviewer's case: `compact()` in `Threads` panics on the caller's
-/// thread at its first table read. The store is poisoned, not wedged with
-/// its compaction claim held (which made every later `compact()` and every
-/// write at the L0 stop trigger wait forever).
+/// `compact()` in `Threads` panics on the caller's thread at its first table read. The store is
+/// poisoned, not wedged with its compaction claim held (which would make every later `compact()`
+/// and every write at the L0 stop trigger wait forever).
 #[test]
 fn a_compaction_panicking_on_the_callers_thread_poisons_threads_mode() {
     let sim = SimFs::new();
@@ -165,17 +163,14 @@ fn a_step_panicking_in_run_background_once_poisons_manual_mode() {
     }
 }
 
-/// L2. `Manual` mode with three sealed memtables. Each round, thread A runs
-/// a step that is held at its flush table's sync; while it is held, the
-/// test thread runs another step. Only one flush may run at a time, so that
-/// step must not flush the same (oldest) memtable again. Then A finishes,
-/// the rest is drained, and after a power loss every write (all of them
-/// synced) is recovered.
+/// `Manual` mode with three sealed memtables. Each round, thread A runs a step that is held at its
+/// flush table's sync; while it is held, the test thread runs another step. Only one flush may run
+/// at a time, so that step must not flush the same (oldest) memtable again. Then A finishes, the
+/// rest is drained, and after a power loss every write (all of them synced) is recovered.
 ///
-/// Mutant M12 (the flush claim check removed): the second step flushes the
-/// oldest memtable too, then A's commit pops the next memtable off the queue
-/// unflushed; the drain's next flush deletes that memtable's WAL segments,
-/// and its writes are gone after the crash.
+/// If the engine did not check the flush claim, the second step would flush the oldest memtable
+/// too, then A's commit would pop the next memtable off the queue unflushed; the drain's next flush
+/// would delete that memtable's WAL segments, and its writes would be gone after the crash.
 #[test]
 fn concurrent_steps_never_flush_one_sealed_memtable_twice() {
     for round in 0..4u32 {

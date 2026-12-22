@@ -1,23 +1,19 @@
-//! Slice 025 (design 04 §4.5): admission and eviction, S3-FIFO with
-//! probation, on one 4 MiB stripe so that ring sizes are known
-//! (`EntryCache::layout`).
+//! Admission and eviction of the entry cache: S3-FIFO with probation, on one 4 MiB stripe so that
+//! ring sizes are known (`EntryCache::layout`).
 //!
 //! Every entry here is 256 bytes (an 8-byte key and a 216-byte value), so
 //! ring S holds `ring_s_bytes / 256` of them, and both rings about 3 per
 //! bucket on average when full: no bucket fills up unless a test means it
 //! to. Keys are `key_hash` of their bytes, as in the `Db`.
 //!
-//! Slice 051 (§4.5 amendment of 2026-12-14): while ring M has free bytes,
-//! a fill that S cannot place without evicting borrows M, so S evicts
-//! nothing until both rings are full. The tests of S3-FIFO's steady state
-//! (probation evicting, promotion, ghost hits, M's tail walk) therefore
-//! first fill M with never-hit entries ([`fill_main`]); from there on the
-//! rules are the ones they always tested. `entry_cache_policy.rs` tests
-//! the borrow itself.
+//! While ring M has free bytes, a fill that S cannot place without evicting borrows M, so S evicts
+//! nothing until both rings are full. The tests of S3-FIFO's steady state (probation evicting,
+//! promotion, ghost hits, M's tail walk) therefore first fill M with never-hit entries
+//! ([`fill_main`]). `entry_cache_policy.rs` tests the borrow itself.
 //!
-//! Readings the spec leaves open, which these tests avoid depending on:
-//! - whether an entry copied from S to M keeps its frequency or restarts
-//!   at 0 (§4.5 says only that it is copied);
+//! What these tests avoid depending on:
+//! - whether an entry copied from S to M keeps its frequency or restarts at 0
+//!   (`entry_cache_review.rs` tests that);
 //! - how many entries of exactly `ring_s_bytes` fit, given wrap-around:
 //!   the tests leave a margin of whole entries.
 
@@ -75,9 +71,8 @@ fn per_m(c: &EntryCache) -> u64 {
     c.layout().ring_m_bytes / 256
 }
 
-/// Fills both rings with never-hit 256-byte keys `q…`, none in bucket
-/// `skip`: the first `per_s` go to S, the next `per_m` borrow M (slice
-/// 051), after which M has no room for another entry and S evicts its
+/// Fills both rings with never-hit 256-byte keys `q…`, none in bucket `skip`: the first `per_s` go
+/// to S, the next `per_m` borrow M, after which M has no room for another entry and S evicts its
 /// tail as S3-FIFO does. Returns the keys in fill order.
 fn fill_main_except(c: &EntryCache, skip: Option<u64>) -> Vec<Vec<u8>> {
     let (n, m) = (per_s(c), per_m(c));
@@ -98,7 +93,7 @@ fn fill_main_except(c: &EntryCache, skip: Option<u64>) -> Vec<Vec<u8>> {
     assert_eq!(
         (st.evictions, st.entries),
         (0, n + m),
-        "fixture: {n} + {m} fills fill both rings without evicting (slice 051): {st:?}"
+        "fixture: {n} + {m} fills fill both rings without evicting: {st:?}"
     );
     assert_eq!(
         ring(c, &keys[0]),

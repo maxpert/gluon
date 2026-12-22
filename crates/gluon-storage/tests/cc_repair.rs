@@ -1,8 +1,5 @@
-//! Slice CC, C6 (design 06 §3.3 "one corrupt dictionary page", repair row;
-//! §I.5.3; CB review minor 4): repair on codec-1 tables. Repair parsed
-//! every key page under `CodecContext::NONE` until now, so a codec-1 key
-//! page was junk and its entries were lost. The fixture is
-//! `tests/cc_util`'s packed store (read its module docs).
+//! Repair on tables with packed (codec 1) values. The fixture is `tests/cc_util`'s packed store
+//! (read its module docs).
 //!
 //! - **Clean:** a packed store repairs whole (through the manifest and
 //!   with `rebuild_manifest`): every raw entry, tombstone and packed entry
@@ -14,18 +11,15 @@
 //!   with a key range that holds it, and reads as absent.
 //! - **A packed value that does not decode (F7):** that entry alone is
 //!   lost; every other entry is salvaged.
-//! - **A lost footer** (§3.3: the directory is lost with it): the raw
-//!   entries are salvaged; the packed entries are reported lost with
-//!   their key ranges.
-//! - **Crash:** repair of a packed store cut after a seeded number of
-//!   operations, `PowerLoss` or `Process`, up to 3 cycles per seed (until a cycle leaves it repaired): the
-//!   store opens as the old one or a repaired one, never anything else; no
-//!   original is gone; every key reads the model (slice CD: the old store's
-//!   packed keys too, since C8; no `Corruption` accepted); a final
-//!   repair without a crash gives the reference report and a store that
-//!   reads the model.
+//! - **A lost footer** (the dictionary directory is lost with it): the raw entries are salvaged;
+//!   the packed entries are reported lost with their key ranges.
+//! - **Crash:** repair of a packed store cut after a seeded number of operations, `PowerLoss` or
+//!   `Process`, up to 3 cycles per seed (until a cycle leaves it repaired): the store opens as the
+//!   old one or a repaired one, never anything else; no original is gone; every key reads the model
+//!   (the old store's packed keys too); a final repair without a crash gives the reference report
+//!   and a store that reads the model.
 //!
-//! **Slice CD (CC review minors 1 and 4, item 7):**
+//! **Lost footers, dictionaries and the budget:**
 //!
 //! - a lost footer on a table with a dictionary and no large region: the
 //!   dictionary region is not read as group pages: no spurious lost range
@@ -35,11 +29,10 @@
 //!   codec 0, beside slot-1 packed ones): the raw entries salvaged, the
 //!   packed ones lost with their ranges;
 //! - L1 + ILV + dictionary repairs whole;
-//! - the codec cursor's budget term: L0 tables with a dictionary of `L` B
-//!   each, as many as make `n × (window + decoder context + 65,536 + L)`
-//!   fit the background share by less than `n` bytes: repair is
-//!   `OverBudget` before any write (the dictionary read buffer, minor 4, is
-//!   charged too); the same tables raw repair.
+//! - the codec cursor's budget term: L0 tables with a dictionary of `L` B each, as many as make `n
+//!   × (window + decoder context + 65,536 + L)` fit the background share by less than `n` bytes:
+//!   repair is `OverBudget` before any write (the dictionary read buffer is charged too); the same
+//!   tables raw repair.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 6; Small is at most 20),
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed.
@@ -108,8 +101,7 @@ fn in_a_lost_range(tr: &TableRepair, k: &[u8], what: &str) {
 
 // ───────────────────────────── clean ─────────────────────────────
 
-/// CB minor 4, §3.3: a codec-1 table repairs whole; its packed values are
-/// decoded and salvaged.
+/// A codec-1 table repairs whole; its packed values are decoded and salvaged.
 #[test]
 fn clean_packed_store_repairs_whole() {
     for spec in clean_specs() {
@@ -131,8 +123,8 @@ fn clean_packed_store_repairs_whole() {
 
 // ───────────────────────────── a corrupt dictionary ─────────────────────────────
 
-/// §3.3's repair row: raw entries salvaged; every packed entry under the
-/// failed slot lost with its key range, never salvaged with a wrong value.
+/// One corrupt dictionary page: raw entries salvaged; every packed entry under the failed slot lost
+/// with its key range, never salvaged with a wrong value.
 #[test]
 fn corrupt_dictionary_loses_the_packed_entries_only() {
     let fx = packed_store(&Spec::new(Shape::L1, ValueLayout::Runs, true));
@@ -192,9 +184,9 @@ fn undecodable_packed_value_is_lost_alone() {
 
 // ───────────────────────────── a lost footer ─────────────────────────────
 
-/// §3.3: "A lost footer also loses the directory, so packed entries are
-/// then lost too": the raw entries are salvaged by the page walk, the
-/// packed ones reported lost with their key ranges.
+/// With no footer the dictionary directory is lost too, so the packed entries that need it are
+/// lost: the raw entries are salvaged by the page walk, the packed ones reported lost with their
+/// key ranges.
 #[test]
 fn lost_footer_salvages_the_raw_entries() {
     let fx = packed_store(&Spec::new(Shape::L1, ValueLayout::Runs, true));
@@ -218,15 +210,13 @@ fn lost_footer_salvages_the_raw_entries() {
     check_repaired(&fx, &fx.fs, &want, &what);
 }
 
-/// CC review major 1 (ruling): with no footer, a slot-0 packed value is
-/// still salvaged. It needs no dictionary directory: its bytes are covered
-/// by the key-page checksum (kind 2) or by `rhash` (kind 5), and it decodes
-/// with no dictionary. Only values in slots >= 1 go with the footer (§3.3;
-/// `lost_footer_salvages_the_raw_entries` above). The footer of a
-/// no-dictionary packed store is damaged: repair recovers every entry, loses
-/// no value and no range, and the repaired store reads the model (kinds 2
-/// and 5 included) and verifies clean. Runs and ILV, `L0` and `L1`; every
-/// spec runs, and the failures are reported together.
+/// With no footer, a slot-0 packed value is still salvaged. It needs no dictionary directory: its
+/// bytes are covered by the key-page checksum (kind 2) or by `rhash` (kind 5), and it decodes with
+/// no dictionary. Only values in slots >= 1 go with the footer
+/// (`lost_footer_salvages_the_raw_entries` above). The footer of a no-dictionary packed store is
+/// damaged: repair recovers every entry, loses no value and no range, and the repaired store reads
+/// the model (kinds 2 and 5 included) and verifies clean. Runs and ILV, `L0` and `L1`; every spec
+/// runs, and the failures are reported together.
 #[test]
 fn lost_footer_salvages_slot0_packed_values() {
     let mut failures = Vec::new();
@@ -273,7 +263,7 @@ fn lost_footer_salvages_slot0_packed_values() {
     );
 }
 
-// ───────────────────────────── slice CD: lost footers ─────────────────────────────
+// ───────────────────────────── lost footers ─────────────────────────────
 
 /// The checks of a footer-lost repair of `fx` (a dictionary table): every
 /// raw entry and tombstone salvaged, every packed one lost and in a lost
@@ -312,12 +302,10 @@ fn lost_footer_loses_slot1_only(fx: &Fixture, what: &str) {
     check_repaired(fx, &fx.fs, &want, what);
 }
 
-/// CC review minor 1 (`group_end_by_walk`): with no footer, the walk must
-/// not read the dictionary region as group pages. A table with a
-/// dictionary and no large region (key 7's large value replaced, so
-/// nothing masks it), its largest key raw: the footer damaged. Runs: no
-/// spurious lost range (`[largest, largest]`); ILV: the dictionary pages
-/// are not counted in `unreferenced_value_bytes`.
+/// With no footer, the walk must not read the dictionary region as group pages. A table with a
+/// dictionary and no large region (key 7's large value replaced, so nothing masks it), its largest
+/// key raw: the footer damaged. Runs: no spurious lost range (`[largest, largest]`); ILV: the
+/// dictionary pages are not counted in `unreferenced_value_bytes`.
 #[test]
 fn lost_footer_does_not_walk_the_dictionary_region() {
     for layout in [ValueLayout::Runs, ilv4()] {
@@ -342,9 +330,8 @@ fn lost_footer_does_not_walk_the_dictionary_region() {
     }
 }
 
-/// Item 7 (no test covered a footer-less table that mixes slot 0, its raw
-/// key pages, and slot 1, its packed ones, beyond L1 runs): ILV at L1, and
-/// runs and ILV at L0 (tombstones, and an L1 underlay).
+/// Tables without a footer that mix slot 0 (their raw key pages) and slot 1 (their packed ones),
+/// other than runs at L1: ILV at L1, and runs and ILV at L0 (tombstones, and an L1 underlay).
 #[test]
 fn lost_footer_with_a_dictionary_on_ilv_and_l0() {
     for spec in [
@@ -358,8 +345,7 @@ fn lost_footer_with_a_dictionary_on_ilv_and_l0() {
     }
 }
 
-/// Item 7 (`cc_impl_dict_specs` was deleted): L1 + ILV + dictionary
-/// repairs whole, through the manifest and with `rebuild_manifest`.
+/// L1 + ILV + dictionary repairs whole, through the manifest and with `rebuild_manifest`.
 #[test]
 fn l1_ilv_dictionary_store_repairs_whole() {
     for rebuild in [false, true] {
@@ -376,11 +362,10 @@ fn l1_ilv_dictionary_store_repairs_whole() {
     }
 }
 
-// ───────────────────────────── slice CD: the codec budget term ─────────────────────────────
+// ───────────────────────────── the codec budget term ─────────────────────────────
 
-/// A runs cursor's window (§I.5.3, `repair.rs` `window_pages`): one group
-/// at least (1 + the table's run pages, at most 64), 16 pages at least,
-/// no more than the group region, in bytes.
+/// A runs cursor's window (`repair.rs` `window_pages`): one group at least (1 + the table's run
+/// pages, at most 64), 16 pages at least, no more than the group region, in bytes.
 fn runs_window(f: &gluon_storage::table2::Footer) -> u64 {
     let runs = f.group_pages - f.key_pages;
     let group = 1 + runs.min(64);
@@ -406,12 +391,10 @@ fn budget_store(n: u64, l: usize, twin: Twin) -> cd_util::Multi {
     )
 }
 
-/// CC review minor 4 and item 7 (`cursor_bytes` with `codec_mask != 0`
-/// was untested): each codec cursor needs its window, one decoder context
-/// and one 65,536 B decoded value, its dictionaries, and (minor 4) the
-/// buffer it reads them into. With `n` tables whose sum without that
-/// buffer fits the background share by less than `n` bytes, repair is
-/// `OverBudget` and changes nothing; the same tables raw repair.
+/// Each codec cursor needs its window, one decoder context and one 65,536 B decoded value, its
+/// dictionaries, and the buffer it reads them into. With `n` tables whose sum without that buffer
+/// fits the background share by less than `n` bytes, repair is `OverBudget` and changes nothing;
+/// the same tables raw repair.
 #[test]
 fn codec_cursors_are_charged_with_their_decoder_and_dictionary_buffer() {
     use gluon_storage::budget::background_reserve;

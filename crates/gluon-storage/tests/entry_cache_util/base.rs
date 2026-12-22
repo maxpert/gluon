@@ -1,11 +1,10 @@
-//! The part of the slice 025 helpers that names no slice 025 API, so that
-//! it builds on `main` before the entry cache exists: the store's
-//! options without the cache fields, batches, values, and the fixed
-//! workload whose bytes on disk `entry_cache_baseline.rs` pins with a
-//! golden hash and `entry_cache_off.rs` compares with the cache on.
+//! The part of the entry cache helpers that uses nothing of the entry cache's API: the store's
+//! options without the cache fields, batches, values, and the fixed workload whose bytes on disk
+//! `entry_cache_baseline.rs` pins with a golden hash and `entry_cache_off.rs` compares with the
+//! cache on.
 //!
-//! `entry_cache_util` re-exports all of it; a test file that must build
-//! without the entry cache includes this file alone:
+//! `entry_cache_util` re-exports all of it; a test file that uses nothing of the entry cache
+//! includes this file alone:
 //!
 //! ```ignore
 //! #[path = "entry_cache_util/base.rs"]
@@ -31,14 +30,13 @@ pub fn open(fs: Arc<dyn Fs>, opts: Options) -> gluon_storage::Result<Db> {
     Db::open(fs, dir(), opts)
 }
 
-/// The slice 025 store's options with the entry cache fields at their
-/// defaults: 8 MiB of block (page) cache and small sizes, so flushes and
-/// compactions happen often. `entry_cache_util::on` adds the share.
+/// The tests' store options with the entry cache fields at their defaults: 8 MiB of block (page)
+/// cache and small sizes, so flushes and compactions happen often. `entry_cache_util::on` adds the
+/// share.
 ///
-/// `Options` is `#[non_exhaustive]` (slice 028), so it is built field by
-/// field from the default. `block_bytes` is not set: table v2 ignores it
-/// (slice 040). `inline_value_max` stays at its default, 512: values above
-/// it are run values, and values above 65,536 bytes large values.
+/// `Options` is `#[non_exhaustive]`, so it is built field by field from the default. `block_bytes`
+/// is not set: table v2 ignores it. `inline_value_max` stays at its default, 512: values above it
+/// are run values, and values above 65,536 bytes large values.
 pub fn base(mode: Background) -> Options {
     let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 10;
@@ -77,7 +75,7 @@ pub fn value(tag: &str, len: usize) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Bytes on disk (§4.8 "Off means off"; acceptance 2)
+// Bytes on disk
 
 /// A fixed workload: puts, deletes, batches, gets (which fill the entry
 /// cache when it is on), snapshot reads, scans, flushes, compactions and

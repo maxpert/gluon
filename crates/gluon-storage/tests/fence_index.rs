@@ -1,9 +1,7 @@
-//! Slice 017, acceptance 1 and requirements 2 and 4: the fence index gives
-//! exactly the results of `partition_point` over the index entries, at
-//! every SIMD level.
+//! The fence index gives exactly the results of `partition_point` over the index entries, at every
+//! SIMD level.
 //!
-//! The oracle is the search `Table` does today (`table.rs`, `resolve_get`
-//! and `resolve_seek`):
+//! The oracle is a plain binary search:
 //!
 //! - get: `partition_point(|(k, s)| cmp_internal(k, s, key, snapshot) == Less)`;
 //! - seek: `partition_point(|(k, _)| k < key)`.
@@ -30,7 +28,7 @@
 //! sets run; `GLUON_FENCE_SEED=n` replays one. Every failure prints its seed
 //! (fixed sets print their name).
 //!
-//! Readings of the slice these tests rely on:
+//! What these tests take as given:
 //!
 //! - Snapshots and seqs range over `0..=MAX_SEQ` (the table builder rejects
 //!   larger seqs, and `Db` reads at most at `MAX_SEQ`).
@@ -48,9 +46,8 @@ use gluon_storage::fence::{FenceIndex, FenceKeys};
 use gluon_storage::fs::SimRng;
 use gluon_storage::key::{MAX_SEQ, Seq, cmp_internal};
 
-/// The largest key the engine accepts: 1 KiB (decision Q1, API-12;
-/// slice 033 makes it engine-wide). Written out rather than taken from
-/// `key::MAX_KEY_LEN` so that the maximum-size scenarios pin the limit.
+/// The largest key the engine accepts: 1 KiB. Written out rather than taken from `key::MAX_KEY_LEN`
+/// so that the maximum-size scenarios pin the limit.
 const MAX_KEY_LEN: usize = 1024;
 
 // ───────────────────────────── harness ─────────────────────────────
@@ -430,8 +427,7 @@ fn gen_set(rng: &mut SimRng, shape: Shape, n: usize) -> Entries {
 
 // ───────────────────────────── random sets ─────────────────────────────
 
-/// Acceptance 1: random sets of every shape and size from 1 to a few
-/// thousand entries, all probes, every level.
+/// Random sets of every shape and size from 1 to a few thousand entries, all probes, every level.
 #[test]
 fn random_sets_match_partition_point() {
     let sizes = [1usize, 2, 3, 15, 16, 17, 31, 33, 255, 256, 257, 1000, 4097];
@@ -450,8 +446,7 @@ fn random_sets_match_partition_point() {
     }
 }
 
-/// Acceptance 1, at the top of the range: 100,000 entries of shapes 1-3,
-/// with sampled probes.
+/// The top of the range: 100,000 entries of shapes 1-3, with sampled probes.
 #[test]
 fn hundred_thousand_entries() {
     for shape in [Shape::Random16, Shape::Seq2, Shape::Tenant3] {
@@ -517,10 +512,9 @@ fn single_entry() {
     }
 }
 
-/// Requirement 2: a key that ends several blocks, at several seqs (its
-/// versions span blocks). Probes at every snapshot from 0 to past the
-/// largest seq land on the right block; so do the keys around it, the key
-/// before the first block and after the last.
+/// A key that ends several blocks, at several seqs (its versions span blocks). Probes at every
+/// snapshot from 0 to past the largest seq land on the right block; so do the keys around it, the
+/// key before the first block and after the last.
 #[test]
 fn block_boundary_at_several_seqs() {
     let k = b"boundary".to_vec();
@@ -710,10 +704,9 @@ fn max_len_keys() {
     check_set("1 KiB keys, first byte differs", &e, &mut rng, usize::MAX);
 }
 
-/// Shape 3 as a table indexes it: every 32nd key of 100 tenants x 10
-/// entities x 16 ids is a block's last key. Probes: every stored key (even
-/// ids) and every miss (odd ids), at three snapshots. Heads here tie on 4
-/// bytes even with node-local prefixes (P1).
+/// Shape 3 as a table indexes it: every 32nd key of 100 tenants x 10 entities x 16 ids is a block's
+/// last key. Probes: every stored key (even ids) and every miss (odd ids), at three snapshots.
+/// Heads here tie on 4 bytes even with node-local prefixes.
 #[test]
 fn shape3_as_a_table_indexes_it() {
     let mut all = Vec::new();
@@ -743,8 +736,8 @@ fn shape3_as_a_table_indexes_it() {
 
 // ───────────────────────────── SIMD levels ─────────────────────────────
 
-/// Requirement 4: one index, searched with every level's kernels, gives
-/// identical positions, equal to scalar's, on random sets of every shape.
+/// One index, searched with every level's kernels, gives identical positions, equal to scalar's, on
+/// random sets of every shape.
 #[test]
 fn every_simd_level_gives_identical_results() {
     let kernels = all_kernels();
@@ -791,8 +784,7 @@ fn every_simd_level_gives_identical_results() {
 
 // ───────────────────────────── memory ─────────────────────────────
 
-/// Requirement 3: the index reports its memory; a non-empty index holds
-/// some, and building is deterministic.
+/// The index reports its memory; a non-empty index holds some, and building is deterministic.
 #[test]
 fn memory_is_reported() {
     for n in [1usize, 16, 17, 4097, 100_000] {

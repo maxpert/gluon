@@ -1,22 +1,16 @@
-//! Slice 030, F2 and G11:
-//! open must treat missing evidence as damage, not as a new store.
+//! Open must treat missing evidence as damage, not as a new store.
 //!
-//! - **(a)** No `CURRENT`, but a WAL segment holds acked records: open must
-//!   refuse with `Corruption` and delete nothing. Today it deletes every
-//!   segment and opens an empty store.
-//! - **(b)** The manifest says `last_seq > 0`, but no WAL segment covers
-//!   the floor and no table holds `last_seq`: open must refuse with
-//!   `Corruption` and delete nothing. Today it opens without the data.
-//! - Guards (green today, must stay green): an empty directory, or no
-//!   files at all, is a new store; so is the leftover of a first open that
-//!   died before `CURRENT` existed and acknowledged nothing.
+//! - **(a)** No `CURRENT`, but a WAL segment holds acked records: open must refuse with
+//!   `Corruption` and delete nothing.
+//! - **(b)** The manifest says `last_seq > 0`, but no WAL segment covers the floor and no table
+//!   holds `last_seq`: open must refuse with `Corruption` and delete nothing.
+//! - Guards: an empty directory, or no files at all, is a new store; so is the leftover of a first
+//!   open that died before `CURRENT` existed and acknowledged nothing.
 //!
-//! Spec ambiguity (reported): the slice says "No `CURRENT` but WAL segments
-//! exist: refuse". Read literally, that also refuses the leftovers of a
-//! first open cut after it created its WAL segment (step 7) but before
-//! `CURRENT` (step 8), which `crash.rs` (reading 7) requires to open as a
-//! new store. These tests follow the audit's rule: refuse when a segment
-//! holds a record. The guard below pins the first-open case.
+//! The mere existence of a WAL segment without `CURRENT` is not enough to refuse: a first open cut
+//! after it created its WAL segment (step 7 of `Db::open`) but before `CURRENT` (step 8) must open
+//! as a new store, as `crash.rs` requires. So the rule is to refuse when a segment holds a record.
+//! The guard below pins the first-open case.
 
 mod audit_util;
 
@@ -70,9 +64,8 @@ fn refuses_untouched(fs: &SimFs, ctx: &str) {
     }
 }
 
-/// F2 (a): a sync-acked put that is only in the WAL, then `CURRENT` is
-/// deleted (and the deletion made durable). Open must refuse and keep the
-/// WAL.
+/// Case (a): a sync-acked put that is only in the WAL, then `CURRENT` is deleted (and the deletion
+/// made durable). Open must refuse and keep the WAL.
 #[test]
 fn f2a_missing_current_with_acked_wal_records_refuses_and_deletes_nothing() {
     let fs = SimFs::new();
@@ -93,8 +86,7 @@ fn f2a_missing_current_with_acked_wal_records_refuses_and_deletes_nothing() {
     refuses_untouched(&img, "no CURRENT, acked record in the WAL");
 }
 
-/// F2 (a), the same with every `MANIFEST-*` gone too: the WAL alone still
-/// holds an acked write.
+/// Case (a), the same with every `MANIFEST-*` gone too: the WAL alone still holds an acked write.
 #[test]
 fn f2a_missing_current_and_manifest_with_acked_wal_records_refuses() {
     let fs = SimFs::new();
@@ -112,8 +104,8 @@ fn f2a_missing_current_and_manifest_with_acked_wal_records_refuses() {
     refuses_untouched(&fs, "no CURRENT, no manifest, acked record in the WAL");
 }
 
-/// F2 (b): put, reopen (the manifest now records `last_seq = 1` with floor
-/// 0), delete every WAL segment, reopen. Open must refuse.
+/// Case (b): put, reopen (the manifest now records `last_seq = 1` with floor 0), delete every WAL
+/// segment, reopen. Open must refuse.
 #[test]
 fn f2b_manifest_last_seq_without_any_wal_segment_refuses() {
     let fs = SimFs::new();

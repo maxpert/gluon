@@ -1,23 +1,18 @@
-//! Slice 023 follow-up: `Db::compact_all` targets the level that holds all
-//! the data.
+//! `Db::compact_all` targets the level that holds all the data.
 //!
-//! A fresh 10M load settled with `compact_all` in `Threads` mode ended at
-//! `[0, 19, 1]`: D was the deepest non-empty level (L1), everything went
-//! into L1, L1 was then over its target, and the worker pushed a table into
-//! L2. The fix: D is the deeper of the deepest non-empty level and the
-//! shallowest level whose `level_target` holds all the data, capped at
-//! `MAX_LEVELS - 1`. "All the data" is measured as merged: once the steps
-//! have merged everything into a level over its target, the next step
-//! moves it one level down.
+//! If `compact_all` merged everything into the deepest non-empty level D, that level could end over
+//! its target, and in `Threads` mode the worker would then push a table one level down: a fresh
+//! load could settle at `[0, 19, 1]` tables per level. So D is the deeper of the deepest non-empty
+//! level and the shallowest level whose `level_target` holds all the data, capped at `MAX_LEVELS -
+//! 1`. "All the data" is measured as merged: once the steps have merged everything into a level
+//! over its target, the next step moves it one level down.
 //!
-//! Each case runs with small level targets (L1 32 KiB, multiplier 4: L2
-//! 128 KiB, L3 512 KiB) on a store whose merged data is 128 to 512 KiB of
-//! tables (slice 040: a table v2 is at least four 4 KiB pages, so the
-//! 1 KiB `table_bytes` outputs are 16 KiB files, and the targets doubled
-//! from v1's 16 KiB base), so that moving the data into the deepest
+//! Each case runs with small level targets (L1 32 KiB, multiplier 4: L2 128 KiB, L3 512 KiB) on a
+//! store whose merged data is 128 to 512 KiB of tables (a table is at least four 4 KiB pages, so
+//! the 1 KiB `table_bytes` outputs are 16 KiB files), so that moving the data into the deepest
 //! non-empty level would overflow it:
 //!
-//! - only L0 holds tables (the old rule said L1): the 10M case;
+//! - only L0 holds tables, as after a fresh load;
 //! - L0 and L1 hold tables, with L1 already over its target;
 //! - one level, L1, over its target: it is not a no-op, the data moves;
 //! - every level target 1 byte: D is capped at the deepest level;
@@ -344,8 +339,8 @@ fn no_level_holds_it_ends_in_the_deepest() {
     }
 }
 
-/// The data fits the deepest non-empty level: that level is still D, as
-/// before the fix (the deeper of the two rules).
+/// The data fits the deepest non-empty level: that level is D (the deeper of the two levels that
+/// decide it).
 #[test]
 fn deepest_level_still_wins_when_deeper() {
     for mode in MODES {
@@ -380,9 +375,8 @@ fn deepest_level_still_wins_when_deeper() {
     }
 }
 
-/// A store in one level whose bytes equal that level's target exactly
-/// (review low 1): it is within its target (the triggers fire only above
-/// it), so `compact_all` is a no-op that writes nothing, in every mode.
+/// A store in one level whose bytes equal that level's target exactly: it is within its target (the
+/// triggers fire only above it), so `compact_all` is a no-op that writes nothing, in every mode.
 #[test]
 fn one_level_exactly_at_its_target_is_a_no_op() {
     for mode in MODES {

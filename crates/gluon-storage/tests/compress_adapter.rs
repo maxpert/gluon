@@ -1,26 +1,24 @@
-//! Slice CA, part C2 (design 06 §6.2, §3.1, §3.2 F6–F9, §4.3, §4.4, §6.4
-//! "Gluon, adapter", §6.5): the adapter `gluon_storage::compress`, the only
-//! module of Gluon that names `simdlz`.
+//! The adapter `gluon_storage::compress`, the only module of Gluon that names `simdlz`.
 //!
 //! | Clause | Tests |
 //! |---|---|
 //! | `Codec` 0 / 1, 2 and 3 reserved | `codec_ids` |
 //! | `GLUON_SIMD` → `Isa` | `isa_mapping` |
 //! | Round trip through `pack` and `unpack_*` at 513..65,536 B, with and without a dictionary (slot 0 is `Dict::new(&[])`) | `roundtrip_513_to_65536_with_and_without_dictionary`, `roundtrip_ff_and_zero_values`, `pack_matches_model_differential` |
-//! | `pack`'s bytes: varint(`raw_len`) then one simdlz block (§3.1) | `pack_matches_model_differential`, `golden_pack_bytes` |
-//! | `min_value_bytes` is an argument (§8.3, gate step 2) | `min_value_bytes_is_an_argument`, `train_min_value_bytes_is_an_argument` |
+//! | `pack`'s bytes: varint(`raw_len`) then one simdlz block | `pack_matches_model_differential`, `golden_pack_bytes` |
+//! | `min_value_bytes` is an argument | `min_value_bytes_is_an_argument`, `train_min_value_bytes_is_an_argument` |
 //! | `out` is appended to, never cleared, and truncated back on Raw | `pack_appends_and_truncates_back_on_raw` |
 //! | An incompressible value returns Raw | `incompressible_value_is_raw` |
 //! | Stored lengths on both sides of the 12.5% cutoff | `gate_cutoff_both_sides` |
-//! | Hostile varints (non-canonical, 0, 1, > 65,536, ≥ stored) and a block whose length disagrees with its stored bytes (F6, F7, F9) | `parse_raw_len_rules`, `hostile_stored_values` |
-//! | Corrupt input is an error, never a panic (§6.5) | `corrupt_stored_bytes_never_panic`, `wrong_dictionary_never_panics`, `oversize_and_tiny_values_are_raw` |
+//! | Hostile varints (non-canonical, 0, 1, > 65,536, ≥ stored) and a block whose length disagrees with its stored bytes (rules F6, F7, F9 of `verify`) | `parse_raw_len_rules`, `hostile_stored_values` |
+//! | Corrupt input is an error, never a panic | `corrupt_stored_bytes_never_panic`, `wrong_dictionary_never_panics`, `oversize_and_tiny_values_are_raw` |
 //! | Identical bytes across levels and contexts | `identical_bytes_across_levels_and_contexts` |
 //! | `train()` wraps `train_encoder_dictionary` on the candidates; small tables get none | `train_wraps_trainer_on_candidates`, `train_small_table_threshold` |
 //! | `dict_id` = XXH3-64(`SEED_FILE`) of the bytes | `dictionary_types` |
 //! | Keep rule: keeps on compressible, drops on random; "more than twice its length" | `keep_rule_compressible_and_random`, `keep_rule_threshold_exact` |
 //! | A canary that skips F6 must fail | `canary::skip_f6_fails_the_hostile_suite` (cfg `gluon_canary`) |
 //! | Verify-after-encode: a miss stores raw and counts the error metric | `canary::verify_mismatch_stores_raw` (cfg `gluon_canary`) |
-//! | Speed proof: encode and decode ns per value against I1's path, same run | `compress_adapter_bench` (`#[ignore]`) |
+//! | Encode and decode ns per value against direct calls of simdlz, same run | `compress_adapter_bench` (`#[ignore]`) |
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test compress_adapter
@@ -29,7 +27,7 @@
 //! # The canaries (a separate target dir: the cfg rebuilds everything):
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
 //!   cargo test -p gluon-storage --release --test compress_adapter canary::
-//! # The speed proof (a long benchmark: run it by hand; RAM disk, nothing else
+//! # The speed comparison (a long benchmark: run it by hand; RAM disk, nothing else
 //! # heavy running):
 //! cargo test -p gluon-storage --release \
 //!   --test compress_adapter -- --ignored --nocapture --exact compress_adapter_bench
@@ -49,14 +47,13 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 /// `coding::SEED_FILE`.
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 
-/// The default `compression.min_value_bytes` (§4.4 step 2).
+/// The default `compression.min_value_bytes`.
 const MIN: usize = 512;
 
 // ---------------------------------------------------------------- support
 
-/// The Gluon SIMD levels this CPU runs that simdlz has a level for. AVX-512
-/// has no simdlz level; its mapping is not settled by the spec (see the
-/// slice report), so it is left out.
+/// The Gluon SIMD levels this CPU runs that simdlz has a level for. AVX-512 has no simdlz level;
+/// `isa_for` maps it to AVX2, so it is left out here.
 fn levels() -> Vec<SimdLevel> {
     SimdLevel::available()
         .into_iter()
@@ -125,8 +122,8 @@ fn dict_bytes(seed: u64) -> Vec<u8> {
     text(&mut SimRng::new(seed), MAX_DICT_LEN)
 }
 
-/// One simdlz block, as the spec says `pack` writes it (bytes are the same
-/// on every level, so the detected one is used).
+/// One simdlz block, as `pack` must write it (bytes are the same on every level, so the detected
+/// one is used).
 fn direct_block(value: &[u8], enc: Option<&EncoderDict>) -> Vec<u8> {
     let mut out = Vec::new();
     Compressor::new()
@@ -135,7 +132,8 @@ fn direct_block(value: &[u8], enc: Option<&EncoderDict>) -> Vec<u8> {
     out
 }
 
-/// The naive model of `pack` (§4.4 steps 2, 4; §3.1 bytes): `None` is Raw.
+/// The naive model of `pack` (which values it tries, the 12.5% gate, and the bytes it writes):
+/// `None` is Raw.
 fn model_pack(value: &[u8], enc: Option<&EncoderDict>, min: usize) -> Option<Vec<u8>> {
     let n = value.len();
     if n <= min || n > MAX_RAW_LEN || n == 0 {
@@ -175,9 +173,8 @@ fn check_unpack(d: &mut ValueDecoder, stored: &[u8], value: &[u8], what: &str) {
     assert!(r == value, "{what}: unpack_ref returned other bytes");
 }
 
-/// Both entries of `d` reject `stored` with `Corruption`; `unpack_into`
-/// leaves `out` empty (slice CB, CA review minor 3: `out` starts non-empty
-/// here, so neither stale bytes nor a partial decode may remain).
+/// Both entries of `d` reject `stored` with `Corruption`; `unpack_into` leaves `out` empty (`out`
+/// starts non-empty here, so neither stale bytes nor a partial decode may remain).
 #[track_caller]
 fn check_rejects(d: &mut ValueDecoder, stored: &[u8], what: &str) {
     let mut out = b"stale bytes from an earlier value".to_vec();
@@ -239,7 +236,7 @@ fn isa_mapping() {
     assert_eq!(isa_for(SimdLevel::Neon).unwrap(), Isa::Neon);
     assert_eq!(isa_for(SimdLevel::Sse42).unwrap(), Isa::Sse42);
     assert_eq!(isa_for(SimdLevel::Avx2).unwrap(), Isa::Avx2);
-    // Slice CB, CA review minor 4: AVX-512 runs simdlz's AVX2 level.
+    // AVX-512 runs simdlz's AVX2 level.
     assert_eq!(isa_for(SimdLevel::Avx512).unwrap(), Isa::Avx2);
 
     // The process level: GLUON_SIMD if set, else detected (read once, where
@@ -656,9 +653,8 @@ fn parse_raw_len_rules() {
     }
 }
 
-/// The hostile stored values of §6.4 ("Gluon, adapter"), each built around
-/// a block simdlz decodes, so only the adapter's own checks reject them.
-/// Shared with the SkipF6 canary.
+/// Hostile stored values, each built around a block simdlz decodes, so only the adapter's own
+/// checks reject them. Shared with the SkipF6 canary.
 fn hostile_suite() {
     let db = dict_bytes(5);
     let model_enc = EncoderDict::new(&db).unwrap();
@@ -688,8 +684,8 @@ fn hostile_suite() {
     assert_eq!(sd(&big_blk, 65_536).as_deref(), Some(&big[..]));
     assert_eq!(sd(&raw_blk, 1000).as_deref(), Some(&noise[..]));
     assert_eq!(sd(&eq_blk, 1000).as_deref(), Some(&eq[..]));
-    // F7 and F9 are simdlz's own checks (§3.2): it rejects another raw_len
-    // and a block whose length disagrees with the bytes it is given.
+    // F7 and F9 are simdlz's own checks: it rejects another raw_len and a block whose length
+    // disagrees with the bytes it is given.
     assert!(sd(&blk, 999).is_none() && sd(&blk, 1001).is_none());
     assert!(sd(&[&blk[..], &[0]].concat(), 1000).is_none());
     assert!(sd(&blk[..blk.len() - 1], 1000).is_none());
@@ -807,9 +803,8 @@ fn corrupt_stored_bytes_never_panic() {
                 for x in [0x01u8, 0x80, 0xFF] {
                     let mut bad = good.clone();
                     bad[i] ^= x;
-                    // No checksum in a block (§6.5): a flip may decode to
-                    // other bytes; it must never panic, and a failure is
-                    // Corruption.
+                    // A block has no checksum: a flip may decode to other bytes; it must never
+                    // panic, and a failure is Corruption.
                     let mut out = Vec::new();
                     match d.unpack_into(&bad, &mut out) {
                         Ok(()) => assert!(out.len() <= MAX_RAW_LEN, "{l}: byte {i} ^ {x:#x}"),
@@ -992,9 +987,9 @@ fn pack_matches_model_differential() {
     }
 }
 
-/// Golden: XXH3-64 of the stored bytes of `golden_input()` with and then
-/// without the dictionary, pinned to the vendored simdlz revision (an
-/// encoder golden: regenerated only by a "bump simdlz" slice, §6.4).
+/// Golden: XXH3-64 of the stored bytes of `golden_input()` with and then without the dictionary,
+/// pinned to the vendored simdlz revision (an encoder golden: regenerated only when simdlz is
+/// updated).
 const GOLDEN_PACK_XXH3: u64 = 0xeb44_8685_ad53_a1f5;
 
 fn golden_input() -> (Vec<u8>, Vec<u8>) {
@@ -1006,8 +1001,7 @@ fn golden_input() -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn golden_pack_bytes() {
     let (d, v) = golden_input();
-    // The model's bytes, pinned first (so the golden holds even while
-    // pack is a stub).
+    // The model's bytes are checked first, so a wrong golden shows apart from a wrong `pack`.
     let me = EncoderDict::new(&d).unwrap();
     let mut want = model_pack(&v, Some(&me), MIN).expect("golden value packs with the dictionary");
     want.extend_from_slice(&model_pack(&v, None, MIN).expect("golden value packs without"));
@@ -1129,8 +1123,8 @@ fn train_min_value_bytes_is_an_argument() {
 
 #[test]
 fn keep_rule_compressible_and_random() {
-    // Table expected to hold 64 MiB of candidates (§4.3: the saving is
-    // scaled to the table's expected candidate bytes).
+    // Table expected to hold 64 MiB of candidates (the saving is scaled to the table's expected
+    // candidate bytes).
     const TABLE: u64 = 64 << 20;
 
     // Compressible: trained on a text prefix, scored on held-out text.
@@ -1258,10 +1252,8 @@ fn keep_rule_threshold_exact() {
     assert!(big.keep(65_535, u64::MAX / 2));
 }
 
-/// Slice CB, CA review minor 1: "more than twice" is strict and exact; a
-/// scaled saving with a fraction above the bar keeps the dictionary
-/// (`saving × table > 2 × dict_len × held_out_raw`, not the floored
-/// quotient).
+/// "More than twice" is strict and exact; a scaled saving with a fraction above the bar keeps the
+/// dictionary (`saving × table > 2 × dict_len × held_out_raw`, not the floored quotient).
 #[test]
 fn keep_rule_strict_with_a_fractional_scaled_saving() {
     // saving 131,071 × 262,143 / 262,144 = 131,070.4999… > 131,070.
@@ -1302,11 +1294,9 @@ const COMPRESSOR_BYTES: usize = 125_802;
 const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 131_552;
 const DICT_DECOMPRESSOR_64K_BYTES: usize = 197_087;
 
-/// Slice CB, CA review minor 2 (§6.2 "Memory"): each context reserves its
-/// buffers at construction, so `memory_bytes` is its full size right
-/// after `new`, before any value: the encoder's `Compressor` plus its
-/// verify `DictDecompressor` (empty), the decoder's `DictDecompressor`
-/// (empty, or with its 65,535 B dictionary).
+/// Each context reserves its buffers at construction, so `memory_bytes` is its full size right
+/// after `new`, before any value: the encoder's `Compressor` plus its verify `DictDecompressor`
+/// (empty), the decoder's `DictDecompressor` (empty, or with its 65,535 B dictionary).
 #[test]
 fn contexts_reserve_at_creation() {
     for l in levels() {
@@ -1412,11 +1402,10 @@ mod canary {
     }
 }
 
-// ---------------------------------------------------------------- speed proof
+// ---------------------------------------------------------------- speed comparison
 
-/// The I1 path (POC I1, `pocint`): varint + `compress_block_append`, the
-/// 12.5% gate, the verify `decompress_block_ref` and compare, written
-/// against simdlz directly.
+/// The same work without the adapter: varint + `compress_block_append`, the 12.5% gate, the verify
+/// `decompress_block_ref` and compare, written against simdlz directly.
 fn i1_pack(
     c: &mut Compressor,
     verify: &mut simdlz::DictDecompressor,
@@ -1424,8 +1413,7 @@ fn i1_pack(
     enc: Option<&EncoderDict>,
     out: &mut Vec<u8>,
 ) -> Option<usize> {
-    // The varint into a stack buffer: no `Vec` per value on either side
-    // of the comparison (slice CB, CA review minor 5).
+    // The varint into a stack buffer: no `Vec` per value on either side of the comparison.
     let start = out.len();
     let n = value.len();
     let mut vb = [0u8; 10];
@@ -1455,7 +1443,7 @@ fn i1_pack(
     Some(stored)
 }
 
-/// I1's decode of one value: the varint, then `decompress_block_ref`.
+/// The decode of one value without the adapter: the varint, then `decompress_block_ref`.
 fn i1_unpack_ref<'a>(d: &'a mut simdlz::DictDecompressor, stored: &[u8]) -> Option<&'a [u8]> {
     let mut n = 0usize;
     let mut i = 0;
@@ -1470,14 +1458,12 @@ fn i1_unpack_ref<'a>(d: &'a mut simdlz::DictDecompressor, stored: &[u8]) -> Opti
     d.decompress_block_ref(&stored[i..], n).ok()
 }
 
-/// Slice CA's speed proof (§8.3 C2: "encode and decode ns per value against
-/// I1's, same run"). `#[ignore]`: run it by hand, release, on a
-/// RAM disk, nothing else heavy running. A is I1's path against simdlz
-/// directly, B is the adapter; both in this binary, passes alternating A/B
-/// order, the median of `GLUON_COMPRESS_BENCH_PASSES` (default 7) passes.
-/// Corpus: `GLUON_COMPRESS_BENCH_VALUES` (default 20,000) 1,536 B text
-/// values (the gh-1536 shape) with a 65,535 B trained dictionary. Rows:
-/// `compress_adapter_bench row: cell=<cell> a_ns=<A> b_ns=<B> b_over_a=<B/A>`.
+/// Encode and decode ns per value, the adapter against direct calls of simdlz. `#[ignore]`: run it
+/// by hand, release, on a RAM disk, nothing else heavy running. A is simdlz called directly
+/// ([`i1_pack`], [`i1_unpack_ref`]), B is the adapter; both in this binary, passes alternating A/B
+/// order, the median of `GLUON_COMPRESS_BENCH_PASSES` (default 7) passes. Corpus:
+/// `GLUON_COMPRESS_BENCH_VALUES` (default 20,000) 1,536 B text values with a 65,535 B trained
+/// dictionary. Rows: `compress_adapter_bench row: cell=<cell> a_ns=<A> b_ns=<B> b_over_a=<B/A>`.
 #[test]
 #[ignore]
 fn compress_adapter_bench() {

@@ -1,11 +1,10 @@
-//! Slice 046 §15: the `g` hill climb, driven two ways.
+//! The `g` hill climb, driven two ways.
 //!
 //! # A discrete-event simulation where `g` matters ([`Sim`])
 //!
-//! Foreground clients, closed-loop, run point reads in the shape the
-//! reader of slice 044a gives them: an op's key page leads a group whose
-//! run is `L` pages, `L` drawn uniformly from [`RUNS`] by the client's
-//! seeded `SimRng`. With the gap `g` in force when the op starts:
+//! Foreground clients, closed-loop, run point reads in the shape the table reader gives them: an
+//! op's key page leads a group whose run is `L` pages, `L` drawn uniformly from [`RUNS`] by the
+//! client's seeded `SimRng`. With the gap `g` in force when the op starts:
 //!
 //! - `L ≤ g + 1`: one read of `1 + L` pages (the key page with its whole
 //!   group);
@@ -39,18 +38,17 @@
 //! exactly. One size bucket: no gap fit, so the climb starts from the
 //! prior.
 //!
-//! # Readings (§15 leaves them open)
+//! # Choices the simulation makes
 //!
 //! - `Controller::gap()` is the `g` in force now, a probe's included (the
 //!   reader must use it, or the probe measures nothing). `IoRound::gap` is
 //!   the `g` in force during that round. `IoStats::gap` is the `g` the
 //!   climb holds (a probe round reports the held `g`), and
 //!   `IoStats::gap_changes` counts moves of the held `g`, not probes.
-//! - Ruling (§15 follow-up): `g/2` rounds down (63 probes 31); the up
-//!   probe is `max(1, 2g)` clamped to 63, so from `g` = 0 the climb
-//!   probes 0, 0 and 1 and can leave 0.
-//! - Ruling: the latency model sets `g` only in the first 8 Steady rounds;
-//!   after that only the climb moves it.
+//! - `g/2` rounds down (63 probes 31); the up probe is `max(1, 2g)` clamped to 63, so from `g` = 0
+//!   the climb probes 0, 0 and 1 and can leave 0.
+//! - The latency model sets `g` only in the first 8 Steady rounds; after that only the climb moves
+//!   it.
 //! - Probe rounds are Steady rounds; whether ProbeMin rounds count in the
 //!   8-round cycle is open, so the pattern checks allow one or two probes
 //!   of each kind per 8 Steady rounds.

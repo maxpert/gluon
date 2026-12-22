@@ -1,6 +1,5 @@
-//! Slice 025, decision 1 (review ruling): a memtable switch between the
-//! two loads of `Core::pin` (the version, then `S`) must not leave a stale
-//! entry in the entry cache.
+//! A memtable switch between the two loads of `Core::pin` (the version, then `S`) must not leave a
+//! stale entry in the entry cache.
 //!
 //! A reader that loaded the version before the switch and `S` after it
 //! reads the store as of the switch: a write to its key in the new

@@ -1,23 +1,17 @@
-//! Slice 030, F8:
-//! `move_to_lost` must not move a table into `lost/` on the word of a
-//! sync it cannot trust.
+//! `move_to_lost` must not move a table into `lost/` on the word of a sync it cannot trust.
 //!
-//! The fix: "`move_to_lost` syncs through the handle that wrote the file,
-//! if one is open. Otherwise it syncs, then stats, and on error leaves the
-//! file in place and fails open." Open's strays have no writer open, so
-//! open takes the second branch.
+//! `move_to_lost` syncs through the handle that wrote the file, if one is open. Otherwise it syncs,
+//! then stats, and on error leaves the file in place and fails open. Open's strays have no writer
+//! open, so open takes the second branch.
 //!
-//! - A failed `sync_file` of a stray: open fails, the stray stays in place,
-//!   nothing is in `lost/`; with the fault gone the next open moves it.
-//!   (Green today: a pin.)
-//! - A failed stat of a stray after its sync: the same. `Fs` has no stat
-//!   call, so a stat is an `Fs::open` of the file (and a length or footer
-//!   read through it); the test fails the stray's `Open` and every `Read`
-//!   of it. Red today: open never stats the stray, so it moves it.
+//! - A failed `sync_file` of a stray: open fails, the stray stays in place, nothing is in `lost/`;
+//!   with the fault gone the next open moves it.
+//! - A failed stat of a stray after its sync: the same. `Fs` has no stat call, so a stat is an
+//!   `Fs::open` of the file (and a length or footer read through it); the test fails the stray's
+//!   `Open` and every `Read` of it.
 //!
-//! Spec ambiguity (reported): "stats" is not defined (length? footer
-//! check?), nor what is compared. The test only requires that a stray that
-//! cannot be opened or read after its sync is not moved.
+//! The test does not fix what the stat compares; it only requires that a stray that cannot be
+//! opened or read after its sync is not moved.
 
 mod audit_util;
 
@@ -127,8 +121,8 @@ fn f8_failed_sync_of_a_stray_fails_open_and_moves_nothing() {
     );
 }
 
-/// F8: a stray that cannot be stat'ed after its sync (its open and reads
-/// fail) is not moved, and open fails.
+/// A stray that cannot be stat'ed after its sync (its open and reads fail) is not moved, and open
+/// fails.
 #[test]
 fn f8_failed_stat_of_a_stray_fails_open_and_moves_nothing() {
     fails_in_place(

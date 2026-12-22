@@ -1,4 +1,4 @@
-//! Slice OPS-4: `Db::checkpoint`.
+//! `Db::checkpoint`.
 //!
 //! Nothing here is timed or sampled: writes land in the middle of a
 //! checkpoint because [`TapFs`] makes them from inside its file-system
@@ -398,8 +398,8 @@ fn an_empty_store_has_an_empty_checkpoint() {
     assert_db_eq(&db, &h.model, &keys(), "the empty copy, written");
 }
 
-/// The recommendation for the slice's open question: refuse. The copy could
-/// not verify clean, and in a rotation it would replace a good one.
+/// A store with an isolated table is refused: the copy could not verify clean, and in a rotation it
+/// would replace a good one.
 #[test]
 fn a_store_with_an_isolated_table_is_refused() {
     let (fs, h) = source();

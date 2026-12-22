@@ -1,5 +1,4 @@
-//! Slice CE (C9b, C9e; design 06 §I.4.5): crash cycles
-//! over packed writes with per-table dictionaries.
+//! Crash cycles over packed writes with per-table dictionaries.
 //!
 //! The crash harnesses (`crash`, `bg_crash`, `compact_all_crash`) run with
 //! `GLUON_CRASH_CODEC`, but their tables are a few KiB, so they never

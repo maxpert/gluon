@@ -1,25 +1,21 @@
-//! Slice CE: the test gaps folded in from the CA and CD reviews (slice
-//! file, "Folded from CD review" item 3, and the CA note).
+//! Dictionaries at the edges: the held-out cap, repair without a footer, and I/O errors while
+//! loading.
 //!
-//! - **CA note (§4.3):** `compress::score_dictionary` applies the 256 KiB
-//!   held-out cap itself: given 1 MiB of 1 KiB candidates, it scores at
-//!   most `HELD_OUT_BYTES` of them (whole values, so at least
-//!   `HELD_OUT_BYTES` less one value).
-//! - **Repair, the dictionary id check (`repair::dictionary_start`):** with
-//!   no footer, a region after the last group whose bytes do not hash to
-//!   an id a key page names is not taken as a dictionary: a table whose
-//!   dictionary bytes are damaged keeps those pages in its group region
-//!   (ILV: counted in `unreferenced_value_bytes`); deleting the XXH3 / aux
-//!   match takes them out. The undamaged control counts 0.
+//! - **The held-out cap:** `compress::score_dictionary` applies the 256 KiB held-out cap itself:
+//!   given 1 MiB of 1 KiB candidates, it scores at most `HELD_OUT_BYTES` of them (whole values, so
+//!   at least `HELD_OUT_BYTES` less one value).
+//! - **Repair, the dictionary id check (`repair::dictionary_start`):** with no footer, a region
+//!   after the last group whose bytes do not hash to an id a key page names is not taken as a
+//!   dictionary: a table whose dictionary bytes are damaged keeps those pages in its group region
+//!   (ILV: counted in `unreferenced_value_bytes`). The undamaged control counts 0.
 //! - **Repair, a dictionary that ends in a zero byte:** not recognised
 //!   (its length is taken to its last non-zero byte), so repair falls back
 //!   to the walk: it completes, salvages every raw entry and loses the
 //!   packed ones (in lost ranges), and the repaired store reads that.
-//! - **An I/O error loading a dictionary is not remembered:** a packed get
-//!   whose dictionary read fails returns `Err(Io)`; the next get, the
-//!   fault gone, reads the dictionary and answers (a `Corruption` is kept,
-//!   CD's `corrupt_dictionary_is_read_once_and_remembered`; an `Io` must
-//!   not be).
+//! - **An I/O error loading a dictionary is not remembered:** a packed get whose dictionary read
+//!   fails returns `Err(Io)`; the next get, the fault gone, reads the dictionary and answers (a
+//!   `Corruption` is kept, see `corrupt_dictionary_is_read_once_and_remembered` in `cd_get.rs`; an
+//!   `Io` must not be).
 //!
 //! Elsewhere: `TableDicts::mark_pending` per slot (unit test in
 //! `src/table_cache.rs`), the iterator charge without a dictionary and
@@ -48,7 +44,7 @@ use gluon_storage::{Db, Error, WriteBatch};
 
 use cc_util::*;
 
-// ───────────────────────────── CA: the held-out cap ─────────────────────────────
+// ───────────────────────────── the held-out cap ─────────────────────────────
 
 #[test]
 fn score_dictionary_applies_the_held_out_cap() {
@@ -65,7 +61,7 @@ fn score_dictionary_applies_the_held_out_cap() {
     assert!(
         s.held_out_raw <= HELD_OUT_BYTES as u64 && s.held_out_raw + 1_024 > HELD_OUT_BYTES as u64,
         "given 1 MiB of 1 KiB candidates, score_dictionary scored {} raw B: want at most \
-         {HELD_OUT_BYTES} (the §4.3 cap) and no fewer than one value under it: {s:?}",
+         {HELD_OUT_BYTES} (the cap) and no fewer than one value under it: {s:?}",
         s.held_out_raw
     );
 }
@@ -104,9 +100,9 @@ fn ilv_dict_fixture() -> Fixture {
     fx
 }
 
-/// `repair::dictionary_start`'s XXH3 / aux match: a damaged dictionary
-/// region is not skipped as a dictionary (§3.3 "XXH3-64 of its bytes is
-/// its id, whose low 32 bits a key page names in `aux`").
+/// `repair::dictionary_start`'s XXH3 / aux match: a damaged dictionary region is not skipped as a
+/// dictionary (the XXH3-64 of a dictionary's bytes is its id, whose low 32 bits a key page names in
+/// `aux`).
 #[test]
 fn lost_footer_keeps_a_region_whose_id_matches_no_key_page() {
     let clean = ilv_dict_fixture();
@@ -334,8 +330,8 @@ impl Fs for FailRange {
     }
 }
 
-/// CD's `slot_dict` keeps a `Corruption` as `Bad` and must not keep an
-/// `Io`: the next read tries the region again.
+/// The table cache keeps a `Corruption` as `Bad` and must not keep an `Io`: the next read tries the
+/// region again.
 #[test]
 fn an_io_error_loading_a_dictionary_is_not_remembered() {
     for layout in [ValueLayout::Runs, ilv4()] {

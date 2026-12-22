@@ -1,18 +1,15 @@
-//! Slice 030, F9:
-//! compaction's wait for readers of its inputs (`wait_unreferenced`, slice
-//! 029) must return on poison and on shutdown. Compaction then leaves its
-//! inputs on disk for recovery's rule (a): the next open deletes them,
-//! since a synced `RemoveTable` edit names them.
+//! Compaction's wait for readers of its inputs (`wait_unreferenced`) must return on poison and on
+//! shutdown. Compaction then leaves its inputs on disk for recovery's rule (a): the next open
+//! deletes them, since a synced `RemoveTable` edit names them.
 //!
 //! - **Poison:** a reader is held inside a `get` on an input table (a
 //!   `HookFs` gate on its read), so it pins the old version. A compaction
 //!   installs its edit and waits for that reader. A failed WAL sync then
 //!   poisons the store: the compaction must return within the timeout,
 //!   leaving its inputs in place.
-//! - **Shutdown:** a version pinned by `Db::pin_version` (a stub until the
-//!   fix: `todo!()`), standing for a long-lived reader that never releases,
-//!   holds an input of the worker's compaction. `close` must return within
-//!   the timeout.
+//! - **Shutdown:** a version pinned by `Db::pin_version`, standing for a long-lived reader that
+//!   never releases, holds an input of the worker's compaction. `close` must return within the
+//!   timeout.
 //!
 //! The timeout is a hang guard: the passing case does not depend on it.
 
@@ -99,8 +96,8 @@ fn reopen_holds(sim: &SimFs, m: &Model, inputs: &[PathBuf], ctx: &str) {
     }
 }
 
-/// F9, poison: a compaction waiting on a reader that never releases
-/// returns once the store is poisoned, and leaves its inputs.
+/// Poison: a compaction waiting on a reader that never releases returns once the store is poisoned,
+/// and leaves its inputs.
 #[test]
 fn f9_compaction_wait_returns_on_poison() {
     let sim = SimFs::new();
@@ -184,8 +181,7 @@ fn f9_compaction_wait_returns_on_poison() {
     reopen_holds(&sim, &m, &inputs, "after poison");
 }
 
-/// F9, shutdown: `close` returns while a pinned version holds an input of
-/// the worker's compaction.
+/// Shutdown: `close` returns while a pinned version holds an input of the worker's compaction.
 #[test]
 fn f9_compaction_wait_returns_on_shutdown() {
     let sim = SimFs::new();

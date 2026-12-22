@@ -1,62 +1,46 @@
-//! Shared helpers for slice 030:
-//! the durability audit's red tests (`tests/durability_audit_*.rs`) and the
-//! opt-in fault knobs of the randomized crash harnesses.
+//! Shared helpers for the durability tests (`tests/durability_audit_*.rs`) and the opt-in fault
+//! knobs of the randomized crash harnesses.
 //!
 //! # Knobs (`GLUON_AUDIT_KNOBS`)
 //!
-//! Off by default, so that every harness runs exactly as before slice 030.
-//! `GLUON_AUDIT_KNOBS=all`, or a comma-separated subset of:
+//! Off by default. `GLUON_AUDIT_KNOBS=all`, or a comma-separated subset of:
 //!
-//! - `tears`: every `SimFs` a harness creates gets zero extension on power
-//!   loss (G5), partial process writes (G6) and counted `create_dir_all`
-//!   (G9);
-//! - `open-cut`: a cut aimed at an open is drawn from the whole open, as
-//!   measured on a fork of the image (G1), not from its first few ops;
-//! - `faults`: a cycle may arm one `SimFs::fail_next` fault (EIO or ENOSPC,
-//!   short writes on) on a random op kind and file class (G2, G10). Once a
-//!   fault on a sync (a writer's `sync`, `sync_file` or `sync_dir`) fires,
-//!   the harness never retries in the same boot, nor after a process crash
-//!   (the page cache survives one): it takes a power loss first
-//!   ([`power_loss`]) and checks the store against what was durable. A
-//!   failed sync may drop pending state that a later, successful sync does
-//!   not write back (Linux errseq; `SimFs` drops a directory's pending
-//!   entries), which no engine can detect, so a store that went on in that
-//!   boot could ack writes that a power loss then loses. This is how
-//!   PostgreSQL treats a failed fsync: crash, then recover from what is
-//!   durable (slice 030). A fault on any other op may
-//!   still be retried in the same boot;
-//! - `rot`: a crash may flip one synced bit of a random store file (G8),
-//!   and the recovery check then accepts `Corruption`.
+//! - `tears`: every `SimFs` a harness creates gets zero extension on power loss, partial process
+//!   writes and counted `create_dir_all`;
+//! - `open-cut`: a cut aimed at an open is drawn from the whole open, as measured on a fork of the
+//!   image, not from its first few ops;
+//! - `faults`: a cycle may arm one `SimFs::fail_next` fault (EIO or ENOSPC, short writes on) on a
+//!   random op kind and file class. Once a fault on a sync (a writer's `sync`, `sync_file` or
+//!   `sync_dir`) fires, the harness never retries in the same boot, nor after a process crash (the
+//!   page cache survives one): it takes a power loss first ([`power_loss`]) and checks the store
+//!   against what was durable. A failed sync may drop pending state that a later, successful sync
+//!   does not write back (Linux errseq; `SimFs` drops a directory's pending entries), which no
+//!   engine can detect, so a store that went on in that boot could ack writes that a power loss
+//!   then loses. This is how PostgreSQL treats a failed fsync: crash, then recover from what is
+//!   durable. A fault on any other op may still be retried in the same boot;
+//! - `rot`: a crash may flip one synced bit of a random store file, and the recovery check then
+//!   accepts `Corruption`.
 //!
-//! Slice 032 adds `full`, which `all` does not include (ask for it as
-//! `all,full`): on some seeds a cycle fills the disk ([`fill_disk`]: a
-//! durable filler file outside the store, and `SimFs::set_capacity` just
-//! above what is held), so a write, flush, compaction or open may run out of
-//! space. The full-disk oracle (slice 032, acceptance 2): a call that fails
-//! on the full disk, with no other fault, fails with `NoSpace` (or
-//! `Poisoned` after one did); an acknowledged write is never lost; and an
-//! open after the filler is removed ([`free_disk`]: the filler goes and the
-//! capacity is lifted) always succeeds.
+//! `full` is not part of `all` (ask for it as `all,full`): on some seeds a cycle fills the disk
+//! ([`fill_disk`]: a durable filler file outside the store, and `SimFs::set_capacity` just above
+//! what is held), so a write, flush, compaction or open may run out of space. The full-disk oracle:
+//! a call that fails on the full disk, with no other fault, fails with `NoSpace` (or `Poisoned`
+//! after one did); an acknowledged write is never lost; and an open after the filler is removed
+//! ([`free_disk`]: the filler goes and the capacity is lifted) always succeeds.
 //!
-//! Slice 031 adds four model knobs, all part of `all`;
-//! each sets a `SimFs` mode on every `SimFs` a harness creates
+//! Four more knobs, all part of `all`, each set a `SimFs` mode on every `SimFs` a harness creates
 //! ([`Knobs::apply`]), which carries over to its crash images:
 //!
-//! - `reorder` (G3): at a power loss each pending directory operation
-//!   survives independently, under name dependencies, and a file's sync
-//!   may persist its own create (`SimFs::set_reorder_dir_ops`);
-//! - `stale` (G4): a dropped region inside a file's new size reads as a
-//!   deleted file's bytes or random bytes, not zeros
-//!   (`SimFs::set_stale_reads`);
-//! - `evict` (G7): a process crash image evicts what a failed sync lost
-//!   (`SimFs::set_evict`); a harness that reopens in the same boot after a
-//!   failed sync calls [`evict_same_boot`] first, and drops its "every
-//!   acknowledged write survives a process crash" floor for a process image
-//!   in which eviction dropped pages of a WAL segment
-//!   ([`process_floor_holds`]);
-//! - `torn-sector` (G14): a torn sector may keep a prefix of itself, and a
-//!   torn write may instead keep or drop whole 4 KiB pages
-//!   (`SimFs::set_torn_sectors` and `SimFs::set_page_tears`).
+//! - `reorder`: at a power loss each pending directory operation survives independently, under name
+//!   dependencies, and a file's sync may persist its own create (`SimFs::set_reorder_dir_ops`);
+//! - `stale`: a dropped region inside a file's new size reads as a deleted file's bytes or random
+//!   bytes, not zeros (`SimFs::set_stale_reads`);
+//! - `evict`: a process crash image evicts what a failed sync lost (`SimFs::set_evict`); a harness
+//!   that reopens in the same boot after a failed sync calls [`evict_same_boot`] first, and drops
+//!   its "every acknowledged write survives a process crash" floor for a process image in which
+//!   eviction dropped pages of a WAL segment ([`process_floor_holds`]);
+//! - `torn-sector`: a torn sector may keep a prefix of itself, and a torn write may instead keep or
+//!   drop whole 4 KiB pages (`SimFs::set_torn_sectors` and `SimFs::set_page_tears`).
 //!
 //! The draws a knob needs come from the harness's own `SimRng` only when
 //! the knob is on, so a seed replays the same way with the same knobs.
@@ -83,15 +67,15 @@ pub struct Knobs {
     pub open_cut: bool,
     pub faults: bool,
     pub rot: bool,
-    /// Slice 032: fill the disk on some seeds (not part of `all`).
+    /// Fill the disk on some seeds (not part of `all`).
     pub full: bool,
-    /// Slice 031 (G3): reordered directory operations.
+    /// Reordered directory operations.
     pub reorder: bool,
-    /// Slice 031 (G4): stale bytes in dropped regions.
+    /// Stale bytes in dropped regions.
     pub stale: bool,
-    /// Slice 031 (G7): eviction of what a failed sync lost.
+    /// Eviction of what a failed sync lost.
     pub evict: bool,
-    /// Slice 031 (G14): torn sectors and atomic pages.
+    /// Torn sectors and atomic pages.
     pub torn_sector: bool,
 }
 
@@ -162,7 +146,6 @@ impl Knobs {
             fs.set_partial_process_writes(true);
             fs.set_count_create_dir(true);
         }
-        // Slice 031.
         if self.reorder {
             fs.set_reorder_dir_ops(true);
         }
@@ -178,7 +161,7 @@ impl Knobs {
         }
     }
 
-    /// Slice 031: the knob names this run has on, for a suite's log.
+    /// The knob names this run has on, for a suite's log.
     pub fn names(&self) -> String {
         let all = [
             (self.tears, "tears"),
@@ -200,25 +183,21 @@ impl Knobs {
     }
 }
 
-/// Slice 031 (G7, `evict` knob): before a same-boot reopen after a failed
-/// sync, evicts from `fs` what the failed sync lost, as Linux may once
-/// writeback failed (`SimFs::evict_lost`), with draws from `rng`. Does
-/// nothing (and draws nothing) with the knob off.
+/// With the `evict` knob: before a same-boot reopen after a failed sync, evicts from `fs` what the
+/// failed sync lost, as Linux may once writeback failed (`SimFs::evict_lost`), with draws from
+/// `rng`. Does nothing (and draws nothing) with the knob off.
 pub fn evict_same_boot(knobs: &Knobs, fs: &SimFs, rng: &mut SimRng) {
     if knobs.evict {
         fs.evict_lost(rng);
     }
 }
 
-/// Slice 031 (G7, `evict` knob; review L2): whether a harness's "every
-/// acknowledged write survives a process crash" floor still holds for the
-/// process image `img` of the store in `dir`. It does not only when
-/// eviction actually dropped pages of a WAL segment in that image
-/// (`SimFs::evicted_paths`), which needs a failed sync of that segment:
-/// the failed sync lost the acknowledged unsynced writes before it, and
-/// eviction made that visible, as Linux may (the `SimFs` "Known limits"
-/// this knob closes). Writes acknowledged by a successful sync are still
-/// owed.
+/// With the `evict` knob: whether a harness's "every acknowledged write survives a process crash"
+/// floor still holds for the process image `img` of the store in `dir`. It does not only when
+/// eviction actually dropped pages of a WAL segment in that image (`SimFs::evicted_paths`), which
+/// needs a failed sync of that segment: the failed sync lost the acknowledged unsynced writes
+/// before it, and eviction made that visible, as Linux may. Writes acknowledged by a successful
+/// sync are still owed.
 pub fn process_floor_holds(knobs: &Knobs, img: &SimFs, dir: &Path) -> bool {
     let wal = dir.join("wal");
     !(knobs.evict
@@ -227,8 +206,8 @@ pub fn process_floor_holds(knobs: &Knobs, img: &SimFs, dir: &Path) -> bool {
         }))
 }
 
-/// Slice 031 (review L5): how many images each new model knob changed in
-/// this test binary (`SimFs::knob_firings`), as one line to print.
+/// How many images each model knob changed in this test binary (`SimFs::knob_firings`), as one line
+/// to print.
 pub fn knob_firings() -> String {
     SimFs::knob_firings()
         .iter()
@@ -237,9 +216,8 @@ pub fn knob_firings() -> String {
         .join(", ")
 }
 
-/// How many mutating ops an open of `fs` takes, measured on a fork (G1):
-/// `fs` itself is untouched. `open` opens a store on the file system it is
-/// given and returns whether it succeeded.
+/// How many mutating ops an open of `fs` takes, measured on a fork: `fs` itself is untouched.
+/// `open` opens a store on the file system it is given and returns whether it succeeded.
 pub fn open_ops(fs: &SimFs, open: impl FnOnce(&SimFs) -> bool) -> u64 {
     let probe = fs.fork();
     let before = probe.mutating_ops();
@@ -265,14 +243,12 @@ pub fn crash_any(fs: &SimFs, rng: &mut SimRng) -> SimFs {
     }
 }
 
-/// Slice 031 (`open-cut` in the suites slice 030 left unwired): before a
-/// harness opens a store on `*img`, cuts opens of it. With the knob on, up
-/// to 3 times (chance 1/3 each) an open (`open`) is cut at a point drawn
-/// from the whole open (measured on a fork, G1); if the cut reached it,
-/// `*img` becomes a crash image ([`crash_any`]) and the next try runs on
-/// that. An open the cut did not reach is closed, its cut disarmed, and
-/// the cutting stops. Returns how many cut opens crashed; the harness then
-/// opens `*img` its usual way. Draws nothing with the knob off.
+/// With the `open-cut` knob: before a harness opens a store on `*img`, cuts opens of it. Up to 3
+/// times (chance 1/3 each) an open (`open`) is cut at a point drawn from the whole open (measured
+/// on a fork); if the cut reached it, `*img` becomes a crash image ([`crash_any`]) and the next try
+/// runs on that. An open the cut did not reach is closed, its cut disarmed, and the cutting stops.
+/// Returns how many cut opens crashed; the harness then opens `*img` its usual way. Draws nothing
+/// with the knob off.
 pub fn cut_opens<T>(
     knobs: &Knobs,
     img: &mut SimFs,
@@ -416,9 +392,8 @@ impl FaultPlan {
     }
 }
 
-/// Slice 032: the path an armed [`FaultPlan`] fired on (`None` until it
-/// fires). Recorded by the harness's own predicate, not inferred from the
-/// plan's [`Target`] class.
+/// The path an armed [`FaultPlan`] fired on (`None` until it fires). Recorded by the harness's own
+/// predicate, not inferred from the plan's [`Target`] class.
 #[derive(Debug, Clone, Default)]
 pub struct FaultRecord(Arc<Mutex<Option<PathBuf>>>);
 
@@ -428,8 +403,7 @@ impl FaultRecord {
     }
 }
 
-/// Slice 032 (ruling 4', review round 1 findings 4 and 5): why
-/// an open may return `Ok` over a fault that fired in it.
+/// Why an open may return `Ok` over a fault that fired in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveTolerance {
     /// (a) The open ran out of space, released `RESERVE` and reran.
@@ -440,34 +414,28 @@ pub enum ReserveTolerance {
     Missing,
 }
 
-/// The file an open grows `RESERVE` through (slice 032, review round 1,
-/// ruling 1): written at full size, synced, renamed over
-/// `RESERVE`, then the directory synced.
+/// The file an open grows `RESERVE` through: written at full size, synced, renamed over `RESERVE`,
+/// then the directory synced.
 pub const RESERVE_TMP: &str = "RESERVE.tmp";
 
-/// Slice 032: whether `p` is the store's reserve file, `dir/RESERVE`, or
-/// the file an open grows it through, `dir/RESERVE.tmp` (review round 1,
-/// ruling 1).
+/// Whether `p` is the store's reserve file, `dir/RESERVE`, or the file an open grows it through,
+/// `dir/RESERVE.tmp`.
 pub fn is_reserve_file(dir: &Path, p: &Path) -> bool {
     p == dir.join(RESERVE) || p == dir.join(RESERVE_TMP)
 }
 
-/// Slice 032 (review round 1, ruling 3): whether a fault that
-/// fired on `fired_on` hit step 1 of a read-write open, its `create_dir`
-/// of the store directories, before the store lock: a `CreateDir` on `dir`,
-/// `dir/wal` or an ancestor of `dir`. The open's only other directory
-/// creation is `lost/`'s, after the lock.
+/// Whether a fault that fired on `fired_on` hit step 1 of a read-write open, its `create_dir` of
+/// the store directories, before the store lock: a `CreateDir` on `dir`, `dir/wal` or an ancestor
+/// of `dir`. The open's only other directory creation is `lost/`'s, after the lock.
 pub fn create_dir_before_lock(plan: &FaultPlan, fired_on: Option<&Path>, dir: &Path) -> bool {
     plan.op == SimOp::CreateDir
         && fired_on.is_some_and(|p| p == dir.join("wal") || dir.starts_with(p))
 }
 
-/// Slice 032 (review round 1, ruling 3): the check on a
-/// read-write open that failed with `err` over the fired fault `plan`. A
-/// `create_dir` that fails before the lock ([`create_dir_before_lock`]) is
-/// not retried: out of space, the open fails with `NoSpace`, and `RESERVE`
-/// is untouched (`reserve_before` and `reserve_after`, its length before
-/// and after the open, are equal). Any other fault: `Ok`.
+/// The check on a read-write open that failed with `err` over the fired fault `plan`. A
+/// `create_dir` that fails before the lock ([`create_dir_before_lock`]) is not retried: out of
+/// space, the open fails with `NoSpace`, and `RESERVE` is untouched (`reserve_before` and
+/// `reserve_after`, its length before and after the open, are equal). Any other fault: `Ok`.
 pub fn check_failed_open(
     plan: &FaultPlan,
     fired_on: Option<&Path>,
@@ -494,23 +462,17 @@ pub fn check_failed_open(
     Ok(())
 }
 
-/// Slice 032 (ruling 4', review round 1 findings 4 and 5):
-/// whether an open of the store at `dir` that returned `Ok` with `report`
-/// may have done so over the fired fault `plan` (`fired_on`: the path it
-/// fired on). `None`: the fault was swallowed. Both cases need
-/// `StorageFull`:
+/// Whether an open of the store at `dir` that returned `Ok` with `report` may have done so over the
+/// fired fault `plan` (`fired_on`: the path it fired on). `None`: the fault was swallowed. Both
+/// cases need `StorageFull`:
 ///
-/// - (a) on `Append`, `Flush`, `Create`, `Rename` or `CreateDir` (finding
-///   4: a rename or a directory creation that fails with `StorageFull` ran
-///   out of space too), with `reserve_released`; but never a `CreateDir`
-///   before the lock ([`create_dir_before_lock`], ruling 3), which is not
-///   retried;
-/// - (b) on `Append`, `Flush`, `Create` or `Sync` (finding 5: an fsync of
-///   a new or grown reserve that reports `StorageFull` leaves it missing),
-///   or `Rename` (review round 2, L1: the rename of `RESERVE.tmp` over a
-///   shorter `RESERVE` that fails with `StorageFull` leaves the old one),
-///   fired on a reserve file ([`is_reserve_file`]), with `reserve_missing`
-///   and not `reserve_released`.
+/// - (a) on `Append`, `Flush`, `Create`, `Rename` or `CreateDir` (a rename or a directory creation
+///   that fails with `StorageFull` ran out of space too), with `reserve_released`; but never a
+///   `CreateDir` before the lock ([`create_dir_before_lock`]), which is not retried;
+/// - (b) on `Append`, `Flush`, `Create` or `Sync` (an fsync of a new or grown reserve that reports
+///   `StorageFull` leaves it missing), or `Rename` (the rename of `RESERVE.tmp` over a shorter
+///   `RESERVE` that fails with `StorageFull` leaves the old one), fired on a reserve file
+///   ([`is_reserve_file`]), with `reserve_missing` and not `reserve_released`.
 pub fn reserve_tolerance(
     plan: &FaultPlan,
     fired_on: Option<&Path>,
@@ -527,8 +489,7 @@ pub fn reserve_tolerance(
     if releases && report.reserve_released {
         return Some(ReserveTolerance::Released);
     }
-    // Review round 2, L1: a `Rename` only on a reserve file, as every
-    // fault of (b) (the check below).
+    // A `Rename` counts here only on a reserve file, as every fault of case (b) (checked below).
     let misses = matches!(
         plan.op,
         SimOp::Append | SimOp::Flush | SimOp::Create | SimOp::Sync | SimOp::Rename
@@ -543,14 +504,11 @@ pub fn reserve_tolerance(
     None
 }
 
-/// Slice 031 (the 032 harness low): whether an open that returned `Ok`
-/// over the fired fault `plan` did so only through the `CURRENT` read-back
-/// (`src/db/open_fs.rs`): a rename onto `dir/CURRENT` failed for lack of
-/// space (real capacity: `rename_rejections`, what
-/// [`current_rename_rejections`] grew by during the open, is above 0), the
-/// read-back of `CURRENT` that follows consumed the armed `Read` fault on
-/// `CURRENT`, and the open then released `RESERVE` and reran. Exactly that
-/// case, and nothing wider.
+/// Whether an open that returned `Ok` over the fired fault `plan` did so only through the `CURRENT`
+/// read-back (`src/db/open_fs.rs`): a rename onto `dir/CURRENT` failed for lack of space (real
+/// capacity: `rename_rejections`, what [`current_rename_rejections`] grew by during the open, is
+/// above 0), the read-back of `CURRENT` that follows consumed the armed `Read` fault on `CURRENT`,
+/// and the open then released `RESERVE` and reran. Exactly that case, and nothing wider.
 pub fn read_back_tolerance(
     plan: &FaultPlan,
     fired_on: Option<&Path>,
@@ -581,7 +539,7 @@ pub fn power_loss(fs: &SimFs, rng: &mut SimRng) -> SimFs {
 }
 
 // ---------------------------------------------------------------------------
-// A full disk (slice 032)
+// A full disk
 
 /// The filler file: outside every store directory the harnesses use.
 pub const FILLER: &str = "/filler";
@@ -669,12 +627,11 @@ pub fn free_disk(fs: &SimFs) {
     });
 }
 
-/// The store's reserve file, `dir/RESERVE` (slice 032).
+/// The store's reserve file, `dir/RESERVE`.
 pub const RESERVE: &str = "RESERVE";
 
-/// The size of `RESERVE` an open with `o` keeps (slice 032, the
-/// `Options::reserve_bytes` docs): `reserve_bytes`, or by default
-/// `2 × wal_segment_bytes + 2 × memtable_bytes`.
+/// The size of `RESERVE` an open with `o` keeps (see `Options::reserve_bytes`): `reserve_bytes`, or
+/// by default `2 × wal_segment_bytes + 2 × memtable_bytes`.
 pub fn reserve_size(o: &Options) -> u64 {
     o.reserve_bytes.unwrap_or_else(|| {
         let mem = u64::try_from(o.memtable_bytes).unwrap_or(u64::MAX);
@@ -689,8 +646,8 @@ pub fn reserve_len(fs: &SimFs, dir: &Path) -> Option<u64> {
     fs.read_all(&dir.join(RESERVE)).ok().map(|b| b.len() as u64)
 }
 
-/// `Err` unless `dir/RESERVE` is absent or shorter than `size` (ruling 4'
-/// (b): after an open that could not create it).
+/// `Err` unless `dir/RESERVE` is absent or shorter than `size` (as after an open that could not
+/// create it).
 pub fn reserve_absent_or_partial(fs: &SimFs, dir: &Path, size: u64) -> Result<(), String> {
     match reserve_len(fs, dir) {
         Some(len) if len >= size => Err(format!(
@@ -777,7 +734,7 @@ pub fn tree_diff(
 }
 
 // ---------------------------------------------------------------------------
-// WAL layout: v2 (slice 033)
+// WAL layout, version 2
 
 pub const WAL_HEADER_LEN: usize = 64;
 /// The v2 record header: `body_len` (u32), version, kind, flags (u16),
@@ -793,23 +750,22 @@ pub const WAL_CHECKSUM_AT: usize = 0x18;
 pub const WAL_SEED: u64 = u64::from_le_bytes(*b"GLN-WAL-");
 pub const WAL_HEAD_SEED: u64 = u64::from_le_bytes(*b"GLN-WALH");
 
-/// Offset of the store key in a segment header (slice FMT-W).
+/// Offset of the store key in a segment header.
 pub const WAL_KEY_AT: usize = 0x30;
 
 fn wal_xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
 }
 
-/// Slice FMT-W: the store key K of the store with this UUID, from the spec
-/// and not from the engine: its first 8 bytes, little-endian. For the tests
-/// that must fail when a header holds the wrong key; the helpers below take
-/// the key from the segment's own header ([`wal_header_key`]).
+/// The store key K of the store with this UUID, computed here from the format's definition
+/// (FORMAT.md section 4.1) and not by the engine: its first 8 bytes, little-endian. For the tests
+/// that must fail when a header holds the wrong key; the helpers below take the key from the
+/// segment's own header ([`wal_header_key`]).
 pub fn wal_store_key(uuid: &[u8; 16]) -> u64 {
     u64::from_le_bytes(uuid[..8].try_into().unwrap())
 }
 
-/// The store key the segment `seg` names in its header: 0 before slice
-/// FMT-W, and in a raw segment built without a store.
+/// The store key the segment `seg` names in its header: 0 in a raw segment built without a store.
 pub fn wal_header_key(seg: &[u8]) -> u64 {
     u64::from_le_bytes(seg[WAL_KEY_AT..WAL_KEY_AT + 8].try_into().unwrap())
 }
@@ -860,10 +816,8 @@ pub fn wal_verified(path: &Path, seg: &[u8]) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// The number N of the WAL segment file at `path`, from its name
-/// (`{n:016x}.log`): slice 033's review round 1 amendment seeds each
-/// record's `head_check` with `WAL_HEAD_SEED ^ N` and its checksum with
-/// `WAL_SEED ^ N`.
+/// The number N of the WAL segment file at `path`, from its name (`{n:016x}.log`): each record's
+/// `head_check` is seeded with `WAL_HEAD_SEED ^ N` and its checksum with `WAL_SEED ^ N`.
 pub fn wal_segment_number(path: &Path) -> u64 {
     let name = path
         .file_name()
@@ -876,14 +830,12 @@ pub fn wal_segment_number(path: &Path) -> u64 {
     u64::from_str_radix(&name[..16], 16).expect("a segment number")
 }
 
-/// A v2 WAL record image, written from the slice 033 layout (not by the
-/// engine), for segment `seg_n` (the number of its file): kind 1, flags
-/// 0, the given seq and `synced_end` (u32), a `head_check` (the low 32
-/// bits of XXH3-64 of bytes 0x00..0x14, seeded with
-/// `WAL_HEAD_SEED ^ seg_n`), a checksum over bytes 0x00..0x18 and `body`
-/// (seeded with `WAL_SEED ^ seg_n`), and the link chained to `prev_link`.
-/// Both seeds also hold the store key `key` (slice FMT-W; 0 for a segment
-/// of no store). Returns the bytes and the link.
+/// A v2 WAL record image, written from the documented layout (not by the engine), for segment
+/// `seg_n` (the number of its file): kind 1, flags 0, the given seq and `synced_end` (u32), a
+/// `head_check` (the low 32 bits of XXH3-64 of bytes 0x00..0x14, seeded with `WAL_HEAD_SEED ^
+/// seg_n`), a checksum over bytes 0x00..0x18 and `body` (seeded with `WAL_SEED ^ seg_n`), and the
+/// link chained to `prev_link`. Both seeds also hold the store key `key` (0 for a segment of no
+/// store). Returns the bytes and the link.
 pub fn wal_v2_record(
     seq: u64,
     synced_end: u64,
@@ -926,14 +878,11 @@ pub fn wal_head_check_ok(path: &Path, seg: &[u8], at: usize) -> bool {
             )
 }
 
-/// Slice 033 (WAL v2): whether rot at byte `off` of the WAL segment `seg`
-/// (its bytes before the rot) may lose synced writes without an error. In
-/// the segment header, yes (slice 030's gap, see `crash.rs`). In a record
-/// D at `d`, only if no later record proves that D had been synced: no
-/// record after D has a `synced_end` above `d`. As `synced_end` never
-/// decreases within a segment, that is the last record's; when D is the
-/// last record, its own `synced_end` is at most `d`. Past the last record,
-/// yes.
+/// Whether rot at byte `off` of the WAL segment `seg` (its bytes before the rot) may lose synced
+/// writes without an error. In the segment header, yes (see `crash.rs`). In a record D at `d`, only
+/// if no later record proves that D had been synced: no record after D has a `synced_end` above
+/// `d`. As `synced_end` never decreases within a segment, that is the last record's; when D is the
+/// last record, its own `synced_end` is at most `d`. Past the last record, yes.
 pub fn wal_rot_loss_allowed(seg: &[u8], off: usize) -> bool {
     if off < WAL_HEADER_LEN {
         return true;
@@ -979,14 +928,11 @@ pub fn wal_records(seg: &[u8]) -> Vec<(usize, usize)> {
 /// A table v2's page size.
 pub const TABLE_PAGE: usize = 4096;
 
-/// A table's bytes without what binds them to one object, so two tables
-/// built from the same entries under different numbers (and nonces) are
-/// equal here (F6). Slice 040 re-baseline, table v2 (design 03 §1.2, §1.5):
-/// in every 4 KiB page the trailer's `object_id` (`0xFE8..0xFF0`) and
-/// checksum (`0xFF8..0x1000`, seeded by the object), and in the footer
-/// (the last page) `object_id` and `nonce` (`0x10..0x20`), are zeroed. (v1
-/// masked the footer's file number and checksum, its last 16 bytes.) A
-/// file that is not whole pages is kept as it is.
+/// A table's bytes without what binds them to one object, so two tables built from the same entries
+/// under different numbers (and nonces) are equal here: in every 4 KiB page the trailer's
+/// `object_id` (`0xFE8..0xFF0`) and checksum (`0xFF8..0x1000`, seeded by the object), and in the
+/// footer (the last page) `object_id` and `nonce` (`0x10..0x20`), are zeroed. A file that is not
+/// whole pages is kept as it is.
 pub fn table_content(b: &[u8]) -> Vec<u8> {
     let mut v = b.to_vec();
     if v.is_empty() || !v.len().is_multiple_of(TABLE_PAGE) {

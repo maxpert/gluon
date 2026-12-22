@@ -1,13 +1,13 @@
-//! Slice 012 (block cache), acceptance 2: unit tests of `cache::BlockCache`.
+//! Unit tests of `cache::BlockCache`.
 //!
-//! The interface (fixed by this red commit, `src/cache.rs`):
+//! The interface (`src/cache.rs`):
 //!
 //! - `BlockCache::<V>::new(capacity)` and `with_shards(capacity, shards)`;
 //! - `get(file, offset) -> Option<Arc<V>>`;
 //! - `insert(file, offset, Arc<V>, len)` charging `len + ENTRY_OVERHEAD`;
 //! - `usage()`, `capacity()`, `shards()`, and `shard_count(cores, capacity)`.
 //!
-//! Readings of the slice these tests rely on:
+//! What these tests take as given:
 //!
 //! - **Bound.** "The total charge never exceeds capacity, except
 //!   transiently by one entry per shard on insert." Read as: while inserts
@@ -19,11 +19,10 @@
 //! - **Usage is the charge of what is held.** With no insert in flight,
 //!   `usage()` equals the sum of `len + ENTRY_OVERHEAD` over the keys `get`
 //!   finds. Inserting a key that is already held does not charge it twice.
-//! - **Policy.** CLOCK or LRU per shard (requirement 2). The tests check
-//!   only what both guarantee, on one shard: nothing is evicted while the
-//!   charge fits, a new entry is admitted, and an entry hit before every
-//!   insert survives a stream of one-time inserts (at most two misses; a
-//!   FIFO misses about once per capacity's worth of inserts).
+//! - **Policy.** CLOCK or LRU per shard. The tests check only what both guarantee, on one shard:
+//!   nothing is evicted while the charge fits, a new entry is admitted, and an entry hit before
+//!   every insert survives a stream of one-time inserts (at most two misses; a FIFO misses about
+//!   once per capacity's worth of inserts).
 //!
 //! Seeds: `GLUON_CACHE_SEEDS` (default 4) and `GLUON_CACHE_SEED=n` to replay
 //! one. A failure names its seed.
@@ -80,7 +79,7 @@ fn resident_charge(c: &Cache, lens: &BTreeMap<(u64, u64), u64>) -> u64 {
 // ---------------------------------------------------------------------------
 // Charge
 
-/// Requirement 1: the per-entry overhead is a stated, real constant.
+/// The per-entry overhead is a stated, real constant.
 #[test]
 fn entry_overhead_is_stated_and_nonzero() {
     // `black_box`: the constant must be checked at run time, whatever it is.
@@ -403,10 +402,9 @@ fn hit_working_set_is_kept_over_cold_blocks() {
 // ---------------------------------------------------------------------------
 // Shards
 
-/// Requirement 2 with the ruling (RocksDB's rule): the
-/// smaller of the next power of two at or above 4 × cores (capped at 64)
-/// and the largest power of two at or below `capacity / 512 KiB`, at least
-/// 1. So 8 MiB on 12 cores is 16 shards, and 256 KiB is one.
+/// The shard count follows RocksDB's rule: the smaller of the next power of two at or above 4 ×
+/// cores (capped at 64) and the largest power of two at or below `capacity / 512 KiB`, at least
+/// one. So 8 MiB on 12 cores is 16 shards, and 256 KiB is one.
 #[test]
 fn shard_count_follows_cores_and_capacity() {
     const KIB: u64 = 1 << 10;

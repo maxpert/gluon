@@ -1,8 +1,6 @@
-//! Slice 025, acceptance 4 (design 04 §4.1, §4.8 "Crash"): crash cycles
-//! with the entry cache on, in the styles of `crash.rs` (writes,
-//! flushes and compactions on the caller's thread, `Inline`) and of
-//! `bg_crash.rs` (`Manual`, with power cut inside background steps).
-//! Reads run throughout, so the cache is full of entries, hit and killed,
+//! Crash cycles with the entry cache on, in the styles of `crash.rs` (writes, flushes and
+//! compactions on the caller's thread, `Inline`) and of `bg_crash.rs` (`Manual`, with power cut
+//! inside background steps). Reads run throughout, so the cache is full of entries, hit and killed,
 //! when power goes.
 //!
 //! # The model
@@ -19,9 +17,9 @@
 //! the second can hit) equals the newest state, and every `get_at` the
 //! state of its snapshot.
 //!
-//! After every reopen: the cache is empty and nothing was filled or
-//! stamped by recovery (§4.1: it starts empty at open and replay does not
-//! touch it); every key of the universe reads back as `states[k]`, twice.
+//! After every reopen: the cache is empty and nothing was filled or stamped by recovery (it starts
+//! empty at open and replay does not touch it); every key of the universe reads back as
+//! `states[k]`, twice.
 //!
 //! # Faults
 //!
@@ -34,9 +32,8 @@
 //! and then power-lost and reopened again. With 20 or more seeds every
 //! fault class must occur.
 //!
-//! Seeds: `GLUON_CRASH_SEEDS` (default 20;
-//! acceptance 4 runs 200), `GLUON_CRASH_SEED=n` replays one.
-//! A failure names its seed and mode.
+//! Seeds: `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n` replays one. A failure names its
+//! seed and mode.
 
 mod entry_cache_util;
 mod rdel_e2e_util;
@@ -98,9 +95,8 @@ fn options(seed: u64, mode: Background) -> Options {
     } else {
         64 << 20
     };
-    // The v1 port drew `block_bytes` here; table v2 ignores it, so the
-    // draw picks the inline cutoff, which lays values out inline or in
-    // run pages (values here reach 1,299 bytes).
+    // The draw picks the inline cutoff, which lays values out inline or in run pages (values here
+    // reach 1,299 bytes).
     o.inline_value_max = [0, 64, 512, 2048][r.below(4) as usize];
     o.table_bytes = 1024 + r.below(3072);
     o.l0_compaction_trigger = 2 + r.below(3) as usize;
@@ -485,11 +481,10 @@ fn background_crash_cycles_with_the_entry_cache_on() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS`
+// (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `entry_cache_crash`: the cache full and hot when a range delete commits, then a crash.
+/// The cache full and hot when a range delete commits, then a crash.
 #[test]
 fn range_deletes_hot_cache_then_range_delete() {
     rdel_e2e_util::crash_cases::hot_cache_then_range_delete();

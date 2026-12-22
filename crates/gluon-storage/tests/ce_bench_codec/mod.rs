@@ -1,8 +1,7 @@
-//! Slice CE speed bench: the one line that differs between the slice's
-//! tree and `main` `1becd1d` (whose `CompressionOptions` has no `codec`).
-//! On `main`, replace this file's body with
-//! `pub fn set_codec(_: &mut gluon_storage::Options, on: bool, _: u8) -> bool { !on }`:
-//! codec 0 runs, codec 1 cells print `n/a`.
+//! For `ce_speed_bench`: the one line that differs between the working tree and a baseline whose
+//! `CompressionOptions` has no `codec`. On such a baseline, replace this file's body with `pub fn
+//! set_codec(_: &mut gluon_storage::Options, on: bool, _: u8) -> bool { !on }`: codec 0 runs, codec
+//! 1 cells print `n/a`.
 
 /// Sets the store's codec (`on`: `Simdlz` everywhere) and its encode
 /// threads; false when this tree cannot.

@@ -1,25 +1,19 @@
-//! Slice 030, F6 and G12:
 //! `lost/` must not grow without bound across crash loops.
 //!
-//! A log larger than the memory budget's share is reopened under small
-//! options, so the open's replay flushes L0 tables (slice 028). Each of 20
-//! cycles dies at the start of step 8 (the `MANIFEST-*` create), after the
-//! replay's tables are synced with their directory entries: a process crash
-//! or a power loss. Each next open finds those tables unreferenced and
-//! replays the same log into tables with the same entries.
+//! A log larger than the memory budget's share is reopened under small options, so the open's
+//! replay flushes L0 tables. Each of 20 cycles dies at the start of step 8 of `Db::open` (the
+//! `MANIFEST-*` create), after the replay's tables are synced with their directory entries: a
+//! process crash or a power loss. Each next open finds those tables unreferenced and replays the
+//! same log into tables with the same entries.
 //!
-//! Then a clean open. The fix: "Open moves a table to `lost/` only if no
-//! file with the same content hash is already there ... `lost/` then grows
-//! at most once per distinct table." So `lost/` must hold no two tables
-//! with the same content, and no more tables than one replay writes.
+//! Then a clean open. Open moves a table to `lost/` only if no file with the same content is
+//! already there, so `lost/` grows at most once per distinct table: it must hold no two tables with
+//! the same content, and no more tables than one replay writes.
 //!
-//! Spec ambiguity (reported): a table's footer holds its file number
-//! (`0x30`), and each cycle's replay allocates new numbers (open's
-//! `next_file` is above every number present, `lost/` included). Two
-//! replays of the same log therefore never give byte-identical files: a
-//! hash of the whole file never matches, and the bound above needs a hash
-//! that leaves out the footer's number and checksum. These tests compare
-//! tables that way (`audit_util::table_content`).
+//! "The same content" cannot mean the same bytes: a table is bound to its number and nonce, and
+//! each cycle's replay allocates new ones (open's `next_file` is above every number present,
+//! `lost/` included), so two replays of the same log never give byte-identical files. These tests
+//! compare tables without what binds them to one object (`audit_util::table_content`).
 
 mod audit_util;
 mod bg_util;
@@ -118,9 +112,8 @@ fn open_dying_at_the_manifest(sim: &SimFs) -> usize {
         .count()
 }
 
-/// G12: 20 crash-in-open cycles of a flushing replay, then a clean open:
-/// `lost/` holds each distinct table at most once, and no more tables than
-/// one replay writes.
+/// 20 crash-in-open cycles of a flushing replay, then a clean open: `lost/` holds each distinct
+/// table at most once, and no more tables than one replay writes.
 #[test]
 fn f6_lost_found_is_bounded_across_crash_loops_in_a_flushing_open() {
     let (base, model) = big_log();

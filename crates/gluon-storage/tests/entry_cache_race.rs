@@ -1,7 +1,5 @@
-//! Slice 025, acceptance 1 (design 04 §4.4, §4.8 "The insert race,
-//! deterministic" and "Canaries"): the write-time kill, the stamp, and
-//! the `PENDING` state, under every order of a filling reader, a writer
-//! and a new reader.
+//! The write-time kill, the stamp, and the `PENDING` state, under every order of a filling reader,
+//! a writer and a new reader.
 //!
 //! # The engine, under hooks
 //!
@@ -16,26 +14,24 @@
 //! - **B**, a new `get(k)`, started only once W's write is visible (in the
 //!   engine, W publishes as it returns).
 //!
-//! Every interleaving of A's and W's segments is run, with B at every
-//! position after W's last (`Sched`, in `entry_cache_util`). The M0 design
-//! lets A hold its stripe's write lock while parked at `FillInserted`, so a
-//! step that needs that lock blocks; the scheduler notes it and moves on,
-//! and the thread finishes once A does. Schedules that step nothing but A
-//! while A is parked there must run exactly as planned.
+//! Every interleaving of A's and W's segments is run, with B at every position after W's last
+//! (`Sched`, in `entry_cache_util`). The engine lets A hold its stripe's write lock while parked at
+//! `FillInserted`, so a step that needs that lock blocks; the scheduler notes it and moves on, and
+//! the thread finishes once A does. Schedules that step nothing but A while A is parked there must
+//! run exactly as planned.
 //!
 //! Each schedule asserts: A's answer is right at its `S`; B sees the write
 //! (no stale read, ever); later `get`s see it, a snapshot from before the
 //! write does not, and any linked entry is right at its own `as_of`.
 //!
-//! When B runs before A's first step (only `W.t W.k W.p B A.r A.i A.f`), B
-//! fills a `LIVE` entry at the latest seq (§4.5) and A may hit it instead
-//! of filling: then A reaches no hook point and its steps are no-ops, and
-//! only A's answer is checked (it must be W's write).
+//! When B runs before A's first step (only `W.t W.k W.p B A.r A.i A.f`), B fills a `LIVE` entry at
+//! the latest seq and A may hit it instead of filling: then A reaches no hook point and its steps
+//! are no-ops, and only A's answer is checked (it must be W's write).
 //!
 //! Variants: `k` held a value (in the memtable, or in a table) or never
 //! existed, and W is a put or a delete.
 //!
-//! # Absent fills since slice 051 (§4.5 amendment, B2)
+//! # Absent fills
 //!
 //! An absent answer's first miss records only the key's ghost fingerprint
 //! and fills nothing (`Fill::Ghosted`); a later absent miss that finds the
@@ -43,28 +39,24 @@
 //! are fills, the "never existed" variant and the delete variant miss `k`
 //! once before the schedule (the delete variant before `k` is written).
 //!
-//! One fingerprint serves one fill. When B runs between A's `r` and `i`
-//! (after W's write) and fills, B's fill takes it: B's absent answer is a
-//! ghost hit, and B's value fill (W's put) a ghost hit into M. A's absent
-//! fill then finds no fingerprint and is `Ghosted`: it reaches no
-//! `FillInserted` and has no segment left, like a hit. B2 leaves it no
-//! other outcome, so these schedules accept it, and only these: A's answer
-//! must be absent and B must have run between A's `r` and `i`. Every other
-//! schedule must see A at `FillInserted` (or hit B's entry), and
-//! `race_absent_fill_pending_while_a_put_lands` runs the ghosted schedule
-//! of the absent/put variant with B moved after A's fill, which reaches
-//! `FillInserted`.
+//! One fingerprint serves one fill. When B runs between A's `r` and `i` (after W's write) and
+//! fills, B's fill takes it: B's absent answer is a ghost hit, and B's value fill (W's put) a ghost
+//! hit into M. A's absent fill then finds no fingerprint and is `Ghosted`: it reaches no
+//! `FillInserted` and has no segment left, like a hit. No other outcome is possible, so these
+//! schedules accept it, and only these: A's answer must be absent and B must have run between A's
+//! `r` and `i`. Every other schedule must see A at `FillInserted` (or hit B's entry), and
+//! `race_absent_fill_pending_while_a_put_lands` runs the ghosted schedule of the absent/put variant
+//! with B moved after A's fill, which reaches `FillInserted`.
 //!
 //! # The canaries
 //!
-//! §4.8's five canaries are planted in a protocol model in
-//! `entry_cache_canary.rs`. Built with `RUSTFLAGS='--cfg gluon_canary'`
-//! (in a target directory of its own), this file also plants three of them
-//! in the engine (`entry_cache::canary`) and requires these schedules to
-//! catch each with a stale read (`canaries_are_caught_by_the_race`):
+//! Five bugs are planted in a protocol model in `entry_cache_canary.rs`. Built with
+//! `RUSTFLAGS='--cfg gluon_canary'` (in a target directory of its own), this file also plants three
+//! of them in the engine (`entry_cache::canary`) and requires these schedules to catch each with a
+//! stale read (`canaries_are_caught_by_the_race`):
 //!
-//! - `LiveInsert`, planted on A: A's entry goes in `LIVE` and A holds no
-//!   lock at `FillInserted`, so B can run there (HC §3.3's variant, §4.4);
+//! - `LiveInsert`, planted on A: A's entry goes in `LIVE` and A holds no lock at `FillInserted`, so
+//!   B can run there;
 //! - `SkipStampWhenEmpty`, planted on W: the cache is empty when W writes;
 //! - `PublishBeforeKill`, planted on W: W then has four segments, `t`
 //!   (stamp), `p` (publish; parks at `CanaryPublished`), `k` (kill) and
@@ -223,8 +215,8 @@ enum Init {
     Value,
     /// `k` holds `v0` in a table.
     ValueInTable,
-    /// `k` was never written, and was read once (its first miss, which
-    /// fills nothing since slice 051), so an absent miss of A fills.
+    /// `k` was never written, and was read once (its first miss, which fills nothing), so an absent
+    /// miss of A fills.
     Absent,
 }
 
@@ -263,8 +255,8 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, S
     let db = Arc::new(open(Arc::new(fs), on(Background::Inline)).unwrap());
     let mut h = History::default();
     if wop == WOp::Delete {
-        // A's answer may be W's tombstone, an absent miss: the key's ghost
-        // fingerprint makes it a fill (slice 051, B2; module docs).
+        // A's answer may be W's tombstone, an absent miss: the key's ghost fingerprint makes it a
+        // fill (module docs).
         assert_eq!(db.get(K).unwrap(), None, "{ctx}: k is not written yet");
     }
     match init {
@@ -492,7 +484,7 @@ fn run_schedule(init: Init, wop: WOp, plan: &[Actor], p: Plant) -> Result<Run, S
     );
     let a_inserted = log.iter().any(|l| l == "A@FillInserted");
     if a_ghosted {
-        // Only where B2 leaves no other outcome (module docs).
+        // Only where no other outcome is possible (module docs).
         assert!(
             a_ans.is_none() && b_before_ai && !a_inserted,
             "{ctx}: A's fill went from FillResolved to its end without an insert, but its \
@@ -591,9 +583,9 @@ fn race_absent_fill_pending_while_a_put_lands() {
     );
 }
 
-/// The two gaps of §4.8 named directly: a write run to completion while A
-/// is parked between its get and its insert; then a new reader. With the
-/// write done, A's fill must die (its stamp check sees the write).
+/// The gap between a reader's get and its insert, on its own: a write run to completion while A is
+/// parked between its get and its insert; then a new reader. With the write done, A's fill must die
+/// (its stamp check sees the write).
 #[test]
 fn a_write_in_the_gap_before_the_insert_kills_the_late_fill() {
     let db = Arc::new(open(Arc::new(SimFs::new()), on(Background::Inline)).unwrap());
@@ -635,9 +627,8 @@ fn a_write_in_the_gap_before_the_insert_kills_the_late_fill() {
     );
 }
 
-/// Ruling 1, §4.8 "Canaries": each bug these schedules can reach, planted
-/// in the engine, serves a stale read under some schedule of every variant,
-/// and the same schedule with nothing planted does not. The first stale
+/// Each bug these schedules can reach, planted in the engine, serves a stale read under some
+/// schedule of every variant, and the same schedule with nothing planted does not. The first stale
 /// schedule of each variant is printed.
 #[cfg(gluon_canary)]
 #[test]
@@ -683,14 +674,11 @@ fn canaries_are_caught_by_the_race() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.3: range deletes (design 05 §4.2). New functions only; the
-// schedules live in `rdel_e2e_util::ec`, shared with `rdel_e2e_canary.rs`.
+// Range deletes. The schedules live in `rdel_e2e_util::ec`, shared with `rdel_e2e_canary.rs`.
 
-/// §4.3 `filler_parked_across_range_delete`: a reader parked at
-/// `FillResolved` across a range delete covering its key; its fill goes
-/// `DEAD`, never `LIVE`, and every later probe at `S >= r` misses. A
-/// second schedule steps the writer point by point (`EpochAfterPublish`'s
-/// window).
+/// A reader parked at `FillResolved` across a range delete covering its key; its fill goes `DEAD`,
+/// never `LIVE`, and every later probe at `S >= r` misses. A second schedule steps the writer point
+/// by point (`EpochAfterPublish`'s window).
 #[test]
 fn filler_parked_across_range_delete() {
     rdel_e2e_util::ec::filler_parked_across_range_delete();

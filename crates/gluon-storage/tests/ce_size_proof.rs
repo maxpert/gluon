@@ -1,7 +1,5 @@
-//! Slice CE size proof for C9b (slice file "Size proof for C9b"; design 06
-//! §I.7.1, R23): 1M keys of `gh-all` through the real engine path, then
-//! the byte accounting. **`#[ignore]`: run it
-//! by hand,** release, on a RAM disk:
+//! Size of a compressed store: 1M keys of `gh-all` (JSON values of GitHub events) through the real
+//! engine path, then the byte accounting. **`#[ignore]`: run it by hand,** release, on a RAM disk:
 //!
 //! ```sh
 //! GLUON_CE_CORPUS=<gh-all values, one per line> GLUON_BENCH_DIR=$ram/bench \
@@ -16,16 +14,14 @@
 //! - **Keys:** 16 B, the bench's: value `j` goes to key `j` = `2j` as 8
 //!   B big-endian, then 8 zero bytes; written in a seeded order
 //!   (`SimRng` seed 1, Fisher-Yates), in batches of 1,000, unsynced.
-//! - **Store:** `StdFs` in `$GLUON_BENCH_DIR/ce_size_proof`,
-//!   `Options::legacy_runs()` but `inline_value_max` 1,024, `lean_pages` on,
-//!   `value_layout: Interleaved { max_back: 4 }` (ILVfinal), compression
-//!   `Simdlz` everywhere (per-table dictionaries), `Background::Threads`;
-//!   then `compact_all` ("--settle compact").
+//! - **Store:** `StdFs` in `$GLUON_BENCH_DIR/ce_size_proof`, `Options::legacy_runs()` but
+//!   `inline_value_max` 1,024, `lean_pages` on, `value_layout: Interleaved { max_back: 4 }`,
+//!   compression `Simdlz` everywhere (per-table dictionaries), `Background::Threads`; then
+//!   `compact_all`.
 //! - **Counted:** the table files (`*.gtb`) only. `RESERVE`, the WAL and
 //!   the manifest are reported apart and are not in the bar.
-//! - **Bar:** table bytes / keys at most 640.06 B (1.055 × Rc's 606.69).
-//!   The test fails above it; the plan then stops until the accounting
-//!   has been reviewed.
+//! - **Bar:** table bytes / keys at most 640.06 B (1.055 × a reference size of 606.69 B). The test
+//!   fails above it.
 //! - **Accounting:** each table's pages by footer region (key pages,
 //!   value pages and the get map in the group region, the dictionary
 //!   region, the large region, filter, range deletes, index, footer), its
@@ -154,7 +150,7 @@ fn file_bytes(dir: &Path, pred: impl Fn(&str) -> bool) -> u64 {
 }
 
 #[test]
-#[ignore = "size proof: 1M keys of gh-all; run it by hand"]
+#[ignore = "size benchmark: 1M keys of gh-all; run it by hand"]
 fn size_proof_gh_all_1m() {
     let corpus = std::env::var("GLUON_CE_CORPUS").expect("GLUON_CE_CORPUS: the gh-all values file");
     let n: u64 = std::env::var("GLUON_CE_KEYS")
@@ -271,8 +267,8 @@ fn size_proof_gh_all_1m() {
     );
     assert!(
         per(table_bytes) <= BAR,
-        "table bytes {:.2} B per key, above the bar of {BAR} (§I.7.1): stop the plan and take \
-         the accounting to the user",
+        "table bytes {:.2} B per key, above the bar of {BAR}: check \
+         the accounting rows printed above",
         per(table_bytes)
     );
     let _ = std::fs::remove_dir_all(&dir);

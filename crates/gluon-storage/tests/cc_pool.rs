@@ -1,5 +1,4 @@
-//! Slice CC, C7 (design 06 §5.3, §6.2, §11.1; §4.7): the fixed pool of N
-//! decoder contexts, its fixed budget term, and each table's dictionary as
+//! The fixed pool of N decoder contexts, its fixed budget term, and each table's dictionary as
 //! evictable metadata.
 //!
 //! **The pool** (`compress::DecoderPool`):
@@ -21,27 +20,22 @@
 //!   1 and 64 open; the default is `DEFAULT_DECODER_CONTEXTS`;
 //! - `memory_usage().decoder_pool` is `N × DECODER_CONTEXT_BYTES`, limit and
 //!   live, with no table, with many tables, and while 8 readers read;
-//! - m5: the term is taken from the metadata share (metadata = budget −
-//!   memtables − cache − background − pool), never from the background
-//!   reserve (§4.7: `background_reserve` does not change with N); a budget
-//!   that fits the other shares with metadata at its floor but not the pool
-//!   too is refused, the message naming the decoder pool;
-//! - a table's dictionary is charged to its metadata on the first read of
-//!   a packed value (slice CD: which reads its value exactly since C8),
-//!   not on a raw read, once, and released when the table is evicted;
-//!   under 8 reader threads and an evicting thread, every read is exact,
-//!   the metadata share's live bytes stay within one load's charge (with
-//!   the dictionary) and the readers' scratch above the baseline at every
-//!   read, and come back to the baseline after a final eviction (no charge
-//!   leaked or doubled);
+//! - the pool's term is taken from the metadata share (metadata = budget − memtables − cache −
+//!   background − pool), never from the background reserve (`background_reserve` does not change
+//!   with N); a budget that fits the other shares with metadata at its floor but not the pool too
+//!   is refused, the message naming the decoder pool;
+//! - a table's dictionary is charged to its metadata on the first read of a packed value, not on a
+//!   raw read, once, and released when the table is evicted; under 8 reader threads and an evicting
+//!   thread, every read is exact, the metadata share's live bytes stay within one load's charge
+//!   (with the dictionary) and the readers' scratch above the baseline at every read, and come back
+//!   to the baseline after a final eviction (no charge leaked or doubled);
 //! - no pool context is held across a read: an `Fs` that checks
 //!   `held_by_this_thread() == 0` at every read sees none held through
 //!   `Db::verify` (which decodes every packed value) and packed gets.
 //!
-//! - slice CD, CC review minor 3 (canary build, fault injection
-//!   `RebindPanics`): a panic inside a checkout's rebind does not leak the
-//!   context (N = 1: the next checkout does not wait) nor leave it bound
-//!   to a dictionary it never copied.
+//! - in the canary build (fault injection `RebindPanics`): a panic inside a checkout's rebind does
+//!   not leak the context (N = 1: the next checkout does not wait) nor leave it bound to a
+//!   dictionary it never copied.
 //!
 //! Seeds: `GLUON_CC_SEEDS` (default 4), `GLUON_CC_SEED=n` replays one.
 //!
@@ -150,9 +144,8 @@ fn pool_bytes_are_fixed_through_rebinds() {
     }
 }
 
-/// §5.3, §3.3: keyed by `(table, slot)`, never by `dict_id`. The same
-/// dictionary bytes under two tables, N = 1: every switch rebinds. The
-/// same `(table, slot)` again: no rebind.
+/// The pool is keyed by `(table, slot)`, never by `dict_id`. The same dictionary bytes under two
+/// tables, N = 1: every switch rebinds. The same `(table, slot)` again: no rebind.
 #[test]
 fn pool_is_keyed_by_table_and_slot_not_dict_id() {
     let (enc, dec) = dict_of(20_000, 7);
@@ -173,7 +166,7 @@ fn pool_is_keyed_by_table_and_slot_not_dict_id() {
     );
 }
 
-/// §5.3: a miss rebinds the least recently used free context.
+/// A miss rebinds the least recently used free context.
 #[test]
 fn pool_rebinds_the_least_recently_used_context() {
     let (_, dec) = dict_of(0, 0);
@@ -191,8 +184,8 @@ fn pool_rebinds_the_least_recently_used_context() {
     );
 }
 
-/// §5.3: with every context checked out, a checkout waits until one comes
-/// back. No sleeps: the main thread waits on the pool's `waits` counter.
+/// With every context checked out, a checkout waits until one comes back. No sleeps: the main
+/// thread waits on the pool's `waits` counter.
 #[test]
 fn pool_checkout_waits_when_every_context_is_out() {
     waits_body(|| {});
@@ -408,7 +401,7 @@ fn pool_term_is_fixed_and_taken_from_metadata() {
     assert_eq!(
         background_reserve(&with_n(Options::legacy_runs(), 1)),
         background_reserve(&with_n(Options::legacy_runs(), 64)),
-        "§4.7: the pool is not a background reserve term"
+        "the pool is not a background reserve term"
     );
 }
 
@@ -543,9 +536,8 @@ fn charge_of(db: &Db, n: u64) -> Option<u64> {
         .map(|c| c.charge)
 }
 
-/// §5.3 "The dictionary bytes": charged to the table's metadata on the
-/// first read of a packed value under the slot, once; a raw read does not
-/// load it; freed when the table is evicted.
+/// A table's dictionary bytes are charged to the table's metadata on the first read of a packed
+/// value under the slot, once; a raw read does not load it; freed when the table is evicted.
 #[test]
 fn dictionary_is_metadata_charged_at_packed_page_in_and_freed_on_eviction() {
     let fx = packed_store(&Spec::new(Shape::L1, ValueLayout::Runs, true));
@@ -601,13 +593,11 @@ fn dictionary_is_metadata_charged_at_packed_page_in_and_freed_on_eviction() {
     db.close().unwrap();
 }
 
-/// Metadata-share invariant: 8 readers of packed and raw keys and one
-/// thread evicting; every read answers the model exactly (since C8, no
-/// `Corruption` accepted); at every read the metadata share's live bytes
-/// stay within the baseline plus one load of the table with its
-/// dictionary plus each reader's scratch (64 KiB stored, 64 KiB decoded:
-/// §5.5), so no charge leaks or doubles on the way; after a final eviction
-/// they are back to the baseline, and the pool term never moved.
+/// Metadata-share invariant: 8 readers of packed and raw keys and one thread evicting; every read
+/// answers the model exactly; at every read the metadata share's live bytes stay within the
+/// baseline plus one load of the table with its dictionary plus each reader's scratch (64 KiB
+/// stored, 64 KiB decoded), so no charge leaks or doubles on the way; after a final eviction they
+/// are back to the baseline, and the pool term never moved.
 #[test]
 fn dictionary_charges_balance_under_8_threads() {
     for seed in seeds(4) {
@@ -774,13 +764,10 @@ impl Fs for CheckFs {
     }
 }
 
-/// §5.3 "held across one decode and never across I/O": no read happens
-/// while the reading thread holds a pool context, through `Db::verify`
-/// (every packed value decoded: `packed_values` > 0) and packed gets
-/// (cold: the table cache emptied first). Slice CE (folded CD review gap
-/// 3): and cold forward and reverse scans, `multi_get`, and (C9b) a
-/// `compact_all` that decodes every packed input (`Inline` background:
-/// on this thread).
+/// A pool context is held across one decode and never across I/O: no read happens while the reading
+/// thread holds one, through `Db::verify` (every packed value decoded: `packed_values` > 0), packed
+/// gets (cold: the table cache emptied first), cold forward and reverse scans, `multi_get`, and a
+/// `compact_all` that decodes every packed input (`Inline` background: on this thread).
 #[test]
 fn no_context_is_held_across_a_read() {
     for spec in [
@@ -915,14 +902,12 @@ mod canaries {
         );
     }
 
-    /// Slice CD, CC review minor 3 (fault injection, `RebindPanics`): a
-    /// panic inside the rebind of a checkout does not leak the context.
-    /// N = 1: a checkout for `(1, 1)` that must rebind panics (planted on
-    /// this thread); then a checkout for `(1, 1)` on another thread gets
-    /// the one context without waiting (a leaked context would leave it
-    /// waiting for ever: seen as `waits` = 1, and that thread is left
-    /// blocked) and decodes right (the context is not left bound to a
-    /// dictionary it never copied), and so does one for `(2, 1)`.
+    /// Fault injection (`RebindPanics`): a panic inside the rebind of a checkout does not leak the
+    /// context. N = 1: a checkout for `(1, 1)` that must rebind panics (planted on this thread);
+    /// then a checkout for `(1, 1)` on another thread gets the one context without waiting (a
+    /// leaked context would leave it waiting for ever: seen as `waits` = 1, and that thread is left
+    /// blocked) and decodes right (the context is not left bound to a dictionary it never copied),
+    /// and so does one for `(2, 1)`.
     #[test]
     fn rebind_panic_does_not_leak_the_context() {
         use std::sync::Arc;

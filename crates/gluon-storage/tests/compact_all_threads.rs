@@ -1,5 +1,4 @@
-//! Slice 023, acceptance 4 and requirement 3: `compact_all` in `Threads`
-//! mode, with writers, readers and the background workers running.
+//! `compact_all` in `Threads` mode, with writers, readers and the background workers running.
 //!
 //! The `HookFs` seam of `bg_util` holds a compaction at its first output
 //! append. Tables written by the flush worker (thread `gluon-flush`) are
@@ -7,13 +6,11 @@
 //! table append (a `compact_all` step on whatever thread runs it, or a
 //! background compaction) is.
 //!
-//! - Writers and readers during `compact_all`: the call is held mid-merge
-//!   while writers write enough to flush several L0 tables (writes and
-//!   flushes continue, requirement 3) and readers check the latest view
-//!   and a snapshot taken before the call. Afterwards the data matches the
-//!   model; every table that existed at the start, and every write before
-//!   the call, is in the levels below L0, with L1..D−1 empty; L0 holds
-//!   only tables flushed after the call started (they may remain).
+//! - Writers and readers during `compact_all`: the call is held mid-merge while writers write
+//!   enough to flush several L0 tables (writes and flushes continue) and readers check the latest
+//!   view and a snapshot taken before the call. Afterwards the data matches the model; every table
+//!   that existed at the start, and every write before the call, is in the levels below L0, with
+//!   L1..D−1 empty; L0 holds only tables flushed after the call started (they may remain).
 //! - `compact_all` waits for a running background compaction: none of its
 //!   steps writes or edits while one is held.
 //! - A background compaction waits for `compact_all`'s step: while a step
@@ -56,8 +53,8 @@ fn build_options(mode: Background) -> Options {
         o.table_bytes = 1024;
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
-        // Slice 040: 16 times v1's 16 KiB, as the 1 KiB `table_bytes`
-        // outputs are 16 KiB tables v2 (four pages at least).
+        // 16 outputs: with `table_bytes` 1 KiB an output is a 16 KiB file (a table has at least
+        // four pages).
         o.level_base_bytes = 256 << 10;
         o.level_multiplier = 16;
         o.block_cache_bytes = 0;

@@ -1,8 +1,8 @@
-//! Slice 046, acceptance 8.3 (calibration of `g` and `P_c`) as §15 and
-//! its rulings leave it: the latency model gives only the starting `g`.
-//! In the discrete-event simulation (`aio_util::des`): one closed-loop
-//! client of reads cycling through 1, 2, 8 and 64 pages, on curves with no
-//! cap (`a + b·p` exactly, no jitter), so the occupancy fit is exact.
+//! Calibration of `g` (the largest gap, in pages, that a read bridges) and `P_c` from the
+//! controller's latency model. The model gives only the starting `g`; the hill climb tested in
+//! `aio_gclimb.rs` moves it afterwards. The tests run in the discrete-event simulation
+//! (`aio_util::des`): one closed-loop client of reads cycling through 1, 2, 8 and 64 pages, on
+//! curves with no cap (`a + b·p` exactly, no jitter), so the occupancy fit is exact.
 //!
 //! - **Fit:** on curves with `a/b` = 0.5, 1, 4, 32 and 100, the fit
 //!   (`floor(fit_a_ns / fit_b_ns_per_page)` in the stats) equals
@@ -24,16 +24,15 @@
 //! simulation's round records), never from `Controller::gap()`, which is
 //! the `g` in force and so includes the climb's probes.
 //!
-//! # Readings
+//! # Choices these tests make
 //!
 //! - The priors: each curve starts at most 3 ×2 / ÷2 steps from its
 //!   `floor(a/b)` (1 for `a/b` = 0.5, 1 and 4; 8 for 32 and 100), since the
 //!   two-round rule allows at most 4 steps in 8 Steady rounds.
 //! - "×2 or ÷2 per change" from 0 is read as allowing 0 to 1.
-//! - The outlier round is one Steady round at `a/b` = 12.4 between rounds
-//!   at `a/b` = 4: §3's EWMA (weight 1/8) moves `a/b` to about 5.05 for
-//!   that round and 4.9 the next, so only the two-round rule keeps `g` at
-//!   4.
+//! - The outlier round is one Steady round at `a/b` = 12.4 between rounds at `a/b` = 4: the
+//!   controller's EWMA (weight 1/8) moves `a/b` to about 5.05 for that round and 4.9 the next, so
+//!   only the two-round rule keeps `g` at 4.
 //!
 //! Run: `cargo test -p gluon-storage --release --test aio_calibrate`.
 
@@ -105,7 +104,8 @@ fn check_steps(rounds: &[RoundRec], prior: u8, ctx: &str) {
     }
 }
 
-/// `P_c` by §3's formula.
+/// `P_c` by the formula in the header: the smallest power of two that spends at least 95% of an
+/// op's time moving pages.
 fn pc_formula(a_over_b: f64) -> u32 {
     let mut p = 1u32;
     while f64::from(p) < 19.0 * a_over_b {

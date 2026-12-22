@@ -1,8 +1,6 @@
-//! Slice 025 (design 04 §4), the entry cache on its own: the formulas of
-//! §4.2, the SIMD bucket probe against its scalar oracle at every level
-//! (§4.8 "Bucket probe"), the validity rule of §4.3 at random read seqs,
-//! negative entries (§4.5), the stamp and the kill (§4.4), the entry size
-//! limit, and the fixed split of the share (§4.6).
+//! The entry cache on its own: its tag, bucket and size formulas, the SIMD bucket probe against its
+//! scalar oracle at every level, the validity rule at random read seqs, negative entries, the stamp
+//! and the kill, the entry size limit, and the fixed split of the share.
 //!
 //! The unit API takes the key's hash as an argument (the `Db` passes
 //! `key_hash(key)`), so these tests can put keys in one bucket, or give
@@ -11,10 +9,9 @@
 //! Seeds: `GLUON_EC_UNIT_SEEDS` (default 8), `GLUON_EC_UNIT_SEED=n`
 //! replays one. A failure names its seed.
 //!
-//! Slice 051 (§4.5 amendment, B2): an absent key's first miss records only
-//! its ghost fingerprint and its second fills it, so the tests here that
-//! need an absent entry fill it twice ([`fill_absent`]);
-//! `entry_cache_policy.rs` tests the first miss itself.
+//! An absent key's first miss records only its ghost fingerprint and its second fills it, so the
+//! tests here that need an absent entry fill it twice ([`fill_absent`]); `entry_cache_policy.rs`
+//! tests the first miss itself.
 
 mod entry_cache_util;
 
@@ -50,9 +47,8 @@ fn small() -> EntryCache {
     EntryCache::with_stripes(4 * MIB, 1024, 1).expect("4 MiB cache")
 }
 
-/// An absent entry for `key`, as a `get` that misses twice makes it (slice
-/// 051, B2): the first fill records the ghost (what it returns is not
-/// specified), the second fills. Returns the second fill.
+/// An absent entry for `key`, as a `get` that misses twice makes it: the first fill records the
+/// ghost (what it returns is not specified), the second fills. Returns the second fill.
 fn fill_absent(c: &EntryCache, h: u64, key: &[u8], as_of: Seq, vseq: Seq) -> Fill {
     let _ = c.fill(h, key, None, as_of, vseq);
     c.fill(h, key, None, as_of, vseq)
@@ -69,7 +65,7 @@ fn edge_hashes() -> Vec<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// §4.2 formulas
+// Formulas
 
 #[test]
 fn tag_is_one_plus_the_top_byte_mod_255_and_never_zero() {
@@ -152,7 +148,7 @@ fn entry_bytes_is_align8_of_32_plus_key_plus_value() {
 }
 
 // ---------------------------------------------------------------------------
-// §4.8 "Bucket probe": the SIMD path against the scalar loop
+// The bucket probe: the SIMD path against the scalar loop
 
 /// The test's own oracle: ways whose tag and check both match.
 fn oracle(tags: &[u8; WAYS], checks: &[u16; WAYS], h: u64) -> u16 {
@@ -273,12 +269,11 @@ fn an_empty_bucket_matches_no_hash() {
     }
 }
 
-// The kernel the probe is built on, `match16_u8`, against a loop over
-// bucket-shaped tags is checked in `entry_cache_baseline.rs`, which builds
-// on `main`.
+// The kernel the probe is built on, `match16_u8`, against a loop over bucket-shaped tags is checked
+// in `entry_cache_baseline.rs`.
 
 // ---------------------------------------------------------------------------
-// §4.3 validity
+// Validity
 
 /// The rule: a reader at `s` may use a `LIVE` entry when `s >= as_of`, or
 /// `vseq <= s < as_of`.
@@ -403,7 +398,7 @@ fn a_fill_records_what_it_was_given() {
     assert_eq!(v.state, State::Live);
     assert_eq!(v.value.as_deref(), Some(&b"value"[..]));
     assert_eq!((v.as_of, v.vseq), (77, 70));
-    assert_eq!(v.ring, Ring::S, "a new entry goes to probation (§4.5)");
+    assert_eq!(v.ring, Ring::S, "a new entry goes to probation");
     assert_eq!(v.freq, 0);
     let st = c.stats();
     assert_eq!((st.entries, st.fills), (1, 1));
@@ -412,7 +407,7 @@ fn a_fill_records_what_it_was_given() {
 }
 
 // ---------------------------------------------------------------------------
-// §4.4 stamp and kill, unit level
+// Stamp and kill
 
 #[test]
 fn a_stamp_above_as_of_kills_the_fill() {
@@ -441,7 +436,7 @@ fn stamps_are_per_slot() {
     assert_eq!(stamp_slot(same), stamp_slot(h));
     assert_ne!(stamp_slot(other), stamp_slot(h));
     c.stamp(h, 20);
-    // A stamp collision kills an entry that was fine (§4.4, "Details").
+    // A stamp collision kills an entry that was fine.
     assert_eq!(c.fill(same, b"same-slot", Some(b"x"), 15, 1), Fill::Killed);
     assert_eq!(c.fill(other, b"other-slot", Some(b"x"), 15, 1), Fill::Live);
 }
@@ -548,7 +543,7 @@ fn ff_and_empty_keys_and_values() {
 }
 
 // ---------------------------------------------------------------------------
-// The size limit (§4.2)
+// The size limit
 
 #[test]
 fn entries_over_max_entry_bytes_are_not_cached() {
@@ -586,7 +581,7 @@ fn entries_over_max_entry_bytes_are_not_cached() {
 }
 
 // ---------------------------------------------------------------------------
-// §4.6 the share and its fixed split
+// The share and its fixed split
 
 #[test]
 fn a_share_under_4_mib_is_invalid() {
@@ -657,7 +652,7 @@ fn the_share_is_split_as_the_table_says() {
 
 #[test]
 fn worked_example_80_mib_at_20_percent() {
-    // §4.6: 16 MiB; buckets 2 MiB (262K slots); rings about 13.4 MiB.
+    // 16 MiB; buckets 2 MiB (262K slots); rings about 13.4 MiB.
     let c = EntryCache::with_stripes(16 * MIB, 1024, 1).unwrap();
     let l = c.layout();
     assert_eq!(l.bucket_bytes, 2 * MIB);

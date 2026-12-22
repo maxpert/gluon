@@ -1,16 +1,13 @@
-//! Slice 030, the rulings on questions
-//! that the red tests do not pin, added by the
-//! implementer:
+//! Durability rules of recovery, directory creation and `lost/`:
 //!
-//! - **Ruling 7.** A damaged header on the newest WAL segment, which holds
-//!   synced records, is damage, not a torn create: with `paranoid_checks`
-//!   open fails with `Corruption` and changes nothing; without it, open
-//!   recovers what precedes the segment and keeps the original in `lost/`,
-//!   reported in `lost_files()` and the recovery report.
-//! - **F3, before any write.** A damaged tail behind segments whose replay
-//!   flushes tables is refused before the replay writes one.
-//! - **Ruling 4.** `sync_wal` on a store a background step poisoned syncs
-//!   the healthy WAL, then returns `Poisoned`.
+//! - **A damaged header.** A damaged header on the newest WAL segment, which holds synced records,
+//!   is damage, not a torn create: with `paranoid_checks` open fails with `Corruption` and changes
+//!   nothing; without it, open recovers what precedes the segment and keeps the original in
+//!   `lost/`, reported in `lost_files()` and the recovery report.
+//! - **Before any write.** A damaged tail behind segments whose replay flushes tables is refused
+//!   before the replay writes one.
+//! - **A poisoned store.** `sync_wal` on a store a background step poisoned syncs the healthy WAL,
+//!   then returns `Poisoned`.
 
 mod audit_util;
 
@@ -88,9 +85,8 @@ fn two_segments() -> (SimFs, PathBuf) {
     (img, newest)
 }
 
-/// Ruling 7, paranoid: a flipped bit anywhere in the newest segment's
-/// header (every byte, one bit each) fails open with `Corruption`, and
-/// changes no file.
+/// Paranoid: a flipped bit anywhere in the newest segment's header (every byte, one bit each) fails
+/// open with `Corruption`, and changes no file.
 #[test]
 fn r7_damaged_header_of_the_newest_segment_with_records_fails_open() {
     let (base, seg) = two_segments();
@@ -125,8 +121,8 @@ fn r7_damaged_header_of_the_newest_segment_with_records_fails_open() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Ruling 7, not paranoid: open recovers `k0`, keeps the damaged segment
-/// in `lost/` byte for byte, and reports it.
+/// Not paranoid: open recovers `k0`, keeps the damaged segment in `lost/` byte for byte, and
+/// reports it.
 #[test]
 fn r7_damaged_header_is_kept_in_lost_when_not_paranoid() {
     let (fs, seg) = two_segments();
@@ -156,8 +152,8 @@ fn r7_damaged_header_is_kept_in_lost_when_not_paranoid() {
     assert!(db.lost_files().is_empty(), "nothing moved twice");
 }
 
-/// Ruling 7 guard: a header torn by a crash in the segment's create (no
-/// record behind it) is still garbage, never `Corruption`.
+/// A header torn by a crash in the segment's create (no record behind it) is still garbage, never
+/// `Corruption`.
 #[test]
 fn r7_a_bad_header_with_no_record_is_garbage() {
     let (fs, seg) = two_segments();
@@ -191,11 +187,9 @@ fn small(paranoid: bool) -> Options {
     o
 }
 
-/// About 20 MiB of writes in 1 MiB segments, nothing flushed, then a
-/// clean close. Slice 033 (WAL v2): the bulk is written unsynced, so the
-/// load ends with three synced writes: the last one's `synced_end` covers
-/// every record of the tail before the second-to-last, so damage to them
-/// is provable.
+/// About 20 MiB of writes in 1 MiB segments, nothing flushed, then a clean close. The bulk is
+/// written unsynced, so the load ends with three synced writes: the last one's `synced_end` covers
+/// every record of the tail before the second-to-last, so damage to them is provable.
 fn big_log() -> SimFs {
     let fs = SimFs::new();
     let mut o = Options::legacy_runs();
@@ -226,11 +220,10 @@ fn big_log() -> SimFs {
     fs
 }
 
-/// F3: the tail of a long chain, damaged before its last record, is
-/// refused before the replay of the segments below it flushes any table
-/// (the replay does flush without the damage), and no file changes.
-/// Slice 033: the damaged record lies before the last proven sync (the
-/// fixture checks that the last record's `synced_end` covers it).
+/// The tail of a long chain, damaged before its last record, is refused before the replay of the
+/// segments below it flushes any table (the replay does flush without the damage), and no file
+/// changes. The damaged record lies before the last proven sync (the fixture checks that the last
+/// record's `synced_end` covers it).
 #[test]
 fn f3_a_damaged_tail_is_refused_before_the_replay_writes() {
     let fs = big_log();
@@ -295,11 +288,9 @@ fn acked_tail(n: usize) -> (SimFs, PathBuf) {
     (img, wal_dir().join(&logs[0]))
 }
 
-/// F3: a damaged record whose successor reads as zeros while a later record
-/// survived is still damage. Slice 033 (WAL v2): every record here was
-/// sync-acked, so the later record's `synced_end` lies past the damaged
-/// record, which proves it had been synced (v1 relied on its intact
-/// framing instead).
+/// A damaged record whose successor reads as zeros while a later record survived is still damage:
+/// every record here was sync-acked, so the later record's `synced_end` lies past the damaged
+/// record, which proves it had been synced.
 #[test]
 fn f3_damage_before_a_torn_record_is_still_corruption() {
     let (fs, seg) = acked_tail(5);
@@ -318,16 +309,13 @@ fn f3_damage_before_a_torn_record_is_still_corruption() {
     );
 }
 
-/// Guard (D-B2): a record torn by a crash (a dropped write reads as zeros)
-/// before one that survived out of order is a torn tail, not damage: open
-/// recovers the records before it.
+/// A record torn by a crash (a dropped write reads as zeros) before one that survived out of order
+/// is a torn tail, not damage: open recovers the records before it.
 ///
-/// Slice 033 (rewritten; v1 relied on the zero-piece rule): the scenario
-/// needs records 2 to 4 unsynced, as a crash can only drop unsynced bytes.
-/// `k0` and `k1` are sync-acked, `k2` to `k4` are handed to the OS only;
-/// record 2 then reads as zeros while records 3 and 4 survived. Their
-/// `synced_end` is record 2's offset, so nothing proves record 2 had been
-/// synced. (Under v2, the same zeros in a sync-acked tail are damage: see
+/// The records 2 to 4 are unsynced, as a crash can only drop unsynced bytes. `k0` and `k1` are
+/// sync-acked, `k2` to `k4` are handed to the OS only; record 2 then reads as zeros while records 3
+/// and 4 survived. Their `synced_end` is record 2's offset, so nothing proves record 2 had been
+/// synced. (The same zeros in a sync-acked tail are damage: see
 /// `f3_zeros_in_a_covered_record_are_corruption`.)
 #[test]
 fn f3_a_torn_record_before_a_surviving_one_is_a_torn_tail() {
@@ -370,10 +358,9 @@ fn f3_a_torn_record_before_a_surviving_one_is_a_torn_tail() {
     assert!(db.recovery_report().damaged_wal.is_empty());
 }
 
-/// Slice 033: the same zeros in a sync-acked tail are damage, not a tear.
-/// Record 2 of five sync-acked records reads as zeros; record 3's
-/// `synced_end` lies past record 2's offset, so record 2 had been synced
-/// (v1's zero-piece rule called this a tear).
+/// The same zeros in a sync-acked tail are damage, not a tear. Record 2 of five sync-acked records
+/// reads as zeros; record 3's `synced_end` lies past record 2's offset, so record 2 had been
+/// synced.
 #[test]
 fn f3_zeros_in_a_covered_record_are_corruption() {
     let (fs, seg) = acked_tail(5);
@@ -402,9 +389,8 @@ fn f3_zeros_in_a_covered_record_are_corruption() {
 /// Offset of a WAL record's body (`src/wal.rs`).
 const RECORD_BODY_AT: usize = audit_util::WAL_RECORD_HEADER_LEN;
 
-/// Ruling 4: `sync_wal` on a store a background step poisoned syncs the
-/// healthy WAL, then returns `Poisoned`; after a power loss every acked
-/// write is there.
+/// `sync_wal` on a store a background step poisoned syncs the healthy WAL, then returns `Poisoned`;
+/// after a power loss every acked write is there.
 #[test]
 fn ruling4_sync_wal_after_a_background_poison_syncs_then_returns_poisoned() {
     let fs = SimFs::new();
@@ -437,7 +423,7 @@ fn ruling4_sync_wal_after_a_background_poison_syncs_then_returns_poisoned() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 030 review, round 1: regression tests for the accepted findings.
+// Damage and tears in the WAL, unreadable ancestors, and strays.
 // ---------------------------------------------------------------------------
 
 /// A tail of `n` sync-acked records, key `k{i}` and value `value(i)`, after
@@ -468,11 +454,9 @@ fn paranoid_open(fs: &SimFs, n: usize) -> Result<usize, Error> {
         .count())
 }
 
-/// Review finding 1 (repro 1): damage across the end of record 2 (its
-/// link) and the start of record 3 (its header) leaves no record chained
-/// to record 2, but records 4 onwards are valid: proof of damage. Slice
-/// 033: kept as is; under v2 the proof is record 4's `synced_end`, past
-/// record 2's offset, not a chain (v1's chain-to-D rule is gone).
+/// Damage across the end of record 2 (its link) and the start of record 3 (its header) leaves no
+/// record chained to record 2, but records 4 onwards are valid. The proof of damage is record 4's
+/// `synced_end`, past record 2's offset, not a chain.
 #[test]
 fn review1_damage_across_two_records_is_corruption() {
     let (fs, seg) = acked_tail_with(8, 7, |i| format!("v{i}-").repeat(4).into_bytes());
@@ -491,8 +475,8 @@ fn review1_damage_across_two_records_is_corruption() {
     );
 }
 
-/// Review finding 1 (repro 2): a 512-byte run of random bytes in the
-/// middle of a 60-record tail is damage: valid records follow it.
+/// A 512-byte run of random bytes in the middle of a 60-record tail is damage: valid records follow
+/// it.
 #[test]
 fn review1_random_sector_in_the_middle_of_the_tail_is_corruption() {
     let (fs, seg) = acked_tail_with(60, 7, |i| format!("v{i}-").repeat(4).into_bytes());
@@ -545,9 +529,8 @@ fn damage_header_and_first_record(fs: &SimFs, seg: &Path) -> Vec<u8> {
     b
 }
 
-/// Review finding 2: a bad header whose first record is damaged too still
-/// proves damage when a later record verifies: paranoid open fails and
-/// changes nothing.
+/// A bad header whose first record is damaged too still proves damage when a later record verifies:
+/// paranoid open fails and changes nothing.
 #[test]
 fn review2_bad_header_and_first_record_with_later_records_fails_open() {
     let (fs, seg) = newest_of_two(5);
@@ -565,8 +548,7 @@ fn review2_bad_header_and_first_record_with_later_records_fails_open() {
     }
 }
 
-/// Review finding 2, not paranoid: the segment is kept in `lost/` and
-/// reported, never deleted as garbage.
+/// Not paranoid: the segment is kept in `lost/` and reported, never deleted as garbage.
 #[test]
 fn review2_bad_header_and_first_record_is_kept_in_lost_when_not_paranoid() {
     let (fs, seg) = newest_of_two(5);
@@ -582,12 +564,9 @@ fn review2_bad_header_and_first_record_is_kept_in_lost_when_not_paranoid() {
     assert_eq!(db.recovery_report().damaged_wal, kept);
 }
 
-/// Review finding 3 (an accepted v1 limit, closed by slice 033): a
-/// damaged record whose own value holds a 512-byte aligned run of zeros
-/// read as torn under v1's zero-piece rule. Under v2, record 2's
-/// `synced_end` proves record 1 had been synced: `Corruption`, whether
-/// the flip is in record 1's header (byte 0x12, its `synced_end` field) or
-/// in its zero run.
+/// A damaged record whose own value holds a 512-byte aligned run of zeros is not taken for a torn
+/// one: record 2's `synced_end` proves record 1 had been synced, so it is `Corruption`, whether the
+/// flip is in record 1's header (byte 0x12, its `synced_end` field) or in its zero run.
 #[test]
 fn review3_damage_in_a_record_with_a_zero_run_is_corruption() {
     let (base, seg) = acked_tail_with(4, 7, |_| vec![0u8; 1100]);
@@ -609,9 +588,8 @@ fn review3_damage_in_a_record_with_a_zero_run_is_corruption() {
     }
 }
 
-/// Review finding 4 (SimFs): an `InvalidInput` (EINVAL) from syncing an
-/// ancestor above the store directory is ignored, as PostgreSQL's
-/// `fsync_fname_ext` does; any other error there fails open, and the store
+/// On `SimFs`: an `InvalidInput` (EINVAL) from syncing an ancestor above the store directory is
+/// ignored, as PostgreSQL's `fsync_fname_ext` does; any other error there fails open, and the store
 /// directory's own sync fails open on every error.
 #[test]
 fn review4_ancestor_sync_einval_is_ignored_and_eio_fails() {
@@ -657,14 +635,14 @@ fn review4_ancestor_sync_einval_is_ignored_and_eio_fails() {
     }
 }
 
-/// Review finding 4 (StdFs): a store under an ancestor the process may
-/// write and search but not read (mode 0300) reopens.
+/// On `StdFs`: a store under an ancestor the process may write and search but not read (mode 0300)
+/// reopens.
 #[cfg(unix)]
 #[test]
 fn review4_store_under_an_unreadable_ancestor_reopens() {
     use std::os::unix::fs::PermissionsExt;
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "gluon-durability_audit_rulings-review4-{}",
+        "gluon-durability_audit_rulings-unreadable-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&base);
@@ -712,9 +690,9 @@ fn store_with_a_stray() -> (SimFs, PathBuf) {
     (img, Path::new(DIR).join(&stray[0]))
 }
 
-/// Review finding 5 (mutation M14): the stat of a stray is its own read.
-/// With `lost/` empty, F6 reads nothing of the stray, so a failed read
-/// can only be the stat's: open fails and moves nothing.
+/// The stat of a stray is its own read. With `lost/` empty, the search for a copy already there
+/// reads nothing of the stray, so a failed read can only be the stat's: open fails and moves
+/// nothing.
 #[test]
 fn review5_a_failed_stat_read_alone_fails_open_and_moves_nothing() {
     let (fs, stray) = store_with_a_stray();
@@ -790,10 +768,9 @@ impl Fs for OpRec {
     }
 }
 
-/// Review finding 6 (mutation M13): a stray that `lost/` already holds is
-/// deleted only after `lost/` is synced (this open's moves made durable),
-/// and the store directory is synced after that delete, never between the
-/// moves and `lost/`'s sync.
+/// A stray that `lost/` already holds is deleted only after `lost/` is synced (this open's moves
+/// made durable), and the store directory is synced after that delete, never between the moves and
+/// `lost/`'s sync.
 #[test]
 fn review6_duplicates_go_after_lost_is_synced_and_before_the_source_sync() {
     let fs = SimFs::new();
@@ -854,8 +831,8 @@ fn review6_duplicates_go_after_lost_is_synced_and_before_the_source_sync() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 030 review, round 2: regression tests for the accepted findings
-// (the reviewer's scratch tests, ported).
+// Records whose value embeds a record image, damage over several records, and new stores under
+// directories that cannot be synced.
 // ---------------------------------------------------------------------------
 
 fn rr_put(db: &Db, k: &str, v: &[u8], sync: bool) {
@@ -920,9 +897,8 @@ fn store_with_embedded() -> (SimFs, PathBuf, (usize, usize), usize) {
     (fs, seg, d, at)
 }
 
-/// Review round 2, finding 1: a dropped sector inside D after the record
-/// image its value embeds is a crash during D's write, not damage: open
-/// recovers `k0`.
+/// A dropped sector inside D after the record image its value embeds is a crash during D's write,
+/// not damage: open recovers `k0`.
 #[test]
 fn round2_tear_after_an_embedded_record_is_not_corruption() {
     let (fs, seg, d, at) = store_with_embedded();
@@ -941,8 +917,8 @@ fn round2_tear_after_an_embedded_record_is_not_corruption() {
     );
 }
 
-/// Review round 2, finding 1: a process crash that keeps a prefix of D's
-/// write (G6), ending inside D after the embedded image, is a torn tail.
+/// A process crash that keeps a prefix of D's write, ending inside D after the embedded image, is a
+/// torn tail.
 #[test]
 fn round2_partial_write_after_an_embedded_record_is_not_corruption() {
     let (fs, seg, d, at) = store_with_embedded();
@@ -957,8 +933,8 @@ fn round2_partial_write_after_an_embedded_record_is_not_corruption() {
     );
 }
 
-/// Review round 2, finding 1: D written unsynced, then a power loss with
-/// each of 300 seeds; no paranoid open refuses, and `k0` is kept.
+/// D written unsynced, then a power loss with each of 300 seeds; no paranoid open refuses, and `k0`
+/// is kept.
 #[test]
 fn round2_power_loss_during_a_record_embedding_a_record_is_not_corruption() {
     let v = value_embedding_a_record();
@@ -1012,7 +988,7 @@ fn rr_damage_is_corruption(fs: &SimFs, seg: &Path, range: std::ops::Range<usize>
     );
 }
 
-/// Review round 2 guard: damage across records 2 to 5 is still caught.
+/// Damage across records 2 to 5 is caught.
 #[test]
 fn round2_damage_across_records_2_to_5_is_corruption() {
     let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
@@ -1020,8 +996,7 @@ fn round2_damage_across_records_2_to_5_is_corruption() {
     rr_damage_is_corruption(&fs, &seg, r[2].0 + 30..r[5].0 + 10, 0x5a);
 }
 
-/// Review round 2 guard: damage over a whole record but its length, ending
-/// exactly at the next record, is still caught.
+/// Damage over a whole record but its length, ending exactly at the next record, is caught.
 #[test]
 fn round2_damage_ending_at_a_record_boundary_is_corruption() {
     let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
@@ -1029,7 +1004,7 @@ fn round2_damage_ending_at_a_record_boundary_is_corruption() {
     rr_damage_is_corruption(&fs, &seg, r[3].0 + 8..r[3].1, 0x11);
 }
 
-/// Review round 2 guard: damage to a record's link alone is still caught.
+/// Damage to a record's link alone is caught.
 #[test]
 fn round2_damage_to_a_link_alone_is_corruption() {
     let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
@@ -1037,8 +1012,7 @@ fn round2_damage_to_a_link_alone_is_corruption() {
     rr_damage_is_corruption(&fs, &seg, r[3].1 - 8..r[3].1, 0x11);
 }
 
-/// Review round 2 guard: a bad header with the first 55 of 60 records
-/// damaged too is still caught by the records after them.
+/// A bad header with the first 55 of 60 records damaged too is caught by the records after them.
 #[test]
 fn round2_bad_header_and_55_of_60_records_damaged_is_corruption() {
     let fs = SimFs::new();
@@ -1105,28 +1079,24 @@ fn new_store_with_an_unsyncable_ancestor_fails_open(ancestor: &'static str, kind
     }
 }
 
-/// Review round 2, finding 2: a new store whose directory's own parent
-/// cannot be synced (EACCES or EINVAL) fails open, so it never acks a
-/// synced put that a power loss would lose.
+/// A new store whose directory's own parent cannot be synced (EACCES or EINVAL) fails open, so it
+/// never acks a synced put that a power loss would lose.
 #[test]
 fn round2_new_store_under_an_unsyncable_parent_fails_open() {
     new_store_with_an_unsyncable_ancestor_fails_open("/a/b", io::ErrorKind::PermissionDenied);
     new_store_with_an_unsyncable_ancestor_fails_open("/a/b", io::ErrorKind::InvalidInput);
 }
 
-/// Review round 2, finding 2, the F7 scenario: a new nested store whose
-/// ancestor `/a` cannot be synced fails open.
+/// A new nested store whose ancestor `/a` cannot be synced fails open.
 #[test]
 fn round2_new_nested_store_under_an_unsyncable_ancestor_fails_open() {
     new_store_with_an_unsyncable_ancestor_fails_open("/a", io::ErrorKind::PermissionDenied);
     new_store_with_an_unsyncable_ancestor_fails_open("/a", io::ErrorKind::InvalidInput);
 }
 
-/// Review round 2, finding 3 (kills the removal of `held(len)` in
-/// `wal::holds_record`): the whole read of a bad-header segment is charged
-/// to the memtables share while open holds it, so the open's peak charge
-/// is at least that segment's length, though everything it replays is far
-/// smaller.
+/// The whole read of a bad-header segment is charged to the memtables share while open holds it
+/// (`held(len)` in `wal::holds_record`), so the open's peak charge is at least that segment's
+/// length, though everything it replays is far smaller.
 #[test]
 fn round2_the_read_of_a_bad_header_segment_is_charged() {
     let fs = SimFs::new();
@@ -1157,12 +1127,12 @@ fn round2_the_read_of_a_bad_header_segment_is_charged() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 030 review, round 3: regression tests for the accepted findings.
+// New stores under ancestors that cannot be synced, and more damaged records.
 // ---------------------------------------------------------------------------
 
-/// Round 3, M1 (SimFs): a new store under an ancestor that exists, durably,
-/// but cannot be synced (EACCES on `/a`, every time) opens: no entry this
-/// open made lives in `/a`. Its synced puts survive a power loss.
+/// On `SimFs`: a new store under an ancestor that exists, durably, but cannot be synced (EACCES on
+/// `/a`, every time) opens: no entry this open made lives in `/a`. Its synced puts survive a power
+/// loss.
 #[test]
 fn round3_new_store_under_an_existing_unsyncable_ancestor_opens() {
     let store = Path::new("/a/b/db");
@@ -1188,8 +1158,8 @@ fn round3_new_store_under_an_existing_unsyncable_ancestor_opens() {
     assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
 }
 
-/// Round 3, M1 (StdFs): a new store under `x/y`, where `x` exists with
-/// mode 0311 (write and search, no read), opens.
+/// On `StdFs`: a new store under `x/y`, where `x` exists with mode 0311 (write and search, no
+/// read), opens.
 #[cfg(unix)]
 #[test]
 fn round3_new_store_under_an_exec_only_ancestor_opens_std() {
@@ -1216,13 +1186,11 @@ fn round3_new_store_under_an_exec_only_ancestor_opens_std() {
     }
 }
 
-/// Round 3, M1: the error of a new store whose directory entries cannot be
-/// synced names the directory and what to do. Creating the directories
-/// beforehand, and syncing them, helps when the failed sync is of a
-/// directory above the store directory's parent (`/a`, where this open
-/// created `/a/b`), not of its parent (`/a/b`), which holds the store
-/// directory's entry either way. Round 4: creating the store directory
-/// alone, unsynced, is never advised: a retry would see it as existing.
+/// The error of a new store whose directory entries cannot be synced names the directory and what
+/// to do. Creating the directories beforehand, and syncing them, helps when the failed sync is of a
+/// directory above the store directory's parent (`/a`, where this open created `/a/b`), not of its
+/// parent (`/a/b`), which holds the store directory's entry either way. Creating the store
+/// directory alone, unsynced, is never advised: a retry would see it as existing.
 #[test]
 fn round3_new_store_error_names_the_unsyncable_directory() {
     for (up, yourself) in [("/a/b", false), ("/a", true)] {
@@ -1247,8 +1215,8 @@ fn round3_new_store_error_names_the_unsyncable_directory() {
     }
 }
 
-/// Round 3, M2: `n` sync-acked records of about 50 bytes, after a power
-/// loss; returns the segment and its records.
+/// `n` sync-acked records of about 50 bytes, after a power loss; returns the segment and its
+/// records.
 fn round3_tail() -> (SimFs, PathBuf, Vec<(usize, usize)>) {
     let (fs, seg) = rr_acked(10, |i| format!("val{i}").repeat(5).into_bytes());
     let r = wal_records(&fs.read_all(&seg).unwrap());
@@ -1274,11 +1242,9 @@ fn round3_flips_are_corruption(fs: &SimFs, seg: &Path, flips: &[(usize, u8)]) {
     );
 }
 
-/// Round 3, M2: D's length raised past the end of the file (an illegal
-/// length) and its checksum flipped: the records after D prove damage.
-/// Slice 033 (v1's illegal-length rule is gone): D's `head_check` fails,
-/// so its extent is unknown, and record 4's `synced_end`, past D's
-/// offset, proves the damage. The checksum is v2's, at 0x18.
+/// D's length raised past the end of the file (an illegal length) and its checksum flipped: D's
+/// `head_check` fails, so its extent is unknown, and record 4's `synced_end`, past D's offset,
+/// proves the damage. The checksum is at 0x18.
 #[test]
 fn round3_length_up_past_eof_and_checksum_is_corruption() {
     let (fs, seg, r) = round3_tail();
@@ -1290,7 +1256,7 @@ fn round3_length_up_past_eof_and_checksum_is_corruption() {
     );
 }
 
-/// Round 3, M2: D's whole 32-byte (v2) header XORed with 0x5a.
+/// D's whole 32-byte header XORed with 0x5a.
 #[test]
 fn round3_whole_header_xor_is_corruption() {
     let (fs, seg, r) = round3_tail();
@@ -1301,9 +1267,8 @@ fn round3_whole_header_xor_is_corruption() {
     round3_flips_are_corruption(&fs, &seg, &flips);
 }
 
-/// Round 3, M2 guard: unsynced records torn by a power loss (each of 300
-/// seeds, zero-extended tails) never read as damage: a tear zeroes or cuts
-/// bytes, so it never makes an illegal length.
+/// Unsynced records torn by a power loss (each of 300 seeds, zero-extended tails) never read as
+/// damage: a tear zeroes or cuts bytes, so it never makes an illegal length.
 #[test]
 fn round3_power_loss_after_unsynced_records_is_not_corruption() {
     let mut refused = Vec::new();
@@ -1331,9 +1296,8 @@ fn round3_power_loss_after_unsynced_records_is_not_corruption() {
     );
 }
 
-/// Round 3, L1: with no `CURRENT` but WAL records, open refuses with
-/// `Corruption` (F2) even when an ancestor's sync fails, on `/a` or on the
-/// store directory's own parent `/a/b`.
+/// With no `CURRENT` but WAL records, open refuses with `Corruption` even when an ancestor's sync
+/// fails, on `/a` or on the store directory's own parent `/a/b`.
 #[test]
 fn round3_f2_missing_current_with_an_ancestor_error_is_corruption() {
     let store = Path::new("/a/b/db");
@@ -1360,16 +1324,11 @@ fn round3_f2_missing_current_with_an_ancestor_error_is_corruption() {
     }
 }
 
-/// Round 3, L2 (pinned `p >= e`, not `p > e`): D = record 8 damaged;
-/// record 9, the last, starts exactly where D's length ends it and does not
-/// chain to it: proof of damage.
-///
-/// Slice 033 (rewritten; v1's `p >= e` rule is gone): v2's rule 3 says a V
-/// "at or past D's end" counts when D's own header verifies. So D's header
-/// is left intact here and D is damaged from its body on, through its
-/// link; record 9, exactly at D's end, with a `synced_end` past D's
-/// offset, proves the damage. A second case damages D from its seq on (its
-/// `head_check` fails, its extent is unknown), as v1's test did.
+/// D = record 8 damaged; record 9, the last, starts exactly where D's length ends it and does not
+/// chain to it. A record at or past D's end counts as proof when D's own header verifies: with D's
+/// header left intact and D damaged from its body on, through its link, record 9, exactly at D's
+/// end, with a `synced_end` past D's offset, proves the damage. A second case damages D from its
+/// seq on (its `head_check` fails, its extent is unknown).
 #[test]
 fn round3_unchained_record_exactly_at_the_damaged_records_end_is_corruption() {
     for from in [audit_util::WAL_RECORD_HEADER_LEN, audit_util::WAL_SEQ_AT] {
@@ -1380,7 +1339,7 @@ fn round3_unchained_record_exactly_at_the_damaged_records_end_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 030 review, round 4: regression tests for the accepted findings.
+// A retry after a failed first open.
 // ---------------------------------------------------------------------------
 
 /// Whether every one of 20 power losses of `fs` keeps `k`, opening each
@@ -1409,10 +1368,9 @@ fn round4_fs(kind: io::ErrorKind, count: u64) -> SimFs {
     fs
 }
 
-/// Round 4, 1 (high), the reviewer's repro: the first open of a new store
-/// under `/a`, whose syncs fail, fails; so must a retry, which must not
-/// take the directories the failed open created for old ones. Once `/a`
-/// syncs, an open and a synced put survive every power loss.
+/// The first open of a new store under `/a`, whose syncs fail, fails; so must a retry, which must
+/// not take the directories the failed open created for old ones. Once `/a` syncs, an open and a
+/// synced put survive every power loss.
 #[test]
 fn round4_retry_after_a_failed_new_store_open_still_fails() {
     let store = Path::new("/a/b/db");
@@ -1432,10 +1390,9 @@ fn round4_retry_after_a_failed_new_store_open_still_fails() {
     assert!(lost.is_empty(), "k lost after power losses {lost:?}");
 }
 
-/// Round 4, 1: a new store's open that fails on a sync of `/a` with an
-/// error that is never ignored (once) is retried; the retry opens, and must
-/// make the entry of `/a/b` durable, not take it for an old one: a failed
-/// sync drops the directory's pending entries (as `SimFs` models it).
+/// A new store's open that fails on a sync of `/a` with an error that is never ignored (once) is
+/// retried; the retry opens, and must make the entry of `/a/b` durable, not take it for an old one:
+/// a failed sync drops the directory's pending entries (as `SimFs` models it).
 #[test]
 fn round4_retry_after_an_ancestor_sync_io_error_is_durable() {
     let store = Path::new("/a/b/db");
@@ -1451,8 +1408,8 @@ fn round4_retry_after_an_ancestor_sync_io_error_is_durable() {
     assert!(lost.is_empty(), "k lost after power losses {lost:?}");
 }
 
-/// Round 4, 1: a failed open of a new store leaves none of the directories
-/// it created, and every directory it found.
+/// A failed open of a new store leaves none of the directories it created, and every directory it
+/// found.
 #[test]
 fn round4_a_failed_new_store_open_leaves_no_directory_it_created() {
     // `/a` fails: `/a/b`, the store and `wal/` were created by the open.
@@ -1488,10 +1445,9 @@ fn round4_a_failed_new_store_open_leaves_no_directory_it_created() {
     assert!(!fs.exists(Path::new("/a/b/db")), "/a/b/db left behind");
 }
 
-/// Round 4, 1 (StdFs): a new store under `a`, mode 0311 (write and search,
-/// no read): the open fails, leaves neither `a/b` nor anything in it, and
-/// so does its retry. Once `a` is readable, the store opens. Skipped where
-/// the mode does not stop reads (root).
+/// On `StdFs`: a new store under `a`, mode 0311 (write and search, no read): the open fails, leaves
+/// neither `a/b` nor anything in it, and so does its retry. Once `a` is readable, the store opens.
+/// Skipped where the mode does not stop reads (root).
 #[cfg(unix)]
 #[test]
 fn round4_retry_under_an_exec_only_ancestor_still_fails_std() {
@@ -1535,9 +1491,9 @@ fn round4_retry_under_an_exec_only_ancestor_still_fails_std() {
     reopened.unwrap().unwrap();
 }
 
-/// Round 4, 2: the store directory exists (made by the caller, unsynced),
-/// so the open creates only `wal/`; the sync of its parent `/a/b`, which
-/// holds the store directory's entry, still must succeed for a new store.
+/// The store directory exists (made by the caller, unsynced), so the open creates only `wal/`; the
+/// sync of its parent `/a/b`, which holds the store directory's entry, still must succeed for a new
+/// store.
 #[test]
 fn round4_the_store_directorys_parent_is_strict_when_the_directory_exists() {
     let fs = SimFs::new();

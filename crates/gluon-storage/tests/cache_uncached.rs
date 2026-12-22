@@ -1,4 +1,4 @@
-//! Slice 012 (block cache), acceptance 4: `StdFs::uncached()`.
+//! The block cache over `StdFs::uncached()`.
 //!
 //! - Reads return the same bytes as `StdFs`, at aligned and unaligned
 //!   offsets and lengths, for files written by either; a read past the end
@@ -11,10 +11,9 @@
 //!   descriptors are found by scanning `/dev/fd` with `gluon_sys::fd_path`.
 //!   Linux (`O_DIRECT` or `posix_fadvise`) is checked for bytes only.
 //!
-//! Readings: "opens table files with `F_NOCACHE`" and "WAL and manifest
-//! stay as they are". Which files count as table files is not specified to
-//! the `Fs`; these tests use table names (`{n:016x}.gtb`) for the flag
-//! checks and assert nothing about the flag on other names.
+//! Table files are opened with `F_NOCACHE`; the WAL and the manifest are not. An `Fs` can only tell
+//! them apart by name, so these tests use table names (`{n:016x}.gtb`) for the flag checks and
+//! assert nothing about the flag on other names.
 //!
 //! Files live under `GLUON_CACHE_TMPDIR` if set, else `CARGO_TARGET_TMPDIR`.
 

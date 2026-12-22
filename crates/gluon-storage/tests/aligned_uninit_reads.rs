@@ -1,22 +1,19 @@
-//! Slice 022, requirement 5, storage half: the uncached `StdFs`'s aligned
-//! read buffer and `DataBlock::right_sized`'s copy are not zero-filled.
+//! The uncached `StdFs`'s aligned read buffer and `DataBlock::right_sized`'s copy are not
+//! zero-filled.
 //!
-//! This binary installs a global allocator that forwards to `System` and,
-//! on the thread that armed it, counts `alloc_zeroed` calls and logs their
-//! sizes. The slice removes the two zeroing allocations a cold read makes
-//! through an uncached `StdFs`: the aligned buffer the OS read fills
-//! (`AlignedReadable::read_aligned`, now through `AlignedBuf::for_read`)
-//! and the right-sized copy the block cache keeps
-//! (`DataBlock::right_sized`, now through `AlignedBuf::copy_from`). So a
-//! cold `Table::get`, with or without a block cache, a `read_block` and a
-//! `read_exact_at` on a table file make no `alloc_zeroed` call at all.
-//! The bytes read are checked too.
+//! This binary installs a global allocator that forwards to `System` and, on the thread that armed
+//! it, counts `alloc_zeroed` calls and logs their sizes. Two allocations of a cold read through an
+//! uncached `StdFs` could zero memory that is then overwritten: the aligned buffer the OS read
+//! fills (`AlignedReadable::read_aligned`, through `AlignedBuf::for_read`) and the right-sized copy
+//! the block cache keeps (`DataBlock::right_sized`, through `AlignedBuf::copy_from`). So a cold
+//! `Table::get`, with or without a block cache, a `read_block` and a `read_exact_at` on a table
+//! file make no `alloc_zeroed` call at all. The bytes read are checked too.
 //!
-//! Out of scope, so not asserted: the default `ReadableFile::read_block`
-//! (`SimFs`, the cached `StdFs`), which the slice does not own.
+//! Not asserted: the default `ReadableFile::read_block` (`SimFs`, the cached `StdFs`), which may
+//! zero its buffer.
 //!
-//! Files live in a fresh `gluon-022-<random>` directory under
-//! `GLUON_ALIGNED_TMPDIR` if set, else `$TMPDIR`.
+//! Files live in a fresh `gluon-uninit-<random>` directory under `GLUON_ALIGNED_TMPDIR` if set,
+//! else `$TMPDIR`.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
@@ -111,7 +108,7 @@ impl TempDir {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u32(std::process::id());
         h.write(name.as_bytes());
-        let p = base.join(format!("gluon-022-{:016x}-{name}", h.finish()));
+        let p = base.join(format!("gluon-uninit-{:016x}-{name}", h.finish()));
         if p.exists() {
             std::fs::remove_dir_all(&p).unwrap();
         }

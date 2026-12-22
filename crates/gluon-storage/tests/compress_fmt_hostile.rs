@@ -1,9 +1,8 @@
-//! Slice CB, C4 (design 06 §3.2): hostile key pages, one test per rule of
-//! F1-F9, each rejected with `Corruption` (never a panic) by every parser
-//! at every SIMD level, next to the valid page it was made from (accepted).
-//! F6, F7 and F9 run at decode (§3.2: "Decode, before any simdlz call" and
-//! "Decode (simdlz)"): their pages are accepted and the packed value fails
-//! to decode through `ValueDecoder`, leaving `out` empty.
+//! Hostile key pages, one test per rule F1-F9 (named as in `gluon_storage::verify::Rule`), each
+//! rejected with `Corruption` (never a panic) by every parser at every SIMD level, next to the
+//! valid page it was made from (accepted). F6, F7 and F9 are checked when a value is decoded, not
+//! when its page is read: their pages are accepted and the packed value fails to decode through
+//! `ValueDecoder`, leaving `out` empty.
 //!
 //! The pages are written by the independent encoder of
 //! `tests/compress_page_util`; stored bytes are synthetic (non-zero noise)
@@ -172,11 +171,9 @@ fn fs_with(
     (fs, path)
 }
 
-/// F1 (green guard): on a page that is not a key page (a filter page, an
-/// index page, the footer) codec and `dict` stay 0: a table with either
-/// byte set on one of them, resealed, fails to open with `Corruption`.
-/// Slice FMT-A: codec 2, which no page has, is `UnsupportedVersion` on an
-/// index page or the footer.
+/// F1: on a page that is not a key page (a filter page, an index page, the footer) codec and `dict`
+/// stay 0: a table with either byte set on one of them, resealed, fails to open with `Corruption`.
+/// Codec 2, which no page has, is `UnsupportedVersion` on an index page or the footer.
 #[test]
 fn f1_non_key_pages_have_codec_and_dict_0() {
     use gluon_storage::table2::{MemSink, Table2, Table2Builder, Table2Options, parse_footer};
@@ -258,7 +255,7 @@ fn f2_codec_exactly_when_packed() {
         s.aux_force = Some(aux);
         bad(&s, &format!("no packed lane, codec 1, dict {dict}"));
     }
-    // Codec 0 with dict or aux (green guard: rejected today).
+    // Codec 0 with dict or aux.
     ok(&plain(), "plain, codec 0");
     for (dict, aux) in [(1u16, 0u32), (0, ID1 as u32), (1, ID1 as u32), (0, 1)] {
         let mut s = plain();
@@ -311,10 +308,9 @@ fn f4_dict_above_dict_count() {
             &format!("dict {dict} of {count}"),
         );
     }
-    // Slice CC (CB review minor 1): the same with `aux` 0, so only the
-    // `dict` > `dict_count` check can reject (an `aux` that no slot's id
-    // gives would fail the aux check first). Mutation: dropping the count
-    // check passes these.
+    // The same with `aux` 0, so only the `dict` > `dict_count` check can reject (an `aux` that no
+    // slot's id gives would fail the aux check first). A parser without the count check accepts
+    // these.
     for (count, dict) in [(1u8, 2u16), (0, 1), (8, 9)] {
         let mut ids = [0u64; 8];
         for (i, id) in ids.iter_mut().enumerate().take(count as usize) {
@@ -409,7 +405,7 @@ fn f5_kind_5_step_range() {
         let what = format!("kind 5, step {len}, same_key {same}");
         if valid { ok(&s, &what) } else { bad(&s, &what) }
     }
-    // A kind 4 step of 65,536 stays valid (green guard of the unchanged rule).
+    // A kind 4 step of 65,536 is valid.
     ok(&one(V::Run(noise(1, 65_536)), false), "kind 4, step 65,536");
     // On an ILV page too.
     let s = one(V::PackedRun(noise(2, 65_536)), false);
@@ -506,8 +502,8 @@ fn f8_class_follows_the_stored_length() {
 
 // ───────────────────────────── flags ─────────────────────────────
 
-/// C3/C4: `ALL_PLAIN` is never set with a kind 2 lane, and `HAS_RUN` is
-/// set with a kind 5 lane (the parser derives both).
+/// `ALL_PLAIN` is never set with a kind 2 lane, and `HAS_RUN` is set with a kind 5 lane (the parser
+/// derives both).
 #[test]
 fn derived_flags_with_packed_lanes() {
     // A page of inline values and one kind 2, every suffix ≥ 4 bytes.
@@ -525,7 +521,7 @@ fn derived_flags_with_packed_lanes() {
     let mut t = s.clone();
     t.flags_set = ALL_PLAIN;
     bad(&t, "ALL_PLAIN with a kind 2 lane");
-    // Its kind 0 twin has ALL_PLAIN (green: the fixture's keys qualify).
+    // Its kind 0 twin has ALL_PLAIN (the fixture's keys qualify).
     let mut p = s.clone();
     p.entries[1].v = V::Inline(noise(2, 40));
     p.dict = 0;

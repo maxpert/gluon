@@ -1,11 +1,8 @@
-//! Slice 031, red test 4 (G14):
-//! WAL and manifest framing under tears inside a sector. A device without
-//! power-loss protection may persist only a prefix of a 512-byte sector
-//! (`SimFs::set_torn_sectors`), or keep and drop whole 4 KiB pages
-//! (`SimFs::set_page_tears`). A tear at the tail of unsynced writes reads
-//! as a torn tail, never as damage: with `paranoid_checks` on, the open
-//! must not refuse with `Corruption`, and it holds every sync-acknowledged
-//! write and a prefix of the rest.
+//! WAL and manifest framing under tears inside a sector. A device without power-loss protection may
+//! persist only a prefix of a 512-byte sector (`SimFs::set_torn_sectors`), or keep and drop whole 4
+//! KiB pages (`SimFs::set_page_tears`). A tear at the tail of unsynced writes reads as a torn tail,
+//! never as damage: with `paranoid_checks` on, the open must not refuse with `Corruption`, and it
+//! holds every sync-acknowledged write and a prefix of the rest.
 //!
 //! - **WAL**: per seed, sync-acknowledged writes, then unsynced writes of
 //!   mixed sizes (each record its own hand-over), a power loss with both
@@ -18,39 +15,17 @@
 //!   by a power cut (the edit handed over, not synced), a power loss with
 //!   both tear modes, and a paranoid open.
 //!
-//! # WAL v2 (slice 033, red test 3)
+//! # Why framing alone cannot decide
 //!
-//! Under WAL v1 the strict WAL test was ignored (ruling 1):
-//! v1 could not tell these tails from damage. After the slice 031 review's
-//! M1 (a sector or page keeps a prefix of its write history, so no
-//! impossible tears), three of the 200 seeds (release) failed under v1,
-//! and they were the evidence. In each, a record D in
-//! the unsynced tail tore inside a sector (a prefix of the sector kept, the
-//! rest zeros), a later record V in sectors of its own survived intact,
-//! and no whole 512-byte piece of D was zero, so v1's `damaged_not_torn`
-//! called it damage. Pieces are D's parts of the 512-byte sectors, bytes kept of
-//! each.
+//! A tear can look exactly like damage. A record D in the unsynced tail can tear inside a sector (a
+//! prefix of the sector kept, the rest zeros) while a later record V, in sectors of its own,
+//! survives intact. D's header, and even its link, can be intact too when only the end of a body
+//! sector is lost. Neither a header checksum nor a search for zeroed sectors tells such a tail from
+//! a damaged record.
 //!
-//! | Seed | D (record, bytes) | D's header | D's link | Pieces kept | V |
-//! |---|---|---|---|---|---|
-//! | 89 | 3, [1531, 1797) | intact | all zero | 5/5, 31/261 | 5, intact |
-//! | 96 | 8, [15519, 16823) | intact | intact | 168/353, 512/512, 439/439 | 9, intact |
-//! | 143 | 12, [10941, 11015) | torn: its first 8 bytes (length, version, kind, flags) kept, its seq and the rest zero | all zero | 8/74 | 14, intact |
-//!
-//! A header checksum alone told only seed 143 from damage (its header is
-//! torn); seeds 89 and 96 have intact headers, and seed 96 an intact link
-//! too (a body sector's suffix is zero), so they need the watermark.
-//! (Historical: offsets are v1's, and under v2 each record is 8 bytes
-//! longer, so the same seeds tear other bytes. No test pins these seed
-//! numbers: the strict test asserts the property over the whole seed
-//! range.)
-//!
-//! WAL v2 decides by the synced-length watermark: every record of the
-//! unsynced tail carries a `synced_end` at or below the first unsynced
-//! record's offset, so no later record proves that the torn bytes were
-//! synced, and the open recovers the prefix. The slice 031 tolerance
-//! (`audit_util::is_v1_tail_refusal`) is gone: the strict test runs, and
-//! any refusal fails it.
+//! WAL v2 decides by the synced-length watermark: every record of the unsynced tail carries a
+//! `synced_end` at or below the first unsynced record's offset, so no later record proves that the
+//! torn bytes were synced, and the open recovers the prefix. Any refusal fails the test.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default 200 in release, 40 in debug);
 //! `GLUON_AUDIT_SEED=s` replays one.
@@ -268,9 +243,8 @@ fn run_seeds(name: &str, default: (u64, u64), f: impl Fn(u64) -> Result<(), Stri
     );
 }
 
-/// Red test 4 of slice 031, WAL, strict; slice 033, red test 3: a tear
-/// inside a sector, or of whole pages, at the tail of unsynced writes reads
-/// as torn; a paranoid open never refuses it. Un-ignored by WAL v2.
+/// A tear inside a sector, or of whole pages, at the tail of unsynced writes reads as torn; a
+/// paranoid open never refuses it.
 #[test]
 fn g14_wal_tears_inside_sectors_read_as_torn() {
     run_seeds("g14 wal", (40, 200), wal_seed);
@@ -366,8 +340,8 @@ fn manifest_seed(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Red test 4, manifest: an edit torn inside a sector reads as a torn
-/// tail; a paranoid open never refuses it, and every acked write is there.
+/// An edit torn inside a sector reads as a torn tail; a paranoid open never refuses it, and every
+/// acked write is there.
 #[test]
 fn g14_manifest_tears_inside_sectors_read_as_torn() {
     run_seeds("g14 manifest", (20, 100), manifest_seed);

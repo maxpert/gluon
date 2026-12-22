@@ -1,21 +1,19 @@
-//! Slice 018: background flush and compaction; the writer mutex covers only
-//! the write.
+//! Background flush and compaction; the writer mutex covers only the write.
 //!
-//! Acceptance 1 (no write waits on a compaction), 2 (L0 drains) and 3
-//! (stalls), plus the options, error, `close`/`Drop` and mode rules. Crash
-//! scenarios are in `bg_crash.rs`, the concurrency stress in
-//! `bg_stress.rs`. The seam that holds background work at a chosen point is
-//! `HookFs` (`bg_util/mod.rs`).
+//! No write waits on a compaction, L0 drains, and writers stall at their limits; plus the options,
+//! error, `close`/`Drop` and mode rules. Crash scenarios are in `bg_crash.rs`, the concurrency
+//! stress in `bg_stress.rs`. The seam that holds background work at a chosen point is `HookFs`
+//! (`bg_util/mod.rs`).
 //!
-//! Rulings these tests pin:
+//! Rules these tests pin:
 //! - `Background::Manual`: no worker threads; sealed memtables and triggered
 //!   compactions wait for `run_background_once`. These tests never let a
 //!   write reach a stall in this mode. `flush()` and `compact()` run
 //!   synchronously on the caller's thread, as in `Inline`.
 //! - `Db::shape()` (`#[doc(hidden)]`) reports sealed memtables and tables and
 //!   bytes per level of the current version.
-//! - `Options::legacy_runs()`, which these tests start from, is `Inline`
-//!   (the default until slice DEF1; now `Threads`).
+//! - `Options::legacy_runs()`, which these tests start from, is `Inline` (the engine's default is
+//!   `Threads`).
 //! - The effective L0 stop trigger is
 //!   `max(l0_stop_trigger, l0_compaction_trigger)`; only 0 is rejected.
 //! - A write that must seal the memtable while `imms == max_imms` waits.
@@ -47,8 +45,8 @@ fn injected() -> std::io::Error {
     std::io::Error::other("injected table sync failure")
 }
 
-/// Every level from L1 down is within its target size, and L0 below its
-/// trigger: no compaction trigger fires (requirement 4).
+/// Every level from L1 down is within its target size, and L0 below its trigger: no compaction
+/// trigger fires.
 fn quiescent(s: &LsmShape, o: &Options) -> bool {
     if s.imms != 0 || l0(s) >= o.l0_compaction_trigger {
         return false;
@@ -68,8 +66,8 @@ fn quiescent(s: &LsmShape, o: &Options) -> bool {
 // ---------------------------------------------------------------------------
 // Options
 
-/// Rulings: `legacy_runs()` keeps the mode `Inline` (existing tests stay
-/// deterministic), `max_imms` 2 and `l0_stop_trigger` 12.
+/// `legacy_runs()` has the mode `Inline` (so the tests that use it are deterministic), `max_imms` 2
+/// and `l0_stop_trigger` 12.
 #[test]
 fn options_default_to_inline_two_imms_and_l0_stop_at_twelve() {
     let o = Options::legacy_runs();
@@ -128,9 +126,8 @@ fn options_reject_zero_max_imms_and_zero_l0_stop_trigger() {
     }
 }
 
-/// Problem 2 ruling: with `l0_compaction_trigger` 64 and the default stop
-/// trigger 12, the effective stop trigger is 64. Writes go on while L0
-/// grows well past 12 (no compaction fires below 64), with no deadlock.
+/// With `l0_compaction_trigger` 64 and the default stop trigger 12, the effective stop trigger is
+/// 64. Writes go on while L0 grows well past 12 (no compaction fires below 64), with no deadlock.
 #[test]
 fn a_stop_trigger_below_the_compaction_trigger_is_raised_to_it() {
     let opts = {
@@ -177,7 +174,7 @@ fn a_stop_trigger_below_the_compaction_trigger_is_raised_to_it() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 1: no write waits on a compaction
+// No write waits on a compaction
 
 /// Where the compaction is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,15 +199,13 @@ fn load_round(db: &Db, m: &mut Model, round: u32, n: u32, vlen: usize) {
     }
 }
 
-/// Acceptance 1. Three L0 tables of about 300 KiB, a fourth flushed to
-/// reach the trigger, and the compaction held at `hold`. While it is held,
-/// writes (unsynced and synced), `sync_wal`, memtable reads and a snapshot
-/// all complete, and the compaction is still held when they have. Then the
-/// compaction finishes and every write is there.
+/// Three L0 tables of about 300 KiB, a fourth flushed to reach the trigger, and the compaction held
+/// at `hold`. While it is held, writes (unsynced and synced), `sync_wal`, memtable reads and a
+/// snapshot all complete, and the compaction is still held when they have. Then the compaction
+/// finishes and every write is there.
 ///
-/// Canary: with compaction under the writer mutex (the pre-018 inline
-/// path), the first put waits for the held compaction and this fails on
-/// its hang guard.
+/// Canary: with compaction under the writer mutex, the first put waits for the held compaction and
+/// this fails on its hang guard.
 fn no_write_waits_on_a_compaction(hold: Hold) {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
@@ -347,10 +342,9 @@ fn no_write_waits_on_a_compaction_held_while_deleting_its_inputs() {
     no_write_waits_on_a_compaction(Hold::InputRemove);
 }
 
-/// Requirement 1 for flushes: with the first flush held at its table sync,
-/// writes go on into the new memtable and through one more memtable switch
-/// (2 sealed memtables, below `max_imms` 3), and the flush is still held
-/// when they return. The measured writes start once the flush is held.
+/// With the first flush held at its table sync, writes go on into the new memtable and through one
+/// more memtable switch (2 sealed memtables, below `max_imms` 3), and the flush is still held when
+/// they return. The measured writes start once the flush is held.
 #[test]
 fn no_write_waits_on_a_flush_below_max_imms() {
     let sim = SimFs::new();
@@ -430,8 +424,7 @@ fn no_write_waits_on_a_flush_below_max_imms() {
     assert_db_eq(&db, &m, &[], "after the held flush");
 }
 
-/// F2 ruling 3 with background compaction: a snapshot taken before a
-/// compaction starts, and one taken while it is held, both read what they
+/// A snapshot taken before a compaction starts, and one taken while it is held, both read what they
 /// saw once it has finished, and so does one taken with none live.
 #[test]
 fn snapshots_taken_around_a_held_compaction_read_what_they_saw() {
@@ -517,12 +510,11 @@ fn snapshots_taken_around_a_held_compaction_read_what_they_saw() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: L0 drains
+// L0 drains
 
-/// Acceptance 2. A burst of writes with a small memtable, then nothing: the
-/// workers flush every sealed memtable and compact until no trigger fires
-/// (L0 below its trigger, every level within its target), with no further
-/// writes or calls but `shape()`.
+/// A burst of writes with a small memtable, then nothing: the workers flush every sealed memtable
+/// and compact until no trigger fires (L0 below its trigger, every level within its target), with
+/// no further writes or calls but `shape()`.
 #[test]
 fn l0_drains_below_the_trigger_after_a_burst_with_no_further_calls() {
     let opts = {
@@ -560,7 +552,7 @@ fn l0_drains_below_the_trigger_after_a_burst_with_no_further_calls() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 3: stalls
+// Stalls
 
 /// Writers `0..n`, each putting `per` keys of its own (`w{w}-{i}`) with
 /// values of `vlen` bytes, counting completed writes into `progress`. Each
@@ -645,11 +637,10 @@ fn per_memtable(memtable_bytes: usize, entry: usize) -> u64 {
     (memtable_bytes / entry) as u64 + 1
 }
 
-/// Acceptance 3, `max_imms` (3 here). Every flush is held at its table
-/// sync. Two writers fill memtables and seal them, and then stall exactly
-/// when a write must seal with `max_imms` sealed (never more), so within
-/// `max_imms + 1` memtables' worth of writes. Reads go on during the stall. Once the flushes are
-/// released, both writers finish, and no write is lost or reordered.
+/// The stall at `max_imms` (3 here). Every flush is held at its table sync. Two writers fill
+/// memtables and seal them, and then stall exactly when a write must seal with `max_imms` sealed
+/// (never more), so within `max_imms + 1` memtables' worth of writes. Reads go on during the stall.
+/// Once the flushes are released, both writers finish, and no write is lost or reordered.
 #[test]
 fn writes_stall_at_max_imms_until_a_flush_finishes_then_proceed() {
     let sim = SimFs::new();
@@ -711,12 +702,10 @@ fn writes_stall_at_max_imms_until_a_flush_finishes_then_proceed() {
     );
 }
 
-/// Acceptance 3, `l0_stop_trigger`, and acceptance 2 without flushes. One
-/// L0 table exists; every compaction that reads it is held. Flushes go on,
-/// so L0 grows to `l0_stop_trigger`, and then two writers stall, with the
-/// compaction still held. Once it is released, both finish with no write
-/// lost or reordered, and L0 drains below the trigger with no further
-/// writes or flushes.
+/// The stall at `l0_stop_trigger`, and L0 draining without flushes. One L0 table exists; every
+/// compaction that reads it is held. Flushes go on, so L0 grows to `l0_stop_trigger`, and then two
+/// writers stall, with the compaction still held. Once it is released, both finish with no write
+/// lost or reordered, and L0 drains below the trigger with no further writes or flushes.
 #[test]
 fn writes_stall_at_l0_stop_trigger_until_compaction_catches_up_then_proceed() {
     let sim = SimFs::new();
@@ -784,7 +773,7 @@ fn writes_stall_at_l0_stop_trigger_until_compaction_catches_up_then_proceed() {
 }
 
 // ---------------------------------------------------------------------------
-// Requirement 7: errors
+// Errors
 
 /// A failed background flush poisons the store: writers, including any
 /// stalled at `max_imms`, get an error rather than waiting forever, later
@@ -896,7 +885,7 @@ fn a_failed_background_step_poisons_manual_mode() {
 }
 
 // ---------------------------------------------------------------------------
-// Requirement 6: modes, close and Drop
+// Modes, close and Drop
 
 /// `close` and `Drop` join the workers: once either returns, nothing but
 /// the test holds the file system, and the store reopens with every write.
@@ -1025,11 +1014,10 @@ fn manual_mode_defers_flushes_and_compactions_until_asked() {
     assert!(!db.run_background_once().unwrap(), "nothing left");
 }
 
-/// Requirement 3: flush order is oldest sealed memtable first. `hot` is
-/// set in the first sealed memtable and again in the second, and not in
-/// the active one; after one flush step, reads still see the newer value,
-/// and so does a store recovered from a power loss at that point (the
-/// flush deleted only the older memtable's WAL segment).
+/// Flush order is oldest sealed memtable first. `hot` is set in the first sealed memtable and again
+/// in the second, and not in the active one; after one flush step, reads still see the newer value,
+/// and so does a store recovered from a power loss at that point (the flush deleted only the older
+/// memtable's WAL segment).
 #[test]
 fn manual_flush_order_is_oldest_sealed_memtable_first() {
     let sim = SimFs::new();
@@ -1076,9 +1064,8 @@ fn manual_flush_order_is_oldest_sealed_memtable_first() {
     assert_db_eq(&db, &m, &[], "recovered and drained");
 }
 
-/// Requirement 4 in `Manual` mode: random writes with the work run now and
-/// then; draining always ends with no trigger firing, and the data
-/// unchanged.
+/// `Manual` mode: random writes with the work run now and then; draining always ends with no
+/// trigger firing, and the data unchanged.
 #[test]
 fn manual_drain_ends_with_no_trigger_firing() {
     let opts = {
@@ -1124,7 +1111,7 @@ fn manual_drain_ends_with_no_trigger_firing() {
 }
 
 // ---------------------------------------------------------------------------
-// Problem 4 rulings: flush, compact and close semantics
+// Flush, compact and close semantics
 
 /// `flush()` in `Threads` returns once every write before it is in a
 /// synced table with its edit synced (every sealed memtable flushed), and

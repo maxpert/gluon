@@ -1,5 +1,5 @@
-//! Slice 046, acceptance 8.4 (gate concurrency) at the `GatedFs` level,
-//! with real threads and no timing assertions, plus the clocks of §5.
+//! Gate concurrency at the `GatedFs` level, with real threads and no timing assertions, plus the
+//! I/O clocks.
 //!
 //! - **Forwarding:** `GatedFs` forwards every `Fs`, `ReadableFile` and
 //!   `WritableFile` method to the file system it wraps, `lock_existing`,
@@ -17,9 +17,8 @@
 //!   permit (the `LeakPermitOnErr` canary's target).
 //! - **Stats and quiescence:** ops per class, bytes, the write hand-overs
 //!   that are gated, ungated counts; nothing in flight or waiting after.
-//! - **Clocks (§5):** `StdFs` (cached and uncached) has a monotonic clock;
-//!   `SimFs` has one only with a device, advanced by each read's service
-//!   time `a + b·p` single-threaded.
+//! - **Clocks:** `StdFs` (cached and uncached) has a monotonic clock; `SimFs` has one only with a
+//!   device, advanced by each read's service time `a + b·p` single-threaded.
 //!
 //! Threads that must be blocked at a known point are held inside the inner
 //! file system (`aio_util::BlockFs`); waits for another thread to reach the
@@ -27,12 +26,10 @@
 //! never sleeps). A run that hangs fails after `GLUON_AIO_HANG_SECS`
 //! (default 60).
 //!
-//! # Readings the spec left open (see the red-commit report)
+//! # Choices these tests make
 //!
-//! - Table writes take **background** permits whatever the thread's class
-//!   (§4: "one background permit around `flush`, around `sync`, …").
-//! - `ClassStats::waiting` (waiters now) is an addition to §6's list, for
-//!   the quiescence check ("waiters are 0").
+//! - Table writes take **background** permits whatever the thread's class.
+//! - `ClassStats::waiting` counts the waiters now, so the quiescence check can require 0.
 //! - The 1 MiB hand-over rule follows `StdFs`'s buffer: after an append
 //!   that crosses it, the bytes since the hand-over restart at that
 //!   append's length (0 for one of 1 MiB or more).
@@ -103,7 +100,7 @@ fn quiet(s: &IoStats, ctx: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Clocks (§5)
+// Clocks
 
 #[test]
 fn std_fs_clocks_are_monotonic() {
@@ -123,7 +120,7 @@ fn std_fs_clocks_are_monotonic() {
     }
 }
 
-/// Green before the slice: the default is `None`.
+/// The default is `None`.
 #[test]
 fn sim_fs_has_no_clock_without_a_device() {
     assert!(SimFs::new().io_clock().is_none());

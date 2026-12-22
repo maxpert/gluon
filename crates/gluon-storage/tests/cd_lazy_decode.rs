@@ -1,8 +1,5 @@
-//! Slice CD fix round, review finding 1 (major): scans decode only the
-//! values they return (design 06 §5.2 "Scans and iterators", §5.5; the
-//! ruling of 2026-12-21: "decode lazily, only for the version actually
-//! returned, when `value()` is first called; compaction decodes only the
-//! entries it keeps").
+//! Scans decode only the values they return: an iterator decodes lazily, only the version it
+//! returns, when `value()` is first called, and compaction decodes only the entries it keeps.
 //!
 //! The fixtures are `tests/cc_util`'s packed store and `tests/cd_util`'s
 //! several-table store (read both module docs). The **multi-version
@@ -32,7 +29,7 @@
 //! - **Compaction** over the multi-version store (every key overwritten
 //!   once) decodes no more values than it keeps (a counter, not timing).
 //!
-//! # How a lazy-decode error surfaces (ruling, after RocksDB's iterator status)
+//! # How a lazy-decode error surfaces (modelled on RocksDB's iterator status)
 //!
 //! `DbIter::value(&self) -> Option<&[u8]>` decodes on its first call for
 //! the current entry. If the decode fails it returns `None` and the
@@ -168,9 +165,9 @@ fn done(what: &str, (got, end): (Pairs, End), want: &Pairs) {
     same(what, &got, want);
 }
 
-/// The walk lent exactly `want` (every pair before `bad`), then failed
-/// there by the ruling (see the module docs): `value()` `None` on `bad`,
-/// the following step `Err(Corruption)`, and no entry lent after it.
+/// The walk lent exactly `want` (every pair before `bad`), then failed there as the module docs
+/// say: `value()` `None` on `bad`, the following step `Err(Corruption)`, and no entry lent after
+/// it.
 #[track_caller]
 fn fails_at(what: &str, (got, end): (Pairs, End), want: &Pairs, bad: &[u8]) {
     same(
@@ -344,15 +341,12 @@ fn mem_value(i: u64) -> Vec<u8> {
 
 // ───────────────────────────── decodes ─────────────────────────────
 
-/// Ruling (finding 1): every read decodes exactly the packed values it
-/// returns. Forward and reverse full scans and `Db::scan` over two tables
-/// holding the same packed keys decode each returned value once (not the
-/// older table's hidden versions); `seek` + `value()` decodes one;
-/// `value()` called twice is still one decode. Then a snapshot, and every
-/// other key overwritten in the memtable (raw): at the latest seq the
-/// reads decode only the packed values still returned; at the snapshot,
-/// every one (hidden on both sides: the memtable's newer versions and the
-/// older table's).
+/// Every read decodes exactly the packed values it returns. Forward and reverse full scans and
+/// `Db::scan` over two tables holding the same packed keys decode each returned value once (not the
+/// older table's hidden versions); `seek` + `value()` decodes one; `value()` called twice is still
+/// one decode. Then a snapshot, and every other key overwritten in the memtable (raw): at the
+/// latest seq the reads decode only the packed values still returned; at the snapshot, every one
+/// (hidden on both sides: the memtable's newer versions and the older table's).
 #[test]
 fn reads_decode_only_the_versions_they_return() {
     let mut fails = Fails::default();
@@ -535,9 +529,8 @@ fn reads_decode_only_the_versions_they_return() {
     fails.finish();
 }
 
-/// Ruling (finding 1): a read that returns no value decodes nothing:
-/// `IterOptions::keys_only` forward and reverse; a default iterator whose
-/// caller reads only `key()`, forward and reverse; and `seek` with no
+/// A read that returns no value decodes nothing: `IterOptions::keys_only` forward and reverse; a
+/// default iterator whose caller reads only `key()`, forward and reverse; and `seek` with no
 /// `value()`.
 #[test]
 fn reads_that_return_no_value_decode_nothing() {
@@ -620,16 +613,14 @@ fn mid_packed(fx: &Fixture, pred: impl Fn(&Ent) -> bool) -> usize {
         .unwrap_or_else(|| panic!("{}: fixture: no such packed entry", fx.what()))
 }
 
-/// Ruling (finding 1): a packed value that fails its decode (F7 on a
-/// kind 2 value, F9 on a kind 5 one) at key `k` fails only the reads that
-/// return it. On runs and ILV, one source (L1, a dictionary) and two (L0
-/// over the L1 underlay, no dictionary), these succeed with exactly the
-/// model's pairs: `iter(upper_bound(k))`, `Db::scan(b"", Some(k), MAX)`,
-/// `Db::scan(b"", None, n)` (`n` the live entries before `k`), and a
-/// reverse walk with `lower_bound(k + "\0")`. Each get but `k`'s
-/// succeeds. Reads that reach `k` (`upper_bound(k + "\0")` forward,
-/// `lower_bound(k)` reverse, `Db::scan` through `k`, a limit of `n + 1`)
-/// fail there with `Corruption`, after exactly the pairs before it.
+/// A packed value that fails its decode (F7 on a kind 2 value, F9 on a kind 5 one) at key `k` fails
+/// only the reads that return it. On runs and ILV, one source (L1, a dictionary) and two (L0 over
+/// the L1 underlay, no dictionary), these succeed with exactly the model's pairs:
+/// `iter(upper_bound(k))`, `Db::scan(b"", Some(k), MAX)`, `Db::scan(b"", None, n)` (`n` the live
+/// entries before `k`), and a reverse walk with `lower_bound(k + "\0")`. Each get but `k`'s
+/// succeeds. Reads that reach `k` (`upper_bound(k + "\0")` forward, `lower_bound(k)` reverse,
+/// `Db::scan` through `k`, a limit of `n + 1`) fail there with `Corruption`, after exactly the
+/// pairs before it.
 #[test]
 fn a_bad_packed_value_fails_only_the_reads_that_return_it() {
     let mut fails = Fails::default();
@@ -753,11 +744,9 @@ fn a_bad_packed_value_fails_only_the_reads_that_return_it() {
 
 // ───────────────────────────── compaction ─────────────────────────────
 
-/// Ruling (finding 1): "compaction decodes only the entries it keeps".
-/// Compacting the multi-version store (every key in both L0 tables, the
-/// older version dropped: no snapshot) decodes at most the
-/// [`MV_KEYS`] values it keeps, not the dropped ones; the store then
-/// reads the model.
+/// Compaction decodes only the entries it keeps. Compacting the multi-version store (every key in
+/// both L0 tables, the older version dropped: no snapshot) decodes at most the [`MV_KEYS`] values
+/// it keeps, not the dropped ones; the store then reads the model.
 #[test]
 fn compaction_decodes_only_the_entries_it_keeps() {
     let mut fails = Fails::default();

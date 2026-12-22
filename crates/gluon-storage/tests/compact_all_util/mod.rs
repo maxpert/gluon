@@ -1,10 +1,10 @@
-//! Shared helpers for the slice 023 tests (`tests/compact_all_*.rs`):
-//! `Db::compact_all`, a full manual compaction to the deepest level.
+//! Shared helpers for the `tests/compact_all_*.rs` tests: `Db::compact_all`, a full manual
+//! compaction to the deepest level.
 //!
 //! Test files that use this module also declare `mod flush_drop_util;`
 //! (the version history and table readers) and `mod bg_util;`.
 //!
-//! # What `compact_all` must leave (slice 023, requirements 1 and 2)
+//! # What `compact_all` must leave
 //!
 //! It flushes every memtable, then for each level L from 0 to D − 1 runs
 //! one compaction of every table of L plus every table of L+1 into L+1,
@@ -351,7 +351,7 @@ pub fn table_number(p: &Path) -> u64 {
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_suffix(".gtb"))
         .unwrap_or_else(|| panic!("not a table path: {}", p.display()));
-    // Slice RPR-1: a table is created as `build-{number}.gtb`.
+    // A table is created as `build-{number}.gtb`.
     let n = n.strip_prefix("build-").unwrap_or(n);
     u64::from_str_radix(n, 16).unwrap_or_else(|_| panic!("table name {n}"))
 }
@@ -455,12 +455,11 @@ impl Phases {
             .collect()
     }
 
-    /// Checks durability rule 3 for the edit of phase `e`, from the log up
-    /// to the point reached: every table the phase created was synced, and
-    /// then the store directory, before the manifest append; no table was
-    /// removed once the phase had created its first table and before its
-    /// edit was synced. (A phase opens with the previous step's removals,
-    /// which follow that step's synced edit.)
+    /// Checks the durability order for the edit of phase `e`, from the log up to the point reached:
+    /// every table the phase created was synced, and then the store directory, before the manifest
+    /// append; no table was removed once the phase had created its first table and before its edit
+    /// was synced. (A phase opens with the previous step's removals, which follow that step's
+    /// synced edit.)
     pub fn check_rule_3(&self, e: u64, ctx: &str) {
         let phase: Vec<&LogEntry> = self.log.iter().filter(|(p, _, _)| *p == e).collect();
         let first_create = phase

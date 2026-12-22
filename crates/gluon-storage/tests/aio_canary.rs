@@ -1,10 +1,8 @@
-//! Slice 046, §8 "Canaries": **each planted bug must fail a named test.**
-//! Compiled only with the cfg `gluon_canary`
-//! (`fs::control::canary::{Canary, plant}`, as `page::canary`; a planted
-//! bug applies to the planting thread only, so each named test below runs
-//! the planted code on the test thread: the discrete-event simulation is
-//! single-threaded, the failing gated op runs on the test thread, and
-//! `Manual` background builds tables on it):
+//! **Each planted bug must fail a named test**, which shows that the tests can catch it. Compiled
+//! only with the cfg `gluon_canary` (`fs::control::canary::{Canary, plant}`, as `page::canary`; a
+//! planted bug applies to the planting thread only, so each named test below runs the planted code
+//! on the test thread: the discrete-event simulation is single-threaded, the failing gated op runs
+//! on the test thread, and `Manual` background builds tables on it):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> GLUON_AIO_HANG_SECS=10 \
@@ -17,12 +15,12 @@
 //!
 //! | Planted bug | Named tests (`aio_util::named`) |
 //! |---|---|
-//! | `GateFifo`: one FIFO queue, no priority | `foreground_protection` (8.2) |
-//! | `NoBackgroundFloor`: no floor of 1 for background | `background_progress` (8.2) |
-//! | `LeakPermitOnErr`: a failed op keeps its permit | `gated_err_releases_permit`, `db_get_err_releases_permit` (8.4) |
-//! | `LminMean`: `lmin` is a mean | `converges_and_holds_mac_with_jitter` (8.1, holds) |
-//! | `RFollowsGap`: the writer's `R` follows the live `g` | `forced_gap_writes_identical_tables` (8.5) |
-//! | `GNoMargin`: the `g` climb moves on any win | `gclimb::flat_curve_holds_g` (§15) |
+//! | `GateFifo`: one FIFO queue, no priority | `foreground_protection` |
+//! | `NoBackgroundFloor`: no floor of 1 for background | `background_progress` |
+//! | `LeakPermitOnErr`: a failed op keeps its permit | `gated_err_releases_permit`, `db_get_err_releases_permit` |
+//! | `LminMean`: `lmin` is a mean | `converges_and_holds_mac_with_jitter` (its hold phase) |
+//! | `RFollowsGap`: the writer's `R` follows the live `g` | `forced_gap_writes_identical_tables` |
+//! | `GNoMargin`: the `g` climb moves on any win | `gclimb::flat_curve_holds_g` |
 //!
 //! `adaptive_and_static_write_identical_tables` would fail too, but only
 //! if the adaptive run's live `g` moved before the tables were written,

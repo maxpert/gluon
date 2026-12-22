@@ -1,20 +1,16 @@
-//! Slice 025, acceptance 2 and the controls of the other slice 025 files:
-//! what must hold today and stay true with the entry cache built. This
-//! file names no slice 025 API, so it builds and passes on `main`; it is
-//! the reference the compile-red files are checked against.
+//! What holds whether or not the entry cache is on, and the controls of the other `entry_cache_*`
+//! files. This file uses nothing of the entry cache's API.
 //!
-//! - **Bytes on disk with the cache off** (§4.6, §4.8 "Off means off"):
-//!   the fixed workload of `entry_cache_util/base.rs` over the default
-//!   options (the share defaults to 0), pinned by a golden XXH3 of every
-//!   file. Any change to a format, or to what the engine writes, changes
-//!   it. A second golden, from before slice FMT-W, pins the same files with
-//!   the store key taken out of the log's headers. `entry_cache_off.rs`
-//!   checks the same workload with the cache on writes the same bytes.
+//! - **Bytes on disk with the cache off**: the fixed workload of `entry_cache_util/base.rs` over
+//!   the default options (the share defaults to 0), pinned by a golden XXH3 of every file. Any
+//!   change to a format, or to what the engine writes, changes it. A second golden pins the same
+//!   files with the store key taken out of the log's headers. `entry_cache_off.rs` checks the same
+//!   workload with the cache on writes the same bytes.
 //! - **The control of `entry_cache_engine.rs`'s hit test:** with the cache
 //!   off, a `get` of a key whose table a compaction rewrote reads that
 //!   table. Without it, "a hit reads no table" would prove nothing.
-//! - **The probe's kernel** (§4.2, §4.8 "Bucket probe"): `match16_u8`
-//!   against a loop over bucket-shaped tags at every available level.
+//! - **The probe's kernel**: `match16_u8` against a loop over bucket-shaped tags at every available
+//!   level.
 
 #[path = "entry_cache_util/base.rs"]
 mod base;
@@ -30,23 +26,19 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::table2::Table2Options;
 
-/// The workload with the cache off, at `main` `46cb1d4` (table v2, before
-/// slice 025). The v1 port pinned `0x8216_f7fe_10ff_0ddd` at `c6ca783`;
-/// table v2 changed the bytes, so this is today's value.
+/// The workload with the cache off, at 10,000 millibits of filter per key, with the store key taken
+/// out of the log's headers ([`without_store_keys`]).
 const GOLDEN_OFF: u64 = 0xbbc2_5ca8_bbb4_4afc;
-/// The same workload with the filter density slice 051 made the default,
-/// 11,000 millibits per key: only the tables' filter pages (and what
-/// records their page counts) differ.
+/// The same with the default filter density, 11,000 millibits per key: only the tables' filter
+/// pages (and what records their page counts) differ.
 const GOLDEN_OFF_11_BITS: u64 = 0xc5a2_efc4_a8f4_6294;
-/// The files as they are since slice FMT-W put the store key in each log
-/// segment's header (0x30), at 11,000 millibits per key. The two goldens
-/// above are from before it; [`without_store_keys`] gives their bytes.
+/// The files as the engine writes them, with the store key in each log segment's header (0x30), at
+/// 11,000 millibits per key.
 const GOLDEN_OFF_11_BITS_KEYED: u64 = 0xda73_c522_af1f_3b4b;
 
-/// `files` with the store key in every log segment's header set to 0 and
-/// the header's checksum made right again: what the engine wrote before
-/// slice FMT-W. The key also seeds the records' checksums, so this holds
-/// only for segments without records, which is checked.
+/// `files` with the store key in every log segment's header set to 0 and the header's checksum made
+/// right again. The key also seeds the records' checksums, so this holds only for segments without
+/// records, which is checked.
 fn without_store_keys(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     let seed = u64::from_le_bytes(*b"GLN-WAL-");
     let sum = |h: &[u8]| xxhash_rust::xxh3::xxh3_64_with_seed(&h[..0x38], seed).to_le_bytes();
@@ -90,9 +82,8 @@ fn bytes_on_disk_with_the_cache_off_match_the_golden_hash() {
             .map(|(p, b)| (p.as_str(), b.len()))
             .collect::<Vec<_>>()
     };
-    // Slice FMT-W changed the store key and the checksum over it in the
-    // log's headers and nothing else: tables, manifest and every other file
-    // still have the bytes of the golden from before it.
+    // The store key and the checksum over it are in the log's headers and nowhere else: with the
+    // key taken out, every file must have the bytes of the golden.
     let d = digest(&without_store_keys(&f));
     let golden = golden_off();
     assert_eq!(

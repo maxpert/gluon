@@ -1,5 +1,4 @@
-//! Slice 025 (design 04 §4.6, §4.8 "Charge" and "Off means off"): the
-//! entry cache's allocations, counted.
+//! The entry cache's allocations, counted.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, counts allocations and the bytes allocated
@@ -16,13 +15,11 @@
 //!   allocates only the returned value (one allocation, none for an empty
 //!   value); an absent hit allocates nothing. So the live bytes never pass
 //!   the share.
-//! - **Off means off.** With the share at 0, `Db::open` leaves live, past
-//!   the store's other fixed structures (the block cache's arena slabs and
-//!   staging slots, the decoder pool), less than the stamp table alone
-//!   (512 KiB): nothing of the entry cache. A
-//!   `put` and a first `get` allocate the same with the cache on as off:
-//!   the stamp, the kill and the fill allocate nothing on the paths of
-//!   today.
+//! - **Off means off.** With the share at 0, `Db::open` leaves live, past the store's other fixed
+//!   structures (the block cache's arena slabs and staging slots, the decoder pool), less than the
+//!   stamp table alone (512 KiB): nothing of the entry cache. A `put` and a first `get` allocate
+//!   the same with the cache on as off: the stamp, the kill and the fill allocate nothing on those
+//!   paths.
 //! - **A hit allocates only the value**, as `get_alloc_*` holds a cached
 //!   `get` to.
 //!
@@ -262,7 +259,7 @@ fn ops_case(seed: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Off means off, and the paths of today
+// Off means off, and the paths outside the cache
 
 fn steady_db(opts: Options) -> (SimFs, Db) {
     let fs = SimFs::new();
@@ -270,28 +267,25 @@ fn steady_db(opts: Options) -> (SimFs, Db) {
     (fs, db)
 }
 
-/// Frames of a whole slab of the block cache's frame arena (slice 054: a
-/// slab is at most 1 MiB of 4 KiB frames).
+/// Frames of a whole slab of the block cache's frame arena (a slab is at most 1 MiB of 4 KiB
+/// frames).
 const SLAB_FRAMES: u64 = (1 << 20) / 4096;
-/// The most heap one slab of the frame arena may hold (slice 054, rulings
-/// R1 and R2): its 1 MiB of frames, its side table (4 bytes per frame),
-/// and one 16 KiB VM page of alignment slack.
+/// The most heap one slab of the frame arena may hold: its 1 MiB of frames, its side table (4 bytes
+/// per frame), and one 16 KiB VM page of alignment slack.
 const SLAB_HEAP: u64 = (1 << 20) + 4 * SLAB_FRAMES + (16 << 10);
 
 /// What the open leaves live, less the fixed structures of the store that
 /// are not the entry cache's, is below `STAMP_TABLE_BYTES`. Subtracted:
 ///
-/// - the block cache's frame arena (slice 054, §10, ruling 4), which holds
-///   heap lazily, one slab at a time (ruling R1): [`SLAB_HEAP`] for each
-///   slab the open left, at most one;
-/// - its staging slots (slice 058), one allocation of `SLOTS` x
-///   `SLOT_BYTES` made with the arena and charged to metadata at open;
-/// - the decoder pool (slice CC, C7), made whole at every open, codec or
-///   not, and charged as its own share: `budget::decoder_pool_bytes`.
+/// - the block cache's frame arena, which holds heap lazily, one slab at a time: [`SLAB_HEAP`] for
+///   each slab the open left, at most one;
+/// - its staging slots, one allocation of `SLOTS` x `SLOT_BYTES` made with the arena and charged to
+///   metadata at open;
+/// - the decoder pool, made whole at every open, codec or not, and charged as its own share:
+///   `budget::decoder_pool_bytes`.
 ///
-/// What is left is mostly the block cache's shard tables (maps, rings,
-/// free lists and ghosts, sized at creation: slice 041), about 380 KB at
-/// this 8 MiB cache's 16 shards.
+/// What is left is mostly the block cache's shard tables (maps, rings, free lists and ghosts, sized
+/// at creation), about 380 KB at this 8 MiB cache's 16 shards.
 #[test]
 fn off_open_allocates_nothing_of_the_cache() {
     let opts = off(Background::Inline);

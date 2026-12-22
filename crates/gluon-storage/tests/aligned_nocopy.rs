@@ -1,6 +1,5 @@
-//! Slice 015, requirement 3 ("no extra copy"): on an uncached `StdFs`, a
-//! block read keeps the aligned buffer and exposes the block's range in
-//! it; the block is not copied into a second, unaligned buffer.
+//! No extra copy: on an uncached `StdFs`, a block read keeps the aligned buffer and exposes the
+//! block's range in it; the block is not copied into a second, unaligned buffer.
 //!
 //! Observable: while a point read misses (a table with no cache), this
 //! thread makes no heap allocation of 1 KiB or more whose alignment is

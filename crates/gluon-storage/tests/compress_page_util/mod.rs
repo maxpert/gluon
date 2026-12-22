@@ -1,8 +1,7 @@
-//! Slice CB (C4, C5; design 06 §3.1-§3.3 with the §I.8 amendments): shared
-//! support for `tests/compress_fmt_golden.rs`, `tests/compress_fmt_hostile.rs`
-//! and `tests/compress_table_golden.rs`.
+//! Shared support for `tests/compress_fmt_golden.rs`, `tests/compress_fmt_hostile.rs` and
+//! `tests/compress_table_golden.rs`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::page
@@ -25,25 +24,20 @@
 //!
 //! # The independent encoder
 //!
-//! [`encode`] writes one key page from a [`PageSpec`] from the spec alone:
-//! design 04 §1.3 (the `GB2` key page), slice 060 (`NO_VEND`), design 06
-//! §I.2.3 (`FLAG_ILV`, the 8-byte head, `rhash` by covered pages) and
-//! design 06 §3.1 (kinds 2 and 5, trailer `codec` at `0xFF5` and `dict` at
-//! `0xFF6`, header `aux` at `0x28`). It is IL1's encoder
-//! (`tests/ilv_page_util`) with the two packed kinds added: a kind 2
-//! entry's stored bytes sit in the value heap like a kind 0 value's, a kind
-//! 5 entry's in the run (or the stream) like a kind 4 value's; `ALL_PLAIN`
-//! needs every entry to be kind 0 with 4 head bytes, `HAS_RUN` some kind 4
-//! or 5. By default the trailer codec is 1 exactly when some entry is
-//! packed (F2), `dict` is the spec's slot and `aux` the low 32 bits of
-//! the slot's `dict_id` (0 with slot 0) (F4); each knob can be forced for
-//! a hostile page.
+//! [`encode`] writes one key page from a [`PageSpec`] from the format's definition alone (FORMAT.md
+//! sections 5.1, 5.3 and 5.4): the key page with `NO_VEND`, `FLAG_ILV` (the 8-byte head, `rhash` by
+//! covered pages), kinds 2 and 5, the trailer's `codec` at `0xFF5` and `dict` at `0xFF6`, and the
+//! header's `aux` at `0x28`. It is the encoder of `tests/ilv_page_util` with the two packed kinds
+//! added: a kind 2 entry's stored bytes sit in the value heap like a kind 0 value's, a kind 5
+//! entry's in the run (or the stream) like a kind 4 value's; `ALL_PLAIN` needs every entry to be
+//! kind 0 with 4 head bytes, `HAS_RUN` some kind 4 or 5. By default the trailer codec is 1 exactly
+//! when some entry is packed (F2), `dict` is the [`PageSpec`]'s slot and `aux` the low 32 bits of
+//! the slot's `dict_id` (0 with slot 0) (F4); each knob can be forced for a hostile page.
 //!
-//! Packed values are real: `varint raw_len` then one simdlz block v1,
-//! written with simdlz directly ([`pack`]) and the fixed dictionary
-//! [`dict_bytes`]. The encoder is deterministic per pinned simdlz revision
-//! (design 06 §3.5), so goldens that hold packed bytes are tied to
-//! `vendor/simdlz/REVISION` (`59e5575`).
+//! Packed values are real: `varint raw_len` then one simdlz block v1, written with simdlz directly
+//! ([`pack`]) and the fixed dictionary [`dict_bytes`]. The encoder is deterministic per pinned
+//! simdlz revision, so goldens that hold packed bytes are tied to `vendor/simdlz/REVISION`
+//! (`59e5575`).
 
 #![allow(dead_code, unused_imports)]
 
@@ -74,7 +68,7 @@ pub const FLAG_ILV: u16 = 1 << 7;
 pub const NO_VEND: u16 = 1 << 8;
 pub const SAME_KEY: u8 = 0x80;
 
-/// Header `aux`, trailer `codec` and `dict` (design 06 §3.1).
+/// Header `aux`, trailer `codec` and `dict`.
 pub const H_AUX: usize = 0x28;
 pub const T_CODEC: usize = 0xFF5;
 pub const T_DICT: usize = 0xFF6;
@@ -134,9 +128,8 @@ pub fn dict_id_of(bytes: &[u8]) -> u64 {
     xxh3(bytes, SEED_FILE)
 }
 
-/// A packed value's stored bytes (design 06 §3.1): `varint raw_len` then
-/// one simdlz block v1 of `raw`, with `dict`'s encoder index or none.
-/// Panics (a test bug) unless the result is smaller than `raw`.
+/// A packed value's stored bytes: `varint raw_len` then one simdlz block v1 of `raw`, with `dict`'s
+/// encoder index or none. Panics (a test bug) unless the result is smaller than `raw`.
 pub fn pack(raw: &[u8], dict: Option<&[u8]>) -> Vec<u8> {
     let out = try_pack(raw, dict);
     assert!(
@@ -301,7 +294,7 @@ pub struct PageSpec {
     pub entries: Vec<Ent>,
     /// `NO_VEND` when the value heap is empty.
     pub lean: bool,
-    /// `FLAG_ILV` and the ILV layout (design 06 §I.2.3).
+    /// `FLAG_ILV` and the ILV layout.
     pub ilv: bool,
     pub base: u32,
     pub head: u16,
@@ -438,7 +431,7 @@ impl PageSpec {
     }
 }
 
-/// Section offsets (D04 §1.3, slice 060, §I.2.3).
+/// Section offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Offs {
     pub n: usize,
@@ -464,7 +457,7 @@ pub struct Offs {
 pub fn layout(s: &PageSpec) -> Offs {
     let es = &s.entries;
     let n = es.len();
-    assert!(n >= 1, "spec bug: an empty page");
+    assert!(n >= 1, "`PageSpec` bug: an empty page");
     let cp = common_prefix(&es[0].key, &es[n - 1].key);
     let kheap_len = cp
         + es.iter()
@@ -579,7 +572,7 @@ pub fn encode(s: &PageSpec) -> Encoded {
     let l = layout(s);
     assert!(
         l.end <= PAYLOAD_END,
-        "spec bug: the page ends at {:#x}",
+        "`PageSpec` bug: the page ends at {:#x}",
         l.end
     );
     let es = &s.entries;
@@ -744,11 +737,10 @@ pub fn ctx(ilv: bool, group_pages: u32, c: usize, o: usize, codec: CodecContext)
 
 // ───────────────────────────── verdicts ─────────────────────────────
 
-/// Every parser's verdict on `page`: `parse_key_page`, and at every level
-/// `validate_key_page` and `KeyPageView::parse_with_kernels`. They must
-/// agree, a rejection must be `Corruption` (for a newer build's page
-/// `UnsupportedVersion`, slice FMT-A), and none may panic. Returns
-/// whether the page is accepted and the first rejection.
+/// Every parser's verdict on `page`: `parse_key_page`, and at every level `validate_key_page` and
+/// `KeyPageView::parse_with_kernels`. They must agree, a rejection must be `Corruption` (for a
+/// newer build's page `UnsupportedVersion`), and none may panic. Returns whether the page is
+/// accepted and the first rejection.
 pub fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> (bool, String) {
     let mut verdicts: Vec<(String, Result<(), Error>)> = Vec::new();
     let r = no_panic(|| parse_key_page(page, page_no, ctx).map(|_| ()))

@@ -1,32 +1,25 @@
-//! Slice CB, C5 (design 06 §3.3 with the §I.8 amendment): the table
-//! footer's codec fields, the dictionary region and its tiling, the `Dict`
-//! loader, the library builder API, and hostile footers F10-F17. The
-//! interface under test is listed in `tests/compress_page_util/mod.rs`.
+//! The table footer's codec fields, the dictionary region and its tiling, the `Dict` loader, the
+//! library builder API, and hostile footers F10-F17. The interface under test is listed in
+//! `tests/compress_page_util/mod.rs`.
 //!
-//! **The assembler.** [`assemble`] writes a whole runs table from the spec
-//! alone: key pages and runs from C4's independent encoder
-//! (`tests/compress_page_util`), the dictionary region (the dictionary's
-//! bytes zero-padded to whole pages, no trailers) at `group_pages +
-//! large_pages`, then slice 038's reference filter and index
-//! (`tests/g3a_util/reference.rs`) from `filter_first = group + large +
-//! dict_pages` (F12), then the reference footer with the codec fields
-//! written here: `0xE8` `dict_first`, `0xEC` `dict_pages`, `0xF0`
-//! `dict_count`, `0xF1` `codec_mask`, `0xF8` `packed_raw_bytes`, and from
-//! `0x900` the directory `{ u64 dict_id, u32 first, u32 len }`. The totals
-//! count stored bytes (F15): `raw_value_bytes` is the sum of the values as
-//! the table holds them, `run_value_bytes` the sum of the `rend` steps.
+//! **The assembler.** [`assemble`] writes a whole runs table from the format's definition alone:
+//! key pages and runs from the independent encoder (`tests/compress_page_util`), the dictionary
+//! region (the dictionary's bytes zero-padded to whole pages, no trailers) at `group_pages +
+//! large_pages`, then the reference filter and index (`tests/g3a_util/reference.rs`) from
+//! `filter_first = group + large + dict_pages` (F12), then the reference footer with the codec
+//! fields written here: `0xE8` `dict_first`, `0xEC` `dict_pages`, `0xF0` `dict_count`, `0xF1`
+//! `codec_mask`, `0xF8` `packed_raw_bytes`, and from `0x900` the directory `{ u64 dict_id, u32
+//! first, u32 len }`. The totals count stored bytes (F15): `raw_value_bytes` is the sum of the
+//! values as the table holds them, `run_value_bytes` the sum of the `rend` steps.
 //!
-//! **The golden** `tests/golden/gtb2/cb-dict.txt`: the page hashes of
-//! [`golden`] (3 key pages, kinds 0-2 and 4-5, a 4,000 B dictionary: one
-//! region page with a zero tail). Written once by `GLUON_BLESS=1
-//! cargo test -p gluon-storage --release --test
-//! compress_table_golden golden_table` and frozen; its packed bytes are
-//! tied to the pinned simdlz revision.
+//! **The golden** `tests/golden/gtb2/cb-dict.txt`: the page hashes of [`golden`] (3 key pages,
+//! kinds 0-2 and 4-5, a 4,000 B dictionary: one region page with a zero tail). Written once by
+//! `GLUON_BLESS=1 cargo test -p gluon-storage --release --test compress_table_golden golden_table`
+//! and never changed; its packed bytes are tied to the pinned simdlz revision.
 //!
-//! Green at the red commit: the golden file matches the assembler, the
-//! fixture shapes, and the builder-parity harness on a codec-0 twin (so a
-//! red parity test is the API's, not the harness's); the F1 trailer and
-//! F17 entry-free guards (rejected today as reserved bytes).
+//! Fixture checks: the golden file matches the assembler, the fixture shapes, and the
+//! builder-parity harness on a codec-0 twin (so a failing parity test points at the builder, not at
+//! the harness).
 
 mod compress_page_util;
 mod g1_util;
@@ -352,7 +345,7 @@ fn section(t: &Built, p: u32) -> String {
     }
 }
 
-/// The assembler's bytes equal the frozen file. Green at the red commit.
+/// The assembler's bytes equal the frozen file.
 #[test]
 fn golden_table_matches_the_frozen_file() {
     let t = golden();
@@ -376,7 +369,7 @@ fn golden_table_matches_the_frozen_file() {
     check_golden("cb-dict.txt", text.as_bytes());
 }
 
-/// The fixture has the shape the doc lists. Green at the red commit.
+/// The fixture has the shape the doc lists.
 #[test]
 fn golden_table_shape() {
     let t = golden();
@@ -401,7 +394,7 @@ fn golden_table_shape() {
     assert_eq!(
         t.footer_raw[F_ILV_MAP_PAGES..F_ILV_MAP_PAGES + 4],
         [0; 4],
-        "0xF4 is IL2's"
+        "0xF4 is `ilv_map_pages`"
     );
     let region = &t.pages[f.group_pages as usize];
     let d = t.dict.as_ref().unwrap();
@@ -416,10 +409,9 @@ fn golden_table_shape() {
 
 // ───────────────────────────── open ─────────────────────────────
 
-/// C5: the golden table opens at every level; its parsed footer is the
-/// assembler's (codec fields and stored totals included); its context
-/// carries the codec fields (F1, F4); its key pages parse under it; and
-/// `load_dict(1)` returns the dictionary.
+/// The golden table opens at every level; its parsed footer is the assembler's (codec fields and
+/// stored totals included); its context carries the codec fields (F1, F4); its key pages parse
+/// under it; and `load_dict(1)` returns the dictionary.
 #[test]
 fn the_golden_table_opens_and_loads_its_dictionary() {
     let t = golden();
@@ -457,7 +449,7 @@ fn the_golden_table_opens_and_loads_its_dictionary() {
     }
 }
 
-/// C5: `load_dict` takes slots `1..=dict_count` only.
+/// `load_dict` takes slots `1..=dict_count` only.
 #[test]
 fn load_dict_slot_range() {
     let t = golden();
@@ -604,8 +596,8 @@ fn same_pages(got: &[PageBuf], want: &Built, what: &str) {
     }
 }
 
-/// Green at the red commit: the assembler and `Table2Builder` agree on the
-/// parity table's codec-0 twin (packed bytes stored plain, no dictionary).
+/// The assembler and `Table2Builder` agree on the parity table's codec-0 twin (packed bytes stored
+/// plain, no dictionary).
 #[test]
 fn parity_harness_matches_the_builder_on_the_codec_0_twin() {
     let rows = plain_rows(&parity_rows(Some(dict_bytes())));
@@ -615,9 +607,9 @@ fn parity_harness_matches_the_builder_on_the_codec_0_twin() {
     assert_eq!(footer, want.footer, "codec-0 twin: footer");
 }
 
-/// C5: `set_dictionary` and `add_packed` write the assembler's table byte
-/// for byte (the region before the filter, the codec fields, stored totals
-/// F15, `packed_raw_bytes` F16), with and without a dictionary.
+/// `set_dictionary` and `add_packed` write the assembler's table byte for byte (the region before
+/// the filter, the codec fields, stored totals F15, `packed_raw_bytes` F16), with and without a
+/// dictionary.
 #[test]
 fn the_builder_writes_the_assembled_table() {
     for with_dict in [true, false] {
@@ -632,9 +624,9 @@ fn the_builder_writes_the_assembled_table() {
     }
 }
 
-/// C5: the builder API's argument rules: `set_dictionary` before the first
-/// entry, once, `1..=65,535` B; `add_packed` refuses a stored value whose
-/// `raw_len` fails F6 or whose length is outside `2..=65,535`.
+/// The builder API's argument rules: `set_dictionary` before the first entry, once, `1..=65,535` B;
+/// `add_packed` refuses a stored value whose `raw_len` fails F6 or whose length is outside
+/// `2..=65,535`.
 #[test]
 fn builder_api_rejections() {
     let mk = || Table2Builder::new(MemSink::default(), builder_options(), ID).expect("new");
@@ -691,10 +683,9 @@ fn builder_api_rejections() {
     b.finish().expect("finish");
 }
 
-/// Slice CC (CB review minor 2): `set_dictionary` followed only by `add`
-/// calls (no packed value): no dictionary region and `codec_mask` 0, so
-/// the footer's codec fields are `FooterCodec::default()` and the pages
-/// are the build without a dictionary's, byte for byte; it opens.
+/// `set_dictionary` followed only by `add` calls (no packed value): no dictionary region and
+/// `codec_mask` 0, so the footer's codec fields are `FooterCodec::default()` and the pages are the
+/// build without a dictionary's, byte for byte; it opens.
 #[test]
 fn a_dictionary_with_no_packed_value_writes_a_codec_0_table() {
     let rows = plain_rows(&parity_rows(Some(dict_bytes())));
@@ -773,8 +764,8 @@ impl Ft {
         parse(&seal_footer(&self.raw, self.pages - 1), self.pages)
     }
 
-    /// Slice FMT-A: whether this footer is a newer build's, which is
-    /// `UnsupportedVersion`; every other refusal is `Corruption`.
+    /// Whether this footer is a newer build's, which is `UnsupportedVersion`; every other refusal
+    /// is `Corruption`.
     fn newer(&self) -> bool {
         let b = seal_footer(&self.raw, self.pages - 1);
         fmta_util::newer_footer(&b, self.pages, ID.object_id, seed_of(&ID))
@@ -911,15 +902,13 @@ fn f12_tiling() {
     f.clone()
         .set(F_DICT_FIRST, g)
         .reject("the region over the large region");
-    // The region does not move the large region: `large_first` stays
-    // `group_pages` (design 06 P4, the existing bound) with a region and
-    // no large page; that bound alone decides.
+    // The region does not move the large region: `large_first` stays `group_pages` (rule P4) with a
+    // region and no large page; that bound alone decides.
     let mut f = Ft::of(&t);
     f.set(F_LARGE_FIRST, g + 1)
         .reject("large_first after the region");
-    // Slice CC (CB review minor 3): a codec-1 table with no dictionary has
-    // no region (`dict_pages` 0), so `dict_first` must be 0: `group_pages`
-    // there, where a region would start, is rejected too.
+    // A codec-1 table with no dictionary has no region (`dict_pages` 0), so `dict_first` must be 0:
+    // `group_pages` there, where a region would start, is rejected too.
     let nd = assemble(&[parity_rows(None)], None);
     let ng = nd.footer.group_pages;
     Ft::of(&nd).accept("control: codec 1, no dictionary");
@@ -994,7 +983,7 @@ fn f13_directory() {
     }
 }
 
-/// F15 (green guards of the unchanged bounds, now over stored bytes).
+/// F15: the totals keep their bounds, counted over stored bytes.
 #[test]
 fn f15_stored_totals_keep_the_bounds() {
     let t = golden();
@@ -1029,8 +1018,7 @@ fn f16_packed_raw_bytes_bound() {
     let _ = F_ENTRIES;
 }
 
-/// F17 (green guard): an entry-free footer (range tombstones only) keeps
-/// every codec field 0.
+/// F17: an entry-free footer (range tombstones only) keeps every codec field 0.
 #[test]
 fn f17_entry_free_footer_zero_list() {
     use gluon_storage::range_del::FragListBuilder;
@@ -1064,9 +1052,8 @@ fn f17_entry_free_footer_zero_list() {
     }
 }
 
-/// §I.8 amendment: on an ILV table the region sits before the filter and
-/// `0xF4` stays IL2's `ilv_map_pages`: IL2's golden ILV footer with a
-/// one-page region inserted parses with both.
+/// On an ILV table the dictionary region sits before the filter and `0xF4` stays `ilv_map_pages`:
+/// the golden ILV footer with a one-page region inserted parses with both.
 #[test]
 fn ilv_footer_with_a_dictionary_region() {
     let t = ilv_map_util::golden();

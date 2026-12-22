@@ -1,13 +1,10 @@
-//! Shared helpers for the slice 025 tests (`tests/entry_cache_*.rs`): the
-//! entry (hot-key) cache of design 04 §4.
+//! Shared helpers for the `tests/entry_cache_*.rs` tests: the entry (hot-key) cache.
 //!
-//! - [`History`]: every version ever written, so a read at any seq has
-//!   one right answer (§4.8, "a map from key to its version history").
-//! - [`Sched`]: parks named threads at the entry cache's hook points
-//!   ([`Point`]) and lets them run one segment at a time, for the
-//!   deterministic insert-race schedules of §4.8.
+//! - [`History`]: every version ever written, so a read at any seq has one right answer.
+//! - [`Sched`]: parks named threads at the entry cache's hook points ([`Point`]) and lets them run
+//!   one segment at a time, for the deterministic insert-race schedules.
 //! - Options with the cache on, seeds, and small helpers.
-//! - [`base`]: what names no slice 025 API (see its docs).
+//! - [`base`]: what uses nothing of the entry cache's API (see its docs).
 
 #![allow(dead_code)]
 
@@ -28,9 +25,8 @@ pub mod base;
 #[allow(unused_imports)]
 pub use base::{DIR, Ops, base, batch_of, digest, dir, files, open, value, workload};
 
-/// [`base`] with the entry cache on: 8 MiB of cache with half of it,
-/// 4 MiB (the smallest share), for the entry cache, so eviction churns
-/// (§4.8).
+/// [`base`] with the entry cache on: 8 MiB of cache with half of it, 4 MiB (the smallest share),
+/// for the entry cache, so eviction churns.
 pub fn on(mode: Background) -> Options {
     let mut o = base(mode);
     o.entry_cache_share = 50;
@@ -45,9 +41,8 @@ pub fn off(mode: Background) -> Options {
     o
 }
 
-/// `o` with a budget large enough for any block cache a test sets: the
-/// entry cache's share is carved out of `block_cache_bytes` (§4.6), so the
-/// budget is about the block cache, not the entry cache.
+/// `o` with a budget large enough for any block cache a test sets: the entry cache's share is
+/// carved out of `block_cache_bytes`, so the budget is about the block cache, not the entry cache.
 pub fn roomy(mut o: Options) -> Options {
     o.memory_budget = 1 << 40;
     o
@@ -195,10 +190,9 @@ thread_local! {
     static STOP_AT_GET_SEQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Makes [`Sched`] park this thread at `Point::GetSeqLoaded` (slice 060,
-/// reached by every cached `get`). Off by default, so the schedules
-/// written before slice 060 see the points they were written for; opt in
-/// as `entry_cache::canary::stop_at_pin` opts in to `CanaryPinned`.
+/// Makes [`Sched`] park this thread at `Point::GetSeqLoaded` (reached by every cached `get`). Off
+/// by default, so that schedules that do not need the point do not stop there; opt in as
+/// `entry_cache::canary::stop_at_pin` opts in to `CanaryPinned`.
 pub fn stop_at_get_seq(on: bool) {
     STOP_AT_GET_SEQ.with(|c| c.set(on));
 }
@@ -242,11 +236,10 @@ pub struct Sched {
     cv: Condvar,
 }
 
-/// How long a step waits for its thread to reach its next point before it
-/// counts the thread as blocked (on a lock a parked thread holds, which
-/// the M0 design allows: §4.4, "a filling reader holds the write lock from
-/// its insert to the end of step 3"). Only which order ran depends on it;
-/// what the test asserts does not.
+/// How long a step waits for its thread to reach its next point before it counts the thread as
+/// blocked (on a lock a parked thread holds: a filling reader holds the stripe's write lock from
+/// its insert until its entry is live or dead). Only which order ran depends on it; what the test
+/// asserts does not.
 pub fn step_wait() -> Duration {
     Duration::from_millis(env_u64("GLUON_EC_STEP_MS", 150))
 }

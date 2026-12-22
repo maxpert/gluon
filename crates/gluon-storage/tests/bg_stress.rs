@@ -1,6 +1,5 @@
-//! Slice 018, acceptance 5: several writers, readers, snapshots and scans
-//! against a model while background flushes and compactions run on the
-//! `Db`'s worker threads (`Background::Threads`, over `SimFs`).
+//! Several writers, readers, snapshots and scans against a model while background flushes and
+//! compactions run on the `Db`'s worker threads (`Background::Threads`, over `SimFs`).
 //!
 //! Small sizes make memtables seal, flushes and compactions run, and both
 //! stalls (`max_imms` 2, `l0_stop_trigger` 4) happen throughout.
@@ -392,7 +391,6 @@ fn stress(seed: u64) {
     assert_db_eq(&db, &m, &[], "reopened after the stress");
 }
 
-/// Acceptance 5.
 #[test]
 fn writers_readers_snapshots_and_scans_match_the_model_under_background_work() {
     for seed in seeds("GLUON_BG_SEEDS", "GLUON_BG_SEED", 2) {

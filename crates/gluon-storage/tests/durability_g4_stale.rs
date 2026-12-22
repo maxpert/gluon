@@ -1,23 +1,17 @@
-//! Slice 031, red test 2 (G4):
-//! stale blocks. On ext4 `data=writeback` a region inside a file's size
-//! whose data never reached the disk can read back as an old block of a
-//! deleted file instead of zeros. `SimFs::set_stale_reads` models it: the
-//! dropped region reads as the bytes at the same offsets of a recently
-//! deleted file, or random bytes.
+//! Stale blocks. On ext4 `data=writeback` a region inside a file's size whose data never reached
+//! the disk can read back as an old block of a deleted file instead of zeros.
+//! `SimFs::set_stale_reads` models it: the dropped region reads as the bytes at the same offsets of
+//! a recently deleted file, or random bytes.
 //!
-//! Two shapes, both expected to pass already (green guards; the tests are
-//! what was missing):
+//! Two shapes:
 //!
-//! - **WAL.** A tail whose dropped region holds a valid record copied from
-//!   a deleted segment: same seq, same offset, same length, a valid
-//!   checksum and body, but another segment's link chain. The link rejects
-//!   it: recovery stops there, and the record's value is never replayed.
-//!   With `paranoid_checks` off or on, the open recovers exactly the
-//!   synced prefix, and never replays the copied record. Slice 033 (WAL
-//!   v2, red test 3): the paranoid open needs no refusal at all. The slice
-//!   031 tolerance of a WAL v1 tail refusal (ruling 1) is gone: the record
-//!   after the copy carries a `synced_end` at the copy's offset, so it
-//!   proves nothing about the copied bytes, and the tail reads as torn.
+//! - **WAL.** A tail whose dropped region holds a valid record copied from a deleted segment: same
+//!   seq, same offset, same length, a valid checksum and body, but another segment's link chain.
+//!   The link rejects it: recovery stops there, and the record's value is never replayed. With
+//!   `paranoid_checks` off or on, the open recovers exactly the synced prefix, and never replays
+//!   the copied record. The paranoid open does not refuse either: the record after the copy carries
+//!   a `synced_end` at the copy's offset, so it proves nothing about the copied bytes, and the tail
+//!   reads as torn.
 //! - **Manifest.** A manifest tail whose dropped region holds a frame from
 //!   an older manifest, at the same offset: its checks are seeded with the
 //!   other manifest's nonce, so the nonce rejects it, and the recovered
@@ -32,11 +26,10 @@
 //! tried until one puts exactly those bytes in the dropped region; each
 //! failure names its seed.
 //!
-//! Only a block allocated after the last sync can hold stale bytes
-//! (`SimFs` review L1), so each workload pads its first write (a value for
-//! the WAL; for the manifest, since slice 033's 1 KiB key limit, the keys
-//! its first edits name) until the synced length ends on a 4 KiB boundary:
-//! the dropped record or edit then starts a new block.
+//! Only a block allocated after the last sync can hold stale bytes, so each workload pads its first
+//! write (a value for the WAL; for the manifest, because a key is at most 1 KiB, the keys its first
+//! edits name) until the synced length ends on a 4 KiB boundary: the dropped record or edit then
+//! starts a new block.
 
 mod audit_util;
 
@@ -249,8 +242,8 @@ fn wal_shape(paranoid: bool) -> usize {
     checked
 }
 
-/// Red test 2, WAL (guard): the link rejects a record copied from a
-/// deleted segment into the tail's dropped region; `paranoid_checks` off.
+/// The link rejects a record copied from a deleted segment into the tail's dropped region;
+/// `paranoid_checks` off.
 #[test]
 fn g4_wal_link_rejects_a_record_from_a_deleted_segment() {
     let checked = wal_shape(false);
@@ -260,9 +253,8 @@ fn g4_wal_link_rejects_a_record_from_a_deleted_segment() {
     );
 }
 
-/// The same with `paranoid_checks` on (slice 033, red test 3: strict):
-/// the open never refuses and recovers exactly the synced prefix; it never
-/// replays the copied record.
+/// The same with `paranoid_checks` on: the open never refuses and recovers exactly the synced
+/// prefix; it never replays the copied record.
 #[test]
 fn g4_wal_paranoid_never_replays_a_record_from_a_deleted_segment() {
     let checked = wal_shape(true);
@@ -289,24 +281,21 @@ fn current_manifest(fs: &SimFs) -> (PathBuf, Vec<u8>) {
     (p, b)
 }
 
-/// The longest key the engine accepts (slice 033: 1 KiB, engine-wide).
+/// The longest key the engine accepts.
 const MAX_KEY: usize = 1024;
 
-/// Round 0 of the manifest workload is flushed in groups of this many
-/// keys (slice 033 ruling, see [`mkey`]).
+/// Round 0 of the manifest workload is flushed in groups of this many keys (see [`mkey`]).
 const ROUND0_GROUP: usize = 4;
 
 /// The keys of round 0 that the manifest names: each flush's table is named
 /// by its smallest and largest key, the first and last of its group.
 const PADDED: [usize; 4] = [0, ROUND0_GROUP - 1, ROUND0_GROUP, 2 * ROUND0_GROUP - 1];
 
-/// The manifest workload's key `i` of round `round`. Slice 033: keys are at
-/// most 1 KiB, so the pad that used to lengthen one key by up to 4 KiB is
-/// spread over the keys the manifest names in round 0 ([`PADDED`], in that
-/// order), each filled up to [`MAX_KEY`] bytes before the next takes the rest.
-/// A manifest edit names only a table's smallest and largest keys, so round 0
-/// is flushed in two groups ([`ROUND0_GROUP`]) to give four such keys. Padding
-/// with `p` keeps each key in place in the round's order.
+/// The manifest workload's key `i` of round `round`. Keys are at most 1 KiB, so the pad, up to 4
+/// KiB, is spread over the keys the manifest names in round 0 ([`PADDED`], in that order), each
+/// filled up to [`MAX_KEY`] bytes before the next takes the rest. A manifest edit names only a
+/// table's smallest and largest keys, so round 0 is flushed in two groups ([`ROUND0_GROUP`]) to
+/// give four such keys. Padding with `p` keeps each key in place in the round's order.
 fn mkey(tag: &str, round: usize, i: usize, pad: usize) -> Vec<u8> {
     let mut k = format!("{tag}-{round}-{i:03}").into_bytes();
     if round == 0 {
@@ -320,12 +309,10 @@ fn mkey(tag: &str, round: usize, i: usize, pad: usize) -> Vec<u8> {
     k
 }
 
-/// The manifest workload: synced writes of `tag`-keyed keys, flushed (edit
-/// 1; slice 033: round 0 is flushed in two groups of [`ROUND0_GROUP`]
-/// keys, so edit 1 is two edits, both synced), more synced writes, a second
-/// flush (edit 2). Keys of every tag have the same length. With `fail`, the
-/// second flush's manifest sync fails. With `only_first`, it stops after
-/// edit 1.
+/// The manifest workload: synced writes of `tag`-keyed keys, flushed (edit 1; round 0 is flushed in
+/// two groups of [`ROUND0_GROUP`] keys, so edit 1 is two edits, both synced), more synced writes, a
+/// second flush (edit 2). Keys of every tag have the same length. With `fail`, the second flush's
+/// manifest sync fails. With `only_first`, it stops after edit 1.
 fn manifest_workload(fs: &SimFs, tag: &str, fail: bool, pad: usize, only_first: bool) -> Db {
     let db = open(fs, true).expect("open");
     for round in 0..2 {
@@ -369,10 +356,9 @@ fn manifest_pad() -> usize {
             );
             return pad;
         }
-        // Slice 033: the padded keys hold at most `room` bytes of pad each.
-        // A key whose length passes 127 takes a longer length varint, so a
-        // step can overshoot the boundary by a few bytes; past what the
-        // keys hold, step back by the overshoot instead.
+        // The padded keys hold at most `room` bytes of pad each. A key whose length passes 127
+        // takes a longer length varint, so a step can overshoot the boundary by a few bytes; past
+        // what the keys hold, step back by the overshoot instead.
         let room = MAX_KEY - mkey("real", 0, 0, 0).len();
         let up = pad + 4096 - end;
         pad = if up <= PADDED.len() * room {
@@ -385,16 +371,14 @@ fn manifest_pad() -> usize {
     panic!("fixture: no pad aligns the manifest");
 }
 
-/// Red test 2, manifest (guard): a frame from another manifest (another
-/// nonce) in the dropped region of the tail is rejected; the recovered
-/// version never names the table it added, and every acked write is
-/// served.
+/// A frame from another manifest (another nonce) in the dropped region of the tail is rejected; the
+/// recovered version never names the table it added, and every acked write is served.
 #[test]
 fn g4_manifest_nonce_rejects_a_frame_from_an_older_manifest() {
     // History 2: an extra nonce draw first, so its manifest's nonce differs.
     let pad = manifest_pad();
-    // Slice 033 ruling: with the pad spread over keys of at most 1 KiB, the
-    // manifest after edit 1 still ends on a 4 KiB boundary.
+    // With the pad spread over keys of at most 1 KiB, the manifest after edit 1 ends on a 4 KiB
+    // boundary.
     {
         let fs = SimFs::new();
         drop(manifest_workload(&fs, "real", false, pad, true));

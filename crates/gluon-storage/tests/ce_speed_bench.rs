@@ -1,9 +1,7 @@
-//! Slice CE speed proof (slice file, C9b and C9c "Proof"): the write
-//! paths, flush and compaction, in MB/s of raw key and value bytes.
-//! **`#[ignore]`: run it by hand**, release, on a
-//! RAM disk, nothing else heavy running, once on `main` `1becd1d` (A, with
-//! `tests/ce_bench_codec/mod.rs` swapped as that file says) and once on
-//! the slice's tree (B):
+//! Speed of the write paths, flush and compaction, in MB/s of raw key and value bytes.
+//! **`#[ignore]`: run it by hand**, release, on a RAM disk, nothing else heavy running, once on a
+//! baseline commit (A; if its `CompressionOptions` has no `codec`, swap
+//! `tests/ce_bench_codec/mod.rs` as that file says) and once on the working tree (B):
 //!
 //! ```sh
 //! GLUON_BENCH_DIR=$ram/bench cargo test \
@@ -22,16 +20,13 @@
 //!   into L1): **the bar, B / A at most 1.02 in time** (compression off
 //!   must not slow down);
 //! - `codec1_flush`, `codec1_compaction`: reported, no bar;
-//! - `codec1_packed_inputs_compaction`: `compact_all` of a store whose
-//!   inputs are already packed (decode plus encode per value): reported,
-//!   no bar (Q17; I4 measured 1.75 µs per rewritten value);
-//! - `codec1_full_flush` (slice OPT1, CE fold 4): one flush of the whole
-//!   data set (every pair written, then a single timed `flush`; the 64 MiB
-//!   memtable holds the default 36 MB, so nothing flushes before it), the
-//!   cell the 280 MB/s figure is about: reported, no bar;
-//! - `codec1_threads_<n>_compaction` for `n` in 1, 2, 4: the same as
-//!   `codec1_compaction` under `Background::Threads` on real files in
-//!   `$GLUON_BENCH_DIR` (C9c's encode threads), reported.
+//! - `codec1_packed_inputs_compaction`: `compact_all` of a store whose inputs are already packed
+//!   (decode plus encode per value): reported, no bar (about 1.75 µs per rewritten value);
+//! - `codec1_full_flush`: one flush of the whole data set (every pair written, then a single timed
+//!   `flush`; the 64 MiB memtable holds the default 36 MB, so nothing flushes before it): reported,
+//!   no bar;
+//! - `codec1_threads_<n>_compaction` for `n` in 1, 2, 4: the same as `codec1_compaction` under
+//!   `Background::Threads` on real files in `$GLUON_BENCH_DIR` (with encode threads), reported.
 
 mod ce_bench_codec;
 
@@ -147,7 +142,7 @@ fn row(cell: &str, secs: Option<f64>, bytes: u64, n: u64) {
 }
 
 #[test]
-#[ignore = "speed proof, a long benchmark: run it by hand"]
+#[ignore = "a long benchmark: run it by hand"]
 fn write_path_speed() {
     let n = env("GLUON_CE_BENCH_KEYS", 20_000);
     let rounds = env("GLUON_CE_BENCH_ROUNDS", 5).max(2) as usize;
@@ -196,7 +191,7 @@ fn write_path_speed() {
                 bytes + bytes / 4,
                 n + n / 4,
             );
-            // Slice OPT1 (CE fold 4): one flush of the whole data set.
+            // One flush of the whole data set.
             let mut ff = Vec::new();
             for i in 0..rounds {
                 let db = Db::open(Arc::new(SimFs::new()), dir, o.clone()).expect("open");

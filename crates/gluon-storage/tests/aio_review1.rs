@@ -1,18 +1,16 @@
-//! Slice 046, review 1 (spec §16).
+//! Faulty samples must not derail the adaptive I/O controller, and tables read with the gate's live
+//! `g`.
 //!
-//! **H1.** A round's closing sample can carry a stale `done_ns` (measured,
-//! then held up before the gate's mutex while a whole round of other
-//! completions was fed): the round's span collapses to about 1 ns, `W`,
-//! `Xmax` and `T_bdp` explode, `T` reaches `T_MAX`, ProbeBW's clamp panics
-//! (`min > max`), and `2·c` overflows in debug. §16: ProbeBW keeps `T` at
-//! or below `T_MAX`; products saturate; a round's span is at least the
-//! largest latency among its samples; `Xmax` is a windowed maximum over the
-//! last 10 Steady rounds, recomputed every round whether or not one
-//! waited, so a spike expires.
+//! **A stale closing sample.** A round's closing sample can carry a stale `done_ns` (measured, then
+//! held up before the gate's mutex while a whole round of other completions was fed): taken as is,
+//! the round's span would collapse to about 1 ns, `W`, `Xmax` and `T_bdp` would explode, `T` would
+//! reach `T_MAX`, ProbeBW's clamp would panic (`min > max`), and `2·c` would overflow in debug. So
+//! ProbeBW keeps `T` at or below `T_MAX`; products saturate; a round's span is at least the largest
+//! latency among its samples; `Xmax` is a windowed maximum over the last 10 Steady rounds,
+//! recomputed every round whether or not one waited, so a spike expires.
 //!
-//! The controller is driven directly with scripted samples (open loop: a
-//! fixed completion rate and latency, nothing waits), from the reviewer's
-//! reproducer.
+//! The controller is driven directly with scripted samples (open loop: a fixed completion rate and
+//! latency, nothing waits):
 //!
 //! 1. The stale closing sample (fast device): no panic, `T ≤ T_MAX` after
 //!    every round, and from the 10th Steady round after it `T` is back in
@@ -24,11 +22,12 @@
 //! 4. A one-round throughput spike (4× the rate, nothing waits): `Xmax` and
 //!    `T` back in the healthy band from the 10th Steady round after it.
 //!
-//! **M2.** 5. On a store whose value runs make `g` matter, a live `g`
-//! forced to 0 and to 63 (`Db::force_io_gap`) changes the sizes of the
-//! table reads seen below the store (a logging `CountingFs`): at 63 a key
-//! page that misses is read with its group's whole run (3 pages and more),
-//! at 0 never. Fails if the tables do not read the gate's live `g`.
+//! **The tables read the live `g`.**
+//!
+//! 5. On a store whose value runs make `g` matter, a live `g` forced to 0 and to 63
+//!    (`Db::force_io_gap`) changes the sizes of the table reads seen below the store (a logging
+//!    `CountingFs`): at 63 a key page that misses is read with its group's whole run (3 pages and
+//!    more), at 0 never. Fails if the tables do not read the gate's live `g`.
 //!
 //! "Back in the band": the healthy band is the least and greatest `T` (and
 //! `Xmax`) over Steady rounds 10 to 70 of a run of the same device without
@@ -37,8 +36,8 @@
 //! first of the window's 10, so it has left the window once 10 more Steady
 //! rounds have ended.
 //!
-//! Run: `cargo test -p gluon-storage --release --test aio_review1`,
-//! and the H1 tests in debug: `cargo test -p gluon-storage --test aio_review1`.
+//! Run: `cargo test -p gluon-storage --release --test aio_review1`, and the stale-sample tests also
+//! in debug: `cargo test -p gluon-storage --test aio_review1`.
 
 mod aio_util;
 
@@ -54,9 +53,9 @@ use gluon_storage::fs::{SimDevice, SimRng};
 use aio_util::named::bytes_val;
 use aio_util::{CountingFs, DIR, a_key, drain, is_table, pick, put_manual, sim_with, small_opts};
 
-/// §3's safety bound on `T`.
+/// The controller's safety bound on `T`.
 const T_MAX: u32 = 1024;
-/// Completions per Steady round (§3).
+/// Completions per Steady round.
 const STEADY_ROUND: u32 = 4096;
 
 fn sample(done_ns: u64, latency_ns: u64, in_flight: u32) -> Sample {
@@ -341,7 +340,7 @@ fn a_throughput_spike_expires_from_xmax() {
 }
 
 // ---------------------------------------------------------------------------
-// M2: the tables read the live g
+// The tables read the live g
 
 const N: usize = 4_000;
 

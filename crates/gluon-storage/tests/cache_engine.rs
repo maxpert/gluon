@@ -1,5 +1,5 @@
-//! Slice 012 (block cache), acceptance 3: the cache inside the engine, over
-//! `SimFs` wrapped in a counter of `ReadableFile::read_exact_at` calls.
+//! The block cache inside the engine, over `SimFs` wrapped in a counter of
+//! `ReadableFile::read_exact_at` calls.
 //!
 //! - Results are identical with `block_cache_bytes` 0, 8 KiB and 64 MiB on
 //!   a differential workload with flushes and compactions, and match a
@@ -16,7 +16,7 @@
 //! - Concurrent readers during writes, flushes and compactions see only
 //!   values of the key they asked for.
 //!
-//! Readings of the slice these tests rely on (see the red-commit report):
+//! What these tests take as given:
 //!
 //! - **Bound.** With no read in flight, `cache_usage() <= block_cache_bytes`
 //!   (the excess of one entry per shard is transient, during an insert).
@@ -25,8 +25,8 @@
 //!   compactions but no read, `cache_usage()` is 0. Index and filter blocks
 //!   stay outside the cache, so flushing and opening tables charge nothing
 //!   either.
-//! - **Probe.** The table iterator probes the cache (requirement 4), so a
-//!   scan over blocks that point reads cached makes no `Fs` read.
+//! - **Probe.** The table iterator probes the cache, so a scan over blocks that point reads cached
+//!   makes no `Fs` read.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -173,7 +173,7 @@ fn roomy(cache: u64) -> Options {
         o.level_multiplier = 10;
         o.sync_writes = false;
         o.block_cache_bytes = cache;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     }
@@ -274,7 +274,7 @@ fn check_usage(db: &Db, cap: u64, ctx: &str) {
 // ---------------------------------------------------------------------------
 // Options
 
-/// Requirement 1: the default is 8 MiB.
+/// The default is 8 MiB.
 #[test]
 fn default_block_cache_is_8_mib() {
     assert_eq!(Options::default().block_cache_bytes, 8 * MIB);
@@ -441,8 +441,8 @@ fn user_scans_fill_the_cache() {
     }
 }
 
-/// Requirement 4: the table iterator probes the cache. Once point reads
-/// have cached every block of a one-table store, a full scan reads nothing.
+/// The table iterator probes the cache. Once point reads have cached every block of a one-table
+/// store, a full scan reads nothing.
 #[test]
 fn scan_over_cached_blocks_reads_nothing() {
     let sim = SimFs::new();
@@ -467,12 +467,9 @@ fn scan_over_cached_blocks_reads_nothing() {
 // ---------------------------------------------------------------------------
 // Usage
 
-/// The charge counts the bytes the cache holds: a cached 3,000-byte value
-/// charges at least that, plus `ENTRY_OVERHEAD`, and at most three 4 KiB
-/// units with their overhead. Slice 040 re-baseline (format-neutral): v1
-/// caches one block holding the value; v2 caches the key page and the run
-/// page holding it. (The 50,000-byte value this test used is 13 run pages
-/// in v2, past the old one-block upper bound.)
+/// The charge counts the bytes the cache holds: a cached 3,000-byte value charges at least that,
+/// plus `ENTRY_OVERHEAD`, and at most three 4 KiB units with their overhead (the cache holds the
+/// key page and the run page with the value).
 #[test]
 fn usage_charges_the_block_bytes() {
     let sim = SimFs::new();

@@ -1,9 +1,8 @@
-//! Slice 005 (engine), criterion 1: engine semantics, against the public
-//! `Db` API of m0-plan §P5 and the protocols of slice 005.
+//! Engine semantics, against the public `Db` API.
 //!
-//! Everything here goes through `Db` over `SimFs`; nothing touches the WAL,
-//! table or manifest modules. The store layout of the slice file (`CURRENT`,
-//! `*.gtb`) is used only by the open-failure tests, which damage files.
+//! Everything here goes through `Db` over `SimFs`; nothing touches the WAL, table or manifest
+//! modules. The store layout (`CURRENT`, `*.gtb`) is used only by the open-failure tests, which
+//! damage files.
 //!
 //! - Unit tests: put, get, delete, batches with duplicate keys, seqs,
 //!   `multi_get`, scan bounds and limits, snapshots across flushes and
@@ -16,12 +15,11 @@
 //!   random damage to any file is an error, never a panic.
 //! - Determinism: the same ops give the same bytes on disk.
 //!
-//! Readings of the spec these tests rely on (see the slice report):
+//! What these tests take as given:
 //! - `scan(start, end, limit)`: `start` inclusive, `end` exclusive, `None`
 //!   unbounded, at most `limit` pairs. `limit = 0` is not tested.
 //! - `put` and `delete` return the seq of their op, like `write`.
-//! - A fresh store assigns seq 1 first, and seqs continue from the last one
-//!   after a clean reopen (Open step 5).
+//! - A fresh store assigns seq 1 first, and seqs continue from the last one after a clean reopen.
 //! - `compact()` runs a compaction now, whether or not a trigger is reached.
 //! - Dropping a `Db` over `SimFs` without a crash keeps every write that
 //!   returned `Ok`: the WAL appends reached the file system.
@@ -38,9 +36,8 @@ use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::{MAX_VALUE_LEN, Seq};
 use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
 
-/// The largest key `Db` accepts: 1 KiB (decision Q1, API-12; slice 033
-/// makes it engine-wide). Written out rather than taken from
-/// `key::MAX_KEY_LEN` so that these tests pin the limit.
+/// The largest key `Db` accepts: 1 KiB. Written out rather than taken from `key::MAX_KEY_LEN` so
+/// that these tests pin the limit.
 const MAX_KEY_LEN: usize = 1024;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -306,7 +303,7 @@ fn rand_bound(rng: &mut SimRng, u: &[Vec<u8>]) -> Vec<u8> {
 fn db_is_send_and_sync() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Db>();
-    // Also use it: a red stub must fail at run time, not only compile.
+    // Also use it, so that the method is run and not only compiled.
     let fs = SimFs::new();
     let db = open(&fs, small());
     std::thread::scope(|s| {
@@ -484,11 +481,9 @@ fn oversized_key_or_value_is_invalid_argument_and_does_not_poison() {
     check(&db, &m, &[b"b".to_vec(), b"c".to_vec()], "reopened");
 }
 
-/// Slice 033 (API-12, decision Q1; ruling 4): the 1 KiB key
-/// limit is engine-wide. A 1,025-byte key is refused with
-/// `InvalidArgument` by `put` and by `write` (alone, and beside a valid op,
-/// synced or not), writes nothing, and does not poison; a 1,024-byte key
-/// (all `FF`, and all `00`) is accepted by both and survives a flush and a
+/// The 1 KiB key limit is engine-wide. A 1,025-byte key is refused with `InvalidArgument` by `put`
+/// and by `write` (alone, and beside a valid op, synced or not), writes nothing, and does not
+/// poison; a 1,024-byte key (all `FF`, and all `00`) is accepted by both and survives a flush and a
 /// reopen. `key::MAX_KEY_LEN` and `wal::MAX_KEY_LEN` are the one limit.
 #[test]
 fn a_key_of_1025_bytes_is_refused_by_put_and_write() {
@@ -545,8 +540,8 @@ fn a_key_of_1025_bytes_is_refused_by_put_and_write() {
     assert_eq!(gluon_storage::wal::MAX_KEY_LEN, 1024, "wal::MAX_KEY_LEN");
 }
 
-/// Spec ambiguity: an empty batch is neither required to succeed nor to
-/// fail. Either way it changes nothing and does not poison the store.
+/// An empty batch is neither required to succeed nor to fail. Either way it changes nothing and
+/// does not poison the store.
 #[test]
 fn empty_batch_changes_nothing_and_does_not_poison() {
     let fs = SimFs::new();
@@ -616,9 +611,8 @@ fn batch_with_duplicate_keys_later_op_wins() {
     check(&db, &m, &[b"y".to_vec(), b"z".to_vec()], "replayed batch");
 }
 
-/// `write` returns the seq of the batch's last op; seqs are assigned
-/// contiguously from 1 on a fresh store, and from the last one after a
-/// clean reopen (Open step 5), across flushes and compactions.
+/// `write` returns the seq of the batch's last op; seqs are assigned contiguously from 1 on a fresh
+/// store, and from the last one after a clean reopen, across flushes and compactions.
 #[test]
 fn write_returns_seq_of_last_op_and_seqs_are_contiguous() {
     let fs = SimFs::new();
@@ -886,9 +880,9 @@ fn compaction_keeps_what_live_snapshots_see() {
     assert_eq!(db.get(b"k").unwrap(), None, "reopened");
 }
 
-/// E-B4: compaction outputs are cut at `table_bytes`, but one user key's
-/// versions are never split across two outputs. Many snapshots each pin a
-/// version of one hot key, with outputs far smaller than its versions.
+/// Compaction outputs are cut at `table_bytes`, but one user key's versions are never split across
+/// two outputs. Many snapshots each pin a version of one hot key, with outputs far smaller than its
+/// versions.
 #[test]
 fn versions_of_one_key_survive_tiny_compaction_outputs() {
     let fs = SimFs::new();
@@ -1246,9 +1240,8 @@ fn same_ops_give_the_same_bytes() {
 // ---------------------------------------------------------------------------
 // Open failures and damage
 
-/// A store with tables, a compacted level and a WAL tail, closed and opened
-/// once more so that every table file present is referenced (Open step 9
-/// deletes orphans).
+/// A store with tables, a compacted level and a WAL tail, closed and opened once more so that every
+/// table file present is referenced (step 9 of `Db::open` deletes orphans).
 fn built_store(seed: u64) -> (SimFs, Model) {
     let mut rng = SimRng::new(seed);
     let u = universe();
@@ -1289,8 +1282,7 @@ fn rewrite(fs: &SimFs, p: &Path, bytes: &[u8]) {
     fs.sync_dir(p.parent().unwrap()).unwrap();
 }
 
-/// Open step 2: no `CURRENT` in a non-empty directory is `Corruption`, and
-/// a failed open deletes nothing.
+/// No `CURRENT` in a non-empty directory is `Corruption`, and a failed open deletes nothing.
 #[test]
 fn missing_current_is_corruption_and_deletes_nothing() {
     let (fs, _) = built_store(11);
@@ -1314,12 +1306,10 @@ fn names(fs: &SimFs, dir: &Path) -> Vec<String> {
     fs.list(dir).unwrap_or_default()
 }
 
-/// Reading 7 (the readings in the slice file): a store whose first
-/// open never completed is new. Power is cut at every op index of the first
-/// open of a fresh store, and the image is a power loss, a process crash,
-/// or a process crash then a power loss. Each reopens empty and writable,
-/// and no leftover of the cut open (`MANIFEST-*`, `CURRENT.tmp`, a `wal/`
-/// segment) remains.
+/// A store whose first open never completed is new. Power is cut at every op index of the first
+/// open of a fresh store, and the image is a power loss, a process crash, or a process crash then a
+/// power loss. Each reopens empty and writable, and no leftover of the cut open (`MANIFEST-*`,
+/// `CURRENT.tmp`, a `wal/` segment) remains.
 #[test]
 fn cut_first_open_reopens_as_a_new_store() {
     let dir = Path::new(DIR);
@@ -1415,8 +1405,8 @@ fn cut_first_open_reopens_as_a_new_store() {
     assert!(images > 0);
 }
 
-/// Open step 3: a table the version references that is missing or fails
-/// its footer check fails the open, and nothing is deleted.
+/// A table the version references that is missing or fails its footer check fails the open, and
+/// nothing is deleted.
 #[test]
 fn missing_or_damaged_table_fails_open_and_deletes_nothing() {
     let (fs, _) = built_store(12);

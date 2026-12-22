@@ -1,12 +1,9 @@
-//! Slice 049c, decision 7: the compaction pointer of a level never picked.
+//! The compaction pointer of a level that was never picked.
 //!
-//! Before 049c the per-level pointers were a `Vec<Vec<u8>>` grown with
-//! `resize(level + 1, Vec::new())` when a level was first picked, so every
-//! shallower level never picked got an *empty* pointer rather than none.
-//! The next pick at such a level took the first table with
-//! `smallest > ""`, which skips table 0 when its smallest key is the empty
-//! key. Since 049c the pointers are `Vec<Option<Bounds>>`: a level never
-//! picked holds `None` and picks table 0, as a level with no pointer did.
+//! The per-level pointers are a `Vec<Option<Bounds>>`: a level never picked holds `None` and picks
+//! table 0, as a level with no pointer does. An *empty* pointer instead would make the next pick
+//! take the first table with `smallest > ""`, which skips table 0 when its smallest key is the
+//! empty key.
 //!
 //! The store (Manual mode, so every step is the test's):
 //! 1. L2 holds keys `m…` (a `compact_all` with roomy targets); then L1
@@ -15,9 +12,9 @@
 //! 2. Reopen (pointers start empty) with targets that leave L1 within its
 //!    target and put L2 over its own: the triggered steps compact L2 only,
 //!    so L2 gets a pointer and L1 none.
-//! 3. `compact` moves T2 into L1, which puts L1 one table over its target:
-//!    exactly one L1 table is picked. It must be T0 (L1 then holds
-//!    T1 and T2, 5 entries); the old code picked T1 (4 entries left).
+//! 3. `compact` moves T2 into L1, which puts L1 one table over its target: exactly one L1 table is
+//!    picked. It must be T0 (L1 then holds T1 and T2, 5 entries); with an empty pointer it would be
+//!    T1 (4 entries left).
 
 use std::path::Path;
 use std::sync::Arc;

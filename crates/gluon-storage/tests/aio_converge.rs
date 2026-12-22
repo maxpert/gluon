@@ -1,6 +1,5 @@
-//! Slice 046, acceptance 8.1 (convergence): the controller (`fs::control`)
-//! in the discrete-event simulation (`aio_util::des`), closed-loop 1-page
-//! readers, one thread, deterministic.
+//! Convergence of the adaptive I/O controller (`fs::control`) in the discrete-event simulation
+//! (`aio_util::des`), closed-loop 1-page readers, one thread, deterministic.
 //!
 //! - **Curves:** the Mac fit (knee 3); K = 8 with no cap (knee 8); K = 32
 //!   with no cap (knee about 32); a = 80 µs, K = 128, cap 1.2M/s (knee
@@ -24,20 +23,18 @@
 //! Plus the formulas the stats expose: `T_bdp = Xmax × (lmin[0] + H)`,
 //! `H` as the median hand-off, and the static mode's numbers.
 //!
-//! # Readings the spec left open (see the red-commit report)
+//! # Choices these tests make
 //!
 //! - **Latency** in "Holds" is the device latency the gate measures (issue
 //!   to done), not the client's (which includes the gate wait, and with
 //!   more clients than `T` is set by Little's law alone).
-//! - **±25%** is rounded outward (`floor(0.75 T)`, `ceil(1.25 T)`), and
-//!   one round in eight may leave the band: ProbeBW multiplies `T` by
-//!   1.25, which at `T` = 3 is 4, already +33%. ProbeMin rounds (foreground
-//!   limit 1) are left out of the band check, and out of the throughput
-//!   and latency measured over the window, with at most 2 of them in it:
-//!   **a spec conflict.** A ProbeMin round is 256 completions at depth 1;
-//!   on the knee-96 curve (80 µs a read) that is 9% of a 64-round window's
-//!   time, so "at least 95% of the best" could not hold over the whole
-//!   window by §3's own design (its "under 0.1%" counts completions).
+//! - **±25%** is rounded outward (`floor(0.75 T)`, `ceil(1.25 T)`), and one round in eight may
+//!   leave the band: ProbeBW multiplies `T` by 1.25, which at `T` = 3 is 4, already +33%. ProbeMin
+//!   rounds (foreground limit 1) are left out of the band check, and out of the throughput and
+//!   latency measured over the window, with at most 2 of them in it. A ProbeMin round is 256
+//!   completions at depth 1; on the knee-96 curve (80 µs a read) that is 9% of a 64-round window's
+//!   time, so "at least 95% of the best" could not hold over the whole window, although ProbeMin
+//!   rounds are under 0.1% of the completions.
 //! - **"Re-converges within N rounds"**: at least 6 of the 8 rounds ending
 //!   N rounds after the change have `T` in the new band (room for one
 //!   ProbeBW and one ProbeMin round).
@@ -65,10 +62,10 @@ const BUDGET_32: u64 = 68_000;
 const BUDGET_96: u64 = 133_000;
 
 // ---------------------------------------------------------------------------
-// The device model itself (green: test code only)
+// The device model itself
 
-/// The Mac fit reproduces the evidence table (§5): about 104K/s at depth
-/// 1, 235K/s at about 17 µs at depth 4, about 34 µs at depth 8, knee 3.
+/// The Mac fit reproduces the device's measured throughput and latency: about 104K/s at depth 1,
+/// 235K/s at about 17 µs at depth 4, about 34 µs at depth 8, knee 3.
 #[test]
 fn des_mac_fit_reproduces_the_evidence_table() {
     let pts = aio_util::des::sweep(Curve::mac(), 8);

@@ -1,24 +1,19 @@
-//! Slice 005, review round 1: regression tests.
+//! Option limits, I/O failures in background work, reads during a flush, and the batch size limit.
 //!
-//! - M1: every option is checked against every downstream limit at open,
-//!   so a bad option is `InvalidArgument` from `Db::open` and never a
-//!   poisoned store at the first flush.
-//! - L1: one I/O failure anywhere on the flush or compaction path poisons
-//!   the store, reads still see every acknowledged write, and a power loss
-//!   after it loses none. [`FaultFs`] fails exactly one chosen operation on
-//!   a matching path; every other operation goes through to `SimFs`.
-//!   Review round 2 adds cases that fail a later call of the same kind (the
-//!   second `sync_dir` of `wal/` in a flush, of the store directory in a
-//!   compaction) and checks, from the operations seen before the fault,
-//!   that it fired at the intended step.
+//! - Every option is checked against every downstream limit at open, so a bad option is
+//!   `InvalidArgument` from `Db::open` and never a poisoned store at the first flush.
+//! - One I/O failure anywhere on the flush or compaction path poisons the store, reads still see
+//!   every acknowledged write, and a power loss after it loses none. [`FaultFs`] fails exactly one
+//!   chosen operation on a matching path; every other operation goes through to `SimFs`. Some cases
+//!   fail a later call of the same kind (the second `sync_dir` of `wal/` in a flush, of the store
+//!   directory in a compaction); the test checks, from the operations seen before the fault, that
+//!   it fired at the intended step.
 //! - L2: while a flush has sealed the memtable but not installed its table
 //!   (here: forever, because the table `create` failed), `get`,
 //!   `multi_get`, `scan` and `scan_at` read the sealed memtable.
-//! - Ruling on round 1: `Options::max_batch_bytes` bounds a
-//!   batch's encoded body. A larger batch is `InvalidArgument` and does not
-//!   poison. Review round 2: the option itself is capped at 256 MiB, so
-//!   one batch cannot push a flushed table's index block past its `u32`
-//!   length (see `MAX_BATCH_BYTES` in `db.rs`).
+//! - `Options::max_batch_bytes` bounds a batch's encoded body. A larger batch is `InvalidArgument`
+//!   and does not poison. The option itself is capped at 256 MiB, so one batch cannot push a
+//!   flushed table's index block past its `u32` length (see `MAX_BATCH_BYTES` in `db.rs`).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -52,11 +47,10 @@ fn open_on(fs: Arc<dyn Fs>, opts: Options) -> Result<Db, Error> {
 }
 
 // ---------------------------------------------------------------------------
-// M1
+// Option limits
 
-/// `block_bytes` above the table builder's limit (1 GiB) is rejected at
-/// open, before anything is created. Before the fix, open succeeded and
-/// the first flush failed inside `TableBuilder::new` and poisoned the store.
+/// `block_bytes` above the table builder's limit (1 GiB) is rejected at open, before anything is
+/// created. Otherwise the first flush would fail inside `TableBuilder::new` and poison the store.
 #[test]
 fn m1_block_bytes_above_the_builder_limit_is_rejected_at_open() {
     let fs = SimFs::new();
@@ -73,8 +67,7 @@ fn m1_block_bytes_above_the_builder_limit_is_rejected_at_open() {
     );
 }
 
-/// The other options with a downstream limit, each just past it, are
-/// rejected at open too (see the round-1 report for each bound):
+/// The other options with a downstream limit, each just past it, are rejected at open too:
 /// - `memtable_bytes` and `table_bytes` above 1 GiB: a table's index and
 ///   filter blocks are framed with `u32` lengths, so table targets stay far
 ///   below 4 GiB;
@@ -142,14 +135,13 @@ fn m1_options_at_their_limits_flush_and_compact() {
         o.level_multiplier = 1;
         o.sync_writes = true;
         o.max_batch_bytes = 256 << 20;
-        // Slice 012 added this field; it has no limit, so the default.
+        // No limit applies to this field.
         o.block_cache_bytes = 8 << 20;
-        // Slice 018 added these: inline keeps this test's pre-018
-        // behaviour, and 1 is the lower limit of both counts.
+        // `Inline` keeps the test deterministic, and 1 is the lower limit of both counts.
         o.background = gluon_storage::db::Background::Inline;
         o.max_imms = 1;
         o.l0_stop_trigger = 1;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     };
@@ -500,7 +492,7 @@ const fn case_at(c: Case, skip: usize, after: Pin, not_after: Pin) -> Case {
 }
 
 const CASES: &[Case] = &[
-    // The seven the review asks for.
+    // One case per step of a flush, then of a compaction.
     case("flush: table create", Step::Flush, Op::Create, is_table),
     case("flush: table append", Step::Flush, Op::Append, is_table),
     case("flush: table sync", Step::Flush, Op::Sync, is_table),
@@ -573,9 +565,7 @@ const CASES: &[Case] = &[
         Op::Append,
         is_manifest,
     ),
-    // Review round 2.
-    // Flush step 5: the second `sync_dir(wal)`, after the old segments are
-    // deleted.
+    // The last step of a flush: the second `sync_dir(wal)`, after the old segments are deleted.
     case_at(
         case(
             "flush: WAL directory sync after the segment deletes",
@@ -810,7 +800,7 @@ fn l2_reads_see_the_sealed_memtable_after_its_flush_fails() {
 }
 
 // ---------------------------------------------------------------------------
-// max_batch_bytes (ruling on round 1)
+// max_batch_bytes
 
 /// A batch whose encoded body is over `max_batch_bytes` is
 /// `InvalidArgument`, sync or not, changes nothing and does not poison: the
@@ -869,9 +859,8 @@ fn batch_over_max_batch_bytes_is_invalid_and_does_not_poison() {
     assert_eq!(db.get(b"big").unwrap(), None);
 }
 
-/// Review round 2: `max_batch_bytes` is capped at 256 MiB (not the WAL's
-/// `u32::MAX`), so one batch's index entries cannot push a flushed table's
-/// index block past 4 GiB. 256 MiB + 1 and `u32::MAX` are rejected at
+/// `max_batch_bytes` is capped at 256 MiB (not the WAL's `u32::MAX`), so one batch's index entries
+/// cannot push a flushed table's index block past 4 GiB. 256 MiB + 1 and `u32::MAX` are rejected at
 /// open, creating nothing; 256 MiB is accepted.
 #[test]
 fn max_batch_bytes_above_256_mib_is_rejected_at_open() {
@@ -903,12 +892,10 @@ fn max_batch_bytes_above_256_mib_is_rejected_at_open() {
     db.put(b"k", b"v").unwrap();
 }
 
-/// Review round 2, item 3: the batch-size check runs before the writer
-/// lock and before the make-room flush. With the memtable already at
-/// `memtable_bytes`, an oversized batch is `InvalidArgument` and touches
-/// nothing: no table, no WAL segment, no file-system operation at all; the
-/// store is not poisoned. The next small write then does flush, which
-/// shows the memtable was indeed full.
+/// The batch-size check runs before the writer lock and before the make-room flush. With the
+/// memtable already at `memtable_bytes`, an oversized batch is `InvalidArgument` and touches
+/// nothing: no table, no WAL segment, no file-system operation at all; the store is not poisoned.
+/// The next small write then does flush, which shows the memtable was indeed full.
 #[test]
 fn oversized_batch_is_rejected_before_the_make_room_flush() {
     let fs = SimFs::new();

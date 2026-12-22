@@ -1,15 +1,12 @@
-//! Slice 030, F7 and G9:
-//! creating a new store path must sync every newly created ancestor's
-//! parent, deepest first, not only the store directory's parent.
+//! Creating a new store path must sync every newly created ancestor's parent, deepest first, not
+//! only the store directory's parent.
 //!
-//! Open `/a/b/db` on an empty `SimFs` (so `/a`, `/a/b` and `/a/b/db` are
-//! all new), sync-ack a put, lose power: the put must survive every seed.
-//! Today only `/a/b` is synced, so `/a`'s entry in `/` (and `b`'s in `/a`)
-//! can be lost with the whole store under it.
+//! Open `/a/b/db` on an empty `SimFs` (so `/a`, `/a/b` and `/a/b/db` are all new), sync-ack a put,
+//! lose power: the put must survive every seed. With only `/a/b` synced, `/a`'s entry in `/` (and
+//! `b`'s in `/a`) could be lost with the whole store under it.
 //!
-//! With `SimFs::set_count_create_dir` (G9), each `mkdir` is an op a cut can
-//! land on: a cut anywhere in that first open, then a power loss, must
-//! leave a store that opens as new (nothing was acked).
+//! With `SimFs::set_count_create_dir`, each `mkdir` is an op a cut can land on: a cut anywhere in
+//! that first open, then a power loss, must leave a store that opens as new (nothing was acked).
 //!
 //! `GLUON_AUDIT_SEEDS` sets the power-loss seeds (default 64).
 
@@ -35,8 +32,7 @@ fn open(fs: &SimFs, dir: &str) -> gluon_storage::Result<Db> {
     Db::open(Arc::new(fs.clone()), Path::new(dir), opts())
 }
 
-/// F7: a sync-acked put in a store at a new nested path survives every
-/// power loss.
+/// A sync-acked put in a store at a new nested path survives every power loss.
 #[test]
 fn f7_sync_acked_put_in_a_new_nested_store_survives_power_loss() {
     let mut lost = Vec::new();
@@ -72,9 +68,8 @@ fn f7_sync_acked_put_in_a_new_nested_store_survives_power_loss() {
     );
 }
 
-/// G9 guard: with each `mkdir` counted, a cut anywhere in the first open
-/// of a nested store, then a power loss, leaves a store that opens as new
-/// and writable (nothing was acked).
+/// With each `mkdir` counted, a cut anywhere in the first open of a nested store, then a power
+/// loss, leaves a store that opens as new and writable (nothing was acked).
 #[test]
 fn g9_cut_anywhere_in_a_nested_first_open_reopens_as_new() {
     let probe = SimFs::new();

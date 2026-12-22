@@ -1,12 +1,10 @@
-//! Shared helpers for the slice 046 tests (`tests/aio_*.rs`): the adaptive
-//! I/O controller and its gate.
+//! Shared helpers for the `tests/aio_*.rs` tests: the adaptive I/O controller and its gate.
 //!
 //! - [`des`]: the discrete-event simulation the controller tests run in.
 //! - [`named`]: test bodies the canaries (`aio_canary.rs`) run by name.
-//! - [`CountingFs`]: counts and logs what reaches the file system under a
-//!   store, classed as the gate classes it (§4): table reads, table write
-//!   hand-overs, and everything else. Forwards every method, `io_clock`
-//!   included, so the gate above it stays adaptive.
+//! - [`CountingFs`]: counts and logs what reaches the file system under a store, classed as the
+//!   gate classes it: table reads, table write hand-overs, and everything else. Forwards every
+//!   method, `io_clock` included, so the gate above it stays adaptive.
 //! - [`BlockFs`]: holds reads of chosen table pages inside the inner file
 //!   system until the test releases them, and tracks how many reads are
 //!   inside it at once, per class.
@@ -158,11 +156,10 @@ impl Drop for TempDir {
 /// One table read: file name, offset, length.
 pub type Read = (String, u64, u64);
 
-/// What [`CountingFs`] saw. "Gated" follows §4: a table file's
-/// `read_exact_at`, `read_block`, `flush`, `sync`, and an `append` that
-/// takes the bytes since the last hand-over past 1 MiB (as `StdFs`'s write
-/// buffer does: the bytes since the hand-over restart at the append's own
-/// length, or 0 for an append of 1 MiB or more). Every other read, append,
+/// What [`CountingFs`] saw. "Gated" ops are the ones the gate admits: a table file's
+/// `read_exact_at`, `read_block`, `flush`, `sync`, and an `append` that takes the bytes since the
+/// last hand-over past 1 MiB (as `StdFs`'s write buffer does: the bytes since the hand-over restart
+/// at the append's own length, or 0 for an append of 1 MiB or more). Every other read, append,
 /// flush or sync is "other": the WAL, the manifest, `CURRENT`.
 #[derive(Debug, Default)]
 pub struct Counts {

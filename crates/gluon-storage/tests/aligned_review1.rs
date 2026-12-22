@@ -1,17 +1,15 @@
-//! Slice 015, review 1 regressions.
+//! Edge cases of aligned reads: a file that shrinks, and the range of alignments an override
+//! accepts.
 //!
-//! - **L1.** A table file that shrinks after it is opened (its length was
-//!   taken at open) makes an aligned read come back short of what was
-//!   asked. The read must then fail with `UnexpectedEof`, never panic, and
-//!   must not continue from the unaligned position where the short read
-//!   stopped: every OS read stays aligned in offset, length and buffer
-//!   address. Cut at an unaligned length (the short count is unaligned,
-//!   so the read stops after one OS read) and at an aligned one (the read
-//!   may continue once, aligned, and finds the end), at several
-//!   alignments, through a scan and through point reads.
-//! - **L2.** `StdFs::uncached_with_alignment` rejects an offset or memory
-//!   alignment below 512 or above 64 KiB, the range `io_alignment`
-//!   reports, with `InvalidInput`.
+//! - A table file that shrinks after it is opened (its length was taken at open) makes an aligned
+//!   read come back short of what was asked. The read must then fail with `UnexpectedEof`, never
+//!   panic, and must not continue from the unaligned position where the short read stopped: every
+//!   OS read stays aligned in offset, length and buffer address. Cut at an unaligned length (the
+//!   short count is unaligned, so the read stops after one OS read) and at an aligned one (the read
+//!   may continue once, aligned, and finds the end), at several alignments, through a scan and
+//!   through point reads.
+//! - `StdFs::uncached_with_alignment` rejects an offset or memory alignment below 512 or above 64
+//!   KiB, the range `io_alignment` reports, with `InvalidInput`.
 //!
 //! Files live under `GLUON_ALIGNED_TMPDIR` if set, else
 //! `CARGO_TARGET_TMPDIR`.

@@ -1,6 +1,5 @@
-//! Slice 005 (engine), criteria 2 and 3 and the amendment's same-boot
-//! sync-failure cycle: the model-based crash harness of
-//! m0-plan §P6, against the public `Db` API only.
+//! The model-based crash harness, against the public `Db` API only: crashes at random points and at
+//! aimed ones, and reopens in the same boot after a failed sync.
 //!
 //! # The model
 //!
@@ -20,10 +19,9 @@
 //! - A successful open makes what it recovered durable (it seals the WAL
 //!   tail and installs a manifest), so the next cycle starts with `lo = 0`
 //!   at the recovered state.
-//! - Slice 014: when the only crashes since the cycle began are `Process`
-//!   crashes (the cycle's end, and any crash during the reopen), every
-//!   acknowledged write survives, synced or not: then `k >= acked`, the
-//!   last write that returned `Ok`.
+//! - When the only crashes since the cycle began are `Process` crashes (the cycle's end, and any
+//!   crash during the reopen), every acknowledged write survives, synced or not: then `k >= acked`,
+//!   the last write that returned `Ok`.
 //!
 //! # Faults
 //!
@@ -51,69 +49,54 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
 //!
-//! Slice 030 knobs, all off by default (`GLUON_AUDIT_KNOBS`, see
-//! `tests/audit_util/mod.rs`); with them off the harness runs exactly as
-//! before:
+//! Knobs, all off by default (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`):
 //!
-//! - `tears`: zero extension on power loss, partial process writes and
-//!   counted `create_dir_all` on every `SimFs` of the run (G5, G6, G9);
-//! - `open-cut`: an aimed open cut is drawn from the whole open, measured
-//!   on a fork (G1), instead of its first 12 (16 for a first open) ops;
-//! - `faults`: a cycle may arm one `fail_next` fault (any op kind, EIO or
-//!   ENOSPC, short writes on), and so may a reopen (G2, G10). A fault that
-//!   fires is handled like a sync failure: a runtime step poisons, an open
-//!   fails; a failed read is just an error. After a fault on a sync (a
-//!   writer's `sync`, `sync_file`, `sync_dir`) fires, the store is reopened
-//!   only after a power loss: never in the same boot, never after a
-//!   process crash alone (slice 030; see
-//!   `audit_util`);
-//! - `rot`: a crash may flip one synced bit of a store file (G8). The
-//!   reopen may then fail with `Corruption`, or a read may, which ends the
-//!   seed; a recovery may fall below `lo` only if the flip hit a WAL record
-//!   that no later record's `synced_end` covers (slice 033), or a segment
-//!   header (a gap no slice-030 fix closes: see `rot_loss_allowed`), and
-//!   then only to the state before the rotted record's batch (`rot_floor`).
-//!   The seed ends after the first rot is verified.
-//! - `full` (slice 032; not part of `all`): a cycle may start by filling
-//!   the disk (`audit_util::fill_disk`: a filler file of 1 B to 64 KiB, and
-//!   the capacity set to what is held plus 0 to 16 KiB). A call that then
-//!   fails for lack of space, with no other fault, must fail with
-//!   `NoSpace` (or `Poisoned`, once the store is poisoned); it is handled
-//!   as a fault that is not a sync's (the store poisons; a same-boot reopen
-//!   is allowed). An open on the full disk may fail only with `NoSpace`;
-//!   the harness then removes the filler and lifts the capacity
-//!   (`audit_util::free_disk`), and the open must succeed. Every recovery
-//!   is checked against the model as always, so no acknowledged write may
-//!   be lost. Slice 031 (the 032 harness low): an open may also succeed
-//!   over a `Read` fault on `CURRENT` that the read-back after a rename
-//!   onto `CURRENT` ran out of space consumed, having released `RESERVE`
-//!   (`audit_util::read_back_tolerance`), and nothing wider.
+//! - `tears`: zero extension on power loss, partial process writes and counted `create_dir_all` on
+//!   every `SimFs` of the run;
+//! - `open-cut`: an aimed open cut is drawn from the whole open, measured on a fork, instead of its
+//!   first 12 (16 for a first open) ops;
+//! - `faults`: a cycle may arm one `fail_next` fault (any op kind, EIO or ENOSPC, short writes on),
+//!   and so may a reopen. A fault that fires is handled like a sync failure: a runtime step
+//!   poisons, an open fails; a failed read is just an error. After a fault on a sync (a writer's
+//!   `sync`, `sync_file`, `sync_dir`) fires, the store is reopened only after a power loss: never
+//!   in the same boot, never after a process crash alone (see `audit_util`);
+//! - `rot`: a crash may flip one synced bit of a store file. The reopen may then fail with
+//!   `Corruption`, or a read may, which ends the seed; a recovery may fall below `lo` only if the
+//!   flip hit a WAL record that no later record's `synced_end` covers, or a segment header (see
+//!   `rot_loss_allowed`), and then only to the state before the rotted record's batch
+//!   (`rot_floor`). The seed ends after the first rot is verified.
+//! - `full` (not part of `all`): a cycle may start by filling the disk (`audit_util::fill_disk`: a
+//!   filler file of 1 B to 64 KiB, and the capacity set to what is held plus 0 to 16 KiB). A call
+//!   that then fails for lack of space, with no other fault, must fail with `NoSpace` (or
+//!   `Poisoned`, once the store is poisoned); it is handled as a fault that is not a sync's (the
+//!   store poisons; a same-boot reopen is allowed). An open on the full disk may fail only with
+//!   `NoSpace`; the harness then removes the filler and lifts the capacity
+//!   (`audit_util::free_disk`), and the open must succeed. Every recovery is checked against the
+//!   model as always, so no acknowledged write may be lost. An open may also succeed over a `Read`
+//!   fault on `CURRENT` that the read-back after a rename onto `CURRENT` ran out of space consumed,
+//!   having released `RESERVE` (`audit_util::read_back_tolerance`), and nothing wider.
 //!
-//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
-//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
-//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
-//! v2 synced-length watermark tells such a tail from damage by proof.
+//! Every reopen is paranoid, as the store's default, and a refusal of a torn or stale unsynced WAL
+//! tail fails the seed: the synced-length watermark of WAL v2 tells such a tail from damage by
+//! proof.
 //!
-//! Slice 031 knobs (part of `all`, off by default), all honoured:
+//! Knobs that change the device model (part of `all`, off by default):
 //!
-//! - `reorder` (G3): a power loss keeps each pending directory operation
-//!   independently, as far as their names allow;
-//! - `stale` (G4): a power loss fills dropped regions with bytes of files
-//!   deleted earlier, or noise;
-//! - `evict` (G7): a process image, and a same-boot reopen after the
-//!   fsyncgate-shaped sync failure, may evict what a failed sync lost; when
-//!   a process image did evict pages of a WAL segment, the process-crash
-//!   floor ("every acknowledged write") drops to the sync-acknowledged
-//!   writes (`audit_util::process_floor_holds`, review L2);
-//! - `torn-sector` (G14): a power loss may keep a prefix of a 512-byte
-//!   sector, or keep and drop whole 4 KiB pages.
+//! - `reorder`: a power loss keeps each pending directory operation independently, as far as their
+//!   names allow;
+//! - `stale`: a power loss fills dropped regions with bytes of files deleted earlier, or noise;
+//! - `evict`: a process image, and a same-boot reopen after the fsyncgate-shaped sync failure, may
+//!   evict what a failed sync lost; when a process image did evict pages of a WAL segment, the
+//!   process-crash floor ("every acknowledged write") drops to the sync-acknowledged writes
+//!   (`audit_util::process_floor_holds`);
+//! - `torn-sector`: a power loss may keep a prefix of a 512-byte sector, or keep and drop whole 4
+//!   KiB pages.
 //!
-//! Readings of the spec these tests rely on (see the slice report):
+//! What these tests take as given:
 //! - `compact()` runs a compaction now when L0 holds a table, whether or
 //!   not a trigger is reached; otherwise no crash would land in one.
-//! - The very first open of a fresh store is cut too (reading
-//!   7 in the slice file): with no `CURRENT` and no table, the store is new,
-//!   so the reopen must give an empty, writable store.
+//! - The very first open of a fresh store is cut too: with no `CURRENT` and no table, the store is
+//!   new, so the reopen must give an empty, writable store.
 //! - A write whose WAL sync fails is not visible to reads (it is never
 //!   published); in the harness, where the failing sync may be a flush's,
 //!   either the state before or after the failed write is accepted.
@@ -144,7 +127,7 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 const DIR: &str = "/db";
-/// Crashes per seed (the criterion asks for at least 3).
+/// Crashes per seed.
 const CRASHES_PER_SEED: u32 = 4;
 /// Cycles per seed, counting same-boot reopens that are not crashes.
 const MAX_CYCLES: u32 = 10;
@@ -261,7 +244,7 @@ fn rand_bytes(rng: &mut SimRng, n: u64) -> Vec<u8> {
 }
 
 fn rand_value(rng: &mut SimRng) -> Vec<u8> {
-    // Slice CE: `GLUON_CRASH_CODEC` adds compressible candidates.
+    // `GLUON_CRASH_CODEC` adds compressible candidates.
     codec_knob::value(rng, |rng| {
         let n = match rng.below(16) {
             0 => 0,
@@ -323,17 +306,14 @@ fn options(seed: u64) -> Options {
     }
 }
 
-/// IL4 (design 06 §I.8): `GLUON_CRASH_ILV=<max_back>` runs the harness
-/// with `value_layout: Interleaved { max_back }` (the Small run of slice
-/// IL4); unset, `Runs`, as before.
+/// `GLUON_CRASH_ILV=<max_back>` runs the harness with `value_layout: Interleaved { max_back }`;
+/// unset, `Runs`.
 ///
-/// IL9+IL10 (§I.4.5, §I.8 IL10): `GLUON_CRASH_ILV=switch` switches the
-/// layout between flushes: every open of cycle `c` (the first open is
-/// cycle 0) uses `Runs` when `c` is even and `Interleaved { max_back }`
-/// when it is odd, `max_back` = 1 + seed mod 16, so a store holds both
-/// kinds of table and compactions convert them. With either setting
-/// every recovery must also verify clean (`Db::verify`, unless a rot
-/// ended the seed).
+/// `GLUON_CRASH_ILV=switch` switches the layout between flushes: every open of cycle `c` (the first
+/// open is cycle 0) uses `Runs` when `c` is even and `Interleaved { max_back }` when it is odd,
+/// `max_back` = 1 + seed mod 16, so a store holds both kinds of table and compactions convert them.
+/// With either setting every recovery must also verify clean (`Db::verify`, unless a rot ended the
+/// seed).
 fn value_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
     use gluon_storage::db::ValueLayout;
     match env::var("GLUON_CRASH_ILV") {
@@ -356,7 +336,7 @@ fn value_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
     }
 }
 
-/// IL9+IL10: whether `GLUON_CRASH_ILV` is set (every recovery verifies).
+/// Whether `GLUON_CRASH_ILV` is set (every recovery verifies).
 fn ilv_knob() -> bool {
     env::var_os("GLUON_CRASH_ILV").is_some()
 }
@@ -403,7 +383,7 @@ struct Counters {
     crash_in_compact: u64,
     /// `Db::open` was cut, on a store whose first open had completed.
     crash_in_open: u64,
-    /// The first `Db::open` of a fresh store was cut (reading 7).
+    /// The first `Db::open` of a fresh store was cut.
     crash_in_first_open: u64,
     /// Some other call (a read, `sync_wal`) was the first to see the cut.
     crash_in_other: u64,
@@ -420,25 +400,20 @@ struct Counters {
     same_boot_then_power_loss: u64,
     /// A cycle with no ops after a reopen, ended by a power loss.
     reopen_then_power_loss: u64,
-    /// Slice 014: a recovery after process crashes only, with acknowledged
-    /// unsynced writes (`acked > lo`) that therefore had to survive.
+    /// A recovery after process crashes only, with acknowledged unsynced writes (`acked > lo`) that
+    /// therefore had to survive.
     process_crash_unsynced_acks: u64,
-    /// Slice 030 (knobs, not asserted): a runtime fault fired.
+    /// A runtime fault fired (with the `faults` knob; counted, not asserted).
     fault_in_run: u64,
     /// ... an open fault fired and the open failed.
     fault_in_open: u64,
-    /// ... an open fault (`StorageFull` on an append, a hand-over, a
-    /// create, a rename or a directory creation) fired and the open
-    /// succeeded by releasing `RESERVE` and rerunning (slice 032,
-    /// ruling 4' (a), review round 1 finding 4).
+    /// ... an open fault (`StorageFull` on an append, a hand-over, a create, a rename or a
+    /// directory creation) fired and the open succeeded by releasing `RESERVE` and rerunning.
     fault_in_open_reserve_released: u64,
-    /// Slice 031: ... over a fault the `CURRENT` read-back consumed
-    /// (`audit_util::read_back_tolerance`).
+    /// ... over a fault the `CURRENT` read-back consumed (`audit_util::read_back_tolerance`).
     fault_in_open_read_back: u64,
-    /// ... an open fault (`StorageFull` on an append, a hand-over, a create
-    /// or a sync) fired on a reserve file and the open succeeded without it
-    /// (ruling 4' (b), review round 1 finding 5; see
-    /// `audit_util::reserve_tolerance`).
+    /// ... an open fault (`StorageFull` on an append, a hand-over, a create or a sync) fired on a
+    /// reserve file and the open succeeded without it (see `audit_util::reserve_tolerance`).
     fault_in_open_reserve_missing: u64,
     /// ... and a later open with free space and no fault recreated it at
     /// full size.
@@ -446,9 +421,8 @@ struct Counters {
     /// ... a rot was applied; and of those, the reopen or a read refused it.
     rot: u64,
     rot_refused: u64,
-    /// Slice 032 (`full` knob, not asserted): a cycle filled the disk; a
-    /// call failed for lack of space; an open found no space and the
-    /// filler was removed.
+    /// With the `full` knob (counted, not asserted): a cycle filled the disk; a call failed for
+    /// lack of space; an open found no space and the filler was removed.
     full_fill: u64,
     full_hit: u64,
     full_freed: u64,
@@ -528,7 +502,7 @@ enum Plan {
     SyncFail {
         at: u64,
     },
-    /// Slice 030 (`faults` knob): arm one `fail_next` fault.
+    /// The `faults` knob: arm one `fail_next` fault.
     Fault {
         at: u64,
         plan: FaultPlan,
@@ -570,10 +544,10 @@ struct Run {
     /// `seqs[i]`: the largest seq returned by a write up to `states[i]`.
     seqs: Vec<Seq>,
     lo: usize,
-    /// Slice 014: the last state an acknowledged write produced.
+    /// The last state an acknowledged write produced.
     acked: usize,
-    /// Slice 014: `Some(acked)` while every crash since the cycle began was
-    /// a `Process` crash, so every acknowledged write must be recovered.
+    /// `Some(acked)` while every crash since the cycle began was a `Process` crash, so every
+    /// acknowledged write must be recovered.
     process_floor: Option<usize>,
     /// The last seq returned in this `Db` session.
     session_seq: Option<Seq>,
@@ -587,34 +561,30 @@ struct Run {
     op: u64,
     trail: Vec<String>,
     c: Counters,
-    /// Slice 030: the opt-in knobs.
+    /// The opt-in knobs.
     knobs: Knobs,
-    /// Slice 030: a `fail_next` fault is armed on `fs` this cycle.
+    /// A `fail_next` fault is armed on `fs` this cycle.
     fault_armed: bool,
-    /// Slice 030: `fs.faults_fired()` when it was armed (the count is
-    /// cumulative over a boot).
+    /// `fs.faults_fired()` when it was armed (the count is cumulative over a boot).
     fault_base: u64,
-    /// Slice 030: the armed fault fails a sync (`FaultPlan::fails_sync`).
+    /// The armed fault fails a sync (`FaultPlan::fails_sync`).
     fault_sync: bool,
-    /// Slice 030: the rot the last crash applied, if any, and whether a
-    /// recovery below `lo` is then allowed.
+    /// The rot the last crash applied, if any, and whether a recovery below `lo` is then allowed.
     rot: Option<(Rot, bool)>,
-    /// Slice 031: the rotted WAL segment's bytes before the flip, to judge
-    /// the rot again after a later crash (see [`Run::rejudge_rot`]).
+    /// The rotted WAL segment's bytes before the flip, to judge the rot again after a later crash
+    /// (see [`Run::rejudge_rot`]).
     rot_before: Option<Vec<u8>>,
-    /// Slice 031 final review: the seq of the first op of the first record
-    /// an allowed rot loss may drop (the rotted record R, or the segment's
-    /// first record for a rot in its header); `None` if it can drop none.
-    /// The loss excuses R and what follows it, never a write acknowledged
-    /// before R's batch ([`Run::rot_floor`]).
+    /// The seq of the first op of the first record an allowed rot loss may drop (the rotted record
+    /// R, or the segment's first record for a rot in its header); `None` if it can drop none. The
+    /// loss excuses R and what follows it, never a write acknowledged before R's batch
+    /// ([`Run::rot_floor`]).
     rot_seq: Option<Seq>,
-    /// Slice 030: the seed ended on a rot that was detected.
+    /// The seed ended on a rot that was detected.
     rot_ended: bool,
-    /// Slice 032: `fs.full_rejections()` when the store last opened.
+    /// `fs.full_rejections()` when the store last opened.
     full_base: u64,
-    /// Slice 032 (ruling 4' (b)): an open succeeded without `RESERVE`
-    /// after a fault on it; the next open with free space and no fault
-    /// must recreate it at full size.
+    /// An open succeeded without `RESERVE` after a fault on it; the next open with free space and
+    /// no fault must recreate it at full size.
     reserve_due: bool,
 }
 
@@ -654,13 +624,12 @@ impl Run {
         }
     }
 
-    /// Slice 032 (`full` knob): the disk ran out of space since the store
-    /// opened.
+    /// With the `full` knob: the disk ran out of space since the store opened.
     fn full_fired(&self) -> bool {
         self.knobs.full && self.fs.full_rejections() > self.full_base
     }
 
-    /// Slice 032 (`full` knob): may fill the disk at the start of a cycle.
+    /// With the `full` knob: may fill the disk at the start of a cycle.
     fn maybe_fill(&mut self) {
         if !self.knobs.full || disk_filled(&self.fs) || !self.rng.chance(1, 3) {
             return;
@@ -672,19 +641,18 @@ impl Run {
         self.c.full_fill += 1;
     }
 
-    /// Slice 030: whether an armed fault has fired on `fs`.
+    /// Whether an armed fault has fired on `fs`.
     fn fault_fired(&self) -> bool {
         self.fault_armed && self.fs.faults_fired() > self.fault_base
     }
 
-    /// Slice 030: an armed fault on a sync has fired on `fs`: the store
-    /// must not reopen before a power loss.
+    /// An armed fault on a sync has fired on `fs`: the store must not reopen before a power loss.
     fn sync_fault_fired(&self) -> bool {
         self.fault_sync && self.fault_fired()
     }
 
-    /// Slice 030: where an aimed open cut lands: within the first `fixed`
-    /// ops, or (`open-cut` knob) anywhere in the open, measured on a fork.
+    /// Where an aimed open cut lands: within the first `fixed` ops, or (`open-cut` knob) anywhere
+    /// in the open, measured on a fork.
     fn open_cut(&mut self, img: &SimFs, fixed: u64) -> u64 {
         if !self.knobs.open_cut {
             return self.rng.below(fixed);
@@ -885,10 +853,10 @@ impl Run {
         }
         if (self.sync_failing || self.fault_fired() || self.full_fired()) && class != Class::Other {
             if self.full_fired() && !self.sync_failing && !self.fault_fired() {
-                // Slice 032: the full-disk oracle.
+                // The full-disk oracle.
                 assert!(
                     is_no_space(e) || matches!(e, Error::Poisoned),
-                    "{}: {class:?} failed on a full disk with {e:?}; want NoSpace (slice 032)",
+                    "{}: {class:?} failed on a full disk with {e:?}; want NoSpace",
                     self.ctx()
                 );
                 self.c.full_hit += 1;
@@ -910,8 +878,8 @@ impl Run {
             return Flow::Crashed;
         }
         if self.fault_fired() {
-            // Slice 030: a read the fault failed. Reads do not poison; if
-            // the fault hit a background read, the next write says so.
+            // A read the fault failed. Reads do not poison; if the fault hit a background read, the
+            // next write says so.
             self.note(format!("{what} failed by the fault: {e}"));
             // Spent: a later error is not the fault's.
             self.fault_armed = false;
@@ -1216,8 +1184,7 @@ impl Run {
                 self.note(format!("open cut after {n}"));
                 img.cut_power_after(n);
             }
-            // Slice 030 (`faults` knob): a fault in the open.
-            // Slice 032 (ruling 3): `RESERVE` before the open, read before a
+            // The `faults` knob: a fault in the open. The length of `RESERVE` is read before the
             // fault is armed (a read could fire it).
             let reserve_before = reserve_len(&img, Path::new(DIR));
             let rejections_before = current_rename_rejections(&img, Path::new(DIR));
@@ -1230,10 +1197,10 @@ impl Run {
                 let record = p.arm(&img, self.seed ^ u64::from(self.cycle));
                 plan = Some((p, record));
             }
-            // Slice 033: paranoid, with no WAL v1 tail tolerance.
+            // Paranoid: a torn unsynced WAL tail must not be refused.
             let r = open_on(&img, paranoid(self.opts(), true));
             let fired = faulted && img.faults_fired() > base;
-            // Slice 030 (ruling): after a failed sync, only a power loss.
+            // After a failed sync, only a power loss.
             let sync_fired = fired && plan.as_ref().is_some_and(|(p, _)| p.fails_sync());
             img.clear_faults();
             if img.is_powered_off() {
@@ -1250,8 +1217,8 @@ impl Run {
                     self.process_floor = None;
                 }
                 img = crash_image(&img, end, &mut self.rng);
-                // Slice 031 (review L2): the floor also goes if eviction
-                // dropped pages of a WAL segment in this process image.
+                // The floor also goes if eviction dropped pages of a WAL segment in this process
+                // image.
                 if !process_floor_holds(&self.knobs, &img, Path::new(DIR)) {
                     self.process_floor = None;
                 }
@@ -1264,10 +1231,9 @@ impl Run {
                     if aimed {
                         img.cut_power_after(u64::MAX);
                     }
-                    // Slice 032 (ruling 4'): an open may
-                    // succeed over a fired fault only (a) by releasing
-                    // `RESERVE` and rerunning, or (b) without `RESERVE`,
-                    // when the fault was out of space on `RESERVE` itself.
+                    // An open may succeed over a fired fault only (a) by releasing `RESERVE` and
+                    // rerunning, or (b) without `RESERVE`, when the fault was out of space on
+                    // `RESERVE` itself.
                     let report = db.recovery_report();
                     let dir = Path::new(DIR);
                     let mut read_back = false;
@@ -1275,9 +1241,8 @@ impl Run {
                         Some((p, record)) if fired => {
                             let on = record.fired_on();
                             let t = reserve_tolerance(p, on.as_deref(), dir, &report);
-                            // Slice 031 (the 032 harness low): the CURRENT
-                            // read-back after a rename onto CURRENT that ran
-                            // out of space consumed the fault.
+                            // The CURRENT read-back after a rename onto CURRENT that ran out of
+                            // space consumed the fault.
                             read_back = t.is_none()
                                 && read_back_tolerance(
                                     p,
@@ -1333,11 +1298,9 @@ impl Run {
                     break db;
                 }
                 Err(e) if fired => {
-                    // Slice 030: the open failed cleanly; retry in the same
-                    // boot, or after a crash.
+                    // The open failed cleanly; retry in the same boot, or after a crash.
                     self.note(format!("open failed by the fault: {e}"));
-                    // Slice 032 (ruling 3): a create_dir before the lock is
-                    // not retried and leaves RESERVE alone.
+                    // A create_dir before the lock is not retried and leaves RESERVE alone.
                     if let Some((p, record)) = &plan {
                         let dir = Path::new(DIR);
                         let on = record.fired_on();
@@ -1366,7 +1329,7 @@ impl Run {
                             self.process_floor = None;
                         }
                         img = crash_image(&img, end, &mut self.rng);
-                        // Slice 031 (review L2), as above.
+                        // As above: the floor goes if eviction dropped pages of a WAL segment.
                         if !process_floor_holds(&self.knobs, &img, Path::new(DIR)) {
                             self.process_floor = None;
                         }
@@ -1376,17 +1339,17 @@ impl Run {
                     continue;
                 }
                 Err(Error::Corruption(e)) if self.rot.is_some() => {
-                    // Slice 030: the rot was detected; the seed ends here.
+                    // The rot was detected; the seed ends here.
                     self.note(format!("open refused the rot: {e}"));
                     self.rot_ended = true;
                     return;
                 }
                 Err(e) if self.knobs.full && disk_filled(&img) => {
-                    // Slice 032: on a full disk an open may fail only with
-                    // NoSpace; once the filler is removed it must succeed.
+                    // On a full disk an open may fail only with NoSpace; once the filler is removed
+                    // it must succeed.
                     assert!(
                         is_no_space(&e),
-                        "{}: an open on a full disk failed with {e:?}; want NoSpace (slice 032)",
+                        "{}: an open on a full disk failed with {e:?}; want NoSpace",
                         self.ctx()
                     );
                     self.note(format!("open found no space ({e}); filler removed"));
@@ -1422,9 +1385,8 @@ impl Run {
         self.session_seq = None;
     }
 
-    /// The first open of a fresh store, cut at a random op count and then
-    /// crashed (a power loss, or a process crash and then a power loss),
-    /// possibly more than once. Reading 7: the reopen gives an empty,
+    /// The first open of a fresh store, cut at a random op count and then crashed (a power loss, or
+    /// a process crash and then a power loss), possibly more than once. The reopen gives an empty,
     /// writable store.
     fn first_open_with_cuts(&mut self) {
         let mut img = self.fs.clone();
@@ -1458,7 +1420,7 @@ impl Run {
                     break db;
                 }
                 Err(e) => panic!(
-                    "{}: open after a cut first open failed (reading 7: the store is new): {e}",
+                    "{}: open after a cut first open failed (the store is new): {e}",
                     self.ctx()
                 ),
             }
@@ -1479,9 +1441,9 @@ impl Run {
         );
     }
 
-    /// The recovered store equals `states[k]` for some `lo <= k <= hi`.
-    /// Slice 030: `None` if a read refused a rot (`Corruption`), which ends
-    /// the seed; after a rot that `rot_loss_allowed`, `k` may be below `lo`.
+    /// The recovered store equals `states[k]` for some `lo <= k <= hi`. `None` if a read refused a
+    /// rot (`Corruption`), which ends the seed; after a rot that `rot_loss_allowed`, `k` may be
+    /// below `lo`.
     fn verify_recovered(&mut self) -> Option<usize> {
         let ctx = self.ctx();
         let db = self.db();
@@ -1491,16 +1453,14 @@ impl Run {
             Err(e) => panic!("{ctx}: scan after reopen: {e}"),
         };
         let hi = self.states.len() - 1;
-        // Slice 014: after process crashes only, every acknowledged write.
-        // This floor holds under `SimFs`'s model, which is milder than Linux
-        // in two ways (see the `fs::sim` module docs, "Known limits"): a
-        // process crash mid-`write(2)` is all or nothing there, where Linux
-        // can leave a short prefix (only of a write not yet acknowledged,
-        // which recovery reads as a torn tail); and after a failed sync the
-        // bytes it lost stay readable in a Process image, where Linux may
-        // evict them. So on Linux, acknowledged unsynced writes made before
-        // a failed sync may be missing after a later process crash, which
-        // this floor would reject; here they are always kept.
+        // After process crashes only, every acknowledged write. This floor holds under `SimFs`'s
+        // model, which is milder than Linux in two ways (see the `fs::sim` module docs, "Known
+        // limits"): a process crash mid-`write(2)` is all or nothing there, where Linux can leave a
+        // short prefix (only of a write not yet acknowledged, which recovery reads as a torn tail);
+        // and after a failed sync the bytes it lost stay readable in a Process image, where Linux
+        // may evict them. So on Linux, acknowledged unsynced writes made before a failed sync may
+        // be missing after a later process crash, which this floor would reject; here they are
+        // always kept.
         let lo = match self.process_floor {
             Some(acked) => acked.max(self.lo),
             None => self.lo,
@@ -1550,10 +1510,8 @@ impl Run {
             Err(e) => panic!("{ctx}: multi_get after reopen: {e}"),
         };
         assert_eq!(got, want, "{ctx}: multi_get after reopen (k = {k})");
-        // IL9+IL10 (§I.8 IL10): with ILV on, a recovered store verifies
-        // clean.
-        // Slice CE: and with `GLUON_CRASH_CODEC` (every packed value
-        // decodes).
+        // With ILV on, or with `GLUON_CRASH_CODEC` (every packed value decodes), a recovered store
+        // verifies clean.
         if (ilv_knob() || codec_knob::on()) && !rotted {
             let r = db
                 .verify()
@@ -1568,24 +1526,12 @@ impl Run {
         Some(k)
     }
 
-    /// Slice 030 (`rot` knob): flips one synced bit of a store file of
-    /// `img` (a table, a manifest, `CURRENT` or a WAL segment; not `lost/`).
-    /// Slice 031: judges a rot again on `img`, a crash image made after it
-    /// (a crash in an open). The flip may lose sync-acked writes once no
-    /// record after the rotted one survives as written: the rotted record
-    /// is then the segment's newest, which `rot_loss_allowed` already
-    /// allows. Seen with the review's M1 tears: a power loss after the rot
-    /// dropped the unsynced record that followed the rotted synced one.
-    /// Slice 033 (WAL v2): only a surviving record whose `synced_end`
-    /// covers the rotted record (is above its start) proves it synced.
-    /// Slice 031 final review: the floor of a recovery after an allowed rot
-    /// loss, given the floor `lo` without it. The loss excuses the rotted
-    /// record R and what follows it, so the floor drops only to the state
-    /// just after the last write before R's batch (every op of which has a
-    /// seq below R's first, `rot_seq`). With nothing the rot can drop, the
-    /// floor stays `lo`. If R's batch precedes this cycle's base state
-    /// (`seqs[0]` is at or above R's seq), the model cannot express the
-    /// state before it, and the floor is 0, as before this bound.
+    /// The floor of a recovery after an allowed rot loss, given the floor `lo` without it. The loss
+    /// excuses the rotted record R and what follows it, so the floor drops only to the state just
+    /// after the last write before R's batch (every op of which has a seq below R's first,
+    /// `rot_seq`). With nothing the rot can drop, the floor stays `lo`. If R's batch precedes this
+    /// cycle's base state (`seqs[0]` is at or above R's seq), the model cannot express the state
+    /// before it, and the floor is 0.
     fn rot_floor(&self, lo: usize) -> usize {
         let Some(r_seq) = self.rot_seq else {
             return lo;
@@ -1597,6 +1543,10 @@ impl Run {
         lo.min(before)
     }
 
+    /// Judges a rot again on `img`, a crash image made after it (a crash in an open). The flip may
+    /// lose sync-acked writes once no later record proves that the rotted one had been synced; the
+    /// proof is a surviving record whose `synced_end` is above the rotted record's start. A power
+    /// loss after the rot can drop such records: they may have been unsynced.
     fn rejudge_rot(&mut self, img: &SimFs) {
         let (Some((r, allowed)), Some(before)) = (self.rot.as_mut(), self.rot_before.as_ref())
         else {
@@ -1605,9 +1555,8 @@ impl Run {
         if *allowed {
             return;
         }
-        // Slice 031 final review: a segment the open deleted (a cut open at
-        // step 9) says nothing about which records survive; leave `allowed`
-        // as it is.
+        // A segment the open deleted (a cut open at step 9) says nothing about which records
+        // survive; leave `allowed` as it is.
         let Ok(now) = gluon_storage::fs::Fs::read_all(img, &r.path) else {
             return;
         };
@@ -1634,6 +1583,8 @@ impl Run {
         }
     }
 
+    /// With the `rot` knob: may flip one synced bit of a store file of `img` (a table, a manifest,
+    /// `CURRENT` or a WAL segment; not `lost/`).
     fn maybe_rot(&mut self, img: &SimFs) {
         if !self.knobs.rot || !self.rng.chance(1, 4) {
             return;
@@ -1662,18 +1613,8 @@ impl Run {
     }
 }
 
-/// Slice 030: whether a flip at `r` may lose sync-acked writes without an
-/// error. Only in a WAL segment (`seg`, its bytes before the flip): in its
-/// header, or (slice 033, WAL v2) in a record that no later record's
-/// `synced_end` covers (`audit_util::wal_rot_loss_allowed`).
-///
-/// The header case is a gap no slice-030 fix closes: an invalid header in
-/// the newest segment makes it garbage, so its records are dropped silently
-/// (`src/wal.rs`: "the newest invalid header is garbage"). Recorded in the
-/// slice 030 test report.
-/// Slice 031 final review: the seq of the first op of the first record a
-/// rot at `off` of the WAL segment `seg` (its bytes before the flip) may
-/// drop: the record holding `off`, or the first record for a rot in the
+/// The seq of the first op of the first record a rot at `off` of the WAL segment `seg` (its bytes
+/// before the flip) may drop: the record holding `off`, or the first record for a rot in the
 /// segment header; `None` past the records or in a segment without any.
 fn first_lost_seq(seg: &[u8], off: usize) -> Option<Seq> {
     let recs = audit_util::wal_records(seg);
@@ -1686,6 +1627,10 @@ fn first_lost_seq(seg: &[u8], off: usize) -> Option<Seq> {
     Some(u64::from_le_bytes(seg[at..at + 8].try_into().unwrap()))
 }
 
+/// Whether a flip at `r` may lose sync-acked writes without an error: only in a WAL segment (`seg`,
+/// its bytes before the flip), in its header or in a record that no later record's `synced_end`
+/// covers (`audit_util::wal_rot_loss_allowed`). In the header because an invalid one in the newest
+/// segment can read as a create that a crash tore, so its records are dropped silently.
 fn rot_loss_allowed(r: &Rot, seg: Option<&[u8]>) -> bool {
     let Some(seg) = seg else { return false };
     audit_util::wal_rot_loss_allowed(seg, r.offset as usize)
@@ -1693,7 +1638,7 @@ fn rot_loss_allowed(r: &Rot, seg: Option<&[u8]>) -> bool {
 
 fn crash_cycles(seed: u64) -> Counters {
     let mut r = Run::new(seed);
-    // Most seeds cut the first open of the fresh store (reading 7).
+    // Most seeds cut the first open of the fresh store.
     if r.rng.chance(3, 4) {
         r.first_open_with_cuts();
     } else {
@@ -1723,8 +1668,7 @@ fn crash_cycles(seed: u64) -> Counters {
                 r.c.fault_in_run += 1;
             }
             r.after_sync_failure(write);
-            // Slice 030 (ruling): no same-boot reopen after a failed sync
-            // fault; the power loss below comes first.
+            // No same-boot reopen after a failed sync fault; the power loss below comes first.
             if !r.sync_fault_fired() && r.rng.chance(1, 2) {
                 // Same boot, no crash: reopen over the pages a failed sync
                 // left readable but not durable (the fsyncgate shape).
@@ -1732,8 +1676,7 @@ fn crash_cycles(seed: u64) -> Counters {
                 r.drop_db();
                 r.fs.set_fail_syncs(false);
                 r.fs.clear_faults();
-                // Slice 031 (`evict`): the kernel may have evicted the
-                // pages the failed sync lost.
+                // With the `evict` knob the kernel may have evicted the pages the failed sync lost.
                 let fs = r.fs.clone();
                 evict_same_boot(&r.knobs, &fs, &mut r.rng);
                 r.reopen(fs, false);
@@ -1746,8 +1689,8 @@ fn crash_cycles(seed: u64) -> Counters {
         if flow == Flow::Go {
             r.c.crash_between_ops += 1;
         }
-        // Slice 030 (ruling): after a failed sync fault, a power loss; a
-        // process crash would keep the page cache, as the same boot does.
+        // After a failed sync fault, a power loss; a process crash would keep the page cache, as
+        // the same boot does.
         let end = if force_power_loss || r.sync_fault_fired() {
             End::PowerLoss
         } else {
@@ -1768,9 +1711,8 @@ fn crash_cycles(seed: u64) -> Counters {
         let img = crash_image(&r.fs, end, &mut r.rng);
         r.drop_db();
         crashes += 1;
-        // Slice 031 (`evict`, review L2): if the process image evicted
-        // pages a failed WAL sync lost, only sync-acknowledged writes are
-        // owed.
+        // If the process image evicted pages a failed WAL sync lost, only sync-acknowledged writes
+        // are owed.
         if end == End::Process && process_floor_holds(&r.knobs, &img, Path::new(DIR)) {
             r.process_floor = Some(r.acked);
         }
@@ -1782,7 +1724,7 @@ fn crash_cycles(seed: u64) -> Counters {
             r.c.rot_refused += 1;
         }
         if r.rot.is_some() {
-            // Slice 030: a rot ends the seed once it is verified.
+            // A rot ends the seed once it is verified.
             break;
         }
         force_power_loss = end == End::Process && r.rng.chance(1, 2);
@@ -1797,9 +1739,7 @@ fn crash_cycles(seed: u64) -> Counters {
     r.c
 }
 
-/// Criterion 2 (and 3 and the amendment's same-boot cycle, inside the
-/// harness): random ops, random faults, at least 3 crash cycles per seed,
-/// and every recovery a valid prefix.
+/// Random ops, random faults, at least 3 crash cycles per seed, and every recovery a valid prefix.
 #[test]
 fn crash_cycles_recover_a_valid_prefix() {
     let per_seed = for_each_seed("crash_cycles_recover_a_valid_prefix", crash_cycles);
@@ -1811,7 +1751,7 @@ fn crash_cycles_recover_a_valid_prefix() {
         "crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}",
         per_seed.len()
     );
-    // Slice 031 (review L5): what the new knobs changed.
+    // How many images each device-model knob changed.
     eprintln!("crash: knob firings: {}", audit_util::knob_firings());
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;
@@ -1840,7 +1780,7 @@ fn crash_cycles_recover_a_valid_prefix() {
         ),
         ("reopen, no ops, power loss", c.reopen_then_power_loss),
         (
-            "process crash after unsynced acknowledged writes (slice 014)",
+            "process crash after unsynced acknowledged writes",
             c.process_crash_unsynced_acks,
         ),
     ];
@@ -2030,10 +1970,9 @@ fn failed_flush_poisons_and_reads_keep_working() {
     });
 }
 
-/// The amendment's fsyncgate cycle: a sync fails, the store is reopened in
-/// the same boot with no crash (or after a process crash), and then power
-/// is lost. What the reopen recovered, and everything acknowledged after
-/// it, must survive the power loss exactly.
+/// The fsyncgate cycle: a sync fails, the store is reopened in the same boot with no crash (or
+/// after a process crash), and then power is lost. What the reopen recovered, and everything
+/// acknowledged after it, must survive the power loss exactly.
 #[test]
 fn failed_sync_then_same_boot_reopen_then_power_loss() {
     for_each_seed(
@@ -2113,11 +2052,11 @@ fn failed_sync_then_same_boot_reopen_then_power_loss() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS`
+// (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `crash`: range ops (bounded and unbounded) in the random mix; `get`, scans both ways and `get_at` on live snapshots.
+/// Range ops (bounded and unbounded) in the random mix; `get`, scans both ways and `get_at` on live
+/// snapshots.
 #[test]
 fn range_deletes_in_the_random_mix() {
     rdel_e2e_util::crash_cases::random_mix();

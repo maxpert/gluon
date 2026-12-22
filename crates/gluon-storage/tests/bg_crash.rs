@@ -1,7 +1,6 @@
-//! Slice 018, acceptance 4: crashes during background flush and compaction,
-//! driven deterministically by `Db::run_background_once` in
-//! `Background::Manual` mode over `SimFs` (`bg_util` explains the
-//! `HookFs` seam and the `Manual` reading).
+//! Crashes during background flush and compaction, driven deterministically by
+//! `Db::run_background_once` in `Background::Manual` mode over `SimFs` (`bg_util` explains the
+//! `HookFs` seam and what `Manual` mode does).
 //!
 //! # The model
 //!
@@ -29,15 +28,13 @@
 //! - power cut after a random number of operations inside a flush step or
 //!   a compaction step;
 //! - a write cut while sealed memtables wait for their flush;
-//! - a random cut anywhere: at one of the mutating operations the rest of
-//!   the cycle makes, as counted on a dry run of the cycle (slice 040
-//!   review, L1; `Run::scale_cut`);
+//! - a random cut anywhere: at one of the mutating operations the rest of the cycle makes, as
+//!   counted on a dry run of the cycle (`Run::scale_cut`);
 //! - every sync failing from just before a flush step;
 //! - nothing.
 //!
-//! The hook-cut steps also check the durability order of rule 3: tables
-//! and the directory are synced before the manifest edit, and inputs are
-//! removed only after the edit is synced.
+//! The hook-cut steps also check the durability order: tables and the directory are synced before
+//! the manifest edit, and inputs are removed only after the edit is synced.
 //!
 //! A cycle ends in a power loss, a process crash, or a process crash and
 //! then a power loss of its image; after a sync failure it may instead
@@ -50,20 +47,17 @@
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness:
 //!
-//! - `tears` (slice 030): zero extension on power loss, partial process
-//!   writes and counted `create_dir_all` (G5, G6, G9);
-//! - `open-cut` (slice 031): a reopen may be cut anywhere in the open,
-//!   crashed and retried (`audit_util::cut_opens`);
-//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on every
-//!   `SimFs` of the run (G3, G4, G14);
-//! - `evict` (slice 031): process images, and the same-boot reopen after a
-//!   sync failure, may evict what the failed sync lost (G7). The model owes
-//!   only sync-acknowledged writes here already, so it is unchanged.
+//! - `tears`: zero extension on power loss, partial process writes and counted `create_dir_all`;
+//! - `open-cut`: a reopen may be cut anywhere in the open, crashed and retried
+//!   (`audit_util::cut_opens`);
+//! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of the run;
+//! - `evict`: process images, and the same-boot reopen after a sync failure, may evict what the
+//!   failed sync lost. The model here owes only sync-acknowledged writes, so it needs no change for
+//!   this knob.
 //!
-//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
-//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
-//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
-//! v2 synced-length watermark tells such a tail from damage by proof.
+//! Every reopen is paranoid, as the store's default, and a refusal of a torn or stale unsynced WAL
+//! tail fails the seed: the synced-length watermark of WAL v2 tells such a tail from damage by
+//! proof.
 //!
 //! Not honoured: `faults`, `rot`, `full`. This suite injects its faults at
 //! precise background steps through hooks, and its oracle models only a
@@ -135,7 +129,7 @@ fn rand_bytes(rng: &mut SimRng, n: u64) -> Vec<u8> {
 }
 
 fn rand_value(rng: &mut SimRng) -> Vec<u8> {
-    // Slice CE: `GLUON_CRASH_CODEC` adds compressible candidates.
+    // `GLUON_CRASH_CODEC` adds compressible candidates.
     codec_knob::value(rng, |rng| {
         let n = match rng.below(16) {
             0 => 0,
@@ -176,10 +170,9 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
     (b, after)
 }
 
-/// Small sizes, varied per seed, so that memtables seal, WAL segments roll
-/// and compactions trigger often. `Manual` mode throughout.
-/// Slice CC (IL9+IL10 minor 7): `cycle` picks the layout under
-/// `GLUON_CRASH_ILV=switch` ([`ilv_layout`]).
+/// Small sizes, varied per seed, so that memtables seal, WAL segments roll and compactions trigger
+/// often. `Manual` mode throughout. `cycle` picks the layout under `GLUON_CRASH_ILV=switch`
+/// ([`ilv_layout`]).
 fn options(seed: u64, cycle: u32) -> Options {
     let mut r = SimRng::new(seed ^ 0x0180_0180);
     {
@@ -206,16 +199,12 @@ fn options(seed: u64, cycle: u32) -> Options {
     }
 }
 
-/// IL9+IL10 (design 06 §I.4.5, §I.8 IL10): `GLUON_CRASH_ILV=<max_back>`
-/// runs the harness with `value_layout: Interleaved { max_back }`, and
-/// every recovered store must then also verify clean (`Db::verify`);
-/// unset, `Runs` and no verify, as before.
+/// `GLUON_CRASH_ILV=<max_back>` runs the harness with `value_layout: Interleaved { max_back }`, and
+/// every recovered store must then also verify clean (`Db::verify`); unset, `Runs` and no verify.
 ///
-/// Slice CC (IL9+IL10 minor 7): `GLUON_CRASH_ILV=switch`, as in
-/// `crash.rs`: every open of cycle `c` uses `Runs` when `c` is even and
-/// `Interleaved { max_back }` when it is odd, `max_back` = 1 + seed mod
-/// 16, so a store holds both kinds of table and compactions convert them;
-/// every recovered store verifies clean.
+/// `GLUON_CRASH_ILV=switch`, as in `crash.rs`: every open of cycle `c` uses `Runs` when `c` is even
+/// and `Interleaved { max_back }` when it is odd, `max_back` = 1 + seed mod 16, so a store holds
+/// both kinds of table and compactions convert them; every recovered store verifies clean.
 fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
     match std::env::var("GLUON_CRASH_ILV") {
         Ok(s) if s.trim() == "switch" => {
@@ -237,9 +226,8 @@ fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
     }
 }
 
-/// IL9+IL10: with `GLUON_CRASH_ILV` set, `db` must verify clean.
-/// Slice CE: and with `GLUON_CRASH_CODEC` set (every packed value
-/// decodes).
+/// With `GLUON_CRASH_ILV` set, `db` must verify clean; so it must with `GLUON_CRASH_CODEC` set
+/// (every packed value decodes).
 fn verify_if_ilv(db: &Db, ctx: &str) {
     if std::env::var_os("GLUON_CRASH_ILV").is_none() && !codec_knob::on() {
         return;
@@ -377,7 +365,7 @@ fn log_ev(log: &Log, ev: &Ev<'_>) {
 }
 
 struct Run {
-    /// Slice 030/031: the opt-in knobs.
+    /// The opt-in knobs.
     knobs: audit_util::Knobs,
     rng: SimRng,
     seed: u64,
@@ -823,8 +811,8 @@ impl Run {
         log.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Rule 3 before a manifest edit: every table the step created was
-    /// synced, and the store directory was synced after the last of them.
+    /// The durability order before a manifest edit: every table the step created was synced, and
+    /// the store directory was synced after the last of them.
     fn assert_synced_before_edit(&self, what: &str, log: &[(&'static str, PathBuf)]) {
         let dir = Path::new(DIR);
         let created: Vec<&PathBuf> = log
@@ -925,8 +913,7 @@ impl Run {
                     "compaction (delete)",
                     |ev| matches!(ev, Ev::Remove(p) if is_table(p)),
                 );
-                // Rule 3: an input goes only after the edit dropping it is
-                // synced.
+                // An input goes only after the edit dropping it is synced.
                 let edit = log
                     .iter()
                     .rposition(|(k, p)| *k == "append" && is_manifest(p))
@@ -1027,13 +1014,11 @@ impl Run {
         }
     }
 
-    /// Slice 040 review (L1): a random cut lands on one of the mutating
-    /// operations the cycle makes from op `at` on, counted on a dry run
-    /// ([`Run::rehearse`]), not after a fixed `below(300)`: a table v2
-    /// step makes far fewer operations than a v1 one (whole 4 KiB pages,
-    /// one append each), so a fixed range mostly ran past the cycle's end
-    /// and no cut ever landed inside a step. The offset is drawn from its
-    /// own generator, so the cycle's ops draw what the dry run drew.
+    /// A random cut lands on one of the mutating operations the cycle makes from op `at` on,
+    /// counted on a dry run ([`Run::rehearse`]), not after a fixed number: a table step makes few
+    /// operations (whole 4 KiB pages, one append each), so a cut drawn from a wide fixed range
+    /// would mostly fall past the cycle's end and never land inside a step. The offset is drawn
+    /// from its own generator, so the cycle's ops draw what the dry run drew.
     fn scale_cut(&mut self, n_ops: u64, plan: Plan) -> Plan {
         let Plan::Cut { at, .. } = plan else {
             return plan;
@@ -1122,9 +1107,8 @@ impl Run {
         Flow::Go
     }
 
-    /// Requirement 7 in `Manual` mode: after a background sync failure,
-    /// writes are `Poisoned`, steps fail, and reads and snapshots still see
-    /// every write that was published.
+    /// In `Manual` mode: after a background sync failure, writes are `Poisoned`, steps fail, and
+    /// reads and snapshots still see every write that was published.
     fn after_sync_failure(&mut self, failed_write: bool) {
         let ctx = self.ctx();
         let db = self.db();
@@ -1171,8 +1155,7 @@ impl Run {
     // -- reopen ---------------------------------------------------------------
 
     fn reopen(&mut self, mut img: SimFs) {
-        // Slice 031 (`open-cut`): the open may be cut anywhere, crashed and
-        // retried.
+        // The `open-cut` knob: the open may be cut anywhere, crashed and retried.
         let o = self.opts();
         let cuts = audit_util::cut_opens(&self.knobs, &mut img, &mut self.rng, |f| {
             open(Arc::new(f.clone()), o.clone())
@@ -1182,7 +1165,7 @@ impl Run {
         }
         self.sim = img;
         self.fs = HookFs::over(&self.sim);
-        // Slice 033: paranoid, with no WAL v1 tail tolerance.
+        // Paranoid: a torn unsynced WAL tail must not be refused.
         let db = open(self.fs.clone(), audit_util::paranoid(self.opts(), true))
             .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
         self.db = Some(db);
@@ -1260,8 +1243,7 @@ fn crash_cycles(seed: u64) -> Counters {
                 r.drop_db();
                 r.sim.set_fail_syncs(false);
                 let sim = r.sim.clone();
-                // Slice 031 (`evict`): what the failed sync lost may be
-                // evicted before the reopen.
+                // The `evict` knob: what the failed sync lost may be evicted before the reopen.
                 audit_util::evict_same_boot(&r.knobs, &sim, &mut r.rng);
                 r.reopen(sim);
                 r.c.same_boot_reopen += 1;
@@ -1293,9 +1275,8 @@ fn crash_cycles(seed: u64) -> Counters {
     r.c
 }
 
-/// Acceptance 4: crashes during background flushes and compactions, at
-/// precise points and at random ones, recover a valid prefix holding every
-/// acknowledged synced write, over several crash cycles per seed.
+/// Crashes during background flushes and compactions, at precise points and at random ones, recover
+/// a valid prefix holding every acknowledged synced write, over several crash cycles per seed.
 #[test]
 fn background_crash_cycles_recover_a_valid_prefix() {
     let per_seed = for_each_seed(
@@ -1310,7 +1291,7 @@ fn background_crash_cycles_recover_a_valid_prefix() {
         "background_crash_cycles_recover_a_valid_prefix: {} seeds, {c:#?}",
         per_seed.len(),
     );
-    // Slice 031 (review L5): what the new knobs changed.
+    // How many images each device-model knob changed.
     eprintln!("bg_crash: knob firings: {}", audit_util::knob_firings());
     if per_seed.len() < SEEDS_FOR_COUNTERS {
         return;
@@ -1375,21 +1356,19 @@ fn flush_cut_before_its_edit_with_a_newer_sealed_memtable_loses_nothing_synced()
             };
             let img = crash_image(&r.sim, end, &mut r.rng);
             r.drop_db();
-            // Slice CE: the reopen starts cycle 1, so under
-            // `GLUON_CRASH_CODEC=switch` it opens with compression on (the
-            // first open, cycle 0, had it off); no effect without the knobs
-            // but `GLUON_CRASH_ILV=switch`'s layout switch.
+            // The reopen starts cycle 1, so under `GLUON_CRASH_CODEC=switch` it opens with
+            // compression on (the first open, cycle 0, had it off). Without the knobs this changes
+            // nothing; under `GLUON_CRASH_ILV=switch` it also switches the layout.
             r.cycle += 1;
             r.reopen(img);
             assert_db_eq(r.db(), &want, &r.u, "after the flush crash");
             let f = r.drain();
             assert_eq!(f, Flow::Go, "{}", r.ctx());
             assert_db_eq(r.db(), &want, &r.u, "after the flush crash, drained");
-            // Slice CE: the only flush before the crash was cut before its
-            // edit, so the recovery holds no table of it, and what it
-            // recovered may still be all in memtables after the drain.
-            // Under `GLUON_CRASH_CODEC` a flush of it then writes the
-            // packed tables the knob asks for: verify (and count) them.
+            // The only flush before the crash was cut before its edit, so the recovery holds no
+            // table of it, and what it recovered may still be all in memtables after the drain.
+            // Under `GLUON_CRASH_CODEC` a flush of it then writes the packed tables the knob asks
+            // for: verify (and count) them.
             if codec_knob::on() {
                 r.db()
                     .flush()
@@ -1402,25 +1381,24 @@ fn flush_cut_before_its_edit_with_a_newer_sealed_memtable_loses_nothing_synced()
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS`
+// (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `bg_crash`: cuts inside a flush with fragments and inside a compaction whose fragments span output cuts.
+/// Cuts inside a flush with fragments and inside a compaction whose fragments span output cuts.
 #[test]
 fn range_deletes_cut_inside_flush_and_compaction() {
     rdel_e2e_util::crash_cases::cut_inside_flush_and_compaction();
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049e §5.7: compaction GC (new functions only; the cases live in
-// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Garbage collection of range-deleted data in compactions (the cases live in
+// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n`.
 
 #[path = "rdel_gc_util/crash_cases.rs"]
 mod rdel_gc_crash;
 
-/// Slice 049e §5.7 `bg_crash`: cuts inside triggered compactions that drop versions and floors at a non-bottom level, with data beneath part of the range.
+/// Cuts inside triggered compactions that drop versions and floors at a non-bottom level, with data
+/// beneath part of the range.
 #[test]
 fn range_deletes_gc_cut_inside_gc_compaction() {
     rdel_gc_crash::cut_inside_gc_compaction();

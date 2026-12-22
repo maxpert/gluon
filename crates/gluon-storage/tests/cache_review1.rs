@@ -1,12 +1,10 @@
-//! Slice 012, review 1 regression tests (implementer).
+//! The block cache with large blocks in a scan, and which files `StdFs::uncached()` leaves cached.
 //!
-//! - **L2.** A scan's iterator must not carry a large block's buffer into
-//!   the blocks after it: those are cached and charged at their own size
-//!   (payload plus the 16-byte trailer, plus `ENTRY_OVERHEAD`), even when
-//!   the large block itself is too big to cache.
-//! - **L3.** `StdFs::uncached()` leaves files that are not tables (WAL,
-//!   manifest, anything not named `*.gtb`) in the page cache: their
-//!   descriptors lack `F_NOCACHE` (macOS).
+//! - A scan's iterator must not carry a large block's buffer into the blocks after it: those are
+//!   cached and charged at their own size (payload plus the 16-byte trailer, plus
+//!   `ENTRY_OVERHEAD`), even when the large block itself is too big to cache.
+//! - `StdFs::uncached()` leaves files that are not tables (WAL, manifest, anything not named
+//!   `*.gtb`) in the page cache: their descriptors lack `F_NOCACHE` (macOS).
 
 use std::io;
 use std::path::Path;
@@ -93,13 +91,10 @@ impl RecordingFs {
     }
 }
 
-/// L2: a value larger than the cache's one shard sits between small
-/// blocks. After a scan, every small block is cached (a second scan reads
-/// only the large value) and no entry charges more than one 4 KiB unit
-/// plus its overhead. Slice 040 re-baseline (format-neutral): the usage
-/// was checked against v1's framed block bytes, from the v1 footer; table
-/// v2 caches 4 KiB pages and reads ahead several per read, so the premise
-/// counts cache entries rather than reads.
+/// A value larger than the cache's one shard sits between small blocks. After a scan, every small
+/// block is cached (a second scan reads only the large value) and no entry charges more than one 4
+/// KiB unit plus its overhead. A scan reads ahead several pages per read, so the premise counts
+/// cache entries rather than reads.
 #[test]
 fn large_uncacheable_block_does_not_spoil_the_blocks_after_it() {
     const CAP: u64 = 256 << 10; // One shard by `shard_count`.

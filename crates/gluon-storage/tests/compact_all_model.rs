@@ -1,5 +1,4 @@
-//! Slice 023, acceptance 2: a model differential of `Db::compact_all` in
-//! every mode.
+//! A model differential of `Db::compact_all` in every mode.
 //!
 //! Random puts, deletes and batches over a key universe with edge keys
 //! (empty, `00`, `FF` runs), snapshots taken and released, flushes (by size
@@ -13,14 +12,12 @@
 //! - before and after it, every live snapshot reads exactly the model at
 //!   its seq (`get_at` of every key, a full `scan_at`), and the latest view
 //!   is the model's newest;
-//! - after it, every table is in one level D, at least the deepest level
-//!   that held a table before the call (L1 if only L0 did), and D holds
-//!   exactly the model's surviving versions (`compact_all_util::surviving`
-//!   at the oldest live snapshot, or the last seq): in particular no
-//!   tombstone is left when no snapshot is live, since D is the bottom.
-//!   (`compact_all`'s flush may run the triggers, as `flush()` does in
-//!   `Inline` and `Manual`, which can make D deeper than before the call;
-//!   the spec computes D after the flush.)
+//! - after it, every table is in one level D, at least the deepest level that held a table before
+//!   the call (L1 if only L0 did), and D holds exactly the model's surviving versions
+//!   (`compact_all_util::surviving` at the oldest live snapshot, or the last seq): in particular no
+//!   tombstone is left when no snapshot is live, since D is the bottom. (`compact_all`'s flush may
+//!   run the triggers, as `flush()` does in `Inline` and `Manual`, which can make D deeper than
+//!   before the call; D is computed after the flush.)
 //! - In `Threads`, the compaction worker may move D on once the call
 //!   returns, if D is over its target: the test then calls `compact()`,
 //!   which waits for it, and checks that the levels above D are empty and

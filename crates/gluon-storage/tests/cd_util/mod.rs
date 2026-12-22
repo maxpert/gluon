@@ -1,9 +1,8 @@
-//! Slice CD (C8 + C10; design 06 §5.1-§5.5, §I.3, §I.8): shared support
-//! for `tests/cd_get.rs` and `tests/cd_scan.rs`. Built on `tests/cc_util`'s
-//! packed store (read its module docs); binaries that include this module
-//! also include `cc_util`, `verify_util` and `audit_util`.
+//! Shared support for `tests/cd_get.rs` and `tests/cd_scan.rs`. Built on `tests/cc_util`'s packed
+//! store (read its module docs); binaries that include this module also include `cc_util`,
+//! `verify_util` and `audit_util`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::Db::decoder_pool_stats() -> compress::PoolStats
@@ -14,16 +13,13 @@
 //!
 //! # The oracles
 //!
-//! - **The raw twin** (`cc_util::Twin::Raw`): the uncompressed store built
-//!   by the CB builder from the same entries. Every read of the packed
-//!   store answers what the raw twin answers.
-//! - **The stored twin** (`cc_util::Twin::Stored`): each packed value's
-//!   stored bytes written as a raw value. The builder places a value by
-//!   its stored length, so the twin's group region is the packed table's
-//!   page for page ([`check_same_layout`] asserts it); a packed get or scan
-//!   must read and cache exactly what the twin does (§5.1: "the cache
-//!   holds stored pages, exactly as today"; §5.2: "No second page"), plus
-//!   the dictionary region once (§5.3 "Cold dictionary").
+//! - **The raw twin** (`cc_util::Twin::Raw`): the uncompressed store built by `Table2Builder` from
+//!   the same entries. Every read of the packed store answers what the raw twin answers.
+//! - **The stored twin** (`cc_util::Twin::Stored`): each packed value's stored bytes written as a
+//!   raw value. The builder places a value by its stored length, so the twin's group region is the
+//!   packed table's page for page ([`check_same_layout`] asserts it); a packed get or scan must
+//!   read and cache exactly what the twin does (the cache holds stored pages, never decoded ones),
+//!   plus the dictionary region once.
 //! - **The decode counter**: `Db::decoder_pool_stats().decodes`.
 //! - **Reads**: [`ReadLog`], every read of a table file.
 
@@ -439,8 +435,7 @@ pub fn edge_spec(spec: Spec) -> Spec {
 /// dictionary's source bytes (`None`: slot 0).
 pub type TableSpec = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
 
-/// Slice CD: a store of several L0 tables, each one flush, each repacked
-/// with its own dictionary (or none).
+/// A store of several L0 tables, each one flush, each repacked with its own dictionary (or none).
 #[derive(Debug, Clone)]
 pub struct Multi {
     pub fs: SimFs,
@@ -544,12 +539,11 @@ pub fn dict_of(n: usize, salt: u64) -> Vec<u8> {
     text(&mut SimRng::new(0xCD_D1C7 ^ salt), n)
 }
 
-/// The current `(key, value)` of a valid iterator, under the lazy-decode
-/// ruling (modelled on RocksDB's iterator status): `value()` decodes on
-/// its first call; if that fails it returns `None`, the iterator records
-/// a sticky `Corruption`, and the next step (`next` when `!rev`, else
-/// `prev`) returns it. So a `None` here takes that step and returns its
-/// `Err`; a step that then succeeds breaks the ruling and panics.
+/// The current `(key, value)` of a valid iterator, under the lazy-decode rule (modelled on
+/// RocksDB's iterator status): `value()` decodes on its first call; if that fails it returns
+/// `None`, the iterator records a sticky `Corruption`, and the next step (`next` when `!rev`, else
+/// `prev`) returns it. So a `None` here takes that step and returns its `Err`; a step that then
+/// succeeds breaks the rule and panics.
 pub fn pair(
     it: &mut gluon_storage::DbIter<'_>,
     rev: bool,

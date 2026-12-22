@@ -1,10 +1,8 @@
-//! Slice 046, §9 "Targeted microbenchmark" (`#[ignore]`; not a red test):
-//! the adaptive I/O gate, `adaptive_io` off (A) against on (B),
-//! interleaved in one process, at least 5 passes, judged by the per-pass
-//! ratio B / A. 1M keys on the RAM disk; every store is loaded once,
-//! through `StdFs::uncached()` (§14: a buffered load leaves table pages in
-//! the macOS file cache, and `F_NOCACHE` reads of them then cost about
-//! 1 µs instead of the device's 9.3 to 10 µs).
+//! Microbenchmark of the adaptive I/O gate (`#[ignore]`): `adaptive_io` off (A) against on (B),
+//! interleaved in one process, at least 5 passes, judged by the per-pass ratio B / A. 1M keys on
+//! the RAM disk; every store is loaded once, through `StdFs::uncached()` (a buffered load leaves
+//! table pages in the macOS file cache, and `F_NOCACHE` reads of them then cost about 1 µs instead
+//! of the device's 9.3 to 10 µs).
 //!
 //! Cells (`GLUON_AIO_BENCH_CELLS`, default all but `load`):
 //!
@@ -48,13 +46,11 @@
 //! `GLUON_AIO_BENCH_PASSES` (default 5), `GLUON_AIO_BENCH_MODES` (default
 //! `off,on`; each pass alternates which runs first).
 //!
-//! Rows: `aio_bench row: pass=.. cell=.. mode=.. value=.. readers=.. ops=..
-//! ns_per_op=.. p99_ns=.. kops=.. reads_per_op=.. T=.. B=.. g=.. Pc=..
-//! waits_per_op=.. in_flight_avg=..`; then `aio_bench ratio: cell=..
-//! value=.. readers=.. pass=.. on_over_off=..` per pass; at the end
-//! `aio_bench check15: value=1500 readers=.. median_on_over_off=..
-//! verdict=..` for readers 1, 4 and 8 (§15: no slower than `off`; the test
-//! fails if a cell's median ratio is below 0.98).
+//! Rows: `aio_bench row: pass=.. cell=.. mode=.. value=.. readers=.. ops=.. ns_per_op=.. p99_ns=..
+//! kops=.. reads_per_op=.. T=.. B=.. g=.. Pc=.. waits_per_op=.. in_flight_avg=..`; then `aio_bench
+//! ratio: cell=.. value=.. readers=.. pass=.. on_over_off=..` per pass; at the end `aio_bench
+//! check15: value=1500 readers=.. median_on_over_off=.. verdict=..` for readers 1, 4 and 8 (the
+//! gate must be no slower than `off`: the test fails if a cell's median ratio is below 0.98).
 
 mod aio_util;
 
@@ -114,9 +110,9 @@ fn store_path(value: usize, keys: u64, suffix: &str) -> PathBuf {
     bench_dir().join(format!("aio-{value}-{keys}{suffix}"))
 }
 
-/// §15: the budget holds the cache. The default 256 MiB budget fits its
-/// default 8 MiB cache; the bench's cache (5% of the 1.5 KB store is about
-/// 78 MB) is added on top, so every other share keeps its default size.
+/// The memory budget includes the block cache. The default 256 MiB budget fits its default 8 MiB
+/// cache; the bench's cache (5% of the 1.5 KB store is about 78 MB) is added on top, so every other
+/// share keeps its default size.
 fn opts(adaptive: bool, gap: u8, cache: u64) -> Options {
     let mut o = Options::legacy_runs();
     o.background = Background::Threads;
@@ -292,11 +288,10 @@ fn uncached_get(pass: u64, value_len: usize, readers: usize, modes: &[String]) -
     Some(b / a)
 }
 
-/// §15's check: the 1.5 KB `uncached_get` cells at readers 1, 4 and 8 are
-/// no slower with the controller on than off. Judged on the median of the
-/// per-pass ratios, at 0.98 or more (the 2% §15 allows the other cells;
-/// one pass's noise does not decide). Prints one row per cell, then fails
-/// if any cell is slower.
+/// The pass condition: the 1.5 KB `uncached_get` cells at readers 1, 4 and 8 are no slower with the
+/// controller on than off. Judged on the median of the per-pass ratios, at 0.98 or more (2% is left
+/// for noise, and one noisy pass does not decide). Prints one row per cell, then fails if any cell
+/// is slower.
 fn check_15(ratios: &BTreeMap<(usize, usize), Vec<f64>>) {
     let mut slower = Vec::new();
     for readers in [1usize, 4, 8] {
@@ -322,7 +317,7 @@ fn check_15(ratios: &BTreeMap<(usize, usize), Vec<f64>>) {
     }
     assert!(
         slower.is_empty(),
-        "§15: 1.5 KB uncached_get is slower with adaptive_io on: {slower:?} (readers, median on/off)"
+        "1.5 KB uncached_get is slower with adaptive_io on: {slower:?} (readers, median on/off)"
     );
 }
 

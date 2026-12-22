@@ -1,12 +1,11 @@
-//! Slice CE (C9b, C9e; design 06 §I.4.5): the `GLUON_CRASH_CODEC` knob of
-//! the crash harnesses `crash`, `bg_crash` and `compact_all_crash`.
+//! The `GLUON_CRASH_CODEC` knob of the crash harnesses `crash`, `bg_crash` and `compact_all_crash`.
 //!
 //! - `GLUON_CRASH_CODEC=on`: every open has `compression.codec: Simdlz`
 //!   (flush and every compaction write packed tables);
 //! - `GLUON_CRASH_CODEC=switch`: cycle `c` opens with `Simdlz` when `c` is
 //!   odd and `None` when it is even, so stores hold raw and packed tables
 //!   and compactions convert them;
-//! - unset: compression off and nothing below changes, as before.
+//! - unset: compression off and the harness writes no extra values.
 //!
 //! With the knob set, one value in four the harness writes is compressible
 //! text of 513-2,000 B (a candidate that packs), drawn from the harness's

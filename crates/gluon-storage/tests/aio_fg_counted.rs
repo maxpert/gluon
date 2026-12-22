@@ -1,6 +1,5 @@
-//! Slice 046, §12 ruling 4 (applied after the §9 bench): in adaptive mode
-//! the gate counts and measures foreground I/O but does not limit it;
-//! forced limits still do. Implementer's regression test.
+//! In adaptive mode the gate counts and measures foreground I/O but does not limit it; forced
+//! limits still do.
 
 mod aio_util;
 

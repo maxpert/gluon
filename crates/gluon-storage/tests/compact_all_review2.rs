@@ -1,7 +1,6 @@
-//! Slice 023 review, finding L2: requirement 5, the merge of a whole-level
-//! step streams. With N upper tables, the step must not keep a table
-//! iterator (and its block buffer) open per input table: at any moment at
-//! most a constant number of input tables are being read, whatever N is.
+//! The merge of a whole-level step streams. With N upper tables, the step must not keep a table
+//! iterator (and its block buffer) open per input table: at any moment at most a constant number of
+//! input tables are being read, whatever N is.
 //!
 //! Measured through the file system: every read of an input table during
 //! `compact_all` is logged in order (the block cache is off, so every block
@@ -144,7 +143,7 @@ fn a_whole_level_step_reads_its_upper_tables_one_at_a_time() {
     assert!(
         upper <= MAX_OPEN_PER_LEVEL,
         "the L1 → L2 step had {upper} of its {n} upper tables open at once; a streaming merge \
-         reads them one after the other (requirement 5)"
+         reads them one after the other"
     );
     assert!(
         lower <= MAX_OPEN_PER_LEVEL,

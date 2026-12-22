@@ -1,18 +1,14 @@
-//! Slice 051, "Performance and memory proof": the targeted
-//! microbenchmarks (measurement; reports only, not a gate). Run once on
-//! `main` and once on the slice's branch, and compare:
+//! Microbenchmarks of the entry cache's admission and the filter probe (measurement; reports only,
+//! asserts no time). Run once on a baseline commit and once on the working tree, and compare:
 //!
-//! - **Absent `Db::get` ns/op with the entry cache on** (expect about -20%
-//!   after the slice: a first absent miss no longer fills, B2). Uniform
-//!   gets of keys never written, between the written ones, so each is
-//!   decided by a filter. Also prints table reads per get and the entry
-//!   cache's counters.
-//! - **Filter probe ns at 10 and 11 bits per key** (expect no change, B1):
-//!   `GF1` filters over the same keys at explicit densities 10,000 and
-//!   11,000, probed with precomputed absent hashes; also prints the
+//! - **Absent `Db::get` ns/op with the entry cache on** (a first absent miss does not fill).
+//!   Uniform gets of keys never written, between the written ones, so each is decided by a filter.
+//!   Also prints table reads per get and the entry cache's counters.
+//! - **Filter probe ns at 10 and 11 bits per key**: `GF1` filters over the same keys at explicit
+//!   densities 10,000 and 11,000, probed with precomputed absent hashes; also prints the
 //!   false-positive rate of each.
-//! - **Cached-hit `get` ns/op** (expect within 2% of `main`): gets cycling
-//!   over 1,000 keys, after warming them into the entry cache.
+//! - **Cached-hit `get` ns/op** (expect within 2% of the baseline): gets cycling over 1,000 keys,
+//!   after warming them into the entry cache.
 //!
 //! ```sh
 //! GLUON_EC_POLICY_BENCH=1 GLUON_BENCH_DIR=$ram/bench \
@@ -20,16 +16,13 @@
 //!   -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! Opt-in twice: `#[ignore]`, and `GLUON_EC_POLICY_BENCH=1`. The store
-//! lives under `$GLUON_BENCH_DIR` (required: a RAM disk), in
-//! `ec-policy-<keys>`, loaded once (marker file `LOADED`) and kept. Its
-//! tables keep the filter density of the build that loaded them, so with
-//! one store for both builds the absent-get comparison isolates the entry
-//! cache (B2); remove the store before each build's run to include B1.
-//! Knobs: `GLUON_EC_POLICY_BENCH_KEYS` (1,000,000 written),
-//! `GLUON_EC_POLICY_BENCH_OPS` (1,000,000 measured, after as many warm-up
-//! ops), `GLUON_EC_POLICY_BENCH_CACHE_MIB` (32),
-//! `GLUON_EC_POLICY_BENCH_SHARE` (20, percent).
+//! Opt-in twice: `#[ignore]`, and `GLUON_EC_POLICY_BENCH=1`. The store lives under
+//! `$GLUON_BENCH_DIR` (required: a RAM disk), in `ec-policy-<keys>`, loaded once (marker file
+//! `LOADED`) and kept. Its tables keep the filter density of the build that loaded them, so with
+//! one store for both builds the absent-get comparison isolates the entry cache; remove the store
+//! before each build's run to include the filters. Knobs: `GLUON_EC_POLICY_BENCH_KEYS` (1,000,000
+//! written), `GLUON_EC_POLICY_BENCH_OPS` (1,000,000 measured, after as many warm-up ops),
+//! `GLUON_EC_POLICY_BENCH_CACHE_MIB` (32), `GLUON_EC_POLICY_BENCH_SHARE` (20, percent).
 //!
 //! Wall-clock time is used only for the ns figures, which nothing asserts.
 

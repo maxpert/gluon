@@ -1,6 +1,4 @@
-//! Slice 030, F3 and G8:
-//! a damaged synced record in the WAL tail must not silently drop every
-//! later synced record.
+//! A damaged synced record in the WAL tail must not silently drop every later synced record.
 //!
 //! When a segment holds a damaged record followed by any valid record,
 //! open must stop recovery at the damage and either
@@ -14,18 +12,14 @@
 //! A flip in the **last** record of the tail cannot be told from a torn
 //! tail: there, open may recover the records before it.
 //!
-//! Slice 033 (WAL v2, red test 5): the proof is now the synced-length
-//! watermark. A record D is damaged, not torn, if and only if a later
-//! record's `synced_end` lies past D's offset (and that record's
-//! `head_check`, checksum and seq verify). Rot in each part of a covered
-//! record (its header, its body, its link, its length field) is
-//! `Corruption` with `paranoid_checks` on and a copy in `lost/` with it
-//! off. Rot after the last proven sync reads as a tear, as a crash could
-//! only have lost those bytes anyway.
+//! The proof is the synced-length watermark of WAL v2. A record D is damaged, not torn, if and only
+//! if a later record's `synced_end` lies past D's offset (and that record's `head_check`, checksum
+//! and seq verify). Rot in each part of a covered record (its header, its body, its link, its
+//! length field) is `Corruption` with `paranoid_checks` on and a copy in `lost/` with it off. Rot
+//! after the last proven sync reads as a tear, as a crash could only have lost those bytes anyway.
 //!
-//! Also (G8): a flip anywhere in a table or the manifest is detected and
-//! never served: open fails with `Corruption`, or every read returns the
-//! right value or an error.
+//! Also: a flip anywhere in a table or the manifest is detected and never served: open fails with
+//! `Corruption`, or every read returns the right value or an error.
 //!
 //! `GLUON_AUDIT_SEEDS` sets the rot draws per file (default 64 in release,
 //! 16 in debug); `GLUON_AUDIT_SEED=s` runs one.
@@ -183,10 +177,9 @@ fn f3_flip_in_a_synced_tail_record_keeps_the_segment_when_not_paranoid() {
     assert_eq!(report.lost_files, db.lost_files());
 }
 
-/// G8 sweep over the records: a flip in any byte of any record but the
-/// last, of a tail holding six sync-acked records, fails the default open
-/// with `Corruption`. A flip in the last record may instead recover the
-/// five before it (a torn tail), never fewer.
+/// A sweep over the records: a flip in any byte of any record but the last, of a tail holding six
+/// sync-acked records, fails the default open with `Corruption`. A flip in the last record may
+/// instead recover the five before it (a torn tail), never fewer.
 #[test]
 fn f3_flip_anywhere_before_the_last_record_is_corruption() {
     const N: usize = 6;
@@ -231,7 +224,7 @@ fn f3_flip_anywhere_before_the_last_record_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 033 (WAL v2), red test 5: damage is still caught, by proof.
+// WAL v2: damage is caught, by proof.
 // ---------------------------------------------------------------------------
 
 /// Sets the `body_len` field of the record at `lo` to `v`.
@@ -239,10 +232,9 @@ fn set_len(b: &mut [u8], lo: usize, v: u32) {
     b[lo..lo + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// The rot cases of red test 5, over record `r` (not the last) of a
-/// sync-acked tail `b` with records `recs`: each a name and the bytes after
-/// the rot. Header (each field, `synced_end` and `head_check` included),
-/// body, link, and the length field (up and down by one, to zero, up past
+/// The rot cases for a covered record, over record `r` (not the last) of a sync-acked tail `b` with
+/// records `recs`: each a name and the bytes after the rot. Header (each field, `synced_end` and
+/// `head_check` included), body, link, and the length field (up and down by one, to zero, up past
 /// the end of the file, to exactly the next record's end, and `u32::MAX`).
 fn covered_rot_cases(b: &[u8], recs: &[(usize, usize)], r: usize) -> Vec<(String, Vec<u8>)> {
     let (lo, hi) = recs[r];
@@ -300,9 +292,8 @@ fn covered_rot_cases(b: &[u8], recs: &[(usize, usize)], r: usize) -> Vec<(String
     cases
 }
 
-/// Red test 5, paranoid: rot in each part of a synced record (record 1 of
-/// 3, every one sync-acked), before a later record whose `synced_end`
-/// covers it, fails the open with `Corruption` and changes no file.
+/// Paranoid: rot in each part of a synced record (record 1 of 3, every one sync-acked), before a
+/// later record whose `synced_end` covers it, fails the open with `Corruption` and changes no file.
 #[test]
 fn v2_rot_in_a_covered_record_is_corruption() {
     let (base, seg) = acked_tail(3);
@@ -334,8 +325,8 @@ fn v2_rot_in_a_covered_record_is_corruption() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Red test 5, not paranoid: the same rot recovers `k0` alone, keeps the
-/// segment byte for byte in `lost/`, and reports it.
+/// Not paranoid: the same rot recovers `k0` alone, keeps the segment byte for byte in `lost/`, and
+/// reports it.
 #[test]
 fn v2_rot_in_a_covered_record_is_kept_in_lost_when_not_paranoid() {
     let (base, seg) = acked_tail(3);
@@ -396,11 +387,10 @@ fn tail_with_syncs(syncs: &[bool]) -> (SimFs, PathBuf) {
     (img, wal.join(&logs[0]))
 }
 
-/// Red test 5, the rule's other side (a documented v2 limit): rot after the
-/// last proven sync reads as a tear. `k0` is sync-acked; `k1` to `k3` are
-/// handed to the OS only, so their `synced_end` is `k1`'s offset. A flip in
-/// `k1`'s body: no later record proves `k1` was synced, so the paranoid
-/// open recovers `k0` and reports nothing.
+/// The rule's other side (a documented v2 limit): rot after the last proven sync reads as a tear.
+/// `k0` is sync-acked; `k1` to `k3` are handed to the OS only, so their `synced_end` is `k1`'s
+/// offset. A flip in `k1`'s body: no later record proves `k1` was synced, so the paranoid open
+/// recovers `k0` and reports nothing.
 #[test]
 fn v2_rot_after_the_last_proven_sync_reads_as_a_tear() {
     let (fs, seg) = tail_with_syncs(&[true, false, false, false]);
@@ -422,10 +412,9 @@ fn v2_rot_after_the_last_proven_sync_reads_as_a_tear() {
     assert!(db.recovery_report().damaged_wal.is_empty());
 }
 
-/// Red test 5: a later sync covers an unsynced record. `k0` sync-acked,
-/// `k1` handed over only, `k2` and `k3` sync-acked: `k2`'s sync made `k1`
-/// durable, and `k3`'s `synced_end` (the length when that sync started)
-/// lies past `k1`. A flip in `k1`'s body is `Corruption`.
+/// A later sync covers an unsynced record. `k0` sync-acked, `k1` handed over only, `k2` and `k3`
+/// sync-acked: `k2`'s sync made `k1` durable, and `k3`'s `synced_end` (the length when that sync
+/// started) lies past `k1`. A flip in `k1`'s body is `Corruption`.
 #[test]
 fn v2_rot_in_a_record_a_later_sync_covered_is_corruption() {
     let (fs, seg) = tail_with_syncs(&[true, false, true, true]);
@@ -509,7 +498,7 @@ fn flushed_store() -> (SimFs, Model) {
     (fs.crash(CrashKind::PowerLoss, &mut SimRng::new(3)), m)
 }
 
-/// G8: rot in a table (any synced byte) is detected and never served.
+/// Rot in a table (any synced byte) is detected and never served.
 #[test]
 fn rot_in_a_table_is_detected_and_never_served() {
     let (base, m) = flushed_store();
@@ -528,7 +517,7 @@ fn rot_in_a_table_is_detected_and_never_served() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// G8: rot in the manifest or `CURRENT` is detected and never served.
+/// Rot in the manifest or `CURRENT` is detected and never served.
 #[test]
 fn rot_in_the_manifest_is_detected_and_never_served() {
     let (base, m) = flushed_store();

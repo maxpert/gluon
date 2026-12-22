@@ -1,7 +1,6 @@
-//! Slice 012, requirement 2 (implementer test): `BlockCache::get` never
-//! allocates, hit or miss. The writer's compaction iterators probe the
-//! cache through `get` only, so this is what keeps the writer from
-//! allocating while it holds a shard lock.
+//! `BlockCache::get` never allocates, hit or miss. The writer's compaction iterators probe the
+//! cache through `get` only, so this is what keeps the writer from allocating while it holds a
+//! shard lock.
 //!
 //! This binary installs a global allocator that forwards to `System` and
 //! counts the allocations made by threads that armed the counter.

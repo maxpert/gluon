@@ -1,9 +1,6 @@
-//! Slice 025 (design 04 §4.8 "Canaries", ruling 1): implementer's check
-//! that each of the five `entry_cache::Canary` knobs, planted in the
-//! engine, serves a stale answer under one schedule driven by the hooks,
-//! and that the same schedule without the knob does not. The test
-//! pass of ruling 1 owns the full canary runs; this is the knob's smoke
-//! test.
+//! Each of the five `entry_cache::Canary` knobs, planted in the engine, serves a stale answer under
+//! one schedule driven by the hooks; the same schedule without the knob does not. This is a smoke
+//! test of the knobs.
 //!
 //! Compiled only with the cfg `gluon_canary`, in a target directory of its
 //! own:
@@ -64,10 +61,9 @@ fn db() -> Arc<Db> {
 
 /// Each case returns whether a read was stale.
 ///
-/// `LiveInsert`, HC §3.3's variant (§4.4): A resolves at `s0`, the write
-/// runs whole (its kill finds nothing), A inserts, and a new reader probes
-/// before A checks the stamp. Without the knob A holds the stripe lock at
-/// `FillInserted`, so the new reader is not run there.
+/// `LiveInsert`, an insert that starts `LIVE`: A resolves at `s0`, the write runs whole (its kill
+/// finds nothing), A inserts, and a new reader probes before A checks the stamp. Without the knob A
+/// holds the stripe lock at `FillInserted`, so the new reader is not run there.
 fn live_insert(m: Option<Canary>) -> bool {
     let db = db();
     db.put(K, b"v0").unwrap();
@@ -227,8 +223,7 @@ fn each_canary_is_caught_and_the_engine_is_not() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.3 and §4.9: the range-delete canaries of the entry cache
-// (`page::canary`), planted in the engine. New functions only.
+// The range-delete canaries of the entry cache (`page::canary`), planted in the engine.
 
 fn caught(name: &str, f: fn(), c: gluon_storage::page::canary::Canary) {
     use std::panic::{AssertUnwindSafe, catch_unwind};

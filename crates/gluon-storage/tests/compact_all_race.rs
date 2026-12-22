@@ -1,44 +1,37 @@
-//! Fix: `compact_all` left a bottom tombstone when another compaction
-//! drained a level before its step reached it.
+//! `compact_all` leaves no bottom tombstone when another compaction drains a level before its step
+//! reaches it.
 //!
-//! `compact_all` skips a step whose level is empty. Before the fix the
-//! compaction slot was only claimed per step, so another compaction could
-//! start between `compact_all`'s flush and its first step (or between two
-//! steps). A triggered L0 → L1 compaction takes every L0 table but only the
-//! L1 tables they overlap. It then left L0 empty, `compact_all` skipped its
-//! L0 step, and the L1 tables nothing overlapped were never rewritten by a
-//! bottom merge: a tombstone and the version it shadows, kept while a
-//! snapshot was live, stayed in the bottom level after the snapshot was
-//! gone. Reads were right (the tombstone still hid the version beneath it,
-//! in the same table); the store was not fully compacted.
+//! `compact_all` skips a step whose level is empty. If it claimed the compaction slot only per
+//! step, another compaction could start between its flush and its first step (or between two
+//! steps). A triggered L0 → L1 compaction takes every L0 table but only the L1 tables they overlap.
+//! It would leave L0 empty, `compact_all` would skip its L0 step, and the L1 tables nothing
+//! overlapped would never be rewritten by a bottom merge: a tombstone and the version it shadows,
+//! kept while a snapshot was live, would stay in the bottom level after the snapshot was gone.
+//! Reads would be right (the tombstone still hides the version beneath it, in the same table), but
+//! the store would not be fully compacted.
 //!
 //! Both tests build L1 = [A, Z]: A holds `a*` keys, Z holds `z*` keys with
 //! `z1`'s tombstone over an older value (a snapshot was live when Z was
 //! written). The snapshot is then dropped, so a bottom merge drops both.
 //!
-//! - `manual_*` is deterministic: in `Manual` mode `compact_all` runs its
-//!   own flush, and that flush deletes the old WAL segment on the caller's
-//!   thread after its install, before the first step. The hook runs
-//!   `run_background_once` on another thread right there and joins it. It
-//!   is the interleaving the bug needs, every time.
-//! - `threads_a_background_step_*` holds a background compaction while
-//!   `compact_all` flushes and waits for the slot, then lets it finish: the
-//!   worker loops straight into its next pick (L0 is at the trigger
-//!   again). The passing case is deterministic. Without the fix a round
-//!   fails only if the worker wins the state lock against `compact_all`:
-//!   18% of rounds in the review's measurement, 40% in the fix's (30 runs
-//!   of the old code, all failed, by round 6 at the latest). So the test
-//!   runs [`ROUNDS`] rounds, each on a fresh store; at 18% the old code
-//!   passes all of them with probability 0.82^32, about 0.2%. It cannot be
-//!   made deterministic with `HookFs` alone: between `compact_all`'s flush
-//!   install and its first claim, neither thread does file I/O or waits on
-//!   anything the test controls; both are woken by the same notification.
+//! - `manual_*` is deterministic: in `Manual` mode `compact_all` runs its own flush, and that flush
+//!   deletes the old WAL segment on the caller's thread after its install, before the first step.
+//!   The hook runs `run_background_once` on another thread right there and joins it. That is the
+//!   harmful interleaving, every time.
+//! - `threads_a_background_step_*` holds a background compaction while `compact_all` flushes and
+//!   waits for the slot, then lets it finish: the worker loops straight into its next pick (L0 is
+//!   at the trigger again). The passing case is deterministic. With a slot claimed only per step, a
+//!   round fails only if the worker wins the state lock against `compact_all`, measured at 18% to
+//!   40% of rounds. So the test runs [`ROUNDS`] rounds, each on a fresh store; at 18% a faulty
+//!   engine passes all of them with probability 0.82^32, about 0.2%. It cannot be made
+//!   deterministic with `HookFs` alone: between `compact_all`'s flush install and its first claim,
+//!   neither thread does file I/O or waits on anything the test controls; both are woken by the
+//!   same notification.
 //!
-//! `threads_a_writer_stalled_*` (review finding L1) checks the order in
-//! which `compact_all` sets its floor: only once it holds the writer mutex.
-//! A writer stalled on L0's stop trigger holds that mutex while it waits
-//! for a background compaction; a floor set before `compact_all` takes the
-//! mutex would hold that compaction back, and neither would ever finish.
+//! `threads_a_writer_stalled_*` checks the order in which `compact_all` sets its floor: only once
+//! it holds the writer mutex. A writer stalled on L0's stop trigger holds that mutex while it waits
+//! for a background compaction; a floor set before `compact_all` takes the mutex would hold that
+//! compaction back, and neither would ever finish.
 
 mod bg_util;
 mod compact_all_util;

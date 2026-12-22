@@ -1,23 +1,19 @@
-//! Slice 031, red test 6 and the 032 harness low: the lows slice 032's
-//! follow-up review left.
+//! Buffers and leftovers of an open that copies a damaged WAL tail into `lost/`, and an open that
+//! succeeds over a fault.
 //!
-//! - **The `lost/` buffers are charged.** Open copies a damaged WAL tail
-//!   into `lost/` (`copy_file`, a 64 KiB buffer) after comparing it with
-//!   the files there of its length (`same_bytes`, two 64 KiB buffers).
-//!   Both are charged to the background share of the memory budget, and
-//!   so is the `CURRENT` read-back. Shown with the open's peak charge of
-//!   that share (`RecoveryReport::background_peak`, new in this slice)
-//!   during a copy, and during a comparison that finds the copy already
-//!   there. No other open step charges the background share here (no
-//!   reserve, no flush).
+//! - **The `lost/` buffers are charged.** Open copies a damaged WAL tail into `lost/` (`copy_file`,
+//!   a 64 KiB buffer) after comparing it with the files there of its length (`same_bytes`, two 64
+//!   KiB buffers). Both are charged to the background share of the memory budget, and so is the
+//!   `CURRENT` read-back. Shown with the open's peak charge of that share
+//!   (`RecoveryReport::background_peak`) during a copy, and during a comparison that finds the copy
+//!   already there. No other open step charges the background share here (no reserve, no flush).
 //! - **A leftover `LOST.tmp` is removed before recovery starts**, next to
 //!   `remove_reserve_tmp`: a full-disk open with a leftover `LOST.tmp` and
 //!   no reserve succeeds, as removing it frees the room the open needs.
-//! - **The 032 harness low.** The `CURRENT` read-back after a rename onto
-//!   `CURRENT` that ran out of space can consume an armed `Read` fault on
-//!   `CURRENT`; the open then releases `RESERVE`, reruns and succeeds over
-//!   the fired fault. `audit_util::read_back_tolerance` accepts exactly
-//!   that case (a guard on the harness, not on the engine).
+//! - **A fault that the read-back consumes.** The `CURRENT` read-back after a rename onto `CURRENT`
+//!   that ran out of space can consume an armed `Read` fault on `CURRENT`; the open then releases
+//!   `RESERVE`, reruns and succeeds over the fired fault. `audit_util::read_back_tolerance` accepts
+//!   exactly that case (a guard on the harness, not on the engine).
 
 mod audit_util;
 mod bg_util;
@@ -110,8 +106,8 @@ fn damaged(fs: &SimFs) -> (SimFs, u64) {
     panic!("fixture: no rot seed made provable damage");
 }
 
-/// Red test 6, first low: the open's copy of a damaged tail into `lost/`
-/// is charged to the background share while its buffer is held.
+/// The open's copy of a damaged tail into `lost/` is charged to the background share while its
+/// buffer is held.
 #[test]
 fn lost_copy_buffer_is_charged_to_the_background_share() {
     let (img, len) = damaged(&store(150));
@@ -132,9 +128,8 @@ fn lost_copy_buffer_is_charged_to_the_background_share() {
     );
 }
 
-/// Red test 6, first low: comparing the tail with a file of its length in
-/// `lost/` (`same_bytes`, which finds it the same, so nothing is copied)
-/// is charged too.
+/// Comparing the tail with a file of its length in `lost/` (`same_bytes`, which finds it the same,
+/// so nothing is copied) is charged too.
 #[test]
 fn lost_compare_buffers_are_charged_to_the_background_share() {
     let (img, len) = damaged(&store(150));
@@ -190,8 +185,8 @@ fn lost_compare_buffers_are_charged_to_the_background_share() {
     );
 }
 
-/// Red test 6, second low: a leftover `LOST.tmp` is removed before the
-/// open needs room, so a full-disk open with one and no reserve succeeds.
+/// A leftover `LOST.tmp` is removed before the open needs room, so a full-disk open with one and no
+/// reserve succeeds.
 #[test]
 fn leftover_lost_tmp_is_removed_before_recovery_on_a_full_disk() {
     let fs = store(20);
@@ -216,13 +211,11 @@ fn leftover_lost_tmp_is_removed_before_recovery_on_a_full_disk() {
     }
 }
 
-/// The 032 harness low, reproduced: a rename onto `CURRENT` runs out of
-/// space (the capacity is set below what is held just before it, as a
-/// power loss that brings back a removed file can leave it), the read-back
-/// of `CURRENT` consumes an armed `Read` fault on `CURRENT`, and the open
-/// releases `RESERVE`, reruns and succeeds. Slice 032's rule
-/// (`reserve_tolerance`) calls that a swallowed fault;
-/// `read_back_tolerance` accepts it, and nothing wider.
+/// A rename onto `CURRENT` runs out of space (the capacity is set below what is held just before
+/// it, as a power loss that brings back a removed file can leave it), the read-back of `CURRENT`
+/// consumes an armed `Read` fault on `CURRENT`, and the open releases `RESERVE`, reruns and
+/// succeeds. `reserve_tolerance` calls that a swallowed fault; `read_back_tolerance` accepts it,
+/// and nothing wider.
 #[test]
 fn harness_low_read_back_fault_is_tolerated_exactly() {
     let fs = store(10);
@@ -293,8 +286,7 @@ fn harness_low_read_back_fault_is_tolerated_exactly() {
         assert_eq!(db.get(&key(i)).unwrap(), Some(value(i)), "acked key {i}");
     }
 
-    // Slice 032's rule alone calls this a swallowed fault; the low's rule
-    // accepts it.
+    // `reserve_tolerance` alone calls this a swallowed fault; `read_back_tolerance` accepts it.
     assert_eq!(
         reserve_tolerance(&plan, fired_on.as_deref(), dir, &report),
         None

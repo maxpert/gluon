@@ -1,5 +1,4 @@
-//! Slice 023, acceptance 3: power loss at every point of a multi-step
-//! `Db::compact_all`.
+//! Power loss at every point of a multi-step `Db::compact_all`.
 //!
 //! # The model
 //!
@@ -12,9 +11,8 @@
 //! survives: `k >= acked`. A compaction step changes no logical state, so a
 //! cut inside one may lose nothing and resurrect nothing.
 //!
-//! `compact_all` first flushes the memtable (requirement 1) with an
-//! ordinary flush, whose edit is synced before any compaction step starts.
-//! So once a cut lands in a step, every write before the call is durable:
+//! `compact_all` first flushes the memtable with an ordinary flush, whose edit is synced before any
+//! compaction step starts. So once a cut lands in a step, every write before the call is durable:
 //! the recovered store must be exactly the newest state.
 //!
 //! # A cycle
@@ -44,21 +42,18 @@
 //!    then reopen and check the data. Half the time a `compact_all` then
 //!    runs on the recovered store, to completion.
 //!
-//! Aimed cuts also check durability rule 3 from the hook's log (outputs
-//! synced, then the directory, before the edit; no input removed before
-//! the edit is synced). A cut at a directory sync after a removal checks
-//! which tables are gone (slice RPR-1): the inputs go oldest data first,
-//! in groups with a directory sync after each ([`step_groups`]), so at the
-//! first sync exactly the first group is gone, and at the last sync every
-//! group, in order: exactly the step's inputs, every table of L and every
-//! table of L+1.
+//! Aimed cuts also check the durability order from the hook's log (outputs synced, then the
+//! directory, before the edit; no input removed before the edit is synced). A cut at a directory
+//! sync after a removal checks which tables are gone: the inputs go oldest data first, in groups
+//! with a directory sync after each ([`step_groups`]), so at the first sync exactly the first group
+//! is gone, and at the last sync every group, in order: exactly the step's inputs, every table of L
+//! and every table of L+1.
 //!
-//! Modes rotate by seed: `Manual`, `Inline`, `Threads`. In `Threads` the
-//! store is closed and reopened before the faulted call with level targets
-//! no level reaches: the slot is claimed per step (requirement 3), so a
-//! triggered background compaction may run between two steps, and its
-//! edit would shift the phases the hook aims at. With 20 or more seeds,
-//! every point class must have fired at step 0 and at step 1.
+//! Modes rotate by seed: `Manual`, `Inline`, `Threads`. In `Threads` the store is closed and
+//! reopened before the faulted call with level targets no level reaches: the slot is claimed per
+//! step, so a triggered background compaction may run between two steps, and its edit would shift
+//! the phases the hook aims at. With 20 or more seeds, every point class must have fired at step 0
+//! and at step 1.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
@@ -66,22 +61,18 @@
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness:
 //!
-//! - `tears` (slice 030): zero extension on power loss, partial process
-//!   writes and counted `create_dir_all` (G5, G6, G9);
-//! - `open-cut` (slice 031): a reopen may be cut anywhere in the open,
-//!   crashed and retried (`audit_util::cut_opens`); a reopen after a
-//!   cut open no longer counts as after process crashes only;
-//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on every
-//!   `SimFs` of the run (G3, G4, G14);
+//! - `tears`: zero extension on power loss, partial process writes and counted `create_dir_all`;
+//! - `open-cut`: a reopen may be cut anywhere in the open, crashed and retried
+//!   (`audit_util::cut_opens`); a reopen after a cut open does not count as after process crashes
+//!   only;
+//! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of the run;
 //!
-//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
-//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
-//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
-//! v2 synced-length watermark tells such a tail from damage by proof.
+//! Every reopen is paranoid, as the store's default, and a refusal of a torn or stale unsynced WAL
+//! tail fails the seed: the synced-length watermark of WAL v2 tells such a tail from damage by
+//! proof.
 //!
-//! Not honoured: `evict` (slice 031): no sync fails in this suite, so a
-//! process image never holds a lost write to evict (its firing counter stays
-//! 0).
+//! Not honoured: `evict`: no sync fails in this suite, so a process image never holds a lost write
+//! to evict (its firing counter stays 0).
 //!
 //! Not honoured: `faults`, `rot`, `full`. The suite's oracle checks the
 //! manifest of each crash image against the cut point of a compaction
@@ -121,8 +112,7 @@ fn mode_of(seed: u64) -> Background {
     }
 }
 
-/// Slice CC (IL9+IL10 minor 7): `cycle` picks the layout under
-/// `GLUON_CRASH_ILV=switch` ([`ilv_layout`]).
+/// `cycle` picks the layout under `GLUON_CRASH_ILV=switch` ([`ilv_layout`]).
 fn options(seed: u64, cycle: u32) -> Options {
     let mut r = SimRng::new(seed ^ 0x0023_C4A5);
     {
@@ -153,16 +143,12 @@ fn options(seed: u64, cycle: u32) -> Options {
     }
 }
 
-/// IL9+IL10 (design 06 §I.4.5, §I.8 IL10): `GLUON_CRASH_ILV=<max_back>`
-/// runs the harness with `value_layout: Interleaved { max_back }`, and
-/// every recovered store must then also verify clean (`Db::verify`);
-/// unset, `Runs` and no verify, as before.
+/// `GLUON_CRASH_ILV=<max_back>` runs the harness with `value_layout: Interleaved { max_back }`, and
+/// every recovered store must then also verify clean (`Db::verify`); unset, `Runs` and no verify.
 ///
-/// Slice CC (IL9+IL10 minor 7): `GLUON_CRASH_ILV=switch`, as in
-/// `crash.rs`: every open of cycle `c` uses `Runs` when `c` is even and
-/// `Interleaved { max_back }` when it is odd, `max_back` = 1 + seed mod
-/// 16, so a store holds both kinds of table and compactions convert them;
-/// every recovered store verifies clean.
+/// `GLUON_CRASH_ILV=switch`, as in `crash.rs`: every open of cycle `c` uses `Runs` when `c` is even
+/// and `Interleaved { max_back }` when it is odd, `max_back` = 1 + seed mod 16, so a store holds
+/// both kinds of table and compactions convert them; every recovered store verifies clean.
 fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
     match std::env::var("GLUON_CRASH_ILV") {
         Ok(s) if s.trim() == "switch" => {
@@ -184,9 +170,8 @@ fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
     }
 }
 
-/// IL9+IL10: with `GLUON_CRASH_ILV` set, `db` must verify clean.
-/// Slice CE: and with `GLUON_CRASH_CODEC` set (every packed value
-/// decodes).
+/// With `GLUON_CRASH_ILV` set, `db` must verify clean; so it must with `GLUON_CRASH_CODEC` set
+/// (every packed value decodes).
 fn verify_if_ilv(db: &Db, ctx: &str) {
     if std::env::var_os("GLUON_CRASH_ILV").is_none() && !codec_knob::on() {
         return;
@@ -303,9 +288,8 @@ enum Expect {
     Either,
 }
 
-/// The inputs of step `s`, in the groups they must be deleted in (slice
-/// RPR-1): the oldest data first, so L(s+1)'s tables, then L(s)'s; the
-/// tables of L0, which may overlap, one by one, the oldest first.
+/// The inputs of step `s`, in the groups they must be deleted in: the oldest data first, so
+/// L(s+1)'s tables, then L(s)'s; the tables of L0, which may overlap, one by one, the oldest first.
 ///
 /// `before` is the levels when the call began. L(s) also holds what phase
 /// `s` created: the flush's table in L0, or the previous step's outputs (a
@@ -358,7 +342,7 @@ struct Run {
     cycle: u32,
     trail: Vec<String>,
     c: Counters,
-    /// Slice 030/031: the opt-in knobs.
+    /// The opt-in knobs.
     knobs: audit_util::Knobs,
 }
 
@@ -423,8 +407,8 @@ impl Run {
     // -- open ---------------------------------------------------------------
 
     fn open_and_check(&mut self, only_process_crashes: bool) {
-        // Slice 031 (`open-cut`): the open may be cut anywhere and crashed
-        // (perhaps by a power loss) before it is retried.
+        // The `open-cut` knob: the open may be cut anywhere and crashed (perhaps by a power loss)
+        // before it is retried.
         let o = options(self.seed, self.cycle);
         let mut img = self.sim.clone();
         let cuts = audit_util::cut_opens(&self.knobs, &mut img, &mut self.rng, |f| {
@@ -436,7 +420,7 @@ impl Run {
             self.fs = HookFs::over(&self.sim);
         }
         let only_process_crashes = only_process_crashes && cuts == 0;
-        // Slice 033: paranoid, with no WAL v1 tail tolerance.
+        // Paranoid: a torn unsynced WAL tail must not be refused.
         let fs: Arc<dyn Fs> = self.fs.clone();
         let db = Db::open(fs, dir(), audit_util::paranoid(o.clone(), true))
             .unwrap_or_else(|e| panic!("{}: reopen: {e}", self.ctx()));
@@ -529,8 +513,7 @@ impl Run {
         for _ in 0..n {
             let k = self.u[self.rng.below(self.u.len() as u64) as usize].clone();
             if self.rng.chance(3, 4) {
-                // Slice CE: `GLUON_CRASH_CODEC` adds compressible
-                // candidates.
+                // `GLUON_CRASH_CODEC` adds compressible candidates.
                 let v = codec_knob::value(&mut self.rng, rand_value);
                 b.put(&k, &v);
                 after.insert(k, v);
@@ -720,8 +703,8 @@ impl Run {
         }
         let before = numbers_by_level(&self.raw());
         let plan = self.pick_plan(d);
-        // Every other cut at a directory sync of the deletions waits for the
-        // last one. Not drawn from `rng`, so the seeds replay as before.
+        // Every other cut at a directory sync of the deletions waits for the last one. Not drawn
+        // from `rng`, so the choice does not change what a seed replays.
         let last_sync = matches!(plan, Plan::Step(_, Point::RemoveDirSync))
             && (self.seed + u64::from(self.cycle)) % 2 == 1;
         self.note(format!(
@@ -842,8 +825,8 @@ impl Run {
         self.crash_and_check(expect);
     }
 
-    /// The hook's log of a step cut: rule 3, and the inputs of the step.
-    /// Returns what the crash image's manifest must show.
+    /// The hook's log of a step cut: the durability order, and the inputs of the step. Returns what
+    /// the crash image's manifest must show.
     fn check_step_log(
         &self,
         ph: &Phases,
@@ -1010,7 +993,7 @@ fn power_loss_at_every_point_of_a_multi_step_compact_all() {
         }
     }
     eprintln!("{} seeds: {total:?}", seeds.len(),);
-    // Slice 031 (review L5): what the new knobs changed.
+    // How many images each device-model knob changed.
     eprintln!(
         "compact_all_crash: knob firings: {}",
         audit_util::knob_firings()
@@ -1062,9 +1045,8 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
                 o.table_bytes = 1024;
                 o.l0_compaction_trigger = 10_000;
                 o.l0_stop_trigger = 10_000;
-                // Slice 040: 16 times v1's 16 KiB, as the 1 KiB
-                // `table_bytes` outputs are 16 KiB tables v2 (four pages
-                // at least).
+                // 16 outputs: with `table_bytes` 1 KiB an output is a 16 KiB file (a table has at
+                // least four pages).
                 o.level_base_bytes = 256 << 10;
                 o.level_multiplier = 16;
                 o.block_cache_bytes = 0;
@@ -1169,25 +1151,24 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS`
+// (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `compact_all_crash`: `compact_all` with range deletes and the carry (no drop yet).
+/// `compact_all` that carries range deletes down with the data.
 #[test]
 fn range_deletes_compact_all_carry() {
     rdel_e2e_util::crash_cases::compact_all_carry();
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049e §5.7: compaction GC (new functions only; the cases live in
-// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Garbage collection of range-deleted data in compactions (the cases live in
+// `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n`.
 
 #[path = "rdel_gc_util/crash_cases.rs"]
 mod rdel_gc_crash;
 
-/// Slice 049e §5.7 `compact_all_crash`: `compact_all` that drops covered versions and floors, cut at every step; space checked after each `compact_all` with no snapshot.
+/// `compact_all` that drops covered versions and floors, cut at every step; space checked after
+/// each `compact_all` with no snapshot.
 #[test]
 fn range_deletes_gc_compact_all_gc() {
     rdel_gc_crash::compact_all_gc();

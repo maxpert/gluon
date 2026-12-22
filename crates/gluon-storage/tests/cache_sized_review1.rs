@@ -1,13 +1,11 @@
-//! Slice 021 review 1.
+//! Reads that do not fill the block cache make no right-sized copies.
 //!
-//! - **Low finding: reads that do not fill copy nothing, even when the
-//!   table has a cache.** A non-filling iterator (`iter_with(false)`: flush
-//!   and compaction) over a table *with* a block cache makes no right-sized
-//!   copy of the blocks it reads, directly through `testing::iter_with`
-//!   and through `Db::compact`. The `Fs` is `SizedFs` in `Mode::Wide`
-//!   (`cache_sized_util`), whose read buffers are 4096-aligned and at least
-//!   three times the block, so a copy (alignment below 4096, about the
-//!   payload's size) is told apart from them by the counting allocator.
+//! - **Reads that do not fill copy nothing, even when the table has a cache.** A non-filling
+//!   iterator (`iter_with(false)`: flush and compaction) over a table *with* a block cache makes no
+//!   right-sized copy of the blocks it reads, directly through `testing::iter_with` and through
+//!   `Db::compact`. The `Fs` is `SizedFs` in `Mode::Wide` (`cache_sized_util`), whose read buffers
+//!   are 4096-aligned and at least three times the block, so a copy (alignment below 4096, about
+//!   the payload's size) is told apart from them by the counting allocator.
 //!   - The table iterator: every block-sized allocation is a fresh buffer
 //!     of the `Fs`, and none falls in `[plen, plen + slack]` for the
 //!     blocks' payload lengths. The same check under `iter_with(true)`
@@ -20,9 +18,8 @@
 //!     off run is the baseline.
 //! - **`Db::cache_entries`** counts the blocks the cache holds.
 //!
-//! Slice 040 re-baseline: the engine writes table v2. The table-iterator
-//! test builds a v1 table with the v1 table API and is unchanged; the
-//! compaction test's copy shape is a 4 KiB page, and `cache_entries`
+//! The table-iterator test builds a v1 table with the v1 table API. The compaction test goes
+//! through the engine, which writes table v2: its copy shape is a 4 KiB page, and `cache_entries`
 //! counts cached pages (`cache_sized_util`).
 //!
 //! This binary installs a global allocator that forwards to `System` and
@@ -241,9 +238,8 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
         s.copy, big_blocks,
         "iter_with(true): {s:?}: expected one right-sized copy per block-sized block"
     );
-    // Slice 024 (rule 8: honest charge): a copy is
-    // charged its allocation, the payload rounded up to a word plus the
-    // word-sized reference count.
+    // The charge is what is really held: a copy is charged its allocation, the payload rounded up
+    // to a word plus the word-sized reference count.
     let w = std::mem::size_of::<usize>() as u64;
     let payload: u64 = bl
         .iter()
@@ -259,11 +255,9 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
 // ---------------------------------------------------------------------------
 // Compaction
 
-/// Four overlapping flushes of 100-byte values, then a measured
-/// `Db::compact`, with the cache `cache` bytes. Returns the shapes and the
-/// reads the compaction made. Slice 040 re-baseline: the copy shape is a
-/// 4 KiB page (`[PAGE, PAGE + slack]`), the cache unit of table v2; v1
-/// parsed every input table's blocks for their payload range.
+/// Four overlapping flushes of 100-byte values, then a measured `Db::compact`, with the cache
+/// `cache` bytes. Returns the shapes and the reads the compaction made. The copy shape is a 4 KiB
+/// page (`[PAGE, PAGE + slack]`), the cache unit of table v2.
 fn compaction(cache: u64) -> (Shapes, u64) {
     let sized = SizedFs::new(Arc::new(SimFs::new()), Mode::Wide);
     let db = Db::open(sized.arc(), Path::new(DIR), {
@@ -271,7 +265,7 @@ fn compaction(cache: u64) -> (Shapes, u64) {
         o.block_cache_bytes = cache;
         o.l0_compaction_trigger = 64;
         o.l0_stop_trigger = 64;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     })
@@ -338,8 +332,7 @@ fn cache_entries_counts_the_cached_blocks() {
         let db = load(sized.arc(), Path::new(DIR), &m, 64 << 20);
         let bl = only_table_blocks(&sized.inner, Path::new(DIR));
         assert_eq!(db.cache_entries(), 0, "{ctx}: empty after the load");
-        // Slice 040 re-baseline: an entry is a 4 KiB page, so a get adds
-        // the pages it reads (`Block::pages`), not one block.
+        // An entry is a 4 KiB page, so a get adds the pages it reads (`Block::pages`).
         let mut want_n = 0;
         for (i, b) in bl.iter().enumerate() {
             assert_eq!(db.get(&b.last_key).unwrap().as_ref(), m.get(&b.last_key));
@@ -350,9 +343,8 @@ fn cache_entries_counts_the_cached_blocks() {
             db.get(&b.last_key).unwrap();
         }
         assert_eq!(db.cache_entries(), want_n, "{ctx}: hits add none");
-        // Slice 024 (rule 8: honest charge), slice 040: each page is charged
-        // its allocation, a page plus `ENTRY_OVERHEAD`, within its
-        // size-class slack (v1: the framed buffer or the copy's allocation).
+        // Each page is charged its allocation, a page plus `ENTRY_OVERHEAD`, within its size-class
+        // slack.
         let (lo, hi) = right_sized_pages(want_n);
         let u = db.cache_usage();
         assert!((lo..=hi).contains(&u), "{ctx}: usage {u}, not {lo}..={hi}");

@@ -1,18 +1,15 @@
-//! Slice CE, review of `5fee6f2..e0e9a1e`: regression tests on real files
-//! (`ce_util::DetFs`, so encode workers run) for the encode-ahead window.
+//! Regression tests on real files (`ce_util::DetFs`, so encode workers run) for the encode-ahead
+//! window.
 //!
-//! - **Finding 1:** a value above 65,536 B behind a run of compressible
-//!   1-2 KiB values (the window holds entries when it comes) is committed
-//!   without a copy into the window; the bytes under `Threads` equal those
-//!   of `Inline` (the job thread), with and without dictionaries. (The
-//!   window's own bound is checked by the unit test
+//! - **A large value behind the window:** a value above 65,536 B behind a run of compressible 1-2
+//!   KiB values (the window holds entries when it comes) is committed without a copy into the
+//!   window; the bytes under `Threads` equal those of `Inline` (the job thread), with and without
+//!   dictionaries. (The window's own bound is checked by the unit test
 //!   `compaction::pack::tests::a_large_value_behind_the_window_is_not_copied_into_it`.)
-//! - **Finding 4:** the cut (`Packer::reaches`) drains the window before it
-//!   compares the exact stored size: a `compact_all` into outputs of a
-//!   small `table_bytes`, cut several times, writes the same files under
-//!   `Threads` at 2 and 4 encode workers as under `Inline`. In
-//!   no-dictionary mode, where no prefix is buffered and every cut is
-//!   taken on the window path.
+//! - **Cuts:** the check for a cut (`Packer::reaches`) drains the window before it compares the
+//!   exact stored size: a `compact_all` into outputs of a small `table_bytes`, cut several times,
+//!   writes the same files under `Threads` at 2 and 4 encode workers as under `Inline`. In
+//!   no-dictionary mode, where no prefix is buffered and every cut is taken on the window path.
 //!
 //! The worker count is process-wide: the tests here run one at a time.
 //!
@@ -62,7 +59,7 @@ fn base(mode: Background, threads: u8, table_bytes: u64, dictionaries: bool) -> 
     o.l0_stop_trigger = 128;
     o.block_cache_bytes = 300 << 20;
     let full = need(&o, background_reserve(&o));
-    // One byte under the full reserve: the no-dictionary mode (§4.7).
+    // One byte under the full reserve: the no-dictionary mode.
     o.memory_budget = if dictionaries { full } else { full - 1 };
     o
 }
@@ -120,8 +117,8 @@ fn values(seed: u64, from: u64, n: u64, big: usize, every: u64) -> Pairs {
         .collect()
 }
 
-/// Finding 1: a large value behind the window, under `Threads` and
-/// `Inline`, with and without dictionaries: the same files.
+/// A large value behind the window, under `Threads` and `Inline`, with and without dictionaries:
+/// the same files.
 #[test]
 fn a_large_value_behind_the_window_writes_the_inline_bytes() {
     let _s = serial();
@@ -156,7 +153,7 @@ fn a_large_value_behind_the_window_writes_the_inline_bytes() {
     }
 }
 
-/// Finding 4: cuts on stored bytes do not depend on the thread count.
+/// Cuts on stored bytes do not depend on the thread count.
 #[test]
 fn cuts_do_not_depend_on_the_thread_count() {
     let _s = serial();

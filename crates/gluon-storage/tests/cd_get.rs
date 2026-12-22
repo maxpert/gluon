@@ -1,12 +1,10 @@
-//! Slice CD, C8 (design 06 §5.1-§5.5, §I.3.1, §I.8: "C8 decodes from the
-//! key page or from the pages IL5 read"): packed `get` and `multi_get`.
-//! The fixtures are `tests/cc_util`'s packed store and its twins; the
-//! oracles are `tests/cd_util`'s (read both module docs).
+//! Packed `get` and `multi_get`: values are decoded from the key page or from the value pages the
+//! get reads. The fixtures are `tests/cc_util`'s packed store and its twins; the oracles are
+//! `tests/cd_util`'s (read both module docs).
 //!
-//! - **Differential:** every key (and keys no table holds) reads, through
-//!   `get` and `multi_get`, what the raw twin (the uncompressed store the
-//!   CB builder writes from the same entries) reads and what the model
-//!   holds; L0 and L1, runs and ILV, with a dictionary and without; seeded
+//! - **Differential:** every key (and keys no table holds) reads, through `get` and `multi_get`,
+//!   what the raw twin (the uncompressed store `Table2Builder` writes from the same entries) reads
+//!   and what the model holds; L0 and L1, runs and ILV, with a dictionary and without; seeded
 //!   orders mixing cache hits and misses.
 //! - **Edges:** a stored value of 65,535 B (`PACKED_RUN_MAX`, kind 5, so it
 //!   crosses pages), a kind 5 value that crosses a page boundary, an inline
@@ -16,22 +14,19 @@
 //!   is one decode on a cache miss, on a hit and with no block cache
 //!   (read-through: every page read, none admitted); a raw value, a
 //!   tombstone or a miss is none; `multi_get` is one per packed value.
-//! - **Reads:** a cold get of an inline packed value (kind 2) on an ILV
-//!   table whose map has no pair with the key's tag reads its key page
-//!   alone (§5.2 "No second page"); every cold get, of every key, reads
-//!   exactly what the stored twin's does (the layout is the same, so that
-//!   is IL5's and design 04's counts), plus one read of the dictionary
-//!   region, once, at the first packed read (§5.3 "Cold dictionary").
+//! - **Reads:** a cold get of an inline packed value (kind 2) on an ILV table whose map has no pair
+//!   with the key's tag reads its key page alone; every cold get, of every key, reads exactly what
+//!   the stored twin's does (the layout is the same), plus one read of the dictionary region, once,
+//!   at the first packed read.
 //! - **The cache holds stored pages:** after the same gets, the packed
 //!   store's block cache holds what the stored twin's holds (usage,
 //!   entries, the share's live bytes): no decoded byte is charged to it.
 //! - **Corruption:** a value that fails F6, F7 or F9, a damaged value page
 //!   under a packed value, and seeded byte flips anywhere in the packed
 //!   table: `Err`, never a panic and never a wrong value.
-//! - **CC minor 5 (`table_cache.rs`):** a corrupt dictionary is read once
-//!   and remembered: packed gets of its slot are `Corruption` without
-//!   reading the dictionary region again while the table stays loaded;
-//!   raw gets are unaffected.
+//! - **Corrupt dictionaries (`table_cache.rs`):** a corrupt dictionary is read once and remembered:
+//!   packed gets of its slot are `Corruption` without reading the dictionary region again while the
+//!   table stays loaded; raw gets are unaffected.
 //!
 //! Seeds: `GLUON_CC_SEEDS` (default 2), `GLUON_CC_SEED=n` replays one.
 //! Every failure names its spec and seed.
@@ -151,9 +146,8 @@ fn edge_ents(fx: &Fixture) -> (Ent, Ent, Ent, Vec<Ent>) {
     (max, at_c, over_c, crossing)
 }
 
-/// The packed entries (indexes into `Fixture::packed`) stored inline
-/// (kind 2) whose tag no out-of-line entry of the table shares (so no
-/// get-map pair matches them, §I.3.1 step 3); at least 3.
+/// The packed entries (indexes into `Fixture::packed`) stored inline (kind 2) whose tag no
+/// out-of-line entry of the table shares (so no get-map pair matches them); at least 3.
 fn free_tag_kind2(fx: &Fixture) -> Vec<usize> {
     let ool: BTreeSet<u8> = fx
         .ents
@@ -181,12 +175,10 @@ fn free_tag_kind2(fx: &Fixture) -> Vec<usize> {
 
 // ───────────────────────────── the fixtures ─────────────────────────────
 
-/// The fixtures hold what the tests below assume, checked with no packed
-/// read (so this passes before C8 too): every spec's stored twin has the
-/// packed table's layout and its raw twin builds; every edge spec (runs
-/// and ILV, with a dictionary and without) holds its edge values, and its
-/// stored twin has its layout; the ILV specs have kind 2 keys with a free
-/// tag.
+/// The fixtures hold what the tests below assume, checked with no packed read: every spec's stored
+/// twin has the packed table's layout and its raw twin builds; every edge spec (runs and ILV, with
+/// a dictionary and without) holds its edge values, and its stored twin has its layout; the ILV
+/// specs have kind 2 keys with a free tag.
 #[test]
 fn fixtures_hold_what_the_tests_assume() {
     for spec in all_specs() {
@@ -211,9 +203,8 @@ fn fixtures_hold_what_the_tests_assume() {
 
 // ───────────────────────────── differential ─────────────────────────────
 
-/// C8 "differential against an uncompressed store built from the same
-/// entries (the CB builder)": every key, by `get` and by `multi_get`, in
-/// key order and in seeded orders with seeded cache erasures (hits and
+/// A differential test against an uncompressed store built from the same entries: every key, by
+/// `get` and by `multi_get`, in key order and in seeded orders with seeded cache erasures (hits and
 /// misses), answers what the raw twin answers and what the model holds.
 #[test]
 fn packed_gets_match_the_uncompressed_store() {
@@ -264,11 +255,10 @@ fn packed_gets_match_the_uncompressed_store() {
     }
 }
 
-/// C8 edges: a 65,535 B stored value (kind 5, crossing pages), a kind 5
-/// value of the base fixture that crosses a page boundary, a kind 2 value
-/// stored at the cutoff and a kind 5 one just above it read back exactly,
-/// cold and warm, by `get` and `multi_get`; runs and ILV, with a
-/// dictionary and without.
+/// Edges: a 65,535 B stored value (kind 5, crossing pages), a kind 5 value of the base fixture that
+/// crosses a page boundary, a kind 2 value stored at the cutoff and a kind 5 one just above it read
+/// back exactly, cold and warm, by `get` and `multi_get`; runs and ILV, with a dictionary and
+/// without.
 #[test]
 fn edge_values_read_back() {
     for layout in [ValueLayout::Runs, ilv4()] {
@@ -300,10 +290,9 @@ fn edge_values_read_back() {
 
 // ───────────────────────────── one decode per value ─────────────────────────────
 
-/// C8 "a get decodes exactly one value (a decode counter), on a cache hit,
-/// on a miss and on read-through": +1 per packed get (cold, warm, and with
-/// no block cache), +0 for a raw value, a tombstone or a key no table
-/// holds, +n for a `multi_get` of n packed keys.
+/// A get decodes exactly one value (seen by a decode counter), on a cache hit, on a miss and with
+/// no block cache: +1 per packed get (cold, warm, and with no block cache), +0 for a raw value, a
+/// tombstone or a key no table holds, +n for a `multi_get` of n packed keys.
 #[test]
 fn a_get_decodes_exactly_one_value() {
     for spec in [
@@ -371,12 +360,10 @@ fn a_get_decodes_exactly_one_value() {
 
 // ───────────────────────────── reads ─────────────────────────────
 
-/// C8 "a get of an inline packed value reads exactly the key page": on an
-/// ILV table, a cold get of a kind 2 key whose tag no out-of-line entry of
-/// the table shares (so no map pair matches it, §I.3.1 step 3) reads its
-/// key page alone, one page; the first packed get after the open also
-/// reads the dictionary region once (+1, a cold dictionary), and no later
-/// get reads it again.
+/// A get of an inline packed value reads exactly the key page: on an ILV table, a cold get of a
+/// kind 2 key whose tag no out-of-line entry of the table shares (so no map pair matches it) reads
+/// its key page alone, one page; the first packed get after the open also reads the dictionary
+/// region once (+1, a cold dictionary), and no later get reads it again.
 #[test]
 fn an_inline_packed_get_reads_the_key_page_alone() {
     for spec in [
@@ -433,13 +420,11 @@ fn an_inline_packed_get_reads_the_key_page_alone() {
     }
 }
 
-/// C8 "a get of a packed out-of-line value reads IL5's counts" (and, on a
-/// runs table, design 04's): every cold get, of every key (kinds 2 and 5,
-/// raw, tombstones, misses), makes exactly the group-region reads of the
-/// same get on the stored twin, whose layout is the packed table's; the
-/// only other reads are of the dictionary region: one, at the first packed
-/// get, with a dictionary; none without. Then a warm pass reads nothing
-/// either store does not.
+/// A get of a packed value reads the same pages as a get of a raw one with the same layout: every
+/// cold get, of every key (kinds 2 and 5, raw, tombstones, misses), makes exactly the group-region
+/// reads of the same get on the stored twin, whose layout is the packed table's; the only other
+/// reads are of the dictionary region: one, at the first packed get, with a dictionary; none
+/// without. Then a warm pass reads nothing either store does not.
 #[test]
 fn packed_gets_read_what_the_stored_twin_reads() {
     for spec in all_specs() {
@@ -519,10 +504,9 @@ fn packed_gets_read_what_the_stored_twin_reads() {
     }
 }
 
-/// C8 "the cache holds only stored pages: no decoded bytes are charged to
-/// the page share": after the same gets (every key twice, then one
-/// `multi_get` of all), the packed store's block cache holds exactly what
-/// the stored twin's holds: usage, entries and the share's live bytes.
+/// The cache holds only stored pages, and no decoded bytes are charged to the page share: after the
+/// same gets (every key twice, then one `multi_get` of all), the packed store's block cache holds
+/// exactly what the stored twin's holds: usage, entries and the share's live bytes.
 #[test]
 fn the_cache_holds_stored_pages_only() {
     for spec in all_specs() {
@@ -702,12 +686,10 @@ fn flipped_bytes_in_a_packed_table_never_panic_or_lie() {
     }
 }
 
-/// CC review minor 5 (`LoadedTable::load_dicts`): a corrupt dictionary is
-/// read once and remembered. With the dictionary page damaged (F14),
-/// packed gets are `Corruption`, the first reads the dictionary region and
-/// none of the next nine read it again (a negative result kept while the
-/// table stays loaded); raw keys and tombstones read the model before and
-/// after.
+/// A corrupt dictionary is read once and remembered (`LoadedTable::load_dicts`). With the
+/// dictionary page damaged (F14), packed gets are `Corruption`, the first reads the dictionary
+/// region and none of the next nine read it again (a negative result kept while the table stays
+/// loaded); raw keys and tombstones read the model before and after.
 #[test]
 fn corrupt_dictionary_is_read_once_and_remembered() {
     for spec in [

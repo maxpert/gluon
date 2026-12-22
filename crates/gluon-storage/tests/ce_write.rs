@@ -1,49 +1,38 @@
-//! Slice CE, C9b and C9e (design 06 §4.1-§4.4, §4.6, §3.1, §11.1, §I.4.1,
-//! §I.4.4): compaction and flush write packed tables, through the engine.
+//! Compaction and flush write packed tables, through the engine.
 //!
-//! Every test reads the table files back (`ce_util::entries`: each entry's
-//! kind and stored bytes) and checks them against the spec, under `Runs`
-//! and `Interleaved { max_back: 4 }`. The clauses:
+//! Every test reads the table files back (`ce_util::entries`: each entry's kind and stored bytes)
+//! and checks them against the expected ones, under `Runs` and `Interleaved { max_back: 4 }`. What
+//! is checked:
 //!
-//! - **Inputs (C9b):** a compaction whose inputs are packed with different
-//!   dictionaries, raw, or mixed gives the entries of an uncompressed store
-//!   (the same script with both codecs `None`): each source decodes, the
-//!   builder encodes again under the output's own trained dictionary (a
-//!   new `dict_id`, §4.6: no passthrough). The packed inputs are written
-//!   through the CB builder hooks (`cc_util::repack`), so this test does
-//!   not depend on the flush path.
-//! - **Placement by stored length (§3.1, §4.2 step 4, §I.4.1 step 1):**
-//!   every entry equals the prediction of `ce_util::predict` under the
-//!   §4.4 skip model ([`check_exact`]): packed at or under `C` kind 2,
-//!   above it kind 5; raw at or under `C` kind 0, above it kind 4; above
-//!   65,536 B raw the large region (kind 3), whatever it would pack to.
-//!   Edges: 512 B (not a candidate), 513 B, 65,536 B (packed), 65,537 B
-//!   (large), keys of `FF` bytes. A table whose stored values all fit `C`
-//!   has no out-of-line value at all. The cutoff is `inline_value_max`
-//!   (§3.1 revision 5): a value stored in 600 B at `C` = 512 is kind 5.
-//! - **`min_value_bytes` (§4.4 step 2):** the candidate floor, at 64 and at
-//!   2,048.
-//! - **Dictionaries (§4.3):** a table under 256 KiB of candidates gets
-//!   slot 0 (and still packs); a 6 MiB table of compressible values keeps
-//!   one dictionary (every packed entry slot 1, decoding with it; two
-//!   tables of different data train different ones); a 6 MiB table of
-//!   random values keeps none and is byte-identical to the table written
-//!   with compression off; so is every all-incompressible table.
-//! - **Skip mode (§4.4):** batch `k` (the candidates of group `k`) tries
-//!   only every 8th candidate (index 0 always) exactly when fewer than 1
-//!   in 16 of batch `k − 2`'s attempts passed; batches 0 and 1 never skip.
+//! - **Inputs:** a compaction whose inputs are packed with different dictionaries, raw, or mixed
+//!   gives the entries of an uncompressed store (the same script with both codecs `None`): each
+//!   source decodes, the builder encodes again under the output's own trained dictionary (a new
+//!   `dict_id`: packed bytes are never copied through). The packed inputs are written through
+//!   `Table2Builder` directly (`cc_util::repack`), so this test does not depend on the flush path.
+//! - **Placement by stored length:** every entry equals the prediction of `ce_util::predict` under
+//!   the skip model ([`check_exact`]): packed at or under `C` kind 2, above it kind 5; raw at or
+//!   under `C` kind 0, above it kind 4; above 65,536 B raw the large region (kind 3), whatever it
+//!   would pack to. Edges: 512 B (not a candidate), 513 B, 65,536 B (packed), 65,537 B (large),
+//!   keys of `FF` bytes. A table whose stored values all fit `C` has no out-of-line value at all.
+//!   The cutoff is `inline_value_max`: a value stored in 600 B at `C` = 512 is kind 5.
+//! - **`min_value_bytes`:** the candidate floor, at 64 and at 2,048.
+//! - **Dictionaries:** a table under 256 KiB of candidates gets slot 0 (and still packs); a 6 MiB
+//!   table of compressible values keeps one dictionary (every packed entry slot 1, decoding with
+//!   it; two tables of different data train different ones); a 6 MiB table of random values keeps
+//!   none and is byte-identical to the table written with compression off; so is every
+//!   all-incompressible table.
+//! - **Skip mode:** batch `k` (the candidates of group `k`) tries only every 8th candidate (index
+//!   0 always) exactly when fewer than 1 in 16 of batch `k − 2`'s attempts passed; batches 0 and 1
+//!   never skip.
 //! - **Determinism:** the same script twice writes identical bytes; every
 //!   available `GLUON_SIMD` level writes the same tables (child
 //!   processes of this binary, one per level).
-//! - **Per-level codecs (§11.1 "Bottommost"):** `codec` for flushes and
-//!   for compactions with something below their output, `bottommost_codec`
-//!   for those with nothing below; a flush into an empty store uses
+//! - **Per-level codecs:** `codec` for flushes and for compactions with something below their
+//!   output, `bottommost_codec` for those with nothing below; a flush into an empty store uses
 //!   `codec`.
-//! - **Flush (C9e):** an L0 table of compressible values is packed (exact
-//!   prediction under 256 KiB; a dictionary at 6 MiB) and reads back
-//!   through `get`, `multi_get`, scans and `verify`; values at or under
-//!   512 B, memtable reads and the WAL are unchanged (byte-identical to
-//!   compression off).
+//! - **Flush:** an L0 table of compressible values is packed (exact prediction under 256 KiB; a
+//!   dictionary at 6 MiB) and reads back through `get`, `multi_get`, scans and `verify`; values at
+//!   or under 512 B, memtable reads and the WAL are unchanged (byte-identical to compression off).
 //! - **`compact_all`** rewrites every table under the current codec, on
 //!   and back off.
 //! - **Model (differential):** seeded random ops, with the codec layer and
@@ -103,13 +92,11 @@ struct SkipCount {
     tried_in_skip: usize,
 }
 
-/// §4.4 on a slot-0 table `t` whose entries hold `values` (one version per
-/// key): for each group in order, its batch is its candidates (above
-/// `min`); batch `k` is in skip mode when `k >= 2` and fewer than 1 in 16
-/// of batch `k − 2`'s attempts passed; in skip mode only candidates
-/// `0, 8, 16, ..` are tried; a tried candidate is stored packed when it
-/// packs with no dictionary, else raw. Each entry must then equal
-/// `predict` (packed) or its raw placement, byte for byte.
+/// The skip model on a slot-0 table `t` whose entries hold `values` (one version per key): for each
+/// group in order, its batch is its candidates (above `min`); batch `k` is in skip mode when `k >=
+/// 2` and fewer than 1 in 16 of batch `k − 2`'s attempts passed; in skip mode only candidates `0,
+/// 8, 16, ..` are tried; a tried candidate is stored packed when it packs with no dictionary, else
+/// raw. Each entry must then equal `predict` (packed) or its raw placement, byte for byte.
 fn check_exact(
     fs: &Arc<dyn Fs>,
     t: &TableInfo,
@@ -252,7 +239,7 @@ fn only_table(fs: &SimFs, level: usize, what: &str) -> TableInfo {
     at.into_iter().next().unwrap()
 }
 
-// ───────────────────────────── the inputs (C9b) ─────────────────────────────
+// ───────────────────────────── the inputs ─────────────────────────────
 
 /// Three batches of about 2.2 MiB of compressible values (keys `i ≡ b`
 /// mod 3), the last overwriting one key in 7 of the first.
@@ -288,9 +275,8 @@ enum Inputs {
     Raw,
 }
 
-/// §4.6, §I.4.4: a compaction decodes every packed input and encodes
-/// again for its output's own dictionary; the entries are those of the
-/// uncompressed store.
+/// A compaction decodes every packed input and encodes again for its output's own dictionary; the
+/// entries are those of the uncompressed store.
 #[test]
 fn compaction_of_packed_raw_and_mixed_inputs_gives_the_uncompressed_entries() {
     let batches = input_batches();
@@ -312,7 +298,7 @@ fn compaction_of_packed_raw_and_mixed_inputs_gives_the_uncompressed_entries() {
                 db.flush().unwrap();
             }
             db.close().unwrap();
-            // Rewrite the inputs through the CB hooks.
+            // Rewrite the inputs as packed tables, with `Table2Builder`.
             let l0 = tables(&fs);
             assert_eq!(
                 l0.len(),
@@ -369,7 +355,7 @@ fn compaction_of_packed_raw_and_mixed_inputs_gives_the_uncompressed_entries() {
                 );
                 assert!(
                     !in_ids.contains(&t.footer.codec.dicts[0].dict_id),
-                    "{what}: output {} reuses an input's dictionary (§4.6: each output \
+                    "{what}: output {} reuses an input's dictionary (each output \
                      trains its own)",
                     t.name
                 );
@@ -400,7 +386,7 @@ fn compaction_of_packed_raw_and_mixed_inputs_gives_the_uncompressed_entries() {
     }
 }
 
-// ───────────────────────────── placement (C9b, C9e) ─────────────────────────────
+// ───────────────────────────── placement ─────────────────────────────
 
 const FF16: [u8; 16] = [0xFF; 16];
 
@@ -503,7 +489,7 @@ fn check_placement(fs: &SimFs, t: &TableInfo, pairs: &Pairs, what: &str) {
     db.close().unwrap();
 }
 
-/// C9b: a compaction places every value by its stored length.
+/// A compaction places every value by its stored length.
 #[test]
 fn compaction_places_every_value_by_its_stored_length() {
     let pairs = placement_pairs();
@@ -524,7 +510,7 @@ fn compaction_places_every_value_by_its_stored_length() {
     }
 }
 
-/// C9e: a flush places every value the same way.
+/// A flush places every value the same way.
 #[test]
 fn flush_places_every_value_by_its_stored_length() {
     let pairs = placement_pairs();
@@ -536,11 +522,10 @@ fn flush_places_every_value_by_its_stored_length() {
     }
 }
 
-/// C9b: "a table whose stored values all fit the cutoff has no
-/// out-of-line value": values of 1,100-1,800 B raw (above `C`) that pack
-/// to at most `C`, and short ones: no run or stream page, no large region,
-/// `run_value_bytes` 0. A builder that placed by raw length would put
-/// every packed value out of line.
+/// A table whose stored values all fit the cutoff has no out-of-line value: values of 1,100-1,800 B
+/// raw (above `C`) that pack to at most `C`, and short ones: no run or stream page, no large
+/// region, `run_value_bytes` 0. A builder that placed by raw length would put every packed value
+/// out of line.
 #[test]
 fn stored_values_that_fit_the_cutoff_leave_no_out_of_line_value() {
     let mut r = SimRng::new(0xCE_9B02);
@@ -591,9 +576,8 @@ fn stored_values_that_fit_the_cutoff_leave_no_out_of_line_value() {
     }
 }
 
-/// §3.1 (revision 5): the cutoff is `inline_value_max` with compression on
-/// too (revision 4's `L` = 2,048 for compressed tables is withdrawn): at
-/// `C` = 512 a value stored in 513..=2,048 B is out of line (kind 5).
+/// The cutoff is `inline_value_max` with compression on too: at `C` = 512 a value stored in
+/// 513..=2,048 B is out of line (kind 5).
 #[test]
 fn the_cutoff_is_inline_value_max_with_compression_on() {
     let mut r = SimRng::new(0xCE_9B03);
@@ -632,8 +616,8 @@ fn the_cutoff_is_inline_value_max_with_compression_on() {
     );
 }
 
-/// §4.4 step 2: `min_value_bytes` is the candidate floor: raw at or under
-/// it, a candidate above it (at 64 and at 2,048).
+/// `min_value_bytes` is the candidate floor: raw at or under it, a candidate above it (at 64 and at
+/// 2,048).
 ///
 /// The just-above-the-floor values are a 32-byte random unit repeated to
 /// `min + 1 ..= min + 64` B: simdlz matches no closer than 32 B back
@@ -733,7 +717,7 @@ fn min_value_bytes_is_the_candidate_floor() {
     }
 }
 
-// ───────────────────────────── dictionaries (§4.3) ─────────────────────────────
+// ───────────────────────────── dictionaries ─────────────────────────────
 
 /// About 6 MiB of compressible values (one in ten random): enough for a
 /// prefix, the held-out values and a dictionary.
@@ -803,9 +787,8 @@ fn check_dict_table(fs: &SimFs, t: &TableInfo, values: &BTreeMap<Vec<u8>, Vec<u8
     assert!(packed > 2_000, "{what}: most values packed ({packed})");
 }
 
-/// §4.3 "Small tables": under 256 KiB of candidates, no dictionary (slot
-/// 0); the candidates are still packed. 250 KiB of candidates, by
-/// compaction and by flush.
+/// Small tables: under 256 KiB of candidates, no dictionary (slot 0); the candidates are still
+/// packed. 250 KiB of candidates, by compaction and by flush.
 #[test]
 fn a_table_under_256_kib_of_candidates_gets_slot_0() {
     let mut r = SimRng::new(0xCE_D100);
@@ -838,9 +821,8 @@ fn a_table_under_256_kib_of_candidates_gets_slot_0() {
     }
 }
 
-/// §4.3: a 6 MiB table of compressible values keeps one dictionary, by
-/// compaction and by flush; two tables of different data train different
-/// dictionaries (per-table training, R7).
+/// A 6 MiB table of compressible values keeps one dictionary, by compaction and by flush; two
+/// tables of different data train different dictionaries (training is per table).
 #[test]
 fn a_large_compressible_table_keeps_its_own_dictionary() {
     let (a, b) = (big_pairs(0xCE_D101), big_pairs(0xCE_D102));
@@ -862,11 +844,10 @@ fn a_large_compressible_table_keeps_its_own_dictionary() {
     }
 }
 
-/// §4.3 keep rule (I1: kept on 0 of 24 random tables) and "all-incompressible
-/// input gives a table byte-identical to compression off": 6 MiB of random
-/// values (training runs, the keep rule refuses) and a small table of
-/// random candidates (no training): each table file equals, byte for
-/// byte, the one written by the same script with both codecs `None`.
+/// Input that does not compress gives a table byte-identical to compression off: 6 MiB of random
+/// values (training runs, the keep rule refuses) and a small table of random candidates (no
+/// training): each table file equals, byte for byte, the one written by the same script with both
+/// codecs `None`.
 #[test]
 fn random_values_keep_no_dictionary_and_write_the_compression_off_bytes() {
     let mut r = SimRng::new(0xCE_D103);
@@ -923,7 +904,7 @@ fn random_values_keep_no_dictionary_and_write_the_compression_off_bytes() {
     }
 }
 
-// ───────────────────────────── skip mode (§4.4) ─────────────────────────────
+// ───────────────────────────── skip mode ─────────────────────────────
 
 /// Inline values (`C` = 2,048) of 600-900 B, so key pages hold a few
 /// candidates each: 60 random, 80 compressible, 60 random, 80
@@ -965,7 +946,7 @@ fn check_skip(fs: &SimFs, level: usize, pairs: &Pairs, what: &str) {
     );
 }
 
-/// §4.4: skip mode per batch, by compaction and by flush.
+/// Skip mode is decided per batch, from the batch two back, by compaction and by flush.
 #[test]
 fn skip_mode_follows_the_batch_two_back() {
     let pairs = skip_pairs();
@@ -1079,9 +1060,9 @@ fn every_simd_level_writes_identical_tables() {
     }
 }
 
-// ───────────────────────────── per-level codecs (§11.1) ─────────────────────────────
+// ───────────────────────────── per-level codecs ─────────────────────────────
 
-/// The three layers of R18.
+/// Options for a small store of several levels, with these two codecs.
 fn layer(name: &str, codec: Codec, bottom: Option<Codec>) -> (String, Options) {
     let mut o = on(ValueLayout::Runs);
     o.compression.codec = codec;
@@ -1102,9 +1083,8 @@ fn level_pairs(seed: u64, n: u64, base: u64) -> Pairs {
         .collect()
 }
 
-/// §11.1 "Bottommost": a table is written with `bottommost_codec` exactly
-/// when its writer is a compaction whose output level has no table below
-/// it; a flush always uses `codec`, even into an empty store.
+/// A table is written with `bottommost_codec` exactly when its writer is a compaction whose output
+/// level has no table below it; a flush always uses `codec`, even into an empty store.
 #[test]
 fn per_level_codecs_follow_the_bottommost_rule() {
     for (name, o, flush_packs, mid_packs, bottom_packs) in [
@@ -1184,11 +1164,10 @@ fn per_level_codecs_follow_the_bottommost_rule() {
     }
 }
 
-// ───────────────────────────── flush (C9e) ─────────────────────────────
+// ───────────────────────────── flush ─────────────────────────────
 
-/// C9e: an L0 table of compressible values above 512 B is packed, inline
-/// where the stored length fits the cutoff, and reads back through CD's
-/// get, `multi_get`, scans and `verify`.
+/// An L0 table of compressible values above 512 B is packed, inline where the stored length fits
+/// the cutoff, and reads back through `get`, `multi_get`, scans and `verify`.
 #[test]
 fn a_flushed_table_of_compressible_values_is_packed_and_reads_back() {
     let pairs = big_pairs(0xCE_9E01);
@@ -1233,11 +1212,9 @@ fn a_flushed_table_of_compressible_values_is_packed_and_reads_back() {
     }
 }
 
-/// C9e: "values ≤ 512 B and memtable reads unchanged": the memtables,
-/// frozen runs and the WAL stay raw (§4.1), so the WAL is byte-identical
-/// to compression off, reads before the flush answer the model, and a
-/// table of values at or under 512 B is byte-identical to compression
-/// off.
+/// Small values and memtable reads do not depend on compression: the memtables, frozen runs and the
+/// WAL stay raw, so the WAL is byte-identical to compression off, reads before the flush answer the
+/// model, and a table of values at or under 512 B is byte-identical to compression off.
 #[test]
 fn small_values_and_memtable_reads_are_unchanged() {
     let mut r = SimRng::new(0xCE_9E02);
@@ -1290,8 +1267,8 @@ fn small_values_and_memtable_reads_are_unchanged() {
 
 // ───────────────────────────── compact_all ─────────────────────────────
 
-/// `compact_all` rewrites every table under the current settings (§11.1
-/// "Readers need none of the writer options"): on, then back off.
+/// `compact_all` rewrites every table under the current settings (readers need none of the writer
+/// options): on, then back off.
 #[test]
 fn compact_all_converts_every_table_to_the_current_codec() {
     for layout in layouts() {
@@ -1316,8 +1293,7 @@ fn compact_all_converts_every_table_to_the_current_codec() {
             "{what}: on: every table packed: {}",
             describe(&ts)
         );
-        // Slice RPR-2: without a write first, which would hide a call that
-        // converts nothing.
+        // Without a write first, which would hide a call that converts nothing.
         let db = open(&fs, &off(layout), &what);
         db.compact_all().unwrap();
         assert!(

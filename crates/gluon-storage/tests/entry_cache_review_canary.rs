@@ -1,5 +1,4 @@
-//! Slice 025, review findings L1 and L2 (design 04 §4.3, §4.4): two
-//! schedules that need a thread parked inside a `get`, so they build only
+//! Two schedules of the entry cache that need a thread parked inside a `get`, so they build only
 //! with the cfg `gluon_canary`, in a target directory of their own:
 //!
 //! ```sh
@@ -7,50 +6,42 @@
 //!   cargo test -p gluon-storage --release --test entry_cache_review_canary
 //! ```
 //!
-//! # L1: an absent entry with `vseq = 0` and a reader that loaded `S` first
+//! # An absent entry with `vseq = 0` and a reader that loaded `S` first
 //!
-//! §4.3 lets every `S` use an `Absent` entry with `vseq = 0`: "no version
-//! exists". After a bottom compaction with no snapshot dropped a key's
-//! tombstone `t` and its value `p`, a `get` at the latest seq finds no
-//! version and fills such an entry. A reader R that loaded `S` with
-//! `p <= S < t` before the delete still reads its pinned version, whose
-//! memtable holds `p`: its answer is `p`. If it probes after the fill, the
-//! entry must not serve it absent.
+//! An `Absent` entry with `vseq = 0` says "no version exists" to every `S`. After a bottom
+//! compaction with no snapshot dropped a key's tombstone `t` and its value `p`, a `get` at the
+//! latest seq finds no version and fills such an entry. A reader R that loaded `S` with `p <= S <
+//! t` before the delete still reads its pinned version, whose memtable holds `p`: its answer is
+//! `p`. If it probes after the fill, the entry must not serve it absent.
 //!
-//! The fix (the implementer's): a "no version found" result records as
-//! `vseq` the read's compaction floor, not 0, so a reader below it falls
-//! through to its own version.
+//! So a "no version found" result records as `vseq` the read's compaction floor, not 0, and a
+//! reader below it falls through to its own version.
 //!
-//! R parks between its `S` load and its probe at a new canary-only hook
-//! point, `Point::CanarySeqLoaded`, reached only on a thread that opted in
-//! with `canary::stop_at_pin(true)` (as `Point::CanaryPinned` is; both sit
-//! on the pin of a cached `get`). `CanaryPinned` itself comes before the
-//! `S` load, too early for this schedule: an `S` loaded after the delete
-//! is at least `t`, and absent is then right.
+//! R parks between its `S` load and its probe at a canary-only hook point,
+//! `Point::CanarySeqLoaded`, reached only on a thread that opted in with
+//! `canary::stop_at_pin(true)` (as `Point::CanaryPinned` is; both sit on the pin of a cached
+//! `get`). `CanaryPinned` itself comes before the `S` load, too early for this schedule: an `S`
+//! loaded after the delete is at least `t`, and absent is then right.
 //!
-//! # L2: the fill's link count must rise before its stamp load
+//! # The fill's link count must rise before its stamp load
 //!
-//! A fill increments its stripe's linked count (`SeqCst`) before it loads
-//! the stamp; the writer stores the stamp before it loads that count. One
-//! of the two then sees the other (§4.4): the writer finds the stripe
-//! non-empty and kills the pending entry, or the fill sees the stamp and
-//! kills itself. Mutant M29, the increment moved after the stamp load,
-//! survived every test.
+//! A fill increments its stripe's linked count (`SeqCst`) before it loads the stamp; the writer
+//! stores the stamp before it loads that count. One of the two then sees the other: the writer
+//! finds the stripe non-empty and kills the pending entry, or the fill sees the stamp and kills
+//! itself. If the increment came after the stamp load, neither might see the other.
 //!
-//! The schedule: fill F resolves at `s0`, inserts `PENDING` and loads the
-//! old stamp, then parks at a new canary-only hook point,
-//! `Point::CanaryStampLoaded` (between the stamp load and the `LIVE`
-//! store, stripe write lock held), reached only on a thread that opted in
-//! with `canary::stop_at_stamp(true)`. Writer W stores the stamp `s1`,
-//! then runs its kill and publish. F goes on, then reader B reads at `s1`.
+//! The schedule: fill F resolves at `s0`, inserts `PENDING` and loads the old stamp, then parks at
+//! a canary-only hook point, `Point::CanaryStampLoaded` (between the stamp load and the `LIVE`
+//! store, stripe write lock held), reached only on a thread that opted in with
+//! `canary::stop_at_stamp(true)`. Writer W stores the stamp `s1`, then runs its kill and publish. F
+//! goes on, then reader B reads at `s1`.
 //!
 //! - Without a canary, B reads `v1`.
-//! - With the new planted canary `Canary::LinkAfterStamp` on F's thread
-//!   (the fill increments the linked count after `CanaryStampLoaded`, just
-//!   before its `LIVE` store), W sees an empty stripe, skips the kill and
-//!   publishes; F goes `LIVE` with `as_of = s0`, and B reads `v0`, stale.
+//! - With the planted canary `Canary::LinkAfterStamp` on F's thread (the fill increments the linked
+//!   count after `CanaryStampLoaded`, just before its `LIVE` store), W sees an empty stripe, skips
+//!   the kill and publishes; F goes `LIVE` with `as_of = s0`, and B reads `v0`, stale.
 //!
-//! # API the implementer adds (canary builds only)
+//! # The hooks used (canary builds only)
 //!
 //! - `entry_cache::Point::CanarySeqLoaded`
 //! - `entry_cache::Point::CanaryStampLoaded`
@@ -177,10 +168,8 @@ fn a_reader_that_loaded_s_before_a_delete_and_a_bottom_compaction_reads_its_vers
             "{mode:?}: fixture: the compaction kept entries: {shape:?}"
         );
 
-        // 5. Another thread's get at the latest seq finds no version and
-        //    fills an absent entry. Since slice 051 (B2) a first absent
-        //    miss records only the key's ghost, so it misses twice: the
-        //    second fills.
+        // 5. Another thread's get at the latest seq finds no version and fills an absent entry. A
+        //    first absent miss records only the key's ghost, so it misses twice: the second fills.
         let d = Arc::clone(&db);
         let got = within("the first miss", move || d.get(K).unwrap());
         assert_eq!(got, None, "{mode:?}");

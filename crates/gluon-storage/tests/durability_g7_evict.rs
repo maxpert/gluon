@@ -1,8 +1,6 @@
-//! Slice 031, red test 3 (G7):
-//! a same-boot reopen after a WAL sync fails with EIO, when the kernel may
-//! have evicted the pages the failed sync lost (`SimFs::set_evict`,
-//! `SimFs::evict_lost`): each lost write is still cached, reads as zeros,
-//! or (at the end of the file) is cut off.
+//! A same-boot reopen after a WAL sync fails with EIO, when the kernel may have evicted the pages
+//! the failed sync lost (`SimFs::set_evict`, `SimFs::evict_lost`): each lost write is still cached,
+//! reads as zeros, or (at the end of the file) is cut off.
 //!
 //! Each seed: a store takes sync-acknowledged writes, acknowledged unsynced
 //! writes, then a synced write whose WAL sync fails (a `fail_next` fault):
@@ -15,16 +13,13 @@
 //!   and the eviction happens at a seeded read of a WAL segment inside it,
 //!   for instance between recovery's read of the tail and the seal's.
 //!
-//! The open either fails cleanly (decision 16: the seal finds the tail no
-//! longer reads as recovery read it), and then a second same-boot open
-//! succeeds; or it succeeds. A successful open holds every write
-//! acknowledged by a successful sync before the failed one, and a prefix of
-//! the attempted writes; what it recovered survives a power loss of the
-//! reopened store. (Writes acknowledged without a sync before the failed
-//! sync may be lost: the failed sync lost them, and eviction makes that
-//! visible; reading of the spec, see the slice report.) Then more synced
-//! writes, a power loss, and a final reopen that holds every acknowledged
-//! write.
+//! The open either fails cleanly (the seal finds the tail no longer reads as recovery read it), and
+//! then a second same-boot open succeeds; or it succeeds. A successful open holds every write
+//! acknowledged by a successful sync before the failed one, and a prefix of the attempted writes;
+//! what it recovered survives a power loss of the reopened store. (Writes acknowledged without a
+//! sync before the failed sync may be lost: the failed sync lost them, and eviction makes that
+//! visible.) Then more synced writes, a power loss, and a final reopen that holds every
+//! acknowledged write.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default 100 in release, 20 in debug);
 //! `GLUON_AUDIT_SEED=s` replays one. Every failure names its seed.
@@ -221,8 +216,7 @@ fn run(seed: u64) -> Result<Shape, String> {
     let db = match open_evicting(&fs, at, SimRng::new(rng.next_u64())) {
         Ok(db) => db,
         Err(first) => {
-            // Decision 16: a clean failure; the next same-boot open must
-            // recover what is durable.
+            // A clean failure; the next same-boot open must recover what is durable.
             open(&fs).map_err(|e| {
                 format!("{ctx}: the open failed ({first}), and so did the next one: {e}")
             })?
@@ -253,8 +247,8 @@ fn run(seed: u64) -> Result<Shape, String> {
     Ok(shape)
 }
 
-/// Red test 3: a same-boot reopen after a WAL sync EIO with eviction fails
-/// cleanly or recovers a prefix holding every sync-acknowledged write.
+/// A same-boot reopen after a WAL sync EIO with eviction fails cleanly or recovers a prefix holding
+/// every sync-acknowledged write.
 #[test]
 fn g7_same_boot_reopen_after_wal_sync_eio_with_eviction() {
     let mut failures = Vec::new();

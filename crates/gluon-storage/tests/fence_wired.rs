@@ -1,9 +1,7 @@
-//! Slice 017 review fix (low finding): the read paths go through the fence
-//! index. Reverting `Table::resolve_get` or `Table::resolve_seek` to
-//! `partition_point` keeps every result the same, so only a count of fence
-//! searches can tell. `fence::debug_search_count` is a thread-local count,
-//! kept in debug builds only; in release builds it is `None` and these
-//! tests check nothing more.
+//! The read paths go through the fence index. A `Table::resolve_get` or `Table::resolve_seek` that
+//! used `partition_point` would give the same results, so only a count of fence searches can tell.
+//! `fence::debug_search_count` is a thread-local count, kept in debug builds only; in release
+//! builds it is `None` and these tests check nothing more.
 //!
 //! On a table-backed read each table probed costs exactly one search:
 //! `Db::get` and every key of `multi_get` whose filter probe passes (only

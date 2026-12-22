@@ -1,5 +1,4 @@
-//! Shared helpers for the slice 018 tests (`tests/bg_*.rs`): background
-//! flush and compaction.
+//! Shared helpers for the background flush and compaction tests (`tests/bg_*.rs`).
 //!
 //! # The seam: `HookFs`
 //!

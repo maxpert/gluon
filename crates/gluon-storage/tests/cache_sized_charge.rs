@@ -1,29 +1,23 @@
-//! Slice 021 (the block cache holds right-sized blocks), acceptance 1, 2
-//! and 3, and requirements 3 and 4.
+//! The block cache holds right-sized blocks: charge, capacity and hits.
 //!
-//! - **Acceptance 1, charge.** Under an `Fs` whose `read_block` returns
-//!   each block inside an oversized 4096-aligned buffer at a non-zero
-//!   start (`SizedFs`, modes `Aligned` and `Wide`; see
-//!   `cache_sized_util`), after every block of a table is cached,
-//!   `cache_usage()` is the sum of `payload_len + ENTRY_OVERHEAD`, or
-//!   within the allocator's size class of it (`slack`), and not the sum of
-//!   the buffers' sizes. Checked for each fill path: `get`, `multi_get`, a
-//!   full scan and seeks.
-//! - **Acceptance 2, capacity.** At a fixed capacity, after the same
-//!   workload, the number of resident blocks under the oversized `Fs`
-//!   equals the number under an exact-size `Fs`, within one block per
+//! - **Charge.** Under an `Fs` whose `read_block` returns each block inside an oversized
+//!   4096-aligned buffer at a non-zero start (`SizedFs`, modes `Aligned` and `Wide`; see
+//!   `cache_sized_util`), after every block of a table is cached, `cache_usage()` is the sum of
+//!   `payload_len + ENTRY_OVERHEAD`, or within the allocator's size class of it (`slack`), and not
+//!   the sum of the buffers' sizes. Checked for each fill path: `get`, `multi_get`, a full scan and
+//!   seeks.
+//! - **Capacity.** At a fixed capacity, after the same workload, the number of resident blocks
+//!   under the oversized `Fs` equals the number under an exact-size `Fs`, within one block per
 //!   shard. One shard (256 KiB) and four (2 MiB).
-//! - **Acceptance 3.** Both on a real uncached `StdFs`
-//!   (`uncached_with_alignment(4096)`) in `$TMPDIR/gluon-021-*`, against
-//!   the cached `StdFs` for capacity.
-//! - **Requirement 3.** An exact-sized read is cached as is: the charge is
-//!   the framed block (payload plus trailer) plus `ENTRY_OVERHEAD`, as
-//!   before this slice.
-//! - **Requirement 4.** A hit makes no `Fs` call and returns the same
-//!   values; a block that fails verification in an oversized buffer is an
-//!   error and is not cached; the padding around the block never matters.
+//! - **Real files.** Both on a real uncached `StdFs` (`uncached_with_alignment(4096)`) in
+//!   `$TMPDIR/gluon-sized-*`, against the cached `StdFs` for capacity.
+//! - **Exact reads.** An exact-sized read is cached as is: the charge is what was read plus
+//!   `ENTRY_OVERHEAD`.
+//! - **Hits and corruption.** A hit makes no `Fs` call and returns the same values; a block that
+//!   fails verification in an oversized buffer is an error and is not cached; the padding around
+//!   the block never matters.
 //!
-//! Readings (see the red-commit report):
+//! How the tests measure:
 //!
 //! - "Within the allocator's size class" is taken per block as the 16-byte
 //!   trailer (the copy may hold the framed block or the payload) plus an
@@ -32,10 +26,8 @@
 //!   refused, a `get` of a block's last key succeeds exactly when the
 //!   block is cached (`resident`).
 //!
-//! Slice 040 re-baseline: the engine writes table v2, whose cache unit is a
-//! 4 KiB page; a "block" here is a group (`cache_sized_util`), the charge
-//! is per cached page (`right_sized_pages`), and the v1 premises on
-//! unaligned reads are gone (see each test).
+//! The cache unit is a 4 KiB page; a "block" here is a group (`cache_sized_util`), and the charge
+//! is per cached page (`right_sized_pages`).
 //!
 //! Seeds: `GLUON_CACHE_SIZED_SEEDS` (default 2); `GLUON_CACHE_SIZED_SEED`
 //! replays one. Failure messages name the seed and mode.
@@ -111,11 +103,9 @@ fn fill_all(db: &Db, m: &cache_sized_util::Model, blocks: &[Block], fill: Fill, 
     }
 }
 
-/// The cached pages each fill path must leave (slice 040: the cache unit is
-/// a 4 KiB page): `get` and `multi_get` of the blocks' last keys cache
-/// exactly the pages those gets read ([`pages`]); a full scan caches every
-/// group page; seeks read ahead, so they cache at least one page per group
-/// and at most every group page.
+/// The cached pages each fill path must leave: `get` and `multi_get` of the blocks' last keys cache
+/// exactly the pages those gets read ([`pages`]); a full scan caches every group page; seeks read
+/// ahead, so they cache at least one page per group and at most every group page.
 fn want_entries(blocks: &[Block], group: u64, fill: Fill) -> (u64, u64) {
     match fill {
         Fill::Get | Fill::MultiGet => (pages(blocks), pages(blocks)),
@@ -124,11 +114,10 @@ fn want_entries(blocks: &[Block], group: u64, fill: Fill) -> (u64, u64) {
     }
 }
 
-/// The blocks' last keys hit: no `Fs` read, the right value, no change in
-/// the charge (requirement 4). With `full` (every group page is cached),
-/// every third key and a full scan hit too. (v1 cached whole blocks, so
-/// every key hit after any fill; in v2 a run value of a key other than a
-/// group's last is on run pages a `get` of the last key does not read.)
+/// The blocks' last keys hit: no `Fs` read, the right value, no change in the charge. With `full`
+/// (every group page is cached), every third key and a full scan hit too. (Without `full` other
+/// keys may miss: the run value of a key other than a group's last is on run pages that a `get` of
+/// the last key does not read.)
 fn assert_hits(
     db: &Db,
     fs: &SizedFs,
@@ -187,12 +176,9 @@ fn assert_right_sized(db: &Db, blocks: &[Block], group: u64, fill: Fill, mode: M
 /// since the cache starts empty and every last key is in its own group, whose
 /// key page no other group's read covers. At least one for a scan or seeks.
 ///
-/// Slice 044a re-baseline (G5, design 04 §3.1, §3.2): a cold `get` whose
-/// group run is at most `min(g + 1, 63)` pages caches the key page and the
-/// run pages it needs from one coalesced read, so the reads can be fewer
-/// than the pages cached. The old premise (one read per page cached) became
-/// the upper bound; the lower bound is the distinct cold key pages. The
-/// charge checks (`assert_right_sized`) are unchanged.
+/// A cold `get` whose group run is at most `min(g + 1, 63)` pages caches the key page and the run
+/// pages it needs from one coalesced read, so the reads can be fewer than the pages cached. The
+/// pages cached are therefore the upper bound, and the distinct cold key pages the lower bound.
 fn assert_fill_reads(reads: u64, blocks: &[Block], fill: Fill, ctx: &str) {
     match fill {
         Fill::Get | Fill::MultiGet => {
@@ -213,11 +199,9 @@ fn assert_fill_reads(reads: u64, blocks: &[Block], fill: Fill, ctx: &str) {
     }
 }
 
-/// Acceptance 1 under `SimFs` with oversized buffers, for every fill path.
-/// Slice 040 re-baseline: the unit is a 4 KiB page. Table v2 reads whole
-/// pages at page offsets, so `Aligned` returns exact buffers, and a point
-/// read uses `read_exact_at` into the engine's buffer; `Wide` oversizes
-/// the `read_block` of scans and seeks (read-ahead).
+/// The charge under `SimFs` with oversized buffers, for every fill path. Tables are read in whole
+/// pages at page offsets, so `Aligned` returns exact buffers, and a point read uses `read_exact_at`
+/// into the engine's buffer; `Wide` oversizes the `read_block` of scans and seeks (read-ahead).
 #[test]
 fn charge_is_payload_plus_overhead_under_oversized_buffers() {
     for seed in seeds("CACHE_SIZED", 2) {
@@ -253,9 +237,8 @@ fn charge_is_payload_plus_overhead_under_oversized_buffers() {
     }
 }
 
-/// Counts, under an exact `Fs`, where each oversized `read_block` buffer
-/// came from (slice 041): `reused` is the caller's spare (the same
-/// allocation, the same length), `fresh` is any other buffer, which an
+/// Counts, under an exact `Fs`, where each oversized `read_block` buffer came from: `reused` is the
+/// caller's spare (the same allocation, the same length), `fresh` is any other buffer, which an
 /// exact `Fs` must never return oversized.
 #[derive(Debug, Default)]
 struct SpareLog {
@@ -351,19 +334,15 @@ impl Fs for SpareFs {
     }
 }
 
-/// Requirement 3: an exact-sized read (`SimFs`'s default `read_block`) is
-/// cached as is. Slice 040 re-baseline: v1 charged the framed block plus
-/// `ENTRY_OVERHEAD` exactly; table v2 caches 4 KiB pages, each charged a
-/// page plus `ENTRY_OVERHEAD`, within its size-class slack.
+/// An exact-sized read (`SimFs`'s default `read_block`) is cached as is: each cached 4 KiB page is
+/// charged a page plus `ENTRY_OVERHEAD`, within its size-class slack.
 ///
-/// Slice 041 re-baseline: a scan's read-ahead now reuses any spare buffer
-/// at least as large as the read (`SlotFile::read_block`), so its shorter
-/// last read at a table's end lands in the larger spare, which `SizedFs`
-/// counts as oversized. The premise is narrowed: point-read fills (`get`,
-/// `multi_get`) still see only exact reads; for scan and seek fills, every
-/// oversized buffer is the caller's reused spare (the same allocation and
-/// length, logged by [`SpareFs`]), never a fresh larger buffer from the
-/// `Fs`. The cached pages are still right-sized (`assert_right_sized`).
+/// A scan's read-ahead reuses any spare buffer at least as large as the read
+/// (`SlotFile::read_block`), so its shorter last read at a table's end lands in the larger spare,
+/// which `SizedFs` counts as oversized. So point-read fills (`get`, `multi_get`) must see only
+/// exact reads; for scan and seek fills, every oversized buffer must be the caller's reused spare
+/// (the same allocation and length, logged by [`SpareFs`]), never a fresh larger buffer from the
+/// `Fs`. The cached pages are right-sized all the same (`assert_right_sized`).
 #[test]
 fn exact_reads_are_cached_as_is() {
     for seed in seeds("CACHE_SIZED", 2) {
@@ -460,7 +439,7 @@ fn assert_same_residency(
     }
 }
 
-/// Acceptance 2 under `SimFs`: one shard (256 KiB) and four (2 MiB).
+/// The capacity check under `SimFs`: one shard (256 KiB) and four (2 MiB).
 #[test]
 fn resident_blocks_match_exact_reads_at_fixed_capacity() {
     for seed in seeds("CACHE_SIZED", 2) {
@@ -483,7 +462,7 @@ fn resident_blocks_match_exact_reads_at_fixed_capacity() {
                     "{ctx}: the two stores' tables differ"
                 );
                 churn(&odb, &m, seed, gets, &ctx);
-                // Slice 040: only `Wide` oversizes page-aligned reads.
+                // Only `Wide` oversizes page-aligned reads.
                 if mode == Mode::Wide {
                     assert!(ofs.ctl.oversized() > 0, "{ctx}: premise");
                 }
@@ -501,23 +480,16 @@ fn uncached_4k() -> Arc<dyn Fs> {
     .unwrap()
 }
 
-/// Acceptance 3: the charge and the residency on a real uncached `StdFs`
-/// with a 4096-byte alignment. Slice 040 re-baseline: table v2 reads whole
-/// pages at page offsets, so the uncached `StdFs` returns exact buffers;
-/// the premises that it returned oversized ones are gone (the alignment of
-/// the engine's reads is `aligned_blocks`'s).
+/// The charge and the residency on a real uncached `StdFs` with a 4096-byte alignment. Tables are
+/// read in whole pages at page offsets, so the uncached `StdFs` returns exact buffers (the
+/// alignment of the engine's reads is tested in `aligned_blocks`).
 ///
-/// Slice 041 re-baseline: an engine full scan (`limit usize::MAX`) now
-/// reads 64 pages from its first read (ruling R1), and a table's shorter
-/// last read reuses the iterator's 64-page spare (`SlotFile::read_block`
-/// reuses any spare at least as large as the read), which `SizedFs` counts
-/// as oversized. Before R1 reads only grew, so the premise that the cached
-/// `StdFs` reads exactly held by accident. As in
-/// `exact_reads_are_cached_as_is`, the premise is narrowed: the cached
-/// `StdFs` returns no fresh oversized buffer, every oversized buffer is the
-/// caller's reused spare (the same allocation and length, logged by
-/// [`SpareFs`]), and the point reads (`churn`'s gets) stay exact. The
-/// charge and capacity checks are unchanged.
+/// An engine full scan (`limit usize::MAX`) reads 64 pages from its first read, and a table's
+/// shorter last read reuses the iterator's 64-page spare (`SlotFile::read_block` reuses any spare
+/// at least as large as the read), which `SizedFs` counts as oversized. As in
+/// `exact_reads_are_cached_as_is`: the cached `StdFs` returns no fresh oversized buffer, every
+/// oversized buffer is the caller's reused spare (the same allocation and length, logged by
+/// [`SpareFs`]), and the point reads (`churn`'s gets) are exact.
 #[test]
 fn real_uncached_std_fs_charge_and_capacity() {
     let dir = TempDir::new("real");
@@ -583,14 +555,12 @@ fn real_uncached_std_fs_charge_and_capacity() {
     assert_same_residency((&edb, &efs), (&udb, &ufs), &blocks, cap, &ctx);
 }
 
-/// Requirement 4: a page that fails verification is an error and is not
-/// cached, by a get or a scan; once reads are sound again the page is read
-/// and cached. The junk around a `read_block` buffer's range never shows
-/// in a result (the differential tests compare every value). Slice 040
-/// re-baseline: the wrapper also flips a byte in the middle of every
-/// `read_exact_at` (a v2 point read). The charge is checked to be 0 after
-/// the failed gets and before the scan: a scan's read-ahead caches the
-/// sound groups it read before the corrupt one (`Table2::iter_cached`).
+/// A page that fails verification is an error and is not cached, by a get or a scan; once reads are
+/// sound again the page is read and cached. The junk around a `read_block` buffer's range never
+/// shows in a result (the differential tests compare every value). The wrapper also flips a byte in
+/// the middle of every `read_exact_at` (a point read). The charge is checked to be 0 after the
+/// failed gets and before the scan: a scan's read-ahead caches the sound groups it read before the
+/// corrupt one (`Table2::iter_cached`).
 #[test]
 fn corrupt_block_in_oversized_buffer_is_not_cached() {
     let m = model(7, 1500, 200, false, false);

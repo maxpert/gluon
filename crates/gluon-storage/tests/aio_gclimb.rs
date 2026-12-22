@@ -1,11 +1,10 @@
-//! Slice 046 §15: `g` by a measured hill climb.
+//! `g` is tuned by a measured hill climb.
 //!
-//! In Steady the controller probes `g` as BBR's ProbeBW probes bandwidth:
-//! one round each at `g/2`, `g` and `2g` (clamped to `0..=63`), measuring
-//! foreground ops completed per clock ns over the round; it moves to the
-//! best of the three only when that one wins by at least 2%, and repeats
-//! every 8 rounds. The latency model gives only the starting `g`. Results
-//! and bytes do not depend on `g` (ruling 2).
+//! In Steady the controller probes `g` as BBR's ProbeBW probes bandwidth: one round each at `g/2`,
+//! `g` and `2g` (clamped to `0..=63`), measuring foreground ops completed per clock ns over the
+//! round; it moves to the best of the three only when that one wins by at least 2%, and repeats
+//! every 8 rounds. The latency model gives only the starting `g`. Results and bytes do not depend
+//! on `g`.
 //!
 //! - Scripted (exact margins, `aio_util::gclimb::scripted`): the probe
 //!   pattern and its clamps, the 2% margin both ways, the best of three.
@@ -15,10 +14,9 @@
 //!   it does not oscillate (the `GNoMargin` canary's target).
 //! - Engine: tables are byte-identical whatever `g` is.
 //!
-//! "Best" is judged against a brute-force sweep of fixed `g` on the same
-//! device: the held `g` must be within 3% of the best (the 2% margin, plus
-//! 1% of measurement noise), so a neighbour of the best that the margin
-//! keeps is accepted. Readings the spec left open are in
+//! "Best" is judged against a brute-force sweep of fixed `g` on the same device: the held `g` must
+//! be within 3% of the best (the 2% margin, plus 1% of measurement noise), so a neighbour of the
+//! best that the margin keeps is accepted. The choices the tests make are listed in
 //! `aio_util/gclimb.rs`.
 //!
 //! Run: `cargo test -p gluon-storage --release --test aio_gclimb`.
@@ -66,8 +64,8 @@ fn table(s: &BTreeMap<u8, Perf>) -> String {
 const GROUPS: Work = Work::Groups;
 
 // ---------------------------------------------------------------------------
-// Fixture checks (green without the climb): the device makes the two
-// optima differ, and a wrong `g` costs well over the tolerance.
+// Fixture checks, which do not use the climb: the device makes the two optima differ, and a wrong
+// `g` costs well over the tolerance.
 
 #[test]
 fn fixture_depth_1_and_saturation_want_different_g() {

@@ -19,7 +19,7 @@ use super::des::{ClientSpec, Curve, Des, Knee, Policy, adaptive, fg_clients, kne
 use super::*;
 
 // ---------------------------------------------------------------------------
-// §8.1: convergence
+// Convergence
 
 /// Where a run converged.
 #[derive(Debug, Clone, Copy)]
@@ -60,9 +60,8 @@ pub fn tail<P: Policy>(des: &Des<P>, n: usize) -> String {
         .join("\n")
 }
 
-/// Runs round by round until a Steady round ends with `T` in `[knee, 2 ×
-/// knee]` (§8.1 "Converges"); fails if that takes more than `budget`
-/// completions.
+/// Runs round by round until a Steady round ends with `T` in `[knee, 2 × knee]`; fails if that
+/// takes more than `budget` completions.
 pub fn converge<P: Policy>(des: &mut Des<P>, k: &Knee, budget: u64, ctx: &str) -> Conv {
     loop {
         des.run_rounds(1);
@@ -95,17 +94,15 @@ pub fn converge<P: Policy>(des: &mut Des<P>, k: &Knee, budget: u64, ctx: &str) -
     }
 }
 
-/// §8.1 "Holds": over the next `rounds` rounds, `T` stays within ±25% of
-/// its value at convergence (rounded outward; ProbeMin rounds excluded,
-/// and at most one round in eight outside, for ProbeBW), throughput is at
-/// least 95% of the sweep's best, and mean latency at most 1.25 × the
-/// latency at the knee.
+/// Checks that the controller holds: over the next `rounds` rounds, `T` stays within ±25% of its
+/// value at convergence (rounded outward; ProbeMin rounds excluded, and at most one round in eight
+/// outside, for ProbeBW), throughput is at least 95% of the sweep's best, and mean latency at most
+/// 1.25 × the latency at the knee.
 ///
-/// Throughput and latency are over the window's rounds other than
-/// ProbeMin's, of which there are at most 2: a ProbeMin round runs at
-/// foreground limit 1 for 256 completions, which on the knee-96 curve
-/// (80 µs a read) is 9% of a 64-round window's time. §3's "under 0.1%"
-/// counts completions, not time.
+/// Throughput and latency are over the window's rounds other than ProbeMin's, of which there are at
+/// most 2: a ProbeMin round runs at foreground limit 1 for 256 completions, which on the knee-96
+/// curve (80 µs a read) is 9% of a 64-round window's time. (By completions, ProbeMin is under
+/// 0.1%.)
 pub fn hold<P: Policy>(des: &mut Des<P>, k: &Knee, c: &Conv, rounds: u64, ctx: &str) {
     let start = des.rounds().len();
     des.run_rounds(rounds);
@@ -183,9 +180,9 @@ pub fn converges_and_holds_mac_with_jitter() {
 }
 
 // ---------------------------------------------------------------------------
-// §8.2: foreground protection
+// Foreground protection
 
-/// What one run of the §8.2 setup measured, after the warm-up.
+/// What one run of the foreground-protection setup measured, after the warm-up.
 #[derive(Debug, Clone, Copy)]
 pub struct Protection {
     pub fg_p99: u64,
@@ -288,7 +285,7 @@ pub fn background_progress() {
 }
 
 // ---------------------------------------------------------------------------
-// §8.4: a permit is released on `Err`
+// A permit is released on `Err`
 
 /// A `GatedFs` over a `SimFs` with the Mac device, at `T` = `B` = 1, and a
 /// 16-page table file at `/t/000001.gtb`.
@@ -384,7 +381,7 @@ pub fn db_get_err_releases_permit() {
 }
 
 // ---------------------------------------------------------------------------
-// §8.5: bytes
+// Table bytes
 
 /// One deterministic run on `SimFs` (`Manual`): loads, reads, overwrites,
 /// compacts; returns every table file's bytes, and the live gap at the
@@ -396,11 +393,10 @@ pub struct BytesRun {
     pub forced_gap: Option<u8>,
 }
 
-/// The bytes workload's values. Rule 5 (`R`) closes a key page only for
-/// run values of at most `S` = 128 B, so the store keeps values above 16 B
-/// in runs (`inline_value_max` 16) and most values are 17 to 128 B; one
-/// in 401 is 3,000 B (a group holding one escapes rule 5, so they are
-/// rare). Reads of key pages with whole groups vary in size for the fit.
+/// The bytes workload's values. The page-close rule that uses `R` closes a key page only for run
+/// values of at most `S` = 128 B, so the store keeps values above 16 B in runs (`inline_value_max`
+/// 16) and most values are 17 to 128 B; one in 401 is 3,000 B (a group holding one escapes that
+/// rule, so they are rare). Reads of key pages with whole groups vary in size for the fit.
 pub fn bytes_val(i: usize, tag: usize) -> Vec<u8> {
     let len = if i % 401 == 3 {
         3_000
@@ -438,9 +434,8 @@ impl BytesRun {
             put_manual(&db, &a_key(i), &bytes_val(i, 0));
         }
         let mut rng = SimRng::new(46);
-        // Slice 047 (G): Steady rounds count samples, and a thread's
-        // foreground reads are sampled 1 in 8, so 8 times slice 046's
-        // 12,000 gets complete the Steady rounds the `g` vote needs.
+        // Steady rounds count samples, and a thread's foreground reads are sampled 1 in 8, so it
+        // takes 8 times 12,000 gets to complete the Steady rounds the `g` vote needs.
         for _ in 0..96_000 {
             let i = pick(&mut rng, n);
             assert_eq!(db.get(&a_key(i)).unwrap(), Some(bytes_val(i, 0)), "get {i}");

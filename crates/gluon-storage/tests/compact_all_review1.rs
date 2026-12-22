@@ -1,16 +1,13 @@
-//! Slice 023 review, finding L1: a background compaction that fails while
-//! `compact_all` waits for the compaction slot poisons the store, and
-//! `compact_all` must then return an error, not `Ok(())` having done
-//! nothing.
+//! A background compaction that fails while `compact_all` waits for the compaction slot poisons the
+//! store, and `compact_all` must then return an error, not `Ok(())` having done nothing.
 //!
 //! The waiter wakes from the slot wait with the slot free and the store
 //! poisoned at once (`finish_step` releases the claim and sets the poison
 //! under one hold of the state lock), so only the poison check after the
 //! wait loop can see it: every later pick declines on a poisoned store.
 //!
-//! Adapted from the reviewer's scratch test. Wall-clock time appears only
-//! in hang guards and in the pause that lets `compact_all` reach the slot
-//! wait; the passing case does not depend on timing.
+//! Wall-clock time appears only in hang guards and in the pause that lets `compact_all` reach the
+//! slot wait; the passing case does not depend on timing.
 
 mod bg_util;
 mod compact_all_util;

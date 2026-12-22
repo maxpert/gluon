@@ -1,5 +1,4 @@
-//! Shared helpers for the slice 021 tests (`tests/cache_sized_*.rs`): the
-//! block cache holds right-sized blocks.
+//! Shared helpers for the `tests/cache_sized_*.rs` tests: the block cache holds right-sized blocks.
 //!
 //! # The seam: `SizedFs`
 //!
@@ -52,7 +51,7 @@ use gluon_storage::{Db, Options, WriteBatch};
 use gluon_sys::AlignedBuf;
 
 pub const PAGE: usize = 4096;
-/// The 16-byte trailer after every block payload (m0-plan §P3).
+/// The 16-byte trailer after every block payload of a v1 table.
 pub const TRAILER: u64 = 16;
 /// The byte every position outside the block's range holds.
 pub const JUNK: u8 = 0xA5;
@@ -172,9 +171,8 @@ struct SizedReader {
 }
 
 impl ReadableFile for SizedReader {
-    /// Slice 040: table v2 reads its key and run pages on a point read with
-    /// `read_exact_at` into the engine's own buffer, so these are counted,
-    /// refused and corrupted like `read_block` (there is no buffer to
+    /// A point read reads its key and run pages with `read_exact_at` into the engine's own buffer,
+    /// so these are counted, refused and corrupted like `read_block` (there is no buffer to
     /// oversize).
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let ctl = &self.ctl;
@@ -273,14 +271,12 @@ impl Fs for SizedFs {
 // ---------------------------------------------------------------------------
 // Table layout, read independently of the engine
 //
-// Slice 040 re-baseline: the engine writes table v2, whose cache unit is a
-// 4 KiB page. A [`Block`] of an engine table is one group (key page): its
-// last key, and the pages a `get` of that key pages in (the key page, and
-// the run pages holding the value if it is a run value; a large value
-// bypasses the cache), found by `Table2::get_value` on the table opened
-// on its own under its manifest identity, through a fresh `PageCache`.
-// [`v1_blocks`] still parses a v1 table that a test builds with the v1
-// table API (not through the engine).
+// The engine writes table v2, whose cache unit is a 4 KiB page. A [`Block`] of an engine table is
+// one group (key page): its last key, and the pages a `get` of that key pages in (the key page, and
+// the run pages holding the value if it is a run value; a large value bypasses the cache), found by
+// `Table2::get_value` on the table opened on its own under its manifest identity, through a fresh
+// `PageCache`. [`v1_blocks`] still parses a v1 table that a test builds with the v1 table API (not
+// through the engine).
 
 /// One data block (v1), or one group and the pages a `get` of its last
 /// key caches (table v2).
@@ -331,9 +327,8 @@ fn le(b: &[u8], at: &mut usize, n: usize) -> u64 {
     v
 }
 
-/// The data blocks of the v1 table at `path`, from its footer and index
-/// (m0-plan §P3): footer `0x20 index_off`, `0x28 index_len`; index entries
-/// `{ varint key_len, key, u64 seq, u64 offset, u32 len }`.
+/// The data blocks of the v1 table at `path`, from its footer and index: footer `0x20 index_off`,
+/// `0x28 index_len`; index entries `{ varint key_len, key, u64 seq, u64 offset, u32 len }`.
 pub fn v1_blocks(fs: &dyn Fs, path: &Path) -> Vec<Block> {
     let f = fs.read_all(path).unwrap();
     let footer = &f[f.len() - 64..];
@@ -455,10 +450,8 @@ pub fn slack(len: u64) -> u64 {
     TRAILER + (len.max(1).next_power_of_two() / 8).max(16)
 }
 
-/// `(low, high)` of a right-sized charge for `n` cached 4 KiB pages (slice
-/// 040 re-baseline: the cache unit is a page; v1 summed each block's
-/// `payload_len + ENTRY_OVERHEAD`): `n × (4096 + ENTRY_OVERHEAD)`, and
-/// that plus each page's [`slack`].
+/// `(low, high)` of a right-sized charge for `n` cached 4 KiB pages: `n × (4096 + ENTRY_OVERHEAD)`,
+/// and that plus each page's [`slack`].
 pub fn right_sized_pages(n: u64) -> (u64, u64) {
     let lo = n * (PAGE as u64 + ENTRY_OVERHEAD);
     (lo, lo + n * slack(PAGE as u64))
@@ -502,7 +495,7 @@ pub fn opts(cache: u64) -> Options {
         o.level_base_bytes = 256 << 20;
         o.sync_writes = false;
         o.block_cache_bytes = cache;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     }
@@ -591,15 +584,14 @@ pub fn seeds(var: &str, default: u64) -> Vec<u64> {
     (0..n).collect()
 }
 
-/// A fresh directory `$TMPDIR/gluon-021-<name>-<random>`, removed again
-/// when the test passes. The random part only keeps concurrent runs apart;
-/// no result depends on it.
+/// A fresh directory `$TMPDIR/gluon-sized-<name>-<random>`, removed again when the test passes. The
+/// random part only keeps concurrent runs apart; no result depends on it.
 pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> TempDir {
         let r = RandomState::new().hash_one((std::process::id(), name));
-        let p = std::env::temp_dir().join(format!("gluon-021-{name}-{r:016x}"));
+        let p = std::env::temp_dir().join(format!("gluon-sized-{name}-{r:016x}"));
         if p.exists() {
             std::fs::remove_dir_all(&p).unwrap();
         }

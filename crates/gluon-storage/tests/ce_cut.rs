@@ -1,14 +1,11 @@
-//! Slice CE, C9d (design 06 §4.6 "Table cut (Q8)"): a compaction cuts its
-//! outputs on stored bytes, so a table stays `table_bytes` on disk.
+//! A compaction cuts its outputs on stored bytes, so a table stays `table_bytes` on disk.
 //!
-//! Values at a compression ratio of about 0.33 (`ce_util::third`), 6 MiB
-//! raw, `table_bytes` 1 MiB, compacted into L1: every output but the last
-//! (by key) is a file of at least 0.75 × `table_bytes` and at most 1.25 ×
-//! `table_bytes`. Cut on raw bytes, each file would be about a third of
-//! that. Once with values inline (1,500 B raw, stored about 520 B, kind 2)
-//! and once out of line (6,000 B raw, stored about 2,000 B, kind 5), runs
-//! and ILV. The existing `compact_all_target` keeps passing (the
-//! implementer's impacted set).
+//! Values at a compression ratio of about 0.33 (`ce_util::third`), 6 MiB raw, `table_bytes` 1 MiB,
+//! compacted into L1: every output but the last (by key) is a file of at least 0.75 × `table_bytes`
+//! and at most 1.25 × `table_bytes`. Cut on raw bytes, each file would be about a third of that.
+//! Once with values inline (1,500 B raw, stored about 520 B, kind 2) and once out of line (6,000 B
+//! raw, stored about 2,000 B, kind 5), runs and ILV. (`compact_all_target` tests the cut without
+//! compression.)
 //!
 //! Run: `cargo test -p gluon-storage --release --test ce_cut`.
 

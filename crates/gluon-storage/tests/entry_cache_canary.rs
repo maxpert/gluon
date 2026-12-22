@@ -1,37 +1,30 @@
-//! Slice 025, acceptance 1 (design 04 §4.4, §4.8 "Canaries"): the
-//! write-time kill, the stamp and the `PENDING` state on a protocol model,
-//! with the five broken designs §4.8 lists planted in it. This file names
-//! no slice 025 API, so it builds and passes on `main`.
+//! The write-time kill, the stamp and the `PENDING` state of the entry cache on a protocol model,
+//! with five broken designs planted in it. This file uses nothing of the entry cache's API.
 //!
-//! §4.8 lists five broken designs that must fail the model test. They are
-//! bugs in the engine's code, so they are planted in a test-side model of
-//! the protocol (one key, the stamp, the entry's state, `visible`), run
-//! under every interleaving of three actors at a fine grain:
+//! The five broken designs must fail the model test. They would be bugs in the engine's code, so
+//! they are planted in a test-side model of the protocol (one key, the stamp, the entry's state,
+//! `visible`), run under every interleaving of three actors at a fine grain:
 //!
 //! - **A**, a filling reader: `r` (load `S`, resolve), `i` (insert),
 //!   `f` (load the stamp, then `LIVE` or `DEAD`);
 //! - **W**, a writer: `t` (stamp), `k` (kill), `p` (publish);
 //! - **B**, a new reader in two steps: load `S`, probe.
 //!
-//! The correct protocol never serves a stale answer; each mutant does under
-//! at least one schedule, which is printed:
+//! The correct protocol never serves a stale answer; each broken design does under at least one
+//! schedule, which is printed:
 //!
-//! - an insert that starts `LIVE` (HC §3.3's protocol; the variant §4.4
-//!   describes: the writer probes and misses, publishes, the old reader
-//!   inserts, and a new reader probes before the old reader checks the
-//!   stamp);
+//! - an insert that starts `LIVE`: the writer probes and misses, publishes, the old reader inserts,
+//!   and a new reader probes before the old reader checks the stamp;
 //! - a writer that skips the stamp when the cache is empty;
 //! - a writer that publishes before it kills;
 //! - a `get` that probes before it loads `S`;
-//! - a fill from a snapshot read. Reading: a snapshot fill that recorded
-//!   its own seq as `as_of` would be killed by the stamp of any later
-//!   write, so it is safe; the canary is a snapshot read that fills with
-//!   the latest seq as `as_of`, which is what a shared fill path does if
-//!   it does not know the read was a snapshot's.
+//! - a fill from a snapshot read. A snapshot fill that recorded its own seq as `as_of` would be
+//!   killed by the stamp of any later write, so it is safe; the canary is a snapshot read that
+//!   fills with the latest seq as `as_of`, which is what a shared fill path does if it does not
+//!   know the read was a snapshot's.
 //!
-//! The engine cannot have these bugs planted from a test (see the slice
-//! report's open questions); `entry_cache_race.rs` runs the engine under
-//! every order of the same actors its locks allow, the canary orders
+//! `entry_cache_canary_engine.rs` plants these bugs in the engine itself; `entry_cache_race.rs`
+//! runs the engine under every order of the same actors its locks allow, the canary orders
 //! included, and `entry_cache_model.rs` is the model test they would fail.
 
 use gluon_storage::key::Seq;
@@ -307,9 +300,8 @@ fn canaries_each_serve_a_stale_answer_under_some_schedule() {
     }
 }
 
-/// The exact HC §3.3 variant §4.4 names, on the model: the
-/// writer probes and misses, publishes, the old reader inserts, and a new
-/// reader probes before the old reader checks the stamp.
+/// The insert that starts `LIVE`, on the model: the writer probes and misses, publishes, the old
+/// reader inserts, and a new reader probes before the old reader checks the stamp.
 #[test]
 fn the_hc_variant_is_stale_only_without_pending() {
     use Actor::{A, B, W};

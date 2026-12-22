@@ -1,19 +1,14 @@
-//! Slice 015 (aligned uncached reads), `Fs` level.
+//! Aligned uncached reads, `Fs` level.
 //!
-//! - **Acceptance 1, byte equality.** `StdFs::uncached()` and
-//!   `StdFs::uncached_with_alignment(a)` return the same bytes as `StdFs`
-//!   at every offset and length near alignment boundaries, including reads
-//!   that end at the end of the file; a read past the end is
-//!   `UnexpectedEof` on every `Fs`.
-//! - **Requirement 2, read shape.** Every OS read an uncached
-//!   `read_exact_at` issues on a table file is aligned. With an explicit
-//!   alignment `a`, a read of `[off, off + len)` (len > 0, inside the file)
-//!   is exactly one OS read of `[floor(off, a.offset), ceil(off + len,
-//!   a.offset))` into a buffer aligned to `a.memory`, also at the end of
-//!   the file (the read comes back short there; it is not retried at an
-//!   unaligned offset).
-//! - **Acceptance 3, override.** The override is what the reads use, and a
-//!   non-power-of-two override is rejected.
+//! - **Byte equality.** `StdFs::uncached()` and `StdFs::uncached_with_alignment(a)` return the same
+//!   bytes as `StdFs` at every offset and length near alignment boundaries, including reads that
+//!   end at the end of the file; a read past the end is `UnexpectedEof` on every `Fs`.
+//! - **Read shape.** Every OS read an uncached `read_exact_at` issues on a table file is aligned.
+//!   With an explicit alignment `a`, a read of `[off, off + len)` (len > 0, inside the file) is
+//!   exactly one OS read of `[floor(off, a.offset), ceil(off + len, a.offset))` into a buffer
+//!   aligned to `a.memory`, also at the end of the file (the read comes back short there; it is not
+//!   retried at an unaligned offset).
+//! - **Override.** The override is what the reads use, and a non-power-of-two override is rejected.
 //!
 //! The seam: OS reads are observed with `gluon_sys::record_preads`, which
 //! records every `gluon_sys::pread` the current thread makes. So the
@@ -21,13 +16,11 @@
 //! A read that reaches the OS some other way is not seen, and then the
 //! "exactly one OS read" assertions fail.
 //!
-//! With the detected alignment (`StdFs::uncached()`), the alignment the
-//! `Fs` uses is not observable directly. The tests take `A` and `M` from
-//! `gluon_sys::io_alignment` on the file and require each read to be
-//! `[floor(off, B), ceil(off + len, B))` for one power of two `B` with
-//! `A <= B <= 64 KiB`, into a buffer aligned to `M`. That allows detection
-//! per directory (on Linux a directory's answer can be coarser than a
-//! file's) and rules out anything coarser than the slice allows.
+//! With the detected alignment (`StdFs::uncached()`), the alignment the `Fs` uses is not observable
+//! directly. The tests take `A` and `M` from `gluon_sys::io_alignment` on the file and require each
+//! read to be `[floor(off, B), ceil(off + len, B))` for one power of two `B` with `A <= B <= 64
+//! KiB`, into a buffer aligned to `M`. That allows detection per directory (on Linux a directory's
+//! answer can be coarser than a file's) and rules out anything coarser than 64 KiB.
 //!
 //! Seeds: `GLUON_ALIGNED_SEEDS` (default 4) random extra cases per file;
 //! `GLUON_ALIGNED_SEED` replays one. Failure messages name the seed.
@@ -137,8 +130,8 @@ enum Expect {
     Detected(Alignment),
 }
 
-/// Checks that `recs`, recorded around one `read_exact_at(off, len)` on a
-/// file of `n` bytes, has the shape the slice requires.
+/// Checks that `recs`, recorded around one `read_exact_at(off, len)` on a file of `n` bytes, has
+/// the required shape.
 fn check_shape(recs: &[Pread], off: u64, len: u64, n: u64, expect: Expect, ctx: &str) {
     let (min_a, mem) = match expect {
         Expect::Exact(a) => (a.offset as u64, a.memory),
@@ -316,7 +309,7 @@ fn sizes(a: u64) -> Vec<u64> {
     v
 }
 
-/// Acceptance 1 and requirement 2 with each explicit alignment.
+/// Byte equality and read shape with each explicit alignment.
 #[test]
 fn override_reads_match_std_and_are_exactly_aligned() {
     let dir = TempDir::new("override");
@@ -332,7 +325,7 @@ fn override_reads_match_std_and_are_exactly_aligned() {
     }
 }
 
-/// Acceptance 1 and requirement 2 with the detected alignment.
+/// Byte equality and read shape with the detected alignment.
 #[test]
 fn detected_reads_match_std_and_are_aligned() {
     let dir = TempDir::new("detected");

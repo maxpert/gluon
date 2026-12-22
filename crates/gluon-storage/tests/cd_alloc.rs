@@ -1,6 +1,4 @@
-//! Slice CD fix round, review findings 1 and 2 (major): what a packed read
-//! allocates and charges (design 06 §5.2, §5.5; rule 8; the rulings of
-//! 2026-12-21).
+//! What a packed read allocates and charges to the memory budget.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, counts allocations (`alloc`,
@@ -8,31 +6,25 @@
 //! bytes (allocated less freed). Tests run on their own threads, and the
 //! stores run `Inline` background, so nothing else counts.
 //!
-//! - **Finding 2, get (§5.2):** kind 2, and kind 5 within one page, decode
-//!   straight from the frame or cached page into the result. A cached
-//!   packed get of a kind 2 value, and of a single-page kind 5 one,
-//!   allocates exactly what the raw twin's get of the same key (the same
-//!   decoded size) allocates: one result buffer, no staging copy of the
-//!   stored bytes. With and without a dictionary, runs and ILV.
-//! - **Finding 2, `multi_get`:** over every packed key of the store, a
-//!   cached `multi_get` allocates no more than the raw twin's over the
-//!   same keys: its scratch is not thrown away per packed key.
-//! - **Finding 2, the cross-page scratch (§5.5 "Scratch for a stored run
-//!   value that crosses pages: reader-held, 64 KiB per reader"):** after a
-//!   get of the 65,535 B stored value (it crosses pages), on a fresh
-//!   reader thread, the metadata share (where reader-held bytes are
-//!   charged) holds at least those 65,535 B more than after a get of a
-//!   kind 2 value on the same thread, and at most 64 KiB + 4 KiB more.
-//!   Reading: the ruling's scratch is "reusable" and "charged", so its
-//!   charge stands while the reader keeps it, not only during the get.
-//! - **Finding 1, the iterator's second buffer:** positioned on the
-//!   65,536 B packed value with `value()` read, the iterator's net heap
-//!   growth that is not charged to the metadata share is no more than the
-//!   stored twin's iterator's at the same position (plus 4 KiB): every
-//!   buffer it adds (the decoded value, and the stored bytes if it keeps
-//!   them) is charged; and its charge is at most the stored twin's plus
-//!   80 KiB (the ruling's "about 128 KiB per source": the decoded value
-//!   and the stored bytes, where the twin holds the stored bytes alone).
+//! - **Get:** kind 2, and kind 5 within one page, decode straight from the frame or cached page
+//!   into the result. A cached packed get of a kind 2 value, and of a single-page kind 5 one,
+//!   allocates exactly what the raw twin's get of the same key (the same decoded size) allocates:
+//!   one result buffer, no staging copy of the stored bytes. With and without a dictionary, runs
+//!   and ILV.
+//! - **`multi_get`:** over every packed key of the store, a cached `multi_get` allocates no more
+//!   than the raw twin's over the same keys: its scratch is not thrown away per packed key.
+//! - **The cross-page scratch** (a stored run value that crosses pages is gathered into a buffer
+//!   held by the reader, 64 KiB per reader): after a get of the 65,535 B stored value (it crosses
+//!   pages), on a fresh reader thread, the metadata share (where reader-held bytes are charged)
+//!   holds at least those 65,535 B more than after a get of a kind 2 value on the same thread, and
+//!   at most 64 KiB + 4 KiB more. The scratch is reused, so its charge stands while the reader
+//!   keeps it, not only during the get.
+//! - **The iterator's second buffer:** positioned on the 65,536 B packed value with `value()` read,
+//!   the iterator's net heap growth that is not charged to the metadata share is no more than the
+//!   stored twin's iterator's at the same position (plus 4 KiB): every buffer it adds (the decoded
+//!   value, and the stored bytes if it keeps them) is charged; and its charge is at most the stored
+//!   twin's plus 80 KiB (about 128 KiB per source: the decoded value and the stored bytes, where
+//!   the twin holds the stored bytes alone).
 //!
 //! Every failure names its fixture and the logged allocation sizes.
 //!
@@ -206,15 +198,12 @@ fn metadata(db: &Db) -> u64 {
     db.memory_usage().metadata.live
 }
 
-// ───────────────────────────── finding 2: get ─────────────────────────────
+// ───────────────────────────── get ─────────────────────────────
 
-/// Finding 2 (§5.2: kind 2 "→ one block decode into the caller's `Vec`";
-/// "a value inside one page, and every inline value, is decoded from the
-/// frame"): a cached packed get of a kind 2 value, and of a kind 5 value
-/// that lies in one page, allocates exactly what the raw twin's cached get
-/// of the same key allocates (one buffer: the result). Today the stored
-/// bytes are first copied into the result, then decoded into a second
-/// buffer.
+/// A kind 2 value decodes in one step into the caller's `Vec`, and a value inside one page is
+/// decoded from the frame: a cached packed get of a kind 2 value, and of a kind 5 value that lies
+/// in one page, allocates exactly what the raw twin's cached get of the same key allocates (one
+/// buffer: the result).
 #[test]
 fn a_cached_packed_get_allocates_only_its_result() {
     let mut fails = Fails::default();
@@ -273,9 +262,8 @@ fn a_cached_packed_get_allocates_only_its_result() {
     fails.finish();
 }
 
-/// Finding 2 (`multi_get` "throws away its thread-local scratch after
-/// every packed key"): a cached `multi_get` of every packed key (in key
-/// order) allocates no more than the raw twin's of the same keys.
+/// `multi_get` keeps its thread-local scratch from one packed key to the next: a cached `multi_get`
+/// of every packed key (in key order) allocates no more than the raw twin's of the same keys.
 #[test]
 fn multi_get_of_packed_keys_keeps_its_scratch() {
     let mut fails = Fails::default();
@@ -321,14 +309,13 @@ fn multi_get_of_packed_keys_keeps_its_scratch() {
     fails.finish();
 }
 
-// ───────────────────────────── finding 2: cross-page scratch ─────────────────────────────
+// ───────────────────────────── cross-page scratch ─────────────────────────────
 
-/// Finding 2 (§5.5, rule 8): the reusable 64 KiB scratch a stored value
-/// that crosses pages is gathered into is charged as reader-held bytes.
-/// Each spec runs on a fresh thread (one reader): a kind 2 get first (the
-/// dictionary and any map loaded), then the metadata share's live bytes,
-/// then a get of the 65,535 B stored value (it crosses pages): the share
-/// holds at least 65,535 B more, and at most 64 KiB + 4 KiB more.
+/// The reusable 64 KiB scratch a stored value that crosses pages is gathered into is charged as
+/// reader-held bytes. Each spec runs on a fresh thread (one reader): a kind 2 get first (the
+/// dictionary and any map loaded), then the metadata share's live bytes, then a get of the 65,535 B
+/// stored value (it crosses pages): the share holds at least 65,535 B more, and at most 64 KiB + 4
+/// KiB more.
 #[test]
 fn a_cross_page_packed_get_charges_its_scratch() {
     cross_page_charge("get", |db, k| {
@@ -336,8 +323,7 @@ fn a_cross_page_packed_get_charges_its_scratch() {
     });
 }
 
-/// Slice CE (folded CD review gap 3): the same through `multi_get`, which
-/// keeps its scratch across the keys it reads.
+/// The same through `multi_get`, which keeps its scratch across the keys it reads.
 #[test]
 fn a_cross_page_packed_multi_get_charges_its_scratch() {
     cross_page_charge("multi_get", |db, k| {
@@ -394,7 +380,7 @@ fn cross_page_charge(op: &str, read: impl Fn(&Db, &[u8]) + Sync) {
     fails.finish();
 }
 
-// ───────────────────────────── finding 1: the iterator's buffers ─────────────────────────────
+// ───────────────────────────── the iterator's buffers ─────────────────────────────
 
 /// One iterator's figures, positioned on `big` with `value()` read.
 #[derive(Debug, Clone, Copy)]
@@ -430,20 +416,16 @@ fn held_at(db: &Db, big: &[u8], want: &[u8], what: &str) -> Held {
     }
 }
 
-/// Finding 1 (ruling: "the stored bytes may be held in a second
-/// reader-held buffer, charged; about 128 KiB per source is accepted"):
-/// an iterator positioned on the 65,536 B packed value (65,535 stored),
-/// `value()` read, leaves no more of its heap growth uncharged than the
-/// stored twin's iterator at the same key does (+ 4 KiB), and charges at
-/// most the twin's + 80 KiB. Each store is warmed by the same sequence
-/// first.
+/// The iterator may hold the stored bytes in a second buffer if it charges it: an iterator
+/// positioned on the 65,536 B packed value (65,535 stored), `value()` read, leaves no more of its
+/// heap growth uncharged than the stored twin's iterator at the same key does (+ 4 KiB), and
+/// charges at most the twin's + 80 KiB. Each store is warmed by the same sequence first.
 #[test]
 fn iterator_charges_every_buffer_it_adds_for_a_packed_value() {
     iterator_charges(true);
 }
 
-/// Slice CE (folded CD review gap 3): the same with no dictionary (slot
-/// 0: the iterator's slot-0 decoder and buffers).
+/// The same with no dictionary (slot 0: the iterator's slot-0 decoder and buffers).
 #[test]
 fn iterator_charges_every_buffer_it_adds_for_a_slot0_packed_value() {
     iterator_charges(false);

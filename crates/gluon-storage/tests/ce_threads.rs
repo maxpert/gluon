@@ -1,4 +1,4 @@
-//! Slice CE, C9c (design 06 §4.5): managed encode threads.
+//! Managed encode threads.
 //!
 //! - **Bytes do not depend on the thread count:** the same script (a
 //!   flush of 6 MiB with a dictionary, a flush of a table that enters skip
@@ -11,8 +11,8 @@
 //!   `threads` at open and is back where it was after `close`; under
 //!   `Inline` and `Manual`, and on `SimFs` in every mode, no worker
 //!   starts (encoding runs on the job thread).
-//! - **No codec, no worker** (slice FLIP1): with both codecs `None` a
-//!   `Threads` store starts none; with a codec at either level it does.
+//! - **No codec, no worker**: with both codecs `None` a `Threads` store starts none; with a codec
+//!   at either level it does.
 //! - The encode-ahead window's bound and charge are measured in
 //!   `memory_budget_reserve.rs` (`compressed_jobs_with_encode_workers_fit_their_reserve_terms`).
 //!
@@ -131,8 +131,7 @@ fn has_packed(dir: &Path) -> bool {
     any
 }
 
-/// §4.5: "threads change only how much work is wasted in skip mode, never
-/// the bytes".
+/// Threads change only how much work is wasted in skip mode, never the bytes.
 #[test]
 fn identical_tables_at_1_2_and_4_threads() {
     let _s = serial();
@@ -158,8 +157,8 @@ fn workers_after_open(fs: Arc<dyn Fs>, dir: &Path, mode: Background, threads: u8
     (encode_worker_threads(), db)
 }
 
-/// §4.5 "Encode threads are managed": started and joined with the store;
-/// none in `Inline` and `Manual`, and none on `SimFs`.
+/// Encode threads are managed: started and joined with the store; none in `Inline` and `Manual`,
+/// and none on `SimFs`.
 #[test]
 fn encode_workers_are_started_and_joined_with_the_store() {
     let _s = serial();
@@ -201,8 +200,8 @@ fn encode_workers_are_started_and_joined_with_the_store() {
     assert_eq!(encode_worker_threads(), base, "after drop");
 }
 
-/// Slice FLIP1 (ruling): the workers start only when some table writer may
-/// encode: with either codec on, and not with both `None`.
+/// The workers start only when some table writer may encode: with either codec on, and not with
+/// both `None`.
 #[test]
 fn encode_workers_start_only_with_a_codec_on() {
     let _s = serial();

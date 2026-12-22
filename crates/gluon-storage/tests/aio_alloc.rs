@@ -1,6 +1,5 @@
-//! Slice 046, acceptance 8.4 (allocation): a gated read allocates nothing
-//! (§4, "No allocation per op"). The engine's `get_alloc_*` bounds are
-//! those targets' own.
+//! A read that goes through the adaptive I/O gate allocates nothing. The engine-level allocation
+//! bounds are tested in the `get_alloc_*` targets.
 //!
 //! This binary installs a global allocator that forwards to `System` and
 //! counts the allocations (`alloc`, `alloc_zeroed`, `realloc`) of the

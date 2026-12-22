@@ -1,15 +1,11 @@
-//! Slice CD speed proofs (design 06 §8.3 C8 "raw-value cached get ≤ 1.02×
-//! `main`", C10 "scan of raw values ≤ 1.02× `main`"; the proofs "cached
-//! packed get ns against a raw get, same run" and "scan ns per entry,
-//! packed against raw, same run", reported, no bar: §5.4, Q18 closed).
-//! `#[ignore]`: the implementer runs it at the end, release, on a RAM disk,
-//! nothing else heavy running, **once on `cade3f0` (A) and once on the
-//! slice's tree (B)**, and compares the `codec0_*` rows (B / A ≤ 1.02).
-//! The file uses only APIs `cade3f0` has (`Db`, `IterOptions`, and
-//! `tests/cc_util`'s `packed_store` / `Spec::new` / `opts` and
-//! `Fixture::model`), so it is copied into a
-//! `cade3f0` worktree unchanged; there the packed cells print `n/a`
-//! (packed reads are `Corruption` before C8):
+//! Read speed with the compression code present: a cached get and a scan of raw values must cost at
+//! most 1.02× what they cost on a baseline commit, and packed values are compared with raw ones in
+//! the same run (reported, no limit). `#[ignore]`: run it by hand, release, on a RAM disk, with
+//! nothing else heavy running, **once on the baseline (A) and once on the working tree (B)**, and
+//! compare the `codec0_*` rows (B / A ≤ 1.02). The file uses only `Db`, `IterOptions`, and
+//! `tests/cc_util`'s `packed_store` / `Spec::new` / `opts` and `Fixture::model`, so it can be
+//! copied into a worktree of the baseline unchanged; if the baseline cannot read packed values, the
+//! packed cells print `n/a`:
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release \
@@ -28,26 +24,24 @@
 //! Rows (medians of `GLUON_CD_BENCH_ROUNDS` rounds, default 11, the first a
 //! warm-up):
 //!
-//! - `cd_speed_bench row: cell=codec0_get ns=<per get>` (seeded random
-//!   keys; the bar's row)
-//! - `cd_speed_bench row: cell=codec0_scan ns=<per entry>` (one `DbIter`
-//!   over the whole store; the bar's row)
+//! - `cd_speed_bench row: cell=codec0_get ns=<per get>` (seeded random keys; the 1.02× limit
+//!   applies to it)
+//! - `cd_speed_bench row: cell=codec0_scan ns=<per entry>` (one `DbIter` over the whole store; the
+//!   1.02× limit applies to it)
 //! - `cd_speed_bench row: cell=packed_get layout=<l> ns=<per get of a packed key>`
 //! - `cd_speed_bench row: cell=packed_store_raw_get layout=<l> ns=<per get of a raw key>`
 //! - `cd_speed_bench row: cell=packed_scan layout=<l> ns=<per entry>`
-//! - `cd_speed_bench row: cell=raw_twin_get layout=<l> ns=<per get>`: the
-//!   same packed keys, in the same order, read from the raw twin (slice CD
-//!   fix round: the cost of decoding at equal value sizes)
+//! - `cd_speed_bench row: cell=raw_twin_get layout=<l> ns=<per get>`: the same packed keys, in the
+//!   same order, read from the raw twin (the cost of decoding at equal value sizes)
 //! - `cd_speed_bench row: cell=raw_twin_scan layout=<l> ns=<per entry>`
 //! - `cd_speed_bench row: cell=packed_vs_raw_twin layout=<l> get=<x> scan=<x>`:
 //!   `packed_get / raw_twin_get` and `packed_scan / raw_twin_scan`
 //!   (`n/a` where a packed cell is)
 //!
-//! **The raw twin** here is a codec-0 store of the packed store's live
-//! pairs (its model), written by the engine, flushed and compacted to L1
-//! under the same layout and options, cached whole: the keys and values
-//! of `cc_util::Twin::Raw`, built from the model because `cade3f0`'s
-//! `cc_util` has no `Twin`.
+//! **The raw twin** here is a codec-0 store of the packed store's live pairs (its model), written
+//! by the engine, flushed and compacted to L1 under the same layout and options, cached whole: the
+//! keys and values of `cc_util::Twin::Raw`, built from the model so that this file does not need
+//! `Twin`, which a baseline's `cc_util` may not have.
 
 mod audit_util;
 mod cc_util;

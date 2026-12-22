@@ -1,9 +1,8 @@
-//! Slice CC (C6 + C7; design 06 §3.2-§3.4, §5.3, §6.2, §I.5): shared
-//! support for `tests/cc_verify.rs`, `tests/cc_repair.rs`,
-//! `tests/cc_pool.rs` and `tests/cc_canary.rs`; slice CD adds
-//! `tests/cd_util` and its tests.
+//! Shared support for the tests of tables with packed values: `tests/cc_verify.rs`,
+//! `tests/cc_repair.rs`, `tests/cc_pool.rs`, `tests/cc_canary.rs`, and `tests/cd_util` and its
+//! tests.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::verify
@@ -12,7 +11,7 @@
 //!   TableReport { .., packed_values }    packed entries the verify decoded
 //! gluon-fsck: `packed_values=N` on a table line, ` slot=N` in a rule's
 //!   brackets; JSON `packed_values` per table report and `slot` per problem.
-//! gluon_storage::compress (C7)
+//! gluon_storage::compress
 //!   DECODER_CONTEXT_BYTES, MAX_DECODER_CONTEXTS, DEFAULT_DECODER_CONTEXTS
 //!   CompressionOptions { decoder_contexts }        Options::compression
 //!   DecoderPool::{new, with_level, contexts, memory_bytes, checkout, stats}
@@ -26,14 +25,12 @@
 //!
 //! # The packed store ([`packed_store`])
 //!
-//! No engine path writes a codec-1 table before C9b, so the fixture makes
-//! one: the engine writes the entries raw (one flush, `Inline`
-//! background), the test reads the table back entry by entry and writes it
-//! again through `Table2Builder` with the CB hooks (`set_dictionary`,
-//! `add_packed`), under the same identity, then rewrites the manifest
-//! record's size, seq range and entry count from the new footer
-//! (`verify_util::install_manifest`). Every packable value (over 512 B
-//! and accepted by `ValueEncoder::pack`, the adapter's own gate and
+//! The fixture makes its own codec-1 table, so that a test controls exactly which values are
+//! packed: the engine writes the entries raw (one flush, `Inline` background), the test reads the
+//! table back entry by entry and writes it again through `Table2Builder` with its packing calls
+//! (`set_dictionary`, `add_packed`), under the same identity, then rewrites the manifest record's
+//! size, seq range and entry count from the new footer (`verify_util::install_manifest`). Every
+//! packable value (over 512 B and accepted by `ValueEncoder::pack`, the adapter's own gate and
 //! verify-after-encode) is stored packed; the rest raw.
 //!
 //! Two shapes ([`Shape`]):
@@ -57,14 +54,12 @@
 //! past the block (simdlz's `8 + comp_len` binding, F9). [`plant_f6`]
 //! rewrites a kind 2 value's varint in its key page and reseals it.
 //!
-//! **Slice CD** (`tests/cd_util`, `cd_get`, `cd_scan`, and CC's files):
-//! the rewrite is [`repack`] (any table, any dictionary source, written
-//! as the packed table or as one of its twins, [`Twin`]) and
-//! [`install_tables`] (the manifest records); [`Spec::with_value`]
-//! replaces a key's value (and, optionally, its stored bytes, added as
-//! they are). The stored twin writes each packed value's stored bytes raw
-//! (the packed table's layout, codec 0); the raw twin writes every value
-//! raw.
+//! **Tables rewritten as twins** (`tests/cd_util`, `cd_get`, `cd_scan`, and the `cc_*` tests): the
+//! rewrite is [`repack`] (any table, any dictionary source, written as the packed table or as one
+//! of its twins, [`Twin`]) and [`install_tables`] (the manifest records); [`Spec::with_value`]
+//! replaces a key's value (and, optionally, its stored bytes, added as they are). The stored twin
+//! writes each packed value's stored bytes raw (the packed table's layout, codec 0); the raw twin
+//! writes every value raw.
 //!
 //! Every failure message names what it built; seeded tests name their
 //! seed.
@@ -211,8 +206,7 @@ pub enum Plant {
     Trailing,
 }
 
-/// Slice CD: how the rewritten table stores each value the packer
-/// accepts.
+/// How the rewritten table stores each value the packer accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Twin {
     /// Packed (kinds 2 and 5): the packed store.
@@ -224,14 +218,12 @@ pub enum Twin {
     /// (the builder places by stored length), so its reads and admissions
     /// are the packed table's without the codec.
     Stored,
-    /// The uncompressed store built from the same entries by the CB
-    /// builder: every value raw.
+    /// The uncompressed store built from the same entries by `Table2Builder`: every value raw.
     Raw,
 }
 
-/// Slice CD: key `i`'s value replaced: `raw` is written (and is the
-/// model's); `stored`, when given, is added packed as is (no encoder, no
-/// 12.5% gate), else the packer decides as for any value.
+/// Key `i`'s value replaced: `raw` is written (and is the model's); `stored`, when given, is added
+/// packed as is (no encoder, no 12.5% gate), else the packer decides as for any value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Override {
     pub i: u64,
@@ -246,9 +238,9 @@ pub struct Spec {
     pub dict: bool,
     /// `(i, plant)`: the `i`-th packed entry (in key order) is planted.
     pub plants: Vec<(usize, Plant)>,
-    /// Slice CD: the packed store or one of its twins.
+    /// The packed store or one of its twins.
     pub twin: Twin,
-    /// Slice CD: values replaced.
+    /// Values replaced.
     pub overrides: Vec<Override>,
 }
 
@@ -269,13 +261,13 @@ impl Spec {
         self
     }
 
-    /// Slice CD: the same spec built as `twin`.
+    /// The same spec built as `twin`.
     pub fn twin(mut self, twin: Twin) -> Spec {
         self.twin = twin;
         self
     }
 
-    /// Slice CD: key `i` holds `raw`, added as `stored` when given.
+    /// Key `i` holds `raw`, added as `stored` when given.
     pub fn with_value(mut self, i: u64, raw: Vec<u8>, stored: Option<Vec<u8>>) -> Spec {
         assert!(
             !(self.shape == Shape::L0 && deleted(i)),
@@ -618,7 +610,7 @@ pub fn packed_store(spec: &Spec) -> Fixture {
     fx
 }
 
-/// Slice CD: how [`repack`] rewrites one table.
+/// How [`repack`] rewrites one table.
 #[derive(Debug, Clone, Copy)]
 pub struct RepackSpec<'a> {
     pub layout: ValueLayout,
@@ -632,7 +624,7 @@ pub struct RepackSpec<'a> {
     pub twin: Twin,
 }
 
-/// Slice CD: what [`repack`] wrote.
+/// What [`repack`] wrote.
 #[derive(Debug, Clone)]
 pub struct Repacked {
     /// The table's number.
@@ -650,11 +642,10 @@ pub struct Repacked {
     pub packed_raw_bytes: u64,
 }
 
-/// Reads table `t` (written raw by the engine) back entry by entry and
-/// writes it again through `Table2Builder` with the CB hooks under the
-/// same identity (module docs): every value over `MIN_VALUE` that the
-/// packer accepts is packed (or, for a twin, written as its twin says).
-/// The manifest is not touched: see [`install_tables`].
+/// Reads table `t` (written raw by the engine) back entry by entry and writes it again through
+/// `Table2Builder` with its packing calls, under the same identity (module docs): every value over
+/// `MIN_VALUE` that the packer accepts is packed (or, for a twin, written as its twin says). The
+/// manifest is not touched: see [`install_tables`].
 pub fn repack(fs: &SimFs, t: &TableInfo, rs: &RepackSpec<'_>, what: &str) -> Repacked {
     // The engine's entries, in internal order.
     let arc = verify_util::arc(fs);
@@ -810,8 +801,8 @@ pub fn repack(fs: &SimFs, t: &TableInfo, rs: &RepackSpec<'_>, what: &str) -> Rep
     }
 }
 
-/// Slice CD: rewrites the manifest records of the repacked tables (size,
-/// seq range, entry count from each new footer) in one forged manifest.
+/// Rewrites the manifest records of the repacked tables (size, seq range, entry count from each new
+/// footer) in one forged manifest.
 pub fn install_tables(fs: &SimFs, rps: &[&Repacked]) {
     let arc = verify_util::arc(fs);
     let mut st = verify_util::state(&arc, verify_util::dir());
@@ -981,7 +972,7 @@ pub fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// The footer fields of design 06 §3.3.
+/// The footer fields of FORMAT.md section 5.2.
 pub const F_DICT_FIRST: usize = 0xE8;
 pub const F_DICT_PAGES: usize = 0xEC;
 pub const F_DICT_COUNT: usize = 0xF0;

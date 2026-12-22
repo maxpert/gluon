@@ -1,14 +1,11 @@
-//! Slice 017 inside `Table`: the fence index is built at `Table::open` from
-//! the index block, and the block positions `get` and `seek` resolve to
-//! equal `partition_point` over the index entries (requirement 2), at
-//! every SIMD level (requirement 4). `get` and seek results match a model
-//! of the table's entries. The table's bytes do not change (requirement 5).
+//! The fence index inside `Table`: the fence index is built at `Table::open` from the index block,
+//! and the block positions `get` and `seek` resolve to equal `partition_point` over the index
+//! entries, at every SIMD level. `get` and seek results match a model of the table's entries. The
+//! fence does not change the table's bytes.
 //!
-//! Hooks used (slice 017 stubs): `Table::block_count`, `Table::index_entry`
-//! (the oracle's input), `Table::resolve_get_position` and
-//! `Table::resolve_seek_position` (the fence search `resolve_get` and
-//! `resolve_seek` use), `Table::fence_memory_bytes` and
-//! `Table::index_memory_bytes` (requirement 3).
+//! Hooks used: `Table::block_count`, `Table::index_entry` (the oracle's input),
+//! `Table::resolve_get_position` and `Table::resolve_seek_position` (the fence search `resolve_get`
+//! and `resolve_seek` use), `Table::fence_memory_bytes` and `Table::index_memory_bytes`.
 //!
 //! Seeds: `GLUON_FENCE_SEEDS` (default 6 here), `GLUON_FENCE_SEED=n`
 //! replays one. Every failure prints its seed.
@@ -82,9 +79,8 @@ fn sim() -> (SimFs, Arc<dyn Fs>) {
 /// Writes `entries` (internal order) as table `number`.
 fn write_table(fs: &Arc<dyn Fs>, number: u64, entries: &[Ent], block_bytes: usize) {
     let path = table_path(Path::new("db"), number);
-    // The filter density is pinned at the value the golden table was
-    // recorded with (the default before slice 051 raised it to 11,000):
-    // the golden pins the format, not the default.
+    // The filter density is fixed at the value the golden table was recorded with, which is not the
+    // default: the golden pins the format, not the default.
     let opts = TableOptions {
         block_bytes,
         filter_millibits_per_key: 10_000,
@@ -381,9 +377,8 @@ fn table_with_twenty_thousand_blocks() {
     assert_eq!(t.block_count(), 20_000);
 }
 
-/// Requirement 3: the table reports the fence index's memory, counted
-/// within its index memory. The fence is the one `FenceIndex::build` makes
-/// from the table's index entries.
+/// The table reports the fence index's memory, counted within its index memory. The fence is the
+/// one `FenceIndex::build` makes from the table's index entries.
 #[test]
 fn table_reports_fence_memory() {
     let (_sim, fs) = sim();
@@ -410,13 +405,11 @@ fn table_reports_fence_memory() {
     }
 }
 
-/// XXH3-64 (seed 0) of the golden table's file, computed on main before
-/// slice 017. The fence index is built in memory only, so the bytes must
-/// not change.
+/// XXH3-64 (seed 0) of the golden table's file, computed with an engine that had no fence index.
+/// The fence index is built in memory only, so the bytes must not change.
 const GOLDEN_TABLE_XXH3: u64 = 0x7b66_6402_762e_1f9b;
 
-/// Requirement 5: no format change. A fixed table's bytes hash to the value
-/// pinned before the slice.
+/// A fixed table's bytes hash to the pinned value.
 #[test]
 fn table_bytes_unchanged() {
     let (_sim, fs) = sim();

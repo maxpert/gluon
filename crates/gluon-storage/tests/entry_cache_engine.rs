@@ -1,17 +1,13 @@
-//! Slice 025 (design 04 §4), the entry cache inside the `Db`: what a
-//! `get` fills (its read seq and the version it found, §4.2, §4.3), who
-//! may fill (§4.5), negative entries for absent keys and tombstones, the
-//! writer's kill (§4.4), flush and compaction leaving entries alone
-//! (§4.1), a hit reading no table, a failed read filling nothing, the
-//! size limit, an empty cache at open (§4.1), and the share carved out of
-//! the block cache (§4.6).
+//! The entry cache inside the `Db`: what a `get` fills (its read seq and the version it found), who
+//! may fill, negative entries for absent keys and tombstones, the writer's kill, flush and
+//! compaction leaving entries alone, a hit reading no table, a failed read filling nothing, the
+//! size limit, an empty cache at open, and the share carved out of the block cache.
 //!
 //! Every store here runs `Background::Inline` over `SimFs` with 8 MiB of
 //! cache at a 50% share (4 MiB of entries), from `entry_cache_util::on`.
 //!
-//! Slice 051 (§4.5 amendment, B2): an absent key's first miss records only
-//! its ghost fingerprint; its second miss fills the absent entry (into
-//! M). The tests that need an absent entry miss twice.
+//! An absent key's first miss records only its ghost fingerprint; its second miss fills the absent
+//! entry (into the main queue). The tests that need an absent entry miss twice.
 
 mod bg_util;
 mod entry_cache_util;
@@ -84,7 +80,7 @@ fn a_get_of_a_key_never_written_fills_an_absent_entry() {
     assert_eq!(db.get(b"absent").unwrap(), None);
     assert!(
         db.entry_cache_peek(b"absent").is_none(),
-        "a first absent miss records only the key's ghost (slice 051, B2)"
+        "a first absent miss records only the key's ghost"
     );
     assert_eq!(fills(&db), 0, "a first absent miss fills nothing");
     assert_eq!(db.get(b"absent").unwrap(), None);
@@ -98,8 +94,8 @@ fn a_get_of_a_key_never_written_fills_an_absent_entry() {
         (Ring::M, 0),
         "a ghost hit fills straight to M"
     );
-    // An absent entry made by the engine is valid only from its `as_of`
-    // (review L1), so its `vseq` is `as_of`, not 0.
+    // An absent entry made by the engine is valid only from its `as_of`, so its `vseq` is `as_of`,
+    // not 0.
     assert_eq!((e.as_of, e.vseq), (q, q));
     assert_eq!(db.get(b"absent").unwrap(), None);
     assert_eq!(db.entry_cache_peek(b"absent").unwrap().freq, 1);
@@ -113,7 +109,7 @@ fn a_tombstone_fills_an_absent_entry_at_its_seq() {
     let before = db.snapshot();
     let d = db.delete(b"k").unwrap();
     let after = db.snapshot();
-    // Two misses: the second fills the absent entry (slice 051, B2).
+    // Two misses: the second fills the absent entry.
     assert_eq!(db.get(b"k").unwrap(), None);
     assert_eq!(db.get(b"k").unwrap(), None);
     let e = db.entry_cache_peek(b"k").unwrap();
@@ -143,7 +139,7 @@ fn an_empty_value_is_cached_as_a_value() {
 }
 
 // ---------------------------------------------------------------------------
-// Who may fill (§4.5)
+// Who may fill
 
 #[test]
 fn snapshot_reads_scans_multi_gets_and_background_work_never_fill() {
@@ -182,7 +178,7 @@ fn a_snapshot_read_may_be_served_but_never_fills() {
 }
 
 // ---------------------------------------------------------------------------
-// The kill (§4.4)
+// The kill
 
 #[test]
 fn a_write_kills_the_keys_entry_before_it_returns() {
@@ -197,7 +193,7 @@ fn a_write_kills_the_keys_entry_before_it_returns() {
     // A delete kills too, and the absent entry after it.
     db.delete(b"k").unwrap();
     assert!(db.entry_cache_peek(b"k").is_none());
-    // Two misses fill the absent entry (slice 051, B2).
+    // Two misses fill the absent entry.
     assert_eq!(db.get(b"k").unwrap(), None);
     assert_eq!(db.get(b"k").unwrap(), None);
     assert!(db.entry_cache_peek(b"k").is_some());
@@ -249,7 +245,7 @@ fn a_write_to_another_key_leaves_the_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Flush, compaction and table deletion do nothing to it (§4.1)
+// Flush, compaction and table deletion do nothing to it
 
 #[test]
 fn flush_and_compaction_leave_entries_in_place() {
@@ -267,7 +263,7 @@ fn flush_and_compaction_leave_entries_in_place() {
     for k in &keys {
         db.get(k).unwrap();
     }
-    // An absent key's second miss fills it (slice 051, B2).
+    // An absent key's second miss fills it.
     db.get(b"absent").unwrap();
     let before: Vec<_> = keys.iter().map(|k| db.entry_cache_peek(k)).collect();
     assert!(before.iter().all(Option::is_some));
@@ -316,7 +312,7 @@ fn reads_of(reads: &AtomicU64, f: impl FnOnce()) -> u64 {
 fn a_hit_reads_no_table_even_after_compaction_rewrote_it() {
     let (db, _fs, reads) = counted(on(Background::Inline), 2000);
     assert_eq!(db.get(b"k0777").unwrap(), Some(value("v777", 100)));
-    // Two misses fill the absent entry (slice 051, B2).
+    // Two misses fill the absent entry.
     assert_eq!(db.get(b"absent").unwrap(), None);
     assert_eq!(db.get(b"absent").unwrap(), None);
     assert!(db.entry_cache_peek(b"absent").is_some());
@@ -336,8 +332,8 @@ fn a_hit_reads_no_table_even_after_compaction_rewrote_it() {
     assert!(n > 0, "the control read nothing: the test proves nothing");
 }
 
-// The control for the test above, the same get with the cache off
-// reading its table, is in `entry_cache_baseline.rs`: it builds on `main`.
+// The control for the test above, the same get with the cache off reading its table, is in
+// `entry_cache_baseline.rs`.
 
 #[test]
 fn a_failed_read_fills_nothing() {
@@ -365,7 +361,7 @@ fn a_failed_read_fills_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// The size limit (§4.2)
+// The size limit
 
 #[test]
 fn entries_over_the_limit_are_not_cached() {
@@ -390,19 +386,15 @@ fn entries_over_the_limit_are_not_cached() {
     assert!(db.entry_cache_peek(b"over0000").is_none());
 }
 
-/// Keys at their edges: empty, `00`, `FF` runs, and the longest key the
-/// engine accepts (`MAX_KEY_LEN`, 1 KiB since table v2; the v1 port used
-/// 65,535 and 65,536 bytes, which a write now refuses). With the limit
-/// raised to 1 MiB every entry here fits, so every key is cached.
-/// Table v2 value classes (design 04 §1.1, §4.2): a run value under the
-/// limit is cached, and a hit on it reads neither page of its group; a
-/// value in the large region (over 65,536 bytes) is never cached, even
-/// under a limit that would admit its size. Both are read from tables
-/// that a compaction rewrote, so no page of theirs is in the page cache.
+/// Keys at their edges: empty, `00`, `FF` runs, and the longest key the engine accepts
+/// (`MAX_KEY_LEN`, 1 KiB). With the limit raised to 1 MiB every entry here fits, so every key is
+/// cached. By value class: a run value under the limit is cached, and a hit on it reads neither
+/// page of its group; a value in the large region (over 65,536 bytes) is never cached, even under a
+/// limit that would admit its size. Both are read from tables that a compaction rewrote, so no page
+/// of theirs is in the page cache.
 ///
-/// Only the table case is pinned for large values: whether a value over
-/// 65,536 bytes found in a memtable is cached is not settled by §4.2 (it
-/// is not a `LargeValue` until it is flushed); see the slice report.
+/// Only the table case is tested for large values: whether a value over 65,536 bytes found in a
+/// memtable is cached is left open (it is not a `LargeValue` until it is flushed).
 #[test]
 fn run_values_are_cached_and_large_values_never() {
     let mut opts = on(Background::Inline);
@@ -426,7 +418,7 @@ fn run_values_are_cached_and_large_values_never() {
     assert_eq!(e.value.as_deref(), Some(run.as_slice()));
     assert!(
         db.entry_cache_peek(b"large-key").is_none(),
-        "a large value is left to the page cache (§4.2)"
+        "a large value is left to the page cache"
     );
     // Rewrite the tables again: their pages are in no cache.
     db.put(b"zzzz", b"x").unwrap();
@@ -479,7 +471,7 @@ fn edge_keys_read_back_through_the_cache() {
 }
 
 // ---------------------------------------------------------------------------
-// Open (§4.1)
+// Open
 
 #[test]
 fn the_cache_starts_empty_at_open_and_replay_touches_it_not() {
@@ -510,7 +502,7 @@ fn the_cache_starts_empty_at_open_and_replay_touches_it_not() {
 }
 
 // ---------------------------------------------------------------------------
-// The share is carved out of the block cache (§4.6)
+// The share is carved out of the block cache
 
 #[test]
 fn the_share_is_carved_out_of_the_block_cache() {
@@ -520,9 +512,9 @@ fn the_share_is_carved_out_of_the_block_cache() {
     opts.memtable_bytes = 256 << 10;
     opts.table_bytes = 256 << 10;
     let db = open(Arc::new(SimFs::new()), opts).unwrap();
-    // About 7 MiB of data (1,000-byte values: run values at the default
-    // inline cutoff of 512), scanned twice: user scans fill the page cache
-    // (slice 040), and a full 8 MiB page cache would hold all of it.
+    // About 7 MiB of data (1,000-byte values: run values at the default inline cutoff of 512),
+    // scanned twice: user scans fill the page cache, and a full 8 MiB page cache would hold all of
+    // it.
     let v = value("x", 1000);
     for i in 0..7000u32 {
         db.put(format!("k{i:05}").as_bytes(), &v).unwrap();

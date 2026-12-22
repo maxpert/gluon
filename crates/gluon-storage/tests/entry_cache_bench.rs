@@ -1,6 +1,5 @@
-//! Slice 025, acceptance 5 (measurement; reports only, not a gate), as
-//! the slice's "Resume" section sets it: 1M keys first, the same total
-//! cache bytes with the entry cache's share at 0% and at 20%.
+//! Measurement of the entry cache (reports only, asserts no time): the same total cache bytes with
+//! the entry cache's share at 0% and at 20%.
 //!
 //! - **Device reads per op** on a YCSB C-like workload: zipfian reads
 //!   (constant 0.99, ranks scrambled over the key space as YCSB's
@@ -10,12 +9,8 @@
 //! - **Cached hot `get` ns/op**: gets cycling over the 1,000 hottest keys,
 //!   after warming them, at each share.
 //!
-//! The total cache defaults to 20 MiB, not the Resume's 8 MiB: 20% of
-//! 8 MiB is 1.6 MiB, under the 4 MiB floor of design 04 §4.6, which open
-//! refuses. 20 MiB at 20% is the smallest total that keeps the 20% share
-//! legal (open question in the slice report). The Resume also names
-//! `gluon-bench` YCSB C as the harness, with readers 1, 4 and 8 and a
-//! profiled run; this file is the slice-owned fallback, single reader.
+//! The total cache defaults to 20 MiB: at a 20% share that is the smallest total whose share
+//! reaches the 4 MiB floor, under which open refuses it. The reads come from a single reader.
 //!
 //! ```sh
 //! GLUON_EC_BENCH=1 GLUON_BENCH_DIR=$ram/bench \

@@ -1,25 +1,23 @@
-//! Slice 030, the harness gaps G2, G5, G6 and G10, as sweeps.
+//! Sweeps of injected faults: failed operations, read errors in open, and torn tails.
 //!
-//! - **G2:** EIO or ENOSPC on each op kind, at each occurrence of that
-//!   kind during a flush, a compaction (with its manifest install) and an
-//!   open. The store poisons (a runtime step) or the open fails cleanly, an
-//!   injected failure is never swallowed, no acked write is lost, and the
-//!   store reopens: in the same boot, after a power loss right after the
-//!   failure, and after a power loss following that same-boot reopen.
-//! - **G10:** a read error in open fails the open without deleting, moving
-//!   or changing any file.
-//! - **G5:** with zero extension on power loss, WAL and manifest tails of
-//!   zeros after acked records read as torn tails: every sync-acked write
-//!   is kept.
-//! - **G6:** with partial process writes, a WAL record split by `kill -9`
-//!   reads as a torn tail: every acked write is kept, sync or not.
+//! - **Failed operations:** EIO or ENOSPC on each op kind, at each occurrence of that kind during a
+//!   flush, a compaction (with its manifest install) and an open. The store poisons (a runtime
+//!   step) or the open fails cleanly, an injected failure is never swallowed, no acked write is
+//!   lost, and the store reopens: in the same boot, after a power loss right after the failure, and
+//!   after a power loss following that same-boot reopen.
+//! - **Read errors:** a read error in open fails the open without deleting, moving or changing any
+//!   file.
+//! - **Zero-extended tails:** with zero extension on power loss, WAL and manifest tails of zeros
+//!   after acked records read as torn tails: every sync-acked write is kept.
+//! - **Partial process writes:** with partial process writes, a WAL record split by `kill -9` reads
+//!   as a torn tail: every acked write is kept, sync or not.
 //!
 //! The model: writes put unique keys in order (`w0000`, `w0001`, ...), so a
 //! recovered store must hold exactly a prefix `w0..wj` with `j` at least
 //! the acked floor.
 //!
-//! Seeds: `GLUON_AUDIT_SEEDS` (power losses per case, default 4; the G5 and
-//! G6 sweeps use 16 times as many runs), `GLUON_AUDIT_SEED=s` runs one.
+//! Seeds: `GLUON_AUDIT_SEEDS` (power losses per case, default 4; the sweeps of torn tails use 16
+//! times as many runs), `GLUON_AUDIT_SEED=s` runs one.
 
 mod audit_util;
 
@@ -75,7 +73,7 @@ fn open_with(fs: &SimFs, o: &Options) -> gluon_storage::Result<Db> {
     Db::open(Arc::new(fs.clone()), Path::new(DIR), o.clone())
 }
 
-/// [`opts`] with no `RESERVE` (slice 032, `reserve_bytes = Some(0)`).
+/// [`opts`] with no `RESERVE` (`reserve_bytes = Some(0)`).
 fn no_reserve() -> Options {
     let mut o = opts();
     o.reserve_bytes = Some(0);
@@ -182,17 +180,14 @@ fn fixture_with(phase: Phase, o: &Options) -> (SimFs, Option<Db>, Log) {
     (fs, Some(db), log)
 }
 
-/// One G2 case: the `k`-th `op` of the phase fails with `kind`, every open
-/// with the options `o`. Returns `None` if the phase has fewer than `k + 1`
-/// such ops (the fault never fired), else the failures found.
+/// One case of a failed operation: the `k`-th `op` of the phase fails with `kind`, every open with
+/// the options `o`. Returns `None` if the phase has fewer than `k + 1` such ops (the fault never
+/// fired), else the failures found.
 ///
-/// Slice 032 (rulings 2 and 3, review round 1 finding 4):
-/// an open that runs out of space on a create, an append, a hand-over
-/// (`Flush`), a rename or a directory creation releases `RESERVE` and
-/// reruns once, so it may return `Ok` over a `StorageFull` on `Append`,
-/// `Flush`, `Create`, `Rename` or `CreateDir`, but only if its
-/// `RecoveryReport` says `reserve_released`. Every other swallowed fault
-/// fails the case.
+/// An open that runs out of space on a create, an append, a hand-over (`Flush`), a rename or a
+/// directory creation releases `RESERVE` and reruns once, so it may return `Ok` over a
+/// `StorageFull` on `Append`, `Flush`, `Create`, `Rename` or `CreateDir`, but only if its
+/// `RecoveryReport` says `reserve_released`. Every other swallowed fault fails the case.
 fn fault_case(
     phase: Phase,
     op: SimOp,
@@ -206,8 +201,8 @@ fn fault_case(
         o.reserve_bytes
     );
     let dir = Path::new(DIR);
-    // Slice 032 (ruling 3): `RESERVE` before the step, read before the
-    // fault is armed (a read could fire it).
+    // The length of `RESERVE` before the step, read before the fault is armed (a read could fire
+    // it).
     let reserve_before = reserve_len(&fs, dir);
     let skip = std::sync::Mutex::new(k);
     let fired_on = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
@@ -239,16 +234,15 @@ fn fault_case(
     }
     fs.clear_faults();
     let on = fired_on.lock().unwrap().clone();
-    // The fault as a plan, for the slice 032 checks (not armed).
+    // The fault as a plan, for the `RESERVE` checks (not armed).
     let plan = FaultPlan {
         op,
         target: Target::Any,
         kind,
         skip: k,
     };
-    // Review round 1, finding 4: a `StorageFull` from a rename or a
-    // directory creation is out of space too; ruling 3: but not a
-    // `create_dir` before the lock.
+    // A `StorageFull` from a rename or a directory creation is out of space too; but a `create_dir`
+    // before the lock is not retried.
     let reserve_rerun = |released: bool| {
         released
             && kind == io::ErrorKind::StorageFull
@@ -366,42 +360,39 @@ fn sweep_with(phase: Phase, o: &Options) {
     );
 }
 
-/// G2: every fault in a flush poisons, loses no acked write, and reopens.
+/// Every fault in a flush poisons, loses no acked write, and reopens.
 #[test]
 fn g2_a_fault_anywhere_in_a_flush_poisons_and_recovers() {
     sweep(Phase::Flush);
 }
 
-/// G2: every fault in a compaction (and its manifest install) poisons,
-/// loses no acked write, and reopens.
+/// Every fault in a compaction (and its manifest install) poisons, loses no acked write, and
+/// reopens.
 #[test]
 fn g2_a_fault_anywhere_in_a_compaction_poisons_and_recovers() {
     sweep(Phase::Compaction);
 }
 
-/// G2: every fault in an open fails it cleanly, loses nothing, and the
-/// store reopens.
+/// Every fault in an open fails it cleanly, loses nothing, and the store reopens.
 ///
-/// Slice 032 (ruling 3): with the default options (a
-/// `RESERVE`), an open may succeed over a `StorageFull` on an append, a
-/// hand-over or a create if it released the reserve and reran
-/// ([`fault_case`]). With no reserve (`reserve_bytes = Some(0)`, from the
-/// fixture's first open on) every injected fault must fail the open.
+/// With the default options (a `RESERVE`), an open may succeed over a `StorageFull` on an append, a
+/// hand-over or a create if it released the reserve and reran ([`fault_case`]). With no reserve
+/// (`reserve_bytes = Some(0)`, from the fixture's first open on) every injected fault must fail the
+/// open.
 #[test]
 fn g2_a_fault_anywhere_in_an_open_fails_it_cleanly() {
     sweep(Phase::Open);
     sweep_with(Phase::Open, &no_reserve());
 }
 
-/// G10: a read error anywhere in open (the WAL's, the manifest's, a
-/// table's; an `Fs::open` or a read) fails the open, and no file is
-/// deleted, moved or changed: open reads everything before its first write
-/// (step 6), and "any failure before the deletes of step 7 deletes and
-/// moves nothing of the old store" (`Db::open` docs).
+/// A read error anywhere in open (the WAL's, the manifest's, a table's; an `Fs::open` or a read)
+/// fails the open, and no file is deleted, moved or changed: open reads everything before its first
+/// write (step 6), and "any failure before the deletes of step 7 deletes and moves nothing of the
+/// old store" (`Db::open` docs).
 ///
-/// A `list` error is left to the G2 open sweep: open lists again in step
-/// 9, after step 8 installed its manifest, where a failure may leave the
-/// new manifest in place (it is recoverable, which G2 checks).
+/// A `list` error is left to the sweep of failed operations in an open: open lists again in step 9,
+/// after step 8 installed its manifest, where a failure may leave the new manifest in place (it is
+/// recoverable, which that sweep checks).
 #[test]
 fn g10_a_read_error_in_open_fails_it_and_changes_nothing() {
     let mut failures = Vec::new();
@@ -496,9 +487,8 @@ fn random_session(fs: &SimFs, rng: &mut SimRng, cut: u64) -> Log {
     log
 }
 
-/// G5: with zero extension, a power loss anywhere in a random session
-/// (WAL appends, rollovers, flushes and their manifest edits) leaves zero
-/// tails that read as torn: every sync-acked write is kept.
+/// With zero extension, a power loss anywhere in a random session (WAL appends, rollovers, flushes
+/// and their manifest edits) leaves zero tails that read as torn: every sync-acked write is kept.
 #[test]
 fn g5_zero_extended_tails_keep_every_sync_acked_write() {
     let mut failures = Vec::new();
@@ -524,9 +514,8 @@ fn g5_zero_extended_tails_keep_every_sync_acked_write() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// G6: with partial process writes, a kill -9 that splits a WAL record
-/// keeps every acked write (sync or not), and so does a power loss after
-/// the reopen.
+/// With partial process writes, a kill -9 that splits a WAL record keeps every acked write (sync or
+/// not), and so does a power loss after the reopen.
 #[test]
 fn g6_a_wal_record_split_by_a_process_crash_is_a_torn_tail() {
     let mut failures = Vec::new();

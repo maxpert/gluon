@@ -1,18 +1,15 @@
-//! Slice CB, C4 (design 06 §3.1 and §I.8): the key-page format of packed
-//! values, read by both parsers at every SIMD level, its goldens, and the
-//! builder's test hook. The interface under test is listed in
-//! `tests/compress_page_util/mod.rs`.
+//! The key-page format of packed values, read by both parsers at every SIMD level, its goldens, and
+//! the builder's calls that write them (`GroupBuilder::set_dict`, `add_packed`). The interface
+//! under test is listed in `tests/compress_page_util/mod.rs`.
 //!
-//! **Goldens.** Each case is one key page written by the independent
-//! encoder of `tests/compress_page_util` (no engine code; the packed bytes
-//! from simdlz directly, so they are tied to the pinned simdlz revision,
-//! `vendor/simdlz/REVISION`). Its file `tests/golden/gb2/<case>.txt` holds
-//! the header numbers, the trailer `codec`/`dict`, `aux`, the XXH3-64
-//! (seed 0) of the key page and of each value page, and the dictionary's
-//! `dict_id`. Written once by the test's own encoder (`GLUON_BLESS=1
-//! cargo test -p gluon-storage --release --test
-//! compress_fmt_golden goldens_match`) and frozen like every gb2 golden.
-//! `(C, O)` = (512, 0) everywhere.
+//! **Goldens.** Each case is one key page written by the independent encoder of
+//! `tests/compress_page_util` (no engine code; the packed bytes from simdlz directly, so they are
+//! tied to the pinned simdlz revision, `vendor/simdlz/REVISION`). Its file
+//! `tests/golden/gb2/<case>.txt` holds the header numbers, the trailer `codec`/`dict`, `aux`, the
+//! XXH3-64 (seed 0) of the key page and of each value page, and the dictionary's `dict_id`. Written
+//! once by the test's own encoder (`GLUON_BLESS=1 cargo test -p gluon-storage --release --test
+//! compress_fmt_golden goldens_match`) and never changed, like every `gb2` golden. `(C, O)` = (512,
+//! 0) everywhere.
 //!
 //! | Case | Layout | `dict` | Kinds |
 //! |---|---|---|---|
@@ -22,21 +19,17 @@
 //! | `cb-ilv-head0` | ILV, `p` 0, `head` 0 | 1 | 0, 2, 4, 5, 1, 5 |
 //! | `cb-ilv-back1-lean` | ILV, `p` 3, one back, `head` 1,000, `NO_VEND` | 1 | 1, 4, 5, 5 (older version) |
 //!
-//! **What each golden pins** (C4's acceptance): every parser
-//! (`parse_key_page`; `validate_key_page` and `KeyPageView::parse_with_kernels`
-//! at every level; `KeyPageView::trusted`) accepts the page; its entries
-//! read back with kinds `PackedValue` (a `ValueLoc::Inline` of the stored
-//! bytes) and `PackedRun` (a `ValueLoc::Run` of `rend[i-1]..rend[i]`);
-//! `codec()` is 1 and `dict()` the slot; `ALL_PLAIN` is clear (a page of
-//! inline packed values does not set it); the stored bytes decode, through
-//! `ValueDecoder` with the slot's dictionary, to the raw value. The
-//! builder's hook (`GroupBuilder::set_dict`, `add_packed`) writes the same
+//! **What each golden pins**: every parser (`parse_key_page`; `validate_key_page` and
+//! `KeyPageView::parse_with_kernels` at every level; `KeyPageView::trusted`) accepts the page; its
+//! entries read back with kinds `PackedValue` (a `ValueLoc::Inline` of the stored bytes) and
+//! `PackedRun` (a `ValueLoc::Run` of `rend[i-1]..rend[i]`); `codec()` is 1 and `dict()` the slot;
+//! `ALL_PLAIN` is clear (a page of inline packed values does not set it); the stored bytes decode,
+//! through `ValueDecoder` with the slot's dictionary, to the raw value. The builder writes the same
 //! bytes for the cases at page 0.
 //!
-//! Green at the red commit: the frozen files match the encoder, the cases
-//! have the listed shapes, and the builder-parity harness reproduces the
-//! encoder's bytes on the cases' codec-0 twins (packed bytes stored plain),
-//! so a red parity test is the hook's, not the harness's.
+//! Fixture checks: the golden files match the encoder, the cases have the listed shapes, and the
+//! builder-parity harness reproduces the encoder's bytes on the cases' codec-0 twins (packed bytes
+//! stored plain), so a failing parity test points at the builder, not at the harness.
 
 mod compress_page_util;
 mod ilv_page_util;
@@ -77,9 +70,8 @@ impl Golden {
     }
 }
 
-/// Builds a case's entries; a packed value is placed by its stored length
-/// against `lim` (`C`, or `O` for an older version): kind 2 at or under,
-/// kind 5 above (§3.1).
+/// Builds a case's entries; a packed value is placed by its stored length against `lim` (`C`, or
+/// `O` for an older version): kind 2 at or under, kind 5 above.
 struct B {
     g: Mix,
     dict: Option<Vec<u8>>,
@@ -295,8 +287,8 @@ fn render(c: &Golden) -> String {
     out
 }
 
-/// The encoder's bytes equal the frozen files. Green at the red commit:
-/// it pins the test's encoder, so the goldens cannot drift with the code.
+/// The encoder's bytes equal the frozen files: it pins the test's encoder, so the goldens cannot
+/// drift with the code.
 #[test]
 fn goldens_match_the_frozen_files() {
     let bless = std::env::var("GLUON_BLESS").is_ok_and(|v| v == "1");
@@ -318,8 +310,7 @@ fn goldens_match_the_frozen_files() {
     }
 }
 
-/// The cases have the shapes the module doc lists. Green at the red
-/// commit (a fixture check).
+/// The cases have the shapes the module doc lists (a fixture check).
 #[test]
 fn golden_cases_have_the_listed_shapes() {
     let gs = goldens();
@@ -392,8 +383,8 @@ fn golden_cases_have_the_listed_shapes() {
     assert_ne!(gs[0].spec.aux(), 0, "slot 1: aux is the id's low 32 bits");
 }
 
-/// The test dictionary's id is the adapter's (`TableEncDict::id`), and its
-/// decoder bytes are the bytes (green: CA's adapter).
+/// The test dictionary's id is the adapter's (`TableEncDict::id`), and its decoder bytes are the
+/// bytes.
 #[test]
 fn the_test_dictionary_is_the_adapters() {
     let d = dict_bytes();
@@ -404,7 +395,7 @@ fn the_test_dictionary_is_the_adapters() {
 
 // ───────────────────────────── parsers ─────────────────────────────
 
-/// C4: every golden is accepted by every parser at every level.
+/// Every golden is accepted by every parser at every level.
 #[test]
 fn goldens_are_accepted_by_both_parsers_at_every_level() {
     for g in goldens() {
@@ -447,8 +438,8 @@ fn check_entries(what: &str, s: &PageSpec, page: &PageBuf, got: &[PageEntry]) {
     }
 }
 
-/// C4: both parsers, at every level, and the trusted view read every
-/// golden back: entries, flags (`ALL_PLAIN` clear), `codec()`, `dict()`.
+/// Both parsers, at every level, and the trusted view read every golden back: entries, flags
+/// (`ALL_PLAIN` clear), `codec()`, `dict()`.
 #[test]
 fn goldens_read_back_by_both_parsers() {
     for g in goldens() {
@@ -495,9 +486,8 @@ fn goldens_read_back_by_both_parsers() {
     }
 }
 
-/// C4 with CA: each packed entry's stored bytes, located by the parser,
-/// decode through `ValueDecoder` with the slot's dictionary (at every
-/// level) to the raw value.
+/// Each packed entry's stored bytes, located by the parser, decode through `ValueDecoder` with the
+/// slot's dictionary (at every level) to the raw value.
 #[test]
 fn golden_packed_values_decode_to_the_raw_values() {
     for g in goldens() {
@@ -600,9 +590,8 @@ fn page0_cases() -> Vec<Golden> {
         .collect()
 }
 
-/// Green at the red commit: the parity harness reproduces the encoder's
-/// bytes on each page-0 case's codec-0 twin, so the encoder and the
-/// builder agree on everything but the packed kinds.
+/// The parity harness reproduces the encoder's bytes on each page-0 case's codec-0 twin, so the
+/// encoder and the builder agree on everything but the packed kinds.
 #[test]
 fn parity_harness_matches_the_encoder_on_codec_0_twins() {
     for g in page0_cases() {
@@ -620,8 +609,8 @@ fn parity_harness_matches_the_encoder_on_codec_0_twins() {
     }
 }
 
-/// C4: the builder's hook (`set_dict`, `add_packed`) writes each page-0
-/// golden's key page and value pages byte for byte.
+/// The builder (`set_dict`, `add_packed`) writes each page-0 golden's key page and value pages byte
+/// for byte.
 #[test]
 fn the_builder_hook_writes_the_golden_pages() {
     for g in page0_cases() {
@@ -642,9 +631,8 @@ fn lane_kind(page: &PageBuf, i: usize) -> u8 {
     page[0x80 + 128 * (i / 16) + 0x70 + i % 16]
 }
 
-/// C4 (§3.1, F5, F8): `add_packed` places by stored length: kind 2 for
-/// `2..=lim`, kind 5 above (to 65,535), `lim` = `C` or, for an older
-/// version, `O`; and rejects 0, 1 and 65,536 bytes, leaving the builder
+/// `add_packed` places by stored length: kind 2 for `2..=lim`, kind 5 above (to 65,535), `lim` =
+/// `C` or, for an older version, `O`; and it rejects 0, 1 and 65,536 bytes, leaving the builder
 /// unchanged.
 #[test]
 fn add_packed_places_by_stored_length() {
@@ -707,9 +695,9 @@ fn add_packed_places_by_stored_length() {
     }
 }
 
-/// C4 (F2, F4): a table's key pages that hold a packed value get codec 1,
-/// the slot and `aux`; those that hold none keep codec, `dict` and `aux`
-/// 0. Every page is accepted under the table's codec context.
+/// A table's key pages that hold a packed value get codec 1, the slot and `aux` (rules F2 and F4);
+/// those that hold none keep codec, `dict` and `aux` 0. Every page is accepted under the table's
+/// codec context.
 #[test]
 fn only_pages_with_packed_values_carry_the_codec() {
     let d = dict_bytes();
@@ -767,8 +755,7 @@ fn only_pages_with_packed_values_carry_the_codec() {
     assert_eq!(seen, 20, "every packed value is a kind 2 entry");
 }
 
-/// C4: `set_dict` only before the first entry, a slot in `0..=8`, and no
-/// id with slot 0.
+/// `set_dict` only before the first entry, a slot in `0..=8`, and no id with slot 0.
 #[test]
 fn set_dict_rules() {
     let mk = || GroupBuilder::new(BuilderConfig::default(), ID).expect("new");
