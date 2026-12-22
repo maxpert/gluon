@@ -3,7 +3,7 @@ Third-party notices for simdlz
 
 The simdlz block format (FORMAT.md) is derived from the ZXC 1.1.0 block format (format v9), and
 simdlz's decode loop is a port of the structure of ZXC's decode loop
-(zxc_decode_block_spl_impl). No ZXC source code is distributed with simdlz. ZXC is
+(zxc_decode_block_spl_impl). ZXC's C source files are not distributed with simdlz. ZXC is
 licensed under the BSD 3-Clause License, reproduced below from the zxc-compress-sys 1.1.0
 crate (https://github.com/hellobertrand/zxc).
 

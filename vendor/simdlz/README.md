@@ -45,9 +45,13 @@ Where SIMD helps:
 
 `Isa::detect()` picks the best level the CPU has, once, when a context (`Compressor`, `Decompressor`,
 `DictDecompressor`) is built. Choose one explicitly with `with_isa`. There is no environment override.
-SIMD changes speed, never bytes: every level is differential-tested against the scalar path. NEON, SSE4.2 and
-scalar have been run and timed on real hardware; the AVX2 kernels are compiled, reviewed and share their control
-flow with a scalar test path, but have not been timed.
+
+Version 0.1 needs `std` (no `no_std` build), and big-endian targets are neither built nor tested.
+
+SIMD changes speed, never bytes: the test suite compares every level the CPU has with the scalar path. NEON,
+SSE4.2 and scalar have been run and timed on real hardware. The AVX2 kernels are compiled, reviewed and share their
+control flow with a scalar test path, have matched the scalar output under emulation, and have not
+been run on real hardware.
 
 ## Quick start
 
@@ -187,7 +191,7 @@ other work, so differences of a few percent are noise; expect the ratios, not ab
   skips the copy-out.
 - The LZ4 encode ranges are wide because LZ4's speed varies more across corpora than simdlz's does.
 - The Apple figures come from an earlier revision of the codec than the Intel figures.
-- To reproduce, use the `simdlz-bench` crate in the repository (it needs a C toolchain and is not published).
+- To reproduce, use the `simdlz-bench` crate in the repository (it needs a C toolchain and is not published); the README there gives the commands.
 
 ## Minimum supported Rust version
 
@@ -197,4 +201,4 @@ Rust **1.95**. It is raised only in a minor release.
 
 MIT (`LICENSE`). The block format is derived from [ZXC](https://github.com/hellobertrand/zxc) 1.1.0
 (BSD-3-Clause) and the decoder ports the structure of its decode loop; the ZXC notice is reproduced in
-`LICENSE-THIRD-PARTY`. No ZXC code is included.
+`LICENSE-THIRD-PARTY`. No ZXC C source is included.

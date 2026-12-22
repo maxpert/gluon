@@ -39,7 +39,7 @@ keywords = [
 ]
 categories = ["compression"]
 license = "MIT"
-repository = "https://github.com/OWNER/simdlz"
+repository = "https://github.com/maxpert/simdlz"
 
 [package.metadata.docs.rs]
 features = ["frame"]

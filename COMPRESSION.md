@@ -249,7 +249,7 @@ The example below writes a compressed store, then turns compression off and conv
 use std::path::Path;
 use std::sync::Arc;
 
-use gluon_storage::compress::Codec;
+use gluon_storage::Codec;
 use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Options};

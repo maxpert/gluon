@@ -9,9 +9,7 @@ description = "LZ77-family block compressor for small blocks with an optional sh
 keywords = ["compression", "lz77", "simd", "dictionary"]
 categories = ["compression"]
 readme = "README.md"
-# TODO(owner): placeholder, not a real URL. Set the real repository URL (and `homepage`, if different)
-# before publishing; `tests/packaging.rs` only checks that the key is present.
-repository = "https://github.com/OWNER/simdlz"
+repository = "https://github.com/maxpert/simdlz"
 documentation = "https://docs.rs/simdlz"
 # What ships: the sources, the README and the licences. Not the tests (their golden vectors are
 # several MiB) nor the bench crate.

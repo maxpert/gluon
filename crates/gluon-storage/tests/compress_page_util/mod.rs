@@ -43,7 +43,7 @@
 //! written with simdlz directly ([`pack`]) and the fixed dictionary
 //! [`dict_bytes`]. The encoder is deterministic per pinned simdlz revision
 //! (design 06 §3.5), so goldens that hold packed bytes are tied to
-//! `vendor/simdlz/REVISION` (`890ba40`).
+//! `vendor/simdlz/REVISION` (`32f2336`).
 
 #![allow(dead_code, unused_imports)]
 
