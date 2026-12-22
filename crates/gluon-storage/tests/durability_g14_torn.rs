@@ -1,4 +1,4 @@
-//! Slice 031, red test 4 (G14, `the design notes`):
+//! Slice 031, red test 4 (G14):
 //! WAL and manifest framing under tears inside a sector. A device without
 //! power-loss protection may persist only a prefix of a 512-byte sector
 //! (`SimFs::set_torn_sectors`), or keep and drop whole 4 KiB pages
@@ -20,7 +20,7 @@
 //!
 //! # WAL v2 (slice 033, red test 3)
 //!
-//! Under WAL v1 the strict WAL test was ignored (maintainer ruling 1):
+//! Under WAL v1 the strict WAL test was ignored (ruling 1):
 //! v1 could not tell these tails from damage. After the slice 031 review's
 //! M1 (a sector or page keeps a prefix of its write history, so no
 //! impossible tears), three of the 200 seeds (release) failed under v1,

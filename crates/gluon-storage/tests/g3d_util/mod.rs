@@ -17,7 +17,7 @@
 //!   - a group longer than the current size is read whole;
 //!   - `Direct` iterators (`Table2::iter`, compaction's inputs) read full
 //!     64-page spans from the first read; user scans of a store with no
-//!     block cache follow the adaptive rule above (maintainer ruling 6).
+//!     block cache follow the adaptive rule above (ruling 6).
 //!
 //!   A read always starts at the group it needs and holds whole groups:
 //!   it takes groups in order while it holds fewer than the size and the
@@ -298,7 +298,7 @@ impl<'g> ReadAhead<'g> {
 
     /// `Direct` (`Table2::iter`, compaction's inputs): 64 pages from the
     /// start. User scans of a store with no block cache are not `Direct`:
-    /// they follow [`ReadAhead::cached`]'s rule (maintainer ruling 6).
+    /// they follow [`ReadAhead::cached`]'s rule (ruling 6).
     pub fn direct(geo: &'g Geometry) -> ReadAhead<'g> {
         ReadAhead {
             direct: true,

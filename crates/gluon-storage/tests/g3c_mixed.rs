@@ -22,8 +22,8 @@
 //!   error on the write path). This reading is ours; the slice names the
 //!   fields, not their checks.
 //!
-//! This file sets the `Options` fields slice 040 adds; until the
-//! maintainer adds them it does not compile (red).
+//! This file sets the `Options` fields slice 040 adds; until
+//! they are added it does not compile (red).
 
 mod g3c_util;
 

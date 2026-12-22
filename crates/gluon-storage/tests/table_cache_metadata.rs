@@ -363,7 +363,7 @@ fn bounded(mode: Background, test: &str) {
         db.compact().unwrap_or_else(|e| panic!("{c}: compact: {e}"));
         check_metadata(&db.memory_usage(), &format!("{c}: settled"));
         assert!(
-            // Scale-aware (slice 029 maintainer ruling): about 44
+            // Scale-aware (slice 029 ruling): about 44
             // tables at the debug scale of 4.
             nonempty_levels(&db) >= 1 && table_count(&db) as u64 >= (100 / scale()).max(20),
             "{c}: fixture: {:?}",

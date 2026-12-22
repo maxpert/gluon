@@ -47,7 +47,7 @@
 //! - The ±25% hold and the Follows cases need ProbeBW's `1.25 × T` to round
 //!   up: at `T` = 3, rounding down never probes.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_converge`.
+//! Run: `cargo test -p gluon-storage --release --test aio_converge`.
 //! `GLUON_AIO_SEEDS` sets the seed count of the seeded tests (default 2);
 //! `GLUON_AIO_SEED` replays one.
 

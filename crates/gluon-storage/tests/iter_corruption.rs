@@ -31,7 +31,7 @@
 //! [`fixtures_are_detected_by_scan`] checks each construction against
 //! `Db::scan` (green before the slice: it validates the fixtures).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test iter_corruption`.
+//! Run: `cargo test -p gluon-storage --release --test iter_corruption`.
 
 mod g3c_util;
 mod g3d_util;

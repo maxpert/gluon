@@ -38,7 +38,7 @@
 //!   `Corruption`; changed and not resealed, `Corruption`. Seeded
 //!   multi-byte edits likewise.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_footer`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_footer`.
 
 mod g1_util;
 mod g2_util;

@@ -1,9 +1,8 @@
-//! Slice 059b review 1, M1 (`the design notes`
-//! §9): `Inline`, the default mode, applies the stop-trigger refusal too.
-//! With L0 at its stop trigger and an L0 pick that includes an isolated
-//! table, a write returns the §2.4 `Corruption` (naming the table as
-//! `{n:016x}` and saying `gluon-fsck --repair`) before its append, and L0
-//! stays bounded.
+//! Slice 059b review 1, M1 (§9): `Inline`, the default mode, applies the
+//! stop-trigger refusal too. With L0 at its stop trigger and an L0 pick that
+//! includes an isolated table, a write returns the §2.4 `Corruption` (naming
+//! the table as `{n:016x}` and saying `gluon-fsck --repair`) before its
+//! append, and L0 stays bounded.
 //!
 //! The store (`isolate_review1_util`): [`KEYS`] keys in several L1 tables;
 //! the middle L1 table rots one key page at rest. Every batch the tests

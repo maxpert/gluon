@@ -1,4 +1,4 @@
-//! Slice 059c §4 test 9 (`the design notes`): repair
+//! Slice 059c §4 test 9: repair
 //! streams. A counting `GlobalAlloc` (forwarding to `System`; the only
 //! test in this binary, so nothing else allocates meanwhile) measures the
 //! peak heap of `repair` on two stores built with the same options, one

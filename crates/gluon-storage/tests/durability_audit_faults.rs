@@ -1,5 +1,4 @@
-//! Slice 030, the harness gaps G2, G5, G6 and G10
-//! (`the design notes`), as sweeps.
+//! Slice 030, the harness gaps G2, G5, G6 and G10, as sweeps.
 //!
 //! - **G2:** EIO or ENOSPC on each op kind, at each occurrence of that
 //!   kind during a flush, a compaction (with its manifest install) and an
@@ -187,7 +186,7 @@ fn fixture_with(phase: Phase, o: &Options) -> (SimFs, Option<Db>, Log) {
 /// with the options `o`. Returns `None` if the phase has fewer than `k + 1`
 /// such ops (the fault never fired), else the failures found.
 ///
-/// Slice 032 (ruling 2, maintainer ruling 3, review round 1 finding 4):
+/// Slice 032 (rulings 2 and 3, review round 1 finding 4):
 /// an open that runs out of space on a create, an append, a hand-over
 /// (`Flush`), a rename or a directory creation releases `RESERVE` and
 /// reruns once, so it may return `Ok` over a `StorageFull` on `Append`,
@@ -383,7 +382,7 @@ fn g2_a_fault_anywhere_in_a_compaction_poisons_and_recovers() {
 /// G2: every fault in an open fails it cleanly, loses nothing, and the
 /// store reopens.
 ///
-/// Slice 032 (maintainer ruling 3): with the default options (a
+/// Slice 032 (ruling 3): with the default options (a
 /// `RESERVE`), an open may succeed over a `StorageFull` on an append, a
 /// hand-over or a create if it released the reserve and reran
 /// ([`fault_case`]). With no reserve (`reserve_bytes = Some(0)`, from the

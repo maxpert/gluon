@@ -1,4 +1,4 @@
-//! Slice 040 (G3c), review round 1: tests for the maintainer's rulings
+//! Slice 040 (G3c), review round 1: tests for the rulings
 //! on the review's findings.
 //!
 //! - **M1: a merge holds at most one table per level.**

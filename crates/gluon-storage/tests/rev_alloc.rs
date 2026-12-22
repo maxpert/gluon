@@ -23,7 +23,7 @@
 //! Counts are per thread and only while armed; live bytes are global, so
 //! every test here takes [`SERIAL`].
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test rev_alloc`.
 
 mod bg_util;
 mod iter_util;

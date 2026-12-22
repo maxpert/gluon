@@ -42,9 +42,9 @@
 //! | `AbsentGhostPassesValue`: a value fill that finds an absent miss's fingerprint is a ghost hit (to M) | `a_value_fill_after_an_absent_miss_goes_to_probation` |
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test entry_cache_policy
+//! cargo test -p gluon-storage --release --test entry_cache_policy
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test entry_cache_policy
+//!   cargo test -p gluon-storage --release --test entry_cache_policy
 //! ```
 
 mod entry_cache_util;

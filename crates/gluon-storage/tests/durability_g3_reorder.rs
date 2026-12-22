@@ -1,4 +1,4 @@
-//! Slice 031, red test 1 (G3, `the design notes`):
+//! Slice 031, red test 1 (G3):
 //! directory operations that survive a power loss out of order.
 //!
 //! A real file system need not persist a directory's pending operations as

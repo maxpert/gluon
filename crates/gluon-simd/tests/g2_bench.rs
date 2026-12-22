@@ -1,9 +1,9 @@
 //! Slice 035 (G2), acceptance 6 (report half): each kernel's ns per call
 //! at each level against scalar, at its typical size. `#[ignore]`: run it
-//! with approval, release, on a RAM disk, with nothing else heavy running:
+//! by hand, release, on a RAM disk, with nothing else heavy running:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-simd --release \
+//! cargo test -p gluon-simd --release \
 //!     --test g2_bench -- --ignored --nocapture
 //! ```
 //!
@@ -63,7 +63,7 @@ fn time(iters: usize, mut f: impl FnMut()) -> f64 {
 type Bench<'a> = (&'static str, Box<dyn Fn(&Kernels) + 'a>);
 
 #[test]
-#[ignore = "benchmark: run with approval, release, on a RAM disk"]
+#[ignore = "benchmark: run by hand, release, on a RAM disk"]
 fn kernel_ns_per_call_per_level_against_scalar() {
     let rounds = env_count("GLUON_G2_BENCH_ROUNDS", 9).max(2) as usize;
     let iters = env_count("GLUON_G2_BENCH_ITERS", 20_000) as usize;

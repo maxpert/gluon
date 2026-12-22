@@ -52,7 +52,7 @@
 //!
 //! Seeds: `GLUON_RDEL_SEEDS` (default 16), `GLUON_RDEL_SEED=n` replays one.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_frag_prefix`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_frag_prefix`.
 
 mod rdel_util;
 

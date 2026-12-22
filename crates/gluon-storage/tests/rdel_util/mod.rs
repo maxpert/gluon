@@ -1,4 +1,4 @@
-//! Slice 049b (`the design notes`): shared
+//! Slice 049b: shared
 //! helpers for `tests/rdel_*.rs`. Later slices (049a, 049d) use them
 //! read-only.
 //!
@@ -36,7 +36,7 @@ use oracle::{Frag, Raw, Tomb, contains, frags_cover, show};
 
 /// The seeds to run: `GLUON_RDEL_SEED=n` alone, else `0..GLUON_RDEL_SEEDS`
 /// (default `default` in release builds; a fifth of it, at least 1, in
-/// debug builds, so the debug runs of §7 stay within `scripts/heavy`'s
+/// debug builds, so the debug runs of §7 stay within the test
 /// timeout).
 pub fn seeds_or(default: u64) -> Vec<u64> {
     if let Ok(s) = std::env::var("GLUON_RDEL_SEED") {

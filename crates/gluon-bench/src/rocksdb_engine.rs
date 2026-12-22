@@ -1,9 +1,7 @@
 //! The RocksDB reference engine (slice 008, design 03 section 12), behind
 //! the cargo feature `rocksdb`.
 //!
-//! Slice 013 set the options to the parity table of
-//! `the design notes`; every option is listed in
-//! `the design notes`. The code here is the source
+//! Slice 013 set the options to a parity table. The code here is the source
 //! of truth for the values.
 //!
 //! Decisions (the slices left them open):

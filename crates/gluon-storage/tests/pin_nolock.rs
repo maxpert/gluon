@@ -1,4 +1,4 @@
-//! Fix F2 (`the design notes`), requirement 1: a
+//! Fix F2, requirement 1: a
 //! read pins the current version without taking a lock that the writer
 //! path holds.
 //!

@@ -1,4 +1,4 @@
-//! Spike P1: 4 KiB pages with SIMD in-page search (`the design notes`).
+//! Spike P1: 4 KiB pages with SIMD in-page search.
 //!
 //! Pages follow the `GB2` data-page layout of design 03 §1.3 with the common
 //! trailer of §1.2. A lookup (§5.1, stages S4 and S8) is two steps:

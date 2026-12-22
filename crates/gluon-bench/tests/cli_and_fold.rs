@@ -37,8 +37,8 @@ Total number in stack (recursive counted multiple, when >=5):
 // form): paths in an `impl` print as `<path::Type>::method`, generic
 // arguments print as `::<..>`, and a v0 crate disambiguator or a legacy
 // `17h<16 hex>E` hash is dropped. The symbols are the ones in saved profiles
-// (`the design notes*-sample.txt`, and the gluon-bench
-// sample in `SAMPLE` below). Std's lock slow paths and the legacy `_ZN`
+// (and the gluon-bench sample in
+// `SAMPLE` below). Std's lock slow paths and the legacy `_ZN`
 // forms are not in any saved raw sample (the saved `folded.txt` files hold
 // the old hand-demangled names), so those are built from the same v0 and
 // legacy grammar around the std paths the saved folded profiles show

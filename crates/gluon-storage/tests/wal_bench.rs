@@ -1,10 +1,10 @@
-//! Slice 033 performance gate (`the design notes`): a
+//! Slice 033 performance gate: a
 //! targeted microbenchmark of the WAL, not a benchmark suite. Ignored; run
 //! it alone, in release, ideally on the RAM disk:
 //!
 //! ```sh
-//! dir=$(scripts/ramdisk create 4G)
-//! GLUON_BENCH_DIR=$dir scripts/heavy cargo test -p gluon-storage --release \
+//! dir=<a directory on a RAM disk>
+//! GLUON_BENCH_DIR=$dir cargo test -p gluon-storage --release \
 //!     --test wal_bench -- --ignored --nocapture
 //! ```
 //!

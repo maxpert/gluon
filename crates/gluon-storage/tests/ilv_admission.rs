@@ -22,7 +22,7 @@
 //! until IL9; no backup exists) and `fill_cache = false` (no such option
 //! on `main`).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_admission`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_admission`.
 
 mod audit_util;
 mod g1_util;

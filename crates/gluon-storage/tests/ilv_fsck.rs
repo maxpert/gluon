@@ -16,7 +16,7 @@
 //!   `key_page` and `page` (numbers, or `null`).
 //! - Exit codes unchanged: 0 clean, 1 problems.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_fsck`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_fsck`.
 
 mod audit_util;
 mod g1_util;

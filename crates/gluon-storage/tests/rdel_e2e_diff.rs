@@ -1,4 +1,4 @@
-//! Slice 049d §4.2 (`the design notes`):
+//! Slice 049d §4.2:
 //! the **differential** test of every read path against the model, with
 //! range deletes.
 //!
@@ -30,7 +30,7 @@
 //! `GLUON_RDEL_SEED=n` replays one. A failure names its seed, the step,
 //! the key, `S` and the read path.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_diff`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_diff`.
 
 mod rdel_e2e_util;
 

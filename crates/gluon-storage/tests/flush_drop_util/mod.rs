@@ -14,7 +14,7 @@
 //! [`expected`] computes the rule over a memtable's versions. Every version
 //! is either required or must be absent.
 //!
-//! **maintainer ruling (slice 022 red tests).** A tombstone shadowed by a
+//! **Ruling (slice 022 red tests).** A tombstone shadowed by a
 //! newer version at or below `oldest` is dropped, as compaction drops it.
 //! Acceptance 2's "tombstones are never dropped by a flush" means only the
 //! newest version at or below `oldest`: a flush has no `bottom` exception.

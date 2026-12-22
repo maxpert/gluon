@@ -1,5 +1,5 @@
-//! Slice 049d §4.4 (`the design notes`;
-//! design 05 §5.2, §5.3): point gets under range tombstones.
+//! Slice 049d §4.4
+//! (design 05 §5.2, §5.3): point gets under range tombstones.
 //!
 //! - **Cover before the filter** (`cover_before_the_filter`): a table
 //!   whose filter rejects `k` and whose fragment covers `k` above an older
@@ -18,7 +18,7 @@
 //! The bodies live in `rdel_e2e_util/get_cases.rs`, shared with
 //! `rdel_e2e_canary.rs`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_get`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_get`.
 
 mod g1_util;
 mod g2_util;

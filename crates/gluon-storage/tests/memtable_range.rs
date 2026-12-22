@@ -1,4 +1,4 @@
-//! Slice F1 tests (`the design notes`):
+//! Slice F1 tests:
 //! `Memtable::range(start)` and the scans built on it.
 //!
 //! - Acceptance 2: a seeded differential test of `range(start)` plus the

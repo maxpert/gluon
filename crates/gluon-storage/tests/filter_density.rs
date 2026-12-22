@@ -27,7 +27,7 @@
 //! planted.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test filter_density
+//! cargo test -p gluon-storage --release --test filter_density
 //! ```
 
 mod bg_util;

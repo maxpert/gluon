@@ -34,8 +34,8 @@
 //! and then power-lost and reopened again. With 20 or more seeds every
 //! fault class must occur.
 //!
-//! Seeds: `GLUON_CRASH_SEEDS` (default 20, the Small limit of
-//! `the guidelines`; acceptance 4 runs 200), `GLUON_CRASH_SEED=n` replays one.
+//! Seeds: `GLUON_CRASH_SEEDS` (default 20;
+//! acceptance 4 runs 200), `GLUON_CRASH_SEED=n` replays one.
 //! A failure names its seed and mode.
 
 mod entry_cache_util;

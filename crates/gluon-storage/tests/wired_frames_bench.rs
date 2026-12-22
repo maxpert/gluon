@@ -8,7 +8,7 @@
 //!
 //! Store: `GLUON_WIRED_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //! 100 B values, loaded once (cell `load`) through `StdFs::uncached()`
-//! into `$GLUON_BENCH_DIR/wired-<keys>` (a RAM disk, `the guidelines`), flushed
+//! into `$GLUON_BENCH_DIR/wired-<keys>` (a RAM disk), flushed
 //! and compacted; marker `LOADED`.
 //!
 //! ```sh
@@ -89,7 +89,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark \
                  data never touches the SSD)",
             );
         Cfg {
@@ -312,7 +312,7 @@ fn run(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn wired_frames_bench_cells() {
     let cfg = Cfg::from_env();
     if cfg.cells.iter().any(|c| c == "load") {

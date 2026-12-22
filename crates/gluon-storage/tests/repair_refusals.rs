@@ -1,4 +1,4 @@
-//! Slice 059c §4 tests 7 and 8 (`the design notes`):
+//! Slice 059c §4 tests 7 and 8:
 //! refusals and `dry_run`.
 //!
 //! - **Busy:** repair (and a dry run) of a store a `Db` holds open returns

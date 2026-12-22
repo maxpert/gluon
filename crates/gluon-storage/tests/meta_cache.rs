@@ -20,7 +20,7 @@
 //! than the whole `Meta` share does (043 admits such a `Protected` entry
 //! as `Normal`); here only that the share holds.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_cache`.
+//! Run: `cargo test -p gluon-storage --release --test meta_cache`.
 
 use std::sync::Arc;
 

@@ -1,4 +1,4 @@
-//! Slice 059c re-review 3 (`the design notes` §15 M): a
+//! Slice 059c re-review 3 (§15 M): a
 //! rerun after a repair that failed or crashed before its commit reports
 //! the same WAL loss as a repair that ran once, when the WAL's tail
 //! segment held a bad record.
@@ -15,8 +15,7 @@
 //! The store is `repair_review2_util::wal_store` (the fixture plus 2,000
 //! synced puts of `zz` keys over WAL segments of 64 KiB) with one bit
 //! flipped in the middle of the tail segment's middle record, as in the
-//! reviewer's reproduction (`baselines/repair-poc-2026-12-17/
-//! review4_tail_rerun_scratch.rs`) and `repair_wal::bad_record_keeps_the_prefix`.
+//! reviewer's reproduction and `repair_wal::bad_record_keeps_the_prefix`.
 //!
 //! Against a reference repair of the untouched store:
 //!

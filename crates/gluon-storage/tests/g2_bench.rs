@@ -1,9 +1,9 @@
 //! Slice 035 (G2), acceptances 6 to 8: the measurement harnesses. All
-//! `#[ignore]`: run them with approval, release, on a RAM disk, with
+//! `#[ignore]`: run them by hand, release, on a RAM disk, with
 //! nothing else heavy running:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//! cargo test -p gluon-storage --release \
 //!     --test g2_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!
@@ -148,7 +148,7 @@ fn gb1_parse(blocks: &[Vec<u8>]) -> usize {
 }
 
 #[test]
-#[ignore = "benchmark: run with approval, release, on a RAM disk"]
+#[ignore = "benchmark: run by hand, release, on a RAM disk"]
 fn gb2_against_gb1_build_and_parse_bound() {
     let n = env_count("GLUON_G2_BENCH_ENTRIES", 200_000) as usize;
     let rounds = rounds();
@@ -319,7 +319,7 @@ fn probe_list(pages: &[(KeyPageCase, Vec<Vec<u8>>)], n: usize, seed: u64) -> Vec
 }
 
 #[test]
-#[ignore = "benchmark: run with approval, release, on a RAM disk"]
+#[ignore = "benchmark: run by hand, release, on a RAM disk"]
 fn page_stage_ns_per_level() {
     let nprobes = env_count("GLUON_G2_BENCH_PROBES", 200_000) as usize;
     let lv = levels();
@@ -414,7 +414,7 @@ fn page_stage_ns_per_level() {
 }
 
 #[test]
-#[ignore = "experiment T1: run with approval, release, on a RAM disk"]
+#[ignore = "experiment T1: run by hand, release, on a RAM disk"]
 fn t1_tie_min_fill_search_cost() {
     let nprobes = env_count("GLUON_G2_BENCH_PROBES", 200_000) as usize;
     let lv = levels();
@@ -479,7 +479,7 @@ fn t1_tie_min_fill_search_cost() {
 }
 
 #[test]
-#[ignore = "experiment (acceptance 8): run with approval, release, on a RAM disk"]
+#[ignore = "experiment (acceptance 8): run by hand, release, on a RAM disk"]
 fn runvalue_fast_path_question() {
     let nprobes = env_count("GLUON_G2_BENCH_PROBES", 200_000) as usize;
     let lv = levels();
@@ -717,7 +717,7 @@ fn k1_cell<const N: usize>(
 /// non-zero seed. A report: no bound, and it does not fail (a digest
 /// mismatch is printed as a WARNING).
 #[test]
-#[ignore = "benchmark: run with approval, release, on a RAM disk"]
+#[ignore = "benchmark: run by hand, release, on a RAM disk"]
 fn k1_against_xxhash_rust_ns() {
     let rounds = rounds();
     let iters = env_count("GLUON_G2_BENCH_ITERS", 20_000) as usize;

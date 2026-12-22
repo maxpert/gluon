@@ -2085,7 +2085,7 @@ const DEFAULT_WARMUP_PCT: u64 = 10;
 /// not replay them ("WARM").
 const WARMUP_SEED_SALT: u64 = 0x5741_524D;
 
-/// The untimed scan warm-up (maintainer ruling for slice 013): one full
+/// The untimed scan warm-up (ruling for slice 013): one full
 /// user scan of the key space (`ScanAll`, paged by the runner), which fills
 /// each engine's block cache as far as its capacity and policy allow
 /// (Gluon: user scans fill the cache; RocksDB: `fill_cache`, on by

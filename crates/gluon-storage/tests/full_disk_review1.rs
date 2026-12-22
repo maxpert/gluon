@@ -11,14 +11,14 @@
 //! - Finding 6: a read-only open through a forwarding `Fs` creates no
 //!   `LOCK` (`StdFs`); through a wrapper that does not override
 //!   `lock_existing`, it fails with `Unsupported`, the default's error
-//!   (maintainer ruling 5), and changes nothing.
+//!   (ruling 5), and changes nothing.
 //! - Finding 7: an open whose first attempt set a damaged tail aside in
 //!   `lost/` and then ran out of space reports that tail, after its rerun,
 //!   in `damaged_wal` and `lost_files`.
 //! - Finding 8: a `RESERVE` shorter than `reserve_bytes` is never removed
 //!   before the larger one is fully in place. If growing it runs out of
 //!   space, the old one's bytes are still held and the open succeeds with
-//!   `reserve_missing`. maintainer ruling 1: growing writes
+//!   `reserve_missing`. Ruling 1: growing writes
 //!   `RESERVE.tmp`, syncs it, renames it over `RESERVE`, then syncs the
 //!   directory; a leftover `RESERVE.tmp` is removed by a read-write open
 //!   and left alone by a read-only one.
@@ -533,7 +533,7 @@ fn growing_a_short_reserve_never_removes_it_first() {
     );
 }
 
-/// Review round 1, maintainer ruling 1, the protocol: with space to
+/// Review round 1, ruling 1, the protocol: with space to
 /// spare, an open that grows a `RESERVE` of `OLD` bytes to `R` writes
 /// `RESERVE.tmp` (all `R` bytes, zeros), syncs it, renames it over
 /// `RESERVE`, then syncs the directory; it never removes `RESERVE`, and
@@ -579,7 +579,7 @@ fn growing_a_reserve_writes_reserve_tmp_then_renames_it_over() {
     check_acked(&db, &m, None).unwrap();
 }
 
-/// Review round 1, maintainer ruling 1: a leftover `RESERVE.tmp` (a
+/// Review round 1, ruling 1: a leftover `RESERVE.tmp` (a
 /// crash leftover, of any length) is removed by a read-write open, durably,
 /// whatever `RESERVE` is (whole, short, missing, or disabled with
 /// `reserve_bytes = 0`); and a read-only open leaves it, and everything
@@ -701,7 +701,7 @@ fn a_read_only_open_through_a_forwarding_fs_creates_no_lock() {
 }
 
 /// A forwarding `Fs` that does not override `lock_existing`, so that it
-/// gets the trait's default (maintainer ruling 5: the default returns
+/// gets the trait's default (ruling 5: the default returns
 /// `Unsupported` and never calls `lock`).
 #[derive(Debug)]
 struct NoLockExisting(Arc<dyn Fs>);
@@ -773,7 +773,7 @@ fn std_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-/// Review round 1, maintainer ruling 5: `Fs::lock_existing` keeps a
+/// Review round 1, ruling 5: `Fs::lock_existing` keeps a
 /// default, which returns `io::ErrorKind::Unsupported` and never calls
 /// `lock`. On `StdFs`, a read-only open through a wrapper that does not
 /// override it ([`NoLockExisting`]) fails with that error and changes

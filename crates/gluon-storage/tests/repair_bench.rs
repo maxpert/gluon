@@ -1,6 +1,6 @@
 //! Slice 059c §6 "Speed": repair against `compact_all` on the same store
-//! (`#[ignore]`; not a red test; runs only with the maintainer's approval
-//! token). Gate: repair time at most 1.5 x `compact_all` time.
+//! (`#[ignore]`; not a red test; a long benchmark: run it by
+//! hand). Gate: repair time at most 1.5 x `compact_all` time.
 //!
 //! The store: `GLUON_REPAIR_BENCH_KEYS` (default 1M) keys of 16 bytes
 //! (`k{i:015}`) with 100-byte values, written in a fixed shuffled order (a
@@ -10,7 +10,7 @@
 //! load: every flushed table stays in L0 and the tables overlap in key
 //! range, so `compact_all` must merge and rewrite every byte, as repair
 //! does. The store is closed without compacting. It lives in
-//! `$GLUON_BENCH_DIR/repair-<keys>` (a RAM disk, the guidelines); each timed
+//! `$GLUON_BENCH_DIR/repair-<keys>` (a RAM disk); each timed
 //! cell works on a fresh copy of it, made outside the timed region.
 //!
 //! Cells (`GLUON_REPAIR_BENCH_CELLS`, default `load,compact,repair`); each
@@ -54,7 +54,7 @@ fn root() -> PathBuf {
     std::env::var_os("GLUON_BENCH_DIR")
         .map(PathBuf::from)
         .expect(
-            "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark data never \
+            "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark data never \
          touches the SSD)",
         )
 }
@@ -261,7 +261,7 @@ fn timed(name: &str, mut one: impl FnMut() -> Option<f64>) -> Option<f64> {
 }
 
 #[test]
-#[ignore = "slice 059c §6 speed check; needs GLUON_BENCH_DIR on a RAM disk and an approval token"]
+#[ignore = "slice 059c §6 speed check, run by hand; needs GLUON_BENCH_DIR on a RAM disk"]
 fn repair_bench() {
     let cells =
         std::env::var("GLUON_REPAIR_BENCH_CELLS").unwrap_or_else(|_| "load,compact,repair".into());

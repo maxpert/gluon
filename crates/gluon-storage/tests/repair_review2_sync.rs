@@ -1,4 +1,4 @@
-//! Slice 059c re-review (`the design notes` §11 L-2):
+//! Slice 059c re-review (§11 L-2):
 //! "never under neither name" holds through the end of the install.
 //!
 //! A file renamed from a source directory (the store directory or `wal/`)

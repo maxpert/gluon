@@ -15,13 +15,13 @@
 //!   over 1,000 keys, after warming them into the entry cache.
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> GLUON_EC_POLICY_BENCH=1 GLUON_BENCH_DIR=$ram/bench \
-//!   scripts/heavy cargo test -p gluon-storage --release --test entry_cache_policy_bench \
+//! GLUON_EC_POLICY_BENCH=1 GLUON_BENCH_DIR=$ram/bench \
+//!   cargo test -p gluon-storage --release --test entry_cache_policy_bench \
 //!   -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Opt-in twice: `#[ignore]`, and `GLUON_EC_POLICY_BENCH=1`. The store
-//! lives under `$GLUON_BENCH_DIR` (required: a RAM disk, `the guidelines`), in
+//! lives under `$GLUON_BENCH_DIR` (required: a RAM disk), in
 //! `ec-policy-<keys>`, loaded once (marker file `LOADED`) and kept. Its
 //! tables keep the filter density of the build that loaded them, so with
 //! one store for both builds the absent-get comparison isolates the entry
@@ -75,7 +75,7 @@ fn store(n: u64) -> PathBuf {
     let root = std::env::var_os("GLUON_BENCH_DIR")
         .map(PathBuf::from)
         .expect(
-            "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark data \
+            "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark data \
              never touches the SSD)",
         );
     root.join(format!("ec-policy-{n}"))

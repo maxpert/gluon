@@ -1,5 +1,5 @@
 //! Shared support for slice 059c's re-review regression tests
-//! (`tests/repair_review2_*.rs`, `the design notes` §11).
+//! (`tests/repair_review2_*.rs`, slice 059c §11).
 //!
 //! Builds on `repair_util` (the fixture and its checks), `bg_util`
 //! (`HookFs`) and `repair_review1_util` (`Commit`, `Phase`). What this

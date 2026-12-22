@@ -41,7 +41,7 @@
 //! `fill_ck` load does to the holes ("stepped back", §I.3.2) against "a
 //! reverse scan ... fills as a miss does"; no test steps back.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_scan_holes`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_scan_holes`.
 
 mod audit_util;
 mod g1_util;

@@ -1,4 +1,4 @@
-//! Slice 059c re-review 5 (`the design notes` §19, §20):
+//! Slice 059c re-review 5 (§19, §20):
 //! once a repair has committed, no later fault lets a repair or an open
 //! replay a WAL record that lies past a damaged record of the old chain;
 //! and decision 2's link (an unsealed tail) is pinned.
@@ -11,7 +11,7 @@
 //! (`rebuild_manifest`) repair may find the chain `… → T → w` without `j`,
 //! replay records from past the damage, and produce a state that never
 //! existed (a hole, then present keys). Ported from the reviewer's
-//! `baselines/repair-poc-2026-12-17/review6_link_scratch.rs`.
+//! scratch test.
 //!
 //! The stores are `repair_review2_util::wal_store` (the fixture plus 2,000
 //! synced puts of `zz` keys over WAL segments of 64 KiB, one put per

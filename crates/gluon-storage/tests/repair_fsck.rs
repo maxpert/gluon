@@ -1,4 +1,4 @@
-//! Slice 059c §4 test 10 (`the design notes` §2.8):
+//! Slice 059c §4 test 10 (§2.8):
 //! `gluon-fsck --repair [--dry-run] [--rebuild-manifest] [--json]`, the
 //! built binary (`CARGO_BIN_EXE_gluon-fsck`) on copies of the fixture
 //! (`repair_util`) in `StdFs` directories under `$TMPDIR` (the RAM disk).

@@ -1,5 +1,5 @@
 //! Slice MEM-2: what must not change
-//! (`the design notes`, acceptance 2, 5 and 7).
+//! (acceptance 2, 5 and 7).
 //! Green before the slice; parts A and B both keep it green.
 //!
 //! - `table_bytes_are_unchanged`: XXH3-64 of the tables a flush and a

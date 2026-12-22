@@ -22,7 +22,7 @@
 //!   512 whose footer is lost, though no other footer of the store names
 //!   that cutoff.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test options_defaults`.
+//! Run: `cargo test -p gluon-storage --release --test options_defaults`.
 
 mod audit_util;
 mod cc_util;

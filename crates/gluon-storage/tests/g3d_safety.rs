@@ -11,7 +11,7 @@
 //!   which a user scan's merge may peek (see `g3d_short_scan.rs`).
 //! - **A corrupt group at the peek**
 //!   ([`an_engine_scan_whose_peek_group_is_corrupt_returns_no_wrong_data_and_caches_nothing_bad`],
-//!   maintainer ruling 2): the scan may succeed or report `Corruption`,
+//!   ruling 2): the scan may succeed or report `Corruption`,
 //!   but never returns a wrong pair, and the bad page is never cached.
 //! - **Hostile groups at every read-ahead size**
 //!   ([`hostile_groups_through_a_cache_are_corruption_at_every_read_ahead_size`]):
@@ -647,7 +647,7 @@ fn an_engine_scan_that_stops_before_a_corrupt_group_succeeds() {
     }
 }
 
-/// maintainer ruling 2: the corrupt group is the one the merge peeks,
+/// Ruling 2: the corrupt group is the one the merge peeks,
 /// the group of entry `p + 100`, holding no entry the scan returns (entry
 /// `p + 100` is its first). `scan(key p, None, 100)` may succeed or fail
 /// with `Corruption`; if it succeeds its pairs are the model's. Either

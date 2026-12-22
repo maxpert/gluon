@@ -26,7 +26,7 @@
 //! `multi_get`'s cross-page scratch (`cd_alloc.rs`), no context across a
 //! read for scans and compactions (`cc_pool.rs`).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ce_folded`.
+//! Run: `cargo test -p gluon-storage --release --test ce_folded`.
 
 mod audit_util;
 mod cc_util;

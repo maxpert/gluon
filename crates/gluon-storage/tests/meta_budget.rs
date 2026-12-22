@@ -25,7 +25,7 @@
 //!
 //! Tests take [`SERIAL`] (the heap counters are process-wide).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_budget`.
+//! Run: `cargo test -p gluon-storage --release --test meta_budget`.
 
 mod meta_util;
 

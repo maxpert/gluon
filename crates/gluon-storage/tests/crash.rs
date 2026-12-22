@@ -1,6 +1,6 @@
 //! Slice 005 (engine), criteria 2 and 3 and the amendment's same-boot
 //! sync-failure cycle: the model-based crash harness of
-//! `the design notes` §P6, against the public `Db` API only.
+//! m0-plan §P6, against the public `Db` API only.
 //!
 //! # The model
 //!
@@ -65,7 +65,7 @@
 //!   fails; a failed read is just an error. After a fault on a sync (a
 //!   writer's `sync`, `sync_file`, `sync_dir`) fires, the store is reopened
 //!   only after a power loss: never in the same boot, never after a
-//!   process crash alone (maintainer ruling, slice 030; see
+//!   process crash alone (slice 030; see
 //!   `audit_util`);
 //! - `rot`: a crash may flip one synced bit of a store file (G8). The
 //!   reopen may then fail with `Corruption`, or a read may, which ends the
@@ -111,7 +111,7 @@
 //! Readings of the spec these tests rely on (see the slice report):
 //! - `compact()` runs a compaction now when L0 holds a table, whether or
 //!   not a trigger is reached; otherwise no crash would land in one.
-//! - The very first open of a fresh store is cut too (maintainer reading
+//! - The very first open of a fresh store is cut too (reading
 //!   7 in the slice file): with no `CURRENT` and no table, the store is new,
 //!   so the reopen must give an empty, writable store.
 //! - A write whose WAL sync fails is not visible to reads (it is never
@@ -430,7 +430,7 @@ struct Counters {
     /// ... an open fault (`StorageFull` on an append, a hand-over, a
     /// create, a rename or a directory creation) fired and the open
     /// succeeded by releasing `RESERVE` and rerunning (slice 032,
-    /// maintainer ruling 4' (a), review round 1 finding 4).
+    /// ruling 4' (a), review round 1 finding 4).
     fault_in_open_reserve_released: u64,
     /// Slice 031: ... over a fault the `CURRENT` read-back consumed
     /// (`audit_util::read_back_tolerance`).
@@ -678,7 +678,7 @@ impl Run {
     }
 
     /// Slice 030: an armed fault on a sync has fired on `fs`: the store
-    /// must not reopen before a power loss (maintainer ruling).
+    /// must not reopen before a power loss.
     fn sync_fault_fired(&self) -> bool {
         self.fault_sync && self.fault_fired()
     }
@@ -1264,7 +1264,7 @@ impl Run {
                     if aimed {
                         img.cut_power_after(u64::MAX);
                     }
-                    // Slice 032 (maintainer ruling 4'): an open may
+                    // Slice 032 (ruling 4'): an open may
                     // succeed over a fired fault only (a) by releasing
                     // `RESERVE` and rerunning, or (b) without `RESERVE`,
                     // when the fault was out of space on `RESERVE` itself.

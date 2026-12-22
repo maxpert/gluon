@@ -1,4 +1,4 @@
-//! Slice 059 review 1, M1 (`the design notes` §8):
+//! Slice 059 review 1, M1 (§8):
 //! the WAL is verified record by record, not segment by segment.
 //!
 //! - Only `[0, limit)` of each segment is read, streamed through the

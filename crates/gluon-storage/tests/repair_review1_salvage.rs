@@ -1,4 +1,4 @@
-//! Slice 059c review 1 (`the design notes` §9): salvage.
+//! Slice 059c review 1 (§9): salvage.
 //!
 //! - **M1** ([`footer_damage_on_an_l0_range_delete_table_loses_nothing`],
 //!   [`footer_damage_on_an_l1_range_delete_table_loses_nothing`]): the

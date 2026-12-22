@@ -1,4 +1,4 @@
-//! Spike P1 measurement (`the design notes`).
+//! Spike P1 measurement.
 //!
 //! ```text
 //! p1 run     --shape 1|2|3 --keys N --mode mem|file [--dir D] [--probes P]

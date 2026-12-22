@@ -1,4 +1,4 @@
-//! Slice 049a §4.1 (`the design notes`):
+//! Slice 049a §4.1:
 //! batch op 3 at the engine. The byte-level rules (round trip,
 //! `validate_body`'s `InvalidArgument` and `Corruption` cases, `MAX_OPS`)
 //! are unit tests in `src/batch/rdel_tests.rs` (`--lib batch::`); the WAL

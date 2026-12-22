@@ -1,6 +1,5 @@
-//! Slice 048b, acceptance §4.4: the **table level** in reverse (R4,
-//! `the design notes`): `Table2Iter::prev`,
-//! `seek_for_prev` and `seek_to_last`.
+//! Slice 048b, acceptance §4.4: the **table level** in reverse (R4):
+//! `Table2Iter::prev`, `seek_for_prev` and `seek_to_last`.
 //!
 //! - **Oracle.** `prev` over a whole table equals `next` reversed, entry
 //!   for entry (key, seq, kind, value), through a cache (an unbounded one,
@@ -40,7 +39,7 @@
 //!   that group is cached; the same flip in a group beyond where the
 //!   reverse walk stops gives no error.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_table`.
+//! Run: `cargo test -p gluon-storage --release --test rev_table`.
 
 mod g1_util;
 mod g2_util;

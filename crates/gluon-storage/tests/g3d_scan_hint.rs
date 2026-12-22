@@ -34,8 +34,8 @@
 //!   `hint_groups(entries, key_pages, limit - entries yielded)` models
 //!   0.985 to 1.002 times at 80, 92, 100 and 110 bytes. Meeting 1.05 at
 //!   every shape needs that bound (a scan that does not step a source past
-//!   its last entry would fix only the bench shape's no-cache case): an
-//!   maintainer decision.
+//!   its last entry would fix only the bench shape's no-cache case): a
+//!   design decision.
 //! - [`an_e_shaped_cold_scan_reads_once_per_level_it_touches`]: a seek plus
 //!   100 entries on a cold cache, over a store with an L0 table (a quarter
 //!   of the keys), an L1 (a quarter) and an L2 of several tables (half),

@@ -24,8 +24,8 @@
 //! stepped, a header field stepped, and run pages flipped, swapped or
 //! padded with `rhash` matching.
 //!
-//! `gluon-storage` has no `proptest` dev-dependency (`Cargo.toml` is the
-//! maintainer's), so the random corpus is seeded `SimRng`, as every
+//! `gluon-storage` has no `proptest` dev-dependency (`Cargo.toml` is
+//! outside the slice), so the random corpus is seeded `SimRng`, as every
 //! other page test here. Env: `GLUON_G42_SEEDS` (default per test) or
 //! `GLUON_G42_SEED` to replay one; `GLUON_G42_PAGES` (default 60) pages and
 //! `GLUON_G42_MUTATIONS` (default 100) mutations per page per seed.

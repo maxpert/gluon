@@ -1,4 +1,4 @@
-//! Fix F2 (`the design notes`): reads pin the current
+//! Fix F2: reads pin the current
 //! version without a mutex. Behavioural tests of the read path under a
 //! concurrent writer that forces flushes and compactions.
 //!

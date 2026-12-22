@@ -1,4 +1,4 @@
-//! Slice 059c review 1 (`the design notes` §9 M2):
+//! Slice 059c review 1 (§9 M2):
 //! bounded open files.
 //!
 //! A store of at least 200 tables (64 KiB tables, `max_open_files` 16) on a

@@ -1,4 +1,4 @@
-//! Slice 019 (`the design notes`), acceptance 2: a
+//! Slice 019, acceptance 2: a
 //! scan returning N pairs over sources holding M >> N hidden or shadowed
 //! entries allocates O(N) + O(sources) + the blocks it reads, not O(M).
 //!

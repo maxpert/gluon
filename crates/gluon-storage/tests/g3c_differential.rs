@@ -23,7 +23,7 @@
 //! one; `GLUON_G3C_OPS` steps per seed (default 1,200). Every failure
 //! names `C`, the seed and the step.
 //!
-//! This file sets `Options::inline_value_max`, which the maintainer adds
+//! This file sets `Options::inline_value_max`, which is added
 //! for slice 040; until then it does not compile (red).
 
 mod g3c_util;

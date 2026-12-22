@@ -106,7 +106,7 @@ fn a_flush_on_a_full_disk_fails_with_no_space() {
     );
 }
 
-/// The defaults (maintainer ruling 1): `reserve_bytes` is `None`, which
+/// The defaults (ruling 1): `reserve_bytes` is `None`, which
 /// open turns into `2 × wal_segment_bytes + 2 × memtable_bytes` of the
 /// options it is given; `read_only` is false.
 #[test]

@@ -3,8 +3,8 @@
 //! 1M keys, and a cached `Db::get`. Reports only; not a gate.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test fence_bench -- --ignored --nocapture
-//! GLUON_SIMD=scalar scripts/heavy cargo test -p gluon-storage --release --test fence_bench -- --ignored --nocapture db_get
+//! cargo test -p gluon-storage --release --test fence_bench -- --ignored --nocapture
+//! GLUON_SIMD=scalar cargo test -p gluon-storage --release --test fence_bench -- --ignored --nocapture db_get
 //! ```
 //!
 //! - **Index search** (`index_search_ns_per_op`): 1M keys of shapes 1-3

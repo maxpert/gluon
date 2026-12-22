@@ -18,7 +18,7 @@
 //!
 //! The worker count is process-wide: the tests here run one at a time.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ce_threads`.
+//! Run: `cargo test -p gluon-storage --release --test ce_threads`.
 
 mod audit_util;
 mod cc_util;

@@ -13,7 +13,7 @@
 //!   Full charge. It asserts only the identity the parts come from (it
 //!   passes on `main`; the numbers go in the report).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_parts -- --nocapture`.
+//! Run: `cargo test -p gluon-storage --release --test meta_parts -- --nocapture`.
 
 mod meta_util;
 

@@ -1,12 +1,12 @@
 //! Slice CB, C3's speed proof (design 06 §8.3 C3: "Kernel ns per page
-//! within 2%", plan: K4/K17 ≤ 1.02× `main`, same run). `#[ignore]`: the
-//! maintainer runs it, release, on a RAM disk, nothing else heavy
+//! within 2%", plan: K4/K17 ≤ 1.02× `main`, same run). `#[ignore]`: run it
+//! by hand, release, on a RAM disk, nothing else heavy
 //! running, **once on `main` and once on the slice's tree**. The file uses
 //! only APIs `main` has (`validate_groups`, `value_rules`, `g2_util::synth`),
 //! so the same file is copied into a `main` worktree unchanged:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-simd --release \
+//! cargo test -p gluon-simd --release \
 //!     --test cb_kernel_bench -- --ignored --nocapture
 //! ```
 //!

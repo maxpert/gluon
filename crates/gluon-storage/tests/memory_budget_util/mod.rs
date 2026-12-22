@@ -1,7 +1,7 @@
 //! Shared helpers for the slice 028 tests (`tests/memory_budget_*.rs`):
 //! one memory budget, phase 1.
 //!
-//! # What the slice fixes (`the design notes`)
+//! # What the slice fixes
 //!
 //! - `Options::memory_budget`, default and minimum 256 MiB; below it,
 //!   `open` is `InvalidArgument`.

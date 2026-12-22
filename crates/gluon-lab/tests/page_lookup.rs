@@ -1,4 +1,4 @@
-//! Spike P1 acceptance tests (`the design notes`).
+//! Spike P1 acceptance tests.
 //!
 //! - **A1, differential `get`:** `t1_*`. The page path equals a `BTreeMap`
 //!   model and M0 `Table::get` for every probe and snapshot, with several

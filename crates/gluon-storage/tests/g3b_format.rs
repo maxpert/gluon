@@ -1,4 +1,4 @@
-//! Slice 039 (G3b, `the design notes`): the
+//! Slice 039 (G3b): the
 //! bytes of manifest tags 6 `Identity` and 7 `AddTable2` (design 03 §11.1),
 //! through `manifest::ManifestWriter` and `manifest::recover`.
 //!

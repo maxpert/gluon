@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 8 (`the design notes`):
+//! Slice 059b §4 test 8:
 //! **planted-bug canaries**. Each planted bug
 //! (`gluon_storage::page::canary::Canary`) must fail its named test
 //! (`isolate_util::named`), and each named test must pass with nothing
@@ -6,7 +6,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test isolate_canary
+//!   cargo test -p gluon-storage --release --test isolate_canary
 //! ```
 //!
 //! | Canary | Planted bug | Named test |
@@ -18,7 +18,7 @@
 //! Red commit: the three variants do not exist yet. The implementation
 //! adds them to `page::canary::Canary` (and its non-canary twin), as
 //! slices 049e, 054 and 055 did; `page.rs` is outside this slice's owned
-//! files, so the maintainer rules where they live. A planted bug applies
+//! files, so the slice does not fix where they live. A planted bug applies
 //! to the planting thread; test 2 runs `Background::Threads` on a thread
 //! of its own (`isolate_util::guarded` re-plants the caller's canary
 //! there), so **the store's worker threads must take the canary planted on

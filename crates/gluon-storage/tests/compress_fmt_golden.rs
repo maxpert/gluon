@@ -9,8 +9,8 @@
 //! `vendor/simdlz/REVISION`). Its file `tests/golden/gb2/<case>.txt` holds
 //! the header numbers, the trailer `codec`/`dict`, `aux`, the XXH3-64
 //! (seed 0) of the key page and of each value page, and the dictionary's
-//! `dict_id`. Written once by the test-author's encoder (`GLUON_BLESS=1
-//! scripts/heavy cargo test -p gluon-storage --release --test
+//! `dict_id`. Written once by the test's own encoder (`GLUON_BLESS=1
+//! cargo test -p gluon-storage --release --test
 //! compress_fmt_golden goldens_match`) and frozen like every gb2 golden.
 //! `(C, O)` = (512, 0) everywhere.
 //!

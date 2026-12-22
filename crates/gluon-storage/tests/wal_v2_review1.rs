@@ -1,6 +1,6 @@
 //! Slice 033 (WAL v2), review round 1, finding M1: a stale record from an
 //! older inode must not prove damage in an unsynced tail
-//! (`the design notes`, "Review round 1 amendment").
+//! ("Review round 1 amendment").
 //!
 //! The shape: a power loss leaves a gap in the tail of segment X (a lost
 //! write before kept ones). Recovery stops at the gap, and the seal

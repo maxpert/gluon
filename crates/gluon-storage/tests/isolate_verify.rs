@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 7 (`the design notes`):
+//! Slice 059b §4 test 7:
 //! after `compact_all` isolated an L1 table with one flipped key-page byte,
 //! `Db::verify`'s report lists the table in `bad`, and `problems` still
 //! holds its `Checksum` (verify lists every bad table it finds, as

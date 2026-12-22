@@ -19,7 +19,7 @@
 //! dropped M and C; these stay as guards of the memtable and the cache.
 //! The canary `CacheInsertSkipsExisting` must fail the two cache tests.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_race`.
+//! Run: `cargo test -p gluon-storage --release --test getpath_race`.
 
 mod g3c_util;
 mod g3d_util;

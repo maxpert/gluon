@@ -24,7 +24,7 @@
 //!   store is within its share and not `over` after open (with no eviction
 //!   or demotion) and after a promotion attempt.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_review`.
+//! Run: `cargo test -p gluon-storage --release --test meta_review`.
 
 mod meta_util;
 

@@ -1,4 +1,4 @@
-//! Slice 059 §3 test 7 (`the design notes`): `verify`
+//! Slice 059 §3 test 7: `verify`
 //! runs while writers, flushes and compactions run (`Background::Threads`)
 //! and reports no problem and no missing table, across seeds.
 //!
@@ -8,7 +8,7 @@
 //! be clean; the verifies must have seen tables (so a `verify` that checks
 //! nothing fails); and a final `verify` after the writers is clean.
 //!
-//! `GLUON_VERIFY_SEEDS` (default 4, at most 20 without approval) sets the
+//! `GLUON_VERIFY_SEEDS` (default 4) sets the
 //! seed count, `GLUON_VERIFY_SEED=s` replays one. Every failure names its
 //! seed. No sleeps: the verifier loops on an atomic flag.
 

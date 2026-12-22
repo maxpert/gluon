@@ -1,4 +1,4 @@
-//! Slice 059 review 1, L2 (`the design notes` §8):
+//! Slice 059 review 1, L2 (§8):
 //! the named tests (included by path, not a module of `verify_mem_util`).
 //! `tests/verify_review1.rs` runs each as a test;
 //! `tests/verify_canary_review1.rs` plants a bug in the checker

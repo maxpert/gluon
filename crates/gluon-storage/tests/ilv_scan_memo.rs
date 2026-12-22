@@ -23,7 +23,7 @@
 //!   the boundary fixture hashes its input's value pages 3 times in all.
 //! - `shared_page_disagreement_is_corruption` (`named::disagreement`): I8.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_scan_memo`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_scan_memo`.
 
 mod audit_util;
 mod g1_util;

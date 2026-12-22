@@ -53,7 +53,7 @@
 //!   table with a dictionary, or a truncated file, gives `Err` or the
 //!   model's value, never a panic or a wrong value.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ce_write`.
+//! Run: `cargo test -p gluon-storage --release --test ce_write`.
 
 mod audit_util;
 mod cc_util;

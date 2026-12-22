@@ -1,7 +1,7 @@
 //! Slice 025 (design 04 §4.8 "Canaries", ruling 1): implementer's check
 //! that each of the five `entry_cache::Canary` knobs, planted in the
 //! engine, serves a stale answer under one schedule driven by the hooks,
-//! and that the same schedule without the knob does not. The test-author
+//! and that the same schedule without the knob does not. The test
 //! pass of ruling 1 owns the full canary runs; this is the knob's smoke
 //! test.
 //!
@@ -10,7 +10,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --test entry_cache_canary_engine
+//!   cargo test -p gluon-storage --test entry_cache_canary_engine
 //! ```
 //!
 //! A planted bug applies to the thread that planted it: the writer's bugs

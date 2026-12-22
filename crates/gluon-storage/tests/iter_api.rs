@@ -25,7 +25,7 @@
 //! and reaches the controller at its next sample, and is not counted in
 //! static mode, so no exact count is observable from a test.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test iter_api`.
+//! Run: `cargo test -p gluon-storage --release --test iter_api`.
 
 mod bg_util;
 mod iter_util;

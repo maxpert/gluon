@@ -30,7 +30,7 @@
 //!   promoted background must reach at least 95% of it (the controller's
 //!   own estimates differ between the two runs, as the classes do).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_protect`.
+//! Run: `cargo test -p gluon-storage --release --test aio_protect`.
 
 mod aio_util;
 

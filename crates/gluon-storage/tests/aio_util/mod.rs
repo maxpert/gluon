@@ -128,7 +128,7 @@ pub fn sim_with(dev: SimDevice) -> SimFs {
     fs
 }
 
-/// A temporary directory under `TMPDIR` (the RAM disk, `the guidelines`),
+/// A temporary directory under `TMPDIR` (the RAM disk),
 /// removed on drop.
 pub struct TempDir(pub PathBuf);
 

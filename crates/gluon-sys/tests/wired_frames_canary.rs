@@ -4,7 +4,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-sys --release --test wired_frames_canary
+//!   cargo test -p gluon-sys --release --test wired_frames_canary
 //! ```
 //!
 //! `gluon-sys` has no canary enum; the bug is planted per arena through

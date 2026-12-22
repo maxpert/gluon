@@ -1,4 +1,4 @@
-//! Slice 059c re-review 4 (`the design notes` §17 H): a
+//! Slice 059c re-review 4 (§17 H): a
 //! rerun after a repair that failed or crashed before its commit salvages
 //! exactly what a repair that ran once salvages, when the first run's WAL
 //! chain stopped before the tail.
@@ -9,8 +9,7 @@
 //! crashes, before the commit leaves `w` in `wal/`, numbered above every
 //! other segment; today the rerun's `find_chain(floor)` takes `w` for the
 //! tail, fails with "no predecessor", falls into the "no chain reads"
-//! branch and merges nothing (the reviewer's reproduction:
-//! `baselines/repair-poc-2026-12-17/review5_sweep_scratch.rs`,
+//! branch and merges nothing (the reviewer's reproduction,
 //! `rv_mid_prefix`).
 //!
 //! The store is `repair_review2_util::wal_store` (the fixture plus 2,000

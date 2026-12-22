@@ -1,4 +1,4 @@
-//! Slice CB speed fix (maintainer's ruling: "branch once per page on the
+//! Slice CB speed fix (ruling: "branch once per page on the
 //! codec"): K17 split by the page's trailer codec, at every level.
 //!
 //! - `page::value_rules_plain` (codec 0, every index page) is K17 as it
@@ -21,7 +21,7 @@
 //! (default 3,000), as `g2_util`.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-simd --release --test cb_plain_kernels
+//! cargo test -p gluon-simd --release --test cb_plain_kernels
 //! ```
 
 mod g2_util;

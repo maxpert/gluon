@@ -1,5 +1,5 @@
 //! Slice 048b, acceptance §4.1: **reverse equals reversed forward**, the
-//! core oracle (`the design notes`).
+//! core oracle.
 //!
 //! Each seed builds a random store by puts, deletes, batches, flushes,
 //! compactions (`compact`, `compact_all`, `Manual` steps), memtable
@@ -27,7 +27,7 @@
 //! Seeds: `GLUON_REV_DIFF_SEEDS` (default 50; Medium 1,000),
 //! `GLUON_REV_DIFF_SEED=n` replays one. A failure names its seed.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_diff`.
+//! Run: `cargo test -p gluon-storage --release --test rev_diff`.
 
 mod bg_util;
 mod iter_util;

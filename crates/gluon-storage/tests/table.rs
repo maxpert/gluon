@@ -1,7 +1,7 @@
 //! Slice 002 acceptance tests: `GB1` blocks, `GF1` filters and table files.
 //!
-//! Criteria are from `the design notes` and are cited as C1..C7.
-//! Formats are from `the design notes` §P3 and design §6.1, §6.3, §6.5.
+//! Criteria are from slice 002 and are cited as C1..C7.
+//! Formats are from m0-plan §P3 and design §6.1, §6.3, §6.5.
 //!
 //! The `spec` module below is an encoder written from the spec text only. It is
 //! the oracle for byte-exact checks; the hand-assembled goldens check the
@@ -2078,7 +2078,7 @@ fn c6_every_flipped_byte_is_an_error() {
     let entries = small_table_entries();
     let (_sim, fs) = new_fs();
     // 400-byte target: three data blocks (9 + 4 + 4 entries) under the cut
-    // rule. The red test used 600, which gives two (maintainer fix).
+    // rule. The red test used 600, which gives two (test fix).
     let (path, _) = write_table(&fs, 5, opts(400), &entries);
     let good = fs.read_all(&path).unwrap();
     let parsed = parse_table_file(&good, 5);

@@ -1,4 +1,4 @@
-//! Slice 060 §0 item 5 (`the design notes`):
+//! Slice 060 §0 item 5:
 //! with `lean_pages` false, every table is byte-identical to `main`'s.
 //!
 //! - **Builder level.** Each golden input of `g1_golden` and `g3a_golden`
@@ -19,7 +19,7 @@
 //! The `Seq0IgnoresOption` canary (zeroing with the option off) must fail
 //! the engine-level case (`seq0_canary.rs`).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test lean_off_identity`.
+//! Run: `cargo test -p gluon-storage --release --test lean_off_identity`.
 
 mod g1_util;
 mod g2_util;

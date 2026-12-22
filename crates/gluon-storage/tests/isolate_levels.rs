@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 3 (`the design notes`):
+//! Slice 059b §4 test 3:
 //! other levels keep compacting. A bad table in L2 does not stop L0 → L1
 //! compactions, whose picks exclude it.
 //!

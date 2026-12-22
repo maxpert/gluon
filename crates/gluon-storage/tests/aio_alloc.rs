@@ -10,7 +10,7 @@
 //! (Startup rounds are 256 completions), which must not allocate either:
 //! the trace is a fixed ring.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test aio_alloc`.
 
 mod aio_util;
 

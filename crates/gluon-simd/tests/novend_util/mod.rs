@@ -1,4 +1,4 @@
-//! Slice 060 §3 and §4.4 (`the design notes`):
+//! Slice 060 §3 and §4.4:
 //! K17 (`value_rules`) on a page without a `vend` column.
 //!
 //! **The rule.** `ValueCheck::vend_off` = 0 means "no column, every `vend`

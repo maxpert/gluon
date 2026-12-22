@@ -1,12 +1,12 @@
 //! Slice 038 follow-up: table build speed, v2 (`Table2Builder` into a
 //! `FileSink`) against v1 (`TableBuilder`) on the same keys, interleaved
-//! A/B, at 100 B and 1.5 KB values. `#[ignore]`: run with approval,
+//! A/B, at 100 B and 1.5 KB values. `#[ignore]`: run by hand,
 //! release, on a RAM disk, nothing else heavy running:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> GLUON_SIMD=scalar GLUON_BENCH_DIR=$ram/bench scripts/heavy \
+//! GLUON_SIMD=scalar GLUON_BENCH_DIR=$ram/bench \
 //!     cargo test -p gluon-storage --release --test g3a_build_bench -- --ignored --nocapture --test-threads 1
-//! GLUON_RUN_APPROVAL=<token> GLUON_SIMD=neon GLUON_BENCH_DIR=$ram/bench scripts/heavy \
+//! GLUON_SIMD=neon GLUON_BENCH_DIR=$ram/bench \
 //!     cargo test -p gluon-storage --release --test g3a_build_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!
@@ -169,7 +169,7 @@ fn cell(name: &str, input: &Input, rounds: usize) {
 }
 
 #[test]
-#[ignore = "benchmark: run with approval (the guidelines Checkpoint)"]
+#[ignore = "a long benchmark: run it by hand"]
 fn v2_against_v1_build_throughput() {
     let n = env_count("GLUON_G3A_BUILD_ENTRIES", 200_000);
     let rounds = env_count("GLUON_G3A_BENCH_ROUNDS", 7) as usize;

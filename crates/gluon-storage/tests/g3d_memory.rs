@@ -35,12 +35,12 @@
 //! `uncached` (`StdFs::uncached`, as the head-to-head ran; the default),
 //! in a directory under the temp dir, removed at the end.
 //!
-//! The evidence (`the design notes`): YCSB E at 8
+//! The evidence: YCSB E at 8
 //! readers peaked at 7,518 MiB RSS (3,566 MiB physical footprint) against
 //! a 256 MiB budget, and at 32–34 MiB at 1 and 4 readers.
 //!
 //! **This test passes on `main`: the live heap does not blow up.** Measured
-//! by the test-author (Apple M-series, 6 performance and 6 efficiency
+//! on an Apple M-series, 6 performance and 6 efficiency
 //! cores; RSS and footprint from `/usr/bin/time -l` on this binary):
 //!
 //! - live heap above the base: 4.2 MiB at 8 threads (bound 5.5 MiB), 3.1
@@ -59,7 +59,7 @@
 //!   or more (the 256 KiB read-ahead buffer, fresh per iterator), printed
 //!   below with `--nocapture`.
 //!
-//! # What the fix must change (maintainer ruling on item 4)
+//! # What the fix must change (ruling on item 4)
 //!
 //! The cause is the allocator keeping freed blocks, driven by a fresh
 //! 256 KiB read-ahead buffer per iterator; process RSS is not asserted (it

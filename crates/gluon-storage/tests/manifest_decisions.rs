@@ -1,5 +1,5 @@
-//! Slice 004 (manifest): tests for the maintainer's decisions on the red
-//! commit (`the design notes`, "maintainer decisions"),
+//! Slice 004 (manifest): tests for the decisions on the red
+//! commit ("Decisions"),
 //! plus the implementer's own decisions. The frozen criteria tests are in
 //! `tests/manifest_crash.rs`.
 //!
@@ -13,7 +13,7 @@
 //! - Implementer decisions: torn-tail classification and the snapshot
 //!   record being mandatory.
 //! - Review round 1 (frame v1, decision 7): the boundary of rule (a), records
-//!   under another nonce, maintainer readings 1 and 3 (an authentic but
+//!   under another nonce, readings 1 and 3 (an authentic but
 //!   wrong frame; the `SimFs` nonce counter), and the fail-closed default of
 //!   `Fs::sync_file`.
 //! - Review round 2 (rulings 12 and 13): writer and replay agree across
@@ -1045,7 +1045,7 @@ fn zeroed_record_before_the_tail_is_corruption() {
 }
 
 /// A final record whose `hcheck` verifies is never a torn tail when its
-/// frame is wrong (maintainer reading 1 on the round-1 red): non-zero
+/// frame is wrong (reading 1 on the round-1 red): non-zero
 /// reserved bytes or an unexpected index there is corruption, and a type
 /// other than 1 is another build's (slice FMT-A, ruling 5), even when the
 /// payload is cut short: `hcheck` covers the type.
@@ -1193,7 +1193,7 @@ fn uppercase_current_is_corruption() {
     recover_fs(&build_store(0xab, &m)).unwrap();
 }
 
-/// The `SimFs` nonce counter (maintainer reading 3 on the round-1 red):
+/// The `SimFs` nonce counter (reading 3 on the round-1 red):
 /// clones share it, and a crash image starts again at 0 rather than carrying
 /// it over.
 #[test]

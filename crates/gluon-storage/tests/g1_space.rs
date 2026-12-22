@@ -2,7 +2,7 @@
 //! reproducing P3's K1 shares at `S` = 0; and V1's bound, the test the
 //! canary "a builder that pads each run value to a page" must fail.
 //!
-//! **Method (P3, `the design notes`, "K1" and "The `GB1`-style
+//! **Method (P3, "K1" and "The `GB1`-style
 //! baseline").** One version per key, every value of a cell the same
 //! length. Useful bytes are key bytes plus value bytes; stored bytes are
 //! `(group_pages + large_pages) × 4,096`. Index, fence, filter and footer are
@@ -247,7 +247,7 @@ fn gb1_table_bytes(keys: &[Vec<u8>], len: usize) -> u64 {
 }
 
 #[test]
-#[ignore = "measurement (Y1): 128 MiB cells; run on a RAM disk with approval"]
+#[ignore = "measurement (Y1): 128 MiB cells; run by hand on a RAM disk"]
 fn y1_k1_full_size_report() {
     let mib = env_count("GLUON_Y1_MIB", 128);
     println!(

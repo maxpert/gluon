@@ -1,4 +1,4 @@
-//! Slice 030, F3 and G8 (`the design notes`):
+//! Slice 030, F3 and G8:
 //! a damaged synced record in the WAL tail must not silently drop every
 //! later synced record.
 //!

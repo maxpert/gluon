@@ -1,4 +1,4 @@
-//! Slice 059c re-review 8 (`the design notes` §25), the
+//! Slice 059c re-review 8 (§25), the
 //! implementer's tests beside `repair_review9_floor.rs`. They pin the M1
 //! mechanism (the link open crosses, and the floor marker) and M2's retry,
 //! which `repair_review9_floor.rs` leaves to the implementer.

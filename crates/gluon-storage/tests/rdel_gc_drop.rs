@@ -1,4 +1,4 @@
-//! Slice 049e §5.1 (`the design notes`; design 05
+//! Slice 049e §5.1 (design 05
 //! §6.3): the version drop of §2.1. A version `(k, p)` is dropped when
 //! `gc(k) > p`, tested before `DropRule::keep`; the kept set is
 //! `rdel_gc_util::kept_set`.
@@ -11,7 +11,7 @@
 //! The bodies live in `rdel_gc_util/cases.rs`, shared with
 //! `rdel_gc_canary.rs`. Seeds: `GLUON_RDEL_SEEDS`, `GLUON_RDEL_SEED=n`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_drop`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_gc_drop`.
 
 mod g1_util;
 mod g2_util;

@@ -1,4 +1,4 @@
-//! Slice 059c §4 test 11 (`the design notes`):
+//! Slice 059c §4 test 11:
 //! **planted-bug canaries**. Each planted bug
 //! (`gluon_storage::page::canary::Canary`) must fail its named test
 //! (`repair_util::named`), and each named test must pass with nothing
@@ -6,7 +6,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test repair_canary
+//!   cargo test -p gluon-storage --release --test repair_canary
 //! ```
 //!
 //! | Canary | Planted bug | Named test |

@@ -1,4 +1,4 @@
-//! Slice 059 §3 tests 3 and 4 (`the design notes`).
+//! Slice 059 §3 tests 3 and 4.
 //!
 //! - **Test 3:** one flip per region, each detected with the right kind and
 //!   file (`verify_util::named`; the region names the format lacks are

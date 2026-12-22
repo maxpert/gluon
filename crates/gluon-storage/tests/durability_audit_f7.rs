@@ -1,4 +1,4 @@
-//! Slice 030, F7 and G9 (`the design notes`):
+//! Slice 030, F7 and G9:
 //! creating a new store path must sync every newly created ancestor's
 //! parent, deepest first, not only the store directory's parent.
 //!

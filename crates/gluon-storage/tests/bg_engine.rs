@@ -1,5 +1,5 @@
 //! Slice 018: background flush and compaction; the writer mutex covers only
-//! the write (`the design notes`).
+//! the write.
 //!
 //! Acceptance 1 (no write waits on a compaction), 2 (L0 drains) and 3
 //! (stalls), plus the options, error, `close`/`Drop` and mode rules. Crash
@@ -7,7 +7,7 @@
 //! `bg_stress.rs`. The seam that holds background work at a chosen point is
 //! `HookFs` (`bg_util/mod.rs`).
 //!
-//! maintainer rulings these tests pin:
+//! Rulings these tests pin:
 //! - `Background::Manual`: no worker threads; sealed memtables and triggered
 //!   compactions wait for `run_background_once`. These tests never let a
 //!   write reach a stall in this mode. `flush()` and `compact()` run
@@ -734,7 +734,7 @@ fn writes_stall_at_l0_stop_trigger_until_compaction_catches_up_then_proceed() {
         db.put(format!("seed{i:02}").as_bytes(), b"x").unwrap();
     }
     db.flush().unwrap();
-    // maintainer fix: the seed table only exists to hold a compaction on;
+    // Test fix: the seed table only exists to hold a compaction on;
     // delete its keys so the final scan's model (the writers' keys) is exact.
     for i in 0..20u32 {
         db.delete(format!("seed{i:02}").as_bytes()).unwrap();

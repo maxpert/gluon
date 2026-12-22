@@ -2,7 +2,7 @@
 //! its inputs' fragment lists are loaded. Measured on the real heap, so this
 //! test is alone in its binary.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_snapshot_heap`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_snapshot_heap`.
 
 mod bg_util;
 mod mem2_util;

@@ -1,6 +1,6 @@
 //! Slice 050, "Speed and memory proof" 1: the targeted microbenchmark of
-//! paged metadata (`#[ignore]`; not a red test; run only with an approval
-//! token). Builds against `main`'s API plus the red commit's
+//! paged metadata (`#[ignore]`; not a red test; a long benchmark: run it
+//! by hand). Builds against `main`'s API plus the red commit's
 //! `Options::metadata_limit` and `meta_page_share`, so the `resident` cells
 //! build A (`main` with the red commit's stubs) and B (the slice head).
 //!
@@ -159,7 +159,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark data \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark data \
              never touches the SSD)",
             );
         let list = |name: &str, default: &str| -> Vec<String> {
@@ -555,7 +555,7 @@ fn read_cells(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn meta_bench_cells() {
     let cfg = Cfg::from_env();
     if cfg.cells.iter().any(|c| c == "load") {

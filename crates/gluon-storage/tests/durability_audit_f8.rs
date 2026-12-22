@@ -1,4 +1,4 @@
-//! Slice 030, F8 (`the design notes`):
+//! Slice 030, F8:
 //! `move_to_lost` must not move a table into `lost/` on the word of a
 //! sync it cannot trust.
 //!

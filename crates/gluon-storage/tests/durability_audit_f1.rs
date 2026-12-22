@@ -1,4 +1,4 @@
-//! Slice 030, F1 and G1 (`the design notes`):
+//! Slice 030, F1 and G1:
 //! open must not delete tables on the word of a manifest edit it never made
 //! durable.
 //!

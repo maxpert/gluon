@@ -1,10 +1,10 @@
-//! Slice 019 (`the design notes`), acceptance 5:
+//! Slice 019, acceptance 5:
 //! YCSB-E-like short scans, in ns per scan and allocations per scan.
 //! Reports only; not a gate.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test scan_merge_bench -- --ignored --nocapture
-//! GLUON_SIMD=scalar scripts/heavy cargo test -p gluon-storage --release --test scan_merge_bench -- --ignored --nocapture
+//! cargo test -p gluon-storage --release --test scan_merge_bench -- --ignored --nocapture
+//! GLUON_SIMD=scalar cargo test -p gluon-storage --release --test scan_merge_bench -- --ignored --nocapture
 //! ```
 //!
 //! - **Store.** `Db` on `SimFs`, 1M keys (`GLUON_SCAN_BENCH_KEYS`) of

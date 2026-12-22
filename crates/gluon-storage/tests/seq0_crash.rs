@@ -1,4 +1,4 @@
-//! Slice 060 §4.3 (`the design notes`):
+//! Slice 060 §4.3:
 //! crashes around zeroing bottom compactions, on `SimFs`.
 //!
 //! Each seed runs several cycles on one lean store (`lean_pages`, `C` = 0,
@@ -32,10 +32,9 @@
 //! Red at the red commit: step 5 finds no zeroed entry (step 3's bottom
 //! check too, when the cut did not fire).
 //!
-//! Seeds: `GLUON_CRASH_SEEDS` (default 12; more than 20 needs the
-//! maintainer's approval), or `GLUON_CRASH_SEED` to replay one. Every
+//! Seeds: `GLUON_CRASH_SEEDS` (default 12), or `GLUON_CRASH_SEED` to replay one. Every
 //! failure message names its seed, cycle and aim. Run:
-//! `scripts/heavy cargo test -p gluon-storage --release --test seq0_crash`.
+//! `cargo test -p gluon-storage --release --test seq0_crash`.
 
 mod bg_util;
 mod seq0_util;

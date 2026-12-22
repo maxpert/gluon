@@ -36,7 +36,7 @@
 //!
 //! Every failure names its fixture and the logged allocation sizes.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test cd_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test cd_alloc`.
 
 mod audit_util;
 mod cc_util;

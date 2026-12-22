@@ -1,4 +1,4 @@
-//! Slice RPR-2 (`the design notes`), items 1, 2, 3 and 6:
+//! Slice RPR-2, items 1, 2, 3 and 6:
 //! a repair refuses what it cannot decide, and writes compressed tables.
 //!
 //! - **Item 1:** two stores' keys with equal counts and no table: refused,

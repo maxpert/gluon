@@ -1,5 +1,5 @@
 //! Slice 002, review round 1 regression tests (items 12 to 16 of
-//! `the design notes`).
+//! slice 002).
 //!
 //! - Item 12: exact cut rule; `cp_len` cap at 65,535, with a golden. Since
 //!   slice 033 (1 KiB keys engine-wide) the cap is a crafted table, which
@@ -332,7 +332,7 @@ fn item12_cut_rule_is_exact() {
 
 // ───────────────────── item 12: cp_len cap ─────────────────────
 //
-// Slice 033 (maintainer ruling on the engine-wide key limit): keys are at
+// Slice 033 (ruling on the engine-wide key limit): keys are at
 // most 1,024 bytes everywhere, the table layer included. The builder
 // refuses a longer key, so the cp_len cap (65,535, reached only by a key
 // longer than that) is no longer reachable through it. The cap scenario
@@ -952,7 +952,7 @@ fn r2_same_key_on_entry_0_with_unique_keys_clear() {
     assert!(BlockReader::parse(&b).is_err(), "parse must reject");
 }
 
-/// Finding 2: an unused kinds lane must be 0 (maintainer decision 1).
+/// Finding 2: an unused kinds lane must be 0 (decision 1).
 #[test]
 fn r2_unused_kinds_lane_rejected() {
     let es = vec![val(b"a", 10, b"1"), val(b"b", 5, b"2")];

@@ -1,6 +1,6 @@
-//! Slice 001 (WAL): tests for the maintainer decisions that
+//! Slice 001 (WAL): tests for the decisions that
 //! `tests/wal_crash.rs` leaves untested (decisions 2 to 5, and 7 to 12 from
-//! review round 1, in `the design notes`), plus the
+//! review round 1, in slice 001), plus the
 //! implementer's own decisions about the writer's arguments, poisoning and
 //! file names.
 //!

@@ -1,5 +1,5 @@
 //! Slice 048b, acceptance §4.3: **versions spanning key pages** (fixed
-//! cases, D03 §6.8; `the design notes`).
+//! cases, D03 §6.8).
 //!
 //! One key with enough versions to cross one, two and three key pages
 //! (`CONT_PREV`/`CONT_NEXT` chains), read in reverse at a snapshot above
@@ -17,7 +17,7 @@
 //! `prev` (and `seek_for_prev`) give exactly the model's value or skip the
 //! key; the fixtures and the reads are `rev_util/pages.rs`'s.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_pages`.
+//! Run: `cargo test -p gluon-storage --release --test rev_pages`.
 
 mod bg_util;
 mod g3c_util;

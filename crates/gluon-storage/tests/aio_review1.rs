@@ -37,8 +37,8 @@
 //! first of the window's 10, so it has left the window once 10 more Steady
 //! rounds have ended.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_review1`,
-//! and the H1 tests in debug: `scripts/heavy cargo test -p gluon-storage --test aio_review1`.
+//! Run: `cargo test -p gluon-storage --release --test aio_review1`,
+//! and the H1 tests in debug: `cargo test -p gluon-storage --test aio_review1`.
 
 mod aio_util;
 

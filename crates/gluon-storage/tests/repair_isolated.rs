@@ -1,4 +1,4 @@
-//! Slice 059c §4 test 2 (`the design notes`): repair after
+//! Slice 059c §4 test 2: repair after
 //! slice 059b's online isolation ("isolate online, repair offline").
 //!
 //! The store is slice 059b's review-1 store (`isolate_review1_util`: 4,000

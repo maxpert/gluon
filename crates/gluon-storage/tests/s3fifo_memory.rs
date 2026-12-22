@@ -33,7 +33,7 @@
 //!
 //! Red on `main`: `s3fifo_stats` is a `todo!` stub.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test s3fifo_memory`.
+//! Run: `cargo test -p gluon-storage --release --test s3fifo_memory`.
 
 use std::env;
 use std::sync::Arc;

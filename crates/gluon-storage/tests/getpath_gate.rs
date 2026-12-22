@@ -74,7 +74,7 @@
 //!   descheduled through all of them. It relies on a grant reading the
 //!   gate's I/O clock under the gate's lock (as `wake_locked` does).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_gate`.
+//! Run: `cargo test -p gluon-storage --release --test getpath_gate`.
 
 #[path = "getpath_util/gate.rs"]
 mod getpath_gate_util;

@@ -1,4 +1,4 @@
-//! Slice 060 §4.2 (`the design notes`):
+//! Slice 060 §4.2:
 //! races around zeroing, deterministic through hooks (no sleep, no
 //! timeout). The cases are in `seq0_util/race.rs`.
 //!
@@ -6,7 +6,7 @@
 //! bottom; 4.2.3's reader never reaches the new hook point
 //! `entry_cache::Point::GetSeqLoaded`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test seq0_race`.
+//! Run: `cargo test -p gluon-storage --release --test seq0_race`.
 
 mod bg_util;
 mod seq0_util;

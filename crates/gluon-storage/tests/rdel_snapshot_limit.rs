@@ -1,4 +1,4 @@
-//! Slice RD-1 (`the design notes`): a
+//! Slice RD-1: a
 //! compaction refused for its range deletes moves tables of the next level
 //! down first, so a store full of range deletes goes on taking writes and
 //! gets itself out.
@@ -22,7 +22,7 @@
 //! - `what_a_dropped_snapshot_kept_goes_everywhere`: after a last step in
 //!   parts, the tables that no part met are rewritten too.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_snapshot_limit`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_snapshot_limit`.
 
 mod rdel_e2e_util;
 mod rdel_gc_util;

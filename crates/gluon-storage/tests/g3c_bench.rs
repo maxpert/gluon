@@ -15,7 +15,7 @@
 //!
 //! The file uses only the `Db` API and options that exist at `main`
 //! `4503188` (v1), so the same file builds the baseline. Stores live under
-//! `$GLUON_BENCH_DIR` (required: a RAM disk, see `the guidelines`), one per
+//! `$GLUON_BENCH_DIR` (required: a RAM disk), one per
 //! label (`$GLUON_BENCH_DIR/g3c-<label>`), loaded once by `fillrandom`'s
 //! first run and reused by the read cells (marker file `LOADED`). A v1
 //! store and a v2 store are different directories: run each binary with
@@ -24,14 +24,14 @@
 //! # Interleaved A/B
 //!
 //! ```sh
-//! ram=$(scripts/ramdisk create 8G); trap 'scripts/ramdisk destroy "$ram"' EXIT
+//! ram=<mount point of a RAM disk>
 //! export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp GLUON_BENCH_DIR=$ram/bench
 //! mkdir -p $TMPDIR $GLUON_BENCH_DIR
 //! # A: v1 at main 4503188, with this file copied in.
 //! git worktree add $ram/v1 4503188 && cp crates/gluon-storage/tests/g3c_bench.rs $ram/v1/crates/gluon-storage/tests/
-//! (cd $ram/v1 && scripts/heavy cargo test -p gluon-storage --release --test g3c_bench --no-run)
+//! (cd $ram/v1 && cargo test -p gluon-storage --release --test g3c_bench --no-run)
 //! # B: this branch.
-//! scripts/heavy cargo test -p gluon-storage --release --test g3c_bench --no-run
+//! cargo test -p gluon-storage --release --test g3c_bench --no-run
 //! A=<path of the v1 test binary>; B=<path of the v2 test binary>
 //! # Load each store once, then alternate the binaries pass by pass.
 //! GLUON_G3C_BENCH_LABEL=v1 GLUON_G3C_BENCH_CELLS=fillrandom $A --ignored --nocapture --exact g3c_bench_cells
@@ -42,11 +42,8 @@
 //! done | grep 'g3c_bench row:'
 //! ```
 //!
-//! Both binaries need the run token (`GLUON_RUN_APPROVAL`) through
-//! `scripts/heavy` when run as `cargo test ... --ignored`; running the
-//! built binaries directly as above is still a benchmark run and needs the
-//! maintainer's approval first. Profile a cell by running one binary
-//! under a sampling profiler with `GLUON_G3C_BENCH_CELLS=<cell>` and
+//! These are long benchmarks: run them by hand. Profile a cell by running
+//! one binary under a sampling profiler with `GLUON_G3C_BENCH_CELLS=<cell>` and
 //! `GLUON_G3C_BENCH_READERS=<n>`.
 //!
 //! Knobs: `GLUON_G3C_BENCH_KEYS` (default 1,000,000), `GLUON_G3C_BENCH_VALUE`
@@ -128,7 +125,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark \
              data never touches the SSD)",
             );
         Cfg {
@@ -298,7 +295,7 @@ fn read_cells(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn g3c_bench_cells() {
     let cfg = Cfg::from_env();
     if cfg.cells.iter().any(|c| c == "fillrandom") {

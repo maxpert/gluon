@@ -25,7 +25,7 @@
 //!   throughput(1))`.
 //!
 //! The thread counts are parameters, never constants of one machine
-//! (`the design notes`, no machine-specific tuning).
+//! (no machine-specific tuning).
 
 use std::fmt::Write as _;
 use std::io;

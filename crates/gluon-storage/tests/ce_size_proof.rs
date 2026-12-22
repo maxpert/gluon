@@ -1,11 +1,11 @@
 //! Slice CE size proof for C9b (slice file "Size proof for C9b"; design 06
 //! §I.7.1, R23): 1M keys of `gh-all` through the real engine path, then
-//! the byte accounting. **`#[ignore]`: the maintainer runs it, with a
-//! token,** release, on a RAM disk:
+//! the byte accounting. **`#[ignore]`: run it
+//! by hand,** release, on a RAM disk:
 //!
 //! ```sh
 //! GLUON_CE_CORPUS=<gh-all values, one per line> GLUON_BENCH_DIR=$ram/bench \
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//! cargo test -p gluon-storage --release \
 //!     --test ce_size_proof -- --ignored --nocapture --test-threads 1
 //! ```
 //!
@@ -24,8 +24,8 @@
 //! - **Counted:** the table files (`*.gtb`) only. `RESERVE`, the WAL and
 //!   the manifest are reported apart and are not in the bar.
 //! - **Bar:** table bytes / keys at most 640.06 B (1.055 × Rc's 606.69).
-//!   The test fails above it; the maintainer then stops the plan and
-//!   takes the accounting to the user.
+//!   The test fails above it; the plan then stops until the accounting
+//!   has been reviewed.
 //! - **Accounting:** each table's pages by footer region (key pages,
 //!   value pages and the get map in the group region, the dictionary
 //!   region, the large region, filter, range deletes, index, footer), its
@@ -154,7 +154,7 @@ fn file_bytes(dir: &Path, pred: impl Fn(&str) -> bool) -> u64 {
 }
 
 #[test]
-#[ignore = "size proof: 1M keys of gh-all; the maintainer runs it with a token"]
+#[ignore = "size proof: 1M keys of gh-all; run it by hand"]
 fn size_proof_gh_all_1m() {
     let corpus = std::env::var("GLUON_CE_CORPUS").expect("GLUON_CE_CORPUS: the gh-all values file");
     let n: u64 = std::env::var("GLUON_CE_KEYS")

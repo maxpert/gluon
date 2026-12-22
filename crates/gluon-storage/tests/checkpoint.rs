@@ -1,4 +1,4 @@
-//! Slice OPS-4 (`the design notes`): `Db::checkpoint`.
+//! Slice OPS-4: `Db::checkpoint`.
 //!
 //! Nothing here is timed or sampled: writes land in the middle of a
 //! checkpoint because [`TapFs`] makes them from inside its file-system

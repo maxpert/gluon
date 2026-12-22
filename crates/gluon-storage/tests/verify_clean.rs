@@ -1,4 +1,4 @@
-//! Slice 059 §3 tests 1, 2 and 8 (`the design notes`):
+//! Slice 059 §3 tests 1, 2 and 8:
 //! a clean store verifies clean with counts equal to the store's; the POC
 //! case (one flipped key page byte) is one `Checksum` problem and leaves the
 //! store writable; `lost/` and orphan files are listed, not problems.

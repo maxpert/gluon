@@ -1,4 +1,4 @@
-//! Slice 022 (`the design notes`):
+//! Slice 022:
 //! acceptance 2 (drop counts), acceptance 4 (edit fields and the next seq
 //! after reopen) and requirement 4 (no format change).
 //!
@@ -10,7 +10,7 @@
 //! `Inline`, `Manual` and `Threads` mode; no compaction triggers (L0's
 //! trigger is far away), so the flushed table stays in L0 to be read.
 //!
-//! Tombstones follow the maintainer's ruling (see `flush_drop_util`): a
+//! Tombstones follow the ruling (see `flush_drop_util`): a
 //! shadowed tombstone is dropped, the newest version at or below `oldest`
 //! is kept even if it is a tombstone. Every check is exact.
 //!
@@ -340,8 +340,8 @@ fn released_and_current_snapshots_hold_nothing_back() {
 
 /// A flush never drops a tombstone that is a key's newest version at or
 /// below `oldest`, nor one above it; the puts it shadows are dropped. A
-/// tombstone shadowed by a newer version at or below `oldest` is dropped
-/// (maintainer ruling): a flush has no `bottom` exception, and no other.
+/// tombstone shadowed by a newer version at or below `oldest` is dropped: a
+/// flush has no `bottom` exception, and no other.
 #[test]
 fn tombstones_are_never_dropped_by_a_flush() {
     for mode in MODES {
@@ -527,8 +527,8 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
     }
 }
 
-/// The table v2 golden `(number, length, xxh3)`: blessed by the maintainer
-/// once slice 040's flush writes table v2.
+/// The table v2 golden `(number, length, xxh3)`: blessed once
+/// slice 040's flush writes table v2.
 const GOLDEN_V2: Option<(u64, usize, u64)> = Some((4, 28672, 13850219813105750639));
 /// [`GOLDEN_V2`] at the filter density slice 051 made the default, 11,000
 /// millibits per key: only the filter bytes differ (same page count).

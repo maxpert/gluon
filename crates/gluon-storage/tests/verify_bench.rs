@@ -1,6 +1,6 @@
 //! Slice 059, §4 "Speed" (report, not gated): the targeted measurement of
-//! `Db::verify` (`#[ignore]`; not a red test; runs only with the
-//! maintainer's approval token).
+//! `Db::verify` (`#[ignore]`; not a red test; a long benchmark: run it
+//! by hand).
 //!
 //! The store is `GLUON_VERIFY_BENCH_KEYS` (default 1,000,000) × (16 + 100 B),
 //! the `rdel_bench` shape, loaded once through `StdFs::uncached()` into
@@ -65,7 +65,7 @@ fn options() -> Options {
 fn base() -> PathBuf {
     std::env::var_os("GLUON_BENCH_DIR")
         .map(PathBuf::from)
-        .expect("GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines)")
+        .expect("GLUON_BENCH_DIR must name a directory on a RAM disk")
         .join(format!("verify-{}", keys()))
 }
 
@@ -185,7 +185,7 @@ fn readrandom(db: &Db, with_verify: bool) {
 }
 
 #[test]
-#[ignore = "slice 059 §4 measurement: maintainer approval only"]
+#[ignore = "slice 059 §4 measurement: run it by hand"]
 fn verify_bench_cells() {
     let dir = load();
     let db = Arc::new(Db::open(StdFs::uncached(), &dir, options()).unwrap());

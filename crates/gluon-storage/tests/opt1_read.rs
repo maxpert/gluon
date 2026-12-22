@@ -40,7 +40,7 @@
 //!
 //! Every failure names its fixture.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test opt1_read`.
+//! Run: `cargo test -p gluon-storage --release --test opt1_read`.
 
 mod audit_util;
 mod cc_util;
@@ -439,7 +439,7 @@ fn verify_hashes_each_value_page_of_a_packed_ilv_table_once() {
 
 // ───────────────────────────── item 2 ─────────────────────────────
 
-/// Item 2 (maintainer's scope addition): "Move the dictionary handle off
+/// Item 2 (scope addition): "Move the dictionary handle off
 /// the global `cache.dicts` map ... into `LoadedTable`". Once a table's
 /// dictionaries are loaded, a packed get makes no lookup of the global
 /// map.
@@ -487,7 +487,7 @@ fn pool_dict() -> TableDict {
     TableDict::new(enc.as_bytes()).expect("decoder dictionary")
 }
 
-/// Item 3 (maintainer's scope addition): with N contexts and N − 1 held
+/// Item 3 (scope addition): with N contexts and N − 1 held
 /// by other threads, a checkout for another `(table, slot)` takes the
 /// free one without waiting; with all N out, the next waits and is woken
 /// when one comes back. No sleeps: gates (channels) and the pool's `waits`

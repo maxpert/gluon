@@ -403,7 +403,7 @@ fn hit_working_set_is_kept_over_cold_blocks() {
 // ---------------------------------------------------------------------------
 // Shards
 
-/// Requirement 2 with the maintainer's ruling (RocksDB's rule): the
+/// Requirement 2 with the ruling (RocksDB's rule): the
 /// smaller of the next power of two at or above 4 × cores (capped at 64)
 /// and the largest power of two at or below `capacity / 512 KiB`, at least
 /// 1. So 8 MiB on 12 cores is 16 shards, and 256 KiB is one.

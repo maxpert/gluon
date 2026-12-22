@@ -45,7 +45,7 @@
 //!
 //! Seeds: `GLUON_CC_SEEDS` (default 4), `GLUON_CC_SEED=n` replays one.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test cc_pool`.
+//! Run: `cargo test -p gluon-storage --release --test cc_pool`.
 
 mod audit_util;
 mod cc_util;

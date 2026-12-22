@@ -35,7 +35,7 @@
 //!   that round and 4.9 the next, so only the two-round rule keeps `g` at
 //!   4.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_calibrate`.
+//! Run: `cargo test -p gluon-storage --release --test aio_calibrate`.
 
 mod aio_util;
 

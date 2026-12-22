@@ -1,4 +1,4 @@
-//! Slice 059c re-review 4 (`the design notes` §17 H),
+//! Slice 059c re-review 4 (§17 H),
 //! the manifest-lost path: an implementer-added companion to
 //! `repair_review5_chain_stop.rs`.
 //!

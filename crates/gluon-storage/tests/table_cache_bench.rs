@@ -2,9 +2,9 @@
 //! (`#[ignore]`; a before/after hook, not a pass/fail check).
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test table_cache_bench -- --ignored --nocapture
+//! cargo test -p gluon-storage --release --test table_cache_bench -- --ignored --nocapture
 //! # and the cached point-read chain, as slice 024 measured it:
-//! scripts/heavy cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
+//! cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
 //! ```
 //!
 //! It uses only the `Db` API of the parent commit (no `max_open_files`,

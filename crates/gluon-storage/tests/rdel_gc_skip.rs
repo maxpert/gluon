@@ -1,4 +1,4 @@
-//! Slice 049e §5.3 (`the design notes`; design 05
+//! Slice 049e §5.3 (design 05
 //! §6.5): the input skip of §2.4. A lower input inside one run of
 //! touching upper fragments, each with `gc` above both its `max_seq` and
 //! its `rd_max_seq`, is never loaded or read (a counting file system
@@ -10,7 +10,7 @@
 //! - `skip_conditions` (the `SkipIgnoresRdSeq` case);
 //! - `skip_with_held_iterator`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_skip`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_gc_skip`.
 
 mod g1_util;
 mod g2_util;

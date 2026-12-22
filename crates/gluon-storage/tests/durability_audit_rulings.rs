@@ -1,6 +1,5 @@
-//! Slice 030, the maintainer's rulings on the test author's questions
-//! that the red tests do not pin (`the design notes`,
-//! `the design notes`), added by the
+//! Slice 030, the rulings on questions
+//! that the red tests do not pin, added by the
 //! implementer:
 //!
 //! - **Ruling 7.** A damaged header on the newest WAL segment, which holds

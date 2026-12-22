@@ -27,10 +27,9 @@
 //! do not let it grow), so the knobs live in the meta line that follows
 //! each record, as every other engine setting does.
 //!
-//! The values not pinned here (the test-author's report lists them as
-//! open): the spelling of `ilv_max_back` under `runs`, and of
-//! `compression.bottommost_codec` when it is unset (= the same as
-//! `codec`); the test checks only that the entries exist.
+//! The values not pinned here (left open): the spelling of `ilv_max_back`
+//! under `runs`, and of `compression.bottommost_codec` when it is unset (= the
+//! same as `codec`); the test checks only that the entries exist.
 //!
 //! Applied: a load under `--value-layout interleaved` writes ILV tables
 //! (footer `ilv_map_pages > 0`) and one under `runs` none; the footer's
@@ -41,7 +40,7 @@
 //! `crates/gluon-bench/src` (§I.6 R15: "the bench's `PACK_MIN`" does not
 //! survive).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-bench --release --test opt1_knobs`.
+//! Run: `cargo test -p gluon-bench --release --test opt1_knobs`.
 
 use std::env;
 use std::fs;

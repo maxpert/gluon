@@ -1,4 +1,4 @@
-//! Slice 059c re-review 5 (`the design notes` §19 M1),
+//! Slice 059c re-review 5 (§19 M1),
 //! added by the implementer: the invariant holds across *later* passes
 //! that take the old WAL segments out of `wal/`, not only the repair's own.
 //!

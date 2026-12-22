@@ -24,7 +24,7 @@
 //!
 //! Seeds: `GLUON_RDEL_SEEDS` (default 50), `GLUON_RDEL_SEED=n` replays one.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_frag_oracle`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_frag_oracle`.
 
 mod rdel_util;
 

@@ -1,4 +1,4 @@
-//! Slice 030, F9 (`the design notes`):
+//! Slice 030, F9:
 //! compaction's wait for readers of its inputs (`wait_unreferenced`, slice
 //! 029) must return on poison and on shutdown. Compaction then leaves its
 //! inputs on disk for recovery's rule (a): the next open deletes them,

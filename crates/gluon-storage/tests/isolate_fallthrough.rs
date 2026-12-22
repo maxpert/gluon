@@ -1,4 +1,4 @@
-//! Slice 059b §2.3 (`the design notes`),
+//! Slice 059b §2.3,
 //! added by the implementer: "other picks still run" within one level. A
 //! bad table in L1 does not stop the triggered L1 → L2 compactions of the
 //! other L1 tables: `compaction::pick_triggered` passes over the refused

@@ -1,4 +1,4 @@
-//! Shared helpers for slice 030 (`the design notes`):
+//! Shared helpers for slice 030:
 //! the durability audit's red tests (`tests/durability_audit_*.rs`) and the
 //! opt-in fault knobs of the randomized crash harnesses.
 //!
@@ -23,7 +23,7 @@
 //!   entries), which no engine can detect, so a store that went on in that
 //!   boot could ack writes that a power loss then loses. This is how
 //!   PostgreSQL treats a failed fsync: crash, then recover from what is
-//!   durable (maintainer ruling, slice 030). A fault on any other op may
+//!   durable (slice 030). A fault on any other op may
 //!   still be retried in the same boot;
 //! - `rot`: a crash may flip one synced bit of a random store file (G8),
 //!   and the recovery check then accepts `Corruption`.
@@ -38,8 +38,7 @@
 //! open after the filler is removed ([`free_disk`]: the filler goes and the
 //! capacity is lifted) always succeeds.
 //!
-//! Slice 031 adds four model knobs
-//! (`the design notes`), all part of `all`;
+//! Slice 031 adds four model knobs, all part of `all`;
 //! each sets a `SimFs` mode on every `SimFs` a harness creates
 //! ([`Knobs::apply`]), which carries over to its crash images:
 //!
@@ -429,7 +428,7 @@ impl FaultRecord {
     }
 }
 
-/// Slice 032 (maintainer ruling 4', review round 1 findings 4 and 5): why
+/// Slice 032 (ruling 4', review round 1 findings 4 and 5): why
 /// an open may return `Ok` over a fault that fired in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveTolerance {
@@ -442,18 +441,18 @@ pub enum ReserveTolerance {
 }
 
 /// The file an open grows `RESERVE` through (slice 032, review round 1,
-/// maintainer ruling 1): written at full size, synced, renamed over
+/// ruling 1): written at full size, synced, renamed over
 /// `RESERVE`, then the directory synced.
 pub const RESERVE_TMP: &str = "RESERVE.tmp";
 
 /// Slice 032: whether `p` is the store's reserve file, `dir/RESERVE`, or
 /// the file an open grows it through, `dir/RESERVE.tmp` (review round 1,
-/// maintainer ruling 1).
+/// ruling 1).
 pub fn is_reserve_file(dir: &Path, p: &Path) -> bool {
     p == dir.join(RESERVE) || p == dir.join(RESERVE_TMP)
 }
 
-/// Slice 032 (review round 1, maintainer ruling 3): whether a fault that
+/// Slice 032 (review round 1, ruling 3): whether a fault that
 /// fired on `fired_on` hit step 1 of a read-write open, its `create_dir`
 /// of the store directories, before the store lock: a `CreateDir` on `dir`,
 /// `dir/wal` or an ancestor of `dir`. The open's only other directory
@@ -463,7 +462,7 @@ pub fn create_dir_before_lock(plan: &FaultPlan, fired_on: Option<&Path>, dir: &P
         && fired_on.is_some_and(|p| p == dir.join("wal") || dir.starts_with(p))
 }
 
-/// Slice 032 (review round 1, maintainer ruling 3): the check on a
+/// Slice 032 (review round 1, ruling 3): the check on a
 /// read-write open that failed with `err` over the fired fault `plan`. A
 /// `create_dir` that fails before the lock ([`create_dir_before_lock`]) is
 /// not retried: out of space, the open fails with `NoSpace`, and `RESERVE`
@@ -495,7 +494,7 @@ pub fn check_failed_open(
     Ok(())
 }
 
-/// Slice 032 (maintainer ruling 4', review round 1 findings 4 and 5):
+/// Slice 032 (ruling 4', review round 1 findings 4 and 5):
 /// whether an open of the store at `dir` that returned `Ok` with `report`
 /// may have done so over the fired fault `plan` (`fired_on`: the path it
 /// fired on). `None`: the fault was swallowed. Both cases need
@@ -778,7 +777,7 @@ pub fn tree_diff(
 }
 
 // ---------------------------------------------------------------------------
-// WAL layout: v2 (slice 033, `the design notes`)
+// WAL layout: v2 (slice 033)
 
 pub const WAL_HEADER_LEN: usize = 64;
 /// The v2 record header: `body_len` (u32), version, kind, flags (u16),

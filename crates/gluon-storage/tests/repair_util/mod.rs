@@ -1,9 +1,9 @@
-//! Shared support for slice 059c's tests (`tests/repair_*.rs`,
-//! `the design notes`): offline repair.
+//! Shared support for slice 059c's tests (`tests/repair_*.rs`):
+//! offline repair.
 //!
 //! # The fixture ([`fixture`])
 //!
-//! The POC's store (`the design notes`),
+//! The POC's store,
 //! built once per test binary on a `SimFs` and forked per test, closed
 //! cleanly, with a model of the newest visible value of every key:
 //!

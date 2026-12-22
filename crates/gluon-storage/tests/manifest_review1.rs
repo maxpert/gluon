@@ -1,5 +1,5 @@
 //! Slice 004 (manifest), review round 1: regression tests for the findings
-//! and rulings in `the design notes`, "Review round 1
+//! and rulings in slice 004, "Review round 1
 //! rulings (binding)", decisions 7 to 10, and the amended `last_seq` rule.
 //!
 //! Each test is named after its finding. The file-format helpers below are a

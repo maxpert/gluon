@@ -1,5 +1,5 @@
 //! Slice 049e §5.5, acceptance (a), from 049d M-A
-//! (`the design notes`; ruling 8: this file is
+//! (ruling 8: this file is
 //! the one exception to the 60 s rule, up to 120 s in release, under a
 //! watchdog; its debug run is skipped).
 //!
@@ -32,12 +32,12 @@
 //! index and text), L0's peak and the shape, and asserts nothing about
 //! them; it asserts only what holds either way: no write hangs past the
 //! watchdog, a refused write is `OverBudget` (decision 3, no poison), and
-//! every acknowledged delete's key reads absent. Run it only with the
-//! maintainer's approval (ignored tests are above Small):
-//! `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_160k -- --ignored
+//! every acknowledged delete's key reads absent. It is a long run;
+//! start it by hand:
+//! `cargo test -p gluon-storage --release --test rdel_gc_160k -- --ignored
 //! phase0_trigger`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_160k`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_gc_160k`.
 
 mod rdel_e2e_util;
 mod rdel_gc_util;
@@ -262,14 +262,14 @@ fn gc_160k_random_disjoint_threads() {
     case(Background::Threads);
 }
 
-/// §13.1 (measurement; ignored, run only with the maintainer's token).
+/// §13.1 (measurement; ignored; run it by hand).
 #[test]
 #[ignore = "measurement for the phase 0 decision (§13.1); above Small"]
 fn phase0_trigger_160k_under_snapshot_inline() {
     snapshot_case(Background::Inline);
 }
 
-/// §13.1 (measurement; ignored, run only with the maintainer's token).
+/// §13.1 (measurement; ignored; run it by hand).
 #[test]
 #[ignore = "measurement for the phase 0 decision (§13.1); above Small"]
 fn phase0_trigger_160k_under_snapshot_threads() {

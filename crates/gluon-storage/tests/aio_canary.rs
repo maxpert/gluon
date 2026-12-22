@@ -8,7 +8,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> GLUON_AIO_HANG_SECS=10 \
-//!   scripts/heavy cargo test -p gluon-storage --release --test aio_canary
+//!   cargo test -p gluon-storage --release --test aio_canary
 //! ```
 //!
 //! For each canary each named test runs twice on this thread: with nothing

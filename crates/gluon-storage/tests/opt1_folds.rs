@@ -24,7 +24,7 @@
 //!   holds the full reserve, and is `OverBudget` before any write one byte
 //!   under it (no-dictionary mode).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test opt1_folds`.
+//! Run: `cargo test -p gluon-storage --release --test opt1_folds`.
 
 mod audit_util;
 mod verify_util;

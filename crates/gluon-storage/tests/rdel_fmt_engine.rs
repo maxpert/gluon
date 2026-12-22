@@ -1,5 +1,4 @@
-//! Slice 049a §4.7 and §4.3's exact charges
-//! (`the design notes`): the engine reads
+//! Slice 049a §4.7 and §4.3's exact charges: the engine reads
 //! tag 8 tables (decision 5).
 //!
 //! The store (hand-built, `rdel_fmt_util::store`):

@@ -37,7 +37,7 @@
 //!   over the keys past their common prefix when the heap the structure
 //!   holds is that fence's (`fence_cost_of`).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_frag_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_frag_alloc`.
 
 mod rdel_util;
 

@@ -1,4 +1,4 @@
-//! Slice 030, F6 and G12 (`the design notes`):
+//! Slice 030, F6 and G12:
 //! `lost/` must not grow without bound across crash loops.
 //!
 //! A log larger than the memory budget's share is reopened under small

@@ -1,4 +1,4 @@
-//! Slice RPR-1 (`the design notes`): what open and
+//! Slice RPR-1: what open and
 //! compaction leave behind. One section per item.
 //!
 //! - **Item 1** ([`the_only_copy_stays_in_lost`]): what the clean-up must

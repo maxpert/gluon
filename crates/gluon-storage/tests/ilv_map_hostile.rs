@@ -58,7 +58,7 @@
 //!     per key page (the map page replaces a filter page), its shell charge
 //!     the runs table's shell charge (a shell holds no map).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_map_hostile`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_map_hostile`.
 
 mod g1_util;
 mod g2_util;

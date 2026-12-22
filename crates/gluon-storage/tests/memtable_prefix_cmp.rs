@@ -1,5 +1,4 @@
-//! Slice 016, requirement 1 and acceptance 2
-//! (`the design notes`): the memtable key carries
+//! Slice 016, requirement 1 and acceptance 2: the memtable key carries
 //! an inline `u64` prefix (the first 8 bytes of the user key, big-endian and
 //! zero-padded) and compares it first, but the order stays exactly
 //! [`key::cmp_internal`]'s.

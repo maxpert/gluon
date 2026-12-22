@@ -1,6 +1,6 @@
 //! Slice 060 §6: the speed check of zeroed seqs and `NO_VEND` pages, A/B
-//! across binaries. `#[ignore]`: run only with the maintainer's
-//! approval, release, on a RAM disk, nothing else heavy running.
+//! across binaries. `#[ignore]`: run by
+//! hand, release, on a RAM disk, nothing else heavy running.
 //!
 //! **The two sides.** A is `main` with this file copied in; B is the
 //! branch. The file builds at `main` once every line marked
@@ -393,7 +393,7 @@ fn engine_cells(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn seq0_bench_cells() {
     let cfg = Cfg {
         label: env_str("GLUON_SEQ0_BENCH_LABEL", "run"),

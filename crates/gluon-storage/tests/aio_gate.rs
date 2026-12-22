@@ -37,7 +37,7 @@
 //!   that crosses it, the bytes since the hand-over restart at that
 //!   append's length (0 for one of 1 MiB or more).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_gate`.
+//! Run: `cargo test -p gluon-storage --release --test aio_gate`.
 
 mod aio_util;
 

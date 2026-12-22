@@ -1,5 +1,5 @@
-//! Slice 059b review 1, weak tests (`the design notes`
-//! §9): a failed table **load** inside the merge isolates the right table.
+//! Slice 059b review 1, weak tests (§9): a failed table **load** inside the
+//! merge isolates the right table.
 //!
 //! A deeper level's inputs share one level source, which loads each table
 //! through the table cache only when the merge reaches it (slice 029). A

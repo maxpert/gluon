@@ -1,4 +1,4 @@
-//! Slice 060 (`the design notes`):
+//! Slice 060:
 //! shared helpers for `tests/seq0_*.rs` and `tests/lean_off_identity.rs`.
 //! They share no code with `compaction` or `page`: every expectation is
 //! computed on plain data.

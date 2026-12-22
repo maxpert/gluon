@@ -38,11 +38,11 @@
 //! as `db_get_adaptive_off` (`GatedFs::op_done` returns at once): the gate's
 //! per-op counting A/B.
 //!
-//! Rows are printed as `hitpath row: ...`. Run (needs the maintainer's
-//! token; on a RAM disk, see the guidelines):
+//! Rows are printed as `hitpath row: ...`. Run (a long benchmark: run it
+//! by hand, on a RAM disk):
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//! cargo test -p gluon-storage --release \
 //!   --test hitpath_contention_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!

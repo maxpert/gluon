@@ -1,4 +1,4 @@
-//! Slice 049e §5.6 (`the design notes`; §12
+//! Slice 049e §5.6 (§12
 //! rulings 4 and 5 as amended by §13: option B keeps 049d's whole-list
 //! carry and its D3 refusal): 049d's known limits (b).
 //!
@@ -61,7 +61,7 @@
 //!
 //! Every body runs under a watchdog (a channel wait, no sleeps).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_limits`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_gc_limits`.
 
 mod g1_util;
 mod g2_util;

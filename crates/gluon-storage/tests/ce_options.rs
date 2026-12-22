@@ -31,7 +31,7 @@
 //! lower bounds and the structure, and `memory_budget_reserve.rs`
 //! measures compressed jobs against the terms.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ce_options`.
+//! Run: `cargo test -p gluon-storage --release --test ce_options`.
 
 mod audit_util;
 mod cc_util;

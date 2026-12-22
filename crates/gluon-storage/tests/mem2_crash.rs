@@ -1,5 +1,5 @@
 //! Slice MEM-2: power cuts while `finish` copies large values
-//! (`the design notes`, acceptance 4). Green before
+//! (acceptance 4). Green before
 //! the slice; parts A (compaction) and B (flush) both keep it green.
 //!
 //! `tests/g3c_crash.rs` cuts flushes and compactions of a few large values

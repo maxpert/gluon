@@ -1,4 +1,4 @@
-//! Slice FMT-B (`the design notes`): whole stores
+//! Slice FMT-B: whole stores
 //! written by the code of format 1.0, committed under
 //! `tests/golden_stores/1.0/`, which every 1.x release must read (FORMAT.md
 //! §7.3).

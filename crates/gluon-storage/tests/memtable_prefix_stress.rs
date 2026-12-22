@@ -1,4 +1,4 @@
-//! Slice 016, acceptance 2 (`the design notes`):
+//! Slice 016, acceptance 2:
 //! a concurrent stress test of insert, get and range under the new
 //! structure (inline prefix, guard-scoped reads).
 //!

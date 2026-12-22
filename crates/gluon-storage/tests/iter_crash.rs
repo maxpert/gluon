@@ -38,7 +38,7 @@
 //! slice every seed hangs in its first compaction under a version pin
 //! (the hang guard fails it) or fails at `Db::iter`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test iter_crash`.
+//! Run: `cargo test -p gluon-storage --release --test iter_crash`.
 
 mod bg_util;
 mod iter_util;

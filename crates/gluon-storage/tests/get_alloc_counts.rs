@@ -51,8 +51,8 @@
 //! # Microbenchmark (acceptance 4)
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test get_alloc_counts -- --ignored --nocapture
-//! GLUON_GET_BENCH_KEYS=20000 scripts/heavy cargo test -p gluon-storage --release --test get_alloc_counts -- --ignored --nocapture
+//! cargo test -p gluon-storage --release --test get_alloc_counts -- --ignored --nocapture
+//! GLUON_GET_BENCH_KEYS=20000 cargo test -p gluon-storage --release --test get_alloc_counts -- --ignored --nocapture
 //! ```
 //!
 //! `get_cached_ns_and_allocs_per_op` reports ns/op and allocations/op of

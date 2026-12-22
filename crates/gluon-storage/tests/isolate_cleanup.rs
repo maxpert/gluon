@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 5 (`the design notes`),
+//! Slice 059b §4 test 5,
 //! the deterministic case: after a failed job (a corrupt input read after
 //! the job created outputs), no output of that job remains (the creates it
 //! made are gone, and the directory lists only the tables the manifest

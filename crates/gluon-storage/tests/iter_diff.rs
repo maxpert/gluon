@@ -36,7 +36,7 @@
 //! Seeds: `GLUON_ITER_DIFF_SEEDS` (default 50; Medium 1,000),
 //! `GLUON_ITER_DIFF_SEED=n` replays one. A failure names its seed.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test iter_diff`.
+//! Run: `cargo test -p gluon-storage --release --test iter_diff`.
 
 mod bg_util;
 mod iter_util;

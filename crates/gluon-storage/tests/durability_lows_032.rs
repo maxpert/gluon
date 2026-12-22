@@ -1,5 +1,4 @@
-//! Slice 031, red test 6 and the 032 harness low
-//! (`the design notes`): the lows slice 032's
+//! Slice 031, red test 6 and the 032 harness low: the lows slice 032's
 //! follow-up review left.
 //!
 //! - **The `lost/` buffers are charged.** Open copies a damaged WAL tail

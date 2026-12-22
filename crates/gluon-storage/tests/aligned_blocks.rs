@@ -361,7 +361,7 @@ fn detected_alignment_block_reads_are_one_aligned_read_each() {
 // ---------------------------------------------------------------------------
 // Through `Db`: the O_DIRECT premise on table v2
 //
-// Slice 040 re-baseline (maintainer ruling 2). The engine reads table v2,
+// Slice 040 re-baseline (ruling 2). The engine reads table v2,
 // whose unit is the 4 KiB page; design 03 §4.3 opens table objects direct
 // (`O_DIRECT`, `F_NOCACHE`) and §4.2's `SimQueue` asserts 4 KiB alignment
 // of page and length. So every read the engine makes of a table file has

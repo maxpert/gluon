@@ -22,14 +22,14 @@
 //! Uses only the `Db` API and options that exist at `main` `434e670`, so
 //! the same file builds A. One store per value size, shared by A and B (the
 //! slice changes no format): `$GLUON_BENCH_DIR/g4-<value>` (required: a RAM
-//! disk, `the guidelines`), loaded once by the `fillrandom` cell (marker
+//! disk), loaded once by the `fillrandom` cell (marker
 //! `LOADED`), then compacted into one level.
 //!
 //! ```sh
 //! # A: main 434e670 with this file copied in; B: this branch.
 //! git worktree add $ram/a 434e670 && cp crates/gluon-storage/tests/g4_bench.rs $ram/a/crates/gluon-storage/tests/
-//! (cd $ram/a && scripts/heavy cargo test -p gluon-storage --release --test g4_bench --no-run)
-//! scripts/heavy cargo test -p gluon-storage --release --test g4_bench --no-run
+//! (cd $ram/a && cargo test -p gluon-storage --release --test g4_bench --no-run)
+//! cargo test -p gluon-storage --release --test g4_bench --no-run
 //! for v in 100 1500; do
 //!   GLUON_G4_BENCH_VALUE=$v GLUON_G4_BENCH_CELLS=fillrandom $B --ignored --nocapture --exact g4_bench_cells
 //! done
@@ -208,7 +208,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark \
                  data never touches the SSD)",
             );
         Cfg {
@@ -390,7 +390,7 @@ fn read_cells(cfg: &Cfg) {
                 }
             }
             "scan100_cold" => {
-                // maintainer ruling 3: a seek to a random key plus 100
+                // Ruling 3: a seek to a random key plus 100
                 // entries through the same uncached store and 5% cache as
                 // `uncached_get` (scans admit run pages `Low` on B).
                 let cache = table_bytes(&dir) * cfg.cache_pct / 100;
@@ -417,7 +417,7 @@ fn read_cells(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn g4_bench_cells() {
     let cfg = Cfg::from_env();
     if cfg.cells.iter().any(|c| c == "fillrandom") {

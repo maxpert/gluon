@@ -1,5 +1,5 @@
-//! Slice F1, acceptance 5 (`the design notes`,
-//! requirement 2): the memtable's internal-key `Ord`, which finds the first
+//! Slice F1, acceptance 5
+//! (requirement 2): the memtable's internal-key `Ord`, which finds the first
 //! differing byte with the SIMD `mismatch` kernel, agrees with the naive
 //! order: user key ascending by unsigned bytes, a proper prefix first, then
 //! seq descending.

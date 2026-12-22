@@ -1,6 +1,5 @@
-//! Slice 049d, re-review (`the design notes`
-//! §10, "Re-review rulings", on `9c84d42`): the test gaps and the
-//! regression tests for M-A, M-B and L-D.
+//! Slice 049d, re-review (§10, "Re-review rulings", on `9c84d42`): the test
+//! gaps and the regression tests for M-A, M-B and L-D.
 //!
 //! - **Gap 1, `wait_for_memtables(admit)`** (decision 2, review 1's L1):
 //!   `admit_waits_for_room_*`, `Threads`, every flush held at a gate in the
@@ -55,7 +54,7 @@
 //! gap 1 ([`HOLD`]): it proves the batch blocks; a correct store passes
 //! whatever its length.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_review2`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_review2`.
 
 mod g1_util;
 mod g2_util;

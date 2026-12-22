@@ -1,5 +1,5 @@
 //! Slice 042, acceptance 4: the page-verification microbenchmark, A/B.
-//! `#[ignore]`: run only with the maintainer's approval, release, on a
+//! `#[ignore]`: run by hand, release, on a
 //! RAM disk, nothing else heavy running.
 //!
 //! The file uses only APIs that exist at `main` `434e670` (with
@@ -284,7 +284,7 @@ fn engine_cells(cfg: &Cfg, store: &str) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn g42_bench_cells() {
     let cfg = Cfg {
         label: env_str("GLUON_G42_BENCH_LABEL", "run"),

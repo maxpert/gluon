@@ -6,7 +6,7 @@
 //! writer is held by work the test has not run yet (`Manual`) or by a gate,
 //! never by a sleep.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test stats_counters`.
+//! Run: `cargo test -p gluon-storage --release --test stats_counters`.
 
 mod audit_util;
 mod bg_util;

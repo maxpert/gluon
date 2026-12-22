@@ -22,7 +22,7 @@
 //! snapshot test misses its absent key twice.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test entry_cache_review
+//! cargo test -p gluon-storage --release --test entry_cache_review
 //! ```
 
 mod bg_util;

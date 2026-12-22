@@ -1,5 +1,4 @@
-//! Slice 059 §3 tests 5 and 6, and §4's "runs as background I/O"
-//! (`the design notes`):
+//! Slice 059 §3 tests 5 and 6, and §4's "runs as background I/O":
 //!
 //! - **Test 5:** `verify` writes nothing: a hash of every file, the
 //!   directory listing and `SimFs`'s count of mutating operations are the

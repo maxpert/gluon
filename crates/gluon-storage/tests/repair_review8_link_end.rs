@@ -1,4 +1,4 @@
-//! Slice 059c re-review 7 (`the design notes` §23), an
+//! Slice 059c re-review 7 (§23), an
 //! implementer's pin beside `repair_review8_boundary.rs`: when the old chain
 //! stops before its tail `T` (a bad record in a middle segment), the new
 //! floor segment `w` links to `T` with a `prev_end` one byte past `T`'s

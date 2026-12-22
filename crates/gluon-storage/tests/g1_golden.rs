@@ -14,11 +14,11 @@
 //! implementer writes them once the slice is green, with
 //!
 //! ```sh
-//! GLUON_BLESS=1 scripts/heavy cargo test -p gluon-storage --release --test g1_golden
+//! GLUON_BLESS=1 cargo test -p gluon-storage --release --test g1_golden
 //! ```
 //!
-//! and commits them. After that, a golden file changes only in an
-//! maintainer commit that names the format change.
+//! and commits them. After that, a golden file changes only in a
+//! commit that names the format change.
 //!
 //! The cases (§1.9, and the slice's G-default). Unless a case says
 //! otherwise its numbers are `C` = 0, `O` = 0, `tie_min_fill` = 75, `S` =

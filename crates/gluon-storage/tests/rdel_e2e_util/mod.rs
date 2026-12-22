@@ -1,4 +1,4 @@
-//! Slice 049d (`the design notes`):
+//! Slice 049d:
 //! shared helpers for `tests/rdel_e2e_*.rs` and for the new functions in
 //! `iter_diff`, `rev_diff`, the entry cache files and the crash suites.
 //!

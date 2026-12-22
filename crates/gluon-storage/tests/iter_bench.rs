@@ -1,6 +1,6 @@
 //! Slice 048a, §7 "Speed proof": the targeted microbenchmark of the
 //! iterator and of the scan path it touches (`#[ignore]`; not a red test;
-//! runs only with the maintainer's approval token).
+//! a long benchmark: run it by hand).
 //!
 //! **Builds against the base's API too:** built with `RUSTFLAGS='--cfg
 //! gluon_bench_a'` (A: `main` before the slice, with this file copied in)
@@ -9,7 +9,7 @@
 //!
 //! Store: `GLUON_ITER_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //! 100 B values, loaded once (cell `load`) through `StdFs::uncached()`
-//! into `$GLUON_BENCH_DIR/iter-<keys>` (a RAM disk, `the guidelines`), flushed
+//! into `$GLUON_BENCH_DIR/iter-<keys>` (a RAM disk), flushed
 //! and `compact_all`ed; marker `LOADED`. A cache of
 //! `GLUON_ITER_BENCH_CACHE` bytes (default 8 MiB).
 //!
@@ -44,7 +44,7 @@
 //! ```
 //!
 //! Judge each comparison by the median of the per-pass ratios; profile
-//! each timed cell once (`scripts/profile`, `the guidelines`).
+//! each timed cell once (`scripts/profile`).
 //!
 //! Knobs: `GLUON_ITER_BENCH_KEYS`, `GLUON_ITER_BENCH_OPS` (ops per reader
 //! per cell for `scan_e` and `iter_e`, default 20,000),
@@ -115,7 +115,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark \
                  data never touches the SSD)",
             );
         Cfg {
@@ -363,7 +363,7 @@ fn write(cfg: &Cfg, with_iter: bool) {
 }
 
 #[test]
-#[ignore = "benchmark: run with the maintainer's approval token"]
+#[ignore = "a long benchmark: run it by hand"]
 fn iter_bench_cells() {
     let cfg = Cfg::from_env();
     for cell in cfg.cells.clone() {

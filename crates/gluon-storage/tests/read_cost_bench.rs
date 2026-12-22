@@ -6,7 +6,7 @@
 //! back-to-back 4 KiB reads against one 8 KiB read at the same place.
 //!
 //! Run:
-//!   scripts/heavy cargo test -p gluon-storage --release --test read_cost_bench \
+//!   cargo test -p gluon-storage --release --test read_cost_bench \
 //!       -- --ignored --nocapture
 //! `GLUON_READCOST_CELLS=4096x1,512x4` restricts the cells (size x threads);
 //! `GLUON_READCOST_MIN_SECS` (default 2) is the minimum time per cell.

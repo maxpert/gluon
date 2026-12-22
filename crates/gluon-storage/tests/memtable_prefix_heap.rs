@@ -1,9 +1,9 @@
-//! Slice 016, maintainer request (report only): the memtable's real heap
+//! Slice 016, report only: the memtable's real heap
 //! bytes per entry against its charge (`approximate_bytes`), which sets the
 //! flush cadence.
 //!
 //! A counting `GlobalAlloc` that forwards to `System` (allowed in test
-//! binaries by `the guidelines` rule 5) tracks live heap bytes. The test builds
+//! binaries) tracks live heap bytes. The test builds
 //! the keys and the value first, then measures the live bytes before and
 //! after loading the memtable, so only the memtable's own allocations are
 //! counted. It reports:
@@ -18,7 +18,7 @@
 //! Ignored: it is a report, not a gate, and loads 1M entries.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test memtable_prefix_heap -- --ignored --nocapture --test-threads=1
+//! cargo test -p gluon-storage --release --test memtable_prefix_heap -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Knobs: `GLUON_MEMTABLE_HEAP_N` (entries, default 1,000,000).

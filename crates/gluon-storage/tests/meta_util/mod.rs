@@ -1,5 +1,5 @@
 //! Slice 050 (table metadata at scale): shared helpers for
-//! `tests/meta_*.rs` (`the design notes`).
+//! `tests/meta_*.rs`.
 //!
 //! # The interface under test (this red commit)
 //!

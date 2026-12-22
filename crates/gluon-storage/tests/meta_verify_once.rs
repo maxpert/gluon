@@ -1,4 +1,4 @@
-//! Slice 050, fix round (maintainer ruling R2): how key pages read on a
+//! Slice 050, fix round (ruling R2): how key pages read on a
 //! shell are verified, through the block cache.
 //!
 //! - **First read:** a key page on a shell whose bytes are bad is
@@ -18,7 +18,7 @@
 //! key page reads go through a shell's walk. The bad bytes are overlaid on
 //! reads through the wrapper (`LogFs::patch`); the files are unchanged.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_verify_once`.
+//! Run: `cargo test -p gluon-storage --release --test meta_verify_once`.
 
 mod meta_util;
 

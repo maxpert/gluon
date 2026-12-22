@@ -21,7 +21,7 @@
 //! 2614.3.
 //!
 //! Ignored: run with
-//! `scripts/heavy cargo test -p gluon-storage --release --test
+//! `cargo test -p gluon-storage --release --test
 //! table_cache_pin_bench -- --ignored --nocapture`.
 
 mod table_cache_util;

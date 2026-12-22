@@ -1,4 +1,4 @@
-//! Slice 049a (`the design notes`): shared
+//! Slice 049a: shared
 //! helpers for `tests/rdel_fmt_*.rs`.
 //!
 //! - [`section`]: the reference encoder of the range-tombstone section, the

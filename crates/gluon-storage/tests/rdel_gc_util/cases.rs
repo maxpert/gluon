@@ -1,4 +1,4 @@
-//! Slice 049e §5.1 to §5.3 (`the design notes`):
+//! Slice 049e §5.1 to §5.3:
 //! the named cases of `tests/rdel_gc_drop.rs`, `tests/rdel_gc_beneath.rs`
 //! and `tests/rdel_gc_skip.rs`, shared with `tests/rdel_gc_canary.rs`.
 //!

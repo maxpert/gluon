@@ -18,7 +18,7 @@
 //! switch's re-seek reaches it (the walks before never step `t2` onto it).
 //! Deterministic: `Background::Inline`, no threads, no sleeps.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_switch_charge`.
+//! Run: `cargo test -p gluon-storage --release --test rev_switch_charge`.
 
 mod bg_util;
 mod iter_util;

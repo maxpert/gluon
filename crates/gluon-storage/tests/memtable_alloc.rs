@@ -1,5 +1,4 @@
-//! Slice F1, acceptance 4 and the second canary of acceptance 6
-//! (`the design notes`): after N inserts,
+//! Slice F1, acceptance 4 and the second canary of acceptance 6: after N inserts,
 //! opening a range iterator and taking 50 entries allocates O(50), not O(N).
 //!
 //! This binary installs a counting global allocator. Counts are per thread

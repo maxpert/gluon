@@ -27,7 +27,7 @@
 //! The counting allocator is `getcpu_alloc`'s: it forwards to `System`,
 //! counting on the armed thread; the tests run one at a time.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test getpath_alloc`.
 
 #[path = "getpath_util/gate.rs"]
 mod getpath_gate_util;

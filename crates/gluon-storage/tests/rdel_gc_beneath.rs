@@ -1,4 +1,4 @@
-//! Slice 049e §5.2 (`the design notes`; design 05
+//! Slice 049e §5.2 (design 05
 //! §6.4): "nothing beneath" and the floor drop of §2.2 and §2.3. Each case
 //! is one triggered pick over a hand-built store (`cases::pick_opts`):
 //! the outputs' sections equal `clip(canonical(prune(M, oldest,
@@ -17,7 +17,7 @@
 //! - `floor_above_oldest_never_dropped`;
 //! - `clip_keeps_both_pieces_over_data_beneath` (`ClipDropsPiece`).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_beneath`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_gc_beneath`.
 
 mod g1_util;
 mod g2_util;

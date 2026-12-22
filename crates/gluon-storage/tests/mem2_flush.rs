@@ -1,7 +1,7 @@
 //! Slice MEM-2, **part B**: a flush refers to the large values of its
 //! memtable, the memtable cursor stops at a byte limit, and the WAL record
 //! buffer is charged and given back
-//! (`the design notes`, design 3 to 6).
+//! (design 3 to 6).
 //!
 //! Part B turns every test here green.
 //!

@@ -1,4 +1,4 @@
-//! Slice 060 §3 and §4.4 (`the design notes`):
+//! Slice 060 §3 and §4.4:
 //! `NO_VEND` key pages, at the builder, the parser (`parse_key_page`) and
 //! the view (`validate_key_page`, `KeyPageView::parse_with_kernels`,
 //! `KeyPageView::trusted`) at every SIMD level this CPU has.
@@ -32,7 +32,7 @@
 //! The cases are in `novend_page_util/mod.rs`.
 //!
 //! Seeds: `GLUON_G1_SEEDS` / `GLUON_G1_SEED` (g1_util). Run:
-//! `scripts/heavy cargo test -p gluon-storage --release --test novend_page`.
+//! `cargo test -p gluon-storage --release --test novend_page`.
 
 mod g1_util;
 mod g2_util;

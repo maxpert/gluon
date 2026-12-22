@@ -6,7 +6,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test iter_canary
+//!   cargo test -p gluon-storage --release --test iter_canary
 //! ```
 //!
 //! For each canary the named scenario runs twice on this thread: with

@@ -21,7 +21,7 @@
 //! `GLUON_REV_CONCURRENT_SEED=n` replays one (the writer's interleaving is
 //! the scheduler's; the data and the checks are the seed's).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_concurrent`.
+//! Run: `cargo test -p gluon-storage --release --test rev_concurrent`.
 
 mod bg_util;
 mod iter_util;

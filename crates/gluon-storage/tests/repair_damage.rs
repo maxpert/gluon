@@ -1,4 +1,4 @@
-//! Slice 059c §4 tests 1 and 3 (`the design notes`):
+//! Slice 059c §4 tests 1 and 3:
 //! repair with the manifest intact.
 //!
 //! - **Test 1, each damage case** (`repair_util::named::damage_case`): one

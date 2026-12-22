@@ -1,4 +1,4 @@
-//! Slice 016, requirement 3 (`the design notes`):
+//! Slice 016, requirement 3:
 //! `gluon_simd` offers no static entry point for `mismatch`, only the
 //! runtime kernel table (an indirect call through a function pointer). This
 //! measures what that indirect call costs on the memtable's tie path, where
@@ -8,7 +8,7 @@
 //! Reported, not a gate: ignored, and it reads the wall clock.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test memtable_prefix_dispatch_bench -- --ignored --nocapture --test-threads=1
+//! cargo test -p gluon-storage --release --test memtable_prefix_dispatch_bench -- --ignored --nocapture --test-threads=1
 //! ```
 
 use std::hint::black_box;

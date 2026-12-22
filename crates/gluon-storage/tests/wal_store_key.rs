@@ -1,4 +1,4 @@
-//! Slice FMT-W (`the design notes`): the WAL's
+//! Slice FMT-W: the WAL's
 //! checksums are keyed by the store, so that no bytes a user stores can
 //! pass for a record of the store's own log.
 //!

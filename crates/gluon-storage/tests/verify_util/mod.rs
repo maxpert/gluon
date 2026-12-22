@@ -1,5 +1,5 @@
-//! Shared support for slice 059's tests (`tests/verify_*.rs`,
-//! `the design notes`): the fixture store, the
+//! Shared support for slice 059's tests (`tests/verify_*.rs`):
+//! the fixture store, the
 //! table and WAL layout read from the bytes, in-place rot, forged
 //! manifests, and the named tests the canaries plant bugs under
 //! ([`named`]).

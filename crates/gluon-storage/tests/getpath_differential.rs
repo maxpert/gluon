@@ -17,7 +17,7 @@
 //! test of the fused find (F) and the stitch (S) went with those items,
 //! which slice 047 dropped.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_differential`.
+//! Run: `cargo test -p gluon-storage --release --test getpath_differential`.
 
 mod g3c_util;
 mod g3d_util;

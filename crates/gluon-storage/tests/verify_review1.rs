@@ -1,6 +1,5 @@
-//! Slice 059 review 1 regression tests (`the design notes`
-//! §8), all but M1 (`tests/verify_mem_wal.rs`) and L1
-//! (`tests/verify_fsck_budget.rs`):
+//! Slice 059 review 1 regression tests (§8), all but M1
+//! (`tests/verify_mem_wal.rs`) and L1 (`tests/verify_fsck_budget.rs`):
 //!
 //! - **M2:** a verify charges index level 0 as decoded (`Level0::memory_bytes`,
 //!   as `Table2::open` does) and the decoded range-delete `FragList`, not

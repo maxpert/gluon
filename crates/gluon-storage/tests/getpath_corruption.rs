@@ -21,7 +21,7 @@
 //! `g42_direct`, `g5_corruption` and `getcpu_corruption` stay as they are
 //! and must stay green.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_corruption`.
+//! Run: `cargo test -p gluon-storage --release --test getpath_corruption`.
 
 mod g3c_util;
 mod g3d_util;

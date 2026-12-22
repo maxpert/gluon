@@ -1,4 +1,4 @@
-//! Slice 059c re-review 9 (`the design notes` §27, §28):
+//! Slice 059c re-review 9 (§27, §28):
 //! a floor marker (`lost/<w>.repair-floor`) left behind by a repair that
 //! never committed must not make a later `rebuild_manifest` repair drop
 //! acknowledged, synced writes; and the marker of a repair whose manifest

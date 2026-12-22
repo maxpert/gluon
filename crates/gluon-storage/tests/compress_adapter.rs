@@ -23,14 +23,15 @@
 //! | Speed proof: encode and decode ns per value against I1's path, same run | `compress_adapter_bench` (`#[ignore]`) |
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test compress_adapter
-//! GLUON_COMPRESS_SEEDS=20 scripts/heavy cargo test -p gluon-storage --release --test compress_adapter
-//! GLUON_COMPRESS_SEED=1234 scripts/heavy cargo test -p gluon-storage --release --test compress_adapter
+//! cargo test -p gluon-storage --release --test compress_adapter
+//! GLUON_COMPRESS_SEEDS=20 cargo test -p gluon-storage --release --test compress_adapter
+//! GLUON_COMPRESS_SEED=1234 cargo test -p gluon-storage --release --test compress_adapter
 //! # The canaries (a separate target dir: the cfg rebuilds everything):
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test compress_adapter canary::
-//! # The speed proof (needs the maintainer's token; RAM disk, nothing else heavy running):
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//!   cargo test -p gluon-storage --release --test compress_adapter canary::
+//! # The speed proof (a long benchmark: run it by hand; RAM disk, nothing else
+//! # heavy running):
+//! cargo test -p gluon-storage --release \
 //!   --test compress_adapter -- --ignored --nocapture --exact compress_adapter_bench
 //! ```
 
@@ -1470,7 +1471,7 @@ fn i1_unpack_ref<'a>(d: &'a mut simdlz::DictDecompressor, stored: &[u8]) -> Opti
 }
 
 /// Slice CA's speed proof (§8.3 C2: "encode and decode ns per value against
-/// I1's, same run"). `#[ignore]`: the maintainer runs it, release, on a
+/// I1's, same run"). `#[ignore]`: run it by hand, release, on a
 /// RAM disk, nothing else heavy running. A is I1's path against simdlz
 /// directly, B is the adapter; both in this binary, passes alternating A/B
 /// order, the median of `GLUON_COMPRESS_BENCH_PASSES` (default 7) passes.

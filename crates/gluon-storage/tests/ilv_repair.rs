@@ -38,7 +38,7 @@
 //! Seeds: `GLUON_ILV9_SEEDS` / `GLUON_ILV9_SEED` (flips),
 //! `GLUON_CRASH_SEEDS` / `GLUON_CRASH_SEED` (crash cycles; default 6).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_repair`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_repair`.
 
 mod audit_util;
 mod g1_util;

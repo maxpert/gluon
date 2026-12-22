@@ -1,4 +1,4 @@
-//! Slice 016, acceptance 3 (`the design notes`):
+//! Slice 016, acceptance 3:
 //! memtable get and insert ns/op at 1M entries, before and after. Reported,
 //! not a pass/fail gate, so every test here is `#[ignore]` and the gate
 //! never runs them. They read the wall clock, which the gated tests never
@@ -8,7 +8,7 @@
 //! run a duplicate check):
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test memtable_prefix_bench -- --ignored --nocapture --test-threads=1
+//! cargo test -p gluon-storage --release --test memtable_prefix_bench -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Two key shapes, 16 bytes each, inserted in a seeded random order:

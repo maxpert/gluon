@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 1 (`the design notes`):
+//! Slice 059b §4 test 1:
 //! the POC as a test. One flipped key-page byte in an L1 table makes
 //! `compact_all` fail with `Corruption` naming the table, and the store is
 //! not poisoned: `put`, a `get` of an unaffected key, `flush` and `close`

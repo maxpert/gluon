@@ -1,8 +1,7 @@
 //! Slice MEM-2, acceptance 1, **parts A and B together**: a flush and a
 //! compaction of only large values at the same time stay within the
 //! background share, and every charge together within `memory_budget`; the
-//! real heap too, within [`ALLOWANCE`]
-//! (`the design notes`).
+//! real heap too, within [`ALLOWANCE`].
 //!
 //! Neither part turns these green alone: today each job holds its whole
 //! large region.
@@ -213,7 +212,7 @@ fn flush_and_compaction_overlap_within_the_budget() {
 }
 
 /// `Options::default()` but `Manual`, and values of 100 KiB to 1 MiB as in
-/// the proof of concept (`baselines/mem2-poc-2026-12-22`).
+/// the proof of concept.
 #[test]
 fn flush_and_compaction_overlap_within_the_budget_at_the_defaults() {
     const LONGEST: usize = 1 << 20;

@@ -1,4 +1,4 @@
-//! Slice 059c §4 test 5 (`the design notes`): the manifest
+//! Slice 059c §4 test 5: the manifest
 //! lost.
 //!
 //! - **CURRENT damaged, the manifest damaged, or `rebuild_manifest`** on the

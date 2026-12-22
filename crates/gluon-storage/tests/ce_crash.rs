@@ -20,7 +20,7 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 6; Small is at most 20),
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ce_crash`.
+//! Run: `cargo test -p gluon-storage --release --test ce_crash`.
 
 mod audit_util;
 mod cc_util;

@@ -1,4 +1,4 @@
-//! Slice 049a §4.4 (`the design notes`):
+//! Slice 049a §4.4:
 //! manifest tag 8 `AddTable3` (design 05 §2.4).
 //!
 //! - Round trip: tag 8 records with each `bound_flags`, `entries = 0`,

@@ -4,7 +4,7 @@
 //! covered by the flush term at the configured list cap, up to its
 //! maximum (16 MiB); the defaults' terms are unchanged.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_flush_term`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_flush_term`.
 
 mod rdel_e2e_util;
 

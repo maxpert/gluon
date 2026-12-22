@@ -45,7 +45,7 @@
 //!   (`range_del_stats`) and every key of the L2 table as the fragments
 //!   say.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_map_format`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_map_format`.
 
 mod g1_util;
 mod g2_util;

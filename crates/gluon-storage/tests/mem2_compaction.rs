@@ -1,6 +1,6 @@
 //! Slice MEM-2, **part A**: a compaction leaves large values in its inputs
-//! until `finish` copies them (`the design notes`,
-//! design 1, 2 and 5).
+//! until `finish` copies them
+//! (design 1, 2 and 5).
 //!
 //! Part A turns these green:
 //!

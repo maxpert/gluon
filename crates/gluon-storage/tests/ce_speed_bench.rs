@@ -1,12 +1,12 @@
 //! Slice CE speed proof (slice file, C9b and C9c "Proof"): the write
 //! paths, flush and compaction, in MB/s of raw key and value bytes.
-//! **`#[ignore]`: the maintainer runs it with a token**, release, on a
+//! **`#[ignore]`: run it by hand**, release, on a
 //! RAM disk, nothing else heavy running, once on `main` `1becd1d` (A, with
 //! `tests/ce_bench_codec/mod.rs` swapped as that file says) and once on
 //! the slice's tree (B):
 //!
 //! ```sh
-//! GLUON_BENCH_DIR=$ram/bench GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test \
+//! GLUON_BENCH_DIR=$ram/bench cargo test \
 //!     -p gluon-storage --release --test ce_speed_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!
@@ -147,7 +147,7 @@ fn row(cell: &str, secs: Option<f64>, bytes: u64, n: u64) {
 }
 
 #[test]
-#[ignore = "speed proof: the maintainer runs it with a token"]
+#[ignore = "speed proof, a long benchmark: run it by hand"]
 fn write_path_speed() {
     let n = env("GLUON_CE_BENCH_KEYS", 20_000);
     let rounds = env("GLUON_CE_BENCH_ROUNDS", 5).max(2) as usize;

@@ -10,7 +10,7 @@
 //! tenant), one key at many seqs (one run of `n`), a short common prefix
 //! and a long one, and every size from 1 to 70 plus a few large ones.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_fmt_fence_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_fmt_fence_alloc`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

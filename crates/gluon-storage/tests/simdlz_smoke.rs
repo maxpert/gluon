@@ -18,7 +18,7 @@
 //!   (any edit to a vendored file fails here).
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test simdlz_smoke
+//! cargo test -p gluon-storage --release --test simdlz_smoke
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};

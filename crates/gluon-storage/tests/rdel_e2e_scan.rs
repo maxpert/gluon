@@ -1,5 +1,5 @@
-//! Slice 049d §4.5 (`the design notes`;
-//! design 05 §5.4, §5.6, §5.7): scans and iterators under range
+//! Slice 049d §4.5
+//! (design 05 §5.4, §5.6, §5.7): scans and iterators under range
 //! tombstones.
 //!
 //! - **The trap** (`trap_cases_both_ways`): §5.7's fixed cases, forward
@@ -23,7 +23,7 @@
 //! The bodies live in `rdel_e2e_util/scan_cases.rs`, shared with
 //! `rdel_e2e_canary.rs`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_scan`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_scan`.
 
 mod g1_util;
 mod g2_util;

@@ -1,6 +1,6 @@
 //! Shared helpers for the slice 029 tests (`tests/table_cache_*.rs`): the
 //! table cache, bounded open files and paged metadata
-//! (`the design notes`, MEM-2).
+//! (MEM-2).
 //!
 //! # The seam: `CapFs`
 //!

@@ -21,7 +21,7 @@
 //! keeps is accepted. Readings the spec left open are in
 //! `aio_util/gclimb.rs`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_gclimb`.
+//! Run: `cargo test -p gluon-storage --release --test aio_gclimb`.
 
 mod aio_util;
 

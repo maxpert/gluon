@@ -36,7 +36,7 @@
 //!   failed read is just an error; a failed open is retried. After a fault
 //!   on a sync fires, the reopen or retry always follows a power loss
 //!   (`audit_util::power_loss`): never the same boot, never a process
-//!   crash (maintainer ruling, slice 030);
+//!   crash (slice 030);
 //! - `rot`: a crash may flip one synced bit of a store file (G8). The
 //!   reopen or a read may then fail with `Corruption`, and a recovery may
 //!   differ from the model only if the flip hit a WAL segment's header or
@@ -208,7 +208,7 @@ fn open_store(
         }
         match r {
             Ok(db) => {
-                // Slice 032 (maintainer ruling 4'): an open may succeed
+                // Slice 032 (ruling 4'): an open may succeed
                 // over a fired fault only (a) by releasing `RESERVE` and
                 // rerunning, or (b) without `RESERVE`, when the fault was
                 // out of space on `RESERVE` itself.
@@ -618,7 +618,7 @@ fn crash_cycles(seed: u64) -> (u64, usize) {
 fn crash_cycles_with_max_open_files_4() {
     // Per seed: (evicted, most tables held). A seed whose store never held
     // more than `MAX_OPEN` tables has nothing to evict (slice 029
-    // maintainer ruling), so the fixture check is across seeds.
+    // ruling), so the fixture check is across seeds.
     let runs = Mutex::new(Vec::new());
     for_each_seed(
         "crash_cycles_with_max_open_files_4",

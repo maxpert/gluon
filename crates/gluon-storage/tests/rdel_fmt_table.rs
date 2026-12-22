@@ -1,4 +1,4 @@
-//! Slice 049a §4.2 (`the design notes`):
+//! Slice 049a §4.2:
 //! the range-tombstone section round trip (design 05 §2.2, decisions 1
 //! and 2).
 //!

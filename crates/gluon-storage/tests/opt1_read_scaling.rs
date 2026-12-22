@@ -1,9 +1,9 @@
 //! Slice OPT1 speed proof for the packed read path (slice file, "Speed
-//! items from CD review", items 2 and 3, and the maintainer's measured
+//! items from CD review", items 2 and 3, and the measured
 //! context on `5dbd488`: packed dictionary gets serialise on locks, 689 /
 //! 1,480 / 6,401 ns per get at 1 / 4 / 8 readers against the raw twin's
-//! 506 / 608 / 791). **`#[ignore]`: the maintainer runs it with a
-//! token**, release, on a RAM disk, nothing else heavy running.
+//! 506 / 608 / 791). **`#[ignore]`: run it by
+//! hand**, release, on a RAM disk, nothing else heavy running.
 //!
 //! Stores (on `SimFs`, cached whole and warmed before timing, each opened
 //! under its fixture's options with a 64 MiB block cache and the default
@@ -49,7 +49,7 @@
 //! ```sh
 //! git worktree add $ram/main-5dbd488 5dbd488
 //! cp crates/gluon-storage/tests/opt1_read_scaling.rs $ram/main-5dbd488/crates/gluon-storage/tests/
-//! cd $ram/main-5dbd488 && GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage \
+//! cd $ram/main-5dbd488 && cargo test -p gluon-storage \
 //!     --release --test opt1_read_scaling -- --ignored --nocapture --test-threads 1 \
 //!     | grep 'cell=packed_get .* readers=1 '
 //! ```
@@ -57,8 +57,8 @@
 //! Then on the slice's tree:
 //!
 //! ```sh
-//! GLUON_OPT1_MAIN_1R_NS_RUNS=<ns> GLUON_OPT1_MAIN_1R_NS_ILV4=<ns> GLUON_RUN_APPROVAL=<token> \
-//!     scripts/heavy cargo test -p gluon-storage --release --test opt1_read_scaling \
+//! GLUON_OPT1_MAIN_1R_NS_RUNS=<ns> GLUON_OPT1_MAIN_1R_NS_ILV4=<ns> \
+//!     cargo test -p gluon-storage --release --test opt1_read_scaling \
 //!     -- --ignored --nocapture --test-threads 1
 //! ```
 
@@ -173,7 +173,7 @@ fn time_readers(db: &Db, keys: &[Vec<u8>], orders: &[Vec<usize>]) -> f64 {
 }
 
 #[test]
-#[ignore = "speed proof: the maintainer runs it with a token"]
+#[ignore = "speed proof, a long benchmark: run it by hand"]
 fn packed_get_scales_with_readers() {
     let gets = env_usize("GLUON_OPT1_SCALING_GETS", 100_000).max(1);
     let rounds = env_usize("GLUON_OPT1_SCALING_ROUNDS", 3).max(1);

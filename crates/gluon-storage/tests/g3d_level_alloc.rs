@@ -1,4 +1,4 @@
-//! Slice 041, maintainer ruling (implementer's test): a long scan across
+//! Slice 041, ruling (implementer's test): a long scan across
 //! a level of many tables makes a bounded number of allocations of 64 KiB
 //! or more, and that number does not grow with the table count.
 //!

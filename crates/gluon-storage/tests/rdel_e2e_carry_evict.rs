@@ -23,7 +23,7 @@
 //! would no longer hold; with one, GC drops nothing and the carry is
 //! 049d's.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_carry_evict`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_carry_evict`.
 
 mod rdel_e2e_util;
 

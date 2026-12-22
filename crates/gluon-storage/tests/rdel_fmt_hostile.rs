@@ -1,4 +1,4 @@
-//! Slice 049a §4.5 (`the design notes`):
+//! Slice 049a §4.5:
 //! hostile input, design 05 §2.5, every case.
 //!
 //! Each case is a checksum-valid table or manifest made by

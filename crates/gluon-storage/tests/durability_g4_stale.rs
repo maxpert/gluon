@@ -1,4 +1,4 @@
-//! Slice 031, red test 2 (G4, `the design notes`):
+//! Slice 031, red test 2 (G4):
 //! stale blocks. On ext4 `data=writeback` a region inside a file's size
 //! whose data never reached the disk can read back as an old block of a
 //! deleted file instead of zeros. `SimFs::set_stale_reads` models it: the
@@ -300,14 +300,13 @@ const ROUND0_GROUP: usize = 4;
 /// by its smallest and largest key, the first and last of its group.
 const PADDED: [usize; 4] = [0, ROUND0_GROUP - 1, ROUND0_GROUP, 2 * ROUND0_GROUP - 1];
 
-/// The manifest workload's key `i` of round `round`. Slice 033
-/// (maintainer ruling): keys are at most 1 KiB, so the pad that used to
-/// lengthen one key by up to 4 KiB is spread over the keys the manifest
-/// names in round 0 ([`PADDED`], in that order), each filled up to
-/// [`MAX_KEY`] bytes before the next takes the rest. A manifest edit names
-/// only a table's smallest and largest keys, so round 0 is flushed in two
-/// groups ([`ROUND0_GROUP`]) to give four such keys. Padding with `p` keeps
-/// each key in place in the round's order.
+/// The manifest workload's key `i` of round `round`. Slice 033: keys are at
+/// most 1 KiB, so the pad that used to lengthen one key by up to 4 KiB is
+/// spread over the keys the manifest names in round 0 ([`PADDED`], in that
+/// order), each filled up to [`MAX_KEY`] bytes before the next takes the rest.
+/// A manifest edit names only a table's smallest and largest keys, so round 0
+/// is flushed in two groups ([`ROUND0_GROUP`]) to give four such keys. Padding
+/// with `p` keeps each key in place in the round's order.
 fn mkey(tag: &str, round: usize, i: usize, pad: usize) -> Vec<u8> {
     let mut k = format!("{tag}-{round}-{i:03}").into_bytes();
     if round == 0 {

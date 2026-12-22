@@ -1,4 +1,4 @@
-//! Slice 049d §4.9 (`the design notes`):
+//! Slice 049d §4.9:
 //! **canaries**. Each planted bug (`page::canary::Canary`) must fail its
 //! named test, and each named test must pass with nothing planted.
 //! Compiled only with the cfg `gluon_canary`. A planted bug applies to the
@@ -9,7 +9,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_canary
+//!   cargo test -p gluon-storage --release --test rdel_e2e_canary
 //! ```
 //!
 //! | Canary | Planted bug | Named test |

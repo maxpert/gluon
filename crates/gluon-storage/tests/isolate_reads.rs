@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 6 (`the design notes`):
+//! Slice 059b §4 test 6:
 //! reads of an isolated table. After `compact_all` isolated an L1 table
 //! with one flipped key-page byte:
 //!

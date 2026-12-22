@@ -30,7 +30,7 @@
 //! Red on `main`: `write_locks`, `s3fifo_place` and `s3fifo_stats` are
 //! `todo!` stubs.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test s3fifo_concurrent`.
+//! Run: `cargo test -p gluon-storage --release --test s3fifo_concurrent`.
 
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};

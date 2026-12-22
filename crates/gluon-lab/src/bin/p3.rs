@@ -1,5 +1,4 @@
-//! Spike P3: page groups (slice 027, design 04 §8 experiments V1, V2, V6;
-//! results in `the design notes`).
+//! Spike P3: page groups (slice 027, design 04 §8 experiments V1, V2, V6).
 //!
 //! ```text
 //! p3 [all|v1|v2|v6|tie|k1|k2|k3] [--v1-mib N] [--v2-mib N] [--v6-mib N]

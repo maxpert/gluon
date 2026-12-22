@@ -1,4 +1,4 @@
-//! Slice 059c review 1 (`the design notes` §9): the WAL.
+//! Slice 059c review 1 (§9): the WAL.
 //!
 //! - **H2** ([`a_damaged_segment_newer_than_the_tail_is_lost`]): 2,000
 //!   synced, acknowledged puts over segments of 64 KiB, then the newest

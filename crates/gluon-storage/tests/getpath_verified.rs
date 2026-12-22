@@ -50,7 +50,7 @@
 //! totals with the same store before asserting ratios. Only this file's
 //! golden numbers pin the 8 B.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test getpath_verified`.
+//! Run: `cargo test -p gluon-storage --release --test getpath_verified`.
 
 mod g3c_util;
 mod g3d_util;
@@ -200,7 +200,7 @@ const MAIN_METADATA_LIVE: u64 = 17_308;
 /// once per table through `TABLE_OVERHEAD` (ruling Q2): in
 /// `metadata.live`, not in `resident_bytes()`.
 const COLUMN_HANDLE: u64 = 16;
-/// Slice 049a grew `TABLE_OVERHEAD` (accepted, maintainer's ruling): the
+/// Slice 049a grew `TABLE_OVERHEAD` (accepted by ruling): the
 /// spec's `Footer::rd: Option<FooterRd>`, `Table2::range_dels` and
 /// `TableMeta::rd` moved `size_of::<LoadedTable>()` from 656 B to 712 B
 /// and `size_of::<TableHandle>()` from 160 B to 200 B, so `TABLE_OVERHEAD`
@@ -209,21 +209,21 @@ const COLUMN_HANDLE: u64 = 16;
 /// `main`'s figure: `metadata.live` is `main`'s plus this plus the column.
 const LOADED_TABLE_GROWTH: u64 = 712 - 656;
 const TABLE_HANDLE_GROWTH: u64 = 200 - 160;
-/// Slice IL2 (design 06 §I.2.5; IL2 test-author, for the maintainer to
-/// confirm): `size_of::<LoadedTable>()` grows by the footer's
+/// Slice IL2 (design 06 §I.2.5):
+/// `size_of::<LoadedTable>()` grows by the footer's
 /// `ilv_map_pages: u32` (`Footer` goes from 56 B of fields under 8 B to
 /// 60, padded to 64: +8 B, measured at the red commit) and by level 0's
 /// offsets column, one `Vec<u32>` handle like its other columns (+24 B;
 /// empty, so 0 B of capacity, on this runs table). `TableHandle` does not
 /// change (no `TableMeta` field).
 const IL2_LOADED_TABLE_GROWTH: u64 = 8 + 24;
-/// Slice CB (footer codec fields; maintainer's ruling): `Footer` gains
+/// Slice CB (footer codec fields; by ruling): `Footer` gains
 /// `codec: FooterCodec` (`dicts: Vec<DictEntry>` 24 B, `packed_raw_bytes`
 /// 8 B, `dict_first` and `dict_pages` 4 B each, `codec_mask` 1 B: 41 B,
 /// padded to 48), so `size_of::<LoadedTable>()` grows by 48 B (measured:
 /// `metadata.live` 18,188 B against 18,140 B before this figure).
 const CB_LOADED_TABLE_GROWTH: u64 = 48;
-/// Slice OPT1 (CD review speed item 2; maintainer's ruling): the
+/// Slice OPT1 (CD review speed item 2; by ruling): the
 /// table's dictionary handle moves into `LoadedTable` as an
 /// `OnceLock<Box<TableDicts>>` (the `Box` pointer and the `OnceLock`'s
 /// state, padded: 16 B), so `size_of::<LoadedTable>()` grows by 16 B

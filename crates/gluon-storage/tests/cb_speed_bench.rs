@@ -1,13 +1,13 @@
 //! Slice CB, C4 and C5 speed proofs (design 06 §8.3: "parse ns ≤ 1.02×
-//! `main`", "open ns ≤ 1.02×"). `#[ignore]`: the maintainer runs them,
-//! release, on a RAM disk, nothing else heavy running, **once on `main`
+//! `main`", "open ns ≤ 1.02×"). `#[ignore]`: run them by
+//! hand, release, on a RAM disk, nothing else heavy running, **once on `main`
 //! and once on the slice's tree**, and compares the rows. The file uses
 //! only APIs `main` has (`Table2Builder`, `Table2::open`, `context()`,
 //! `parse_key_page`, `KeyPageView::parse_with_kernels`), so it is copied
 //! into a `main` worktree unchanged:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//! cargo test -p gluon-storage --release \
 //!     --test cb_speed_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!

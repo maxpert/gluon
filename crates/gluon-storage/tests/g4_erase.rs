@@ -1,4 +1,4 @@
-//! Slice 043, maintainer ruling 2 (implementer tests): **a deleted
+//! Slice 043, ruling 2 (implementer tests): **a deleted
 //! table's cached pages leave the block cache**, their charges released.
 //!
 //! Without that, at `key_page_share` 100, the protected key pages of

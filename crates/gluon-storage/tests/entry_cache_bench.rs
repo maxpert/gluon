@@ -18,12 +18,12 @@
 //! profiled run; this file is the slice-owned fallback, single reader.
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> GLUON_EC_BENCH=1 GLUON_BENCH_DIR=$ram/bench \
-//!   scripts/heavy cargo test -p gluon-storage --release --test entry_cache_bench -- --ignored --nocapture
+//! GLUON_EC_BENCH=1 GLUON_BENCH_DIR=$ram/bench \
+//!   cargo test -p gluon-storage --release --test entry_cache_bench -- --ignored --nocapture
 //! ```
 //!
 //! Opt-in twice: `#[ignore]`, and `GLUON_EC_BENCH=1`. The store lives under
-//! `$GLUON_BENCH_DIR` (required: a RAM disk, `the guidelines`), in
+//! `$GLUON_BENCH_DIR` (required: a RAM disk), in
 //! `entry-cache-<keys>`, loaded once (marker file `LOADED`) and kept.
 //! Knobs: `GLUON_EC_BENCH_KEYS` (1,000,000), `GLUON_EC_BENCH_OPS`
 //! (1,000,000 measured, after as many warm-up ops),
@@ -219,7 +219,7 @@ fn store(n: u64) -> PathBuf {
     let root = std::env::var_os("GLUON_BENCH_DIR")
         .map(PathBuf::from)
         .expect(
-            "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark data \
+            "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark data \
          never touches the SSD)",
         );
     root.join(format!("entry-cache-{n}"))

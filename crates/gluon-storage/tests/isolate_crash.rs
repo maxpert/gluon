@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 5 (`the design notes`):
+//! Slice 059b §4 test 5:
 //! a crash test over the failed-job path, across seeds.
 //!
 //! Per seed: a fork of slice 059's fixture (`verify_util`) with one

@@ -49,7 +49,7 @@
 //!   [the pages it read]". Observed as `forge::check_paged` does: the
 //!   repeat walk (warm cache) reads that page from the file again.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_shell`.
+//! Run: `cargo test -p gluon-storage --release --test rev_shell`.
 
 mod g1_util;
 mod g2_util;

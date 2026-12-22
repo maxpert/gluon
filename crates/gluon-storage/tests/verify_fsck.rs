@@ -1,5 +1,5 @@
 //! Slice 059 §3 tests 9 and 5's `gluon-fsck` half
-//! (`the design notes` §2.2): the built binary
+//! (§2.2): the built binary
 //! (`CARGO_BIN_EXE_gluon-fsck`) on stores in `StdFs` directories under
 //! `$TMPDIR` (the RAM disk):
 //!

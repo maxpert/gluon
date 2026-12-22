@@ -1,7 +1,7 @@
 # Fuzz targets
 
 libFuzzer targets for the rule "corrupt input is an error, never a panic, an out-of-bounds access
-or an unbounded allocation" (production-readiness TST-2). The crate is outside the main workspace
+or an unbounded allocation" (TST-2). The crate is outside the main workspace
 and needs a nightly toolchain, not `cargo-fuzz`: `.cargo/config.toml` holds the flags.
 
 | Target | Input | Reseals |
@@ -14,15 +14,15 @@ and needs a nightly toolchain, not `cargo-fuzz`: `.cargo/config.toml` holds the 
 | `manifest` | `CURRENT`, the manifest header and records of edits, with two real tables and a log beside them | all of them; a control byte leaves one broken, unknown or cut |
 | `get_map` | up to 8 get-map pages, the key page count and first page they are checked against, and an interleaved table to read with them | the page trailers; optionally each page's header |
 
-From this directory, with `$ram` a RAM disk (`the guidelines`):
+From this directory, with `$ram` a RAM disk:
 
 ```sh
 export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp
 export ASAN_OPTIONS=detect_odr_violation=0:quarantine_size_mb=16
-../scripts/heavy cargo +nightly build --release
+cargo +nightly build --release
 t=packed   # or another target
 mkdir -p $ram/corpus/$t $ram/artifacts
-../scripts/heavy $ram/target/aarch64-apple-darwin/release/$t $ram/corpus/$t \
+$ram/target/aarch64-apple-darwin/release/$t $ram/corpus/$t \
   -max_total_time=180 -max_len=4090 -timeout=5 -rss_limit_mb=1024 -malloc_limit_mb=1 \
   -artifact_prefix=$ram/artifacts/ -print_final_stats=1
 ```

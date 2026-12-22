@@ -14,7 +14,7 @@
 //! - L2: while a flush has sealed the memtable but not installed its table
 //!   (here: forever, because the table `create` failed), `get`,
 //!   `multi_get`, `scan` and `scan_at` read the sealed memtable.
-//! - maintainer ruling on round 1: `Options::max_batch_bytes` bounds a
+//! - Ruling on round 1: `Options::max_batch_bytes` bounds a
 //!   batch's encoded body. A larger batch is `InvalidArgument` and does not
 //!   poison. Review round 2: the option itself is capped at 256 MiB, so
 //!   one batch cannot push a flushed table's index block past its `u32`
@@ -810,7 +810,7 @@ fn l2_reads_see_the_sealed_memtable_after_its_flush_fails() {
 }
 
 // ---------------------------------------------------------------------------
-// max_batch_bytes (maintainer ruling on round 1)
+// max_batch_bytes (ruling on round 1)
 
 /// A batch whose encoded body is over `max_batch_bytes` is
 /// `InvalidArgument`, sync or not, changes nothing and does not poison: the

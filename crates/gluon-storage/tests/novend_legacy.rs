@@ -1,4 +1,4 @@
-//! Slice 060 §4.4 (`the design notes`):
+//! Slice 060 §4.4:
 //! **old pages parse identically** (ruling R1 (A): `NO_VEND` is page-level
 //! only; a key page with `NO_VEND` clear and `vheap_len` 0 stays valid).
 //!
@@ -23,7 +23,7 @@
 //! table; the checks above are what it runs on the key, run and index
 //! pages (reported in the red-commit report).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test novend_legacy`.
+//! Run: `cargo test -p gluon-storage --release --test novend_legacy`.
 
 mod g1_util;
 mod g2_util;

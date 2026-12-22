@@ -36,7 +36,7 @@
 //! the same spans (5- and 6-page groups: 12 groups are 60 or 61 pages, 13
 //! are 65 or more).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_scan_reads`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_scan_reads`.
 
 mod audit_util;
 mod g1_util;

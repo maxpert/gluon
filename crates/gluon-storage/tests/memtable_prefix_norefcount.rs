@@ -1,4 +1,4 @@
-//! Slice 016, requirement 2 (`the design notes`):
+//! Slice 016, requirement 2:
 //! a lookup or a range step writes no shared reference count.
 //!
 //! # Why this is a source check

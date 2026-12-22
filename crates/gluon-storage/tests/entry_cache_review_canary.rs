@@ -4,7 +4,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test entry_cache_review_canary
+//!   cargo test -p gluon-storage --release --test entry_cache_review_canary
 //! ```
 //!
 //! # L1: an absent entry with `vseq = 0` and a reader that loaded `S` first

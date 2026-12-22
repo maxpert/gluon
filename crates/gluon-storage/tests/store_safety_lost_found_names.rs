@@ -1,4 +1,4 @@
-//! Slice 026, maintainer ruling on reading 9: names in `lost/`.
+//! Slice 026, ruling on reading 9: names in `lost/`.
 //!
 //! - **(i) Never overwrite.** When `lost/<name>` already exists, open
 //!   moves the table to `<name>.1`, `.2`, and so on: the first free suffix.

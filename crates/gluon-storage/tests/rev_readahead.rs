@@ -1,7 +1,6 @@
-//! Slice 048b, ruling R6 (`the design notes`
-//! §10): `DbIter`'s read-ahead size, forward and reverse, pinned at the
-//! engine level (a store on `SimFs` behind `g3d_util::LogFs`, which logs
-//! every table read).
+//! Slice 048b, ruling R6 (§10): `DbIter`'s read-ahead size, forward and
+//! reverse, pinned at the engine level (a store on `SimFs` behind
+//! `g3d_util::LogFs`, which logs every table read).
 //!
 //! # The pinned rule
 //!
@@ -26,7 +25,7 @@
 //! - a level hands the size from one table to the next (R2: "as
 //!   forward").
 //!
-//! **Open (for the maintainer):** if R6 means a different first size for
+//! **Open:** if R6 means a different first size for
 //! a limit-less iterator (for example a fixed hint), change
 //! [`FIRST_GROUPS`]; every expectation here derives from these three
 //! constants. The forward tests pass on the base (they pin 048a's
@@ -39,7 +38,7 @@
 //! (cold after a reopen) and none (ruling 6 of slice 041: the same
 //! adaptive rule, from the files).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_readahead`.
+//! Run: `cargo test -p gluon-storage --release --test rev_readahead`.
 
 mod g3c_util;
 mod g3d_util;

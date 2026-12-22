@@ -1,4 +1,4 @@
-//! Slice 059c re-review 9 (`the design notes` §27 (b)),
+//! Slice 059c re-review 9 (§27 (b)),
 //! the implementer's pin beside `repair_review10_marker.rs`: a floor marker
 //! is ignored only while a live manifest reads with its `log_number` below
 //! the marked segment. With the manifest really lost (no `CURRENT`), every

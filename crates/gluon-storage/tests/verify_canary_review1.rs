@@ -1,4 +1,4 @@
-//! Slice 059 review 1, L2 (`the design notes` §8):
+//! Slice 059 review 1, L2 (§8):
 //! **planted-bug canaries** for the I/O class and the charges, in the
 //! pattern of `tests/verify_canary.rs`. Each planted bug
 //! (`gluon_storage::verify::canary::Canary`) must fail its named test
@@ -9,7 +9,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test verify_canary_review1
+//!   cargo test -p gluon-storage --release --test verify_canary_review1
 //! ```
 //!
 //! | Canary | Planted bug | Named test |

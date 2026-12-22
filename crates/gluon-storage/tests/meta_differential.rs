@@ -30,7 +30,7 @@
 //!
 //! Seeds: `GLUON_META_SEEDS` (default 10), `GLUON_META_SEED` replays one.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_differential`.
+//! Run: `cargo test -p gluon-storage --release --test meta_differential`.
 
 mod meta_util;
 

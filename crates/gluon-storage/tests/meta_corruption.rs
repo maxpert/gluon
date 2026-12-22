@@ -29,7 +29,7 @@
 //! Red on `main`: every table is loaded whole, so each failing get reads
 //! the region.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_corruption`.
+//! Run: `cargo test -p gluon-storage --release --test meta_corruption`.
 
 mod g1_util;
 mod g2_util;

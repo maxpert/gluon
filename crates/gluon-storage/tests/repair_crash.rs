@@ -1,4 +1,4 @@
-//! Slice 059c §4 test 6 (`the design notes`): crash
+//! Slice 059c §4 test 6: crash
 //! safety of the install order (§2.6).
 //!
 //! The store: the fixture (`repair_util`) with the middle key page of an

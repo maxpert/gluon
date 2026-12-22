@@ -1,10 +1,10 @@
 //! Slice 038 follow-up (speed pass): read microbenchmarks, table v2 against
 //! v1 holding the same keys, interleaved A/B, at the scalar level and the
-//! best level this CPU has, plus the space table. `#[ignore]`: run with
-//! approval, release, on a RAM disk, nothing else heavy running:
+//! best level this CPU has, plus the space table. `#[ignore]`: run by
+//! hand, release, on a RAM disk, nothing else heavy running:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> GLUON_BENCH_DIR=$ram/bench scripts/heavy cargo test \
+//! GLUON_BENCH_DIR=$ram/bench cargo test \
 //!     -p gluon-storage --release --test g3a_read_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!
@@ -156,7 +156,7 @@ fn build_both(
 }
 
 #[test]
-#[ignore = "benchmark: run with approval (the guidelines Checkpoint)"]
+#[ignore = "a long benchmark: run it by hand"]
 fn v2_against_v1_get_value_and_iterate() {
     let n = env_count("GLUON_G3A_BENCH_ENTRIES", 200_000);
     let vlen = env_count("GLUON_G3A_BENCH_VALUE", 100) as usize;
@@ -267,7 +267,7 @@ fn v2_against_v1_get_value_and_iterate() {
 }
 
 #[test]
-#[ignore = "benchmark: run with approval (the guidelines Checkpoint)"]
+#[ignore = "a long benchmark: run it by hand"]
 fn space_v2_against_v1() {
     let n = env_count("GLUON_G3A_SPACE_ENTRIES", 20_000);
     let keys = keys(n, 0x0038_5ACE);

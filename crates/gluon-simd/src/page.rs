@@ -1,5 +1,5 @@
 //! `GB2` page kernels (slice 035, G2): K1 at 4,088 and 4,096 bytes, K4,
-//! K10 to K13 and K15. See `the design notes`,
+//! K10 to K13 and K15. See slice 035,
 //! design 04 §1.3, §2.2, §3.4 and §5.1, and design 03 §9.2 to §9.4.
 //!
 //! Every public function in this module is the **scalar reference** of one

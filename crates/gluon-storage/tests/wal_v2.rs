@@ -1,4 +1,4 @@
-//! Slice 033 (`the design notes`): WAL v2, red tests 1, 2
+//! Slice 033: WAL v2, red tests 1, 2
 //! and 6. (Red test 3 is in `durability_g14_torn.rs` and
 //! `durability_g4_stale.rs`, 4 in the wired crash suites and `audit_util`,
 //! 5 in `durability_audit_f3.rs` and `durability_audit_rulings.rs`, 7 in
@@ -15,7 +15,7 @@
 //! - **Refusals** (red test 2): a v1 segment is refused with
 //!   `InvalidArgument` naming the WAL version; a record one past each limit
 //!   (key, value, body, ops) is refused at write and is a bad record at
-//!   recovery. maintainer rulings on the slice: a v1 segment header is
+//!   recovery. Rulings on the slice: a v1 segment header is
 //!   refused anywhere, including newer than the v2 chain (ruling 6); a
 //!   record whose `synced_end` is past its own offset, or lower than the
 //!   previous record's in the segment, is a bad record (ruling 7).
@@ -25,7 +25,7 @@
 //!   header may refuse, and then a non-paranoid open recovers the prefix.
 //!
 //! The record layout (version 2, 32-byte header, little-endian; the
-//! maintainer's 32-byte ruling on the slice):
+//! 32-byte ruling on the slice):
 //!
 //! ```text
 //! 0x00 u32 body_len  0x04 u8 version = 2  0x05 u8 kind  0x06 u16 flags
@@ -787,7 +787,7 @@ fn a_store_with_a_v1_wal_is_refused_by_open() {
     }
 }
 
-/// maintainer ruling 6 (slice 033): a v1 segment header is refused with
+/// Ruling 6 (slice 033): a v1 segment header is refused with
 /// `InvalidArgument` wherever it is, including as a segment newer than the
 /// v2 chain that would otherwise be garbage: off the chain (`prev_end`
 /// does not match), past a gap, on the chain as the tail, with and without
@@ -879,7 +879,7 @@ fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
     }
 }
 
-/// the maintainer's 32-byte-header ruling: `synced_end` is a u32 segment
+/// The 32-byte-header ruling: `synced_end` is a u32 segment
 /// offset, so `wal_segment_bytes` above `u32::MAX` is refused at open with
 /// `InvalidArgument` (one past, 2^33, and `u64::MAX`), on a new store and
 /// on an existing one, and the refused open creates or changes no file;
@@ -919,7 +919,7 @@ fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
     assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
 }
 
-/// maintainer ruling 7 (slice 033): a record whose `synced_end` is bad is
+/// Ruling 7 (slice 033): a record whose `synced_end` is bad is
 /// a bad record, though its checksum, `head_check` and link verify. Bad
 /// means past the record's own offset, or lower than the `synced_end` of
 /// the record before it in the same segment. In the tail, the tail ends
@@ -980,7 +980,7 @@ fn a_synced_end_past_the_records_own_offset_is_a_bad_record() {
     bad_synced_end("first record, synced_end 65", &recs, 0);
 }
 
-/// maintainer ruling (slice 033, open item 2): a `synced_end` below the
+/// Ruling (slice 033, open item 2): a `synced_end` below the
 /// segment header's length (64) is a bad record: on the first record (63
 /// and 0) and on a later one (0, also lower than the previous record's).
 #[test]

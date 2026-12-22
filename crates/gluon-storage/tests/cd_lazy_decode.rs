@@ -48,7 +48,7 @@
 //!
 //! Seeds: none (every fixture is fixed). Every failure names its fixture.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test cd_lazy_decode`.
+//! Run: `cargo test -p gluon-storage --release --test cd_lazy_decode`.
 
 mod audit_util;
 mod cc_util;

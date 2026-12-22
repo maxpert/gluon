@@ -25,7 +25,7 @@
 //! (`Direct`). Ruling R1: an engine scan sizes its first read from its
 //! limit ([`g3d_util::hint_groups`]); a full scan (`limit = usize::MAX`)
 //! reads 64 pages from the first read, then 64-page spans. User scans of a store with no block cache follow the
-//! adaptive rule too (maintainer ruling 6; tested in
+//! adaptive rule too (ruling 6; tested in
 //! `g3d_short_scan.rs`); only compaction keeps 64-page reads.
 //!
 //! On `main`, every cached read is 64 pages from the first: the cached and

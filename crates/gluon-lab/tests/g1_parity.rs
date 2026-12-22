@@ -1628,7 +1628,7 @@ fn as_lab_table(g: &g1::GroupRegion, c: usize, o: usize) -> GroupTable {
 /// `g = R - 1` (the device whose calibration gave `R`). Cells of
 /// `GLUON_R1_MIB` MiB (default 16), `GLUON_R1_GETS` gets (default 20,000).
 #[test]
-#[ignore = "measurement (R1): run with approval, on a RAM disk"]
+#[ignore = "measurement (R1): run by hand, on a RAM disk"]
 fn r1_report() {
     let mib = env_count("GLUON_R1_MIB", 16);
     let gets = env_count("GLUON_R1_GETS", 20_000);

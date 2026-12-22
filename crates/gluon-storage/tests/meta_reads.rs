@@ -25,7 +25,7 @@
 //! Red on `main` through the 2× fixture: the table cache evicts whole
 //! tables and reloads `[filter_first, footer)` on a miss.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_reads`.
+//! Run: `cargo test -p gluon-storage --release --test meta_reads`.
 
 mod meta_util;
 

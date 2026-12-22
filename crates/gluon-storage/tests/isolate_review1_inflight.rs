@@ -1,8 +1,7 @@
-//! Slice 059b review 1, L2 (`the design notes`
-//! §9): no false stop-trigger error while an L0 compaction is in flight.
-//! While an L0 compaction is claimed, a write at the stop trigger keeps
-//! waiting; the bad-table error is reported only when no compaction that
-//! could shrink L0 is running.
+//! Slice 059b review 1, L2 (§9): no false stop-trigger error while an L0
+//! compaction is in flight. While an L0 compaction is claimed, a write at the
+//! stop trigger keeps waiting; the bad-table error is reported only when no
+//! compaction that could shrink L0 is running.
 //!
 //! The store (`isolate_review1_util`, `Threads`, L0 triggers 2 and 4): the
 //! middle L1 table `T` rots one key page at rest.

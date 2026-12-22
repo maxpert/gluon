@@ -1,4 +1,4 @@
-//! Slice 036 (`the design notes`, DUR-3): the
+//! Slice 036 (DUR-3): the
 //! manifest rolls while the store is open. Acceptance 1, 2, 3, 6 and the
 //! speed report of 8; the crash and poison harness (4, 5) is
 //! `manifest_roll_crash.rs`.

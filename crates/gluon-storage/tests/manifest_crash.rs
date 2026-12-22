@@ -1,5 +1,5 @@
-//! Slice 004 (manifest): tests for `the design notes`,
-//! against the format and interface of `the design notes` §P4.
+//! Slice 004 (manifest): tests for the slice's criteria, against the format
+//! and interface of m0-plan §P4.
 //!
 //! - A spec encoder and decoder (`header_bytes`, `record`, `payload`,
 //!   `current_bytes`, `parse_manifest`), written from P4 without looking at
@@ -26,7 +26,7 @@
 //! durable in setup, and an unacknowledged state stays a candidate until a
 //! later operation is acknowledged.
 //!
-//! Interpretations of P4 these tests rely on (confirmed by the maintainer
+//! Interpretations of P4 these tests rely on (confirmed
 //! as decisions 1 and 3, and moved to frame v1 by decision 7 of review
 //! round 1):
 //! - Header: `flags` = 0; bytes 0x18..0x20 hold the `u64` LE nonce, which

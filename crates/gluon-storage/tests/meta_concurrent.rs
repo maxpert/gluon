@@ -16,7 +16,7 @@
 //!
 //! Seeds: `GLUON_META_SEEDS` (default 2) pick the readers' keys.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_concurrent`.
+//! Run: `cargo test -p gluon-storage --release --test meta_concurrent`.
 
 mod meta_util;
 

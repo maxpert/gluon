@@ -16,7 +16,7 @@
 //! test runs in release builds only, where the insert goes through.
 //!
 //! A counting `GlobalAlloc` that forwards to `System` (allowed in test
-//! binaries by `the guidelines` rule 5) tracks live allocations. The test loads a
+//! binaries) tracks live allocations. The test loads a
 //! memtable, replaces every entry once, drops the memtable, then flushes the
 //! epoch collector until its deferred frees have run, and asserts that the
 //! live allocation count is back to where it started (within a small slack

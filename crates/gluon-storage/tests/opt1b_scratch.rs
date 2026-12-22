@@ -30,7 +30,7 @@
 //! This binary holds one test, so no other test's threads touch the
 //! process-wide thread numbering the shards are picked by.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test opt1b_scratch`.
+//! Run: `cargo test -p gluon-storage --release --test opt1b_scratch`.
 
 mod audit_util;
 mod cc_util;

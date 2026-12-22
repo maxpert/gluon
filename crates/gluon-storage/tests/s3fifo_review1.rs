@@ -18,7 +18,7 @@
 //!   insert finds nothing to evict and is bypassed: `admit`'s room check
 //!   is what keeps the entries plus the ghost within the shard.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test s3fifo_review1`.
+//! Run: `cargo test -p gluon-storage --release --test s3fifo_review1`.
 
 use std::sync::Arc;
 

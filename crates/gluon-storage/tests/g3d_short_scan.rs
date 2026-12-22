@@ -44,7 +44,7 @@
 //! test accepts either: reads equal the rule's for one of the two, and
 //! the cache holds (and the scan verified) exactly the pages of one of the
 //! two. The same scans on a store with no block cache
-//! (`block_cache_bytes = 0`, maintainer ruling 6) read by the same rule
+//! (`block_cache_bytes = 0`, ruling 6) read by the same rule
 //! and cache nothing: only compaction keeps 64-page reads.
 //!
 //! **Ruling R1:** an engine scan's first read per table is sized from its
@@ -399,7 +399,7 @@ fn a_short_cold_engine_scan_reads_verifies_and_caches_what_it_reaches() {
     engine_short_scans(8 << 20);
 }
 
-/// maintainer ruling 6: a store with no block cache
+/// Ruling 6: a store with no block cache
 /// (`block_cache_bytes = 0`) also reads user scans adaptively (the
 /// limit's hint, ruling R1, then doubling), not 64 pages from the start;
 /// only compaction keeps 64-page reads

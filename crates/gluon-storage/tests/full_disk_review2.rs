@@ -19,7 +19,7 @@
 //!   call succeeded still records the names already moved, so the report
 //!   of the rerun names every file the open set aside: for stray tables
 //!   and for damaged WAL segments.
-//! - Damaged WAL segments are never deleted (maintainer ruling on review
+//! - Damaged WAL segments are never deleted (ruling on review
 //!   round 2: a pre-existing medium finding, fixed here). An open that
 //!   installs its manifest and then fails, or loses power, before it has
 //!   set the damaged segments aside must not leave them to the next open

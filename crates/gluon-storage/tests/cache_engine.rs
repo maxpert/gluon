@@ -20,7 +20,7 @@
 //!
 //! - **Bound.** With no read in flight, `cache_usage() <= block_cache_bytes`
 //!   (the excess of one entry per shard is transient, during an insert).
-//! - **Fill** (maintainer ruling). Point reads and user scans fill the
+//! - **Fill**. Point reads and user scans fill the
 //!   cache; flush and compaction reads do not: after flushes and
 //!   compactions but no read, `cache_usage()` is 0. Index and filter blocks
 //!   stay outside the cache, so flushing and opening tables charge nothing
@@ -392,7 +392,7 @@ fn flush_and_compaction_do_not_fill_the_cache() {
     assert!(s.db.cache_usage() > 0, "point reads filled nothing");
 }
 
-/// User scans fill the cache (maintainer ruling, RocksDB parity:
+/// User scans fill the cache (RocksDB parity:
 /// `ReadOptions::fill_cache` defaults to true for iterators too): a second
 /// scan over the same range reads nothing. The store has an L1 and an L0
 /// table, so both the level and the L0 iterators are covered. A full scan

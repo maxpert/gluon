@@ -49,7 +49,7 @@
 //! Not tested here (no observable hook): the record prefetch (a
 //! microbenchmark's, §I.8 IL5's proof).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_get_reads`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_get_reads`.
 
 mod audit_util;
 mod g1_util;

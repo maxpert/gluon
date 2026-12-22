@@ -10,7 +10,7 @@
 //! and ILV. The existing `compact_all_target` keeps passing (the
 //! implementer's impacted set).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ce_cut`.
+//! Run: `cargo test -p gluon-storage --release --test ce_cut`.
 
 mod audit_util;
 mod cc_util;

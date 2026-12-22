@@ -3,9 +3,9 @@
 //!
 //! ```sh
 //! # 1M keys:
-//! scripts/heavy cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
+//! cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
 //! # 1M and 10M keys (10M takes a few minutes and about 2 GiB of disk):
-//! GLUON_GET_CHAIN_BENCH_10M=1 scripts/heavy cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
+//! GLUON_GET_CHAIN_BENCH_10M=1 cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
 //! ```
 //!
 //! The store is the payoff doc's shape (`simd-payoff-2026-12-12.md`,

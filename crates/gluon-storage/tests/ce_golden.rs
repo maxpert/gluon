@@ -36,7 +36,7 @@
 //!   engine's compaction output (raw L0 input, compression on) equals the
 //!   reference under the output's identity.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ce_golden`.
+//! Run: `cargo test -p gluon-storage --release --test ce_golden`.
 
 mod audit_util;
 mod cc_util;

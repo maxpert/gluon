@@ -15,7 +15,7 @@
 //! armed thread only; tests run one at a time. `getpath_alloc` and
 //! `g5_alloc` stay as they are.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test meta_alloc`.
 
 mod meta_util;
 

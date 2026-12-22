@@ -1,4 +1,4 @@
-//! Slice 059c review 1 (`the design notes` §9): what
+//! Slice 059c review 1 (§9): what
 //! happens around the commit point.
 //!
 //! - **H1, EIO on a footer** ([`eio_on_a_footer_does_not_fail_the_repair`]):

@@ -26,7 +26,7 @@
 //! Every body runs under a watchdog (a channel's `recv_timeout`, no
 //! sleeps).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_m1_room`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_m1_room`.
 
 mod rdel_e2e_util;
 

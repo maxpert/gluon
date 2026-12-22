@@ -1,4 +1,4 @@
-//! Slice 019 (`the design notes`), acceptance 1 and 3:
+//! Slice 019, acceptance 1 and 3:
 //! the scan merge against a copy of the `MergingIter`/`scan` it replaces,
 //! at every SIMD level this CPU has.
 //!

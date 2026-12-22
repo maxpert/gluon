@@ -1,10 +1,10 @@
-//! Slice 059c re-review 6 (`the design notes` §21, §22):
+//! Slice 059c re-review 6 (§21, §22):
 //! the old WAL segments leave `wal/` after a committed repair one durable
 //! removal at a time, so that no power loss, whatever subset of `wal/`'s
 //! pending directory operations it keeps (G3, `SimFs::crash_keeping_dir_ops`),
 //! lets a repair or an open replay a record past a damaged record of the
 //! old chain. Ported from the reviewer's
-//! `baselines/repair-poc-2026-12-17/review7_reorder_scratch.rs`.
+//! scratch test.
 //!
 //! **Finding 1.** §19's fix removes the segments `T` down to `j` in
 //! descending order and relies on a power loss keeping a prefix of those

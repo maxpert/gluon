@@ -1,4 +1,4 @@
-//! Shared helpers for slice 032 (`the design notes`), a
+//! Shared helpers for slice 032, a
 //! full disk never leaves the store unopenable: options, the acknowledged
 //! model, the `RESERVE` checks, the zero-mutation check of a read-only open,
 //! and [`RecFs`], an `Fs` that records every mutating call.
@@ -618,7 +618,7 @@ impl Fs for Fwd {
 }
 
 /// `dir/RESERVE.tmp`, the file an open grows `RESERVE` through (review
-/// round 1, maintainer ruling 1).
+/// round 1, ruling 1).
 pub fn reserve_tmp_path() -> PathBuf {
     dir().join(RESERVE_TMP)
 }

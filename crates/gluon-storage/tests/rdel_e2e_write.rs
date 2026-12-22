@@ -1,4 +1,4 @@
-//! Slice 049d §4.1 (`the design notes`):
+//! Slice 049d §4.1:
 //! the write path and replay of range deletes.
 //!
 //! - `Db::delete_range` returns its sequence; within one batch a put then
@@ -18,7 +18,7 @@
 //!   op.
 //! - The queue (P9's shape, small).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_write`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_write`.
 
 mod rdel_e2e_util;
 

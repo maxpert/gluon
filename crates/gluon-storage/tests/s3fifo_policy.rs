@@ -25,7 +25,7 @@
 //!   one, once full), the most recent evictions: the newest evicted key is
 //!   in it and a key evicted twice the shard's entries ago is not.
 //!
-//! **Readings the slice did not settle** (for the maintainer):
+//! **Readings the slice did not settle:**
 //!
 //! - §2.1 and §4.2 say promotion out of small at **frequency > 0**; the
 //!   tool's `s3fifo` model, whose -12.6% the slice names as the target,
@@ -43,7 +43,7 @@
 //!
 //! Red on `main`: the diagnostics are `todo!` stubs.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test s3fifo_policy`.
+//! Run: `cargo test -p gluon-storage --release --test s3fifo_policy`.
 
 use std::sync::Arc;
 

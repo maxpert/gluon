@@ -1,10 +1,10 @@
 //! Slice 034 (G1), acceptance 9: speed. A targeted microbenchmark, `GB2`
 //! against `GB1`, interleaved A/B. It reports and sets no bound (G2 makes
-//! the kernels fast). `#[ignore]`: run it with approval, release, on a RAM
+//! the kernels fast). `#[ignore]`: run it by hand, release, on a RAM
 //! disk, with nothing else heavy running:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//! cargo test -p gluon-storage --release \
 //!     --test g1_bench -- --ignored --nocapture
 //! ```
 //!
@@ -113,7 +113,7 @@ fn median(v: &mut [f64]) -> f64 {
 }
 
 #[test]
-#[ignore = "benchmark: run with approval, release, on a RAM disk"]
+#[ignore = "benchmark: run by hand, release, on a RAM disk"]
 fn gb2_against_gb1_build_and_parse_ns_per_entry() {
     let n = env_count("GLUON_G1_BENCH_ENTRIES", 200_000) as usize;
     let rounds = env_count("GLUON_G1_BENCH_ROUNDS", 7).max(2) as usize;

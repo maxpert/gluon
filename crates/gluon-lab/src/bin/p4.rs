@@ -1,6 +1,6 @@
 //! Spike P4 measurement: key-only pages (`C` = 0, every value in the
 //! group's run) against inline pages, with SIMD and at scalar, timed and
-//! profiled (`the design notes`).
+//! profiled.
 //!
 //! ```text
 //! p4 run --keys N --value V --dir DIR [--cells ABCD] [--gb1 1]
@@ -18,7 +18,7 @@
 //! one version per key at `seq = i + 1`, values of exactly `V` pseudo-random
 //! bytes. Gets are uniform random hits at the latest snapshot.
 //!
-//! **P4b** (`the design notes`): cached cells read through
+//! **P4b**: cached cells read through
 //! `ViewSrc` (headers decoded once, value prefetch), scans lend their
 //! values (`scan_lent`) and the op reads each returned value's length,
 //! first and last byte, and file scans apply the whole-run rule. Flags pick
@@ -35,7 +35,8 @@
 //! by stage are printed.
 //!
 //! Before each timed run `p4` waits until no other benchmark binary runs
-//! and no other `scripts/heavy` slot is held, and records the load average.
+//! and no other build or benchmark slot (`gluon-heavy` in the temp
+//! directory) is held, and records the load average.
 //! Every cell prints a `raw {json}` line.
 
 use std::cell::Cell;
@@ -144,8 +145,8 @@ fn load_avg() -> String {
         .to_string()
 }
 
-/// This process and its ancestors (to tell our own `scripts/heavy` slot
-/// from others').
+/// This process and its ancestors (to tell our own `gluon-heavy` slot from
+/// others').
 fn ancestors() -> Vec<u32> {
     let mut v = vec![std::process::id()];
     let mut p = std::os::unix::process::parent_id();

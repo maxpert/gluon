@@ -16,8 +16,7 @@
 //!   --cache-trace c.trace
 //! ```
 //!
-//! The record has 969,059 events, exactly as the 2026-12-16 baseline's
-//! (`the design notes`), and
+//! The record has 969,059 events, exactly as the 2026-12-16 baseline's, and
 //! `cache_replay` gives the same numbers on it: today 306,312 timed misses
 //! (equal to the run's `query_read_ops`, 0 replay mismatches), `s3fifo`
 //! 267,601 (-12.64%), `s3fifo-1` 268,300 (-12.41%). Every insert in it is a

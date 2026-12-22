@@ -15,7 +15,7 @@
 //!     out_of_line_values, raw_fallback_values, packed_stored_bytes }
 //! ```
 //!
-//! Ruling 1 (maintainer, OPT1 review): `Db::stats` does no I/O. It
+//! Ruling 1 (OPT1 review): `Db::stats` does no I/O. It
 //! reports what the loaded footers, the manifest and the in-memory
 //! counters know; every call here is checked to read no table file (a
 //! [`LogFs`], every table loaded first). The counts that need a key-page
@@ -23,8 +23,8 @@
 //! verify report's, per table, a raw fallback counted against the open
 //! options' `compression.min_value_bytes`.
 //!
-//! The names are the test-author's reading of §I.6's list (the slice file
-//! names none; see the report's ambiguities).
+//! The names are this test's reading of §I.6's list (the slice file
+//! names none).
 //!
 //! # Per level (what the tables hold)
 //!
@@ -62,7 +62,7 @@
 //!   (`table2::ilv_value_hashes`): each covered page of each key page is
 //!   either hashed or lent under the memo.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test stats_ilv`.
+//! Run: `cargo test -p gluon-storage --release --test stats_ilv`.
 
 mod audit_util;
 mod g1_util;

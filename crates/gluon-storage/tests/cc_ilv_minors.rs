@@ -33,7 +33,7 @@
 //! `IlvRepairOwnedUncharged` fails 6, `RewordsParserFaults` leaves 4
 //! passing with every detail reworded.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test cc_ilv_minors`.
+//! Run: `cargo test -p gluon-storage --release --test cc_ilv_minors`.
 
 mod audit_util;
 mod g1_util;

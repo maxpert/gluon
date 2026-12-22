@@ -1,4 +1,4 @@
-//! Slice RD-1 (`the design notes`):
+//! Slice RD-1:
 //! power cuts inside the two steps a refused compaction runs instead of
 //! itself: a table cut in its own level (`compaction::split_in_place`), and
 //! a table moved one level down out of L0's way (`relief_picks`).
@@ -31,7 +31,7 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 5, 1 in debug builds), `GLUON_CRASH_SEED=n` replays one.
 //! A failure names its seed and its cut.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_split_crash`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_split_crash`.
 
 mod bg_util;
 mod rdel_e2e_util;

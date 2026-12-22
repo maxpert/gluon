@@ -35,7 +35,7 @@
 //! suppresses F16 (the sum is unknown); a clean L1 + ILV + dictionary
 //! store verifies clean, decoding every packed value.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test cc_verify`.
+//! Run: `cargo test -p gluon-storage --release --test cc_verify`.
 
 mod audit_util;
 mod cc_util;

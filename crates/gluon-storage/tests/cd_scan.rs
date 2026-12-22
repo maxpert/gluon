@@ -31,7 +31,7 @@
 //! Seeds: `GLUON_CC_SEEDS` (default 2), `GLUON_CC_SEED=n` replays one.
 //! Every failure names its spec and seed.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test cd_scan`.
+//! Run: `cargo test -p gluon-storage --release --test cd_scan`.
 
 mod audit_util;
 mod cc_util;

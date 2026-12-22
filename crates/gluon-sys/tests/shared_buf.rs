@@ -166,7 +166,7 @@ fn clones_cross_threads() {
 /// reference, then drops it. Without the `Acquire` fence in `Drop`, the
 /// free is not ordered after the other thread's reads, and Miri reports a
 /// data race:
-/// `PROPTEST_CASES=16 scripts/heavy cargo +nightly miri test -p gluon-sys --test shared_buf`.
+/// `PROPTEST_CASES=16 cargo +nightly miri test -p gluon-sys --test shared_buf`.
 #[test]
 fn the_last_drop_is_ordered_after_other_clones_reads() {
     let want: u64 = pattern(256, 6).iter().map(|&b| u64::from(b)).sum();

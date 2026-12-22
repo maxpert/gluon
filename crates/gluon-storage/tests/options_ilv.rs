@@ -4,7 +4,7 @@
 //!
 //! - **Defaults:** in `options_defaults.rs` since slice FLIP1; the stores
 //!   here start from `Options::legacy_runs()`.
-//! - **The decoder pool's default (speed item 3, maintainer's scope
+//! - **The decoder pool's default (speed item 3, a scope
 //!   addition):** `compression.decoder_contexts` defaults to 8
 //!   (`DEFAULT_DECODER_CONTEXTS`), and the budget's decoder-pool term
 //!   follows it (`8 × DECODER_CONTEXT_BYTES`, limit and live at open).
@@ -39,7 +39,7 @@
 //! every cutoff's edge (511-513, 1,023-1,025, 2,047-2,049), the largest
 //! packable (65,536 B) and the large region (above it).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test options_ilv`.
+//! Run: `cargo test -p gluon-storage --release --test options_ilv`.
 
 mod audit_util;
 mod verify_util;
@@ -260,7 +260,7 @@ fn scan(db: &Db, reverse: bool) -> gluon_storage::Result<Vec<(Vec<u8>, Vec<u8>)>
 
 // ───────────────────────────── defaults ─────────────────────────────
 
-/// maintainer's scope addition (speed item 3): the decoder pool's
+/// Scope addition (speed item 3): the decoder pool's
 /// default is 8 contexts, and the budget's pool term follows it.
 #[test]
 fn decoder_contexts_default_to_8_and_the_pool_term_follows() {

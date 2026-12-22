@@ -1,6 +1,6 @@
 //! Slice 049b, §5 "Speed proof": the targeted microbenchmark of the
-//! fragment library (`#[ignore]`; not a red test; runs only with the
-//! maintainer's approval token). Design 05 §9, cells P2 (`cover`) and
+//! fragment library (`#[ignore]`; not a red test; a long benchmark: run it
+//! by hand). Design 05 §9, cells P2 (`cover`) and
 //! P8's list half (`insert`). Later slices add their cells here.
 //!
 //! No store: the lists are built in memory from keys of the 1M bench
@@ -94,7 +94,7 @@
 //! ```
 //!
 //! Judge each cell by its median; profile each timed cell once
-//! (`/usr/bin/sample` on the bench binary, `the guidelines`).
+//! (`/usr/bin/sample` on the bench binary).
 //!
 //! Knobs: `GLUON_RDEL_BENCH_OPS` (cover ops per reader per cell, default
 //! 2,000,000), `GLUON_RDEL_BENCH_INSERTS` (disjoint inserts per cell,
@@ -426,7 +426,7 @@ fn cell_insert(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with the maintainer's approval token"]
+#[ignore = "a long benchmark: run it by hand"]
 fn rdel_bench_cells() {
     let cfg = Cfg::from_env();
     for cell in cfg.cells.clone() {
@@ -474,7 +474,7 @@ mod store {
         std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark data \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark data \
              never touches the SSD)",
             )
     }

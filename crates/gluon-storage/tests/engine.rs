@@ -1,6 +1,5 @@
 //! Slice 005 (engine), criterion 1: engine semantics, against the public
-//! `Db` API of `the design notes` §P5 and the protocols in
-//! `the design notes`.
+//! `Db` API of m0-plan §P5 and the protocols of slice 005.
 //!
 //! Everything here goes through `Db` over `SimFs`; nothing touches the WAL,
 //! table or manifest modules. The store layout of the slice file (`CURRENT`,
@@ -485,7 +484,7 @@ fn oversized_key_or_value_is_invalid_argument_and_does_not_poison() {
     check(&db, &m, &[b"b".to_vec(), b"c".to_vec()], "reopened");
 }
 
-/// Slice 033 (API-12, decision Q1; maintainer ruling 4): the 1 KiB key
+/// Slice 033 (API-12, decision Q1; ruling 4): the 1 KiB key
 /// limit is engine-wide. A 1,025-byte key is refused with
 /// `InvalidArgument` by `put` and by `write` (alone, and beside a valid op,
 /// synced or not), writes nothing, and does not poison; a 1,024-byte key
@@ -1315,7 +1314,7 @@ fn names(fs: &SimFs, dir: &Path) -> Vec<String> {
     fs.list(dir).unwrap_or_default()
 }
 
-/// Reading 7 (maintainer readings in the slice file): a store whose first
+/// Reading 7 (the readings in the slice file): a store whose first
 /// open never completed is new. Power is cut at every op index of the first
 /// open of a fresh store, and the image is a power loss, a process crash,
 /// or a process crash then a power loss. Each reopens empty and writable,

@@ -1,4 +1,4 @@
-//! The model of slice 049d §4 (`the design notes`):
+//! The model of slice 049d §4:
 //! every write is kept as `(op, seq)`. The answer for `k` at `S` is the
 //! newest point version or covering range op at or below `S`; it is absent
 //! when that is a tombstone of either kind (design 05 §1.1). It shares no

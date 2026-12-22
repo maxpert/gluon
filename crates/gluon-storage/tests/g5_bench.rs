@@ -23,16 +23,16 @@
 //! Values (`GLUON_G5_BENCH_VALUE`): `100`, `1500` or `mixed` (every fourth
 //! value 700 B, the rest 100 B). One store per value shape, shared by A
 //! and B (the slice changes no format at `g` = 1): `$GLUON_BENCH_DIR/g5-<value>-<keys>`
-//! (a RAM disk, `the guidelines`), loaded once by the `fillrandom` cell (marker
+//! (a RAM disk), loaded once by the `fillrandom` cell (marker
 //! `LOADED`), then compacted into one level.
 //!
 //! ```sh
 //! # A: main with this file copied in; B: this branch; B4: this branch with the cfg.
 //! git worktree add $ram/a main && cp crates/gluon-storage/tests/g5_bench.rs $ram/a/crates/gluon-storage/tests/
-//! (cd $ram/a && scripts/heavy cargo test -p gluon-storage --release --test g5_bench --no-run)
-//! scripts/heavy cargo test -p gluon-storage --release --test g5_bench --no-run
+//! (cd $ram/a && cargo test -p gluon-storage --release --test g5_bench --no-run)
+//! cargo test -p gluon-storage --release --test g5_bench --no-run
 //! RUSTFLAGS='--cfg gluon_g5_gap' CARGO_TARGET_DIR=$ram/target-b4 \
-//!   scripts/heavy cargo test -p gluon-storage --release --test g5_bench --no-run
+//!   cargo test -p gluon-storage --release --test g5_bench --no-run
 //! for v in 100 1500 mixed; do
 //!   GLUON_G5_BENCH_VALUE=$v GLUON_G5_BENCH_CELLS=fillrandom $B --ignored --nocapture --exact g5_bench_cells
 //! done
@@ -56,7 +56,7 @@
 //! where `ns_per_op` is wall time per op per reader, `mops` the aggregate
 //! throughput, `reads_per_op` the table file reads (`read_exact_at` and
 //! `read_block` calls on `*.gtb`) per `get`, and `kib_per_op` the bytes
-//! they moved. Profile each timed cell separately (`the guidelines`).
+//! they moved. Profile each timed cell separately.
 
 #![allow(unexpected_cfgs)]
 
@@ -267,7 +267,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark \
                  data never touches the SSD)",
             );
         Cfg {
@@ -469,7 +469,7 @@ fn read_cells(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn g5_bench_cells() {
     let cfg = Cfg::from_env();
     if cfg.cells.iter().any(|c| c == "fillrandom") {

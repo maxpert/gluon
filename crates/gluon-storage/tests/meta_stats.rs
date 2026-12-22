@@ -27,7 +27,7 @@
 //! Not settled by the spec (so not asserted): whether a promotion counts
 //! in `opened` ("one per load of either form").
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_stats`.
+//! Run: `cargo test -p gluon-storage --release --test meta_stats`.
 
 mod meta_util;
 

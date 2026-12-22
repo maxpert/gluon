@@ -1,4 +1,4 @@
-//! Slice 059c re-review 7 (`the design notes` §23, §24):
+//! Slice 059c re-review 7 (§23, §24):
 //! the replay-boundary rule. On the manifest-lost (Lowest) path, a chain
 //! replay whose first error is at a segment boundary (`prev`/`prev_end`
 //! against the next segment's `first_seq`, or a missing predecessor) merges
@@ -15,7 +15,7 @@
 //! strict open.
 //!
 //! 1. Ported from the reviewer's
-//!    `baselines/repair-poc-2026-12-17/review8_fsyncgate_scratch.rs`
+//!    scratch test
 //!    (fsyncgate: a failed `sync_dir(wal/)` drops the pending removal for
 //!    good, so `T` comes back alone after a later power loss):
 //!    - [`rv8_repair_native_syncdir_eio_then_open_then_power_loss`], the

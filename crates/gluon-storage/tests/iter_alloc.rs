@@ -18,7 +18,7 @@
 //! Counts are per thread and only while armed; live bytes are global, so
 //! every test here takes [`SERIAL`] and the memory test runs alone.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test iter_alloc`.
+//! Run: `cargo test -p gluon-storage --release --test iter_alloc`.
 
 mod bg_util;
 mod iter_util;

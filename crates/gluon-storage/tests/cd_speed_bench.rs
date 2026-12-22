@@ -12,7 +12,7 @@
 //! (packed reads are `Corruption` before C8):
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//! cargo test -p gluon-storage --release \
 //!     --test cd_speed_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!

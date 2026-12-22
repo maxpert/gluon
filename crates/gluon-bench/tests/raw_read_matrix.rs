@@ -139,7 +139,7 @@
 //! `sampled`: sampling suspends the helper, so they are not measurements.
 //!
 //! Run (files under `TMPDIR`, which must be the RAM disk):
-//!   scripts/heavy cargo test -p gluon-bench --release --test raw_read_matrix \
+//!   cargo test -p gluon-bench --release --test raw_read_matrix \
 //!       -- --ignored --nocapture --test-threads=1 raw_read_matrix
 //! `GLUON_RAWREAD_FILES=1,2,16`, `GLUON_RAWREAD_THREADS=1,4,8` restrict
 //! the matrix.

@@ -1,4 +1,4 @@
-//! Shared helpers for slice 036 (`the design notes`):
+//! Shared helpers for slice 036:
 //! rolling the manifest while the store is open.
 //!
 //! # The seam: `TapFs`
@@ -487,7 +487,7 @@ pub fn is_carry(tags: &[Tag], snapshot: &Ver) -> bool {
 /// snapshot"; a second record in the carry form of slice 030 (F1) is
 /// accepted here too, because acceptance 3 ("no unreferenced table is
 /// kept") may need it when compaction inputs still await deletion at the
-/// roll. That point is left to the maintainer (see the test report).
+/// roll. That point is left open.
 pub fn check_rolled_records(img: &ManImage) -> Result<(), String> {
     let Some(first) = img.records.first() else {
         return Err("no snapshot record".into());

@@ -1,4 +1,4 @@
-//! Spike P2, acceptance 1 to 3 (`the design notes`).
+//! Spike P2, acceptance 1 to 3.
 //!
 //! 1. **Differential** (`a1_*`). Seeded sequences of puts and deletes with
 //!    seals interleaved, explicit and forced by a full buffer. After every

@@ -1,4 +1,4 @@
-//! Slice 059c re-review 6 (`the design notes` §21
+//! Slice 059c re-review 6 (§21
 //! finding 1, finding 2), added by the implementer: after the commit,
 //! `retire_old_wal` makes each old segment's removal durable (a sync of
 //! `wal/`) before it issues the next one. A removal whose sync fails, or

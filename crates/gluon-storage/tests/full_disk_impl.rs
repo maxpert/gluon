@@ -150,7 +150,7 @@ fn storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns() {
     });
 }
 
-/// Review round 1, maintainer ruling 3: a `StorageFull` from a
+/// Review round 1, ruling 3: a `StorageFull` from a
 /// `create_dir` in step 1 of the open (the store directory or `wal/`,
 /// before the store lock) is not retried. The open fails with `NoSpace`,
 /// and `RESERVE` is never touched: no call names it, and it is still whole.
@@ -509,7 +509,7 @@ fn power_loss_then_whole(fs: &SimFs, m: &Model, seed: u64, ctx: &str) {
 /// synced after the removal, and the report says `reserve_missing`, not
 /// `reserve_released`. For a new reserve, no reserve file is left at all.
 ///
-/// For a grown one (a shorter `RESERVE` was there; maintainer rulings 1
+/// For a grown one (a shorter `RESERVE` was there; rulings 1
 /// and 2), the fsync that fails is `RESERVE.tmp`'s, which is removed, and
 /// the old, shorter `RESERVE` survives ([`old_reserve_held`]), after the
 /// open and after a power loss.

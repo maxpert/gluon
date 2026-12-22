@@ -1,5 +1,5 @@
 //! Spike P2: the rules behind acceptance 1, one at a time, and flush
-//! (`the design notes`, Build 1 to 4).
+//! (Build 1 to 4).
 //!
 //! - Reads during ingest: the active buffer first, then frozen runs newest
 //!   to oldest; a tombstone hides older values; an empty value is a value.

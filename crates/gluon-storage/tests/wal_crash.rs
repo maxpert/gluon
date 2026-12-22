@@ -1,5 +1,5 @@
-//! Slice 001 (WAL): tests for `the design notes`, against the
-//! format and interface of `the design notes` §P1.
+//! Slice 001 (WAL): tests for the slice's criteria, against the format and
+//! interface of m0-plan §P1.
 //!
 //! - A spec encoder (`header_bytes`, `record_bytes`, `encode_chain`), written
 //!   from P1 without looking at `wal.rs`. The reader tests build segments with
@@ -20,17 +20,15 @@
 //! - Recovery reads a non-tail segment only up to its successor's
 //!   `prev_end`; bytes after that point are never read.
 //!
-//! Slice 033 (WAL v2): the spec encoder writes the v2 layout
-//! (`the design notes`): segment header version 2, a
-//! 32-byte record header with a u32 `synced_end` (64 for every record
-//! here, as the writer gives records appended with no sync since the
-//! segment's create) and a u32 `head_check` before the checksum, both
-//! seeded with the segment's number N from its file name
-//! (`SEED_WAL_HEAD ^ N` and `SEED_WAL ^ N`, the review round 1
-//! amendment). The version cases now treat 2 as the valid
-//! version; version 1 (a v1 segment) is refused with `InvalidArgument`,
-//! which `tests/wal_v2.rs` covers, so the bad-version cases here use
-//! versions 0 and 3. Keys are at most 1,024 bytes.
+//! Slice 033 (WAL v2): the spec encoder writes the v2 layout: segment header
+//! version 2, a 32-byte record header with a u32 `synced_end` (64 for every
+//! record here, as the writer gives records appended with no sync since the
+//! segment's create) and a u32 `head_check` before the checksum, both seeded
+//! with the segment's number N from its file name (`SEED_WAL_HEAD ^ N` and
+//! `SEED_WAL ^ N`, the review round 1 amendment). The version cases now treat
+//! 2 as the valid version; version 1 (a v1 segment) is refused with
+//! `InvalidArgument`, which `tests/wal_v2.rs` covers, so the bad-version cases
+//! here use versions 0 and 3. Keys are at most 1,024 bytes.
 //!
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness (`crash_cycles`):

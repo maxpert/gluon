@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test ilv_verify_canary
+//!   cargo test -p gluon-storage --release --test ilv_verify_canary
 //! ```
 //!
 //! Slice 059's verify canaries on their ILV forms (the runs forms stay in

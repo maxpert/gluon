@@ -4,7 +4,7 @@
 //!
 //! Store: `GLUON_GETPATH_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //! 100 B values, loaded once (cell `load`) through `StdFs::uncached()`
-//! into `$GLUON_BENCH_DIR/getpath-<keys>` (a RAM disk, `the guidelines`),
+//! into `$GLUON_BENCH_DIR/getpath-<keys>` (a RAM disk),
 //! flushed and compacted; marker `LOADED`.
 //!
 //! Cells, each at the readers of `GLUON_GETPATH_BENCH_READERS` (default
@@ -45,7 +45,7 @@
 //! allocs_per_op=.. [non_pread_ns_per_op=..]`: `ns_per_op` is wall time
 //! per get per reader, `misses_per_op` the table file reads per get,
 //! `allocs_per_op` the readers' heap allocations per get (the result is
-//! one). Profile each timed cell separately (`the guidelines`).
+//! one). Profile each timed cell separately.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -159,7 +159,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark \
                  data never touches the SSD)",
             );
         Cfg {
@@ -521,7 +521,7 @@ fn read_cells(cfg: &Cfg) {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn getpath_bench_cells() {
     let cfg = Cfg::from_env();
     if cfg.cells.iter().any(|c| c == "load") {

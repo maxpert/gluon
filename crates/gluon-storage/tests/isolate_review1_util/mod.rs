@@ -1,6 +1,6 @@
 //! Shared support for slice 059b's review-1 regression tests
 //! (`tests/isolate_review1_*.rs`,
-//! `the design notes` §9).
+//! slice 059b §9).
 //!
 //! The store: [`KEYS`] keys, merged by `compact_all` into L1 (several
 //! tables: `table_bytes` is well below the data), nothing in L0, built

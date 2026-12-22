@@ -1,4 +1,4 @@
-//! Slice 048a (`the design notes`), acceptance
+//! Slice 048a, acceptance
 //! §6.1: **Part 1, long-lived read pins**, with `Db::pin_version` and with
 //! a `DbIter`, in each of `Inline`, `Threads` and `Manual`.
 //!
@@ -47,7 +47,7 @@
 //! wait on a held memtable shows as the hang in
 //! `writer_never_waits_on_a_held_memtable`).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test iter_pins`.
+//! Run: `cargo test -p gluon-storage --release --test iter_pins`.
 
 mod bg_util;
 mod iter_util;

@@ -1,4 +1,4 @@
-//! Slice RPR-2 (`the design notes`), what is not repair:
+//! Slice RPR-2, what is not repair:
 //!
 //! - **Item 4:** `compact_all` alone rewrites the tables whose codec differs
 //!   from the options', and stops there: a call with nothing to change

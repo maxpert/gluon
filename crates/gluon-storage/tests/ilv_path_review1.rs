@@ -58,7 +58,7 @@
 //! page may not read it again. The brief's rule ("`c` is read from the
 //! file once across A and B") is what finding 4 pins.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_path_review1`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_path_review1`.
 
 mod audit_util;
 mod g1_util;

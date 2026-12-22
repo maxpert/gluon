@@ -1,6 +1,5 @@
-//! Slice 059b review 1, weak tests (`the design notes`
-//! §9): after a power cut **after** a failed job, a reopen moves nothing to
-//! `lost/` (`Db::lost_files()` is empty).
+//! Slice 059b review 1, weak tests (§9): after a power cut **after** a failed
+//! job, a reopen moves nothing to `lost/` (`Db::lost_files()` is empty).
 //!
 //! A failed job removes its outputs (`Writer::discard`): their creates and
 //! removes are directory operations, durable only once the directory is

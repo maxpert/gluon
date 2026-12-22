@@ -8,7 +8,7 @@
 //!   arithmetic is a refusal, never a panic.
 //! - The defaults open, with the shares the slice states.
 //! - The 2.5 GiB-cache configuration of the head-to-heads
-//!   (`the design notes`: bench defaults,
+//!   (bench defaults,
 //!   `--block-cache 2560M --gluon-background threads`) opens with a
 //!   matching budget, and is refused one byte below it.
 //!

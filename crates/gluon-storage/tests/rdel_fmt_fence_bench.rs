@@ -1,6 +1,6 @@
 //! Slice 049a, ruling 8: the targeted microbenchmark of
-//! `FenceIndex::build` (`#[ignore]`; not a red test; runs only with the
-//! maintainer's approval token). It uses only the public `fence` API,
+//! `FenceIndex::build` (`#[ignore]`; not a red test; a long benchmark: run it
+//! by hand). It uses only the public `fence` API,
 //! unchanged since slice 017, so the same file builds A (`main` with this
 //! file copied in) and B (the slice head).
 //!

@@ -1,4 +1,4 @@
-//! Slice 049e §5.4 (`the design notes`; design 05
+//! Slice 049e §5.4 (design 05
 //! §6.2 to §6.5): the **differential with space**.
 //!
 //! Per seed, 049d's op mix (`rdel_e2e_diff`): puts, point deletes and
@@ -35,7 +35,7 @@
 //! `GLUON_RDEL_SEED=n` replays one. A failure names its seed, the step, the
 //! key, `S` and the read path, or the table.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_diff`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_gc_diff`.
 
 mod rdel_e2e_util;
 mod rdel_gc_util;

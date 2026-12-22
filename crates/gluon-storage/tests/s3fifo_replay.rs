@@ -36,7 +36,7 @@
 //! Red on `main`: (a) and (b) fail their gates (CLOCK's misses); the state
 //! checks after them are `todo!` stubs.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test s3fifo_replay`.
+//! Run: `cargo test -p gluon-storage --release --test s3fifo_replay`.
 
 mod s3fifo_util;
 

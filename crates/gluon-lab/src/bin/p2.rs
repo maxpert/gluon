@@ -1,6 +1,5 @@
 //! Spike P2 benchmark: the active buffer, seal and flush against M0
-//! `Db::write` plus flush (`the design notes`,
-//! "Measure"; results in `the design notes`).
+//! `Db::write` plus flush.
 //!
 //! ```text
 //! p2 one --system S --workload W --batch B --dir DIR [--ops N] [--budget BYTES]

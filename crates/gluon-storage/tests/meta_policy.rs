@@ -16,7 +16,7 @@
 //! Red on `main`: `Db::table_charges` and the hooks are stubs, and the
 //! table cache reloads whole tables (F5's `opened` moves).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test meta_policy`.
+//! Run: `cargo test -p gluon-storage --release --test meta_policy`.
 
 mod meta_util;
 

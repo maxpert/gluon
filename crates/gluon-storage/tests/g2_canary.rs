@@ -8,7 +8,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test g2_canary
+//!   cargo test -p gluon-storage --release --test g2_canary
 //! ```
 //!
 //! | Planted bug | Named test |

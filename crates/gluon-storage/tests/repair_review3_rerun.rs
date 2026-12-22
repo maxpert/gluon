@@ -1,4 +1,4 @@
-//! Slice 059c re-review 2 (`the design notes` §13 M1): a
+//! Slice 059c re-review 2 (§13 M1): a
 //! rerun after a repair that failed or crashed before its commit reports
 //! the same WAL loss as a repair that ran once.
 //!

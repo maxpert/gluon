@@ -1,11 +1,11 @@
 //! Slice 038 (G3a), acceptance 8: the speed microbenchmarks, table v2
 //! against v1 tables holding the same keys, interleaved A/B, at the scalar
 //! level and at the best level this CPU has (NEON on the Mac). `#[ignore]`:
-//! run with approval, release, on a RAM disk, nothing else heavy running,
+//! run by hand, release, on a RAM disk, nothing else heavy running,
 //! and profile any cell slower than v1:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> GLUON_BENCH_DIR=$ram/bench scripts/heavy cargo test \
+//! GLUON_BENCH_DIR=$ram/bench cargo test \
 //!     -p gluon-storage --release --test g3a_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!
@@ -115,7 +115,7 @@ fn cell(
 }
 
 #[test]
-#[ignore = "benchmark: run with approval (the guidelines Checkpoint)"]
+#[ignore = "a long benchmark: run it by hand"]
 fn v2_against_v1_cached_get_iterate_open() {
     let n = env_count("GLUON_G3A_BENCH_ENTRIES", 200_000);
     let vlen = env_count("GLUON_G3A_BENCH_VALUE", 100) as usize;

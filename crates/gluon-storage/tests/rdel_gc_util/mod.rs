@@ -1,4 +1,4 @@
-//! Slice 049e (`the design notes`): shared
+//! Slice 049e: shared
 //! helpers for `tests/rdel_gc_*.rs`. They share no code with `range_del`
 //! or `compaction`: every expectation is computed on plain data.
 //!

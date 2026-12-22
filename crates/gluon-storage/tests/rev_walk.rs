@@ -1,6 +1,5 @@
-//! Slice 048b, acceptance §4.2: **random walks with direction switches**
-//! (`the design notes`), plus the fixed
-//! behaviour of §2 in reverse.
+//! Slice 048b, acceptance §4.2: **random walks with direction switches**, plus
+//! the fixed behaviour of §2 in reverse.
 //!
 //! Each seed runs a random workload of puts, deletes, batches, flushes,
 //! compactions (`compact`, `compact_all`, `Manual` steps), snapshots
@@ -39,7 +38,7 @@
 //! Seeds: `GLUON_REV_WALK_SEEDS` (default 50; Medium 1,000),
 //! `GLUON_REV_WALK_SEED=n` replays one. A failure names its seed.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rev_walk`.
+//! Run: `cargo test -p gluon-storage --release --test rev_walk`.
 
 mod bg_util;
 mod iter_util;

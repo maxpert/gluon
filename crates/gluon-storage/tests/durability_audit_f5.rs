@@ -1,4 +1,4 @@
-//! Slice 030, F5 (`the design notes`):
+//! Slice 030, F5:
 //! `close` and `sync_wal` must sync a healthy WAL even when a background
 //! job poisoned the store. Only a WAL failure skips the sync.
 //!

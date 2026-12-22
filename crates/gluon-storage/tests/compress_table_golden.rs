@@ -19,7 +19,7 @@
 //! **The golden** `tests/golden/gtb2/cb-dict.txt`: the page hashes of
 //! [`golden`] (3 key pages, kinds 0-2 and 4-5, a 4,000 B dictionary: one
 //! region page with a zero tail). Written once by `GLUON_BLESS=1
-//! scripts/heavy cargo test -p gluon-storage --release --test
+//! cargo test -p gluon-storage --release --test
 //! compress_table_golden golden_table` and frozen; its packed bytes are
 //! tied to the pinned simdlz revision.
 //!

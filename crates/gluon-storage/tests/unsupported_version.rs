@@ -1,4 +1,4 @@
-//! Slice FMT-A (`the design notes`): a store
+//! Slice FMT-A: a store
 //! a newer build wrote is refused with [`Error::UnsupportedVersion`] and
 //! left byte for byte as it was; it is never read as torn or damaged.
 //!

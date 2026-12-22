@@ -1,11 +1,11 @@
 //! Slice 042, Contents 1: the step breakdown of page verification, ns per
 //! page, through the `page::testing` hook (so it builds only where the hook
 //! exists: the first slice 042 commit, which adds the hook to the verifier
-//! of `434e670` unchanged, and later). `#[ignore]`: run only with the
-//! maintainer's approval, release, on a RAM disk:
+//! of `434e670` unchanged, and later). `#[ignore]`: run by
+//! hand, release, on a RAM disk:
 //!
 //! ```sh
-//! GLUON_RUN_APPROVAL=<token> scripts/heavy cargo test -p gluon-storage --release \
+//! cargo test -p gluon-storage --release \
 //!     --test g42_steps -- --ignored --nocapture --test-threads 1
 //! ```
 //!
@@ -260,7 +260,7 @@ fn corpus_shapes_and_every_step_accepts() {
 }
 
 #[test]
-#[ignore = "benchmark: run with --release --ignored --nocapture and an approval token"]
+#[ignore = "a long benchmark: run it by hand with --release --ignored --nocapture"]
 fn verification_steps_ns_per_page() {
     let (a, r, p) = (kp100(), runs1500(), pv());
     for c in [&a, &r, &p] {

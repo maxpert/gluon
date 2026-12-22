@@ -1,4 +1,4 @@
-# Fuzz targets (production-readiness TST-2). Not a member of the main workspace: it builds with
+# Fuzz targets (TST-2). Not a member of the main workspace: it builds with
 # nightly, under the flags in .cargo/config.toml. README.md has the commands.
 [workspace]
 

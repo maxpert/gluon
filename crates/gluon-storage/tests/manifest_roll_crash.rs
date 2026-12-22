@@ -1,4 +1,4 @@
-//! Slice 036 (`the design notes`, DUR-3): crashes
+//! Slice 036 (DUR-3): crashes
 //! and failures at every step of a manifest roll. Acceptance 4 and 5, and
 //! the stale old manifest of "Failures".
 //!

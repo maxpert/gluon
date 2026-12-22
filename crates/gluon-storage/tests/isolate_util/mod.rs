@@ -1,5 +1,5 @@
 //! Shared support for slice 059b's tests (`tests/isolate_*.rs`,
-//! `the design notes`): isolate a corrupt
+//! slice 059b): isolate a corrupt
 //! table online.
 //!
 //! The corrupt tables come from slice 059's fixture and rot

@@ -19,11 +19,11 @@
 //! A reader test opens each checked-in `.gtb` and compares every entry with
 //! the input, so a file written on one architecture is read on the other.
 //!
-//! **Blessing.** The files do not exist at the red commit; the maintainer
-//! writes them in one commit once the slice is green:
+//! **Blessing.** The files do not exist at the red commit; they are
+//! written in one commit once the slice is green:
 //!
 //! ```sh
-//! GLUON_BLESS=1 scripts/heavy cargo test -p gluon-storage --release --test g3a_golden
+//! GLUON_BLESS=1 cargo test -p gluon-storage --release --test g3a_golden
 //! ```
 //!
 //! | File | Input | `(C, O, tie, S, R)` |
@@ -177,7 +177,7 @@ fn golden(name: &str, g1: Option<&str>, m: &Model, c: BuilderConfig, stored: Sto
             }
             let have = std::fs::read(&path).unwrap_or_else(|e| {
                 panic!(
-                    "{name}: golden table {} is missing ({e}). The maintainer blesses it \
+                    "{name}: golden table {} is missing ({e}). Bless it \
                      once the slice is green: GLUON_BLESS=1 cargo test --test g3a_golden",
                     path.display()
                 )
@@ -202,7 +202,7 @@ fn golden(name: &str, g1: Option<&str>, m: &Model, c: BuilderConfig, stored: Sto
             }
             let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
                 panic!(
-                    "{name}: golden file {} is missing ({e}). The maintainer blesses it \
+                    "{name}: golden file {} is missing ({e}). Bless it \
                      once the slice is green: GLUON_BLESS=1 cargo test --test g3a_golden",
                     path.display()
                 )
@@ -483,7 +483,7 @@ fn golden_tables_read_back_from_the_checked_in_files() {
         let path = gtb2_path(name, "gtb");
         let bytes = std::fs::read(&path).unwrap_or_else(|e| {
             panic!(
-                "{name}: golden table {} is missing ({e}); the maintainer blesses it",
+                "{name}: golden table {} is missing ({e}); bless it",
                 path.display()
             )
         });

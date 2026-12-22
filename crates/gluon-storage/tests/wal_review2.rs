@@ -1,5 +1,5 @@
 //! Slice 001, review round 2 (decisions 14 and 15 in
-//! `the design notes`): a failed sync, then a reopen, then a
+//! slice 001): a failed sync, then a reopen, then a
 //! power loss.
 //!
 //! After a failed fsync, Linux (and `SimFs`, decision 13c) keeps the lost

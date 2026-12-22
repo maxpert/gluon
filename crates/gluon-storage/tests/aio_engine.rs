@@ -45,7 +45,7 @@
 //!   unclassed (§4 names only the workers, `run_background_once` and
 //!   inline steps); no test depends on their class.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test aio_engine`.
+//! Run: `cargo test -p gluon-storage --release --test aio_engine`.
 //! `GLUON_AIO_SEEDS` sets the seed count of the seeded tests (default 2);
 //! `GLUON_AIO_SEED` replays one.
 

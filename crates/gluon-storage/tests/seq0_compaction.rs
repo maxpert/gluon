@@ -1,4 +1,4 @@
-//! Slice 060 §4.1 (`the design notes`):
+//! Slice 060 §4.1:
 //! sequence numbers zeroed at the bottom level (change (a), rule §2.1),
 //! end to end on `SimFs`, with `Options::lean_pages` set. The rule and the
 //! interface are in `seq0_util/mod.rs`; the cases in `seq0_util/cases.rs`.
@@ -16,7 +16,7 @@
 //!
 //! Seeds: 4.1.1 runs `0..GLUON_SEQ0_SEEDS` (default 4), or the one seed
 //! `GLUON_SEQ0_SEED`. Run:
-//! `scripts/heavy cargo test -p gluon-storage --release --test seq0_compaction`.
+//! `cargo test -p gluon-storage --release --test seq0_compaction`.
 
 mod g1_util;
 mod g2_util;

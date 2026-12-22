@@ -5,7 +5,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --release --test getpath_canary
+//!   cargo test -p gluon-storage --release --test getpath_canary
 //! ```
 //!
 //! For each canary each named test runs twice on this thread: with nothing

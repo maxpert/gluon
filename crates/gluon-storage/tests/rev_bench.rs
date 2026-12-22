@@ -1,6 +1,6 @@
 //! Slice 048b, §5 "Speed proof": the targeted microbenchmark of reverse
 //! iteration and of the forward paths the slice touches (`#[ignore]`; not
-//! a red test; runs only with the maintainer's approval token).
+//! a red test; a long benchmark: run it by hand).
 //!
 //! **Builds against the base's API too:** built with `RUSTFLAGS='--cfg
 //! gluon_bench_a'` (A: `main` after 048a, with this file copied in) the
@@ -8,7 +8,7 @@
 //! `fwd_e`, `fwd_full`, `fwd_mem` and `seek` remain. B is the slice head,
 //! built plainly.
 //!
-//! Stores, under `$GLUON_BENCH_DIR` (a RAM disk, `the guidelines`):
+//! Stores, under `$GLUON_BENCH_DIR` (a RAM disk):
 //!
 //! - 048a's: `GLUON_REV_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //!   100 B values, loaded once (cell `load`) through `StdFs::uncached()`
@@ -56,7 +56,7 @@
 //! ```
 //!
 //! Judge each comparison by the median of the per-pass ratios; profile
-//! each timed cell once (`scripts/profile`, `the guidelines`).
+//! each timed cell once (`scripts/profile`).
 //!
 //! Knobs: `GLUON_REV_BENCH_KEYS`, `GLUON_REV_BENCH_MEM_KEYS`,
 //! `GLUON_REV_BENCH_OPS` (ops per reader per cell for the `_e` cells,
@@ -131,7 +131,7 @@ impl Cfg {
         let root = std::env::var_os("GLUON_BENCH_DIR")
             .map(PathBuf::from)
             .expect(
-                "GLUON_BENCH_DIR must name a directory on a RAM disk (the guidelines: benchmark \
+                "GLUON_BENCH_DIR must name a directory on a RAM disk (benchmark \
                  data never touches the SSD)",
             );
         Cfg {
@@ -457,7 +457,7 @@ fn mem(cfg: &Cfg, readers: usize, cell: &str) {
 }
 
 #[test]
-#[ignore = "benchmark: run with the maintainer's approval token"]
+#[ignore = "a long benchmark: run it by hand"]
 fn rev_bench_cells() {
     let cfg = Cfg::from_env();
     for cell in cfg.cells.clone() {

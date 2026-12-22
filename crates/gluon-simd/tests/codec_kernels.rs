@@ -34,7 +34,7 @@
 //! (default per test), as `g2_util`.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-simd --release --test codec_kernels
+//! cargo test -p gluon-simd --release --test codec_kernels
 //! ```
 
 mod g2_util;

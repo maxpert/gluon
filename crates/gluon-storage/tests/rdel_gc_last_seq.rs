@@ -1,6 +1,6 @@
-//! Slice 049e, red-test answer 9 (`the design notes`
-//! §12): the recovered last sequence is at least every acknowledged
-//! sequence, even after GC dropped every table that held the newest one.
+//! Slice 049e, red-test answer 9 (§12): the recovered last sequence is at
+//! least every acknowledged sequence, even after GC dropped every table that
+//! held the newest one.
 //!
 //! Each seed writes synced puts, then synced range deletes over every key
 //! (so the newest acknowledged sequence is a range delete's), flushes and
@@ -13,7 +13,7 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n` replays
 //! one.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_gc_last_seq`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_gc_last_seq`.
 
 use std::path::Path;
 use std::sync::Arc;

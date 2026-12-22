@@ -1,4 +1,4 @@
-//! Slice 031, red test 3 (G7, `the design notes`):
+//! Slice 031, red test 3 (G7):
 //! a same-boot reopen after a WAL sync fails with EIO, when the kernel may
 //! have evicted the pages the failed sync lost (`SimFs::set_evict`,
 //! `SimFs::evict_lost`): each lost write is still cached, reads as zeros,

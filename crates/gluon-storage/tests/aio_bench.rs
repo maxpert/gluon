@@ -32,14 +32,13 @@
 //! settled by one `compact_all`.
 //!
 //! ```sh
-//! scripts/heavy cargo test -p gluon-storage --release --test aio_bench --no-run
+//! cargo test -p gluon-storage --release --test aio_bench --no-run
 //! GLUON_AIO_BENCH_CELLS=load $BIN --ignored --nocapture --exact aio_bench_cells
 //! $BIN --ignored --nocapture --exact aio_bench_cells | grep 'aio_bench '
 //! ```
 //!
-//! Every run of this file is a benchmark run and needs the maintainer's
-//! token (`GLUON_RUN_APPROVAL`), built binary or not. Profile each timed
-//! cell: run the binary under a sampling profiler (`sample`, or `samply`
+//! Every run of this file is a long benchmark: run it by hand. Profile each
+//! timed cell: run the binary under a sampling profiler (`sample`, or `samply`
 //! where installed) with `GLUON_AIO_BENCH_CELLS=<cell>`,
 //! `GLUON_AIO_BENCH_READERS=<n>`, `GLUON_AIO_BENCH_VALUES=<v>` and
 //! `GLUON_AIO_BENCH_MODES=off` or `on`.
@@ -540,7 +539,7 @@ fn gate_cost(pass: u64) {
 }
 
 #[test]
-#[ignore = "benchmark: needs the maintainer's run token"]
+#[ignore = "a long benchmark: run it by hand"]
 fn aio_bench_cells() {
     let cells = list(
         "GLUON_AIO_BENCH_CELLS",

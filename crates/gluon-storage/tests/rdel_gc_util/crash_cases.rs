@@ -1,4 +1,4 @@
-//! Slice 049e §5.7 (`the design notes`; design 05
+//! Slice 049e §5.7 (design 05
 //! §7): the compaction-GC cases the crash suites gain, one function per
 //! suite, each run by a new `#[test]` in that suite's file over 049d's
 //! harness (`rdel_e2e_util::crash`, read-only).

@@ -33,7 +33,7 @@
 //!   or not, never makes verify panic or return `Err`; unsealed, it is
 //!   always reported.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_verify`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_verify`.
 
 mod audit_util;
 mod g1_util;

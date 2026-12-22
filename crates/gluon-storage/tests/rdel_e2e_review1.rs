@@ -1,5 +1,5 @@
-//! Slice 049d, review 1 (`the design notes`
-//! §10, "Review 1 rulings"): the regression tests, red on `4811241`.
+//! Slice 049d, review 1 (§10, "Review 1 rulings"): the regression tests, red
+//! on `4811241`.
 //!
 //! - **H1, the section cap loops forever** (design 05 §6.4): a carried
 //!   fragment whose record alone passes `table_range_del_bytes`, with
@@ -44,7 +44,7 @@
 //! thread keeps its `Arc<Db>`, so the store is never dropped (joined)
 //! while a worker spins.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_review1`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_review1`.
 
 mod g1_util;
 mod g2_util;
@@ -875,7 +875,7 @@ fn l2_clip_pieces_within_background_share() {
 }
 
 // ---------------------------------------------------------------------------
-// Added by the implementer (review 1 fix round; test-author answer 4, "L2
+// Added by the implementer (review 1 fix round; test answer 4, "L2
 // extended"): the carry's up-front admission covers the output builder's
 // reserve, so the held list, its pieces and the builder never pass the
 // background share.

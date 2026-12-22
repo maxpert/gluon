@@ -1,5 +1,5 @@
-//! Shared support for slice MEM-2's tests (`tests/mem2_*.rs`,
-//! `the design notes`): a table build holds no large
+//! Shared support for slice MEM-2's tests (`tests/mem2_*.rs`):
+//! a table build holds no large
 //! value (over 65,536 B) in RAM. Binaries that include this module also
 //! include `bg_util`.
 //!

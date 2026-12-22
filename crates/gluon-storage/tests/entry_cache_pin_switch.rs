@@ -16,7 +16,7 @@
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
-//!   scripts/heavy cargo test -p gluon-storage --test entry_cache_pin_switch
+//!   cargo test -p gluon-storage --test entry_cache_pin_switch
 //! ```
 
 #![cfg(gluon_canary)]

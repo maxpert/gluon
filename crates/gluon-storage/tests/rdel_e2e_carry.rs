@@ -1,5 +1,5 @@
-//! Slice 049d §4.6 (`the design notes`;
-//! design 05 §6.1, §6.2 step 1, §6.4; decisions 3 and 4): flush and the
+//! Slice 049d §4.6
+//! (design 05 §6.1, §6.2 step 1, §6.4; decisions 3 and 4): flush and the
 //! compaction carry.
 //!
 //! - `compaction_carries_fragments` (049a low 1): test-made tag 8 tables
@@ -26,7 +26,7 @@
 //! The bodies live in `rdel_e2e_util/carry_cases.rs`, shared with
 //! `rdel_e2e_canary.rs`. Seeds: `GLUON_RDEL_SEEDS`, `GLUON_RDEL_SEED=n`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_carry`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_carry`.
 
 mod g1_util;
 mod g2_util;

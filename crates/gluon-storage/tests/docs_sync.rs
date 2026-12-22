@@ -7,7 +7,7 @@
 //! has its own self-tests on synthetic markdown (green from the start).
 //! The checkers are plain functions in this file; no engine stub is needed.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test docs_sync`.
+//! Run: `cargo test -p gluon-storage --release --test docs_sync`.
 //!
 //! # 1. The defaults table
 //!

@@ -1,4 +1,4 @@
-//! Slice 049a §4.6 (`the design notes`):
+//! Slice 049a §4.6:
 //! golden tables with a range-tombstone section.
 //!
 //! The identity is `g1_util::ID` and the writer numbers are `(C, O, tie,
@@ -17,11 +17,11 @@
 //! test opens each checked-in file, so a file written on one architecture
 //! is read on the other.
 //!
-//! **Blessing.** The files do not exist at the red commit; the maintainer
-//! writes them once the slice is green:
+//! **Blessing.** The files do not exist at the red commit; they are
+//! written once the slice is green:
 //!
 //! ```sh
-//! GLUON_BLESS=1 scripts/heavy cargo test -p gluon-storage --release --test rdel_fmt_golden
+//! GLUON_BLESS=1 cargo test -p gluon-storage --release --test rdel_fmt_golden
 //! ```
 //!
 //! Every existing golden (`gb2/`, `gtb2/`, `g3b_format`'s and `wal_v2`'s
@@ -136,7 +136,7 @@ fn golden(name: &str, m: &Model, frags: &[Frag]) {
     }
     let have = std::fs::read(&path).unwrap_or_else(|e| {
         panic!(
-            "{name}: golden table {} is missing ({e}). The maintainer blesses it once the \
+            "{name}: golden table {} is missing ({e}). Bless it once the \
              slice is green: GLUON_BLESS=1 cargo test --test rdel_fmt_golden",
             path.display()
         )
@@ -196,7 +196,7 @@ fn golden_files_read_back() {
         let path = gtb2_path(name);
         let have = std::fs::read(&path).unwrap_or_else(|e| {
             panic!(
-                "{name}: golden table {} is missing ({e}). The maintainer blesses it once \
+                "{name}: golden table {} is missing ({e}). Bless it once \
                  the slice is green",
                 path.display()
             )

@@ -1,4 +1,4 @@
-//! Slice 030, F2 and G11 (`the design notes`):
+//! Slice 030, F2 and G11:
 //! open must treat missing evidence as damage, not as a new store.
 //!
 //! - **(a)** No `CURRENT`, but a WAL segment holds acked records: open must

@@ -1,6 +1,6 @@
-//! Slice 059c re-review 8 (`the design notes` §25, §26),
+//! Slice 059c re-review 8 (§25, §26),
 //! ported from the reviewer's
-//! `baselines/repair-poc-2026-12-17/review9_scratch.rs` (`rv9_a` to `rv9_d`).
+//! scratch test (`rv9_a` to `rv9_d`).
 //!
 //! 1. [`failed_rebuild_keeps_the_old_store_opening_as_before`] (M1,
 //!    `rv9_a`): after a `rebuild_manifest` repair that fails before its

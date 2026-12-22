@@ -1,5 +1,5 @@
 //! Shared support for slice 059's review 1 regression tests
-//! (`the design notes` §8: M1, M2, L2, L3):
+//! (§8: M1, M2, L2, L3):
 //! [`WatchFs`], a test-side `Fs` wrapper that sees every read a verify
 //! makes, with the I/O class of the thread that made it
 //! (`fs::gate::current_class`), and samples the store's background charge

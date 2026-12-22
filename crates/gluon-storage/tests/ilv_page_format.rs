@@ -8,10 +8,10 @@
 //! a large reference), and with `seq_w` 0 and 8. Its file
 //! `tests/golden/gb2/<case>.txt` holds, per variant, the header numbers,
 //! the XXH3-64 (seed 0) of the key page and of each covered value page.
-//! The files were written once by the test-author's encoder (`GLUON_BLESS=1
-//! scripts/heavy cargo test -p gluon-storage --release --test
-//! ilv_page_format goldens_match`) and are frozen: only an maintainer
-//! commit that names a format change may change them.
+//! The files were written once by the test's own encoder (`GLUON_BLESS=1
+//! cargo test -p gluon-storage --release --test
+//! ilv_page_format goldens_match`) and are frozen: only a commit
+//! that names a format change may change them.
 //!
 //! | Case | `p` | `p − base` | `head` | `rend[n-1]` | `covered` | `run_pages` |
 //! |---|---|---|---|---|---|---|

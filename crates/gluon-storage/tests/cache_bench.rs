@@ -18,8 +18,8 @@
 //!
 //! ```sh
 //! git worktree add $ram/a 036ec3b && cp crates/gluon-storage/tests/cache_bench.rs $ram/a/crates/gluon-storage/tests/
-//! (cd $ram/a && CARGO_TARGET_DIR=$ram/target-a scripts/heavy cargo test -p gluon-storage --release --test cache_bench --no-run)
-//! scripts/heavy cargo test -p gluon-storage --release --test cache_bench --no-run
+//! (cd $ram/a && CARGO_TARGET_DIR=$ram/target-a cargo test -p gluon-storage --release --test cache_bench --no-run)
+//! cargo test -p gluon-storage --release --test cache_bench --no-run
 //! for pass in 1 2 3; do
 //!   GLUON_CACHE_BENCH_LABEL=A GLUON_CACHE_BENCH_PASS=$pass $A --ignored --nocapture --exact cache_bench_hits
 //!   GLUON_CACHE_BENCH_LABEL=B GLUON_CACHE_BENCH_PASS=$pass $B --ignored --nocapture --exact cache_bench_hits

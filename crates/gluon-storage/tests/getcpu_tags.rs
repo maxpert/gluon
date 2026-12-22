@@ -20,7 +20,7 @@
 //! Run it under `GLUON_SIMD=scalar` as well (the acceptance asks for both):
 //!
 //! ```sh
-//! GLUON_SIMD=scalar scripts/heavy cargo test -p gluon-storage --release --test getcpu_tags
+//! GLUON_SIMD=scalar cargo test -p gluon-storage --release --test getcpu_tags
 //! ```
 
 mod g3c_util;

@@ -1,4 +1,4 @@
-//! Slice 048a (`the design notes`): shared
+//! Slice 048a: shared
 //! helpers for `tests/iter_*.rs`.
 //!
 //! Every file that includes this module declares `mod bg_util; mod

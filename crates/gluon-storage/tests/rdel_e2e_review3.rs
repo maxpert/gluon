@@ -1,7 +1,6 @@
-//! Slice 049d, narrow re-review (`the design notes`
-//! §10, "Narrow re-review rulings", on `e1dba8f`): M1's regression test
-//! and the end-to-end test gaps (gaps 4 and 5 are lib unit tests in
-//! `table_cache.rs` and `compaction.rs`).
+//! Slice 049d, narrow re-review (§10, "Narrow re-review rulings", on
+//! `e1dba8f`): M1's regression test and the end-to-end test gaps (gaps 4 and 5
+//! are lib unit tests in `table_cache.rs` and `compaction.rs`).
 //!
 //! - **M1, a transient refusal stays latched** (red on `e1dba8f`):
 //!   `m1_transient_refusal_*`, the reviewer's case (`rv-uG3QNA/zz_latch.rs`).
@@ -70,7 +69,7 @@
 //! `recv_timeout`, no sleeps). Deterministic: fixed seeds for the delete
 //! orders, printed.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_e2e_review3`.
+//! Run: `cargo test -p gluon-storage --release --test rdel_e2e_review3`.
 
 mod rdel_e2e_util;
 

@@ -1,6 +1,6 @@
 //! Slice IL10, implementer's test (design 06 §I.5.3, "Repair reports lost
 //! bytes of value pages that no surviving key page covers"; the
-//! maintainer's ruling: `TableRepair::unreferenced_value_bytes`). On the
+//! ruling: `TableRepair::unreferenced_value_bytes`). On the
 //! shared fixture of `tests/ilv_verify_util` (read its module docs):
 //!
 //! - clean: 0;
@@ -9,7 +9,7 @@
 //!   count;
 //! - K4 (page 6) damaged: its own page 7 is K5's carried page: 0.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --test ilv_repair_unref`.
+//! Run: `cargo test -p gluon-storage --release --test ilv_repair_unref`.
 
 mod audit_util;
 mod g1_util;

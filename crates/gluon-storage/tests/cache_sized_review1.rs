@@ -241,7 +241,7 @@ fn non_filling_table_iter_with_a_cache_copies_nothing() {
         s.copy, big_blocks,
         "iter_with(true): {s:?}: expected one right-sized copy per block-sized block"
     );
-    // Slice 024 (maintainer ruling, rule 8: honest charge): a copy is
+    // Slice 024 (rule 8: honest charge): a copy is
     // charged its allocation, the payload rounded up to a word plus the
     // word-sized reference count.
     let w = std::mem::size_of::<usize>() as u64;

@@ -1,4 +1,4 @@
-//! Slice 059b §4 test 4 (`the design notes`):
+//! Slice 059b §4 test 4:
 //! no poison only for input corruption. During a `compact_all` step over
 //! the clean fixture (`verify_util`), with `SimFs` fault injection
 //! (`SimFs::fail_next`):

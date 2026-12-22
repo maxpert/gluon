@@ -601,7 +601,7 @@ fn put_key(key: &mut Vec<u8>, i: u64) {
     key.extend_from_slice(&d);
 }
 
-/// Ruling 6, the whole build (maintainer follow-up; the guidelines rule 8:
+/// Ruling 6, the whole build (follow-up:
 /// every in-memory structure is charged): from before `new` to after
 /// `finish`, the builder's peak live bytes are at most its peak charge plus
 /// [`CHARGE_SLACK`] (allocator and `Vec` growth). Measured as `g3a_alloc`

@@ -1,4 +1,4 @@
-//! Slice 060 §4.4 (`the design notes`):
+//! Slice 060 §4.4:
 //! K17 (`value_rules`) with `vend_off` = 0, "no column, every `vend` is
 //! 0", equals the scalar oracle at every level this CPU has, for every
 //! role and `n` of 1, 15, 16, 17, 255 and 256, with the header bytes
@@ -6,9 +6,9 @@
 //! column fails). The rules and cases are in `tests/novend_util`.
 //!
 //! The x86 levels (SSE4.2, AVX2) are checked here only on x86 hardware;
-//! on the dev Mac this runs scalar and NEON (the guidelines).
+//! on an ARM Mac this runs scalar and NEON.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-simd --release --test novend_kernels`.
+//! Run: `cargo test -p gluon-simd --release --test novend_kernels`.
 
 mod novend_util;
 

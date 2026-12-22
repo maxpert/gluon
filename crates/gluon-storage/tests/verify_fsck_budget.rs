@@ -1,4 +1,4 @@
-//! Slice 059 review 1, L1 (`the design notes` §8):
+//! Slice 059 review 1, L1 (§8):
 //! `gluon-fsck --memory-budget <bytes>`.
 //!
 //! A store whose WAL tail holds 288 MiB of records (unsynced writes of

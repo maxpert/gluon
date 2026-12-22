@@ -1,4 +1,4 @@
-//! Spike P2: active buffer, SIMD-assisted seal and flush (`the design notes`).
+//! Spike P2: active buffer, SIMD-assisted seal and flush.
 //!
 //! Design reference: design 03 §2 (active buffer, frozen runs, seal, flush).
 //! This is a spike: correct, as `tests/ingest_*.rs` show against a

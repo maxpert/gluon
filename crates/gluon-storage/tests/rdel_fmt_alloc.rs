@@ -1,4 +1,4 @@
-//! Slice 049a §4.3 (`the design notes`):
+//! Slice 049a §4.3:
 //! the charge comes before the allocation, under a counting `GlobalAlloc`
 //! (per thread, forwarding to `System`; `rdel_fmt_util/alloc.rs`).
 //!

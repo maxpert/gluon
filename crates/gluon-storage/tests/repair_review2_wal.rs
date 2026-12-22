@@ -1,4 +1,4 @@
-//! Slice 059c re-review (`the design notes` §11): WAL
+//! Slice 059c re-review (§11): WAL
 //! segments open would refuse.
 //!
 //! Every store here is `repair_review2_util::wal_store`: the fixture plus

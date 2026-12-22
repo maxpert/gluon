@@ -7,12 +7,12 @@
 //!   top bit: a signed compare (`pcmpgtq`) is wrong there.
 //! - `first_le_u64(seqs, snapshot)`: how many elements are `> snapshot`.
 //!
-//! Every test here is named `rdel_diff_*`: the linux-gate filter of the
-//! slice's §7 (`scripts/linux-gate --arch amd64 --quick rdel_diff`).
+//! Every test here is named `rdel_diff_*`: the filter of the Linux
+//! run in the slice's §7 (`rdel_diff`).
 //!
 //! Cases per property: `PROPTEST_CASES` (default 4,096).
 //!
-//! Run: `scripts/heavy cargo test -p gluon-simd --release --test rdel_kernels`.
+//! Run: `cargo test -p gluon-simd --release --test rdel_kernels`.
 
 use gluon_simd::{Kernels, SimdLevel, scalar};
 use proptest::prelude::*;
