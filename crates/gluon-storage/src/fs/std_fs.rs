@@ -523,6 +523,10 @@ impl Fs for StdFs {
         fs::rename(from, to)
     }
 
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::hard_link(from, to)
+    }
+
     fn remove(&self, path: &Path) -> io::Result<()> {
         fs::remove_file(path)
     }
@@ -692,6 +696,10 @@ impl Fs for UncachedStdFs {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         StdFs.rename(from, to)
+    }
+
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        StdFs.hard_link(from, to)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {

@@ -184,6 +184,27 @@ Flushes and compactions run on background threads by default (`background`: `Bac
 
 Of the performance tables above, those marked "Uncompressed" were measured with no compression on either engine. The one marked "Compressed" was measured with compression on in both.
 
+## Checkpoints
+
+`Db::checkpoint` writes a consistent copy of an open store to a new directory while reads and writes go on:
+
+```rust
+let report = db.checkpoint(Path::new("/backup/monday"))?;
+println!("{} tables, up to sequence {}", report.tables, report.last_seq);
+
+// The copy is a store of its own. Check it before you rely on it.
+let mut opts = Options::default();
+opts.read_only = true;
+let copy = Db::open(Arc::new(StdFs), Path::new("/backup/monday"), opts)?;
+assert!(copy.verify()?.is_clean());
+```
+
+- The copy holds every write acknowledged before the call. Only a call that returned `Ok` made a checkpoint; it then survives a power loss.
+- The directory must not exist, and its parent must.
+- On the same file system the tables are hard links, so the call is quick and takes little space. Linked files share their bytes on disk with the store: such a checkpoint protects against mistakes, not against a failing disk. On another file system the tables are copied.
+- A checkpoint does not check the tables it links or copies. `Db::verify` on the copy does.
+- Restore a checkpoint as a whole. Do not mix its files with those of the store it came from.
+
 ## Durability compared with RocksDB
 
 Each row states what each engine does, with sources. RocksDB values are the 11.8.1 defaults, the version used in the head-to-head. Gluon paths are under `crates/gluon-storage/` unless they start with `docs/` or name a root file. Where the two engines have an equivalent mechanism, the row says "Both".
@@ -202,4 +223,4 @@ Each row states what each engine does, with sources. RocksDB values are the 11.8
 **Not yet:**
 - No power-loss validation on real hardware. `SimFs` models fsync, rename and directory sync, but nobody has checked them on a real file system (LNX-3).
 - `O_DIRECT` has run only in Docker (LNX-2).
-- No checkpoint or backup (OPS-4). RocksDB has [`Checkpoint`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/utilities/checkpoint.h) and [`BackupEngine`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/utilities/backup_engine.h).
+- No incremental backup (OPS-5): a checkpoint is always a whole copy. RocksDB has [`BackupEngine`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/utilities/backup_engine.h).

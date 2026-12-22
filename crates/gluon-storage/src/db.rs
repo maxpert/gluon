@@ -101,6 +101,9 @@
 //!   of compaction inputs not yet durably deleted) synced, directory
 //!   synced, `CURRENT` switched and the directory synced, and only then
 //!   the old manifest removed (`ManifestWriter::roll`). A failure poisons.
+//! - Checkpoint (slice OPS-4, `db/checkpoint.rs`): the tables, then the log
+//!   segment and the manifest, then `CURRENT`, then the parent directory,
+//!   each synced before the next. A failure never poisons.
 //! - Open: see [`Db::open`]. The store lock is held from before open reads
 //!   anything until the `Db` and its workers are gone.
 //! - Close: the workers are joined, then the WAL is synced if it holds
@@ -157,6 +160,7 @@ use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
 use crate::wal::{self, StoreKey, WalWriter};
 
 // `db/iter.rs` (slice 048a), named apart from `crate::iter`.
+mod checkpoint;
 #[path = "db/iter.rs"]
 mod db_iter;
 mod open_fs;
@@ -4891,12 +4895,50 @@ impl Db {
     }
 
     /// Slice OPS-4: writes a consistent copy of the store to the new
-    /// directory `dir`, while it is read and written.
+    /// directory `dir`, while the store is read and written.
+    ///
+    /// The copy is a store of its own: open it with [`Db::open`], also
+    /// read-only. It holds every write acknowledged before the call, and all
+    /// writes up to [`CheckpointReport::last_seq`]; a write made during the
+    /// call is in it whole or not at all.
+    ///
+    /// `dir` must not exist, its parent must, and it must not be inside the
+    /// store's own directory, else `InvalidArgument` and nothing is written.
+    /// Paths are compared as they are written: a `dir` inside the store
+    /// through a symlink is not detected, and does no harm.
+    ///
+    /// **Only a call that returned `Ok` made a checkpoint**, and it then
+    /// survives a power loss. After an error, what the call created is
+    /// removed. After a crash during the call, `dir` is absent, empty,
+    /// refused by `Db::open`, or complete; delete it and call again. An
+    /// empty directory opens as a new, empty store, and so may the unfinished
+    /// copy of a store that has no table.
+    ///
+    /// The call first flushes, as [`Db::flush`] does; a failure there poisons
+    /// the store as it does there. Nothing after the flush poisons the store
+    /// or makes a writer wait. Tables that compactions replace meanwhile are
+    /// deleted once the call returns.
+    ///
+    /// **Linked files.** The tables, which hold nearly all the data, are hard
+    /// links to the store's own files where the file system allows it, and
+    /// copies elsewhere, for example on another file system
+    /// ([`CheckpointReport::files_linked`]). A linked table takes no space
+    /// until the store drops it, and either store can be changed or deleted
+    /// without harm to the other. But both names are the same bytes on disk,
+    /// so a checkpoint on the same disk protects against mistakes, not
+    /// against a failing disk.
+    ///
+    /// **Damage.** A table already found damaged ([`Db::bad_tables`]) makes
+    /// the call fail with `Corruption` naming it, before `dir` is created.
+    /// The call does not check the tables' contents: damage nobody has read
+    /// yet is linked or copied too. Run [`Db::verify`] on the copy.
+    ///
+    /// **Restoring.** The copy has the store's own identity (UUID). Restore a
+    /// checkpoint as a whole, never by mixing its files with the store's: log
+    /// segments of the two in one directory are not told apart.
     pub fn checkpoint(&self, dir: &Path) -> Result<CheckpointReport> {
-        Err(Error::Io(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("{}: Db::checkpoint is not implemented", dir.display()),
-        )))
+        self.core.writable()?;
+        self.core.checkpoint(dir)
     }
 
     /// The shape of the current version.

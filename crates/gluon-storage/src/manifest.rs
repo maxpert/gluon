@@ -1192,6 +1192,12 @@ impl ManifestWriter {
         self.identity
     }
 
+    /// The last sequence number of the version this manifest describes: the
+    /// newest one its tables hold, once a flush has been recorded.
+    pub(crate) fn last_seq(&self) -> Seq {
+        self.last_seq
+    }
+
     /// Bytes written to this manifest: its header and every record.
     pub fn len(&self) -> u64 {
         self.len

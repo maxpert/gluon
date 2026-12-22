@@ -538,15 +538,48 @@ fn power_loss_at_every_operation_with_copies() {
     cut_power_everywhere(false);
 }
 
-/// The slice's words are "absent, or refuses to open without looking like a
-/// new store, or complete". An empty directory looks like a new store, and
-/// no order of operations inside `dir` prevents one: that takes a directory
-/// built under another name and renamed. If an empty `dir` is ruled as good
-/// as an absent one, this test goes; the two above stay as they are.
+/// Cuts the power at every operation of the cleanup after a failed call.
+/// The files that make a store of the directory go before its tables, so no
+/// image opens as a new store but one with no file left.
 #[test]
-fn power_loss_never_leaves_an_empty_directory() {
-    let empty = cut_power_everywhere(true);
-    assert!(empty.is_empty(), "{empty:#?}");
+fn power_loss_while_a_failed_call_cleans_up() {
+    let (base, h) = source();
+    let start = |fs: &SimFs| {
+        fs.set_count_create_dir(true);
+        let install = |p: &Path| p == copy().join("CURRENT");
+        fs.fail_next(SimOp::Rename, install, io::ErrorKind::Other, 1);
+        open(&arc(fs), src(), "source")
+    };
+    // How many operations there are before the one that fails.
+    let fs = base.fork();
+    let db = start(&fs);
+    let before = fs.mutating_ops();
+    db.checkpoint(copy()).expect_err("the rename fails");
+    let ops = fs.mutating_ops() - before;
+    assert!(!fs.exists(copy()), "{:?}", fs.list(copy()));
+
+    for cut in 0..=ops {
+        let fs = base.fork();
+        let db = start(&fs);
+        fs.cut_power_after(cut);
+        db.checkpoint(copy()).expect_err("the rename fails");
+        fs.cut_power();
+        drop(db);
+        let mut rng = SimRng::new(cut);
+        let n = fs.pending_dir_ops().len();
+        assert!(n <= 12, "{n} pending entries: too many to try every subset");
+        for keep in 0..1u32 << n {
+            let image = fs.crash_keeping_dir_ops(|i| keep >> i & 1 == 1, &mut rng);
+            let what = format!("power cut after {cut} operations, keeping {keep:#b} of {n}");
+            if image.exists(copy()) && !tree(&image, copy()).is_empty() {
+                let r = Db::open(arc(&image.fork()), copy(), opts(Background::Manual));
+                let left = tree(&image, copy()).into_keys().collect::<Vec<_>>();
+                assert!(r.is_err(), "{what}: {left:?} opens");
+            }
+            let db = open(&arc(&image), src(), &what);
+            assert_db_eq(&db, &h.model, &keys(), &format!("{what}: source"));
+        }
+    }
 }
 
 // ───────────────────────────── I/O errors ─────────────────────────────
@@ -649,6 +682,34 @@ fn an_error_at_every_operation_leaves_no_directory() {
 fn a_full_disk_at_every_operation_leaves_no_directory() {
     fail_everywhere(true, true);
     fail_everywhere(false, true);
+}
+
+/// A table file that is gone, or is not the length the manifest records, is
+/// an error of the call that names it. The source is not poisoned.
+#[test]
+fn a_missing_or_short_table_fails_only_the_call() {
+    for short in [false, true] {
+        let (fs, _) = source();
+        let db = open(&arc(&fs), src(), "source");
+        // One table, below L0: the last flush here starts no compaction.
+        db.compact_all().expect("compact_all");
+        let path = table_files(&fs, src()).pop().expect("a table");
+        fs.remove(&path).expect("remove");
+        if short {
+            fs.create(&path)
+                .expect("create")
+                .append(&[0; 100])
+                .expect("append");
+        }
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        match db.checkpoint(copy()) {
+            Err(Error::Corruption(m)) if m.contains(&name) => {}
+            r => panic!("short {short}: {r:?}, not a Corruption that names {name}"),
+        }
+        assert!(!fs.exists(copy()), "{:?}", fs.list(copy()));
+        db.put(b"key", b"value").expect("put");
+        db.flush().expect("flush");
+    }
 }
 
 // ───────────────────────────── what a checkpoint holds on to ─────────────────────────────
