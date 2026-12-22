@@ -4831,11 +4831,13 @@ impl Db {
     /// values with the codec off, or none with it on, the whole level is
     /// moved one level down, which rewrites it. A table whose values
     /// compression does not help stays raw and looks like one written with
-    /// the codec off. So with the codec on, the first call after **each
-    /// open** rewrites a store that holds such a table, once and one level
-    /// deeper; later calls in the same open write nothing. A store in the
-    /// deepest level is not rewritten for either reason: to convert it,
-    /// write a key first.
+    /// the codec off. So with the codec on, the first call after an open
+    /// rewrites a store that holds such a table, but only while its level is
+    /// no deeper than its size needs (the target of the level above does not
+    /// hold it): one level down, where later calls and opens leave it. A
+    /// store already deeper than its size needs is therefore not compressed
+    /// when the codec is turned on, and one in the deepest level is not
+    /// rewritten for any reason: to convert it, write a key first.
     ///
     /// In `Inline` and `Manual` modes no write runs meanwhile (the writer
     /// mutex is held, as in [`Db::compact`]). In `Threads` mode writes and
@@ -6996,8 +6998,9 @@ impl Core {
                     // load's error is returned. The lock is taken again
                     // at the loop's top (waiting for any running step).
                     let tables = self.layout_candidates(d);
+                    let deeper = self.fits_above(d);
                     drop(st);
-                    if !self.layout_differs(&tables)? {
+                    if !self.layout_differs(&tables, deeper)? {
                         return Ok(());
                     }
                     deepest = Some(d + 1);
@@ -7076,19 +7079,43 @@ impl Core {
         })
     }
 
+    /// Whether level `d` (into which `compact_all` merged everything) is
+    /// deeper than its size needs: the target of the level above holds it.
+    /// State lock held.
+    fn fits_above(&self, d: usize) -> bool {
+        let version = Arc::clone(&self.current().version);
+        let bytes = version
+            .levels
+            .get(d)
+            .map_or(0, |l| compaction::level_bytes(l));
+        let (base, multiplier) = (self.opts.level_base_bytes, self.opts.level_multiplier);
+        d >= 2 && bytes <= compaction::level_target(base, multiplier, d - 1)
+    }
+
     /// Whether one of `tables` has entries and another value layout than
     /// `value_layout`, or (slice RPR-2) packed values with the bottommost
     /// codec off or none with it on, each loaded if it is not. A table that
     /// fails to load returns its error (ruling 6): it is not skipped.
-    fn layout_differs(&self, tables: &[Arc<TableHandle>]) -> Result<bool> {
+    ///
+    /// A table with no packed value while the codec is on may be one that
+    /// compression did not help. It counts only if the level is not `deeper`
+    /// than its size needs ([`Core::fits_above`]): else a store that holds
+    /// such tables would go one level down in every open.
+    fn layout_differs(&self, tables: &[Arc<TableHandle>], deeper: bool) -> Result<bool> {
         let ilv = self.opts.value_layout != crate::page::ValueLayout::Runs;
         let packed = self.opts.compression.codec_for(true) != crate::compress::Codec::None;
         for h in tables {
             let t = h.table()?;
             let f = t.table().footer();
-            if f.entries > 0
-                && ((f.ilv_map_pages > 0) != ilv || (f.codec.codec_mask != 0) != packed)
-            {
+            if f.entries == 0 {
+                continue;
+            }
+            let codec = match (f.codec.codec_mask != 0, packed) {
+                (true, false) => true,
+                (false, true) => !deeper,
+                _ => false,
+            };
+            if (f.ilv_map_pages > 0) != ilv || codec {
                 return Ok(true);
             }
         }

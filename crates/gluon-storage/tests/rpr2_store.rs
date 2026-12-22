@@ -175,6 +175,72 @@ fn a_table_that_stays_raw_is_not_rewritten_by_every_call() {
     }
 }
 
+/// A store of raw tables is opened and compacted again and again with no
+/// write: it goes down one level at most, and from then on nothing is
+/// written. Being that deep does not keep a change of the codec or of the
+/// layout from being applied, except that raw tables need a write first to
+/// be compressed.
+#[test]
+fn idle_opens_do_not_sink_a_store_of_raw_tables() {
+    let layouts = ce_util::layouts();
+    for (layout, another) in [(layouts[0], layouts[1]), (layouts[1], layouts[0])] {
+        for base in [256 << 20, 64 << 10] {
+            let what = format!("{}, a level base of {base} B", lname(layout));
+            let with = |mut o: Options| {
+                let pairs = three_kinds(&mut o);
+                o.level_base_bytes = base;
+                o.level_multiplier = 4;
+                (o, pairs)
+            };
+            let (off, mut pairs) = with(ce_util::off(layout));
+            let (on, _) = with(ce_util::on(layout));
+            let fs = compacted(&off, &pairs, &what);
+            let deepest = |db: &Db| db.shape().tables.iter().rposition(|&n| n > 0);
+            let call = |o: &Options| {
+                let db = open(&fs, o, &what);
+                let was = deepest(&db).expect("tables");
+                db.compact_all().expect("compact_all");
+                let now = deepest(&db).expect("tables");
+                db.close().expect("close");
+                (was, now)
+            };
+            let (natural, first) = call(&on);
+            assert_eq!(first, natural + 1, "{what}: the call that converts");
+            assert_kinds(&fs, &what);
+            let written = files(&fs);
+            for i in 2..8 {
+                assert_eq!(call(&on), (first, first), "{what}: open {i}");
+                assert!(files(&fs) == written, "{what}: open {i} wrote tables");
+            }
+
+            // Not the ambiguous case: packed tables with the codec off, and
+            // another layout.
+            call(&off);
+            let raw = tables(&fs);
+            assert!(!raw.iter().any(is_packed), "{what}: {}", describe(&raw));
+            let written = files(&fs);
+            call(&on);
+            assert!(files(&fs) == written, "{what}: deeper than its size needs");
+            call(&with(ce_util::off(another)).0);
+            let ilv = another != ValueLayout::Runs;
+            let ts = tables(&fs);
+            let done = ts.iter().all(|t| (t.footer.ilv_map_pages > 0) == ilv);
+            assert!(done, "{what}: the layout: {}", describe(&ts));
+
+            // The way out: write a key first.
+            let (on, _) = with(ce_util::on(another));
+            let db = open(&fs, &on, &what);
+            let last = (key(9_999), b"value".to_vec());
+            put_all(&db, std::slice::from_ref(&last), &what);
+            db.compact_all().expect("compact_all");
+            pairs.push(last);
+            assert!(cd_util::scan_all(&db).unwrap() == pairs, "{what}: the scan");
+            db.close().expect("close");
+            assert_kinds(&fs, &what);
+        }
+    }
+}
+
 // ───────────────────────────── item 5 ─────────────────────────────
 
 /// The last step of a checkpoint fails, when the copy is already a store

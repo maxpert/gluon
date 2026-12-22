@@ -40,7 +40,7 @@ use bg_util::{Ev, HookFs};
 use gluon_storage::budget::{background_reserve, reserve_terms};
 use gluon_storage::compress::Codec;
 use gluon_storage::db::ValueLayout;
-use gluon_storage::fs::{Fs, SimFs, SimOp, SimRng};
+use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::repair::{RepairOptions, RepairReport, repair};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 use verify_util::{arc, dir, fill, image, live_segments, rewrite, sim_tables, state};
@@ -554,5 +554,239 @@ fn the_encoder_is_reserved_in_the_repairs_budget() {
     for i in 0..5 * n {
         let v = db.get(&ce_util::key(i)).expect("get");
         assert!(v == Some(fill(i, 60_000)), "{what}: key {i}");
+    }
+}
+
+// ───────────────────────────── the review's findings ─────────────────────────────
+
+/// Replaces `fs`'s `CURRENT` and manifests by `other`'s.
+fn take_manifest(fs: &SimFs, other: &SimFs) {
+    lose_manifest(fs);
+    for n in other.list(dir()).expect("list") {
+        if n == "CURRENT" || n.starts_with("MANIFEST-") {
+            let p = dir().join(n);
+            plant(fs, &p, &other.read_all(&p).expect("read"));
+        }
+    }
+    assert_eq!(uuid(fs), uuid(other), "fixture: the manifest");
+}
+
+/// Without `rebuild_manifest` too: the repair would leave an empty store and
+/// say that nothing was lost. Also when that manifest lists a table under a
+/// number this store uses.
+#[test]
+fn a_repair_with_another_stores_manifest_is_refused() {
+    for (table, listed) in [(false, false), (true, false), (true, true)] {
+        let what = format!("a store with a table: {table}, one listed: {listed}");
+        let (fs, all) = store(1, table);
+        let (other, _) = store(3, listed);
+        let own = uuid(&fs);
+        if listed {
+            let name = |fs: &SimFs| sim_tables(fs).swap_remove(0).name;
+            assert_eq!(name(&fs), name(&other), "fixture: one number");
+        }
+        take_manifest(&fs, &other);
+        let text = refused(&fs, false, &what);
+        for id in [own, uuid(&other)] {
+            let key = wal_store_key(&id);
+            assert!(names_key(&text, key), "{what}: {key:016x} not in: {text}");
+        }
+        assert!(text.contains("move"), "{what}: no way out in: {text}");
+
+        lose_manifest(&fs);
+        repaired(&fs, false, &what);
+        assert_eq!(uuid(&fs)[..8], own[..8], "{what}: the key");
+        holds(&fs, &all, &what);
+    }
+}
+
+/// A store that never held an entry has a segment that is only a header: it
+/// names the store, so a stray segment beside it stops no repair.
+#[test]
+fn an_empty_store_beside_another_stores_segment_is_repaired() {
+    for rebuild in [false, true] {
+        let what = format!("rebuild_manifest {rebuild}");
+        let fs = SimFs::new();
+        fs.nonce();
+        let db = verify_util::open(&fs, verify_util::opts()).expect("create");
+        db.close().expect("close");
+        assert_eq!(segment(&fs).1.len(), WAL_HEADER_LEN, "fixture: the log");
+        let own = uuid(&fs);
+        let (path, b, _) = others_segment(&fs);
+        plant(&fs, &path, &b);
+        let r = repaired(&fs, rebuild, &what);
+        assert!(!r.lost(), "{what}: {}", r.to_json());
+        assert_eq!(uuid(&fs), own, "{what}: the UUID");
+        holds(&fs, &[], &what);
+    }
+}
+
+/// The last page of the only table: its path and offset.
+fn footer_page(fs: &SimFs) -> (PathBuf, u64) {
+    let t = sim_tables(fs).swap_remove(0);
+    (t.path.clone(), u64::from(t.pages() - 1) * 4096)
+}
+
+/// All that would name a store is damaged, and a segment of another store is
+/// there. The manifest lists the table, so the repair goes on and salvages
+/// it. With `rebuild_manifest` that is refused, and the text leads to the
+/// repair that works, not only to moving the manifest away.
+#[test]
+fn a_store_with_every_file_damaged_is_repaired_by_its_manifest() {
+    let (base, all) = store(1, true);
+    let own = uuid(&base);
+    let (path, mut log) = segment(&base);
+    log.fill(0);
+    rewrite(&base, &path, &log);
+    let (stray, b, _) = others_segment(&base);
+    plant(&base, &stray, &b);
+    let (table, at) = footer_page(&base);
+
+    let fs = base.fork();
+    let mut t = fs.read_all(&table).expect("read");
+    t[at as usize + 100] ^= 1;
+    rewrite(&fs, &table, &t);
+    let what = "a damaged footer";
+    let text = refused(&fs, true, what);
+    assert!(text.contains("without --rebuild-manifest"), "{text}");
+    assert!(text.contains("1 table "), "the damaged table: {text}");
+    let r = repaired(&fs, false, what);
+    assert!(r.lost(), "{what}: the log: {}", r.to_json());
+    assert_eq!(uuid(&fs), own, "{what}: the UUID");
+    holds(&fs, &all[..5], what);
+
+    // The same with a footer that cannot be read.
+    let what = "EIO on the footer";
+    let fs = base.fork();
+    let hook = HookFs::over(&fs);
+    hook.set_hook(move |e| match *e {
+        Ev::Read { path, offset, len } if *path == table && offset + len as u64 > at => {
+            Err(std::io::Error::from_raw_os_error(5))
+        }
+        _ => Ok(()),
+    });
+    let r = repair(hook, dir(), &repair_opts(false, false));
+    let r = r.unwrap_or_else(|e| panic!("{what}: repair: {e}"));
+    assert!(r.lost(), "{what}: the log: {}", r.to_json());
+    holds(&fs, &all[..5], what);
+}
+
+/// A tie says how many tables had no vote.
+#[test]
+fn a_tie_counts_the_tables_without_a_footer() {
+    let (fs, _) = store(1, true);
+    let (table, at) = footer_page(&fs);
+    let mut t = fs.read_all(&table).expect("read");
+    t[at as usize + 100] ^= 1;
+    rewrite(&fs, &table, &t);
+    let (stray, b, _) = others_segment(&fs);
+    plant(&fs, &stray, &b);
+    lose_manifest(&fs);
+    let text = refused(&fs, false, "a tie");
+    assert!(text.contains("1 table "), "the damaged table: {text}");
+}
+
+/// The store's own log with its header, and so its key, destroyed, beside
+/// another store's, which wins the vote: nothing says whose the bytes are,
+/// so they are lost, named and kept. One that is only a header, or empty,
+/// held nothing.
+#[test]
+fn a_log_with_a_destroyed_header_beside_another_stores_is_lost() {
+    let (base, _) = store(1, false);
+    let (other, theirs) = store(3, false);
+    let (path, clean) = segment(&base);
+    let (stray, b, _) = others_segment(&base);
+    let above = dir().join("wal").join("0000000000001000.log");
+    assert!(path < stray && stray < above, "fixture: the numbers");
+    plant(&base, &stray, &b);
+    lose_manifest(&base);
+    let mut zeroed = clean;
+    zeroed[..WAL_HEADER_LEN].fill(0);
+    for (place, at) in [("below", &path), ("above", &above)] {
+        for len in [zeroed.len(), WAL_HEADER_LEN, 0] {
+            let what = format!("{place} the other's log, {len} B");
+            let fs = base.fork();
+            fs.remove(&path).expect("remove");
+            plant(&fs, at, &zeroed[..len]);
+            let start = fs.fork();
+            let dry = repair(arc(&fs), dir(), &repair_opts(false, true)).expect("dry run");
+            let r = repaired(&fs, false, &what);
+            assert_eq!(r.left_out, dry.left_out, "{what}: the dry run");
+            assert_eq!(r.wal, dry.wal, "{what}: the dry run");
+            assert_eq!(uuid(&fs)[..8], uuid(&other)[..8], "{what}: the key");
+            holds(&fs, &theirs, &what);
+            if len <= WAL_HEADER_LEN {
+                assert!(
+                    !r.lost() && r.left_out.is_empty(),
+                    "{what}: {}",
+                    r.to_json()
+                );
+                continue;
+            }
+            let name = at.file_name().unwrap().to_str().unwrap();
+            assert!(r.lost(), "{what}: {}", r.to_json());
+            assert_eq!(r.wal.bytes_lost, len as u64, "{what}: bytes lost");
+            assert_eq!(r.left_out.len(), 1, "{what}: {}", r.to_json());
+            assert_eq!(r.left_out[0].name, format!("wal/{name}"), "{what}");
+            let kept = r.left_out[0].lost_name.as_ref().expect("its name in lost/");
+            let kept = fs.read_all(&dir().join("lost").join(kept)).expect("lost/");
+            assert!(kept == zeroed, "{what}: its bytes in lost/");
+            assert!(!repaired(&fs, false, &what).lost(), "{what}: a rerun");
+
+            // Cut by a power loss anywhere, and opened: the bytes are there.
+            for cut in 0.. {
+                assert!(cut < 1_000, "{what}: the repair never ended");
+                let fs = start.fork();
+                fs.cut_power_after(cut);
+                drop(repair(arc(&fs), dir(), &repair_opts(false, false)));
+                let done = !fs.is_powered_off();
+                let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(cut));
+                drop(verify_util::open(&img, verify_util::opts()));
+                let kept = tree(&img, dir()).values().any(|x| *x == zeroed);
+                assert!(kept, "{what}: gone after a cut at {cut}");
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// An error of the disk names the file, and keeps its kind. The hook's error,
+/// unlike `SimFs`'s own faults, does not name it itself.
+#[test]
+fn an_io_error_names_the_file() {
+    let kind = ErrorKind::PermissionDenied;
+    for (open, of_table, rebuild) in [
+        (true, true, false),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (false, false, false),
+    ] {
+        let (fs, _) = store(1, true);
+        let path = if of_table {
+            sim_tables(&fs).swap_remove(0).path
+        } else {
+            segment(&fs).0
+        };
+        if !rebuild {
+            lose_manifest(&fs);
+        }
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let what = format!("{name}, on open {open}, rebuild_manifest {rebuild}");
+        let hook = HookFs::over(&fs);
+        hook.set_hook(move |e| match e {
+            Ev::Open(p) if open && **p == path => Err(kind.into()),
+            Ev::Read { path: p, .. } if !open && **p == path => Err(kind.into()),
+            _ => Ok(()),
+        });
+        match repair(hook, dir(), &repair_opts(rebuild, false)) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), kind, "{what}: {e}");
+                assert!(e.to_string().contains(&name), "{what}: {e}");
+            }
+            r => panic!("{what}: {r:?}"),
+        }
     }
 }
