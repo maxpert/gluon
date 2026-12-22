@@ -1,0 +1,30 @@
+# Fuzz targets
+
+libFuzzer targets for the rule "corrupt input is an error, never a panic, an out-of-bounds access
+or an unbounded allocation" (production-readiness TST-2). The crate is outside the main workspace
+and needs a nightly toolchain, not `cargo-fuzz`: `.cargo/config.toml` holds the flags.
+
+| Target | Input | Reseals |
+|---|---|---|
+| `packed` | a packed value's `raw_len`, block type and payload, with a dictionary slot | the block header (`comp_len`, check byte); optionally `raw_len` and the zero tail |
+| `key_pages` | a runs or interleaved key page and its table's context | the page trailer; optionally the tags, hints and `prefix16` |
+
+From this directory, with `$ram` a RAM disk (`the guidelines`):
+
+```sh
+export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp
+export ASAN_OPTIONS=detect_odr_violation=0:quarantine_size_mb=16
+../scripts/heavy cargo +nightly build --release
+t=packed   # or key_pages
+mkdir -p $ram/corpus/$t $ram/artifacts
+../scripts/heavy $ram/target/aarch64-apple-darwin/release/$t $ram/corpus/$t \
+  -max_total_time=180 -max_len=4090 -timeout=5 -rss_limit_mb=1024 -malloc_limit_mb=1 \
+  -artifact_prefix=$ram/artifacts/ -print_final_stats=1
+```
+
+An empty corpus directory is filled with seeds from the engine's own builders. Pass a crash file
+in place of the directory to replay it; `-minimize_crash=1 -runs=100000` shrinks it.
+
+`--features plant` puts a missing bounds check, and `--features plant-alloc` an allocation sized
+from an unchecked field (`packed` only), in this crate's own code: the fuzzer must find each
+within a minute.

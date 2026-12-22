@@ -1,0 +1,14 @@
+# The flags `cargo fuzz build` passes (0.13): AddressSanitizer, and inline 8-bit counters with
+# compare tracing for libFuzzer. A target must be named, or build scripts would get them too.
+[build]
+target = "aarch64-apple-darwin"
+rustflags = [
+    "-Zsanitizer=address",
+    "-Cpasses=sancov-module",
+    "-Cllvm-args=-sanitizer-coverage-level=4",
+    "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+    "-Cllvm-args=-sanitizer-coverage-pc-table",
+    "-Cllvm-args=-sanitizer-coverage-trace-compares",
+    "-Cllvm-args=-simplifycfg-branch-fold-threshold=0",
+    "--cfg=fuzzing",
+]

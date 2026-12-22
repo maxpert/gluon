@@ -1,0 +1,42 @@
+# Fuzz targets (production-readiness TST-2). Not a member of the main workspace: it builds with
+# nightly, under the flags in .cargo/config.toml. README.md has the commands.
+[workspace]
+
+[package]
+name = "gluon-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# Planted bugs, all in this crate's own code, that prove a target can find one (README.md).
+plant = []
+plant-alloc = []
+
+[dependencies]
+gluon-simd = { path = "../crates/gluon-simd" }
+gluon-storage = { path = "../crates/gluon-storage" }
+libfuzzer-sys = "0.4"
+simdlz = { path = "../vendor/simdlz" }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+codegen-units = 4
+
+[[bin]]
+name = "packed"
+path = "fuzz_targets/packed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_pages"
+path = "fuzz_targets/key_pages.rs"
+test = false
+doc = false
+bench = false
