@@ -1290,14 +1290,18 @@ fn tail_model(clean: &[u8], b: &[u8]) -> Twin {
 }
 
 /// Every cut, every cut filled with zeros, and two flips of every byte, of
-/// bytes `range` of `b`.
+/// bytes `range` of `b`. Each one changes `b`: checksums and links depend
+/// on the store's key and may end in zeros, and a tail that is all zeros is
+/// filled with `FF` instead.
 fn damages(b: &[u8], range: std::ops::Range<usize>) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for at in range {
         out.push((format!("cut at {at}"), b[..at].to_vec()));
+        let zeros = b[at..].iter().all(|&x| x == 0);
+        let fill = if zeros { 0xFF } else { 0 };
         let mut z = b.to_vec();
-        z[at..].fill(0);
-        out.push((format!("zeros from {at}"), z));
+        z[at..].fill(fill);
+        out.push((format!("{fill:#04x} from {at}"), z));
         for mask in [0x01, 0xFF] {
             let mut f = b.to_vec();
             f[at] ^= mask;
@@ -1346,11 +1350,8 @@ fn a_damaged_newer_tail_is_a_tear() {
     }
     let (path, h) = extra_segment(&fs, state(&arc(&fs), dir()).next_file, 3);
     for (what, d) in damages(&h, 0..h.len()) {
-        // Zeros over the last checksum bytes, if they were zeros.
-        if d != h {
-            let what = format!("version 3 segment: {what}");
-            check_sweep(&fs, &path, &what, &d, Twin::Opens(ALL), &mut bad);
-        }
+        let what = format!("version 3 segment: {what}");
+        check_sweep(&fs, &path, &what, &d, Twin::Opens(ALL), &mut bad);
     }
     report(&bad);
 }
