@@ -1763,6 +1763,23 @@ pub struct RecoveryReport {
     pub manifest_ignorable: u32,
 }
 
+/// What [`Db::checkpoint`] wrote (slice OPS-4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckpointReport {
+    /// The copy's last sequence number: it holds every write up to it, and
+    /// none above.
+    pub last_seq: Seq,
+    /// The tables in the copy.
+    pub tables: u64,
+    /// The bytes of those tables' files, linked or copied.
+    pub bytes: u64,
+    /// The tables that are hard links to the store's own files.
+    pub files_linked: u64,
+    /// The tables that were copied; with `files_linked`, `tables`.
+    pub files_copied: u64,
+}
+
 /// Holds the version current when it was taken, as a long-lived reader
 /// would (slice 030, F9): its tables stay referenced until it drops.
 /// Slice 048a: it counts as a long-lived pin (as a `DbIter` does), so
@@ -4871,6 +4888,15 @@ impl Db {
                 .collect();
             r
         })
+    }
+
+    /// Slice OPS-4: writes a consistent copy of the store to the new
+    /// directory `dir`, while it is read and written.
+    pub fn checkpoint(&self, dir: &Path) -> Result<CheckpointReport> {
+        Err(Error::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{}: Db::checkpoint is not implemented", dir.display()),
+        )))
     }
 
     /// The shape of the current version.

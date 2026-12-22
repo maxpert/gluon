@@ -215,6 +215,24 @@ pub trait Fs: Send + Sync + Debug {
     fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>>;
     /// Atomically replaces `to` with `from`. Durable after `sync_dir`.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Slice OPS-4: gives the file at `from` the second name `to`, which must
+    /// not exist (`AlreadyExists`). Both names are then the same file, until
+    /// each is removed. Durable after `sync_dir` of `to`'s directory; the
+    /// file's bytes are as durable as they were.
+    ///
+    /// The default fails with `Unsupported`, and a link to another file
+    /// system fails with `CrossesDevices`: the caller then copies the file.
+    /// A wrapper `Fs` forwards it, or every checkpoint through it copies.
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{} -> {}: hard_link is not supported",
+                from.display(),
+                to.display()
+            ),
+        ))
+    }
     /// Removes a file. Durable after `sync_dir`.
     fn remove(&self, path: &Path) -> io::Result<()>;
     /// Names of the entries in a directory, sorted.

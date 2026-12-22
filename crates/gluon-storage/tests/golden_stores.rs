@@ -335,6 +335,26 @@ fn every_store_lives_on() {
     }
 }
 
+/// Slice OPS-4: a checkpoint of every store holds what the store holds:
+/// range deletes, large values, dictionaries, a log and no table.
+#[test]
+fn a_checkpoint_of_every_store_holds_it() {
+    let copy = Path::new("/copy");
+    for name in NAMES {
+        let (fs, want) = load(name);
+        let db = open(&fs, opts()).unwrap_or_else(|e| panic!("{name}: open: {e}"));
+        db.checkpoint(copy)
+            .unwrap_or_else(|e| panic!("{name}: checkpoint: {e}"));
+        check(&db, &want, &format!("{name}, after a checkpoint"));
+        drop(db);
+        for o in [ro_opts(), opts()] {
+            let what = format!("{name}, copy, read_only {}", o.read_only);
+            let db = Db::open(arc(&fs), copy, o).unwrap_or_else(|e| panic!("{what}: open: {e}"));
+            check(&db, &want, &what);
+        }
+    }
+}
+
 /// See the module docs: the files are frozen, and each store still is what
 /// its name says.
 #[test]

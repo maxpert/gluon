@@ -41,6 +41,11 @@
 //! - **Locks** ([`Fs::lock`], slice 026) are a registry of held paths, shared
 //!   by clones. They are process state, not disk state: no file is created,
 //!   and a crash image of either kind starts with none held.
+//! - **Hard links** ([`Fs::hard_link`], slice OPS-4) are a second name of the
+//!   same file: its bytes, and what is durable of them, are shared, also in
+//!   every crash image, and count once in [`SimFs::used_bytes`]. The new
+//!   entry is pending in its own directory, like a create's, and survives a
+//!   power loss whatever became of the first name.
 //! - **Cross-directory renames** are logged against the target directory
 //!   only, so syncing the target makes one durable. Callers still sync both
 //!   (target first), as a real file system may need.
@@ -96,7 +101,7 @@
 //!     writes are lost for good (fsyncgate).
 //!   - `SyncDir`: the directory's pending operations are dropped: still
 //!     visible until a crash, never made durable by a later `sync_dir`.
-//!   - `Create`, `CreateDir`, `Rename`, `Remove`: nothing changes.
+//!   - `Create`, `CreateDir`, `Rename`, `Remove`, `Link`: nothing changes.
 //!   - `Read`, `List`, `Open`: the call fails; nothing is counted.
 //! - **Zero extension on power loss** ([`SimFs::set_zero_extend`], G5). A
 //!   file with pending writes may come back as long as the end of one of
@@ -296,6 +301,8 @@ pub enum SimOp {
     List,
     /// [`Fs::open`].
     Open,
+    /// [`Fs::hard_link`]; the predicate sees both paths, and either matches.
+    Link,
 }
 
 /// What [`SimFs::rot`] changed: bit `mask` of the byte at `offset` of
@@ -455,6 +462,8 @@ enum DirOp {
     Remove(PathBuf, NodeRef),
     Mkdir(PathBuf),
     Rmdir(PathBuf),
+    /// Slice OPS-4: from, to, and the file both name.
+    Link(PathBuf, PathBuf, NodeRef),
 }
 
 impl DirOp {
@@ -466,6 +475,7 @@ impl DirOp {
             DirOp::Remove(p, n) => DirOp::Remove(p.clone(), copy(n)),
             DirOp::Mkdir(p) => DirOp::Mkdir(p.clone()),
             DirOp::Rmdir(p) => DirOp::Rmdir(p.clone()),
+            DirOp::Link(a, b, n) => DirOp::Link(a.clone(), b.clone(), copy(n)),
         }
     }
 
@@ -477,6 +487,7 @@ impl DirOp {
             DirOp::Remove(p, _) => format!("remove {}", p.display()),
             DirOp::Mkdir(p) => format!("mkdir {}", p.display()),
             DirOp::Rmdir(p) => format!("rmdir {}", p.display()),
+            DirOp::Link(a, b, _) => format!("link {} -> {}", a.display(), b.display()),
         }
     }
 }
@@ -691,7 +702,8 @@ impl SimFs {
 
     /// Slice 031 (G3): the directory operations pending now, in the order
     /// they were issued, as `"create /db/x"`, `"rename /db/a -> /db/b"`,
-    /// `"remove /db/x"`, `"mkdir /db/d"` or `"rmdir /db/d"`. The indices of
+    /// `"remove /db/x"`, `"mkdir /db/d"`, `"rmdir /db/d"` or
+    /// `"link /db/a -> /db/b"`. The indices of
     /// [`SimFs::crash_keeping_dir_ops`] refer to this list.
     pub fn pending_dir_ops(&self) -> Vec<String> {
         let st = lock(&self.state);
@@ -1206,7 +1218,7 @@ fn used(st: &State) -> u64 {
 /// file has the name.
 fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<PathBuf>, op: &DirOp) {
     match op {
-        DirOp::Create(p, n, _) => {
+        DirOp::Create(p, n, _) | DirOp::Link(_, p, n) => {
             names.insert(p.clone(), n.clone());
         }
         DirOp::Rename(from, to, _) => {
@@ -2051,6 +2063,29 @@ impl Fs for SimFs {
         Ok(())
     }
 
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut st = lock(&self.state);
+        SimFs::tick_op(&mut st, SimOp::Link, &[from, to])?;
+        let node = st.names.get(from).cloned().ok_or_else(|| not_found(from))?;
+        if st.names.contains_key(to) || st.dirs.contains(to) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{}", to.display()),
+            ));
+        }
+        if !st.dirs.contains(&parent(to)) {
+            return Err(not_found(&parent(to)));
+        }
+        SimFs::check_held(&mut st, 0, SimOp::Link, "link", to)?;
+        st.names.insert(to.to_path_buf(), node.clone());
+        SimFs::log_dir_op(
+            &mut st,
+            parent(to),
+            DirOp::Link(from.to_path_buf(), to.to_path_buf(), node),
+        );
+        Ok(())
+    }
+
     fn remove(&self, path: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
         SimFs::tick_op(&mut st, SimOp::Remove, &[path])?;
@@ -2844,6 +2879,67 @@ mod tests {
     }
 
     /// 13b: a new directory is durable only after its parent is synced.
+    /// Slice OPS-4: a link is a second name of the same file, in the running
+    /// file system and in every crash image, and pending in its directory.
+    #[test]
+    fn a_hard_link_is_a_second_name_of_the_same_file() {
+        let (fs, a, b) = (durable_db(), Path::new("/db/a"), Path::new("/db/b"));
+        let mut f = fs.create(a).unwrap();
+        f.append(b"synced").unwrap();
+        f.sync().unwrap();
+        fs.sync_dir(Path::new("/db")).unwrap();
+
+        let ops = fs.mutating_ops();
+        fs.hard_link(a, b).unwrap();
+        assert_eq!(fs.mutating_ops(), ops + 1);
+        assert_eq!(fs.pending_dir_ops(), ["link /db/a -> /db/b"]);
+        let mut kept = [0; 2];
+        for image in power_losses(&fs.fork(), 64, 4) {
+            assert_eq!(image.read_all(a).unwrap(), b"synced");
+            kept[usize::from(image.exists(b))] += 1;
+        }
+        assert!(kept[0] > 0 && kept[1] > 0, "{kept:?}");
+
+        // Durable, it outlives the first name; the bytes stay shared, and
+        // are held once.
+        fs.sync_dir(Path::new("/db")).unwrap();
+        f.append(b", more").unwrap();
+        f.flush().unwrap();
+        for fs in [fs.fork(), fs.crash(CrashKind::Process, &mut SimRng::new(1))] {
+            assert_eq!(fs.read_all(b).unwrap(), b"synced, more");
+            assert_eq!(fs.used_bytes(), 12);
+            fs.sync_file(a).unwrap();
+            fs.remove(a).unwrap();
+            fs.sync_dir(Path::new("/db")).unwrap();
+            assert_eq!(fs.used_bytes(), 12);
+            let image = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(2));
+            assert!(!image.exists(a));
+            assert_eq!(image.read_all(b).unwrap(), b"synced, more");
+        }
+    }
+
+    /// Slice OPS-4: a link that fails changes nothing.
+    #[test]
+    fn a_hard_link_that_fails_changes_nothing() {
+        let (fs, a) = (durable_db(), Path::new("/db/a"));
+        fs.create(a).unwrap().append(b"a").unwrap();
+        fs.fail_next(SimOp::Link, any, io::ErrorKind::CrossesDevices, 1);
+        let before = fs.list(Path::new("/db")).unwrap();
+        let pending = fs.pending_dir_ops();
+        for (from, to, kind) in [
+            ("/db/a", "/db/b", io::ErrorKind::CrossesDevices),
+            ("/db/none", "/db/b", io::ErrorKind::NotFound),
+            ("/db/a", "/none/b", io::ErrorKind::NotFound),
+            ("/db/a", "/db/a", io::ErrorKind::AlreadyExists),
+            ("/db/a", "/db", io::ErrorKind::AlreadyExists),
+        ] {
+            let e = fs.hard_link(Path::new(from), Path::new(to)).unwrap_err();
+            assert_eq!(e.kind(), kind, "{from} -> {to}");
+        }
+        assert_eq!(fs.list(Path::new("/db")).unwrap(), before);
+        assert_eq!(fs.pending_dir_ops(), pending);
+    }
+
     #[test]
     fn create_dir_all_is_pending_until_the_parent_is_synced() {
         let p = Path::new("/a/b/f");
