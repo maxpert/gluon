@@ -155,6 +155,8 @@ Source: `the design notes`, read in `the design notes`. The later load: `the des
 
 Value compression and table layout are set in `Options`. [COMPRESSION.md](COMPRESSION.md) explains each setting, its evidence, its memory cost and how to convert a store.
 
+[FORMAT.md](FORMAT.md) specifies every byte on disk and the 1.x compatibility promise.
+
 | Option | Default | Range |
 |---|---|---|
 | `value_layout` | `Interleaved { max_back: 4 }` | `Runs`, or `Interleaved` with `max_back` `1..=16` |
