@@ -12,10 +12,12 @@
 //!
 //! ```text
 //! HEADER (64 bytes)
-//! 0x00 "GLUONMAN"  0x08 u32 version=1  0x0C u32 flags=0
+//! 0x00 "GLUONMAN"  0x08 u32 version=1
+//! 0x0C u32 features a reader must understand (written 0)
 //! 0x10 u64 manifest number (must equal the number CURRENT names)
 //! 0x18 u64 nonce (from Fs::nonce; binds the records to this file)
-//! 0x20 zero up to 0x38
+//! 0x20 u32 features a reader may ignore (written 0)
+//! 0x24 zero up to 0x38
 //! 0x38 u64 XXH3-64(bytes 0x00..0x38, SEED_FILE)
 //!
 //! EDIT RECORD (frame v1, 32 bytes, then the payload)
@@ -82,6 +84,24 @@
 //! the next open still knows them dead. Any failure in a roll poisons the
 //! writer.
 //!
+//! # Newer versions (slice FMT-A)
+//!
+//! What a newer build wrote, in bytes whose checksums verify, is
+//! [`Error::UnsupportedVersion`]: another header version, a bit of 0x0C, a
+//! record type other than 1, a tag above 8, and a `CURRENT` of another form
+//! whose last line is still the hash of everything before it (ruling 2). A
+//! bit of 0x20 is no error; [`recover_all`] reports it. The version is
+//! judged first, then the features, then every other rule.
+//!
+//! Where the replay finds damage, the records after it are read for a newer
+//! one, so that repair never rebuilds a manifest over edits it cannot read.
+//! A torn tail is not damage: nothing after it verifies.
+//!
+//! The writer's rule: a feature bit is durable in the manifest, by a roll,
+//! before the first byte anywhere in the store that uses it, and opening a
+//! store never sets one. So a build that does not know the feature refuses
+//! the store here, before it reads anything else.
+//!
 //! # Recovery rules (decision 7)
 //!
 //! - `CURRENT` and the header are exact: any damage is `Corruption`.
@@ -89,8 +109,9 @@
 //!   is valid when its `hcheck` verifies, its index is the expected one, it
 //!   fits the file, and its `pcheck` verifies.
 //! - A frame whose `hcheck` verifies is authentic (power loss cannot forge
-//!   one without the nonce), so a wrong type, non-zero reserved bytes or an
-//!   unexpected index is `Corruption` anywhere, including the tail.
+//!   one without the nonce), so non-zero reserved bytes or an unexpected
+//!   index is `Corruption` anywhere, including the tail, and an unknown type
+//!   is a newer build's.
 //! - At the first record P that is not valid:
 //!   - (a) `hcheck` verifies at P: P is the torn final record when it reaches
 //!     the end of the file (`P + 32 + len >= EOF`), and recovery keeps the
@@ -121,7 +142,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::coding::{Reader, SEED_FILE, get_u32, get_u64, put_bytes, put_u32, put_u64, xxh3};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Unknown};
 use crate::fs::{Fs, WritableFile};
 use crate::key::{MAX_SEQ, Seq};
 
@@ -135,8 +156,12 @@ const HEADER_LEN: usize = 64;
 const HEADER_NUMBER: usize = 0x10;
 /// Offset of the header's nonce.
 const HEADER_NONCE: usize = 0x18;
+/// Offset of the features a reader must understand (u32, slice FMT-A).
+const HEADER_FEATURES: usize = 0x0C;
+/// Offset of the features a reader may ignore (u32, slice FMT-A).
+const HEADER_IGNORABLE: usize = 0x20;
 /// Start of the header's zero bytes.
-const HEADER_ZERO: usize = 0x20;
+const HEADER_ZERO: usize = 0x24;
 /// Offset of the header checksum.
 const HEADER_CK: usize = 0x38;
 /// Record frame length.
@@ -510,9 +535,13 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
             )
         }
         other => {
-            return Err(Error::corruption(format!(
-                "manifest: unknown edit tag {other}"
-            )));
+            // Slice FMT-A: only an authentic payload is decoded.
+            return Err(Unknown {
+                what: "manifest edit tag",
+                found: u64::from(other),
+                supported: u64::from(TAG_ADD_TABLE3),
+            }
+            .error());
         }
     })
 }
@@ -595,9 +624,33 @@ fn current_bytes(number: u64) -> Vec<u8> {
     format!("{line}{h:016x}\n").into_bytes()
 }
 
+/// Slice FMT-A (ruling 2): whether the last line of `CURRENT` is the hash
+/// of everything before it.
+fn current_authentic(b: &[u8]) -> bool {
+    let Some(at) = b.len().checked_sub(CURRENT_LEN - CURRENT_LINE_LEN) else {
+        return false;
+    };
+    let (before, last) = b.split_at(at);
+    before.ends_with(b"\n") && last == format!("{:016x}\n", xxh3(before, SEED_FILE)).as_bytes()
+}
+
 /// Parses `CURRENT`; anything but the exact bytes `current_bytes` writes is
-/// corruption.
+/// corruption, or, when its hash verifies, a newer build's (slice FMT-A).
 fn parse_current(b: &[u8]) -> Result<u64> {
+    parse_current_v1(b).map_err(|e| {
+        if !current_authentic(b) {
+            return e;
+        }
+        Unknown {
+            what: "CURRENT form (length)",
+            found: b.len() as u64,
+            supported: CURRENT_LEN as u64,
+        }
+        .error()
+    })
+}
+
+fn parse_current_v1(b: &[u8]) -> Result<u64> {
     let bad = || Error::corruption("CURRENT is malformed");
     if b.len() != CURRENT_LEN || !b.starts_with(b"MANIFEST-") {
         return Err(bad());
@@ -1277,8 +1330,9 @@ fn read_referenced(fs: &Arc<dyn Fs>, path: &Path) -> Result<Vec<u8>> {
     })
 }
 
-/// Checks the header of manifest `number`; returns its nonce.
-fn check_header(b: &[u8], number: u64) -> Result<u64> {
+/// Checks the header of manifest `number`; returns its nonce and the
+/// features it names that a reader may ignore.
+fn check_header(b: &[u8], number: u64) -> Result<(u64, u32)> {
     let Some(h) = b.get(..HEADER_LEN) else {
         return Err(Error::corruption("manifest shorter than its header"));
     };
@@ -1289,10 +1343,21 @@ fn check_header(b: &[u8], number: u64) -> Result<u64> {
         return Err(Error::corruption("manifest header magic"));
     }
     if get_u32(h, 8) != VERSION {
-        return Err(Error::corruption("manifest header version"));
+        return Err(Unknown {
+            what: "manifest version",
+            found: u64::from(get_u32(h, 8)),
+            supported: u64::from(VERSION),
+        }
+        .error());
     }
-    if get_u32(h, 12) != 0 {
-        return Err(Error::corruption("manifest header flags"));
+    let features = get_u32(h, HEADER_FEATURES);
+    if features != 0 {
+        return Err(Unknown {
+            what: "manifest features",
+            found: u64::from(features),
+            supported: 0,
+        }
+        .error());
     }
     if h[HEADER_ZERO..HEADER_CK].iter().any(|&b| b != 0) {
         return Err(Error::corruption("manifest header reserved bytes"));
@@ -1303,7 +1368,24 @@ fn check_header(b: &[u8], number: u64) -> Result<u64> {
             "manifest header number {n} differs from {number}, which CURRENT names"
         )));
     }
-    Ok(get_u64(h, HEADER_NONCE))
+    Ok((get_u64(h, HEADER_NONCE), get_u32(h, HEADER_IGNORABLE)))
+}
+
+/// Slice FMT-A: `UnsupportedVersion` if a newer build wrote the manifest at
+/// `path`: its header, or a record of it. For a manifest no `CURRENT` that
+/// reads names, before an open or a repair deletes or moves it; damage, a
+/// missing file and an older manifest are not this function's.
+pub(crate) fn refuse_newer_file(fs: &Arc<dyn Fs>, path: &Path) -> Result<()> {
+    let Ok(b) = fs.read_all(path) else {
+        return Ok(());
+    };
+    let Some(h) = b.get(..HEADER_LEN) else {
+        return Ok(());
+    };
+    match replay_manifest(&b, get_u64(h, HEADER_NUMBER)) {
+        Err(e @ Error::UnsupportedVersion { .. }) => Err(e.in_file(|| path.to_path_buf())),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the 32 bytes at `pos` are a frame whose `hcheck` verifies with
@@ -1333,6 +1415,52 @@ enum Rec<'a> {
     Torn,
 }
 
+/// Slice FMT-A (ruling 5): the type of the authentic frame at `pos`, if it
+/// is not one this build knows.
+fn unknown_type(b: &[u8], pos: usize) -> Option<Unknown> {
+    (b[pos + 4] != RECORD_EDIT).then(|| Unknown {
+        what: "manifest record type",
+        found: u64::from(b[pos + 4]),
+        supported: u64::from(RECORD_EDIT),
+    })
+}
+
+/// Slice FMT-A: `UnsupportedVersion` if an authentic record at or after
+/// `pos` has a type, or a tag in a payload that verifies, that this build
+/// does not know. For a manifest whose replay found damage at `pos`.
+///
+/// Linear: each offset costs one 16-byte hash; a payload is hashed only if
+/// its frame verifies and it starts at or past the end of every payload
+/// hashed before it in one of two layers, so at most twice the file is
+/// hashed (`wal.rs`, `byte_scan`, has the same bound for the same reason).
+/// One that verifies is jumped over whole.
+fn refuse_newer_after(b: &[u8], mut pos: usize, nonce: u64) -> Result<()> {
+    let mut hashed = [0usize; 2];
+    while pos.checked_add(FRAME).is_some_and(|e| e <= b.len()) {
+        if authentic(b, pos, nonce) {
+            if let Some(u) = unknown_type(b, pos) {
+                return Err(u.error());
+            }
+            if let Some(end) = declared_end(b, pos)
+                && let Some(layer) = hashed.iter_mut().find(|h| **h <= pos)
+            {
+                *layer = end;
+                if payload_verifies(b, pos, end) {
+                    if let Err(e @ Error::UnsupportedVersion { .. }) =
+                        decode_payload(&b[pos + FRAME..end])
+                    {
+                        return Err(e);
+                    }
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+    Ok(())
+}
+
 /// Reads record `index` at `pos` (decision 7).
 fn read_record(b: &[u8], pos: usize, index: u64, nonce: u64) -> Result<Rec<'_>> {
     let at = |what: &str| Error::corruption(format!("manifest record {index} at {pos}: {what}"));
@@ -1344,8 +1472,8 @@ fn read_record(b: &[u8], pos: usize, index: u64, nonce: u64) -> Result<Rec<'_>> 
         return Ok(Rec::Torn);
     }
     // The frame is authentic, so its fields are what the writer wrote.
-    if b[pos + 4] != RECORD_EDIT {
-        return Err(at(&format!("record type {}", b[pos + 4])));
+    if let Some(u) = unknown_type(b, pos) {
+        return Err(u.error());
     }
     if b[pos + 5..pos + 8] != [0, 0, 0] {
         return Err(at("non-zero reserved bytes"));
@@ -1407,31 +1535,83 @@ pub fn recover_with_dead(
     fs: &Arc<dyn Fs>,
     dir: &Path,
 ) -> Result<(VersionState, BTreeMap<u64, (u8, TableMeta)>)> {
-    let number = parse_current(&read_referenced(fs, &dir.join(CURRENT))?)?;
-    let b = read_referenced(fs, &manifest_path(dir, number))?;
-    let nonce = check_header(&b, number)?;
+    recover_all(fs, dir).map(|r| (r.state, r.dead))
+}
+
+/// What [`recover_all`] read.
+#[derive(Debug)]
+pub(crate) struct ManifestRead {
+    pub state: VersionState,
+    /// See [`recover_with_dead`].
+    pub dead: BTreeMap<u64, (u8, TableMeta)>,
+    /// Slice FMT-A: the features the header names that a reader may ignore
+    /// (the u32 at 0x20); this build knows none.
+    pub ignorable: u32,
+}
+
+/// [`recover_with_dead`], with the features the manifest names that this
+/// build may ignore.
+pub(crate) fn recover_all(fs: &Arc<dyn Fs>, dir: &Path) -> Result<ManifestRead> {
+    let current = dir.join(CURRENT);
+    let number =
+        parse_current(&read_referenced(fs, &current)?).map_err(|e| e.in_file(|| current))?;
+    let path = manifest_path(dir, number);
+    let b = read_referenced(fs, &path)?;
+    replay_manifest(&b, number).map_err(|e| e.in_file(|| path))
+}
+
+/// Replays the bytes `b` of manifest `number`.
+fn replay_manifest(b: &[u8], number: u64) -> Result<ManifestRead> {
+    let (nonce, ignorable) = check_header(b, number)?;
     let mut pos = HEADER_LEN;
     let mut index = 0u64;
     let mut replay = Replay::default();
     while pos < b.len() {
-        match read_record(&b, pos, index, nonce)? {
-            Rec::Valid(payload, end) => {
-                let bad =
-                    |e: String| Error::corruption(format!("manifest record {index} at {pos}: {e}"));
-                let tags = decode_payload(payload).map_err(|e| bad(e.to_string()))?;
-                replay.apply(tags).map_err(bad)?;
+        match replay_record(b, pos, index, nonce, &mut replay) {
+            Ok(Some(end)) => {
                 index += 1;
                 pos = end;
             }
             // The torn tail: the last edit was never acknowledged.
-            Rec::Torn => break,
+            Ok(None) => break,
+            Err(e) => {
+                if matches!(e, Error::Corruption(_)) {
+                    refuse_newer_after(b, pos, nonce)?;
+                }
+                return Err(e);
+            }
         }
     }
     if index == 0 {
         return Err(Error::corruption("manifest has no intact snapshot record"));
     }
-    let removed = std::mem::take(&mut replay.removed);
-    Ok((replay.into_state(), removed))
+    let dead = std::mem::take(&mut replay.removed);
+    Ok(ManifestRead {
+        state: replay.into_state(),
+        dead,
+        ignorable,
+    })
+}
+
+/// Replays record `index` at `pos` into `replay`; returns its end, or
+/// `None` for the torn tail.
+fn replay_record(
+    b: &[u8],
+    pos: usize,
+    index: u64,
+    nonce: u64,
+    replay: &mut Replay,
+) -> Result<Option<usize>> {
+    let Rec::Valid(payload, end) = read_record(b, pos, index, nonce)? else {
+        return Ok(None);
+    };
+    let bad = |e: String| Error::corruption(format!("manifest record {index} at {pos}: {e}"));
+    let tags = decode_payload(payload).map_err(|e| match e {
+        e @ Error::UnsupportedVersion { .. } => e,
+        e => bad(e.to_string()),
+    })?;
+    replay.apply(tags).map_err(bad)?;
+    Ok(Some(end))
 }
 
 /// `dir/MANIFEST-{number:016x}`.

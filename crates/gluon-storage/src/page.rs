@@ -34,6 +34,8 @@ mod layout;
 mod parse;
 mod view;
 
+pub(crate) use layout::{is_newer, newer_error};
+
 pub use builder::GroupBuilder;
 pub(crate) use canary::Canary;
 pub use parse::{KeyPage, parse_key_page, read_large};

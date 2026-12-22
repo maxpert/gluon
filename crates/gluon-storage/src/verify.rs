@@ -130,6 +130,11 @@ pub enum ProblemKind {
     LevelOverlap,
     /// A damaged WAL record before the synced end.
     Wal,
+    /// Slice FMT-A: a newer build wrote the file: bytes that verify hold a
+    /// version, flag, codec, kind or op this build does not know. Not
+    /// damage: nothing is lost, and a newer build reads it. Reported once
+    /// per file; the rest of the file is not checked.
+    UnsupportedVersion,
 }
 
 /// One problem a verify found.
@@ -435,7 +440,7 @@ pub(crate) fn planted(c: Canary) -> bool {
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bounds::{Bounds, End};
@@ -913,6 +918,11 @@ fn check_wal(inp: &Inputs<'_>, out: &mut Collector, charge: &mut Charge) {
     out.r.bytes_read = out.r.bytes_read.saturating_add(c.bytes);
     for (n, at, why) in problems {
         out.push(&format!("wal/{n:016x}.log"), ProblemKind::Wal, at, why);
+    }
+    for (n, at, u) in c.newer {
+        let file = format!("wal/{n:016x}.log");
+        let why = u.at(PathBuf::from(&file)).to_string();
+        out.push(&file, ProblemKind::UnsupportedVersion, Some(at), why);
     }
 }
 

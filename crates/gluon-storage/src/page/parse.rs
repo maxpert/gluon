@@ -141,6 +141,9 @@ fn parse_key_page_as<const ILV: bool>(
         PAGE_TYPE_DATA,
         "key page",
     )?;
+    if is_newer(b) {
+        return Err(newer_error(b));
+    }
     let at = |msg: &str| corrupt(format!("key page at {page_no}: {msg}"));
     // Slice CB (design 06 §3.2): F1 and F4 on the trailer `codec`, `dict`
     // and the header `aux` (all 0 on a codec-0 page); F2 after the

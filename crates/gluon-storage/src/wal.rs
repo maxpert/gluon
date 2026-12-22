@@ -78,6 +78,31 @@
 //!   appended to again: its records keep the `synced_end` they were written
 //!   with, and the next segment starts again at [`HEADER_LEN`].
 //!
+//! # Newer versions (slice FMT-A)
+//!
+//! Bytes whose own checksums verify for this segment and that hold
+//! something no build up to this one wrote are a newer build's:
+//! [`Error::UnsupportedVersion`], never a tear, garbage or damage, and
+//! nothing is written, sealed or deleted. That is a segment version other
+//! than 1 and 2, or non-zero segment flags or reserved bytes; a record's
+//! version, kind or flags; and a batch op or keyspace. Bytes that do not
+//! verify are judged as they always were, so a torn write is never taken
+//! for a newer one.
+//!
+//! - Where the reading of a segment stops, the record there must verify
+//!   with its checksum and its link. A record after that one, or under a
+//!   bad header, has no link to check: its checksum, seeded with the
+//!   segment's number, decides (ruling 3). A record image inside a record
+//!   that verifies, or whose header does, is never judged.
+//! - The checksum rule of the segment header and of a record, and the
+//!   offsets of the magic, version and checksum, are the same in every
+//!   later version (ruling 4). The bytes of a record's header that give its
+//!   length and `head_check` are too.
+//! - The writer's rule: a feature this build must understand is durable in
+//!   the manifest, by a roll, before the first byte that uses it, and
+//!   opening a store never sets one. So the manifest refuses first; the log
+//!   refuses on its own evidence too.
+//!
 //! # Recovery
 //!
 //! The newest segment (at or above the floor) with a valid header is the
@@ -130,8 +155,9 @@
 //! note: framing failed there before any checksum, and the byte scan starts
 //! at that offset), and a body is checksummed only for a
 //! framed record of the walk or for a candidate whose header passes, in one
-//! of two layers of disjoint extents (see [`find_proof`]), so the bytes
-//! checksummed are at most twice the segment's length.
+//! of two layers of disjoint extents (see `byte_scan`), so the bytes
+//! checksummed are at most twice the segment's length (three times with
+//! crafted or misplaced records that verify but prove nothing).
 //!
 //! Remaining limits, all towards "torn" (the prefix is recovered, as for a
 //! crash) or towards a refusal that a `paranoid_checks = false` open
@@ -151,6 +177,9 @@
 //!   recovers the prefix. The image is never replayed: replay follows the
 //!   link chain. Images copied from other segments, such as backups of WAL
 //!   bytes, never verify: their seeds name another segment;
+//! - slice FMT-A: such an image of a newer build's record, in a torn record
+//!   whose own header does not verify, is judged newer. That too is only a
+//!   refusal, and only for bytes that carry this segment's seeds;
 //! - a record that starts inside the extents of two candidates checksummed
 //!   before it (each failing) is not seen as a proof; only crafted bytes
 //!   with many overlapping candidates that pass the header checks reach
@@ -160,11 +189,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::batch::validate_body;
+use crate::batch::{unknown_op, validate_body};
 use crate::coding::{
     SEED_WAL, SEED_WAL_HEAD, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, xxh3, xxh3_parts,
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Unknown};
 use crate::fs::{Fs, ReadableFile, WritableFile};
 use crate::key::{MAX_SEQ, Seq};
 
@@ -300,6 +329,60 @@ fn refuse_v1(seg: &[u8], number: u64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Slice FMT-A: what a newer build wrote in the segment header at the start
+/// of `seg`, whose magic and checksum verify: a version no build up to this
+/// one wrote, or, under version 2, a non-zero flag or reserved field. The
+/// checksum rule and the offsets of the magic, the version and the checksum
+/// are frozen for every later version (ruling 4). `None` for a header that
+/// does not verify, a version 1 one ([`refuse_v1`]), and any other rule a
+/// version 2 header breaks.
+fn newer_header(seg: &[u8]) -> Option<Unknown> {
+    let h = seg.get(..HEADER_LEN)?;
+    if &h[..8] != MAGIC || xxh3(&h[..HEADER_CHECKED], SEED_WAL) != get_u64(h, HEADER_CHECKED) {
+        return None;
+    }
+    let unknown = |what, found, supported| {
+        Some(Unknown {
+            what,
+            found,
+            supported,
+        })
+    };
+    let (version, flags, reserved) = (get_u32(h, 0x08), get_u32(h, 0x0C), get_u64(h, 0x30));
+    if version == SEGMENT_VERSION_V1 {
+        None
+    } else if version != SEGMENT_VERSION {
+        let supported = u64::from(SEGMENT_VERSION);
+        unknown("WAL segment version", u64::from(version), supported)
+    } else if flags != 0 {
+        unknown("WAL segment flags", u64::from(flags), 0)
+    } else if reserved != 0 {
+        unknown("WAL segment reserved field", reserved, 0)
+    } else {
+        None
+    }
+}
+
+/// Slice FMT-A: what a newer build wrote in a record's header `h` (at least
+/// 8 bytes): its version, kind or flags. Only for a record that verifies.
+fn unknown_header(h: &[u8]) -> Option<Unknown> {
+    let (version, kind, flags) = (h[4], h[5], get_u16(h, 6));
+    let (what, found, supported) = if version != RECORD_VERSION {
+        ("WAL record version", version.into(), RECORD_VERSION.into())
+    } else if kind != KIND_BATCH {
+        ("WAL record kind", kind.into(), KIND_BATCH.into())
+    } else if flags != 0 {
+        ("WAL record flags", flags.into(), 0)
+    } else {
+        return None;
+    };
+    Some(Unknown {
+        what,
+        found,
+        supported,
+    })
 }
 
 /// Path of the `wal/` directory under the store directory `dir`.
@@ -723,6 +806,28 @@ struct RecordAt {
     synced_end: usize,
 }
 
+/// Why the record where reading stopped is bad.
+#[derive(Debug, Clone, Copy)]
+struct Bad {
+    why: &'static str,
+    /// Its checksum verifies: it is a record of this segment, whole, and
+    /// something else about it is wrong.
+    sound: bool,
+    /// Slice FMT-A: its checksum and its link verify, and it holds
+    /// something this build does not know: a newer build wrote it.
+    newer: Option<Unknown>,
+}
+
+impl From<&'static str> for Bad {
+    fn from(why: &'static str) -> Bad {
+        Bad {
+            why,
+            sound: false,
+            newer: None,
+        }
+    }
+}
+
 /// Parses the record at `at`, which must end within `seg`. `link` is the
 /// previous link, `expected` the seq it must have, and `synced` the
 /// previous record's `synced_end` ([`HEADER_LEN`] for the first record).
@@ -743,7 +848,7 @@ fn parse_record(
     link: u64,
     expected: Seq,
     synced: usize,
-) -> std::result::Result<RecordAt, &'static str> {
+) -> std::result::Result<RecordAt, Bad> {
     let rel = at.checked_sub(base).ok_or("record before the bytes read")?;
     let body_start = rel
         .checked_add(RECORD_HEADER_LEN)
@@ -751,11 +856,11 @@ fn parse_record(
         .ok_or("truncated record header")?;
     let h = &seg[rel..body_start];
     if !head_ok(h, n) {
-        return Err("record head_check mismatch");
+        return Err("record head_check mismatch".into());
     }
     let body_len = get_u32(h, 0) as usize;
-    if body_len > MAX_BODY_LEN {
-        return Err("record body above the limit");
+    if body_len > MAX_BODY_LEN && unknown_header(h).is_none() {
+        return Err("record body above the limit".into());
     }
     let body_end = body_start
         .checked_add(body_len)
@@ -767,34 +872,42 @@ fn parse_record(
     let checksum = get_u64(h, CHECKSUM_AT);
     let body = &seg[body_start..body_end];
     if record_checksum(&h[..CHECKSUM_AT], body, n) != checksum {
-        return Err("record checksum mismatch");
+        return Err("record checksum mismatch".into());
     }
     let next = next_link(checksum, link);
     if get_u64(seg, body_end) != next {
-        return Err("record link mismatch");
+        return Err(Bad {
+            sound: true,
+            ..Bad::from("record link mismatch")
+        });
     }
-    if h[4] != RECORD_VERSION {
-        return Err("unknown record version");
+    // The record is authentic from here on. What it holds that this build
+    // does not know is judged before any other rule it breaks.
+    if let Some(u) = unknown_header(h) {
+        return Err(Bad {
+            why: u.what,
+            sound: true,
+            newer: Some(u),
+        });
     }
-    if h[5] != KIND_BATCH {
-        return Err("unknown record kind");
-    }
-    if get_u16(h, 6) != 0 {
-        return Err("non-zero record flags");
-    }
+    let bad = |why| Bad {
+        why,
+        sound: true,
+        newer: unknown_op(body),
+    };
     let seq = get_u64(h, 0x08);
     if seq != expected {
-        return Err("record seq does not continue the segment");
+        return Err(bad("record seq does not continue the segment"));
     }
     let synced_end = get_u32(h, SYNCED_END_AT) as usize;
     if synced_end < HEADER_LEN || synced_end > at || synced_end < synced {
-        return Err("record synced_end out of order");
+        return Err(bad("record synced_end out of order"));
     }
-    let count = validate_body(body).map_err(|_| "malformed batch body")?;
+    let count = validate_body(body).map_err(|_| bad("malformed batch body"))?;
     if count == 0 {
-        return Err("batch with no ops");
+        return Err(bad("batch with no ops"));
     }
-    let last_seq = last_seq(seq, count).ok_or("record seq out of range")?;
+    let last_seq = last_seq(seq, count).ok_or_else(|| bad("record seq out of range"))?;
     // `base + seg.len()` is an offset in the segment: no overflow.
     Ok(RecordAt {
         seq,
@@ -818,6 +931,11 @@ struct ReadEnd {
     link: u64,
     /// Why reading stopped before the limit, if it did.
     why: Option<&'static str>,
+    /// The checksum of the record at `at` verifies (see [`Bad::sound`]).
+    sound: bool,
+    /// Slice FMT-A: the record at `at` was written by a newer build (see
+    /// [`Bad::newer`]).
+    newer: Option<Unknown>,
 }
 
 /// Reads the records of `seg` up to `limit`, passing each good one's seq of
@@ -842,12 +960,14 @@ fn read_records(
                 next_seq = r.last_seq + 1;
                 synced = r.synced_end;
             }
-            Err(why) => {
+            Err(bad) => {
                 return Ok(ReadEnd {
                     at,
                     next_seq,
                     link,
-                    why: Some(why),
+                    why: Some(bad.why),
+                    sound: bad.sound,
+                    newer: bad.newer,
                 });
             }
         }
@@ -857,13 +977,38 @@ fn read_records(
         next_seq,
         link,
         why: None,
+        sound: false,
+        newer: None,
     })
 }
 
-/// Slice 033 (rules 2 and 3): whether the tail `seg` of segment `n` (its
-/// number, from its file name), whose reading stopped at a bad record D
-/// (`end`), holds proof that D's bytes had been synced, so that D was
-/// damaged after it was written rather than torn by a crash.
+/// What the bytes past a bad record, or past a bad header, hold.
+#[derive(Debug, Clone, Copy, Default)]
+struct Scan {
+    /// Slice 033: a record that proves the bytes at `covers` synced.
+    proven: bool,
+    /// Slice FMT-A (ruling 3): the first record a newer build wrote. Its
+    /// `head_check` and checksum verify under this segment's seeds; its
+    /// link cannot be checked past the damage. It says more than `proven`:
+    /// the segment is a newer build's, whatever happened to its bytes.
+    newer: Option<Unknown>,
+}
+
+impl Scan {
+    /// Takes in the record at `p`, whose checksum verifies and which ends
+    /// at `end`.
+    fn judge(&mut self, seg: &[u8], p: usize, end: usize) {
+        let h = &seg[p..p + RECORD_HEADER_LEN];
+        self.newer =
+            unknown_header(h).or_else(|| unknown_op(&seg[p + RECORD_HEADER_LEN..end - LINK_LEN]));
+    }
+}
+
+/// Slice 033 (rules 2 and 3): what follows the bad record D (`end`) where
+/// the reading of `seg`, segment `n` (its number, from its file name),
+/// stopped. `proven`: `seg` holds proof that the byte at `covers` had been
+/// synced; with D's offset there, D was damaged after it was written rather
+/// than torn by a crash.
 ///
 /// The proof is a later record V as the module docs say: V's `synced_end`
 /// is above D's offset. If D's own header verifies (its `head_check`, and
@@ -874,18 +1019,24 @@ fn read_records(
 /// jumped over whole, so the record images in its value are never
 /// candidates. From the first offset where framing fails, and from D's
 /// first byte on when D's own header does not verify, it falls back to the
-/// byte scan of [`find_proof`].
+/// byte scan of [`byte_scan`].
+///
+/// Slice FMT-A: a record met on the way that a newer build wrote ends the
+/// scan (`newer`), by the same rule for what is a candidate. D itself is
+/// not judged here: the strict read did, with its link.
 ///
 /// Cost: the framed records walked are checksummed once each and are
 /// disjoint, and they end where the byte scan starts; the record where
 /// framing failed, if it was checksummed, joins the byte scan's first
-/// layer. So the bytes checksummed stay at most twice the segment's length,
-/// D's own checksum (in the strict read, before `d`'s end) included.
-fn damaged_not_torn(seg: &[u8], n: u64, end: &ReadEnd) -> bool {
+/// layer. So the bytes checksummed stay at most twice the segment's length
+/// (and see [`byte_scan`]), D's own checksum (in the strict read, before
+/// `d`'s end) included.
+fn scan_after(seg: &[u8], n: u64, end: &ReadEnd, covers: usize) -> Scan {
     let d = end.at;
     let min_seq = end.next_seq;
+    let mut out = Scan::default();
     let Some(mut p) = framed_end(seg, n, d) else {
-        return find_proof(seg, n, d + 1, [d + 1, d + 1], d, min_seq);
+        return byte_scan(seg, n, d + 1, [d + 1, d + 1], covers, min_seq, out);
     };
     // The framed walk from D's end.
     while p
@@ -894,32 +1045,61 @@ fn damaged_not_torn(seg: &[u8], n: u64, end: &ReadEnd) -> bool {
     {
         let Some(e) = framed_end(seg, n, p).filter(|&e| e <= seg.len()) else {
             // Framing fails at `p` before any checksum.
-            return find_proof(seg, n, p, [p, p], d, min_seq);
+            return byte_scan(seg, n, p, [p, p], covers, min_seq, out);
         };
         let c = Candidate { end: e };
         if !candidate_verifies(seg, n, p, c) {
             // Framing fails at `p`; its claimed extent was checksummed, so
             // it is the first layer's first member.
-            return find_proof(seg, n, p + 1, [e, p + 1], d, min_seq);
+            return byte_scan(seg, n, p + 1, [e, p + 1], covers, min_seq, out);
         }
-        if proves(seg, p, d, min_seq) {
-            return true;
+        out.proven |= proves(seg, p, covers, min_seq);
+        out.judge(seg, p, e);
+        if out.newer.is_some() {
+            return out;
         }
         p = e;
     }
-    false
+    out
+}
+
+/// Slice FMT-A: reads what stopped the reading of segment `n` (`end`), up
+/// to the end of `seg`: `UnsupportedVersion` naming `path` if a newer build
+/// wrote the record there or one after it, else whether D's bytes are
+/// proven synced ([`scan_after`]).
+fn refuse_newer_end(
+    seg: &[u8],
+    n: u64,
+    end: &ReadEnd,
+    path: impl FnOnce() -> PathBuf,
+) -> Result<bool> {
+    if end.why.is_none() {
+        return Ok(false);
+    }
+    let (proven, newer) = match end.newer {
+        Some(u) => (false, Some(u)),
+        None => {
+            let s = scan_after(seg, n, end, end.at);
+            (s.proven, s.newer)
+        }
+    };
+    match newer {
+        Some(u) => Err(u.at(path())),
+        None => Ok(proven),
+    }
 }
 
 /// Where the record at `p` of segment `n` ends by its stored length, if its
 /// header lies in `seg`, its `head_check` verifies and the length is within
-/// the limit; the end may lie past `seg`.
+/// the limit (this build's limit is not a newer record's); the end may lie
+/// past `seg`.
 fn framed_end(seg: &[u8], n: u64, p: usize) -> Option<usize> {
     let h = seg.get(p..p.checked_add(RECORD_HEADER_LEN)?)?;
     if !head_ok(h, n) {
         return None;
     }
     let body_len = get_u32(h, 0) as usize;
-    if body_len > MAX_BODY_LEN {
+    if body_len > MAX_BODY_LEN && unknown_header(h).is_none() {
         return None;
     }
     (p + RECORD_HEADER_LEN + LINK_LEN).checked_add(body_len)
@@ -950,15 +1130,14 @@ fn proves(seg: &[u8], p: usize, covers: usize, min_seq: Seq) -> bool {
     seq >= min_seq.max(1) && seq <= MAX_SEQ
 }
 
-/// The candidate record at `p` of segment `n`, for a proof that the byte at
-/// `covers` had been synced: `None`, with nothing checksummed, unless it
-/// passes [`proves`], its `head_check` verifies under the segment's seed
-/// (one 20-byte hash, after the byte checks), and the record its length
-/// claims ends inside `seg`.
-fn candidate_at(seg: &[u8], n: u64, p: usize, covers: usize, min_seq: Seq) -> Option<Candidate> {
-    p.checked_add(RECORD_HEADER_LEN)
-        .filter(|&e| e <= seg.len())?;
-    if !proves(seg, p, covers, min_seq) {
+/// The candidate record at `p` of segment `n`: `None`, with nothing
+/// checksummed, unless the record its length claims ends inside `seg` and
+/// its `head_check` verifies under the segment's seed (one 20-byte hash,
+/// after the length check).
+fn candidate_at(seg: &[u8], n: u64, p: usize) -> Option<Candidate> {
+    let left = seg.len().checked_sub(p)?;
+    let room = left.checked_sub(RECORD_HEADER_LEN + LINK_LEN)?;
+    if get_u32(seg, p) as usize > room {
         return None;
     }
     let end = framed_end(seg, n, p)?;
@@ -974,60 +1153,100 @@ fn candidate_verifies(seg: &[u8], n: u64, p: usize, c: Candidate) -> bool {
     record_checksum(&h[..CHECKSUM_AT], body, n) == get_u64(h, CHECKSUM_AT)
 }
 
-/// Slice 033 (rules 2 and 4): whether some record at or after `from` in
-/// `seg`, segment `n`, proves the byte at `covers` synced: a candidate (see
-/// [`candidate_at`]; `min_seq` is the seq the first bad record should have
-/// had) whose checksum verifies under the segment's seed. Its link is not
-/// checked: the damage may span the records between. A record of another
-/// segment (a stale or copied one) never verifies (review round 1, M1).
+/// Slice 033 (rules 2 and 4): the records at or after `from` in `seg`,
+/// segment `n`, found without framing: whether one proves the byte at
+/// `covers` synced ([`proves`]; `min_seq` is the seq the first bad record
+/// should have had) and, slice FMT-A, the first one a newer build wrote.
+/// Either is a candidate ([`candidate_at`]) whose checksum verifies under
+/// the segment's seed. Its link is not checked: the damage may span the
+/// records between. A record of another segment (a stale or copied one)
+/// never verifies (review round 1, M1). `out` is what the caller found
+/// before `from`; a newer record ends the scan, a proof does not.
+///
+/// A record that starts inside one that verified is an image in its value:
+/// it is never judged newer.
 ///
 /// Cost: linear in the segment's length. One pass over the offsets from
-/// `from` on, with a `head_check` at most once per offset; a candidate is
-/// checksummed only if its offset lies at or past the end of every
-/// candidate checksummed before it in one of two layers (`frontier`, where
-/// each layer's checksummed bytes end so far), and then joins that layer.
-/// The candidates of a layer are disjoint, so the bytes checksummed from
-/// `from` on are at most twice the segment's length. The scan jumps over
-/// offsets inside both frontiers.
+/// `from` on, with a `head_check` at most once per offset; a candidate that
+/// may prove is checksummed only if its offset lies at or past the end of
+/// every candidate checksummed before it in one of two layers (`frontier`,
+/// where each layer's checksummed bytes end so far), and then joins that
+/// layer. The candidates of a layer are disjoint, so the bytes checksummed
+/// from `from` on are at most twice the segment's length. The scan jumps
+/// over offsets inside every frontier.
 ///
 /// Two layers rather than one so that one long failing candidate (a
 /// misdirected sector, or a damaged length in a forged header) does not
 /// hide the real records inside its claimed extent: the first of them that
-/// verifies goes to the second layer and ends the scan (review L4 of slice
+/// verifies goes to the second layer and is the proof (review L4 of slice
 /// 031). A record hidden under two failing candidates is not seen.
-fn find_proof(
+///
+/// Slice FMT-A: a candidate that cannot prove (a newer version, a seq or a
+/// `synced_end` that proves nothing) goes to a third layer of its own, so
+/// it never hides a proof; it adds at most the segment's length once more.
+fn byte_scan(
     seg: &[u8],
     n: u64,
     from: usize,
     mut frontier: [usize; 2],
     covers: usize,
     min_seq: Seq,
-) -> bool {
+    mut out: Scan,
+) -> Scan {
     let mut p = from;
+    // Where the third layer's checksummed bytes end, and the last record
+    // that verified.
+    let mut other = from;
+    let mut verified = from;
     while p
         .checked_add(RECORD_HEADER_LEN + LINK_LEN)
         .is_some_and(|e| e <= seg.len())
     {
-        let free = frontier[0].min(frontier[1]);
+        let free = frontier[0].min(frontier[1]).min(other);
         if p < free {
             p = free;
             continue;
         }
-        if let Some(c) = candidate_at(seg, n, p, covers, min_seq) {
-            let layer = usize::from(p < frontier[0]);
-            frontier[layer] = c.end;
-            if candidate_verifies(seg, n, p, c) {
-                return true;
+        if let Some(c) = candidate_at(seg, n, p) {
+            let proof = proves(seg, p, covers, min_seq);
+            let free = if proof {
+                let layer = usize::from(p < frontier[0]);
+                let free = p >= frontier[layer];
+                if free {
+                    frontier[layer] = c.end;
+                }
+                free
+            } else {
+                let free = p >= other;
+                if free {
+                    other = c.end;
+                }
+                free
+            };
+            if free && candidate_verifies(seg, n, p, c) {
+                if p >= verified {
+                    out.judge(seg, p, c.end);
+                    if out.newer.is_some() {
+                        return out;
+                    }
+                    verified = c.end;
+                }
+                if proof || out.proven {
+                    // Nothing inside it can tell more.
+                    out.proven = true;
+                    p = c.end;
+                    continue;
+                }
             }
         }
         p += 1;
     }
-    false
+    out
 }
 
 /// Slice 030 (ruling 7 and F2), slice 033: whether the segment `seg` (a
 /// whole file, read from segment `number`) holds a record that proves it
-/// synced: a record of this segment (see [`candidate_at`]; seeded with
+/// synced: a record of this segment (see [`byte_scan`]; seeded with
 /// `number`, from the file name) at any offset after the header, with a
 /// seq of at least the header's `first_seq` if the header is valid. Its
 /// link is not checked, and the first record need not be the one: the
@@ -1041,20 +1260,46 @@ fn find_proof(
 /// record (F2). The seed is the file name's number, never the header's
 /// bytes, so a damaged header leaves its records provable.
 ///
-/// Cost: as [`find_proof`]'s, at most twice the segment's length
-/// checksummed.
-fn segment_holds_record(seg: &[u8], number: u64) -> bool {
-    let min_seq = decode_header(seg, number).map_or(1, |h| h.first_seq);
-    let from = HEADER_LEN;
-    find_proof(seg, number, from, [from, from], 0, min_seq)
+/// Slice FMT-A: `newer` is the header a newer build wrote, or its first
+/// record. Under a valid header the records are read by their links first,
+/// so that the one where the reading stops is judged with its link, as
+/// recovery judges it.
+///
+/// Cost: as [`byte_scan`]'s, at most twice the segment's length
+/// checksummed (a record that verifies but proves nothing aside).
+fn scan_segment(seg: Vec<u8>, number: u64) -> Result<Scan> {
+    let mut out = Scan {
+        proven: false,
+        newer: newer_header(&seg),
+    };
+    if out.newer.is_some() {
+        return Ok(out);
+    }
+    let Some(header) = decode_header(&seg, number) else {
+        let from = HEADER_LEN;
+        return Ok(byte_scan(&seg, number, from, [from, from], 0, 1, out));
+    };
+    let seg = Segment { header, bytes: seg };
+    let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?;
+    out.proven =
+        end.at > HEADER_LEN || (end.sound && proves(&seg.bytes, end.at, 0, header.first_seq));
+    if end.newer.is_some() {
+        out.newer = end.newer;
+    } else if end.why.is_some() {
+        let after = scan_after(&seg.bytes, number, &end, 0);
+        out.proven |= after.proven;
+        out.newer = after.newer;
+    }
+    Ok(out)
 }
 
 /// Slice 030 (F2, ruling 1): whether WAL segment `n` of the store in `dir`
-/// holds at least one record (see [`segment_holds_record`]). Reads the
+/// holds at least one record (see [`scan_segment`]). Reads the
 /// whole file, and tells `held` the bytes it holds while it does (then 0),
 /// so that the caller can charge them as it charges the replay's segment
 /// (review round 1); a read error is returned, and a WAL version 1 header
-/// is `InvalidArgument` (slice 033).
+/// is `InvalidArgument` (slice 033). A segment whose header, or a record in
+/// it, a newer build wrote is `UnsupportedVersion` (slice FMT-A).
 pub fn holds_record(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1081,10 +1326,29 @@ pub(crate) fn file_holds_record(
     held(len);
     let r = read_whole(&*f).and_then(|bytes| {
         refuse_v1(&bytes, n)?;
-        Ok(segment_holds_record(&bytes, n))
+        let s = scan_segment(bytes, n)?;
+        match s.newer {
+            Some(u) => Err(u.at(path.to_path_buf())),
+            None => Ok(s.proven),
+        }
     });
     held(0);
     r
+}
+
+/// Slice FMT-A: `UnsupportedVersion` if a newer build wrote WAL segment `n`
+/// (see [`holds_record`]). Anything else about it, a failed read included,
+/// is left to the caller's own reading.
+pub(crate) fn refuse_newer_segment(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    n: u64,
+    held: &mut dyn FnMut(u64),
+) -> Result<()> {
+    match holds_record(fs, dir, n, held) {
+        Err(e @ Error::UnsupportedVersion { .. }) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Slice 032 follow-up (ruling 7 below the tail): whether WAL segment `n`
@@ -1096,8 +1360,9 @@ pub fn header_valid(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
 }
 
 /// Reads segment `n`'s header: `None` if the file is shorter than a
-/// header or the header is invalid, and `InvalidArgument` if it is a WAL
-/// version 1 header (slice 033). With `whole`, reads the whole file and
+/// header or the header is invalid, `InvalidArgument` if it is a WAL
+/// version 1 header (slice 033), and `UnsupportedVersion` if a newer build
+/// wrote it (slice FMT-A). With `whole`, reads the whole file and
 /// returns its bytes too. The file is closed on return: recovery holds no
 /// file open per segment (slice 028 review, F1).
 fn read_header(
@@ -1106,10 +1371,18 @@ fn read_header(
     n: u64,
     whole: bool,
 ) -> Result<(Option<SegmentHeader>, Option<Vec<u8>>)> {
-    let f = fs.open(&segment_path(dir, n))?;
+    let path = segment_path(dir, n);
+    let f = fs.open(&path)?;
+    let refuse = |seg: &[u8]| {
+        refuse_v1(seg, n)?;
+        match newer_header(seg) {
+            Some(u) => Err(u.at(path.clone())),
+            None => Ok(()),
+        }
+    };
     if whole {
         let bytes = read_whole(&*f)?;
-        refuse_v1(&bytes, n)?;
+        refuse(&bytes)?;
         return Ok((decode_header(&bytes, n), Some(bytes)));
     }
     if f.len() < HEADER_LEN as u64 {
@@ -1117,7 +1390,7 @@ fn read_header(
     }
     let mut h = [0u8; HEADER_LEN];
     f.read_exact_at(0, &mut h)?;
-    refuse_v1(&h, n)?;
+    refuse(&h)?;
     Ok((decode_header(&h, n), None))
 }
 
@@ -1164,7 +1437,7 @@ pub struct Chain {
     pub garbage: Vec<u64>,
     /// Slice 030 (ruling 7): the segments of `garbage` newer than the tail
     /// (all of them without a tail) whose header is invalid but which hold
-    /// a record (see `segment_holds_record`): damaged after their header
+    /// a record (see [`holds_record`]): damaged after their header
     /// was synced, not torn by a crash. Ascending.
     pub damaged: Vec<u64>,
     /// Slice 059c (§23): where [`Chain::replay`]'s `Corruption` came from,
@@ -1197,7 +1470,7 @@ pub struct ChainEnd {
     pub max_seq: Seq,
     /// Slice 030 (F3), slice 033: the tail's reading stopped at a record D
     /// that a later record proves synced (its `synced_end` lies past D's
-    /// offset; see `damaged_not_torn`), so D is damaged rather than torn.
+    /// offset; see `scan_after`), so D is damaged rather than torn.
     /// Recovery still stops there.
     pub damaged: bool,
 }
@@ -1249,6 +1522,7 @@ fn find_chain_inner(
             break;
         }
         if floor > 0 && n == floor {
+            refuse_newer_segment(fs, dir, n, held)?;
             return Err(Error::corruption(format!(
                 "WAL floor segment {n} has a bad header"
             )));
@@ -1299,9 +1573,13 @@ fn find_chain_inner(
             )));
         }
         let (header, bytes) = read_header(fs, dir, prev, whole)?;
-        let header = header.ok_or_else(|| {
-            Error::corruption(format!("WAL segment {prev} on the chain has a bad header"))
-        })?;
+        let Some(header) = header else {
+            // A newer build's records under it are refused as such.
+            refuse_newer_segment(fs, dir, prev, held)?;
+            return Err(Error::corruption(format!(
+                "WAL segment {prev} on the chain has a bad header"
+            )));
+        };
         headers.push((header, bytes));
     }
     headers.reverse();
@@ -1352,7 +1630,8 @@ impl Chain {
     /// [`ChainEnd::damaged`]). For a caller that must refuse a damaged
     /// tail before the replay of the segments below it writes anything.
     /// `held` is told the bytes it holds, as [`ReplayEvent::Held`] is, and
-    /// 0 when it lets them go.
+    /// 0 when it lets them go. A tail that holds a record a newer build
+    /// wrote is `UnsupportedVersion` (slice FMT-A).
     pub fn tail_damaged(&self, mut held: impl FnMut(u64)) -> Result<bool> {
         let Some((header, kept)) = self.headers.last() else {
             return Ok(false);
@@ -1362,28 +1641,75 @@ impl Chain {
         let r = match kept {
             Some(b) => {
                 held(b.len() as u64);
-                Self::check_tail(header, b.clone())
+                self.check_segment(header, b.clone(), None)
             }
             None => {
                 let f = self.fs.open(&segment_path(&self.dir, header.number))?;
                 held(f.len());
-                read_whole(&*f).and_then(|bytes| Self::check_tail(header, bytes))
+                read_whole(&*f).and_then(|bytes| self.check_segment(header, bytes, None))
             }
         };
         held(0);
         r
     }
 
-    fn check_tail(header: SegmentHeader, bytes: Vec<u8>) -> Result<bool> {
+    /// Slice FMT-A: `UnsupportedVersion` if a segment below the tail holds
+    /// a record a newer build wrote, before its successor's `prev_end`
+    /// (the bytes past it are not part of the log). For a caller whose
+    /// replay may write before it reaches that record; with
+    /// [`Chain::tail_damaged`] it covers the chain. Damage is left to the
+    /// replay to report. Reads each segment whole, one at a time, and tells
+    /// `held` its bytes as [`Chain::tail_damaged`] does.
+    pub fn refuse_newer(&self, mut held: impl FnMut(u64)) -> Result<()> {
+        for pair in self.headers.windows(2) {
+            let [(header, kept), (next, _)] = pair else {
+                continue;
+            };
+            let limit = Some(next.prev_end);
+            let r = match kept {
+                Some(b) => {
+                    held(b.len() as u64);
+                    self.check_segment(*header, b.clone(), limit)
+                }
+                None => {
+                    let f = self.fs.open(&segment_path(&self.dir, header.number))?;
+                    held(f.len());
+                    read_whole(&*f).and_then(|bytes| self.check_segment(*header, bytes, limit))
+                }
+            };
+            held(0);
+            r?;
+        }
+        Ok(())
+    }
+
+    /// Reads one segment up to `limit` (its end if `None`): whether its
+    /// reading stops at a record proven synced, `UnsupportedVersion` if at
+    /// or after that record one is a newer build's.
+    fn check_segment(
+        &self,
+        header: SegmentHeader,
+        bytes: Vec<u8>,
+        limit: Option<u64>,
+    ) -> Result<bool> {
         if decode_header(&bytes, header.number) != Some(header) {
             return Err(Error::corruption(format!(
                 "WAL segment {}: its header changed during recovery",
                 header.number
             )));
         }
+        let limit = limit
+            .and_then(|l| usize::try_from(l).ok())
+            .map_or(bytes.len(), |l| l.clamp(HEADER_LEN, bytes.len()));
         let seg = Segment { header, bytes };
-        let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?;
-        Ok(end.why.is_some() && damaged_not_torn(&seg.bytes, header.file, &end))
+        let end = read_records(&seg, limit, |_, _| Ok(()))?;
+        self.refuse_newer_at(&seg, limit, &end)
+    }
+
+    /// [`refuse_newer_end`] for a segment of this chain, up to `limit`.
+    fn refuse_newer_at(&self, seg: &Segment, limit: usize, end: &ReadEnd) -> Result<bool> {
+        let n = seg.header.file;
+        refuse_newer_end(&seg.bytes[..limit], n, end, || segment_path(&self.dir, n))
     }
 
     /// Reads the chain's records, oldest first, one segment at a time,
@@ -1392,6 +1718,10 @@ impl Chain {
     /// exactly up to the successor's `prev_end` and never past it; damage
     /// before that is `Corruption`. The tail reads until its first bad
     /// record. An error from `on` ends the replay and is returned.
+    ///
+    /// Slice FMT-A: where the reading stops at a bad record, that record or
+    /// a later one of the segment that a newer build wrote is
+    /// `UnsupportedVersion`, neither a tear nor damage.
     ///
     /// Each segment is opened again, read whole, and closed before the
     /// next (slice 028 review, F1): its header must equal the one
@@ -1448,6 +1778,7 @@ impl Chain {
                     };
                     let end = read_records(&seg, limit, &mut record)?;
                     if let Some(why) = end.why {
+                        self.refuse_newer_at(&seg, limit, &end)?;
                         self.stop = Some(ReplayStop::Record);
                         return Err(Error::corruption(format!(
                             "WAL segment {number}: {why} at offset {}, before its successor's \
@@ -1472,7 +1803,7 @@ impl Chain {
                     let len = seg.bytes.len();
                     let end = read_records(&seg, len, &mut record)?;
                     tail_end = (end.at, end.next_seq);
-                    damaged = end.why.is_some() && damaged_not_torn(&seg.bytes, header.file, &end);
+                    damaged = self.refuse_newer_at(&seg, len, &end)?;
                 }
             }
             drop(seg);
@@ -1512,7 +1843,7 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
 }
 
 /// What [`verify_chain`] read.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ChainCheck {
     /// Segments whose header was read.
     pub segments: u64,
@@ -1520,6 +1851,10 @@ pub(crate) struct ChainCheck {
     pub records: u64,
     /// Bytes read from the segments.
     pub bytes: u64,
+    /// Slice FMT-A: segments whose header, or the record where their
+    /// reading stopped, a newer build wrote, with that record's offset.
+    /// They are not problems of the bytes, and not in `problem`.
+    pub newer: Vec<(u64, u64, Unknown)>,
 }
 
 /// Slice 059 (`Db::verify`): reads the live chain `segs` (ascending) as
@@ -1538,7 +1873,8 @@ pub(crate) struct ChainCheck {
 /// caller has charged. A record longer than the window is read alone:
 /// `held` is told its length before it is allocated, and 0 once it is let
 /// go. So the walk holds at most `scratch` plus the longest record (at
-/// most [`MAX_BODY_LEN`] plus its framing), whatever the segments' sizes;
+/// most [`MAX_BODY_LEN`] plus its framing, unless a newer build wrote it),
+/// whatever the segments' sizes;
 /// a tail with nothing synced costs one header read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_chain(
@@ -1582,6 +1918,10 @@ pub(crate) fn verify_chain(
             win.bytes += HEADER_LEN as u64;
         }
         out.segments += 1;
+        if let Some(u) = newer_header(&h) {
+            out.newer.push((n, 0, u));
+            continue;
+        }
         let header = match decode_header(&h, n) {
             Some(header) if len >= HEADER_LEN as u64 => header,
             _ => {
@@ -1639,7 +1979,9 @@ pub(crate) fn verify_chain(
         };
         match stream_records(&*f, &header, limit, &mut win, held, &mut out.records) {
             Ok(end) => {
-                if let Some(why) = end.why {
+                if let Some(u) = end.newer {
+                    out.newer.push((n, end.at as u64, u));
+                } else if let Some(why) = end.why {
                     problem(
                         n,
                         Some(end.at as u64),
@@ -1771,8 +2113,10 @@ fn stream_records(
             && head_ok(h, header.file)
         {
             let body_len = get_u32(h, 0) as usize;
-            if body_len <= MAX_BODY_LEN {
-                need = (RECORD_HEADER_LEN + body_len + LINK_LEN).min(avail);
+            if body_len <= MAX_BODY_LEN || unknown_header(h).is_some() {
+                need = body_len
+                    .saturating_add(RECORD_HEADER_LEN + LINK_LEN)
+                    .min(avail);
             }
         }
         win.ensure(f, at, need, limit, held).map_err(|e| (at, e))?;
@@ -1792,12 +2136,14 @@ fn stream_records(
                 next_seq = r.last_seq + 1;
                 synced = r.synced_end;
             }
-            Err(why) => {
+            Err(bad) => {
                 return Ok(ReadEnd {
                     at,
                     next_seq,
                     link,
-                    why: Some(why),
+                    why: Some(bad.why),
+                    sound: bad.sound,
+                    newer: bad.newer,
                 });
             }
         }
@@ -1807,6 +2153,8 @@ fn stream_records(
         next_seq,
         link,
         why: None,
+        sound: false,
+        newer: None,
     })
 }
 
@@ -1915,7 +2263,10 @@ fn seal_bytes(fs: &Arc<dyn Fs>, dir: &Path, tail: SealTarget, bytes: Vec<u8>) ->
         .ok_or_else(|| Error::corruption(format!("WAL tail segment {tail} has a bad header")))?;
     // Where recovery stops in a tail depends on its bytes alone.
     let seg = Segment { header, bytes };
-    let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?.at;
+    let end = read_records(&seg, seg.bytes.len(), |_, _| Ok(()))?;
+    // The rewrite below keeps only `[0, end)`: never of a newer tail.
+    refuse_newer_end(&seg.bytes, tail, &end, || log.clone())?;
+    let end = end.at;
     // A segment's bytes at an offset are written once, so a tail that still
     // reads as a valid chain of records to the same end holds the same
     // records recovery returned.
@@ -2294,7 +2645,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // Slice 033 (WAL v2), red test 7: cost. The v1 crafted-segment tests of
-    // slice 031 (`damaged_not_torn`, `segment_holds_record` and the meter
+    // slice 031 (`scan_after`, `scan_segment` and the meter
     // over v1 records) are rewritten here for the v2 layout. They reach the
     // scan only through the public entry points (`find_chain` and
     // `Chain::tail_damaged`, `holds_record`, `recover`), so that they do not

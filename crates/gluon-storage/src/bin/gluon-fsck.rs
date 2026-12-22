@@ -339,6 +339,7 @@ fn kind_name(k: ProblemKind) -> &'static str {
         ProblemKind::Bounds => "bounds",
         ProblemKind::LevelOverlap => "level_overlap",
         ProblemKind::Wal => "wal",
+        ProblemKind::UnsupportedVersion => "unsupported_version",
     }
 }
 

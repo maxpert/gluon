@@ -7,12 +7,14 @@
 //! the identity, the first page of every section, the object's pages, the order of the two
 //! keys, `tcp_len` and the reserved bytes. Its sums wrap at 2^32, as a hostile writer's could.
 //!
-//! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`; an
+//! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`
+//! (or, slice FMT-A, `UnsupportedVersion`); an
 //! open at every level agrees on the verdict; an accepted page is byte for byte the encoding of
 //! the parsed fields; its sections tile the object; the open charges and reads no more than the
 //! object's size allows.
 #![no_main]
 
+use std::mem::discriminant;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -190,7 +192,8 @@ fuzz_target!(
                     let len = (u64::from(pages) - 1) * PAGE_SIZE as u64 - first;
                     assert_eq!(*refused, [(first, len)], "{}: {f:?}", k.level());
                 }
-                (Err(_), Err(Error::Corruption(_))) => {
+                (Err(p), Err(e @ (Error::Corruption(_) | Error::UnsupportedVersion { .. }))) => {
+                    assert_eq!(discriminant(p), discriminant(&e), "{p:?}, {e:?}");
                     assert!(refused.is_empty(), "a read after a rejected footer");
                 }
                 (p, r) => panic!("{}: parse {p:?}, open {:?}", k.level(), r.err()),
@@ -198,7 +201,7 @@ fuzz_target!(
         }
         match parsed {
             Ok(f) => use_fields(&page, pages, &f),
-            Err(Error::Corruption(_)) => {}
+            Err(Error::Corruption(_) | Error::UnsupportedVersion { .. }) => {}
             Err(e) => panic!("not Corruption: {e:?}"),
         }
     }

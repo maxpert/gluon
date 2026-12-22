@@ -522,6 +522,10 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if b[T_PAGE_TYPE] != page_type {
         return Err(at("wrong page_type"));
     }
+    // Slice FMT-A: before every other rule of the page.
+    if is_newer(b) {
+        return Err(newer_error(b));
+    }
     // Slice CB (design 06 §3.1): a key page's trailer `codec` and `dict`
     // are F1, F2 and F4's (below); an index page's are 0.
     let codec = b[T_CODEC];

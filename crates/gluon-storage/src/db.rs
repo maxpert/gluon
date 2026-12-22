@@ -140,7 +140,7 @@ use crate::budget::{self, Ledger, Limits, MemoryUsage, Share};
 use crate::cache::{BatchCache, CacheRef, Pages, SharedPages};
 use crate::compaction::{self, DropRule, Job, MAX_LEVELS, Output, Pick};
 use crate::entry_cache::{self, Canary, EntryCache, Point, planted};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Unknown};
 use crate::fs::control::CONTROL_CHARGE;
 use crate::fs::gate::{ControlConfig, GatedFs, IoClass, with_class};
 use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
@@ -1326,6 +1326,13 @@ struct BgState {
     /// a few bytes a table, at most the version's table count, so not
     /// charged.
     bad: BTreeMap<u64, BadTable>,
+    /// Slice FMT-A (ruling 8): the tables a compaction found written by a
+    /// newer build, by file number, with what it found. They are not
+    /// isolated (nothing is wrong with them, and [`Db::bad_tables`] does
+    /// not list them): the compaction was refused. A pick that includes one
+    /// is passed over, as one that includes a table of `bad` is, or the
+    /// worker would run it again at once. In memory only, as `bad`.
+    newer: BTreeMap<u64, Unknown>,
     /// Slice 059b (§2.3): the version whose refused picks were last
     /// counted (`MemoryUsage::corrupt_refusals`): a pick refused again on
     /// the same version is refused, not counted, so a refusal is counted
@@ -1355,6 +1362,12 @@ impl BgState {
     /// [`Writer::wal`]).
     fn manifest_mut(&mut self) -> Result<&mut ManifestWriter> {
         self.manifest.as_mut().ok_or(Error::ReadOnly)
+    }
+
+    /// The first input of `pick` no compaction may read: one isolated as
+    /// corrupt (slice 059b), else one a newer build wrote (slice FMT-A).
+    fn first_unreadable(&self, pick: &Pick) -> Option<u64> {
+        compaction::first_bad(pick, &self.bad).or_else(|| compaction::first_bad(pick, &self.newer))
     }
 }
 
@@ -1397,15 +1410,22 @@ enum Stopped {
     /// Slice 049d (decision 3): refused at the range tombstone carry, with
     /// the `oldest` it ran with.
     Carry(compaction::Refused, Seq),
-    /// Slice 059b (§2.1): an input read raised `Corruption`.
+    /// Slice 059b (§2.1): an input read raised `Corruption`, or, slice
+    /// FMT-A, `UnsupportedVersion`.
     Corrupt(compaction::CorruptInput),
 }
 
 /// Slice 059b (§2.3, §2.4): the error of a pick refused because its inputs
 /// include the isolated table `n`: a `Corruption` that says `what`, names
 /// the table (`{n:016x}.gtb`, its level and the error it was found with)
-/// and says to run `gluon-fsck --repair`. State lock held.
-fn bad_refusal(st: &BgState, n: u64, what: &str) -> Error {
+/// and says to run `gluon-fsck --repair`. Slice FMT-A: `UnsupportedVersion`
+/// naming the table if a newer build wrote it. State lock held.
+fn bad_refusal(st: &BgState, dir: &Path, n: u64, what: &str) -> Error {
+    if let Some(u) = st.newer.get(&n)
+        && !st.bad.contains_key(&n)
+    {
+        return u.at(table_path(dir, n));
+    }
     let (level, why) = st
         .bad
         .get(&n)
@@ -1722,6 +1742,10 @@ pub struct RecoveryReport {
     /// of its attempts' peaks (each attempt charges a ledger of its own),
     /// the last one's counting step 10.
     pub background_peak: u64,
+    /// Slice FMT-A: the features the manifest named that a reader may
+    /// ignore and this build does not know (the u32 at 0x20 of its header);
+    /// 0 for a store this build wrote.
+    pub manifest_ignorable: u32,
 }
 
 /// Holds the version current when it was taken, as a long-lived reader
@@ -3019,6 +3043,8 @@ struct Recovered {
     /// IL4 review round 1 (ruling 6): a table the open loaded is an ILV
     /// table (`ILV_TABLE` in its footer).
     ilv_at_open: bool,
+    /// Slice FMT-A: see [`RecoveryReport::manifest_ignorable`].
+    manifest_ignorable: u32,
 }
 
 /// The error of a failed store lock: `Busy` if another holder has it.
@@ -3215,8 +3241,9 @@ fn keep_reserve(
 /// reached the disk; else the damaged segment it copied is still in `wal/`,
 /// as the seal runs only after the copy's rename and the sync of `lost/`).
 /// Then syncs `dir` if it removed either. Run by every read-write open under
-/// the store lock, before it recovers, with the reserve on or off, so that
-/// their space is free for the open's own writes. A read-only open leaves
+/// the store lock, with the reserve on or off, before the open's own writes,
+/// so that their space is free for them, and, slice FMT-A, only once every
+/// file is known not to be a newer build's. A read-only open leaves
 /// them.
 fn remove_leftover_tmps(fs: &dyn Fs, dir: &Path) -> Result<()> {
     let mut removed = false;
@@ -3452,7 +3479,6 @@ impl Db {
         // reserve can make room.
         let reserve_path = dir.join(RESERVE_FILE);
         let mut reserve_have = reserve_len(&*fs, &dir)?;
-        remove_leftover_tmps(&*fs, &dir)?;
         let mut released = false;
         // What each attempt set aside in `lost/`, kept across a rerun.
         let mut aside = SetAside::default();
@@ -3511,6 +3537,7 @@ impl Db {
             reserve_released: released,
             reserve_missing,
             background_peak: background_peak.max(rec.ledger.background_peak()),
+            manifest_ignorable: rec.manifest_ignorable,
         };
         Db::assemble(fs, gate, dir, opts, rec, store_lock, report)
     }
@@ -3581,6 +3608,7 @@ impl Db {
             reserve_released: false,
             reserve_missing: false,
             background_peak: rec.ledger.background_peak(),
+            manifest_ignorable: rec.manifest_ignorable,
         };
         Db::assemble(rfs, gate, dir, opts, rec, store_lock, report)
     }
@@ -3630,8 +3658,11 @@ impl Db {
         let present_max = present_max(&top, &wal_names, &lost_names);
 
         // 2. The manifest, or a new store (reading 7).
+        let mut manifest_ignorable = 0;
         let (state, dead) = if top.iter().any(|n| n == CURRENT) {
-            manifest::recover_with_dead(fs, &dir)?
+            let m = manifest::recover_all(fs, &dir)?;
+            manifest_ignorable = m.ignorable;
+            (m.state, m.dead)
         } else {
             if let Some(t) = top.iter().find(|n| parse_table_name(n).is_some()) {
                 return Err(Error::corruption(format!(
@@ -3657,6 +3688,10 @@ impl Db {
                     ))
                     .into());
                 }
+            }
+            // Slice FMT-A: nor is a newer build's manifest garbage.
+            for name in top.iter().filter(|n| parse_manifest_name(n).is_some()) {
+                manifest::refuse_newer_file(fs, &dir.join(name))?;
             }
             let ancestor_error = match mode {
                 // Slice 032: a read-only open never creates a store.
@@ -3702,6 +3737,7 @@ impl Db {
                 )));
             }
             // A first open that never completed acknowledged nothing.
+            remove_leftover_tmps(&**fs, &dir)?;
             let mut removed_top = false;
             for name in &top {
                 if parse_manifest_name(name).is_some() || name == CURRENT_TMP {
@@ -3846,6 +3882,28 @@ impl Db {
             }
             _ => Vec::new(),
         };
+        // Slice FMT-A: the whole log is judged before the open writes
+        // anything, a replay that flushes included. `find_chain` read every
+        // header from the floor up and every segment with a bad one; here,
+        // the segments off the chain (below the floor too, ruling 7), then,
+        // when the replay could flush before it reaches the tail, the
+        // chain's own records. A one-segment chain is judged by the replay,
+        // which writes nothing before it has read it all.
+        let mut tail_is_damaged = false;
+        {
+            // Their bytes count against the memtables share, as the
+            // replay's do (`Held`).
+            let mut held = Held::new(&ledger, &peak);
+            for s in wal_names.iter().filter_map(|n| parse_log_name(n)) {
+                if !chain.chain.contains(&s) {
+                    wal::refuse_newer_segment(fs, &dir, s, &mut |b| held.set(b))?;
+                }
+            }
+            if chain.chain.len() > 1 {
+                chain.refuse_newer(|b| held.set(b))?;
+                tail_is_damaged = chain.tail_damaged(|b| held.set(b))?;
+            }
+        }
         // Slice 030 (F3, ruling 7): damage the WAL proves, refused before
         // the replay writes anything. A damaged tail of a one-segment chain
         // is found by the replay itself, before its first write.
@@ -3863,13 +3921,8 @@ impl Db {
                 ))
                 .into());
             }
-            if chain.chain.len() > 1 {
-                // Its bytes count against the memtables share, as the
-                // replay's do (`Held`).
-                let mut held = Held::new(&ledger, &peak);
-                if chain.tail_damaged(|b| held.set(b))? {
-                    return Err(tail_damage(chain.tail()).into());
-                }
+            if tail_is_damaged {
+                return Err(tail_damage(chain.tail()).into());
             }
         }
         // Slice 030 (F2): no WAL at all, while the manifest says writes
@@ -3909,6 +3962,10 @@ impl Db {
         //    The replay streams, one segment at a time, into one memtable,
         //    flushed whole when past the budget (see `Replay`); a read-only
         //    open refuses instead (slice 032, ruling 3).
+        let one_segment = chain.chain.len() <= 1;
+        if !read_only && !one_segment {
+            remove_leftover_tmps(&**fs, &dir)?;
+        }
         let mut replay = Replay {
             out: TableOut {
                 fs: wfs,
@@ -3931,6 +3988,9 @@ impl Db {
         let end = chain.replay(|ev| replay.event(ev))?;
         if end.damaged && opts.paranoid_checks {
             return Err(tail_damage(chain.tail()).into());
+        }
+        if !read_only && one_segment {
+            remove_leftover_tmps(&**fs, &dir)?;
         }
 
         // 5. The seq counter. A WAL tail continues from the manifest's
@@ -4009,6 +4069,7 @@ impl Db {
                 control,
                 staging,
                 ilv_at_open,
+                manifest_ignorable,
                 ledger,
                 cache,
                 tables,
@@ -4194,6 +4255,7 @@ impl Db {
             control,
             staging,
             ilv_at_open,
+            manifest_ignorable,
             ledger,
             cache,
             tables,
@@ -4312,6 +4374,7 @@ impl Db {
                 error: None,
                 refused: None,
                 bad: BTreeMap::new(),
+                newer: BTreeMap::new(),
                 bad_counted: None,
             }),
             work: Condvar::new(),
@@ -6060,16 +6123,16 @@ impl Core {
     /// no L0 compaction is running (review 1, L2); `None` otherwise. State
     /// lock held.
     fn l0_bad_refusal(&self, st: &BgState) -> Option<Error> {
-        if st.bad.is_empty() || st.compacting_l0 {
+        if (st.bad.is_empty() && st.newer.is_empty()) || st.compacting_l0 {
             return None;
         }
         let version = Arc::clone(&self.current().version);
-        let n = compaction::pick_l0(&version).and_then(|p| compaction::first_bad(&p, &st.bad))?;
+        let n = compaction::pick_l0(&version).and_then(|p| st.first_unreadable(&p))?;
         let what = format!(
             "L0 holds {} tables, at its stop trigger, and its compaction was refused",
             version.levels.first().map_or(0, Vec::len)
         );
-        Some(bad_refusal(st, n, &what))
+        Some(bad_refusal(st, &self.dir, n, &what))
     }
 
     /// Waits while `bytes` more would take the memtables over their share
@@ -6650,8 +6713,8 @@ impl Core {
         let version = Arc::clone(&self.current().version);
         let mut refused: Option<u64> = None;
         let pick = {
-            let bad = &st.bad;
-            let mut skip = |p: &Pick| match compaction::first_bad(p, bad) {
+            let state = &*st;
+            let mut skip = |p: &Pick| match state.first_unreadable(p) {
                 Some(n) => {
                     refused.get_or_insert(n);
                     true
@@ -6672,9 +6735,11 @@ impl Core {
             }
         };
         if let Some(n) = refused {
-            self.count_refusal(st, &version);
+            if st.bad.contains_key(&n) {
+                self.count_refusal(st, &version);
+            }
             if pick.is_none() {
-                return Some(Err(bad_refusal(st, n, "compaction refused")));
+                return Some(Err(bad_refusal(st, &self.dir, n, "compaction refused")));
             }
         }
         let pick = pick?;
@@ -6729,12 +6794,31 @@ impl Core {
     /// `gluon-fsck --repair`. `first_seen` is the store's visible sequence
     /// when the table was found bad: a stamp of the store's own, no wall
     /// clock. Takes the state lock.
+    ///
+    /// Slice FMT-A (ruling 8): a table a newer build wrote is not isolated:
+    /// it goes to `BgState::newer`, which only keeps it out of later picks,
+    /// and the job's error is `UnsupportedVersion` naming it.
     fn isolate(&self, c: compaction::CorruptInput) -> Error {
         let compaction::CorruptInput {
             number,
             level,
             error,
         } = c;
+        if let Error::UnsupportedVersion {
+            what,
+            found,
+            supported,
+            ..
+        } = error
+        {
+            let u = Unknown {
+                what,
+                found,
+                supported,
+            };
+            self.state().newer.insert(number, u);
+            return u.at(table_path(&self.dir, number));
+        }
         let why = match &error {
             Error::Corruption(m) => m.clone(),
             e => e.to_string(),
@@ -6869,6 +6953,8 @@ impl Core {
     /// input it could name: the job removed its outputs, the table is put
     /// in the bad set ([`Core::isolate`]) and `e` is a `Corruption` naming
     /// it; the store is not poisoned. Every other error poisons, as before.
+    /// Slice FMT-A: an input a newer build wrote ends the job the same way,
+    /// with `UnsupportedVersion`, and is not isolated.
     fn run_compaction(&self, job: CompactionJob) -> Result<Option<Error>> {
         let guard = ClaimGuard {
             core: self,

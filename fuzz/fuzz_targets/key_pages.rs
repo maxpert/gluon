@@ -6,7 +6,8 @@
 //! also rewrites what is derived from the keys (tags, hints, `prefix16`): the one-byte tag of
 //! each key would otherwise hide most changed keys from the rules after it.
 //!
-//! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`;
+//! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`,
+//! or `UnsupportedVersion` for a layout, codec or flag no version has used (slice FMT-A);
 //! `parse_key_page` and the view at every level agree on the verdict and on every answer, and
 //! the searches agree with a naive scan of the entries.
 #![no_main]
@@ -276,8 +277,8 @@ fn probes(es: &[PageEntry]) -> Vec<Vec<u8>> {
 fn rejected<T>(who: &str, r: Result<T, Error>) -> bool {
     match r {
         Ok(_) => false,
-        Err(Error::Corruption(_)) => true,
-        Err(e) => panic!("{who}: not Corruption: {e:?}"),
+        Err(Error::Corruption(_) | Error::UnsupportedVersion { .. }) => true,
+        Err(e) => panic!("{who}: neither Corruption nor a newer version: {e:?}"),
     }
 }
 

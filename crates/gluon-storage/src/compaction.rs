@@ -598,8 +598,8 @@ pub(crate) enum Ran {
     /// `merge` returned `TooLarge`): the job ended before it created any
     /// output. The message names the totals.
     Refused(Refused),
-    /// Slice 059b (§2.1): reading one input table raised `Corruption`. The
-    /// job ended there, and every output it had created was removed
+    /// Slice 059b (§2.1): reading one input table raised `Corruption`, or,
+    /// slice FMT-A, `UnsupportedVersion`. The job ended there, and every output it had created was removed
     /// (through `Fs`, then a directory sync): no edit names them.
     Corrupt(CorruptInput),
 }
@@ -613,12 +613,13 @@ pub(crate) struct CorruptInput {
     /// Its level: the pick's level for an upper input, the output level
     /// for a lower one.
     pub level: usize,
-    /// The read's error, a `Corruption`.
+    /// The read's error, a `Corruption` or an `UnsupportedVersion`.
     pub error: Error,
 }
 
-/// Slice 059b: how [`merge`] failed. `Input` only for a `Corruption` read
-/// from one input table it can name; every other error (an output's
+/// Slice 059b: how [`merge`] failed. `Input` only for a `Corruption` (or,
+/// slice FMT-A, an `UnsupportedVersion`) read from one input table it can
+/// name; every other error (an output's
 /// write or sync, an I/O error on an input, a `Corruption` it cannot
 /// attribute) is `Other`, and the engine poisons the store on it, as
 /// before.
@@ -634,10 +635,10 @@ impl From<Error> for Fail {
 }
 
 /// Slice 059b: `e`, raised reading input table `number` (`None`: not
-/// known) of `pick`, as a [`Fail`]: `Input` if it is a `Corruption` and
-/// `number` is one of `pick`'s inputs.
+/// known) of `pick`, as a [`Fail`]: `Input` if it is a `Corruption` or an
+/// `UnsupportedVersion` and `number` is one of `pick`'s inputs.
 fn input_error(pick: &Pick, e: Error, number: Option<u64>) -> Fail {
-    if !matches!(e, Error::Corruption(_)) {
+    if !matches!(e, Error::Corruption(_) | Error::UnsupportedVersion { .. }) {
         return Fail::Other(e);
     }
     let has = |ts: &[Arc<TableHandle>], n: u64| ts.iter().any(|t| t.meta.number == n);

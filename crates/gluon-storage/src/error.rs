@@ -52,6 +52,60 @@ impl Error {
     pub(crate) fn corruption(msg: impl Into<String>) -> Error {
         Error::Corruption(msg.into())
     }
+
+    /// Slice FMT-A: an [`Error::UnsupportedVersion`] raised where the file
+    /// is not known (it has an empty path) names `path`; every other error
+    /// is returned as it is.
+    pub(crate) fn in_file(self, path: impl FnOnce() -> PathBuf) -> Error {
+        match self {
+            Error::UnsupportedVersion {
+                path: p,
+                what,
+                found,
+                supported,
+            } if p.as_os_str().is_empty() => Error::UnsupportedVersion {
+                path: path(),
+                what,
+                found,
+                supported,
+            },
+            e => e,
+        }
+    }
+}
+
+/// Slice FMT-A: a value this build does not know, read from bytes whose own
+/// checksums verify: a newer build wrote it. "Unknown" is a value no format
+/// version has used anywhere; a known value in the wrong place is damage
+/// (ruling 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Unknown {
+    /// The field.
+    pub what: &'static str,
+    /// The value read.
+    pub found: u64,
+    /// The newest value this build knows (for flags, the known bits).
+    pub supported: u64,
+}
+
+impl Unknown {
+    /// The refusal of the file at `path`.
+    #[cold]
+    pub(crate) fn at(self, path: PathBuf) -> Error {
+        Error::UnsupportedVersion {
+            path,
+            what: self.what,
+            found: self.found,
+            supported: self.supported,
+        }
+    }
+
+    /// The refusal, where the file is not known: [`Error::in_file`] names
+    /// it further up.
+    #[cold]
+    pub(crate) fn error(self) -> Error {
+        self.at(PathBuf::new())
+    }
 }
 
 impl fmt::Display for Error {

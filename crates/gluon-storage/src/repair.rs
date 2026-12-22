@@ -888,7 +888,9 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 /// spec §2). `Err` only when repair cannot run: the store is open
 /// ([`Error::Busy`]), no table or WAL can be identified, the merge cannot
 /// fit the budget ([`Error::OverBudget`]), or an I/O error. A failed repair
-/// leaves the old store as it was.
+/// leaves the old store as it was. Slice FMT-A: a store in which a newer
+/// build wrote anything is [`Error::UnsupportedVersion`], before the first
+/// write ([`refuse_newer`]).
 ///
 /// The steps, on the caller's thread, in a fixed order (the crash tests
 /// cut it at each of its file-system operations):
@@ -937,12 +939,22 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let wal_names = list_or_empty(&*fs, &wal_dir)?;
     let lost_names = list_or_empty(&*fs, &dir.join(db::LOST_DIR))?;
 
-    // 2. The inputs.
-    let manifest = if opts.rebuild_manifest {
-        None
-    } else {
-        read_manifest(&fs, dir)?
+    // Slice FMT-A: nothing below may touch a store a newer build wrote.
+    let live = match read_manifest(&fs, dir) {
+        Err(e @ Error::UnsupportedVersion { .. }) => return Err(e),
+        // The manifest-lost path does not need it to read.
+        Err(_) if opts.rebuild_manifest => None,
+        r => r?,
     };
+    refuse_newer(&fs, dir, &top, &wal_names, live.as_ref(), k)?;
+
+    // 2. The inputs.
+    // Re-review 8 (§25 M1): where open walks the old store from, read even
+    // when `rebuild_manifest` forces the manifest-lost path (only the new
+    // floor segment's link depends on it). A manifest that does not read
+    // is none: open fails on it before its walk.
+    let live_floor = live.as_ref().map(|st| st.log_number);
+    let manifest = live.filter(|_| !opts.rebuild_manifest);
     let rebuilt = manifest.is_none();
     let mut plan = match &manifest {
         Some(st) => plan_from_manifest(&fs, dir, st, &opts.open, k)?,
@@ -952,18 +964,6 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let wal_floor = match &manifest {
         Some(st) => WalFloor::Manifest(st.log_number),
         None => WalFloor::Lowest(table_seq_max),
-    };
-    // Re-review 8 (§25 M1): where open walks the old store from, read even
-    // when `rebuild_manifest` forces the manifest-lost path (only the new
-    // floor segment's link depends on it). A manifest that does not read
-    // is none: open fails on it before its walk.
-    let live_floor = match &manifest {
-        Some(st) => Some(st.log_number),
-        None if opts.rebuild_manifest => read_manifest(&fs, dir)
-            .ok()
-            .flatten()
-            .map(|st| st.log_number),
-        None => None,
     };
     let walr = read_wal(&fs, dir, &wal_names, &lost_names, wal_floor, live_floor)?;
     if rebuilt && plan.inputs.is_empty() && walr.segments == 0 {
@@ -1465,9 +1465,61 @@ fn retire_old_wal(
     out
 }
 
+/// Slice FMT-A (rule 6): `UnsupportedVersion` if a newer build wrote
+/// anything the store in `dir` holds, before the repair creates, writes,
+/// renames or moves a file (a dry run and `--rebuild-manifest` too): every
+/// manifest (the one `CURRENT` names was read by [`read_manifest`]), every
+/// WAL segment, below the floor and past its successor's `prev_end`
+/// included, and every page of every table, listed in `live` or not. What
+/// is damaged, or does not read, is left to the salvage.
+///
+/// Reads the WAL and the tables once more than the salvage does: one
+/// segment, or `NEWER_SCAN_PAGES` pages, at a time.
+fn refuse_newer(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    top: &[String],
+    wal_names: &[String],
+    live: Option<&VersionState>,
+    k: &'static Kernels,
+) -> Result<()> {
+    for name in top.iter().filter(|n| db::parse_manifest_name(n).is_some()) {
+        manifest::refuse_newer_file(fs, &dir.join(name))?;
+    }
+    for n in wal_names.iter().filter_map(|n| db::parse_log_name(n)) {
+        wal::refuse_newer_segment(fs, dir, n, &mut |_| {})?;
+    }
+    let listed: BTreeMap<u64, ObjectIdentity> = live
+        .into_iter()
+        .flat_map(|st| st.levels.iter().flatten())
+        .map(|m| (m.number, identity_of(m)))
+        .collect();
+    for name in top {
+        let Some(number) = db::parse_table_name(name) else {
+            continue;
+        };
+        let path = dir.join(name);
+        if let Ok(f) = fs.open(&path) {
+            table2::refuse_newer_table(&*f, &path, listed.get(&number).copied(), k)?;
+        }
+    }
+    Ok(())
+}
+
+/// The identity the manifest records for table `m`.
+fn identity_of(m: &TableMeta) -> ObjectIdentity {
+    ObjectIdentity {
+        store_uuid: m.store_uuid,
+        origin_shard: m.origin_shard,
+        object_id: m.number,
+        nonce: m.nonce,
+    }
+}
+
 /// The manifest's version, or `None` when it does not read (`CURRENT` or
 /// the manifest missing or damaged). An I/O error other than a missing or
-/// short file is returned.
+/// short file is returned, and so is `UnsupportedVersion` (slice FMT-A): a
+/// newer build's manifest is not a lost one.
 fn read_manifest(fs: &Arc<dyn Fs>, dir: &Path) -> Result<Option<VersionState>> {
     match manifest::recover(fs, dir) {
         Ok(st) => Ok(Some(st)),
@@ -1479,6 +1531,7 @@ fn read_manifest(fs: &Arc<dyn Fs>, dir: &Path) -> Result<Option<VersionState>> {
         {
             Err(Error::Io(e))
         }
+        Err(e @ Error::UnsupportedVersion { .. }) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -1610,12 +1663,7 @@ fn plan_from_manifest(
     for (level, metas) in st.levels.iter().enumerate() {
         let mut cursor = Vec::new();
         for m in metas {
-            let id = ObjectIdentity {
-                store_uuid: m.store_uuid,
-                origin_shard: m.origin_shard,
-                object_id: m.number,
-                nonce: m.nonce,
-            };
+            let id = identity_of(m);
             let name = table_name(m.number);
             let footer = match open_table(fs, &dir.join(&name))? {
                 Some((f, pages)) => read_footer(&*f, pages, Some(&id)).map(|(_, ft)| ft),

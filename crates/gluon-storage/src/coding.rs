@@ -82,7 +82,7 @@ pub fn get_u64(b: &[u8], at: usize) -> u64 {
 
 /// A bounds-checked cursor over persisted bytes. Every read returns
 /// `Corruption` instead of panicking on short or malformed input.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,

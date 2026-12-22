@@ -2748,6 +2748,10 @@ impl ReadableFile for SlotFile {
     fn len(&self) -> u64 {
         self.len
     }
+
+    fn path(&self) -> Option<PathBuf> {
+        Some(table_path(&self.cache.dir, self.slot.number))
+    }
 }
 
 // ---------------------------------------------------------------------------

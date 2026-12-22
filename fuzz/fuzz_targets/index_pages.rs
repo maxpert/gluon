@@ -7,7 +7,8 @@
 //! With [`FIX_KEYS`] it also rewrites what is derived from the keys (tags, hints, `prefix16`).
 //! The index region ends at the page, so the page can be the root.
 //!
-//! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`; the
+//! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`
+//! (or, slice FMT-A, `UnsupportedVersion`); the
 //! children's bounds hold exactly; every level agrees on the verdict and on every answer, and
 //! the lookups agree with a naive scan of the entries.
 #![no_main]
@@ -196,7 +197,7 @@ fn descend_from(i: &Input, key: &[u8], snapshot: u64, k: &'static gluon_simd::Ke
         Ok(None) => To::Past,
         Ok(Some(g)) => To::Group(g.page, g.run, g.front, g.last_key, g.last_seq),
         Err(Error::Busy(_)) => To::Child(child.unwrap().unwrap()),
-        Err(Error::Corruption(_)) => To::Rejected,
+        Err(Error::Corruption(_) | Error::UnsupportedVersion { .. }) => To::Rejected,
         Err(e) => panic!("descend: not Corruption: {e:?}"),
     }
 }
@@ -286,7 +287,7 @@ fuzz_target!(
         };
         let parse = |ctx: &IndexContext| match parse_index_page(&i.page, i.page_no, i.level, ctx) {
             Ok(p) => Some(p),
-            Err(Error::Corruption(_)) => None,
+            Err(Error::Corruption(_) | Error::UnsupportedVersion { .. }) => None,
             Err(e) => panic!("not Corruption: {e:?}"),
         };
         // The page's own rules: every child is in bounds.

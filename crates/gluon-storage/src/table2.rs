@@ -123,14 +123,14 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use gluon_simd::Kernels;
 
 use crate::cache::Priority;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Unknown};
 use crate::fence::{FenceIndex, FenceKeys};
 use crate::filter::SALT;
 use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
@@ -1484,9 +1484,71 @@ pub(crate) struct FooterFault {
     pub rule: crate::verify::Rule,
 }
 
+/// Slice FMT-A: `e` naming the table file it was read from: a page parse
+/// does not know its file. Only ever called on an error.
+#[cold]
+fn in_table(e: Error, file: &dyn ReadableFile, object_id: u64) -> Error {
+    e.in_file(|| {
+        let name = || PathBuf::from(format!("{object_id:016x}.gtb"));
+        file.path().unwrap_or_else(name)
+    })
+}
+
+/// Slice FMT-A: what a newer build wrote in the footer `b` of a table of
+/// `pages` pages, whose trailer and magic verify: another version, or a
+/// flag, codec or `codec_mask` bit no format version has used.
+#[cold]
+fn unknown_footer(b: &PageBuf, pages: u32, id: &ObjectIdentity, k: &Kernels) -> Option<Unknown> {
+    let sealed = k.xxh3_4088(b.first_chunk::<T_CHECKSUM>()?, id.seed()) == le64(b, T_CHECKSUM)
+        && le64(b, T_OBJECT_ID) == id.object_id
+        && Some(le32(b, T_PAGE_NO)) == pages.checked_sub(1)
+        && b[T_PAGE_TYPE] == PAGE_TYPE_FOOTER
+        && b[..8] == FOOTER_MAGIC;
+    if !sealed {
+        return None;
+    }
+    let flags = le32(b, F_FLAGS);
+    let known = FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE;
+    let (what, found, supported) = if le32(b, F_VERSION) != TABLE_VERSION {
+        ("table version", le32(b, F_VERSION), TABLE_VERSION)
+    } else if flags & !known != 0 {
+        ("table flags", flags, known)
+    } else if b[T_CODEC] > 1 {
+        ("footer codec", b[T_CODEC].into(), 1)
+    } else if b[F_CODEC_MASK] & !crate::page::CODEC_MASK_SIMDLZ != 0 {
+        let known = crate::page::CODEC_MASK_SIMDLZ;
+        ("table codec mask", b[F_CODEC_MASK].into(), known.into())
+    } else {
+        return None;
+    };
+    Some(Unknown {
+        what,
+        found: found.into(),
+        supported: supported.into(),
+    })
+}
+
 /// [`parse_footer_with`], each failure tagged with its rule
-/// ([`FooterFault`]).
+/// ([`FooterFault`]). Slice FMT-A: every footer a newer build wrote fails a
+/// rule below; which one says nothing, so it is judged whole here.
 pub(crate) fn parse_footer_ruled(
+    page: &PageBuf,
+    pages: u32,
+    identity: &ObjectIdentity,
+    k: &Kernels,
+) -> std::result::Result<Footer, FooterFault> {
+    parse_footer_known(page, pages, identity, k).map_err(|f| {
+        match unknown_footer(page, pages, identity, k) {
+            Some(u) => FooterFault {
+                error: u.error(),
+                rule: f.rule,
+            },
+            None => f,
+        }
+    })
+}
+
+fn parse_footer_known(
     page: &PageBuf,
     pages: u32,
     identity: &ObjectIdentity,
@@ -4328,7 +4390,8 @@ impl Table2 {
         let footer_no = pages - 1;
         let mut fp = [0u8; PAGE_SIZE];
         file.read_exact_at(u64::from(footer_no) * PAGE_SIZE as u64, &mut fp)?;
-        let footer = parse_footer_with(&fp, pages, &identity, k)?;
+        let footer = parse_footer_with(&fp, pages, &identity, k)
+            .map_err(|e| e.in_file(|| path.to_path_buf()))?;
         let seed = identity.seed();
         let cutoffs = Cutoffs::new(
             usize::from(footer.inline_max),
@@ -4360,7 +4423,8 @@ impl Table2 {
         if late {
             before_meta(&footer)?;
         }
-        let (level0, fence) = index_of_region(&footer, mp, seed, k)?;
+        let (level0, fence) =
+            index_of_region(&footer, mp, seed, k).map_err(|e| e.in_file(|| path.to_path_buf()))?;
         Ok(Table2 {
             footer,
             seed,
@@ -4814,7 +4878,8 @@ impl Table2 {
         sum: Option<u64>,
         sep: Option<&Sep<'_>>,
     ) -> Result<KeyPageView<'p>> {
-        let v = KeyPageView::parse_summed(page, g.page, &self.context(), self.kernels, sum)?;
+        let v = KeyPageView::parse_summed(page, g.page, &self.context(), self.kernels, sum)
+            .map_err(|e| in_table(e, &*self.file, self.footer.object_id))?;
         self.check_against_level0(&v, g, sep)?;
         Ok(v)
     }
@@ -6696,7 +6761,8 @@ impl Table2 {
             b.as_flattened_mut(),
         )?;
         let [root, fp] = &b;
-        let footer = parse_footer_with(fp, pages, identity, k)?;
+        let named = |e| in_table(e, file, identity.object_id);
+        let footer = parse_footer_with(fp, pages, identity, k).map_err(named)?;
         let seed = identity.seed();
         let cutoffs = Cutoffs::new(
             usize::from(footer.inline_max),
@@ -6719,7 +6785,7 @@ impl Table2 {
         if footer.index_root != pages - 2 {
             return Err(corrupt("footer: the index root is not the page before it"));
         }
-        let meta = verify_root(&footer, seed, k, root)?;
+        let meta = verify_root(&footer, seed, k, root).map_err(named)?;
         Ok(Tail {
             footer,
             seed,
@@ -6848,7 +6914,8 @@ impl Table2 {
             Some(l) if footer.rd.is_some() => Some(l),
             _ => section_of_region(&footer, mp, seed, k)?,
         };
-        let (level0, fence) = index_of_region(&footer, mp, seed, k)?;
+        let (level0, fence) = index_of_region(&footer, mp, seed, k)
+            .map_err(|e| in_table(e, &*file, footer.object_id))?;
         Ok((
             Table2 {
                 footer,
@@ -7416,7 +7483,7 @@ impl Table2 {
                 Ok(m) => m,
                 Err(e) => {
                     recycle(f);
-                    return Err(e);
+                    return Err(in_table(e, &*self.file, id));
                 }
             };
         sc.before_admit(&mut f);
@@ -10728,6 +10795,80 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
 // ───────────────────────────── salvage (slice 059c) ─────────────────────────────
 
+/// Slice FMT-A (repair): `UnsupportedVersion` naming `path` if a newer build
+/// wrote the footer, a key page or an index page of the table file `file`.
+/// Reads every page once, [`NEWER_SCAN_PAGES`] at a time, so that a repair
+/// decides before it salvages or moves anything; a page is hashed only when
+/// its trailer names itself, and judged only when it verifies. `listed` is
+/// the identity the manifest records, if it lists the table; the one the
+/// last page names itself is tried too, so a table with neither has no page
+/// that verifies. What does not read is left to the salvage.
+pub(crate) fn refuse_newer_table(
+    file: &dyn ReadableFile,
+    path: &Path,
+    listed: Option<ObjectIdentity>,
+    k: &Kernels,
+) -> Result<()> {
+    let pages = u32::try_from(file.len() / PAGE_SIZE as u64).unwrap_or(u32::MAX);
+    let Some(last) = pages.checked_sub(1) else {
+        return Ok(());
+    };
+    let mut b: PageBuf = [0u8; PAGE_SIZE];
+    let own = file
+        .read_exact_at(u64::from(last) * PAGE_SIZE as u64, &mut b)
+        .is_ok()
+        .then(|| footer_identity(&b));
+    let ids = [listed, own.filter(|o| Some(*o) != listed)];
+    let mut buf = vec![[0u8; PAGE_SIZE]; NEWER_SCAN_PAGES.min(pages) as usize];
+    let mut first = 0u32;
+    while first < pages {
+        let n = NEWER_SCAN_PAGES.min(pages - first);
+        let win = &mut buf[..n as usize];
+        let at = u64::from(first) * PAGE_SIZE as u64;
+        if file.read_exact_at(at, win.as_flattened_mut()).is_err() {
+            // One bad sector must not hide the pages around it.
+            for (i, p) in win.iter_mut().enumerate() {
+                if file.read_exact_at(at + (i * PAGE_SIZE) as u64, p).is_err() {
+                    p.fill(0);
+                }
+            }
+        }
+        for (no, p) in (first..).zip(win.iter()) {
+            if le32(p, T_PAGE_NO) != no {
+                continue;
+            }
+            for id in ids.iter().flatten() {
+                newer_page_of(p, no, id, k).map_err(|e| e.in_file(|| path.to_path_buf()))?;
+            }
+        }
+        first += n;
+    }
+    Ok(())
+}
+
+/// Pages [`refuse_newer_table`] reads at once.
+const NEWER_SCAN_PAGES: u32 = 64;
+
+/// Slice FMT-A: `UnsupportedVersion` if `b` verifies as page `no` of object
+/// `id` and is a newer build's footer, key page or index page.
+fn newer_page_of(b: &PageBuf, no: u32, id: &ObjectIdentity, k: &Kernels) -> Result<()> {
+    let t = b[T_PAGE_TYPE];
+    if le64(b, T_OBJECT_ID) != id.object_id {
+        return Ok(());
+    }
+    if t == PAGE_TYPE_FOOTER {
+        let u = no
+            .checked_add(1)
+            .and_then(|pages| unknown_footer(b, pages, id, k));
+        return u.map_or(Ok(()), |u| Err(u.error()));
+    }
+    let paged = t == crate::page::PAGE_TYPE_DATA || t == crate::page::index::PAGE_TYPE_INDEX;
+    if paged && crate::page::is_newer(b) && sealed_ok(b, id.seed(), k) {
+        return Err(crate::page::newer_error(b));
+    }
+    Ok(())
+}
+
 /// Slice 059c (repair): the identity footer page `b` names in its own
 /// bytes (store uuid, shard, object id, nonce), unverified. A manifest-lost
 /// repair seals-checks the footer under it ([`parse_footer`]).
@@ -11111,6 +11252,18 @@ impl crate::page::LargePages for LargeSrc<'_, '_> {
 /// was reported.
 struct Stop;
 
+/// Slice FMT-A: reports page `no` of a table a newer build wrote, once, and
+/// ends the table's walk: its other rules are not this build's to check.
+fn newer_page_stop(sink: &mut dyn VerifySink, e: Error, object_id: u64, no: u32) -> Stop {
+    let e = e.in_file(|| PathBuf::from(format!("{object_id:016x}.gtb")));
+    sink.problem(
+        crate::verify::ProblemKind::UnsupportedVersion,
+        page_off(no),
+        e.to_string(),
+    );
+    Stop
+}
+
 /// Slice 059 (`Db::verify`): checks every byte of table `file` (`pages`
 /// pages, its length checked by the caller) under the manifest's
 /// `identity`, reporting each problem to `sink` and going on past it where
@@ -11219,6 +11372,14 @@ fn verify_inner(
     }
     let f = match parse_footer_ruled(&fp, pages, identity, k) {
         Ok(f) => f,
+        Err(e) if matches!(e.error, Error::UnsupportedVersion { .. }) => {
+            return Err(newer_page_stop(
+                sink,
+                e.error,
+                identity.object_id,
+                footer_no,
+            ));
+        }
         Err(e) => {
             // Slice CC (IL9+IL10 minor 4): the rule comes from the parser's
             // typed tag, never from the text.
@@ -11386,6 +11547,16 @@ fn verify_inner(
             let _ = crate::page::take_page_rule();
             match load_index_at(&f, mp, rd_first, seed, k) {
                 Ok(l0) => level0 = Some(l0),
+                Err(e @ Error::UnsupportedVersion { .. }) => {
+                    // Every index page is sealed: the first newer one is it.
+                    let no = (f.index_first..footer_no)
+                        .find(|no| {
+                            mp.get((no - rd_first) as usize)
+                                .is_some_and(crate::page::is_newer)
+                        })
+                        .unwrap_or(f.index_first);
+                    return Err(newer_page_stop(sink, e, identity.object_id, no));
+                }
                 Err(e) => {
                     let why = if vplanted(V::RewordsParserFaults) {
                         "reworded".to_string()
@@ -12539,6 +12710,9 @@ fn verify_groups(
             };
             match r {
                 Ok(v) => Some(v),
+                Err(e @ Error::UnsupportedVersion { .. }) => {
+                    return Err(newer_page_stop(sink, e, ctx.object_id, at));
+                }
                 Err(e) => {
                     let tag = crate::page::take_page_rule();
                     if !resync {

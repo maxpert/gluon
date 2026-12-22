@@ -5,7 +5,8 @@
 //! (the reseal), so a mutated payload reaches the section parser and the sequence loops. Flags:
 //! bits 0-1 the dictionary slot (0 and 3: none), [`VERBATIM`], [`FIT`].
 //!
-//! Checks: no panic and nothing AddressSanitizer reports; every error is `Corruption`; every
+//! Checks: no panic and nothing AddressSanitizer reports; every error is `Corruption` (or
+//! `UnsupportedVersion`, slice FMT-A ruling 10: no packed value gives it today); every
 //! level and every decode entry gives the same bytes, or all fail.
 #![no_main]
 
@@ -209,8 +210,8 @@ fuzz_target!(
         let mut check = |who: &str, got: Result<Vec<u8>, Error>| {
             let got = match got {
                 Ok(v) => Some(v),
-                Err(Error::Corruption(_)) => None,
-                Err(e) => panic!("{who}: not Corruption: {e:?}"),
+                Err(Error::Corruption(_) | Error::UnsupportedVersion { .. }) => None,
+                Err(e) => panic!("{who}: neither Corruption nor a newer version: {e:?}"),
             };
             match &first {
                 None => first = Some(got),

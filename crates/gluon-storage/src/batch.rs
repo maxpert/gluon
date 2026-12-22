@@ -23,7 +23,7 @@
 //! later one wins. The batch is atomic: recovery applies all of it or none.
 
 use crate::coding::{Reader, put_varint};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Unknown};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_VALUE_LEN};
 use crate::wal::{MAX_BODY_LEN, MAX_OPS};
 
@@ -137,6 +137,36 @@ impl WriteBatch {
         }
         validate_body(&self.body).map(|_| ())
     }
+}
+
+/// Slice FMT-A: the first op of `body` a newer build wrote: an op this
+/// build does not know, or a keyspace other than 0 (ruling 5). `None` if
+/// the body is malformed before one, or has none. Only for a body whose
+/// record verifies, once it was refused.
+#[cold]
+pub(crate) fn unknown_op(body: &[u8]) -> Option<Unknown> {
+    let mut it = BatchIter::new(body).ok()?;
+    while it.left > 0 {
+        let mut peek = it.r.clone();
+        let op = peek.u8().ok()?;
+        if !(OP_PUT..=OP_RANGE).contains(&op) {
+            return Some(Unknown {
+                what: "WAL batch op",
+                found: u64::from(op),
+                supported: u64::from(OP_RANGE),
+            });
+        }
+        let keyspace = peek.varint().ok()?;
+        if keyspace != 0 {
+            return Some(Unknown {
+                what: "WAL batch keyspace",
+                found: keyspace,
+                supported: 0,
+            });
+        }
+        it.next()?.ok()?;
+    }
+    None
 }
 
 /// Checks an encoded batch body: an op count, then exactly that many

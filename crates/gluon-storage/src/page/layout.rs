@@ -5,6 +5,7 @@
 use gluon_simd::Kernels;
 
 use crate::coding::xxh3;
+use crate::error::{Error, Unknown};
 use crate::key::HEAD_PAD;
 
 use super::{PAGE_SIZE, PAYLOAD_END, PageBuf};
@@ -33,6 +34,44 @@ pub(super) const FLAGS_KNOWN: u16 = 0x7F;
 /// The flag bits a key page may carry (bits 0-6, 7 for IL1 and 8 for slice
 /// 060); bit 9 and up are unknown.
 pub(super) const FLAGS_KNOWN_KEY: u16 = FLAGS_KNOWN | FLAG_ILV | FLAG_NO_VEND;
+
+/// The newest codec byte any page carries (design 06 §3.1).
+pub(super) const CODEC_NEWEST: u8 = 1;
+
+/// Slice FMT-A: whether a key or index page whose trailer verifies was
+/// written by a newer build: a layout byte, codec or flag no format version
+/// has used. A known value where it does not belong (`FLAG_ILV` on an index
+/// page, a codec the footer does not name) is damage, not this.
+///
+/// Run once per page-in, in the parse that hashes the whole page: never on
+/// a page the cache holds, and never per lookup.
+#[inline(always)]
+pub(crate) fn is_newer(b: &PageBuf) -> bool {
+    b[H_LAYOUT] != LAYOUT_GB2
+        || b[T_CODEC] > CODEC_NEWEST
+        || rd16(b, H_FLAGS) & !FLAGS_KNOWN_KEY != 0
+}
+
+/// The refusal of a page [`is_newer`] found. It names no file: whoever read
+/// the page does ([`Error::in_file`]).
+#[cold]
+#[inline(never)]
+pub(crate) fn newer_error(b: &PageBuf) -> Error {
+    let (what, found, supported) = if b[H_LAYOUT] != LAYOUT_GB2 {
+        ("page layout", b[H_LAYOUT].into(), LAYOUT_GB2.into())
+    } else if b[T_CODEC] > CODEC_NEWEST {
+        ("page codec", b[T_CODEC].into(), CODEC_NEWEST.into())
+    } else {
+        let flags = rd16(b, H_FLAGS);
+        ("page flags", flags.into(), FLAGS_KNOWN_KEY.into())
+    };
+    Unknown {
+        what,
+        found,
+        supported,
+    }
+    .error()
+}
 
 /// Design 06 §I.2.3: bytes of the ILV head at `rend_off + 4n` (`base` u32,
 /// `head` u16, a reserved u16 that is 0).

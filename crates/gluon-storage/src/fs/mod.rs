@@ -17,7 +17,7 @@
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gluon_sys::AlignedBuf;
@@ -165,6 +165,11 @@ pub trait ReadableFile: Send + Sync + Debug {
     }
     /// File length in bytes.
     fn len(&self) -> u64;
+    /// The file's path, if the handle knows it (slice FMT-A): only names
+    /// the file in an error.
+    fn path(&self) -> Option<PathBuf> {
+        None
+    }
     /// Whether the file is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0

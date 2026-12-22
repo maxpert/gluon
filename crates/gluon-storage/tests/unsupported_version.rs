@@ -24,6 +24,7 @@ use audit_util::{
     WAL_CHECKSUM_AT, WAL_HEAD_CHECK_AT, WAL_HEAD_SEED, WAL_HEADER_LEN, WAL_LINK_LEN,
     WAL_RECORD_HEADER_LEN, WAL_SEED, wal_segment_number, wal_synced_end,
 };
+use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs};
 use gluon_storage::manifest::{ManifestWriter, VersionEdit, manifest_path};
 use gluon_storage::repair::{RepairOptions, repair};
@@ -235,6 +236,8 @@ fn cases(fs: &SimFs) -> Vec<Case> {
         ("flag bit 0", 0x06, 1, Found::Bit(1)),
         ("flag bit 15", 0x07, 0x80, Found::Bit(1 << 15)),
         ("op 4", body + 4, 4, Found::Is(4)),
+        // Ruling 5.
+        ("keyspace 1", body + 5, 1, Found::Is(1)),
     ];
     for (place, seg, rec, twin) in [
         ("the last record", 1, 4, Twin::Opens(ALL - 1)),
@@ -269,6 +272,8 @@ fn cases(fs: &SimFs) -> Vec<Case> {
     for (what, at, v, found) in [
         ("version 3", 0x08, 3, Found::Version(3, 2)),
         ("flag bit 0", 0x0C, 1, Found::Bit(1)),
+        // Ruling 5.
+        ("reserved 1", 0x30, 1, Found::Is(1)),
     ] {
         for (place, seg) in [("the tail", 1), ("the chain", 0)] {
             let (path, mut raw) = segment(fs, seg);
@@ -343,6 +348,22 @@ fn cases(fs: &SimFs) -> Vec<Case> {
             sealed,
             stale: vec![raw],
             found: Found::Is(9),
+            twin,
+        });
+        // Ruling 5: another record type, under both of its checksums.
+        let mut raw = clean.clone();
+        raw[at + 4] = 2;
+        let mut sealed = raw.clone();
+        let head = xxh3(&sealed[at..at + 16], get64(&clean, 0x18));
+        put64(&mut sealed, at + 16, head);
+        let sum = xxh3(&sealed[at + 32..end], head);
+        put64(&mut sealed, at + 24, sum);
+        out.push(Case {
+            what: format!("manifest record type 2 in the {what} record"),
+            path: path.clone(),
+            sealed,
+            stale: vec![raw],
+            found: Found::Is(2),
             twin,
         });
     }
@@ -684,6 +705,106 @@ fn damage_before_a_newer_record_is_not_a_tear() {
     }
 }
 
+/// Ruling 3, wherever damage hides a newer build's record from the strict
+/// read: every open and every repair refuses, and touches nothing, not even
+/// a leftover of a crash that an open cleans up.
+#[test]
+fn a_newer_record_past_damage_is_refused_and_untouched() {
+    let base = base();
+    let mut out = Vec::new();
+    let mut case = |what: &str, path: &Path, sealed: Vec<u8>, found| {
+        out.push(Case {
+            what: what.to_owned(),
+            path: path.to_path_buf(),
+            sealed,
+            stale: Vec::new(),
+            found,
+            twin: Twin::Corrupt,
+        });
+    };
+    for (seg, place) in [(0, "the chain"), (1, "the tail")] {
+        let (path, mut b) = segment(base, seg);
+        let recs = wal_records(&b);
+        b[recs[3].0 + 0x04] = 3;
+        seal_segment(&path, &mut b);
+        let v3 = Found::Version(3, 2);
+        for (what, at) in [
+            ("a damaged body", recs[1].0 + WAL_RECORD_HEADER_LEN + 8),
+            ("a damaged record header", recs[1].0 + 1),
+            ("a damaged segment header", 0x20),
+        ] {
+            let mut d = b.clone();
+            d[at] ^= 1;
+            case(&format!("{what} on {place}"), &path, d, v3);
+        }
+    }
+    let path = current_manifest(base);
+    let mut b = base.read_all(&path).expect("the manifest");
+    let fr = frames(&b);
+    b[fr[2] + 32] = 9;
+    let sum = xxh3(&b[fr[2] + 32..], get64(&b, fr[2] + 16));
+    put64(&mut b, fr[2] + 24, sum);
+    for (what, at) in [("payload", fr[1] + 32), ("frame", fr[1])] {
+        let mut d = b.clone();
+        d[at] ^= 1;
+        let what = format!("a damaged {what} in the manifest");
+        case(&what, &path, d, Found::Is(9));
+    }
+
+    let mut bad = Vec::new();
+    for c in out {
+        let fs = base.fork();
+        install(&fs, &c.path, &c.sealed);
+        install(&fs, &dir().join("RESERVE.tmp"), b"a leftover");
+        for (how, o) in [
+            ("open", opts()),
+            ("open, flushing in the replay", flushing()),
+            ("read-only open", ro_opts()),
+        ] {
+            bad.extend(refused_untouched(&fs, &c, how, |fs| open(fs, o)));
+        }
+        bad.extend(repair_checks(&fs, &c));
+    }
+    report(&bad);
+}
+
+/// The image of a newer build's record, sealed for this very segment, in a
+/// value of a record that verifies is a value: damage before that record is
+/// damage.
+#[test]
+fn an_image_of_a_newer_record_in_a_value_is_not_one() {
+    let fs = base().fork();
+    let db = open(&fs, opts()).expect("open");
+    db.put(b"a", b"1").expect("put");
+    let (path, _) = segment(&fs, live_segments(&arc(&fs), dir()).len() - 1);
+    let (_, donor) = segment(base(), 1);
+    let (at, end) = wal_records(&donor)[4];
+    let mut one = donor[..WAL_HEADER_LEN].to_vec();
+    one.extend_from_slice(&donor[at..end]);
+    one[WAL_HEADER_LEN + 4] = 3;
+    seal_segment(&path, &mut one);
+    let mut b = WriteBatch::new();
+    b.put(b"b", &one[WAL_HEADER_LEN..]);
+    db.write(&b, true).expect("write");
+    db.close().expect("close");
+
+    let mut raw = fs.read_all(&path).expect("the segment");
+    let recs = wal_records(&raw);
+    let image = &one[WAL_HEADER_LEN..];
+    assert!(
+        raw[recs[1].0..].windows(image.len()).any(|w| w == image),
+        "build: no image"
+    );
+    // The first record's header, so that its extent is not known.
+    raw[recs[0].0 + 1] ^= 1;
+    rewrite(&fs, &path, &raw);
+    match open(&fs, opts()) {
+        Err(Error::UnsupportedVersion { .. }) => panic!("the image was judged"),
+        Err(Error::Corruption(_)) | Ok(_) => {}
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
 /// Rule 3: a bit a reader may ignore (the u32 at 0x20) is ignored: the
 /// store opens, reads and writes.
 #[test]
@@ -775,6 +896,61 @@ fn a_newer_key_page_is_refused_where_it_is_read() {
         }
     }
     report(&bad);
+}
+
+/// Ruling 8: a compaction refused for a newer page neither poisons the
+/// store nor isolates the table. Writes, flushes and reads go on, in every
+/// background mode, and a write that only that compaction could let through
+/// is refused with the same error, not left waiting.
+#[test]
+fn a_refused_compaction_neither_poisons_nor_isolates() {
+    let base = base();
+    for c in key_page_cases(base) {
+        for background in [Background::Inline, Background::Threads] {
+            let how = format!("{}, {background:?}", c.what);
+            let fs = base.fork();
+            install(&fs, &c.path, &c.sealed);
+            let mut o = opts();
+            o.background = background;
+            let db = open(&fs, o.clone()).expect("open");
+            for _ in 0..2 {
+                let e = db.compact_all().expect_err("compact_all");
+                assert_eq!(wrong_refusal(&e, &c), None, "{how}");
+            }
+            for round in 0..3u64 {
+                db.put(b"other", &round.to_le_bytes())
+                    .unwrap_or_else(|e| panic!("{how}: put: {e}"));
+                db.flush().unwrap_or_else(|e| panic!("{how}: flush: {e}"));
+            }
+            assert_eq!(
+                db.get(b"other").expect("get").as_deref(),
+                Some(&2u64.to_le_bytes()[..]),
+                "{how}"
+            );
+            assert!(db.bad_tables().is_empty(), "{how}: isolated");
+            db.close().unwrap_or_else(|e| panic!("{how}: close: {e}"));
+
+            // L0 at its stop trigger, and only the refused compaction frees
+            // it.
+            o.l0_compaction_trigger = 2;
+            o.l0_stop_trigger = 4;
+            let db = open(&fs, o).expect("reopen");
+            let refused = (0..20u64).find_map(|i| {
+                let r = db.put(&key(0), &i.to_le_bytes());
+                r.and_then(|_| db.flush()).err()
+            });
+            let e = refused.unwrap_or_else(|| panic!("{how}: L0 never stopped a write"));
+            assert_eq!(wrong_refusal(&e, &c), None, "{how}: at the stop trigger");
+            assert_eq!(wal_keys(&db), ALL, "{how}: reads");
+            assert!(db.bad_tables().is_empty(), "{how}: isolated");
+            db.close().unwrap_or_else(|e| panic!("{how}: close: {e}"));
+            assert_eq!(
+                fs.read_all(&c.path).ok().as_ref(),
+                Some(&c.sealed),
+                "{how}: the table changed or moved"
+            );
+        }
+    }
 }
 
 /// Rule 6: verify, on a store whose file became a newer one after the open,
