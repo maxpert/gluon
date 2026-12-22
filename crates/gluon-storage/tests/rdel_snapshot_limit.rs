@@ -17,6 +17,10 @@
 //! - `a_refused_merge_is_not_retried_after_every_move`: refusals per level.
 //! - `the_depth_does_not_rise_*`: `compact_all`, called again and again under
 //!   a snapshot, leaves the data where it is.
+//! - `a_pair_that_cannot_be_merged_does_not_sink_the_store`: two tables that
+//!   no compaction can merge end `compact_all`; the store stays where it is.
+//! - `what_a_dropped_snapshot_kept_goes_everywhere`: after a last step in
+//!   parts, the tables that no part met are rewritten too.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_snapshot_limit`.
 
@@ -31,7 +35,7 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Error, Options, Snapshot};
 
-use rdel_e2e_util::{open_ok, small};
+use rdel_e2e_util::{Model, disk, open_ok, put, range, small};
 use rdel_gc_util::{self as gc, dkey, shuffled, watch};
 
 const SEED: u64 = 1_001;
@@ -453,4 +457,153 @@ fn the_depth_does_not_rise_with_the_calls() {
 #[test]
 fn the_depth_does_not_rise_with_rolling_snapshots() {
     depth_case("ten rounds, rolling snapshots", true);
+}
+
+/// The deepest level that holds a table.
+fn deepest(db: &Db) -> usize {
+    db.shape().tables.iter().rposition(|&t| t > 0).unwrap_or(0)
+}
+
+/// Second review, M1: thousands of narrow deletes in one level, and above
+/// them one range over them all, deleted `WIDE` times under a snapshot. Each
+/// side fits a compaction; merged, about 2 x `NARROW` fragments hold `WIDE`
+/// sequences each: 32 MB, where a compaction has 1.6 MB. No split helps. Every
+/// call must leave the store at most one level below the deeper of where it
+/// was and what its size asks for (L1 here).
+#[test]
+fn a_pair_that_cannot_be_merged_does_not_sink_the_store() {
+    let name = "one wide range over many narrow ones";
+    watch(name, Duration::from_secs(120), move |step| {
+        const NARROW: u64 = 2_000;
+        const WIDE: u64 = 1_000;
+        let ctx = name;
+        let mut o = small(Background::Inline);
+        o.level_base_bytes = 1 << 40;
+        o.metadata_limit = Some(1);
+        let fs = SimFs::new();
+        let db = open_ok(&fs, &o, ctx);
+        let mut m = Model::default();
+        for i in (0..NARROW).step_by(50) {
+            put(&db, &mut m, &dkey(i, b'a'), b"under a narrow one", ctx);
+            put(&db, &mut m, &dkey(i, b'c'), b"beside it", ctx);
+        }
+        let (snap, at) = (db.snapshot(), m.last);
+        for i in shuffled(NARROW, SEED) {
+            range(&db, &mut m, &dkey(i, b'a'), Some(&dkey(i, b'b')), ctx);
+        }
+        // Apart from the wide ones: L0's own tables must fit together.
+        db.flush().unwrap();
+        db.compact().unwrap();
+        step.at("the wide deletes");
+        for _ in 0..WIDE {
+            range(&db, &mut m, b"d", Some(b"e"), ctx);
+        }
+        put(&db, &mut m, &dkey(7, b'c'), b"after them", ctx);
+        let check = |snap: Option<&Snapshot>, ctx: &str| {
+            for k in m.keys() {
+                assert_eq!(db.get(k).unwrap(), m.get(k, m.last), "{ctx}: {k:?}");
+                if let Some(s) = snap {
+                    assert_eq!(db.get_at(s, k).unwrap(), m.get(k, at), "{ctx}: old {k:?}");
+                }
+            }
+        };
+        for call in 0..4 {
+            step.at(format!("compact_all, call {call}"));
+            let (before, tables) = (deepest(&db), numbers(&fs));
+            let r = db.compact_all();
+            let after = deepest(&db);
+            eprintln!(
+                "{ctx}: call {call}: L{before} to L{after}, {:?}; {} carries refused; {r:?}",
+                db.shape().tables,
+                db.memory_usage().carry_refusals
+            );
+            assert!(
+                matches!(r, Ok(()) | Err(Error::OverBudget(_))),
+                "{ctx}: call {call}: {r:?}"
+            );
+            assert!(after <= before.max(1) + 1, "{ctx}: L{before} to L{after}");
+            assert!(after <= 2, "{ctx}: call {call}: it sinks: L{after}");
+            if call > 0 {
+                assert_eq!(tables, numbers(&fs), "{ctx}: call {call} wrote");
+            }
+            check(Some(&snap), ctx);
+        }
+        step.at("the snapshot drops");
+        drop(snap);
+        db.put(b"z", b"v").unwrap();
+        db.compact_all().unwrap();
+        gc::no_fragments(&db, ctx);
+        check(None, ctx);
+        assert!(db.background_error().is_none(), "{ctx}");
+        assert!(db.verify().unwrap().is_clean(), "{ctx}");
+    });
+}
+
+/// The store's tables, by number.
+fn numbers(fs: &SimFs) -> Vec<u64> {
+    disk::tables(fs).iter().map(|(_, t)| t.number).collect()
+}
+
+/// Second review, m1: under a snapshot, old versions and point tombstones in
+/// one region, and in another more range deletes than one compaction holds.
+/// Once the snapshot is gone, a `compact_all` whose last step runs in parts,
+/// none of which meets the first region, must clean that region too, as an
+/// ordinary one does.
+#[test]
+fn what_a_dropped_snapshot_kept_goes_everywhere() {
+    let name = "old versions beside many range deletes";
+    watch(name, Duration::from_secs(120), move |step| {
+        const KEYS: u64 = 400;
+        const DELETES: u64 = 4_000;
+        const LEN: usize = 1_000;
+        let ctx = name;
+        let fs = SimFs::new();
+        let db = open_ok(&fs, &small_opts(Background::Inline), ctx);
+        let a = |i: u64| format!("a{i:06}").into_bytes();
+        for i in 0..KEYS {
+            db.put(&a(i), &[b'1'; 200]).unwrap();
+        }
+        let snap = db.snapshot();
+        for i in 0..KEYS {
+            if i % 2 == 0 {
+                db.put(&a(i), &[b'2'; 200]).unwrap();
+            } else {
+                db.delete(&a(i)).unwrap();
+            }
+        }
+        step.at("range deletes");
+        for i in shuffled(DELETES, SEED) {
+            delete(&db, i, LEN).unwrap();
+        }
+        db.compact_all().unwrap();
+        assert_eq!(deepest(&db), 2, "{ctx}: fixture: {:?}", db.shape());
+        assert_eq!(gc::entries(&fs), 2 * KEYS, "{ctx}: the snapshot's versions");
+
+        step.at("the snapshot drops, compact_all");
+        drop(snap);
+        // Beside both regions.
+        db.put(b"b", b"v").unwrap();
+        let refused = db.memory_usage().carry_refusals;
+        db.compact_all().unwrap();
+        eprintln!(
+            "{ctx}: {:?}; {} entries, {} bytes",
+            db.shape().tables,
+            gc::entries(&fs),
+            db.shape().bytes.iter().sum::<u64>()
+        );
+        assert!(
+            db.memory_usage().carry_refusals > refused,
+            "{ctx}: fixture: the last step was not done in parts"
+        );
+        gc::no_fragments(&db, ctx);
+        assert_eq!(gc::entries(&fs), KEYS / 2 + 1, "{ctx}: old versions stay");
+        for i in 0..KEYS {
+            let want = (i % 2 == 0).then(|| vec![b'2'; 200]);
+            assert_eq!(db.get(&a(i)).unwrap(), want, "{ctx}: key {i}");
+        }
+        let before = numbers(&fs);
+        db.compact_all().unwrap();
+        assert_eq!(before, numbers(&fs), "{ctx}: nothing new, yet it wrote");
+        assert!(db.verify().unwrap().is_clean(), "{ctx}");
+    });
 }
