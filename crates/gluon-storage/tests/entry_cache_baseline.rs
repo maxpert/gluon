@@ -7,8 +7,9 @@
 //!   the fixed workload of `entry_cache_util/base.rs` over the default
 //!   options (the share defaults to 0), pinned by a golden XXH3 of every
 //!   file. Any change to a format, or to what the engine writes, changes
-//!   it. `entry_cache_off.rs` checks the same workload with the cache on
-//!   writes the same bytes.
+//!   it. A second golden, from before slice FMT-W, pins the same files with
+//!   the store key taken out of the log's headers. `entry_cache_off.rs`
+//!   checks the same workload with the cache on writes the same bytes.
 //! - **The control of `entry_cache_engine.rs`'s hit test:** with the cache
 //!   off, a `get` of a key whose table a compaction rewrote reads that
 //!   table. Without it, "a hit reads no table" would prove nothing.
@@ -37,11 +38,38 @@ const GOLDEN_OFF: u64 = 0xbbc2_5ca8_bbb4_4afc;
 /// 11,000 millibits per key: only the tables' filter pages (and what
 /// records their page counts) differ.
 const GOLDEN_OFF_11_BITS: u64 = 0xc5a2_efc4_a8f4_6294;
+/// The files as they are since slice FMT-W put the store key in each log
+/// segment's header (0x30), at 11,000 millibits per key. The two goldens
+/// above are from before it; [`without_store_keys`] gives their bytes.
+const GOLDEN_OFF_11_BITS_KEYED: u64 = 0xda73_c522_af1f_3b4b;
 
-/// The golden of the default filter density. The store's options carry no
-/// filter density (a flush takes `Table2Options::default()`), so the
-/// density cannot be pinned here: each density this file knows has its
-/// pinned bytes, and any other is a failure.
+/// `files` with the store key in every log segment's header set to 0 and
+/// the header's checksum made right again: what the engine wrote before
+/// slice FMT-W. The key also seeds the records' checksums, so this holds
+/// only for segments without records, which is checked.
+fn without_store_keys(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    let seed = u64::from_le_bytes(*b"GLN-WAL-");
+    let sum = |h: &[u8]| xxhash_rust::xxh3::xxh3_64_with_seed(&h[..0x38], seed).to_le_bytes();
+    let mut out = files.to_vec();
+    let mut segments = 0;
+    for (p, b) in out.iter_mut().filter(|(p, _)| p.ends_with(".log")) {
+        assert_eq!(b.len(), 64, "{p}: a segment with records");
+        assert_eq!(b[..8], *b"GLUONWAL", "{p}: magic");
+        assert_eq!(b[0x38..], sum(b), "{p}: header checksum");
+        assert_ne!(b[0x30..0x38], [0; 8], "{p}: no store key");
+        b[0x30..0x38].fill(0);
+        let s = sum(b);
+        b[0x38..].copy_from_slice(&s);
+        segments += 1;
+    }
+    assert!(segments > 0, "the workload left no log segment");
+    out
+}
+
+/// The golden of the default filter density, without the store key. The
+/// store's options carry no filter density (a flush takes
+/// `Table2Options::default()`), so the density cannot be pinned here: each
+/// density this file knows has its pinned bytes, and any other is a failure.
 fn golden_off() -> u64 {
     match Table2Options::default().filter_millibits_per_key {
         10_000 => GOLDEN_OFF,
@@ -57,15 +85,33 @@ fn bytes_on_disk_with_the_cache_off_match_the_golden_hash() {
         f.iter().any(|(p, _)| p.ends_with(".gtb")),
         "the workload made tables"
     );
-    let d = digest(&f);
+    let names = || {
+        f.iter()
+            .map(|(p, b)| (p.as_str(), b.len()))
+            .collect::<Vec<_>>()
+    };
+    // Slice FMT-W changed the store key and the checksum over it in the
+    // log's headers and nothing else: tables, manifest and every other file
+    // still have the bytes of the golden from before it.
+    let d = digest(&without_store_keys(&f));
     let golden = golden_off();
     assert_eq!(
         d,
         golden,
+        "store bytes with the cache off, store keys zeroed: {d:#018x}, golden {golden:#018x}; \
+         files: {:?}",
+        names()
+    );
+    let golden = match Table2Options::default().filter_millibits_per_key {
+        11_000 => GOLDEN_OFF_11_BITS_KEYED,
+        mb => panic!("no golden with the store key for the default filter density {mb}"),
+    };
+    let d = digest(&f);
+    assert_eq!(
+        d,
+        golden,
         "store bytes with the cache off: {d:#018x}, golden {golden:#018x}; files: {:?}",
-        f.iter()
-            .map(|(p, b)| (p.as_str(), b.len()))
-            .collect::<Vec<_>>()
+        names()
     );
 }
 

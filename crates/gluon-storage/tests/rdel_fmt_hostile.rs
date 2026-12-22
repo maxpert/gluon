@@ -12,7 +12,9 @@
 //! then through the engine, with the table at L1, in the Full and the
 //! shell form: point reads first, then a forward and a reverse scan. Every
 //! answer is `Corruption` or the model's, and at least one is
-//! `Corruption`.
+//! `Corruption`. The one exception is a footer flag no version has used
+//! (bit 31): a newer build's table, so `UnsupportedVersion` naming the file
+//! takes `Corruption`'s place on every path (slice FMT-A, [`newer`]).
 //!
 //! Manifest cases are read by `Db::open` (the record's own rules, at any
 //! level). Rule 12 cases fail at `Db::open` when the table is in L0, or at
@@ -151,24 +153,46 @@ fn probe_keys(model: &Model, frags: &[Frag]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> 
     v
 }
 
-/// What one engine read gave: `Ok(true)` the model's answer, `Ok(false)`
-/// `Corruption`; a wrong answer or another error panics.
+/// The error a hostile table must give, on every path.
+#[derive(Debug, Clone, Copy)]
+enum Refusal {
+    Corruption,
+    /// `UnsupportedVersion` naming table 100's file (slice FMT-A).
+    Newer,
+}
+
+impl Refusal {
+    fn is(self, e: &Error) -> bool {
+        match (self, e) {
+            (Refusal::Corruption, Error::Corruption(_)) => true,
+            (Refusal::Newer, Error::UnsupportedVersion { path, .. }) => {
+                path.file_name() == store::table_path(100).file_name()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What one engine read gave: true the model's answer, false the error
+/// `no`; a wrong answer or another error panics.
 fn judge<T: PartialEq + std::fmt::Debug>(
     r: gluon_storage::Result<T>,
     want: &T,
+    no: Refusal,
     what: &str,
 ) -> bool {
     match r {
         Ok(v) if &v == want => true,
         Ok(v) => panic!("{what}: a wrong answer: {v:?}, the model says {want:?}"),
-        Err(Error::Corruption(_)) => false,
-        Err(e) => panic!("{what}: not Corruption: {e}"),
+        Err(e) if no.is(&e) => false,
+        Err(e) => panic!("{what}: not {no:?}: {e:?}"),
     }
 }
 
 /// The engine half of a table case: `t` at L1 under the record `meta`,
-/// Full and shell; point reads, then a forward and a reverse scan.
-fn engine_hostile(env: &Env, t: &RdTable, meta: &TableMeta, what: &str) {
+/// Full and shell; point reads, then a forward and a reverse scan. Every
+/// answer is the model's or `no`, and at least one is `no`.
+fn engine_refuses(env: &Env, t: &RdTable, meta: &TableMeta, no: Refusal, what: &str) {
     let fs = env.base.fork();
     store::write_table(&fs, 100, &t.pages);
     let last = meta.max_seq.max(meta.rd.map_or(0, |r| r.max_seq)).max(1);
@@ -190,20 +214,20 @@ fn engine_hostile(env: &Env, t: &RdTable, meta: &TableMeta, what: &str) {
         let r = no_panic(|| {
             let db = match store::open(&fs, o.clone()) {
                 Ok(db) => db,
-                Err(Error::Corruption(_)) => return 1,
-                Err(e) => panic!("{ctx}: open: not Corruption: {e}"),
+                Err(e) if no.is(&e) => return 1,
+                Err(e) => panic!("{ctx}: open: not {no:?}: {e:?}"),
             };
-            let mut corrupt = 0;
+            let mut refused = 0;
             for (k, v) in &probes {
-                if !judge(db.get(k), v, &format!("{ctx}: get({})", show(k))) {
-                    corrupt += 1;
+                if !judge(db.get(k), v, no, &format!("{ctx}: get({})", show(k))) {
+                    refused += 1;
                 }
             }
-            // A forward and a reverse scan, each stopping at Corruption.
+            // A forward and a reverse scan, each stopping at the refusal.
             let mut it = match db.iter(IterOptions::default()) {
                 Ok(it) => it,
-                Err(Error::Corruption(_)) => return corrupt + 1,
-                Err(e) => panic!("{ctx}: iter: {e}"),
+                Err(e) if no.is(&e) => return refused + 1,
+                Err(e) => panic!("{ctx}: iter: not {no:?}: {e:?}"),
             };
             let mut fwd = Vec::new();
             let mut step = it.seek_to_first();
@@ -213,11 +237,11 @@ fn engine_hostile(env: &Env, t: &RdTable, meta: &TableMeta, what: &str) {
             }
             match step {
                 Ok(()) => assert!(fwd == live, "{ctx}: the forward scan is wrong"),
-                Err(Error::Corruption(_)) => {
+                Err(e) if no.is(&e) => {
                     assert!(live.starts_with(&fwd), "{ctx}: a wrong forward prefix");
-                    corrupt += 1;
+                    refused += 1;
                 }
-                Err(e) => panic!("{ctx}: forward scan: {e}"),
+                Err(e) => panic!("{ctx}: forward scan: not {no:?}: {e:?}"),
             }
             let mut rev = Vec::new();
             let mut step = it.seek_to_last();
@@ -230,14 +254,14 @@ fn engine_hostile(env: &Env, t: &RdTable, meta: &TableMeta, what: &str) {
                     rev.reverse();
                     assert!(rev == live, "{ctx}: the reverse scan is wrong");
                 }
-                Err(Error::Corruption(_)) => {
+                Err(e) if no.is(&e) => {
                     rev.reverse();
                     assert!(live.ends_with(&rev), "{ctx}: a wrong reverse suffix");
-                    corrupt += 1;
+                    refused += 1;
                 }
-                Err(e) => panic!("{ctx}: reverse scan: {e}"),
+                Err(e) => panic!("{ctx}: reverse scan: not {no:?}: {e:?}"),
             }
-            corrupt
+            refused
         })
         .unwrap_or_else(|p| panic!("{ctx}: panicked: {p}"));
         assert!(r > 0, "{ctx}: the hostile table was accepted");
@@ -248,7 +272,23 @@ fn engine_hostile(env: &Env, t: &RdTable, meta: &TableMeta, what: &str) {
 /// `assert_hostile`, every level) and through the engine.
 fn hostile(env: &Env, valid: &RdTable, t: &RdTable, what: &str) {
     assert_hostile(&t.pages, t.n_pages(), t.id, &t.model, what);
-    engine_hostile(env, t, &record_for(valid, t), what);
+    engine_refuses(env, t, &record_for(valid, t), Refusal::Corruption, what);
+}
+
+/// A footer flag no version has used: `UnsupportedVersion`, never
+/// `Corruption`, through the table API (every level) and the engine.
+fn newer(env: &Env, valid: &RdTable, t: &RdTable, what: &str) {
+    for k in levels() {
+        let r = no_panic(|| read_everything(&t.pages, t.n_pages(), t.id, k, &t.model))
+            .unwrap_or_else(|p| panic!("{what}: level {}: panicked: {p}", k.level()));
+        assert!(
+            matches!(&r, Err(e) if Refusal::Newer.is(e)),
+            "{what}: level {}: not {:?}: {r:?}",
+            k.level(),
+            Refusal::Newer
+        );
+    }
+    engine_refuses(env, t, &record_for(valid, t), Refusal::Newer, what);
 }
 
 /// The control of a test: `valid` opens at every level, its list and
@@ -296,7 +336,8 @@ fn control(env: &Env, valid: &RdTable) {
 
 /// §2.5 "Footer": rule 1 (the flag's fields), rule 2 (the tiling), rule 3
 /// (the bounds, overflow included) and the sequence bounds, on the table
-/// with entries and on the entry-free table.
+/// with entries and on the entry-free table. Flag bit 31, which no version
+/// has used, is a newer build's (slice FMT-A).
 #[test]
 fn footer_rd_fields() {
     let env = Env::new();
@@ -380,19 +421,27 @@ fn footer_rd_fields() {
                 t,
             );
         }
-        for bit in [1u32, 31] {
+        let flagged = |bit: u32| {
             let mut t = valid.clone();
             t.poke_footer(|b| put32(b, F_FLAGS, 1 | (1 << bit)));
-            add(&format!("flag bit {bit} set"), t);
-        }
+            t
+        };
+        add("flag bit 1 set", flagged(1));
         for (what, t) in cases {
             hostile(&env, &valid, &t, &what);
         }
+        newer(
+            &env,
+            &valid,
+            &flagged(31),
+            &format!("{tag}: flag bit 31 set"),
+        );
     }
 }
 
 /// §2.5 "Footer", the flag clear: each `rd_*` field non-zero in turn, a
-/// byte of `0xE8..0x100`, unknown flag bits, `entries = 0`.
+/// byte of `0xE8..0x100`, flag bit 1 alone, `entries = 0`; and flag bit 31,
+/// a newer build's (slice FMT-A).
 #[test]
 fn footer_flag_clear() {
     let env = Env::new();
@@ -422,17 +471,19 @@ fn footer_flag_clear() {
         t.poke_footer(|b| b[at] = 1);
         cases.push((format!("flag clear, byte {at:#x}"), t));
     }
-    for bit in [1u32, 31] {
+    let flagged = |bit: u32| {
         let mut t = valid.clone();
         t.poke_footer(|b| put32(b, F_FLAGS, 1 << bit));
-        cases.push((format!("flag clear, flag bit {bit}"), t));
-    }
+        t
+    };
+    cases.push(("flag clear, flag bit 1".into(), flagged(1)));
     let mut t = valid.clone();
     t.poke_footer(|b| put64(b, 0x70, 0));
     cases.push(("entries 0 without the flag".into(), t));
     for (what, t) in cases {
         hostile(&env, &valid, &t, &what);
     }
+    newer(&env, &valid, &flagged(31), "flag clear, flag bit 31");
 }
 
 /// §2.5 "Footer", decision 2: an entry-free table with each field of

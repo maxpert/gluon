@@ -558,9 +558,21 @@ fn recover_no_panic(
         .unwrap_or_else(|p| panic!("{ctx}: recovery panicked: {}", panic_text(&*p)))
 }
 
+/// The first tag byte of `payload` that no format version has used (above
+/// 8, or 0), if the spec decoder reaches one before any other fault.
+fn unknown_tag(payload: &[u8]) -> Option<u64> {
+    let e = decode_payload(payload).err()?;
+    let tag: u64 = e.strip_prefix("unknown tag ")?.parse().unwrap();
+    assert_ne!(tag, 8, "fixture: the spec decoder does not know tag 8");
+    Some(tag)
+}
+
 /// Tags 6 and 7 cut short at every length, with valid checksums, as the
-/// snapshot's first tag and in a later record, mid-file and final: always
-/// `Corruption`.
+/// snapshot's first tag and in a later record, mid-file and final. The cut
+/// tag takes its missing bytes from the tags after it, and what is left of
+/// those parses as further tags. Where that reaches a tag no version has
+/// used, the record reads as a newer build's (`UnsupportedVersion`, slice
+/// FMT-A); every other cut is `Corruption`.
 #[test]
 fn truncated_tags_6_and_7_are_corruption() {
     let ident = ident_bytes(&IDENT, 0);
@@ -570,17 +582,30 @@ fn truncated_tags_6_and_7_are_corruption() {
         Tag::LastSeq(5),
         Tag::Add2(0, table(5, 1, nonce_of(5))),
     ];
+    let mut newer = Vec::new();
     for cut in 1..ident.len() {
         let mut snap = vec![Tag::Raw(ident[..cut].to_vec())];
         snap.extend(base.clone());
+        let unknown = unknown_tag(&payload(&snap));
         let fs = build_store(9, &manifest(9, &[snap]).bytes);
         let r = recover_no_panic(&fs, &format!("Identity cut to {cut}"));
-        assert!(
-            matches!(r, Err(Error::Corruption(_))),
-            "Identity cut to {cut}: {r:?}"
-        );
+        let ok = match (unknown, &r) {
+            (Some(tag), Err(Error::UnsupportedVersion { found, .. })) => *found == tag,
+            (None, Err(Error::Corruption(_))) => true,
+            _ => false,
+        };
+        assert!(ok, "Identity cut to {cut}, unknown tag {unknown:?}: {r:?}");
+        if unknown.is_some() {
+            newer.push(cut);
+        }
     }
+    // By hand: these cuts leave `Identity`'s reserved field 0 and the next
+    // tag byte inside `NextFile`'s, `LastSeq`'s or the table number's value.
+    let want: Vec<usize> = (7..=10).chain(16..=19).chain(25..=32).collect();
+    assert_eq!(newer, want, "the Identity cuts that reach an unknown tag");
     for cut in 1..add.len() {
+        // Nothing follows the cut tag in its record.
+        assert_eq!(unknown_tag(&add[..cut]), None, "AddTable2 cut to {cut}");
         for last in [false, true] {
             let mut snap = vec![Tag::Ident(IDENT)];
             snap.extend(base.clone());
