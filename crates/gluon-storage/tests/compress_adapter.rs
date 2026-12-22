@@ -1297,7 +1297,7 @@ fn keep_rule_strict_with_a_fractional_scaled_saving() {
     assert!(!z.keep(0, u64::MAX), "held_out_raw 0, dict_len 0: drop");
 }
 
-/// The simdlz context sizes `simdlz_smoke` pins (simdlz 32f2336).
+/// The simdlz context sizes `simdlz_smoke` pins (simdlz 59e5575).
 const COMPRESSOR_BYTES: usize = 125_802;
 const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 131_552;
 const DICT_DECOMPRESSOR_64K_BYTES: usize = 197_087;

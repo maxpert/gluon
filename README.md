@@ -147,12 +147,12 @@ cargo run --release -p gluon-storage --bin gluon-fsck -- /path/to/store --repair
 
 ## Platform support
 
-Gluon runs on Unix systems only. CI is set up for Linux on x86-64 and ARM64, and macOS on ARM64. The SIMD level is chosen at run time, with scalar code as the fallback.
+Gluon runs on Unix systems only. CI covers Linux on x86-64 and ARM64, and macOS on ARM64. The SIMD level is chosen at run time, with scalar code as the fallback.
 
 ## Limitations
 
 **Testing**
-- AVX2 code has run only under emulation, and AVX-512 code has never run.
+- The SSE4.2, AVX2 and AVX-512 code is tested on real CPUs, but the speed of the AVX2 and AVX-512 code has not been measured.
 - Power loss has been tested in a simulator, not on real hardware.
 - Direct I/O on Linux (`O_DIRECT`) has had only light testing: in containers, and on one x86-64 laptop with ext4.
 

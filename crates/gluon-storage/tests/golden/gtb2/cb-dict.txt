@@ -1,7 +1,7 @@
 # gluon IL2 golden file (design 06 §I.2.4, §I.2.5). GLUON_BLESS=1 rewrites it
 # from the test's own encoder; only a commit that names the format change may
 # change it.
-case cb-dict (C, O) = (512, 0) key_pages=3 group_pages=12 dict_first=12 dict_pages=1 dict_id=46fef9c79fa5285e dict_len=4000 packed_raw_bytes=89966 codec_mask=0x2 filter_first=13 index_first=14 pages=16 (slice CB C5, design 06 §3.3; simdlz 32f2336)
+case cb-dict (C, O) = (512, 0) key_pages=3 group_pages=12 dict_first=12 dict_pages=1 dict_id=46fef9c79fa5285e dict_len=4000 packed_raw_bytes=89966 codec_mask=0x2 filter_first=13 index_first=14 pages=16 (slice CB C5, design 06 §3.3; simdlz 59e5575)
 00000 key page 0 59651326b2f653bb
 00001 run page 1 58606d3ef4925eb4
 00002 run page 2 fc47eeb39ddb8ea6

@@ -1,5 +1,5 @@
 //! Slice CA, part C1 (design 06 §6.4 "Gluon, C1"; §6.2 "Dependency",
-//! "MSRV", "What comes with it", "Memory"): the vendored simdlz `32f2336`.
+//! "MSRV", "What comes with it", "Memory"): the vendored simdlz `59e5575`.
 //!
 //! - one 4 KiB block with a 64 KiB (65,535 B) dictionary round-trips with
 //!   identical bytes on every available `Isa`, through the public API only
@@ -8,7 +8,7 @@
 //!   `DictDecompressor` (with a 65,535 B dictionary and with none) and
 //!   `EncoderDict` (which has no `reserve`: pinned at 65,535 B), plus
 //!   `Decompressor`;
-//! - `vendor/simdlz/REVISION` is `32f2336` and the package came from that
+//! - `vendor/simdlz/REVISION` is `59e5575` and the package came from that
 //!   commit (`.cargo_vcs_info.json`);
 //! - no C build: the lock file closure of `simdlz` is `simdlz` and
 //!   `xxhash-rust` only, the vendored manifest has `build = false` and no
@@ -31,8 +31,8 @@ use simdlz::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
-const REVISION_SHORT: &str = "32f2336";
-const REVISION_FULL: &str = "32f23368fb7d2507275f3a29bb942eb9c846dfc2";
+const REVISION_SHORT: &str = "59e5575";
+const REVISION_FULL: &str = "59e5575070f2380373c8d749066de4b21b0db933";
 
 /// Every level simdlz names; the ones this CPU runs are tested.
 const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
@@ -91,7 +91,7 @@ const GOLDEN_BLOCK_XXH3: u64 = 0x5533_fc67_55e1_6823;
 /// Golden: XXH3-64 of the trained dictionary of `train_samples()`.
 const GOLDEN_TRAINED_XXH3: u64 = 0x01b2_a24d_8650_a533;
 /// Golden: the vendored tree (every file but `REVISION`; see `tree_hash`).
-const GOLDEN_VENDOR_TREE_XXH3: u64 = 0xce7b_85c7_ee0b_3e52;
+const GOLDEN_VENDOR_TREE_XXH3: u64 = 0x40c9_2174_095d_1a7b;
 
 #[test]
 fn block_4k_dict_64k_roundtrips_identically_on_every_isa() {
@@ -215,7 +215,7 @@ const RESERVE: usize = 65_536;
 
 /// The pinned constants (§6.2 "Memory": every context calls
 /// `reserve(65_536)` at creation, and `memory_bytes()` is then the
-/// charged constant). Derived from simdlz `32f2336`'s scratch layout.
+/// charged constant). Derived from simdlz `59e5575`'s scratch layout.
 const COMPRESSOR_BYTES: usize = 125_802;
 const DICT_DECOMPRESSOR_64K_BYTES: usize = 197_087;
 const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 131_552;
@@ -349,7 +349,7 @@ fn trainer_is_deterministic_and_pinned() {
 }
 
 #[test]
-fn revision_file_names_32f2336() {
+fn revision_file_names_59e5575() {
     let rev =
         std::fs::read_to_string(vendor_dir().join("REVISION")).expect("vendor/simdlz/REVISION");
     let lines: Vec<&str> = rev

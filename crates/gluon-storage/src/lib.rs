@@ -142,14 +142,14 @@
 //!
 //! # Supported platforms
 //!
-//! Unix only: the file system layer uses Unix APIs. Not everything has been
-//! tested:
+//! Unix only: the file system layer uses Unix APIs. Some parts have had
+//! limited testing:
 //!
-//! - AVX2 code has run only under emulation, and AVX-512 code has never run.
-//!   Each is selected on CPUs that support it.
+//! - The speed of the AVX2 and AVX-512 code has not been measured. Each is
+//!   selected on CPUs that support it.
 //! - Power loss has been tested in a simulator ([`fs::SimFs`]), not on real
 //!   hardware.
-//! - `O_DIRECT` on Linux ([`fs::StdFs::uncached`]) has run only in Docker.
+//! - `O_DIRECT` on Linux ([`fs::StdFs::uncached`]) has had only light testing.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

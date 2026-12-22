@@ -1,5 +1,5 @@
 //! Slice CE, C9b golden (design 06 §4.2-§4.4, §I.4.1): one compaction
-//! output, its encoder bytes pinned to simdlz `REVISION` (`32f2336`).
+//! output, its encoder bytes pinned to simdlz `REVISION` (`59e5575`).
 //!
 //! The input is built so that every reading of the §4.3 prefix rule
 //! gives the same samples (Q21 is open on the details):
@@ -53,7 +53,7 @@ use gluon_storage::table2::{MemSink, Table2Builder, Table2Options};
 use ce_util::*;
 
 /// simdlz's revision the digest was recorded at.
-const REVISION: &str = "32f23368fb7d2507275f3a29bb942eb9c846dfc2";
+const REVISION: &str = "59e5575070f2380373c8d749066de4b21b0db933";
 /// XXH3-64 of the reference table under [`FIXED`].
 const GOLDEN: u64 = 0x863c_e70a_4011_4ac8;
 /// The identity the golden digest is taken under.
